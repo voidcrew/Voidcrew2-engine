@@ -4,6 +4,7 @@ pub(crate) mod bridge;
 pub(crate) mod jobs;
 pub(crate) mod metrics;
 pub(crate) mod park;
+pub(crate) mod template;
 
 use bridge::BridgeEntry;
 
