@@ -28,13 +28,20 @@ def check(log):
         f"new level cell 2 should retain appearance {expected} before repaint; "
         f"observed (previous, new) by cell: {writes}"
     )
+    # The grow journals the new turf before the replacement changes it again.
+    # Keep those two events across the resize barrier; the third is our repaint.
+    target = re.search(r"\[map\] turf=(\d+) appid=\d+ cell=2 previous=\d+", log)[1]
+    events = re.findall(r"^\[journal\] (.+)$", log, re.MULTILINE)
+    visual = f"Visual({target})"
+    assert events.index("WorldResized") < events.index(visual), events
+    assert events.count(visual) == 3, f"new turf lost its resize boundary: {events}"
     print(f"PASS: cells 0 and 2 both retained appearance {expected} and changed to {repaint}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", type=Path, default=REPO / "target/release/byond-dmb.exe")
-    parser.add_argument("--port", type=int, default=26560)
+    parser.add_argument("--port", type=int, default=0, help="loopback port (default: OS-assigned)")
     args = parser.parse_args()
     dmb = Path(__file__).with_name("journal_resize.dmb")
     result = winproc.run(
