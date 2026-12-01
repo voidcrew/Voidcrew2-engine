@@ -581,6 +581,7 @@ impl<'a> Vm<'a> {
         let _stage = crate::profiler::stage("VM drain");
         self.finish_headless_shutdown();
         self.byondapi_pump();
+        self.engine.jobs.pump(self);
         let now = self.now.get();
         for _ in 0..50_000 {
             let next = {

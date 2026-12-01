@@ -2,6 +2,7 @@
 
 pub(crate) mod bridge;
 pub(crate) mod jobs;
+pub(crate) mod park;
 
 use bridge::BridgeEntry;
 
@@ -11,9 +12,9 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(workers: usize) -> Self {
         Self {
-            jobs: jobs::JobSystem,
+            jobs: jobs::JobSystem::new(workers),
             bridge: bridge::Bridge::from_env(),
         }
     }
@@ -30,6 +31,10 @@ const SYSTEMS: &[System] = &[System {
     name: "core",
     version: 1,
     entries: bridge::bridge_entries,
+}, System {
+    name: "job",
+    version: 1,
+    entries: jobs::bridge_entries,
 }];
 
 pub(crate) fn system_versions() -> Vec<(&'static str, u32)> {
