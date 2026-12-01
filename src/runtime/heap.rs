@@ -522,6 +522,14 @@ pub(crate) struct ObjSlot {
 pub(crate) struct ObjectFields(Fields);
 
 impl ObjectFields {
+    /// Heap bytes reserved for own fields beyond the inline slots, for the memory census.
+    pub(crate) fn dense_bytes(&self) -> usize {
+        match &self.0 {
+            Fields::Inline { .. } => 0,
+            Fields::Dense { entries, .. } => entries.capacity() * size_of::<(u32, Val)>(),
+        }
+    }
+
     pub(crate) fn entries(&self) -> FieldEntries<'_> {
         self.0.entries()
     }

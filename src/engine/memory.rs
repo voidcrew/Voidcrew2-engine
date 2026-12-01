@@ -13,10 +13,7 @@ pub(crate) fn map_bytes<K, V>(map: &std::collections::HashMap<K, V>) -> usize {
 }
 
 pub(crate) fn field_bytes(fields: &Fields) -> usize {
-    match fields {
-        Fields::Inline { .. } => 0,
-        Fields::Dense { entries, .. } => vec_bytes(entries),
-    }
+    fields.dense_bytes()
 }
 
 pub(crate) struct Census {
