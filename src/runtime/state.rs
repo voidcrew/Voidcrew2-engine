@@ -311,6 +311,17 @@ impl WorldState {
         }
         let mut mutations = self.mutations.borrow_mut();
         let mut index = self.mutation_index.borrow_mut();
+        if mutation == MapMutation::WorldResized {
+            // The consumer reads final VM coordinates. Rebase its scene before
+            // any cell is addressed, keeping the other events in their order.
+            // One resize covers even several dimension changes in this window.
+            if mutations.first() != Some(&MapMutation::WorldResized) {
+                mutations.insert(0, mutation);
+            }
+            // A later change must get a new slot on this side of the resize.
+            index.clear();
+            return;
+        }
         // The net layer took the journal since the last event: the index is stale.
         if mutations.is_empty() {
             index.clear();

@@ -5,6 +5,7 @@ mod binary;
 mod bytecode;
 mod commands;
 mod latency;
+#[path = "engine/metrics.rs"] mod metrics; // TEMP(WP-05): replace with use engine::metrics when WP-01 lands.
 mod input_trace;
 mod profiler;
 mod lifecycle;
@@ -22,6 +23,7 @@ use std::rc::Rc;
 use binary::*;
 use bytecode::*;
 use format::*;
+use metrics::{Stage, Timer};
 use runtime::animate::clear_last_target;
 use runtime::*;
 
@@ -653,7 +655,7 @@ fn run_commands(
         }
     }
     drop(execution);
-    vm.drain();
+    measured_drain(vm);
     if let Some(started) = started {
         eprintln!("[serve-stage] commands={count} elapsed_us={}", started.elapsed().as_micros());
     }
@@ -1600,6 +1602,7 @@ fn flush_map_mutations(
     resources: &[net::server::ResourceFile],
 ) {
     let _stage = profiler::stage("map mutations");
+    let _timer = Timer::start(Stage::MapFlush);
     for _ in 0..2 {
         server.declare_vm_resources(vm);
         let mutations = vm.take_map_mutations();
@@ -1632,6 +1635,7 @@ fn flush_map_mutations(
 /// own effects. Runs between VM quiescence and the next poll, on the VM thread.
 fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
     let _stage = profiler::stage("outbound messages");
+    let _timer = Timer::start(Stage::Send);
     // Opens a network pass when no map flush ran first (`flush_map_mutations`).
     server.declare_vm_resources(vm);
     let trace = net::trace("ui");
@@ -2169,6 +2173,22 @@ mod client_category_tests {
     }
 }
 
+fn measured_drain(vm: &Vm<'_>) {
+    let _timer = Timer::start(Stage::Drain);
+    vm.drain();
+}
+
+fn headless_tick(vm: &Vm<'_>, report: &mut Option<metrics::Reporter>) {
+    // A pending headless shutdown exits inside drain, bypassing Rust destructors.
+    if vm.shutdown_pending() {
+        drop(report.take());
+    }
+    let _tick = Timer::start(Stage::Tick);
+    measured_drain(vm);
+    vm.world_tick();
+    vm.advance_tick();
+}
+
 fn main() {
     // DM global initializers recurse much deeper than the default 8 MiB main
     // thread stack on a full tgstation world. The VM is non-Send, so instead
@@ -2186,6 +2206,7 @@ fn main() {
 
 fn run() {
     let started = std::time::Instant::now();
+    let mut tick_report = metrics::Reporter::from_env();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: {} <world.dmb> [--listen host:port] [options]", args[0]);
@@ -4274,6 +4295,7 @@ fn run() {
                     lifecycle::answer_world_topics(&vm, &mut server, &mut pending_logins);
                     let work_started = std::time::Instant::now();
                     if last_tick.elapsed() >= tick_interval {
+                        let _tick = Timer::start(Stage::Tick);
                         // dd.exe's tick: sleeping and spawned procs, then the
                         // queued client commands, then `world/Tick`, then map
                         // information goes out. Commands that arrive between
@@ -4290,7 +4312,7 @@ fn run() {
                         let _tick_work = profiler::stage("tick work");
                         commands.new_tick();
                         let vm_started = serve_timing_enabled().then(std::time::Instant::now);
-                        vm.drain();
+                        measured_drain(&vm);
                         // DD clears its remembered animate target after due
                         // sleepers have resumed, then again after link commands.
                         clear_last_target();
@@ -4345,7 +4367,7 @@ fn run() {
                         for client in gone {
                             vm.client_gone(client);
                         }
-                        vm.drain();
+                        measured_drain(&vm);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
                     }
@@ -4359,7 +4381,7 @@ fn run() {
                             lifecycle::Gate::Admit => admitted.push(login),
                             lifecycle::Gate::Wait => {}
                             lifecycle::Gate::Stop => {
-                                vm.drain();
+                                measured_drain(&vm);
                                 flush_outbound(&mut server, &vm);
                             }
                         }
@@ -4376,7 +4398,7 @@ fn run() {
                             if new_slept {
                                 pending_logins.watch_new(&vm, &login, client_id);
                             } else if lifecycle::refuse_unbound_client(&vm, &mut server, &login, client_id) {
-                                vm.drain();
+                                measured_drain(&vm);
                                 flush_outbound(&mut server, &vm);
                                 continue;
                             }
@@ -4406,7 +4428,7 @@ fn run() {
                         } else {
                             eprintln!("[net] no /client class for connection={}", login.connection);
                         }
-                        vm.drain();
+                        measured_drain(&vm);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
@@ -4436,7 +4458,7 @@ fn run() {
                     {
                         dispatch_verb_list_requests(&vm, expands, resolves, &mut server);
                         dispatch_world_arg_requests(&vm, world_expands, world_resolves, &mut server);
-                        vm.drain();
+                        measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
@@ -4465,7 +4487,7 @@ fn run() {
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &server, &mut hover_state);
-                        vm.drain();
+                        measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
@@ -4474,7 +4496,7 @@ fn run() {
                     let mouse_ext = server.take_mouse_ext();
                     if !mouse_ext.is_empty() {
                         dispatch_mouse_ext(&vm, mouse_ext, &server);
-                        vm.drain();
+                        measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
@@ -4483,7 +4505,7 @@ fn run() {
                     let topics = server.take_topics();
                     if !topics.is_empty() {
                         dispatch_topics(&vm, topics, &server);
-                        vm.drain();
+                        measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
@@ -4508,9 +4530,7 @@ fn run() {
                 vm.serve = true;
                 if let Some(limit) = mc_deadline {
                     while vm.master_completed.get().is_none() && vm.now.get() < limit {
-                        vm.drain();
-                        vm.world_tick();
-                        vm.advance_tick();
+                        headless_tick(&vm, &mut tick_report);
                         vm.log_memory("boot-tick");
                     }
                     if let Some(tick) = vm.master_completed.get() {
@@ -4524,9 +4544,7 @@ fn run() {
                 }
                 if mc_deadline.is_none() || vm.master_completed.get().is_some() {
                     for _ in 0..serve_ticks {
-                        vm.drain();
-                        vm.world_tick();
-                        vm.advance_tick();
+                        headless_tick(&vm, &mut tick_report);
                     }
                 }
                 let round_result = headless_round.map(|timeout| {
@@ -4593,6 +4611,7 @@ fn run() {
                 }
                 if let Some(Err(error)) = round_result {
                     eprintln!("ROUND error: {error}");
+                    drop(tick_report.take());
                     std::process::exit(1);
                 }
             }
@@ -4808,6 +4827,7 @@ fn run() {
             if next.is_none() && !complete {
                 if polls >= 1000 || std::time::Instant::now() >= deadline {
                     eprintln!("EXEC sequence did not reach its completion prefix");
+                    drop(tick_report.take());
                     std::process::exit(1);
                 }
                 polls += 1;

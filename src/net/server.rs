@@ -3868,7 +3868,7 @@ impl Server {
             }
         }
         if trace {
-            eprintln!("[map] turf={object} appid={appid} cell={cell}");
+            eprintln!("[map] turf={object} appid={appid} cell={cell} previous={previous}");
         }
     }
 

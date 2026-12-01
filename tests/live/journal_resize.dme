@@ -1,0 +1,31 @@
+// Exercise the VM journal and the server's cell cache without a player.
+/world
+    name = "Journal resize"
+    maxx = 2
+    maxy = 1
+    maxz = 1
+    fps = 20
+    turf = /turf/floor
+    area = /area/room
+
+/area/room
+
+/turf/floor
+
+/turf/painted
+    color = "#228844"
+
+/world/New()
+    ..()
+    spawn(3)
+        // The first wire snapshot is installed. Grow and replace before the
+        // next network flush; the existing level supplies a reference look.
+        world.maxz = 2
+        var/turf/control = new /turf/painted(locate(1, 1, 1))
+        var/turf/target = new /turf/painted(locate(1, 1, 2))
+        sleep(3)
+        // Both updates now read their previous appearance from the scene.
+        control.color = "#cc1133"
+        target.color = "#cc1133"
+        sleep(3)
+        shutdown()
