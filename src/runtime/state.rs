@@ -1503,11 +1503,6 @@ pub(crate) fn identity_values(f: &Frame, val: Val) -> (Val, Val) {
     (val, Val { tag: 0x06, data: ckey })
 }
 
-fn is_mob_object(f: &Frame, oid: usize) -> bool {
-    f.heap().kind_of(oid as u32) == 0x08
-}
-
-
 /// The runtime error for a DM write to a read-only built-in var, if `name` is
 /// one on `owner` (dd.exe, tests/probes_diff/builtinwrites T1-T3; the client list
 /// is from Client_WriteVar). `owner` is WORLD or an object; `is_client` says the
@@ -1554,12 +1549,8 @@ pub(crate) fn readonly_write_error(f: &Frame, owner: Val, name: &str, is_client:
 /// What an atom's built-in var stores for a written value (dd.exe,
 /// tests/probes_diff/builtinwrites T8/T10): the flag vars keep one bit, and the
 /// text vars keep only text.
-fn coerce_atom_var(f: &Frame, owner: usize, id: u32, val: Val) -> Val {
+fn coerce_atom_var(f: &Frame, id: u32, val: Val) -> Val {
     let Some(name) = f.strings.get(id as usize).map(String::as_str) else { return val };
-    let is_atom = matches!(f.heap().kind_of(owner as u32), 0x08..=0x0B);
-    if !is_atom {
-        return val;
-    }
     // Numeric appearance vars are converted to their stored width before they are
     // read back. Non-numbers store 0; NaN stores 0 for the integer fields. `dir` is
     // handled by set_var because obj/mob zero/unchanged writes are skipped.
@@ -1726,23 +1717,25 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 return;
             }
             if let Some(o) = field_target(f) {
-                if id == f.loc_id_spatial && matches!(object_tag(f, o as u32), 0x08 | 0x09) {
-                    set_loc(f, o as u32, val);
+                let object = o as u32;
+                let heap = f.heap();
+                let Some(class) = heap.class_of(object) else { return };
+                let kind = f.class_tags.get(class as usize).copied().unwrap_or(0x20);
+                if id == f.loc_id_spatial && matches!(kind, 0x08 | 0x09) {
+                    set_loc(f, object, val);
                     return;
                 }
-                if (f.key_ids.contains(&id) || f.ckey_ids.contains(&id)) && is_mob_object(f, o) {
+                if kind == 0x08 && (f.key_ids.contains(&id) || f.ckey_ids.contains(&id)) {
                     let (key, ckey) = identity_values(f, val);
-                    f.heap().set_mob_identity(&f.key_ids, &f.ckey_ids, o as u32, key, ckey);
+                    heap.set_mob_identity(&f.key_ids, &f.ckey_ids, object, key, ckey);
                     return;
                 }
-                let old = f.heap().get(o as u32, id);
                 let mut val = val;
                 // `dir` on an obj/mob ignores a zero/unchanged byte for ordinary
                 // writes; animate()'s appearance-setter path (two or more vars, or
                 // RELATIVE) uses the signed byte and clears the dir-valid bit on zero.
-                let is_dir_atom = f.world.dir_set.is_dir(id)
-                    && matches!(object_tag(f, o as u32), 0x08 | 0x09);
-                if is_dir_atom {
+                let is_dir = f.world.dir_set.is_dir(id);
+                if is_dir && matches!(kind, 0x08 | 0x09) {
                     let raw = if val.tag == 0x2A {
                         let x = val.as_f32();
                         if x.is_nan() { 0.0 } else { x.trunc() }
@@ -1762,13 +1755,19 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                         val = Val::num(byte);
                     } else {
                         let byte = raw.clamp(0.0, 255.0);
-                        if byte == 0.0 || old == Some(Val::num(byte)) {
+                        if byte == 0.0 || heap.get(object, id) == Some(Val::num(byte)) {
                             return;
                         }
                         val = Val::num(byte);
                     }
                 }
-                let val = coerce_atom_var(f, o, id, val);
+                let is_atom = matches!(kind, 0x08..=0x0b);
+                let val = if is_atom { coerce_atom_var(f, id, val) } else { val };
+                // Insertion already found the previous own value. Only an absent
+                // entry needs the class row to recover the old effective value.
+                let old = heap.set(object, id, val).or_else(|| {
+                    class_default_value(&f.class_defaults, &f.class_tags, class, id)
+                });
                 if f.world.tag_ids.get().is_some_and(|ids| ids.contains(&id)) {
                     // BYOND's tag registry removes only the written object's old
                     // mapping. TG's base Destroy() writes `tag = null` on every
@@ -1784,18 +1783,14 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                         cache.remove(&new);
                     }
                 }
-                f.heap().set(o as u32, id, val);
-                if f.world.dir_set.is_dir(id) {
-                    note_dir_write(f, o as u32, old, val);
+                if is_dir {
+                    f.world.dir_set.note_write(object, class, kind, old, val);
                 }
-                if f.world.journal_enabled.get()
-                    && old != Some(val)
-                    && is_visual_field(f, id)
-                    && matches!(object_tag(f, o as u32), 0x08 | 0x09 | 0x0a | 0x0b)
+                if is_atom && f.world.journal_enabled.get() && old != Some(val) && is_visual_field(f, id)
                 {
                     f.world.note_mutation(MapMutation::Visual(o as u32));
                 }
-                super::filters::after_var_write(f, o as u32, id, old != Some(val));
+                super::filters::after_var_write(f, object, id, old != Some(val));
             }
         }
         Var::Global(n) => {

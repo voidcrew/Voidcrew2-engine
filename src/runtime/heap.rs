@@ -48,6 +48,7 @@ impl Heap<'_> {
         self.class_of(id).is_some()
     }
 
+    #[inline]
     pub(crate) fn class_of(&self, id: u32) -> Option<u32> {
         self.objects
             .borrow()
@@ -92,6 +93,7 @@ impl Heap<'_> {
         slot.fields.get(&field).copied()
     }
 
+    #[inline]
     pub(crate) fn get(&self, id: u32, field: u32) -> Option<Val> {
         let arena = self.objects.borrow();
         let slot = arena
@@ -104,6 +106,7 @@ impl Heap<'_> {
         field == self.loc && self.tags.get(class as usize) == Some(&0x0a)
     }
 
+    #[inline]
     pub(crate) fn set(&self, id: u32, field: u32, v: Val) -> Option<Val> {
         let mut arena = self.objects.borrow_mut();
         let slot = arena
