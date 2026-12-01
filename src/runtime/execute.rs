@@ -1296,8 +1296,10 @@ impl<'a> Vm<'a> {
                     let library = stack.pop().unwrap_or_else(Val::null);
                     match self.call_ext(f, depth, library, function, &args)? {
                         super::byondapi::ApiCall::Value(v) => stack.push(v),
-                        // vc: bridge (WP-02 supplies job parking)
-                        super::byondapi::ApiCall::Wait(_) => return Err("rustdream: rd_job_wait: job system unavailable".into()),
+                        super::byondapi::ApiCall::Wait(h) => {
+                            crate::engine::park::park(self, words, pc, stack, f, h);
+                            return Ok(Outcome::Yielded);
+                        }
                         super::byondapi::ApiCall::Await(id) => {
                             self.byondapi_park(words, pc, stack, f, id);
                             return Ok(Outcome::Yielded);
@@ -5382,8 +5384,10 @@ impl<'a> Vm<'a> {
                     let args = if list.tag == 0x28 { f.list_items(list.data) } else { Vec::new() };
                     match self.call_ext(f, depth, library, function, &args)? {
                         super::byondapi::ApiCall::Value(v) => stack.push(v),
-                        // vc: bridge (WP-02 supplies job parking)
-                        super::byondapi::ApiCall::Wait(_) => return Err("rustdream: rd_job_wait: job system unavailable".into()),
+                        super::byondapi::ApiCall::Wait(h) => {
+                            crate::engine::park::park(self, words, pc, stack, f, h);
+                            return Ok(Outcome::Yielded);
+                        }
                         super::byondapi::ApiCall::Await(id) => {
                             self.byondapi_park(words, pc, stack, f, id);
                             return Ok(Outcome::Yielded);

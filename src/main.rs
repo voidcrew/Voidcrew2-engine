@@ -2209,10 +2209,15 @@ fn run() {
     let mut tick_report = metrics::Reporter::from_env();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: {} <world.dmb> [--listen host:port] [options]", args[0]);
+        eprintln!("usage: {} <world.dmb> [--listen host:port] [--jobs N] [options]", args[0]);
         return;
     }
     let path = &args[1];
+    let workers = args.iter().position(|a| a == "--jobs")
+        .map(|i| args.get(i+1).expect("--jobs requires a worker count").clone())
+        .or_else(|| env::var("RUSTYOND_JOBS").ok())
+        .map(|s| s.parse::<usize>().expect("job worker count must be a nonnegative integer"))
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1)));
     let listen = option_value(&args, "--listen").map(str::to_string);
     let progress = progress::BootProgress::from_args(&args, started);
     let mut lists_off: usize = args
@@ -3926,7 +3931,7 @@ fn run() {
             }
         }
         let mut vm = Vm {
-            engine: engine::Engine::new(), // vc: bridge
+            engine: engine::Engine::new(workers), // vc: bridge
             regex_store: RegexStore::new(strings.as_slice()),
             database_store: Default::default(),
             icon_store: IconStore {
@@ -4635,7 +4640,7 @@ fn run() {
 
     if !exec_seq.is_empty() {
         let vm = Vm {
-            engine: engine::Engine::new(), // vc: bridge
+            engine: engine::Engine::new(workers), // vc: bridge
             regex_store: RegexStore::new(strings.as_slice()),
             database_store: Default::default(),
             icon_store: IconStore {
