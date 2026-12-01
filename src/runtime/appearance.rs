@@ -742,19 +742,12 @@ impl<'a> Vm<'a> {
         (self.intern_appearance(f, fields, stripped), raw)
     }
 
-    /// The overlay entries `v` gives: one per item of a list, else one.
-    fn overlay_entries(&self, f: &Frame, v: Val) -> Vec<(Val, Val)> {
-        let items = if v.tag == 0x28 { f.list_keys(v.data) } else { vec![v] };
-        items.into_iter().map(|item| self.overlay_appearance(f, item)).collect()
-    }
-
     /// A fresh `overlays` / `underlays` list for `owner` holding `items` converted.
     fn new_overlay_list(&self, f: &Frame, owner: u32, under: bool, items: Vec<Val>) -> u32 {
         let id = self.lists().create_pinned(Vec::new(), false);
         self.appearances.borrow_mut().special.insert(id, (owner, under));
         if !items.is_empty() {
-            let list = Val { tag: 0x28, data: self.lists().create_pinned(items, false) };
-            self.overlay_list_edit(f, id, OverlayOp::Add, list);
+            self.edit_overlay_items(f, id, (owner, under), OverlayOp::Add, items);
         }
         id
     }
@@ -813,8 +806,16 @@ impl<'a> Vm<'a> {
     /// `L += v`, `L |= v` (both append) or `L -= v` on overlays list `list`.
     /// Returns false when `list` is not an overlays list.
     pub(crate) fn overlay_list_edit(&self, f: &Frame, list: u32, op: OverlayOp, v: Val) -> bool {
-        let Some((owner, under)) = self.overlay_list_owner(list) else { return false };
-        let entries = self.overlay_entries(f, v);
+        let Some(owner) = self.overlay_list_owner(list) else { return false };
+        let items = if v.tag == 0x28 { f.list_keys(v.data) } else { vec![v] };
+        self.edit_overlay_items(f, list, owner, op, items);
+        true
+    }
+
+    /// Items are a private operand snapshot. Publishing this temporary as a DM
+    /// list would leave a list ID and an extra reference to each raw operand.
+    fn edit_overlay_items(&self, f: &Frame, list: u32, (owner, under): (u32, bool), op: OverlayOp, items: Vec<Val>) {
+        let entries: Vec<_> = items.into_iter().map(|item| self.overlay_appearance(f, item)).collect();
         let lists = self.lists();
         match op {
             OverlayOp::Add => {
@@ -835,7 +836,6 @@ impl<'a> Vm<'a> {
             }
         }
         self.overlay_owner_changed(f, owner);
-        true
     }
 
     /// `A.overlays = value` / `A.underlays = value`: a new list holding converted
@@ -853,33 +853,32 @@ impl<'a> Vm<'a> {
     /// their arguments; `Insert` appends whatever index it is given, `Swap` is an
     /// error, and `Cut` falls through to the generic list code (dd.exe).
     pub(crate) fn overlay_list_method(&self, name: &str, list: u32, argv: &[Val], f: &Frame) -> Option<Result<Val, String>> {
-        let (owner, _) = self.overlay_list_owner(list)?;
-        let args = |skip: usize| -> Val {
-            let items: Vec<Val> = argv.iter().skip(skip)
+        let owner = self.overlay_list_owner(list)?;
+        let args = |skip: usize| -> Vec<Val> {
+            argv.iter().skip(skip)
                 .flat_map(|a| if a.tag == 0x28 { f.list_keys(a.data) } else { vec![*a] })
-                .collect();
-            Val { tag: 0x28, data: self.lists().create(items, false) }
+                .collect()
         };
         match name {
             "Add" => {
-                self.overlay_list_edit(f, list, OverlayOp::Add, args(0));
+                self.edit_overlay_items(f, list, owner, OverlayOp::Add, args(0));
                 Some(Ok(Val::null()))
             }
             "Insert" => {
-                self.overlay_list_edit(f, list, OverlayOp::Add, args(1));
+                self.edit_overlay_items(f, list, owner, OverlayOp::Add, args(1));
                 Some(Ok(Val::num(self.lists().len(list) as f32)))
             }
             "Remove" => {
                 let before = self.lists().len(list);
-                self.overlay_list_edit(f, list, OverlayOp::Remove, args(0));
+                self.edit_overlay_items(f, list, owner, OverlayOp::Remove, args(0));
                 Some(Ok(Val::num(f32::from(u8::from(self.lists().len(list) < before)))))
             }
             "RemoveAll" => {
-                let converted: Vec<Val> = self.overlay_entries(f, args(0)).into_iter().map(|(a, _)| a).collect();
+                let converted: Vec<Val> = args(0).into_iter().map(|v| self.overlay_appearance(f, v).0).collect();
                 let kept: Vec<Val> = self.lists().items(list).into_iter().filter(|x| !converted.contains(x)).collect();
                 let removed = self.lists().len(list) - kept.len();
                 self.lists().replace_items(list, kept);
-                self.overlay_owner_changed(f, owner);
+                self.overlay_owner_changed(f, owner.0);
                 Some(Ok(Val::num(removed as f32)))
             }
             "Swap" => Some(Err("swap not allowed for this list".into())),
@@ -899,12 +898,12 @@ impl<'a> Vm<'a> {
                 if end > start {
                     self.lists().cut(list, start..end);
                 }
-                self.overlay_list_edit(f, list, OverlayOp::Add, args(2));
+                self.edit_overlay_items(f, list, owner, OverlayOp::Add, args(2));
                 Some(Ok(Val::null()))
             }
             // The generic list code does the work; the owner's look changes.
             "Cut" => {
-                self.overlay_owner_changed(f, owner);
+                self.overlay_owner_changed(f, owner.0);
                 None
             }
             _ => None,
