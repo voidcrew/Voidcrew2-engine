@@ -5,7 +5,7 @@ mod binary;
 mod bytecode;
 mod commands;
 mod latency;
-#[path = "engine/metrics.rs"] mod metrics; // TEMP(WP-05): replace with use engine::metrics when WP-01 lands.
+use engine::metrics;
 mod input_trace;
 mod profiler;
 mod lifecycle;

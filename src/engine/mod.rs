@@ -2,6 +2,7 @@
 
 pub(crate) mod bridge;
 pub(crate) mod jobs;
+pub(crate) mod metrics;
 
 use bridge::BridgeEntry;
 
