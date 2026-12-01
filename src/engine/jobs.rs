@@ -1074,9 +1074,24 @@ mod tests {
                     0,
                     spec(move |cx| {
                         let slots: Vec<_> = (0..401).map(|_| AtomicUsize::new(0)).collect();
+                        let rendezvous = (Mutex::new(0usize), Condvar::new());
                         let part = |i: usize, r: Range<usize>| {
                             assert_eq!(r.start, i * 7);
                             assert_eq!(r.end, ((i + 1) * 7).min(401));
+                            // The first N chunks must actually overlap on N pool
+                            // threads. Give a broken serial scheduler a finite exit.
+                            if i < workers {
+                                let (count, changed) = &rendezvous;
+                                let mut n = count.lock().unwrap();
+                                *n += 1;
+                                changed.notify_all();
+                                let (n, _) = changed
+                                    .wait_timeout_while(n, Duration::from_secs(5), |n| *n < workers)
+                                    .unwrap();
+                                let arrived = *n;
+                                drop(n);
+                                assert_eq!(arrived, workers);
+                            }
                             if workers != 0 {
                                 assert!(
                                     thread::current()
