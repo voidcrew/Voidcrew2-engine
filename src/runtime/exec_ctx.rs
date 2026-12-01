@@ -45,6 +45,11 @@ thread_local! {
 }
 
 impl ExecCtx {
+    /// The proc index the VM is executing, for engine code outside `runtime` that parks a frame.
+    pub(crate) fn current_proc(&self) -> usize {
+        self.cur_proc.get()
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             cur_proc: Cell::new(usize::MAX),
