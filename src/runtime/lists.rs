@@ -56,6 +56,15 @@ pub(crate) struct Assoc {
 }
 
 impl Assoc {
+    /// Heap payload. Tree node headers and unused tree slots are excluded.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match &self.storage {
+            AssocStorage::Pair(_) => size_of::<PairData>(),
+            AssocStorage::Large(map) => map.len() * size_of::<(AKey, (Val, Val))>(),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn get(&self, key: AKey) -> Option<Val> {
         match &self.storage {
             AssocStorage::Empty => None,

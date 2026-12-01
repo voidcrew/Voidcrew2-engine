@@ -302,6 +302,14 @@ pub(crate) struct AppearanceStore {
 }
 
 impl AppearanceStore {
+    pub(crate) fn memory_stats(&self) -> serde_json::Value {
+        use crate::engine::memory::{field_bytes, map_bytes, vec_bytes};
+        let bytes = vec_bytes(&self.entries) + self.entries.iter().map(field_bytes).sum::<usize>()
+            + map_bytes(&self.index) + self.index.keys().map(vec_bytes).sum::<usize>()
+            + map_bytes(&self.special) + vec_bytes(&self.field_scratch) + vec_bytes(&self.converting);
+        serde_json::json!({"entries": self.entries.len(), "overlay_lists": self.special.len(), "bytes": bytes})
+    }
+
     /// Values owned by interned appearances. DD appearance records hold counted
     /// `Value`s; these are native roots/counters for the refcount table.
     pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
