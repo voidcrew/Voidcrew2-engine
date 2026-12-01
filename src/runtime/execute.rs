@@ -6554,7 +6554,7 @@ impl<'a> Vm<'a> {
 
     /// Names whose field reads have behaviour beyond `slot.fields`/class defaults.
     /// A plain datum with one of these falls through to the full gate chain.
-    const NON_PLAIN_FIELD_NAMES: &[&str] = &[
+    const NON_PLAIN_FIELD_NAMES: &'static [&'static str] = &[
         "len", "vars", "type", "parent_type", "contents", "x", "y", "z", "size",
         "appearance", "transform", "icon", "overlays", "underlays", "verbs", "filters",
         "vis_flags", "vis_contents", "vis_locs", "group", "locs", "key", "ckey", "tag",
