@@ -3,7 +3,7 @@ use super::bridge::{Output, class, job, record, uint};
 use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
 use crate::engine::metrics::{Stage, Timer};
 use crate::runtime::{
-    Frame, MapMutation, Val, alloc_creation_seq, object_loc, object_tag, set_loc,
+    Frame, MapMutation, Val, object_loc, object_tag, set_loc,
 };
 use std::collections::HashMap;
 
@@ -125,22 +125,23 @@ pub(super) fn apply(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     move_areas(f, &tiles);
     // Make the complete batch structurally consistent before an initializer can observe it.
     {
-        let mut objects = f.objects.borrow_mut();
+        let heap = f.heap();
         for tile in &tiles {
-            let slot = &mut objects[tile.id as usize];
-            // The map owns turf.loc. Exclude it from clear()'s DM reference decrements.
-            slot.fields.insert_untracked(f.loc_id_spatial, Val::null());
-            slot.fields.clear();
-            slot.class_id = tile.class;
-            slot.created = alloc_creation_seq(&f.world);
-            slot.fields.insert(
-                cx.vm.type_field,
-                Val {
-                    tag: 0x0a,
-                    data: tile.class,
-                },
+            // Same id, new class, holding only `type` and the map-owned (uncounted) `loc`.
+            heap.replace(
+                tile.id,
+                tile.class,
+                &[
+                    (
+                        cx.vm.type_field,
+                        Val {
+                            tag: 0x0a,
+                            data: tile.class,
+                        },
+                    ),
+                    (f.loc_id_spatial, tile.area),
+                ],
             );
-            slot.fields.insert_untracked(f.loc_id_spatial, tile.area);
             f.world.dir_set.init_image_family(tile.id, tile.class);
             f.world.note_mutation(MapMutation::Visual(tile.id));
         }
@@ -148,9 +149,7 @@ pub(super) fn apply(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     for tile in &tiles {
         cx.vm
             .run_initializers(tile.class, Val::object(tile.id), cx.depth, Some(f))?;
-        f.objects.borrow_mut()[tile.id as usize]
-            .fields
-            .insert(tile.field, tile.biome);
+        f.heap().set(tile.id, tile.field, tile.biome);
     }
     cx.vm.engine.jobs.record_commit(cx.vm.now.get(), h)?;
     Ok(BridgeOut::Value(Val::num(tiles.len() as f32)))
