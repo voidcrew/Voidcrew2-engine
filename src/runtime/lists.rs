@@ -23,7 +23,7 @@ use super::state::*;
 #[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct AKey {
     rank: u8,
-    ord: u64,
+    ord: u32,
 }
 
 /// Most BYOND association maps hold one or two entries (signal tables, component
@@ -244,9 +244,9 @@ impl Iterator for AssocIter<'_> {
 }
 
 /// A number's total order as an unsigned integer (`-0` is `0`).
-fn number_ord(x: f32) -> u64 {
+fn number_ord(x: f32) -> u32 {
     let bits = (if x == 0.0 { 0.0f32 } else { x }).to_bits();
-    u64::from(if bits & 0x8000_0000 != 0 { !bits } else { bits | 0x8000_0000 })
+    if bits & 0x8000_0000 != 0 { !bits } else { bits | 0x8000_0000 }
 }
 
 /// The BYOND reference tag a VM object sorts under: turf 0x01, obj 0x02, mob 0x03,
@@ -307,10 +307,10 @@ impl Lists<'_> {
                     let class = objects.get(v.data as usize)?.class_id;
                     self.class_tags.get(class as usize).copied()
                 });
-                AKey { rank: object_rank(tag), ord: u64::from(v.data) }
+                AKey { rank: object_rank(tag), ord: v.data }
             }
-            0x28 => AKey { rank: 0x0F, ord: u64::from(v.data) },
-            tag => AKey { rank: tag, ord: u64::from(v.data) },
+            0x28 => AKey { rank: 0x0F, ord: v.data },
+            tag => AKey { rank: tag, ord: v.data },
         }
     }
 
@@ -864,7 +864,7 @@ mod tests {
 
     #[test]
     fn numbers_order_by_value() {
-        let order: Vec<u64> = [-3.5f32, -1.0, -0.0, 0.0, 0.5, 2.0, 10.0].iter().map(|&x| number_ord(x)).collect();
+        let order: Vec<u32> = [-3.5f32, -1.0, -0.0, 0.0, 0.5, 2.0, 10.0].iter().map(|&x| number_ord(x)).collect();
         assert!(order.windows(2).all(|w| w[0] <= w[1]), "{order:?}");
         assert_eq!(number_ord(-0.0), number_ord(0.0));
     }
