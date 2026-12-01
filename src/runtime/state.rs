@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 
 use crate::bytecode::*;
 use crate::format::MobVision;
+use super::refcount::counted;
+
+#[path = "heap.rs"]
+pub(crate) mod heap;
+pub(crate) use heap::{ObjectFields as Fields, ObjSlot, object_field, object_field_from, set_mob_identity};
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct Val {
@@ -677,25 +682,18 @@ pub(crate) fn field_target(f: &Frame) -> Option<usize> {
 
 
 pub(crate) fn object_loc(f: &Frame, id: u32) -> Option<u32> {
-    let objects = f.objects.borrow();
-    let loc = objects.get(id as usize)?.fields.get(&f.loc_id_spatial)?;
-    (loc.tag == 0x29).then_some(loc.data)
+    f.heap().loc_of(id)
 }
 
 /// Record a runtime `dir` write for dd.exe's "dir set" appearance bit.
 pub(crate) fn note_dir_write(f: &Frame, object: u32, old: Option<Val>, new: Val) {
-    let Some(class_id) = f.objects.borrow().get(object as usize).map(|slot| slot.class_id) else { return };
-    let tag = f.class_tags.get(class_id as usize).copied().unwrap_or(0);
-    f.world.dir_set.note_write(object, class_id, tag, old, new);
+    let Some(class) = f.heap().class_of(object) else { return };
+    let tag = f.class_tags.get(class as usize).copied().unwrap_or(0);
+    f.world.dir_set.note_write(object, class, tag, old, new);
 }
 
 pub(crate) fn object_tag(f: &Frame, id: u32) -> u8 {
-    let objects = f.objects.borrow();
-    objects
-        .get(id as usize)
-        .and_then(|slot| f.class_tags.get(slot.class_id as usize))
-        .copied()
-        .unwrap_or(0)
+    f.heap().kind_of(id)
 }
 
 /// A class default, with the raw DMB type tag resolved to the runtime atom tag.
@@ -725,21 +723,6 @@ pub(crate) fn class_list_default(f: &Frame, class_id: u32, field: u32) -> Option
     Some(typepath_list_default(fields[index].1))
 }
 
-/// Own field first, then inherited class default. A null own field is returned
-/// as-is: BYOND treats an explicit null as a value, not as "unset".
-pub(crate) fn object_field_from(
-    slot: &ObjSlot,
-    field: u32,
-    defaults: &[Vec<(u32, Val)>],
-    class_tags: &[u8],
-) -> Option<Val> {
-    slot.fields.get(&field).copied()
-        .or_else(|| class_default_value(defaults, class_tags, slot.class_id, field))
-}
-
-pub(crate) fn object_field(f: &Frame, slot: &ObjSlot, field: u32) -> Option<Val> {
-    object_field_from(slot, field, f.class_defaults.as_slice(), f.class_tags.as_slice())
-}
 
 fn frame_string(f: &Frame, id: u32) -> String {
     if let Some(text) = f.strings.get(id as usize) {
@@ -792,29 +775,18 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     let previous_area = previous.filter(|&id| matches!(object_tag(f, id), 0x0B));
     let next_area = (loc.tag == 0x29 && matches!(object_tag(f, loc.data), 0x0B))
         .then_some(loc.data);
-    {
-        let mut objects = f.objects.borrow_mut();
-        if let Some(slot) = objects.get_mut(id as usize) {
-            if is_turf {
-                slot.fields.insert_untracked(f.loc_id_spatial, loc);
-            } else {
-                slot.fields.insert(f.loc_id_spatial, loc);
-            }
-            let mut contents = f.contents.borrow_mut();
-            if let Some(previous) = previous {
-                contents.remove(previous, id);
-            }
-            if let Some(next) = next_data {
-                contents.insert(next, id);
-            }
-            if previous_data != next_data {
-                if previous_data.is_some() {
-                    super::refcount::track_remove(Val::object(id));
-                }
-                if next_data.is_some() {
-                    super::refcount::track_add(Val::object(id));
-                }
-            }
+    if f.heap().exists(id) {
+        if is_turf {
+            f.heap().set_untracked(id, f.loc_id_spatial, loc);
+        } else {
+            f.heap().set(id, f.loc_id_spatial, loc);
+        }
+        let mut contents = f.contents.borrow_mut();
+        if let Some(previous) = previous { contents.remove(previous, id); }
+        if let Some(next) = next_data { contents.insert(next, id); }
+        if previous_data != next_data {
+            if previous_data.is_some() { counted::track_remove(&f.world.ref_counts, Val::object(id)); }
+            if next_data.is_some() { counted::track_add(&f.world.ref_counts, Val::object(id)); }
         }
     }
     if is_turf && previous_data != next_data {
@@ -876,7 +848,7 @@ pub(crate) fn make_global_vars(f: &Frame) -> Val {
         f.global_vars.list.set(Some(id));
         // `global.vars` is an engine-owned view with no DM slot to take its
         // last reference away.
-        super::refcount::pin_list(id);
+        f.world.ref_counts.borrow_mut().pin_list(id);
         id
     });
     Val { tag: 0x28, data: id }
@@ -904,8 +876,8 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
         } else {
             return Val::null();
         };
-        let cid = match f.objects.borrow().get(oid as usize) {
-            Some(slot) => slot.class_id as usize,
+        let cid = match f.heap().class_of(oid) {
+            Some(class) => class as usize,
             None => return Val::null(),
         };
         (VarProxy::Obj(oid), Some(cid))
@@ -915,7 +887,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
     let memo = match proxy {
         VarProxy::Global => return make_global_vars(f),
         VarProxy::World => f.world.dynamic_fields.borrow().get(&f.vars_id).copied(),
-        VarProxy::Obj(oid) => f.objects.borrow().get(oid as usize).and_then(|slot| slot.fields.get(&f.vars_id).copied()),
+        VarProxy::Obj(oid) => f.heap().own(oid, f.vars_id),
     };
     if let Some(memo) = memo.filter(|v| v.tag == 0x28)
         && f.vars_proxies.borrow().get(&memo.data) == Some(&proxy)
@@ -957,19 +929,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
             }
         }
     }
-    let id = {
-        let mut lists = f.dmlists.borrow_mut();
-        let id = lists.len() as u32;
-        lists.push(keys);
-        id
-    };
-    super::refcount::candidate(Val { tag: 0x28, data: id });
-    {
-        let mut assoc = f.assoc.borrow_mut();
-        while assoc.len() <= id as usize {
-            assoc.push(Assoc::default());
-        }
-    }
+    let id = f.push_list(keys);
     f.vars_proxies.borrow_mut().insert(id, proxy);
     let list = Val { tag: 0x28, data: id };
     match proxy {
@@ -978,9 +938,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
             f.world.dynamic_fields.borrow_mut().insert(f.vars_id, list);
         }
         VarProxy::Obj(oid) => {
-            if let Some(slot) = f.objects.borrow_mut().get_mut(oid as usize) {
-                slot.fields.insert(f.vars_id, list);
-            }
+            f.heap().set(oid, f.vars_id, list);
         }
     }
     list
@@ -1030,8 +988,8 @@ fn vars_value_inner(f: &Frame, proxy: VarProxy, name: u32) -> Val {
         }
         VarProxy::World => f.world.get(name),
         VarProxy::Obj(oid) => {
-            let cid = match f.objects.borrow().get(oid as usize) {
-                Some(slot) => slot.class_id as usize,
+            let cid = match f.heap().class_of(oid) {
+                Some(class) => class as usize,
                 None => return Val::null(),
             };
             if name == f.vars_id {
@@ -1042,7 +1000,7 @@ fn vars_value_inner(f: &Frame, proxy: VarProxy, name: u32) -> Val {
                 return v;
             }
             // A built-in datum (/sound, /matrix, ...) keeps its own vars on the slot.
-            let stored = f.objects.borrow().get(oid as usize).is_some_and(|slot| slot.fields.get(&name).is_some());
+            let stored = f.heap().own(oid, name).is_some();
             if !stored && !vars_known(f, cid, name) {
                 return Val::null();
             }
@@ -1062,18 +1020,18 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
                 let (_, slot, flags) = f.global_vars.entries[i];
                 if flags & 2 == 0 {
                     let mut globals = f.globals.borrow_mut();
-                    super::refcount::track_replace(Some(globals[slot]), Some(val));
+                    counted::track_replace(&f.world.ref_counts, Some(globals[slot]), Some(val));
                     globals[slot] = val;
                 }
             }
         }
         VarProxy::World => f.world.set(name, val),
         VarProxy::Obj(oid) => {
-            let cid = match f.objects.borrow().get(oid as usize) {
-                Some(slot) => slot.class_id as usize,
+            let cid = match f.heap().class_of(oid) {
+                Some(class) => class as usize,
                 None => return,
             };
-            let stored = f.objects.borrow().get(oid as usize).is_some_and(|slot| slot.fields.get(&name).is_some());
+            let stored = f.heap().own(oid, name).is_some();
             if name == f.vars_id || (!stored && !vars_known(f, cid, name)) {
                 return;
             }
@@ -1088,7 +1046,7 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
 /// Returns the containing turf through any movable containers.
 pub(crate) fn atom_turf(f: &Frame, id: u32) -> Option<u32> {
     let mut cur = id;
-    for _ in 0..f.objects.borrow().len() {
+    for _ in 0..f.heap().arena_len() {
         match object_tag(f, cur) {
             0x0A => return Some(cur),
             0x08 | 0x09 => cur = object_loc(f, cur)?,
@@ -1114,13 +1072,7 @@ pub(crate) fn atom_coords(f: &Frame, id: u32) -> Option<(i32, i32, i32)> {
         if w == 0 || h == 0 {
             return None;
         }
-        let objects = f.objects.borrow();
-        let cell = grid.turfs.iter().position(|&turf| {
-            turf != u32::MAX
-                && objects.get(turf as usize)
-                    .and_then(|slot| slot.fields.get(&f.loc_id_spatial))
-                    .is_some_and(|loc| loc.tag == 0x29 && loc.data == id)
-        })?;
+        let cell = grid.turfs.iter().position(|&turf| f.heap().loc_of(turf) == Some(id))?;
         let coords = (
             (cell % w) as i32 + 1,
             ((cell / w) % h) as i32 + 1,
@@ -1195,17 +1147,17 @@ impl Frame {
 
     /// Every atom in the world in dd.exe's `for(x in world)` order: mobs, objs, areas,
     /// then turfs, each in creation order.
-    fn world_atoms<'b>(&'b self, objects: &'b [ObjSlot]) -> impl Iterator<Item = Val> + 'b {
+    fn world_atoms(&self) -> impl Iterator<Item = Val> + '_ {
+        let heap = self.heap();
+        let end = heap.arena_len();
         [0x08u8, 0x09, 0x0B, 0x0A].into_iter().flat_map(move |kind| {
-            objects.iter().enumerate().filter_map(move |(id, object)| {
-                (self.class_tags.get(object.class_id as usize) == Some(&kind)).then_some(Val::object(id as u32))
-            })
+            (0..end).filter(move |&id| heap.kind_of(id) == kind).map(Val::object)
         })
     }
 
     pub(crate) fn list_items(&self, id: u32) -> Vec<Val> {
         if id == WORLD_CONTENTS.data {
-            return self.world_atoms(&self.objects.borrow()).collect();
+            return self.world_atoms().collect();
         }
         let contents = self.contents.borrow();
         if let Some(area) = contents.area_of_view(id) {
@@ -1246,13 +1198,13 @@ impl Frame {
     }
 
     pub(crate) fn world_contents_len(&self) -> usize {
-        self.world_atoms(&self.objects.borrow()).count()
+        self.world_atoms().count()
     }
 
     pub(crate) fn world_contents_index(&self, key: Val) -> Val {
         let index = key.as_f32();
         if index >= 1.0 && index.fract() == 0.0 {
-            return self.world_atoms(&self.objects.borrow()).nth(index as usize - 1)
+            return self.world_atoms().nth(index as usize - 1)
                 .unwrap_or_else(Val::null);
         }
         Val::null()
@@ -1301,8 +1253,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             if let Var::Field(id) = &**inner {
                 let subject = f.cache.get();
                 let class_id = if subject.tag == 0x29 {
-                    let objs = f.objects.borrow();
-                    objs.get(subject.data as usize).map(|o| o.class_id as usize)
+                    f.heap().class_of(subject.data).map(|class| class as usize)
                 } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
                     Some(subject.data as usize)
                 } else {
@@ -1397,7 +1348,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     contents.view_areas.insert(id, area);
                     // The view lives in the contents index, not in a DM slot;
                     // without a pin its creation candidate would collapse it.
-                    super::refcount::pin_list(id);
+                    f.world.ref_counts.borrow_mut().pin_list(id);
                     id
                 });
                 return Val { tag: 0x28, data: id };
@@ -1416,10 +1367,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             if *id == f.parent_type_id {
                 let cache = f.cache.get();
                 let cid = if cache.tag == 0x29 {
-                    f.objects
-                        .borrow()
-                        .get(cache.data as usize)
-                        .map(|o| o.class_id as usize)
+                    f.heap().class_of(cache.data).map(|class| class as usize)
                 } else if matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
                     Some(cache.data as usize)
                 } else {
@@ -1439,17 +1387,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             }
             if *id == f.x_id || *id == f.y_id || *id == f.z_id {
                 let cache = f.cache.get();
-                let is_atom = cache.tag == 0x29 && {
-                    let objs = f.objects.borrow();
-                    objs.get(cache.data as usize)
-                        .map(|o| {
-                            matches!(
-                                *f.class_tags.get(o.class_id as usize).unwrap_or(&0x20),
-                                0x08 | 0x09 | 0x0A | 0x0B
-                            )
-                        })
-                        .unwrap_or(false)
-                };
+                let is_atom = cache.tag == 0x29 && matches!(f.heap().kind_of(cache.data), 0x08..=0x0B);
                 if is_atom {
                     if let Some((x, y, z)) = atom_coords(f, cache.data) {
                         return Val::num(if *id == f.x_id {
@@ -1509,20 +1447,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 }
                 return Val::null();
             }
-            if let Some(o) = field_target(f) {
-                let objs = f.objects.borrow();
-                if let Some(slot) = objs.get(o) {
-                    // Class defaults are consulted on read, so an instance does
-                    // not have to materialise every inherited default. Without
-                    // this, a TG world keeps ~174 field entries per object
-                    // (14.4M across 83k objects); with it, `slot.fields` holds
-                    // only what this instance actually changed.
-                    if let Some(v) = object_field(f, slot, *id) {
-                        return v;
-                    }
-                }
-            }
-            Val::null()
+            field_target(f).and_then(|object| f.heap().get(object as u32, *id)).unwrap_or_else(Val::null)
         }
         Var::Global(n) => {
             let value = f.globals.borrow().get(*n).copied().unwrap_or(Val::null());
@@ -1578,68 +1503,6 @@ pub(crate) fn identity_values(f: &Frame, val: Val) -> (Val, Val) {
     (val, Val { tag: 0x06, data: ckey })
 }
 
-fn is_mob_object(f: &Frame, oid: usize) -> bool {
-    f.objects.borrow().get(oid).is_some_and(|slot| {
-        matches!(f.class_tags.get(slot.class_id as usize), Some(&0x08))
-    })
-}
-
-/// Apply a key/ckey write to one mob, including BYOND's uniqueness rule:
-/// another mob holding the same canonical key loses it.
-pub(crate) fn set_mob_identity(
-    objects: &RefCell<Vec<ObjSlot>>,
-    class_tags: &[u8],
-    key_ids: &[u32],
-    ckey_ids: &[u32],
-    mob_id: u32,
-    key: Val,
-    ckey: Val,
-) {
-    let duplicates: Vec<u32> = if ckey.tag == 0x06 {
-        let objs = objects.borrow();
-        objs.iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                let i = i as u32;
-                if i == mob_id || class_tags.get(slot.class_id as usize) != Some(&0x08) {
-                    return None;
-                }
-                ckey_ids
-                    .iter()
-                    .any(|id| {
-                        slot.fields
-                            .get(id)
-                            .is_some_and(|v| v.tag == 0x06 && v.data == ckey.data)
-                    })
-                    .then_some(i)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut objs = objects.borrow_mut();
-    for duplicate in duplicates {
-        if let Some(slot) = objs.get_mut(duplicate as usize) {
-            for id in key_ids {
-                slot.fields.insert(*id, Val::null());
-            }
-            for id in ckey_ids {
-                slot.fields.insert(*id, Val::null());
-            }
-        }
-        super::refcount::set_keyed_mob(duplicate, false);
-    }
-    if let Some(slot) = objs.get_mut(mob_id as usize) {
-        for id in key_ids {
-            slot.fields.insert(*id, key);
-        }
-        for id in ckey_ids {
-            slot.fields.insert(*id, ckey);
-        }
-    }
-    super::refcount::set_keyed_mob(mob_id, key.truthy());
-}
-
 /// The runtime error for a DM write to a read-only built-in var, if `name` is
 /// one on `owner` (dd.exe, tests/probes_diff/builtinwrites T1-T3; the client list
 /// is from Client_WriteVar). `owner` is WORLD or an object; `is_client` says the
@@ -1686,13 +1549,8 @@ pub(crate) fn readonly_write_error(f: &Frame, owner: Val, name: &str, is_client:
 /// What an atom's built-in var stores for a written value (dd.exe,
 /// tests/probes_diff/builtinwrites T8/T10): the flag vars keep one bit, and the
 /// text vars keep only text.
-fn coerce_atom_var(f: &Frame, owner: usize, id: u32, val: Val) -> Val {
+fn coerce_atom_var(f: &Frame, id: u32, val: Val) -> Val {
     let Some(name) = f.strings.get(id as usize).map(String::as_str) else { return val };
-    let is_atom = f.objects.borrow().get(owner)
-        .is_some_and(|slot| matches!(f.class_tags.get(slot.class_id as usize), Some(0x08..=0x0B)));
-    if !is_atom {
-        return val;
-    }
     // Numeric appearance vars are converted to their stored width before they are
     // read back. Non-numbers store 0; NaN stores 0 for the integer fields. `dir` is
     // handled by set_var because obj/mob zero/unchanged writes are skipped.
@@ -1753,7 +1611,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
     match v {
         Var::SetCache(lhs, rhs) => {
             let target = get_var(f, &lhs);
-            super::refcount::candidate(f.cache.get());
+            counted::candidate(&f.world.ref_counts, f.cache.get());
             f.set_cache(target);
             set_var(f, *rhs, val);
         }
@@ -1761,7 +1619,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             if let Some(id) = f.args_list.get() {
                 f.lists().dirty(id);
                 let old = f.dmlists.borrow().get(id as usize).and_then(|args| args.get(n)).copied();
-                super::refcount::track_replace(old, Some(val));
+                counted::track_replace(&f.world.ref_counts, old, Some(val));
                 let mut lists = f.dmlists.borrow_mut();
                 let args = &mut lists[id as usize];
                 if n >= args.len() {
@@ -1770,37 +1628,37 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 args[n] = val;
             } else if n < f.args.len() {
                 let old = f.args[n];
-                super::refcount::candidate(old);
+                counted::candidate(&f.world.ref_counts, old);
                 f.args[n] = val;
             }
         }
         Var::Local(n) => {
             if n < f.locals.len() {
                 let old = f.locals[n];
-                super::refcount::candidate(old);
+                counted::candidate(&f.world.ref_counts, old);
                 f.locals[n] = val;
             }
         }
         Var::Dot => {
-            super::refcount::candidate(f.dot);
+            counted::candidate(&f.world.ref_counts, f.dot);
             f.dot = val;
         }
         Var::Src => {
-            super::refcount::candidate(f.src);
+            counted::candidate(&f.world.ref_counts, f.src);
             f.src = val;
             if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.src.set(val); }
         }
         Var::Usr => {
-            super::refcount::candidate(f.usr);
+            counted::candidate(&f.world.ref_counts, f.usr);
             f.usr = val;
             if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.usr.set(val); }
         }
         Var::Cache => {
-            super::refcount::candidate(f.cache.get());
+            counted::candidate(&f.world.ref_counts, f.cache.get());
             f.set_cache(val);
         }
         Var::CacheKey => {
-            super::refcount::candidate(f.cache_key.get());
+            counted::candidate(&f.world.ref_counts, f.cache_key.get());
             f.cache_key.set(val);
         }
         Var::CacheIndex => {
@@ -1859,31 +1717,25 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 return;
             }
             if let Some(o) = field_target(f) {
-                if id == f.loc_id_spatial && matches!(object_tag(f, o as u32), 0x08 | 0x09) {
-                    set_loc(f, o as u32, val);
+                let object = o as u32;
+                let heap = f.heap();
+                let Some(class) = heap.class_of(object) else { return };
+                let kind = f.class_tags.get(class as usize).copied().unwrap_or(0x20);
+                if id == f.loc_id_spatial && matches!(kind, 0x08 | 0x09) {
+                    set_loc(f, object, val);
                     return;
                 }
-                if (f.key_ids.contains(&id) || f.ckey_ids.contains(&id)) && is_mob_object(f, o) {
+                if kind == 0x08 && (f.key_ids.contains(&id) || f.ckey_ids.contains(&id)) {
                     let (key, ckey) = identity_values(f, val);
-                    set_mob_identity(
-                        f.objects.as_ref(),
-                        f.class_tags.as_slice(),
-                        f.key_ids.as_slice(),
-                        f.ckey_ids.as_slice(),
-                        o as u32,
-                        key,
-                        ckey,
-                    );
+                    heap.set_mob_identity(&f.key_ids, &f.ckey_ids, object, key, ckey);
                     return;
                 }
-                let old = f.objects.borrow().get(o).and_then(|slot| object_field(f, slot, id));
                 let mut val = val;
                 // `dir` on an obj/mob ignores a zero/unchanged byte for ordinary
                 // writes; animate()'s appearance-setter path (two or more vars, or
                 // RELATIVE) uses the signed byte and clears the dir-valid bit on zero.
-                let is_dir_atom = f.world.dir_set.is_dir(id)
-                    && matches!(object_tag(f, o as u32), 0x08 | 0x09);
-                if is_dir_atom {
+                let is_dir = f.world.dir_set.is_dir(id);
+                if is_dir && matches!(kind, 0x08 | 0x09) {
                     let raw = if val.tag == 0x2A {
                         let x = val.as_f32();
                         if x.is_nan() { 0.0 } else { x.trunc() }
@@ -1903,13 +1755,19 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                         val = Val::num(byte);
                     } else {
                         let byte = raw.clamp(0.0, 255.0);
-                        if byte == 0.0 || old == Some(Val::num(byte)) {
+                        if byte == 0.0 || heap.get(object, id) == Some(Val::num(byte)) {
                             return;
                         }
                         val = Val::num(byte);
                     }
                 }
-                let val = coerce_atom_var(f, o, id, val);
+                let is_atom = matches!(kind, 0x08..=0x0b);
+                let val = if is_atom { coerce_atom_var(f, id, val) } else { val };
+                // Insertion already found the previous own value. Only an absent
+                // entry needs the class row to recover the old effective value.
+                let old = heap.set(object, id, val).or_else(|| {
+                    class_default_value(&f.class_defaults, &f.class_tags, class, id)
+                });
                 if f.world.tag_ids.get().is_some_and(|ids| ids.contains(&id)) {
                     // BYOND's tag registry removes only the written object's old
                     // mapping. TG's base Destroy() writes `tag = null` on every
@@ -1925,28 +1783,20 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                         cache.remove(&new);
                     }
                 }
-                let mut objs = f.objects.borrow_mut();
-                if let Some(slot) = objs.get_mut(o) {
-                    slot.fields.insert(id, val);
+                if is_dir {
+                    f.world.dir_set.note_write(object, class, kind, old, val);
                 }
-                drop(objs);
-                if f.world.dir_set.is_dir(id) {
-                    note_dir_write(f, o as u32, old, val);
-                }
-                if f.world.journal_enabled.get()
-                    && old != Some(val)
-                    && is_visual_field(f, id)
-                    && matches!(object_tag(f, o as u32), 0x08 | 0x09 | 0x0a | 0x0b)
+                if is_atom && f.world.journal_enabled.get() && old != Some(val) && is_visual_field(f, id)
                 {
                     f.world.note_mutation(MapMutation::Visual(o as u32));
                 }
-                super::filters::after_var_write(f, o as u32, id, old != Some(val));
+                super::filters::after_var_write(f, object, id, old != Some(val));
             }
         }
         Var::Global(n) => {
             let mut g = f.globals.borrow_mut();
             if n < g.len() {
-                super::refcount::track_replace(Some(g[n]), Some(val));
+                counted::track_replace(&f.world.ref_counts, Some(g[n]), Some(val));
                 g[n] = val;
             }
         }
@@ -1981,225 +1831,10 @@ pub(crate) fn decode_value_val(words: &[u32], i: &mut usize) -> Val {
     }
 }
 
-/// Object fields are usually a handful of associative writes, so a hash table
-/// costs more in allocation and hashing than a sorted vector does. Keep the
-/// common small case inline; spill to a sorted vector for larger objects.
-const INLINE_FIELDS: usize = 4;
-
-#[derive(Clone, Debug)]
-pub(crate) enum Fields {
-    Inline {
-        /// Owning object id, or `u32::MAX` for a detached snapshot/template.
-        owner: u32,
-        ids: [u32; INLINE_FIELDS],
-        values: [Val; INLINE_FIELDS],
-        len: u8,
-    },
-    Dense {
-        owner: u32,
-        entries: Vec<(u32, Val)>,
-    },
-}
-
-pub(crate) struct FieldEntries<'a> {
-    fields: &'a Fields,
-    index: usize,
-}
-
-impl Iterator for FieldEntries<'_> {
-    type Item = (u32, Val);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let item = match self.fields {
-            Fields::Inline { ids, values, len, .. } if self.index < *len as usize =>
-                Some((ids[self.index], values[self.index])),
-            Fields::Inline { .. } => None,
-            Fields::Dense { entries, .. } => entries.get(self.index).copied(),
-        };
-        self.index += usize::from(item.is_some());
-        item
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.fields.len() - self.index;
-        (remaining, Some(remaining))
-    }
-}
-
-impl ExactSizeIterator for FieldEntries<'_> {}
-impl std::iter::FusedIterator for FieldEntries<'_> {}
-
-impl Default for Fields {
-    fn default() -> Self {
-        Fields::Inline {
-            owner: u32::MAX,
-            ids: [0; INLINE_FIELDS],
-            values: [Val::null(); INLINE_FIELDS],
-            len: 0,
-        }
-    }
-}
-
-impl Fields {
-    fn inline_pos(ids: &[u32], len: usize, id: u32) -> Result<usize, usize> {
-        ids[..len].binary_search(&id)
-    }
-
-    /// `(field id, value)` pairs in id order.
-    pub(crate) fn entries(&self) -> FieldEntries<'_> {
-        FieldEntries { fields: self, index: 0 }
-    }
-
-    pub(crate) fn get(&self, id: &u32) -> Option<&Val> {
-        match self {
-            Fields::Inline { ids, values, len, .. } => {
-                Self::inline_pos(ids, *len as usize, *id).ok().map(|i| &values[i])
-            }
-            Fields::Dense { entries, .. } => {
-                entries.binary_search_by_key(id, |(key, _)| *key).ok().map(|i| &entries[i].1)
-            }
-        }
-    }
-
-    pub(crate) fn owner(&self) -> u32 {
-        match self {
-            Fields::Inline { owner, .. } | Fields::Dense { owner, .. } => *owner,
-        }
-    }
-
-    pub(crate) fn set_owner(&mut self, owner: u32) {
-        let previous = self.owner();
-        let values: Vec<Val> = self.entries().map(|(_, value)| value).collect();
-        match self {
-            Fields::Inline { owner: current, .. } | Fields::Dense { owner: current, .. } => {
-                *current = owner;
-            }
-        }
-        if previous == u32::MAX && owner != u32::MAX {
-            for value in values {
-                super::refcount::track_add(value);
-            }
-        }
-    }
-
-    pub(crate) fn insert(&mut self, id: u32, value: Val) -> Option<Val> {
-        let owner = self.owner();
-        let old = self.insert_inner(id, value);
-        if owner != u32::MAX {
-            super::refcount::track_replace(old, Some(value));
-        }
-        old
-    }
-
-    /// Set a field without changing the maintained counter. Turf `loc` is the
-    /// special case: it is the map's area link, not a DM reference to the area.
-    pub(crate) fn insert_untracked(&mut self, id: u32, value: Val) -> Option<Val> {
-        self.insert_inner(id, value)
-    }
-
-    fn insert_inner(&mut self, id: u32, value: Val) -> Option<Val> {
-        match self {
-            Fields::Inline { ids, values, len, .. } => {
-                if let Ok(i) = Self::inline_pos(ids, *len as usize, id) {
-                    return Some(std::mem::replace(&mut values[i], value));
-                }
-                let used = *len as usize;
-                let at = Self::inline_pos(ids, used, id).unwrap_err();
-                if used < INLINE_FIELDS {
-                    for i in (at..used).rev() {
-                        ids[i + 1] = ids[i];
-                        values[i + 1] = values[i];
-                    }
-                    ids[at] = id;
-                    values[at] = value;
-                    *len = (used + 1) as u8;
-                    return None;
-                }
-            }
-            Fields::Dense { entries, .. } => {
-                return match entries.binary_search_by_key(&id, |(key, _)| *key) {
-                    Ok(i) => Some(std::mem::replace(&mut entries[i].1, value)),
-                    Err(i) => {
-                        entries.insert(i, (id, value));
-                        None
-                    }
-                };
-            }
-        }
-        let Fields::Inline { owner, ids, values, len } = self else { unreachable!() };
-        let mut entries: Vec<(u32, Val)> = (0..*len as usize).map(|i| (ids[i], values[i])).collect();
-        let at = entries.binary_search_by_key(&id, |(key, _)| *key).unwrap_err();
-        entries.insert(at, (id, value));
-        *self = Fields::Dense { owner: *owner, entries };
-        None
-    }
-
-    pub(crate) fn clear(&mut self) {
-        let owner = self.owner();
-        if owner != u32::MAX {
-            let values: Vec<Val> = self.entries().map(|(_, value)| value).collect();
-            for value in values {
-                super::refcount::track_remove(value);
-            }
-        }
-        match self {
-            Fields::Inline { len, .. } => *len = 0,
-            Fields::Dense { entries, .. } => entries.clear(),
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Fields::Inline { len, .. } => *len as usize,
-            Fields::Dense { entries, .. } => entries.len(),
-        }
-    }
-}
-
-impl Fields {
-    fn from_entries(mut entries: Vec<(u32, Val)>) -> Self {
-        entries.sort_unstable_by_key(|(id, _)| *id);
-        if entries.len() > INLINE_FIELDS {
-            return Fields::Dense { owner: u32::MAX, entries };
-        }
-        let len = entries.len();
-        let mut ids = [0u32; INLINE_FIELDS];
-        let mut values = [Val::null(); INLINE_FIELDS];
-        for (i, (id, value)) in entries.into_iter().enumerate() {
-            ids[i] = id;
-            values[i] = value;
-        }
-        Fields::Inline { owner: u32::MAX, ids, values, len: len as u8 }
-    }
-}
-
-impl From<Vec<(u32, Val)>> for Fields {
-    fn from(entries: Vec<(u32, Val)>) -> Self {
-        Self::from_entries(entries)
-    }
-}
-
-impl From<HashMap<u32, Val>> for Fields {
-    fn from(map: HashMap<u32, Val>) -> Self {
-        Self::from_entries(map.into_iter().collect())
-    }
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct ObjSlot {
-    pub(crate) class_id: u32,
-    pub(crate) fields: Fields,
-    /// Monotonic creation order. Object ids stay stable when a turf is
-    /// replaced, so they cannot recover the order stock DD uses to allocate
-    /// appearance ids.
-    pub(crate) created: u32,
-}
 
 /// Allocate the next creation sequence number for a runtime object.
 pub(crate) fn alloc_creation_seq(world: &WorldState) -> u32 {
-    let seq = world.next_object_creation.get();
-    world.next_object_creation.set(seq.saturating_add(1));
-    seq
+    heap::next_sequence(&world.next_object_creation)
 }
 
 pub(crate) const DELETED_CLASS: u32 = u32::MAX;
@@ -2234,16 +1869,6 @@ pub(crate) struct ContentsIndex {
 }
 
 impl ContentsIndex {
-    pub(crate) fn from_objects(objects: &[ObjSlot], loc_field: u32) -> Self {
-        let mut index = Self::default();
-        for (id, slot) in objects.iter().enumerate() {
-            if let Some(loc) = slot.fields.get(&loc_field).filter(|loc| loc.tag == 0x29) {
-                index.insert(loc.data, id as u32);
-            }
-        }
-        index
-    }
-
     pub(crate) fn entry_count(&self) -> usize {
         self.members.values().map(Vec::len).sum()
     }
@@ -2253,10 +1878,10 @@ impl ContentsIndex {
     }
 
     /// One contents entry is one stored reference to the member.
-    pub(crate) fn track_all(&self) {
+    pub(crate) fn track_all(&self, counts: &RefCell<super::refcount::RefCounts>) {
         for ids in self.members.values() {
             for &id in ids {
-                super::refcount::track_add(Val::object(id));
+                counted::track_add(counts, Val::object(id));
             }
         }
     }
@@ -2911,30 +2536,12 @@ impl Frame {
     /// the value it held so a zero-count candidate can be checked at the next
     /// safe point once the cache stops pointing at it.
     pub(crate) fn set_cache(&self, value: Val) {
-        super::refcount::candidate(self.cache.get());
+        counted::candidate(&self.world.ref_counts, self.cache.get());
         self.cache.set(value);
     }
 
     pub(crate) fn push_list(&self, items: Vec<Val>) -> u32 {
-        let assoc_only = items.is_empty();
-        let id = {
-            let mut ls = self.dmlists.borrow_mut();
-            for &item in &items {
-                super::refcount::track_add(item);
-            }
-            ls.push(items);
-            (ls.len() - 1) as u32
-        };
-        super::refcount::candidate(Val { tag: 0x28, data: id });
-        let mut a = self.assoc.borrow_mut();
-        if a.len() <= id as usize {
-            a.resize(id as usize + 1, Assoc::default());
-        }
-        drop(a);
-        if assoc_only {
-            self.world.assoc_only.borrow_mut().insert(id);
-        }
-        id
+        self.lists().create(items, false)
     }
 }
 
@@ -2967,27 +2574,6 @@ mod tests {
         assert_eq!(text_macro_bytes("plain"), b"plain");
     }
 
-    #[test]
-    fn field_entries_preserve_sorted_order_and_exhaustion() {
-        for count in 0..10 {
-            let mut fields = Fields::default();
-            for id in (0..count).rev() {
-                fields.insert(id, Val::num(id as f32));
-            }
-            let mut entries = fields.entries();
-            for id in 0..count {
-                assert_eq!(entries.len(), (count - id) as usize);
-                let (key, value) = entries.next().unwrap();
-                assert_eq!(key, id);
-                assert_eq!(value.as_f32(), id as f32);
-            }
-            assert_eq!(entries.len(), 0);
-            assert!(entries.next().is_none());
-            assert!(entries.next().is_none());
-            fields.clear();
-            assert!(fields.entries().next().is_none());
-        }
-    }
 
     #[test]
     fn timer_backlog_requires_more_than_500ms_late() {

@@ -1,0 +1,756 @@
+//! Object arena shared by a VM and its frames. The view borrows world handles;
+//! its operations return values or copy entries into caller-owned storage.
+use super::{DELETED_CLASS, Frame, Val, Vm, class_default_value};
+use crate::runtime::refcount::{self, RefCounts, counted};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Heap<'a> {
+    objects: &'a RefCell<Vec<ObjSlot>>,
+    defaults: &'a [Vec<(u32, Val)>],
+    tags: &'a [u8],
+    loc: u32,
+    counts: &'a RefCell<RefCounts>,
+    next_creation: &'a Cell<u32>,
+}
+
+impl Vm<'_> {
+    #[inline]
+    pub(crate) fn heap(&self) -> Heap<'_> {
+        Heap {
+            objects: &self.objects,
+            defaults: &self.class_defaults,
+            tags: &self.class_tags_rc,
+            loc: self.loc_id_spatial,
+            counts: &self.world.ref_counts,
+            next_creation: &self.world.next_object_creation,
+        }
+    }
+}
+
+impl Frame {
+    #[inline]
+    pub(crate) fn heap(&self) -> Heap<'_> {
+        Heap {
+            objects: &self.objects,
+            defaults: &self.class_defaults,
+            tags: &self.class_tags,
+            loc: self.loc_id_spatial,
+            counts: &self.world.ref_counts,
+            next_creation: &self.world.next_object_creation,
+        }
+    }
+}
+
+impl Heap<'_> {
+    pub(crate) fn exists(&self, id: u32) -> bool {
+        self.class_of(id).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn class_of(&self, id: u32) -> Option<u32> {
+        self.objects
+            .borrow()
+            .get(id as usize)
+            .map(|s| s.class_id)
+            .filter(|&c| c != DELETED_CLASS)
+    }
+
+    pub(crate) fn kind_of(&self, id: u32) -> u8 {
+        self.class_of(id).map_or(0, |class| {
+            self.tags.get(class as usize).copied().unwrap_or(0x20)
+        })
+    }
+
+    pub(crate) fn created_seq(&self, id: u32) -> u32 {
+        self.objects
+            .borrow()
+            .get(id as usize)
+            .filter(|s| s.class_id != DELETED_CLASS)
+            .map_or(0, |s| s.created)
+    }
+
+    pub(crate) fn arena_len(&self) -> u32 {
+        self.objects.borrow().len() as u32
+    }
+
+    /// Visit the original id range. Release each borrow before calling user code:
+    /// a callback can change a later slot or append new objects.
+    pub(crate) fn for_each(&self, f: &mut dyn FnMut(u32, u32)) {
+        for id in 0..self.arena_len() {
+            if let Some(class) = self.class_of(id) {
+                f(id, class);
+            }
+        }
+    }
+
+    pub(crate) fn own(&self, id: u32, field: u32) -> Option<Val> {
+        let arena = self.objects.borrow();
+        let slot = arena
+            .get(id as usize)
+            .filter(|s| s.class_id != DELETED_CLASS)?;
+        slot.fields.get(&field).copied()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: u32, field: u32) -> Option<Val> {
+        let arena = self.objects.borrow();
+        let slot = arena
+            .get(id as usize)
+            .filter(|s| s.class_id != DELETED_CLASS)?;
+        object_field_from(slot, field, self.defaults, self.tags)
+    }
+
+    fn turf_loc(&self, class: u32, field: u32) -> bool {
+        field == self.loc && self.tags.get(class as usize) == Some(&0x0a)
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, id: u32, field: u32, v: Val) -> Option<Val> {
+        let mut arena = self.objects.borrow_mut();
+        let slot = arena
+            .get_mut(id as usize)
+            .filter(|s| s.class_id != DELETED_CLASS)?;
+        let old = slot.fields.0.insert(field, v);
+        if !self.turf_loc(slot.class_id, field) {
+            counted::track_replace(self.counts, old, Some(v));
+        }
+        old
+    }
+
+    pub(crate) fn set_untracked(&self, id: u32, field: u32, v: Val) -> Option<Val> {
+        let mut arena = self.objects.borrow_mut();
+        let slot = arena
+            .get_mut(id as usize)
+            .filter(|s| s.class_id != DELETED_CLASS)?;
+        assert!(
+            self.turf_loc(slot.class_id, field),
+            "only turf loc is untracked"
+        );
+        slot.fields.0.insert(field, v)
+    }
+
+    pub(crate) fn unset(&self, id: u32, field: u32) -> Option<Val> {
+        let mut arena = self.objects.borrow_mut();
+        let slot = arena
+            .get_mut(id as usize)
+            .filter(|s| s.class_id != DELETED_CLASS)?;
+        let old = slot.fields.0.remove(field)?;
+        if !self.turf_loc(slot.class_id, field) {
+            counted::track_remove(self.counts, old);
+        }
+        Some(old)
+    }
+
+    /// Replace the caller's scratch contents, preserving its allocation.
+    pub(crate) fn own_fields(&self, id: u32, out: &mut Vec<(u32, Val)>) {
+        out.clear();
+        if let Some(slot) = self
+            .objects
+            .borrow()
+            .get(id as usize)
+            .filter(|s| s.class_id != DELETED_CLASS)
+        {
+            out.extend(slot.fields.entries());
+        }
+    }
+
+    pub(crate) fn own_len(&self, id: u32) -> usize {
+        self.objects
+            .borrow()
+            .get(id as usize)
+            .filter(|s| s.class_id != DELETED_CLASS)
+            .map_or(0, |s| s.fields.len())
+    }
+
+    fn clear_slot(&self, slot: &mut ObjSlot) {
+        for (field, value) in slot.fields.entries() {
+            if !self.turf_loc(slot.class_id, field) {
+                counted::track_remove(self.counts, value);
+            }
+        }
+        slot.fields.0.reset();
+    }
+
+    pub(crate) fn clear(&self, id: u32) {
+        if let Some(slot) = self
+            .objects
+            .borrow_mut()
+            .get_mut(id as usize)
+            .filter(|s| s.class_id != DELETED_CLASS)
+        {
+            self.clear_slot(slot);
+        }
+    }
+
+    fn new_slot(&self, id: u32, class: u32, fields: &[(u32, Val)]) -> ObjSlot {
+        // The text-reference allocator reserves holes in the arena for lent ids.
+        if class == DELETED_CLASS {
+            assert!(fields.is_empty(), "a reserved object id cannot own fields");
+            return ObjSlot {
+                class_id: class,
+                ..Default::default()
+            };
+        }
+        let mut own = Fields::default();
+        for &(field, value) in fields {
+            own.insert(field, value);
+        }
+        own.assign_owner(id);
+        for (field, value) in own.entries() {
+            if !self.turf_loc(class, field) {
+                counted::track_add(self.counts, value);
+            }
+        }
+        ObjSlot {
+            class_id: class,
+            fields: ObjectFields(own),
+            created: next_sequence(self.next_creation),
+        }
+    }
+
+    pub(crate) fn alloc(&self, class: u32, fields: &[(u32, Val)]) -> u32 {
+        let mut arena = self.objects.borrow_mut();
+        let id = arena.len() as u32;
+        arena.push(self.new_slot(id, class, fields));
+        if class != DELETED_CLASS {
+            counted::candidate(self.counts, Val::object(id));
+        }
+        id
+    }
+
+    pub(crate) fn replace(&self, id: u32, class: u32, fields: &[(u32, Val)]) {
+        if let Some(slot) = self.objects.borrow_mut().get_mut(id as usize) {
+            self.clear_slot(slot);
+            *slot = self.new_slot(id, class, fields);
+        }
+    }
+
+    pub(crate) fn tombstone(&self, id: u32) {
+        if let Some(slot) = self
+            .objects
+            .borrow_mut()
+            .get_mut(id as usize)
+            .filter(|s| s.class_id != DELETED_CLASS)
+        {
+            self.clear_slot(slot);
+            slot.class_id = DELETED_CLASS;
+            slot.fields = ObjectFields::default();
+        }
+    }
+
+    pub(crate) fn loc_of(&self, id: u32) -> Option<u32> {
+        self.own(id, self.loc)
+            .filter(|v| v.tag == 0x29)
+            .map(|v| v.data)
+    }
+
+    /// Claim the detached fields built by the DMB loader before VM construction.
+    pub(crate) fn claim_boot_fields(&self) {
+        for (id, slot) in self.objects.borrow_mut().iter_mut().enumerate() {
+            if slot.class_id == DELETED_CLASS || slot.fields.0.owner() != u32::MAX {
+                continue;
+            }
+            slot.fields.0.assign_owner(id as u32);
+            for (field, value) in slot.fields.entries() {
+                if !self.turf_loc(slot.class_id, field) {
+                    counted::track_add(self.counts, value);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn next_sequence(counter: &Cell<u32>) -> u32 {
+    let seq = counter.get();
+    counter.set(seq.saturating_add(1));
+    seq
+}
+
+/// Own field first, then inherited class default. A null own field is returned
+/// as-is: BYOND treats an explicit null as a value, not as "unset".
+pub(crate) fn object_field_from(
+    slot: &ObjSlot,
+    field: u32,
+    defaults: &[Vec<(u32, Val)>],
+    class_tags: &[u8],
+) -> Option<Val> {
+    slot.fields
+        .get(&field)
+        .copied()
+        .or_else(|| class_default_value(defaults, class_tags, slot.class_id, field))
+}
+
+pub(crate) fn object_field(f: &Frame, slot: &ObjSlot, field: u32) -> Option<Val> {
+    object_field_from(
+        slot,
+        field,
+        f.class_defaults.as_slice(),
+        f.class_tags.as_slice(),
+    )
+}
+
+/// Object fields are usually a handful of associative writes, so a hash table
+/// costs more in allocation and hashing than a sorted vector does. Keep the
+/// common small case inline; spill to a sorted vector for larger objects.
+const INLINE_FIELDS: usize = 4;
+
+#[derive(Clone, Debug)]
+enum Fields {
+    Inline {
+        /// Owning object id, or `u32::MAX` for a detached snapshot/template.
+        owner: u32,
+        ids: [u32; INLINE_FIELDS],
+        values: [Val; INLINE_FIELDS],
+        len: u8,
+    },
+    Dense {
+        owner: u32,
+        entries: Vec<(u32, Val)>,
+    },
+}
+
+pub(crate) struct FieldEntries<'a> {
+    fields: &'a Fields,
+    index: usize,
+}
+
+impl Iterator for FieldEntries<'_> {
+    type Item = (u32, Val);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = match self.fields {
+            Fields::Inline {
+                ids, values, len, ..
+            } if self.index < *len as usize => Some((ids[self.index], values[self.index])),
+            Fields::Inline { .. } => None,
+            Fields::Dense { entries, .. } => entries.get(self.index).copied(),
+        };
+        self.index += usize::from(item.is_some());
+        item
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.fields.len() - self.index;
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for FieldEntries<'_> {}
+impl std::iter::FusedIterator for FieldEntries<'_> {}
+
+impl Default for Fields {
+    fn default() -> Self {
+        Fields::Inline {
+            owner: u32::MAX,
+            ids: [0; INLINE_FIELDS],
+            values: [Val::null(); INLINE_FIELDS],
+            len: 0,
+        }
+    }
+}
+
+impl Fields {
+    fn inline_pos(ids: &[u32], len: usize, id: u32) -> Result<usize, usize> {
+        ids[..len].binary_search(&id)
+    }
+
+    /// `(field id, value)` pairs in id order.
+    pub(crate) fn entries(&self) -> FieldEntries<'_> {
+        FieldEntries {
+            fields: self,
+            index: 0,
+        }
+    }
+
+    pub(crate) fn get(&self, id: &u32) -> Option<&Val> {
+        match self {
+            Fields::Inline {
+                ids, values, len, ..
+            } => Self::inline_pos(ids, *len as usize, *id)
+                .ok()
+                .map(|i| &values[i]),
+            Fields::Dense { entries, .. } => entries
+                .binary_search_by_key(id, |(key, _)| *key)
+                .ok()
+                .map(|i| &entries[i].1),
+        }
+    }
+
+    pub(crate) fn owner(&self) -> u32 {
+        match self {
+            Fields::Inline { owner, .. } | Fields::Dense { owner, .. } => *owner,
+        }
+    }
+
+    fn assign_owner(&mut self, id: u32) {
+        match self {
+            Fields::Inline { owner, .. } | Fields::Dense { owner, .. } => *owner = id,
+        }
+    }
+
+    fn insert(&mut self, id: u32, value: Val) -> Option<Val> {
+        match self {
+            Fields::Inline {
+                owner,
+                ids,
+                values,
+                len,
+            } => {
+                let used = *len as usize;
+                let at = match Self::inline_pos(ids, used, id) {
+                    Ok(at) => return Some(std::mem::replace(&mut values[at], value)),
+                    Err(at) => at,
+                };
+                if used < INLINE_FIELDS {
+                    for i in (at..used).rev() {
+                        ids[i + 1] = ids[i];
+                        values[i + 1] = values[i];
+                    }
+                    ids[at] = id;
+                    values[at] = value;
+                    *len = (used + 1) as u8;
+                } else {
+                    let mut entries = Vec::with_capacity(2 * INLINE_FIELDS);
+                    entries.extend(ids.iter().copied().zip(values.iter().copied()));
+                    entries.insert(at, (id, value));
+                    *self = Fields::Dense {
+                        owner: *owner,
+                        entries,
+                    };
+                }
+                None
+            }
+            Fields::Dense { entries, .. } => {
+                match entries.binary_search_by_key(&id, |(key, _)| *key) {
+                    Ok(i) => Some(std::mem::replace(&mut entries[i].1, value)),
+                    Err(i) => {
+                        entries.insert(i, (id, value));
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, field: u32) -> Option<Val> {
+        match self {
+            Fields::Inline {
+                ids, values, len, ..
+            } => {
+                let end = *len as usize;
+                let at = ids[..end].binary_search(&field).ok()?;
+                let value = values[at];
+                ids.copy_within(at + 1..end, at);
+                values.copy_within(at + 1..end, at);
+                *len -= 1;
+                Some(value)
+            }
+            Fields::Dense { entries, .. } => {
+                let at = entries.binary_search_by_key(&field, |e| e.0).ok()?;
+                Some(entries.remove(at).1)
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Fields::Inline { len, .. } => *len = 0,
+            Fields::Dense { entries, .. } => entries.clear(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Fields::Inline { len, .. } => *len as usize,
+            Fields::Dense { entries, .. } => entries.len(),
+        }
+    }
+}
+
+impl Fields {
+    fn from_entries(mut entries: Vec<(u32, Val)>) -> Self {
+        entries.sort_unstable_by_key(|(id, _)| *id);
+        if entries.len() > INLINE_FIELDS {
+            return Fields::Dense {
+                owner: u32::MAX,
+                entries,
+            };
+        }
+        let len = entries.len();
+        let mut ids = [0u32; INLINE_FIELDS];
+        let mut values = [Val::null(); INLINE_FIELDS];
+        for (i, (id, value)) in entries.into_iter().enumerate() {
+            ids[i] = id;
+            values[i] = value;
+        }
+        Fields::Inline {
+            owner: u32::MAX,
+            ids,
+            values,
+            len: len as u8,
+        }
+    }
+}
+
+impl From<Vec<(u32, Val)>> for ObjectFields {
+    fn from(entries: Vec<(u32, Val)>) -> Self {
+        Self(Fields::from_entries(entries))
+    }
+}
+
+impl From<HashMap<u32, Val>> for ObjectFields {
+    fn from(map: HashMap<u32, Val>) -> Self {
+        Self(Fields::from_entries(map.into_iter().collect()))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ObjSlot {
+    pub(crate) class_id: u32,
+    pub(crate) fields: ObjectFields,
+    /// Monotonic creation order. Object ids stay stable when a turf is
+    /// replaced, so they cannot recover the order stock DD uses to allocate
+    /// appearance ids.
+    pub(crate) created: u32,
+}
+
+/// Compatibility view for code that still holds an ObjSlot or a detached
+/// appearance snapshot. The backing Fields and its raw writer stay private.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ObjectFields(Fields);
+
+impl ObjectFields {
+    pub(crate) fn entries(&self) -> FieldEntries<'_> {
+        self.0.entries()
+    }
+
+    pub(crate) fn get(&self, field: &u32) -> Option<&Val> {
+        self.0.get(field)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    // Used by the remaining arena allocators until they move to Heap::alloc.
+    pub(crate) fn set_owner(&mut self, id: u32) {
+        let previous = self.0.owner();
+        self.0.assign_owner(id);
+        if previous == u32::MAX && id != u32::MAX {
+            for (_, value) in self.entries() {
+                refcount::track_add(value);
+            }
+        }
+    }
+
+    pub(crate) fn insert(&mut self, field: u32, value: Val) -> Option<Val> {
+        let old = self.0.insert(field, value);
+        if self.0.owner() != u32::MAX {
+            refcount::track_replace(old, Some(value));
+        }
+        old
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if self.0.owner() != u32::MAX {
+            for (_, value) in self.entries() {
+                refcount::track_remove(value);
+            }
+        }
+        self.0.reset();
+    }
+}
+
+impl super::ContentsIndex {
+    pub(crate) fn from_objects(objects: &[ObjSlot], loc_field: u32) -> Self {
+        let mut index = Self::default();
+        for (id, slot) in objects.iter().enumerate() {
+            if let Some(loc) = slot.fields.get(&loc_field).filter(|loc| loc.tag == 0x29) {
+                index.insert(loc.data, id as u32);
+            }
+        }
+        index
+    }
+}
+
+/// Legacy client entry point. The client package will pass its VM heap directly.
+pub(crate) fn set_mob_identity(
+    objects: &RefCell<Vec<ObjSlot>>,
+    class_tags: &[u8],
+    key_ids: &[u32],
+    ckey_ids: &[u32],
+    mob_id: u32,
+    key: Val,
+    ckey: Val,
+) {
+    refcount::with_legacy_world(|world| {
+        let heap = Heap {
+            objects,
+            defaults: &[],
+            tags: class_tags,
+            loc: u32::MAX,
+            counts: &world.ref_counts,
+            next_creation: &world.next_object_creation,
+        };
+        heap.set_mob_identity(key_ids, ckey_ids, mob_id, key, ckey);
+    });
+}
+
+impl Heap<'_> {
+    pub(crate) fn set_mob_identity(
+        &self,
+        key_ids: &[u32],
+        ckey_ids: &[u32],
+        mob: u32,
+        key: Val,
+        ckey: Val,
+    ) {
+        if ckey.tag == 0x06 {
+            self.for_each(&mut |id, class| {
+                if id != mob
+                    && self.tags.get(class as usize) == Some(&0x08)
+                    && ckey_ids
+                        .iter()
+                        .any(|&field| self.own(id, field) == Some(ckey))
+                {
+                    for &field in key_ids.iter().chain(ckey_ids) {
+                        self.set(id, field, Val::null());
+                    }
+                    self.counts.borrow_mut().set_keyed_mob(id, false);
+                }
+            });
+        }
+        for &field in key_ids {
+            self.set(mob, field, key);
+        }
+        for &field in ckey_ids {
+            self.set(mob, field, ckey);
+        }
+        self.counts.borrow_mut().set_keyed_mob(mob, key.truthy());
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+    #[test]
+    fn heap_lifecycle_balances_fields_and_preserves_arena_identity() {
+        let arena = RefCell::new(Vec::new());
+        let counts = RefCell::new(RefCounts::default());
+        let next = Cell::new(17);
+        let tags = [0x20, 0x0a, 0x0b, 0x09];
+        let defaults = [vec![(9, Val { tag: 0x3e, data: 1 })]];
+        let heap = Heap {
+            objects: &arena,
+            tags: &tags,
+            defaults: &defaults,
+            loc: 42,
+            counts: &counts,
+            next_creation: &next,
+        };
+        let area = heap.alloc(2, &[]);
+        let datum = heap.alloc(0, &[]);
+        let edge = Val::object(datum);
+        let list = Val { tag: 0x28, data: 3 };
+        let turf = heap.alloc(1, &[(42, Val::object(area)), (5, edge)]);
+        assert_eq!(heap.created_seq(turf), 19);
+        assert_eq!(heap.get(datum, 9), Some(Val { tag: 0x0a, data: 1 }));
+        assert_eq!(counts.borrow().object(area), 0);
+        assert_eq!(counts.borrow().object(datum), 1);
+        assert_eq!(heap.set(datum, 9, Val::null()), None);
+        assert_eq!(heap.get(datum, 9), Some(Val::null()));
+        assert_eq!(heap.unset(datum, 9), Some(Val::null()));
+        assert_eq!(heap.get(datum, 9), Some(Val { tag: 0x0a, data: 1 }));
+
+        let old_loc = heap.set_untracked(turf, 42, edge);
+        assert_eq!(old_loc, Some(Val::object(area)));
+        assert_eq!(heap.loc_of(turf), Some(datum));
+        assert_eq!(heap.unset(turf, 42), Some(edge));
+        assert_eq!(counts.borrow().object(datum), 1);
+        assert_eq!(heap.set(turf, 5, list), Some(edge));
+        assert_eq!(counts.borrow().object(datum), 0);
+        assert_eq!(counts.borrow().list(3), 1);
+
+        heap.replace(
+            turf,
+            3,
+            &[
+                (42, Val::object(area)),
+                (8, edge),
+                (3, edge),
+                (7, list),
+                (2, edge),
+                (1, edge),
+                (2, Val::null()),
+            ],
+        );
+        assert_eq!(heap.created_seq(turf), 20);
+        assert_eq!(heap.kind_of(turf), 0x09);
+        assert_eq!(counts.borrow().object(area), 1);
+        assert_eq!(counts.borrow().object(datum), 3);
+        assert_eq!(counts.borrow().list(3), 1);
+        let mut fields = vec![(999, Val::null())];
+        heap.own_fields(turf, &mut fields);
+        assert_eq!(
+            fields.iter().map(|p| p.0).collect::<Vec<_>>(),
+            [1, 2, 3, 7, 8, 42]
+        );
+        assert_eq!(heap.unset(turf, 3), Some(edge));
+        assert_eq!(heap.unset(turf, 3), None);
+        assert_eq!(heap.own_len(turf), 5);
+        heap.clear(turf);
+        assert_eq!(heap.own_len(turf), 0);
+        assert_eq!(counts.borrow().object(area), 0);
+        assert_eq!(counts.borrow().object(datum), 0);
+        assert_eq!(counts.borrow().list(3), 0);
+
+        heap.set(turf, 1, edge);
+        heap.tombstone(turf);
+        heap.tombstone(turf);
+        assert_eq!(counts.borrow().object(datum), 0);
+        assert!(!heap.exists(turf));
+        assert_eq!(heap.class_of(turf), None);
+        assert_eq!(heap.kind_of(turf), 0);
+        assert_eq!(heap.get(turf, 1), None);
+        assert_eq!(heap.set(turf, 1, edge), None);
+        heap.own_fields(u32::MAX, &mut fields);
+        assert!(fields.is_empty());
+        let mut seen = Vec::new();
+        heap.for_each(&mut |id, class| {
+            seen.push((id, class));
+            heap.alloc(0, &[]);
+        });
+        assert_eq!(seen, [(area, 2), (datum, 0)]);
+        assert_eq!(heap.arena_len(), 5);
+        let hole = heap.alloc(DELETED_CLASS, &[]);
+        assert!(!heap.exists(hole));
+        assert_eq!(heap.created_seq(hole), 0);
+        heap.replace(hole, super::super::BUILTIN_CLIENT_CLASS, &[]);
+        assert!(heap.exists(hole));
+        assert_eq!(heap.kind_of(hole), 0x20);
+    }
+
+    #[test]
+    fn field_entries_preserve_sorted_order_and_exhaustion() {
+        for count in 0..10 {
+            let mut fields = Fields::default();
+            for id in (0..count).rev() {
+                fields.insert(id, Val::num(id as f32));
+            }
+            let mut entries = fields.entries();
+            for id in 0..count {
+                assert_eq!(entries.len(), (count - id) as usize);
+                let (key, value) = entries.next().unwrap();
+                assert_eq!(key, id);
+                assert_eq!(value.as_f32(), id as f32);
+            }
+            assert_eq!(entries.len(), 0);
+            assert!(entries.next().is_none());
+            assert!(entries.next().is_none());
+            fields.reset();
+            assert!(fields.entries().next().is_none());
+        }
+    }
+}
