@@ -147,6 +147,7 @@ pub(crate) fn timer_backlogged(now: Instant, due: Instant) -> bool {
 }
 
 pub(crate) struct WorldState {
+    pub(crate) region_profile: Option<Box<super::region_profile::RegionProfile>>,
     pub(crate) grid: RefCell<MapGrid>,
     /// VM-owned journal drained by the net layer after each VM quiescence.
     pub(crate) mutations: RefCell<Vec<MapMutation>>,
@@ -769,6 +770,11 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
         }
     }
     let previous = object_loc(f, id);
+    if let Some(p) = &f.world.region_profile {
+        p.object(f, Val::object(id), true, "move");
+        if let Some(old) = previous { p.object(f, Val::object(old), true, "move-from"); }
+        p.object(f, loc, true, "move-to");
+    }
     let previous_data = previous;
     let next_data = (loc.tag == 0x29).then_some(loc.data);
     let is_turf = matches!(object_tag(f, id), 0x0A);
@@ -999,6 +1005,12 @@ pub(crate) fn vars_known(f: &Frame, cid: usize, id: u32) -> bool {
 }
 
 pub(crate) fn vars_value(f: &Frame, proxy: VarProxy, name: u32) -> Val {
+    let value = vars_value_inner(f, proxy, name);
+    if let Some(p) = &f.world.region_profile { p.proxy(f, proxy, name, value, false); }
+    value
+}
+
+fn vars_value_inner(f: &Frame, proxy: VarProxy, name: u32) -> Val {
     match proxy {
         VarProxy::Global => {
             let value = f.global_vars.entries.binary_search_by_key(&name, |&(name, _, _)| name).ok()
@@ -1237,6 +1249,12 @@ impl Frame {
 }
 
 pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
+    let value = get_var_inner(f, v);
+    if let Some(p) = &f.world.region_profile { p.var(f, v, value, false); }
+    value
+}
+
+fn get_var_inner(f: &Frame, v: &Var) -> Val {
     match v {
         Var::Arg(n) => f.argument(*n),
         Var::Args => f.argument_list(),
@@ -1720,6 +1738,7 @@ fn is_visual_field(f: &Frame, id: u32) -> bool {
 }
 
 pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
+    if let Some(p) = &f.world.region_profile { p.var(f, &v, val, true); }
     match v {
         Var::SetCache(lhs, rhs) => {
             let target = get_var(f, &lhs);

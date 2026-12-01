@@ -366,6 +366,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn advance_tick(&self) {
         self.now.set(self.now.get() + 1);
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
+        if let Some(p) = &self.world.region_profile { p.tick(self.now.get(), self.world.time.get()); }
         self.world.animation_clock_gap.set(0.0);
         let started = std::time::Instant::now();
         self.world.tick_started.set(started);
@@ -381,6 +382,7 @@ impl<'a> Vm<'a> {
     /// and before map sends, with `waitfor = 0` built in (DM reference). The
     /// caller runs it right after the post-advance `drain()`.
     pub(crate) fn world_tick(&self) {
+        let _region_time = self.world.region_profile.as_ref().map(|p| p.envelope());
         let Some(proc) = self.world_proc("Tick") else { return };
         let suspended = self.suspended.replace(false);
         if let Err(error) = self.call(proc, Vec::new(), 0, WORLD) {
@@ -425,7 +427,16 @@ impl<'a> Vm<'a> {
         let hook = frames.last().and_then(|c| c.hook);
         let mut value: Option<Val> = None;
         let mut k = 0;
+        // Reinstate suspended callers once for this awake interval. Pop in stack
+        // order as the scheduler returns through them (also on catch and yield).
+        let mut region_parents = self.world.region_profile.as_ref().map(|p| {
+            super::region_profile::ResumeScopes((1..frames.len()).rev()
+                .map(|i| (i, p.enter(self, &frames[i].f, frames[i].proc))).collect())
+        });
         while k < frames.len() {
+            if let Some(parents) = &mut region_parents {
+                while parents.0.last().is_some_and(|(i, _)| *i < k) { parents.0.pop(); }
+            }
             // A sleeping proc whose src was deleted ends when it would resume
             // (DM reference, sleep; dd.exe, tests/probes_diff/lifecycle2 T2).
             let src = frames[k].f.src;
@@ -566,6 +577,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn drain(&self) {
+        let _region_time = self.world.region_profile.as_ref().map(|p| p.envelope());
         let _stage = crate::profiler::stage("VM drain");
         self.finish_headless_shutdown();
         self.byondapi_pump();

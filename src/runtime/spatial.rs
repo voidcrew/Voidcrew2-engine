@@ -311,6 +311,7 @@ impl Vm<'_> {
         if matches!(kind, 0x0A | 0x0B) {
             return Ok(());
         }
+        if let Some(p) = &f.world.region_profile { p.object(f, v, true, "del"); }
         if let Some(proc) = self.class_method(class as usize, "Del") {
             // `del` does not wait for a Del() that sleeps.
             let suspended = self.suspended.replace(false);

@@ -3779,6 +3779,7 @@ fn run() {
         world_fields.insert(view_id, v);
     }
     let world = Rc::new(WorldState {
+        region_profile: runtime::region_profile::RegionProfile::open(&proc_paths),
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
         mutations: RefCell::new(Vec::new()),
         mutation_index: RefCell::new(HashMap::new()),

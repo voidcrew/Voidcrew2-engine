@@ -88,6 +88,7 @@ pub(crate) const NO_FILE: u32 = u32::MAX;
 impl<'a> Vm<'a> {
     pub(crate) fn note_dbg_file(&self, f: &mut Frame, id: u32) {
         f.dbg_file = id;
+        if let Some(p) = &f.world.region_profile { p.line(f); }
         if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.file.set(id); }
         if let Some(top) = self.trace.borrow_mut().last_mut() {
             top.file = id;
@@ -96,6 +97,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn note_dbg_line(&self, f: &mut Frame, line: u32) {
         f.dbg_line = line;
+        if let Some(p) = &f.world.region_profile { p.line(f); }
         if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.line.set(line); }
         if let Some(top) = self.trace.borrow_mut().last_mut() {
             top.line = line;

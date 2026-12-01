@@ -265,6 +265,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn exec_slice(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, resumed: bool) -> Result<Outcome, String> {
+        let _region = self.world.region_profile.as_ref().and_then(|p| p.enter(self, f, self.cur_proc.get()));
         self.open_tries.set(self.open_tries.get() + f.tries.len());
         let profile_proc = self.cur_proc.get();
         let profile_root = self.call_stack.borrow().len() == 1;
@@ -2075,7 +2076,9 @@ impl<'a> Vm<'a> {
                 0x97 => {
                     let container = stack.pop().unwrap_or_else(Val::null);
                     let kind = stack.pop().unwrap_or_else(Val::null);
-                    stack.push(self.locate_type(f, kind, container));
+                    let found = self.locate_type(f, kind, container);
+                    if let Some(p) = &f.world.region_profile { p.object(f, found, false, "locate"); }
+                    stack.push(found);
                 }
                 0x128 => {
                     let args = stack.pop().unwrap_or_else(Val::null);
@@ -2323,7 +2326,9 @@ impl<'a> Vm<'a> {
                     let a = stack.pop().unwrap_or(Val::null());
                     let outer = matches!(op, 0x1c | 0x1e | 0xad);
                     let visible = matches!(op, 0x1b..=0x1e);
-                    let id = f.push_list(self.range_items(f, a, b, outer, visible)?);
+                    let items = self.range_items(f, a, b, outer, visible)?;
+                    if let Some(p) = &f.world.region_profile { for &v in &items { p.object(f, v, false, "view/range"); } }
+                    let id = f.push_list(items);
                     stack.push(Val { tag: 0x28, data: id });
                 }
                 // bounds(...) / obounds(...): atoms in a box around a reference.
@@ -2358,6 +2363,7 @@ impl<'a> Vm<'a> {
                     let outer = matches!(op, 0xe6 | 0xe8);
                     let hearers = matches!(op, 0xe7 | 0xe8);
                     let mobs = self.viewers_of(f, depth, center, outer, hearers)?;
+                    if let Some(p) = &f.world.region_profile { for &v in &mobs { p.object(f, v, false, "viewers/hearers"); } }
                     let id = f.push_list(mobs);
                     stack.push(Val { tag: 0x28, data: id });
                 }
@@ -2531,12 +2537,16 @@ impl<'a> Vm<'a> {
                 0x1f | 0x20 => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
-                    let id = f.push_list(self.block_items(f, a, b));
+                    let items = self.block_items(f, a, b);
+                    if let Some(p) = &f.world.region_profile { for &v in &items { p.object(f, v, false, "block"); } }
+                    let id = f.push_list(items);
                     stack.push(Val { tag: 0x28, data: id });
                 }
                 0x170 | 0x171 => {
                     let (a, b) = pop_block_coords(stack);
-                    let id = f.push_list(self.block_coords(a, b));
+                    let items = self.block_coords(a, b);
+                    if let Some(p) = &f.world.region_profile { for &v in &items { p.object(f, v, false, "block"); } }
+                    let id = f.push_list(items);
                     stack.push(Val { tag: 0x28, data: id });
                 }
                 0x5a => {
@@ -2551,6 +2561,7 @@ impl<'a> Vm<'a> {
                         .turf_at(x, y, z)
                         .map(|t| Val { tag: 0x29, data: t })
                         .unwrap_or(Val::null());
+                    if let Some(p) = &f.world.region_profile { p.object(f, out, false, "locate(x,y,z)"); }
                     stack.push(out);
                 }
                 // step() and walk() built-ins and their *Speed forms (0x11e..0x127
@@ -2762,6 +2773,11 @@ impl<'a> Vm<'a> {
                             }
                         }
                     }
+                    if let Some(p) = &f.world.region_profile
+                        && (atom_contents || world_atoms || typed.is_some() || matches!(kind, 6..=8 | 13..=19))
+                    {
+                        for &v in &items { p.object(f, v, false, "spatial-iteration"); }
+                    }
                     if filter_applies && kind != 20 {
                         items.retain(|&item| atom_filter_accepts(f, filter, item));
                     }
@@ -2839,6 +2855,7 @@ impl<'a> Vm<'a> {
                     } else {
                         self.locate_type(f, tp, WORLD)
                     };
+                    if let Some(p) = &f.world.region_profile { p.object(f, found, false, "locate"); }
                     stack.push(found);
                 }
                 0x6c => {
@@ -3218,6 +3235,7 @@ impl<'a> Vm<'a> {
                             }
                         } else {
                             out = f.lists().index_get(lst.data, idx);
+                            if let Some(p) = &f.world.region_profile { p.list_child(lst.data, out); }
                         }
                     } else if lst.tag == VEC_TAG {
                         if let Some(vec) = vector_of(self, lst) {
@@ -3291,6 +3309,7 @@ impl<'a> Vm<'a> {
                         let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
+                                if let Some(p) = &f.world.region_profile { p.proxy(f, proxy, idx.data, value, true); }
                                 // `A.vars["filters"] = x` is the same var write as
                                 // `A.filters = x`, including scalar-filter and null
                                 // normalisation. It bypasses `assign`, so do it here.
@@ -6277,6 +6296,7 @@ impl<'a> Vm<'a> {
         {
             return self.global_index_write(f, f.cache_key.get(), value);
         }
+        if let Some(p) = &self.world.region_profile { p.var(f, &var, value, true); }
         // Storing a duplicate-name list proxy in a local resolves the stale inline
         // form; only the direct list read fails in animate() (animate T49/T55).
         let value = if matches!(var, Var::Local(_)) {
@@ -6590,6 +6610,12 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        let value = self.read_var_inner(f, var)?;
+        if let Some(p) = &self.world.region_profile { p.var(f, var, value, false); }
+        Ok(value)
+    }
+
+    fn read_var_inner(&self, f: &Frame, var: &Var) -> Result<Val, String> {
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
             && f.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
         {

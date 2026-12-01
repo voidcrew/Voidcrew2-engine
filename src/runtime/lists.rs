@@ -241,6 +241,7 @@ fn object_rank(class_tag: Option<u8>) -> u8 {
 
 /// Borrowed view of the VM's list storage, shared by `Frame` and `Vm`.
 pub(crate) struct Lists<'a> {
+    pub(crate) region_profile: Option<&'a super::region_profile::RegionProfile>,
     pub(crate) items: &'a RefCell<Vec<Vec<Val>>>,
     pub(crate) assoc: &'a RefCell<Vec<Assoc>>,
     pub(crate) alists: &'a RefCell<HashSet<u32>>,
@@ -353,6 +354,7 @@ impl Lists<'_> {
     /// membership scan on the next new assoc key. Also called by the few
     /// callers that still mutate `dmlists` directly.
     pub(crate) fn dirty(&self, id: u32) {
+        if let Some(p) = self.region_profile { p.list(id, true, "list.dirty"); }
         self.assoc_only.borrow_mut().remove(&id);
     }
 
@@ -391,6 +393,7 @@ impl Lists<'_> {
 
     /// The items `for (x in L)` visits: the vector, or an alist's keys in tree order.
     pub(crate) fn items(&self, id: u32) -> Vec<Val> {
+        if let Some(p) = self.region_profile { p.list(id, false, "list.items"); }
         if self.is_alist(id) {
             return self.assoc.borrow().get(id as usize)
                 .map(|a| a.iter().map(|(key, _)| key).collect())
@@ -400,6 +403,7 @@ impl Lists<'_> {
     }
 
     pub(crate) fn len(&self, id: u32) -> usize {
+        if let Some(p) = self.region_profile { p.list(id, false, "list.len"); }
         if self.is_alist(id) {
             return self.assoc.borrow().get(id as usize).map_or(0, Assoc::len);
         }
@@ -408,6 +412,7 @@ impl Lists<'_> {
 
     /// `L[key]` for a non-positional key.
     pub(crate) fn get(&self, id: u32, key: Val) -> Option<Val> {
+        if let Some(p) = self.region_profile { p.list(id, false, "list.get"); }
         let akey = self.key(key);
         self.assoc.borrow().get(id as usize)?.get(akey)
     }
@@ -415,6 +420,7 @@ impl Lists<'_> {
     /// `L[key] = value` for a non-positional key. On a `/list` the key joins the vector
     /// when no copy of it is there.
     pub(crate) fn set(&self, id: u32, key: Val, value: Val) {
+        if let Some(p) = self.region_profile { p.list(id, true, "list.set"); }
         self.ensure(id);
         let akey = self.key(key);
         let old_value = self.assoc.borrow().get(id as usize).and_then(|a| a.get(akey));
@@ -443,6 +449,7 @@ impl Lists<'_> {
     /// `L[key]`: a number indexes a `/list`'s vector (one-based); anything else, and
     /// every key of an alist, looks up the tree. Bounds are the caller's to check.
     pub(crate) fn index_get(&self, id: u32, key: Val) -> Val {
+        if let Some(p) = self.region_profile { p.list(id, false, "list.index_get"); }
         if key.tag == 0x2A && !self.is_alist(id) {
             let index = key.as_f32() as i64;
             return (index >= 1).then(|| self.items.borrow().get(id as usize)?.get(index as usize - 1).copied())
@@ -455,6 +462,8 @@ impl Lists<'_> {
     /// `L[key] = value`, the write side of `index_get`. A positional write past the end
     /// grows the vector (callers that must raise dd.exe's bounds error check first).
     pub(crate) fn index_set(&self, id: u32, key: Val, value: Val) {
+        if let Some(p) = self.region_profile { p.list(id, true, "list.index_set"); }
+        if let Some(p) = self.region_profile { p.list_child(id, value); }
         if key.tag == 0x2A && !self.is_alist(id) {
             let index = key.as_f32() as i64;
             if index < 1 {
@@ -474,6 +483,7 @@ impl Lists<'_> {
 
     /// Whether `x in L` holds: a vector item, or an alist key.
     pub(crate) fn contains(&self, id: u32, x: Val) -> bool {
+        if let Some(p) = self.region_profile { p.list(id, false, "list.contains"); }
         if self.is_alist(id) {
             let akey = self.key(x);
             return self.assoc.borrow().get(id as usize).is_some_and(|a| a.contains(akey));
@@ -548,6 +558,7 @@ impl Lists<'_> {
     /// Replace a `/list`'s vector wholesale, dropping the values of items that are no
     /// longer present at all.
     pub(crate) fn replace_items(&self, id: u32, items: Vec<Val>) {
+        if let Some(p) = self.region_profile { p.list(id, true, "list.replace_items"); }
         self.dirty(id);
         let gone: Vec<Val> = {
             let lists = self.items.borrow();
@@ -568,6 +579,7 @@ impl Lists<'_> {
 
     /// `L[i] = value` with a positional `i` (zero-based, in range).
     pub(crate) fn set_at(&self, id: u32, index: usize, value: Val) {
+        if let Some(p) = self.region_profile { p.list(id, true, "list.set_at"); }
         self.dirty(id);
         let old = {
             let mut lists = self.items.borrow_mut();
@@ -586,6 +598,7 @@ impl Lists<'_> {
 
     /// Remove the vector items in `range` (zero-based) and their values.
     pub(crate) fn cut(&self, id: u32, range: std::ops::Range<usize>) {
+        if let Some(p) = self.region_profile { p.list(id, true, "list.cut"); }
         self.dirty(id);
         if self.assoc.borrow().get(id as usize).is_none_or(Assoc::is_empty) {
             if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
@@ -611,6 +624,7 @@ impl Lists<'_> {
 
     /// Batch the ordinary-list last-occurrence removals without repeated shifts.
     pub(crate) fn subtract_items(&self, id: u32, rhs: &[Val]) {
+        if let Some(p) = self.region_profile { p.list(id, true, "list.subtract_items"); }
         self.dirty(id);
         let mut remaining = HashMap::<(u8, u32), usize>::with_capacity(rhs.len());
         for &value in rhs {
@@ -647,6 +661,7 @@ impl Lists<'_> {
 
     /// Empty a `/list` or `/alist`, items and values alike (`L.len = 0`).
     pub(crate) fn clear(&self, id: u32) {
+        if let Some(p) = self.region_profile { p.list(id, true, "list.clear"); }
         self.dirty(id);
         if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
             for &item in items.iter() {
@@ -665,6 +680,7 @@ impl Lists<'_> {
 
     /// `L.len = n` on a `/list`.
     pub(crate) fn resize(&self, id: u32, len: usize) {
+        if let Some(p) = self.region_profile { p.list(id, true, "list.resize"); }
         self.dirty(id);
         let current = self.items.borrow().get(id as usize).map_or(0, Vec::len);
         if len < current {
@@ -681,6 +697,7 @@ impl Lists<'_> {
 
     /// Append items to a `/list`, giving each the value it had in `values`.
     pub(crate) fn append(&self, id: u32, items: &[Val], values: &[(Val, Val)]) {
+        if let Some(p) = self.region_profile { p.list(id, true, "list.append"); }
         self.dirty(id);
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
             for &item in items {
@@ -729,6 +746,7 @@ impl Lists<'_> {
     /// A copy of the items in `range` (zero-based) with their values. Copying a whole
     /// alist keeps it an alist.
     pub(crate) fn copy(&self, id: u32, range: Option<std::ops::Range<usize>>) -> u32 {
+        if let Some(p) = self.region_profile { p.list(id, false, "list.copy"); }
         let alist = self.is_alist(id);
         let items: Vec<Val> = {
             let lists = self.items.borrow();
@@ -771,6 +789,7 @@ impl Lists<'_> {
 impl Frame {
     pub(crate) fn lists(&self) -> Lists<'_> {
         Lists {
+            region_profile: self.world.region_profile.as_deref(),
             items: &self.dmlists,
             assoc: &self.assoc,
             alists: &self.alist_ids,
@@ -785,6 +804,7 @@ impl Frame {
 impl Vm<'_> {
     pub(crate) fn lists(&self) -> Lists<'_> {
         Lists {
+            region_profile: self.world.region_profile.as_deref(),
             items: &self.dmlists,
             assoc: &self.assoc,
             alists: &self.alist_ids,

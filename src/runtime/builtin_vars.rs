@@ -116,6 +116,7 @@ impl Vm<'_> {
                 let i = f.global_vars.entries.binary_search_by_key(&key.data, |&(name, _, _)| name)
                     .map_err(|_| format!("Global var {} does not exist.", self.string_of(key.data)))?;
                 let value = f.globals.borrow()[f.global_vars.entries[i].1];
+                if let Some(p) = &f.world.region_profile { p.proxy(f, VarProxy::Global, key.data, value, false); }
                 Ok(if value.tag == 0x52 { make_global_vars(f) } else { value })
             }
             0x2a => {
@@ -143,6 +144,7 @@ impl Vm<'_> {
             .map_err(|_| format!("Global var {name} does not exist."))?;
         let (_, slot, flags) = f.global_vars.entries[i];
         if flags & 2 != 0 { return Err(format!("Cannot modify {name}.")); }
+        if let Some(p) = &f.world.region_profile { p.var(f, &Var::Global(slot), value, true); }
         let mut globals = f.globals.borrow_mut();
         super::refcount::track_replace(Some(globals[slot]), Some(value));
         globals[slot] = value;
