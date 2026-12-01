@@ -3,6 +3,7 @@
 pub(crate) mod bridge;
 pub(crate) mod jobs;
 pub(crate) mod metrics;
+pub(crate) mod template; // Temporary WP-40 wiring until WP-41 consumes the parser.
 
 use bridge::BridgeEntry;
 
