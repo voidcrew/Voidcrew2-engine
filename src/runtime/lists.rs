@@ -52,21 +52,28 @@ enum AssocStorage {
 /// A list's associated values, in tree order: `AKey -> (key, value)`.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Assoc {
-    storage: AssocStorage,
+    // The ID-indexed table includes every ordinary list, including deleted IDs.
+    // Only associative lists need storage beyond this nullable pointer.
+    storage: Option<Box<AssocStorage>>,
 }
 
 impl Assoc {
+    fn storage(&self) -> &AssocStorage {
+        self.storage.as_deref().unwrap_or(&AssocStorage::Empty)
+    }
+
     /// Heap payload. Tree node headers and unused tree slots are excluded.
     pub(crate) fn heap_bytes(&self) -> usize {
-        match &self.storage {
-            AssocStorage::Pair(_) => size_of::<PairData>(),
-            AssocStorage::Large(map) => map.len() * size_of::<(AKey, (Val, Val))>(),
-            _ => 0,
+        match self.storage() {
+            AssocStorage::Empty => 0,
+            AssocStorage::Single { .. } => size_of::<AssocStorage>(),
+            AssocStorage::Pair(_) => size_of::<AssocStorage>() + size_of::<PairData>(),
+            AssocStorage::Large(map) => size_of::<AssocStorage>() + map.len() * size_of::<(AKey, (Val, Val))>(),
         }
     }
 
     pub(crate) fn get(&self, key: AKey) -> Option<Val> {
-        match &self.storage {
+        match self.storage() {
             AssocStorage::Empty => None,
             AssocStorage::Single { key: k, pair } => (*k == key).then_some(pair.1),
             AssocStorage::Pair(pair) => {
@@ -87,20 +94,21 @@ impl Assoc {
     }
 
     pub(crate) fn set(&mut self, akey: AKey, key: Val, value: Val) {
-        match &mut self.storage {
+        let storage = self.storage.get_or_insert_with(Box::default).as_mut();
+        match storage {
             AssocStorage::Empty => {
-                self.storage = AssocStorage::Single { key: akey, pair: (key, value) };
+                *storage = AssocStorage::Single { key: akey, pair: (key, value) };
             }
             AssocStorage::Single { key: k, pair } => {
                 if *k == akey {
                     *pair = (key, value);
                 } else if akey < *k {
-                    self.storage = AssocStorage::Pair(Box::new(PairData {
+                    *storage = AssocStorage::Pair(Box::new(PairData {
                         first: (akey, (key, value)),
                         second: (*k, *pair),
                     }));
                 } else {
-                    self.storage = AssocStorage::Pair(Box::new(PairData {
+                    *storage = AssocStorage::Pair(Box::new(PairData {
                         first: (*k, *pair),
                         second: (akey, (key, value)),
                     }));
@@ -116,7 +124,7 @@ impl Assoc {
                     map.insert(pair.first.0, pair.first.1);
                     map.insert(pair.second.0, pair.second.1);
                     map.insert(akey, (key, value));
-                    self.storage = AssocStorage::Large(map);
+                    *storage = AssocStorage::Large(map);
                 }
             }
             AssocStorage::Large(map) => {
@@ -127,14 +135,15 @@ impl Assoc {
 
     pub(crate) fn remove(&mut self, key: AKey) -> Option<Val> {
         let mut shrink = None;
-        let removed = match &mut self.storage {
+        let storage = self.storage.as_deref_mut()?;
+        let removed = match storage {
             AssocStorage::Empty => return None,
             AssocStorage::Single { key: k, pair } => {
                 if *k != key {
                     return None;
                 }
                 let removed = pair.1;
-                self.storage = AssocStorage::Empty;
+                self.storage = None;
                 return Some(removed);
             }
             AssocStorage::Pair(pair) => {
@@ -146,7 +155,7 @@ impl Assoc {
                     return None;
                 };
                 let remaining = if pair.first.0 == key { pair.second } else { pair.first };
-                self.storage = AssocStorage::Single { key: remaining.0, pair: remaining.1 };
+                *storage = AssocStorage::Single { key: remaining.0, pair: remaining.1 };
                 return Some(removed);
             }
             AssocStorage::Large(map) => {
@@ -168,14 +177,18 @@ impl Assoc {
                 removed
             }
         };
-        if let Some(storage) = shrink {
-            self.storage = storage;
+        if let Some(smaller) = shrink {
+            if matches!(smaller, AssocStorage::Empty) {
+                self.storage = None;
+            } else {
+                *storage = smaller;
+            }
         }
         Some(removed)
     }
 
     pub(crate) fn len(&self) -> usize {
-        match &self.storage {
+        match self.storage() {
             AssocStorage::Empty => 0,
             AssocStorage::Single { .. } => 1,
             AssocStorage::Pair(_) => 2,
@@ -184,12 +197,12 @@ impl Assoc {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        matches!(self.storage, AssocStorage::Empty)
+        self.storage.is_none()
     }
 
     /// `(key, value)` pairs in tree order.
     pub(crate) fn iter(&self) -> AssocIter<'_> {
-        match &self.storage {
+        match self.storage() {
             AssocStorage::Empty => AssocIter::Empty,
             AssocStorage::Single { pair, .. } => {
                 AssocIter::Small { pairs: std::slice::from_ref(pair), at: 0 }
