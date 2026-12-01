@@ -12,6 +12,7 @@ pub(crate) mod colors;
 mod database;
 mod dispatch;
 mod errors;
+pub(crate) mod exec_ctx;
 mod execute;
 mod filters;
 mod generator;

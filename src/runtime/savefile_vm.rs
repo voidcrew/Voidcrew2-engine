@@ -811,7 +811,7 @@ impl Vm<'_> {
             match self.class_method(class as usize, "Write") {
                 Some(proc) => {
                     self.call_frame(proc, vec![sf_val], depth + 1, obj, f)?;
-                    self.suspended.set(false);
+                    self.exec.suspended.set(false);
                 }
                 None => self.default_write(f, sf, obj, depth)?,
             }
@@ -1063,7 +1063,7 @@ impl Vm<'_> {
             match self.class_method(class as usize, "Read") {
                 Some(proc) => {
                     self.call_frame(proc, vec![Val::object(sf)], depth + 1, obj, f)?;
-                    self.suspended.set(false);
+                    self.exec.suspended.set(false);
                 }
                 None => self.default_read(f, sf, obj, depth)?,
             }
@@ -1096,7 +1096,7 @@ impl Vm<'_> {
         self.run_initializers(class_id, obj, depth, Some(f))?;
         if let Some(proc) = self.find_new_proc(class_id) {
             self.call_frame(proc, vec![Val::null()], depth + 1, obj, f)?;
-            self.suspended.set(false);
+            self.exec.suspended.set(false);
         }
         Ok(obj)
     }

@@ -320,7 +320,7 @@ impl<'a> Vm<'a> {
                         winget: None,
                         prompt: Some(PromptWait { id: req, choices: Vec::new() }),
                     });
-                    self.suspended.set(true);
+                    self.exec.suspended.set(true);
                     return Some(Ok(Val::null()));
                 }
                 _ => return None,
@@ -467,9 +467,9 @@ impl<'a> Vm<'a> {
         self.set_field_by_name(client, "statobj", mob);
         self.stat_statobj_reset(client, mob);
         self.set_field_by_name(client, "eye", mob);
-        let suspended = self.suspended.replace(false);
+        let suspended = self.exec.suspended.replace(false);
         let result = self.finish_mob_login(client, mob, depth, f);
-        self.suspended.set(suspended);
+        self.exec.suspended.set(suspended);
         result
     }
 
@@ -696,9 +696,9 @@ impl<'a> Vm<'a> {
         self.set_field_by_name(client, "mob", Val::null());
         let class = self.objects.borrow().get(client.data as usize).map(|slot| slot.class_id);
         if let Some(proc) = class.and_then(|class| self.class_method(class as usize, "Del")) {
-            let suspended = self.suspended.replace(false);
+            let suspended = self.exec.suspended.replace(false);
             let _ = self.call_as(proc, Vec::new(), 0, client, Val::null());
-            self.suspended.set(suspended);
+            self.exec.suspended.set(suspended);
         }
         set_mob_identity(
             self.objects.as_ref(),
@@ -779,9 +779,9 @@ impl<'a> Vm<'a> {
         if let Some(proc) = class.and_then(|class| self.class_method(class, "Logout")) {
             // The engine does not wait for `Logout()`: a sleeping callback is
             // resumed later while the transfer/logout sequence moves on.
-            let suspended = self.suspended.replace(false);
+            let suspended = self.exec.suspended.replace(false);
             let _ = self.call_as(proc, Vec::new(), depth + 1, mob, mob);
-            self.suspended.set(suspended);
+            self.exec.suspended.set(suspended);
         }
     }
 

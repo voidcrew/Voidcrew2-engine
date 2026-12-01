@@ -78,7 +78,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn report_frame_error(&self, proc: usize, frame: &Frame, error: &str) {
-        let thrown = self.pending_throw.take();
+        let thrown = self.exec.pending_throw.take();
         if let Some(value) = thrown {
             super::refcount::candidate(value);
         }
@@ -108,7 +108,7 @@ impl Vm<'_> {
         origin: super::errors::ErrorOrigin,
         thrown: Option<Val>,
     ) {
-        if self.in_error_handler.get() {
+        if self.exec.in_error_handler.get() {
             self.print_runtime_error(&origin);
             return;
         }
@@ -117,13 +117,13 @@ impl Vm<'_> {
             return;
         };
         let value = thrown.unwrap_or_else(|| self.new_exception(frame, &origin));
-        self.in_error_handler.set(true);
+        self.exec.in_error_handler.set(true);
         let result = self.call_as(proc, vec![value, Val::null()], 0, WORLD, Val::null());
-        self.in_error_handler.set(false);
+        self.exec.in_error_handler.set(false);
         // A handler that sleeps keeps running on its own (its frame is already a
         // queued task); the code that raised the error carries on at once instead
         // of being chained behind it (dd.exe, tests/probes_diff/worlderror t5).
-        self.suspended.set(false);
+        self.exec.suspended.set(false);
         if let Err(e) = result {
             // dd.exe prints the original report when the handler itself fails; the
             // handler's own error is then reported through the normal path.
@@ -135,7 +135,7 @@ impl Vm<'_> {
     pub(crate) fn audit_error(&self, proc: usize, frame: &Frame, error: &str) {
         let Some(audit) = &self.boot_audit else { return };
         let proc = self.proc_paths.get(proc).cloned().unwrap_or_default();
-        let callers = self.call_stack.borrow().clone();
+        let callers = self.exec.call_stack.borrow().clone();
         let mut audit = audit.borrow_mut();
         if let Some(round) = &mut audit.round_errors {
             *round.entry((self.now.get(), proc.clone(), error.to_owned(), callers.clone()))
@@ -244,7 +244,7 @@ impl Vm<'_> {
 
     pub(crate) fn audit_master_sleep(&self, pc: usize, duration: f32, wake: u64) {
         let Some(audit) = &self.boot_audit else { return };
-        if self.proc_paths.get(self.cur_proc.get()).is_some_and(|proc| proc == "/datum/controller/master/proc/Loop") {
+        if self.proc_paths.get(self.exec.cur_proc.get()).is_some_and(|proc| proc == "/datum/controller/master/proc/Loop") {
             audit.borrow_mut().master_sleeps.push((self.now.get(), wake, pc, duration, self.world.tick_lag.get()));
         }
     }
@@ -290,7 +290,7 @@ impl Vm<'_> {
             "tick": self.now.get(), "lookup_key":key.map(describe),
             "registry":global("chemical_reagents_list"), "reactions":global("chemical_reactions_list"),
             "initializers":audit.initializers,
-            "call_chain":self.call_stack.borrow().iter().filter_map(|i| self.proc_paths.get(*i)).collect::<Vec<_>>()
+            "call_chain":self.exec.call_stack.borrow().iter().filter_map(|i| self.proc_paths.get(*i)).collect::<Vec<_>>()
         });
         eprintln!("AUDIT-REAGENT {snapshot}");
         audit.first_reagent_lookup = true;
@@ -384,12 +384,12 @@ impl<'a> Vm<'a> {
     pub(crate) fn world_tick(&self) {
         let _region_time = self.world.region_profile.as_ref().map(|p| p.envelope());
         let Some(proc) = self.world_proc("Tick") else { return };
-        let suspended = self.suspended.replace(false);
+        let suspended = self.exec.suspended.replace(false);
         if let Err(error) = self.call(proc, Vec::new(), 0, WORLD) {
             let frame = self.standalone_frame(WORLD, 0);
             self.report_frame_error(proc, &frame, &error);
         }
-        self.suspended.set(suspended);
+        self.exec.suspended.set(suspended);
     }
 
     pub(crate) fn suspend_frame(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, action: ResumeAction) {
@@ -398,7 +398,7 @@ impl<'a> Vm<'a> {
             pc,
             stack: stack.to_vec(),
             f: f.clone(),
-            proc: self.cur_proc.get(),
+            proc: self.exec.cur_proc.get(),
             action,
             hook: None,
             stat_cycle: None,
@@ -459,18 +459,18 @@ impl<'a> Vm<'a> {
                     ResumeAction::None | ResumeAction::Discard => {}
                 }
             }
-            let prev_proc = self.cur_proc.get();
-            self.cur_proc.set(c.proc);
-            self.call_stack.borrow_mut().push(c.proc);
-            self.trace.borrow_mut().push(super::errors::TraceFrame::of(c.proc, &c.f));
-            self.suspended.set(false);
+            let prev_proc = self.exec.cur_proc.get();
+            self.exec.cur_proc.set(c.proc);
+            self.exec.call_stack.borrow_mut().push(c.proc);
+            self.exec.trace.borrow_mut().push(super::errors::TraceFrame::of(c.proc, &c.f));
+            self.exec.suspended.set(false);
             // A background frame gets a fresh slice and deadline each time it resumes.
             if c.f.loop_slice.background {
                 c.f.loop_slice = c.f.loop_slice.resumed();
             }
             // Suspended outer frames' `try` blocks still cover this frame's callees.
             let outer_tries: usize = frames[k + 1..].iter().map(|o| o.f.tries.len()).sum();
-            let saved_tries = self.open_tries.replace(outer_tries);
+            let saved_tries = self.exec.open_tries.replace(outer_tries);
             let parents = crate::profiler::resume_parents(frames[k + 1..].iter().rev().map(|frame| frame.proc));
             let out = {
                 // Suspended callers leave `pending` while the chain resumes.
@@ -484,10 +484,10 @@ impl<'a> Vm<'a> {
                 self.exec_slice(&c.words, &mut c.f, 0, &mut c.stack, c.pc, true)
             };
             drop(parents);
-            self.open_tries.set(saved_tries);
-            self.call_stack.borrow_mut().pop();
-            self.trace.borrow_mut().pop();
-            self.cur_proc.set(prev_proc);
+            self.exec.open_tries.set(saved_tries);
+            self.exec.call_stack.borrow_mut().pop();
+            self.exec.trace.borrow_mut().pop();
+            self.exec.cur_proc.set(prev_proc);
             if self.debug.mi {
                 if let Some(pp) = self.proc_paths.get(c.proc) {
                     if pp.ends_with("/datum/controller/master/Initialize") {

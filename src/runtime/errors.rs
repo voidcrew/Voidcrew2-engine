@@ -33,7 +33,7 @@
 use super::state::*;
 use std::collections::HashMap;
 
-/// One active call, parallel to `Vm::call_stack`.
+/// One active call, parallel to `ExecCtx::call_stack`.
 #[derive(Clone)]
 pub(crate) struct TraceFrame {
     pub(crate) proc: usize,
@@ -90,7 +90,7 @@ impl<'a> Vm<'a> {
         f.dbg_file = id;
         if let Some(p) = &f.world.region_profile { p.line(f); }
         if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.file.set(id); }
-        if let Some(top) = self.trace.borrow_mut().last_mut() {
+        if let Some(top) = self.exec.trace.borrow_mut().last_mut() {
             top.file = id;
         }
     }
@@ -99,7 +99,7 @@ impl<'a> Vm<'a> {
         f.dbg_line = line;
         if let Some(p) = &f.world.region_profile { p.line(f); }
         if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.line.set(line); }
-        if let Some(top) = self.trace.borrow_mut().last_mut() {
+        if let Some(top) = self.exec.trace.borrow_mut().last_mut() {
             top.line = line;
         }
     }
@@ -107,20 +107,20 @@ impl<'a> Vm<'a> {
     /// Record where `error` started, unless an error already in flight has an origin
     /// (errors surface innermost frame first, so the first capture is the real site).
     pub(crate) fn capture_error_origin(&self, f: &Frame, error: &str) {
-        if self.error_origin.borrow().is_some() {
+        if self.exec.error_origin.borrow().is_some() {
             return;
         }
         let origin = self.build_origin(f, error);
-        *self.error_origin.borrow_mut() = Some(origin);
+        *self.exec.error_origin.borrow_mut() = Some(origin);
     }
 
     pub(crate) fn take_error_origin(&self, f: &Frame, error: &str) -> ErrorOrigin {
-        self.error_origin.borrow_mut().take().unwrap_or_else(|| self.build_origin(f, error))
+        self.exec.error_origin.borrow_mut().take().unwrap_or_else(|| self.build_origin(f, error))
     }
 
     fn build_origin(&self, f: &Frame, error: &str) -> ErrorOrigin {
         let message = error.strip_prefix("CRASH: ").unwrap_or(error).to_owned();
-        let proc = self.cur_proc.get();
+        let proc = self.exec.cur_proc.get();
         let path = self.proc_paths.get(proc).cloned().unwrap_or_else(|| "<unknown>".into());
         let name = path.rsplit('/').next().unwrap_or("").to_owned();
         let file = (f.dbg_file != NO_FILE).then(|| self.string_of(f.dbg_file));
@@ -135,7 +135,7 @@ impl<'a> Vm<'a> {
             desc.push_str(&format!("  src.loc: {}\n", self.describe_val(f, loc)));
         }
         desc.push_str("  call stack:");
-        let trace = self.trace.borrow();
+        let trace = self.exec.trace.borrow();
         let mut chain = Vec::new();
         for t in trace.iter().rev() {
             let tpath = self.proc_paths.get(t.proc).map_or("<unknown>", String::as_str);

@@ -197,27 +197,16 @@ impl Registry {
 thread_local! {
     /// The VM and the net loop share one thread, like the filter owner table.
     static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
-    /// True while animate() writes its end state through the appearance-setter
-    /// path (two or more vars, or ANIMATION_RELATIVE). Only dir differs.
-    static APPEARANCE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// True for every var write made by an animate() call, not just the
-    /// appearance-setter path. Image writes use it to defer their `0x0035`
-    /// until the whole call has landed.
-    static ANIMATE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The animate() call whose vars are currently being written. Zero outside
-    /// animate(); image events carry it so the net layer can interleave their
-    /// modify frame with the call's 0x00f0.
-    static ANIMATE_CALL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether the current var write is animate()'s appearance-setter path.
 pub(crate) fn in_appearance_write() -> bool {
-    APPEARANCE_WRITE.with(|c| c.get())
+    super::exec_ctx::ExecCtx::try_current().is_some_and(|exec| exec.appearance_write.get())
 }
 
 /// Whether the current var write came from animate().
 pub(crate) fn in_animate_write() -> bool {
-    ANIMATE_WRITE.with(|c| c.get())
+    super::exec_ctx::ExecCtx::try_current().is_some_and(|exec| exec.animate_write.get())
 }
 
 /// Drop DD's global remembered `animate()` target.
@@ -582,11 +571,11 @@ impl Vm<'_> {
         let filter_step = target.write != target.owner;
         let from = self.fields_of(target.owner);
         let from_filters = filter_step.then(|| Rc::new(self.filter_snapshot(target.owner)));
-        ANIMATE_CALL.set(call_id);
-        ANIMATE_WRITE.set(true);
+        self.exec.animate_call.set(call_id);
+        self.exec.animate_write.set(true);
         let written = self.animate_write(f, target, &args, flags, depth);
-        ANIMATE_WRITE.set(false);
-        ANIMATE_CALL.set(0);
+        self.exec.animate_write.set(false);
+        self.exec.animate_call.set(0);
         written?;
         let to = self.fields_of(target.owner);
         let to_filters = filter_step.then(|| Rc::new(self.filter_snapshot(target.owner)));
@@ -737,7 +726,7 @@ impl Vm<'_> {
         let relative = flags & ANIMATION_RELATIVE != 0;
         // dd.exe's multi-var/RELATIVE path writes through the appearance setter,
         // which treats dir as a signed byte and clears dir-valid on zero.
-        APPEARANCE_WRITE.with(|c| c.set(relative || args.vars.len() >= 2));
+        self.exec.appearance_write.set(relative || args.vars.len() >= 2);
         let result = (|| -> Result<(), String> {
             if let Some(source) = args.source
                 && target.write == target.owner
@@ -761,7 +750,7 @@ impl Vm<'_> {
             }
             Ok(())
         })();
-        APPEARANCE_WRITE.with(|c| c.set(false));
+        self.exec.appearance_write.set(false);
         result
     }
 

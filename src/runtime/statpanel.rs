@@ -631,7 +631,7 @@ impl<'a> Vm<'a> {
             return;
         };
         let _ = self.call_as(proc, Vec::new(), 0, src, usr);
-        if self.suspended.get() {
+        if self.exec.suspended.get() {
             // Stat slept: its chain carries the client, and the cycle ends when
             // that chain returns.
             self.tag_stat_chain(client);

@@ -140,9 +140,9 @@ impl<'a> Vm<'a> {
         let Some(proc) = self.class_method(class as usize, &format!("operator{symbol}")) else {
             return Ok(None);
         };
-        let suspended = self.suspended.replace(false);
+        let suspended = self.exec.suspended.replace(false);
         let result = self.call_frame(proc, args, depth + 1, a, f);
-        self.suspended.set(suspended);
+        self.exec.suspended.set(suspended);
         result.map(Some)
     }
 

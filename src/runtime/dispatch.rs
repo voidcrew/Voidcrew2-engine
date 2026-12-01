@@ -238,7 +238,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn invoke(&self, mut var: Var, argv: Vec<Val>, f: &Frame, depth: usize, arglist: Option<Val>, receiver: Option<Val>) -> Result<Val, String> {
         let _caller = super::refcount::ActiveFrame::enter(f);
         if self.debug.mi {
-            if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
+            if let Some(pp) = self.proc_paths.get(self.exec.cur_proc.get()) {
                 if pp.ends_with("/proc/init_subsystem") {
                     let a0 = f.argument(0);
                     let cls = if a0.tag == 0x29 {
@@ -268,7 +268,7 @@ impl<'a> Vm<'a> {
             receiver
         } else if let Var::StaticProc(id) = &var {
             let owner = self.proc_class.get(*id as usize).copied();
-            let caller = self.proc_class.get(self.cur_proc.get()).copied();
+            let caller = self.proc_class.get(self.exec.cur_proc.get()).copied();
             if owner != caller && f.cache.get().tag == 0x29 {
                 f.cache.get()
             } else {
@@ -330,7 +330,7 @@ impl<'a> Vm<'a> {
                 }
                 let args = match arglist { Some(list) => self.bind_arglist(resolved, list, f)?, None => argv.clone() };
                 r = self.call_frame(resolved, args, depth + 1, target, f)?;
-                if self.suspended.get() {
+                if self.exec.suspended.get() {
                     return Ok(Val::null());
                 }
                 dispatched = true;
@@ -361,7 +361,7 @@ impl<'a> Vm<'a> {
                     if let Some(i) = self.proc_index.get(&cname) {
                         let args = match arglist { Some(list) => self.bind_arglist(*i, list, f)?, None => argv.clone() };
                         r = self.call_frame(*i, args, depth + 1, target, f)?;
-                        if self.suspended.get() {
+                        if self.exec.suspended.get() {
                             return Ok(Val::null());
                         }
                         dispatched = true;
@@ -390,7 +390,7 @@ impl<'a> Vm<'a> {
                 if let Some(i) = found.filter(|_| !dispatched) {
                     let args = match arglist { Some(list) => self.bind_arglist(i, list, f)?, None => argv.clone() };
                     r = self.call_frame(i, args, depth + 1, target, f)?;
-                    if self.suspended.get() {
+                    if self.exec.suspended.get() {
                         return Ok(Val::null());
                     }
                     dispatched = true;
@@ -520,7 +520,7 @@ impl<'a> Vm<'a> {
         // A Byondapi proc call (runtime/byondapi.rs) is waitfor=0.
         let api_call = super::byondapi::take_nowait();
         let waitfor = wait_override.unwrap_or(!api_call && self.procs.get(idx).is_none_or(|proc| proc.waitfor));
-        self.suspended.set(false);
+        self.exec.suspended.set(false);
         self.proc_calls.set(self.proc_calls.get() + 1);
         if self.boot_progress.is_some() {
             if let Some(value) = self.diagnose_skip_ship(idx) {
@@ -534,8 +534,8 @@ impl<'a> Vm<'a> {
             self.audit_call(pp, src, &args);
             self.audit_subsystem_init(idx, src, &args, None);
         }
-        let prev_proc = self.cur_proc.get();
-        self.cur_proc.set(idx);
+        let prev_proc = self.exec.cur_proc.get();
+        self.exec.cur_proc.set(idx);
         let p = self.procs.get(idx).ok_or_else(|| format!("bad proc {idx}"))?;
         if let Some(path) = self.proc_paths.get(idx) {
             if path == "/world/proc/Genesis" || path == "/world/Genesis" {
@@ -601,8 +601,8 @@ impl<'a> Vm<'a> {
                 self.world.ticker.loop_budget,
             ),
         };
-        self.call_stack.borrow_mut().push(idx);
-        self.trace.borrow_mut().push(super::errors::TraceFrame::of(idx, &f));
+        self.exec.call_stack.borrow_mut().push(idx);
+        self.exec.trace.borrow_mut().push(super::errors::TraceFrame::of(idx, &f));
         if self.boot_progress.is_some() && self.proc_paths.get(idx).is_some_and(|path| {
             path == "/datum/controller/master/proc/init_subsystem"
         }) {
@@ -621,9 +621,9 @@ impl<'a> Vm<'a> {
             Ok(Outcome::Done(value)) => Some(*value),
             _ => None,
         };
-        self.call_stack.borrow_mut().pop();
-        self.trace.borrow_mut().pop();
-        self.cur_proc.set(prev_proc);
+        self.exec.call_stack.borrow_mut().pop();
+        self.exec.trace.borrow_mut().pop();
+        self.exec.cur_proc.set(prev_proc);
         // The frame is about to go away. A suspended copy, if any, is still a
         // native root, so these candidates are deferred until that copy ends.
         super::refcount::release_frame_roots(&f);
@@ -663,13 +663,13 @@ impl<'a> Vm<'a> {
             Ok(Outcome::Yielded) => {
                 // A non-waiting proc runs inline until its first yield. Its
                 // continuation is already queued, and its caller receives dot.
-                self.suspended.set(waitfor);
+                self.exec.suspended.set(waitfor);
                 Ok(if waitfor { Val::null() } else { f.dot })
             }
             // This proc's callee was that first return: it ends here with its `.`.
             Err(e) if super::byondapi::is_extra_return(&e) => Ok(f.dot),
             // A caller up the chain has an open `try`: unwind to it unreported.
-            Err(e) if self.open_tries.get() > 0 => Err(e),
+            Err(e) if self.exec.open_tries.get() > 0 => Err(e),
             Err(e) => {
                 self.report_frame_error(idx, &f, &e);
                 if self.serve || depth != 0 {

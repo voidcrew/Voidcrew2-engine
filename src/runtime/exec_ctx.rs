@@ -1,0 +1,201 @@
+//! State of one executing DM call chain, including native callbacks into that chain.
+use super::byondapi::Ctx;
+use super::errors::{ErrorOrigin, TraceFrame};
+use super::region_profile::RegionExec;
+use super::state::{Frame, Val, Vm};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+pub(crate) struct ExecCtx {
+    pub(super) cur_proc: Cell<usize>,
+    pub(super) call_stack: RefCell<Vec<usize>>,
+    /// A callee slept. Save the enclosing continuation and unwind.
+    pub(crate) suspended: Cell<bool>,
+    /// Open tries on the native stack and in the outer frames of a resumed chain.
+    pub(super) open_tries: Cell<usize>,
+    pub(super) pending_throw: Cell<Option<Val>>,
+    pub(super) in_error_handler: Cell<bool>,
+    /// The obstacle from Cross that the built-in Move will bump.
+    pub(super) move_obstacle: Cell<Option<Val>>,
+    pub(super) trace: RefCell<Vec<TraceFrame>>,
+    pub(super) error_origin: RefCell<Option<ErrorOrigin>>,
+    /// Savefile Index binding (object, key, frame address, operand-stack position).
+    pub(super) last_savefile_slot: RefCell<Option<(u32, String, usize, usize)>>,
+    /// Frame responsible for a reference-count zero transition.
+    pub(super) current_frame: Cell<usize>,
+    /// Caller roots registered by ActiveFrame guards, innermost last.
+    pub(super) active: RefCell<Vec<*const Frame>>,
+    pub(super) ctx: RefCell<Vec<Ctx>>,
+    /// Consume waitfor=0 on the next Byondapi proc call.
+    pub(super) nowait: Cell<bool>,
+    /// First return following a Byondapi await also ends the caller.
+    pub(super) extra_return: Cell<bool>,
+    pub(super) appearance_write: Cell<bool>,
+    pub(super) animate_write: Cell<bool>,
+    pub(super) animate_call: Cell<u64>,
+    /// Suspended ancestors for the sampling profiler.
+    pub(crate) parents: RefCell<Vec<usize>>,
+    pub(super) region: RegionExec,
+}
+
+thread_local! {
+    // Native entry points and frame-only helpers have no Vm argument. Select the
+    // same allocation as vm.exec for the duration of the VM's run on this thread.
+    static SELECTED: RefCell<Option<Rc<ExecCtx>>> = const { RefCell::new(None) };
+}
+
+impl ExecCtx {
+    pub(crate) fn new() -> Self {
+        Self {
+            cur_proc: Cell::new(usize::MAX),
+            call_stack: Default::default(),
+            suspended: Default::default(),
+            open_tries: Default::default(),
+            pending_throw: Default::default(),
+            in_error_handler: Default::default(),
+            move_obstacle: Default::default(),
+            trace: Default::default(),
+            error_origin: Default::default(),
+            last_savefile_slot: Default::default(),
+            current_frame: Default::default(),
+            active: Default::default(),
+            ctx: Default::default(),
+            nowait: Default::default(),
+            extra_return: Default::default(),
+            appearance_write: Default::default(),
+            animate_write: Default::default(),
+            animate_call: Default::default(),
+            parents: Default::default(),
+            region: Default::default(),
+        }
+    }
+
+    pub(crate) fn bind(self: &Rc<Self>) -> Binding {
+        Binding(SELECTED.replace(Some(Rc::clone(self))))
+    }
+
+    pub(crate) fn try_current() -> Option<Rc<Self>> {
+        SELECTED
+            .try_with(|slot| slot.borrow().clone())
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn current() -> Rc<Self> {
+        Self::try_current().expect("DM execution requires a bound ExecCtx")
+    }
+}
+
+#[must_use]
+pub(crate) struct Binding(Option<Rc<ExecCtx>>);
+
+// The host lifecycle code still reads vm.suspended when it parks a login.
+// Forward that access to the same cell used by the interpreter.
+impl std::ops::Deref for Vm<'_> {
+    type Target = ExecCtx;
+
+    fn deref(&self) -> &ExecCtx {
+        &self.exec
+    }
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        SELECTED.set(self.0.take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn callbacks_follow_nested_bindings_and_unwind() {
+        let first = Rc::new(ExecCtx::new());
+        let second = Rc::new(ExecCtx::new());
+        assert!(ExecCtx::try_current().is_none());
+        {
+            let _outer = first.bind();
+            first.nowait.set(true);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _inner = second.bind();
+                assert!(!ExecCtx::current().nowait.get());
+                ExecCtx::current().current_frame.set(17);
+                panic!("unwind the inner VM");
+            }));
+            assert!(result.is_err());
+            assert_eq!(second.current_frame.get(), 17);
+            assert_eq!(ExecCtx::current().current_frame.get(), 0);
+            assert!(ExecCtx::current().nowait.get());
+        }
+        assert!(ExecCtx::try_current().is_none());
+    }
+
+    #[test]
+    fn execution_storage_is_never_declared_on_vm_or_in_thread_locals() {
+        use fancy_regex::Regex;
+        let names = [
+            "cur_proc",
+            "call_stack",
+            "suspended",
+            "open_tries",
+            "pending_throw",
+            "in_error_handler",
+            "move_obstacle",
+            "trace",
+            "error_origin",
+            "last_savefile_slot",
+            "CURRENT_FRAME",
+            "ACTIVE",
+            "CTX",
+            "NOWAIT",
+            "EXTRA_RETURN",
+            "APPEARANCE_WRITE",
+            "ANIMATE_WRITE",
+            "ANIMATE_CALL",
+            "PARENTS",
+        ];
+        let blocks = Regex::new(
+            r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:struct\s+Vm\b[^{;]*|(?:std::)?thread_local!\s*)\{",
+        ).unwrap();
+        // Scan the body at declaration depth. A const initializer can itself have
+        // braces and a comment or string can contain arbitrary punctuation.
+        let token =
+            Regex::new(r#"(?s)//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|[{}]|([A-Za-z_]\w*)\s*:(?!:)"#)
+                .unwrap();
+        let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    for block in blocks.find_iter(&source) {
+                        let mut depth = 1;
+                        for item in token.captures_iter(&source[block.unwrap().end()..]) {
+                            let item = item.unwrap();
+                            match item.get(0).unwrap().as_str() {
+                                "{" => depth += 1,
+                                "}" if depth == 1 => break,
+                                "}" => depth -= 1,
+                                _ if depth == 1 => {
+                                    if let Some(name) = item.get(1) {
+                                        assert!(
+                                            !names.contains(&name.as_str()),
+                                            "{} declares {} outside ExecCtx",
+                                            path.display(),
+                                            name.as_str()
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
