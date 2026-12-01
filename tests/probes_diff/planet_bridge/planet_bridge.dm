@@ -5,7 +5,11 @@ var/global/job
 var/global/waited
 var/global/precheck
 
+/world
+    turf = null
+
 /area/original
+/area/partial
 /area/surface
 /area/cave
 /datum/biome/surface
@@ -108,6 +112,13 @@ var/global/precheck
     var/list/cave_view = cave.contents
     var/obj/marker/m = new(saved)
     saved.flags_1 = 700
+    var/turf/partial = locate(2,2,2)
+    try
+        RD("rd_planet_apply")(job,2,2,2,opts,0,1)
+        return "done:missing turf accepted"
+    catch(var/exception/hole)
+        if(!findtext(hole.name,"not a turf") || partial?.type != /turf/start || !istype(partial.loc,/area/partial))
+            return "done:partial row changed [hole.name]"
     try
         RD("rd_planet_apply")(job,1,4,2,opts,0,16)
         return "done:off map accepted"

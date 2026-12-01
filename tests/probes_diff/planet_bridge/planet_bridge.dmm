@@ -1,4 +1,6 @@
 "a" = (/turf/start,/area/original)
+"b" = (/turf/start,/area/partial)
+"c" = (/area/partial)
 
 (1,1,1) = {"
 aaaaaaaaaaaaaaaaaa
@@ -19,4 +21,25 @@ aaaaaaaaaaaaaaaaaa
 aaaaaaaaaaaaaaaaaa
 aaaaaaaaaaaaaaaaaa
 aaaaaaaaaaaaaaaaaa
+"}
+
+(1,1,2) = {"
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+cccccccccccccccccc
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
+bbbbbbbbbbbbbcbbbb
 "}

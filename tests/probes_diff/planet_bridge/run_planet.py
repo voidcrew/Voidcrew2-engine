@@ -23,14 +23,17 @@ def run(command, env):
 def check_installed_cells(grid):
     # Re-encode the actual installed turfs, in coordinate order, with WP-03's unit-fixture IDs.
     ids = {"a": 101, "b": 102, "c": 201, "d": 202}
-    assert [grid.count(k) for k in ids] == [6, 23, 106, 121]
+    counts = [grid.count(k) for k in ids]
+    if counts != [6, 23, 106, 121]:
+        raise RuntimeError(f"installed turf counts {counts}")
     caves = [int(tile in "cd") for tile in grid]
     data = (struct.pack("<HH", 16, 16) + b"".join(struct.pack("<I", ids[t]) for t in grid)
             + bytes(caves) + b"".join(struct.pack("<H", i) for i in caves))
     value = 0xcbf29ce484222325
     for byte in data:
         value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
-    assert value == 0x5cf57e5162041767, f"installed golden hash {value:016x}"
+    if value != 0x5cf57e5162041767:
+        raise RuntimeError(f"installed golden hash {value:016x}")
 
 
 def main():
