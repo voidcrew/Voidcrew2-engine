@@ -838,6 +838,7 @@ fn stats(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         .jobs
         .stats()
         .into_iter()
+        .chain(super::metrics::snapshot())
         .map(|(k, v)| (k, bridge::make_num(v)))
         .collect();
     Ok(BridgeOut::Value(bridge::make_assoc(cx, &pairs)))
