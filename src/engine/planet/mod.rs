@@ -1,22 +1,14 @@
 //! Stage-one terrain generation in planet-local coordinates.
 
+mod apply;
+pub(crate) mod bridge;
 mod caves;
 pub(crate) mod r#gen;
 mod noise;
 pub(crate) mod spec;
 
-// WP-02 integration: replace this local declaration with `use super::jobs::GenCx;`.
-pub(crate) trait GenCx: Sync {
-    fn cancelled(&self) -> bool;
-    fn set_progress(&self, percent: u8);
-    fn seed(&self) -> u64;
-    fn par_for(
-        &self,
-        len: usize,
-        chunk: usize,
-        body: &(dyn Fn(usize, std::ops::Range<usize>) + Sync),
-    );
-}
+use super::jobs::GenCx;
+pub(crate) use bridge::Registry;
 
 fn check_cancelled(cx: &dyn GenCx) -> Result<(), String> {
     if cx.cancelled() {
