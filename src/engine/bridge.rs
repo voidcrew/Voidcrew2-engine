@@ -111,14 +111,14 @@ impl Bridge {
 
 // Capture the failing handler's stack before unwinding removes it. Preserve the
 // process's original panic diagnostics on every other thread and outside bridge calls.
-thread_local! { static ACTIVE: Cell<Option<&'static str>> = const { Cell::new(None) }; }
+thread_local! { static PANIC_FUNCTION: Cell<Option<&'static str>> = const { Cell::new(None) }; }
 
 fn install_panic_hook() {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if let Some(name) = ACTIVE.get() {
+            if let Some(name) = PANIC_FUNCTION.get() {
                 eprintln!("rustdream: {name}: {info}\n{}", Backtrace::force_capture());
             } else {
                 previous(info);
@@ -145,12 +145,12 @@ pub(crate) fn try_call(
         ));
     }
     install_panic_hook();
-    let previous = ACTIVE.replace(Some("<function>"));
+    let previous = PANIC_FUNCTION.replace(Some("<function>"));
     let result = catch_unwind(AssertUnwindSafe(|| {
         let entry = bridge
             .resolve(function.data, |id| vm.string_of(id))
             .map_err(|name| format!("rustdream: {name}: unknown function"))?;
-        ACTIVE.set(Some(entry.name));
+        PANIC_FUNCTION.set(Some(entry.name));
         let (min, max) = (usize::from(entry.min_args), usize::from(entry.max_args));
         if !(min..=max).contains(&args.len()) {
             let expected = if min == max {
@@ -176,7 +176,7 @@ pub(crate) fn try_call(
             Err(reason) => Err(format!("rustdream: {}: {reason}", cx.func)),
         }
     }));
-    let name = ACTIVE.replace(previous).unwrap_or("<function>");
+    let name = PANIC_FUNCTION.replace(previous).unwrap_or("<function>");
     Some(result.unwrap_or_else(|_| Err(format!("rustdream: {name}: internal error"))))
 }
 
