@@ -78,8 +78,8 @@ impl Vm<'_> {
             let (icons, decoded, resources) = self.icon_store.retained_bytes();
             json!({
                 "tick": self.now.get(), "world_time": self.world.time.get(), "pc": pc,
-                "proc": self.proc_paths.get(self.cur_proc.get()),
-                "chain": self.call_stack.borrow().iter().rev().take(12).rev()
+                "proc": self.proc_paths.get(self.exec.cur_proc.get()),
+                "chain": self.exec.call_stack.borrow().iter().rev().take(12).rev()
                     .filter_map(|&id| self.proc_paths.get(id)).collect::<Vec<_>>(),
                 "proc_calls": self.proc_calls.get(),
                 "grid": {"maxx": maxx, "maxy": maxy, "maxz": maxz,

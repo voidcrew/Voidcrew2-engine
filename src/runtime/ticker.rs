@@ -142,7 +142,7 @@ impl<'a> Vm<'a> {
                 pc: resume_pc,
                 stack: stack.to_vec(),
                 f: f.clone(),
-                proc: self.cur_proc.get(),
+                proc: self.exec.cur_proc.get(),
                 action: ResumeAction::None,
                 hook: None,
                 stat_cycle: None,

@@ -134,13 +134,13 @@ impl<'a> Vm<'a> {
     }
 
     fn set_move_obstacle(&self, value: Option<Val>) {
-        if let Some(old) = self.move_obstacle.replace(value) {
+        if let Some(old) = self.exec.move_obstacle.replace(value) {
             super::refcount::candidate(old);
         }
     }
 
     fn take_move_obstacle(&self) -> Option<Val> {
-        let value = self.move_obstacle.take();
+        let value = self.exec.move_obstacle.take();
         if let Some(value) = value {
             super::refcount::candidate(value);
         }

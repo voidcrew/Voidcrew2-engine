@@ -82,14 +82,14 @@ impl Vm<'_> {
             return;
         }
         let Some(proc) = self.world_proc("Del") else { return };
-        let suspended = self.suspended.replace(false);
+        let suspended = self.exec.suspended.replace(false);
         if let Err(error) = self.call_as(proc, Vec::new(), 0, WORLD, Val::null()) {
             eprintln!("world/Del error: {error}");
         }
-        if self.suspended.get() {
+        if self.exec.suspended.get() {
             eprintln!("[rustyond] world/Del slept; the shutdown does not wait for it (dd.exe waits up to 30 s)");
         }
-        self.suspended.set(suspended);
+        self.exec.suspended.set(suspended);
     }
 
     /// The network serve loop takes over shutting down (`shutdown_pending`).

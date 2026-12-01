@@ -40,6 +40,7 @@
 //!   proc's caller ends at once with its own `.`. rustyond does the same
 //!   ([`EXTRA_RETURN_MARK`]).
 
+use super::exec_ctx::ExecCtx;
 use super::state::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -100,7 +101,7 @@ enum ApiError {
 
 /// The VM servicing Byondapi calls on its thread, innermost last.
 #[derive(Clone)]
-struct Ctx {
+pub(super) struct Ctx {
     vm: *const Vm<'static>,
     frame: *const Frame,
     /// The proc that ran call_ext(), when this context is a call_ext().
@@ -121,17 +122,12 @@ struct AwaitSlot {
 }
 
 thread_local! {
-    static CTX: RefCell<Vec<Ctx>> = const { RefCell::new(Vec::new()) };
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
-    /// The next proc call is waitfor=0 (consumed by `call_as`).
-    static NOWAIT: Cell<bool> = const { Cell::new(false) };
     static AWAITS: RefCell<HashMap<u32, AwaitSlot>> = RefCell::new(HashMap::new());
     static NEXT_AWAIT: Cell<u32> = const { Cell::new(1) };
     /// Byondapi references, keyed by (tag, data) of the rustyond value.
     static PERSISTENT: RefCell<HashMap<(u8, u32), u32>> = RefCell::new(HashMap::new());
     static TEMPORARY: RefCell<HashMap<(u8, u32), u32>> = RefCell::new(HashMap::new());
-    /// An await just resumed and no proc has returned since (see [`EXTRA_RETURN_MARK`]).
-    static EXTRA_RETURN: Cell<bool> = const { Cell::new(false) };
     /// The VM that last ran a Byondapi call on this thread, for calls made outside one.
     static VM: Cell<*const Vm<'static>> = const { Cell::new(std::ptr::null()) };
 }
@@ -145,7 +141,7 @@ pub(crate) const EXTRA_RETURN_MARK: &str = "\u{0}byondapi: extra return after aw
 
 /// Consumed by a proc return: whether it also ends the caller.
 pub(crate) fn take_extra_return() -> bool {
-    EXTRA_RETURN.with(|e| e.replace(false))
+    ExecCtx::current().extra_return.replace(false)
 }
 
 pub(crate) fn is_extra_return(e: &str) -> bool {
@@ -175,15 +171,15 @@ fn queue(job: Job) {
 /// `Byond_Refcount` but deliberately excluded from the VM's own `refcount()`;
 /// `native_root_holds` uses them to keep a candidate from being collapsed.
 pub(crate) fn for_each_native_value(mut visit: impl FnMut(Val)) {
-    let _ = CTX.try_with(|contexts| {
-        if let Ok(contexts) = contexts.try_borrow() {
+    if let Some(exec) = ExecCtx::try_current() {
+        if let Ok(contexts) = exec.ctx.try_borrow() {
             for cx in contexts.iter() {
                 for &value in &cx.args {
                     visit(value);
                 }
             }
         }
-    });
+    }
     let _ = AWAITS.try_with(|awaits| {
         if let Ok(awaits) = awaits.try_borrow() {
             for slot in awaits.values() {
@@ -258,7 +254,7 @@ pub(crate) fn wait_for_await_progress(limit: std::time::Duration) {
 
 /// Consumed by `call_as`: whether this proc call is a Byondapi (waitfor=0) call.
 pub(crate) fn take_nowait() -> bool {
-    NOWAIT.with(|n| n.replace(false))
+    ExecCtx::current().nowait.replace(false)
 }
 
 /// `byond:` or `byond,await:` (each optionally with `@`, stdcall on 32-bit BYOND).
@@ -297,15 +293,15 @@ fn on_vm_thread() -> bool {
 
 /// A copy of the innermost context, if the VM is servicing calls on this thread.
 fn current() -> Option<Ctx> {
-    CTX.with(|c| c.borrow().last().cloned())
+    ExecCtx::try_current()?.ctx.borrow().last().cloned()
 }
 
 fn with_top(f: impl FnOnce(&mut Ctx)) {
-    CTX.with(|c| {
-        if let Some(top) = c.borrow_mut().last_mut() {
-            f(top);
-        }
-    });
+    if let Some(exec) = ExecCtx::try_current()
+        && let Some(top) = exec.ctx.borrow_mut().last_mut()
+    {
+        f(top);
+    }
 }
 
 /// Run `op` on the VM thread: right here when this is it, otherwise queued for the
@@ -324,7 +320,7 @@ fn api<R: Send + 'static>(op: impl FnOnce(&Vm, &Ctx) -> Result<R, ApiError> + Se
             // SAFETY: VM is set by the VM itself and lives for the whole run.
             let vm = unsafe { &*vm };
             let frame = vm.standalone_frame(Val::null(), 0);
-            CTX.with(|c| c.borrow_mut().push(Ctx {
+            vm.exec.ctx.borrow_mut().push(Ctx {
                 vm: vm as *const Vm<'static>,
                 frame: &frame as *const Frame,
                 caller_proc: None,
@@ -333,10 +329,10 @@ fn api<R: Send + 'static>(op: impl FnOnce(&Vm, &Ctx) -> Result<R, ApiError> + Se
                 persistent: true,
                 args: Vec::new(),
                 abort: None,
-            }));
+            });
             let out = api(op);
-            CTX.with(|c| c.borrow_mut().pop());
-            vm.suspended.set(false);
+            vm.exec.ctx.borrow_mut().pop();
+            vm.exec.suspended.set(false);
             return out;
         };
         if let Some(msg) = &cx.abort {
@@ -441,7 +437,7 @@ impl<'a> Vm<'a> {
         let mut f = self.standalone(cx);
         let mut stack: Vec<Val> = stack.into_iter().map(|v| self.live(v)).collect();
         let out = self.exec(words, &mut f, cx.depth + 1, &mut stack, 0);
-        let slept = self.suspended.replace(false);
+        let slept = self.exec.suspended.replace(false);
         match out? {
             Outcome::Done(v) => Ok(v),
             Outcome::Yielded => {
@@ -569,8 +565,8 @@ impl<'a> Vm<'a> {
     /// there; a failing call itself (unknown proc) is reported in the calling proc
     /// unless a `try` is open there, and gives null.
     fn api_call_result(&self, cx: &Ctx, out: Result<Val, String>) -> Val {
-        NOWAIT.with(|n| n.set(false));
-        self.suspended.set(false);
+        self.exec.nowait.set(false);
+        self.exec.suspended.set(false);
         match out {
             Ok(v) => {
                 self.note_ref(cx, v);
@@ -591,7 +587,7 @@ impl<'a> Vm<'a> {
         let args = args.into_iter().map(|v| self.live(v)).collect();
         let f = self.standalone(cx);
         let id = self.alloc_string(name.to_owned());
-        NOWAIT.with(|n| n.set(true));
+        self.exec.nowait.set(true);
         let out = self.invoke(Var::DynamicProc(id), args, &f, cx.depth + 1, None, Some(src));
         self.api_call_result(cx, out)
     }
@@ -601,7 +597,7 @@ impl<'a> Vm<'a> {
         let Some(&idx) = self.proc_index.get(&format!("/proc/{name}")) else { return Val::null() };
         // SAFETY: a context's frame outlives the context.
         let usr = unsafe { &*cx.frame }.usr;
-        NOWAIT.with(|n| n.set(true));
+        self.exec.nowait.set(true);
         let out = self.call_as(idx, args, cx.depth + 1, Val::null(), usr);
         self.api_call_result(cx, out)
     }
@@ -726,9 +722,8 @@ impl<'a> Vm<'a> {
         let held = |t: &'static std::thread::LocalKey<RefCell<HashMap<(u8, u32), u32>>>| {
             t.with(|t| t.borrow().get(&key(v)).copied().unwrap_or(0))
         };
-        let args = CTX.with(|c| {
-            c.borrow().iter().map(|cx| cx.args.iter().filter(|a| **a == v).count() as u32).sum::<u32>()
-        });
+        let args = self.exec.ctx.borrow().iter()
+            .map(|cx| cx.args.iter().filter(|a| **a == v).count() as u32).sum::<u32>();
         self.refcount(f, &[], Val::null(), v) + args + held(&PERSISTENT) + held(&TEMPORARY)
     }
 
@@ -770,14 +765,14 @@ impl<'a> Vm<'a> {
             // SAFETY: only the lifetime is erased; contexts never outlive this call.
             vm: (self as *const Vm<'a>).cast::<Vm<'static>>(),
             frame: f as *const Frame,
-            caller_proc: Some(self.cur_proc.get()),
+            caller_proc: Some(self.exec.cur_proc.get()),
             depth,
-            in_try: self.open_tries.get() > 0,
+            in_try: self.exec.open_tries.get() > 0,
             persistent: false,
             args,
             abort: None,
         };
-        CTX.with(|c| c.borrow_mut().push(cx));
+        self.exec.ctx.borrow_mut().push(cx);
         let ptr = if argv.is_empty() { std::ptr::null() } else { argv.as_ptr() };
         let result = if wait {
             let id = NEXT_AWAIT.with(|n| {
@@ -799,11 +794,11 @@ impl<'a> Vm<'a> {
             let out = unsafe { func(argv.len() as u32, ptr) };
             ApiCall::Value(from_c(out))
         };
-        let cx = CTX.with(|c| c.borrow_mut().pop()).expect("context pushed above");
+        let cx = self.exec.ctx.borrow_mut().pop().expect("context pushed above");
         for &value in &cx.args {
             crate::runtime::refcount::candidate(value);
         }
-        self.suspended.set(false);
+        self.exec.suspended.set(false);
         if let Some(msg) = cx.abort {
             if let ApiCall::Await(id) = result
                 && let Some(slot) = AWAITS.with(|a| a.borrow_mut().remove(&id))
@@ -832,7 +827,7 @@ impl<'a> Vm<'a> {
                 pc,
                 stack: saved,
                 f: f.clone(),
-                proc: self.cur_proc.get(),
+                proc: self.exec.cur_proc.get(),
                 action: ResumeAction::None,
                 hook: None,
                 stat_cycle: None,
@@ -856,25 +851,23 @@ impl<'a> Vm<'a> {
             }
             let frame = self.standalone_frame(Val::null(), 0);
             for job in jobs {
-                CTX.with(|c| {
-                    c.borrow_mut().push(Ctx {
-                        vm: (self as *const Vm<'a>).cast::<Vm<'static>>(),
-                        frame: &frame as *const Frame,
-                        caller_proc: None,
-                        depth: 0,
-                        in_try: false,
-                        persistent: true,
-                        args: Vec::new(),
-                        abort: None,
-                    })
+                self.exec.ctx.borrow_mut().push(Ctx {
+                    vm: (self as *const Vm<'a>).cast::<Vm<'static>>(),
+                    frame: &frame as *const Frame,
+                    caller_proc: None,
+                    depth: 0,
+                    in_try: false,
+                    persistent: true,
+                    args: Vec::new(),
+                    abort: None,
                 });
                 job(self);
-                if let Some(cx) = CTX.with(|c| c.borrow_mut().pop()) {
+                if let Some(cx) = self.exec.ctx.borrow_mut().pop() {
                     for &value in &cx.args {
                         crate::runtime::refcount::candidate(value);
                     }
                 }
-                self.suspended.set(false);
+                self.exec.suspended.set(false);
             }
         }
         let ready: Vec<(u32, Val)> = AWAITS.with(|a| {
@@ -901,9 +894,9 @@ impl<'a> Vm<'a> {
             // in it also ends that proc's caller (EXTRA_RETURN_MARK). What dd.exe does
             // when the chain sleeps again before any return is not measured; rustyond
             // drops the extra return there and says so.
-            EXTRA_RETURN.with(|e| e.set(true));
+            self.exec.extra_return.set(true);
             self.resume_chain(frames);
-            if EXTRA_RETURN.with(|e| e.replace(false)) {
+            if self.exec.extra_return.replace(false) {
                 let f = self.standalone_frame(Val::null(), 0);
                 self.diagnose(
                     &f,
@@ -1069,9 +1062,10 @@ unsafe extern "C" fn byond_thread_sync(cb: Option<Callback>, data: *mut c_void, 
         // On the VM thread already: run now; its references are persistent.
         let mut cx = current().expect("checked");
         cx.persistent = true;
-        CTX.with(|c| c.borrow_mut().push(cx));
+        let exec = ExecCtx::current();
+        exec.ctx.borrow_mut().push(cx);
         let out = unsafe { cb(data) };
-        let inner = CTX.with(|c| c.borrow_mut().pop());
+        let inner = exec.ctx.borrow_mut().pop();
         if let Some(msg) = inner.and_then(|i| i.abort) {
             with_top(|top| top.abort = Some(msg));
         }

@@ -202,11 +202,11 @@ fn construct_mapped_atoms(vm: &Vm<'_>, instances: &[(u32, u32, u32)], areas: &[(
         let Some(new) = vm.find_new_proc(class_id) else { continue };
         let atom = Val::object(id);
         let args = if with_loc { vec![vm.field_by_name(atom, "loc").unwrap_or(Val::null())] } else { Vec::new() };
-        let suspended = vm.suspended.replace(false);
+        let suspended = vm.exec.suspended.replace(false);
         if let Err(error) = vm.call(new, args, 0, atom) {
             eprintln!("BOOT mapped atom New error: {error}");
         }
-        vm.suspended.set(suspended);
+        vm.exec.suspended.set(suspended);
     }
 }
 
@@ -4020,21 +4020,13 @@ fn run() {
             string_cache: RefCell::new(HashMap::new()),
             class_index: RefCell::new(HashMap::new()),
             base_dir: base_dir.clone(),
-            cur_proc: Cell::new(usize::MAX),
-            call_stack: RefCell::new(Vec::new()),
+            exec: Rc::new(runtime::exec_ctx::ExecCtx::new()),
             debug: DebugFlags::from_env(),
             lenient: false,
             serve: false,
             gv_newop_seen: Cell::new(0),
-            suspended: Cell::new(false),
             sleep_seen: Cell::new(0),
             crash_seen: Cell::new(0),
-            open_tries: Cell::new(0),
-            pending_throw: Cell::new(None),
-            in_error_handler: Cell::new(false),
-            move_obstacle: Cell::new(None),
-            trace: RefCell::new(Vec::new()),
-            error_origin: RefCell::new(None),
             error_sites: RefCell::new(Default::default()),
             error_sites_enabled: args.iter().any(|a| a == "--error-sites"),
             appearances: RefCell::new(Default::default()),
@@ -4052,7 +4044,6 @@ fn run() {
             transform_id,
             savefiles: RefCell::new(SavefileStore::new(h.lhs)),
             class_saved_vars: class_saved_vars.clone(),
-            last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
             lifecycle: Default::default(),
             class_inits: class_inits.clone(),
@@ -4073,6 +4064,7 @@ fn run() {
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };
+        let _execution = vm.exec.bind();
         vm.rebuild_ref_counts();
         intern_world_text(&vm, &world_text_fields);
         vm.lenient = lenient;
@@ -4392,7 +4384,7 @@ fn run() {
                         // /client/New can set client.fps before its mob exists.
                         server.send_initial_timing(login.connection);
                         let started_client = start_client(&vm, &login);
-                        let new_slept = vm.suspended.replace(false);
+                        let new_slept = vm.exec.suspended.replace(false);
                         if let Some(client_id) = started_client {
                             // DD checks the mob once New returns, however long it sleeps.
                             if new_slept {
@@ -4737,21 +4729,13 @@ fn run() {
             string_cache: RefCell::new(HashMap::new()),
             class_index: RefCell::new(HashMap::new()),
             base_dir: base_dir.clone(),
-            cur_proc: Cell::new(usize::MAX),
-            call_stack: RefCell::new(Vec::new()),
+            exec: Rc::new(runtime::exec_ctx::ExecCtx::new()),
             debug: DebugFlags::from_env(),
             lenient: false,
             serve: false,
             gv_newop_seen: Cell::new(0),
-            suspended: Cell::new(false),
             sleep_seen: Cell::new(0),
             crash_seen: Cell::new(0),
-            open_tries: Cell::new(0),
-            pending_throw: Cell::new(None),
-            in_error_handler: Cell::new(false),
-            move_obstacle: Cell::new(None),
-            trace: RefCell::new(Vec::new()),
-            error_origin: RefCell::new(None),
             error_sites: RefCell::new(Default::default()),
             error_sites_enabled: args.iter().any(|a| a == "--error-sites"),
             appearances: RefCell::new(Default::default()),
@@ -4769,7 +4753,6 @@ fn run() {
             transform_id,
             savefiles: RefCell::new(SavefileStore::new(h.lhs)),
             class_saved_vars: class_saved_vars.clone(),
-            last_savefile_slot: RefCell::new(None),
             config_sets: RefCell::new(HashMap::new()),
             lifecycle: Default::default(),
             class_inits: class_inits.clone(),
@@ -4790,6 +4773,7 @@ fn run() {
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };
+        let _execution = vm.exec.bind();
         vm.rebuild_ref_counts();
         intern_world_text(&vm, &world_text_fields);
         if exec_idx == usize::MAX && !boot {

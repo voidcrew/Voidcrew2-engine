@@ -1,5 +1,6 @@
 //! Single-thread observation of scheduler candidates. All handles in this module
 //! are numeric labels: they never root a DM object or call back into the VM.
+use super::exec_ctx::ExecCtx;
 use super::state::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -78,18 +79,22 @@ struct Unit {
     faults: [Option<Fault>; 4],
 }
 
+#[derive(Default)]
+pub(super) struct RegionExec {
+    units: RefCell<Vec<Unit>>,
+    pos: Cell<Position>,
+    // Native drain / world.Tick envelopes. Nested exec slices belong to these.
+    envelope: Cell<Option<Instant>>,
+}
+
 pub(crate) struct RegionProfile {
     enabled: Cell<bool>,
     kinds: Vec<Kind>,
     rects: RefCell<Vec<[i32; 6]>>,
-    units: RefCell<Vec<Unit>>,
-    pos: Cell<Position>,
     owners: RefCell<HashMap<u32, Owner>>,
     sites: RefCell<HashMap<Fault, usize>>,
     out: RefCell<BufWriter<File>>,
     tick: Cell<(u64, f64)>,
-    // Native drain / world.Tick envelopes. Nested exec slices belong to these.
-    envelope: Cell<Option<Instant>>,
     busy: Cell<Duration>,
 }
 
@@ -118,13 +123,10 @@ impl RegionProfile {
             enabled: Cell::new(begin.is_none()),
             kinds,
             rects: Default::default(),
-            units: Default::default(),
-            pos: Default::default(),
             owners: Default::default(),
             sites: Default::default(),
             out: RefCell::new(out),
             tick: Default::default(),
-            envelope: Default::default(),
             busy: Default::default(),
         }))
     }
@@ -159,14 +161,15 @@ impl RegionProfile {
     }
 
     fn charge(&self, owner: Owner, write: bool, op: &'static str) {
-        let mut units = self.units.borrow_mut();
+        let exec = ExecCtx::current();
+        let mut units = exec.region.units.borrow_mut();
         let Some(unit) = units.last_mut() else { return };
         let global = owner.region.z == 0;
         if global && !write {
             return;
         }
         let fault = Fault {
-            pos: self.pos.get(),
+            pos: exec.region.pos.get(),
             owner: owner.class,
             var: owner.var,
             op,
@@ -306,7 +309,7 @@ impl RegionProfile {
     }
 
     pub(crate) fn line(&self, f: &Frame) {
-        self.pos.set(Position {
+        ExecCtx::current().region.pos.set(Position {
             proc: f.proc_index,
             file: f.dbg_file,
             line: f.dbg_line,
@@ -314,7 +317,7 @@ impl RegionProfile {
     }
 
     fn start_unit(&self, vm: &Vm, f: &Frame, proc: usize, kind: Kind) -> bool {
-        let mut units = self.units.borrow_mut();
+        let mut units = vm.exec.region.units.borrow_mut();
         let parent = units.last();
         let split = match kind {
             Kind::Fire => parent.is_none_or(|p| p.kind != Kind::Fire || p.src != f.src),
@@ -394,7 +397,7 @@ impl RegionProfile {
         if kind == Kind::Begin && !self.enabled.replace(true) {
             self.busy.set(Duration::ZERO);
             // Measurement starts midway through a drain.
-            self.envelope.set(Some(Instant::now()));
+            vm.exec.region.envelope.set(Some(Instant::now()));
             writeln!(
                 self.out.borrow_mut(),
                 "M\tbegin\t{}\t{}",
@@ -413,11 +416,11 @@ impl RegionProfile {
         if !self.enabled.get() {
             return None;
         }
-        let own_envelope = self.envelope.get().is_none();
+        let own_envelope = vm.exec.region.envelope.get().is_none();
         if own_envelope {
-            self.envelope.set(Some(Instant::now()));
+            vm.exec.region.envelope.set(Some(Instant::now()));
         }
-        let prev = self.pos.get();
+        let prev = vm.exec.region.pos.get();
         self.line(f);
         let unit = self.start_unit(vm, f, proc, kind);
         Some(Scope {
@@ -463,7 +466,7 @@ impl RegionProfile {
     }
 
     fn finish(&self, vm: &Vm) {
-        let mut units = self.units.borrow_mut();
+        let mut units = vm.exec.region.units.borrow_mut();
         let mut unit = units.pop().unwrap();
         if self.enabled.get() {
             unit.time += unit.since.elapsed();
@@ -494,9 +497,10 @@ impl RegionProfile {
     }
 
     pub(crate) fn envelope(&self) -> Envelope<'_> {
-        let outer = self.envelope.get().is_none();
+        let exec = ExecCtx::current();
+        let outer = exec.region.envelope.get().is_none();
         if outer && self.enabled.get() {
-            self.envelope.set(Some(Instant::now()));
+            exec.region.envelope.set(Some(Instant::now()));
         }
         Envelope {
             profile: self,
@@ -505,7 +509,7 @@ impl RegionProfile {
     }
 
     fn end_envelope(&self) {
-        if let Some(start) = self.envelope.take() {
+        if let Some(start) = ExecCtx::current().region.envelope.take() {
             self.busy.set(self.busy.get() + start.elapsed());
         }
     }
@@ -541,7 +545,7 @@ impl Drop for Scope<'_, '_> {
         if self.own_envelope {
             self.profile.end_envelope();
         }
-        self.profile.pos.set(self.prev);
+        self.vm.exec.region.pos.set(self.prev);
     }
 }
 

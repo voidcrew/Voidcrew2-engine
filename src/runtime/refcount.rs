@@ -20,8 +20,9 @@
 //! The old reachability scanner remains behind `RUSTYOND_REFCOUNT_AUDIT` as a
 //! debug oracle; it is not used for normal queries.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
+use super::exec_ctx::ExecCtx;
 use super::state::*;
 
 static GUARD_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -298,42 +299,35 @@ impl RefCounts {
 thread_local! {
     /// The VM currently executing on this thread. Every world is single-threaded.
     static ACTIVE_COUNTS: RefCell<Option<*const RefCell<RefCounts>>> = const { RefCell::new(None) };
-    /// The frame whose code produced a zero transition. A proc exit may only
-    /// reclaim candidates owned by its own frame; values still on a caller's
-    /// operand stack are deferred until that caller returns.
-    static CURRENT_FRAME: Cell<usize> = const { Cell::new(0) };
 }
 
 fn current_frame() -> usize {
-    CURRENT_FRAME.with(|frame| frame.get())
+    ExecCtx::try_current().map_or(0, |exec| exec.current_frame.get())
 }
 
 /// Whether `frame` is still on the call stack as a caller. Candidates owned by
 /// such a frame stay queued: its operand stack is invisible to a nested safe
 /// point and may still hold the value.
 fn frame_is_active(frame: usize) -> bool {
-    ACTIVE.with(|active| {
-        active
-            .borrow()
-            .iter()
-            .any(|&ptr| ptr as usize == frame)
-    })
+    ExecCtx::current().active.borrow().iter().any(|&ptr| ptr as usize == frame)
 }
 
 pub(crate) struct CurrentFrame {
+    exec: std::rc::Rc<ExecCtx>,
     previous: usize,
 }
 
 impl CurrentFrame {
     pub(crate) fn enter(f: &Frame) -> Self {
-        let previous = CURRENT_FRAME.with(|frame| frame.replace(f as *const Frame as usize));
-        CurrentFrame { previous }
+        let exec = ExecCtx::current();
+        let previous = exec.current_frame.replace(f as *const Frame as usize);
+        CurrentFrame { exec, previous }
     }
 }
 
 impl Drop for CurrentFrame {
     fn drop(&mut self) {
-        CURRENT_FRAME.with(|frame| frame.set(self.previous));
+        self.exec.current_frame.set(self.previous);
     }
 }
 
@@ -468,60 +462,52 @@ impl Vm<'_> {
     }
 }
 
-
-thread_local! {
-    /// Caller frames of the calls in progress, innermost last.
-    static ACTIVE: RefCell<Vec<*const Frame>> = const { RefCell::new(Vec::new()) };
-}
-
 pub(crate) fn with_frames<T>(visit: impl FnOnce(&[&Frame]) -> T) -> T {
-    ACTIVE.with(|active| {
-        let active = active.borrow();
-        // SAFETY: each pointer is registered by an ActiveFrame guard whose
-        // shared frame borrow outlives this call. No reference is retained here.
-        let mut frames: Vec<&Frame> = active.iter().map(|&frame| unsafe { &*frame }).collect();
-        // A resumed chain registers its current frame and the frames it is
-        // returning into; a caller may also register itself around a nested
-        // call. Visit each live frame once so `refcount()` does not double-count.
-        frames.sort_by_key(|frame| *frame as *const Frame as usize);
-        frames.dedup_by_key(|frame| *frame as *const Frame as usize);
-        visit(&frames)
-    })
+    let exec = ExecCtx::current();
+    let active = exec.active.borrow();
+    // SAFETY: each pointer is registered by an ActiveFrame guard whose
+    // shared frame borrow outlives this call. No reference is retained here.
+    let mut frames: Vec<&Frame> = active.iter().map(|&frame| unsafe { &*frame }).collect();
+    // A resumed chain registers its current frame and the frames it is
+    // returning into; a caller may also register itself around a nested
+    // call. Visit each live frame once so `refcount()` does not double-count.
+    frames.sort_by_key(|frame| *frame as *const Frame as usize);
+    frames.dedup_by_key(|frame| *frame as *const Frame as usize);
+    visit(&frames)
 }
 
 /// Logical call order, independent of the address-sorted GC root enumeration.
 pub(crate) fn with_call_frames<T>(visit: impl FnOnce(&[&Frame]) -> T) -> T {
-    ACTIVE.with(|active| {
-        let active = active.borrow();
-        let mut seen = std::collections::HashSet::new();
-        let frames: Vec<&Frame> = active.iter().copied()
-            .filter(|frame| seen.insert(*frame))
-            // SAFETY: ActiveFrame guards keep these shared frame borrows live.
-            .map(|frame| unsafe { &*frame })
-            .collect();
-        visit(&frames)
-    })
+    let exec = ExecCtx::current();
+    let active = exec.active.borrow();
+    let mut seen = std::collections::HashSet::new();
+    let frames: Vec<&Frame> = active.iter().copied()
+        .filter(|frame| seen.insert(*frame))
+        // SAFETY: ActiveFrame guards keep these shared frame borrows live.
+        .map(|frame| unsafe { &*frame })
+        .collect();
+    visit(&frames)
 }
 
 /// Registers a caller frame for the duration of a call made from it. The frame is
 /// borrowed shared for the guard's whole lifetime, so reading it from a nested
 /// `refcount()` is sound.
 pub(crate) struct ActiveFrame<'a> {
+    exec: std::rc::Rc<ExecCtx>,
     _frame: std::marker::PhantomData<&'a Frame>,
 }
 
 impl<'a> ActiveFrame<'a> {
     pub(crate) fn enter(frame: &'a Frame) -> Self {
-        ACTIVE.with(|a| a.borrow_mut().push(frame as *const Frame));
-        ActiveFrame { _frame: std::marker::PhantomData }
+        let exec = ExecCtx::current();
+        exec.active.borrow_mut().push(frame as *const Frame);
+        ActiveFrame { exec, _frame: std::marker::PhantomData }
     }
 }
 
 impl Drop for ActiveFrame<'_> {
     fn drop(&mut self) {
-        ACTIVE.with(|a| {
-            a.borrow_mut().pop();
-        });
+        self.exec.active.borrow_mut().pop();
     }
 }
 
@@ -836,8 +822,8 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        ACTIVE.with(|a| {
-            let mut frames: Vec<*const Frame> = a.borrow().clone();
+        {
+            let mut frames = self.exec.active.borrow().clone();
             frames.sort();
             frames.dedup();
             for frame in frames {
@@ -845,7 +831,7 @@ impl<'a> Vm<'a> {
                 // holds a shared borrow of the frame until it is popped.
                 for_each_frame_value(unsafe { &*frame }, &mut visit);
             }
-        });
+        }
         for task in self.pending.borrow().iter() {
             for cont in &task.frames {
                 for_each_frame_value(&cont.f, &mut visit);
@@ -1100,10 +1086,10 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        if let Some(value) = self.pending_throw.get() {
+        if let Some(value) = self.exec.pending_throw.get() {
             visit(value);
         }
-        if let Some(value) = self.move_obstacle.get() {
+        if let Some(value) = self.exec.move_obstacle.get() {
             visit(value);
         }
         self.regex_store.try_for_each_value(&mut visit);
@@ -1552,9 +1538,9 @@ impl<'a> Vm<'a> {
                 // the object's fields are dropped. `forget_object()` only clears
                 // side tables, so the proc has to be invoked explicitly here.
                 if let Some(proc) = self.class_method(class as usize, "Del") {
-                    let suspended = self.suspended.replace(false);
+                    let suspended = self.exec.suspended.replace(false);
                     let result = self.call_frame(proc, Vec::new(), 0, Val::object(id), f);
-                    self.suspended.set(suspended);
+                    self.exec.suspended.set(suspended);
                     let _ = result;
                 }
                 self.world.ref_counts.borrow_mut().end_collapse(id);

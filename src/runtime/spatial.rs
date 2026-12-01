@@ -120,7 +120,7 @@ impl Vm<'_> {
             self.run_initializers(class, obj, depth, Some(f))?;
             if let Some(proc) = self.find_new_proc(class) {
                 self.call_frame(proc, Vec::new(), depth + 1, obj, f)?;
-                self.suspended.set(false);
+                self.exec.suspended.set(false);
             }
             Ok(())
         };
@@ -241,7 +241,7 @@ impl Vm<'_> {
             self.run_initializers(class, obj, depth, Some(f))?;
             if let Some(proc) = self.find_new_proc(class) {
                 self.call_frame(proc, Vec::new(), depth + 1, obj, f)?;
-                self.suspended.set(false);
+                self.exec.suspended.set(false);
             }
             Ok(())
         };
@@ -314,9 +314,9 @@ impl Vm<'_> {
         if let Some(p) = &f.world.region_profile { p.object(f, v, true, "del"); }
         if let Some(proc) = self.class_method(class as usize, "Del") {
             // `del` does not wait for a Del() that sleeps.
-            let suspended = self.suspended.replace(false);
+            let suspended = self.exec.suspended.replace(false);
             let result = self.call_frame(proc, Vec::new(), depth + 1, v, f);
-            self.suspended.set(suspended);
+            self.exec.suspended.set(suspended);
             result?;
         }
         if f.objects.borrow().get(v.data as usize).is_none_or(|slot| slot.class_id == DELETED_CLASS) {

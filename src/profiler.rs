@@ -1,3 +1,4 @@
+use crate::runtime::exec_ctx::ExecCtx;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -16,7 +17,7 @@ const MAX_EVENTS: usize = 2048;
 const SLOW: Duration = Duration::from_millis(100);
 
 thread_local! {
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static CAPTURE_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static TRACE: Cell<bool> = const { Cell::new(false) };
     static RETURNS: Cell<u8> = const { Cell::new(0) };
     static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
@@ -47,7 +48,7 @@ struct Capture {
 }
 
 pub(crate) fn active() -> bool {
-    ACTIVE.with(Cell::get)
+    CAPTURE_ACTIVE.with(Cell::get)
 }
 
 fn with_capture<R>(f: impl FnOnce(&mut Capture) -> R) -> Option<R> {
@@ -154,12 +155,8 @@ fn sample(stack: &RefCell<Vec<usize>>, suspended_parents: &[usize]) {
     });
 }
 
-thread_local! {
-    static PARENTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-}
-
 pub(crate) fn checkpoint(stack: &RefCell<Vec<usize>>) {
-    PARENTS.with(|parents| sample(stack, &parents.borrow()));
+    sample(stack, &ExecCtx::current().parents.borrow());
 }
 
 pub(crate) fn checkpoint_return(stack: &RefCell<Vec<usize>>, root: bool) {
@@ -173,22 +170,23 @@ pub(crate) fn checkpoint_return(stack: &RefCell<Vec<usize>>, root: bool) {
     }
 }
 
-pub(crate) struct Parents(usize);
+pub(crate) struct Parents {
+    exec: std::rc::Rc<ExecCtx>,
+    before: usize,
+}
 
 pub(crate) fn resume_parents(parents: impl Iterator<Item = usize>) -> Option<Parents> {
     active().then(|| {
-        PARENTS.with(|stack| {
-            let mut stack = stack.borrow_mut();
-            let before = stack.len();
-            stack.extend(parents);
-            Parents(before)
-        })
+        let exec = ExecCtx::current();
+        let before = exec.parents.borrow().len();
+        exec.parents.borrow_mut().extend(parents);
+        Parents { exec, before }
     })
 }
 
 impl Drop for Parents {
     fn drop(&mut self) {
-        PARENTS.with(|stack| stack.borrow_mut().truncate(self.0));
+        self.exec.parents.borrow_mut().truncate(self.before);
     }
 }
 
@@ -284,7 +282,7 @@ impl Control {
                 });
                 RETURNS.with(|counter| counter.set(0));
                 TRACE.with(|trace| trace.set(self.trace));
-                ACTIVE.with(|active| active.set(true));
+                CAPTURE_ACTIVE.with(|active| active.set(true));
                 eprintln!("[capture] started at tick {tick}");
             }
             Ok(true) => {
@@ -297,7 +295,7 @@ impl Control {
     }
 
     fn finish(&mut self) {
-        ACTIVE.with(|active| active.set(false));
+        CAPTURE_ACTIVE.with(|active| active.set(false));
         TRACE.with(|trace| trace.set(false));
         let Some(capture) = CAPTURE.with(|slot| slot.borrow_mut().take()) else {
             return;

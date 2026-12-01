@@ -265,12 +265,12 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn exec_slice(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, resumed: bool) -> Result<Outcome, String> {
-        let _region = self.world.region_profile.as_ref().and_then(|p| p.enter(self, f, self.cur_proc.get()));
-        self.open_tries.set(self.open_tries.get() + f.tries.len());
-        let profile_proc = self.cur_proc.get();
-        let profile_root = self.call_stack.borrow().len() == 1;
+        let _region = self.world.region_profile.as_ref().and_then(|p| p.enter(self, f, self.exec.cur_proc.get()));
+        self.exec.open_tries.set(self.exec.open_tries.get() + f.tries.len());
+        let profile_proc = self.exec.cur_proc.get();
+        let profile_root = self.exec.call_stack.borrow().len() == 1;
         let capture = crate::profiler::active();
-        let capture_root = capture && self.call_stack.borrow().len() == 1;
+        let capture_root = capture && self.exec.call_stack.borrow().len() == 1;
         if capture_root {
             crate::profiler::dm_root();
         }
@@ -300,11 +300,11 @@ impl<'a> Vm<'a> {
             }
             match out {
                 Err(e) if !f.tries.is_empty() && !extra => {
-                    self.open_tries.set(self.open_tries.get() - 1);
+                    self.exec.open_tries.set(self.exec.open_tries.get() - 1);
                     pc = self.enter_catch(f, stack, &e);
                 }
                 other => {
-                    self.open_tries.set(self.open_tries.get() - f.tries.len());
+                    self.exec.open_tries.set(self.exec.open_tries.get() - f.tries.len());
                     if let Some(started) = started {
                         let us = started.elapsed().as_secs_f64() * 1_000_000.0;
                         let child_us = PROF_CHILD_TIME.with(|s| {
@@ -337,7 +337,7 @@ impl<'a> Vm<'a> {
                         }
                     }
                     if capture {
-                        crate::profiler::checkpoint_return(&self.call_stack, capture_root);
+                        crate::profiler::checkpoint_return(&self.exec.call_stack, capture_root);
                         if capture_root {
                             crate::profiler::dm_root_end();
                         }
@@ -465,7 +465,7 @@ impl<'a> Vm<'a> {
         let t = f.tries.pop().expect("enter_catch needs an open try");
         stack.truncate(t.depth);
         let origin = self.take_error_origin(f, error);
-        let thrown = self.pending_throw.take();
+        let thrown = self.exec.pending_throw.take();
         if let Some(value) = thrown {
             // The catch stack takes over this root; the candidate is deferred by
             // `root_holds` while the value is on the stack.
@@ -509,7 +509,7 @@ impl<'a> Vm<'a> {
                 break;
             }
             f.tries.pop();
-            self.open_tries.set(self.open_tries.get() - 1);
+            self.exec.open_tries.set(self.exec.open_tries.get() - 1);
         }
     }
 
@@ -813,7 +813,7 @@ impl<'a> Vm<'a> {
         while pc < words.len() {
             budget += 1;
             if capture && budget % 128 == 0 {
-                crate::profiler::checkpoint(&self.call_stack);
+                crate::profiler::checkpoint(&self.exec.call_stack);
             }
             if budget % 16384 == 0 && self.boot_progress.is_some() {
                 self.boot_progress("bytecode", false, Some(pc));
@@ -824,7 +824,7 @@ impl<'a> Vm<'a> {
                 pending_cache_receiver = false;
             }
             let target_proc = if self.debug.profile {
-                let cur = self.cur_proc.get();
+                let cur = self.exec.cur_proc.get();
                 self.proc_paths.get(cur).and_then(|p| match p.as_str() {
                     "/atom/movable/proc/grant_language"
                     | "/atom/movable/proc/get_language_holder"
@@ -848,7 +848,7 @@ impl<'a> Vm<'a> {
                 started: Some(std::time::Instant::now()),
             });
             if self.debug.mi
-                && self.proc_paths.get(self.cur_proc.get()).map(|p| p.ends_with("/datum/controller/master/Initialize")).unwrap_or(false)
+                && self.proc_paths.get(self.exec.cur_proc.get()).map(|p| p.ends_with("/datum/controller/master/Initialize")).unwrap_or(false)
             {
                 self.typekey_sets.set(pc as u32);
             }
@@ -1027,7 +1027,7 @@ impl<'a> Vm<'a> {
                                     nargs = self.bind_arglist(proc, list, f)?;
                                 }
                                 self.call_frame(proc, nargs, depth + 1, builtin, f)?;
-                                if self.suspended.get() {
+                                if self.exec.suspended.get() {
                                     self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(builtin));
                                     return Ok(Outcome::Yielded);
                                 }
@@ -1164,7 +1164,7 @@ impl<'a> Vm<'a> {
                             result?;
                         }
                     }
-                    if self.suspended.get() {
+                    if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj));
                         return Ok(Outcome::Yielded);
                     }
@@ -1320,12 +1320,12 @@ impl<'a> Vm<'a> {
                     let catch_pc = *words.get(pc).ok_or("missing try label")? as usize;
                     pc += 1;
                     f.tries.push(TryFrame { start: here, catch_pc, depth: stack.len() });
-                    self.open_tries.set(self.open_tries.get() + 1);
+                    self.exec.open_tries.set(self.exec.open_tries.get() + 1);
                 }
                 0x12d => {
                     let v = stack.pop().unwrap_or_else(Val::null);
                     let text = self.render_val(&v);
-                    if let Some(old) = self.pending_throw.replace(Some(v)) {
+                    if let Some(old) = self.exec.pending_throw.replace(Some(v)) {
                         super::refcount::candidate(old);
                     }
                     return Err(text);
@@ -1693,7 +1693,7 @@ impl<'a> Vm<'a> {
                             pc,
                             stack: stack.clone(),
                             f: f.clone(),
-                            proc: self.cur_proc.get(),
+                            proc: self.exec.cur_proc.get(),
                             action: ResumeAction::None, hook: None, stat_cycle: None,
                         }],
                         wake,
@@ -1710,19 +1710,19 @@ impl<'a> Vm<'a> {
                     spawned.detached_spawn = true;
                     // A spawned body starts its own loop budget, as a new frame does.
                     spawned.loop_slice = LoopSlice::new(
-                        self.procs.get(self.cur_proc.get()).is_some_and(ProcInfo::is_background),
+                        self.procs.get(self.exec.cur_proc.get()).is_some_and(ProcInfo::is_background),
                         self.world.ticker.loop_budget,
                     );
                     // A spawned body is its own thread: the spawner's `try` blocks don't cover it.
                     spawned.tries.clear();
                     if delay < 0.0 {
-                        let suspended = self.suspended.replace(false);
-                        let outer_tries = self.open_tries.replace(0);
+                        let suspended = self.exec.suspended.replace(false);
+                        let outer_tries = self.exec.open_tries.replace(0);
                         let result = self.exec(words, &mut spawned, depth + 1, &mut Vec::new(), pc);
-                        self.open_tries.set(outer_tries);
-                        self.suspended.set(suspended);
+                        self.exec.open_tries.set(outer_tries);
+                        self.exec.suspended.set(suspended);
                         if let Err(error) = result {
-                            self.report_frame_error(self.cur_proc.get(), &spawned, &error);
+                            self.report_frame_error(self.exec.cur_proc.get(), &spawned, &error);
                         }
                     } else {
                         let ticks = wake_ticks_for_delay(delay, self.world.tick_lag.get());
@@ -1732,7 +1732,7 @@ impl<'a> Vm<'a> {
                                 pc,
                                 stack: Vec::new(),
                                 f: spawned,
-                                proc: self.cur_proc.get(),
+                                proc: self.exec.cur_proc.get(),
                                 action: ResumeAction::None, hook: None, stat_cycle: None,
                             }],
                             wake: self.now.get().saturating_add(ticks),
@@ -1761,7 +1761,7 @@ impl<'a> Vm<'a> {
                     let receiver = pending_cache_receiver.then(|| f.cache.get());
                     pending_cache_receiver = false;
                     let r = self.invoke(var, argv, f, depth, arglist, receiver)?;
-                    if self.suspended.get() {
+                    if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
                     }
@@ -1791,7 +1791,7 @@ impl<'a> Vm<'a> {
                         Some(i) => self.call_frame(i, argv, depth + 1, Val::null(), f)?,
                         None => return Err("bad proc".into()),
                     };
-                    if self.suspended.get() {
+                    if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
                     }
@@ -1809,7 +1809,7 @@ impl<'a> Vm<'a> {
                     } else {
                         f.forwarded_args()
                     };
-                    let cur = self.cur_proc.get();
+                    let cur = self.exec.cur_proc.get();
                     let name = self.proc_paths.get(cur).and_then(|p| p.rsplit('/').next()).unwrap_or("");
                     // A proc defined on /client overrides BYOND's built-in of
                     // the same name, so its `..()` parent is that built-in even
@@ -1858,7 +1858,7 @@ impl<'a> Vm<'a> {
                             None => argv,
                         };
                         out = self.call_frame(pidx, argv, depth + 1, f.src, f)?;
-                        if self.suspended.get() {
+                        if self.exec.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
                             return Ok(Outcome::Yielded);
                         }
@@ -1878,7 +1878,7 @@ impl<'a> Vm<'a> {
                             f.flag = self.truthy(&out);
                         } else if let Some(result) = self.client_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
-                            if self.suspended.get() {
+                            if self.exec.suspended.get() {
                                 self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
                                 return Ok(Outcome::Yielded);
                             }
@@ -1888,7 +1888,7 @@ impl<'a> Vm<'a> {
                             f.flag = self.truthy(&out);
                         } else if let Some(result) = self.atom_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
-                            if self.suspended.get() {
+                            if self.exec.suspended.get() {
                                 self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
                                 return Ok(Outcome::Yielded);
                             }
@@ -1914,7 +1914,7 @@ impl<'a> Vm<'a> {
                     }
                     argv.reverse();
                     let r = self.call_frame(pid, argv, depth + 1, Val::null(), f)?;
-                    if self.suspended.get() {
+                    if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
                     }
@@ -2535,7 +2535,7 @@ impl<'a> Vm<'a> {
                     let value = self.index_value(f, container, index);
                     if self.is_savefile(container) {
                         let key = self.render_val(&index);
-                        *self.last_savefile_slot.borrow_mut() =
+                        *self.exec.last_savefile_slot.borrow_mut() =
                             Some((container.data, key, f as *const Frame as usize, stack.len()));
                     }
                     stack.push(value);
@@ -2634,7 +2634,7 @@ impl<'a> Vm<'a> {
                     // Moves go through the Move proc, so overrides and the built-in
                     // Enter/Exit/Cross checks all run (checked against dd.exe).
                     let moved = self.call_hook(from, "Move", vec![dest, Val::num(dir)], f, depth)?;
-                    if self.suspended.get() {
+                    if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Discard);
                         return Ok(Outcome::Yielded);
                     }
@@ -2990,7 +2990,7 @@ impl<'a> Vm<'a> {
                 0x178 => {
                     // refcount(x): references to x besides the one just pushed.
                     let target = stack.pop().unwrap_or(Val::null());
-                    let aug = self.trace.borrow().last().map_or(Val::null(), |t| t.aug_rhs);
+                    let aug = self.exec.trace.borrow().last().map_or(Val::null(), |t| t.aug_rhs);
                     let n = self.refcount(f, stack, aug, target);
                     stack.push(Val::num(n as f32));
                 }
@@ -3036,7 +3036,7 @@ impl<'a> Vm<'a> {
                 0x6d | 0x14d => {
                     let v = stack.pop().unwrap_or(Val::null());
                     if self.debug.len && self.tag3e_seen.get() < 200 && (pc - 1) != 505 && (pc - 1) != 564 {
-                        if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
+                        if let Some(pp) = self.proc_paths.get(self.exec.cur_proc.get()) {
                             if pp.ends_with("/datum/controller/master/Initialize") {
                                 self.tag3e_seen.set(self.tag3e_seen.get() + 1);
                                 let n = if v.tag == 0x28 {
@@ -3469,7 +3469,7 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     let ok = self.istype_value(f, v, ty);
                     if self.debug.stage && self.gv_newop_seen.get() < 200 && pc - 1 > 1200 {
-                        if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
+                        if let Some(pp) = self.proc_paths.get(self.exec.cur_proc.get()) {
                             if pp.ends_with("/datum/controller/master/Initialize") {
                                 self.gv_newop_seen.set(self.gv_newop_seen.get() + 1);
                                 eprintln!(
@@ -3820,7 +3820,7 @@ impl<'a> Vm<'a> {
                     if name.tag == 0x06 && !self.string_of(name.data).starts_with('/') {
                         // call(object, "name")(): a virtual call by name on the receiver.
                         out = self.invoke(Var::DynamicProc(name.data), argv, f, depth, None, Some(recv))?;
-                        if self.suspended.get() {
+                        if self.exec.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                             return Ok(Outcome::Yielded);
                         }
@@ -3845,7 +3845,7 @@ impl<'a> Vm<'a> {
                     }
                     if let Some(i) = found {
                         out = self.call_frame(i, argv, depth + 1, recv, f)?;
-                        if self.suspended.get() {
+                        if self.exec.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                             return Ok(Outcome::Yielded);
                         }
@@ -3864,7 +3864,7 @@ impl<'a> Vm<'a> {
                     if self.crash_seen.get() < 3 {
                         self.crash_seen.set(self.crash_seen.get() + 1);
                         eprintln!("[crash] {}", text);
-                        let cs = self.call_stack.borrow();
+                        let cs = self.exec.call_stack.borrow();
                         for (d, i) in cs.iter().rev().take(14).enumerate() {
                             let name = self
                                 .proc_paths
@@ -3925,7 +3925,7 @@ impl<'a> Vm<'a> {
                         Some(i) => self.call_frame(i, self.bind_arglist(i, lst, f)?, depth + 1, Val::null(), f)?,
                         None => return Err("bad proc".into()),
                     };
-                    if self.suspended.get() {
+                    if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
                     }
@@ -3950,7 +3950,7 @@ impl<'a> Vm<'a> {
                         }
                         _ => return Err("invalid procedure in call()".into()),
                     };
-                    if self.suspended.get() {
+                    if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
                     }
@@ -4051,7 +4051,7 @@ impl<'a> Vm<'a> {
                     let var = decode_var(words, &mut pc);
                     let n = stack.len();
                     if self.debug.mi && self.copy_seen.get() < 30 {
-                        if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
+                        if let Some(pp) = self.proc_paths.get(self.exec.cur_proc.get()) {
                             if pp.ends_with("/datum/controller/master/Initialize") {
                                 self.copy_seen.set(self.copy_seen.get() + 1);
                                 eprintln!("[mifr] pc={} label={} stack={} now={}", start_word, label, n, self.now.get());
@@ -4063,7 +4063,7 @@ impl<'a> Vm<'a> {
                             "ForRange stack underflow: stack={} pc={} proc={} now={}",
                             n,
                             pc,
-                            self.proc_paths.get(self.cur_proc.get()).cloned().unwrap_or_default(),
+                            self.proc_paths.get(self.exec.cur_proc.get()).cloned().unwrap_or_default(),
                             self.now.get()
                         ));
                     }
@@ -4082,7 +4082,7 @@ impl<'a> Vm<'a> {
                     let var = decode_var(words, &mut pc);
                     let n = stack.len();
                     if n < 3 {
-                        return Err(format!("ForRangeStep stack underflow: stack={} pc={} proc={} now={}", n, pc, self.proc_paths.get(self.cur_proc.get()).cloned().unwrap_or_default(), self.now.get()));
+                        return Err(format!("ForRangeStep stack underflow: stack={} pc={} proc={} now={}", n, pc, self.proc_paths.get(self.exec.cur_proc.get()).cloned().unwrap_or_default(), self.now.get()));
                     }
                     let step = stack[n - 1].as_f32();
                     let end_v = stack[n - 2].as_f32();
@@ -4255,7 +4255,7 @@ impl<'a> Vm<'a> {
                     last_aug_operand = Some(pc);
                     let var = self.assignment_target(f, decode_var(words, &mut pc))?;
                     let b = stack.pop().unwrap_or(Val::null());
-                    if let Some(t) = self.trace.borrow_mut().last_mut() {
+                    if let Some(t) = self.exec.trace.borrow_mut().last_mut() {
                         t.aug_rhs = b;
                     }
                     let receiver = f.cache.get();
@@ -4376,7 +4376,7 @@ impl<'a> Vm<'a> {
                         }
                     }
                     if self.debug.assign && self.copy_seen.get() < 600 {
-                        if let Some(pp) = self.proc_paths.get(self.cur_proc.get()) {
+                        if let Some(pp) = self.proc_paths.get(self.exec.cur_proc.get()) {
                             if pp.ends_with("/datum/controller/master/Initialize") {
                                 self.copy_seen.set(self.copy_seen.get() + 1);
                                 eprintln!("[aug] here={} op={:x}", here, op);
@@ -4459,7 +4459,7 @@ impl<'a> Vm<'a> {
                     let lst = stack.pop().unwrap_or(Val::null());
                     let argv = self.bind_arglist(pid, lst, f)?;
                     let r = self.call_frame(pid, argv, depth + 1, Val::null(), f)?;
-                    if self.suspended.get() {
+                    if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
                     }
@@ -4924,9 +4924,9 @@ impl<'a> Vm<'a> {
                     stack.push(Val { tag: 0x06, data: id });
                 }
                 0x2e => {
-                    let pid = self.cur_proc.get();
+                    let pid = self.exec.cur_proc.get();
                     let r = self.call_frame(pid, Vec::new(), depth + 1, f.src, f)?;
-                    if self.suspended.get() {
+                    if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
                     }
@@ -4937,15 +4937,15 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let arglist = (argc == u16::MAX as usize).then(|| stack.pop().unwrap_or_else(Val::null));
                     let argv = if let Some(list) = arglist {
-                        self.bind_arglist(self.cur_proc.get(), list, f)?
+                        self.bind_arglist(self.exec.cur_proc.get(), list, f)?
                     } else {
                         let mut args: Vec<Val> = (0..argc).map(|_| stack.pop().unwrap_or_else(Val::null)).collect();
                         args.reverse();
                         args
                     };
-                    let pid = self.cur_proc.get();
+                    let pid = self.exec.cur_proc.get();
                     let r = self.call_frame(pid, argv, depth + 1, f.src, f)?;
-                    if self.suspended.get() {
+                    if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
                     }
@@ -5084,7 +5084,7 @@ impl<'a> Vm<'a> {
                                     pc,
                                     stack: stack.clone(),
                                     f: f.clone(),
-                                    proc: self.cur_proc.get(),
+                                    proc: self.exec.cur_proc.get(),
                                     action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX,
@@ -5123,7 +5123,7 @@ impl<'a> Vm<'a> {
                                     pc,
                                     stack: stack.clone(),
                                     f: f.clone(),
-                                    proc: self.cur_proc.get(),
+                                    proc: self.exec.cur_proc.get(),
                                     action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX,
@@ -5171,7 +5171,7 @@ impl<'a> Vm<'a> {
                                 frames: vec![Cont {
                                     words: words.to_vec(), pc,
                                     stack: stack.clone(), f: f.clone(),
-                                    proc: self.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
+                                    proc: self.exec.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX, winget: None,
                                 prompt: Some(PromptWait {
@@ -5250,7 +5250,7 @@ impl<'a> Vm<'a> {
                                     frames: vec![Cont {
                                         words: words.to_vec(), pc,
                                         stack: stack.clone(), f: f.clone(),
-                                        proc: self.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
+                                        proc: self.exec.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                     }],
                                     wake: u64::MAX, winget: None,
                                     prompt: Some(PromptWait {
@@ -5365,10 +5365,10 @@ impl<'a> Vm<'a> {
                 // `.(arglist(L))`: this proc again, with L as its arguments.
                 0xca => {
                     let list = stack.pop().unwrap_or_else(Val::null);
-                    let pid = self.cur_proc.get();
+                    let pid = self.exec.cur_proc.get();
                     let argv = self.bind_arglist(pid, list, f)?;
                     let r = self.call_frame(pid, argv, depth + 1, f.src, f)?;
-                    if self.suspended.get() {
+                    if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
                     }
@@ -5462,7 +5462,7 @@ impl<'a> Vm<'a> {
     /// anywhere else is stale and dropped, so a plain `F["k"]` read or an unrelated
     /// `<<` never writes into the savefile.
     fn take_savefile_slot(&self, f: &Frame, pos: usize) -> Option<(u32, String)> {
-        let slot = self.last_savefile_slot.borrow_mut().take()?;
+        let slot = self.exec.last_savefile_slot.borrow_mut().take()?;
         (slot.2 == f as *const Frame as usize && slot.3 == pos).then_some((slot.0, slot.1))
     }
 

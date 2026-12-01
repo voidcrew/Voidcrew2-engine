@@ -2574,32 +2574,13 @@ pub(crate) struct Vm<'a> {
     /// map parser calls it hundreds of times per tick with the same 190 KiB text.
     pub(crate) string_cache: RefCell<HashMap<u32, Rc<String>>>,
     pub(crate) base_dir: String,
-    pub(crate) cur_proc: Cell<usize>,
-    pub(crate) call_stack: RefCell<Vec<usize>>,
+    pub(crate) exec: Rc<super::exec_ctx::ExecCtx>,
     pub(crate) debug: DebugFlags,
     pub(crate) lenient: bool,
     pub(crate) serve: bool,
     pub(crate) gv_newop_seen: Cell<u32>,
-    /// Set when a synchronous callee suspended (sleep); the enclosing exec frame must
-    /// store its continuation and unwind instead of continuing with a null result.
-    pub(crate) suspended: Cell<bool>,
     pub(crate) sleep_seen: Cell<u32>,
     pub(crate) crash_seen: Cell<u32>,
-    /// Open `try` blocks across every frame on the native call stack, plus the suspended
-    /// outer frames of a resumed chain. While non-zero, a runtime error unwinds to the
-    /// nearest one instead of being reported.
-    pub(crate) open_tries: Cell<usize>,
-    /// The value of the `throw` that produced the current error, if any.
-    pub(crate) pending_throw: Cell<Option<Val>>,
-    /// Guards against a failing `/world/Error` recursively invoking itself.
-    pub(crate) in_error_handler: Cell<bool>,
-    /// The atom whose `Cross` failed inside the most recent built-in `Enter`; the
-    /// built-in `Move` bumps it.
-    pub(crate) move_obstacle: Cell<Option<Val>>,
-    /// Active calls with their src/args/current line, parallel to `call_stack`.
-    pub(crate) trace: RefCell<Vec<super::errors::TraceFrame>>,
-    /// Where the error currently unwinding started.
-    pub(crate) error_origin: RefCell<Option<super::errors::ErrorOrigin>>,
     /// Uncaught errors grouped by (message, file, line).
     pub(crate) error_sites: RefCell<super::errors::ErrorSites>,
     /// `--error-sites`: print the grouped summary when the run ends.
@@ -2637,10 +2618,6 @@ pub(crate) struct Vm<'a> {
     /// Per class: the declared vars a savefile's default `Write()` stores, in
     /// declaration order (no tmp, global, static or const vars).
     pub(crate) class_saved_vars: Rc<Vec<Vec<u32>>>,
-    /// The most recent savefile `Index`, as `(object, key, frame address, stack
-    /// position of the pushed value)`. `Index` produces a plain value, so the
-    /// `<<`/`>>` that consumes that exact stack slot reads the binding from here.
-    pub(crate) last_savefile_slot: RefCell<Option<(u32, String, usize, usize)>>,
     /// `world.SetConfig` storage: config set -> parameter -> value.
     pub(crate) config_sets: RefCell<HashMap<String, HashMap<String, Val>>>,
     /// Pending world shutdown (`runtime/lifecycle.rs`).
