@@ -3,11 +3,10 @@
 //!
 //! The VM maintains a counter per object and list, updated whenever a stored
 //! object/list value is created, overwritten or destroyed. Object fields, list
-//! vectors and assoc trees, contents membership, globals and frame slots update
-//! the counter directly. Values held only in the current operand stack or
-//! augmented-assignment register are added at the query, as dd.exe's own stack
-//! holds them. Zero-count containers are reclaimed at the next safe point, which
-//! is what makes an unreachable list stop contributing its items (probe T17).
+//! vectors and assoc trees, contents membership and globals update the counter
+//! directly. Frame slots and operand-stack roots are counted at query time.
+//! Zero-count containers are reclaimed at the next safe point, which makes an
+//! unreachable list stop contributing its items (probe T17).
 //!
 //! Rules measured against dd.exe (tests/probes_diff/refcount):
 //! - a list item counts once per occurrence; an associated key counts twice (vector
@@ -29,7 +28,6 @@ static GUARD_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static GUARD_SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GUARD_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AUDIT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static TRACK_FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static UNDERFLOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static COLLAPSE_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SETTLE_QUERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -111,10 +109,11 @@ fn watch_log(id: u32, action: &str, count: u32) {
 
 /// Maintained DM reference counts. These count every stored object/list value:
 /// object fields, list vectors and assoc keys/values, contents membership,
-/// globals and frame slots. `refcount()` reads this table; it never walks the
-/// heap.
+/// and globals. Normal queries combine this table with frame and other roots.
 #[derive(Default)]
 pub(crate) struct RefCounts {
+    /// Execution context that owns the origins of this world's zero transitions.
+    exec: std::rc::Weak<ExecCtx>,
     objects: Vec<u32>,
     lists: Vec<u32>,
     /// Lists owned by native stores (interned appearances, vis indexes, wire
@@ -141,6 +140,10 @@ pub(crate) struct RefCounts {
 }
 
 impl RefCounts {
+    fn frame_origin(&self) -> usize {
+        self.exec.upgrade().map_or(0, |exec| exec.current_frame.get())
+    }
+
     fn grow_objects(&mut self, id: u32) {
         if self.objects.len() <= id as usize {
             self.objects.resize(id as usize + 1, 0);
@@ -179,7 +182,7 @@ impl RefCounts {
                     *count = count.saturating_sub(1);
                     watch_log(value.data, "remove", *count);
                     if *count == 0 {
-                        self.queue(0x29, value.data, current_frame());
+                        self.queue(0x29, value.data, self.frame_origin());
                     }
                 }
             }
@@ -190,7 +193,7 @@ impl RefCounts {
                     }
                     *count = count.saturating_sub(1);
                     if *count == 0 {
-                        self.queue(0x28, value.data, current_frame());
+                        self.queue(0x28, value.data, self.frame_origin());
                     }
                 }
             }
@@ -279,7 +282,7 @@ impl RefCounts {
         self.pinned.contains(&id)
     }
 
-    fn set_keyed_mob(&mut self, id: u32, keyed: bool) {
+    pub(crate) fn set_keyed_mob(&mut self, id: u32, keyed: bool) {
         if keyed {
             self.keyed_mobs.insert(id);
         } else {
@@ -296,20 +299,28 @@ impl RefCounts {
     }
 }
 
+// Only for the staged migration of callers without a world parameter. The
+// WP-20 binding selects the context (including nested runs); weak links never
+// own the world or its table. Remove this directory with the last legacy caller.
 thread_local! {
-    /// The VM currently executing on this thread. Every world is single-threaded.
-    static ACTIVE_COUNTS: RefCell<Option<*const RefCell<RefCounts>>> = const { RefCell::new(None) };
+    static LEGACY_WORLDS: RefCell<Vec<(std::rc::Weak<ExecCtx>, std::rc::Weak<WorldState>)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
-fn current_frame() -> usize {
-    ExecCtx::try_current().map_or(0, |exec| exec.current_frame.get())
+pub(crate) fn with_legacy_world(f: impl FnOnce(&WorldState)) {
+    let Some(exec) = ExecCtx::try_current() else { return }; // Detached DMB construction.
+    let world = LEGACY_WORLDS.with(|worlds| {
+        worlds.borrow().iter().rev().find(|(ctx, _)| ctx.as_ptr() == std::rc::Rc::as_ptr(&exec))
+            .and_then(|(_, world)| world.upgrade())
+    }).expect("bound execution context has no live world");
+    f(&world);
 }
 
 /// Whether `frame` is still on the call stack as a caller. Candidates owned by
 /// such a frame stay queued: its operand stack is invisible to a nested safe
 /// point and may still hold the value.
-fn frame_is_active(frame: usize) -> bool {
-    ExecCtx::current().active.borrow().iter().any(|&ptr| ptr as usize == frame)
+fn frame_is_active(exec: &ExecCtx, frame: usize) -> bool {
+    exec.active.borrow().iter().any(|&ptr| ptr as usize == frame)
 }
 
 pub(crate) struct CurrentFrame {
@@ -331,127 +342,103 @@ impl Drop for CurrentFrame {
     }
 }
 
-pub(crate) fn activate(counts: &RefCell<RefCounts>) {
-    ACTIVE_COUNTS.with(|active| *active.borrow_mut() = Some(counts as *const _));
+/// The count barriers for every caller with an owning world or heap. Never keep
+/// a counter borrow across a visitor, list operation, or DM call.
+pub(crate) mod counted {
+    use super::{RefCell, RefCounts, Val};
+
+    #[inline]
+    pub(super) fn tracked(v: Val) -> bool {
+        v.tag == 0x29 || (v.tag == 0x28 && v.data != u32::MAX)
+    }
+
+    #[inline]
+    pub(crate) fn track_replace(table: &RefCell<RefCounts>, old: Option<Val>, new: Option<Val>) {
+        if !old.is_some_and(tracked) && !new.is_some_and(tracked) { return; }
+        let mut counts = table.borrow_mut();
+        if let Some(old) = old { counts.remove(old); }
+        if let Some(new) = new { counts.add(new); }
+    }
+
+    #[inline]
+    pub(crate) fn track_add(table: &RefCell<RefCounts>, value: Val) {
+        if tracked(value) { table.borrow_mut().add(value); }
+    }
+
+    #[inline]
+    pub(crate) fn track_remove(table: &RefCell<RefCounts>, value: Val) {
+        if tracked(value) { table.borrow_mut().remove(value); }
+    }
+
+    /// Dropping a frame root queues an already-zero container, never decrements it.
+    #[inline]
+    pub(crate) fn candidate(table: &RefCell<RefCounts>, value: Val) {
+        if !tracked(value) { return; }
+        let mut counts = table.borrow_mut();
+        let count = if value.tag == 0x29 { counts.object(value.data) } else { counts.list(value.data) };
+        if count == 0 {
+            let origin = counts.frame_origin();
+            counts.queue(value.tag, value.data, origin);
+        }
+    }
 }
 
+// Old signatures used by the remaining file groups, including native callbacks.
 pub(crate) fn track_replace(old: Option<Val>, new: Option<Val>) {
-    ACTIVE_COUNTS.with(|active| {
-        let Some(counts) = *active.borrow() else { return };
-        // SAFETY: the world outlives every VM operation and only the VM thread
-        // mutates the counter table.
-        let counts = unsafe { &*counts };
-        if let Ok(mut counts) = counts.try_borrow_mut() {
-            if let Some(old) = old {
-                counts.remove(old);
-            }
-            if let Some(new) = new {
-                counts.add(new);
-            }
-        } else if track_debug() && TRACK_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-            eprintln!("[refcount-track] dropped update: counter table already borrowed");
-        }
-    });
+    if old.is_some_and(counted::tracked) || new.is_some_and(counted::tracked) {
+        with_legacy_world(|world| counted::track_replace(&world.ref_counts, old, new));
+    }
 }
 
 pub(crate) fn track_add(value: Val) {
-    track_replace(None, Some(value));
+    if counted::tracked(value) {
+        with_legacy_world(|world| counted::track_add(&world.ref_counts, value));
+    }
 }
 
 pub(crate) fn track_remove(value: Val) {
-    track_replace(Some(value), None);
-}
-
-/// A mob's key/ckey is a root held by BYOND's login table. Keep the small set
-/// current at the write site instead of scanning every object during a query.
-pub(crate) fn set_keyed_mob(id: u32, keyed: bool) {
-    ACTIVE_COUNTS.with(|active| {
-        let Some(counts) = *active.borrow() else { return };
-        // SAFETY: the world outlives every VM operation and only the VM thread
-        // mutates the counter table.
-        let counts = unsafe { &*counts };
-        if let Ok(mut counts) = counts.try_borrow_mut() {
-            counts.set_keyed_mob(id, keyed);
-        }
-    });
-}
-
-/// Native stores own this list without a DM slot; never collapse it.
-pub(crate) fn pin_list(id: u32) {
-    ACTIVE_COUNTS.with(|active| {
-        let Some(counts) = *active.borrow() else { return };
-        // SAFETY: the world outlives every VM operation and only the VM thread
-        // mutates the counter table.
-        let counts = unsafe { &*counts };
-        if let Ok(mut counts) = counts.try_borrow_mut() {
-            counts.pin_list(id);
-        }
-    });
-}
-
-/// A root slot is about to lose `value`. The table does not own root counts, so
-/// queue the value for a zero-state check instead of decrementing it. Tracked
-/// owners already queue their own zero transition; skip values they still hold.
-pub(crate) fn candidate(value: Val) {
-    if !matches!(value.tag, 0x29 | 0x28) || (value.tag == 0x28 && value.data == u32::MAX) {
-        return;
+    if counted::tracked(value) {
+        with_legacy_world(|world| counted::track_remove(&world.ref_counts, value));
     }
-    ACTIVE_COUNTS.with(|active| {
-        let Some(counts) = *active.borrow() else { return };
-        // SAFETY: the world outlives every VM operation and only the VM thread
-        // mutates the counter table.
-        let counts = unsafe { &*counts };
-        if let Ok(mut counts) = counts.try_borrow_mut() {
-            let count = match value.tag {
-                0x29 => counts.object(value.data),
-                0x28 => counts.list(value.data),
-                _ => 1,
-            };
-            if count == 0 {
-                counts.queue(value.tag, value.data, current_frame());
-            }
-        }
-    });
+}
+
+pub(crate) fn pin_list(id: u32) {
+    with_legacy_world(|world| world.ref_counts.borrow_mut().pin_list(id));
+}
+
+pub(crate) fn candidate(value: Val) {
+    if counted::tracked(value) {
+        with_legacy_world(|world| counted::candidate(&world.ref_counts, value));
+    }
 }
 
 impl Vm<'_> {
     /// Establish maintained counts once the world and boot heap exist.
     pub(crate) fn rebuild_ref_counts(&self) {
-        activate(&self.world.ref_counts);
-        for (id, slot) in self.objects.borrow_mut().iter_mut().enumerate() {
-            slot.fields.set_owner(id as u32);
-        }
-        for &value in self.globals.borrow().iter() {
-            track_add(value);
-        }
+        self.world.ref_counts.borrow_mut().exec = std::rc::Rc::downgrade(&self.exec);
+        LEGACY_WORLDS.with(|worlds| {
+            let mut worlds = worlds.borrow_mut();
+            worlds.retain(|(ctx, world)| ctx.strong_count() != 0 && world.strong_count() != 0);
+            worlds.push((std::rc::Rc::downgrade(&self.exec), std::rc::Rc::downgrade(&self.world)));
+        });
+        let heap = self.heap();
+        heap.claim_boot_fields();
+        let add = |v| counted::track_add(&self.world.ref_counts, v);
+        for &value in self.globals.borrow().iter() { add(value); }
         // DMB defaults (and `var/static` writes resolved through them) are live
         // references. Reads fall back to them instead of copying into each
         // instance, so they must be counted once here.
-        self.for_each_class_default_value(track_add);
-        self.appearances.borrow().for_each_value(track_add);
-        // Turf loc is the map's area link, not a DM reference. Areas instead
-        // own one fixed map reference each.
-        for (id, slot) in self.objects.borrow().iter().enumerate() {
-            let kind = self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0);
-            if kind == 0x0A
-                && let Some(loc) = slot.fields.get(&self.loc_id_spatial)
-            {
-                track_remove(*loc);
+        self.for_each_class_default_value(add);
+        self.appearances.borrow().for_each_value(add);
+        heap.for_each(&mut |id, class| {
+            match self.class_tags_rc.get(class as usize) {
+                Some(0x0b) => add(Val::object(id)),
+                Some(0x08) if self.mob_has_key(id) => self.world.ref_counts.borrow_mut().set_keyed_mob(id, true),
+                _ => {}
             }
-            if kind == 0x0B && slot.class_id != DELETED_CLASS {
-                self.world.ref_counts.borrow_mut().add(Val::object(id as u32));
-            }
-            if kind == 0x08 && slot.class_id != DELETED_CLASS {
-                let keyed = self.key_ids.iter().chain(self.ckey_ids.iter()).any(|field| {
-                    slot.fields.get(field).is_some_and(|value| value.truthy())
-                });
-                if keyed {
-                    self.world.ref_counts.borrow_mut().set_keyed_mob(id as u32, true);
-                }
-            }
-        }
+        });
         self.lists().track_all();
-        self.contents.borrow().track_all();
+        self.contents.borrow().track_all(&self.world.ref_counts);
         // Lists that predate tracker activation never got a creation zero-check.
         // Queue them once; referenced lists will be skipped by their count.
         let list_count = self.dmlists.borrow().len();
@@ -462,9 +449,14 @@ impl Vm<'_> {
     }
 }
 
-pub(crate) fn with_frames<T>(visit: impl FnOnce(&[&Frame]) -> T) -> T {
-    let exec = ExecCtx::current();
+fn with_frames<T>(exec: &ExecCtx, visit: impl FnOnce(&[&Frame]) -> T) -> T {
     let active = exec.active.borrow();
+    // Most nested calls have just one caller. No allocation or sort is needed.
+    match active.as_slice() {
+        [] => return visit(&[]),
+        [frame] => return visit(&[unsafe { &**frame }]), // Kept alive by its ActiveFrame.
+        _ => {}
+    }
     // SAFETY: each pointer is registered by an ActiveFrame guard whose
     // shared frame borrow outlives this call. No reference is retained here.
     let mut frames: Vec<&Frame> = active.iter().map(|&frame| unsafe { &*frame }).collect();
@@ -561,15 +553,16 @@ fn for_each_frame_native_value(f: &Frame, mut visit: impl FnMut(Val)) {
 /// Queue every root a finished frame held. A resumed copy in `pending` is still
 /// in the native root set, so releasing the original is safe.
 pub(crate) fn release_frame_roots(f: &Frame) {
-    for_each_frame_value(f, candidate);
-    for_each_frame_native_value(f, candidate);
+    let release = |v| counted::candidate(&f.world.ref_counts, v);
+    for_each_frame_value(f, release);
+    for_each_frame_native_value(f, release);
 }
 
 /// A suspended continuation also owns the value its call site will deliver.
 pub(crate) fn release_cont_roots(cont: &Cont) {
     release_frame_roots(&cont.f);
     if let ResumeAction::PushConst(value) = cont.action {
-        candidate(value);
+        counted::candidate(&cont.f.world.ref_counts, value);
     }
 }
 
@@ -613,24 +606,20 @@ impl Walk<'_, '_> {
     /// count. This runs only when the guard actually saves a container.
     fn reference_path(&self, target: Val) -> Option<String> {
         let vm = self.vm;
-        let objects = vm.objects.borrow();
+        let heap = vm.heap();
+        let mut fields = Vec::new();
         for (id, seen) in self.seen_objects.iter().enumerate() {
-            if !seen {
-                continue;
-            }
-            let Some(slot) = objects.get(id) else { continue };
-            if slot.class_id == DELETED_CLASS {
-                continue;
-            }
-            for (field, value) in slot.fields.entries() {
+            if !seen { continue; }
+            let Some(class) = heap.class_of(id as u32) else { continue };
+            heap.own_fields(id as u32, &mut fields);
+            for &(field, value) in &fields {
                 if value.tag == target.tag && value.data == target.data {
                     let name = vm.string_of(field);
-                    let class = vm.class_paths.get(slot.class_id as usize).map_or("?", String::as_str);
+                    let class = vm.class_paths.get(class as usize).map_or("?", String::as_str);
                     return Some(format!("object {class} id={id} field={name}"));
                 }
             }
         }
-        drop(objects);
         let lists = vm.dmlists.borrow();
         let assoc = vm.assoc.borrow();
         for (id, seen) in self.seen_lists.iter().enumerate() {
@@ -696,25 +685,21 @@ impl Walk<'_, '_> {
     }
 
     /// Walks everything reachable and calls `count` once per reference held by a
-    /// reachable container. Counting and queuing happen in the same pass; an
-    /// intermediate per-node value vector made every snapshot allocate and copy
-    /// every field/list entry a second time.
+    /// reachable container. Reuse one field buffer for the whole walk.
     fn run(&mut self, mut count: impl FnMut(Val)) {
         let vm = self.vm;
-        let objects = vm.objects.borrow();
+        let heap = vm.heap();
+        let mut fields = Vec::new();
         let lists = vm.dmlists.borrow();
         let assoc = vm.assoc.borrow();
         let contents = vm.contents.borrow();
-        let tags = &vm.class_tags_rc;
         let loc_id = vm.loc_id_spatial;
         while let Some(v) = self.work.pop() {
             if v.tag == 0x29 {
-                let Some(slot) = objects.get(v.data as usize) else { continue };
-                if slot.class_id == DELETED_CLASS {
-                    continue;
-                }
-                let kind = tags.get(slot.class_id as usize).copied().unwrap_or(0);
-                for (id, value) in slot.fields.entries() {
+                let kind = heap.kind_of(v.data);
+                if kind == 0 { continue; }
+                heap.own_fields(v.data, &mut fields);
+                for &(id, value) in &fields {
                     // A turf's `loc` is its area, which keeps one fixed count.
                     if id == loc_id && kind == 0x0A {
                         continue;
@@ -722,9 +707,7 @@ impl Walk<'_, '_> {
                     count(value);
                     self.reach(value);
                 }
-                if matches!(kind, 0x08 | 0x09)
-                    && slot.fields.get(&loc_id).is_some_and(|loc| loc.tag == 0x29)
-                {
+                if matches!(kind, 0x08 | 0x09) && heap.loc_of(v.data).is_some() {
                     // The item's entry in its loc's contents.
                     count(v);
                 }
@@ -768,8 +751,12 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// Values held outside the table: world vars, client config sets, active
-    /// frames and sleeping tasks.
+    fn mob_has_key(&self, id: u32) -> bool {
+        self.key_ids.iter().chain(self.ckey_ids.iter())
+            .any(|&field| self.heap().own(id, field).is_some_and(|value| value.truthy()))
+    }
+
+    /// World vars, client config sets, active frames and sleeping tasks.
     fn for_each_root_value(&self, visit: impl FnMut(Val)) {
         self.for_each_root_value_filtered(0, None, visit);
     }
@@ -805,33 +792,14 @@ impl<'a> Vm<'a> {
         // A mob with a key/ckey is rooted by BYOND's login table even when no DM
         // variable points at it. The set is maintained at the key/ckey write site,
         // so a query never has to scan every object in a large world.
-        if let Ok(objects) = self.objects.try_borrow() {
-            let counts = self.world.ref_counts.borrow();
-            for id in counts.keyed_mobs() {
-                let Some(slot) = objects.get(id as usize) else { continue };
-                if slot.class_id == DELETED_CLASS
-                    || self.class_tags_rc.get(slot.class_id as usize) != Some(&0x08)
-                {
-                    continue;
-                }
-                let keyed = self.key_ids.iter().chain(self.ckey_ids.iter()).any(|field| {
-                    slot.fields.get(field).is_some_and(|value| value.truthy())
-                });
-                if keyed {
-                    visit(Val::object(id));
-                }
+        for id in self.world.ref_counts.borrow().keyed_mobs() {
+            if self.heap().kind_of(id) == 0x08 && self.mob_has_key(id) {
+                visit(Val::object(id));
             }
         }
-        {
-            let mut frames = self.exec.active.borrow().clone();
-            frames.sort();
-            frames.dedup();
-            for frame in frames {
-                // SAFETY: every pointer belongs to a live `ActiveFrame` guard, which
-                // holds a shared borrow of the frame until it is popped.
-                for_each_frame_value(unsafe { &*frame }, &mut visit);
-            }
-        }
+        with_frames(&self.exec, |frames| {
+            for frame in frames { for_each_frame_value(frame, &mut visit); }
+        });
         for task in self.pending.borrow().iter() {
             for cont in &task.frames {
                 for_each_frame_value(&cont.f, &mut visit);
@@ -855,33 +823,18 @@ impl<'a> Vm<'a> {
     fn walk(&self) -> Walk<'_, 'a> {
         let mut walk = Walk {
             vm: self,
-            seen_objects: vec![false; self.objects.borrow().len()],
+            seen_objects: vec![false; self.heap().arena_len() as usize],
             seen_lists: vec![false; self.dmlists.borrow().len()],
             work: Vec::new(),
         };
         // The map keeps its turfs and areas, and through their contents everything
         // placed on it; connected clients keep their mobs.
-        let objects = self.objects.borrow();
-        for (id, slot) in objects.iter().enumerate() {
-            let kind = self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0);
-            if slot.class_id != DELETED_CLASS && matches!(kind, 0x0A | 0x0B) {
-                walk.reach(Val { tag: 0x29, data: id as u32 });
+        self.heap().for_each(&mut |id, class| {
+            let kind = self.class_tags_rc.get(class as usize);
+            if matches!(kind, Some(0x0a | 0x0b)) || (kind == Some(&0x08) && self.mob_has_key(id)) {
+                walk.reach(Val::object(id));
             }
-        }
-        for (id, slot) in objects.iter().enumerate() {
-            if slot.class_id == DELETED_CLASS
-                || self.class_tags_rc.get(slot.class_id as usize) != Some(&0x08)
-            {
-                continue;
-            }
-            let keyed = self.key_ids.iter().chain(self.ckey_ids.iter()).any(|field| {
-                slot.fields.get(field).is_some_and(|value| value.truthy())
-            });
-            if keyed {
-                walk.reach(Val { tag: 0x29, data: id as u32 });
-            }
-        }
-        drop(objects);
+        });
         for &client in self.vm_clients.borrow().iter() {
             walk.reach(Val { tag: 0x29, data: client });
         }
@@ -980,7 +933,7 @@ impl<'a> Vm<'a> {
             return Some("stat panel".into());
         }
         let mut found = None;
-        with_frames(|frames| {
+        with_frames(&self.exec, |frames| {
             for frame in frames {
                 for_each_frame_value(frame, |value| {
                     if found.is_none() && value.tag == target.tag && value.data == target.data {
@@ -1015,26 +968,25 @@ impl<'a> Vm<'a> {
     /// Print every stored reference to `target`, with the holder's own table
     /// count. Diagnostic only (`RUSTYOND_REFCOUNT_HOLDERS=<id>`).
     fn debug_holders(&self, target: Val) {
-        let objects = self.objects.borrow();
+        let heap = self.heap();
+        let mut fields = Vec::new();
         let lists = self.dmlists.borrow();
         let assoc = self.assoc.borrow();
         let counts = self.world.ref_counts.borrow();
-        for (id, slot) in objects.iter().enumerate() {
-            if slot.class_id == DELETED_CLASS {
-                continue;
-            }
-            for (field, value) in slot.fields.entries() {
+        heap.for_each(&mut |id, class| {
+            heap.own_fields(id, &mut fields);
+            for &(field, value) in &fields {
                 if value.tag == target.tag && value.data == target.data {
-                    let class = self.class_paths.get(slot.class_id as usize).map_or("?", String::as_str);
-                    let root = self.root_source(Val::object(id as u32)).unwrap_or_else(|| "-".into());
+                    let class = self.class_paths.get(class as usize).map_or("?", String::as_str);
+                    let root = self.root_source(Val::object(id)).unwrap_or_else(|| "-".into());
                     eprintln!(
                         "[refcount-holder] object id={id} class={class} count={} field={} root={root}",
-                        counts.object(id as u32),
+                        counts.object(id),
                         self.string_of(field)
                     );
                 }
             }
-        }
+        });
         for (id, items) in lists.iter().enumerate() {
             for (index, value) in items.iter().enumerate() {
                 if value.tag == target.tag && value.data == target.data {
@@ -1060,19 +1012,19 @@ impl<'a> Vm<'a> {
     }
 
     /// Native owners that `refcount()` deliberately does not report, but that
-    /// must still stop collapse. Every store is borrowed defensively: a caller in
-    /// the middle of updating one of them may have re-entered `refcount()`.
+    /// must still stop collapse. The queue and image store release their mutable
+    /// borrows before running DM or dispatching events.
     fn for_each_native_root_value(&self, f: &Frame, include_frame: bool, mut visit: impl FnMut(Val)) {
         if include_frame {
             for_each_frame_native_value(f, &mut visit);
         }
-        with_frames(|frames| {
+        with_frames(&self.exec, |frames| {
             for frame in frames {
                 for_each_frame_native_value(frame, &mut visit);
             }
         });
-        if let Ok(pending) = self.pending.try_borrow() {
-            for task in pending.iter() {
+        {
+            for task in self.pending.borrow().iter() {
                 for cont in &task.frames {
                     for_each_frame_native_value(&cont.f, &mut visit);
                     if let ResumeAction::PushConst(value) = cont.action {
@@ -1097,9 +1049,7 @@ impl<'a> Vm<'a> {
         // maintained table: appearance interning calls `track_add`, and an
         // animation step calls it when pushed and `track_remove` when released.
         // Their pinned overlay lists never enter the candidate queue.
-        if let Ok(images) = self.client_images.try_borrow() {
-            images.for_each_value(&mut visit);
-        }
+        self.client_images.borrow().for_each_value(&mut visit);
         super::byondapi::for_each_native_value(&mut visit);
     }
 
@@ -1154,7 +1104,7 @@ impl<'a> Vm<'a> {
             for &value in extra_roots {
                 note(value);
             }
-            with_frames(|frames| {
+            with_frames(&self.exec, |frames| {
                 for frame in frames {
                     if std::ptr::eq(*frame, f) {
                         continue;
@@ -1245,9 +1195,8 @@ impl<'a> Vm<'a> {
         // missed owner must not delete live state; keep counts maintained but do
         // not collapse until the audit covers every owner. Small test worlds
         // keep exercising the full path.
-        if std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE")
-            .is_none_or(|value| value == "0")
-            && self.objects.borrow().len() + self.dmlists.borrow().len() >= 200_000
+        if self.heap().arena_len() as usize + self.dmlists.borrow().len() >= 200_000
+            && std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE").is_none_or(|value| value == "0")
         {
             // Counts stay maintained, but nothing is reclaimed. Still drain the
             // queue so long-lived worlds do not accumulate stale candidates.
@@ -1308,7 +1257,7 @@ impl<'a> Vm<'a> {
             // holds a guard; treating it as an invisible suspended frame made
             // every candidate it produced get parked and re-popped thousands of
             // times during a TG boot.
-            if frame_is_active(origin) && origin != f as *const Frame as usize {
+            if origin != f as *const Frame as usize && frame_is_active(&self.exec, origin) {
                 // A caller's operand stack is not visible here and may own the
                 // value, so park the check until that frame exits.
                 if stats {
@@ -1322,17 +1271,9 @@ impl<'a> Vm<'a> {
                     continue;
                 }
             } else {
-                let Some((class, kind, deleted)) = self.objects.borrow().get(id as usize).map(|slot| {
-                    (
-                        slot.class_id,
-                        self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0),
-                        slot.class_id == DELETED_CLASS,
-                    )
-                }) else {
-                    continue;
-                };
-                if deleted
-                    || self.world.ref_counts.borrow().is_collapsing(id)
+                let Some(class) = self.heap().class_of(id) else { continue };
+                let kind = self.class_tags_rc.get(class as usize).copied().unwrap_or(0x20);
+                if self.world.ref_counts.borrow().is_collapsing(id)
                     || kind == 0x0A
                     || kind == 0x0B
                     || self.class_is_client(class)
@@ -1405,7 +1346,7 @@ impl<'a> Vm<'a> {
                 for &value in extra_roots {
                     walk.reach(value);
                 }
-                with_frames(|frames| {
+                with_frames(&self.exec, |frames| {
                     for frame in frames {
                         if std::ptr::eq(*frame, f) {
                             continue;
@@ -1416,11 +1357,7 @@ impl<'a> Vm<'a> {
             }
             self.for_each_root_value(|value| walk.reach(value));
             self.for_each_native_root_value(f, frame_roots, |value| walk.reach(value));
-            // The audit walker seeds all maintained roots, including the native
-            // snapshots the candidate path now knows through counters.
-            if let Ok(appearances) = self.appearances.try_borrow() {
-                appearances.for_each_value(&mut |value| walk.reach(value));
-            }
+            // walk() already seeded every interned appearance.
             super::animate::for_each_value(&mut |value| walk.reach(value));
             walk.run(|_| {});
             let elapsed = started.elapsed();
@@ -1466,12 +1403,11 @@ impl<'a> Vm<'a> {
                     let edge = guard.as_ref().and_then(|walk| walk.reference_path(target))
                         .unwrap_or_else(|| "unknown".into());
                     if tag == 0x29 {
-                        let (class, created, fields) = self.objects.borrow().get(id as usize)
-                            .map_or(("?", 0, 0), |slot| (
-                                self.class_paths.get(slot.class_id as usize).map_or("?", String::as_str),
-                                slot.created,
-                                slot.fields.len(),
-                            ));
+                        let heap = self.heap();
+                        let class = heap.class_of(id).and_then(|c| self.class_paths.get(c as usize))
+                            .map_or("?", String::as_str);
+                        let created = heap.created_seq(id);
+                        let fields = heap.own_len(id);
                         eprintln!(
                             "[refcount-guard] saved object id={id} class={class} created={created} fields={fields} edge={edge}"
                         );
@@ -1504,17 +1440,9 @@ impl<'a> Vm<'a> {
                     SETTLE_KILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             } else {
-                let Some((class, kind, deleted)) = self.objects.borrow().get(id as usize).map(|slot| {
-                    (
-                        slot.class_id,
-                        self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0),
-                        slot.class_id == DELETED_CLASS,
-                    )
-                }) else {
-                    continue;
-                };
-                if deleted
-                    || self.world.ref_counts.borrow().is_collapsing(id)
+                let Some(class) = self.heap().class_of(id) else { continue };
+                let kind = self.class_tags_rc.get(class as usize).copied().unwrap_or(0x20);
+                if self.world.ref_counts.borrow().is_collapsing(id)
                     || kind == 0x0A
                     || kind == 0x0B
                     || self.class_is_client(class)
@@ -1522,13 +1450,11 @@ impl<'a> Vm<'a> {
                     continue;
                 }
                 if collapse_log() {
-                    let objects = self.objects.borrow();
-                    let slot = objects.get(id as usize);
                     eprintln!(
                         "[refcount-collapse] object id={id} class={} created={} fields={}",
                         self.class_paths.get(class as usize).map_or("?", String::as_str),
-                        slot.map_or(0, |slot| slot.created),
-                        slot.map_or(0, |slot| slot.fields.len())
+                        self.heap().created_seq(id),
+                        self.heap().own_len(id)
                     );
                 }
                 if !self.world.ref_counts.borrow_mut().begin_collapse(id) {
@@ -1544,20 +1470,14 @@ impl<'a> Vm<'a> {
                     let _ = result;
                 }
                 self.world.ref_counts.borrow_mut().end_collapse(id);
-                if self.objects.borrow().get(id as usize)
-                    .is_none_or(|slot| slot.class_id == DELETED_CLASS)
-                {
+                if !self.heap().exists(id) {
                     continue;
                 }
                 self.forget_object(id);
                 if stats {
                     SETTLE_KILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                if let Some(slot) = self.objects.borrow_mut().get_mut(id as usize) {
-                    slot.class_id = DELETED_CLASS;
-                    slot.fields.clear();
-                    slot.fields = Default::default();
-                }
+                self.heap().tombstone(id);
             }
         }
         report("done");
@@ -1568,16 +1488,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn refcount(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) -> u32 {
         let counted = match target.tag {
             0x28 => target.data != u32::MAX,
-            0x29 => {
-                let kind = self.objects.borrow().get(target.data as usize).map(|slot| {
-                    if slot.class_id == DELETED_CLASS {
-                        0
-                    } else {
-                        self.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0x20)
-                    }
-                });
-                kind.is_some_and(|kind| kind != 0 && kind != 0x0A)
-            }
+            0x29 => !matches!(self.heap().kind_of(target.data), 0 | 0x0A),
             _ => false,
         };
         if !counted {
@@ -1613,8 +1524,8 @@ impl<'a> Vm<'a> {
                 let walked = self.refcount_walk(f, stack, aug, target);
                 if walked != total {
                     let (kind, detail) = if target.tag == 0x29 {
-                        let class = self.objects.borrow().get(target.data as usize)
-                            .and_then(|slot| self.class_paths.get(slot.class_id as usize))
+                        let class = self.heap().class_of(target.data)
+                            .and_then(|class| self.class_paths.get(class as usize))
                             .map_or("?", String::as_str);
                         ("object", class.to_string())
                     } else {
@@ -1668,7 +1579,7 @@ impl<'a> Vm<'a> {
         // maintained counts, without changing what those safe points observe.
         let threshold = exit_settle_threshold();
         if threshold == 0
-            || (self.objects.borrow().len() + self.dmlists.borrow().len() >= 200_000
+            || (self.heap().arena_len() as usize + self.dmlists.borrow().len() >= 200_000
                 && self.world.ref_counts.borrow().zero_len() < threshold)
         {
             return;
@@ -1695,6 +1606,22 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_transitions_belong_to_the_table_even_under_a_nested_vm_binding() {
+        use std::rc::Rc;
+        let owner = Rc::new(ExecCtx::new());
+        let other = Rc::new(ExecCtx::new());
+        let table = RefCell::new(RefCounts { exec: Rc::downgrade(&owner), ..Default::default() });
+        owner.current_frame.set(7);
+        other.current_frame.set(11);
+        let _binding = other.bind();
+        let edge = Val::object(4);
+        counted::track_add(&table, edge);
+        counted::track_remove(&table, edge);
+        counted::candidate(&table, edge);
+        assert_eq!(table.borrow().zero, [(0x29, 4, 7), (0x29, 4, 7)]);
+    }
 
     #[test]
     fn discarded_candidates_leave_counts_and_frame_deferrals_intact() {
