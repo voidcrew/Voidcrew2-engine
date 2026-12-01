@@ -3,6 +3,7 @@
 pub(crate) mod bridge;
 pub(crate) mod jobs;
 pub(crate) mod metrics;
+pub(crate) mod memory;
 pub(crate) mod park;
 pub(crate) mod planet;
 pub(crate) mod template;

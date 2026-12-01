@@ -604,6 +604,11 @@ impl<'a> Vm<'a> {
         if !LAST_SAMPLE.with(|last| memory_sample_due(last, self.world.filter_epoch.get(), std::time::Instant::now())) {
             return;
         }
+        self.memory_sample(label, None, None);
+        self.dump_proc_profile();
+    }
+
+    pub(crate) fn memory_sample(&self, label: &str, request: Option<serde_json::Value>, server: Option<&crate::net::server::Server>) {
         let objects = self.objects.borrow().len();
         let fields: usize = self.objects.borrow().iter().map(|o| o.fields.len()).sum();
         let (lists, list_items, list_bytes, dead_lists) = {
@@ -659,6 +664,7 @@ impl<'a> Vm<'a> {
         let (cache_entries, cache_bytes, cache_limit, weak_entries) = cache.memory_stats();
         let (rss, private, _) = super::progress::process_memory();
         eprintln!("[mem-detail] {}", serde_json::json!({
+            "request": request, "stores": crate::engine::memory::stores(self, server),
             "label": label, "tick": self.now.get(), "rss_bytes": rss, "private_bytes": private,
             "object_slots": objects, "live_objects": objects - dead_objects, "dead_objects": dead_objects,
             "object_table_bytes": self.objects.borrow().capacity() * size_of::<ObjSlot>(),
@@ -675,7 +681,6 @@ impl<'a> Vm<'a> {
             "zero_count_reclamation_allowed": objects + lists < 200_000
                 || std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE").is_some_and(|value| value != "0"),
         }));
-        self.dump_proc_profile();
     }
 
     /// Remove and return every queued client message (net loop side).

@@ -33,6 +33,20 @@ Freed payloads may also remain in allocator-reserved pages, so lower live byte
 counts need not immediately lower RSS. Filter-cache entry counts are ordered as
 owners, detached proxies, attached-list classifications and negative classifications.
 
+For lifecycle comparisons, set `RUSTYOND_MEM_REQUEST` to a request path before
+launch. The benchmark's `mem_req_path` works directly. Each changed complete JSON
+value sampled at a tick boundary produces a labeled census without the periodic
+timer. Unset it to skip file polling. The `stores` object breaks out dense field
+buffers, list header/payload and association storage, zero-stored-count candidates,
+string buffers and indexes, immutable appearances, RSC mappings, map cells,
+positions, contents, network journal, scene and parked scheduler frames.
+Object table bytes already include inline fields. Decoded-cache bytes overlap
+unique pixels. Mapped length is virtual file extent. Hash tables use reported
+capacity times entry size, trees use occupied payload only, and scheduler bytes
+omit index nodes. RSS and private bytes come from the OS. A zero stored count can
+still have native or temporary roots. Measure private bytes and RSS independently
+and compare equivalent points in each cycle.
+
 Remaining lifetime work: returned icon values, interned dynamic text and stable
 dynamic resources still require root-aware reclamation. Large-world zero-count
 reclamation remains gated by `RUSTYOND_REFCOUNT_COLLAPSE`; the diagnostics report

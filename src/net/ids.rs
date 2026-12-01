@@ -85,6 +85,12 @@ impl Default for WireRefs {
 }
 
 impl WireRefs {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        use crate::engine::memory::map_bytes;
+        map_bytes(&self.keys) + [&self.obj, &self.mob].iter().map(|t| map_bytes(&t.by_object)
+            + map_bytes(&t.owner) + (t.reserved.capacity() + t.free.len()) * size_of::<u32>()).sum::<usize>()
+    }
+
     fn table(&self, table: Table) -> &RefTable {
         match table {
             Table::Obj => &self.obj,
@@ -208,6 +214,13 @@ pub struct AppidAllocator {
 }
 
 impl AppidAllocator {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        use crate::engine::memory::{map_bytes, vec_bytes};
+        (self.reserved.capacity() + self.free.len()) * size_of::<u32>() + map_bytes(&self.users)
+            + map_bytes(&self.intern) + self.intern.keys().map(vec_bytes).sum::<usize>()
+            + map_bytes(&self.interned_body) + self.interned_body.values().map(vec_bytes).sum::<usize>()
+    }
+
     pub fn new(next: u32, high: u32) -> Self {
         Self { next, high, ..Self::default() }
     }
@@ -329,6 +342,11 @@ pub struct ObjectIndex {
 }
 
 impl ObjectIndex {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        use crate::engine::memory::{map_bytes, vec_bytes};
+        map_bytes(&self.objects) + map_bytes(&self.chunks) + self.chunks.values().map(vec_bytes).sum::<usize>()
+    }
+
     pub fn from_objects(objects: impl IntoIterator<Item = WireObject>) -> Self {
         let mut index = Self::default();
         for object in objects {

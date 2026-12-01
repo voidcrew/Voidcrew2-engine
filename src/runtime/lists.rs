@@ -23,7 +23,7 @@ use super::state::*;
 #[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct AKey {
     rank: u8,
-    ord: u64,
+    ord: u32,
 }
 
 /// Most BYOND association maps hold one or two entries (signal tables, component
@@ -52,12 +52,28 @@ enum AssocStorage {
 /// A list's associated values, in tree order: `AKey -> (key, value)`.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Assoc {
-    storage: AssocStorage,
+    // The ID-indexed table includes every ordinary list, including deleted IDs.
+    // Only associative lists need storage beyond this nullable pointer.
+    storage: Option<Box<AssocStorage>>,
 }
 
 impl Assoc {
+    fn storage(&self) -> &AssocStorage {
+        self.storage.as_deref().unwrap_or(&AssocStorage::Empty)
+    }
+
+    /// Heap payload. Tree node headers and unused tree slots are excluded.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self.storage() {
+            AssocStorage::Empty => 0,
+            AssocStorage::Single { .. } => size_of::<AssocStorage>(),
+            AssocStorage::Pair(_) => size_of::<AssocStorage>() + size_of::<PairData>(),
+            AssocStorage::Large(map) => size_of::<AssocStorage>() + map.len() * size_of::<(AKey, (Val, Val))>(),
+        }
+    }
+
     pub(crate) fn get(&self, key: AKey) -> Option<Val> {
-        match &self.storage {
+        match self.storage() {
             AssocStorage::Empty => None,
             AssocStorage::Single { key: k, pair } => (*k == key).then_some(pair.1),
             AssocStorage::Pair(pair) => {
@@ -78,20 +94,21 @@ impl Assoc {
     }
 
     pub(crate) fn set(&mut self, akey: AKey, key: Val, value: Val) {
-        match &mut self.storage {
+        let storage = self.storage.get_or_insert_with(Box::default).as_mut();
+        match storage {
             AssocStorage::Empty => {
-                self.storage = AssocStorage::Single { key: akey, pair: (key, value) };
+                *storage = AssocStorage::Single { key: akey, pair: (key, value) };
             }
             AssocStorage::Single { key: k, pair } => {
                 if *k == akey {
                     *pair = (key, value);
                 } else if akey < *k {
-                    self.storage = AssocStorage::Pair(Box::new(PairData {
+                    *storage = AssocStorage::Pair(Box::new(PairData {
                         first: (akey, (key, value)),
                         second: (*k, *pair),
                     }));
                 } else {
-                    self.storage = AssocStorage::Pair(Box::new(PairData {
+                    *storage = AssocStorage::Pair(Box::new(PairData {
                         first: (*k, *pair),
                         second: (akey, (key, value)),
                     }));
@@ -107,7 +124,7 @@ impl Assoc {
                     map.insert(pair.first.0, pair.first.1);
                     map.insert(pair.second.0, pair.second.1);
                     map.insert(akey, (key, value));
-                    self.storage = AssocStorage::Large(map);
+                    *storage = AssocStorage::Large(map);
                 }
             }
             AssocStorage::Large(map) => {
@@ -118,14 +135,15 @@ impl Assoc {
 
     pub(crate) fn remove(&mut self, key: AKey) -> Option<Val> {
         let mut shrink = None;
-        let removed = match &mut self.storage {
+        let storage = self.storage.as_deref_mut()?;
+        let removed = match storage {
             AssocStorage::Empty => return None,
             AssocStorage::Single { key: k, pair } => {
                 if *k != key {
                     return None;
                 }
                 let removed = pair.1;
-                self.storage = AssocStorage::Empty;
+                self.storage = None;
                 return Some(removed);
             }
             AssocStorage::Pair(pair) => {
@@ -137,7 +155,7 @@ impl Assoc {
                     return None;
                 };
                 let remaining = if pair.first.0 == key { pair.second } else { pair.first };
-                self.storage = AssocStorage::Single { key: remaining.0, pair: remaining.1 };
+                *storage = AssocStorage::Single { key: remaining.0, pair: remaining.1 };
                 return Some(removed);
             }
             AssocStorage::Large(map) => {
@@ -159,14 +177,18 @@ impl Assoc {
                 removed
             }
         };
-        if let Some(storage) = shrink {
-            self.storage = storage;
+        if let Some(smaller) = shrink {
+            if matches!(smaller, AssocStorage::Empty) {
+                self.storage = None;
+            } else {
+                *storage = smaller;
+            }
         }
         Some(removed)
     }
 
     pub(crate) fn len(&self) -> usize {
-        match &self.storage {
+        match self.storage() {
             AssocStorage::Empty => 0,
             AssocStorage::Single { .. } => 1,
             AssocStorage::Pair(_) => 2,
@@ -175,12 +197,12 @@ impl Assoc {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        matches!(self.storage, AssocStorage::Empty)
+        self.storage.is_none()
     }
 
     /// `(key, value)` pairs in tree order.
     pub(crate) fn iter(&self) -> AssocIter<'_> {
-        match &self.storage {
+        match self.storage() {
             AssocStorage::Empty => AssocIter::Empty,
             AssocStorage::Single { pair, .. } => {
                 AssocIter::Small { pairs: std::slice::from_ref(pair), at: 0 }
@@ -222,9 +244,9 @@ impl Iterator for AssocIter<'_> {
 }
 
 /// A number's total order as an unsigned integer (`-0` is `0`).
-fn number_ord(x: f32) -> u64 {
+fn number_ord(x: f32) -> u32 {
     let bits = (if x == 0.0 { 0.0f32 } else { x }).to_bits();
-    u64::from(if bits & 0x8000_0000 != 0 { !bits } else { bits | 0x8000_0000 })
+    if bits & 0x8000_0000 != 0 { !bits } else { bits | 0x8000_0000 }
 }
 
 /// The BYOND reference tag a VM object sorts under: turf 0x01, obj 0x02, mob 0x03,
@@ -285,10 +307,10 @@ impl Lists<'_> {
                     let class = objects.get(v.data as usize)?.class_id;
                     self.class_tags.get(class as usize).copied()
                 });
-                AKey { rank: object_rank(tag), ord: u64::from(v.data) }
+                AKey { rank: object_rank(tag), ord: v.data }
             }
-            0x28 => AKey { rank: 0x0F, ord: u64::from(v.data) },
-            tag => AKey { rank: tag, ord: u64::from(v.data) },
+            0x28 => AKey { rank: 0x0F, ord: v.data },
+            tag => AKey { rank: tag, ord: v.data },
         }
     }
 
@@ -842,7 +864,7 @@ mod tests {
 
     #[test]
     fn numbers_order_by_value() {
-        let order: Vec<u64> = [-3.5f32, -1.0, -0.0, 0.0, 0.5, 2.0, 10.0].iter().map(|&x| number_ord(x)).collect();
+        let order: Vec<u32> = [-3.5f32, -1.0, -0.0, 0.0, 0.5, 2.0, 10.0].iter().map(|&x| number_ord(x)).collect();
         assert!(order.windows(2).all(|w| w[0] <= w[1]), "{order:?}");
         assert_eq!(number_ord(-0.0), number_ord(0.0));
     }

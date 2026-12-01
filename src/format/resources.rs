@@ -18,6 +18,13 @@ pub(crate) struct Resources {
 }
 
 impl Resources {
+    pub(crate) fn memory_stats(&self) -> serde_json::Value {
+        use crate::engine::memory::{map_bytes, vec_bytes};
+        serde_json::json!({"entries": self.entries.len(), "mapped_bytes": self.archive.as_slice().len(),
+            "index_bytes": map_bytes(&self.entries) + vec_bytes(&self.cache)
+                + self.entries.values().map(|r| r.name.capacity()).sum::<usize>()})
+    }
+
     pub(crate) fn open(path: &Path, dmb: &[u8], large: bool) -> Result<Self, String> {
         let archive =
             MappedFile::open(path).map_err(|err| format!("reading {}: {err}", path.display()))?;

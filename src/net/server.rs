@@ -2179,6 +2179,19 @@ fn removal_order(mut closed: Vec<usize>) -> Vec<usize> {
 }
 
 impl Server {
+    pub(crate) fn scene_memory(&self) -> Option<serde_json::Value> {
+        use crate::engine::memory::{map_bytes, vec_bytes};
+        let w = self.world.as_ref()?;
+        let bytes = vec_bytes(&w.turf_ids) + vec_bytes(&w.turf_appids) + vec_bytes(&w.turf_area_index)
+            + vec_bytes(&w.area_appids) + map_bytes(&w.area_index) + map_bytes(&w.visual_appids)
+            + map_bytes(&w.layered_appids) + map_bytes(&w.layered_missed) + w.objects.memory_bytes()
+            + w.appearances.values().map(|v| vec_bytes(v) + size_of::<(u32, Vec<u8>)>()).sum::<usize>()
+            + w.appids.memory_bytes() + w.refs.memory_bytes();
+        Some(serde_json::json!({"cells": w.turf_ids.len(), "objects": w.objects.len(),
+            "appearances": w.appearances.len(), "bytes": bytes,
+            "manifest_count": self.config.resources.len(), "manifest_bytes": self.config.resources.iter().map(|r| r.data.len()).sum::<usize>()}))
+    }
+
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
         let listener = TcpListener::bind(config.listen)?;
         listener.set_nonblocking(true)?;

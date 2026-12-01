@@ -2207,6 +2207,7 @@ fn main() {
 fn run() {
     let started = std::time::Instant::now();
     let mut tick_report = metrics::Reporter::from_env();
+    let mut census = engine::memory::Census::from_env();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: {} <world.dmb> [--listen host:port] [--jobs N] [options]", args[0]);
@@ -4330,6 +4331,7 @@ fn run() {
                         if let Some(started) = vm_started && started.elapsed().as_millis() >= 100 {
                             eprintln!("[serve-stage] tick={} vm_us={}", vm.now.get(), started.elapsed().as_micros());
                         }
+                        if let Some(census) = &mut census { census.poll(&vm, Some(&server)); }
                         vm.log_memory("serve-tick");
                         let map_started = std::time::Instant::now();
                         // DD sends the early client.screen/HUD 0x76 refresh before
@@ -4528,6 +4530,7 @@ fn run() {
                 if let Some(limit) = mc_deadline {
                     while vm.master_completed.get().is_none() && vm.now.get() < limit {
                         headless_tick(&vm, &mut tick_report);
+                        if let Some(census) = &mut census { census.poll(&vm, None); }
                         vm.log_memory("boot-tick");
                     }
                     if let Some(tick) = vm.master_completed.get() {
@@ -4542,6 +4545,7 @@ fn run() {
                 if mc_deadline.is_none() || vm.master_completed.get().is_some() {
                     for _ in 0..serve_ticks {
                         headless_tick(&vm, &mut tick_report);
+                        if let Some(census) = &mut census { census.poll(&vm, None); }
                     }
                 }
                 let round_result = headless_round.map(|timeout| {
