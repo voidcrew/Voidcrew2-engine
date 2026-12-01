@@ -1,0 +1,70 @@
+// Engine-only. run_bridge.py checks the bridge-on and bridge-off processes.
+#define RD(name) call_ext("rustdream", "byond:" + name)
+
+var/global/early_api = world.GetConfig("env", "RUSTDREAM_API")
+
+/datum/bridge_probe
+
+/proc/check(label, value)
+    world.log << "BRIDGE [label]=[json_encode(value)]"
+
+/proc/error_from(lib, fn, list/arguments)
+    try
+        call_ext(lib, fn)(arglist(arguments))
+    catch(var/exception/e)
+        return e.name
+    return null
+
+/world/New()
+    check("early_api", early_api)
+    world.SetConfig("env", "RUSTDREAM_API", "spoofed")
+    check("config", world.GetConfig("env", "RUSTDREAM_API"))
+    if(isnull(early_api))
+        var/missing = error_from("wp01_missing_library", "byond:rd_hello", list())
+        check("missing_library", istext(missing) && length(missing) && error_from("rustdream", "byond:rd_hello", list()) == missing)
+        return
+
+    var/hello = RD("rd_hello")()
+    check("hello", hello)
+    var/list/caps = RD("rd_caps")()
+    check("core", caps["core"])
+    caps["core"] = 99
+    var/list/again = RD("rd_caps")(arglist(list()))
+    check("fresh_caps", again["core"])
+    check("unknown", error_from("rustdream", "byond:rd_missing", list()))
+    if(world.GetConfig("env", "RUSTYOND_BRIDGE_TEST") != "1")
+        check("test_hidden", error_from("rustdream", "byond:rd_test_panic", list()))
+        return
+
+    try
+        RD("rd_caps")(1)
+    catch(var/exception/e)
+        check("arity", e.name)
+
+    var/datum/bridge_probe/object = new
+    var/list/input = list("z", "a")
+    var/list/spec = list("key" = "first", "v" = 1)
+    var/list/arguments = list(17, "hello", /datum/bridge_probe, object, input, spec)
+    var/list/result = RD("rd_test_values")(arglist(arguments))
+    var/list/items = result[5]
+    var/list/fields = result[6]
+    check("typed_values", result[1] == 17 && result[2] == "hello" && result[3] == "/datum/bridge_probe" && result[4] == object)
+    check("list_copy", items != input && items.len == 2 && items[1] == "z" && items[2] == "a")
+    check("spec_copy", fields != spec && fields.len == 2 && fields[1] == "key" && fields[2] == "v" && fields["key"] == "first" && fields["v"] == 1)
+    var/alist/ordered = alist("z" = 1, "a" = 2)
+    arguments[5] = ordered
+    result = RD("rd_test_values")(arglist(arguments))
+    items = result[5]
+    var/list/expected = list()
+    for(var/key in ordered)
+        expected += key
+    check("alist_order", items.len == 2 && items[1] == expected[1] && items[2] == expected[2])
+    arguments[1] = "17"
+    check("type", error_from("rustdream", "byond:rd_test_values", arguments))
+    arguments[1] = 0.5
+    check("fraction", error_from("rustdream", "byond:rd_test_values", arguments))
+    arguments[1] = 17
+    spec["typo"] = 1
+    check("spec_key", error_from("rustdream", "byond:rd_test_values", arguments))
+    check("panic", error_from("rustdream", "byond:rd_test_panic", list()))
+    check("after_panic", RD("rd_hello")() == hello)
