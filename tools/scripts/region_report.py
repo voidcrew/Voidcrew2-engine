@@ -66,7 +66,7 @@ def report(ticks, units, sites, fine, threads, sparse):
     mapped_clean = mapped_snapshot = 0
     total_busy = 0
     for tick, (wt, envelope) in ticks.items():
-        regions, clean, snapshot = Counter(), Counter(), Counter()
+        regions, clean, snapshot, mapped = Counter(), Counter(), Counter(), Counter()
         observed = 0
         for ss, kind, _, z, site, ns, zr, zw, sr, sw in units.get(tick, []):
             read, write = (sr, sw) if fine else (zr, zw)
@@ -86,6 +86,8 @@ def report(ticks, units, sites, fine, threads, sparse):
                     faults[rw, site_id] += 1
             if write or read:
                 blocked["write" if write else "read", write or read] += ns
+            if z:
+                mapped[region] += ns
             if z and not write:
                 snapshot[region] += ns
                 if not read:
@@ -106,7 +108,7 @@ def report(ticks, units, sites, fine, threads, sparse):
                 sparse.writerow(("site" if fine else "z", tick, wt, region, ns, total))
         if sparse:
             sparse.writerow(("site" if fine else "z", tick, wt, "Outside units", total-observed, total))
-        for model, eligible in [("Strict", clean), ("Snapshot reads", snapshot)]:
+        for model, eligible in [("Strict", clean), ("Snapshot reads", snapshot), ("All mapped writes repaired", mapped)]:
             work = sum(eligible.values())
             largest = max(eligible.values(), default=0)
             for n in threads:
@@ -126,8 +128,10 @@ def report(ticks, units, sites, fine, threads, sparse):
     yield ""
     yield from table(["Bound model"] + [f"{n} threads" for n in threads], [
         [model] + [f"{total_busy / upper[model,n]:.4f}×" if upper[model,n] else "—" for n in threads]
-        for model in ["Strict", "Snapshot reads"]
+        for model in ["Strict", "Snapshot reads", "All mapped writes repaired"]
     ])
+    yield "The last row is a sensitivity estimate. It admits every mapped unit, even units observed writing shared state. It would require fixing or deferring every such write."
+    yield ""
     yield "### Subsystems"
     yield ""
     yield from table(["Subsystem", "Busy time (ms)", "Share of tick work", "Clean", "Read only", "Write fault"], [
