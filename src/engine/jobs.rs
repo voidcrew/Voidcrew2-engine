@@ -3,7 +3,7 @@
 use super::bridge::{self, BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
 use crate::runtime::{Val, Vm};
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Write;
@@ -451,7 +451,6 @@ pub(crate) struct JobSystem {
     table: RefCell<Table>,
     latency: Option<u32>,
     log: RefCell<Option<File>>,
-    tick: Cell<u64>,
 }
 impl JobSystem {
     pub(crate) fn new(workers: usize) -> Self {
@@ -472,7 +471,6 @@ impl JobSystem {
             table: RefCell::default(),
             latency,
             log: RefCell::new(log),
-            tick: Cell::new(0),
         };
         for i in 0..workers {
             let pool = jobs.pool.clone();
@@ -562,7 +560,6 @@ impl JobSystem {
                 output_hash,
             },
         };
-        self.tick.set(now);
         self.log(job.event(now, "submit"));
         t.reserved += job.bytes;
         t.jobs.insert(seq, job);
@@ -643,7 +640,6 @@ impl JobSystem {
         if Rc::strong_count(output) != 1 {
             return Err("job output is borrowed".into());
         }
-        self.log(j.event(self.tick.get(), "take"));
         let value = Rc::try_unwrap(j.output.take().unwrap())
             .ok()
             .unwrap()
@@ -685,7 +681,6 @@ impl JobSystem {
 
     fn collect(&self, now: u64) -> Vec<Event> {
         self.pool.next_pump.swap(u64::MAX, Ordering::AcqRel);
-        self.tick.set(now);
         let mut t = self.table.borrow_mut();
         let mut wakes = Vec::new();
         let mut remove = Vec::new();
