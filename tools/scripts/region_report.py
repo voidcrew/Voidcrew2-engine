@@ -124,9 +124,11 @@ def report(ticks, units, sites, fine, threads, sparse):
     ])
     yield f"Mapped clean units account for {percentage(mapped_clean,total_busy)} of tick work. Permitting foreign snapshot reads raises eligibility to {percentage(mapped_snapshot,total_busy)}."
     yield ""
-    yield f"Units with a foreign read: {sum(v for (k,_),v in faults.items() if k=='read'):,}. Units with a foreign or global write: {sum(v for (k,_),v in faults.items() if k=='write'):,}. A unit may have both."
+    readers = sum(v for (k, _), v in faults.items() if k == "read")
+    writers = sum(v for (k, _), v in faults.items() if k == "write")
+    yield f"{readers:,} units had a foreign read, and {writers:,} had a foreign or global write. A unit may have both."
     yield ""
-    yield from table(["Bound model"] + [f"{n} threads" for n in threads], [
+    yield from table(["Bound model"] + [f"{n} thread" if n == 1 else f"{n} threads" for n in threads], [
         [model] + [f"{total_busy / upper[model,n]:.4f}×" if upper[model,n] else "—" for n in threads]
         for model in ["Strict", "Snapshot reads", "All mapped writes repaired"]
     ])
@@ -176,8 +178,12 @@ def main():
     ticks = {t:v for t,v in ticks.items() if args.from_wt <= v[0] < args.until_wt}
     if not ticks:
         ap.error("no completed tick records in the selected range")
+    marker_summary = " ".join(
+        f"The {name} marker fell at tick {tick:,} (world.time {wt:g} ds)."
+        for name, (tick, wt) in markers.items()
+    )
     lines = ["# Region profile measurements", "",
-             f"{len(ticks):,} tick records, world.time {min(v[0] for v in ticks.values()):g}–{max(v[0] for v in ticks.values()):g} ds. Registered {len(rects)} rectangles. Capture markers: {markers}. Excluded {len(missing)} ticks without a closing tick record.", "",
+             f"{len(ticks):,} tick records, world.time {min(v[0] for v in ticks.values()):g}–{max(v[0] for v in ticks.values()):g} ds. Registered {len(rects)} rectangles. {marker_summary} Excluded {len(missing)} ticks without a closing tick record.", "",
              "The denominator is active scheduler drain and world.Tick wall time, plus any independently measured DM work outside those calls. Sleeping between ticks is excluded. Parent time excludes nested units. The serial residual includes scheduler and profiling overhead.", "",
              "The strict model assigns mapped clean work to workers. The snapshot model also admits mapped read-only units. Regionless units, writes and the residual stay serial. For each tick, the optimistic parallel phase takes the larger of total eligible time divided by N and the largest eligible region. The bound divides total observed time by the sum of serial and parallel phases across ticks. It assumes free snapshots, barriers, and fault prediction.", ""]
     stream = args.ticks_out.open("w", newline="", encoding="utf-8") if args.ticks_out else None
