@@ -32,16 +32,15 @@ pub(crate) fn park(vm: &Vm, words: &[u32], pc: usize, stack: &[Val], f: &Frame, 
 
 pub(crate) fn resume(vm: &Vm, h: JobHandle, value: Val) {
     let mark = mark(h);
-    loop {
-        let mut tasks = vm.pending.borrow_mut();
-        let pos = tasks.iter().position(|task| {
-            task.wake == u64::MAX
-                && task.frames.first().and_then(|frame| frame.stack.last()) == Some(&mark)
-        });
-        let Some(pos) = pos else { break };
-        let mut frames = tasks.remove(pos).frames;
-        drop(tasks);
-        *frames[0].stack.last_mut().unwrap() = value;
-        vm.resume_chain(frames);
-    }
+    // The pump calls once per parked waiter, in registration order within a job.
+    let mut tasks = vm.pending.borrow_mut();
+    let pos = tasks.iter().position(|task| {
+        task.wake == u64::MAX
+            && task.frames.first().and_then(|frame| frame.stack.last()) == Some(&mark)
+    });
+    let Some(pos) = pos else { return };
+    let mut frames = tasks.remove(pos).frames;
+    drop(tasks);
+    *frames[0].stack.last_mut().unwrap() = value;
+    vm.resume_chain(frames);
 }

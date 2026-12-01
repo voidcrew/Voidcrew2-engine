@@ -328,7 +328,7 @@ struct Job {
     signal: Arc<Signal>,
     status: JobStatus,
     freed: bool,
-    waited: bool,
+    waiters: usize,
     error: Option<String>,
     output: Option<Rc<JobOutput>>,
     trace: Trace,
@@ -553,7 +553,7 @@ impl JobSystem {
             signal: signal.clone(),
             status: JobStatus::Queued,
             freed: false,
-            waited: false,
+            waiters: 0,
             error: None,
             output: None,
             trace: Trace {
@@ -658,7 +658,7 @@ impl JobSystem {
             .borrow_mut()
             .get_mut(h)
             .expect("wait on validated job")
-            .waited = true;
+            .waiters += 1;
     }
     pub(crate) fn record_commit(&self, now: u64, h: JobHandle) -> Result<(), String> {
         self.log(self.table.borrow().get(h)?.event(now, "commit"));
@@ -730,7 +730,7 @@ impl JobSystem {
                     released += std::mem::take(&mut j.bytes);
                 }
                 self.log(j.event(now, "complete"));
-                if j.waited {
+                for _ in 0..j.waiters {
                     wakes.push(j.event(now, "wake"));
                 }
                 // A completed result remains available to all resumed waiters this tick.
@@ -903,5 +903,248 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
         ENTRIES
     } else {
         &ENTRIES[..ENTRIES.len() - 1]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn spec(f: impl FnOnce(&dyn GenCx) -> Result<JobOutput, String> + Send + 'static) -> JobSpec {
+        JobSpec {
+            system: "test",
+            seed: 37,
+            deadline_tick: None,
+            latency_ticks: Some(2),
+            bytes_hint: 8,
+            run: Box::new(f),
+        }
+    }
+    fn simple() -> JobSpec {
+        spec(|cx| Ok(Box::new(cx.seed())))
+    }
+
+    #[test]
+    fn wake_order_is_submission_order_even_when_second_finishes_first() {
+        let jobs = JobSystem::new(2);
+        let (tx, rx) = mpsc::channel();
+        let a = jobs
+            .submit(
+                5,
+                spec(move |_| {
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(Box::new(1u64))
+                }),
+            )
+            .unwrap();
+        let b = jobs.submit(5, simple()).unwrap();
+        let signal = jobs.table.borrow().get(b).unwrap().signal.clone();
+        let (result, _) = signal
+            .finished
+            .wait_timeout_while(signal.result.lock().unwrap(), Duration::from_secs(5), |r| {
+                r.is_none()
+            })
+            .unwrap();
+        assert!(result.is_some());
+        drop(result);
+        jobs.mark_wait(b);
+        jobs.mark_wait(a);
+        assert!(jobs.collect(6).is_empty());
+        tx.send(()).unwrap();
+        let wakes = jobs.collect(7);
+        assert_eq!(
+            wakes
+                .iter()
+                .map(|e| (e.handle, e.status, e.tick))
+                .collect::<Vec<_>>(),
+            [(a, JobStatus::Done, 7), (b, JobStatus::Done, 7)]
+        );
+    }
+
+    #[test]
+    fn cancellation_discards_finished_output_before_publication() {
+        struct CountDrop(Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let jobs = JobSystem::new(0);
+        let freed = Arc::new(AtomicUsize::new(0));
+        let marker = CountDrop(freed.clone());
+        let h = jobs.submit(0, spec(move |_| Ok(Box::new(marker)))).unwrap();
+        assert!(jobs.cancel(h).unwrap());
+        assert!(!jobs.cancel(h).unwrap());
+        jobs.collect(2);
+        assert_eq!(jobs.status(h), Ok(JobStatus::Cancelled));
+        assert!(jobs.take_output::<CountDrop>(h).is_err());
+        assert_eq!(freed.load(Ordering::Relaxed), 1);
+        assert_eq!(jobs.table.borrow().reserved, 0);
+    }
+
+    #[test]
+    fn panics_and_chunk_panics_leave_workers_available() {
+        let jobs = JobSystem::new(2);
+        for body in [
+            spec(|_| panic!("whole job")),
+            spec(|cx| {
+                cx.par_for(61, 2, &|i, _| {
+                    if i == 3 {
+                        panic!("chunk job")
+                    }
+                });
+                Ok(Box::new(()))
+            }),
+        ] {
+            let h = jobs.submit(0, body).unwrap();
+            jobs.collect(2);
+            assert_eq!(jobs.status(h), Ok(JobStatus::Failed));
+            assert!(jobs.error(h).unwrap().unwrap().contains("job panicked"));
+        }
+        let h = jobs.submit(3, simple()).unwrap();
+        jobs.collect(5);
+        assert_eq!(*jobs.take_output::<u64>(h).unwrap(), 37);
+    }
+
+    #[test]
+    fn limits_and_expiry_bound_slots_and_bytes() {
+        let jobs = JobSystem::new(0);
+        jobs.set_limits("test", 1, 1, 3);
+        let first = jobs.submit(0, simple()).unwrap();
+        let second = jobs.submit(0, simple()).unwrap();
+        assert!(jobs.submit(0, simple()).is_none());
+        jobs.collect(2);
+        assert!(
+            jobs.submit(
+                2,
+                JobSpec {
+                    bytes_hint: BYTE_LIMIT,
+                    ..simple()
+                }
+            )
+            .is_none()
+        );
+        assert!(jobs.take_output::<u32>(first).is_err());
+        assert_eq!(
+            jobs.with_output(first, |s: &u64| {
+                assert!(jobs.take_output::<u64>(first).is_err());
+                *s
+            }),
+            Ok(37)
+        );
+        assert_eq!(*jobs.take_output::<u64>(first).unwrap(), 37);
+        assert!(jobs.take_output::<u64>(first).is_err());
+        jobs.free(first).unwrap();
+        let next = jobs.submit(2, simple()).unwrap();
+        assert_ne!(next, first);
+        assert!(jobs.cancel(first).is_err());
+        jobs.collect(5);
+        assert!(jobs.status(second).is_err());
+        assert_eq!(jobs.status(next), Ok(JobStatus::Done));
+        assert_eq!(jobs.table.borrow().reserved, 8);
+    }
+
+    #[test]
+    fn free_pending_wakes_waiters_and_slot_generation_never_wraps() {
+        let jobs = JobSystem::new(0);
+        let mut seen = std::collections::HashSet::new();
+        for tick in 0..260 {
+            let h = jobs.submit(tick, simple()).unwrap();
+            assert!((1..1 << 24).contains(&h.0) && seen.insert(h));
+            jobs.mark_wait(h);
+            jobs.free(h).unwrap();
+            assert!(jobs.status(h).is_err());
+            let events = jobs.collect(tick + 2);
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                (events[0].handle, events[0].status),
+                (h, JobStatus::Cancelled)
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_chunks_use_the_pool_and_preserve_output_at_every_worker_count() {
+        let mut reference = None;
+        for workers in [0, 1, 2, 8] {
+            let jobs = JobSystem::new(workers);
+            let h = jobs
+                .submit(
+                    0,
+                    spec(move |cx| {
+                        let slots: Vec<_> = (0..401).map(|_| AtomicUsize::new(0)).collect();
+                        let part = |i: usize, r: Range<usize>| {
+                            assert_eq!(r.start, i * 7);
+                            assert_eq!(r.end, ((i + 1) * 7).min(401));
+                            if workers != 0 {
+                                assert!(
+                                    thread::current()
+                                        .name()
+                                        .unwrap()
+                                        .starts_with("rustyond-job-")
+                                );
+                            }
+                            for x in r {
+                                assert_eq!(
+                                    slots[x]
+                                        .swap(1 + x + i * cx.seed() as usize, Ordering::Relaxed),
+                                    0
+                                );
+                            }
+                        };
+                        cx.par_for(401, 7, &part);
+                        cx.par_for(0, 7, &|_, _| panic!("empty range"));
+                        Ok(Box::new(
+                            slots
+                                .into_iter()
+                                .map(|v| v.into_inner())
+                                .collect::<Vec<_>>(),
+                        ))
+                    }),
+                )
+                .unwrap();
+            jobs.collect(2);
+            let out = *jobs.take_output::<Vec<usize>>(h).unwrap();
+            assert!(out.iter().all(|&v| v != 0));
+            assert_eq!(reference.get_or_insert_with(|| out.clone()), &out);
+        }
+    }
+
+    #[test]
+    fn queued_jobs_start_by_deadline_then_sequence_and_cancel_without_running() {
+        let jobs = JobSystem::new(3);
+        jobs.set_limits("test", 1, 4, 10);
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        jobs.submit(
+            0,
+            spec(move |_| {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(Box::new(()))
+            }),
+        )
+        .unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for (i, deadline) in [None, Some(5), Some(5), Some(0)].into_iter().enumerate() {
+            let order = order.clone();
+            let job = JobSpec {
+                deadline_tick: deadline,
+                ..spec(move |_| {
+                    order.lock().unwrap().push(i);
+                    Ok(Box::new(()))
+                })
+            };
+            handles.push(jobs.submit(0, job).unwrap());
+        }
+        assert!(jobs.submit(0, simple()).is_none());
+        assert!(jobs.cancel(handles[3]).unwrap());
+        release.send(()).unwrap();
+        jobs.collect(2);
+        assert_eq!(*order.lock().unwrap(), [1, 2, 0]);
+        assert_eq!(jobs.status(handles[3]), Ok(JobStatus::Cancelled));
     }
 }
