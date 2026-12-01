@@ -70,6 +70,7 @@ Set to any value to enable unless noted.
 
 | Variable | Effect |
 |---|---|
+| `RUSTYOND_REGION_PROFILE` | Output path for the region and fault profiler described below. Optional `RUSTYOND_REGION_BEGIN` and `RUSTYOND_REGION_END` select DM proc paths that open and close the sample. |
 | `RUSTYOND_PROFILE` | Per-proc inclusive (`[prof]`), self (`[proself]`) and root-action (`[proaction]`) time, plus per-opcode time (`[profop]`, `[proftarget]`), with totals and percentages. Printed every `RUSTYOND_PROFILE_EVERY` seconds (default 30) for the interval just ended, and at the end of a headless run even when MC initialization times out. Roughly doubles run time. |
 | `RUSTYOND_PROFILE_PROCS` | Like `RUSTYOND_PROFILE` but skips the per-opcode timer: proc/action timing only, lower overhead. |
 | `RUSTYOND_PROFILE_OPS` | Adds the per-opcode timer when `RUSTYOND_PROFILE_PROCS` is set. |
@@ -93,3 +94,21 @@ Set to any value to enable unless noted.
 When a question needs new tracing, add it behind one of these (or a new `DM_DEBUG_*`
 in `DebugFlags`, listed here) rather than as temporary `eprintln!` lines that get
 deleted afterwards.
+
+## Profiling region ownership
+
+Set `RUSTYOND_REGION_PROFILE` to a writable TSV path and run a release world normally. Use a new path per run. To limit the measurement to gameplay, set the optional begin and end variables to the full DMB paths of two distinct marker procs. The profiler observes entry to those procs. The TSV flushes each tick and at the end marker.
+
+```powershell
+$env:RUSTYOND_REGION_PROFILE = "$PWD/round.tsv"
+$env:RUSTYOND_REGION_BEGIN = '/proc/rdprof_begin_sample'
+$env:RUSTYOND_REGION_END = '/proc/rdprof_end_sample'
+# Run the world, then summarize the trace.
+python tools/scripts/region_report.py round.tsv --output regions.md --ticks-out regions.csv --threads 1 2 4 8 16
+```
+
+The trace includes z and a finer physical region. A game can register inclusive rectangles before capture by calling `/proc/rdprof_region_rect(id,z,low_x,low_y,high_x,high_y)` with positive numeric IDs. Later rectangles take precedence on overlaps. Unregistered ground on a registered map shares its z-level's remainder. Without rectangles the finer key is the containing area's instance ID within each z. Nested objects inherit the containing turf. Nonspatial datums are global.
+
+The VM measures awake `fire`, `process`, `Life`, callback, verb and `Topic` invocations, and groups other DM under its outermost caller. A nested work unit pauses its parent clock. The first foreign read and first foreign or global write are retained separately for each partition. Class fields, global slots, recognized list owners and selected spatial builtins supply fault sites. Raw `U` records reference the `S` site dictionary. `T` closes a tick, `B` describes a rectangle and `M` marks a capture boundary.
+
+Nonspatial work and unassigned scheduler time remain serial in both speedup models. The report gives busy-time shares, exclusive first-fault charges, region loads and per-tick scheduling bounds. Native side effects, foreign library internals, and unobserved list aliases can escape attribution. Wall-clock instrumentation can change DM tick-budget decisions. With the environment variable unset, the runtime skips profile allocation, lookup, timing and output.

@@ -1,0 +1,48 @@
+#define DEBUG
+/world
+	maxx = 3
+	maxy = 1
+	maxz = 2
+	turf = /turf
+	area = /area
+
+/proc/rdprof_region_rect(id, z_level, lx, ly, hx, hy)
+	return id
+
+/obj
+	var/score = 0
+
+/obj/local_worker/proc/process()
+	score = 1
+
+/obj/reader/proc/process(obj/other)
+	return other.score
+
+/obj/writer/proc/process(obj/other)
+	other.score++
+
+/datum/controller/subsystem/example
+	var/list/bookkeeping = list()
+
+/obj/list_writer/proc/process(list/queue)
+	queue += 10
+
+/datum/controller/subsystem/example/proc/fire()
+	var/turf/home = locate(1,1,1)
+	var/obj/local_worker/local = new(home)
+	var/obj/reader/reader = new(home)
+	var/obj/writer/writer = new(home)
+	var/obj/list_writer/lister = new(home)
+	var/obj/other_site = new(locate(3,1,1))
+	var/obj/other_z = new(locate(1,1,2))
+	local.process()
+	reader.process(other_site)
+	writer.process(other_z)
+	lister.process(bookkeeping)
+
+/world/New()
+	..()
+	rdprof_region_rect(1,1,1,1,2,1)
+	rdprof_region_rect(2,1,3,1,3,1)
+	var/datum/controller/subsystem/example/example = new
+	example.fire()
