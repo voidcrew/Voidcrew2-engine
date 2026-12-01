@@ -2468,6 +2468,7 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) struct Vm<'a> {
+    pub(crate) engine: crate::engine::Engine, // vc: bridge
     pub(crate) regex_store: super::regex::RegexStore,
     pub(crate) database_store: super::database::DatabaseStore,
     pub(crate) boot_progress: Option<&'a super::progress::BootProgress>,

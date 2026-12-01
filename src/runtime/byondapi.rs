@@ -88,6 +88,7 @@ pub(crate) enum ApiCall {
     Value(Val),
     /// The proc sleeps until `Byond_Return()` for this await id.
     Await(u32),
+    Wait(crate::engine::jobs::JobHandle), // vc: bridge
 }
 
 enum ApiError {

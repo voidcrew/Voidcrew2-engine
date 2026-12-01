@@ -1031,6 +1031,10 @@ impl<'a> Vm<'a> {
                     return Some(Ok(Val::null()));
                 };
                 if cname == "GetConfig" {
+                    // vc: bridge
+                    if name == crate::engine::bridge::ENV_NAME {
+                        return Some(Ok(self.engine.bridge.api_level(self)));
+                    }
                     if let Some(v) = self.config_sets.borrow().get("env").and_then(|e| e.get(&name)) {
                         return Some(Ok(*v));
                     }

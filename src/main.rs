@@ -1,5 +1,6 @@
 //! Command-line entry point and orchestration for the BYOND DMB runtime.
 
+mod engine; // vc: bridge
 mod binary;
 mod bytecode;
 mod commands;
@@ -3904,6 +3905,7 @@ fn run() {
             }
         }
         let mut vm = Vm {
+            engine: engine::Engine::new(), // vc: bridge
             regex_store: RegexStore::new(strings.as_slice()),
             database_store: Default::default(),
             icon_store: IconStore {
@@ -4622,6 +4624,7 @@ fn run() {
 
     if !exec_seq.is_empty() {
         let vm = Vm {
+            engine: engine::Engine::new(), // vc: bridge
             regex_store: RegexStore::new(strings.as_slice()),
             database_store: Default::default(),
             icon_store: IconStore {
