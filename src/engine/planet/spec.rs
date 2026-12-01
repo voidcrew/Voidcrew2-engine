@@ -51,3 +51,226 @@ pub(crate) struct PlanetResult {
     pub hash: u64,
     pub gen_micros: u64,
 }
+
+// V2 composes the frozen v1 terrain inputs. The bridge resolves paths, inherited
+// type properties and DM list order once, while it still has access to the VM.
+use std::collections::BTreeMap;
+
+#[path = "emit.rs"]
+pub(crate) mod emit;
+#[path = "ore.rs"]
+mod ore;
+#[path = "populate.rs"]
+mod populate;
+#[path = "rivers.rs"]
+mod rivers;
+#[path = "smooth.rs"]
+mod smooth;
+
+pub(crate) type Weighted<T> = Vec<(T, u32)>;
+pub(crate) const NO_LAVA_GEN: u32 = 1 << 3;
+pub(crate) const NO_RUINS: u32 = 1 << 4;
+pub(crate) const BLOCK_FLORA_FEATURES: u32 = 1 << 8;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TileClass {
+    pub dense: bool,
+    pub opaque: bool,
+    /// None means this tile cannot hold air. An empty mix may still hold air.
+    pub gas: Option<String>,
+    pub turf_flags: u32,
+    pub mineral_floor: Option<TypeId>,
+    pub mineral_amount: u8,
+    pub scan_state: Option<String>,
+    pub indestructible_floor: bool,
+    pub smoothing_flags: u8,
+    pub smoothing_groups: Vec<i32>,
+    pub can_smooth_with: Vec<i32>,
+    pub base_icon_state: String,
+    /// Zero is an uncertified image and requires eager initialization.
+    pub image: u16,
+    /// Equal-weight (image id, icon state) alternatives to the base appearance.
+    pub icon_variants: Vec<(u16, String)>,
+    /// Ancestor class IDs used by the river's istype(floor) test.
+    pub ancestors: Vec<TypeId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrePick {
+    Mineral(TypeId),
+    SpecialTurf(TypeId),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct OreProfile {
+    pub chance: u8,
+    pub choices: Weighted<OrePick>,
+}
+
+pub(crate) struct Mineral {
+    pub spread_chance: u8,
+    pub scan_state: String,
+}
+
+#[derive(Default)]
+pub(crate) struct OreSpec {
+    /// Only classes registered here are plain random rock. Entries are already
+    /// resolved for green, yellow and red, including authored special veins.
+    pub walls: BTreeMap<TypeId, [OreProfile; 3]>,
+    pub minerals: BTreeMap<TypeId, Mineral>,
+}
+
+pub(crate) struct RiverSpec {
+    pub turf_type: TypeId,
+    pub node_count: u8,
+    pub spread_chance: u8,
+    pub spread_loss: u8,
+    pub detour_chance: u8,
+    /// Biome type IDs. None allows all, Some(empty) allows none.
+    pub biomes: Option<Vec<TypeId>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spawn {
+    Type(TypeId),
+    Structure(TypeId),
+    Spawner(TypeId),
+    Ladder(TypeId),
+    Megafauna,
+}
+
+#[derive(Clone)]
+pub(crate) struct BiomePopulation {
+    pub flora: Weighted<Spawn>,
+    pub features: Weighted<Spawn>,
+    pub mobs: Weighted<Spawn>,
+    pub dangerous: Weighted<Spawn>,
+    pub megafauna: Weighted<TypeId>,
+    pub flora_chance: f32,
+    pub feature_chance: f32,
+    pub mob_chance: f32,
+}
+
+impl Default for BiomePopulation {
+    fn default() -> Self {
+        Self {
+            flora: vec![], features: vec![], mobs: vec![], dangerous: vec![], megafauna: vec![],
+            flora_chance: 2., feature_chance: 0.1, mob_chance: 6.,
+        }
+    }
+}
+
+pub(crate) struct ZoneBand {
+    pub mob_chance_mult: f32,
+    pub mob_upgrade_prob: f32,
+    pub spawner_budget: u16,
+    pub anomaly_budget: u16,
+    pub megafauna_allowed: bool,
+    pub anomalies: Weighted<TypeId>,
+}
+
+pub(crate) struct PlanetSpecV2 {
+    terrain: PlanetSpec,
+    /// Per-biome v2 keys, indexed by the corresponding BiomeSpec.key.
+    pub population: BTreeMap<TypeId, BiomePopulation>,
+    pub ore: OreSpec,
+    pub rivers: Option<RiverSpec>,
+    pub tile_classes: BTreeMap<TypeId, TileClass>,
+    pub bands: [ZoneBand; 3],
+    pub dock_strip_rows: u16,
+    /// Resolved DM hierarchy for istype(existing_structure, picked_feature).
+    pub structure_parents: BTreeMap<TypeId, Vec<TypeId>>,
+    /// For each home area, optional accepted neighbour keys for smoothing.
+    pub smooth_areas: [Option<Vec<u8>>; 2],
+}
+
+impl PlanetSpecV2 {
+    /// Takes ownership of the common fields as exported with v=2. Keep the
+    /// inner terrain recipe usable by the original v1 generator without a copy.
+    pub(crate) fn new(mut terrain: PlanetSpec) -> Result<Self, String> {
+        if terrain.v != 2 {
+            return Err(format!("expected planet spec version 2, got {}", terrain.v));
+        }
+        terrain.v = 1;
+        super::r#gen::validate(&terrain)?;
+        Ok(Self {
+            terrain, population: BTreeMap::new(), ore: OreSpec::default(),
+            rivers: None, tile_classes: BTreeMap::new(), dock_strip_rows: 0,
+            structure_parents: BTreeMap::new(), smooth_areas: [None, None],
+            bands: std::array::from_fn(|i| ZoneBand {
+                mob_chance_mult: [1., 1.3, 1.6][i],
+                mob_upgrade_prob: [0., 20., 40.][i],
+                spawner_budget: 3, anomaly_budget: 1 + i as u16,
+                megafauna_allowed: i != 0, anomalies: vec![],
+            }),
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let biome_exists = |id| self.terrain.biomes.iter().any(|b| b.key == id);
+        for (id, pop) in &self.population {
+            if !biome_exists(*id) {
+                return Err(format!("population references missing biome {id}"));
+            }
+            for (chance, list) in [(pop.flora_chance, &pop.flora),
+                (pop.feature_chance, &pop.features), (pop.mob_chance, &pop.mobs)] {
+                if !(0.0..=100.0).contains(&chance) {
+                    return Err("population chance must be in 0..=100".into());
+                }
+                weights(list)?;
+            }
+            weights(&pop.dangerous)?;
+            weights(&pop.megafauna)?;
+            if pop.flora.iter().chain(&pop.features).chain(&pop.dangerous)
+                .any(|(pick, _)| *pick == Spawn::Megafauna) {
+                return Err("megafauna sentinel is only valid in mobs".into());
+            }
+        }
+        for band in &self.bands {
+            if !band.mob_chance_mult.is_finite() || band.mob_chance_mult < 0.
+                || !(0.0..=100.0).contains(&band.mob_upgrade_prob) {
+                return Err("invalid bands mob multiplier or upgrade probability".into());
+            }
+            weights(&band.anomalies)?;
+        }
+        for class in self.tile_classes.values() {
+            if class.icon_variants.len() > usize::from(u16::MAX) {
+                return Err("too many icon variants for u16".into());
+            }
+        }
+        for profiles in self.ore.walls.values() {
+            for profile in profiles {
+                if profile.chance > 100 || (profile.chance != 0 && profile.choices.is_empty()) {
+                    return Err("invalid ore chance or missing ore choices".into());
+                }
+                weights(&profile.choices)?;
+                for &(choice, _) in &profile.choices {
+                    if let OrePick::Mineral(id) = choice
+                        && !self.ore.minerals.contains_key(&id) {
+                        return Err(format!("missing ore mineral {id}"));
+                    }
+                }
+            }
+        }
+        if self.ore.minerals.values().any(|ore| ore.spread_chance > 100) {
+            return Err("invalid ore spread chance".into());
+        }
+        if let Some(r) = &self.rivers {
+            if !(2..=12).contains(&r.node_count) || r.spread_chance > 40
+                || !(10..=100).contains(&r.spread_loss) || r.detour_chance > 60
+                || r.biomes.iter().flatten().any(|id| !biome_exists(*id))
+                || self.tile_classes.get(&r.turf_type).is_some_and(|t| t.dense)
+                || self.terrain.biomes.iter().any(|b| b.closed.iter().any(|x| x.0 == r.turf_type)) {
+                return Err("invalid rivers settings, biome filter or river turf".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn weights<T>(list: &Weighted<T>) -> Result<(), String> {
+    if list.iter().any(|x| x.1 == 0) {
+        return Err("weighted entry has zero weight".into());
+    }
+    Ok(())
+}
