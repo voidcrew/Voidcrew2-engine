@@ -147,6 +147,9 @@ $seqSpecs = @{
         # Start, re-sleep the inner proc, finish it, then read the outer local.
         't1' = @('resleep_start', 'resleep_tick', 'resleep_tick', 'resleep_tick', 't1')
     }
+    'largegc' = @{
+        't1' = @('largegc_setup', 'largegc_tick', 'largegc_tick', 'largegc_tick', 't1')
+    }
 }
 
 $results = [System.Collections.Generic.List[object]]::new()
