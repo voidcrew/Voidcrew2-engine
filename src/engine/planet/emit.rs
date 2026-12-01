@@ -1,13 +1,13 @@
 //! Pure job output. LevelData, Cell, LookKey and ColumnData mirror WP-30/35
 //! until those packages supply their types. Palettes requiring VM resolution
 //! travel beside LevelData so the worker never builds a DM value.
-use super::super::{GenCx, check_cancelled, noise, r#gen};
+use super::super::{GenCx, check_cancelled, r#gen, noise};
 use super::*;
 use std::collections::btree_map::Entry;
 use std::ops::Range;
 use std::time::Instant;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Cell {
     pub class: u16,
     pub area: u16,
@@ -98,7 +98,9 @@ impl Grid {
         for biome in &spec.terrain.biomes {
             for &(id, _) in &biome.closed {
                 classes.entry(id).or_insert_with(|| TileClass {
-                    dense: true, opaque: true, ..TileClass::default()
+                    dense: true,
+                    opaque: true,
+                    ..TileClass::default()
                 });
             }
         }
@@ -106,7 +108,9 @@ impl Grid {
             for (choice, _) in profiles.iter().flat_map(|p| &p.choices) {
                 if let OrePick::SpecialTurf(id) = choice {
                     classes.entry(*id).or_insert_with(|| TileClass {
-                        dense: true, opaque: true, ..TileClass::default()
+                        dense: true,
+                        opaque: true,
+                        ..TileClass::default()
                     });
                 }
             }
@@ -124,14 +128,27 @@ impl Grid {
         let len = level.turf.len();
         Self {
             flags: level.turf.iter().map(|id| classes[id].turf_flags).collect(),
-            amount: level.turf.iter().map(|id| classes[id].mineral_amount).collect(),
-            floor: level.turf.iter().map(|id| classes[id].mineral_floor).collect(),
-            level, classes, ruins: vec![false; len], river: vec![false; len],
+            amount: level
+                .turf
+                .iter()
+                .map(|id| classes[id].mineral_amount)
+                .collect(),
+            floor: level
+                .turf
+                .iter()
+                .map(|id| classes[id].mineral_floor)
+                .collect(),
+            level,
+            classes,
+            ruins: vec![false; len],
+            river: vec![false; len],
             mineral: vec![None; len],
         }
     }
 
-    pub fn class(&self, cell: usize) -> &TileClass { &self.classes[&self.level.turf[cell]] }
+    pub fn class(&self, cell: usize) -> &TileClass {
+        &self.classes[&self.level.turf[cell]]
+    }
 
     pub fn step(&self, cell: usize, (dx, dy): (i32, i32)) -> Option<usize> {
         let w = usize::from(self.level.width);
@@ -152,7 +169,9 @@ impl Grid {
     fn reserve(&mut self, rows: u16, ruins: &[Rect]) -> Result<(), String> {
         let w = usize::from(self.level.width);
         let rows = rows.min(self.level.height);
-        for flags in &mut self.flags[..w * usize::from(rows)] { *flags |= NO_RUINS; }
+        for flags in &mut self.flags[..w * usize::from(rows)] {
+            *flags |= NO_RUINS;
+        }
         for r in ruins {
             let right = usize::from(r.x) + usize::from(r.width);
             let top = usize::from(r.y) + usize::from(r.height);
@@ -162,7 +181,9 @@ impl Grid {
             for y in usize::from(r.y)..top {
                 let row = y * w + usize::from(r.x)..y * w + right;
                 self.ruins[row.clone()].fill(true);
-                for flags in &mut self.flags[row] { *flags |= NO_RUINS; }
+                for flags in &mut self.flags[row] {
+                    *flags |= NO_RUINS;
+                }
             }
         }
         Ok(())
@@ -174,10 +195,16 @@ pub(super) const DIAGONAL: [(i32, i32); 4] = [(1, 1), (1, -1), (-1, -1), (-1, 1)
 
 /// Each ordered pass uses a distinct WP-03 SplitMix stream. All serial choices
 /// happen in fixed traversal order; workers never contend for a random draw.
-pub(super) struct Random { seed: u64, counter: u64 }
+pub(super) struct Random {
+    seed: u64,
+    counter: u64,
+}
 impl Random {
     pub fn new(seed: u64, domain: u64) -> Self {
-        Self { seed: noise::stream(seed, domain), counter: 0 }
+        Self {
+            seed: noise::stream(seed, domain),
+            counter: 0,
+        }
     }
     pub fn below(&mut self, bound: u64) -> u64 {
         let n = noise::draw(self.seed, self.counter, bound);
@@ -189,10 +216,14 @@ impl Random {
         (self.below(1 << 32) as f64) < f64::from(pct) * (4294967296. / 100.)
     }
     pub fn pick<T: Copy>(&mut self, table: &Weighted<T>) -> Option<T> {
-        if table.is_empty() { return None; }
+        if table.is_empty() {
+            return None;
+        }
         let mut ticket = self.below(table.iter().map(|e| u64::from(e.1)).sum());
         for &(entry, weight) in table {
-            if ticket < u64::from(weight) { return Some(entry); }
+            if ticket < u64::from(weight) {
+                return Some(entry);
+            }
             ticket -= u64::from(weight);
         }
         unreachable!("positive weighted table");
@@ -205,19 +236,34 @@ impl Random {
 
 struct TerrainProgress<'a>(&'a dyn GenCx);
 impl GenCx for TerrainProgress<'_> {
-    fn seed(&self) -> u64 { self.0.seed() }
-    fn cancelled(&self) -> bool { self.0.cancelled() }
-    fn set_progress(&self, p: u8) { self.0.set_progress(p / 2); }
+    fn seed(&self) -> u64 {
+        self.0.seed()
+    }
+    fn cancelled(&self) -> bool {
+        self.0.cancelled()
+    }
+    fn set_progress(&self, p: u8) {
+        self.0.set_progress(p / 2);
+    }
     fn par_for(&self, len: usize, chunk: usize, body: &(dyn Fn(usize, Range<usize>) + Sync)) {
         self.0.par_for(len, chunk, body)
     }
 }
 
-pub(crate) fn generate(spec: &PlanetSpecV2, params: &GenParams, cx: &dyn GenCx) -> Result<PlanetResultV2, String> {
+pub(crate) fn generate(
+    spec: &PlanetSpecV2,
+    params: &GenParams,
+    cx: &dyn GenCx,
+) -> Result<PlanetResultV2, String> {
     generate_with_ruins(spec, params, cx, &[])
 }
 
-pub(crate) fn generate_with_ruins(spec: &PlanetSpecV2, params: &GenParams, cx: &dyn GenCx, ruins: &[Rect]) -> Result<PlanetResultV2, String> {
+pub(crate) fn generate_with_ruins(
+    spec: &PlanetSpecV2,
+    params: &GenParams,
+    cx: &dyn GenCx,
+    ruins: &[Rect],
+) -> Result<PlanetResultV2, String> {
     let start = Instant::now();
     check_cancelled(cx)?;
     spec.validate()?;
@@ -226,7 +272,9 @@ pub(crate) fn generate_with_ruins(spec: &PlanetSpecV2, params: &GenParams, cx: &
     ore::place(&mut grid, &spec.ore, params, cx)?;
     grid.reserve(spec.dock_strip_rows, ruins)?;
     cx.set_progress(60);
-    if let Some(r) = &spec.rivers { rivers::carve(&mut grid, spec, r, params.seed, cx)?; }
+    if let Some(r) = &spec.rivers {
+        rivers::carve(&mut grid, spec, r, params.seed, cx)?;
+    }
     cx.set_progress(72);
     let plans = populate::plan(&grid, spec, params, cx)?;
     cx.set_progress(85);
@@ -234,5 +282,238 @@ pub(crate) fn generate_with_ruins(spec: &PlanetSpecV2, params: &GenParams, cx: &
     let hash = hash_level(&level);
     check_cancelled(cx)?;
     cx.set_progress(100);
-    Ok(PlanetResultV2 {levels: vec![level], hash, gen_micros: start.elapsed().as_micros() as u64})
+    Ok(PlanetResultV2 {
+        levels: vec![level],
+        hash,
+        gen_micros: start.elapsed().as_micros() as u64,
+    })
 }
+
+/// Assign indices on first row-major use, independent of map iteration order.
+struct Palette<T> {
+    indices: BTreeMap<T, u16>,
+    values: Vec<T>,
+}
+impl<T: Ord + Copy> Palette<T> {
+    fn new() -> Self {
+        Self {
+            indices: BTreeMap::new(),
+            values: vec![],
+        }
+    }
+    fn index(&mut self, value: T) -> Result<u16, String> {
+        Ok(match self.indices.entry(value) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                let i =
+                    u16::try_from(self.values.len()).map_err(|_| "level palette exceeds u16")?;
+                self.values.push(value);
+                *e.insert(i)
+            }
+        })
+    }
+    fn write_optional(&mut self, value: Option<T>, bytes: &mut Vec<u8>) -> Result<(), String> {
+        let index = match value {
+            None => 0,
+            Some(v) => self
+                .index(v)?
+                .checked_add(1)
+                .ok_or("nullable level palette exceeds u16")?,
+        };
+        bytes.extend(index.to_le_bytes());
+        Ok(())
+    }
+}
+
+fn encode(
+    grid: &Grid,
+    spec: &PlanetSpecV2,
+    seed: u64,
+    mut plans: Plans,
+    cx: &dyn GenCx,
+) -> Result<GeneratedLevel, String> {
+    let visuals = smooth::bake(grid, spec, seed, cx)?;
+    let (mut classes, mut areas, mut looks) = (Palette::new(), Palette::new(), Palette::new());
+    let (mut biomes, mut gas, mut minerals, mut scans, mut floors) = (
+        Palette::new(),
+        Palette::new(),
+        Palette::new(),
+        Palette::new(),
+        Palette::new(),
+    );
+    let n = grid.level.turf.len();
+    let mut cells = Vec::with_capacity(n);
+    let mut icon_states = Vec::new();
+    let mut flags = Vec::with_capacity(n * 4);
+    let mut biome = Vec::with_capacity(n);
+    let mut air = Vec::with_capacity(n * 2);
+    let mut ore = Vec::with_capacity(n * 2);
+    let mut scan = Vec::with_capacity(n * 2);
+    let mut floor = Vec::with_capacity(n * 2);
+    let mut junctions = Vec::with_capacity(n);
+    let mut adjacency = Vec::with_capacity(n);
+    let mut rivers = vec![0; n.div_ceil(8)];
+    for (c, v) in visuals.into_iter().enumerate() {
+        if c % 1024 == 0 {
+            check_cancelled(cx)?;
+        }
+        let id = grid.level.turf[c];
+        let class = grid.class(c);
+        let image = if v.variant == 0 {
+            class.image
+        } else {
+            class.icon_variants[usize::from(v.variant) - 1].0
+        };
+        let look = looks.index(LookKey {
+            class: id,
+            image,
+            junction: v.junction,
+            variant: v.variant,
+        })?;
+        if usize::from(look) == icon_states.len() {
+            icon_states.push(smooth::icon_state(class, v));
+        }
+        let area = grid.level.area[c];
+        cells.push(Cell {
+            class: classes.index(id)?,
+            area: areas.index(area)?,
+            look,
+            image,
+            flags: u8::from(class.dense) | (u8::from(class.opaque) << 1),
+        });
+        if image == 0 || v.deferred || smooth::corner(class, v.junction) || area == AREA_CAVE {
+            plans.eager.push((c as u32, id));
+        }
+        if v.bleed {
+            plans.bleed.push(c as u32);
+        }
+        let key = spec.terrain.biomes[usize::from(grid.level.biome[c])].key;
+        biome.push(
+            u8::try_from(biomes.index(key)?).map_err(|_| "generating_biome palette exceeds u8")?,
+        );
+        flags.extend(grid.flags[c].to_le_bytes());
+        if grid.river[c] {
+            rivers[c / 8] |= 1 << (c % 8);
+        }
+        gas.write_optional(class.gas.as_deref(), &mut air)?;
+        minerals.write_optional(grid.mineral[c], &mut ore)?;
+        let state = grid.mineral[c]
+            .map(|id| spec.ore.minerals[&id].scan_state.as_str())
+            .or(class.scan_state.as_deref());
+        scans.write_optional(state, &mut scan)?;
+        floors.write_optional(grid.floor[c], &mut floor)?;
+        junctions.push(v.junction);
+        adjacency.push(v.adjacent);
+    }
+    let columns = [
+        ("generating_biome", biome),
+        ("turf_flags", flags),
+        ("planet_river", rivers),
+        ("mineralType", ore),
+        ("mineralAmt", grid.amount.clone()),
+        ("scan_state", scan),
+        ("turf_type", floor),
+        ("smoothing_junction", junctions),
+        ("air", air),
+        ("atmos_adjacent_turfs", adjacency),
+    ]
+    .into_iter()
+    .map(|(name, bytes)| ColumnData { name, bytes })
+    .collect();
+    Ok(GeneratedLevel {
+        data: LevelData {
+            width: grid.level.width,
+            height: grid.level.height,
+            classes: classes.values,
+            area_keys: areas.values,
+            looks: looks.values,
+            cells,
+            columns,
+        },
+        plans,
+        biome_keys: biomes.values,
+        mineral_types: minerals.values,
+        mineral_floors: floors.values,
+        gas_strings: gas.values.into_iter().map(str::to_owned).collect(),
+        scan_states: scans.values.into_iter().map(str::to_owned).collect(),
+        icon_states,
+    })
+}
+
+/// FNV-1a-64 with a version prefix. Integers are little endian; every vector
+/// and UTF-8 string has a u64 element/byte count. Timings are excluded.
+pub(crate) fn hash_level(level: &GeneratedLevel) -> u64 {
+    struct Hash(u64);
+    impl Hash {
+        fn bytes(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        fn list<T>(&mut self, slice: &[T], mut write: impl FnMut(&mut Self, &T)) {
+            self.bytes(&(slice.len() as u64).to_le_bytes());
+            for item in slice {
+                write(self, item);
+            }
+        }
+        fn blob(&mut self, bytes: &[u8]) {
+            self.bytes(&(bytes.len() as u64).to_le_bytes());
+            self.bytes(bytes);
+        }
+        fn ids(&mut self, ids: &[u32]) {
+            self.list(ids, |h, id| h.bytes(&id.to_le_bytes()));
+        }
+        fn strings(&mut self, strings: &[String]) {
+            self.list(strings, |h, s| h.blob(s.as_bytes()));
+        }
+    }
+    let mut h = Hash(0xcbf2_9ce4_8422_2325);
+    let d = &level.data;
+    h.bytes(b"planet-v2");
+    h.bytes(&d.width.to_le_bytes());
+    h.bytes(&d.height.to_le_bytes());
+    h.ids(&d.classes);
+    h.blob(&d.area_keys);
+    h.list(&d.looks, |h, l| {
+        h.bytes(&l.class.to_le_bytes());
+        h.bytes(&l.image.to_le_bytes());
+        h.bytes(&[l.junction]);
+        h.bytes(&l.variant.to_le_bytes());
+    });
+    h.list(&d.cells, |h, c| {
+        for index in [c.class, c.area, c.image, c.look] {
+            h.bytes(&index.to_le_bytes());
+        }
+        h.bytes(&[c.flags]);
+    });
+    h.list(&d.columns, |h, c| {
+        h.blob(c.name.as_bytes());
+        h.blob(&c.bytes);
+    });
+    h.ids(&level.biome_keys);
+    h.strings(&level.gas_strings);
+    h.ids(&level.mineral_types);
+    h.strings(&level.scan_states);
+    h.ids(&level.mineral_floors);
+    h.strings(&level.icon_states);
+    let p = &level.plans;
+    for plan in [
+        &p.objects,
+        &p.mobs,
+        &p.spawners,
+        &p.megafauna,
+        &p.anomalies,
+        &p.eager,
+    ] {
+        h.list(plan, |h, (cell, id)| {
+            h.bytes(&cell.to_le_bytes());
+            h.bytes(&id.to_le_bytes());
+        });
+    }
+    h.ids(&p.bleed);
+    h.0
+}
+
+#[cfg(test)]
+#[path = "stage2_tests.rs"]
+mod tests;

@@ -123,9 +123,9 @@ pub(crate) struct OreSpec {
 pub(crate) struct RiverSpec {
     pub turf_type: TypeId,
     pub node_count: u8,
-    pub spread_chance: u8,
-    pub spread_loss: u8,
-    pub detour_chance: u8,
+    pub spread_chance: f32,
+    pub spread_loss: f32,
+    pub detour_chance: f32,
     /// Biome type IDs. None allows all, Some(empty) allows none.
     pub biomes: Option<Vec<TypeId>>,
 }
@@ -154,8 +154,14 @@ pub(crate) struct BiomePopulation {
 impl Default for BiomePopulation {
     fn default() -> Self {
         Self {
-            flora: vec![], features: vec![], mobs: vec![], dangerous: vec![], megafauna: vec![],
-            flora_chance: 2., feature_chance: 0.1, mob_chance: 6.,
+            flora: vec![],
+            features: vec![],
+            mobs: vec![],
+            dangerous: vec![],
+            megafauna: vec![],
+            flora_chance: 2.,
+            feature_chance: 0.1,
+            mob_chance: 6.,
         }
     }
 }
@@ -194,14 +200,21 @@ impl PlanetSpecV2 {
         terrain.v = 1;
         super::r#gen::validate(&terrain)?;
         Ok(Self {
-            terrain, population: BTreeMap::new(), ore: OreSpec::default(),
-            rivers: None, tile_classes: BTreeMap::new(), dock_strip_rows: 0,
-            structure_parents: BTreeMap::new(), smooth_areas: [None, None],
+            terrain,
+            population: BTreeMap::new(),
+            ore: OreSpec::default(),
+            rivers: None,
+            tile_classes: BTreeMap::new(),
+            dock_strip_rows: 0,
+            structure_parents: BTreeMap::new(),
+            smooth_areas: [None, None],
             bands: std::array::from_fn(|i| ZoneBand {
                 mob_chance_mult: [1., 1.3, 1.6][i],
                 mob_upgrade_prob: [0., 20., 40.][i],
-                spawner_budget: 3, anomaly_budget: 1 + i as u16,
-                megafauna_allowed: i != 0, anomalies: vec![],
+                spawner_budget: 3,
+                anomaly_budget: 1 + i as u16,
+                megafauna_allowed: i != 0,
+                anomalies: vec![],
             }),
         })
     }
@@ -212,8 +225,11 @@ impl PlanetSpecV2 {
             if !biome_exists(*id) {
                 return Err(format!("population references missing biome {id}"));
             }
-            for (chance, list) in [(pop.flora_chance, &pop.flora),
-                (pop.feature_chance, &pop.features), (pop.mob_chance, &pop.mobs)] {
+            for (chance, list) in [
+                (pop.flora_chance, &pop.flora),
+                (pop.feature_chance, &pop.features),
+                (pop.mob_chance, &pop.mobs),
+            ] {
                 if !(0.0..=100.0).contains(&chance) {
                     return Err("population chance must be in 0..=100".into());
                 }
@@ -221,14 +237,21 @@ impl PlanetSpecV2 {
             }
             weights(&pop.dangerous)?;
             weights(&pop.megafauna)?;
-            if pop.flora.iter().chain(&pop.features).chain(&pop.dangerous)
-                .any(|(pick, _)| *pick == Spawn::Megafauna) {
+            if pop
+                .flora
+                .iter()
+                .chain(&pop.features)
+                .chain(&pop.dangerous)
+                .any(|(pick, _)| *pick == Spawn::Megafauna)
+            {
                 return Err("megafauna sentinel is only valid in mobs".into());
             }
         }
         for band in &self.bands {
-            if !band.mob_chance_mult.is_finite() || band.mob_chance_mult < 0.
-                || !(0.0..=100.0).contains(&band.mob_upgrade_prob) {
+            if !band.mob_chance_mult.is_finite()
+                || band.mob_chance_mult < 0.
+                || !(0.0..=100.0).contains(&band.mob_upgrade_prob)
+            {
                 return Err("invalid bands mob multiplier or upgrade probability".into());
             }
             weights(&band.anomalies)?;
@@ -238,7 +261,36 @@ impl PlanetSpecV2 {
                 return Err("too many icon variants for u16".into());
             }
         }
-        for profiles in self.ore.walls.values() {
+        // The class export is optional. Infer only classes actually named in
+        // the base recipe; a global ore table may include other planets' walls.
+        let density = |id: TypeId| {
+            self.tile_classes
+                .get(&id)
+                .map(|class| class.dense)
+                .or_else(|| {
+                    if self
+                        .terrain
+                        .biomes
+                        .iter()
+                        .any(|b| b.closed.iter().any(|x| x.0 == id))
+                    {
+                        Some(true)
+                    } else if self
+                        .terrain
+                        .biomes
+                        .iter()
+                        .any(|b| b.open.iter().any(|x| x.0 == id))
+                    {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+        };
+        for (wall, profiles) in &self.ore.walls {
+            if density(*wall) == Some(false) {
+                return Err(format!("ore wall {wall} must be plain dense rock"));
+            }
             for profile in profiles {
                 if profile.chance > 100 || (profile.chance != 0 && profile.choices.is_empty()) {
                     return Err("invalid ore chance or missing ore choices".into());
@@ -246,21 +298,34 @@ impl PlanetSpecV2 {
                 weights(&profile.choices)?;
                 for &(choice, _) in &profile.choices {
                     if let OrePick::Mineral(id) = choice
-                        && !self.ore.minerals.contains_key(&id) {
+                        && !self.ore.minerals.contains_key(&id)
+                    {
                         return Err(format!("missing ore mineral {id}"));
+                    }
+                    if let OrePick::SpecialTurf(id) = choice
+                        && self.ore.walls.contains_key(&id)
+                    {
+                        return Err(format!("special turf {id} is registered as plain ore rock"));
                     }
                 }
             }
         }
-        if self.ore.minerals.values().any(|ore| ore.spread_chance > 100) {
+        if self
+            .ore
+            .minerals
+            .values()
+            .any(|ore| ore.spread_chance > 100)
+        {
             return Err("invalid ore spread chance".into());
         }
         if let Some(r) = &self.rivers {
-            if !(2..=12).contains(&r.node_count) || r.spread_chance > 40
-                || !(10..=100).contains(&r.spread_loss) || r.detour_chance > 60
+            if !(2..=12).contains(&r.node_count)
+                || !(0.0..=40.0).contains(&r.spread_chance)
+                || !(10.0..=100.0).contains(&r.spread_loss)
+                || !(0.0..=60.0).contains(&r.detour_chance)
                 || r.biomes.iter().flatten().any(|id| !biome_exists(*id))
-                || self.tile_classes.get(&r.turf_type).is_some_and(|t| t.dense)
-                || self.terrain.biomes.iter().any(|b| b.closed.iter().any(|x| x.0 == r.turf_type)) {
+                || density(r.turf_type) == Some(true)
+            {
                 return Err("invalid rivers settings, biome filter or river turf".into());
             }
         }
