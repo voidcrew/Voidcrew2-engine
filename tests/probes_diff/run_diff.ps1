@@ -152,6 +152,7 @@ $seqSpecs = @{
         't2' = @('largegc_setup', 'largegc_tick', 'largegc_tick', 'largegc_tick', 'largegc_release', 'largegc_tick', 'largegc_tick', 't2')
         't3' = @('largegc_setup', 'largegc_release', 'largegc_tick', 'largegc_tick', 'largegc_tick', 'largegc_drop_revived', 'largegc_tick', 'largegc_tick', 't3')
         't4' = @('largegc_setup', 'largegc_views', 'largegc_tick', 'largegc_tick', 'largegc_release_view', 'largegc_tick', 'largegc_tick', 't4')
+        't5' = @('largegc_setup', 't5')
     }
 }
 

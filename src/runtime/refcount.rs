@@ -968,6 +968,26 @@ impl<'a> Vm<'a> {
             || counts.list(view.data) != 1 || counts.is_pinned(view.data) || roots.contains(&key(view))
     }
 
+    /// In DM a reference to D.vars is also a reference to D. RustDream uses
+    /// a list and an owner memo for that view. Count the external list edges
+    /// (stored or on a DM frame), excluding exactly that internal memo edge.
+    fn vars_owner_refcount(&self, f: &Frame, stack: &[Val], aug: Val, id: u32) -> u32 {
+        let counts = self.world.ref_counts.borrow();
+        if counts.large.is_none() || !counts.proxy_owners.contains(&id) { return 0; }
+        let memo = self.heap().own(id, self.vars_id);
+        let view_count = |view: Val| {
+            let (direct, outer, _) = self.scan_query_roots(f, stack, aug, view, None, true, &[], true);
+            counts.list(view.data).saturating_sub(u32::from(memo == Some(view))) + direct + outer
+        };
+        let owner = VarProxy::Obj(id);
+        let views = self.vars_proxies.borrow();
+        if counts.ambiguous_proxy_owners.contains(&id) {
+            return views.iter().filter(|(_, proxy)| **proxy == owner)
+                .map(|(&index, _)| view_count(Val { tag: 0x28, data: index })).sum();
+        }
+        memo.filter(|v| v.tag == 0x28 && views.get(&v.data) == Some(&owner)).map_or(0, view_count)
+    }
+
     fn begin_soft_del(&self, id: u32, proc: usize) {
         // Only forwarding from the last DM implementation reaches the native
         // parent. A child calling another override cannot authorize disposal.
@@ -1956,7 +1976,10 @@ impl<'a> Vm<'a> {
                 target.tag, target.data
             );
         }
-        let total = local + outer + heap + u32::from(target.tag == 0x29 && self.has_gc_tag(target.data));
+        let implicit = if target.tag == 0x29 {
+            u32::from(self.has_gc_tag(target.data)) + self.vars_owner_refcount(f, stack, aug, target.data)
+        } else { 0 };
+        let total = local + outer + heap + implicit;
         if std::env::var_os("RUSTYOND_REFCOUNT_AUDIT").is_some() {
             let every = std::env::var("RUSTYOND_REFCOUNT_AUDIT_EVERY")
                 .ok()

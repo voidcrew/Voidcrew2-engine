@@ -21,6 +21,8 @@ var/global/parent_ref
 var/global/datum/item
 var/global/wrapper_counts
 var/global/list/held_vars
+var/global/list/view_copy
+var/global/list/view_wrapper
 var/global/view_owner_ref
 var/global/unheld_owner_ref
 
@@ -45,6 +47,24 @@ var/global/unheld_owner_ref
 
 /proc/t4()
 	return "[wrapper_counts]|[isnull(locate(view_owner_ref))]"
+
+/proc/t5()
+	var/datum/viewed/o = new
+	var/counts = "[refcount(o)]"
+	held_vars = o.vars
+	counts += "|[refcount(o)]"
+	view_copy = held_vars
+	counts += "|[refcount(o)]"
+	var/list/local_view = held_vars
+	counts += "|[refcount(o)]"
+	view_wrapper = list(held_vars, held_vars)
+	counts += "|[refcount(o)]"
+	held_vars = null
+	view_copy = null
+	counts += "|[refcount(o)]"
+	local_view = null
+	view_wrapper.Cut()
+	return "[counts]|[refcount(o)]"
 
 /datum/label_base/New()
 	..()
@@ -151,4 +171,4 @@ var/global/unheld_owner_ref
 	sleep(3)
 	largegc_release_view()
 	sleep(3)
-	text2file("T1=[result]\nT2=[second]\nT3=[third]\nT4=[t4()]\n", "oracle_largegc.txt")
+	text2file("T1=[result]\nT2=[second]\nT3=[third]\nT4=[t4()]\nT5=[t5()]\n", "oracle_largegc.txt")
