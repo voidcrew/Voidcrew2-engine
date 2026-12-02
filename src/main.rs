@@ -3819,6 +3819,7 @@ fn run() {
         tiles,
         mutations: RefCell::new(Vec::new()),
         mutation_index: RefCell::new(HashMap::new()),
+        lighting: Default::default(),
         journal_enabled: Cell::new(false),
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),

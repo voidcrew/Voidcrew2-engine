@@ -1,0 +1,346 @@
+//! Shared half-tile corners. The VM publishes one complete lighting generation
+//! at the tick boundary. Worker code reads only the previous generation.
+use crate::engine::jobs::frozen::FrozenCx;
+use crate::engine::level::Rect;
+use crate::engine::world_read::WorldRead;
+use crate::runtime::{Coords, Vm, WorldState};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::OnceLock;
+
+pub(crate) mod bridge;
+mod source;
+#[cfg(test)]
+mod tests;
+mod tracking;
+
+use source::{Effect, Fields, Source, Topology};
+pub(crate) type Registry = OnceCell<RefCell<Lighting>>;
+type Rgb = [f32; 3];
+type PageKey = Coords;
+const SIDE: i32 = 16;
+const CELLS: usize = (SIDE * SIDE) as usize;
+
+fn page((x, y, z): Coords) -> PageKey {
+    (x.div_euclid(SIDE), y.div_euclid(SIDE), z)
+}
+fn slot((x, y, _): Coords) -> usize {
+    (y.rem_euclid(SIDE) * SIDE + x.rem_euclid(SIDE)) as usize
+}
+fn position((x, y, z): PageKey, slot: usize) -> Coords {
+    (
+        x * SIDE + slot as i32 % SIDE,
+        y * SIDE + slot as i32 / SIDE,
+        z,
+    )
+}
+fn corners((x, y, z): Coords) -> [Coords; 4] {
+    [(x - 1, y - 1, z), (x, y - 1, z), (x - 1, y, z), (x, y, z)]
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Mask([u64; 4]);
+
+impl Mask {
+    fn set(&mut self, index: usize, enabled: bool) -> bool {
+        let word = &mut self.0[index / 64];
+        let bit = 1u64 << (index % 64);
+        let previous = *word;
+        if enabled {
+            *word |= bit
+        } else {
+            *word &= !bit
+        }
+        previous != *word
+    }
+
+    fn indices(self) -> impl Iterator<Item = usize> {
+        self.0.into_iter().enumerate().flat_map(|(i, mut bits)| {
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let shift = bits.trailing_zeros();
+                bits &= bits - 1;
+                Some(i * 64 + shift as usize)
+            })
+        })
+    }
+}
+
+#[derive(Default)]
+struct TileSet(BTreeMap<PageKey, Mask>);
+
+impl TileSet {
+    fn has(&self, p: Coords) -> bool {
+        self.0
+            .get(&page(p))
+            .is_some_and(|m| m.0[slot(p) / 64] & (1 << (slot(p) % 64)) != 0)
+    }
+    fn set(&mut self, p: Coords, on: bool) -> bool {
+        if on {
+            return self.0.entry(page(p)).or_default().set(slot(p), true);
+        }
+        let key = page(p);
+        let Some(mask) = self.0.get_mut(&key) else {
+            return false;
+        };
+        let changed = mask.set(slot(p), false);
+        if *mask == Mask::default() {
+            self.0.remove(&key);
+        }
+        changed
+    }
+    fn take(&mut self, limit: usize) -> Vec<Coords> {
+        let batch: Vec<_> = self
+            .0
+            .iter()
+            .flat_map(|(&key, mask)| mask.indices().map(move |i| position(key, i)))
+            .take(limit)
+            .collect();
+        for &p in &batch {
+            self.set(p, false);
+        }
+        batch
+    }
+}
+
+fn round64(v: f32) -> f32 {
+    (v * 64.0 + 0.5).floor() / 64.0
+}
+
+fn display(raw: Rgb) -> (Rgb, bool) {
+    let peak = raw.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    let factor = 1.0 / peak.max(1.0);
+    (raw.map(|v| round64(v * factor)), round64(peak) > 1e-6)
+}
+
+#[derive(PartialEq, Debug)]
+struct TileLight {
+    colors: [Rgb; 4],
+    lit: bool,
+}
+
+struct CornerPage {
+    sources: BTreeSet<u32>,
+    sums: Box<[Rgb; CELLS]>,
+}
+
+pub(crate) struct Lighting {
+    fields: Fields,
+    topology: Topology,
+    sources: BTreeMap<u32, Source>,
+    pending: BTreeSet<u32>,
+    effects: HashMap<u32, Effect>,
+    // Membership includes opaque and currently unlit tiles which could open.
+    watchers: HashMap<PageKey, BTreeSet<u32>>,
+    pages: BTreeMap<PageKey, CornerPage>,
+    receivers: TileSet,
+    dirty: TileSet,
+}
+
+impl Lighting {
+    fn new(vm: &Vm) -> Self {
+        Self {
+            fields: Fields::new(vm),
+            topology: Default::default(),
+            sources: Default::default(),
+            pending: Default::default(),
+            effects: Default::default(),
+            watchers: Default::default(),
+            pages: Default::default(),
+            receivers: Default::default(),
+            dirty: Default::default(),
+        }
+    }
+    fn set(&mut self, id: u32, src: Source) {
+        if self.sources.get(&id) != Some(&src) {
+            self.sources.insert(id, src);
+            self.pending.insert(id);
+        }
+    }
+    fn remove(&mut self, id: u32) {
+        if self.sources.remove(&id).is_some() {
+            self.pending.insert(id);
+        }
+    }
+    fn invalidate(&mut self, key: PageKey) {
+        if let Some(ids) = self.watchers.get(&key) {
+            self.pending.extend(ids);
+        }
+    }
+    fn receiver(&mut self, p: Coords, on: bool) {
+        if self.receivers.set(p, on) {
+            self.dirty.set(p, true);
+        }
+    }
+    fn raw(&self, p: Coords) -> Rgb {
+        self.pages
+            .get(&page(p))
+            .map_or([0.; 3], |c| c.sums[slot(p)])
+    }
+    fn tile(&self, p: Coords) -> Option<TileLight> {
+        if !self.receivers.has(p) {
+            return None;
+        }
+        let caches = corners(p).map(|c| display(self.raw(c)));
+        Some(TileLight {
+            colors: caches.map(|c| c.0),
+            lit: caches.iter().any(|c| c.1),
+        })
+    }
+    fn lum(&self, p: Coords, min: f32, max: f32, dynamic: f32) -> Result<f32, String> {
+        if !self.receivers.has(p) {
+            return Ok(1.0);
+        }
+        if max == min {
+            return Err("Division by zero".into());
+        }
+        let c = corners(p);
+        let raw = [c[3], c[1], c[0], c[2]].into_iter().fold(0., |sum, p| {
+            let [r, g, b] = self.raw(p);
+            sum + (r + b + g)
+        });
+        Ok(((raw / 12.0 - min) / (max - min) + dynamic).clamp(0., 1.))
+    }
+}
+
+// Each worker has a private result slot. The page reducer can read any slot
+// only after every source's calculation has joined.
+fn parallel_map<T: Send + Sync>(
+    cx: &FrozenCx,
+    len: usize,
+    f: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    let slots: Vec<_> = (0..len).map(|_| OnceLock::new()).collect();
+    cx.par_for(len, 1, |i, _, _| {
+        slots[i].get_or_init(|| f(i));
+    });
+    slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
+}
+
+struct Publication {
+    effects: BTreeMap<u32, Effect>,
+    pages: Vec<(PageKey, Option<CornerPage>, Mask)>,
+}
+
+impl Lighting {
+    fn compute(&self, world: &WorldRead, cx: &FrozenCx) -> Publication {
+        let ids: Vec<_> = self.pending.iter().copied().collect();
+        let effects: BTreeMap<_, _> = parallel_map(cx, ids.len(), |i| {
+            let id = ids[i];
+            let effect = self.sources.get(&id).map_or_else(Effect::default, |s| {
+                s.cast(id, world, &self.fields, &self.topology)
+            });
+            (id, effect)
+        })
+        .into_iter()
+        .collect();
+        // Transpose the changed sources by page. The serial work here is per
+        // source/page pair; all per-corner accumulation runs on the pool.
+        let mut changes: BTreeMap<PageKey, Vec<u32>> = BTreeMap::new();
+        for (&id, new) in &effects {
+            if let Some(old) = self.effects.get(&id) {
+                for &key in old.pages.keys() {
+                    changes.entry(key).or_default().push(id);
+                }
+            }
+            for &key in new.pages.keys() {
+                let ids = changes.entry(key).or_default();
+                if ids.last() != Some(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        let changes: Vec<_> = changes.into_iter().collect();
+        let pages = parallel_map(cx, changes.len(), |i| {
+            let (key, changed) = &changes[i];
+            let old = self.pages.get(key);
+            let mut ids = old.map_or_else(BTreeSet::new, |p| p.sources.clone());
+            for id in changed {
+                if effects[id].pages.contains_key(key) {
+                    ids.insert(*id);
+                } else {
+                    ids.remove(id);
+                }
+            }
+            let mut sums = Box::new([[0.; 3]; CELLS]);
+            for id in &ids {
+                let effect = effects.get(id).unwrap_or_else(|| &self.effects[id]);
+                for &(index, strength) in &effect.pages[key] {
+                    for (sum, channel) in sums[index as usize].iter_mut().zip(effect.rgb) {
+                        *sum += strength * channel;
+                    }
+                }
+            }
+            let mut dirty = Mask::default();
+            for (i, &sum) in sums.iter().enumerate() {
+                let before = old.map_or([0.; 3], |p| p.sums[i]);
+                if before != sum && display(before) != display(sum) {
+                    dirty.set(i, true);
+                }
+            }
+            (
+                *key,
+                (!ids.is_empty()).then_some(CornerPage { sources: ids, sums }),
+                dirty,
+            )
+        });
+        Publication { effects, pages }
+    }
+
+    fn publish(&mut self, publication: Publication) {
+        for (id, effect) in publication.effects {
+            if let Some(old) = self.effects.remove(&id) {
+                for key in old.watched {
+                    let ids = self.watchers.get_mut(&key).unwrap();
+                    ids.remove(&id);
+                    if ids.is_empty() {
+                        self.watchers.remove(&key);
+                    }
+                }
+            }
+            if self.sources.contains_key(&id) {
+                for &key in &effect.watched {
+                    self.watchers.entry(key).or_default().insert(id);
+                }
+                self.effects.insert(id, effect);
+            }
+        }
+        for (key, page, dirty) in publication.pages {
+            if let Some(page) = page {
+                self.pages.insert(key, page);
+            } else {
+                self.pages.remove(&key);
+            }
+            for i in dirty.indices() {
+                let (x, y, z) = position(key, i);
+                for p in [(x, y, z), (x + 1, y, z), (x, y + 1, z), (x + 1, y + 1, z)] {
+                    if self.receivers.has(p) {
+                        self.dirty.set(p, true);
+                    }
+                }
+            }
+        }
+        self.pending.clear();
+    }
+}
+
+impl Vm<'_> {
+    pub(crate) fn run_lighting_window(&self) {
+        let jobs = &self.engine.jobs;
+        let Some(reg) = self
+            .world
+            .lighting
+            .get()
+            .filter(|r| !r.borrow().pending.is_empty())
+        else {
+            return jobs.run_window(self.world.shared());
+        };
+        let published = {
+            let lights = reg.borrow();
+            jobs.run_system_window(self.world.shared(), |read, cx| lights.compute(read, cx))
+        };
+        reg.borrow_mut().publish(published);
+    }
+}

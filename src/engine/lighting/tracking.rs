@@ -1,0 +1,203 @@
+use super::*;
+
+impl Lighting {
+    pub(super) fn invalidate_all(&mut self) {
+        self.pending.extend(self.sources.keys());
+    }
+
+    fn invalidate_turf(&mut self, world: &WorldState, id: u32) {
+        if let Some(p) = world.grid.borrow().positions.coords(id) {
+            self.invalidate(page(p));
+        }
+    }
+
+    pub(crate) fn area_changed(&mut self, world: &WorldState, id: u32) {
+        if let Some(p) = world.grid.borrow().positions.coords(id) {
+            self.invalidate(page(p));
+            if self.receivers.has(p) {
+                self.dirty.set(p, true);
+            }
+        }
+    }
+
+    pub(crate) fn resize(&mut self, world: &WorldState) {
+        let (w, h, d) = world.grid.borrow().dimensions;
+        let inside = |(x, y, z): Coords| {
+            (1..=w).contains(&x) && (1..=h).contains(&y) && (1..=d).contains(&z)
+        };
+        for tiles in [&mut self.receivers, &mut self.dirty] {
+            tiles.0.retain(|&key, mask| {
+                for i in mask.indices() {
+                    if !inside(position(key, i)) {
+                        mask.set(i, false);
+                    }
+                }
+                *mask != Mask::default()
+            });
+        }
+        self.topology.levels.retain(|&z, links| {
+            if links.1 > d {
+                links.1 = 0;
+            }
+            if links.2 > d {
+                links.2 = 0;
+            }
+            z <= d
+        });
+        self.topology.tiles.retain(|&p, links| {
+            links.above = links.above.filter(|p| inside(*p));
+            links.below = links.below.filter(|p| inside(*p));
+            inside(p)
+        });
+        self.invalidate_all();
+    }
+
+    fn release(&mut self, r: Rect) {
+        let (x0, y0, z) = (i32::from(r.x), i32::from(r.y), i32::from(r.z));
+        let (x1, y1) = (x0 + i32::from(r.w), y0 + i32::from(r.h));
+        let inside = |(x, y, cz): Coords| cz == z && (x0..x1).contains(&x) && (y0..y1).contains(&y);
+        for px in x0 / SIDE..=(x1 - 1) / SIDE {
+            for py in y0 / SIDE..=(y1 - 1) / SIDE {
+                self.invalidate((px, py, z));
+            }
+        }
+        let mut affected = BTreeSet::new();
+        for id in r.ids() {
+            let (x, y, _) = crate::engine::tiles::tile_xyz(id);
+            let p = (x.into(), y.into(), z);
+            self.receivers.set(p, false);
+            self.dirty.set(p, false);
+            self.sources.remove(&id);
+            self.pending.remove(&id);
+            if let Some(effect) = self.effects.remove(&id) {
+                for key in effect.watched {
+                    let ids = self.watchers.get_mut(&key).unwrap();
+                    ids.remove(&id);
+                    if ids.is_empty() {
+                        self.watchers.remove(&key);
+                    }
+                }
+                for key in effect.pages.into_keys() {
+                    self.pages.get_mut(&key).unwrap().sources.remove(&id);
+                    affected.insert(key);
+                }
+            }
+        }
+        // Sever incoming reservation links even when the source is outside
+        // the released slot. Its footprint watched the destination page.
+        self.topology.tiles.retain(|&p, links| {
+            links.above = links.above.filter(|q| !inside(*q));
+            links.below = links.below.filter(|q| !inside(*q));
+            !inside(p)
+        });
+        for key in affected {
+            let page = &self.pages[&key];
+            if !page.sources.is_empty() {
+                self.pending.extend(&page.sources);
+                continue;
+            }
+            // Last contributor left. Neighbours sharing these corners can
+            // outlive the released slot and must receive their new dark look.
+            let old = self.pages.remove(&key).unwrap();
+            for (i, &raw) in old.sums.iter().enumerate() {
+                if raw == [0.; 3] {
+                    continue;
+                }
+                let (x, y, z) = position(key, i);
+                for p in [(x, y, z), (x + 1, y, z), (x, y + 1, z), (x + 1, y + 1, z)] {
+                    if self.receivers.has(p) {
+                        self.dirty.set(p, true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl WorldState {
+    pub(crate) fn light_release(&self, r: Rect) {
+        if let Some(reg) = self.lighting.get() {
+            reg.borrow_mut().release(r);
+        }
+    }
+    pub(crate) fn light_deleted(&self, id: u32) {
+        if let Some(reg) = self.lighting.get() {
+            reg.borrow_mut().remove(id);
+        }
+    }
+    pub(crate) fn light_turf_replaced(&self, id: u32) {
+        if let Some(reg) = self.lighting.get() {
+            let mut lights = reg.borrow_mut();
+            lights.remove(id);
+            lights.invalidate_turf(self, id);
+            if let Some(p) = self.grid.borrow().positions.coords(id) {
+                lights.topology.tiles.remove(&p);
+                if lights.receivers.has(p) {
+                    lights.dirty.set(p, true);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn light_moved(&self, id: u32, from: Option<u32>, to: Option<u32>) {
+        let Some(reg) = self.lighting.get() else {
+            return;
+        };
+        let mut lights = reg.borrow_mut();
+        if lights.sources.is_empty() {
+            return;
+        }
+        if lights.sources.contains_key(&id) {
+            lights.pending.insert(id);
+        }
+        // update_light chooses the emitting movable's immediate holder. A
+        // directly contained source also moves when that holder moves.
+        for &child in self.contents.borrow().get(id) {
+            if lights.sources.contains_key(&child) {
+                lights.pending.insert(child);
+            }
+        }
+        let has = |ids: &[u32]| {
+            ids.iter()
+                .find_map(|&f| self.heap().get(id, f))
+                .is_some_and(|v| v.truthy())
+        };
+        if has(&lights.fields.opacity) || has(&lights.fields.luminosity) {
+            for turf in from.into_iter().chain(to) {
+                lights.invalidate_turf(self, turf);
+            }
+        }
+    }
+
+    pub(crate) fn light_field_changed(&self, id: u32, kind: u8, field: u32) {
+        let Some(reg) = self.lighting.get() else {
+            return;
+        };
+        let mut lights = reg.borrow_mut();
+        if lights.sources.is_empty() {
+            return;
+        }
+        let f = &lights.fields;
+        if !(f.opacity.contains(&field)
+            || f.directional.contains(&field)
+            || f.luminosity.contains(&field)
+            || f.invisibility.contains(&field)
+            || ((f.flags.contains(&field) || f.dir.contains(&field))
+                && f.opacity
+                    .iter()
+                    .any(|&key| self.heap().get(id, key).is_some_and(|v| v.truthy()))))
+        {
+            return;
+        }
+        match kind {
+            0x0b => lights.invalidate_all(),
+            0x0a => lights.invalidate_turf(self, id),
+            0x08 | 0x09 => {
+                if let Some(loc) = self.heap().loc_of(id) {
+                    lights.invalidate_turf(self, loc);
+                }
+            }
+            _ => (),
+        }
+    }
+}

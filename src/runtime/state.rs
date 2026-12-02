@@ -190,6 +190,7 @@ pub(crate) struct WorldState {
     /// Journal position of each recorded (kind, atom), for O(1) dedupe.
     pub(crate) mutation_index: RefCell<HashMap<MutationKey, usize>>,
     /// Set by the serve loop; nothing is recorded until something drains it.
+    pub(crate) lighting: crate::engine::lighting::Registry,
     pub(crate) journal_enabled: Cell<bool>,
     pub(crate) time: Cell<f64>,
     /// Native active clock is one saved tick ahead between main-tick passes.
@@ -381,6 +382,9 @@ impl std::ops::DerefMut for MapPositions {
 
 impl WorldState {
     pub(crate) fn note_mutation(&self, mutation: MapMutation) {
+        if mutation == MapMutation::WorldResized && let Some(lights) = self.lighting.get() {
+            lights.borrow_mut().resize(self);
+        }
         if let MapMutation::Visual(id) = mutation && is_tile(id) && let Some(tiles) = &self.tiles {
             tiles.invalidate_look(id);
         }
@@ -847,6 +851,9 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
         }
     }
     if is_turf && previous_data != next_data {
+        if let Some(reg) = f.world.lighting.get() {
+            reg.borrow_mut().area_changed(&f.world, id);
+        }
         f.world.note_mutation(MapMutation::Visual(id));
         if is_tile(id) { return; } // TileMap maintains the area coordinate on every area write.
         let coords = f.world.grid.borrow().positions.coords(id);
@@ -875,6 +882,7 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
             if let Some(loc) = previous_data.filter(|id| is_tile(*id)) { tiles.move_member(loc, false); }
             if let Some(loc) = next_data.filter(|id| is_tile(*id)) { tiles.move_member(loc, true); }
         }
+        f.world.light_moved(id, previous_data, next_data);
         f.world.note_mutation(MapMutation::Moved {
             id,
             from: previous_data,
@@ -1865,6 +1873,9 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     && is_visual_field(f, id)
                 {
                     f.world.note_mutation(MapMutation::Visual(o as u32));
+                }
+                if is_atom && old != Some(val) {
+                    f.world.light_field_changed(object, kind, id);
                 }
                 super::filters::after_var_write(f, object, id, old != Some(val));
             }
@@ -3078,6 +3089,7 @@ pub(super) mod multi_vm_tests {
                 }),
                 mutations: RefCell::new(Vec::new()),
                 mutation_index: RefCell::new(HashMap::new()),
+                lighting: Default::default(),
                 journal_enabled: Cell::new(false),
                 time: Cell::new(0.0),
                 animation_clock_gap: Cell::new(0.0),
