@@ -231,6 +231,30 @@ struct Palette {
     free: Vec<u32>,
 }
 impl Palette {
+    fn replace(&mut self, old: Option<Val>, new: Option<Val>, limit: usize) -> Result<u32, ()> {
+        // At capacity a sole owner can reuse its own slot. On a failed
+        // reservation, the caller still sees the complete previous value.
+        if let (Some(old), Some(new)) = (old, new)
+            && !self.indices.contains_key(&(new.tag, new.data))
+        {
+            let index = self.indices[&(old.tag, old.data)];
+            if self.values[index as usize].1 == 1 {
+                self.indices.remove(&(old.tag, old.data));
+                self.indices.insert((new.tag, new.data), index);
+                self.values[index as usize].0 = new;
+                return Ok(index);
+            }
+        }
+        let index = match new {
+            Some(value) => self.acquire(value, limit)?,
+            None => 0,
+        };
+        if let Some(value) = old {
+            self.release(value);
+        }
+        Ok(index)
+    }
+
     fn acquire(&mut self, v: Val, limit: usize) -> Result<u32, ()> {
         let key = (v.tag, v.data);
         if let Some(&i) = self.indices.get(&key) {
@@ -298,9 +322,15 @@ impl Column {
         let changed = Some(v) != default;
         let word = match self.kind {
             ColKind::Val => 0,
-            ColKind::Palette8 | ColKind::Palette16 if !changed => 0,
-            ColKind::Palette8 => self.palette.acquire(v, 256)?,
-            ColKind::Palette16 => self.palette.acquire(v, 65536)?,
+            ColKind::Palette8 | ColKind::Palette16 => self.palette.replace(
+                old.filter(|&v| Some(v) != default),
+                changed.then_some(v),
+                if self.kind == ColKind::Palette8 {
+                    256
+                } else {
+                    65536
+                },
+            )?,
             ColKind::F32 if v.tag == 0x2a => v.data,
             ColKind::F32 => return Err(()),
             kind => {
@@ -324,9 +354,6 @@ impl Column {
         };
         let (key, i) = address(id);
         let page = self.pages.entry(key).or_default();
-        if marked(&page.changed, i) && matches!(self.kind, ColKind::Palette8 | ColKind::Palette16) {
-            self.palette.release(old.unwrap());
-        }
         mark(&mut page.present, i, true);
         mark(&mut page.changed, i, changed);
         if changed {
@@ -663,6 +690,11 @@ mod tests {
             col.put(i, None, Val::object(i)).unwrap();
         }
         assert_eq!(col.put(256, None, Val::object(256)), Err(()));
+        assert_eq!(
+            col.put(0, None, Val::object(1024)),
+            Ok(Some(Val::object(0)))
+        );
+        assert_eq!(col.get(0, None), Some(Val::object(1024)));
         col.put(256, None, Val::object(255)).unwrap();
         col.remove(255, None);
         assert_eq!(col.put(257, None, Val::object(256)), Err(()));
