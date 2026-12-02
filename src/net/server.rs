@@ -3692,12 +3692,13 @@ impl Server {
                     }
                     id
                 };
-                let previous = world.turf_appids[cell];
-                world.release_appearance(previous);
+                if let Some(previous) = world.turf_appid_at_cell(cell) {
+                    world.release_appearance(previous);
+                }
                 world.set_turf_appid(cell, appid);
                 world.set_visual_appid(turf, appid);
-                world.turf_ids[cell] = turf;
-                world.turf_area_index[cell] = area;
+                world.set_turf_id(cell, turf);
+                world.set_turf_area_index(cell, area);
             }
         }
         for id in fresh { self.invalidate_appid(id); }
