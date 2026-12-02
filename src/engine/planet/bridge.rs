@@ -281,15 +281,10 @@ fn submit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         ["seed", "width", "height", "band", "deadline"],
         optional,
     )?;
-    if let Some(&levels) = extra.get("levels") {
-        uint(
-            levels,
-            "levels (this generator builds a single level)",
-            1,
-            1,
-        )?;
-    }
     let p = GenParams {
+        levels: extra
+            .get("levels")
+            .map_or(Ok(1), |&v| uint(v, "levels", 1, 3))? as u8,
         seed: u64::from(uint(seed, "seed", 1, 0xffffff)?),
         width: uint(w, "width", 1, 65535)? as u16,
         height: uint(h, "height", 1, 65535)? as u16,
@@ -304,6 +299,9 @@ fn submit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     };
     let mut input = DefaultHasher::new();
     (fingerprint, p.seed, p.width, p.height, p.band).hash(&mut input);
+    if p.levels > 1 {
+        p.levels.hash(&mut input);
+    }
     let spec = JobSpec {
         system: "planet",
         seed: p.seed,
@@ -311,7 +309,8 @@ fn submit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         latency_ticks: None,
         bytes_hint: usize::from(p.width)
             .saturating_mul(usize::from(p.height))
-            .saturating_mul(if full { 64 } else { 7 }),
+            .saturating_mul(if full { 64 } else { 7 })
+            .saturating_mul(usize::from(p.levels)),
         run: Box::new(move |cx| {
             let definition = match recipe {
                 Recipe::Full(spec) => return v2::generate(&spec, &p, cx),

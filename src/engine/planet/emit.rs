@@ -1,7 +1,7 @@
 //! Pure job output. LevelData, Cell, LookKey and ColumnData mirror WP-30/35
 //! until those packages supply their types. Palettes requiring VM resolution
 //! travel beside LevelData so the worker never builds a DM value.
-use super::super::{GenCx, check_cancelled, r#gen, noise};
+use super::super::{GenCx, check_cancelled, r#gen, noise, ruins};
 use super::*;
 use std::collections::btree_map::Entry;
 use std::ops::Range;
@@ -43,7 +43,7 @@ pub(crate) struct LevelData {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Plans {
-    pub ruins: Vec<super::super::ruins::Placement>,
+    pub ruins: Vec<ruins::Placement>,
     pub objects: Vec<(u32, TypeId)>,
     pub mobs: Vec<(u32, TypeId)>,
     pub spawners: Vec<(u32, TypeId)>,
@@ -51,6 +51,8 @@ pub(crate) struct Plans {
     pub anomalies: Vec<(u32, TypeId)>,
     pub eager: Vec<(u32, TypeId)>,
     pub bleed: Vec<u32>,
+    /// A site connects this level to the next deeper one at the same cell.
+    pub links: Vec<(u32, Option<TypeId>)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -89,6 +91,7 @@ pub(in super::super) struct Grid {
     classes: BTreeMap<TypeId, TileClass>,
     pub ruins: Vec<bool>,
     pub river: Vec<bool>,
+    pub landings: Vec<bool>,
     pub flags: Vec<u32>,
     pub mineral: Vec<Option<TypeId>>,
     pub amount: Vec<u8>,
@@ -145,8 +148,23 @@ impl Grid {
             classes,
             ruins: vec![false; len],
             river: vec![false; len],
+            landings: vec![],
             mineral: vec![None; len],
         }
+    }
+
+    /// A wall-only roll can still need a biome floor to excavate a landing.
+    pub(super) fn prepare_landings(&mut self, spec: &PlanetSpecV2) {
+        self.landings.resize(self.level.turf.len(), false);
+        for biome in &spec.terrain.biomes {
+            for &(id, _) in &biome.open {
+                self.classes.entry(id).or_default();
+            }
+        }
+    }
+
+    pub(super) fn dense_type(&self, id: TypeId) -> bool {
+        self.classes[&id].dense
     }
 
     pub fn class(&self, cell: usize) -> &TileClass {
@@ -274,20 +292,25 @@ pub(crate) fn generate_with_ruins(
     let start = Instant::now();
     check_cancelled(cx)?;
     spec.validate()?;
-    let terrain = r#gen::generate(&spec.terrain, params, &TerrainProgress(cx))?;
-    let mut grid = Grid::new(terrain.levels.into_iter().next().unwrap(), spec);
-    ore::place(&mut grid, &spec.ore, params, cx)?;
-    grid.reserve(spec.dock_strip_rows, ruins)?;
-    let ruin_start = Instant::now();
-    let placed = super::super::ruins::plan(&spec.ruins, &mut grid, params.seed, cx)?;
-    let ruin_plan_micros = ruin_start.elapsed().as_micros() as u64;
-    cx.set_progress(60);
-    if let Some(r) = &spec.rivers {
-        rivers::carve(&mut grid, spec, r, params.seed, cx)?;
+    if params.levels != 1 {
+        return levels::generate_stack(spec, params, cx, ruins, start);
     }
+    let PreparedGrid {
+        grid,
+        placements,
+        ruin_plan_micros,
+    } = prepare_grid(
+        spec,
+        &spec.terrain,
+        params,
+        cx,
+        spec.dock_strip_rows,
+        Some(ruins),
+        true,
+    )?;
     cx.set_progress(72);
     let mut plans = populate::plan(&grid, spec, params, cx)?;
-    plans.ruins = placed;
+    plans.ruins = placements;
     cx.set_progress(85);
     let level = encode(&grid, spec, params.seed, plans, cx)?;
     let hash = hash_level(&level);
@@ -297,6 +320,44 @@ pub(crate) fn generate_with_ruins(
         levels: vec![level],
         hash,
         gen_micros: start.elapsed().as_micros() as u64,
+        ruin_plan_micros,
+    })
+}
+
+pub(super) struct PreparedGrid {
+    pub grid: Grid,
+    pub placements: Vec<ruins::Placement>,
+    pub ruin_plan_micros: u64,
+}
+
+// Only the surface receives the planet's ruin pool and external reservations.
+pub(super) fn prepare_grid(
+    spec: &PlanetSpecV2,
+    terrain: &PlanetSpec,
+    params: &GenParams,
+    cx: &dyn GenCx,
+    dock_rows: u16,
+    surface_reservations: Option<&[Rect]>,
+    allow_rivers: bool,
+) -> Result<PreparedGrid, String> {
+    let terrain = r#gen::generate(terrain, params, &TerrainProgress(cx))?;
+    let mut grid = Grid::new(terrain.levels.into_iter().next().unwrap(), spec);
+    ore::place(&mut grid, &spec.ore, params, cx)?;
+    grid.reserve(dock_rows, surface_reservations.unwrap_or_default())?;
+    let (placements, ruin_plan_micros) = if surface_reservations.is_some() {
+        let start = Instant::now();
+        let placements = ruins::plan(&spec.ruins, &mut grid, params.seed, cx)?;
+        (placements, start.elapsed().as_micros() as u64)
+    } else {
+        (Vec::new(), 0)
+    };
+    cx.set_progress(60);
+    if allow_rivers && let Some(r) = &spec.rivers {
+        rivers::carve(&mut grid, spec, r, params.seed, cx)?;
+    }
+    Ok(PreparedGrid {
+        grid,
+        placements,
         ruin_plan_micros,
     })
 }
@@ -337,7 +398,7 @@ impl<T: Ord + Copy> Palette<T> {
     }
 }
 
-fn encode(
+pub(super) fn encode(
     grid: &Grid,
     spec: &PlanetSpecV2,
     seed: u64,
@@ -393,7 +454,12 @@ fn encode(
             image,
             flags: u8::from(class.dense) | (u8::from(class.opaque) << 1),
         });
-        if image == 0 || v.deferred || smooth::corner(class, v.junction) || area == AREA_CAVE {
+        if image == 0
+            || v.deferred
+            || smooth::corner(class, v.junction)
+            || area == AREA_CAVE
+            || grid.landings.get(c) == Some(&true)
+        {
             plans.eager.push((c as u32, id));
         }
         if v.bleed {
@@ -529,6 +595,16 @@ pub(crate) fn hash_level(level: &GeneratedLevel) -> u64 {
             h.bytes(&p.kind.to_le_bytes());
             for n in [p.rect.x, p.rect.y, p.rect.width, p.rect.height] {
                 h.bytes(&n.to_le_bytes());
+            }
+        });
+    }
+    if !p.links.is_empty() {
+        h.bytes(b"links");
+        h.list(&p.links, |h, (cell, kind)| {
+            h.bytes(&cell.to_le_bytes());
+            h.bytes(&[u8::from(kind.is_some())]);
+            if let Some(id) = kind {
+                h.bytes(&id.to_le_bytes());
             }
         });
     }

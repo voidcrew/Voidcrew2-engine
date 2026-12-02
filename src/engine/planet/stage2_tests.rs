@@ -78,6 +78,7 @@ fn terrain() -> PlanetSpec {
 
 fn params(seed: u64, w: u16, h: u16, band: u8) -> GenParams {
     GenParams {
+        levels: 1,
         seed,
         width: w,
         height: h,
@@ -779,3 +780,6 @@ fn river_exclusion_flag_is_independent_of_biome_and_dock_reservation() {
         }
     }
 }
+
+#[path = "levels_tests.rs"]
+mod stacks;
