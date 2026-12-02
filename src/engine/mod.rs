@@ -56,7 +56,7 @@ const SYSTEMS: &[System] = &[System {
     entries: probe::bridge_entries,
 }, System {
     name: "level",
-    version: 1,
+    version: 2,
     entries: level::bridge::entries,
 }, System {
     name: "vars",

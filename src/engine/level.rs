@@ -1,5 +1,5 @@
 //! The worker builds a row-major rectangle with local class, area and look palettes.
-use super::vars::{ColKind, ColumnId, col_set};
+use super::vars::{ColKind, ColumnId, col_get, col_set};
 pub(crate) use crate::engine::tiles::{Cell, Proto};
 use crate::engine::tiles::{TileMap, is_tile, tile_id, tile_xyz};
 use crate::runtime::{MapMutation, Val, Vm, class_default_value};
@@ -36,6 +36,7 @@ pub(crate) struct LevelData {
 #[derive(Debug)]
 pub(crate) struct InstallStats {
     pub tiles: usize,
+    pub previous_areas: Vec<u32>,
     /// Row-major offsets and class ids to initialize on the VM thread.
     pub eager: Vec<(u32, u32)>,
     pub objects: usize,
@@ -46,6 +47,7 @@ pub(crate) struct InstallStats {
 #[derive(Debug)]
 pub(crate) struct ReleaseStats {
     pub tiles: usize,
+    pub previous_areas: Vec<u32>,
     pub freed_bytes: usize,
     pub ms: f64,
 }
@@ -98,7 +100,43 @@ impl Rect {
         }
         Ok(tiles)
     }
+    fn previous_areas(self, tiles: &TileMap) -> Vec<u32> {
+        self.ids().filter_map(|id| tiles.area_of(id))
+            .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    }
+    /// An outside turf survives a replacement and keeps its mutable adjacency
+    /// list. Remove its old inside endpoint before control returns to DM.
+    fn unlink_boundary_air(self, vm: &Vm, tiles: &TileMap) {
+        let Some(column) = tiles.bindings.column("atmos_adjacent_turfs") else { return };
+        if tiles.bindings.kind(column) != ColKind::Val { return }
+        let (width, height, _) = tiles.dims();
+        let unlink = |ix, iy, ox, oy| {
+            if ox == 0 || oy == 0 || ox > width || oy > height { return }
+            let outside = tile_id(ox, oy, self.z);
+            let list = col_get(tiles, column, outside);
+            if list.tag != 0x28 { return }
+            let inside = Val::object(tile_id(ix, iy, self.z));
+            let lists = vm.lists();
+            if let Some(index) = lists.items(list.data).iter().position(|v| *v == inside) {
+                lists.cut(list.data, index..index + 1);
+                if lists.len(list.data) == 0 {
+                    let _ = col_set(tiles, column, outside, Val::null());
+                }
+            }
+        };
+        let right = self.x + self.w - 1;
+        let top = self.y + self.h - 1;
+        for x in self.x..=right {
+            unlink(x, self.y, x, self.y - 1);
+            unlink(x, top, x, top + 1);
+        }
+        for y in self.y..=top {
+            unlink(self.x, y, self.x - 1, y);
+            unlink(right, y, right + 1, y);
+        }
+    }
     fn scrub(self, vm: &Vm, tiles: &TileMap) {
+        self.unlink_boundary_air(vm, tiles);
         let mut touched = Vec::new();
         tiles.touched_in(self.z, self.x, self.y, self.w, self.h, &mut touched);
         for id in touched {
@@ -357,6 +395,7 @@ pub(crate) fn install(
         );
         prepared.push((c, field, vals, separate_look));
     }
+    let previous_areas = rect.previous_areas(tiles);
     rect.scrub(vm, tiles);
     let proto = Proto {
         class: vm.world.default_turf,
@@ -379,6 +418,36 @@ pub(crate) fn install(
             }
         }
     }
+    // Reviewed open ground has shared air and no movables, vertical links or
+    // passability hooks. Build image-image edges here. Eager turfs and subsequent
+    // edits run the game's normal two-sided adjacency update.
+    if let Some(column) = tiles.bindings.column("atmos_adjacent_turfs")
+        && tiles.bindings.kind(column) == ColKind::Val
+    {
+        for (cell, id) in data.cells.iter().zip(rect.ids()) {
+            if cell.image == 0 {
+                continue;
+            }
+            let (cx, cy, _) = tile_xyz(id);
+            let mut neighbours = Vec::with_capacity(4);
+            for (nx, ny) in [(cx, cy + 1), (cx, cy - 1), (cx + 1, cy), (cx - 1, cy)] {
+                if nx < x || ny < y || nx - x >= rect.w || ny - y >= rect.h {
+                    continue;
+                }
+                let index = usize::from(ny - y) * usize::from(rect.w) + usize::from(nx - x);
+                if data.cells[index].image != 0 {
+                    neighbours.push(Val::object(tile_id(nx, ny, z)));
+                }
+            }
+            if !neighbours.is_empty() {
+                let list = vm.lists().create(vec![], false);
+                for neighbour in neighbours {
+                    vm.lists().set(list, neighbour, Val::num(1.0));
+                }
+                let _ = col_set(tiles, column, id, Val { tag: 0x28, data: list });
+            }
+        }
+    }
     rect.notify(vm);
     let mut area_tiles = BTreeMap::new();
     for (id, count) in areas.into_iter().zip(counts) {
@@ -388,6 +457,7 @@ pub(crate) fn install(
     }
     Ok(InstallStats {
         tiles: n,
+        previous_areas,
         eager,
         objects: 0,
         area_tiles,
@@ -498,12 +568,14 @@ pub(crate) fn release(
     {
         return Err("release requires a turf class and live area".into());
     }
+    let previous_areas = rect.previous_areas(tiles);
     rect.scrub(vm, tiles);
     let freed_bytes = tiles.replace_rect(rect, proto, None);
     rect.notify(vm);
     Ok(ReleaseStats {
         tiles: usize::from(w) * usize::from(h),
         freed_bytes,
+        previous_areas,
         ms: start.elapsed().as_secs_f64() * 1000.,
     })
 }

@@ -16,7 +16,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_level_commit", 6, commit),
         entry("rd_level_release", 7, release_rect),
         entry("rd_region_contents", 5, contents),
-        entry("rd_region_touched", 5, touched),
+        BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
         entry("rd_area_turfs", 2, area_members),
         entry("rd_area_turf_count", 2, area_count),
         entry("rd_image_define", 2, define),
@@ -55,10 +55,10 @@ fn tiles<'v>(cx: &'v BridgeCx) -> Result<&'v TileMap, String> {
         .ok_or_else(|| "level operations require RUSTYOND_TILES=all".into())
 }
 fn ids(cx: &BridgeCx, ids: Vec<u32>) -> BridgeResult {
-    Ok(BridgeOut::Value(api::make_list(
-        cx,
-        &ids.into_iter().map(Val::object).collect::<Vec<_>>(),
-    )))
+    Ok(BridgeOut::Value(object_list(cx, ids)))
+}
+fn object_list(cx: &BridgeCx, ids: Vec<u32>) -> Val {
+    api::make_list(cx, &ids.into_iter().map(Val::object).collect::<Vec<_>>())
 }
 fn hash(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let r = rect(cx, a)?;
@@ -86,7 +86,11 @@ fn contents(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
 fn touched(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let r = rect(cx, a)?;
     let mut out = vec![];
-    tiles(cx)?.touched_in(r.z, r.x, r.y, r.w, r.h, &mut out);
+    if a.get(5).is_some_and(|v| v.truthy()) {
+        tiles(cx)?.unbound_fields_in(r, &mut out);
+    } else {
+        tiles(cx)?.touched_in(r.z, r.x, r.y, r.w, r.h, &mut out);
+    }
     ids(cx, out)
 }
 fn area_members(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
@@ -117,6 +121,7 @@ fn release_rect(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         &[
             ("tiles", Val::num(stats.tiles as f32)),
             ("freed_bytes", Val::num(stats.freed_bytes as f32)),
+            ("previous_areas", object_list(cx, stats.previous_areas)),
             ("ms", api::make_num(stats.ms)),
         ],
     )))
@@ -147,6 +152,7 @@ pub(crate) fn receipt(cx: &BridgeCx, r: Rect, stats: InstallStats) -> BridgeOut 
             ("objects", Val::num(stats.objects as f32)),
             ("eager", Val::num(eager.len() as f32)),
             ("eager_tiles", api::make_list(cx, &eager)),
+            ("previous_areas", object_list(cx, stats.previous_areas)),
             ("ms", api::make_num(stats.ms)),
             ("area_tiles", areas),
         ],
