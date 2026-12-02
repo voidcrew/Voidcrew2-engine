@@ -35,7 +35,7 @@ pub(crate) const TEST_BIND: BridgeEntry = BridgeEntry {
             let class = api::arg_class(cx, &values, 0)?;
             let name = api::arg_text(cx, &values, 1)?;
             let ids = cx.vm.string_ids(&name);
-            let mut fields = std::collections::HashMap::new();
+            let mut field_by_class = std::collections::HashMap::new();
             for (i, &tag) in cx.frame.class_tags.iter().enumerate() {
                 let mut parents = std::iter::successors(Some(i as u32), |&p| {
                     cx.vm
@@ -50,11 +50,11 @@ pub(crate) const TEST_BIND: BridgeEntry = BridgeEntry {
                         .iter()
                         .find(|&&f| crate::runtime::vars_known(cx.frame, i, f))
                     {
-                        fields.insert(i as u32, field);
+                        field_by_class.insert(i as u32, field);
                     }
                 }
             }
-            if !fields.contains_key(&class) {
+            if !field_by_class.contains_key(&class) {
                 return Err(format!("undeclared test field {name}"));
             }
             if let Some(id) = tiles.bindings.column(&name) {
@@ -63,13 +63,13 @@ pub(crate) const TEST_BIND: BridgeEntry = BridgeEntry {
                 if col.kind != kind {
                     return Err(format!("conflicting test binding for {name}"));
                 }
-                col.fields.extend(fields);
+                col.field_by_class.extend(field_by_class);
             } else {
-                tiles
-                    .bindings
-                    .columns
-                    .borrow_mut()
-                    .push(Column { name, kind, fields });
+                tiles.bindings.columns.borrow_mut().push(Column {
+                    name,
+                    kind,
+                    field_by_class,
+                });
             }
         }
         Ok(BridgeOut::Value(Val::num(
@@ -96,7 +96,7 @@ pub(crate) enum ColKind {
 struct Column {
     name: String,
     kind: ColKind,
-    fields: std::collections::HashMap<u32, u32>,
+    field_by_class: std::collections::HashMap<u32, u32>,
 }
 #[derive(Default)]
 pub(crate) struct Bindings {
@@ -114,7 +114,7 @@ impl Bindings {
         self.columns
             .borrow()
             .iter()
-            .position(|c| c.fields.get(&class) == Some(&field))
+            .position(|c| c.field_by_class.get(&class) == Some(&field))
             .map(|i| ColumnId(i as u16))
     }
     pub(crate) fn kind(&self, c: ColumnId) -> ColKind {
@@ -124,7 +124,7 @@ impl Bindings {
         self.columns
             .borrow()
             .iter()
-            .any(|c| c.fields.contains_key(&class))
+            .any(|c| c.field_by_class.contains_key(&class))
     }
     // Stand-in values are ordinary counted fields, already cleared on replacement.
     pub(crate) fn clear(&self, _id: u32, _class: u32, _release: impl FnMut(Val)) {}
@@ -134,14 +134,17 @@ pub(crate) fn col_get(tiles: &TileMap, c: ColumnId, tile: u32) -> Val {
     let cols = tiles.bindings.columns.borrow();
     tiles
         .class_of(tile)
-        .and_then(|class| cols[usize::from(c.0)].fields.get(&class))
+        .and_then(|class| cols[usize::from(c.0)].field_by_class.get(&class))
         .and_then(|&field| tiles.own(tile, field))
         .unwrap_or_else(Val::null)
 }
 pub(crate) fn col_set(tiles: &TileMap, c: ColumnId, tile: u32, v: Val) -> Result<(), ()> {
     let cols = tiles.bindings.columns.borrow();
     let col = cols.get(usize::from(c.0)).ok_or(())?;
-    let field = col.fields.get(&tiles.class_of(tile).ok_or(())?).ok_or(())?;
+    let field = col
+        .field_by_class
+        .get(&tiles.class_of(tile).ok_or(())?)
+        .ok_or(())?;
     tiles.set_own(tile, *field, v);
     Ok(())
 }
