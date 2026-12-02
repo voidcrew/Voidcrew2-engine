@@ -3,6 +3,7 @@
 pub(crate) mod bridge;
 mod census;
 pub(crate) mod jobs;
+pub(crate) mod lighting;
 pub(crate) mod level;
 pub(crate) mod metrics;
 pub(crate) mod memory;
@@ -76,6 +77,10 @@ const SYSTEMS: &[System] = &[System {
     name: "ruin",
     version: 1,
     entries: template::spawn::entries,
+}, System {
+    name: "lighting",
+    version: 1,
+    entries: lighting::bridge::entries,
 }];
 
 pub(crate) fn system_versions() -> Vec<(&'static str, u32)> {

@@ -152,12 +152,16 @@ impl JobSystem {
     #[inline]
     pub(crate) fn run_window(&self, world: &World) {
         if self.frozen_pending.get() {
-            self.run_queued_window(world);
+            self.run_system_window(world, |_, _| ());
         }
     }
 
     #[inline(never)]
-    fn run_queued_window(&self, world: &World) {
+    pub(crate) fn run_system_window<R>(
+        &self,
+        world: &World,
+        system: impl FnOnce(&WorldRead<'_>, &FrozenCx<'_>) -> R,
+    ) -> R {
         let _priority = WindowPriority::enter(&self.pool);
         world.freeze(|_, read| {
             // After successful reservation: a refused boundary leaves the queue intact.
@@ -182,7 +186,10 @@ impl JobSystem {
                     },
                 );
             });
-        });
+            // Built-in tick work borrows the same window. Its typed output goes
+            // directly to the owning system before the VM can mutate the world.
+            system(read, &FrozenCx { pool, seed: 0 })
+        })
     }
 
     pub(super) fn cancel_work(&self, job: &Job) {

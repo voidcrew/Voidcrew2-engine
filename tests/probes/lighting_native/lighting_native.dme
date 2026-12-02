@@ -1,0 +1,47 @@
+// Engine-only bridge smoke. Run the compiled world with --boot --serve 8.
+#define RD(name) call_ext("rustdream", "byond:" + name)
+
+/world
+    maxx = 6
+    maxy = 4
+    maxz = 1
+    tick_lag = 1
+
+/turf/var/dynamic_lumcount = 0
+
+/world/New()
+    ..()
+    spawn(0)
+        check_native_light()
+
+/proc/fail_light(message)
+    world.log << "NATIVE LIGHT FAIL [message]"
+
+/proc/check_native_light()
+    var/turf/start = locate(1, 2, 1)
+    var/turf/finish = locate(6, 2, 1)
+    var/obj/lamp = new(start)
+    RD("rd_light_region")(1, 1, 1, 6, 4, 1)
+    RD("rd_light_batch")(list(list(lamp, 2, 1, "#ff0000")))
+    sleep(1)
+    var/list/first = RD("rd_light_colors")(start)
+    if(length(first) != 13 || !first[1] || first[2] <= 0 || first[3] || first[4])
+        return fail_light("initial native red underlay")
+    if(RD("rd_light_lum")(finish) || length(RD("rd_light_drain")(24)) != 24)
+        return fail_light("initial receiver publication")
+    lamp.loc = finish
+    sleep(1)
+    if(RD("rd_light_lum")(start) || RD("rd_light_lum")(finish) <= 0)
+        return fail_light("moving native lamp")
+    var/list/changes = RD("rd_light_drain")(24)
+    var/found = 0
+    for(var/list/change in changes)
+        if(change[1] == finish && change[2])
+            found = 1
+    if(!found)
+        return fail_light("missing dirty destination")
+    RD("rd_light_remove")(lamp)
+    sleep(1)
+    if(RD("rd_light_lum")(finish))
+        return fail_light("stale source contribution")
+    world.log << "NATIVE LIGHT PASS"

@@ -543,8 +543,13 @@ impl<'a> Vm<'a> {
             };
             owned.push((id, v));
         }
+        let lighting_kind = f.world.lighting.get().map(|_| f.heap().kind_of(target))
+            .filter(|kind| matches!(kind, 0x08..=0x0b));
         for (id, value) in owned {
-            f.heap().set(target, id, value);
+            let old = f.heap().set(target, id, value);
+            if old != Some(value) && let Some(kind) = lighting_kind {
+                f.world.light_field_changed(target, kind, id);
+            }
         }
         if with_mutable_extras {
             let bits = self.appearance_bits(source);

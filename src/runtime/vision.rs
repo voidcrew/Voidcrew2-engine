@@ -234,11 +234,11 @@ fn within_or_centre(x: i32, y: i32, within: &impl Fn(i32, i32) -> bool) -> bool 
 }
 
 const KING: [(i32, i32); 8] = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)];
-const UNLIT: u8 = 0;
+pub(crate) const UNLIT: u8 = 0;
 /// Lit by light spreading from a luminous atom.
-const SPREAD: u8 = 1;
+pub(crate) const SPREAD: u8 = 1;
 /// Lit by its area.
-const AREA_LIT: u8 = 2;
+pub(crate) const AREA_LIT: u8 = 2;
 
 /// Light at every tile within `reach` of (0, 0) from `sources` (x, y, luminosity):
 /// a king move per step, one luminosity weaker each step, spreading only out of clear
@@ -271,6 +271,73 @@ pub(crate) fn spread_light(reach: i32, sources: &[(i32, i32, f32)], opaque: impl
         }
     }
     light
+}
+
+/// Light classes for a turf-centred view. The supplied readers use offsets from
+/// the centre, so a frozen caller can substitute the emitter's temporary
+/// luminosity without changing a world field.
+pub(crate) fn view_light(
+    r: i32,
+    area_lit: impl Fn(i32, i32) -> bool,
+    luminosity: impl Fn(i32, i32) -> f32,
+    opaque: impl Fn(i32, i32) -> bool,
+) -> Vec<u8> {
+    let side = 2 * r + 1;
+    let mut lit = vec![UNLIT; (side * side) as usize];
+    let mut all_lit = true;
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let i = ((dy + r) * side + (dx + r)) as usize;
+            if area_lit(dx, dy) {
+                lit[i] = AREA_LIT;
+            }
+            all_lit &= lit[i] == AREA_LIT;
+        }
+    }
+    if all_lit {
+        return lit;
+    }
+    let mut sources: Vec<(i32, i32, f32)> = Vec::new();
+    let mut scanned = -1;
+    let mut reach = r;
+    while scanned < reach {
+        for y in -reach..=reach {
+            for x in -reach..=reach {
+                if x.abs().max(y.abs()) <= scanned {
+                    continue;
+                }
+                let lum = luminosity(x, y);
+                if lum > 0.0 {
+                    sources.push((x, y, lum));
+                }
+            }
+        }
+        scanned = reach;
+        let brightest = sources.iter().map(|s| s.2).fold(0.0f32, f32::max);
+        reach = reach.max(r + (brightest.ceil() as i32 - 1).max(0));
+    }
+    if sources.is_empty() {
+        return lit;
+    }
+    // Light spreads a king move per step, one luminosity weaker each step, and
+    // only out of clear tiles (and its source); an opaque tile takes light but
+    // passes none on (probe `lightwalls`). Every path that ends within `r` in
+    // fewer steps than the brightest luminosity stays inside `reach`.
+    let span = 2 * reach + 1;
+    let at = |x: i32, y: i32| ((y + reach) * span + x + reach) as usize;
+    let blocked: Vec<_> = (0..span * span)
+        .map(|i| opaque(i % span - reach, i / span - reach))
+        .collect();
+    let light = spread_light(reach, &sources, |x, y| blocked[at(x, y)]);
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let i = ((dy + r) * side + (dx + r)) as usize;
+            if lit[i] == UNLIT && light[at(dx, dy)] > 0.0 {
+                lit[i] = SPREAD;
+            }
+        }
+    }
+    lit
 }
 
 /// A mob's vision vars as DM reads them (`Vm::mob_vision_vars`).
@@ -366,68 +433,21 @@ impl Vm<'_> {
     /// not seen (none is that bright in practice); everything else follows the module
     /// notes.
     fn lit_around(&self, f: &Frame, (cx, cy, z): (i32, i32, i32), r: i32) -> Vec<u8> {
-        let side = 2 * r + 1;
-        let luminosity = self.string_ids("luminosity");
-        let mut lit = vec![UNLIT; (side * side) as usize];
-        let mut all_lit = true;
-        for dy in -r..=r {
-            for dx in -r..=r {
-                let i = ((dy + r) * side + (dx + r)) as usize;
-                if let Some(turf) = self.turf_at(cx + dx, cy + dy, z)
-                    && object_loc(f, turf).is_some_and(|area| self.num_in(area, &luminosity) > 0.0)
-                {
-                    lit[i] = AREA_LIT;
-                }
-                all_lit &= lit[i] == AREA_LIT;
-            }
-        }
-        if all_lit {
-            return lit;
-        }
-        let mut sources: Vec<(i32, i32, f32)> = Vec::new();
-        let mut scanned = -1;
-        let mut reach = r;
-        while scanned < reach {
-            for y in cy - reach..=cy + reach {
-                for x in cx - reach..=cx + reach {
-                    if (x - cx).abs().max((y - cy).abs()) <= scanned {
-                        continue;
-                    }
-                    let Some(turf) = self.turf_at(x, y, z) else { continue };
-                    let mut lum = self.num_in(turf, &luminosity);
-                    for &id in f.world.contents.borrow().get(turf) {
-                        lum = lum.max(self.num_in(id, &luminosity));
-                    }
-                    if lum > 0.0 {
-                        sources.push((x, y, lum));
-                    }
-                }
-            }
-            scanned = reach;
-            let brightest = sources.iter().map(|s| s.2).fold(0.0f32, f32::max);
-            reach = reach.max(r + (brightest.ceil() as i32 - 1).max(0));
-        }
-        if sources.is_empty() {
-            return lit;
-        }
-        // Light spreads a king move per step, one luminosity weaker each step, and
-        // only out of clear tiles (and its source); an opaque tile takes light but
-        // passes none on (probe `lightwalls`). Every path that ends within `r` in
-        // fewer steps than the brightest luminosity stays inside `reach`.
-        let opacity = self.opacity_around(f, (cx, cy, z), reach);
-        let span = 2 * reach + 1;
-        let at = |x: i32, y: i32| ((y - cy + reach) * span + (x - cx + reach)) as usize;
-        let local: Vec<(i32, i32, f32)> = sources.iter().map(|&(x, y, lum)| (x - cx, y - cy, lum)).collect();
-        let light = spread_light(reach, &local, |x, y| opacity.opaque(cx + x, cy + y));
-        for dy in -r..=r {
-            for dx in -r..=r {
-                let i = ((dy + r) * side + (dx + r)) as usize;
-                if lit[i] == UNLIT && light[at(cx + dx, cy + dy)] > 0.0 {
-                    lit[i] = SPREAD;
-                }
-            }
-        }
-        lit
+        let field = self.string_ids("luminosity");
+        view_light(
+            r,
+            |x, y| {
+                self.turf_at(cx + x, cy + y, z)
+                    .and_then(|turf| object_loc(f, turf))
+                    .is_some_and(|area| self.num_in(area, &field) > 0.0)
+            },
+            |x, y| {
+                let Some(turf) = self.turf_at(cx + x, cy + y, z) else { return 0.0 };
+                f.world.contents.borrow().get(turf).iter().fold(self.num_in(turf, &field),
+                    |lum, &id| lum.max(self.num_in(id, &field)))
+            },
+            |x, y| self.turf_at(cx + x, cy + y, z).is_none_or(|t| self.tile_opaque(f, t)),
+        )
     }
 
     fn sight_of(&self, f: &Frame, id: u32) -> Sight {

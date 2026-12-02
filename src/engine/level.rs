@@ -150,6 +150,7 @@ impl Rect {
     }
     fn scrub(self, vm: &Vm, tiles: &TileMap) {
         vm.heap().remove_rect_tags(self);
+        vm.world.light_release(self);
         self.unlink_boundary_air(vm, tiles);
         let mut touched = Vec::new();
         tiles.touched_in(self.z, self.x, self.y, self.w, self.h, &mut touched);
