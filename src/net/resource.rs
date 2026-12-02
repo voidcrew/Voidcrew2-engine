@@ -3,18 +3,44 @@
 
 use super::bytes::{le32, Writer};
 
+// Table n is the remainder for one input byte followed by n zero bytes.
+const XFER_TABLE: [[u32; 256]; 4] = {
+    let mut tables = [[0; 256]; 4];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut crc = (byte as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc << 1) ^ if crc >> 31 != 0 { 0xaf } else { 0 };
+            bit += 1;
+        }
+        tables[0][byte] = crc;
+        byte += 1;
+    }
+    let mut n = 1;
+    while n < tables.len() {
+        let mut byte = 0;
+        while byte < 256 {
+            let crc = tables[n - 1][byte];
+            tables[n][byte] = (crc << 8) ^ tables[0][(crc >> 24) as usize];
+            byte += 1;
+        }
+        n += 1;
+    }
+    tables
+};
+
 /// CRC-32/XFER, poly 0xAF, init 0xFFFFFFFF, no reflection, no final XOR.
 pub fn res_id(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= (b as u32) << 24;
-        for _ in 0..8 {
-            crc = if crc & 0x8000_0000 != 0 {
-                (crc << 1) ^ 0xaf
-            } else {
-                crc << 1
-            };
-        }
+    let (words, tail) = data.as_chunks::<4>();
+    for &word in words {
+        let [a, b, c, d] = (crc ^ u32::from_be_bytes(word)).to_be_bytes();
+        crc = XFER_TABLE[3][a as usize] ^ XFER_TABLE[2][b as usize]
+            ^ XFER_TABLE[1][c as usize] ^ XFER_TABLE[0][d as usize];
+    }
+    for &byte in tail {
+        crc = (crc << 8) ^ XFER_TABLE[0][((crc >> 24) as u8 ^ byte) as usize];
     }
     crc
 }
@@ -265,6 +291,19 @@ mod tests {
     fn res_id_matches_empty_crc() {
         // CRC-32/XFER of the empty string is 0xffffffff with this configuration.
         assert_eq!(res_id(b""), 0xffff_ffff);
+    }
+
+    #[test]
+    fn resource_id_matches_bitwise_remainder_at_every_prefix() {
+        let bytes: Vec<_> = (0..=255u8).rev().cycle().take(1029).collect();
+        let mut expected = u32::MAX;
+        for (i, &byte) in bytes.iter().enumerate() {
+            expected ^= u32::from(byte) << 24;
+            for _ in 0..8 {
+                expected = if expected & 0x8000_0000 == 0 { expected << 1 } else { (expected << 1) ^ 0xaf };
+            }
+            assert_eq!(res_id(&bytes[..=i]), expected, "prefix length {}", i + 1);
+        }
     }
 
     #[test]
