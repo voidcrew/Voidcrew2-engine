@@ -416,13 +416,15 @@ impl TileMap {
             return;
         };
         self.counts.borrow_mut().clear_vars_memo(id);
-        self.bindings.clear(id, level.class(id), |v| counted::track_remove(&self.counts, v));
+        let old = level.cell(id);
+        if old.flags & F_OWN != 0 {
+            self.bindings.clear(id, level.class(id), |v| counted::track_remove(&self.counts, v));
+        }
         if let Some(fields) = level.fields.remove(&id) {
             for (_, v) in fields.entries() {
                 counted::track_remove(&self.counts, v);
             }
         }
-        let old = level.cell(id);
         let cell = Cell {
             area: old.area,
             class: level.classes.encode(id, class),

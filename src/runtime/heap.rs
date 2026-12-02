@@ -198,10 +198,10 @@ impl Heap<'_> {
         if let Some(m) = self.bindings.member(slot.class_id, field) {
             self.bindings.own(id, m).or_else(|| slot.fields.get(&m.field).copied())
                 .or_else(|| if defaults { m.default } else { None })
+        } else if defaults {
+            object_field_from(slot, field, self.defaults, self.tags)
         } else {
-            slot.fields.get(&field).copied().or_else(|| {
-                if defaults { class_default_value(self.defaults, self.tags, slot.class_id, field) } else { None }
-            })
+            slot.fields.get(&field).copied()
         }
     }
 
@@ -522,6 +522,20 @@ fn next_sequence(counter: &Cell<u32>) -> u32 {
     let seq = counter.get();
     counter.set(seq.saturating_add(1));
     seq
+}
+
+/// Own field first, then inherited class default. A null own field is returned
+/// as-is: BYOND treats an explicit null as a value, not as "unset".
+fn object_field_from(
+    slot: &ObjSlot,
+    field: u32,
+    defaults: &[Vec<(u32, Val)>],
+    class_tags: &[u8],
+) -> Option<Val> {
+    slot.fields
+        .get(&field)
+        .copied()
+        .or_else(|| class_default_value(defaults, class_tags, slot.class_id, field))
 }
 
 /// Object fields are usually a handful of associative writes, so a hash table
