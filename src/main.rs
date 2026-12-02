@@ -6,6 +6,7 @@ mod bytecode;
 mod commands;
 mod latency;
 use engine::metrics;
+use engine::tiles::{self, Proto, TileMap};
 mod input_trace;
 mod profiler;
 mod lifecycle;
@@ -270,7 +271,14 @@ impl BootStorage {
         // The existing index constructor accepts the unpublished slot slice. Frames
         // and the optional second execution mode share this arena only after install.
         let slots = Rc::get_mut(&mut vm.objects).expect("exclusive boot arena").get_mut();
-        *vm.contents.borrow_mut() = ContentsIndex::from_objects(slots, vm.loc_id_spatial);
+        let mut index = ContentsIndex::from_objects(slots, vm.loc_id_spatial);
+        if let Some(tiles) = &vm.world.tiles {
+            index.tiles = Some(tiles.clone());
+            for (&loc, members) in index.members_iter() {
+                if tiles::is_tile(loc) { tiles.set_movables(loc, members.len() as u32); }
+            }
+        }
+        *vm.contents.borrow_mut() = index;
     }
 }
 
@@ -783,7 +791,7 @@ fn outermost_turf(vm: &Vm<'_>, atom: u32) -> Option<(u16, u16, u16)> {
     for _ in 0..64 {
         match net::wire::live_object_kind(vm, current)? {
             0x0a => {
-                let (x, y, z) = vm.world.grid.borrow().positions.get(&current).copied()?;
+                let (x, y, z) = vm.world.grid.borrow().positions.coords(current)?;
                 if x < 1 || y < 1 || z < 1 {
                     return None;
                 }
@@ -998,7 +1006,7 @@ fn dm_wire_ref(vm: &Vm<'_>, value: Val) -> (u8, u32) {
                     // A turf has no atom-table ref: DS names it by its flat
                     // wire cell id, the same number `turf_by_cell` reads.
                     let grid = vm.world.grid.borrow();
-                    grid.positions.get(&(value.data as u32)).copied()
+                    grid.positions.coords(value.data)
                         .and_then(|(x, y, z)| {
                             let (maxx, maxy, _) = grid.dimensions;
                             (x >= 1 && y >= 1 && z >= 1)
@@ -3251,6 +3259,15 @@ fn run() {
 
     if let Some(p) = &progress { p.report("map_load", true, || serde_json::Value::Null); }
     let mut grid_turfs: Vec<u32> = Vec::new();
+    let ref_counts = Rc::new(RefCell::new(refcount::RefCounts::default()));
+    let tiles = (std::env::var("RUSTYOND_TILES").as_deref() == Ok("all")).then(|| {
+        let flags = (0..defaults.len() as u32).map(|class| {
+            let flag = |field, mask| if class_default_value(&defaults, &class_tags_rc, class, field)
+                .is_some_and(|v| v.truthy()) { mask } else { 0 };
+            flag(density_id, tiles::F_DENSE) | flag(opacity_id, tiles::F_OPAQUE)
+        }).collect();
+        Rc::new(TileMap::new(type_field, density_id, opacity_id, flags, ref_counts.clone()))
+    });
     let mut mapped_areas = Vec::new();
     // Every map-loaded atom needs its generated class initializers run before DM
     // code sees it. That is how BYOND materialises mutable list-valued defaults
@@ -3289,6 +3306,14 @@ fn run() {
 
     if let Some(l) = &layout {
         if let Some((mw, mh, mz, runs)) = parse_grid_runs(&data, &h) {
+            if let Some(map) = &tiles {
+                if mw > 1024 || mh > 1024 || mz > 2048 {
+                    eprintln!("RUSTYOND_TILES=all: map {mw}x{mh}x{mz} exceeds the tile handle range");
+                    std::process::exit(1);
+                }
+                map.resize_xy(mw, mh);
+                map.grow_z(mz, tiles::EMPTY);
+            }
             let cells: u32 = runs.iter().map(|r| r.3).sum();
             let mut turfs = 0usize;
             let mut areas = 0usize;
@@ -3321,11 +3346,16 @@ fn run() {
                                     first_turf_class = Some(val);
                                 }
                                 let loc = (area != u32::MAX).then_some(area);
-                                turf_id = boot_storage.atom(Val { tag: 0x0A, data: val }, loc);
                                 let pos = cell_turf.len();
                                 let (w, h) = (mw as usize, mh as usize);
                                 let coords = ((pos % w) as i32 + 1, (pos / w % h) as i32 + 1, (pos / w / h) as i32 + 1);
-                                turf_pos_map.insert(turf_id, coords);
+                                if let Some(map) = &tiles {
+                                    turf_id = tiles::tile_id(coords.0 as u16, coords.1 as u16, coords.2 as u16);
+                                    map.install(turf_id, Proto { class: val, area });
+                                } else {
+                                    turf_id = boot_storage.atom(Val { tag: 0x0A, data: val }, loc);
+                                    turf_pos_map.insert(turf_id, coords);
+                                }
                                 if let Some(area) = loc.or_else(|| (loc_id_spatial == type_field).then_some(val)) {
                                     turf_pos_map.entry(area).or_insert(coords);
                                 }
@@ -3758,9 +3788,17 @@ fn run() {
     if let Some(v) = world_view {
         world_fields.insert(view_id, v);
     }
+    if let Some(map) = &tiles {
+        if map.dims() != (world_dims.0 as u16, world_dims.1 as u16, world_dims.2 as u16) {
+            map.resize_xy(world_dims.0 as u16, world_dims.1 as u16);
+            map.grow_z(world_dims.2 as u16, tiles::EMPTY);
+        }
+        map.compact_chunks();
+    }
     let world = Rc::new(WorldState {
         region_profile: runtime::region_profile::RegionProfile::open(&proc_paths),
-        grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
+        grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: MapPositions { arena: turf_pos_map, tiles: tiles.clone() } }),
+        tiles,
         mutations: RefCell::new(Vec::new()),
         mutation_index: RefCell::new(HashMap::new()),
         journal_enabled: Cell::new(false),
@@ -3802,7 +3840,7 @@ fn run() {
         lent_ids: Default::default(),
         tag_ids: Default::default(),
         tag_cache: RefCell::new(HashMap::new()),
-        ref_counts: RefCell::new(Default::default()),
+        ref_counts,
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::default()));

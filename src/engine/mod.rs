@@ -7,6 +7,7 @@ pub(crate) mod memory;
 pub(crate) mod park;
 pub(crate) mod planet;
 pub(crate) mod template;
+pub(crate) mod tiles;
 
 use bridge::BridgeEntry;
 

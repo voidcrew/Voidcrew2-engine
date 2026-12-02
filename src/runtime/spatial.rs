@@ -1,4 +1,5 @@
 use super::state::*;
+use crate::engine::tiles::{self, Proto, tile_id};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -10,6 +11,10 @@ impl Vm<'_> {
         let (w, h, d) = grid.dimensions;
         if x < 1 || y < 1 || z < 1 || x > w || y > h || z > d {
             return None;
+        }
+        if let Some(tiles) = &self.world.tiles {
+            let id = tile_id(x as u16, y as u16, z as u16);
+            return tiles.class_of(id).map(|_| id);
         }
         let idx =
             ((z - 1) as usize * h as usize + (y - 1) as usize) * w as usize + (x - 1) as usize;
@@ -23,6 +28,14 @@ impl Vm<'_> {
     /// verb argument (`[7][cell u32]`). The wire grid is zero-based and uses
     /// the same cell order as `turf_at`.
     pub(crate) fn turf_by_cell(&self, cell: u32) -> Option<u32> {
+        if self.world.tiles.is_some() {
+            let (w,h,d) = self.world.grid.borrow().dimensions;
+            if w <= 0 || h <= 0 || d <= 0 { return None; }
+            let (w,h) = (w as u32,h as u32);
+            let z = cell / w / h;
+            if z >= d as u32 { return None; }
+            return self.turf_at((cell % w + 1) as i32, (cell / w % h + 1) as i32, (z + 1) as i32);
+        }
         self.world
             .grid
             .borrow()
@@ -47,6 +60,7 @@ impl Vm<'_> {
             return Err("invalid world.maxz".into());
         }
         let new_z = n as i32;
+        if self.world.tiles.is_some() && new_z > 2048 { return Err("world.maxz exceeds tile handle range".into()); }
         let old_z = old_z.max(0);
         if new_z == old_z {
             return Ok(());
@@ -67,6 +81,7 @@ impl Vm<'_> {
             for id in removed.into_iter().filter(|&id| id != u32::MAX) {
                 self.delete_movable(f, id);
             }
+            if let Some(tiles) = &self.world.tiles { tiles.truncate_z(new_z as u16); }
             f.world.note_mutation(MapMutation::WorldResized);
             return Ok(());
         }
@@ -88,13 +103,21 @@ impl Vm<'_> {
             grid.turfs.try_reserve(additional).map_err(|err| format!("allocating map: {err}"))?;
             grid.turfs.resize(plane * old_z as usize, u32::MAX);
             grid.dimensions.2 = new_z;
+            if let Some(tiles) = &self.world.tiles {
+                tiles.grow_z(new_z as u16, Proto { class: turf_class, area });
+            }
             let mut created = Vec::new();
             for z in old_z + 1..=new_z {
                 for y in 1..=height {
                     for x in 1..=width {
-                        let id = create(turf_class, 0x0a);
+                        let id = if self.world.tiles.is_some() {
+                            tile_id(x as u16,y as u16,z as u16)
+                        } else {
+                            let id = create(turf_class, 0x0a);
+                            grid.positions.insert(id, (x, y, z));
+                            id
+                        };
                         grid.turfs.push(id);
-                        grid.positions.insert(id, (x, y, z));
                         created.push(id);
                     }
                 }
@@ -102,8 +125,8 @@ impl Vm<'_> {
             grid.positions.entry(area).or_insert((1, 1, old_z + 1));
             created
         };
-        for &id in &new_turfs {
-            set_loc(f, id, Val::object(area));
+        if self.world.tiles.is_none() {
+            for &id in &new_turfs { set_loc(f, id, Val::object(area)); }
         }
         self.boot_progress("z_allocated", true, None);
         f.world.note_mutation(MapMutation::WorldResized);
@@ -140,6 +163,7 @@ impl Vm<'_> {
             return Err(format!("invalid world dimension field {id}"));
         }
         let requested = n as i32;
+        if self.world.tiles.is_some() && requested > 1024 { return Err("world width or height exceeds tile handle range".into()); }
         let (old_w, old_h, old_d) = self.world.grid.borrow().dimensions;
         let is_x = id == f.world.maxx_id;
         let (new_w, new_h) = if is_x {
@@ -172,10 +196,13 @@ impl Vm<'_> {
         let mut new_turfs = vec![u32::MAX; new_size];
         let mut removed = Vec::new();
         let mut added = Vec::new();
+        if let Some(tiles) = &self.world.tiles && (new_w > old_w || new_h > old_h) {
+            tiles.resize_xy(new_w as u16,new_h as u16);
+        }
         for z in 0..old_d as usize {
             for y in 0..old_h as usize {
                 for x in 0..old_w as usize {
-                    let old = old_turfs[(z * old_h as usize + y) * old_w as usize + x];
+                    let old = old_turfs.get((z * old_h as usize + y) * old_w as usize + x).copied().unwrap_or(u32::MAX);
                     if x < new_w as usize && y < new_h as usize {
                         new_turfs[(z * new_h as usize + y) * new_w as usize + x] = old;
                     } else if old != u32::MAX {
@@ -190,7 +217,11 @@ impl Vm<'_> {
                     if x < old_w as usize && y < old_h as usize {
                         continue;
                     }
-                    let turf = create(turf_class, 0x0a);
+                    let turf = if let Some(tiles) = &self.world.tiles {
+                        let id = tile_id(x as u16+1,y as u16+1,z as u16+1);
+                        tiles.install(id, Proto { class: turf_class, area });
+                        id
+                    } else { create(turf_class, 0x0a) };
                     new_turfs[(z * new_h as usize + y) * new_w as usize + x] = turf;
                     added.push((turf, x as i32 + 1, y as i32 + 1, z as i32 + 1));
                 }
@@ -204,19 +235,22 @@ impl Vm<'_> {
                 grid.positions.remove(turf);
             }
             for (turf, x, y, z) in &added {
-                grid.positions.insert(*turf, (*x, *y, *z));
+                if !tiles::is_tile(*turf) { grid.positions.insert(*turf, (*x, *y, *z)); }
             }
             if existing_area.is_none() {
                 grid.positions.entry(area).or_insert((1, 1, 1));
             }
         }
         for (turf, _, _, _) in &added {
-            set_loc(f, *turf, Val::object(area));
+            if !tiles::is_tile(*turf) { set_loc(f, *turf, Val::object(area)); }
         }
         // dd.exe deletes the turfs past the new edge together with everything on
         // them, as shrinking `maxz` does (probe: worldshrink).
         for turf in removed {
             self.delete_movable(f, turf);
+        }
+        if let Some(tiles) = &self.world.tiles && (new_w < old_w || new_h < old_h) {
+            tiles.resize_xy(new_w as u16,new_h as u16);
         }
         self.world.set(id, value);
         f.world.note_mutation(MapMutation::WorldResized);
@@ -241,7 +275,7 @@ impl Vm<'_> {
     /// One-based map coordinates of a movable's location, matching `atom.x/y/z`.
     pub(crate) fn object_coords(&self, id: u32) -> Option<Coords> {
         let loc = self.heap().loc_of(id)?;
-        self.world.grid.borrow().positions.get(&loc).copied()
+        self.world.grid.borrow().positions.coords(loc)
     }
 
     pub(crate) fn block_coords(&self, a: Coords, b: Coords) -> Vec<Val> {
@@ -264,7 +298,7 @@ impl Vm<'_> {
             && object_tag(f, b.data) == 0x0A
             && let (Some(a), Some(b)) = {
                 let grid = f.world.grid.borrow();
-                (grid.positions.get(&a.data).copied(), grid.positions.get(&b.data).copied())
+                (grid.positions.coords(a.data), grid.positions.coords(b.data))
             }
         {
             return self.block_coords(a, b);
@@ -344,7 +378,7 @@ impl Vm<'_> {
             return None;
         }
         atom_turf(f, v.data)
-            .and_then(|id| f.world.grid.borrow().positions.get(&id).copied())
+            .and_then(|id| f.world.grid.borrow().positions.coords(id))
             .or_else(|| atom_coords(f, v.data))
     }
 
