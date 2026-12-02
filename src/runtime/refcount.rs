@@ -142,6 +142,9 @@ pub(crate) struct RefCounts {
     /// A witnessed native Del is an explicit destruction request even if the
     /// override put src into a global first. Wait for native/parked users.
     parent_deletes: VecDeque<u32>,
+    /// A DMB without a static "tag" can intern that name later. Do not seed
+    /// the shared locate-by-tag cache with a permanent empty field list.
+    no_static_tag: bool,
     /// Monotonic count of zero transitions, so a frame can tell whether it
     /// produced work worth settling at its exit.
     candidate_seq: u64,
@@ -322,6 +325,8 @@ impl RefCounts {
             "pinned_lists": self.pinned.len(), "keyed_mobs": self.keyed_mobs.len(),
             "proc_exit_threshold": exit_settle_threshold(),
             "tick_collector": self.large.is_some(),
+            "soft_del_holds": self.soft_dels.len(), "parent_del_requests": self.parent_deletes.len(),
+            "vars_view_owners": self.proxy_owners.len(),
         })
     }
 
@@ -860,10 +865,19 @@ impl<'a> Vm<'a> {
     /// Look at the effective value immediately before release. This covers
     /// class/map defaults and native field writes as well as DM assignment.
     fn has_gc_tag(&self, id: u32) -> bool {
-        let ids = self.world.tag_ids.get_or_init(|| self.strings.iter().enumerate()
-            .filter_map(|(i, s)| (s == "tag").then_some(i as u32)).collect());
+        if self.world.tag_ids.get().is_none() && !self.world.ref_counts.borrow().no_static_tag {
+            let ids: Vec<_> = self.strings.iter().enumerate()
+                .filter_map(|(i, s)| (s == "tag").then_some(i as u32)).collect();
+            if ids.is_empty() {
+                self.world.ref_counts.borrow_mut().no_static_tag = true;
+            } else {
+                let _ = self.world.tag_ids.set(ids);
+            }
+        }
+        let ids = self.world.tag_ids.get().map_or(&[][..], Vec::as_slice);
         let value = if ids.is_empty() {
-            self.intern.borrow().get("tag").and_then(|field| self.heap().get(id, *field))
+            let Ok(intern) = self.intern.try_borrow() else { return true };
+            intern.get("tag").and_then(|field| self.heap().get(id, *field))
         } else {
             ids.iter().find_map(|&field| self.heap().get(id, field))
         };
@@ -957,6 +971,7 @@ impl<'a> Vm<'a> {
     }
 
     fn frame_inventory(&self, f: &Frame, stack: &[Val], aug: Val, extra: Val) -> Option<HashSet<u64>> {
+        drop(self.exec.active.try_borrow().ok()?);
         let mut roots = self.transient_roots()?;
         let mut protect = |v| { if counted::tracked(v) { roots.insert(key(v)); } };
         for_each_direct_value(f, stack, aug, &mut protect);

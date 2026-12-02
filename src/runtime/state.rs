@@ -1774,7 +1774,9 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 let old = heap.set(object, id, val).or_else(|| {
                     class_default_value(&f.class_defaults, &f.class_tags, class, id)
                 });
-                if f.world.tag_ids.get().is_some_and(|ids| ids.contains(&id)) {
+                let dynamic_tag = id as usize >= f.strings.len()
+                    && f.intern.try_borrow().is_ok_and(|names| names.get("tag") == Some(&id));
+                if dynamic_tag || f.world.tag_ids.get().is_some_and(|ids| ids.contains(&id)) {
                     // BYOND's tag registry removes only the written object's old
                     // mapping. TG's base Destroy() writes `tag = null` on every
                     // qdel, including untagged datums; clearing the whole cache
