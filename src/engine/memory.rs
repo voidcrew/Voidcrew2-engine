@@ -43,12 +43,10 @@ fn allocator_stats() -> Option<Value> {
     if std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_none() { return None; }
     use std::ffi::{CStr, c_char, c_void};
     unsafe extern "C" {
-        fn mi_stats_merge();
         fn mi_stats_get_json(size: usize, buf: *mut c_char) -> *mut c_char;
         fn mi_free(p: *mut c_void);
     }
-    // Publish the VM thread's statistics before reading the process aggregate.
-    unsafe { mi_stats_merge(); }
+    // The v3 process snapshot merges each visited heap's thread statistics.
     let raw = unsafe { mi_stats_get_json(0, std::ptr::null_mut()) };
     if raw.is_null() { return None; }
     let stats = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(raw) }.to_bytes()).ok();
