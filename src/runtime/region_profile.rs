@@ -254,10 +254,7 @@ impl RegionProfile {
         let class = if receiver == WORLD {
             WORLD_OWNER
         } else if receiver.tag == 0x29 {
-            f.objects
-                .borrow()
-                .get(receiver.data as usize)
-                .map_or(SHARED, |o| o.class_id)
+            f.heap().allocated_class(receiver.data).unwrap_or(SHARED)
         } else if receiver.tag == 0 {
             GLOBAL
         } else {
@@ -274,11 +271,7 @@ impl RegionProfile {
 
     pub(crate) fn object(&self, f: &Frame, v: Val, write: bool, op: &'static str) {
         if self.enabled.get() && v.tag == 0x29 {
-            let class = f
-                .objects
-                .borrow()
-                .get(v.data as usize)
-                .map_or(SHARED, |o| o.class_id);
+            let class = f.heap().allocated_class(v.data).unwrap_or(SHARED);
             self.charge(
                 Owner {
                     class,
@@ -330,10 +323,7 @@ impl RegionProfile {
             return false;
         }
         let subsystem = if kind == Kind::Fire {
-            f.objects
-                .borrow()
-                .get(f.src.data as usize)
-                .map(|o| o.class_id)
+            f.heap().allocated_class(f.src.data)
         } else {
             parent.and_then(|p| p.subsystem)
         };

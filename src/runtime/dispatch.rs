@@ -4,11 +4,6 @@ use super::state::*;
 use std::cell::Cell;
 use std::collections::HashMap;
 
-/// Some opcode paths distinguish an allocated tombstone from an out-of-range id.
-pub(super) fn slot_class(heap: heap::Heap<'_>, id: u32) -> Option<u32> {
-    heap.class_of(id).or_else(|| (id < heap.arena_len()).then_some(DELETED_CLASS))
-}
-
 fn index_class_methods(procs: &HashMap<String, usize>) -> HashMap<&str, HashMap<&str, usize>> {
     let mut index: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
     for (path, &proc) in procs {
@@ -99,7 +94,7 @@ impl<'a> Vm<'a> {
     /// the type itself for a type value.
     pub(crate) fn dispatch_classes(&self, v: Val) -> Option<usize> {
         if v.tag == 0x29 {
-            slot_class(self.heap(), v.data).map(|class| class as usize)
+            self.heap().allocated_class(v.data).map(|class| class as usize)
         } else if matches!(v.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
             Some(v.data as usize)
         } else {

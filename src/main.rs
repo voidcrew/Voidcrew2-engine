@@ -210,17 +210,6 @@ fn construct_mapped_atoms(vm: &Vm<'_>, instances: &[(u32, u32, u32)], areas: &[(
     }
 }
 
-impl Lists<'_> {
-    /// Publish the loader's positional data before reference counting begins.
-    /// Each list starts with an empty association table and no side-table flags.
-    fn install_boot_positions(&self, positions: Vec<Vec<Val>>) {
-        let mut associations = Vec::with_capacity(positions.capacity());
-        associations.resize_with(positions.len(), Assoc::default);
-        self.items.replace(positions);
-        self.assoc.replace(associations);
-    }
-}
-
 /// DMB records name one another before a VM exists. Assign ids in file order,
 /// then install the records once, before either execution mode runs DM.
 #[derive(Default)]
@@ -3772,7 +3761,7 @@ fn run() {
             + std::time::Duration::from_secs_f64((f64::from(tick_lag) / 10.0).max(0.001))),
         log: Cell::new(CONSOLE_LOG),
         dynamic_fields: RefCell::new(HashMap::new()),
-        fields: world_fields,
+        initial_fields: world_fields,
         time_id: id_of("time"),
         timeofday_id: id_of("timeofday"),
         realtime_id: id_of("realtime"),

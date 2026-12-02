@@ -1,5 +1,5 @@
 use super::state::{Frame, Val, Vm};
-use super::{Lists, refcount::{RefCounts, counted}};
+use super::refcount::counted;
 
 // Indexes into `RegexStore::fields`.
 const NAME: usize = 0;
@@ -12,26 +12,6 @@ const FLAGS: usize = 6;
 use fancy_regex::{Regex, RegexBuilder};
 use std::cell::RefCell;
 use std::collections::HashMap;
-
-impl Lists<'_> {
-    /// The regex group list refreshes its positional captures in place. DM may
-    /// have attached keys to it between matches, and their values survive.
-    fn set_captures(&self, counts: &RefCell<RefCounts>, id: u32, captures: Vec<Val>) {
-        self.dirty(id);
-        let mut slots = self.items.borrow_mut();
-        if let Some(old) = slots.get(id as usize) {
-            for &value in old {
-                counted::track_remove(counts, value);
-            }
-        }
-        for &value in &captures {
-            counted::track_add(counts, value);
-        }
-        if let Some(slot) = slots.get_mut(id as usize) {
-            *slot = captures;
-        }
-    }
-}
 
 pub(crate) struct RegexStore {
     states: RefCell<HashMap<u32, RegexState>>,
@@ -230,7 +210,7 @@ impl Vm<'_> {
                 .and_then(|id| f.heap().get(subject.data, id))
                 .unwrap_or(Val::null());
             if existing.tag == 0x28 {
-                f.lists().set_captures(&f.world.ref_counts, existing.data, entries);
+                f.lists().set_captures(existing.data, entries);
                 existing
             } else {
                 Val { tag: 0x28, data: f.push_list(entries) }

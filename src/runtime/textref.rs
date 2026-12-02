@@ -47,12 +47,6 @@ pub(crate) fn parse_text_ref(text: &str) -> Option<(u8, u32, &str)> {
     Some(((value >> 24) as u8, value & 0x00ff_ffff, &hex[digits + 1..]))
 }
 
-/// Some callers distinguish a tombstone (including a lent icon id) from an
-/// id outside the arena. Ordinary object access uses class_of or exists.
-pub(super) fn allocated_class(heap: super::heap::Heap<'_>, id: u32) -> Option<u32> {
-    heap.class_of(id).or_else(|| (id < heap.arena_len()).then_some(DELETED_CLASS))
-}
-
 impl Vm<'_> {
     /// The engine type id of an object instance: turf 0x01, obj 0x02, mob 0x03,
     /// area 0x04, client 0x05, image family 0x0d, anything else a /datum (0x21).

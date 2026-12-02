@@ -1,35 +1,7 @@
 //! Suspended call chains and task scheduling.
 
 use super::state::*;
-use super::textref::allocated_class;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-
-struct ListMemory {
-    slots: usize,
-    dead: usize,
-    items: usize,
-    bytes: usize,
-    assoc_slots: usize,
-    assoc_entries: usize,
-    assoc_header_bytes: usize,
-}
-
-impl super::Lists<'_> {
-    fn memory_sample(&self) -> ListMemory {
-        let slots = self.items.borrow();
-        let assoc = self.assoc.borrow();
-        ListMemory {
-            slots: slots.len(),
-            dead: (0..slots.len()).filter(|&id| self.is_dead(id as u32)).count(),
-            items: slots.iter().map(Vec::len).sum(),
-            bytes: crate::engine::memory::vec_bytes(&slots)
-                + slots.iter().map(crate::engine::memory::vec_bytes).sum::<usize>(),
-            assoc_slots: assoc.len(),
-            assoc_entries: assoc.iter().map(Assoc::len).sum(),
-            assoc_header_bytes: crate::engine::memory::vec_bytes(&assoc),
-        }
-    }
-}
 
 fn memory_sample_due(
     last: &std::cell::Cell<Option<(u64, std::time::Instant)>>,
@@ -343,7 +315,7 @@ impl Vm<'_> {
         }
         let initialized = self.strings.iter().position(|s| s == "initialized").map(|id| id as u32);
         for (&id, calls) in &audit.subsystem_init {
-            if let Some(class) = allocated_class(self.heap(), id) {
+            if let Some(class) = self.heap().allocated_class(id) {
                 let status = initialized.and_then(|field| self.heap().own(id, field)).is_some_and(|v| v.truthy());
                 let calls: Vec<_> = calls.iter().map(|(path, count)| serde_json::json!({
                     "proc":path, "entered":count.entered, "returned":count.returned, "failed":count.failed,
@@ -462,7 +434,7 @@ impl<'a> Vm<'a> {
             // (DM reference, sleep; dd.exe, tests/probes_diff/lifecycle2 T2).
             let src = frames[k].f.src;
             if src.tag == 0x29
-                && src.data < self.heap().arena_len() && !self.heap().exists(src.data)
+                && self.heap().allocated_class(src.data) == Some(DELETED_CLASS)
             {
                 value = Some(Val::null());
                 k += 1;
@@ -678,12 +650,11 @@ impl<'a> Vm<'a> {
         let (cache_entries, cache_bytes, cache_limit, weak_entries) = cache.memory_stats();
         let (rss, private, _) = super::progress::process_memory();
         let stores = crate::engine::memory::stores(self, server);
-        let object_capacity = stores["objects"]["capacity"].as_u64().expect("census object capacity");
         eprintln!("[mem-detail] {}", serde_json::json!({
             "request": request, "stores": stores,
             "label": label, "tick": self.now.get(), "rss_bytes": rss, "private_bytes": private,
             "object_slots": objects, "live_objects": objects - dead_objects, "dead_objects": dead_objects,
-            "object_table_bytes": object_capacity * size_of::<ObjSlot>() as u64,
+            "object_table_bytes": heap.arena_capacity() * size_of::<ObjSlot>(),
             "list_slots": lists, "dead_lists": list_memory.dead, "list_storage_bytes": list_memory.bytes,
             "assoc_entries": list_memory.assoc_entries,
             "assoc_header_bytes": list_memory.assoc_header_bytes,

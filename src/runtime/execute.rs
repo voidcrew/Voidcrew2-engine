@@ -1,6 +1,5 @@
 //! Bytecode instruction execution.
 
-use super::dispatch::slot_class;
 use super::icons::PIXELS;
 use super::refcount::counted;
 use super::state::*;
@@ -82,6 +81,32 @@ pub(crate) struct PixelBox {
     pub(crate) y0: i32,
     pub(crate) x1: i32,
     pub(crate) y1: i32,
+}
+
+/// A verb attaches to the first interned verbs field, even on a retained deleted id.
+fn verb_list(heap: heap::Heap<'_>, object: u32, field: u32, create: impl FnOnce() -> u32) -> u32 {
+    if let Some(Val { tag: 0x28, data }) = heap.allocated_get(object, field) {
+        return data;
+    }
+    let id = create();
+    heap.allocated_set(object, field, Val { tag: 0x28, data: id });
+    id
+}
+
+#[cfg(test)]
+#[test]
+fn verb_installation_reuses_only_the_first_interned_verbs_id() {
+    heap::with_test_heap(|heap, counts| {
+        let receiver = heap.alloc(0, &[]);
+        heap.tombstone(receiver);
+        let alias = Val { tag: 0x28, data: 11 };
+        heap.allocated_set(receiver, 24, alias);
+        assert_eq!(verb_list(heap, receiver, 23, || 12), 12);
+        assert_eq!(heap.allocated_own(receiver, 24), Some(alias));
+        assert_eq!(heap.allocated_own(receiver, 23), Some(Val { tag: 0x28, data: 12 }));
+        assert_eq!(verb_list(heap, receiver, 23, || panic!("list already installed")), 12);
+        assert_eq!(counts.borrow().list(12), 0);
+    });
 }
 
 impl PixelBox {
@@ -787,7 +812,7 @@ impl<'a> Vm<'a> {
             return true;
         };
         let id = id as u32;
-        if self.world.fields.contains_key(&id) || self.world.dynamic_fields.borrow().contains_key(&id) {
+        if self.world.initial_fields.contains_key(&id) || self.world.dynamic_fields.borrow().contains_key(&id) {
             self.truthy(&self.world.get(id))
         } else {
             true
@@ -985,27 +1010,7 @@ impl<'a> Vm<'a> {
                             && loc.tag == 0x29
                         {
                             let heap = f.heap();
-                            // A stale receiver can still carry a detached verbs list. The
-                            // live heap view intentionally hides fields on deleted slots.
-                            let deleted = slot_class(heap, loc.data) == Some(DELETED_CLASS);
-                            let current = if deleted {
-                                self.field_by_name(loc, "verbs")
-                            } else {
-                                heap.get(loc.data, vid)
-                            };
-                            let list = match current {
-                                Some(Val { tag: 0x28, data: id }) => id,
-                                _ => {
-                                    let id = f.push_list(Vec::new());
-                                    let value = Val { tag: 0x28, data: id };
-                                    if deleted {
-                                        self.set_field_by_name(loc, "verbs", value);
-                                    } else {
-                                        heap.set(loc.data, vid, value);
-                                    }
-                                    id
-                                }
-                            };
+                            let list = verb_list(heap, loc.data, vid, || f.push_list(Vec::new()));
                             let lists = f.lists();
                             let n = lists.len(list);
                             lists.index_set(list, Val::num((n + 1) as f32), verb);
@@ -1755,7 +1760,7 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let arglist = (argc == u16::MAX as usize).then(|| stack.pop().unwrap_or_else(Val::null));
                     let argv = if let Some(list) = arglist {
-                        self.positional_items(list, Some(f))
+                        self.positional_items(list)
                     } else {
                         let mut args: Vec<_> = (0..argc).map(|_| stack.pop().unwrap_or_else(Val::null)).collect();
                         args.reverse();
@@ -1869,7 +1874,7 @@ impl<'a> Vm<'a> {
                     } else {
                         // No DM parent: `..()` runs BYOND's built-in proc of the same name.
                         let argv = match arglist {
-                            Some(list) => self.positional_items(list, Some(f)),
+                            Some(list) => self.positional_items(list),
                             None => argv,
                         };
                         if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
@@ -1979,7 +1984,7 @@ impl<'a> Vm<'a> {
                     let list_op = op == 0x3f && (a.tag == 0x28 || b.tag == 0x28);
                     let r = if list_op {
                         let a_items = if a.tag == 0x28 {
-                            self.positional_items(a, Some(f))
+                            self.positional_items(a)
                         } else {
                             vec![a]
                         };
@@ -1987,7 +1992,7 @@ impl<'a> Vm<'a> {
                             let mut out = a_items;
                             if b.tag == 0x28 {
                                 out.extend(
-                                    self.positional_items(b, Some(f)),
+                                    self.positional_items(b),
                                 );
                             } else {
                                 out.push(b);
@@ -1995,7 +2000,7 @@ impl<'a> Vm<'a> {
                             out
                         } else {
                             let rm = if b.tag == 0x28 {
-                                self.positional_items(b, Some(f))
+                                self.positional_items(b)
                             } else {
                                 vec![b]
                             };
@@ -3036,7 +3041,7 @@ impl<'a> Vm<'a> {
                             if pp.ends_with("/datum/controller/master/Initialize") {
                                 self.tag3e_seen.set(self.tag3e_seen.get() + 1);
                                 let n = if v.tag == 0x28 {
-                                    self.positional_items(v, Some(f)).len() + f.lists().values_of(v.data).len()
+                                    self.positional_items(v).len() + f.lists().values_of(v.data).len()
                                 } else { 0 };
                                 eprintln!("[len] pc={} tag=0x{:x} listlen={} raw3e={}", pc - 1, v.tag, n, v.data);
                             }
@@ -3591,7 +3596,7 @@ impl<'a> Vm<'a> {
                 }
                 0x9e => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let deleted = v.tag == 0x29 && slot_class(f.heap(), v.data) == Some(DELETED_CLASS);
+                    let deleted = v.tag == 0x29 && f.heap().allocated_class(v.data) == Some(DELETED_CLASS);
                     stack.push(Val::num(f32::from(v.tag == 0 || deleted)));
                 }
                 0x9f => {
@@ -3925,7 +3930,7 @@ impl<'a> Vm<'a> {
                             self.call_frame(pid, self.bind_arglist(pid, list, f)?, depth + 1, receiver, f)?
                         }
                         0x06 => {
-                            let args = self.positional_items(list, Some(f));
+                            let args = self.positional_items(list);
                             self.invoke(Var::DynamicProc(proc.data), args, f, depth, Some(list), Some(receiver))?
                         }
                         _ => return Err("invalid procedure in call()".into()),
@@ -4243,7 +4248,7 @@ impl<'a> Vm<'a> {
                         && receiver.tag == 0x29 && object_tag(f, receiver.data) == 0x0b
                     {
                         let turfs = if b.tag == 0x28 {
-                            self.positional_items(b, Some(f))
+                            self.positional_items(b)
                         } else { vec![b] };
                         for turf in turfs {
                             if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0a {
@@ -4769,7 +4774,7 @@ impl<'a> Vm<'a> {
                     let a = stack.pop().unwrap_or(Val::null());
                     let target = self.type_class_id(b).or_else(|| {
                         if b.tag == 0x29 {
-                            slot_class(f.heap(), b.data).map(|class| class as usize)
+                            f.heap().allocated_class(b.data).map(|class| class as usize)
                         } else {
                             None
                         }
@@ -5485,7 +5490,7 @@ impl<'a> Vm<'a> {
                     || w == "/datum"
             });
         }
-        let Some(mut class) = slot_class(f.heap(), value.data) else { return false };
+        let Some(mut class) = f.heap().allocated_class(value.data) else { return false };
         // Tag 0x3B with data 0 is the built-in `/client` type path. It carries no
         // class id, unlike 0x08..=0x0B/0x20/0x3F type paths.
         if expected.tag == 0x3b && expected.data == 0 {
@@ -5527,20 +5532,8 @@ impl<'a> Vm<'a> {
 
     /// The positional storage used by these opcodes excludes virtual contents and alist keys.
     /// An alist can still have positional entries written through the native list API.
-    fn positional_items(&self, list: Val, frame: Option<&Frame>) -> Vec<Val> {
-        if list.tag != 0x28 {
-            return Vec::new();
-        }
-        let mut lists = self.lists();
-        if lists.is_alist(list.data) {
-            return match frame {
-                Some(f) => f.list_items(list.data),
-                None => self.standalone_frame(Val::null(), 0).list_items(list.data),
-            };
-        }
-        // The original vector read did not record a region-profiler access.
-        lists.region_profile = None;
-        lists.items(list.data)
+    fn positional_items(&self, list: Val) -> Vec<Val> {
+        if list.tag == 0x28 { self.lists().positional_items(list.data) } else { Vec::new() }
     }
 
     /// Resolve a DM output target to VM object ids of `/client` instances.
@@ -5559,7 +5552,7 @@ impl<'a> Vm<'a> {
             match v.tag {
                 0x0e => broadcast = true, // world
                 0x28 => {
-                    todo.extend(self.positional_items(v, None));
+                    todo.extend(self.positional_items(v));
                 }
                 0x29 => {
                     let Some(class) = self.heap().class_of(v.data) else { continue };
@@ -6079,7 +6072,7 @@ impl<'a> Vm<'a> {
     /// /image values in dd.exe). None for any other Type.
     pub(crate) fn istype_instance_or_appearance(&self, f: &Frame, v: Val, ty: Val) -> Option<bool> {
         let class = match ty.tag {
-            0x29 => slot_class(f.heap(), ty.data),
+            0x29 => f.heap().allocated_class(ty.data),
             super::appearance::APPEARANCE => self.world.dir_set.image_class(),
             _ => return None,
         };
@@ -6545,7 +6538,7 @@ impl<'a> Vm<'a> {
         let saved = field.is_some_and(|id| {
             let receiver = f.cache.get();
             if receiver.tag != 0x29 { return false; }
-            let Some(class) = slot_class(f.heap(), receiver.data) else { return false };
+            let Some(class) = f.heap().allocated_class(receiver.data) else { return false };
             let class = class as usize;
             if f.class_var_order.get(class).is_some_and(|vars| vars.contains(&id)) {
                 return self.class_saved_vars.get(class).is_some_and(|vars| vars.contains(&id));
@@ -6824,7 +6817,7 @@ impl<'a> Vm<'a> {
             let receiver = f.cache.get();
             if receiver.tag == 0x29 && !self.builtin_types.borrow().contains_key(&receiver.data) {
                 let heap = f.heap();
-                if let Some(class) = slot_class(heap, receiver.data)
+                if let Some(class) = heap.allocated_class(receiver.data)
                     && heap.own(receiver.data, id).is_none()
                     && !vars_known(f, class as usize, id)
                     && !(self.is_image_family(class) && self.is_image_visual_var(id))
@@ -6923,7 +6916,7 @@ impl<'a> Vm<'a> {
     fn initial_type_var(&self, f: &Frame, parent: bool) -> Val {
         let subject = f.cache.get();
         let class = if subject.tag == 0x29 {
-            slot_class(f.heap(), subject.data).map(|class| class as usize)
+            f.heap().allocated_class(subject.data).map(|class| class as usize)
         } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
             Some(subject.data as usize)
         } else {

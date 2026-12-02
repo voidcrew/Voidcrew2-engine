@@ -440,7 +440,7 @@ impl Vm<'_> {
         if v.tag != 0x29 {
             return None;
         }
-        let class = self.objects.borrow().get(v.data as usize).map(|o| o.class_id)?;
+        let class = self.heap().allocated_class(v.data)?;
         if let Some(&kind) = self.database_store.kinds.borrow().get(&class) {
             return kind;
         }

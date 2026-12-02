@@ -26,7 +26,6 @@
 use std::collections::{HashMap, HashSet};
 
 use super::state::*;
-use super::Lists;
 use super::refcount::counted;
 
 #[derive(Copy, Clone)]
@@ -99,42 +98,6 @@ enum VisKind {
     Turf,
     Movable,
     Image,
-}
-
-impl Lists<'_> {
-    /// The inverse vis_locs relation is sorted and holds no counted references.
-    fn insert_vis_holder(&self, list: u32, holder: Val) {
-        let key = self.key(holder);
-        self.dirty(list);
-        let mut slots = self.items.borrow_mut();
-        let Some(items) = slots.get_mut(list as usize) else { return };
-        if !items.contains(&holder) {
-            let at = items.partition_point(|v| self.key(*v) < key);
-            items.insert(at, holder);
-        }
-    }
-
-    fn insert_vis_item(&self, list: u32, item: Val, at: Option<usize>) -> bool {
-        self.dirty(list);
-        let mut slots = self.items.borrow_mut();
-        let Some(items) = slots.get_mut(list as usize) else { return false };
-        items.insert(at.unwrap_or(items.len()).min(items.len()), item);
-        true
-    }
-
-    /// Remove only positional occurrences. The caller counts forward links only.
-    fn remove_vis_item(&self, list: u32, item: Val) -> usize {
-        self.dirty(list);
-        let mut slots = self.items.borrow_mut();
-        let Some(items) = slots.get_mut(list as usize) else { return 0 };
-        let before = items.len();
-        items.retain(|&v| v != item);
-        before - items.len()
-    }
-
-    fn has_positional_items(&self, list: u32) -> bool {
-        self.items.borrow().get(list as usize).is_some_and(|items| !items.is_empty())
-    }
 }
 
 impl Vm<'_> {

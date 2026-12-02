@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::state::*;
+use super::refcount::counted;
 
 /// A value's position in BYOND's tree order. Two keys are the same key exactly when
 /// their `AKey`s are equal (numbers by value with `-0 == 0`, every null alike).
@@ -298,7 +299,175 @@ fn disappeared_keys(old: &[Val], new: &[Val]) -> Vec<Val> {
     }
 }
 
+pub(super) struct ListMemory {
+    pub(super) slots: usize,
+    pub(super) dead: usize,
+    pub(super) items: usize,
+    pub(super) bytes: usize,
+    pub(super) assoc_slots: usize,
+    pub(super) assoc_entries: usize,
+    pub(super) assoc_header_bytes: usize,
+}
+
 impl Lists<'_> {
+    /// Includes slots invalidated by del(list). Native TestRef and list2params
+    /// check the allocated range before applying their own rules.
+    pub(super) fn has_slot(&self, id: u32) -> bool {
+        (id as usize) < self.items.borrow().len()
+    }
+
+    /// The physical sequence. An alist's iteration keys live in its association table.
+    pub(super) fn positional_items(&self, id: u32) -> Vec<Val> {
+        self.with_positions(id, <[Val]>::to_vec)
+    }
+
+    pub(super) fn last_position(&self, id: u32, value: Val) -> Option<usize> {
+        self.items.borrow().get(id as usize)?.iter().rposition(|v| val_eq(v, &value))
+    }
+
+    pub(super) fn has_associations(&self, id: u32) -> bool {
+        self.assoc.borrow().get(id as usize).is_some_and(|a| !a.is_empty())
+    }
+
+    /// Insert positional items while retaining every existing key and its value.
+    pub(super) fn insert_items(&self, id: u32, mut at: usize, items: &[Val]) -> usize {
+        if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
+            at = at.min(list.len());
+            list.splice(at..at, items.iter().copied());
+        }
+        for &value in items {
+            counted::track_add(self.counts, value);
+        }
+        at + items.len()
+    }
+
+    pub(super) fn swap_items(&self, id: u32, a: usize, b: usize) -> Result<(), String> {
+        self.dirty(id);
+        let mut slots = self.items.borrow_mut();
+        let list = &mut slots[id as usize];
+        if a < 1 || b < 1 || a > list.len() || b > list.len() {
+            return Err("list index out of bounds".into());
+        }
+        list.swap(a - 1, b - 1);
+        Ok(())
+    }
+
+    pub(super) fn remove_all(&self, id: u32, items: &[Val], matches: impl Fn(&Val) -> bool) -> usize {
+        let (kept, removed): (Vec<Val>, Vec<Val>) = items.iter().partition(|v| !matches(v));
+        self.dirty(id);
+        if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
+            *list = kept;
+        }
+        for &value in &removed {
+            counted::track_remove(self.counts, value);
+        }
+        self.forget(id, &removed);
+        removed.len()
+    }
+
+    /// Built-in client lists start with positional items and an empty association
+    /// table. Even empty client lists start outside the assoc-only fast path.
+    pub(super) fn create_client_list(&self, items: Vec<Val>) -> u32 {
+        let id = {
+            let mut slots = self.items.borrow_mut();
+            let id = slots.len() as u32;
+            for &item in &items {
+                counted::track_add(self.counts, item);
+            }
+            slots.push(items);
+            self.assoc.borrow_mut().resize(slots.len(), Assoc::default());
+            id
+        };
+        counted::candidate(self.counts, Val { tag: 0x28, data: id });
+        id
+    }
+
+    /// The inverse vis_locs relation is sorted and holds no counted references.
+    pub(super) fn insert_vis_holder(&self, list: u32, holder: Val) {
+        let key = self.key(holder);
+        self.dirty(list);
+        let mut slots = self.items.borrow_mut();
+        let Some(items) = slots.get_mut(list as usize) else { return };
+        if !items.contains(&holder) {
+            let at = items.partition_point(|v| self.key(*v) < key);
+            items.insert(at, holder);
+        }
+    }
+
+    pub(super) fn insert_vis_item(&self, list: u32, item: Val, at: Option<usize>) -> bool {
+        self.dirty(list);
+        let mut slots = self.items.borrow_mut();
+        let Some(items) = slots.get_mut(list as usize) else { return false };
+        items.insert(at.unwrap_or(items.len()).min(items.len()), item);
+        true
+    }
+
+    /// Remove only positional occurrences. The caller counts forward links only.
+    pub(super) fn remove_vis_item(&self, list: u32, item: Val) -> usize {
+        self.dirty(list);
+        let mut slots = self.items.borrow_mut();
+        let Some(items) = slots.get_mut(list as usize) else { return 0 };
+        let before = items.len();
+        items.retain(|&v| v != item);
+        before - items.len()
+    }
+
+    pub(super) fn has_positional_items(&self, list: u32) -> bool {
+        self.items.borrow().get(list as usize).is_some_and(|items| !items.is_empty())
+    }
+
+    pub(super) fn stat_uses_keys(&self, id: u32) -> bool {
+        self.is_alist(id) || self.has_associations(id)
+    }
+
+    /// The regex group list refreshes its positional captures in place. DM may
+    /// have attached keys to it between matches, and their values survive.
+    pub(super) fn set_captures(&self, id: u32, captures: Vec<Val>) {
+        self.dirty(id);
+        let mut slots = self.items.borrow_mut();
+        if let Some(old) = slots.get(id as usize) {
+            for &value in old {
+                counted::track_remove(self.counts, value);
+            }
+        }
+        for &value in &captures {
+            counted::track_add(self.counts, value);
+        }
+        if let Some(slot) = slots.get_mut(id as usize) {
+            *slot = captures;
+        }
+    }
+
+    pub(super) fn memory_sample(&self) -> ListMemory {
+        let slots = self.items.borrow();
+        let assoc = self.assoc.borrow();
+        ListMemory {
+            slots: slots.len(),
+            dead: (0..slots.len()).filter(|&id| self.is_dead(id as u32)).count(),
+            items: slots.iter().map(Vec::len).sum(),
+            bytes: crate::engine::memory::vec_bytes(&slots)
+                + slots.iter().map(crate::engine::memory::vec_bytes).sum::<usize>(),
+            assoc_slots: assoc.len(),
+            assoc_entries: assoc.iter().map(Assoc::len).sum(),
+            assoc_header_bytes: crate::engine::memory::vec_bytes(&assoc),
+        }
+    }
+
+    /// Inspect the physical positions used by the wire encoding, including for an alist.
+    /// This read never materializes tree keys or records a DM list-profile event.
+    pub(crate) fn with_positions<R>(&self, id: u32, read: impl FnOnce(&[Val]) -> R) -> R {
+        read(self.items.borrow().get(id as usize).map(Vec::as_slice).unwrap_or_default())
+    }
+
+    /// Publish the loader's positional data before reference counting begins.
+    /// Each list starts with an empty association table and no side-table flags.
+    pub(crate) fn install_boot_positions(&self, positions: Vec<Vec<Val>>) {
+        let mut associations = Vec::with_capacity(positions.capacity());
+        associations.resize_with(positions.len(), Assoc::default);
+        self.items.replace(positions);
+        self.assoc.replace(associations);
+    }
+
     pub(crate) fn key(&self, v: Val) -> AKey {
         match v.tag {
             0x00 => AKey { rank: 0, ord: 0 },
@@ -313,6 +482,23 @@ impl Lists<'_> {
             0x28 => AKey { rank: 0x0F, ord: v.data },
             tag => AKey { rank: tag, ord: v.data },
         }
+    }
+
+    pub(super) fn can_mutate_storage(&self) -> bool {
+        self.items.try_borrow_mut().is_ok() && self.assoc.try_borrow_mut().is_ok()
+            && self.assoc_only.try_borrow_mut().is_ok() && self.dead.try_borrow_mut().is_ok()
+    }
+
+    /// An argument written through a frame grows its positional vector without touching associations.
+    pub(super) fn set_argument(&self, id: u32, index: usize, value: Val) {
+        self.dirty(id);
+        let mut slots = self.items.borrow_mut();
+        let args = &mut slots[id as usize];
+        counted::track_replace(self.counts, args.get(index).copied(), Some(value));
+        if index >= args.len() {
+            args.resize(index + 1, Val::null());
+        }
+        args[index] = value;
     }
 
     pub(crate) fn is_alist(&self, id: u32) -> bool {
@@ -381,7 +567,7 @@ impl Lists<'_> {
         let id = {
             let mut lists = self.items.borrow_mut();
             for &item in &items {
-                super::refcount::track_add(item);
+                counted::track_add(self.counts, item);
             }
             lists.push(items);
             (lists.len() - 1) as u32
@@ -397,14 +583,14 @@ impl Lists<'_> {
         // A freshly created list has zero references until a slot stores it.
         // Queue it so an unreferenced temporary is reclaimed at the next safe
         // point instead of retaining its items forever.
-        super::refcount::candidate(Val { tag: 0x28, data: id });
+        counted::candidate(self.counts, Val { tag: 0x28, data: id });
         id
     }
 
     /// A list owned by an engine store rather than a DM slot.
     pub(crate) fn create_pinned(&self, items: Vec<Val>, alist: bool) -> u32 {
         let id = self.create(items, alist);
-        super::refcount::pin_list(id);
+        self.counts.borrow_mut().pin_list(id);
         id
     }
 
@@ -449,17 +635,17 @@ impl Lists<'_> {
             if let Some(items) = lists.get_mut(id as usize) {
                 if pure && items.len() == assoc_len {
                     items.push(key);
-                    super::refcount::track_add(key);
+                    counted::track_add(self.counts, key);
                 } else if !items.iter().any(|item| val_eq(item, &key)) {
                     items.push(key);
-                    super::refcount::track_add(key);
+                    counted::track_add(self.counts, key);
                 }
             }
         }
         if !assoc_has_key {
-            super::refcount::track_add(key);
+            counted::track_add(self.counts, key);
         }
-        super::refcount::track_replace(old_value, Some(value));
+        counted::track_replace(self.counts, old_value, Some(value));
         self.assoc.borrow_mut()[id as usize].set(akey, key, value);
     }
 
@@ -518,8 +704,8 @@ impl Lists<'_> {
         if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
             for (key, key_value) in keys {
                 if let Some(value) = assoc.get(key) {
-                    super::refcount::track_remove(key_value);
-                    super::refcount::track_remove(value);
+                    counted::track_remove(self.counts, key_value);
+                    counted::track_remove(self.counts, value);
                 }
                 assoc.remove(key);
             }
@@ -534,8 +720,8 @@ impl Lists<'_> {
         let Some(assoc) = assoc.get_mut(id as usize) else { return false };
         let removed = assoc.remove(akey);
         if let Some(value) = removed {
-            super::refcount::track_remove(key);
-            super::refcount::track_remove(value);
+            counted::track_remove(self.counts, key);
+            counted::track_remove(self.counts, value);
             true
         } else {
             false
@@ -551,9 +737,9 @@ impl Lists<'_> {
         let akey = self.key(key);
         let old_value = self.assoc.borrow().get(id as usize).and_then(|a| a.get(akey));
         if old_value.is_none() {
-            super::refcount::track_add(key);
+            counted::track_add(self.counts, key);
         }
-        super::refcount::track_replace(old_value, Some(value));
+        counted::track_replace(self.counts, old_value, Some(value));
         self.assoc.borrow_mut()[id as usize].set(akey, key, value);
     }
 
@@ -581,10 +767,10 @@ impl Lists<'_> {
             let lists = self.items.borrow();
             let old = lists.get(id as usize).map(Vec::as_slice).unwrap_or(&[]);
             for &item in old {
-                super::refcount::track_remove(item);
+                counted::track_remove(self.counts, item);
             }
             for &item in &items {
-                super::refcount::track_add(item);
+                counted::track_add(self.counts, item);
             }
             lists.get(id as usize).map(|old| disappeared_keys(old, &items)).unwrap_or_default()
         };
@@ -607,8 +793,8 @@ impl Lists<'_> {
             std::mem::replace(&mut items[index], value)
         };
         if !val_eq(&old, &value) {
-            super::refcount::track_remove(old);
-            super::refcount::track_add(value);
+            counted::track_remove(self.counts, old);
+            counted::track_add(self.counts, value);
             self.forget(id, &[old]);
         }
     }
@@ -621,7 +807,7 @@ impl Lists<'_> {
             if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
                 let range = range.start.min(items.len())..range.end.min(items.len());
                 for &item in &items[range.clone()] {
-                    super::refcount::track_remove(item);
+                    counted::track_remove(self.counts, item);
                 }
                 items.drain(range);
             }
@@ -632,7 +818,7 @@ impl Lists<'_> {
             let Some(items) = lists.get_mut(id as usize) else { return };
             let range = range.start.min(items.len())..range.end.min(items.len());
             for &item in &items[range.clone()] {
-                super::refcount::track_remove(item);
+                counted::track_remove(self.counts, item);
             }
             items.drain(range).collect()
         };
@@ -671,7 +857,7 @@ impl Lists<'_> {
             });
         }
         for &value in &removed {
-            super::refcount::track_remove(value);
+            counted::track_remove(self.counts, value);
         }
         self.forget(id, &removed);
     }
@@ -682,14 +868,14 @@ impl Lists<'_> {
         self.dirty(id);
         if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
             for &item in items.iter() {
-                super::refcount::track_remove(item);
+                counted::track_remove(self.counts, item);
             }
             items.clear();
         }
         if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
             for (key, value) in assoc.iter() {
-                super::refcount::track_remove(key);
-                super::refcount::track_remove(value);
+                counted::track_remove(self.counts, key);
+                counted::track_remove(self.counts, value);
             }
             *assoc = Assoc::default();
         }
@@ -718,7 +904,7 @@ impl Lists<'_> {
         self.dirty(id);
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
             for &item in items {
-                super::refcount::track_add(item);
+                counted::track_add(self.counts, item);
             }
             list.extend_from_slice(items);
         }
@@ -732,9 +918,9 @@ impl Lists<'_> {
                 let akey = self.key(key);
                 let old = assoc[id as usize].get(akey);
                 if old.is_none() {
-                    super::refcount::track_add(key);
+                    counted::track_add(self.counts, key);
                 }
-                super::refcount::track_replace(old, Some(value));
+                counted::track_replace(self.counts, old, Some(value));
                 assoc[id as usize].set(akey, key, value);
             }
         }
@@ -778,8 +964,8 @@ impl Lists<'_> {
         if alist {
             let tree = self.assoc.borrow().get(id as usize).cloned().unwrap_or_default();
             for (key, value) in tree.iter() {
-                super::refcount::track_add(key);
-                super::refcount::track_add(value);
+                counted::track_add(self.counts, key);
+                counted::track_add(self.counts, value);
             }
             self.assoc.borrow_mut()[nid as usize] = tree;
         } else {
@@ -791,13 +977,13 @@ impl Lists<'_> {
     pub(crate) fn track_all(&self) {
         for items in self.items.borrow().iter() {
             for &item in items {
-                super::refcount::track_add(item);
+                counted::track_add(self.counts, item);
             }
         }
         for assoc in self.assoc.borrow().iter() {
             for (key, value) in assoc.iter() {
-                super::refcount::track_add(key);
-                super::refcount::track_add(value);
+                counted::track_add(self.counts, key);
+                counted::track_add(self.counts, value);
             }
         }
     }

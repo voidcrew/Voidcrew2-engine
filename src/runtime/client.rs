@@ -7,8 +7,6 @@
 //! preferences, tgui and persistent-client bookkeeping.
 
 use super::state::*;
-use super::{Lists, refcount::{RefCounts, counted}};
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 #[inline]
@@ -27,25 +25,6 @@ fn cached_tag_value(
     })
 }
 
-impl Lists<'_> {
-    /// Built-in client lists start with positional items and an empty association
-    /// table. Even empty client lists start outside the assoc-only fast path.
-    fn create_client_list(&self, counts: &RefCell<RefCounts>, items: Vec<Val>) -> u32 {
-        let id = {
-            let mut slots = self.items.borrow_mut();
-            let id = slots.len() as u32;
-            for &item in &items {
-                counted::track_add(counts, item);
-            }
-            slots.push(items);
-            self.assoc.borrow_mut().resize(slots.len(), Assoc::default());
-            id
-        };
-        counted::candidate(counts, Val { tag: 0x28, data: id });
-        id
-    }
-}
-
 fn wire_log() -> bool {
     crate::net::trace("net")
 }
@@ -58,7 +37,7 @@ impl<'a> Vm<'a> {
             return None;
         }
         let heap = self.heap();
-        self.string_ids(name).into_iter().find_map(|id| heap.get(object.data, id))
+        self.string_ids(name).into_iter().find_map(|id| heap.allocated_get(object.data, id))
     }
 
     /// The live object whose `tag` var is `tag`, or null. The name is resolved to
@@ -113,7 +92,7 @@ impl<'a> Vm<'a> {
         }
         let heap = self.heap();
         for id in ids {
-            heap.set(object.data, id, value);
+            heap.allocated_set(object.data, id, value);
         }
     }
 
@@ -128,14 +107,14 @@ impl<'a> Vm<'a> {
         {
             let lists = self.lists();
             let items = lists.positional_items(verbs.data);
-            let id = lists.create_client_list(&self.world.ref_counts, items);
+            let id = lists.create_client_list(items);
             self.set_field_by_name(client, "verbs", Val { tag: 0x28, data: id });
         }
         for name in ["verbs", "screen", "images"] {
             if self.field_by_name(client, name).is_some_and(|v| v.tag != 0x00) {
                 continue;
             }
-            let id = self.lists().create_client_list(&self.world.ref_counts, Vec::new());
+            let id = self.lists().create_client_list(Vec::new());
             self.set_field_by_name(client, name, Val { tag: 0x28, data: id });
         }
         // `client.view` starts as `world.view` (DM reference, client.view).
@@ -853,7 +832,7 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        // The engine seeds world.fields["mob"] from the DMB's mobtype index.
+        // The engine seeds world.initial_fields["mob"] from the DMB's mobtype index.
         // These are only defensive fallbacks for DMBs whose world header cannot
         // be read; prefer the known lobby mob over mobtypes[0], which is a
         // savefile-order entry rather than the default login type.

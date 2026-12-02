@@ -44,18 +44,10 @@ fn continuation_bytes(frame: &Cont) -> usize {
 }
 
 pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
-    let objects = vm.objects.borrow();
+    let heap = vm.heap();
+    let objects = heap.memory_sample(vm.class_paths.len());
     let lists = vm.dmlists.borrow();
     let assoc = vm.assoc.borrow();
-    let mut live_fields = 0;
-    let mut dead_fields = 0;
-    for slot in objects.iter() {
-        if slot.class_id == crate::runtime::DELETED_CLASS {
-            dead_fields += field_bytes(&slot.fields);
-        } else {
-            live_fields += field_bytes(&slot.fields);
-        }
-    }
     // A zero stored count alone does not prove reclaimability. Native and transient
     // roots are considered separately by the collector. Never settle queues here.
     let counts = vm.world.ref_counts.borrow();
@@ -75,9 +67,8 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
             zero_gc_entries += 1;
         }
     }
-    let zero_objects = objects.iter().enumerate()
-        .filter(|(id, s)| s.class_id != crate::runtime::DELETED_CLASS && counts.object(*id as u32) == 0)
-        .count();
+    let mut zero_objects = 0;
+    heap.for_each(&mut |id, _| zero_objects += usize::from(counts.object(id) == 0));
     let strings = vm.dyn_strings.borrow();
     let intern = vm.intern.borrow();
     let string_cache = vm.string_cache.borrow();
@@ -89,9 +80,9 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
     json!({
         "zero_stored_counts": {"live_objects": zero_objects, "live_unpinned_lists": zero_lists,
             "list_item_bytes": zero_items, "assoc_heap_bytes": zero_assoc, "gc_shape_lists": zero_gc_entries},
-        "objects": {"slot_bytes": size_of::<crate::runtime::ObjSlot>(), "capacity": objects.capacity(),
-                    "live_field_bytes": live_fields, "dead_field_bytes": dead_fields,
-                    "fields": objects.iter().map(|s| s.fields.len()).sum::<usize>()},
+        "objects": {"slot_bytes": size_of::<crate::runtime::ObjSlot>(), "capacity": heap.arena_capacity(),
+                    "live_field_bytes": objects.live_field_bytes, "dead_field_bytes": objects.dead_field_bytes,
+                    "fields": objects.fields},
         "lists": {"empty": lists.iter().filter(|v| v.is_empty()).count(),
                   "items": lists.iter().map(Vec::len).sum::<usize>(), "header_bytes": vec_bytes(&lists),
                   "assoc_nonempty": assoc.iter().filter(|a| !a.is_empty()).count(),

@@ -2,7 +2,7 @@
 use super::jobs::JobHandle;
 use crate::runtime::byondapi::ApiCall;
 use crate::runtime::{
-    DELETED_CLASS, Frame, LIST_TYPE, Val, Vm, WORLD_CONTENTS, builtin_type_path, vars_value,
+    Frame, LIST_TYPE, Val, Vm, WORLD_CONTENTS, builtin_type_path, vars_value,
 };
 use std::backtrace::Backtrace;
 use std::cell::{Cell, RefCell};
@@ -223,12 +223,7 @@ pub(crate) fn arg_class(cx: &BridgeCx, args: &[Val], i: usize) -> Result<u32, St
 
 pub(crate) fn arg_object(cx: &BridgeCx, args: &[Val], i: usize) -> Result<u32, String> {
     let v = argument(args, i, 0x29, "an object")?;
-    cx.frame
-        .objects
-        .borrow()
-        .get(v.data as usize)
-        .filter(|slot| slot.class_id != DELETED_CLASS)
-        .map(|_| v.data)
+    cx.frame.heap().exists(v.data).then_some(v.data)
         .ok_or_else(|| format!("argument {} must be a live object", i + 1))
 }
 

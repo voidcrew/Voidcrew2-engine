@@ -395,7 +395,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-pub(crate) fn with_legacy_world(f: impl FnOnce(&WorldState)) {
+fn with_legacy_world(f: impl FnOnce(&WorldState)) {
     let Some(exec) = ExecCtx::try_current() else { return }; // Detached DMB construction.
     let world = LEGACY_WORLDS.with(|worlds| {
         worlds.borrow().iter().rev().find(|(ctx, _)| ctx.as_ptr() == std::rc::Rc::as_ptr(&exec))
@@ -482,29 +482,7 @@ pub(crate) mod counted {
     }
 }
 
-// Old signatures used by the remaining file groups, including native callbacks.
-pub(crate) fn track_replace(old: Option<Val>, new: Option<Val>) {
-    if old.is_some_and(counted::tracked) || new.is_some_and(counted::tracked) {
-        with_legacy_world(|world| counted::track_replace(&world.ref_counts, old, new));
-    }
-}
-
-pub(crate) fn track_add(value: Val) {
-    if counted::tracked(value) {
-        with_legacy_world(|world| counted::track_add(&world.ref_counts, value));
-    }
-}
-
-pub(crate) fn track_remove(value: Val) {
-    if counted::tracked(value) {
-        with_legacy_world(|world| counted::track_remove(&world.ref_counts, value));
-    }
-}
-
-pub(crate) fn pin_list(id: u32) {
-    with_legacy_world(|world| world.ref_counts.borrow_mut().pin_list(id));
-}
-
+// The native temporary-reference and regex cursor callbacks have no world parameter.
 pub(crate) fn candidate(value: Val) {
     if counted::tracked(value) {
         with_legacy_world(|world| counted::candidate(&world.ref_counts, value));
@@ -899,7 +877,7 @@ impl<'a> Vm<'a> {
         let mut roots = HashSet::new();
         let mut visit = |v: Val| { if counted::tracked(v) { roots.insert(key(v)); } };
         visit(self.world.log.get());
-        for &v in self.world.fields.values() { visit(v); }
+        for &v in self.world.initial_fields.values() { visit(v); }
         for &v in self.world.dynamic_fields.try_borrow().ok()?.values() { visit(v); }
         for set in self.config_sets.try_borrow().ok()?.values() {
             for &v in set.values() { visit(v); }
@@ -1058,8 +1036,7 @@ impl<'a> Vm<'a> {
         if self.exec.current_frame.get() != f as *const Frame as usize { return; }
         // A nested builtin can retain a guard across DM re-entry. Check that
         // each store this path will edit is writable before scanning it.
-        if self.dmlists.try_borrow_mut().is_err() || self.assoc.try_borrow_mut().is_err()
-            || self.world.assoc_only.try_borrow_mut().is_err() || self.world.dead_lists.try_borrow_mut().is_err()
+        if !self.lists().can_mutate_storage()
             || self.contents.try_borrow().is_err() || self.vars_proxies.try_borrow().is_err()
         { return; }
         let end = self.dmlists.borrow().len() as u32;
@@ -1223,7 +1200,7 @@ impl<'a> Vm<'a> {
         _candidates: Option<&std::collections::HashSet<u64>>,
         mut visit: impl FnMut(Val),
     ) {
-        for &value in self.world.fields.values() {
+        for &value in self.world.initial_fields.values() {
             visit(value);
         }
         for &value in self.world.dynamic_fields.borrow().values() {
@@ -1348,7 +1325,7 @@ impl<'a> Vm<'a> {
                 return Some(format!("global name={name}"));
             }
         }
-        for (&id, &value) in self.world.fields.iter() {
+        for (&id, &value) in self.world.initial_fields.iter() {
             if value.tag == target.tag && value.data == target.data {
                 return Some(format!("world.{}", self.string_of(id)));
             }

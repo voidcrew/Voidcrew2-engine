@@ -2,66 +2,6 @@
 
 use super::icons::PIXELS;
 use super::state::*;
-use super::textref::allocated_class;
-use super::{Lists, refcount::{RefCounts, counted}};
-use std::cell::RefCell;
-
-impl Lists<'_> {
-    /// Includes slots invalidated by del(list). Native TestRef and list2params
-    /// check the allocated range before applying their own rules.
-    pub(super) fn has_slot(&self, id: u32) -> bool {
-        (id as usize) < self.items.borrow().len()
-    }
-
-    /// The physical sequence. An alist's iteration keys live in its association table.
-    pub(super) fn positional_items(&self, id: u32) -> Vec<Val> {
-        self.items.borrow().get(id as usize).cloned().unwrap_or_default()
-    }
-
-    fn last_position(&self, id: u32, value: Val) -> Option<usize> {
-        self.items.borrow().get(id as usize)?.iter().rposition(|v| val_eq(v, &value))
-    }
-
-    fn has_associations(&self, id: u32) -> bool {
-        self.assoc.borrow().get(id as usize).is_some_and(|a| !a.is_empty())
-    }
-
-    /// Insert positional items while retaining every existing key and its value.
-    fn insert_items(&self, counts: &RefCell<RefCounts>, id: u32, mut at: usize, items: &[Val]) -> usize {
-        if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
-            at = at.min(list.len());
-            list.splice(at..at, items.iter().copied());
-        }
-        for &value in items {
-            counted::track_add(counts, value);
-        }
-        at + items.len()
-    }
-
-    fn swap_items(&self, id: u32, a: usize, b: usize) -> Result<(), String> {
-        self.dirty(id);
-        let mut slots = self.items.borrow_mut();
-        let list = &mut slots[id as usize];
-        if a < 1 || b < 1 || a > list.len() || b > list.len() {
-            return Err("list index out of bounds".into());
-        }
-        list.swap(a - 1, b - 1);
-        Ok(())
-    }
-
-    fn remove_all(&self, counts: &RefCell<RefCounts>, id: u32, items: &[Val], matches: impl Fn(&Val) -> bool) -> usize {
-        let (kept, removed): (Vec<Val>, Vec<Val>) = items.iter().partition(|v| !matches(v));
-        self.dirty(id);
-        if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
-            *list = kept;
-        }
-        for &value in &removed {
-            counted::track_remove(counts, value);
-        }
-        self.forget(id, &removed);
-        removed.len()
-    }
-}
 
 /// Text as dd.exe writes it to disk (`text2file`, `file << x`): every `\n` becomes
 /// `\r\n`, other bytes (a lone `\r` too) are kept, and one `\r\n` ends the write.
@@ -268,7 +208,7 @@ impl<'a> Vm<'a> {
         if value.tag != 0x29 {
             return self.render_val(&value);
         }
-        let Some(class) = allocated_class(self.heap(), value.data) else { return String::new() };
+        let Some(class) = self.heap().allocated_class(value.data) else { return String::new() };
         // A built-in datum (`/sound`, `/savefile`, ...) has no DMB class, so its
         // type path comes from the built-in registry. dd.exe prints the path.
         if let Some(builtin) = self.builtin_types.borrow().get(&value.data) {
@@ -1235,7 +1175,7 @@ impl<'a> Vm<'a> {
                     } else if type_tags.contains(&ty.tag) {
                         let target = ty.data as usize;
                         let subj = if v.tag == 0x29 {
-                            allocated_class(f.heap(), v.data).map(|class| class as usize)
+                            f.heap().allocated_class(v.data).map(|class| class as usize)
                         } else if type_tags.contains(&v.tag) {
                             Some(v.data as usize)
                         } else {
@@ -1433,7 +1373,7 @@ impl<'a> Vm<'a> {
                     let removed = items.iter().filter(|key| matches(key) && lists.remove_key(id, **key)).count();
                     return Ok(Val::num(removed as f32));
                 }
-                let removed = lists.remove_all(&f.world.ref_counts, id, &items, matches);
+                let removed = lists.remove_all(id, &items, matches);
                 Ok(Val::num(removed as f32))
             }
             "Find" => {
@@ -1505,7 +1445,7 @@ impl<'a> Vm<'a> {
                 let at = if idx < 1 { items.len() } else { idx as usize - 1 };
                 let inserted = spread(argv.get(1..).unwrap_or(&[]));
                 lists.dirty(id);
-                let n = lists.insert_items(&f.world.ref_counts, id, at, &inserted);
+                let n = lists.insert_items(id, at, &inserted);
                 Ok(Val::num((n + 1) as f32))
             }
             "Swap" => {
@@ -1534,7 +1474,7 @@ impl<'a> Vm<'a> {
                 };
                 let repl = spread(argv.get(2..).unwrap_or(&[]));
                 lists.cut(id, s0..e0);
-                lists.insert_items(&f.world.ref_counts, id, s0, &repl);
+                lists.insert_items(id, s0, &repl);
                 Ok(Val::null())
             }
             _ => Ok(Val::null()),
