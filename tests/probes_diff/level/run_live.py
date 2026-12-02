@@ -11,6 +11,8 @@ from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "tools" / "vc"))
+from measurements import kill_children_on_exit
 
 
 def green(path):
@@ -25,6 +27,7 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--port", type=int, required=True)
     args = p.parse_args()
+    kill_children_on_exit()
     args.out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, TEMP=str(args.out.resolve()), TMP=str(args.out.resolve()),
                RUSTYOND_TILES="all", RUSTYOND_BRIDGE="1", RUSTYOND_BRIDGE_TEST="1", LEVEL_LIVE="1")
