@@ -3,7 +3,9 @@
 use super::bridge::{self, BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
 use crate::runtime::{Val, Vm};
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+
+pub(crate) mod frozen;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Write;
@@ -118,6 +120,15 @@ struct Chunks<'a> {
     panic: Mutex<Option<Box<dyn Any + Send>>>,
 }
 impl Chunks<'_> {
+    fn run_chunk(&self, i: usize) {
+        let start = i * self.size;
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+            (self.body)(i, start..start.saturating_add(self.size).min(self.len))
+        })) {
+            self.next.store(self.count, Ordering::Relaxed);
+            self.panic.lock().unwrap().get_or_insert(panic);
+        }
+    }
     fn help(&self) {
         while let Ok(i) = self
             .next
@@ -125,14 +136,7 @@ impl Chunks<'_> {
                 (i < self.count).then(|| i + 1)
             })
         {
-            let start = i * self.size;
-            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
-                (self.body)(i, start..start.saturating_add(self.size).min(self.len))
-            })) {
-                self.next.store(self.count, Ordering::Relaxed);
-                self.panic.lock().unwrap().get_or_insert(panic);
-                break;
-            }
+            self.run_chunk(i);
         }
     }
 }
@@ -334,7 +338,8 @@ impl Pool {
             return NoCx(0).par_for(len, chunk, body);
         }
         let chunks = Chunks {
-            next: AtomicUsize::new(0),
+            // Reserve the first window chunk for the caller, including the VM.
+            next: AtomicUsize::new(usize::from(lane == Lane::Window)),
             count,
             len,
             size: chunk,
@@ -352,6 +357,9 @@ impl Pool {
             q.helpers(lane)
                 .extend((1..participants.min(count)).map(|_| guard.loan.clone()));
             self.ready.notify_all();
+        }
+        if lane == Lane::Window {
+            chunks.run_chunk(0);
         }
         chunks.help();
         drop(guard);
@@ -372,6 +380,7 @@ struct Job {
     bytes: usize,
     signal: Arc<Signal>,
     status: JobStatus,
+    lane: Lane,
     freed: bool,
     waiters: usize,
     error: Option<String>,
@@ -494,6 +503,8 @@ pub(crate) struct JobSystem {
     pool: Arc<Pool>,
     threads: Vec<JoinHandle<()>>,
     table: RefCell<Table>,
+    frozen: RefCell<Vec<frozen::FrozenWork>>,
+    frozen_pending: Cell<bool>,
     latency: Option<u32>,
     log: RefCell<Option<File>>,
 }
@@ -514,6 +525,8 @@ impl JobSystem {
             }),
             threads: Vec::new(),
             table: RefCell::default(),
+            frozen: RefCell::default(),
+            frozen_pending: Cell::new(false),
             latency,
             log: RefCell::new(log),
         };
@@ -562,6 +575,7 @@ impl JobSystem {
             spec.system,
             spec.bytes_hint,
             spec.latency_ticks,
+            Lane::Background,
             Trace {
                 input,
                 output: None,
@@ -585,6 +599,7 @@ impl JobSystem {
         system: &'static str,
         bytes: usize,
         latency: Option<u32>,
+        lane: Lane,
         trace: Trace,
     ) -> Option<(JobHandle, u64, Arc<Signal>)> {
         let mut t = self.table.borrow_mut();
@@ -624,6 +639,7 @@ impl JobSystem {
             expires: None,
             signal: signal.clone(),
             status: JobStatus::Queued,
+            lane,
             freed: false,
             waiters: 0,
             error: None,
@@ -660,7 +676,7 @@ impl JobSystem {
         if !j.pending() || j.signal.cancel.load(Ordering::Acquire) {
             return Ok(false);
         }
-        self.pool.cancel(j.seq, &j.signal);
+        self.cancel_work(j);
         Ok(true)
     }
     pub(crate) fn free(&self, h: JobHandle) -> Result<(), String> {
@@ -668,7 +684,7 @@ impl JobSystem {
         let j = t.get_mut(h)?;
         if j.pending() {
             j.freed = true;
-            self.pool.cancel(j.seq, &j.signal);
+            self.cancel_work(j);
         } else {
             let seq = j.seq;
             t.remove(seq);
@@ -754,7 +770,8 @@ impl JobSystem {
                     continue;
                 }
                 let mut result = j.signal.result.lock().unwrap();
-                if j.due.is_some() {
+                // A drain can precede the boundary that runs a frozen job.
+                if j.due.is_some() && j.lane == Lane::Background {
                     result = j
                         .signal
                         .finished
@@ -837,7 +854,7 @@ impl JobSystem {
             .sum();
         vec![
             ("workers", self.pool.count as f64),
-            ("queued", q.jobs.len() as f64),
+            ("queued", (q.jobs.len() + self.frozen.borrow().len()) as f64),
             ("running", q.running.values().sum::<usize>() as f64),
             ("bytes_held", held as f64),
             ("bytes_reserved", t.reserved as f64),
@@ -863,7 +880,7 @@ impl Drop for JobSystem {
     }
 }
 
-fn handle(cx: &BridgeCx, args: &[Val]) -> Result<JobHandle, String> {
+pub(super) fn handle(cx: &BridgeCx, args: &[Val]) -> Result<JobHandle, String> {
     let id = bridge::arg_int(cx, args, 0)?;
     if !(1..1 << 24).contains(&id) {
         return Err(format!("invalid job handle {id}"));

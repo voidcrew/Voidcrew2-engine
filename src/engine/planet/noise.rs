@@ -11,34 +11,11 @@ pub(super) enum Field {
     Height,
 }
 
-// SplitMix64 finalizer. Each draw is addressed by its stream and coordinate so
-// splitting work or skipping another tile's draw cannot change the terrain.
-fn mix(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-pub(super) fn stream(seed: u64, domain: u64) -> u64 {
-    mix(seed.wrapping_add(domain.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
-}
+pub(super) use crate::engine::random::{draw, stream};
+use crate::engine::random::mix;
 
 pub(super) fn coordinate(x: i32, y: i32) -> u64 {
     (u64::from(y as u32) << 32) | u64::from(x as u32)
-}
-
-/// Uniform integer in 0..bound. Reject the short interval in the 64-bit draw
-/// space that cannot be evenly divided among outcomes.
-pub(super) fn draw(seed: u64, cell: u64, bound: u64) -> u64 {
-    let mut counter = seed ^ cell;
-    loop {
-        let product = u128::from(mix(counter)) * u128::from(bound);
-        let low = product as u64;
-        if low >= bound || low >= bound.wrapping_neg() % bound {
-            return (product >> 64) as u64;
-        }
-        counter = counter.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    }
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {

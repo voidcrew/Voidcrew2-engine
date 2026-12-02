@@ -9,6 +9,7 @@ pub(crate) mod park;
 pub(crate) mod phase;
 pub(crate) mod planet;
 pub(crate) mod probe;
+pub(crate) mod random;
 pub(crate) mod template;
 pub(crate) mod vars;
 pub(crate) mod world_read;

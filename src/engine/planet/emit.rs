@@ -1,7 +1,7 @@
 //! Pure job output. LevelData, Cell, LookKey and ColumnData mirror WP-30/35
 //! until those packages supply their types. Palettes requiring VM resolution
 //! travel beside LevelData so the worker never builds a DM value.
-use super::super::{GenCx, check_cancelled, r#gen, noise, ruins};
+use super::super::{GenCx, check_cancelled, r#gen, ruins};
 use super::*;
 use std::collections::btree_map::Entry;
 use std::ops::Range;
@@ -218,24 +218,9 @@ impl Grid {
 pub(super) const CARDINAL: [(i32, i32); 4] = [(0, 1), (0, -1), (1, 0), (-1, 0)];
 pub(super) const DIAGONAL: [(i32, i32); 4] = [(1, 1), (1, -1), (-1, -1), (-1, 1)];
 
-/// Each ordered pass uses a distinct WP-03 SplitMix stream. All serial choices
-/// happen in fixed traversal order; workers never contend for a random draw.
-pub(in super::super) struct Random {
-    seed: u64,
-    counter: u64,
-}
+pub(in super::super) use crate::engine::random::Random;
+
 impl Random {
-    pub fn new(seed: u64, domain: u64) -> Self {
-        Self {
-            seed: noise::stream(seed, domain),
-            counter: 0,
-        }
-    }
-    pub fn below(&mut self, bound: u64) -> u64 {
-        let n = noise::draw(self.seed, self.counter, bound);
-        self.counter += 1;
-        n
-    }
     pub fn chance(&mut self, pct: f32) -> bool {
         // Keep fractional chances (eg. the DM feature default of 0.1%).
         (self.below(1 << 32) as f64) < f64::from(pct) * (4294967296. / 100.)
