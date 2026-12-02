@@ -126,6 +126,64 @@ fn stack_is_identical_across_worker_counts_and_hashes_links() {
 }
 
 #[test]
+fn stack_plans_surface_ruins_and_disjoint_links_across_worker_counts() {
+    let mut spec = recipe();
+    spec.terrain.caves.clear(); // Keep the protected terrain walkable.
+    spec.ruins = ruins::test_pool(20, 22);
+    spec.level_specs[0].links_down = 32;
+    spec.level_specs[0].link_spacing = 1;
+    let p = GenParams {
+        levels: 3,
+        ..params(410001, 65, 67, 1)
+    };
+
+    // The border leaves one legal ruin corner (22, 22). Reserve everything
+    // outside the footprint except a column of 22 possible surface landings.
+    let rect = |x, y, width, height| Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let reserved = [
+        rect(0, 0, 65, 22),
+        rect(0, 44, 65, 23),
+        rect(0, 22, 22, 22),
+        rect(43, 22, 22, 22),
+    ];
+    let run = |workers| generate_with_ruins(&spec, &p, &Runner::new(workers), &reserved).unwrap();
+    let mut one = run(1);
+    let four = run(4);
+    assert_eq!(one.levels, four.levels);
+    assert_eq!(one.hash, four.hash);
+    assert_eq!(one.levels.len(), 3);
+    verify(&one, &spec);
+
+    let (surface, deeper) = one.levels.split_first_mut().unwrap();
+    assert!(deeper.iter().all(|level| level.plans.ruins.is_empty()));
+    assert_eq!(surface.plans.ruins.len(), 1);
+    let footprint = surface.plans.ruins[0].rect;
+    assert_eq!(footprint, rect(22, 22, 20, 22));
+    assert_eq!(surface.plans.links.len(), 22);
+    for &(cell, _) in &surface.plans.links {
+        let w = u32::from(p.width);
+        assert_eq!(cell % w, 42);
+        assert!((22..44).contains(&(cell / w)));
+    }
+    for y in footprint.y..footprint.y + footprint.height {
+        for x in footprint.x..footprint.x + footprint.width {
+            let cell = usize::from(y) * usize::from(p.width) + usize::from(x);
+            assert_ne!(flags(surface, cell) & NO_RUINS, 0);
+            assert!(!river_at(surface, cell));
+        }
+    }
+
+    let hash = hash_level(surface);
+    surface.plans.ruins[0].kind += 1;
+    assert_ne!(hash_level(surface), hash);
+}
+
+#[test]
 fn walls_without_natural_landings_and_overworld_only_recipes() {
     let mut spec = recipe();
     spec.terrain.ca.iterations = 0;
