@@ -886,15 +886,7 @@ impl<'a> Vm<'a> {
                     } else {
                         format!("/{raw}")
                     };
-                    let found = {
-                        let mut index = self.class_index.borrow_mut();
-                        if index.is_empty() {
-                            for (i, path) in self.class_paths.iter().enumerate() {
-                                index.entry(path.clone()).or_insert(i);
-                            }
-                        }
-                        index.get(&full).copied()
-                    };
+                    let found = self.class_by_path(&full);
                     let mut out = found.map_or_else(Val::null, |i| Val {
                         tag: class_type_tag(&self.class_paths[i]),
                         data: i as u32,

@@ -544,20 +544,21 @@ impl<'a> Vm<'a> {
         }
     }
 
+    pub(super) fn class_by_path(&self, path: &str) -> Option<usize> {
+        self.class_index.get_or_init(|| {
+            let mut index = std::collections::HashMap::with_capacity(self.class_paths.len());
+            for (id, name) in self.class_paths.iter().enumerate() {
+                index.entry(name.as_str()).or_insert(id);
+            }
+            index
+        }).get(path).copied()
+    }
+
     /// BYOND's text-to-type lookup (`text2path`, `call("/proc/p")`): a class path, or a
     /// proc or verb declared at exactly that path (`/T/proc/p`, `/T/verb/v`, `/proc/p`).
     /// An override written `/T/p` or an inherited `/Sub/proc/p` is no path of its own.
     pub(crate) fn text_to_path(&self, text: &str) -> Val {
-        let found = {
-            let mut index = self.class_index.borrow_mut();
-            if index.is_empty() {
-                for (i, path) in self.class_paths.iter().enumerate() {
-                    index.entry(path.clone()).or_insert(i);
-                }
-            }
-            index.get(text).copied()
-        };
-        if let Some(i) = found {
+        if let Some(i) = self.class_by_path(text) {
             return Val { tag: self.world.class_tags[i], data: i as u32 };
         }
         let declared = text.contains("/proc/") || text.contains("/verb/");
@@ -1004,7 +1005,7 @@ impl<'a> Vm<'a> {
                     })
                     // `generator()` compiles to `new "/generator"`; with the stddef class
                     // present it runs /generator/New (MakeGenerator), as dd.exe does.
-                    .filter(|p| p != "/generator" || !self.class_paths.iter().any(|c| c == "/generator"));
+                    .filter(|p| p != "/generator" || self.class_by_path("/generator").is_none());
                     // `new` on a verb typepath is not an object allocation: dd.exe
                     // returns the verb path itself and, when a location is passed,
                     // adds it to that location's `verbs` list.
@@ -1071,10 +1072,10 @@ impl<'a> Vm<'a> {
                         continue;
                     }
                     let class_id = if tp.tag == 0x06 && self.string_of(tp.data) == "/icon" {
-                        self.class_paths.iter().position(|path| path == "/icon")
+                        self.class_by_path("/icon")
                             .ok_or("DMB is missing its /icon class")? as u32
                     } else if tp.tag == 0x06 && self.string_of(tp.data) == "/generator" {
-                        self.class_paths.iter().position(|path| path == "/generator")
+                        self.class_by_path("/generator")
                             .ok_or("DMB is missing its /generator class")? as u32
                     } else if matches!(tp.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3F)
                         && (tp.data as usize) < self.class_paths.len()

@@ -2214,7 +2214,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) class_obj_names: &'a [String],
     /// Built lazily by `text2path`. The old linear scan cost ~40 ms per tick
     /// while TG built map-model caches, because the DM calls it thousands of times.
-    pub(crate) class_index: RefCell<HashMap<String, usize>>,
+    pub(crate) class_index: std::cell::OnceCell<HashMap<&'a str, usize>>,
     pub(crate) proc_class: &'a [u32],
     pub(crate) proc_suffix: &'a [String],
     pub(crate) proc_index: &'a HashMap<String, usize>,
@@ -3137,7 +3137,7 @@ pub(super) mod multi_vm_tests {
                 string_raw: &self.string_raw,
                 class_paths: &self.class_paths,
                 class_obj_names: &self.class_obj_names,
-                class_index: RefCell::new(HashMap::new()),
+                class_index: Default::default(),
                 proc_class: &self.proc_class,
                 proc_suffix: &self.proc_suffix,
                 proc_index: &self.proc_index,
@@ -3206,6 +3206,20 @@ pub(super) mod multi_vm_tests {
                 err_log: RefCell::new(Vec::new()),
             }
         }
+    }
+
+    #[test]
+    fn builtins_resolve_first_class_or_preserve_builtin_type_on_fallback() {
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "builtin class", ..Default::default() });
+        fixture.class_paths[3] = "/matrix".into();
+        fixture.class_paths[4] = "/matrix".into();
+        let vm = fixture.vm();
+        let mut fields = Vec::new();
+        assert_eq!(vm.builtin_class("/matrix", &mut fields), 3);
+        assert_eq!(fields.pop(), Some((vm.type_field, Val { tag: 0x20, data: 3 })));
+        assert_eq!(vm.builtin_class("/savefile", &mut fields), 0);
+        assert_eq!(fields.pop(), Some((vm.type_field, Val { tag: 0x24, data: 0 })));
+        assert_eq!(vm.text_to_path("/matrix").data, 3);
     }
 
     #[test]

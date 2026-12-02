@@ -996,16 +996,7 @@ impl Vm<'_> {
 
     /// A type or proc path from its text, as `text2path` resolves it.
     fn path_value(&self, text: &str) -> Option<Val> {
-        let found = {
-            let mut index = self.class_index.borrow_mut();
-            if index.is_empty() {
-                for (i, path) in self.class_paths.iter().enumerate() {
-                    index.entry(path.clone()).or_insert(i);
-                }
-            }
-            index.get(text).copied()
-        };
-        if let Some(i) = found {
+        if let Some(i) = self.class_by_path(text) {
             return Some(Val { tag: class_type_tag(&self.class_paths[i]), data: i as u32 });
         }
         if let Some(&i) = self.proc_index.get(text) {
