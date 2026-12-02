@@ -54,11 +54,20 @@ param(
     # Rewrite compiled worlds to another GEN / min compatibility ("514 514 468").
     [string]$DmbRewrite,
     # Internal: a parallel child writes its rows here instead of results.tsv.
-    [string]$RowsPath
+    [string]$RowsPath,
+    # Serial split-phase verification uses one set of DMBs for both engines.
+    [string]$CompileTo,
+    [string]$UseCompiled,
+    [int]$OraclePort,
+    [int]$ProbeRssMiB
 )
 
 $ErrorActionPreference = 'Stop'
 if ($OfflineOracle) { $ReuseOracle = $true }
+if (($CompileTo -or $UseCompiled -or $OraclePort -or $ProbeRssMiB) -and $Jobs -ne 1) {
+    throw 'Split phases, fixed oracle port and memory limits require -Jobs 1.'
+}
+if ($CompileTo -and $UseCompiled) { throw 'Choose one compile phase.' }
 # `-File run_diff.ps1 -Probe a,b` passes one string; accept a comma list either way.
 $Probe = @($Probe | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $root = $PSScriptRoot
@@ -201,25 +210,37 @@ function Invoke-Native {
         [string]$StdErr,
         [int]$TimeoutSec
     )
-    foreach ($p in @($StdOut, $StdErr)) {
-        if ($p -and (Test-Path -LiteralPath $p)) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+    if ($File -eq $oursExe -and $ProbeRssMiB) {
+        $Argv += @('--boot-max-rss-mib', $ProbeRssMiB, '--boot-wall-limit', $TimeoutSec)
     }
-    $spArgs = @{
-        FilePath               = $File
-        ArgumentList           = $Argv
-        WorkingDirectory       = $WorkDir
-        NoNewWindow            = $true
-        PassThru               = $true
+    # Start-Process's redirected console transport dominates short probe runs.
+    # Drain both pipes concurrently; retain exact bytes and never open a console.
+    $start = [Diagnostics.ProcessStartInfo]::new($File, ($Argv -join ' '))
+    $start.WorkingDirectory = $WorkDir
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $child = [Diagnostics.Process]::new()
+    $child.StartInfo = $start
+    $so = $null
+    $se = $null
+    try {
+        $so = [IO.File]::Create($StdOut)
+        $se = [IO.File]::Create($StdErr)
+        [void]$child.Start()
+        $stdoutTask = $child.StandardOutput.BaseStream.CopyToAsync($so)
+        $stderrTask = $child.StandardError.BaseStream.CopyToAsync($se)
+        $exited = $child.WaitForExit($TimeoutSec * 1000)
+        if (-not $exited) { $child.Kill(); $child.WaitForExit() }
+        $stdoutTask.Wait()
+        $stderrTask.Wait()
+        return [pscustomobject]@{ ExitCode = $child.ExitCode; TimedOut = (-not $exited) }
+    } finally {
+        if ($so) { $so.Dispose() }
+        if ($se) { $se.Dispose() }
+        $child.Dispose()
     }
-    if ($StdOut) { $spArgs.RedirectStandardOutput = $StdOut }
-    if ($StdErr) { $spArgs.RedirectStandardError = $StdErr }
-    $p = Start-Process @spArgs
-    $exited = $p.WaitForExit($TimeoutSec * 1000)
-    if (-not $exited) {
-        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch { }
-        try { [void]$p.WaitForExit(2000) } catch { }
-    }
-    return [pscustomobject]@{ ExitCode = $(if ($exited) { $p.ExitCode } else { -1 }); TimedOut = (-not $exited) }
 }
 
 function Get-Text([string]$path) {
@@ -280,7 +301,10 @@ function Invoke-Oracle([string]$dir, [string]$name) {
     $so = Join-Path $dir 'dd_stdout.txt'
     $se = Join-Path $dir 'dd_stderr.txt'
     foreach ($p in @($so, $se)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }
-    $p = Start-Process -FilePath $ddExe -ArgumentList @("`"$name.dmb`"", '-trusted', '-invisible') -WorkingDirectory $dir `
+    $ddArgs = @($name + '.dmb')
+    if ($OraclePort) { $ddArgs += $OraclePort }
+    $ddArgs += @('-trusted', '-invisible')
+    $p = Start-Process -FilePath $ddExe -ArgumentList $ddArgs -WorkingDirectory $dir `
         -NoNewWindow -RedirectStandardOutput $so -RedirectStandardError $se -PassThru
     $deadline = (Get-Date).AddSeconds($OracleTimeoutSec)
     $lastLen = -1
@@ -465,6 +489,18 @@ if (-not $probeDirs -or $probeDirs.Count -eq 0) {
     exit 2
 }
 
+if ($CompileTo) {
+    $compiled = @{}
+    foreach ($pd in $probeDirs) {
+        $compiled[$pd.Name] = Compile-Probe -dir $pd.FullName -name $pd.Name
+        $cmp = $compiled[$pd.Name]
+        if (-not ($cmp.Ok -or $cmp.Skipped)) { throw "$($pd.Name) compile failed: $($cmp.Text)" }
+    }
+    $compiled | Export-Clixml -LiteralPath $CompileTo
+    exit 0
+}
+if ($UseCompiled) { $compiled = Import-Clixml -LiteralPath $UseCompiled }
+
 $table = [System.Collections.Generic.List[object]]::new()
 
 # ---------------------------------------------------------------------------
@@ -539,7 +575,15 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
     Say ("=" * 100)
 
     # --- 1. compile ---
-    $cmp = Compile-Probe -dir $dir -name $name
+    if ($UseCompiled) {
+        $cmp = $compiled[$name]
+        if (-not $cmp -or ($cmp.Ok -and -not (Test-Path -LiteralPath $cmp.Dmb))) {
+            throw "Missing compiled probe $name"
+        }
+        Write-Host "Checking $name"
+    } else {
+        $cmp = Compile-Probe -dir $dir -name $name
+    }
     if ($cmp.PSObject.Properties['Skipped'] -and $cmp.Skipped) {
         $why = (($cmp.Text -split "`r?`n") | Where-Object { $_ } | Select-Object -Last 1)
         Write-Host "  SKIPPED ${name}: $why" -ForegroundColor Yellow
@@ -591,6 +635,9 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
         Say "  oracle         ok=$($oracle.Ok) file=$([System.IO.Path]::GetFileName($oracle.File)) marker=[$ddTail]"
     }
     $ora = ConvertFrom-OracleText $oracle.Text
+    if ($UseCompiled -and (-not $oracle.Ok -or $ora.Ordered.Count -eq 0)) {
+        throw "Empty or missing oracle for $name"
+    }
     . (Join-Path $PSScriptRoot 'oracle_errors.ps1')
     $oracleErrors = @{}
     if ($oracle.StdErr) {

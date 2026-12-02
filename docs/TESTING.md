@@ -5,6 +5,50 @@ under `dd.exe` and under rustyond, and the differential suite stays at 0 FAIL. T
 and test commands, and what results to expect, are in `AGENTS.md`; the tools are in
 `docs/DEBUGGING.md`.
 
+## Voidcrew merge verification on Windows
+
+From the candidate source checkout, run the following command with Python 3.11 or newer.
+Supply an existing release executable, the pinned base executable, a compiled Voidcrew fixture,
+the shared `rdheavy/heavy.py` gate, your assigned owner and a free assigned port. Choose a
+new output directory for each run. In PowerShell, for example:
+
+```powershell
+python -B tools/vc/verify.py --candidate target/release/byond-dmb.exe --base $baseExe --fixture $fixtureDir --gate $heavyPy --owner $owner --port $port --out $newRunDir
+```
+
+The verifier runs release unit tests **from the checkout** and uses the supplied candidate
+binary for every runtime check. Build that executable from the same sources first.
+Cargo uses the offline dependency cache and this checkout's target directory. Cargo, tests
+and DM compiles use the cargo gate. Bridge, jobs, planet_bridge, the serial differential
+suite and the three microbenchmarks use the probe gate. Each game boot gets its own world
+lease. Processes run hidden, and interruption terminates the verifier's process tree.
+
+- Both engines run the full suite from the same directory using identical compiled packs.
+  The base takes fresh DD oracles for missing or stale entries. The candidate requires the
+  same cached oracles. Optionally supply `--oracle-cache <tests/probes_diff>` to seed matching
+  keys from another checkout. Every run refreshes the entire path-sensitive savefileedge
+  oracle locally, including T19 and T41. The prepare markers for the three engine-only
+  packs and the optional i686 byondapi prerequisite are reported as skips.
+- `--boots N` selects alternating base/candidate pairs, five by default and at least three.
+  Under the fixture lease the verifier restores a private writable copy and disables the
+  fixture's hub, TTS endpoint and initialization notification settings. Both builds use the
+  same pre-read resource archive, a 6,144 MiB limit and a 240-second engine deadline.
+  Wall seconds end at the engine's Master-ready event. CPU seconds sum kernel and user
+  process times through exit. Peak RSS is the Windows peak working set in MiB.
+- The table shows medians with observed minimum and maximum. A median wall or RSS increase
+  over 3% fails G0. CPU and the three standalone benchmark timings are diagnostic. The
+  benchmarks run one warmup and ten measured pairs in alternating order. Every execution
+  of `/proc/bench` must return the numeric checksum 100.
+- A full run exits zero when unit and engine checks pass, every matched differential row
+  agrees, the workloads complete and the timing gates pass. Existing value mismatches
+  shared by both engines are counted. Changed values, verdicts, notes or labels, missing
+  coverage and infrastructure errors fail verification. `summary.json` contains the table,
+  `differences.json` the row changes, and the other JSON and log files the measurements
+  and per-stage evidence. Keep the output directory private.
+- For diagnosis, e.g. `--stages boots` or `--stages diff micro`, only the selected stages
+  contribute to the exit code. Run one verifier per checkout so the two engines share a
+  stable set of probe fixtures.
+
 ## Runtime command line
 
 `target\release\byond-dmb.exe <world>.dmb [flags]`:
