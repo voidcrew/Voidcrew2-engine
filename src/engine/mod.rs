@@ -2,6 +2,7 @@
 
 pub(crate) mod bridge;
 pub(crate) mod jobs;
+pub(crate) mod level;
 pub(crate) mod metrics;
 pub(crate) mod memory;
 pub(crate) mod park;
