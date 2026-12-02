@@ -473,6 +473,10 @@ impl Lists<'_> {
         match v.tag {
             0x00 => AKey { rank: 0, ord: 0 },
             0x2A => AKey { rank: 0x2A, ord: number_ord(v.as_f32()) },
+            // Coordinate handles have BYOND's turf rank. Keep that rank after shrink
+            // so existing associative keys still compare the same way.
+            0x29 if crate::engine::tiles::is_tile(v.data) =>
+                AKey { rank: object_rank(Some(0x0a)), ord: v.data },
             0x29 => {
                 let tag = self.objects.try_borrow().ok().and_then(|objects| {
                     let class = objects.get(v.data as usize)?.class_id;

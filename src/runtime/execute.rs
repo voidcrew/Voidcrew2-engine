@@ -6102,11 +6102,10 @@ impl<'a> Vm<'a> {
                 Val { tag: 0x28, data } => f.list_items(data).iter().any(|item| val_eq(item, &found)),
                 Val { tag: 0x29, data } if found.tag == 0x29 => {
                     let contents = f.contents.borrow();
-                    let direct = contents.get(data);
                     if object_tag(f, data) == 0x0b {
-                        direct.iter().any(|&id| id == found.data || contents.get(id).contains(&found.data))
+                        contents.area_items(data).any(|id| id == found.data)
                     } else {
-                        direct.contains(&found.data)
+                        contents.get(data).contains(&found.data)
                     }
                 }
                 _ => false,
@@ -6132,19 +6131,17 @@ impl<'a> Vm<'a> {
             false
         };
         let found = match container {
-            WORLD => (0..heap.arena_len())
+            WORLD => heap.ids()
                 .filter(|&id| matches!(heap.kind_of(id), 0x08..=0x0b))
                 .map(Val::object).find(matches_type),
             Val { tag: 0x28, data } => f.list_items(data).into_iter().find(matches_type),
             Val { tag: 0x29, data } => {
                 let contents = f.contents.borrow();
-                let direct = contents.get(data).iter().copied();
                 let is_area = heap.kind_of(data) == 0x0b;
                 if is_area {
-                    direct.flat_map(|id| std::iter::once(id).chain(contents.get(id).iter().copied()))
-                        .map(Val::object).find(matches_type)
+                    contents.area_items(data).map(Val::object).find(matches_type)
                 } else {
-                    direct.map(Val::object).find(matches_type)
+                    contents.get(data).iter().copied().map(Val::object).find(matches_type)
                 }
             }
             _ => None,
