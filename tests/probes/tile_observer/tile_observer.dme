@@ -1,0 +1,26 @@
+#define DEBUG
+#define RD(NAME) call_ext("rustdream", "byond:" + NAME)
+
+/world
+	maxx = 2
+	maxy = 1
+	maxz = 1
+
+/turf
+	var/flag
+
+/turf/sample/New()
+	flag = 17
+	var/turf/other = locate(2, 1, 1)
+	other.flag = 4
+
+/world/New()
+	var/turf/cell = locate(1, 1, 1)
+	var/token = RD("rd_probe_begin")(/turf/sample)
+	new /turf/sample(cell)
+	var/list/result = RD("rd_probe_end")(token)
+	world.log << "TILE-PLACEMENT [json_encode(result)]"
+	token = RD("rd_probe_begin")(cell)
+	cell.flag = 34
+	result = RD("rd_probe_end")(token)
+	world.log << "TILE-EDIT [json_encode(result)]"

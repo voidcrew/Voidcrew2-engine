@@ -2191,6 +2191,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) proc_suffix: &'a [String],
     pub(crate) proc_index: &'a HashMap<String, usize>,
     pub(crate) method_index: std::cell::OnceCell<HashMap<&'a str, HashMap<&'a str, usize>>>,
+    /// Includes misses so native movement hooks also skip the class walk on reuse.
+    pub(crate) movement_hooks: RefCell<HashMap<(u32, &'static str), Option<usize>>>,
     pub(crate) previous_proc: &'a [Option<usize>],
     pub(crate) type_order: &'a [usize],
     /// Class ids under each queried type root, in `type_order`. DMB classes are

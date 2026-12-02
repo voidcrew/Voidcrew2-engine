@@ -31,27 +31,33 @@ use super::refcount::counted;
 impl<'a> Vm<'a> {
     /// Call `name` on `target` the way a DM proc call would: the most derived DM
     /// definition if there is one, else the built-in proc, else null.
-    pub(crate) fn call_hook(&self, target: Val, name: &str, args: Vec<Val>, f: &Frame, depth: usize) -> Result<Val, String> {
+    pub(crate) fn call_hook(&self, target: Val, name: &'static str, args: Vec<Val>, f: &Frame, depth: usize) -> Result<Val, String> {
         if let Some(proc) = self.dm_method(target, name) {
             return self.call_frame(proc, args, depth + 1, target, f);
         }
         self.atom_builtin(name, target, &args, f, depth).unwrap_or(Ok(Val::null()))
     }
 
-    fn dm_method(&self, target: Val, name: &str) -> Option<usize> {
+    fn dm_method(&self, target: Val, name: &'static str) -> Option<usize> {
         if target.tag != 0x29 {
             return None;
         }
-        let mut class = self.heap().class_of(target.data).map(|class| class as usize);
+        let class = self.heap().class_of(target.data)?;
+        *self.movement_hooks.borrow_mut().entry((class, name))
+            .or_insert_with(|| self.resolve_movement_hook(class, name))
+    }
+
+    fn resolve_movement_hook(&self, class: u32, name: &str) -> Option<usize> {
+        let mut c = class as usize;
         for _ in 0..64 {
-            let c = class?;
             let path = self.class_paths.get(c)?;
             if let Some(&i) = self.proc_index.get(&format!("{path}/proc/{name}"))
                 .or_else(|| self.proc_index.get(&format!("{path}/{name}")))
             {
                 return Some(i);
             }
-            class = self.class_parents.get(c).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
+            c = *self.class_parents.get(c)? as usize;
+            if c == 0xffff { break; }
         }
         None
     }
@@ -207,7 +213,7 @@ impl<'a> Vm<'a> {
             return 2.0;
         };
         let grid = f.world.grid.borrow();
-        let (Some(&(ax, ay, az)), Some(&(bx, by, bz))) = (grid.positions.get(&a), grid.positions.get(&b)) else {
+        let (Some((ax, ay, az)), Some((bx, by, bz))) = (grid.positions.coords(a), grid.positions.coords(b)) else {
             return 2.0;
         };
         if az != bz {
@@ -281,8 +287,8 @@ impl<'a> Vm<'a> {
         let slide = match (old, old.map(|o| object_tag(f, o)), object_tag(f, new_loc.data)) {
             (Some(o), Some(0x0A), 0x0A) => {
                 let grid = f.world.grid.borrow();
-                match (grid.positions.get(&o), grid.positions.get(&new_loc.data)) {
-                    (Some(&(ax, ay, az)), Some(&(bx, by, bz))) =>
+                match (grid.positions.coords(o), grid.positions.coords(new_loc.data)) {
+                    (Some((ax, ay, az)), Some((bx, by, bz))) =>
                         az == bz && (ax - bx).abs() <= 1 && (ay - by).abs() <= 1,
                     _ => false,
                 }

@@ -81,7 +81,10 @@ impl Heap<'_> {
     /// Physical class, including the sentinel on reserved or deleted slots.
     #[inline]
     pub(crate) fn allocated_class(&self, id: u32) -> Option<u32> {
-        if is_tile(id) { return self.tiles?.class_of(id); }
+        if is_tile(id) {
+            let tiles = self.tiles?;
+            return tiles.class_of(id).or_else(|| tiles.erased_stamp(id).map(|_| DELETED_CLASS));
+        }
         self.objects.borrow().get(id as usize).map(|slot| slot.class_id)
     }
 
@@ -101,6 +104,11 @@ impl Heap<'_> {
     }
 
     pub(crate) fn allocated_created_seq(&self, id: u32) -> Option<u32> {
+        if is_tile(id) {
+            let tiles = self.tiles?;
+            let stamp = tiles.created_seq(id);
+            return (stamp != 0).then_some(stamp).or_else(|| tiles.erased_stamp(id));
+        }
         self.objects.borrow().get(id as usize).map(|slot| slot.created)
     }
 
@@ -132,17 +140,16 @@ impl Heap<'_> {
         self.objects.try_borrow().ok().map(|slots| slots.len() as u32)
     }
 
-    /// Visit the original id range. Release each borrow before calling user code:
-    /// a callback can change a later slot or append new objects.
+    /// Storage identities in scan order. Callers use class_of to skip dead slots or cells.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.arena_len()).chain(self.tiles.into_iter().flat_map(TileMap::ids))
+    }
+
+    /// Release each borrow before calling user code: a callback can change a later slot.
     pub(crate) fn for_each(&self, f: &mut dyn FnMut(u32, u32)) {
-        for id in 0..self.arena_len() {
+        for id in self.ids() {
             if let Some(class) = self.class_of(id) {
                 f(id, class);
-            }
-        }
-        if let Some(tiles) = self.tiles {
-            for id in tiles.ids() {
-                if let Some(class) = tiles.class_of(id) { f(id, class); }
             }
         }
     }
@@ -195,6 +202,7 @@ impl Heap<'_> {
             let tiles = self.tiles?;
             if field == self.loc { return self.set_untracked(id, field, v); }
             if field == tiles.type_field { return self.own(id, field); }
+            probe::field(id, tiles.class_of(id)?, field);
             return tiles.set_own(id, field, v);
         }
         let mut arena = self.objects.borrow_mut();
@@ -230,6 +238,7 @@ impl Heap<'_> {
             let tiles = self.tiles?;
             assert_eq!(field, self.loc);
             let old = tiles.area_of(id);
+            probe::field(id, tiles.class_of(id)?, field);
             tiles.set_area(id, if v.tag == 0x29 { v.data } else { u32::MAX });
             return old.map(Val::object);
         }
@@ -250,7 +259,9 @@ impl Heap<'_> {
             let tiles = self.tiles?;
             if field == self.loc { return self.set_untracked(id, field, Val::null()); }
             if field == tiles.type_field { return self.own(id, field); }
-            return tiles.unset(id, field);
+            let old = tiles.unset(id, field)?;
+            probe::field(id, tiles.class_of(id)?, field);
+            return Some(old);
         }
         let mut arena = self.objects.borrow_mut();
         let slot = arena
@@ -323,6 +334,7 @@ impl Heap<'_> {
     pub(crate) fn clear(&self, id: u32) {
         if is_tile(id) {
             if let Some(tiles) = self.tiles && let Some(class) = tiles.class_of(id) {
+                probe::lifecycle(id, class, "<clear>");
                 tiles.reset_class(id, class);
             }
             return;
@@ -378,8 +390,20 @@ impl Heap<'_> {
     pub(crate) fn replace(&self, id: u32, class: u32, fields: &[(u32, Val)]) {
         if is_tile(id) {
             if let Some(tiles) = self.tiles {
+                if let Some(old_class) = tiles.class_of(id) {
+                    probe::lifecycle(id, old_class, "<clear>");
+                }
                 tiles.set_class(id, class);
-                for &(field, v) in fields { self.set(id, field, v); }
+                if tiles.class_of(id).is_none() { return; }
+                probe::placement(id, class, fields);
+                // Placement reports the initial fields together, as it does for arena slots.
+                for &(field, v) in fields {
+                    if field == self.loc {
+                        tiles.set_area(id, if v.tag == 0x29 { v.data } else { u32::MAX });
+                    } else if field != tiles.type_field {
+                        tiles.set_own(id, field, v);
+                    }
+                }
             }
             return;
         }
@@ -393,7 +417,11 @@ impl Heap<'_> {
 
     pub(crate) fn tombstone(&self, id: u32) {
         if is_tile(id) {
-            if let Some(tiles) = self.tiles { tiles.erase(id); }
+            if let Some(tiles) = self.tiles && let Some(class) = tiles.class_of(id) {
+                probe::lifecycle(id, class, "<clear>");
+                tiles.erase(id);
+                probe::lifecycle(id, class, "<deleted>");
+            }
             return;
         }
         if let Some(slot) = self
@@ -777,6 +805,66 @@ pub(crate) fn with_test_heap(test: impl FnOnce(Heap<'_>, &RefCell<RefCounts>)) {
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+    #[test]
+    fn allocated_tile_fields_and_creation_follow_replacement_and_removal() {
+        use crate::engine::tiles::{Proto, tile_id};
+        use std::rc::Rc;
+
+        let counts = Rc::new(RefCell::default());
+        let creation = Rc::new(Cell::new(17));
+        let tiles = TileMap::new(1, 2, 3, vec![], counts.clone(), creation.clone());
+        tiles.resize_xy(2, 1);
+        tiles.grow_z(1, Proto { class: 0, area: 15 });
+        let heap = Heap {
+            tiles: Some(&tiles),
+            objects: &RefCell::default(),
+            defaults: &[vec![(5, Val::num(20.0))], vec![(5, Val::num(30.0))]],
+            tags: &[0x0a, 0x0a],
+            loc: 4,
+            counts: &counts,
+            next_creation: &creation,
+        };
+        let id = tile_id(2, 1, 1);
+        let original = heap.allocated_created_seq(id).unwrap();
+        let edge = Val::object(23);
+        assert_eq!(heap.allocated_class(id), Some(0));
+        assert_eq!(heap.allocated_own(id, 4), Some(Val::object(15)));
+        assert_eq!(heap.allocated_own(id, 5), None);
+        assert_eq!(heap.allocated_get(id, 5), Some(Val::num(20.0)));
+
+        // Spill the detached inline table, overwrite a reference, then replace the turf.
+        for field in (5..=10).rev() {
+            assert_eq!(heap.allocated_set(id, field, edge), None);
+        }
+        assert_eq!(heap.allocated_set(id, 5, Val::null()), Some(edge));
+        assert_eq!(heap.allocated_get(id, 5), Some(Val::null()));
+        assert_eq!(counts.borrow().object(23), 5);
+        let mut fields = vec![];
+        heap.allocated_own_fields(id, &mut fields);
+        let mut expected = vec![(1, Val { tag: 0x0a, data: 0 }), (4, Val::object(15)), (5, Val::null())];
+        expected.extend((6..=10).map(|field| (field, edge)));
+        assert_eq!(fields, expected);
+
+        tiles.set_class(id, 1);
+        let replacement = heap.allocated_created_seq(id).unwrap();
+        assert!(replacement > original);
+        assert_eq!(heap.allocated_get(id, 5), Some(Val::num(30.0)));
+        assert_eq!(counts.borrow().object(23), 0);
+        tiles.erase(id);
+        tiles.resize_xy(1, 1);
+        assert!(!heap.exists(id));
+        assert_eq!(heap.allocated_class(id), Some(DELETED_CLASS));
+        assert_eq!(heap.allocated_created_seq(id), Some(replacement));
+        let never_allocated = tile_id(3, 1, 1);
+        assert_eq!(heap.allocated_class(never_allocated), None);
+        assert_eq!(heap.allocated_created_seq(never_allocated), None);
+        assert_eq!(heap.allocated_set(id, 5, edge), None);
+        heap.allocated_own_fields(id, &mut fields);
+        assert!(fields.is_empty());
+        assert_eq!(counts.borrow().object(23), 0);
+        assert_eq!(heap.arena_len(), 0);
+    }
+
     #[test]
     fn detached_fields_are_visible_by_exact_id_and_never_counted() {
         with_test_heap(|heap, counts| {
