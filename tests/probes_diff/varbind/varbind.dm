@@ -116,6 +116,21 @@
     T.generating_biome = null
     return "[with_biome - before]|[refcount(B) - before]"
 
+// The standard differential driver invokes each tN in a fresh VM. Exercise
+// the binding transition there as well as in run_varbind.py's separate worlds.
+/proc/t10()
+    var/list/before = list()
+    for(var/i in 1 to 9)
+        before += call(text2path("/proc/t[i]"))()
+    if(world.GetConfig("env", "RUSTDREAM_API"))
+        var/list/caps = RD("rd_caps")()
+        if(caps["vars"] && RD("rd_var_bind")(declarations()) != 10)
+            return "registration failed"
+    for(var/i in 1 to 9)
+        if(before[i] != call(text2path("/proc/t[i]"))())
+            return "T[i] mismatch"
+    return "9 matched"
+
 /world/New()
     ..()
     if(world.GetConfig("env", "RUSTDREAM_API") && world.GetConfig("env", "WP33_BIND") == "1")
@@ -140,7 +155,7 @@
         var/unrelated = RD("rd_var_bound")(/turf/planet, "mineralAmt")
         world.log << "VARBIND setup=[atomic],[count],[again],[matches],[inherited],[unrelated],[D.x],[D == T.generating_biome]"
     var/list/out = list()
-    for(var/i in 1 to 9)
+    for(var/i in 1 to 10)
         var/result = call(text2path("/proc/t[i]"))()
         out += "T[i]=[result]"
         world.log << "VARBIND T[i]=[result]"
