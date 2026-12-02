@@ -85,6 +85,29 @@ var/global/waited
     if(!findtext(dump, "/obj/item/stack/ore/iron") || !findtext(dump, "/turf/river"))
         return "done: dump lacks ore or river"
     var/chunk = text2num(world.GetConfig("env", "PLANET_TEST_CHUNK"))
+    if(info["terrain"])
+        var/visited = 0
+        var/ores = 0
+        var/rivers = 0
+        var/caves = 0
+        while(TRUE)
+            var/list/rows = RD("rd_planet_take")(job, "terrain", chunk)
+            if(!length(rows))
+                break
+            for(var/list/row in rows)
+                if(length(row) != 10 || row[1] + 63 * row[2] != visited || row[3] != 1 || !ispath(row[4], /turf))
+                    return "done: invalid terrain row"
+                if(row[5] != (row[6] ? /datum/biome/cave : /datum/biome/surface))
+                    return "done: biome/area mismatch"
+                visited++
+                caves += row[6]
+                rivers += row[7]
+                if(row[8])
+                    if(row[8] != /obj/item/stack/ore/iron || row[9] < 1 || row[9] > 3 || row[10] != /turf/ground)
+                        return "done: ore row"
+                    ores++
+        if(visited != info["tiles"] || caves != info["cave_tiles"] || !ores || !rivers || !findtext("\n[dump]\n", "\nriver\t[rivers]\n") || !findtext("\n[dump]\n", "\nore\t/obj/item/stack/ore/iron\t[ores]\n"))
+            return "done: column totals"
     for(var/kind in list("mobs", "links", "eager", "bleed", "objects", "anomalies", "spawners", "ruins", "megafauna"))
         var/list/empty = RD("rd_planet_take")(job, kind, 0)
         if(!islist(empty) || length(empty))
