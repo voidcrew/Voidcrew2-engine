@@ -1,0 +1,19 @@
+window "main"
+	elem "main"
+		type=MAIN
+		size=400x425
+		is-default=true
+	elem "map"
+		type=MAP
+		pos=0,0
+		size=400x400
+		anchor1=0,0
+		anchor2=100,100
+		is-default=true
+	elem "input"
+		type=INPUT
+		pos=0,400
+		size=400x25
+		anchor1=0,100
+		anchor2=100,100
+		is-default=true

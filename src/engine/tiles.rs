@@ -296,6 +296,7 @@ type CoordLevel = std::cell::OnceCell<Box<[CoordPage]>>;
 pub(crate) struct TileMap {
     pub(crate) bindings: crate::engine::level_cols::Bindings,
     images: RefCell<Vec<(u32, Vec<(u32, Val)>)>>,
+    has_installed_looks: Counter<bool>,
     borrowed: std::cell::OnceCell<Box<[CoordLevel]>>,
     width: Counter<u16>,
     height: Counter<u16>,
@@ -320,6 +321,7 @@ impl TileMap {
     ) -> Self {
         Self {
             images: RefCell::default(),
+            has_installed_looks: Counter::new(false),
             bindings: Default::default(),
             borrowed: Default::default(),
             width: Counter::new(0),
@@ -633,6 +635,9 @@ impl TileMap {
         })
     }
     pub(crate) fn invalidate_look(&self, id: u32) {
+        if !self.has_installed_looks.get() {
+            return;
+        }
         let Some(zi) = self.level(id) else { return };
         let mut levels = self.levels.borrow_mut();
         let Some(level) = levels.get_mut(zi) else {
@@ -703,6 +708,7 @@ impl TileMap {
         );
         level.first.get_mut().clear();
         if let Some((cells, classes, areas, looks)) = block {
+            self.has_installed_looks.set(true);
             let class_index: Vec<_> = classes
                 .iter()
                 .map(|&c| level.classes.encode(0, c))
