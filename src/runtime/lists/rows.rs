@@ -6,6 +6,10 @@ use std::ops::{Index, IndexMut};
 const PAGE: usize = 128;
 const EMPTY: u32 = u32::MAX;
 
+// A planet can take the live row count just past a power of two. Grow backing
+// storage in fixed blocks so this does not double or copy the entire table.
+const ROWS_PER_BLOCK: usize = 1024;
+
 struct Page {
     slots: [u32; PAGE],
     occupied: usize,
@@ -20,7 +24,8 @@ pub(crate) struct ListRows<T> {
     len: usize,
     pages: Vec<Option<Box<Page>>>,
     allocated_pages: usize,
-    rows: Vec<T>,
+    blocks: Vec<Vec<T>>,
+    row_count: usize,
     free: Vec<u32>,
     empty: T,
 }
@@ -38,7 +43,12 @@ impl<T: Default> ListRows<T> {
     pub(crate) fn get(&self, id: usize) -> Option<&T> {
         if id >= self.len { return None; }
         let slot = self.pages[id / PAGE].as_ref().map_or(EMPTY, |p| p.slots[id % PAGE]);
-        Some(if slot == EMPTY { &self.empty } else { &self.rows[slot as usize] })
+        Some(if slot == EMPTY {
+            &self.empty
+        } else {
+            let row = slot as usize;
+            &self.blocks[row / ROWS_PER_BLOCK][row % ROWS_PER_BLOCK]
+        })
     }
 
     pub(crate) fn get_mut(&mut self, id: usize) -> Option<&mut T> {
@@ -50,14 +60,20 @@ impl<T: Default> ListRows<T> {
         let slot = &mut page.slots[id % PAGE];
         if *slot == EMPTY {
             *slot = self.free.pop().unwrap_or_else(|| {
-                let next = u32::try_from(self.rows.len()).expect("physical list row overflow");
-                assert_ne!(next, EMPTY, "physical list row overflow");
-                self.rows.push(T::default());
-                next
+                let row = self.row_count;
+                let slot = u32::try_from(row).expect("physical list row overflow");
+                assert_ne!(slot, EMPTY, "physical list row overflow");
+                if row % ROWS_PER_BLOCK == 0 {
+                    self.blocks.push(Vec::with_capacity(ROWS_PER_BLOCK));
+                }
+                self.blocks[row / ROWS_PER_BLOCK].push(T::default());
+                self.row_count += 1;
+                slot
             });
             page.occupied += 1;
         }
-        Some(&mut self.rows[*slot as usize])
+        let row = *slot as usize;
+        Some(&mut self.blocks[row / ROWS_PER_BLOCK][row % ROWS_PER_BLOCK])
     }
 
     pub(crate) fn take(&mut self, id: usize) -> Option<T> {
@@ -71,7 +87,8 @@ impl<T: Default> ListRows<T> {
             self.allocated_pages -= 1;
         }
         self.free.push(row);
-        Some(std::mem::take(&mut self.rows[row as usize]))
+        let row = row as usize;
+        Some(std::mem::take(&mut self.blocks[row / ROWS_PER_BLOCK][row % ROWS_PER_BLOCK]))
     }
 
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item=&T> {
@@ -81,7 +98,9 @@ impl<T: Default> ListRows<T> {
     pub(crate) fn header_bytes(&self) -> usize {
         self.pages.capacity() * size_of::<Option<Box<Page>>>()
             + self.allocated_pages * size_of::<Page>()
-            + self.rows.capacity() * size_of::<T>() + self.free.capacity() * size_of::<u32>()
+            + self.blocks.capacity() * size_of::<Vec<T>>()
+            + self.blocks.len() * ROWS_PER_BLOCK * size_of::<T>()
+            + self.free.capacity() * size_of::<u32>()
     }
 }
 
@@ -105,6 +124,23 @@ impl<T: Default> IndexMut<usize> for ListRows<T> {
 mod tests {
     use super::*;
     #[test]
+    fn growth_across_blocks_preserves_existing_and_recycled_rows() {
+        let mut table = ListRows::<Vec<u32>>::default();
+        table.grow_empty(ROWS_PER_BLOCK + 3);
+        for id in 0..=ROWS_PER_BLOCK {
+            table[id].push(id as u32);
+        }
+        assert_eq!(table.blocks.len(), 2);
+        assert_eq!(table.take(0), Some(vec![0]));
+        table[ROWS_PER_BLOCK + 1].push(42);
+        assert!(table[0].is_empty());
+        assert_eq!(table[ROWS_PER_BLOCK - 1], [(ROWS_PER_BLOCK - 1) as u32]);
+        assert_eq!(table[ROWS_PER_BLOCK], [ROWS_PER_BLOCK as u32]);
+        assert_eq!(table[ROWS_PER_BLOCK + 1], [42]);
+        assert_eq!(table.row_count, ROWS_PER_BLOCK + 1);
+    }
+
+    #[test]
     fn recycling_backing_rows_preserves_logical_ids_and_drops_empty_pages() {
         let mut table = ListRows::<Vec<u32>>::default();
         table.grow_empty(PAGE * 4);
@@ -113,7 +149,7 @@ mod tests {
         assert_eq!(table.take(0), Some(vec![12]));
         assert_eq!(table.allocated_pages, 1);
         table[2 * PAGE].push(56);
-        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.row_count, 2);
         assert!(table[0].is_empty());
         assert_eq!(table[PAGE + 1], [34]);
         assert_eq!(table[2 * PAGE], [56]);
