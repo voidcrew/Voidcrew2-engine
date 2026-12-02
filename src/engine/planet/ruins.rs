@@ -121,11 +121,10 @@ pub(super) fn decode(cx: &BridgeCx, value: Val) -> Result<Pool, String> {
 }
 
 // One summed-area table per changed mask. A rejected 70x50 sample costs four reads.
-fn prefix(grid: &Grid) -> Vec<u32> {
-    let width = usize::from(grid.level.width);
+fn prefix(width: usize, flags: &[u32]) -> Vec<u32> {
     let stride = width + 1;
-    let mut counts = vec![0; stride * (usize::from(grid.level.height) + 1)];
-    for (y, row) in grid.flags.chunks_exact(width).enumerate() {
+    let mut counts = vec![0; stride * (flags.len() / width + 1)];
+    for (y, row) in flags.chunks_exact(width).enumerate() {
         let mut occupied = 0;
         for (x, flags) in row.iter().enumerate() {
             occupied += u32::from(flags & NO_RUINS != 0);
@@ -192,7 +191,8 @@ pub(super) fn plan(
         }
     }
     let mut rng = Random::new(seed, 0x5255_494e);
-    let mut counts = prefix(grid);
+    let width = usize::from(grid.level.width);
+    let mut counts = prefix(width, &grid.flags);
     loop {
         super::check_cancelled(cx)?;
         let i = if let Some(i) = forced.pop_front() {
@@ -220,7 +220,7 @@ pub(super) fn plan(
             continue;
         };
         grid.reserve(0, &[rect])?;
-        counts = prefix(grid);
+        counts = prefix(width, &grid.flags);
         placed.push(Placement { kind: c.kind, rect });
         budget -= c.cost;
         minerals -= c.minerals;
@@ -243,4 +243,46 @@ pub(super) fn plan(
         }
     }
     Ok(placed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footprint_checks_the_whole_rectangle_and_excludes_its_neighbor_ring() {
+        let c = Candidate {
+            kind: 1,
+            group: "test".into(),
+            width: 3,
+            height: 4,
+            cost: 1.,
+            minerals: 0.,
+            weight: 1.,
+            duplicates: false,
+            forced: true,
+            unpickable: false,
+            exclude: vec![],
+            linked: vec![],
+        };
+        // With these dimensions exactly one lower-left corner is legal.
+        let mut flags = vec![0; 47 * 49];
+        let sample_grid =
+            |flags: &[u32]| sample(&c, 47, 49, &prefix(47, flags), &mut Random::new(123, 4));
+        let expected = Some(Rect {
+            x: 22,
+            y: 22,
+            width: 3,
+            height: 4,
+        });
+        for (x, y) in [(21, 22), (25, 25), (22, 21), (24, 26)] {
+            flags[y * 47 + x] = NO_RUINS;
+        }
+        assert_eq!(sample_grid(&flags), expected);
+        for (x, y) in [(22, 22), (24, 22), (22, 25), (24, 25), (23, 24)] {
+            flags[y * 47 + x] = NO_RUINS;
+            assert_eq!(sample_grid(&flags), None);
+            flags[y * 47 + x] = 0;
+        }
+    }
 }

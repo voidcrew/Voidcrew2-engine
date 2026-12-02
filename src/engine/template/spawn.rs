@@ -2,7 +2,7 @@
 use super::{Atom, Constant, Template};
 use crate::engine::bridge::{self as api, BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
 use crate::engine::planet::{bridge::v2::placement, ruins::Placement};
-use crate::runtime::{MapMutation, Val, Var, atom_coords, set_loc};
+use crate::runtime::{MapMutation, Val, Var, atom_coords, set_loc, vars_known};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -59,11 +59,9 @@ fn member(cx: &BridgeCx, atom: Atom, tag: u8) -> Result<Member, String> {
             return Err(format!("{} has structural edit {name}", atom.path));
         }
         let ids = cx.vm.string_ids(&name);
-        let declared = &cx.frame.class_var_order[kind.data as usize];
-        let builtin = cx.frame.builtin_var_ids.get(&tag);
         let field = ids
             .into_iter()
-            .find(|id| declared.contains(id) || builtin.is_some_and(|b| b.contains(id)))
+            .find(|&id| vars_known(cx.frame, kind.data as usize, id))
             .ok_or_else(|| format!("{} has unknown field {name}", atom.path))?;
         edits.push((field, value));
     }
@@ -90,7 +88,6 @@ fn compile(cx: &BridgeCx, id: u32, path: &str) -> Result<Rc<Stamp>, String> {
             .join()
     })
     .map_err(|_| "template reader worker failed")??;
-    let mut areas = BTreeSet::new();
     let mut models = Vec::new();
     for m in parsed.models {
         let mut members = m.members;
@@ -102,9 +99,7 @@ fn compile(cx: &BridgeCx, id: u32, path: &str) -> Result<Rc<Stamp>, String> {
         let area = if area.path == "/area/template_noop" {
             None
         } else {
-            let a = member(cx, area, 0x0b)?.kind;
-            areas.insert(a.data);
-            Some(a)
+            Some(member(cx, area, 0x0b)?.kind)
         };
         let turf = if turf.path == "/turf/template_noop" {
             None
@@ -136,6 +131,7 @@ fn compile(cx: &BridgeCx, id: u32, path: &str) -> Result<Rc<Stamp>, String> {
     }
     let mut cells = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut areas = Vec::new();
     let mut size = [0; 2];
     for b in parsed.blocks {
         if b.origin[2] != 1 {
@@ -150,11 +146,13 @@ fn compile(cx: &BridgeCx, id: u32, path: &str) -> Result<Rc<Stamp>, String> {
                 }
                 size[0] = size[0].max(x);
                 size[1] = size[1].max(y);
-                cells.push((
-                    x - 1,
-                    y - 1,
-                    b.tiles[row as usize * b.width as usize + col as usize],
-                ));
+                let model = b.tiles[row as usize * b.width as usize + col as usize];
+                if let Some(a) = models[model].area
+                    && !areas.contains(&a)
+                {
+                    areas.push(a);
+                }
+                cells.push((x - 1, y - 1, model));
             }
         }
     }
@@ -165,10 +163,7 @@ fn compile(cx: &BridgeCx, id: u32, path: &str) -> Result<Rc<Stamp>, String> {
         size,
         cells,
         models,
-        areas: areas
-            .into_iter()
-            .map(|data| Val { tag: 0x0b, data })
-            .collect(),
+        areas,
     }))
 }
 

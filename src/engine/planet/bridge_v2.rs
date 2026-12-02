@@ -420,6 +420,7 @@ pub(super) struct Output {
     level: emit::GeneratedLevel,
     pub(super) hash: u64,
     gen_micros: u64,
+    ruin_plan_micros: u64,
     turfs: BTreeMap<TypeId, usize>,
     ore: BTreeMap<TypeId, usize>,
     special_ore: BTreeSet<TypeId>,
@@ -483,6 +484,7 @@ pub(super) fn generate(
         level,
         hash: result.hash,
         gen_micros: result.gen_micros,
+        ruin_plan_micros: result.ruin_plan_micros,
         turfs,
         ore,
         special_ore,
@@ -529,8 +531,8 @@ impl Output {
             "megafauna" => Plan::Typed(&plans.megafauna),
             "anomalies" => Plan::Typed(&plans.anomalies),
             "bleed" => Plan::Cells(&plans.bleed),
-            // These planners are supplied by WP-41 and WP-44.
             "ruins" => Plan::Ruins(&plans.ruins, u32::from(self.level.data.width)),
+            // Multi-level link sites are supplied by WP-44.
             "links" => Plan::Cells(&[]),
             _ => unreachable!("known plan kind"),
         }
@@ -563,6 +565,7 @@ impl Output {
             ("gas_strings", api::make_list(cx, &gas)),
             ("hash", api::make_text(cx, &format!("{:016x}", self.hash))),
             ("gen_ms", api::make_num(self.gen_micros as f64 / 1000.)),
+            ("ruin_plan_ms", api::make_num(self.ruin_plan_micros as f64 / 1000.)),
         ];
         for (i, name) in PLAN_KINDS.iter().enumerate() {
             fields.push((name, Val::num(self.plan(i).len() as f32)));

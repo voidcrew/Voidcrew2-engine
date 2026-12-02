@@ -72,6 +72,7 @@ pub(crate) struct PlanetResultV2 {
     pub levels: Vec<GeneratedLevel>,
     pub hash: u64,
     pub gen_micros: u64,
+    pub ruin_plan_micros: u64,
 }
 
 /// Optional occupied ruin rectangles, zero-based, extent in cells.
@@ -83,7 +84,7 @@ pub(crate) struct Rect {
     pub height: u16,
 }
 
-pub(in crate::engine::planet) struct Grid {
+pub(in super::super) struct Grid {
     pub level: LevelResult,
     classes: BTreeMap<TypeId, TileClass>,
     pub ruins: Vec<bool>,
@@ -168,7 +169,7 @@ impl Grid {
         self.flags[c] = to.turf_flags | (self.flags[c] & NO_RUINS);
     }
 
-    pub(in crate::engine::planet) fn reserve(
+    pub(in super::super) fn reserve(
         &mut self,
         rows: u16,
         ruins: &[Rect],
@@ -201,7 +202,7 @@ pub(super) const DIAGONAL: [(i32, i32); 4] = [(1, 1), (1, -1), (-1, -1), (-1, 1)
 
 /// Each ordered pass uses a distinct WP-03 SplitMix stream. All serial choices
 /// happen in fixed traversal order; workers never contend for a random draw.
-pub(in crate::engine::planet) struct Random {
+pub(in super::super) struct Random {
     seed: u64,
     counter: u64,
 }
@@ -277,7 +278,9 @@ pub(crate) fn generate_with_ruins(
     let mut grid = Grid::new(terrain.levels.into_iter().next().unwrap(), spec);
     ore::place(&mut grid, &spec.ore, params, cx)?;
     grid.reserve(spec.dock_strip_rows, ruins)?;
+    let ruin_start = Instant::now();
     let placed = super::super::ruins::plan(&spec.ruins, &mut grid, params.seed, cx)?;
+    let ruin_plan_micros = ruin_start.elapsed().as_micros() as u64;
     cx.set_progress(60);
     if let Some(r) = &spec.rivers {
         rivers::carve(&mut grid, spec, r, params.seed, cx)?;
@@ -294,6 +297,7 @@ pub(crate) fn generate_with_ruins(
         levels: vec![level],
         hash,
         gen_micros: start.elapsed().as_micros() as u64,
+        ruin_plan_micros,
     })
 }
 
