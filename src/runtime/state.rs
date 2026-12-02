@@ -198,7 +198,7 @@ pub(crate) struct WorldState {
     /// cells consume the first numbers during load; replacing a turf with
     /// `new /turf/...` allocates a new number even though it reuses the slot.
     /// The wire layer needs this order to match stock appearance ids.
-    pub(crate) next_object_creation: Cell<u32>,
+    pub(crate) next_object_creation: Rc<Cell<u32>>,
     /// Distinguishes worlds that reuse object and list ids in one process.
     pub(crate) filter_epoch: Cell<u64>,
     /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).

@@ -236,7 +236,7 @@ impl Heap<'_> {
     pub(crate) fn clear(&self, id: u32) {
         if is_tile(id) {
             if let Some(tiles) = self.tiles && let Some(class) = tiles.class_of(id) {
-                tiles.set_class(id, class);
+                tiles.reset_class(id, class);
             }
             return;
         }
@@ -291,7 +291,6 @@ impl Heap<'_> {
         if is_tile(id) {
             if let Some(tiles) = self.tiles {
                 tiles.set_class(id, class);
-                tiles.note_creation(id, next_sequence(self.next_creation));
                 for &(field, v) in fields { self.set(id, field, v); }
             }
             return;

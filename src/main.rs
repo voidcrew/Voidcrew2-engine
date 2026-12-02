@@ -3270,13 +3270,14 @@ fn run() {
     if let Some(p) = &progress { p.report("map_load", true, || serde_json::Value::Null); }
     let mut grid_turfs: Vec<u32> = Vec::new();
     let ref_counts = Rc::new(RefCell::new(refcount::RefCounts::default()));
+    let next_object_creation = Rc::new(Cell::new(1));
     let tiles = (std::env::var("RUSTYOND_TILES").as_deref() == Ok("all")).then(|| {
         let flags = (0..defaults.len() as u32).map(|class| {
             let flag = |field, mask| if class_default_value(&defaults, &class_tags_rc, class, field)
                 .is_some_and(|v| v.truthy()) { mask } else { 0 };
             flag(density_id, tiles::F_DENSE) | flag(opacity_id, tiles::F_OPAQUE)
         }).collect();
-        Rc::new(TileMap::new(type_field, density_id, opacity_id, flags, ref_counts.clone()))
+        Rc::new(TileMap::new(type_field, density_id, opacity_id, flags, ref_counts.clone(), next_object_creation.clone()))
     });
     let mut mapped_areas = Vec::new();
     // Every map-loaded atom needs its generated class initializers run before DM
@@ -3836,7 +3837,7 @@ fn run() {
         tile_w,
         tile_h,
         map_format,
-        next_object_creation: Cell::new(1),
+        next_object_creation,
         filter_epoch: Cell::new(next_filter_epoch()),
         ticker: runtime::TickerWorld {
             loop_budget: if h.flags & 0x2 != 0 { u32::MAX } else { runtime::LOOP_BUDGET },

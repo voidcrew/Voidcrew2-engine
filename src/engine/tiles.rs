@@ -117,6 +117,26 @@ impl Chunk {
     }
 }
 
+// One creation range covers a whole level or a newly exposed strip. Clipping a
+// range keeps its original stride, so resizing never changes a retained stamp.
+struct BirthRange {
+    left: u16,
+    bottom: u16,
+    right: u16,
+    top: u16,
+    stride: u16,
+    first: u32,
+    arrival: u64,
+}
+impl BirthRange {
+    fn offset(&self, x: u16, y: u16) -> Option<u32> {
+        if !(self.left..=self.right).contains(&x) || !(self.bottom..=self.top).contains(&y) {
+            return None;
+        }
+        Some(u32::from(y - self.bottom) * u32::from(self.stride) + u32::from(x - self.left))
+    }
+}
+
 struct Level {
     uniform: Cell,
     chunks: HashMap<u16, Chunk>,
@@ -126,6 +146,7 @@ struct Level {
     first: RefCell<HashMap<u32, u32>>,
     fields: HashMap<u32, Fields>,
     creation: HashMap<u32, u32>,
+    births: Vec<BirthRange>,
     // Only tiles reparented after creation need an insertion-order override.
     arrivals: HashMap<u32, u64>,
     movable_counts: HashMap<u32, u32>,
@@ -150,6 +171,7 @@ impl Level {
             uniform,
             chunks: HashMap::new(),
             creation: HashMap::new(),
+            births: Vec::new(),
             classes,
             areas,
             area_counts,
@@ -161,6 +183,26 @@ impl Level {
         }
     }
 
+    fn reserve_births(&mut self, x: u16, y: u16, right: u16, top: u16, map: &TileMap) {
+        if x > right || y > top {
+            return;
+        }
+        let stride = right - x + 1;
+        let count = u32::from(stride) * u32::from(top - y + 1);
+        let first = map.next_creation.get();
+        map.next_creation.set(first.saturating_add(count));
+        let arrival = map.sequence.get();
+        map.sequence.set(arrival + u64::from(count));
+        self.births.push(BirthRange {
+            left: x,
+            bottom: y,
+            right,
+            top,
+            stride,
+            first,
+            arrival,
+        });
+    }
     fn cell(&self, id: u32) -> Cell {
         let (chunk, index) = slot(id);
         self.chunks
@@ -225,6 +267,7 @@ pub(crate) struct TileMap {
     levels: RefCell<Vec<Level>>,
     sequence: Counter<u64>,
     counts: Rc<RefCell<RefCounts>>,
+    next_creation: Rc<Counter<u32>>,
     pub(crate) type_field: u32,
     density: u32,
     opacity: u32,
@@ -238,6 +281,7 @@ impl TileMap {
         opacity: u32,
         class_flags: Vec<u8>,
         counts: Rc<RefCell<RefCounts>>,
+        next_creation: Rc<Counter<u32>>,
     ) -> Self {
         Self {
             borrowed: Default::default(),
@@ -246,6 +290,7 @@ impl TileMap {
             levels: RefCell::default(),
             sequence: Counter::new(0),
             counts,
+            next_creation,
             type_field,
             density,
             opacity,
@@ -293,7 +338,9 @@ impl TileMap {
         let cells = u32::from(self.width.get()) * u32::from(self.height.get());
         let mut levels = self.levels.borrow_mut();
         while levels.len() < new_z as usize {
-            levels.push(Level::new(proto, cells, self.flags(proto.class)));
+            let mut level = Level::new(proto, cells, self.flags(proto.class));
+            level.reserve_births(1, 1, self.width.get(), self.height.get(), self);
+            levels.push(level);
         }
     }
     // Callers unlink removed cells (and their counted edges and movables) first.
@@ -306,6 +353,13 @@ impl TileMap {
         let (old_w, old_h) = (self.width.replace(w), self.height.replace(h));
         for (zi, level) in self.levels.borrow_mut().iter_mut().enumerate() {
             level.first.get_mut().clear();
+            level.births.retain_mut(|range| {
+                range.right = range.right.min(w);
+                range.top = range.top.min(h);
+                range.left <= range.right && range.bottom <= range.top
+            });
+            level.reserve_births(old_w + 1, 1, w, h.min(old_h), self);
+            level.reserve_births(1, old_h + 1, w, h, self);
             // Outside the previous bounds an implicit cell still has the level prototype.
             // Account for those cells before the caller installs the new strip.
             for y in 1..=h {
@@ -342,6 +396,17 @@ impl TileMap {
         (area != NONE).then_some(area)
     }
     pub(crate) fn set_class(&self, id: u32, class: u32) {
+        self.reset_class(id, class);
+        if let Some(zi) = self.level(id)
+            && let Some(level) = self.levels.borrow_mut().get_mut(zi)
+        {
+            let seq = self.next_creation.get();
+            self.next_creation.set(seq.saturating_add(1));
+            level.creation.insert(id, seq);
+        }
+    }
+
+    pub(crate) fn reset_class(&self, id: u32, class: u32) {
         let Some(zi) = self.level(id) else { return };
         let mut levels = self.levels.borrow_mut();
         let Some(level) = levels.get_mut(zi) else {
@@ -362,26 +427,35 @@ impl TileMap {
         level.write(id, cell);
     }
     pub(crate) fn install(&self, id: u32, proto: Proto) {
-        self.set_class(id, proto.class);
+        self.reset_class(id, proto.class);
         self.levels.borrow_mut()[usize::from(tile_xyz(id).2 - 1)].change_area(id, proto.area, None);
     }
     // Untouched mapped turfs have cell order. Replacements need a new creation sequence.
     pub(crate) fn created_seq(&self, id: u32) -> u32 {
-        self.level(id)
-            .and_then(|zi| self.levels.borrow().get(zi)?.creation.get(&id).copied())
-            .unwrap_or(id & !TILE_BASE)
-    }
-    pub(crate) fn note_creation(&self, id: u32, seq: u32) {
-        if let Some(zi) = self.level(id)
-            && let Some(level) = self.levels.borrow_mut().get_mut(zi)
-        {
-            level.creation.insert(id, seq);
+        let levels = self.levels.borrow();
+        let Some(level) = self.level(id).and_then(|zi| levels.get(zi)) else {
+            return 0;
+        };
+        if level.class(id) == DELETED_CLASS {
+            return 0;
         }
+        let (x, y, _) = tile_xyz(id);
+        level
+            .creation
+            .get(&id)
+            .copied()
+            .or_else(|| {
+                level
+                    .births
+                    .iter()
+                    .find_map(|range| range.offset(x, y).map(|n| range.first.saturating_add(n)))
+            })
+            .unwrap_or(0)
     }
     pub(crate) fn erase(&self, id: u32) {
         self.set_movables(id, 0);
         self.set_area(id, NONE);
-        self.set_class(id, DELETED_CLASS);
+        self.reset_class(id, DELETED_CLASS);
         if let Some(zi) = self.level(id)
             && let Some(level) = self.levels.borrow_mut().get_mut(zi)
         {
@@ -524,23 +598,25 @@ impl TileMap {
     }
     pub(crate) fn area_members(&self, area: u32) -> Vec<u32> {
         let mut members = Vec::new();
-        let mut moved = Vec::new();
         let mut row = Vec::new();
         for z in 1..=self.dims().2 {
             self.area_tiles(area, z, &mut row);
             let levels = self.levels.borrow();
             let level = &levels[z as usize - 1];
             for &id in &row {
-                if let Some(&seq) = level.arrivals.get(&id) {
-                    moved.push((seq, id));
-                } else {
-                    members.push(id);
-                }
+                let (x, y, _) = tile_xyz(id);
+                let sequence = level.arrivals.get(&id).copied().unwrap_or_else(|| {
+                    level
+                        .births
+                        .iter()
+                        .find_map(|r| r.offset(x, y).map(|n| r.arrival + u64::from(n)))
+                        .expect("live mapped member has a creation range")
+                });
+                members.push((sequence, id));
             }
         }
-        moved.sort_unstable();
-        members.extend(moved.into_iter().map(|(_, id)| id));
-        members
+        members.sort_unstable();
+        members.into_iter().map(|(_, id)| id).collect()
     }
     pub(crate) fn move_member(&self, id: u32, arriving: bool) {
         let Some(zi) = self.level(id) else { return };
@@ -625,7 +701,14 @@ impl TileMap {
 mod tests {
     use super::*;
     fn map() -> TileMap {
-        let map = TileMap::new(2, 3, 4, vec![0, F_DENSE, F_OPAQUE], Default::default());
+        let map = TileMap::new(
+            2,
+            3,
+            4,
+            vec![0, F_DENSE, F_OPAQUE],
+            Default::default(),
+            Rc::new(Counter::new(1)),
+        );
         map.resize_xy(33, 20);
         map.grow_z(2, Proto { class: 1, area: 7 });
         map
@@ -645,6 +728,35 @@ mod tests {
         assert_eq!(tile_id(1, 1, 1), TILE_BASE);
         assert_eq!(tile_id(1024, 1024, 2048), u32::MAX);
     }
+    #[test]
+    fn creation_stamps_distinguish_replacements_and_recycled_coordinates() {
+        let map = map();
+        let kept = tile_id(1, 1, 1);
+        let stamp = map.created_seq(kept);
+        assert_ne!(stamp, 0);
+        let edge = tile_id(33, 1, 1);
+        let before = map.created_seq(edge);
+        for y in 1..=20 {
+            for z in 1..=2 {
+                map.erase(tile_id(33, y, z));
+            }
+        }
+        map.resize_xy(32, 20);
+        assert_eq!(map.created_seq(edge), 0);
+        map.resize_xy(33, 20);
+        map.install(edge, Proto { class: 2, area: 7 });
+        assert!(map.created_seq(edge) > before);
+        let before = map.created_seq(edge);
+        map.set_class(edge, 2);
+        assert!(map.created_seq(edge) > before);
+        let upper = tile_id(1, 1, 2);
+        let before = map.created_seq(upper);
+        map.truncate_z(1);
+        map.grow_z(2, Proto { class: 1, area: 7 });
+        assert!(map.created_seq(upper) > before);
+        assert_eq!(map.created_seq(kept), stamp);
+    }
+
     #[test]
     fn tile_handles_never_allocate_collector_slots() {
         let mut counts = RefCounts::default();
@@ -682,6 +794,10 @@ mod tests {
         map.resize_xy(34, 20);
         assert_eq!(map.area_tile_count(7, 1), 679);
         assert_eq!(map.class_of(tile_id(34, 20, 1)), Some(1));
+        // A later strip joins after pre-existing members, including reparented ones.
+        let members = map.area_members(7);
+        let position = |needle| members.iter().position(|&id| id == needle).unwrap();
+        assert!(position(a) < position(tile_id(34, 1, 1)));
     }
 
     #[test]
