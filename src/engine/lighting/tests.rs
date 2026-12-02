@@ -1,0 +1,463 @@
+use super::*;
+use crate::engine::{
+    bridge as api,
+    jobs::JobSystem,
+    level,
+    tiles::{Proto, TileMap},
+};
+use crate::runtime::{Frame, Val, Var, WORLD, byondapi::ApiCall, set_loc, set_var, with_test_vm};
+use std::rc::Rc;
+
+const W: i32 = 22;
+const H: i32 = 9;
+const N: fn(f32) -> Val = Val::num;
+
+fn text(vm: &Vm, s: &str) -> Val {
+    Val {
+        tag: 6,
+        data: vm.alloc_string(s.into()),
+    }
+}
+fn call(vm: &Vm, name: &str, args: &[Val]) -> Result<Val, String> {
+    let frame = vm.standalone_frame(WORLD, 0);
+    match api::try_call(
+        vm,
+        &frame,
+        0,
+        text(vm, "rustdream"),
+        text(vm, &format!("byond:{name}")),
+        args,
+    )
+    .unwrap()?
+    {
+        ApiCall::Value(v) => Ok(v),
+        _ => panic!("unexpected parked light call"),
+    }
+}
+fn tile(vm: &Vm, (x, y, z): Coords) -> Val {
+    Val::object(vm.turf_at(x, y, z).unwrap())
+}
+fn list(vm: &Vm, vals: &[Val]) -> Val {
+    Val {
+        tag: 0x28,
+        data: vm.lists().create(vals.to_vec(), false),
+    }
+}
+fn write(f: &mut Frame, object: Val, field: u32, value: f32) {
+    f.set_cache(object);
+    set_var(f, Var::Field(field), N(value));
+}
+
+fn fixture(workers: usize, test: impl FnOnce(&Vm, Proto)) {
+    with_test_vm(|vm| {
+        vm.engine.jobs = JobSystem::new(workers);
+        for f in ["luminosity", "dynamic_lumcount", "flags_1", "invisibility"] {
+            text(vm, f);
+        }
+        let area = vm.heap().alloc(vm.world.default_area, &[]);
+        let proto = Proto {
+            class: vm.world.default_turf,
+            area,
+        };
+        let world = Rc::get_mut(&mut vm.world).unwrap();
+        let tiles = Rc::new(TileMap::new(
+            vm.type_field,
+            vm.density_id,
+            vm.opacity_id,
+            vec![],
+            world.ref_counts.clone(),
+            world.next_object_creation.clone(),
+        ));
+        tiles.resize_xy(W as u16, H as u16);
+        tiles.grow_z(2, proto);
+        world.tiles = Some(tiles.clone());
+        world.bindings = tiles.bindings.clone();
+        let grid = world.grid.get_mut();
+        grid.dimensions = (W, H, 2);
+        grid.positions.tiles = Some(tiles.clone());
+        grid.turfs.clear();
+        world.contents.get_mut().tiles = Some(tiles);
+        let _binding = vm.exec.bind_world(&vm.world);
+        test(vm, proto);
+    });
+}
+
+#[derive(Clone)]
+struct Lamp {
+    atom: Val,
+    at: Coords,
+    range: f32,
+    power: f32,
+    rgb: [u8; 3],
+    offset: [f32; 2],
+    angle: f32,
+    height: f32,
+}
+impl Lamp {
+    fn row(&self, vm: &Vm) -> Vec<Val> {
+        let [r, g, b] = self.rgb;
+        vec![
+            self.atom,
+            N(self.range),
+            N(self.power),
+            text(vm, &format!("#{r:02x}{g:02x}{b:02x}")),
+            N(self.height),
+            N(4.),
+            N(self.angle),
+            N(self.offset[0]),
+            N(self.offset[1]),
+        ]
+    }
+}
+
+// Direct transcription of impacted_corners, generate_sheet and APPLY_CORNER.
+// The reference uses the ordinary VM view() opcode's turf list and an explicit
+// distance/angle calculation. It never reads a native footprint or page.
+fn dm_sums(vm: &Vm, lamps: &[Lamp], fully_opaque: &BTreeSet<Coords>) -> BTreeMap<Coords, Rgb> {
+    let f = vm.standalone_frame(WORLD, 0);
+    let lum = vm.string_ids("luminosity")[0];
+    let mut sums = BTreeMap::new();
+    for l in lamps {
+        let origin = tile(vm, l.at);
+        let working = (l.range + l.offset[0].abs().max(l.offset[1].abs()).ceil()).ceil();
+        let previous = vm.heap().set(origin.data, lum, N(working.min(127.)));
+        let items = vm.range_items(&f, N(working), origin, false, true).unwrap();
+        if let Some(v) = previous {
+            vm.heap().set(origin.data, lum, v);
+        } else {
+            vm.heap().unset(origin.data, lum);
+        }
+        let mut found = BTreeSet::new();
+        for t in items {
+            if vm.heap().kind_of(t.data) != 0x0a {
+                continue;
+            }
+            let p = vm.world.grid.borrow().positions.coords(t.data).unwrap();
+            if fully_opaque.contains(&p) {
+                continue;
+            }
+            for dx in [-1, 0] {
+                for dy in [-1, 0] {
+                    found.insert((p.0 + dx, p.1 + dy, p.2));
+                }
+            }
+        }
+        for key in found {
+            let dx = f64::from(key.0 - l.at.0) + 0.5 + f64::from(l.offset[0]);
+            let dy = f64::from(key.1 - l.at.1) + 0.5 + f64::from(l.offset[1]);
+            let mut strength = (1.
+                - (dx * dx + dy * dy + f64::from(l.height)).sqrt() / f64::from(l.range.max(1.)))
+            .max(0.);
+            if l.angle > 0. && l.angle < 360. {
+                // The fixture points east. Dot with unit east independently of dir2angle.
+                let delta = (dx / dx.hypot(dy)).clamp(-1., 1.).acos().to_degrees();
+                strength *= (1. - (delta - f64::from(l.angle) / 2.).max(0.) / 30.).max(0.);
+            }
+            let rgb = sums.entry(key).or_insert([0.; 3]);
+            for (i, channel) in rgb.iter_mut().enumerate() {
+                *channel += (strength * f64::from(l.power) * f64::from(l.rgb[i]) / 255.) as f32;
+            }
+        }
+    }
+    sums
+}
+
+type CornerViews = BTreeMap<u32, [(Rgb, bool); 4]>;
+fn compare(
+    vm: &Vm,
+    lamps: &[Lamp],
+    walls: &BTreeSet<Coords>,
+    saved: &mut Vec<u32>,
+    previous: &mut CornerViews,
+) {
+    let mut changed = BTreeSet::new();
+    let expected = dm_sums(vm, lamps, walls);
+    vm.advance_tick();
+    let lights = vm.world.lighting.get().unwrap().borrow();
+    for y in 0..=H {
+        for x in 0..=W {
+            let p = (x, y, 1);
+            let want = expected.get(&p).copied().unwrap_or([0.; 3]);
+            let got = lights.raw(p);
+            for i in 0..3 {
+                assert!(
+                    (want[i] - got[i]).abs() <= 1. / 64.,
+                    "{p:?} channel {i}: {want:?} vs {got:?}"
+                );
+                saved.push(got[i].to_bits());
+            }
+            if x > 0 && y > 0 {
+                let render = lights.tile(p).unwrap();
+                let id = tile(vm, p).data;
+                let caches = corners(p).map(|c| display(lights.raw(c)));
+                if previous.insert(id, caches) != Some(caches) {
+                    changed.insert(id);
+                }
+                let mut raw = 0.;
+                let mut visible = false;
+                for (i, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
+                    let c = expected
+                        .get(&(x + dx, y + dy, 1))
+                        .copied()
+                        .unwrap_or([0.; 3]);
+                    raw += c.iter().sum::<f32>();
+                    let m = c.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                    visible |= (m * 64. + 0.5).floor() > 0.;
+                    for (v, actual) in c.into_iter().zip(render.colors[i]) {
+                        let rounded = (v / m.max(1.) * 64. + 0.5).floor() / 64.;
+                        assert!((rounded - actual).abs() <= 1. / 64.);
+                        saved.push(actual.to_bits());
+                    }
+                }
+                assert_eq!(visible, render.lit);
+                let lum = lights.lum(p, 0.1, 1.3, 0.18).unwrap();
+                assert!((lum - ((raw / 12. - 0.1) / 1.2 + 0.18).clamp(0., 1.)).abs() <= 1. / 64.);
+                saved.push(lum.to_bits());
+            }
+        }
+    }
+    drop(lights);
+    let mut dirty = BTreeSet::new();
+    loop {
+        let rows = call(vm, "rd_light_drain", &[N(13.)]).unwrap();
+        let rows = vm.lists().items(rows.data);
+        if rows.is_empty() {
+            break;
+        }
+        assert!(rows.len() <= 13);
+        for row in rows {
+            let vals = vm.lists().items(row.data);
+            assert_eq!(vals.len(), 14);
+            assert!(dirty.insert(vals[0].data));
+            let direct = call(vm, "rd_light_colors", &vals[..1]).unwrap();
+            assert_eq!(&vals[1..], vm.lists().items(direct.data));
+            saved.extend(vals.iter().map(|v| v.data));
+        }
+    }
+    assert_eq!(dirty, changed);
+    saved.push(u32::MAX);
+}
+
+#[test]
+fn dm_corner_sums_movement_opacity_and_worker_order() {
+    let mut reference = None;
+    for workers in [1, 8] {
+        fixture(workers, |vm, proto| {
+            let mut saved = Vec::new();
+            let mut previous = CornerViews::new();
+            let mut f = vm.standalone_frame(WORLD, 0);
+            let holder = vm.heap().alloc(3, &[]);
+            let torch = Val::object(vm.heap().alloc(3, &[]));
+            let door = Val::object(vm.heap().alloc(3, &[]));
+            let door_at = (15, 5, 1);
+            let first = (12, 5, 1);
+            set_loc(&f, holder, tile(vm, first));
+            set_loc(&f, torch.data, Val::object(holder));
+            set_loc(&f, door.data, tile(vm, door_at));
+            write(&mut f, door, vm.opacity_id, 1.);
+            let mut walls = BTreeSet::new();
+            for y in 1..=H {
+                let p = (15, y, 1);
+                walls.insert(p);
+                if p != door_at {
+                    write(&mut f, tile(vm, p), vm.opacity_id, 1.);
+                }
+            }
+            vm.heap()
+                .set(proto.area, vm.string_ids("luminosity")[0], N(1.));
+            let mut lamps = vec![
+                Lamp {
+                    atom: torch,
+                    at: first,
+                    range: 8.,
+                    power: 2.,
+                    rgb: [255, 68, 0],
+                    offset: [-0.25, 0.],
+                    angle: 100.,
+                    height: 1.,
+                },
+                Lamp {
+                    atom: tile(vm, (19, 4, 1)),
+                    at: (19, 4, 1),
+                    range: 3.8,
+                    power: 1.2,
+                    rgb: [0, 120, 255],
+                    offset: [0., 0.],
+                    angle: 360.,
+                    height: 0.,
+                },
+                Lamp {
+                    atom: tile(vm, (12, 6, 1)),
+                    at: (12, 6, 1),
+                    range: 2.5,
+                    power: -0.6,
+                    rgb: [32, 255, 16],
+                    offset: [0., 0.],
+                    angle: 360.,
+                    height: -0.5,
+                },
+            ];
+            assert_eq!(call(vm, "rd_light_lum", &[tile(vm, first)]).unwrap(), N(1.));
+            assert!(vm.world.lighting.get().is_none());
+            call(
+                vm,
+                "rd_light_region",
+                &[N(1.), N(1.), N(1.), N(W as f32), N(H as f32), N(1.)],
+            )
+            .unwrap();
+            let rows: Vec<_> = lamps.iter().map(|l| list(vm, &l.row(vm))).collect();
+            let bad = list(vm, &[rows[0], N(7.)]);
+            assert!(call(vm, "rd_light_batch", &[bad]).is_err());
+            assert_eq!(call(vm, "rd_light_pending", &[]).unwrap(), N(0.));
+            call(vm, "rd_light_batch", &[list(vm, &rows)]).unwrap();
+            compare(vm, &lamps, &walls, &mut saved, &mut previous);
+            let behind = (16, 5, 1);
+            assert_eq!(vm.world.lighting.get().unwrap().borrow().raw(behind)[0], 0.);
+            // The held light follows a moving host without a new rd_light_set call.
+            lamps[0].at = (13, 5, 1);
+            set_loc(&f, holder, tile(vm, lamps[0].at));
+            compare(vm, &lamps, &walls, &mut saved, &mut previous);
+            write(&mut f, door, vm.opacity_id, 0.);
+            walls.remove(&door_at);
+            compare(vm, &lamps, &walls, &mut saved, &mut previous);
+            assert!(vm.world.lighting.get().unwrap().borrow().raw(behind)[0] > 0.);
+            // Moving an opaque movable invalidates both ends, including a
+            // formerly hidden corner with no contribution recorded there.
+            write(&mut f, door, vm.opacity_id, 1.);
+            let new_door = (13, 6, 1);
+            set_loc(&f, door.data, tile(vm, new_door));
+            walls.insert(new_door);
+            compare(vm, &lamps, &walls, &mut saved, &mut previous);
+            lamps[0].rgb = [20, 255, 90];
+            call(vm, "rd_light_set", &lamps[0].row(vm)).unwrap();
+            compare(vm, &lamps, &walls, &mut saved, &mut previous);
+            vm.delete_movable(&f, holder);
+            lamps.remove(0);
+            compare(vm, &lamps, &walls, &mut saved, &mut previous);
+            call(vm, "rd_light_remove", &[lamps.pop().unwrap().atom]).unwrap();
+            compare(vm, &lamps, &walls, &mut saved, &mut previous);
+            assert_eq!(&saved, reference.get_or_insert_with(|| saved.clone()));
+        });
+    }
+}
+
+#[test]
+fn stack_portals_partial_release_and_shared_corners() {
+    fixture(2, |vm, proto| {
+        let lower = (16, 4, 1);
+        let upper = (16, 4, 2);
+        let source = tile(vm, upper);
+        call(
+            vm,
+            "rd_light_region",
+            &[N(1.), N(1.), N(1.), N(W as f32), N(H as f32), N(1.)],
+        )
+        .unwrap();
+        call(
+            vm,
+            "rd_light_set",
+            &[source, N(4.), N(3.), text(vm, "white")],
+        )
+        .unwrap();
+        call(vm, "rd_light_stack", &[N(2.), N(1.), N(1.), N(0.)]).unwrap();
+        call(
+            vm,
+            "rd_light_links",
+            &[source, N(1.), tile(vm, lower), Val::null()],
+        )
+        .unwrap();
+        vm.advance_tick();
+        assert!(
+            call(vm, "rd_light_lum", &[tile(vm, lower)])
+                .unwrap()
+                .as_f32()
+                > 0.5
+        );
+        let p = (18, 4, 1);
+        call(
+            vm,
+            "rd_light_set",
+            &[tile(vm, p), N(3.), N(1.), text(vm, "red")],
+        )
+        .unwrap();
+        vm.advance_tick();
+        level::release(vm, 2, 16, 4, 1, 1, proto).unwrap();
+        vm.advance_tick();
+        let lights = vm.world.lighting.get().unwrap().borrow();
+        assert_eq!(lights.raw(lower)[1], 0.);
+        assert!(lights.raw(lower)[0] > 0.);
+        assert!(lights.pages.keys().all(|k| k.2 == 1));
+        drop(lights);
+        level::release(vm, 1, 1, 1, W as u16, H as u16, proto).unwrap();
+        let lights = vm.world.lighting.get().unwrap().borrow();
+        assert!(lights.pages.is_empty() && lights.effects.is_empty() && lights.watchers.is_empty());
+        assert!(lights.receivers.0.is_empty() && lights.dirty.0.is_empty());
+        assert!(lights.topology.tiles.is_empty());
+    });
+}
+
+#[test]
+fn partial_border_stops_view_but_can_supply_its_own_corners() {
+    fixture(1, |vm, proto| {
+        let mut frame = vm.standalone_frame(WORLD, 0);
+        let origin = tile(vm, (3, 5, 1));
+        let door = Val::object(vm.heap().alloc(3, &[]));
+        let aperture = tile(vm, (4, 5, 1));
+        let directional = text(vm, "directional_opacity").data;
+        let base_lum = vm.string_ids("luminosity")[0];
+        vm.heap().set(proto.area, base_lum, N(1.));
+        for y in 1..=H {
+            if y == 5 {
+                continue;
+            }
+            let wall = tile(vm, (4, y, 1));
+            write(&mut frame, wall, vm.opacity_id, 1.);
+            write(&mut frame, wall, directional, 15.);
+        }
+        set_loc(&frame, door.data, aperture);
+        write(&mut frame, door, vm.opacity_id, 1.);
+        write(&mut frame, door, vm.string_ids("flags_1")[0], 2.);
+        write(&mut frame, aperture, directional, 4.);
+        call(vm, "rd_light_set", &[origin, N(5.), N(1.), Val::null()]).unwrap();
+        vm.advance_tick();
+        let reg = vm.world.lighting.get().unwrap();
+        assert!(reg.borrow().raw((4, 5, 1))[0] > 0.);
+        assert_eq!(reg.borrow().raw((5, 5, 1)), [0.; 3]);
+        write(&mut frame, aperture, directional, 15.);
+        vm.advance_tick();
+        assert_eq!(reg.borrow().raw((4, 5, 1)), [0.; 3]);
+
+        // Negative and positive ties in DM round(x,1/64) go towards +infinity.
+        assert_eq!(
+            display([-1. / 128., 1. / 128., 3. / 128.]),
+            ([0., 1. / 64., 2. / 64.], true)
+        );
+        assert_eq!(display([4., 2., 1.]), ([1., 0.5, 0.25], true));
+        // Disabling a receiver produces exactly one removal row even when it was dark.
+        let args = [N(1.), N(5.), N(5.), N(1.), N(1.), N(1.)];
+        call(vm, "rd_light_region", &args).unwrap();
+        assert_eq!(
+            call(vm, "rd_light_receiver", &[tile(vm, (5, 5, 1))]).unwrap(),
+            N(1.)
+        );
+        call(vm, "rd_light_drain", &[N(1.)]).unwrap();
+        call(vm, "rd_light_region", &args).unwrap();
+        assert!(
+            vm.lists()
+                .items(call(vm, "rd_light_drain", &[N(1.)]).unwrap().data)
+                .is_empty()
+        );
+        let mut off = args;
+        off[5] = N(0.);
+        call(vm, "rd_light_region", &off).unwrap();
+        let rows = vm
+            .lists()
+            .items(call(vm, "rd_light_drain", &[N(1.)]).unwrap().data);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(vm.lists().items(rows[0].data), [tile(vm, (5, 5, 1))]);
+        assert_eq!(
+            call(vm, "rd_light_lum", &[tile(vm, (5, 5, 1))]).unwrap(),
+            N(1.)
+        );
+    });
+}
