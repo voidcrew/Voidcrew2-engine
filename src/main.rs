@@ -3862,7 +3862,9 @@ fn run() {
         assoc_only: Default::default(),
         lent_ids: Default::default(),
         tag_ids: Default::default(),
-        tag_cache: RefCell::new(HashMap::new()),
+        tag_index: Default::default(),
+        tagged_tiles: Default::default(),
+        tag_defaults: Default::default(),
         ref_counts,
     };
     if exec_idx != usize::MAX || boot || !exec_seq.is_empty() {
@@ -4001,7 +4003,6 @@ fn run() {
             now: Cell::new(0),
             rng: RefCell::new(MtRand::new(5489)),
             static_string_ids: std::cell::OnceCell::new(),
-            tag_class_defaults: std::cell::OnceCell::new(),
             string_cache: RefCell::new(HashMap::new()),
             class_index: RefCell::new(HashMap::new()),
             base_dir: base_dir.clone(),
@@ -4673,7 +4674,6 @@ fn run() {
             now: Cell::new(0),
             rng: RefCell::new(MtRand::new(5489)),
             static_string_ids: std::cell::OnceCell::new(),
-            tag_class_defaults: std::cell::OnceCell::new(),
             string_cache: RefCell::new(HashMap::new()),
             class_index: RefCell::new(HashMap::new()),
             base_dir: base_dir.clone(),

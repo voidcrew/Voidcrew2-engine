@@ -323,11 +323,12 @@ fn hello(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
 }
 
 fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
-    let versions: Vec<_> = super::system_versions()
+    let mut versions: Vec<_> = super::system_versions()
         .into_iter()
         .filter(|(name, _)| *name != "level" || cx.vm.world.tiles.is_some())
         .map(|(name, version)| (name, make_num(f64::from(version))))
         .collect();
+    versions.push(("tag_index", Val::num(1.)));
     Ok(BridgeOut::Value(make_assoc(cx, &versions)))
 }
 

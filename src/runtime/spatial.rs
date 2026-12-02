@@ -204,6 +204,11 @@ impl Vm<'_> {
                 let mut grid = self.world.grid.borrow_mut();
                 grid.dimensions.2 = new_z;
                 tiles.grow_z(new_z as u16, Proto { class: turf_class, area });
+                if self.heap().tagged_class(turf_class) {
+                    for z in old_z + 1..=new_z { for y in 1..=height { for x in 1..=width {
+                        self.heap().add_tile_tag(tile_id(x as u16,y as u16,z as u16));
+                    } } }
+                }
                 grid.positions.entry(area).or_insert((1, 1, old_z + 1));
             }
             self.boot_progress("z_allocated", true, None);
@@ -333,6 +338,7 @@ impl Vm<'_> {
                 }
             }
             if new_w > old_w || new_h > old_h {
+                let tagged = self.heap().tagged_class(turf_class);
                 tiles.resize_xy(new_w as u16, new_h as u16);
                 for z in 1..=old_d {
                     for y in 1..=new_h {
@@ -342,6 +348,7 @@ impl Vm<'_> {
                             }
                             let tile = tile_id(x as u16, y as u16, z as u16);
                             tiles.install(tile, Proto { class: turf_class, area });
+                            if tagged { self.heap().add_tile_tag(tile); }
                             if !skip_turf_init {
                                 added.push(tile);
                             }

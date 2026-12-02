@@ -136,6 +136,7 @@ impl Rect {
         }
     }
     fn scrub(self, vm: &Vm, tiles: &TileMap) {
+        vm.heap().remove_rect_tags(self);
         self.unlink_boundary_air(vm, tiles);
         let mut touched = Vec::new();
         tiles.touched_in(self.z, self.x, self.y, self.w, self.h, &mut touched);
@@ -418,6 +419,9 @@ pub(crate) fn install(
             }
         }
     }
+    if data.classes.iter().any(|&class| vm.heap().tagged_class(class)) {
+        for id in rect.ids() { vm.heap().add_tile_tag(id); }
+    }
     // Reviewed open ground has shared air and no movables, vertical links or
     // passability hooks. Build image-image edges here. Eager turfs and subsequent
     // edits run the game's normal two-sided adjacency update.
@@ -571,6 +575,7 @@ pub(crate) fn release(
     let previous_areas = rect.previous_areas(tiles);
     rect.scrub(vm, tiles);
     let freed_bytes = tiles.replace_rect(rect, proto, None);
+    if vm.heap().tagged_class(proto.class) { for id in rect.ids() { vm.heap().add_tile_tag(id); } }
     rect.notify(vm);
     Ok(ReleaseStats {
         tiles: usize::from(w) * usize::from(h),

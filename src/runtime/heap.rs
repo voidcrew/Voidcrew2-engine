@@ -31,6 +31,7 @@ pub(crate) struct ObjectMemory {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Heap<'a> {
+    world: Option<&'a WorldState>,
     bindings: &'a Bindings,
     tiles: Option<&'a TileMap>,
     objects: &'a PhaseCell<Vec<ObjSlot>>,
@@ -46,6 +47,7 @@ impl WorldState {
     #[inline]
     pub(crate) fn heap(&self) -> Heap<'_> {
         Heap {
+            world: Some(self),
             bindings: &self.bindings,
             tiles: self.tiles.as_deref(),
             objects: &self.objects,
@@ -214,6 +216,88 @@ impl Heap<'_> {
         }
     }
 
+    fn tag_ids(&self) -> &[u32] {
+        let Some(world) = self.world else { return &[] };
+        world.tag_ids.get_or_init(|| world.strings.iter().enumerate()
+            .filter_map(|(i, s)| (s == "tag").then_some(i as u32)).collect())
+    }
+
+    fn dynamic_tag(&self) -> Option<u32> {
+        self.world?.intern.borrow().get("tag").copied()
+    }
+
+    fn is_tag(&self, field: u32) -> bool {
+        let ids = self.tag_ids();
+        ids.contains(&field) || (ids.is_empty() && self.dynamic_tag() == Some(field))
+    }
+
+    fn slot_tag(&self, id: u32, slot: &ObjSlot) -> Option<u32> {
+        let world = self.world?;
+        if self.tags.get(slot.class_id as usize).copied().unwrap_or(0) == 0 { return None }
+        let ids = self.tag_ids();
+        let dynamic;
+        let fields = if ids.is_empty() {
+            dynamic = [self.dynamic_tag()?];
+            &dynamic[..]
+        } else { ids };
+        let defaults = world.tag_defaults.get_or_init(|| {
+            let values = (0..self.defaults.len()).flat_map(|class| ids.iter().map(move |&field|
+                class_default_value(self.defaults, self.tags, class as u32, field))).collect();
+            (ids.len(), values)
+        });
+        crate::runtime::client::cached_tag_value(slot.class_id, fields, defaults,
+            |field| self.read_slot(id, slot, field, false)).filter(|v| v.tag == 0x06).map(|v| v.data)
+    }
+
+    fn tile_tag(&self, id: u32) -> Option<u32> {
+        let fields = self.tag_ids();
+        let value = if fields.is_empty() {
+            self.get(id, self.dynamic_tag()?)
+        } else {
+            fields.iter().find_map(|&field| self.get(id, field))
+        };
+        value.filter(|v| v.tag == 6).map(|v| v.data)
+    }
+
+    pub(crate) fn tagged_class(&self, class: u32) -> bool {
+        self.tag_ids().iter().find_map(|&field| class_default_value(self.defaults,self.tags,class,field))
+            .is_some_and(|v| v.tag == 6)
+    }
+
+    pub(crate) fn add_tile_tag(&self, id: u32) {
+        self.change_tag(id, None, self.tile_tag(id));
+    }
+
+    pub(crate) fn remove_rect_tags(&self, rect: crate::engine::level::Rect) {
+        let Some(world) = self.world else { return };
+        let first = crate::engine::tiles::tile_id(rect.x,rect.y,rect.z);
+        let last = crate::engine::tiles::tile_id(rect.x+rect.w-1,rect.y+rect.h-1,rect.z);
+        let ids: Vec<_> = world.tagged_tiles.borrow().range(first..=last).copied().filter(|id| rect.contains(*id)).collect();
+        for id in ids { self.change_tag(id,self.tile_tag(id),None); }
+    }
+
+    fn change_tag(&self, id: u32, old: Option<u32>, new: Option<u32>) {
+        if old == new { return }
+        let world = self.world.unwrap();
+        if is_tile(id) {
+            if new.is_some() { world.tagged_tiles.borrow_mut().insert(id); }
+            else { world.tagged_tiles.borrow_mut().remove(&id); }
+        }
+        let spelling = |field: u32| world.strings.get(field as usize).cloned().or_else(||
+            world.dyn_strings.borrow().get((field as usize).checked_sub(world.strings.len())?).cloned());
+        let mut index = world.tag_index.borrow_mut();
+        if let Some(key) = old.and_then(spelling) {
+            if let Some(ids) = index.get_mut(&key) {
+                ids.remove(&id);
+                if ids.is_empty() { index.remove(&key); }
+            }
+            counted::candidate(self.counts, Val::object(id));
+        }
+        if let Some(key) = new.and_then(spelling) {
+            index.entry(key).or_default().insert(id);
+        }
+    }
+
     fn turf_loc(&self, class: u32, field: u32) -> bool {
         field == self.loc && self.tags.get(class as usize) == Some(&0x0a)
     }
@@ -243,7 +327,11 @@ impl Heap<'_> {
             if field == self.loc { return self.set_untracked(id, field, v); }
             if field == tiles.type_field { return self.own(id, field); }
             probe::field(id, tiles.class_of(id)?, field);
-            return tiles.set_own(id, field, v);
+            if !self.is_tag(field) { return tiles.set_own(id, field, v) }
+            let old = self.tile_tag(id);
+            let previous = tiles.set_own(id, field, v);
+            self.change_tag(id,old,self.tile_tag(id));
+            return previous;
         }
         let mut arena = self.objects.borrow_mut();
         let slot = arena
@@ -265,6 +353,8 @@ impl Heap<'_> {
 
     #[inline]
     fn set_live_field(&self, id: u32, slot: &mut ObjSlot, field: u32, v: Val) -> Option<Val> {
+        let tag = self.is_tag(field);
+        let previous = tag.then(|| self.slot_tag(id, slot)).flatten();
         let old = if let Some(m) = self.bindings.member(slot.class_id, field) {
             self.store_bound(id, &mut slot.fields, m, v)
         } else {
@@ -273,6 +363,7 @@ impl Heap<'_> {
         probe::field(id, slot.class_id, field);
         RefCounts::guard_dirty(self.counts, true, id);
         self.replace_edge(id, slot.class_id, field, old, Some(v));
+        if tag { self.change_tag(id, previous, self.slot_tag(id, slot)); }
         old
     }
 
@@ -349,7 +440,10 @@ impl Heap<'_> {
             let tiles = self.tiles?;
             if field == self.loc { return self.set_untracked(id, field, Val::null()); }
             if field == tiles.type_field { return self.own(id, field); }
+            let tag = self.is_tag(field);
+            let previous = tag.then(|| self.tile_tag(id)).flatten();
             let old = tiles.unset(id, field)?;
+            if tag { self.change_tag(id,previous,self.tile_tag(id)); }
             probe::field(id, tiles.class_of(id)?, field);
             return Some(old);
         }
@@ -357,12 +451,15 @@ impl Heap<'_> {
         let slot = arena
             .get_mut(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)?;
+        let tag = self.is_tag(field);
+        let previous = tag.then(|| self.slot_tag(id, slot)).flatten();
         let old = if let Some(m) = self.bindings.member(slot.class_id, field) {
             self.bindings.take(id, m).or_else(|| slot.fields.0.remove(m.field))
         } else { slot.fields.0.remove(field) }?;
         probe::field(id, slot.class_id, field);
         RefCounts::guard_dirty(self.counts, true, id);
         self.replace_edge(id, slot.class_id, field, Some(old), None);
+        if tag { self.change_tag(id, previous, self.slot_tag(id, slot)); }
         Some(old)
     }
 
@@ -436,6 +533,7 @@ impl Heap<'_> {
     }
 
     fn clear_slot(&self, id: u32, slot: &mut ObjSlot) {
+        self.change_tag(id, self.slot_tag(id, slot), None);
         self.counts.borrow_mut().clear_vars_memo(id);
         self.bindings.clear(id, slot.class_id, |field, v| self.replace_edge(id, slot.class_id, field, Some(v), None));
         if slot.class_id != DELETED_CLASS {
@@ -451,7 +549,9 @@ impl Heap<'_> {
         if is_tile(id) {
             if let Some(tiles) = self.tiles && let Some(class) = tiles.class_of(id) {
                 probe::lifecycle(id, class, "<clear>");
+                let old = self.tile_tag(id);
                 tiles.reset_class(id, class);
+                self.change_tag(id,old,self.tile_tag(id));
             }
             return;
         }
@@ -463,6 +563,7 @@ impl Heap<'_> {
             .filter(|s| s.class_id != DELETED_CLASS)
         {
             self.clear_slot(id, slot);
+            self.change_tag(id, None, self.slot_tag(id, slot));
         }
     }
 
@@ -500,6 +601,7 @@ impl Heap<'_> {
                 }
             }
         }
+        self.change_tag(id, None, self.slot_tag(id, &slot));
         slot
     }
 
@@ -520,7 +622,9 @@ impl Heap<'_> {
                 if let Some(old_class) = tiles.class_of(id) {
                     probe::lifecycle(id, old_class, "<clear>");
                 }
+                let old = self.tile_tag(id);
                 tiles.set_class(id, class);
+                self.change_tag(id,old,None);
                 if tiles.class_of(id).is_none() { return; }
                 probe::placement(id, class, fields);
                 // Placement reports the initial fields together, as it does for arena slots.
@@ -531,6 +635,7 @@ impl Heap<'_> {
                         tiles.set_own(id, field, v);
                     }
                 }
+                self.add_tile_tag(id);
             }
             return;
         }
@@ -555,6 +660,7 @@ impl Heap<'_> {
         if is_tile(id) {
             if let Some(tiles) = self.tiles && let Some(class) = tiles.class_of(id) {
                 probe::lifecycle(id, class, "<clear>");
+                self.change_tag(id,self.tile_tag(id),None);
                 tiles.erase(id);
                 probe::lifecycle(id, class, "<deleted>");
             }
@@ -581,11 +687,25 @@ impl Heap<'_> {
 
     /// Claim the detached fields built by the DMB loader before VM construction.
     pub(crate) fn claim_boot_fields(&self) {
+        if let Some(tiles) = self.tiles {
+            let (w,h,depth) = tiles.dims();
+            let default_tags = self.tags.iter().enumerate().any(|(c,&tag)| tag == 0x0a && self.tagged_class(c as u32));
+            let mut own = Vec::new();
+            for z in 1..=depth {
+                let rect = crate::engine::level::Rect {z,x:1,y:1,w,h};
+                if default_tags { for id in rect.ids() { self.add_tile_tag(id); } }
+                else {
+                    tiles.touched_in(z,1,1,w,h,&mut own);
+                    for &id in &own { self.add_tile_tag(id); }
+                }
+            }
+        }
         for (id, slot) in self.objects.borrow_mut().iter_mut().enumerate() {
             self.counts.borrow_mut().remember_class(id as u32, slot.class_id);
             if slot.class_id == DELETED_CLASS || slot.fields.0.owner() != u32::MAX {
                 continue;
             }
+            self.change_tag(id as u32, None, self.slot_tag(id as u32, slot));
             slot.fields.0.assign_owner(id as u32);
             for (field, value) in slot.fields.entries() {
                 self.replace_edge(id as u32, slot.class_id, field, None, Some(value));
@@ -943,6 +1063,7 @@ pub(crate) fn with_binding_test_heap(bindings: &Bindings, test: impl FnOnce(Heap
     let counts = RefCell::default();
     let next_creation = Cell::new(17);
     test(Heap {
+        world: None,
         bindings,
         tiles: None,
         objects: &objects,
@@ -969,6 +1090,7 @@ mod storage_tests {
         tiles.resize_xy(2, 1);
         tiles.grow_z(1, Proto { class: 0, area: 15 });
         let heap = Heap {
+            world: None,
             bindings: &tiles.bindings,
             tiles: Some(&tiles),
             objects: &PhaseCell::default(),
@@ -1075,6 +1197,7 @@ mod storage_tests {
         let appearance = DirSet::new(0, &[], &[]);
         let defaults = [vec![(9, Val { tag: 0x3e, data: 1 })]];
         let heap = Heap {
+            world: None,
             bindings: &Bindings::default(),
             tiles: None,
             objects: &arena,

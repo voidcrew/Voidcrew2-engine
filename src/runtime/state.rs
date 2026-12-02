@@ -248,13 +248,10 @@ pub(crate) struct WorldState {
     pub(crate) assoc_only: PhaseCell<std::collections::HashSet<u32>>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
-    /// Every DMB string id spelling `tag`, filled on the first tag lookup so a
-    /// `tag` write can invalidate the cache without another string-table scan.
     pub(crate) tag_ids: std::cell::OnceCell<Vec<u32>>,
-    /// Tag text -> object id, filled by `locate_by_tag`. Entries are validated
-    /// on every hit, and tag writes remove the old and new tag keys, so
-    /// duplicate tags fall back to the same ordered scan as before.
-    pub(crate) tag_cache: RefCell<HashMap<String, u32>>,
+    pub(crate) tag_index: RefCell<HashMap<String, std::collections::BTreeSet<u32>>>,
+    pub(crate) tagged_tiles: RefCell<std::collections::BTreeSet<u32>>,
+    pub(crate) tag_defaults: std::cell::OnceCell<(usize, Vec<Option<Val>>)>,
     /// Maintained DM reference counts for objects and lists.
     pub(crate) ref_counts: Rc<RefCell<super::refcount::RefCounts>>,
     /// Loop budget and `world.cpu`/`map_cpu` (`runtime/ticker.rs`).
@@ -775,19 +772,6 @@ pub(crate) fn class_list_default(f: &Frame, class_id: u32, field: u32) -> Option
     Some(typepath_list_default(fields[index].1))
 }
 
-
-fn frame_string(f: &Frame, id: u32) -> String {
-    if let Some(text) = f.world.strings.get(id as usize) {
-        return text.clone();
-    }
-    let base = f.world.strings.len() as u32;
-    if id >= base
-        && let Some(text) = f.world.dyn_strings.borrow().get((id - base) as usize)
-    {
-        return text.clone();
-    }
-    String::new()
-}
 
 fn cell_rank(dimensions: (i32, i32, i32), coords: (i32, i32, i32)) -> usize {
     let (w, h, _) = dimensions;
@@ -1838,24 +1822,6 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 let old = heap.set(object, id, val).or_else(|| {
                     class_default_value(&f.world.class_defaults, &f.world.class_tags, class, id)
                 });
-                let dynamic_tag = id as usize >= f.world.strings.len()
-                    && f.world.intern.try_borrow().is_ok_and(|names| names.get("tag") == Some(&id));
-                if dynamic_tag || f.world.tag_ids.get().is_some_and(|ids| ids.contains(&id)) {
-                    // BYOND's tag registry removes only the written object's old
-                    // mapping. TG's base Destroy() writes `tag = null` on every
-                    // qdel, including untagged datums; clearing the whole cache
-                    // for those no-op writes made the weakref cache useless.
-                    let old_tag = old.filter(|v| v.tag == 0x06).map(|v| frame_string(f, v.data));
-                    let new_tag = (val.tag == 0x06).then(|| frame_string(f, val.data));
-                    let mut cache = f.world.tag_cache.borrow_mut();
-                    if let Some(old) = old_tag {
-                        cache.remove(&old);
-                        counted::candidate(&f.world.ref_counts, Val::object(object));
-                    }
-                    if let Some(new) = new_tag {
-                        cache.remove(&new);
-                    }
-                }
                 if is_dir {
                     f.world.dir_set.note_write(object, class, kind, old, val);
                 }
@@ -2285,7 +2251,6 @@ pub(crate) struct Vm<'a> {
     /// Every DMB string-table id spelling each name (the table has duplicates),
     /// built on first use so name lookups don't scan the whole table.
     pub(crate) static_string_ids: std::cell::OnceCell<HashMap<String, Vec<u32>>>,
-    pub(crate) tag_class_defaults: std::cell::OnceCell<(usize, Vec<Option<Val>>)>,
     /// Stable reference-counted views of interned strings. Hot builtins such as
     /// `/regex/proc/Find` used to clone the entire subject on every call; TG's
     /// map parser calls it hundreds of times per tick with the same 190 KiB text.
@@ -3117,7 +3082,9 @@ pub(super) mod multi_vm_tests {
                 assoc_only: Default::default(),
                 lent_ids: Default::default(),
                 tag_ids: Default::default(),
-                tag_cache: RefCell::new(HashMap::new()),
+                tag_index: Default::default(),
+                tagged_tiles: Default::default(),
+                tag_defaults: Default::default(),
                 ref_counts: Rc::new(RefCell::new(Default::default())),
                 ticker: TickerWorld::default(),
             });
@@ -3180,8 +3147,7 @@ pub(super) mod multi_vm_tests {
                 now: Cell::new(0),
                 rng: RefCell::new(MtRand::new(5489)),
                 static_string_ids: std::cell::OnceCell::new(),
-                tag_class_defaults: std::cell::OnceCell::new(),
-                string_cache: RefCell::new(HashMap::new()),
+                    string_cache: RefCell::new(HashMap::new()),
                 base_dir: String::new(),
                 exec: Rc::new(ExecCtx::new()),
                 debug: DebugFlags::default(),
