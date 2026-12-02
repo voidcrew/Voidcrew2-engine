@@ -430,3 +430,13 @@ var/datum/thing/thread_obj
 	var/datum/thing/D = new
 	var/obj/o/O = new
 	return "[c2("writelist", D.vars, 1)]|[c2("writelist", O.overlays, 1)]|[length(O.overlays)]"
+
+/proc/t47()
+	var/obj/old_parent = new(locate(1, 1, 1))
+	var/obj/new_parent = new(locate(1, 1, 1))
+	var/obj/child = new(locate(1, 1, 1))
+	old_parent.vis_contents += child
+	var/list/view = child.vis_locs
+	var/before = refcount(old_parent)
+	var/result = c2("writelist", view, new_parent)
+	return "[result]|[length(view)]|[view[1] == new_parent]|[length(old_parent.vis_contents)]|[child in new_parent.vis_contents]|[refcount(old_parent) - before]"

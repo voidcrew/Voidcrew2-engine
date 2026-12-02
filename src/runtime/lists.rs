@@ -331,29 +331,30 @@ impl Lists<'_> {
 
     /// The owner of this list went away: empty it and mark it dead.
     pub(crate) fn kill(&self, id: u32) {
-        self.kill_with(id, true)
-    }
-
-    /// Kill a derived list whose entries are not DM references (vis_locs).
-    pub(crate) fn kill_without_counts(&self, id: u32) {
-        self.kill_with(id, false)
-    }
-
-    fn kill_with(&self, id: u32, counts: bool) {
         RefCounts::guard_dirty(self.counts, false, id);
         super::filters::forget_cached_list(id);
         self.assoc_only.borrow_mut().remove(&id);
         let items = self.items.borrow_mut().get_mut(id as usize).map(std::mem::take);
         let assoc = self.assoc.borrow_mut().get_mut(id as usize).map(std::mem::take);
-        if counts {
-            let mut table = self.counts.borrow_mut();
-            if let Some(items) = items {
-                for v in items { table.remove(v); }
-            }
-            if let Some(assoc) = assoc {
-                for (key, value) in assoc.iter() { table.remove(key); table.remove(value); }
-            }
+        let mut table = self.counts.borrow_mut();
+        if let Some(items) = items {
+            for v in items { table.remove(v); }
         }
+        if let Some(assoc) = assoc {
+            for (key, value) in assoc.iter() { table.remove(key); table.remove(value); }
+        }
+        self.mark_dead(id);
+    }
+
+    /// A native vis view ceases to exist with its owner even if DM holds a
+    /// handle to it. Invalidate the handle now. Once its aliases leave, the
+    /// collector can independently check and free its empty backing storage.
+    pub(super) fn expire_empty_view(&self, id: u32) {
+        debug_assert_eq!(self.len(id), 0);
+        self.mark_dead(id);
+    }
+
+    fn mark_dead(&self, id: u32) {
         let mut dead = self.dead.borrow_mut();
         let word = id as usize / 64;
         if dead.len() <= word {

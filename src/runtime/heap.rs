@@ -10,6 +10,7 @@ pub(crate) struct Heap<'a> {
     objects: &'a RefCell<Vec<ObjSlot>>,
     defaults: &'a [Vec<(u32, Val)>],
     tags: &'a [u8],
+    appearance: &'a super::appearance::DirSet,
     loc: u32,
     counts: &'a RefCell<RefCounts>,
     next_creation: &'a Cell<u32>,
@@ -22,6 +23,7 @@ impl Vm<'_> {
             objects: &self.objects,
             defaults: &self.class_defaults,
             tags: &self.class_tags_rc,
+            appearance: &self.world.dir_set,
             loc: self.loc_id_spatial,
             counts: &self.world.ref_counts,
             next_creation: &self.world.next_object_creation,
@@ -36,6 +38,7 @@ impl Frame {
             objects: &self.objects,
             defaults: &self.class_defaults,
             tags: &self.class_tags,
+            appearance: &self.world.dir_set,
             loc: self.loc_id_spatial,
             counts: &self.world.ref_counts,
             next_creation: &self.world.next_object_creation,
@@ -112,6 +115,24 @@ impl Heap<'_> {
         field == self.loc && self.tags.get(class as usize) == Some(&0x0a)
     }
 
+    pub(crate) fn weak_image_location(&self, class: u32, field: u32, value: Val) -> bool {
+        field == self.loc && value.tag == 0x29 && self.appearance.is_image_class(class)
+    }
+
+    fn replace_edge(&self, owner: u32, class: u32, field: u32, mut old: Option<Val>, mut new: Option<Val>) {
+        if field == self.loc {
+            if self.turf_loc(class, field) { return; }
+            if self.appearance.is_image_class(class) {
+                let from = old.filter(|v| v.tag == 0x29);
+                let to = new.filter(|v| v.tag == 0x29);
+                self.appearance.move_attachment(owner, from.map(|v| v.data), to.map(|v| v.data));
+                if from.is_some() { old = None; }
+                if to.is_some() { new = None; }
+            }
+        }
+        counted::track_replace(self.counts, old, new);
+    }
+
     #[inline]
     pub(crate) fn set(&self, id: u32, field: u32, v: Val) -> Option<Val> {
         let mut arena = self.objects.borrow_mut();
@@ -120,9 +141,7 @@ impl Heap<'_> {
             .filter(|s| s.class_id != DELETED_CLASS)?;
         RefCounts::guard_dirty(self.counts, true, id);
         let old = slot.fields.0.insert(field, v);
-        if !self.turf_loc(slot.class_id, field) {
-            counted::track_replace(self.counts, old, Some(v));
-        }
+        self.replace_edge(id, slot.class_id, field, old, Some(v));
         old
     }
 
@@ -146,9 +165,7 @@ impl Heap<'_> {
             .filter(|s| s.class_id != DELETED_CLASS)?;
         let old = slot.fields.0.remove(field)?;
         RefCounts::guard_dirty(self.counts, true, id);
-        if !self.turf_loc(slot.class_id, field) {
-            counted::track_remove(self.counts, old);
-        }
+        self.replace_edge(id, slot.class_id, field, Some(old), None);
         Some(old)
     }
 
@@ -173,11 +190,9 @@ impl Heap<'_> {
             .map_or(0, |s| s.fields.len())
     }
 
-    fn clear_slot(&self, slot: &mut ObjSlot) {
+    fn clear_slot(&self, id: u32, slot: &mut ObjSlot) {
         for (field, value) in slot.fields.entries() {
-            if !self.turf_loc(slot.class_id, field) {
-                counted::track_remove(self.counts, value);
-            }
+            self.replace_edge(id, slot.class_id, field, Some(value), None);
         }
         slot.fields.0.reset();
     }
@@ -189,7 +204,7 @@ impl Heap<'_> {
             .get_mut(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)
         {
-            self.clear_slot(slot);
+            self.clear_slot(id, slot);
         }
     }
 
@@ -208,9 +223,7 @@ impl Heap<'_> {
         }
         own.assign_owner(id);
         for (field, value) in own.entries() {
-            if !self.turf_loc(class, field) {
-                counted::track_add(self.counts, value);
-            }
+            self.replace_edge(id, class, field, None, Some(value));
         }
         ObjSlot {
             class_id: class,
@@ -232,20 +245,27 @@ impl Heap<'_> {
     pub(crate) fn replace(&self, id: u32, class: u32, fields: &[(u32, Val)]) {
         RefCounts::guard_dirty(self.counts, true, id);
         if let Some(slot) = self.objects.borrow_mut().get_mut(id as usize) {
-            self.clear_slot(slot);
+            self.clear_slot(id, slot);
             *slot = self.new_slot(id, class, fields);
         }
     }
 
     pub(crate) fn tombstone(&self, id: u32) {
         RefCounts::guard_dirty(self.counts, true, id);
+        // Published client images were already notified by image_loc_deleted.
+        // Clear the same weak field on all other images before retiring the id.
+        if let Some(images) = self.appearance.take_attached_images(id) {
+            for image in images {
+                self.set(image, self.loc, Val::null());
+            }
+        }
         if let Some(slot) = self
             .objects
             .borrow_mut()
             .get_mut(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)
         {
-            self.clear_slot(slot);
+            self.clear_slot(id, slot);
             slot.class_id = DELETED_CLASS;
             slot.fields = ObjectFields::default();
         }
@@ -265,9 +285,7 @@ impl Heap<'_> {
             }
             slot.fields.0.assign_owner(id as u32);
             for (field, value) in slot.fields.entries() {
-                if !self.turf_loc(slot.class_id, field) {
-                    counted::track_add(self.counts, value);
-                }
+                self.replace_edge(id as u32, slot.class_id, field, None, Some(value));
             }
         }
     }
@@ -611,6 +629,7 @@ pub(crate) fn set_mob_identity(
             objects,
             defaults: &[],
             tags: class_tags,
+            appearance: &world.dir_set,
             loc: u32::MAX,
             counts: &world.ref_counts,
             next_creation: &world.next_object_creation,
@@ -662,10 +681,12 @@ mod storage_tests {
         let counts = RefCell::new(RefCounts::default());
         let next = Cell::new(17);
         let tags = [0x20, 0x0a, 0x0b, 0x09];
+        let appearance = super::super::appearance::DirSet::new(0, &[], &[]);
         let defaults = [vec![(9, Val { tag: 0x3e, data: 1 })]];
         let heap = Heap {
             objects: &arena,
             tags: &tags,
+            appearance: &appearance,
             defaults: &defaults,
             loc: 42,
             counts: &counts,

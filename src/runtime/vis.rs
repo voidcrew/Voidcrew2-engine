@@ -52,6 +52,9 @@ pub(crate) struct VisIndex {
     locs: HashMap<u32, u32>,
     /// list id -> (owner, side).
     views: HashMap<u32, (u32, VisSide)>,
+    /// Detached view handles read as null. Storage remains until external
+    /// owners release their references and the list passes its own guard.
+    pub(super) expired: HashSet<u32>,
     /// Holders whose `vis_contents` changed since the network layer last looked.
     dirty: HashSet<u32>,
 }
@@ -73,16 +76,6 @@ impl VisIndex {
 
     pub(crate) fn locs_list(&self, atom: u32) -> Option<u32> {
         self.locs.get(&atom).copied()
-    }
-
-    /// The collector has established these views are empty and private. Drop
-    /// their registration; the ordinary list collector can now retire them.
-    pub(super) fn detach_empty_views(&mut self, owner: u32) -> [Option<u32>; 2] {
-        let views = [self.contents.remove(&owner), self.locs.remove(&owner)];
-        for list in views.into_iter().flatten() {
-            self.views.remove(&list);
-        }
-        views
     }
 
     /// Holders whose `vis_contents` changed since the last call, in id order.
@@ -379,13 +372,13 @@ impl Vm<'_> {
             (index.vis.contents.get(&id).copied(), index.vis.locs.get(&id).copied())
         };
         if let Some(list) = contents {
-            for item in self.vis_items(list) {
+            let items = self.vis_items(list);
+            for item in &items {
                 if item.tag == 0x29 {
                     self.vis_unlink_back(item.data, id);
                 }
             }
-            counted::track_remove(&self.world.ref_counts, Val { tag: 0x28, data: list });
-            self.lists().kill(list);
+            self.lists().cut(list, 0..items.len());
         }
         if let Some(list) = locs {
             for holder in self.vis_items(list) {
@@ -393,14 +386,15 @@ impl Vm<'_> {
                     self.vis_remove(holder.data, Val::object(id));
                 }
             }
-            counted::track_remove(&self.world.ref_counts, Val { tag: 0x28, data: list });
-            self.lists().kill_without_counts(list);
         }
-        // Both lists die with their owner (lists.rs): a reference still held to
-        // one acts as null (dd.exe, probe vislists visafterdelete).
+        // A strong reference to the list does not keep the atom alive. DD
+        // nulls every handle when the atom dies (gcowners T6 / visdeadnull).
         let mut index = self.contents.borrow_mut();
         for list in contents.into_iter().chain(locs) {
             index.vis.views.remove(&list);
+            index.vis.expired.insert(list);
+            self.lists().expire_empty_view(list);
+            counted::track_remove(&self.world.ref_counts, Val { tag: 0x28, data: list });
         }
         index.vis.contents.remove(&id);
         index.vis.locs.remove(&id);

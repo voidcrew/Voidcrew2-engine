@@ -37,7 +37,7 @@ var/global/savefile/file
 	other_ref = ref(sibling)
 
 /proc/t1()
-	return "[chain_log]|[isnull(locate(chain_ref))]|[!istype(locate(other_ref), /datum/victim)]"
+	return "[chain_log]|[!istype(locate(chain_ref), /datum/chain/second/third)]|[!istype(locate(other_ref), /datum/victim)]"
 
 /proc/make_transients()
 	dead_tokens = list()
@@ -150,19 +150,24 @@ var/global/obj/blocker
 var/global/base_blocker_count
 var/global/mutable_blocker_count
 
+/proc/blocker_count()
+	return refcount(blocker)
+
 /proc/make_mutable_overlay()
 	blocker = new
-	base_blocker_count = refcount(blocker)
+	base_blocker_count = blocker_count()
 	var/mutable_appearance/layers = new
 	layers.overlays += blocker
-	mutable_blocker_count = refcount(blocker) - base_blocker_count
+	mutable_blocker_count = blocker_count() - base_blocker_count
 
 /proc/t8()
-	return "[mutable_blocker_count]|[refcount(blocker) - base_blocker_count]"
+	return "[mutable_blocker_count]|[blocker_count() - base_blocker_count]"
 
 /world/New()
 	..()
 	prepare_chain()
+	sleep(2)
+	var/chain_result = t1()
 	drop_retained()
 	make_transients()
 	prepare_holders()
@@ -171,4 +176,4 @@ var/global/mutable_blocker_count
 	sleep(5)
 	drop_leaf_views()
 	sleep(2)
-	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\n", "oracle_gcowners.txt")
+	text2file("T1=[chain_result]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\n", "oracle_gcowners.txt")

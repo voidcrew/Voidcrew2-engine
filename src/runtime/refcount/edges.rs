@@ -99,7 +99,9 @@ impl Edges {
         self.pages[1].refresh(objects.len(), &mut self.incoming, |id, values| {
             let slot = &objects[id];
             if slot.class_id != DELETED_CLASS {
-                values.extend(slot.fields.entries().map(|(_, v)| v).filter(|v| counted::tracked(*v)));
+                values.extend(slot.fields.entries().filter_map(|(field, v)| {
+                    (counted::tracked(v) && !vm.heap().weak_image_location(slot.class_id, field, v)).then_some(v)
+                }));
                 values.extend(contents.get(id as u32).iter().copied().map(Val::object));
             }
         });

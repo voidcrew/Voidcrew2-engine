@@ -128,6 +128,9 @@ pub(crate) struct DirSet {
     dir_id: u32,
     /// Per class: `/image`, `/mutable_appearance` or a subtype.
     image_classes: Vec<bool>,
+    /// An image's displayed location is weak. These ids let deletion clear
+    /// every attachment, including images which no client is currently using.
+    attached_images: RefCell<HashMap<u32, HashSet<u32>>>,
     /// Per class: `/mutable_appearance` or a subtype.
     mutable_classes: Vec<bool>,
     image_class: Option<u32>,
@@ -167,6 +170,7 @@ impl DirSet {
         let image_class = class_paths.iter().position(|p| p == "/image").map(|c| c as u32);
         Self {
             dir_id, image_classes, mutable_classes, image_class, client_classes,
+            attached_images: RefCell::new(HashMap::new()),
             dir_valid: RefCell::new(HashSet::new()),
             preserve_dir: RefCell::new(HashSet::new()),
             visible: RefCell::new(HashSet::new()),
@@ -181,6 +185,24 @@ impl DirSet {
     /// Whether the class is `/image`, `/mutable_appearance` or a subtype.
     pub(crate) fn is_image_class(&self, class_id: u32) -> bool {
         self.image_classes.get(class_id as usize).copied().unwrap_or(false)
+    }
+
+    pub(super) fn move_attachment(&self, image: u32, old: Option<u32>, new: Option<u32>) {
+        if old == new { return; }
+        let mut attached = self.attached_images.borrow_mut();
+        if let Some(old) = old
+            && let Some(images) = attached.get_mut(&old)
+        {
+            images.remove(&image);
+            if images.is_empty() { attached.remove(&old); }
+        }
+        if let Some(new) = new {
+            attached.entry(new).or_default().insert(image);
+        }
+    }
+
+    pub(super) fn take_attached_images(&self, target: u32) -> Option<HashSet<u32>> {
+        self.attached_images.borrow_mut().remove(&target)
     }
 
     /// Whether the class is `/mutable_appearance` or a subtype.

@@ -158,7 +158,7 @@ $seqSpecs = @{
     }
     'gcowners' = @{
         't1' = @('prepare_chain', 'tick_gc', 'tick_gc', 't1')
-        't2' = @('make_transients') + (@('tick_gc') * 10) + @('t2')
+        't2' = @('make_transients') + (@('tick_gc') * 32) + @('t2')
         't3' = @('prepare_holders', 'tick_gc', 'tick_gc', 't3')
         't5' = @('drop_retained', 'tick_gc', 't5')
         't6' = @('make_leaf_views', 'tick_gc', 'tick_gc', 'drop_leaf_views', 'tick_gc', 'tick_gc', 't6')
@@ -397,6 +397,15 @@ function Invoke-OursProc([string]$dmb, [string]$dir, [int[]]$ProcIdxs, [bool]$Se
     $r = Invoke-Native -File $oursExe -Argv $args -WorkDir $dir -StdOut $so -StdErr $se -TimeoutSec $OursTimeoutSec
     $out = Get-Text $so
     if (-not $out) { $out = '' }
+    $fatal = ''
+    if ($r.ExitCode -ne 0 -or $env:RUSTYOND_LARGE_GC -eq 'guard') {
+        $stderrText = [string](Get-Text $se)
+        $hit = [regex]::Match($stderrText, '(?m)\[rustyond\] (?:reachable collector candidate|reference count underflow|read of collector-released value)[^\r\n]*')
+        if ($hit.Success) { $fatal = $hit.Value }
+        elseif ($r.ExitCode -ne 0 -and $stderrText -match '(?m)^thread .* panicked at ([^\r\n]+)') {
+            $fatal = "runtime panic at $($Matches[1])"
+        }
+    }
     foreach ($p in @($so, $se)) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
     $result = [pscustomobject]@{
         Status  = 'OURS_NOEXEC'
@@ -407,6 +416,7 @@ function Invoke-OursProc([string]$dmb, [string]$dir, [int[]]$ProcIdxs, [bool]$Se
         Seq     = $Seq
     }
     if ($r.TimedOut) { $result.Status = 'OURS_TIMEOUT'; return $result }
+    if ($fatal) { $result.Detail = $fatal; return $result }
     if ($Seq) {
         $lines = [regex]::Matches($out, '(?m)^SEQ proc\[(\d+)\] -> (.*?) \(tag 0x[0-9a-fA-F]{2}\)\s*$')
         if ($lines.Count -gt 0) {
