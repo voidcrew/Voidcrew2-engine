@@ -49,7 +49,12 @@ static QUERY_NATIVE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CollectorMode { Off, On, Guard }
 
+#[cfg(test)]
+mod tile_tests;
+
 fn collector_mode() -> CollectorMode {
+    #[cfg(test)]
+    if tile_tests::GUARDED.get() { return CollectorMode::Guard; }
     static MODE: std::sync::OnceLock<CollectorMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("RUSTYOND_LARGE_GC").as_deref() {
         Ok("on") | Err(std::env::VarError::NotPresent) => CollectorMode::On,
@@ -474,27 +479,12 @@ impl RefCounts {
     }
 }
 
-// Only for the staged migration of callers without a world parameter. The
-// WP-20 binding selects the context (including nested runs); weak links never
-// own the world or its table. Remove this directory with the last legacy caller.
-thread_local! {
-    static LEGACY_WORLDS: RefCell<Vec<(std::rc::Weak<ExecCtx>, std::rc::Weak<WorldState>)>> =
-        const { RefCell::new(Vec::new()) };
-}
-
+// Only for callers without a world parameter (regex cursor drop). Resolves
+// through the bound ExecCtx's weak world link rather than a separate thread-local.
 fn with_legacy_world(f: impl FnOnce(&WorldState)) {
     let Some(exec) = ExecCtx::try_current() else { return }; // Detached DMB construction.
-    let world = LEGACY_WORLDS.with(|worlds| {
-        worlds.borrow().iter().rev().find(|(ctx, _)| ctx.as_ptr() == std::rc::Rc::as_ptr(&exec))
-            .and_then(|(_, world)| world.upgrade())
-    }).expect("bound execution context has no live world");
+    let world = exec.world().expect("bound execution context has no live world");
     f(&world);
-}
-
-pub(crate) fn guard_dirty_object(id: u32) {
-    if collector_mode() == CollectorMode::Guard {
-        with_legacy_world(|world| RefCounts::guard_dirty(&world.ref_counts, true, id));
-    }
 }
 
 /// Whether `frame` is still on the call stack as a caller. Candidates owned by
@@ -575,7 +565,7 @@ pub(crate) mod counted {
     }
 }
 
-// The native temporary-reference and regex cursor callbacks have no world parameter.
+// The regex cursor drop callback has no world parameter.
 pub(crate) fn candidate(value: Val) {
     if counted::tracked(value) {
         with_legacy_world(|world| counted::candidate(&world.ref_counts, value));
@@ -590,11 +580,7 @@ impl Vm<'_> {
             counts.exec = std::rc::Rc::downgrade(&self.exec);
             counts.alists = std::rc::Rc::downgrade(&self.alist_ids);
         }
-        LEGACY_WORLDS.with(|worlds| {
-            let mut worlds = worlds.borrow_mut();
-            worlds.retain(|(ctx, world)| ctx.strong_count() != 0 && world.strong_count() != 0);
-            worlds.push((std::rc::Rc::downgrade(&self.exec), std::rc::Rc::downgrade(&self.world)));
-        });
+        self.exec.set_world(&self.world);
         let heap = self.heap();
         heap.claim_boot_fields();
         let add = |v| counted::track_add(&self.world.ref_counts, v);
@@ -958,11 +944,12 @@ impl Walk<'_, '_> {
                 if kind == 0x0B {
                     count(v);
                 }
-                if let Some(list) = contents.vis.contents_list(v.data) {
-                    self.reach(Val { tag: 0x28, data: list });
-                }
-                if let Some(list) = contents.vis.locs_list(v.data) {
-                    self.reach(Val { tag: 0x28, data: list });
+                for list in [contents.vis.contents_list(v.data), contents.vis.locs_list(v.data)]
+                    .into_iter().flatten()
+                {
+                    let view = Val { tag: 0x28, data: list };
+                    count(view);
+                    self.reach(view);
                 }
                 for &member in contents.get(v.data) {
                     self.reach(Val { tag: 0x29, data: member });
@@ -1014,7 +1001,7 @@ impl<'a> Vm<'a> {
                 let mut direct = HashSet::new();
                 let mut add = |v| { if counted::tracked(v) { direct.insert(key(v)); } };
                 for &client in self.vm_clients.borrow().iter() { add(Val::object(client)); }
-                super::animate::for_each_value(&mut add);
+                self.world.animations.for_each_value(&mut add);
                 self.world.ref_counts.borrow_mut().refresh_edges(self);
                 ReleaseGuard { direct, walk: None }
             });
@@ -1097,7 +1084,7 @@ impl<'a> Vm<'a> {
         for &bits in roots {
             walk.reach(Val { tag: (bits >> 32) as u8, data: bits as u32 });
         }
-        super::animate::for_each_value(|v| walk.reach(v));
+        self.world.animations.for_each_value(|v| walk.reach(v));
         walk.run(|_| {});
         walk
     }
@@ -1175,8 +1162,8 @@ impl<'a> Vm<'a> {
         self.client_images.try_borrow().map_err(|_| "client_images")?.for_each_value(&mut visit);
         self.lifecycle.try_hook_roots(&mut visit).ok_or("lifecycle hooks")?;
         self.regex_store.try_for_each_value(&mut visit).ok_or("regex cursors")?;
-        super::byondapi::try_native_roots(&mut visit).ok_or("Byondapi jobs or references")?;
-        super::animate::try_owner_roots(&mut visit).ok_or("animations")?;
+        self.world.byondapi.try_native_roots(&self.exec, &mut visit).ok_or("Byondapi jobs or references")?;
+        self.world.animations.try_owner_roots(&mut visit).ok_or("animations")?;
         for v in [self.exec.pending_throw.get(), self.exec.move_obstacle.get()].into_iter().flatten() { visit(v); }
         for task in self.pending.try_borrow().map_err(|_| "pending")?.iter() {
             for c in &task.frames {
@@ -1777,10 +1764,10 @@ impl<'a> Vm<'a> {
         if hit.get() { return Some("pending lifecycle hook result".into()); }
         let _ = self.regex_store.try_for_each_value(&mut see);
         if hit.get() { return Some("regex cursor".into()); }
-        let _ = super::byondapi::try_native_roots(&mut see);
+        let _ = self.world.byondapi.try_native_roots(&self.exec, &mut see);
         if hit.get() { return Some("native Byondapi reference".into()); }
-        let _ = super::animate::try_owner_roots(&mut see);
-        super::animate::for_each_value(&mut see);
+        let _ = self.world.animations.try_owner_roots(&mut see);
+        self.world.animations.for_each_value(&mut see);
         if hit.get() { return Some("animation target or step".into()); }
         for task in self.pending.borrow().iter() {
             if task.prompt.as_ref().is_some_and(|p| p.choices.contains(&target)) {
@@ -1982,8 +1969,8 @@ impl<'a> Vm<'a> {
         // Their pinned overlay lists never enter the candidate queue.
         self.client_images.try_borrow().ok()?.for_each_value(&mut visit);
         self.lifecycle.try_hook_roots(&mut visit)?;
-        super::animate::try_owner_roots(&mut visit)?;
-        super::byondapi::try_native_roots(&mut visit)
+        self.world.animations.try_owner_roots(&mut visit)?;
+        self.world.byondapi.try_native_roots(&self.exec, &mut visit)
     }
 
     /// Scan every value held outside the heap once. This serves both sides of
@@ -2313,7 +2300,7 @@ impl<'a> Vm<'a> {
             self.for_each_root_value(|value| walk.reach(value));
             let _ = self.for_each_native_root_value(f, frame_roots, |value| walk.reach(value));
             // walk() already seeded every interned appearance.
-            super::animate::for_each_value(&mut |value| walk.reach(value));
+            self.world.animations.for_each_value(&mut |value| walk.reach(value));
             walk.run(|_| {});
             let elapsed = started.elapsed();
             GUARD_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2401,6 +2388,11 @@ impl<'a> Vm<'a> {
                     );
                 }
                 self.guard_release(&mut batch_guard, roots, target);
+                // A replaced turf has a stable handle, but its former vars
+                // view stops identifying a live proxy when its last alias dies.
+                if matches!(self.vars_proxies.borrow().get(&id), Some(VarProxy::Obj(owner)) if is_tile(*owner)) {
+                    self.vars_proxies.borrow_mut().remove(&id);
+                }
                 self.contents.borrow_mut().vis.expired.remove(&id);
                 self.lists().kill(id);
                 if stats {

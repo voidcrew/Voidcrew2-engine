@@ -246,16 +246,15 @@ pub(super) fn plan(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn footprint_checks_the_whole_rectangle_and_excludes_its_neighbor_ring() {
-        let c = Candidate {
+pub(super) fn test_pool(width: u16, height: u16) -> Pool {
+    Pool {
+        budget: 1.,
+        minerals: 0.,
+        entries: vec![Candidate {
             kind: 1,
             group: "test".into(),
-            width: 3,
-            height: 4,
+            width,
+            height,
             cost: 1.,
             minerals: 0.,
             weight: 1.,
@@ -264,11 +263,22 @@ mod tests {
             unpickable: false,
             exclude: vec![],
             linked: vec![],
-        };
+        }],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footprint_checks_the_whole_rectangle_and_excludes_its_neighbor_ring() {
+        let pool = test_pool(3, 4);
+        let c = &pool.entries[0];
         // With these dimensions exactly one lower-left corner is legal.
         let mut flags = vec![0; 47 * 49];
         let sample_grid =
-            |flags: &[u32]| sample(&c, 47, 49, &prefix(47, flags), &mut Random::new(123, 4));
+            |flags: &[u32]| sample(c, 47, 49, &prefix(47, flags), &mut Random::new(123, 4));
         let expected = Some(Rect {
             x: 22,
             y: 22,

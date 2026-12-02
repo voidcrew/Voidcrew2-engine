@@ -2362,7 +2362,6 @@ fn run() {
         }
         return;
     }    let h = parse_header(&data);
-    runtime::byondapi::set_dmb_version(h.vgen);
     println!(
         "gen={} lhs={} rhs={} flags=0x{:08x} large={} base={}",
         h.vgen, h.lhs, h.rhs, h.flags, h.large, h.base
@@ -3797,6 +3796,7 @@ fn run() {
         }
         map.compact_chunks();
     }
+    let world_epoch = next_filter_epoch();
     let world = Rc::new(WorldState {
         bindings: tiles.as_ref().map(|map| map.bindings.clone()).unwrap_or_default(),
         region_profile: runtime::region_profile::RegionProfile::open(&proc_paths),
@@ -3830,7 +3830,11 @@ fn run() {
         tile_h,
         map_format,
         next_object_creation,
-        filter_epoch: Cell::new(next_filter_epoch()),
+        filter_epoch: Cell::new(world_epoch),
+        filters: Default::default(),
+        animations: Default::default(),
+        byondapi: runtime::byondapi::ByondApiState::new(h.vgen, world_epoch),
+        next_vm_order: Cell::new(1),
         ticker: runtime::TickerWorld {
             loop_budget: if h.flags & 0x2 != 0 { u32::MAX } else { runtime::LOOP_BUDGET },
             cpu_id: strings.iter().position(|s| s == "cpu").map_or(u32::MAX, |i| i as u32),
@@ -4067,7 +4071,8 @@ fn run() {
         };
         boot_storage.take().unwrap().install(&mut vm);
         initialized_objects = Some(vm.objects.clone());
-        let _execution = vm.exec.bind();
+        let _execution = vm.exec.bind_world(&vm.world);
+        vm.world.byondapi.set_vm(&vm);
         vm.rebuild_ref_counts();
         intern_world_text(&vm, &world_text_fields);
         vm.lenient = lenient;
@@ -4309,14 +4314,14 @@ fn run() {
                         measured_drain(&vm);
                         // DD clears its remembered animate target after due
                         // sleepers have resumed, then again after link commands.
-                        clear_last_target();
+                        clear_last_target(&vm.world);
                         // Commands read by the poll that started this tick run
                         // at DD's post-sleeper point, before world/Tick and map
                         // sync, not after the tick's VM work.
                         queue_server_commands(&vm, &mut server, &mut commands);
                         let ready = commands.take_ready();
                         run_commands(&vm, &mut server, &wire_resources, ready);
-                        clear_last_target();
+                        clear_last_target(&vm.world);
                         let world_work = profiler::stage("world tick and client Stat");
                         vm.world_tick();
                         // DD's per-tick client update runs the due `client/Stat`
@@ -4774,7 +4779,8 @@ fn run() {
             err_log: RefCell::new(Vec::new()),
         };
         if let Some(storage) = boot_storage { storage.install(&mut vm); }
-        let _execution = vm.exec.bind();
+        let _execution = vm.exec.bind_world(&vm.world);
+        vm.world.byondapi.set_vm(&vm);
         vm.rebuild_ref_counts();
         intern_world_text(&vm, &world_text_fields);
         if exec_idx == usize::MAX && !boot {
@@ -4800,13 +4806,16 @@ fn run() {
             };
             vm.drain();
             // One tick of wall time for library threads (Byondapi awaits).
-            runtime::byondapi::wait_for_await_progress(std::time::Duration::from_secs_f64(
-                (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001),
-            ));
+            runtime::byondapi::wait_for_await_progress(
+                &vm.world,
+                std::time::Duration::from_secs_f64(
+                    (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001),
+                ),
+            );
             vm.advance_tick();
             vm.drain();
             // Same cleanup point as the serve loop: due sleepers have resumed.
-            clear_last_target();
+            clear_last_target(&vm.world);
             vm.world_tick();
             next = sequence.next();
             if next.is_none() && !complete {

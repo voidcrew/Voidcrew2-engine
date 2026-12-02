@@ -113,74 +113,63 @@ struct FilterIds {
     inline_ref: u32,
 }
 
-thread_local! {
+#[derive(Default)]
+pub(crate) struct FilterState {
     /// Attached filter object -> the atom whose `filters` holds it.
-    static OWNERS: RefCell<HashMap<u32, u32>> = RefCell::new(HashMap::new());
+    owners: RefCell<HashMap<u32, u32>>,
     /// Filter objects that were once attached but have been removed or replaced.
     /// A held proxy to one of these is stale: dd.exe rejects further var writes
     /// with `bad filter` even though the old proxy still reads its old values.
-    static DETACHED: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+    detached: RefCell<HashSet<u32>>,
     /// Interned ids of the fields filter code looks up on every operation.
-    static IDS: Cell<Option<FilterIds>> = const { Cell::new(None) };
+    ids: Cell<Option<FilterIds>>,
     /// The class id filter objects carry (the built-in /datum class), once one exists.
-    static FILTER_CLASS: Cell<Option<u32>> = const { Cell::new(None) };
+    filter_class: Cell<Option<u32>>,
     /// Attached filter lists by list id. Every list read and write asks whether it is
     /// a filters list; without this cache an ordinary list would scan every object.
-    static FILTER_LISTS: RefCell<HashMap<u32, u32>> = RefCell::new(HashMap::new());
-    static NON_FILTER_LISTS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
-    /// World instance these caches belong to; ids restart at zero per world.
-    static EPOCH: Cell<u64> = const { Cell::new(0) };
+    filter_lists: RefCell<HashMap<u32, u32>>,
+    non_filter_lists: RefCell<HashSet<u32>>,
 }
 
-pub(crate) fn cache_sizes() -> [usize; 4] {
-    [OWNERS.with(|m| m.borrow().len()), DETACHED.with(|s| s.borrow().len()),
-     FILTER_LISTS.with(|m| m.borrow().len()), NON_FILTER_LISTS.with(|s| s.borrow().len())]
-}
-
-/// Remove memoized classification only after the list has been killed.
-pub(crate) fn forget_cached_list(id: u32) {
-    FILTER_LISTS.with(|m| { m.borrow_mut().remove(&id); });
-    NON_FILTER_LISTS.with(|s| { s.borrow_mut().remove(&id); });
-}
-
-/// Detached status must survive while a filter value is live.
-pub(crate) fn forget_cached_object(epoch: u64, id: u32) {
-    if EPOCH.with(Cell::get) != epoch { return; }
-    OWNERS.with(|m| { m.borrow_mut().remove(&id); });
-    DETACHED.with(|s| { s.borrow_mut().remove(&id); });
-}
-
-/// Drop id-keyed filter caches when a different world starts on this thread.
-fn sync_filter_epoch(epoch: u64) {
-    if EPOCH.with(|e| e.replace(epoch)) == epoch {
-        return;
+impl FilterState {
+    pub(crate) fn cache_sizes(&self) -> [usize; 4] {
+        [
+            self.owners.borrow().len(),
+            self.detached.borrow().len(),
+            self.filter_lists.borrow().len(),
+            self.non_filter_lists.borrow().len(),
+        ]
     }
-    OWNERS.with(|o| o.borrow_mut().clear());
-    DETACHED.with(|d| d.borrow_mut().clear());
-    IDS.with(|ids| ids.set(None));
-    FILTER_CLASS.with(|c| c.set(None));
-    FILTER_LISTS.with(|m| m.borrow_mut().clear());
-    NON_FILTER_LISTS.with(|s| s.borrow_mut().clear());
-}
 
-fn sync_filter_world(world: &crate::runtime::WorldState) {
-    sync_filter_epoch(world.filter_epoch.get());
-}
+    /// Remove memoized classification only after the list has been killed.
+    pub(crate) fn forget_list(&self, id: u32) {
+        self.filter_lists.borrow_mut().remove(&id);
+        self.non_filter_lists.borrow_mut().remove(&id);
+    }
 
-/// Forget that filter objects `ids` belong to an atom (removed or replaced).
-fn detach(ids: &[Val]) {
-    OWNERS.with(|o| {
-        let mut o = o.borrow_mut();
+    /// Detached status must survive while a filter value is live.
+    pub(crate) fn forget_object(&self, id: u32) {
+        self.owners.borrow_mut().remove(&id);
+        self.detached.borrow_mut().remove(&id);
+    }
+
+    /// Forget that filter objects `ids` belong to an atom (removed or replaced).
+    fn detach(&self, ids: &[Val]) {
+        let mut owners = self.owners.borrow_mut();
         for v in ids {
-            o.remove(&v.data);
+            owners.remove(&v.data);
         }
-    });
-    DETACHED.with(|d| {
-        let mut d = d.borrow_mut();
+        drop(owners);
+        let mut detached = self.detached.borrow_mut();
         for v in ids {
-            d.insert(v.data);
+            detached.insert(v.data);
         }
-    });
+    }
+
+    /// The atom whose `filters` holds filter object `id`, if it is attached.
+    pub(crate) fn owner_of(&self, id: u32) -> Option<u32> {
+        self.owners.borrow().get(&id).copied()
+    }
 }
 
 /// After a var write to object `object`: a write to an attached filter's var
@@ -188,19 +177,19 @@ fn detach(ids: &[Val]) {
 /// and re-applies the owner's appearance), and bloom's `alpha` and `threshold`
 /// share one colour slot.
 pub(crate) fn after_var_write(f: &Frame, object: u32, field: u32, changed: bool) {
-    sync_filter_world(&f.world);
+    let state = &f.world.filters;
     // Called on every object var write: no filter exists yet, the value didn't
     // change, or the object isn't of the class filters use, before any hashing.
-    let Some(ids) = IDS.with(Cell::get) else { return };
+    let Some(ids) = state.ids.get() else { return };
     let (alpha, threshold, tag, type_id) = (ids.alpha, ids.threshold, ids.tag, ids.type_id);
     if !changed || field == tag {
         return;
     }
-    let class = FILTER_CLASS.with(Cell::get);
+    let class = state.filter_class.get();
     if f.heap().allocated_class(object) != class {
         return;
     }
-    if let Some(owner) = owner_of(object) {
+    if let Some(owner) = state.owner_of(object) {
         note_filters_changed(f, owner);
     }
     if field != alpha && field != threshold {
@@ -247,11 +236,6 @@ fn bloom_colour(colour: &str, alpha: Option<Val>) -> (String, u8) {
         format!("#{:02x}{:02x}{:02x}{:02x}", b[1], b[2], b[3], a)
     };
     (text, a)
-}
-
-/// The atom whose `filters` holds filter object `id`, if it is attached.
-pub(crate) fn owner_of(id: u32) -> Option<u32> {
-    OWNERS.with(|o| o.borrow().get(&id).copied())
 }
 
 /// The tag a filter of one type gets on joining a list whose filters of that
@@ -360,8 +344,6 @@ impl Vm<'_> {
         if name == "name" { return Err(format!("filter argument {name} not found\n")); }
         Ok(())
     }
-    fn sync_filters(&self) { sync_filter_world(&self.world); }
-
     /// Whether `var` is the `filters` var of an atom or image-family object.
     pub(crate) fn is_filters_var(&self, f: &Frame, var: &Var) -> bool {
         let Var::Field(id) = *var else { return false };
@@ -373,15 +355,13 @@ impl Vm<'_> {
 
     /// The atom whose `filters` holds this attached filter.
     pub(crate) fn filter_owner(&self, v: Val) -> Option<u32> {
-        self.sync_filters();
-        owner_of(v.data)
+        self.world.filters.owner_of(v.data)
     }
 
     /// Whether this filter value was attached and then removed or replaced. A
     /// held proxy to it still reads its old fields, but writes fail in dd.exe.
     pub(crate) fn is_detached_filter(&self, v: Val) -> bool {
-        self.sync_filters();
-        DETACHED.with(|d| d.borrow().contains(&v.data))
+        self.world.filters.detached.borrow().contains(&v.data)
     }
 
     /// Whether an animate() filter target still resolves through its owner's live
@@ -407,8 +387,7 @@ impl Vm<'_> {
     }
 
     fn cached_id(&self, get: fn(FilterIds) -> u32, fallback: &str) -> u32 {
-        self.sync_filters();
-        IDS.with(|ids| ids.get().map(get))
+        self.world.filters.ids.get().map(get)
             .unwrap_or_else(|| self.alloc_string(fallback.to_owned()))
     }
 
@@ -424,7 +403,6 @@ impl Vm<'_> {
     /// Whether `var` is the unsupported `vars` pseudo-list on a filter, either as
     /// `F.vars` or through the vars proxy of a filter-valued list element.
     pub(crate) fn is_filter_vars_access(&self, f: &Frame, var: &Var) -> bool {
-        self.sync_filters();
         let cache = f.cache.get();
         match *var {
             Var::Field(id) => cache.tag == 0x29 && self.is_filter(cache) && id == self.filter_vars_id(),
@@ -437,19 +415,19 @@ impl Vm<'_> {
     /// The atom whose live `filters` var is this list. A copied list keeps its
     /// filters' owner records, so an entry alone is not enough.
     pub(crate) fn filter_list_owner(&self, f: &Frame, list: Val) -> Option<u32> {
-        self.sync_filters();
         if list.tag != 0x28 {
             return None;
         }
-        if let Some(owner) = FILTER_LISTS.with(|m| m.borrow().get(&list.data).copied()) {
+        let state = &self.world.filters;
+        if let Some(owner) = state.filter_lists.borrow().get(&list.data).copied() {
             // A reassigned `filters` var leaves the old list behind as a plain list.
             let live = self.field_by_name(Val::object(owner), "filters");
             if live.is_some_and(|l| l.tag == 0x28 && l.data == list.data) {
                 return Some(owner);
             }
-            FILTER_LISTS.with(|m| { m.borrow_mut().remove(&list.data); });
+            state.filter_lists.borrow_mut().remove(&list.data);
         }
-        if NON_FILTER_LISTS.with(|s| s.borrow().contains(&list.data)) {
+        if state.non_filter_lists.borrow().contains(&list.data) {
             return None;
         }
         let owner = if let Some(owner) = f
@@ -467,9 +445,9 @@ impl Vm<'_> {
             (0..heap.arena_len()).find(|&id| heap.own(id, filters_id) == Some(list))
         };
         if let Some(owner) = owner {
-            FILTER_LISTS.with(|m| { m.borrow_mut().insert(list.data, owner); });
+            state.filter_lists.borrow_mut().insert(list.data, owner);
         } else {
-            NON_FILTER_LISTS.with(|s| { s.borrow_mut().insert(list.data); });
+            state.non_filter_lists.borrow_mut().insert(list.data);
         }
         owner
     }
@@ -478,35 +456,34 @@ impl Vm<'_> {
     /// by scanning every object. Hot paths such as indexed writes call this: a
     /// scan per new list made a TG boot an order of magnitude slower.
     pub(crate) fn known_filter_list_owner(&self, list: Val) -> Option<u32> {
-        self.sync_filters();
         if list.tag != 0x28 {
             return None;
         }
-        let owner = FILTER_LISTS.with(|m| m.borrow().get(&list.data).copied())?;
+        let state = &self.world.filters;
+        let owner = state.filter_lists.borrow().get(&list.data).copied()?;
         let live = self.field_by_name(Val::object(owner), "filters");
         if live.is_some_and(|l| l.tag == 0x28 && l.data == list.data) {
             Some(owner)
         } else {
-            FILTER_LISTS.with(|m| { m.borrow_mut().remove(&list.data); });
+            state.filter_lists.borrow_mut().remove(&list.data);
             None
         }
     }
 
     fn note_filter_list(&self, list: Val, owner: u32) {
         if list.tag == 0x28 {
-            FILTER_LISTS.with(|m| { m.borrow_mut().insert(list.data, owner); });
-            NON_FILTER_LISTS.with(|s| { s.borrow_mut().remove(&list.data); });
+            self.world.filters.filter_lists.borrow_mut().insert(list.data, owner);
+            self.world.filters.non_filter_lists.borrow_mut().remove(&list.data);
         }
     }
 
     pub(crate) fn is_filter(&self, v: Val) -> bool {
-        self.sync_filters();
         if v.tag != 0x29 {
             return false;
         }
         // Most object values are not even of the class filters use; gate the
         // builtin-type lookup on that cheap id comparison.
-        let Some(class) = FILTER_CLASS.with(Cell::get) else { return false };
+        let Some(class) = self.world.filters.filter_class.get() else { return false };
         if self.heap().class_of(v.data) != Some(class) {
             return false;
         }
@@ -525,9 +502,8 @@ impl Vm<'_> {
     }
 
     fn filter_object(&self, f: &Frame, mut params: Vec<(u32, Val)>) -> Val {
-        self.sync_filters();
         let class_id = self.builtin_class(FILTER_PATH, &mut params);
-        FILTER_CLASS.with(|c| c.set(Some(class_id)));
+        self.world.filters.filter_class.set(Some(class_id));
         let id = f.heap().alloc(class_id, &params);
         self.register_builtin(id, FILTER_PATH);
         Val::object(id)
@@ -582,7 +558,7 @@ impl Vm<'_> {
         }
         let tag_id = self.tag_id();
         params.push((tag_id, Val::num(0.0)));
-        IDS.with(|ids| ids.set(Some(FilterIds {
+        self.world.filters.ids.set(Some(FilterIds {
             alpha: self.alloc_string("alpha".to_owned()),
             threshold: self.alloc_string("threshold".to_owned()),
             tag: tag_id,
@@ -592,7 +568,7 @@ impl Vm<'_> {
             vars: self.alloc_string("vars".to_owned()),
             ref_name: self.alloc_string(REF_NAME_FIELD.to_owned()),
             inline_ref: self.alloc_string(INLINE_REF_FIELD.to_owned()),
-        })));
+        }));
         let filter = self.filter_object(f, params);
         if kind == "bloom" {
             // Bloom keeps `alpha` in the top byte of its threshold colour; a
@@ -678,8 +654,8 @@ impl Vm<'_> {
             *value = Val::null();
         }
         let copy = self.filter_object(f, params);
-        if let Some(owner) = owner_of(v.data) {
-            OWNERS.with(|o| { o.borrow_mut().insert(copy.data, owner); });
+        if let Some(owner) = self.world.filters.owner_of(v.data) {
+            self.world.filters.owners.borrow_mut().insert(copy.data, owner);
         }
         copy
     }
@@ -696,8 +672,8 @@ impl Vm<'_> {
         params.retain(|(id, _)| *id != inline_id);
         params.push((inline_id, Val::num(1.0)));
         let copy = self.filter_object(f, params);
-        if let Some(owner) = owner_of(v.data) {
-            OWNERS.with(|o| { o.borrow_mut().insert(copy.data, owner); });
+        if let Some(owner) = self.world.filters.owner_of(v.data) {
+            self.world.filters.owners.borrow_mut().insert(copy.data, owner);
         }
         copy
     }
@@ -712,7 +688,7 @@ impl Vm<'_> {
         if name.is_empty() {
             return v;
         }
-        let Some(owner) = owner_of(v.data) else { return v };
+        let Some(owner) = self.world.filters.owner_of(v.data) else { return v };
         let live = self.field_by_name(Val::object(owner), "filters").filter(|l| l.tag == 0x28);
         let Some(live) = live else { return v };
         f.list_items(live.data).into_iter().rev()
@@ -799,7 +775,7 @@ impl Vm<'_> {
         self.set_filter_hidden(f, copy.data, ref_id, ref_value);
         let inline_id = self.inline_ref_id();
         self.set_filter_hidden(f, copy.data, inline_id, Some(Val::null()));
-        OWNERS.with(|o| o.borrow_mut().insert(copy.data, owner));
+        self.world.filters.owners.borrow_mut().insert(copy.data, owner);
         copy
     }
 
@@ -820,7 +796,7 @@ impl Vm<'_> {
         let tag = self.filter_tag(old);
         let tag_id = self.tag_id();
         f.heap().set(stub.data, tag_id, Val::num(f32::from(tag)));
-        OWNERS.with(|o| o.borrow_mut().insert(stub.data, owner));
+        self.world.filters.owners.borrow_mut().insert(stub.data, owner);
         stub
     }
 
@@ -856,12 +832,12 @@ impl Vm<'_> {
             let copy = self.attached_copy(f, owner, item, &siblings, Some(&name));
             if replace_named {
                 for i in hits.into_iter().rev() {
-                    detach(&[list.remove(i)]);
+                    self.world.filters.detach(&[list.remove(i)]);
                 }
             } else {
                 for i in hits {
                     let stub = self.filter_stub(f, owner, list[i], &name);
-                    detach(&[list[i]]);
+                    self.world.filters.detach(&[list[i]]);
                     list[i] = stub;
                 }
             }
@@ -908,7 +884,7 @@ impl Vm<'_> {
         if !self.is_filter(value) {
             if !named && value.tag == 0x00 {
                 for &i in &indices {
-                    detach(&[items[i]]);
+                    self.world.filters.detach(&[items[i]]);
                 }
                 for i in indices.into_iter().rev() {
                     items.remove(i);
@@ -932,7 +908,7 @@ impl Vm<'_> {
         let name = self.filter_name(value);
         let copy = self.attached_copy(f, owner, value, &siblings, Some(&name));
         for &i in &indices {
-            detach(&[items[i]]);
+            self.world.filters.detach(&[items[i]]);
             items[i] = copy;
         }
         f.lists().replace_items(list.data, items);
@@ -975,7 +951,7 @@ impl Vm<'_> {
                 items.iter().rposition(|&e| name(e) == wanted)
             } else if !self.is_filter(g) {
                 None
-            } else if owner_of(g.data) == Some(owner) {
+            } else if self.world.filters.owner_of(g.data) == Some(owner) {
                 // An entry of this atom's own list: by name when it has one, else
                 // by type and tag. Equal unnamed filters share one interned id and
                 // tag in the engine, so the last of them goes.
@@ -994,7 +970,7 @@ impl Vm<'_> {
                 items.iter().rposition(|&e| params(e) == g_params)
             };
             if let Some(i) = hit {
-                detach(&[items.remove(i)]);
+                self.world.filters.detach(&[items.remove(i)]);
                 changed = true;
             }
         }
@@ -1009,7 +985,7 @@ impl Vm<'_> {
     /// var write journals the change.
     pub(crate) fn filters_list_for(&self, f: &Frame, owner: u32, value: Val) -> Val {
         if let Some(old) = self.field_by_name(Val::object(owner), "filters").filter(|l| l.tag == 0x28) {
-            detach(&f.list_items(old.data));
+            self.world.filters.detach(&f.list_items(old.data));
         }
         let joined = self.join_filters(f, owner, Vec::new(), value, true);
         let list = Val { tag: 0x28, data: f.push_list(joined) };
@@ -1020,7 +996,7 @@ impl Vm<'_> {
 
     /// How a filter prints: "" on its own, `name.filters[i]` once in a list.
     pub(crate) fn filter_text(&self, v: Val) -> String {
-        let Some(owner) = owner_of(v.data) else {
+        let Some(owner) = self.world.filters.owner_of(v.data) else {
             return String::new();
         };
         let owner_val = Val::object(owner);
@@ -1053,56 +1029,57 @@ mod tests {
     }
 
     #[test]
-    fn a_new_world_drops_id_keyed_caches() {
-        sync_filter_epoch(101);
-        OWNERS.with(|o| { o.borrow_mut().insert(1, 2); });
-        IDS.with(|ids| ids.set(Some(FilterIds {
+    fn separate_worlds_keep_independent_filter_caches() {
+        let first = FilterState::default();
+        first.owners.borrow_mut().insert(1, 2);
+        first.ids.set(Some(FilterIds {
             alpha: 1, threshold: 2, tag: 3, type_id: 4,
             name: 5, filters: 6, vars: 7, ref_name: 8, inline_ref: 9,
-        })));
-        FILTER_CLASS.with(|c| c.set(Some(4)));
-        FILTER_LISTS.with(|m| { m.borrow_mut().insert(10, 2); });
-        NON_FILTER_LISTS.with(|s| { s.borrow_mut().insert(11); });
+        }));
+        first.filter_class.set(Some(4));
+        first.filter_lists.borrow_mut().insert(10, 2);
+        first.non_filter_lists.borrow_mut().insert(11);
 
-        sync_filter_epoch(102);
+        let second = FilterState::default();
 
-        assert!(OWNERS.with(|o| o.borrow().is_empty()));
-        assert!(IDS.with(Cell::get).is_none());
-        assert!(FILTER_CLASS.with(Cell::get).is_none());
-        assert!(FILTER_LISTS.with(|m| m.borrow().is_empty()));
-        assert!(NON_FILTER_LISTS.with(|s| s.borrow().is_empty()));
+        assert_eq!(first.owner_of(1), Some(2));
+        assert!(second.owners.borrow().is_empty());
+        assert!(second.ids.get().is_none());
+        assert!(second.filter_class.get().is_none());
+        assert!(second.filter_lists.borrow().is_empty());
+        assert!(second.non_filter_lists.borrow().is_empty());
     }
 
     #[test]
     fn deleted_ids_drop_cache_entries_without_changing_live_proxies() {
-        sync_filter_epoch(201);
-        OWNERS.with(|m| { m.borrow_mut().extend([(10, 1), (20, 2)]); });
-        DETACHED.with(|s| { s.borrow_mut().extend([10, 20]); });
-        FILTER_LISTS.with(|m| { m.borrow_mut().extend([(30, 1), (40, 2)]); });
-        NON_FILTER_LISTS.with(|s| { s.borrow_mut().extend([30, 40]); });
+        let state = FilterState::default();
+        let other = FilterState::default();
+        state.owners.borrow_mut().extend([(10, 1), (20, 2)]);
+        state.detached.borrow_mut().extend([10, 20]);
+        state.filter_lists.borrow_mut().extend([(30, 1), (40, 2)]);
+        state.non_filter_lists.borrow_mut().extend([30, 40]);
 
-        forget_cached_object(201, 10);
-        forget_cached_list(30);
-        forget_cached_object(999, 20);
+        state.forget_object(10);
+        state.forget_list(30);
+        other.forget_object(20);
 
-        assert!(!OWNERS.with(|m| m.borrow().contains_key(&10)));
-        assert!(OWNERS.with(|m| m.borrow().contains_key(&20)));
-        assert!(!DETACHED.with(|s| s.borrow().contains(&10)));
-        assert!(DETACHED.with(|s| s.borrow().contains(&20)));
-        assert!(!FILTER_LISTS.with(|m| m.borrow().contains_key(&30)));
-        assert!(FILTER_LISTS.with(|m| m.borrow().contains_key(&40)));
-        assert!(!NON_FILTER_LISTS.with(|s| s.borrow().contains(&30)));
-        assert!(NON_FILTER_LISTS.with(|s| s.borrow().contains(&40)));
+        assert!(!state.owners.borrow().contains_key(&10));
+        assert!(state.owners.borrow().contains_key(&20));
+        assert!(!state.detached.borrow().contains(&10));
+        assert!(state.detached.borrow().contains(&20));
+        assert!(!state.filter_lists.borrow().contains_key(&30));
+        assert!(state.filter_lists.borrow().contains_key(&40));
+        assert!(!state.non_filter_lists.borrow().contains(&30));
+        assert!(state.non_filter_lists.borrow().contains(&40));
 
         for id in 100..10_100 {
-            NON_FILTER_LISTS.with(|s| { s.borrow_mut().insert(id); });
-            DETACHED.with(|s| { s.borrow_mut().insert(id); });
-            forget_cached_list(id);
-            forget_cached_object(201, id);
+            state.non_filter_lists.borrow_mut().insert(id);
+            state.detached.borrow_mut().insert(id);
+            state.forget_list(id);
+            state.forget_object(id);
         }
-        assert_eq!(NON_FILTER_LISTS.with(|s| s.borrow().len()), 1);
-        assert_eq!(DETACHED.with(|s| s.borrow().len()), 1);
-        sync_filter_epoch(202);
+        assert_eq!(state.non_filter_lists.borrow().len(), 1);
+        assert_eq!(state.detached.borrow().len(), 1);
     }
 
     #[test]

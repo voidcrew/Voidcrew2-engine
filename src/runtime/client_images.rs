@@ -172,7 +172,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn record_image_update(&self, image: u32, fields: Fields, call_id: u64) {
         // An animate() write belongs to the call's order; an ordinary write gets
         // the next order when the VM performs it.
-        let order = if call_id == 0 { next_vm_order() } else { call_id };
+        let order = if call_id == 0 { self.world.next_vm_order() } else { call_id };
         self.push_image_event(ImageEvent::Update {
             image,
             fields: Rc::new(fields),
@@ -238,7 +238,7 @@ impl<'a> Vm<'a> {
                     client,
                     image: item.data,
                     fields: Rc::new(self.fields_of(item.data)),
-                    order: next_vm_order(),
+                    order: self.world.next_vm_order(),
                 });
             }
         }
@@ -265,7 +265,7 @@ impl<'a> Vm<'a> {
         self.push_image_event(ImageEvent::Remove {
             client,
             image: item.data,
-            order: next_vm_order(),
+            order: self.world.next_vm_order(),
         });
         true
     }

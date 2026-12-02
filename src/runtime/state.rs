@@ -127,23 +127,12 @@ impl MutationKey {
     }
 }
 
-/// Unique id for a world instance. Filter caches keyed by object/list id must be
-/// dropped when a new world reuses those ids in the same process.
+/// Unique id for a world instance, used by per-thread diagnostic throttles
+/// such as `scheduler::log_memory`.
 static NEXT_FILTER_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_filter_epoch() -> u64 {
     NEXT_FILTER_EPOCH.fetch_add(1, Ordering::Relaxed)
-}
-
-/// One monotonic order for VM effects that the network layer sends as separate
-/// message types. `animate()` calls and `client.images` changes both take an id
-/// here, so the net loop can put an old image's `0x00f0` before a new image's
-/// `0x0033` even though they travel through different queues.
-static NEXT_VM_ORDER: AtomicU64 = AtomicU64::new(1);
-
-pub(crate) fn next_vm_order() -> u64 {
-    let order = NEXT_VM_ORDER.fetch_add(1, Ordering::Relaxed);
-    if order == 0 { NEXT_VM_ORDER.fetch_add(1, Ordering::Relaxed) } else { order }
 }
 
 /// BYOND treats ordinary timers more than half a second late as backlogged.
@@ -203,8 +192,17 @@ pub(crate) struct WorldState {
     /// `new /turf/...` allocates a new number even though it reuses the slot.
     /// The wire layer needs this order to match stock appearance ids.
     pub(crate) next_object_creation: Rc<Cell<u32>>,
-    /// Distinguishes worlds that reuse object and list ids in one process.
+    /// Distinguishes worlds for per-thread diagnostic throttles (`scheduler::log_memory`).
     pub(crate) filter_epoch: Cell<u64>,
+    /// Per-world filter owners, detached proxies, interned ids and list caches (`runtime/filters.rs`).
+    pub(crate) filters: super::filters::FilterState,
+    /// Per-world `animate()` step lists and remembered target (`runtime/animate.rs`).
+    pub(crate) animations: super::animate::AnimRegistry,
+    /// Per-world Byondapi reference tables, awaits and cross-thread queue (`runtime/byondapi.rs`).
+    pub(crate) byondapi: super::byondapi::ByondApiState,
+    /// One monotonic order per world for `animate()` and `client.images` effects so
+    /// the net loop can interleave messages from separate queues.
+    pub(crate) next_vm_order: Cell<u64>,
     /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
     pub(crate) dir_set: super::appearance::DirSet,
     /// Lists killed with their owner (`runtime/lists.rs`).
@@ -399,6 +397,14 @@ impl WorldState {
         self.journal_enabled.set(true);
         self.mutations.borrow_mut().clear();
         self.mutation_index.borrow_mut().clear();
+    }
+
+    /// Next non-zero monotonic effect order for this world (`animate()` and `client.images`).
+    pub(crate) fn next_vm_order(&self) -> u64 {
+        let order = self.next_vm_order.get();
+        let next = order.wrapping_add(1);
+        self.next_vm_order.set(if next == 0 { 1 } else { next });
+        if order == 0 { self.next_vm_order() } else { order }
     }
 
     /// BYOND's `world.timeofday`: deciseconds since 00:00 GMT, with decisecond
@@ -829,6 +835,9 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
             if let Some(previous) = previous { contents.remove(previous, id); }
             if let Some(next) = next_data { contents.insert(next, id); }
             if previous_data != next_data {
+                for owner in previous_data.into_iter().chain(next_data) {
+                    super::refcount::RefCounts::guard_dirty(&f.world.ref_counts, true, owner);
+                }
                 if previous_data.is_some() { counted::track_remove(&f.world.ref_counts, Val::object(id)); }
                 if next_data.is_some() { counted::track_add(&f.world.ref_counts, Val::object(id)); }
             }
@@ -1962,12 +1971,10 @@ impl ContentsIndex {
     }
 
     fn insert(&mut self, loc: u32, id: u32) {
-        super::refcount::guard_dirty_object(loc);
         self.members.entry(loc).or_default().push(id);
     }
 
     fn remove(&mut self, loc: u32, id: u32) {
-        super::refcount::guard_dirty_object(loc);
         if let std::collections::hash_map::Entry::Occupied(mut entry) = self.members.entry(loc) {
             let ids = entry.get_mut();
             if let Some(pos) = ids.iter().position(|&item| item == id) {
@@ -2347,6 +2354,12 @@ pub(crate) struct Vm<'a> {
     pub(crate) err_log: RefCell<Vec<String>>,
 }
 
+impl Drop for Vm<'_> {
+    fn drop(&mut self) {
+        self.world.byondapi.unbind_vm(self as *const Self);
+    }
+}
+
 /// The type path a `0x24` built-in type id names.
 ///
 /// `dm.exe` emits these as a small integer instead of a string; a savefile is
@@ -2671,6 +2684,890 @@ mod tests {
         let th = ordinal;
         assert_eq!([th(0), th(1), th(2), th(3), th(4), th(11), th(12), th(13), th(21), th(-1)],
             ["0th", "1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "-1th"]);
+    }
+
+    #[test]
+    fn world_state_is_never_declared_in_thread_locals_or_statics() {
+        use fancy_regex::Regex;
+        use std::path::Path;
+
+        let moved_thread_locals = [
+            "OWNERS",
+            "DETACHED",
+            "IDS",
+            "FILTER_CLASS",
+            "FILTER_LISTS",
+            "NON_FILTER_LISTS",
+            "EPOCH",
+            "REGISTRY",
+            "PERSISTENT",
+            "TEMPORARY",
+            "AWAITS",
+            "NEXT_AWAIT",
+            "VM",
+            "LEGACY_WORLDS",
+        ];
+        let moved_statics = [
+            "ENDED",
+            "MAIN_THREAD",
+            "DMB_VERSION",
+            "JOBS",
+            "NEXT_VM_ORDER",
+        ];
+        let tl_block = Regex::new(r"(?m)^[ \t]*(?:std::)?thread_local!\s*\{").unwrap();
+        let static_decl = Regex::new(r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?static\s+([A-Za-z_]\w*)\s*:").unwrap();
+        let token = Regex::new(r#"(?s)//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|[{}]|static\s+([A-Za-z_]\w*)\s*:"#).unwrap();
+
+        let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    for block in tl_block.find_iter(&source) {
+                        let mut depth = 1;
+                        for item in token.captures_iter(&source[block.unwrap().end()..]) {
+                            let item = item.unwrap();
+                            match item.get(0).unwrap().as_str() {
+                                "{" => depth += 1,
+                                "}" if depth == 1 => break,
+                                "}" => depth -= 1,
+                                _ if depth == 1 => {
+                                    if let Some(name) = item.get(1) {
+                                        assert!(
+                                            !moved_thread_locals.contains(&name.as_str()),
+                                            "{} still declares world-state thread_local {}",
+                                            path.display(),
+                                            name.as_str()
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    for cap in static_decl.captures_iter(&source) {
+                        let name = cap.unwrap().get(1).unwrap().as_str();
+                        assert!(
+                            !moved_statics.contains(&name),
+                            "{} still declares world-state static {}",
+                            path.display(),
+                            name
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod multi_vm_tests {
+    use super::*;
+    use super::super::{animate, byondapi, exec_ctx::ExecCtx, icons::IconStore, pure::MtRand, regex::RegexStore, savefile_vm::SavefileStore};
+    use std::sync::{Arc, Barrier};
+
+    /// Borrow the same in-process VM fixture used by the world isolation tests.
+    pub(in crate::runtime) fn with_test_vm(test: impl FnOnce(&mut Vm<'_>)) {
+        let fixture = TestFixture::new(&ProbeConfig {
+            dmb_version: 516, tag: "collector fixture", ..Default::default()
+        });
+        test(&mut fixture.vm());
+    }
+
+    #[derive(Default)]
+    struct ProbeConfig {
+        dmb_version: u32,
+        tag: &'static str,
+        initial_alpha: f32,
+        target_alpha: f32,
+        first_blur: f32,
+        second_blur: f32,
+        pixel_x: f32,
+        pixel_y: f32,
+        sleep_ticks: f32,
+        await_return: f32,
+    }
+
+    struct TestFixture {
+        strings: Vec<String>,
+        string_raw: Vec<Vec<u8>>,
+        class_paths: Vec<String>,
+        class_obj_names: Vec<String>,
+        class_parents: Vec<u32>,
+        lists: Vec<Vec<u32>>,
+        procs: Vec<ProcInfo>,
+        proc_paths: Vec<String>,
+        proc_class: Vec<u32>,
+        proc_suffix: Vec<String>,
+        proc_index: HashMap<String, usize>,
+        previous_proc: Vec<Option<usize>>,
+        type_order: Vec<usize>,
+        dmb_bytes: Vec<u8>,
+        var_names: Vec<u32>,
+        mob_classes: Vec<u32>,
+        argprocs: Vec<u32>,
+        dmb_version: u32,
+    }
+
+    fn push_val(code: &mut Vec<u32>, tag: u8, data: u32) {
+        code.push(0x60);
+        if tag == 0x2A {
+            code.push(0x2A);
+            code.push(data >> 16);
+            code.push(data & 0xFFFF);
+        } else {
+            code.push(u32::from(tag) | ((data >> 8) & 0xFF00));
+            code.push(data & 0xFFFF);
+        }
+    }
+
+    fn push_num(code: &mut Vec<u32>, n: f32) {
+        push_val(code, 0x2A, n.to_bits());
+    }
+
+    fn push_str(code: &mut Vec<u32>, id: u32) {
+        push_val(code, 0x06, id);
+    }
+
+    impl TestFixture {
+        fn new(cfg: &ProbeConfig) -> Self {
+            let strings: Vec<String> = [
+                "", "name", "type", "loc", "contents", "x", "y", "z", "size", "len",
+                "vars", "icon", "icon_state", "dir", "alpha", "pixel_x", "pixel_y",
+                "filters", "client", "mob", "key", "ckey", "density", "opacity",
+                "parent_type", "transform", "time", "timeofday", "realtime", "tick_lag",
+                "tick_usage", "fps", "log", "maxx", "maxy", "maxz", "blur", "glow",
+                cfg.tag, "second_glow",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let id_of = |name: &str| strings.iter().position(|s| s == name).unwrap() as u32;
+            let string_raw = strings.iter().map(|s| s.as_bytes().to_vec()).collect();
+            let class_paths: Vec<String> = [
+                "/datum", "/atom", "/atom/movable", "/obj", "/obj/probe", "/turf", "/area",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let class_obj_names: Vec<String> = [
+                "datum", "atom", "movable", "obj", "probe", "turf", "area",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let class_parents = vec![0xFFFF, 0, 1, 2, 3, 1, 1];
+            let obj_probe_class = 4u32;
+
+            // Proc 0: `/proc/run_probe`
+            // Creates /obj/probe, sets name/alpha, attaches then replaces a blur filter
+            // (populating owners, detached, ids, filter_class, filter_lists), animates
+            // alpha, sleeps, then returns A.alpha + second_blur.
+            let mut probe_code = Vec::new();
+            // local[0] = new /obj/probe()
+            push_val(&mut probe_code, 0x09, obj_probe_class);
+            probe_code.extend([0x01, 0, 0x34, AM_LOCAL, 0]);
+            // global[0] = local[0]
+            probe_code.extend([0x33, AM_LOCAL, 0, 0x34, AM_GLOBAL, 0]);
+            // local[0].name = cfg.tag
+            push_str(&mut probe_code, id_of(cfg.tag));
+            probe_code.extend([0x34, AM_SET_CACHE, AM_LOCAL, 0, id_of("name")]);
+            // local[0].alpha = cfg.initial_alpha
+            push_num(&mut probe_code, cfg.initial_alpha);
+            probe_code.extend([0x34, AM_SET_CACHE, AM_LOCAL, 0, id_of("alpha")]);
+            // local[1] = filter(type = "blur", name = "glow", size = first_blur)
+            push_str(&mut probe_code, id_of("type"));
+            push_str(&mut probe_code, id_of("blur"));
+            push_str(&mut probe_code, id_of("name"));
+            push_str(&mut probe_code, id_of("glow"));
+            push_str(&mut probe_code, id_of("size"));
+            push_num(&mut probe_code, cfg.first_blur);
+            probe_code.extend([0xc8, 3, 0x13b, 0x34, AM_LOCAL, 1]);
+            // local[0].filters = local[1]
+            probe_code.extend([0x33, AM_LOCAL, 1, 0x34, AM_SET_CACHE, AM_LOCAL, 0, id_of("filters")]);
+            // local[2] = filter(type = "blur", name = "second_glow", size = second_blur)
+            push_str(&mut probe_code, id_of("type"));
+            push_str(&mut probe_code, id_of("blur"));
+            push_str(&mut probe_code, id_of("name"));
+            push_str(&mut probe_code, id_of("second_glow"));
+            push_str(&mut probe_code, id_of("size"));
+            push_num(&mut probe_code, cfg.second_blur);
+            probe_code.extend([0xc8, 3, 0x13b, 0x34, AM_LOCAL, 2]);
+            // local[0].filters = local[2]  (detaches the first attached copy)
+            probe_code.extend([0x33, AM_LOCAL, 2, 0x34, AM_SET_CACHE, AM_LOCAL, 0, id_of("filters")]);
+            // animate(local[0], alpha = target_alpha, time = 5)
+            push_num(&mut probe_code, 1.0);
+            probe_code.extend([0x33, AM_LOCAL, 0]);
+            push_str(&mut probe_code, id_of("alpha"));
+            push_num(&mut probe_code, cfg.target_alpha);
+            push_str(&mut probe_code, id_of("time"));
+            push_num(&mut probe_code, 5.0);
+            probe_code.extend([0xc8, 3, 0x128]);
+            // global[1] = 1 (mid-probe marker before sleep)
+            push_num(&mut probe_code, 1.0);
+            probe_code.extend([0x34, AM_GLOBAL, 1]);
+            // sleep(cfg.sleep_ticks)
+            push_num(&mut probe_code, cfg.sleep_ticks);
+            probe_code.push(0x24);
+            // global[1] = 2 (resumed marker)
+            push_num(&mut probe_code, 2.0);
+            probe_code.extend([0x34, AM_GLOBAL, 1]);
+            // global[2] = local[0].alpha + cfg.second_blur
+            probe_code.extend([0x33, AM_SET_CACHE, AM_LOCAL, 0, id_of("alpha")]);
+            push_num(&mut probe_code, cfg.second_blur);
+            probe_code.extend([0x3e, 0x35, AM_GLOBAL, 2, 0x12]);
+
+            // Proc 1: `/proc/continue_x` -> `animate(pixel_x = cfg.pixel_x, time = 4)`
+            let mut cont_x_code = Vec::new();
+            push_str(&mut cont_x_code, id_of("pixel_x"));
+            push_num(&mut cont_x_code, cfg.pixel_x);
+            push_str(&mut cont_x_code, id_of("time"));
+            push_num(&mut cont_x_code, 4.0);
+            cont_x_code.extend([0xc8, 2, 0x128]);
+            push_num(&mut cont_x_code, cfg.pixel_x);
+            cont_x_code.push(0x12);
+
+            // Proc 2: `/proc/continue_y` -> `animate(pixel_y = cfg.pixel_y, time = 2)`
+            let mut cont_y_code = Vec::new();
+            push_str(&mut cont_y_code, id_of("pixel_y"));
+            push_num(&mut cont_y_code, cfg.pixel_y);
+            push_str(&mut cont_y_code, id_of("time"));
+            push_num(&mut cont_y_code, 2.0);
+            cont_y_code.extend([0xc8, 2, 0x128]);
+            push_num(&mut cont_y_code, cfg.pixel_y);
+            cont_y_code.push(0x12);
+
+            // Proc 3: await resumption continuation -> stores popped value into global[3] and returns it
+            let await_resume_code = vec![0x35, AM_GLOBAL, 3, 0x12];
+
+            // List 4 = empty locals/args table; List 5 = 3 locals for proc 0.
+            let lists = vec![
+                probe_code,
+                cont_x_code,
+                cont_y_code,
+                await_resume_code,
+                Vec::new(),
+                vec![0, 0, 0],
+            ];
+            let mk_proc = |code: usize, locals_list: usize| ProcInfo {
+                code,
+                locals: locals_list,
+                args: 4,
+                waitfor: true,
+                name: 0,
+                desc: 0,
+                verb_cat: 0,
+                head: 0,
+                src: 0,
+                flags: 0,
+                flags_ext: 0,
+                ext_byte: 0,
+            };
+            let procs = vec![mk_proc(0, 5), mk_proc(1, 4), mk_proc(2, 4), mk_proc(3, 4)];
+            let proc_paths: Vec<String> = [
+                "/proc/run_probe",
+                "/proc/continue_x",
+                "/proc/continue_y",
+                "/proc/await_resume",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let proc_class = vec![0xFFFF; procs.len()];
+            let proc_suffix: Vec<String> = ["run_probe", "continue_x", "continue_y", "await_resume"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            let proc_index = proc_paths.iter().enumerate().map(|(i, p)| (p.clone(), i)).collect();
+            let previous_proc = vec![None; procs.len()];
+            let type_order = (0..class_paths.len()).collect();
+
+            Self {
+                strings,
+                string_raw,
+                class_paths,
+                class_obj_names,
+                class_parents,
+                lists,
+                procs,
+                proc_paths,
+                proc_class,
+                proc_suffix,
+                proc_index,
+                previous_proc,
+                type_order,
+                dmb_bytes: Vec::new(),
+                var_names: Vec::new(),
+                mob_classes: Vec::new(),
+                argprocs: Vec::new(),
+                dmb_version: cfg.dmb_version,
+            }
+        }
+
+        fn id_of(&self, name: &str) -> u32 {
+            self.strings.iter().position(|s| s == name).unwrap() as u32
+        }
+
+        fn vm(&self) -> Vm<'_> {
+            let id_of = |name: &str| self.id_of(name);
+            let epoch = next_filter_epoch();
+            let world = Rc::new(WorldState {
+                bindings: Default::default(),
+                tiles: None,
+                region_profile: None,
+                grid: RefCell::new(MapGrid {
+                    dimensions: (1, 1, 1),
+                    turfs: vec![u32::MAX],
+                    positions: MapPositions { arena: HashMap::new(), tiles: None },
+                }),
+                mutations: RefCell::new(Vec::new()),
+                mutation_index: RefCell::new(HashMap::new()),
+                journal_enabled: Cell::new(false),
+                time: Cell::new(0.0),
+                animation_clock_gap: Cell::new(0.0),
+                tick_lag: Cell::new(1.0),
+                tick_started: Cell::new(Instant::now()),
+                tick_deadline: Cell::new(Instant::now() + Duration::from_millis(100)),
+                log: Cell::new(CONSOLE_LOG),
+                initial_fields: HashMap::new(),
+                dynamic_fields: RefCell::new(HashMap::new()),
+                time_id: id_of("time"),
+                timeofday_id: id_of("timeofday"),
+                realtime_id: id_of("realtime"),
+                tick_lag_id: id_of("tick_lag"),
+                tick_usage_id: id_of("tick_usage"),
+                fps_id: id_of("fps"),
+                log_id: id_of("log"),
+                maxx_id: id_of("maxx"),
+                maxy_id: id_of("maxy"),
+                maxz_id: id_of("maxz"),
+                default_turf: 5,
+                default_area: 6,
+                tile_w: 32,
+                tile_h: 32,
+                map_format: 0,
+                next_object_creation: Rc::new(Cell::new(1)),
+                filter_epoch: Cell::new(epoch),
+                filters: Default::default(),
+                animations: Default::default(),
+                byondapi: byondapi::ByondApiState::new(self.dmb_version, epoch),
+                next_vm_order: Cell::new(1),
+                dir_set: super::super::appearance::DirSet::new(
+                    id_of("dir"),
+                    &self.class_paths,
+                    &self.class_parents,
+                ),
+                dead_lists: Default::default(),
+                assoc_only: Default::default(),
+                lent_ids: Default::default(),
+                tag_ids: Default::default(),
+                tag_cache: RefCell::new(HashMap::new()),
+                ref_counts: Rc::new(RefCell::new(Default::default())),
+                ticker: TickerWorld::default(),
+            });
+
+            let class_count = self.class_paths.len();
+            let probe_vars = vec![
+                id_of("name"),
+                id_of("alpha"),
+                id_of("pixel_x"),
+                id_of("pixel_y"),
+                id_of("filters"),
+            ];
+            let mut class_defaults = vec![Vec::new(); class_count];
+            let mut probe_defaults = vec![
+                (id_of("alpha"), Val::num(255.0)),
+                (id_of("pixel_x"), Val::num(0.0)),
+                (id_of("pixel_y"), Val::num(0.0)),
+                (id_of("filters"), Val::null()),
+            ];
+            probe_defaults.sort_by_key(|(id, _)| *id);
+            class_defaults[4] = probe_defaults.clone();
+            let mut class_var_order = vec![Vec::new(); class_count];
+            class_var_order[4] = probe_vars;
+            let class_tags: Vec<u8> = self.class_paths.iter().map(|p| class_type_tag(p)).collect();
+
+            Vm {
+                engine: crate::engine::Engine::new(0),
+                regex_store: RegexStore::new(&self.strings),
+                database_store: Default::default(),
+                boot_progress: None,
+                icon_store: IconStore {
+                    archive: std::path::PathBuf::new(),
+                    dmb: &self.dmb_bytes,
+                    large: false,
+                    resources: Default::default(),
+                    dynamic: Default::default(),
+                    resource_meta: Default::default(),
+                    icons: Default::default(),
+                    decoded: Default::default(),
+                    appearance: Default::default(),
+                },
+                icon_field: id_of("icon"),
+                name_id: id_of("name"),
+                boot_audit: None,
+                var_names: &self.var_names,
+                world,
+                large_ids: false,
+                instance_prototypes: Vec::new(),
+                mob_classes: &self.mob_classes,
+                mob_vision: Rc::new(vec![None; class_count]),
+                lists: &self.lists,
+                procs: &self.procs,
+                argprocs: &self.argprocs,
+                proc_refs: RefCell::new(Vec::new()),
+                len_id: id_of("len"),
+                globals: Rc::new(RefCell::new(vec![Val::null(); 4])),
+                global_vars: Rc::new(GlobalVars { entries: Vec::new(), list: Cell::new(None) }),
+                objects: Rc::new(RefCell::new(Vec::new())),
+                dmlists: Default::default(),
+                assoc: Default::default(),
+                strings: &self.strings,
+                strings_rc: Rc::new(self.strings.clone()),
+                key_ids: Rc::new(vec![id_of("key")]),
+                ckey_ids: Rc::new(vec![id_of("ckey")]),
+                string_raw: &self.string_raw,
+                class_paths: &self.class_paths,
+                class_obj_names: &self.class_obj_names,
+                class_index: RefCell::new(HashMap::new()),
+                class_parents: &self.class_parents,
+                proc_class: &self.proc_class,
+                proc_suffix: &self.proc_suffix,
+                proc_index: &self.proc_index,
+                method_index: std::cell::OnceCell::new(),
+                movement_hooks: RefCell::new(HashMap::new()),
+                previous_proc: &self.previous_proc,
+                type_order: &self.type_order,
+                type_descendants: RefCell::new(HashMap::new()),
+                proc_paths: &self.proc_paths,
+                class_defaults: Rc::new(class_defaults),
+                class_list_defaults: Rc::new(vec![Vec::new(); class_count]),
+                dmb_defaults: Rc::new(vec![Vec::new(); class_count]),
+                pending: RefCell::new(Default::default()),
+                wire_field_ids: RefCell::new(HashMap::new()),
+                outbound: RefCell::new(Vec::new()),
+                stat: Default::default(),
+                verb_updates: RefCell::new(Vec::new()),
+                verb_list_owners: RefCell::new(HashMap::new()),
+                client_images: RefCell::new(Default::default()),
+                winget_next: Cell::new(0),
+                client_field: id_of("client"),
+                mob_ids: Rc::new(vec![id_of("mob")]),
+                vm_clients: RefCell::new(Vec::new()),
+                now: Cell::new(0),
+                rng: RefCell::new(MtRand::new(5489)),
+                dyn_strings: Rc::new(RefCell::new(Vec::new())),
+                intern: Rc::new(RefCell::new(HashMap::new())),
+                static_string_ids: std::cell::OnceCell::new(),
+                tag_class_defaults: std::cell::OnceCell::new(),
+                string_cache: RefCell::new(HashMap::new()),
+                base_dir: String::new(),
+                exec: Rc::new(ExecCtx::new()),
+                debug: DebugFlags::default(),
+                lenient: false,
+                serve: false,
+                gv_newop_seen: Cell::new(0),
+                sleep_seen: Cell::new(0),
+                crash_seen: Cell::new(0),
+                error_sites: RefCell::new(Default::default()),
+                error_sites_enabled: false,
+                appearances: RefCell::new(Default::default()),
+                appearance_var: Cell::new(u32::MAX),
+                overlay_vars: Cell::new(None),
+                copy_seen: Cell::new(0),
+                tag3e_seen: Cell::new(0),
+                master_completed: Cell::new(None),
+                proc_calls: Cell::new(0),
+                type_field: id_of("type"),
+                builtin_types: RefCell::new(HashMap::new()),
+                generators: RefCell::new(Vec::new()),
+                shared_transform: Cell::new(u32::MAX),
+                shared_transform_end: 0,
+                transform_id: id_of("transform"),
+                savefiles: RefCell::new(SavefileStore::new(1667)),
+                class_saved_vars: Rc::new(vec![Vec::new(); class_count]),
+                config_sets: RefCell::new(HashMap::new()),
+                lifecycle: Default::default(),
+                class_inits: vec![0xFFFF; class_count],
+                class_init_overrides: vec![Vec::new(); class_count],
+                class_init_programs: RefCell::new(HashMap::new()),
+                parents_rc: Rc::new(self.class_parents.clone()),
+                class_flags_rc: Rc::new(vec![0; class_count]),
+                class_tags_rc: Rc::new(class_tags),
+                parent_type_id: id_of("parent_type"),
+                contents_id: id_of("contents"),
+                x_id: id_of("x"),
+                y_id: id_of("y"),
+                z_id: id_of("z"),
+                size_id: id_of("size"),
+                vectors: Rc::new(RefCell::new(Vec::new())),
+                genesis_seen: Cell::new(false),
+                loc_id_spatial: id_of("loc"),
+                vars_id: id_of("vars"),
+                class_var_order: Rc::new(class_var_order),
+                plain_class_fields: std::cell::OnceCell::new(),
+                builtin_var_ids: Rc::new(HashMap::new()),
+                world_var_ids: Rc::new(Vec::new()),
+                vars_proxies: Rc::new(RefCell::new(HashMap::new())),
+                alist_ids: Rc::new(RefCell::new(Default::default())),
+                density_id: id_of("density"),
+                contents: Rc::new(RefCell::new(ContentsIndex::default())),
+                opacity_id: id_of("opacity"),
+                view_size: (15, 15),
+                created_cfg: Cell::new(0),
+                typekey_sets: Cell::new(0),
+                err_log: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    #[test]
+    fn two_vms_run_interleaved_on_two_threads() {
+        let _serial = byondapi::test_hooks::FOREIGN_DISPATCH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let barrier = Arc::new(Barrier::new(2));
+
+        let run_one = |cfg: ProbeConfig, clear_last: bool, drop_first: bool, barrier: Arc<Barrier>| {
+            let fixture = TestFixture::new(&cfg);
+            let vm = fixture.vm();
+            let _bound = vm.exec.bind_world(&vm.world);
+            vm.world.byondapi.set_vm(&vm);
+            vm.rebuild_ref_counts();
+
+            // Phase 1: both VMs are bound simultaneously on two threads.
+            barrier.wait();
+
+            // Phase 2: execute the probe bytecode up to sleep().
+            let res = vm.call(0, Vec::new(), 0, Val::null()).expect("probe call");
+            assert_eq!(res, Val::null(), "probe should yield at sleep()");
+            assert_eq!(vm.globals.borrow()[1], Val::num(1.0));
+            let atom = vm.globals.borrow()[0];
+            assert_eq!(atom, Val::object(0), "both VMs allocate the same arena id 0");
+            let filter_list_mid = vm.field_by_name(atom, "filters").expect("filters list");
+            assert_eq!(vm.known_filter_list_owner(filter_list_mid), Some(atom.data));
+            let [owners_n, detached_n, filter_lists_n, _] = vm.world.filters.cache_sizes();
+            assert_eq!((owners_n, detached_n), (1, 1));
+            assert!(filter_lists_n >= 1);
+            barrier.wait();
+
+            // Phase 3: interleaved Byondapi C-ABI exports on both VM threads plus
+            // concurrent foreign-thread Byond_Return awaits routed by await id.
+            assert_eq!(byondapi::test_hooks::get_dmb_version(), cfg.dmb_version);
+            let read_name = byondapi::test_hooks::read_var(&vm, atom, "name").expect("read name");
+            assert_eq!(vm.string_of(read_name.data), cfg.tag);
+            let read_alpha = byondapi::test_hooks::read_var(&vm, atom, "alpha").expect("read alpha");
+            assert_eq!(read_alpha.as_f32(), cfg.target_alpha);
+
+            byondapi::test_hooks::inc_ref(&vm, atom);
+            byondapi::test_hooks::note_temp_ref(&vm, atom);
+            assert_eq!(byondapi::test_hooks::persistent_count(&vm.world, atom), 1);
+            assert_eq!(byondapi::test_hooks::temporary_count(&vm.world, atom), 1);
+            assert!(byondapi::test_hooks::refcount(&vm, atom).unwrap() >= 3);
+
+            let mut native_roots = Vec::new();
+            vm.world.byondapi.try_native_roots(&vm.exec, |v| native_roots.push(v)).expect("native roots");
+            assert!(native_roots.iter().filter(|&&v| v == atom).count() >= 2);
+
+            byondapi::test_hooks::dec_temp_ref(&vm, atom);
+            assert_eq!(byondapi::test_hooks::temporary_count(&vm.world, atom), 0);
+            byondapi::test_hooks::note_temp_ref(&vm, atom);
+            byondapi::end_tick(&vm);
+            assert_eq!(byondapi::test_hooks::temporary_count(&vm.world, atom), 0);
+            byondapi::test_hooks::dec_ref(&vm, atom);
+            assert_eq!(byondapi::test_hooks::persistent_count(&vm.world, atom), 0);
+
+            // Park a Byondapi await on each VM and resolve both concurrently from foreign threads.
+            let frame = vm.standalone_frame(Val::null(), 0);
+            let waiting = byondapi::test_hooks::start_await(&vm, &fixture.lists[3], 0, &frame);
+            barrier.wait();
+            let expected_ret = Val::num(cfg.await_return);
+            let foreign = std::thread::spawn(move || byondapi::test_hooks::complete_await(waiting, expected_ret));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while vm.globals.borrow()[3] == Val::null() {
+                assert!(Instant::now() < deadline, "timed out waiting for foreign Byond_Return");
+                vm.byondapi_pump();
+                std::thread::yield_now();
+            }
+            assert!(foreign.join().unwrap(), "foreign Byond_Return should succeed");
+            assert_eq!(vm.globals.borrow()[3], expected_ret);
+            barrier.wait();
+
+            // Phase 4: interleaved animate() continuation and clear_last_target isolation.
+            let cont_x = vm.call(1, Vec::new(), 0, Val::null()).expect("continue_x");
+            assert_eq!(cont_x.as_f32(), cfg.pixel_x);
+            let px = byondapi::test_hooks::read_var(&vm, atom, "pixel_x").expect("pixel_x");
+            assert_eq!(px.as_f32(), cfg.pixel_x);
+
+            let mut anim_owners = Vec::new();
+            vm.world.animations.try_owner_roots(|v| anim_owners.push(v)).expect("anim roots");
+            assert!(anim_owners.contains(&atom));
+            barrier.wait();
+
+            if clear_last {
+                animate::clear_last_target(&vm.world);
+            }
+            barrier.wait();
+
+            let cont_y = vm.call(2, Vec::new(), 0, Val::null());
+            if clear_last {
+                assert_eq!(cont_y.unwrap_err(), "nothing to animate");
+            } else {
+                assert_eq!(cont_y.expect("continue_y").as_f32(), cfg.pixel_y);
+                let py = byondapi::test_hooks::read_var(&vm, atom, "pixel_y").expect("pixel_y");
+                assert_eq!(py.as_f32(), cfg.pixel_y);
+            }
+            barrier.wait();
+
+            // Phase 5: advance ticks interleaved until each probe wakes on its own schedule.
+            for tick in 1..=4 {
+                vm.advance_tick();
+                vm.drain();
+                if f32::from(tick as u16) < cfg.sleep_ticks {
+                    assert_eq!(vm.globals.borrow()[1], Val::num(1.0));
+                } else {
+                    assert_eq!(vm.globals.borrow()[1], Val::num(2.0));
+                }
+                barrier.wait();
+            }
+            assert_eq!(
+                vm.globals.borrow()[2].as_f32(),
+                cfg.target_alpha + cfg.second_blur
+            );
+
+            // Verify per-world animation sequence, UIDs, and per-world monotonic call_id.
+            let updates = vm.take_animations();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].object, atom.data);
+            let expected_steps = if clear_last { 2 } else { 3 };
+            assert_eq!(updates[0].steps.len(), expected_steps);
+            assert_eq!(updates[0].steps[0].seq, 1);
+            assert_eq!(updates[0].steps[0].uid, 1);
+            assert_eq!(updates[0].steps[0].call_id, 1);
+            assert_eq!(updates[0].steps[1].uid, 2);
+            assert_eq!(updates[0].steps[1].call_id, 2);
+
+            // Verify filter text and deletion cleanup stay isolated to this world.
+            let filter_list = vm.field_by_name(atom, "filters").expect("filters list");
+            let attached = vm.lists().items(filter_list.data);
+            assert_eq!(attached.len(), 1);
+            assert_eq!(vm.filter_text(attached[0]), format!("{}.filters[1]", cfg.tag));
+            barrier.wait();
+
+            // Phase 6: drop VM A while VM B continues running filters, Byondapi, and drain.
+            if drop_first {
+                drop(vm);
+                drop(_bound);
+                barrier.wait();
+            } else {
+                barrier.wait();
+                assert_eq!(byondapi::test_hooks::get_dmb_version(), cfg.dmb_version);
+                assert!(byondapi::test_hooks::write_var(&vm, atom, "alpha", Val::num(77.0)));
+                assert_eq!(
+                    byondapi::test_hooks::read_var(&vm, atom, "alpha").unwrap().as_f32(),
+                    77.0
+                );
+                assert_eq!(vm.filter_text(attached[0]), format!("{}.filters[1]", cfg.tag));
+                vm.lists().kill(filter_list.data);
+                vm.forget_object(attached[0].data);
+                assert_eq!(vm.world.filters.owner_of(attached[0].data), None);
+                assert_eq!(vm.known_filter_list_owner(filter_list), None);
+                assert_eq!(vm.world.filters.cache_sizes()[0], 0);
+                vm.drain();
+            }
+        };
+
+        let b1 = barrier.clone();
+        let t1 = std::thread::Builder::new()
+            .name("wp26-vm-a".into())
+            .spawn(move || {
+                run_one(
+                    ProbeConfig {
+                        dmb_version: 515,
+                        tag: "alpha_probe",
+                        initial_alpha: 100.0,
+                        target_alpha: 111.0,
+                        first_blur: 3.0,
+                        second_blur: 5.0,
+                        pixel_x: 11.0,
+                        pixel_y: 44.0,
+                        sleep_ticks: 2.0,
+                        await_return: 101.0,
+                    },
+                    true,
+                    true,
+                    b1,
+                );
+            })
+            .unwrap();
+
+        let b2 = barrier;
+        let t2 = std::thread::Builder::new()
+            .name("wp26-vm-b".into())
+            .spawn(move || {
+                run_one(
+                    ProbeConfig {
+                        dmb_version: 516,
+                        tag: "beta_probe",
+                        initial_alpha: 200.0,
+                        target_alpha: 222.0,
+                        first_blur: 7.0,
+                        second_blur: 9.0,
+                        pixel_x: 22.0,
+                        pixel_y: 33.0,
+                        sleep_ticks: 3.0,
+                        await_return: 202.0,
+                    },
+                    false,
+                    false,
+                    b2,
+                );
+            })
+            .unwrap();
+
+        t1.join().expect("VM A thread panicked");
+        t2.join().expect("VM B thread panicked");
+    }
+
+    #[test]
+    fn two_vms_interleaved_on_one_thread_keep_separate_world_state() {
+        let cfg_a = ProbeConfig {
+            dmb_version: 514,
+            tag: "single_a",
+            initial_alpha: 50.0,
+            target_alpha: 60.0,
+            first_blur: 2.0,
+            second_blur: 4.0,
+            pixel_x: 5.0,
+            pixel_y: 6.0,
+            sleep_ticks: 1.0,
+            await_return: 10.0,
+        };
+        let cfg_b = ProbeConfig {
+            dmb_version: 516,
+            tag: "single_b",
+            initial_alpha: 80.0,
+            target_alpha: 90.0,
+            first_blur: 8.0,
+            second_blur: 10.0,
+            pixel_x: 15.0,
+            pixel_y: 16.0,
+            sleep_ticks: 1.0,
+            await_return: 20.0,
+        };
+        let fix_a = TestFixture::new(&cfg_a);
+        let fix_b = TestFixture::new(&cfg_b);
+        let vm_a = fix_a.vm();
+        let vm_b = fix_b.vm();
+
+        // Bind A, run probe up to sleep, add persistent ref.
+        let _bind_a = vm_a.exec.bind_world(&vm_a.world);
+        vm_a.world.byondapi.set_vm(&vm_a);
+        vm_a.rebuild_ref_counts();
+        vm_a.call(0, Vec::new(), 0, Val::null()).unwrap();
+        let atom_a = vm_a.globals.borrow()[0];
+        byondapi::test_hooks::inc_ref(&vm_a, atom_a);
+        let filter_a = vm_a.lists().items(vm_a.field_by_name(atom_a, "filters").unwrap().data)[0];
+        assert_eq!(byondapi::test_hooks::get_dmb_version(), 514);
+
+        // Nest B on the same thread; B's caches, animate target, and Byondapi state must not touch A.
+        {
+            let _bind_b = vm_b.exec.bind_world(&vm_b.world);
+            vm_b.world.byondapi.set_vm(&vm_b);
+            vm_b.rebuild_ref_counts();
+            vm_b.call(0, Vec::new(), 0, Val::null()).unwrap();
+            let atom_b = vm_b.globals.borrow()[0];
+            assert_eq!(atom_a, atom_b);
+            assert_eq!(byondapi::test_hooks::get_dmb_version(), 516);
+            assert_eq!(byondapi::test_hooks::persistent_count(&vm_b.world, atom_b), 0);
+            let filter_b = vm_b.lists().items(vm_b.field_by_name(atom_b, "filters").unwrap().data)[0];
+            assert_eq!(vm_b.filter_text(filter_b), "single_b.filters[1]");
+            animate::clear_last_target(&vm_b.world);
+            assert_eq!(vm_b.call(1, Vec::new(), 0, Val::null()).unwrap_err(), "nothing to animate");
+        }
+
+        // Back in A: A's filter cache was NOT wiped, A's animate target is still live, and A's
+        // DMB version and persistent Byondapi ref are intact.
+        assert_eq!(byondapi::test_hooks::get_dmb_version(), 514);
+        assert_eq!(byondapi::test_hooks::persistent_count(&vm_a.world, atom_a), 1);
+        assert_eq!(vm_a.filter_text(filter_a), "single_a.filters[1]");
+        assert_eq!(vm_a.call(1, Vec::new(), 0, Val::null()).unwrap().as_f32(), 5.0);
+        assert_eq!(
+            vm_a.string_of(byondapi::test_hooks::read_var(&vm_a, atom_a, "name").unwrap().data),
+            "single_a"
+        );
+    }
+
+    #[test]
+    fn byondapi_foreign_thread_wakes_on_drop_and_next_world_recovers() {
+        let _serial = byondapi::test_hooks::FOREIGN_DISPATCH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cfg = ProbeConfig {
+            dmb_version: 516,
+            tag: "restart_probe",
+            initial_alpha: 10.0,
+            target_alpha: 42.0,
+            first_blur: 1.0,
+            second_blur: 2.0,
+            pixel_x: 1.0,
+            pixel_y: 2.0,
+            sleep_ticks: 1.0,
+            await_return: 3.0,
+        };
+
+        // World 1 activates its queue, a foreign thread blocks on it, and dropping VM 1 wakes it.
+        let fix1 = TestFixture::new(&cfg);
+        let vm1 = fix1.vm();
+        let bind1 = vm1.exec.bind_world(&vm1.world);
+        vm1.world.byondapi.set_vm(&vm1);
+        vm1.world.byondapi.activate();
+        vm1.rebuild_ref_counts();
+        vm1.call(0, Vec::new(), 0, Val::null()).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let blocked = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let res = byondapi::test_hooks::foreign_read_num_var(0x02, 0, "alpha");
+            (res, byondapi::test_hooks::last_error())
+        });
+        entered_rx.recv().unwrap();
+        // Wait briefly until the foreign thread queues its job, then drop VM 1 without pumping.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while vm1.world.byondapi.try_native_roots(&vm1.exec, |_| {}).is_some()
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        drop(vm1);
+        drop(bind1);
+        let (res, err) = blocked.join().unwrap();
+        assert_eq!(res, None);
+        assert!(
+            err.contains("shut down") || err.contains("no world is running"),
+            "unexpected error after drop: {err:?}"
+        );
+
+        // World 2 starts in the same process and serves foreign-thread calls normally.
+        let fix2 = TestFixture::new(&cfg);
+        let vm2 = fix2.vm();
+        let _bind2 = vm2.exec.bind_world(&vm2.world);
+        vm2.world.byondapi.set_vm(&vm2);
+        vm2.world.byondapi.activate();
+        vm2.rebuild_ref_counts();
+        vm2.call(0, Vec::new(), 0, Val::null()).unwrap();
+
+        let foreign = std::thread::spawn(|| byondapi::test_hooks::foreign_read_num_var(0x02, 0, "alpha"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !foreign.is_finished() {
+            assert!(Instant::now() < deadline, "world 2 failed to serve foreign Byondapi call");
+            vm2.byondapi_pump();
+            std::thread::yield_now();
+        }
+        assert_eq!(foreign.join().unwrap(), Some(42.0));
     }
 }
 
