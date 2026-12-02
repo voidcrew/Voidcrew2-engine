@@ -26,6 +26,7 @@
 //!   is stored in `dir` even when the move fails.
 
 use super::state::*;
+use super::refcount::counted;
 
 impl<'a> Vm<'a> {
     /// Call `name` on `target` the way a DM proc call would: the most derived DM
@@ -41,7 +42,7 @@ impl<'a> Vm<'a> {
         if target.tag != 0x29 {
             return None;
         }
-        let mut class = self.objects.borrow().get(target.data as usize).map(|o| o.class_id as usize);
+        let mut class = self.heap().class_of(target.data).map(|class| class as usize);
         for _ in 0..64 {
             let c = class?;
             let path = self.class_paths.get(c)?;
@@ -86,8 +87,7 @@ impl<'a> Vm<'a> {
         }
         let field = |id: u32, name: &str| -> Val {
             let field_id = self.alloc_string(name.to_owned());
-            f.objects.borrow().get(id as usize)
-                .and_then(|slot| object_field(f, slot, field_id))
+            f.heap().get(id, field_id)
                 .unwrap_or_else(Val::null)
         };
         let pixel_mover = |id: u32| -> bool {
@@ -116,8 +116,7 @@ impl<'a> Vm<'a> {
     }
 
     fn is_dense(&self, f: &Frame, v: Val) -> bool {
-        v.tag == 0x29 && f.objects.borrow().get(v.data as usize)
-            .and_then(|slot| object_field(f, slot, self.density_id))
+        v.tag == 0x29 && f.heap().get(v.data, self.density_id)
             .is_some_and(|v| v.truthy())
     }
 
@@ -135,14 +134,14 @@ impl<'a> Vm<'a> {
 
     fn set_move_obstacle(&self, value: Option<Val>) {
         if let Some(old) = self.exec.move_obstacle.replace(value) {
-            super::refcount::candidate(old);
+            counted::candidate(&self.world.ref_counts, old);
         }
     }
 
     fn take_move_obstacle(&self) -> Option<Val> {
         let value = self.exec.move_obstacle.take();
         if let Some(value) = value {
-            super::refcount::candidate(value);
+            counted::candidate(&self.world.ref_counts, value);
         }
         value
     }
@@ -235,10 +234,8 @@ impl<'a> Vm<'a> {
         }
         if dir != 0.0 {
             let dir_id = self.alloc_string("dir".to_owned());
-            let old = f.objects.borrow().get(src.data as usize).and_then(|slot| object_field(f, slot, dir_id));
-            if let Some(slot) = f.objects.borrow_mut().get_mut(src.data as usize) {
-                slot.fields.insert(dir_id, Val::num(dir));
-            }
+            let old = f.heap().get(src.data, dir_id);
+            f.heap().set(src.data, dir_id, Val::num(dir));
             note_dir_write(f, src.data, old, Val::num(dir));
         }
         if new_loc.tag != 0x29 {

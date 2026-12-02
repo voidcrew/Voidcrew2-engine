@@ -37,6 +37,12 @@
 use super::state::*;
 use std::collections::HashMap;
 
+impl super::Lists<'_> {
+    fn stat_uses_keys(&self, id: u32) -> bool {
+        self.is_alist(id) || self.assoc.borrow().get(id as usize).is_some_and(|a| !a.is_empty())
+    }
+}
+
 /// The special panel name for the verb tabs.
 pub(crate) const VERBS_PANEL: &str = "verbs";
 
@@ -506,8 +512,7 @@ impl<'a> Vm<'a> {
         if name.is_none() && value.tag == 0x28 && depth < 64 {
             // An unnamed list adds a line per item; an associated list names
             // each line by its key's text. Items that are lists are skipped.
-            let assoc = f.lists().is_alist(value.data)
-                || f.assoc.borrow().get(value.data as usize).is_some_and(|a| !a.is_empty());
+            let assoc = f.lists().stat_uses_keys(value.data);
             for item in f.list_keys(value.data) {
                 if item.tag == 0x28 {
                     continue;
@@ -544,7 +549,7 @@ impl<'a> Vm<'a> {
                 self.lists().items(v.data).into_iter().map(|item| self.stat_value(item, depth + 1)).collect(),
             ),
             0x29 => {
-                let class = self.objects.borrow().get(v.data as usize).map(|slot| slot.class_id as usize);
+                let class = self.heap().class_of(v.data).map(|class| class as usize);
                 match class.and_then(|c| self.class_tags_rc.get(c).copied()).unwrap_or(0) {
                     0x08 => StatValue::Movable { object: v.data, kind: 3 },
                     0x09 => StatValue::Movable { object: v.data, kind: 2 },
@@ -562,7 +567,7 @@ impl<'a> Vm<'a> {
 
     /// A plain datum (not a client, image or other built-in kind DD encodes as null).
     fn stat_is_datum(&self, object: u32) -> bool {
-        let class = self.objects.borrow().get(object as usize).map(|slot| slot.class_id as usize);
+        let class = self.heap().class_of(object).map(|class| class as usize);
         class.and_then(|c| self.class_paths.get(c)).is_some_and(|path| path == "/datum" || path.starts_with("/datum/"))
     }
 
@@ -621,7 +626,7 @@ impl<'a> Vm<'a> {
         }
         let client_val = Val::object(client);
         let usr = self.field_by_name(client_val, "mob").unwrap_or(Val::null());
-        let class = self.objects.borrow().get(client as usize).map(|slot| slot.class_id as usize);
+        let class = self.heap().class_of(client).map(|class| class as usize);
         let target = match class.and_then(|c| self.class_method(c, "Stat")) {
             Some(proc) => Some((proc, client_val)),
             None => self.statobj_stat_proc(client_val),
@@ -643,7 +648,7 @@ impl<'a> Vm<'a> {
     /// The DM `Stat` proc of `client.statobj`, which the built-in `client/Stat` calls.
     fn statobj_stat_proc(&self, client: Val) -> Option<(usize, Val)> {
         let statobj = self.field_by_name(client, "statobj").filter(|v| v.tag == 0x29)?;
-        let class = self.objects.borrow().get(statobj.data as usize).map(|slot| slot.class_id as usize)?;
+        let class = self.heap().class_of(statobj.data)? as usize;
         self.class_method(class, "Stat").map(|proc| (proc, statobj))
     }
 

@@ -78,18 +78,10 @@ impl Vm<'_> {
         {
             return Err("world defaults do not identify a turf and area class".into());
         }
-        let existing_area = f.objects.borrow().iter().position(|slot| slot.class_id == area_class);
-        let create = |class_id, tag| {
-            let mut fields: HashMap<_, _> = HashMap::new();
-            fields.insert(self.type_field, Val { tag, data: class_id });
-            let mut objects = f.objects.borrow_mut();
-            let id = objects.len() as u32;
-            objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
-            objects[id as usize].fields.set_owner(id);
-            super::refcount::candidate(Val::object(id));
-            id
-        };
-        let area = existing_area.map_or_else(|| create(area_class, 0x0b), |id| id as u32);
+        let heap = f.heap();
+        let create = |class, tag| heap.alloc(class, &[(self.type_field, Val { tag, data: class })]);
+        let existing_area = (0..heap.arena_len()).find(|&id| heap.class_of(id) == Some(area_class));
+        let area = existing_area.unwrap_or_else(|| create(area_class, 0x0b));
         let new_turfs = {
             let mut grid = self.world.grid.borrow_mut();
             let additional = size.saturating_sub(grid.turfs.len());
@@ -171,18 +163,10 @@ impl Vm<'_> {
         {
             return Err("world defaults do not identify a turf and area class".into());
         }
-        let create = |class_id, tag| {
-            let mut fields: HashMap<_, _> = HashMap::new();
-            fields.insert(self.type_field, Val { tag, data: class_id });
-            let mut objects = f.objects.borrow_mut();
-            let id = objects.len() as u32;
-            objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
-            objects[id as usize].fields.set_owner(id);
-            super::refcount::candidate(Val::object(id));
-            id
-        };
-        let existing_area = f.objects.borrow().iter().position(|slot| slot.class_id == area_class);
-        let area = existing_area.map_or_else(|| create(area_class, 0x0b), |id| id as u32);
+        let heap = f.heap();
+        let create = |class, tag| heap.alloc(class, &[(self.type_field, Val { tag, data: class })]);
+        let existing_area = (0..heap.arena_len()).find(|&id| heap.class_of(id) == Some(area_class));
+        let area = existing_area.unwrap_or_else(|| create(area_class, 0x0b));
 
         let old_turfs = self.world.grid.borrow().turfs.clone();
         let mut new_turfs = vec![u32::MAX; new_size];
@@ -256,17 +240,8 @@ impl Vm<'_> {
 
     /// One-based map coordinates of a movable's location, matching `atom.x/y/z`.
     pub(crate) fn object_coords(&self, id: u32) -> Option<Coords> {
-        let loc = self
-            .objects
-            .borrow()
-            .get(id as usize)?
-            .fields
-            .get(&self.loc_id_spatial)
-            .copied()?;
-        if loc.tag != 0x29 {
-            return None;
-        }
-        self.world.grid.borrow().positions.get(&loc.data).copied()
+        let loc = self.heap().loc_of(id)?;
+        self.world.grid.borrow().positions.get(&loc).copied()
     }
 
     pub(crate) fn block_coords(&self, a: Coords, b: Coords) -> Vec<Val> {
@@ -301,10 +276,10 @@ impl Vm<'_> {
     /// every reference to it reads as null (tests/probes_diff/delsem). Turfs, areas
     /// and clients keep their own lifecycles.
     pub(crate) fn delete_object(&self, f: &Frame, v: Val, depth: usize) -> Result<(), String> {
-        let Some(class) = f.objects.borrow().get(v.data as usize).map(|slot| slot.class_id) else {
+        let Some(class) = f.heap().class_of(v.data) else {
             return Ok(());
         };
-        if class == DELETED_CLASS || self.class_is_client(class) {
+        if self.class_is_client(class) {
             return Ok(());
         }
         let kind = object_tag(f, v.data);
@@ -319,7 +294,7 @@ impl Vm<'_> {
             self.exec.suspended.set(suspended);
             result?;
         }
-        if f.objects.borrow().get(v.data as usize).is_none_or(|slot| slot.class_id == DELETED_CLASS) {
+        if !f.heap().exists(v.data) {
             return Ok(());
         }
         if self.database_store.delete_crashes(v.data) {
@@ -332,13 +307,7 @@ impl Vm<'_> {
             self.delete_movable(f, v.data);
         } else {
             self.forget_object(v.data);
-            let mut objects = f.objects.borrow_mut();
-            let slot = &mut objects[v.data as usize];
-            slot.class_id = DELETED_CLASS;
-            // Decrement the counts of every stored field before dropping the
-            // allocation, then release the vector capacity as well.
-            slot.fields.clear();
-            slot.fields = Default::default();
+            f.heap().tombstone(v.data);
         }
         Ok(())
     }
@@ -362,20 +331,12 @@ impl Vm<'_> {
             self.vis_forget(id);
             self.image_loc_deleted(f, id);
             set_loc(f, id, Val::null());
-            let mut objects = f.objects.borrow_mut();
-            let slot = &mut objects[id as usize];
-            slot.class_id = DELETED_CLASS;
-            slot.fields.clear();
-            slot.fields = Default::default();
+            f.heap().tombstone(id);
         }
     }
 
     pub(crate) fn atom_flag(&self, f: &Frame, id: u32, field: u32) -> bool {
-        f.objects
-            .borrow()
-            .get(id as usize)
-            .and_then(|slot| object_field(f, slot, field))
-            .is_some_and(|v| v.truthy())
+        f.heap().get(id, field).is_some_and(|v| v.truthy())
     }
 
     fn val_coords(&self, f: &Frame, v: Val) -> Option<Coords> {
