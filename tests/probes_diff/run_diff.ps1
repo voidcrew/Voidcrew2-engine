@@ -165,6 +165,7 @@ $seqSpecs = @{
         't8' = @('make_mutable_overlay', 'tick_gc', 'tick_gc', 't8')
         't9' = @('park_scratch') + (@('tick_gc') * 4) + @('t9')
         't10' = @('replace_aliased_overlay', 'tick_gc', 'tick_gc', 't10')
+        't11' = @('drop_key_owner', 'tick_gc', 'tick_gc', 't11')
     }
     'largegc' = @{
         't1' = @('largegc_setup', 'largegc_tick', 'largegc_tick', 'largegc_tick', 't1')

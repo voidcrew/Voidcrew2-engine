@@ -1237,7 +1237,8 @@ impl<'a> Vm<'a> {
     fn nullspace_leaf(&self, id: u32) -> bool {
         let contents = self.contents.borrow();
         self.heap().loc_of(id).is_none() && contents.get(id).is_empty()
-            && !self.mob_has_key(id)
+            // Objects can declare ordinary fields named key or ckey.
+            && !(self.heap().kind_of(id) == 0x08 && self.mob_has_key(id))
             && !self.vm_clients.borrow().contains(&id)
     }
 
@@ -1869,7 +1870,7 @@ impl<'a> Vm<'a> {
 
     /// Print every stored reference to `target`, with the holder's own table
     /// count. Diagnostic only (`RUSTYOND_REFCOUNT_HOLDERS=<id>`).
-    fn debug_holders(&self, target: Val) {
+    fn debug_holders(&self, target: Val, mut visit_object: impl FnMut(u32)) {
         let heap = self.heap();
         let mut fields = Vec::new();
         let lists = self.dmlists.borrow();
@@ -1880,6 +1881,7 @@ impl<'a> Vm<'a> {
             for &(field, value) in &fields {
                 if value.tag == target.tag && value.data == target.data {
                     let class = self.class_paths.get(class as usize).map_or("?", String::as_str);
+                    visit_object(id);
                     let root = self.root_source(Val::object(id)).unwrap_or_else(|| "-".into());
                     eprintln!(
                         "[refcount-holder] object id={id} class={class} count={} field={} root={root}",
@@ -2478,9 +2480,15 @@ impl<'a> Vm<'a> {
         let total = local + outer + heap + implicit;
         // A legitimate additional owner agrees with the count table and the
         // walker. Dump holders on a selected query even when they agree.
-        static HOLDER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        static HOLDER: std::sync::OnceLock<Option<(String, u64)>> = std::sync::OnceLock::new();
         if target.tag == 0x29 && heap > 1
-            && let Some(spec) = HOLDER.get_or_init(|| std::env::var("RUSTYOND_REFCOUNT_HOLDERS").ok())
+            && let Some((spec, after_tick)) = HOLDER.get_or_init(|| {
+                let spec = std::env::var("RUSTYOND_REFCOUNT_HOLDERS").ok()?;
+                Some(match spec.rsplit_once('@') {
+                    Some((target, tick)) => (target.to_owned(), tick.parse().expect("invalid holder diagnostic tick")),
+                    None => (spec, 0),
+                })
+            }) && self.now.get() >= *after_tick
         {
             let class = self.heap().class_of(target.data).and_then(|c| self.class_paths.get(c as usize));
             let selected = spec.parse::<u32>().ok() == Some(target.data)
@@ -2488,7 +2496,14 @@ impl<'a> Vm<'a> {
             if selected { self.world.ref_counts.borrow_mut().sample_holder = Some(target.data); }
             if self.world.ref_counts.borrow().sample_holder == Some(target.data) {
                 eprintln!("[refcount-holder] target={} class={class:?} tick={} stored={heap}", target.data, self.now.get());
-                self.debug_holders(target);
+                let mut parents = Vec::new();
+                self.debug_holders(target, |id| {
+                    if *after_tick > 0 && parents.len() < 4 && !parents.contains(&id) { parents.push(id); }
+                });
+                for id in parents {
+                    eprintln!("[refcount-holder] incoming references to owner={id}");
+                    self.debug_holders(Val::object(id), |_| {});
+                }
             }
         }
         if std::env::var_os("RUSTYOND_REFCOUNT_AUDIT").is_some() {

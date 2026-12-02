@@ -242,6 +242,21 @@ var/global/obj/layer_owner
 	held_overlay = null
 	return "[was_list]|[old_len]|[cleared]"
 
+/obj/key_field
+	var/datum/key
+
+var/global/datum/object_key
+var/global/key_owner_ref
+
+/proc/drop_key_owner()
+	object_key = new
+	var/obj/key_field/owner = new
+	owner.key = object_key
+	key_owner_ref = ref(owner)
+
+/proc/t11()
+	return "[!istype(locate(key_owner_ref), /obj/key_field)]|[refcount(object_key)]"
+
 /world/New()
 	..()
 	prepare_chain()
@@ -254,7 +269,8 @@ var/global/obj/layer_owner
 	make_mutable_overlay()
 	park_scratch()
 	replace_aliased_overlay()
+	drop_key_owner()
 	sleep(5)
 	drop_leaf_views()
 	sleep(2)
-	text2file("T1=[chain_result]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\nT9=[t9()]\nT10=[t10()]\n", "oracle_gcowners.txt")
+	text2file("T1=[chain_result]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\nT9=[t9()]\nT10=[t10()]\nT11=[t11()]\n", "oracle_gcowners.txt")
