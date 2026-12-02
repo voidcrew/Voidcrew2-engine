@@ -210,11 +210,68 @@ fn construct_mapped_atoms(vm: &Vm<'_>, instances: &[(u32, u32, u32)], areas: &[(
     }
 }
 
-/// A detached map or matrix slot. Boot fields are claimed together by rebuild_ref_counts.
-fn push_boot_slot(slots: &mut Vec<ObjSlot>, class_id: u32, fields: HashMap<u32, Val>) -> u32 {
-    let id = slots.len() as u32;
-    slots.push(ObjSlot { class_id, fields: fields.into(), created: id + 1 });
-    id
+impl Lists<'_> {
+    /// Publish the loader's positional data before reference counting begins.
+    /// Each list starts with an empty association table and no side-table flags.
+    fn install_boot_positions(&self, positions: Vec<Vec<Val>>) {
+        let mut associations = Vec::with_capacity(positions.capacity());
+        associations.resize_with(positions.len(), Assoc::default);
+        self.items.replace(positions);
+        self.assoc.replace(associations);
+    }
+}
+
+/// DMB records name one another before a VM exists. Assign ids in file order,
+/// then install the records once, before either execution mode runs DM.
+#[derive(Default)]
+struct BootStorage {
+    atoms: Vec<(Val, Option<u32>)>,
+    matrices: Vec<Vec<(u32, Val)>>,
+    lists: Vec<Vec<Val>>,
+}
+
+impl BootStorage {
+    fn atom(&mut self, ty: Val, loc: Option<u32>) -> u32 {
+        let id = self.atoms.len() as u32;
+        self.atoms.push((ty, loc));
+        id
+    }
+
+    fn matrix(&mut self, fields: Vec<(u32, Val)>) -> u32 {
+        let id = (self.atoms.len() + self.matrices.len()) as u32;
+        self.matrices.push(fields);
+        id
+    }
+
+    fn list(&mut self, items: Vec<Val>) -> u32 {
+        let id = self.lists.len() as u32;
+        self.lists.push(items);
+        id
+    }
+
+    fn install(self, vm: &mut Vm<'_>) {
+        vm.lists().install_boot_positions(self.lists);
+        let heap = vm.heap();
+        let alloc = |class, fields: &[(u32, Val)]| {
+            // Boot fields are counted, but boot objects never had a creation zero-check.
+            let id = heap.alloc(DELETED_CLASS, &[]);
+            heap.replace(id, class, fields);
+        };
+        for (ty, loc) in self.atoms {
+            let identity = (vm.type_field, ty);
+            match loc {
+                Some(loc) => alloc(ty.data, &[identity, (vm.loc_id_spatial, Val::object(loc))]),
+                None => alloc(ty.data, &[identity]),
+            }
+        }
+        for fields in self.matrices {
+            alloc(0, &fields);
+        }
+        // The existing index constructor accepts the unpublished slot slice. Frames
+        // and the optional second execution mode share this arena only after install.
+        let slots = Rc::get_mut(&mut vm.objects).expect("exclusive boot arena").get_mut();
+        *vm.contents.borrow_mut() = ContentsIndex::from_objects(slots, vm.loc_id_spatial);
+    }
 }
 
 fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
@@ -2474,8 +2531,7 @@ fn run() {
     let mut var_names: Vec<u32> = Vec::new();
     let mut global_var_entries = Vec::new();
     // The loader resolves ids in file order before the VM and its count table exist.
-    let mut boot_slots = Vec::new();
-    let mut boot_lists = Vec::new();
+    let mut boot_storage = BootStorage::default();
     let class_paths: Vec<String> = layout
         .as_ref()
         .map(|l| {
@@ -2927,8 +2983,7 @@ fn run() {
                 }
                 // A compiled colour matrix reads as its 20-number list.
                 if let (Some(m), true) = (c.color_matrix, color_id != 0xFFFF) {
-                    let list_id = boot_lists.len() as u32;
-                    boot_lists.push(m.iter().map(|&v| Val::num(v)).collect());
+                    let list_id = boot_storage.list(m.iter().map(|&v| Val::num(v)).collect());
                     map.insert(color_id, Val { tag: 0x28, data: list_id });
                 }
                 let f = c.flags64();
@@ -3037,8 +3092,7 @@ fn run() {
                     }
                 }
                 if !procs.is_empty() {
-                    let list_id = boot_lists.len() as u32;
-                    boot_lists.push(procs);
+                    let list_id = boot_storage.list(procs);
                     map.insert(verbs_id, Val { tag: 0x28, data: list_id });
                 }
             }
@@ -3251,8 +3305,7 @@ fn run() {
                         let area = if let Some(&(0x0B, class_id)) = l.inst_list.get(*a as usize) {
                             *area_ids.entry(*a).or_insert_with(|| {
                                 first_area_class.get_or_insert(class_id);
-                                let id = push_boot_slot(&mut boot_slots, class_id,
-                                    HashMap::from([(type_field, Val { tag: 0x0B, data: class_id })]));
+                                let id = boot_storage.atom(Val { tag: 0x0B, data: class_id }, None);
                                 mapped_areas.push((id, class_id, init_for(*a)));
                                 mapped_instances.push((id, class_id, init_for(*a)));
                                 areas += 1;
@@ -3267,17 +3320,13 @@ fn run() {
                                 if first_turf_class.is_none() {
                                     first_turf_class = Some(val);
                                 }
-                                let mut fields = HashMap::from([(type_field, Val { tag: 0x0A, data: val })]);
-                                if area != u32::MAX {
-                                    fields.insert(loc_id_spatial, Val::object(area));
-                                }
-                                let loc = fields.get(&loc_id_spatial).map(|v| v.data);
-                                turf_id = push_boot_slot(&mut boot_slots, val, fields);
+                                let loc = (area != u32::MAX).then_some(area);
+                                turf_id = boot_storage.atom(Val { tag: 0x0A, data: val }, loc);
                                 let pos = cell_turf.len();
                                 let (w, h) = (mw as usize, mh as usize);
                                 let coords = ((pos % w) as i32 + 1, (pos / w % h) as i32 + 1, (pos / w / h) as i32 + 1);
                                 turf_pos_map.insert(turf_id, coords);
-                                if let Some(area) = loc {
+                                if let Some(area) = loc.or_else(|| (loc_id_spatial == type_field).then_some(val)) {
                                     turf_pos_map.entry(area).or_insert(coords);
                                 }
                                 mapped_instances.push((turf_id, val, init_for(*t)));
@@ -3299,14 +3348,8 @@ fn run() {
                         if first_extra_class.is_none() {
                             first_extra_class = Some(val);
                         }
-                        let mut fields: HashMap<u32, Val> = HashMap::new();
-                        fields.insert(type_field, Val { tag, data: val });
-                        if let Some(tid) = cell_turf.get(pos).copied() {
-                            if tid != u32::MAX {
-                                fields.insert(loc_id_spatial, Val::object(tid));
-                            }
-                        }
-                        let extra_id = push_boot_slot(&mut boot_slots, val, fields);
+                        let loc = cell_turf.get(pos).copied().filter(|&turf| turf != u32::MAX);
+                        let extra_id = boot_storage.atom(Val { tag, data: val }, loc);
                         mapped_instances.push((extra_id, val, init_for(*inst)));
                         extras += 1;
                         extra_cells.push(pos);
@@ -3339,7 +3382,7 @@ fn run() {
                 .unwrap_or_default();
             println!(
                 "MAP {mw}x{mh}x{mz} cells={cells} turfs={turfs}({tn}) areas={areas}({an}) extras={extras} objects={}",
-                boot_slots.len()
+                boot_storage.atoms.len()
             );
         }
     }
@@ -3349,13 +3392,13 @@ fn run() {
     // `atom.transform` creates a fresh matrix, so instances need only the
     // default on read. Create it after DMB instances so their object ids stay.
     let matrix_ids: Vec<u32> = ["a", "b", "c", "d", "e", "f"].iter().map(|n| id_of(n)).collect();
-    let mut matrix_fields = HashMap::new();
+    let mut matrix_fields = Vec::new();
     for (id, value) in matrix_ids.iter().zip([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]) {
         if *id != 0xFFFF {
-            matrix_fields.insert(*id, Val::num(value));
+            matrix_fields.push((*id, Val::num(value)));
         }
     }
-    let identity_matrix = push_boot_slot(&mut boot_slots, 0, matrix_fields);
+    let identity_matrix = boot_storage.matrix(matrix_fields);
     let mut builtin_types_seed = HashMap::new();
     builtin_types_seed.insert(
         identity_matrix,
@@ -3368,13 +3411,13 @@ fn run() {
     if transform_id != 0xFFFF && let Some(l) = &layout {
         for (i, c) in l.class_list.iter().enumerate() {
             let (Some(m), Some(row)) = (c.transform, defaults.get_mut(i)) else { continue };
-            let mut fields = HashMap::new();
+            let mut fields = Vec::new();
             for (id, value) in matrix_ids.iter().zip(m) {
                 if *id != 0xFFFF {
-                    fields.insert(*id, Val::num(value));
+                    fields.push((*id, Val::num(value)));
                 }
             }
-            let id = push_boot_slot(&mut boot_slots, 0, fields);
+            let id = boot_storage.matrix(fields);
             builtin_types_seed.insert(id, BuiltinType { tag: 0x24, path: "/matrix".to_owned() });
             match row.binary_search_by_key(&transform_id, |(k, _)| *k) {
                 Ok(at) => row[at].1 = Val::object(id),
@@ -3382,7 +3425,7 @@ fn run() {
             }
         }
     }
-    let shared_transform_end = boot_slots.len() as u32;
+    let shared_transform_end = (boot_storage.atoms.len() + boot_storage.matrices.len()) as u32;
     if transform_id != 0xFFFF {
         for (i, row) in defaults.iter_mut().enumerate() {
             let appearance_default = class_paths.get(i).is_some_and(|p| {
@@ -3634,8 +3677,7 @@ fn run() {
     let tile_h = layout.as_ref().map_or(32, |l| l.tile_h);
     let map_format = layout.as_ref().map_or(0, |l| l.map_format);
     // world.params is always a list in dd.exe (empty without launch parameters).
-    let world_params = Val { tag: 0x28, data: boot_lists.len() as u32 };
-    boot_lists.push(Vec::new());
+    let world_params = Val { tag: 0x28, data: boot_storage.list(Vec::new()) };
     // The DMB stores `world.mob` as an index into its mobtype table immediately
     // before the world header. TG's DMB leaves no populated world field for it,
     // so read the real value here instead of guessing from mobtypes[0].
@@ -3746,7 +3788,7 @@ fn run() {
         tile_w,
         tile_h,
         map_format,
-        next_object_creation: Cell::new(boot_slots.len() as u32 + 1),
+        next_object_creation: Cell::new(1),
         filter_epoch: Cell::new(next_filter_epoch()),
         ticker: runtime::TickerWorld {
             loop_budget: if h.flags & 0x2 != 0 { u32::MAX } else { runtime::LOOP_BUDGET },
@@ -3763,12 +3805,11 @@ fn run() {
         ref_counts: RefCell::new(Default::default()),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
-    let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(&boot_slots, loc_id_spatial)));
-    let objects = Rc::new(RefCell::new(boot_slots));
-    let mut boot_assoc = Vec::with_capacity(boot_lists.capacity());
-    boot_assoc.resize_with(boot_lists.len(), Assoc::default);
-    let lists_h = Rc::new(RefCell::new(boot_lists));
-    let assoc_h = Rc::new(RefCell::new(boot_assoc));
+    let contents = Rc::new(RefCell::new(ContentsIndex::default()));
+    let mut initialized_objects = None;
+    let lists_h = Rc::new(RefCell::new(Vec::new()));
+    let assoc_h = Rc::new(RefCell::new(Vec::new()));
+    let mut boot_storage = Some(boot_storage);
     // TG declares many verbs as ordinary procs with `set category = "..."`, so
     // path matching alone misses them. DMB proc metadata carries the category
     // for every verb; use both sources to build the client's verb table.
@@ -3897,7 +3938,7 @@ fn run() {
             parent_type_id,
             globals: globals.clone(),
             global_vars: global_vars.clone(),
-            objects: objects.clone(),
+            objects: Default::default(),
             dmlists: lists_h.clone(),
             assoc: assoc_h.clone(),
             strings: strings.as_slice(),
@@ -3982,6 +4023,8 @@ fn run() {
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };
+        boot_storage.take().unwrap().install(&mut vm);
+        initialized_objects = Some(vm.objects.clone());
         let _execution = vm.exec.bind();
         vm.rebuild_ref_counts();
         intern_world_text(&vm, &world_text_fields);
@@ -4548,7 +4591,7 @@ fn run() {
     }
 
     if !exec_seq.is_empty() {
-        let vm = Vm {
+        let mut vm = Vm {
             engine: engine::Engine::new(workers), // vc: bridge
             regex_store: RegexStore::new(strings.as_slice()),
             database_store: Default::default(),
@@ -4602,7 +4645,7 @@ fn run() {
             parent_type_id,
             globals: globals.clone(),
             global_vars: global_vars.clone(),
-            objects: objects.clone(),
+            objects: initialized_objects.unwrap_or_default(),
             dmlists: lists_h.clone(),
             assoc: assoc_h.clone(),
             strings: strings.as_slice(),
@@ -4687,6 +4730,7 @@ fn run() {
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };
+        if let Some(storage) = boot_storage { storage.install(&mut vm); }
         let _execution = vm.exec.bind();
         vm.rebuild_ref_counts();
         intern_world_text(&vm, &world_text_fields);
