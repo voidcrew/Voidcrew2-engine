@@ -64,6 +64,16 @@ pub(super) struct Edges {
 }
 
 impl Edges {
+    pub(super) fn storage_bytes(&self) -> usize {
+        let page_bytes = self.pages.iter().chain(std::iter::once(&self.globals)).map(|p| {
+            p.outgoing.capacity() * size_of::<Vec<Val>>()
+                + p.outgoing.iter().map(|vs| vs.capacity() * size_of::<Val>()).sum::<usize>()
+                + p.dirty.capacity() * size_of::<usize>() + p.marked.capacity() * size_of::<bool>()
+        }).sum::<usize>();
+        page_bytes + self.incoming.iter().map(|v| v.capacity() * size_of::<u32>()).sum::<usize>()
+            + self.permanent.capacity() * size_of::<u64>()
+    }
+
     pub(super) fn dirty(&mut self, object: bool, id: u32) {
         self.pages[usize::from(object)].invalidate(id as usize / PAGE);
     }
