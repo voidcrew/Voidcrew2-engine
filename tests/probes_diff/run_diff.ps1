@@ -162,6 +162,7 @@ $seqSpecs = @{
         't3' = @('prepare_holders', 'tick_gc', 'tick_gc', 't3')
         't5' = @('drop_retained', 'tick_gc', 't5')
         't6' = @('make_leaf_views', 'tick_gc', 'tick_gc', 'drop_leaf_views', 'tick_gc', 'tick_gc', 't6')
+        't8' = @('make_mutable_overlay', 'tick_gc', 'tick_gc', 't8')
     }
     'largegc' = @{
         't1' = @('largegc_setup', 'largegc_tick', 'largegc_tick', 'largegc_tick', 't1')

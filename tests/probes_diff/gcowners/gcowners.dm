@@ -145,6 +145,20 @@ var/global/before_drop
 	marker.loc = null
 	return "[attached]|[moved]|[isnull(marker.loc)]|[refcount(second) - before_second]"
 
+var/global/obj/blocker
+var/global/base_blocker_count
+var/global/mutable_blocker_count
+
+/proc/make_mutable_overlay()
+	blocker = new
+	base_blocker_count = refcount(blocker)
+	var/mutable_appearance/layers = new
+	layers.overlays += blocker
+	mutable_blocker_count = refcount(blocker) - base_blocker_count
+
+/proc/t8()
+	return "[mutable_blocker_count]|[refcount(blocker) - base_blocker_count]"
+
 /world/New()
 	..()
 	prepare_chain()
@@ -152,7 +166,8 @@ var/global/before_drop
 	make_transients()
 	prepare_holders()
 	make_leaf_views()
+	make_mutable_overlay()
 	sleep(5)
 	drop_leaf_views()
 	sleep(2)
-	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\n", "oracle_gcowners.txt")
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\n", "oracle_gcowners.txt")
