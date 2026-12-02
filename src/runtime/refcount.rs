@@ -1891,8 +1891,11 @@ impl<'a> Vm<'a> {
         let lists = self.dmlists.borrow();
         let assoc = self.assoc.borrow();
         let counts = self.world.ref_counts.borrow();
-        heap.for_each(&mut |id, class| {
-            heap.own_fields(id, &mut fields);
+        let mut owners = HashSet::new();
+        self.tile_root_owners(&counts.vars_memos, &mut owners);
+        for id in (0..heap.arena_len()).chain(owners) {
+            let Some(class) = heap.class_of(id) else { continue };
+            heap.strong_fields(id, class, &mut fields);
             for &(field, value) in &fields {
                 if value.tag == target.tag && value.data == target.data {
                     let class = self.class_paths.get(class as usize).map_or("?", String::as_str);
@@ -1905,7 +1908,12 @@ impl<'a> Vm<'a> {
                     );
                 }
             }
-        });
+        }
+        if let Some(tiles) = &self.world.tiles {
+            tiles.visit_image_values(0, |image, value| {
+                if value == target { eprintln!("[refcount-holder] registered tile image {image}"); }
+            });
+        }
         for (id, items) in lists.iter().enumerate() {
             for (index, value) in items.iter().enumerate() {
                 if value.tag == target.tag && value.data == target.data {

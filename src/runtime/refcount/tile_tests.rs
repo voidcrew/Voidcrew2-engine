@@ -255,6 +255,11 @@ fn registered_image_owns_one_reference_across_install_override_and_release() {
         assert_eq!(vm.heap().set(tile, field, local), Some(shared));
         assert_ownership(vm, local, 1);
         assert_ownership(vm, shared, 1);
+        let mut holders = Vec::new();
+        vm.debug_holders(shared, |id| holders.push(id));
+        assert!(holders.is_empty(), "the registered row owns the shared value");
+        vm.debug_holders(local, |id| holders.push(id));
+        assert_eq!(holders, [tile]);
         tick(vm);
         release(vm, proto);
         assert_ownership(vm, local, 0);
