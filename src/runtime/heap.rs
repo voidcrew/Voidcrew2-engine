@@ -75,6 +75,12 @@ impl Heap<'_> {
         self.objects.borrow().len() as u32
     }
 
+    /// A nested native call may already hold the arena. Without this bound
+    /// its caller's unregistered operands cannot be ruled out by age.
+    pub(crate) fn allocation_bound(&self) -> Option<u32> {
+        self.objects.try_borrow().ok().map(|slots| slots.len() as u32)
+    }
+
     /// Visit the original id range. Release each borrow before calling user code:
     /// a callback can change a later slot or append new objects.
     pub(crate) fn for_each(&self, f: &mut dyn FnMut(u32, u32)) {

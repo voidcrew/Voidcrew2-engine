@@ -127,6 +127,9 @@ pub(crate) struct SavefileStore {
 }
 
 impl SavefileStore {
+    // vc: roots. A recursive Read/Write owns additional Rust-local temporaries.
+    pub(crate) fn operation_active(&self) -> bool { !self.ops.is_empty() }
+
     pub(crate) fn new(dmb_compat: u32) -> Self {
         SavefileStore { dmb_compat, ..Self::default() }
     }

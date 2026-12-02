@@ -8,7 +8,7 @@
 	maxz = 1
 
 /world/New()
-	text2file("T1=[t1()]\nT2=[t2()]\n", "oracle_gcstat.txt")
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\n", "oracle_gcstat.txt")
 
 /datum
 	var/gc_destroyed = 0
@@ -43,3 +43,13 @@
 	var/datum/gc_sub/s = new
 	s.Queue(d)
 	return s.HandleQueue() + "|" + "[refcount(d)]"
+
+/proc/retire_wrapper(datum/item)
+	var/list/queue = list(list(1, item, 0))
+	queue.Cut()
+
+/proc/t3()
+	var/datum/item = new
+	var/before = refcount(item)
+	retire_wrapper(item)
+	return "[before]|[refcount(item)]"

@@ -263,6 +263,7 @@ fn object_rank(class_tag: Option<u8>) -> u8 {
 
 /// Borrowed view of the VM's list storage, shared by `Frame` and `Vm`.
 pub(crate) struct Lists<'a> {
+    counts: &'a RefCell<super::refcount::RefCounts>,
     pub(crate) region_profile: Option<&'a super::region_profile::RegionProfile>,
     pub(crate) items: &'a RefCell<Vec<Vec<Val>>>,
     pub(crate) assoc: &'a RefCell<Vec<Assoc>>,
@@ -340,22 +341,16 @@ impl Lists<'_> {
     fn kill_with(&self, id: u32, counts: bool) {
         super::filters::forget_cached_list(id);
         self.assoc_only.borrow_mut().remove(&id);
-        if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
-            if counts {
-                for &item in items.iter() {
-                    super::refcount::track_remove(item);
-                }
+        let items = self.items.borrow_mut().get_mut(id as usize).map(std::mem::take);
+        let assoc = self.assoc.borrow_mut().get_mut(id as usize).map(std::mem::take);
+        if counts {
+            let mut table = self.counts.borrow_mut();
+            if let Some(items) = items {
+                for v in items { table.remove(v); }
             }
-            *items = Vec::new();
-        }
-        if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
-            if counts {
-                for (key, value) in assoc.iter() {
-                    super::refcount::track_remove(key);
-                    super::refcount::track_remove(value);
-                }
+            if let Some(assoc) = assoc {
+                for (key, value) in assoc.iter() { table.remove(key); table.remove(value); }
             }
-            *assoc = Assoc::default();
         }
         let mut dead = self.dead.borrow_mut();
         let word = id as usize / 64;
@@ -811,6 +806,7 @@ impl Lists<'_> {
 impl Frame {
     pub(crate) fn lists(&self) -> Lists<'_> {
         Lists {
+            counts: &self.world.ref_counts,
             region_profile: self.world.region_profile.as_deref(),
             items: &self.dmlists,
             assoc: &self.assoc,
@@ -826,6 +822,7 @@ impl Frame {
 impl Vm<'_> {
     pub(crate) fn lists(&self) -> Lists<'_> {
         Lists {
+            counts: &self.world.ref_counts,
             region_profile: self.world.region_profile.as_deref(),
             items: &self.dmlists,
             assoc: &self.assoc,

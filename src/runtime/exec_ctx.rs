@@ -23,6 +23,10 @@ pub(crate) struct ExecCtx {
     pub(super) last_savefile_slot: RefCell<Option<(u32, String, usize, usize)>>,
     /// Frame responsible for a reference-count zero transition.
     pub(super) current_frame: Cell<usize>,
+    /// First list ID that could have been allocated by the current call.
+    pub(super) first_frame_list: Cell<u32>,
+    pub(super) first_frame_object: Cell<u32>,
+    pub(super) released_locals: RefCell<Vec<(usize, u32)>>,
     /// Caller roots registered by ActiveFrame guards, innermost last.
     pub(super) active: RefCell<Vec<*const Frame>>,
     pub(super) ctx: RefCell<Vec<Ctx>>,
@@ -63,6 +67,9 @@ impl ExecCtx {
             error_origin: Default::default(),
             last_savefile_slot: Default::default(),
             current_frame: Default::default(),
+            first_frame_list: Cell::new(u32::MAX),
+            first_frame_object: Cell::new(u32::MAX),
+            released_locals: Default::default(),
             active: Default::default(),
             ctx: Default::default(),
             nowait: Default::default(),

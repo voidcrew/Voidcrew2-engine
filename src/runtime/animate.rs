@@ -151,6 +151,20 @@ fn release_step(counts: &RefCell<super::refcount::RefCounts>, step: &AnimStep) {
     for_each_step_value(step, |v| super::refcount::counted::track_remove(counts, v));
 }
 
+// vc: roots. Step field values have maintained counts. The remembered target
+// and owners are raw IDs, including when the target is a filter.
+pub(crate) fn try_owner_roots(mut visit: impl FnMut(Val)) -> Option<()> {
+    REGISTRY.try_with(|r| {
+        let r = r.try_borrow().ok()?;
+        if let Some((target, _)) = r.last {
+            visit(Val::object(target.write));
+            visit(Val::object(target.owner));
+        }
+        for &id in r.objects.keys() { visit(Val::object(id)); }
+        Some(())
+    }).ok()?
+}
+
 fn clear_steps(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>) {
     for step in steps.iter() {
         release_step(counts, step);
