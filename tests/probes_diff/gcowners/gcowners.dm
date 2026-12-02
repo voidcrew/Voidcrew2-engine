@@ -139,11 +139,12 @@ var/global/before_drop
 	var/before_first = refcount(first)
 	var/before_second = refcount(second)
 	var/image/marker = image(null, first)
+	var/attached_image_count = refcount(marker)
 	var/attached = "[marker.loc == first]|[refcount(first) - before_first]"
 	marker.loc = second
 	var/moved = "[marker.loc == second]|[refcount(first) - before_first]|[refcount(second) - before_second]"
 	marker.loc = null
-	return "[attached]|[moved]|[isnull(marker.loc)]|[refcount(second) - before_second]"
+	return "[attached]|[moved]|[isnull(marker.loc)]|[refcount(second) - before_second]|[attached_image_count - refcount(marker)]"
 
 var/global/obj/blocker
 var/global/base_blocker_count
