@@ -8,10 +8,17 @@ pub(crate) struct FrozenBindings<'a> {
 }
 
 impl Bindings {
-    pub(crate) fn with_frozen<R>(&self, token: &FrozenToken, f: impl FnOnce(FrozenBindings<'_>) -> R) -> R {
+    pub(crate) fn with_frozen<R>(
+        &self,
+        token: &FrozenToken,
+        f: impl FnOnce(FrozenBindings<'_>) -> R,
+    ) -> R {
         let schema = self.schema.reserve(token);
         let columns = self.data.reserve(token);
-        f(FrozenBindings { schema: schema.read(token), columns: columns.read(token) })
+        f(FrozenBindings {
+            schema: schema.read(token),
+            columns: columns.read(token),
+        })
     }
 }
 
@@ -26,11 +33,19 @@ impl FrozenBindings<'_> {
     }
 
     pub(crate) fn by_column(&self, class: u32, id: ColumnId) -> Option<Member> {
-        self.schema.classes.get(&class)?.members.iter().find(|m| m.column == id).copied()
+        self.schema
+            .classes
+            .get(&class)?
+            .members
+            .iter()
+            .find(|m| m.column == id)
+            .copied()
     }
 
     pub(crate) fn own(&self, id: u32, m: Member) -> Option<Val> {
-        self.columns.get(usize::from(m.column.0))?.get(id, m.default)
+        self.columns
+            .get(usize::from(m.column.0))?
+            .get(id, m.default)
     }
 
     pub(crate) fn entries(&self, id: u32, class: u32, mut visit: impl FnMut(u32, Val)) {

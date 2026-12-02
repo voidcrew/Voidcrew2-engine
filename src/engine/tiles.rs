@@ -243,9 +243,9 @@ impl Level {
     }
     fn row(&self, id: u32) -> Option<&Fields> { self.fields.get(&id) }
 
-    fn look_key(&self, cell: Cell, class: u32) -> Option<LookKey> {
+    fn look_key(&self, cell: Cell, class: impl FnOnce() -> u32) -> Option<LookKey> {
         if let Some(i) = cell.look.checked_sub(1) { return self.looks.get(usize::from(i)).copied(); }
-        (cell.image == 0 && cell.flags & F_OWN == 0).then_some(LookKey { class, image: 0, junction: 0, variant: 0 })
+        (cell.image == 0 && cell.flags & F_OWN == 0).then(|| LookKey { class: class(), image: 0, junction: 0, variant: 0 })
     }
 
     fn cell(&self, id: u32) -> Cell {
@@ -269,6 +269,13 @@ impl Level {
     fn class(&self, id: u32) -> u32 {
         self.classes.decode(id, self.cell(id).class)
     }
+    fn arrival(&self, id: u32) -> Option<u64> {
+        self.arrivals.get(&id).copied().or_else(|| {
+            let (x, y, _) = tile_xyz(id);
+            self.births.iter().rev().find_map(|r| r.offset(x, y).map(|n| r.arrival + u64::from(n)))
+        })
+    }
+
     fn change_area(&mut self, id: u32, area: u32, arrival: Option<u64>) {
         let old = self.area(id);
         if old == area {
@@ -781,7 +788,7 @@ impl TileMap {
         let levels = self.levels.borrow();
         let level = levels.get(self.level(id)?)?;
         let cell = level.cell(id);
-        level.look_key(cell, level.class(id))
+        level.look_key(cell, || level.classes.decode(id, cell.class))
     }
     pub(crate) fn has_installed_looks(&self) -> bool {
         self.has_installed_looks.get()
@@ -1064,15 +1071,7 @@ impl TileMap {
             let levels = self.levels.borrow();
             let level = &levels[z as usize - 1];
             for &id in &row {
-                let (x, y, _) = tile_xyz(id);
-                let sequence = level.arrivals.get(&id).copied().unwrap_or_else(|| {
-                    level
-                        .births
-                        .iter()
-                        .rev()
-                        .find_map(|r| r.offset(x, y).map(|n| r.arrival + u64::from(n)))
-                        .expect("live mapped member has a creation range")
-                });
+                let sequence = level.arrival(id).expect("live mapped member has a creation range");
                 members.push((sequence, id));
             }
         }

@@ -14,14 +14,21 @@ pub(crate) struct FrozenTiles<'a> {
 }
 
 impl TileMap {
-    pub(crate) fn with_frozen<R>(&self, token: &FrozenToken, bindings: FrozenBindings<'_>,
-        f: impl FnOnce(FrozenTiles<'_>) -> R) -> R {
+    pub(crate) fn with_frozen<R>(
+        &self,
+        token: &FrozenToken,
+        bindings: FrozenBindings<'_>,
+        f: impl FnOnce(FrozenTiles<'_>) -> R,
+    ) -> R {
         drop(self.erased.borrow_mut());
         let levels = self.levels.reserve(token);
         let images = self.images.reserve(token);
         f(FrozenTiles {
-            width: self.width.get(), height: self.height.get(),
-            levels: levels.read(token), images: images.read(token), bindings,
+            width: self.width.get(),
+            height: self.height.get(),
+            levels: levels.read(token),
+            images: images.read(token),
+            bindings,
             type_field: self.type_field,
         })
     }
@@ -45,7 +52,9 @@ impl FrozenTiles<'_> {
 
     fn level(&self, id: u32) -> Option<&Level> {
         let (x, y, z) = tile_xyz(id);
-        if !is_tile(id) || x > self.width || y > self.height { return None; }
+        if !is_tile(id) || x > self.width || y > self.height {
+            return None;
+        }
         self.levels.get(usize::from(z - 1))
     }
 
@@ -53,10 +62,23 @@ impl FrozenTiles<'_> {
         let level = self.level(id)?;
         let cell = level.cell(id);
         let class = level.classes.decode(id, cell.class);
-        if class == DELETED_CLASS { return None; }
+        if class == DELETED_CLASS {
+            return None;
+        }
         let area = level.areas.decode(id, cell.area);
-        let look = level.look_key(cell, class);
-        Some(TileInfo { class, area: (area != NONE).then_some(area), flags: cell.flags, image: cell.image, look })
+        let look = level.look_key(cell, || class);
+        Some(TileInfo {
+            class,
+            area: (area != NONE).then_some(area),
+            flags: cell.flags,
+            image: cell.image,
+            look,
+        })
+    }
+
+    pub(crate) fn arrival(&self, id: u32) -> Option<u64> {
+        self.tile(id)?.area?;
+        self.level(id)?.arrival(id)
     }
 
     fn image(&self, id: u16) -> Option<&ImageRow> {
@@ -65,8 +87,19 @@ impl FrozenTiles<'_> {
 
     pub(crate) fn own(&self, id: u32, field: u32, loc: u32) -> Option<Val> {
         let tile = self.tile(id)?;
-        if field == loc { return tile.area.map(Val::object); }
-        if field == self.type_field { return Some(Val { tag: 0x0a, data: tile.class }); }
+        if field == loc {
+            return tile.area.map(Val::object);
+        }
+        if field == self.type_field {
+            return Some(Val {
+                tag: 0x0a,
+                data: tile.class,
+            });
+        }
+        self.stored_own(id, tile, field)
+    }
+
+    fn stored_own(&self, id: u32, tile: TileInfo, field: u32) -> Option<Val> {
         let image = self.image(tile.image);
         let field = image.map_or(field, |i| i.canonical(field));
         let m = self.bindings.member(tile.class, field);
@@ -88,20 +121,32 @@ impl FrozenTiles<'_> {
             }
         }
         self.bindings.entries(id, tile.class, |field, value| {
-            if !synthetic(field) { visit(field, value); }
+            if !synthetic(field) {
+                visit(field, value);
+            }
         });
         if let Some(image) = self.image(tile.image) {
             for &(field, value) in &image.values {
                 let m = self.bindings.member(tile.class, field);
                 let stored = m.map_or(field, |m| m.field);
-                if !synthetic(stored) && row.and_then(|r| r.get(&stored)).is_none()
-                    && m.and_then(|m| self.bindings.own(id, m)).is_none() {
+                if !synthetic(stored)
+                    && row.and_then(|r| r.get(&stored)).is_none()
+                    && m.and_then(|m| self.bindings.own(id, m)).is_none()
+                {
                     visit(stored, value);
                 }
             }
         }
-        visit(self.type_field, Val { tag: 0x0a, data: tile.class });
-        if let Some(area) = tile.area { visit(loc, Val::object(area)); }
+        visit(
+            self.type_field,
+            Val {
+                tag: 0x0a,
+                data: tile.class,
+            },
+        );
+        if let Some(area) = tile.area {
+            visit(loc, Val::object(area));
+        }
     }
 
     /// Native column semantics: a DM spill reads as the class default. The VM's
@@ -109,11 +154,18 @@ impl FrozenTiles<'_> {
     pub(crate) fn column(&self, id: u32, column: ColumnId) -> Option<Val> {
         let tile = self.tile(id)?;
         let m = self.bindings.by_column(tile.class, column)?;
-        if self.level(id)?.row(id).and_then(|r| r.get(&m.field)).is_some() {
+        if self
+            .level(id)?
+            .row(id)
+            .and_then(|r| r.get(&m.field))
+            .is_some()
+        {
             return Some(m.default.unwrap_or_else(Val::null));
         }
-        let image = self.image(tile.image);
-        Some(self.bindings.own(id, m).or_else(|| image?.value(m.field))
-            .or(m.default).unwrap_or_else(Val::null))
+        Some(
+            self.stored_own(id, tile, m.field)
+                .or(m.default)
+                .unwrap_or_else(Val::null),
+        )
     }
 }

@@ -143,6 +143,20 @@ pub(crate) struct DirSet {
     visible: RefCell<HashSet<u32>>,
 }
 
+/// Clipped, row-major map cells touched by a movable bounding box.
+pub(crate) fn bound_cells((tx, ty, z): Coords, size: (u16, u16), (maxx, maxy, _): Coords,
+    num: impl Fn(&str, f32) -> f32) -> impl Iterator<Item = Coords> {
+    let (tw, th) = (i32::from(size.0).max(1), i32::from(size.1).max(1));
+    let x0 = (tx - 1) * tw + num("step_x", 0.0) as i32 + num("bound_x", 0.0) as i32;
+    let y0 = (ty - 1) * th + num("step_y", 0.0) as i32 + num("bound_y", 0.0) as i32;
+    let x1 = x0 + (num("bound_width", tw as f32) as i32).max(1) - 1;
+    let y1 = y0 + (num("bound_height", th as f32) as i32).max(1) - 1;
+    let tile = |p: i32, s: i32| p.div_euclid(s) + 1;
+    let xs = tile(x0, tw).max(1)..=tile(x1, tw).min(maxx);
+    (tile(y0, th).max(1)..=tile(y1, th).min(maxy))
+        .flat_map(move |y| xs.clone().map(move |x| (x, y, z)))
+}
+
 /// Per class: whether it or an ancestor has one of `roots` as its path.
 fn classes_under(class_paths: &[String], class_parents: &[u32], roots: &[&str]) -> Vec<bool> {
     (0..class_paths.len())
@@ -1113,7 +1127,7 @@ impl<'a> Vm<'a> {
         if object_tag(f, loc) != 0x0A {
             return vec![Val::object(loc)];
         }
-        let Some((tx, ty, tz)) = f.world.grid.borrow().positions.get(&loc).copied() else {
+        let Some(pos) = f.world.grid.borrow().positions.get(&loc).copied() else {
             return vec![Val::object(loc)];
         };
         let num = |name: &str, default: f32| {
@@ -1122,20 +1136,11 @@ impl<'a> Vm<'a> {
                 .filter(|v| v.tag == 0x2A)
                 .map_or(default, |v| v.as_f32())
         };
-        let (tw, th) = (i32::from(f.world.tile_w).max(1), i32::from(f.world.tile_h).max(1));
-        let x0 = (tx - 1) * tw + num("step_x", 0.0) as i32 + num("bound_x", 0.0) as i32;
-        let y0 = (ty - 1) * th + num("step_y", 0.0) as i32 + num("bound_y", 0.0) as i32;
-        let x1 = x0 + (num("bound_width", tw as f32) as i32).max(1) - 1;
-        let y1 = y0 + (num("bound_height", th as f32) as i32).max(1) - 1;
-        let (maxx, maxy, _) = f.world.grid.borrow().dimensions;
-        let tile = |p: i32, size: i32| p.div_euclid(size) + 1;
+        let size = (f.world.tile_w, f.world.tile_h);
+        let cells = bound_cells(pos, size, f.world.grid.borrow().dimensions, num);
         let mut out = Vec::new();
-        for y in tile(y0, th).max(1)..=tile(y1, th).min(maxy) {
-            for x in tile(x0, tw).max(1)..=tile(x1, tw).min(maxx) {
-                if let Some(turf) = self.turf_at(x, y, tz) {
-                    out.push(Val::object(turf));
-                }
-            }
+        for (x, y, z) in cells {
+            if let Some(turf) = self.turf_at(x, y, z) { out.push(Val::object(turf)); }
         }
         if out.is_empty() {
             out.push(Val::object(loc));
