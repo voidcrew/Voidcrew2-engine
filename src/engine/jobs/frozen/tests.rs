@@ -229,6 +229,58 @@ fn window_admission_checks_reads_and_partition_writes_in_both_orders() {
 }
 
 #[test]
+fn inline_map_partitions_join_pending_jobs_before_the_next_pump() {
+    with_test_vm(|vm| {
+        vm.engine.jobs = JobSystem::new(0);
+        let jobs = &vm.engine.jobs;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let worker_events = Arc::clone(&events);
+        let handle = submit(
+            jobs,
+            spec(move |_, _| {
+                worker_events.lock().unwrap().push(0);
+                Ok(Box::new(19u32))
+            }),
+        );
+        let ids = [9, 2, 8];
+        let busy = vm.world.globals.borrow();
+        let run = || {
+            jobs.run_send_window(vm.world.shared(), &ids, |i| {
+                events.lock().unwrap().push(ids[i]);
+            })
+        };
+        assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
+        assert!(events.lock().unwrap().is_empty());
+        drop(busy);
+        run();
+        assert_eq!(*events.lock().unwrap(), [0, 9, 2, 8]);
+        jobs.pump(vm);
+        assert_eq!(*jobs.take_output::<u32>(handle).unwrap(), 19);
+    });
+}
+
+#[cfg(any(debug_assertions, feature = "checked-phase"))]
+#[test]
+fn map_partitions_reject_conflicting_jobs_and_duplicate_generations() {
+    with_test_vm(|vm| {
+        vm.engine.jobs = JobSystem::new(0);
+        let jobs = &vm.engine.jobs;
+        let handle = submit(
+            jobs,
+            FrozenSpec {
+                access: Access::new(&[Store::Engine("client-map")], None),
+                ..spec(|_, _| Ok(Box::new(())))
+            },
+        );
+        let run = |ids: &[u64]| jobs.run_send_window(vm.world.shared(), ids, |_| {});
+        assert!(catch_unwind(AssertUnwindSafe(|| run(&[19]))).is_err());
+        jobs.cancel(handle).unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(|| run(&[19, 19]))).is_err());
+        run(&[19, 20]);
+    });
+}
+
+#[test]
 fn empty_and_single_job_tick_dispatch() {
     with_test_vm(|vm| {
         vm.engine.jobs = JobSystem::new(1);
