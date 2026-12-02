@@ -52,6 +52,7 @@ impl GenCx for Runner {
 
 fn params(seed: u64, width: u16, height: u16) -> GenParams {
     GenParams {
+        levels: 1,
         seed,
         width,
         height,

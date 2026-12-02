@@ -1,5 +1,6 @@
 pub(crate) type TypeId = u32;
 
+#[derive(Clone)]
 pub(crate) struct CaParams {
     pub initial_closed_chance: u8,
     pub iterations: u8,
@@ -7,12 +8,14 @@ pub(crate) struct CaParams {
     pub death_limit: u8,
 }
 
+#[derive(Clone)]
 pub(crate) struct BiomeSpec {
     pub key: TypeId,
     pub open: Vec<(TypeId, u32)>,
     pub closed: Vec<(TypeId, u32)>,
 }
 
+#[derive(Clone)]
 pub(crate) struct PlanetSpec {
     pub v: u32,
     pub name: String,
@@ -27,7 +30,9 @@ pub(crate) struct PlanetSpec {
     pub caves: Vec<Vec<u16>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct GenParams {
+    pub levels: u8,
     pub seed: u64,
     pub width: u16,
     pub height: u16,
@@ -58,6 +63,8 @@ use std::collections::BTreeMap;
 
 #[path = "emit.rs"]
 pub(crate) mod emit;
+#[path = "levels.rs"]
+pub(crate) mod levels;
 #[path = "ore.rs"]
 mod ore;
 #[path = "populate.rs"]
@@ -178,6 +185,7 @@ pub(crate) struct ZoneBand {
 pub(crate) struct PlanetSpecV2 {
     terrain: PlanetSpec,
     pub ruins: super::ruins::Pool,
+    pub level_specs: [levels::LevelSpec; 3],
     /// Per-biome v2 keys, indexed by the corresponding BiomeSpec.key.
     pub population: BTreeMap<TypeId, BiomePopulation>,
     pub ore: OreSpec,
@@ -201,6 +209,7 @@ impl PlanetSpecV2 {
         terrain.v = 1;
         super::r#gen::validate(&terrain)?;
         Ok(Self {
+            level_specs: levels::defaults(&terrain),
             terrain,
             ruins: Default::default(),
             population: BTreeMap::new(),
@@ -222,6 +231,9 @@ impl PlanetSpecV2 {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
+        for settings in &self.level_specs {
+            settings.validate(self)?;
+        }
         let biome_exists = |id| self.terrain.biomes.iter().any(|b| b.key == id);
         for (id, pop) in &self.population {
             if !biome_exists(*id) {

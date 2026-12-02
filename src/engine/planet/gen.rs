@@ -138,6 +138,9 @@ pub(crate) fn generate(
     let start = Instant::now();
     check_cancelled(cx)?;
     validate(spec)?;
+    if params.levels != 1 {
+        return Err("stage-one terrain requires one level".into());
+    }
     if params.width == 0 || params.height == 0 {
         return Err("width and height must be positive".into());
     }

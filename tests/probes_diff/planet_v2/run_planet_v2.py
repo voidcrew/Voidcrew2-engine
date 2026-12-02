@@ -60,6 +60,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", type=Path, default=ROOT / "target/release/byond-dmb.exe")
     parser.add_argument("--skip-compile", action="store_true")
+    parser.add_argument("--stack-only", action="store_true", help="exercise the three-level caller only")
     args = parser.parse_args()
     check_variant_weights()
     env = dict(os.environ, RUSTYOND_BRIDGE="1", RUSTYOND_BRIDGE_DISABLE="", RUSTYOND_JOB_LATENCY="2",
@@ -72,6 +73,19 @@ def main():
     command = [args.runtime.resolve(), "planet_v2.dmb", "--auto", "--boot-max-rss-mib", "512",
                "--boot-wall-limit", "45"]
     mapping = run(command, env)
+    stack_procs = [re.search(rf"(?m)^proc\[(\d+)\] path=/proc/{name}\b", mapping)[1]
+                   for name in ("start_stack", "finish_stack")]
+    stack_receipt = None
+    for workers in (0, 4):
+        log = run([*command, "--quiet", "--jobs", str(workers), "--exec-seq", ",".join(stack_procs),
+                   "--exec-seq-until", "done:"], env)
+        done = re.search(r" -> done:stack ([0-9a-f]{16} (?:[0-9a-f]{16},){2}[0-9a-f]{16} [0-9a-f]{32}) \(tag 0x06\)", log)
+        if not done or stack_receipt is not None and stack_receipt != done[1]:
+            raise RuntimeError(log[-8000:])
+        stack_receipt = done[1]
+        print(f"PASS stack workers={workers} {stack_receipt}", flush=True)
+    if args.stack_only:
+        return
     procs = [re.search(rf"(?m)^proc\[(\d+)\] path=/proc/{name}\b", mapping)[1]
              for name in ("start_plan", "finish_plan")]
     baseline = None
