@@ -76,6 +76,7 @@ Set to any value to enable unless noted.
 | `RUSTYOND_PROFILE_OPS` | Adds the per-opcode timer when `RUSTYOND_PROFILE_PROCS` is set. |
 | `RUSTYOND_CAPTURE_FLAG` | [Live round profiler](PROFILER.md) with sampled DM call trees, serve timings, optional game-flow trace, and a local HTML report. |
 | `RUSTYOND_MEM_REQUEST` | Path to a JSON request file. Create or atomically replace it with a distinct JSON value (for example `{"seq":1,"tag":"post-build"}`). Each new value emits one `[mem-detail]` JSON line on stderr at a serve or headless tick boundary. The line echoes the request. Leave the file in place and wait for that line before issuing another request. |
+| `RUSTYOND_MEM_PROCESS_HEAP` | On Windows, add allocated, committed and reserved byte counts for the default process heap to memory censuses. Set this for allocator investigations. |
 | `RUSTYOND_MEM_LOG` | Initial and 15-second `[mem]` / `[mem-detail]` samples: live/dead IDs, reserved tables, list payloads, strings, unique pixels, caches, refcount queues and RSS/private bytes. Header estimates exclude some container/allocator overhead. |
 | `RUSTYOND_ICON_CACHE_MIB` | Estimated decoded-icon LRU retention budget in MiB (default 64; 0 disables strong retention). Live values and stable resource bytes are separate owners. |
 | `RUSTYOND_LARGE_GC` | Large-world collection mode. `off` (default) uses the legacy policy. `on` runs the tick collector. `guard` checks automatic releases against independent reachability and terminates on a reachable candidate or count underflow. |

@@ -36,6 +36,35 @@ impl Census {
     }
 }
 
+/// Optional allocator census on Windows. RSS includes image mappings and
+/// touched pages. The process heap reports its live and committed allocations.
+#[cfg(windows)]
+fn process_heap() -> Option<Value> {
+    if std::env::var_os("RUSTYOND_MEM_PROCESS_HEAP").is_none() { return None; }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Summary {
+        size: u32,
+        allocated: usize,
+        committed: usize,
+        reserved: usize,
+        maximum_reserve: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessHeap() -> *mut std::ffi::c_void;
+        fn HeapSummary(heap: *mut std::ffi::c_void, flags: u32, summary: *mut Summary) -> i32;
+    }
+    let mut summary = Summary { size: size_of::<Summary>() as u32, ..Summary::default() };
+    // The handle belongs to this process, and the OS fills the SDK-layout struct.
+    if unsafe { HeapSummary(GetProcessHeap(), 0, &mut summary) } == 0 { return None; }
+    Some(json!({"allocated_bytes": summary.allocated, "committed_bytes": summary.committed,
+                "reserved_bytes": summary.reserved}))
+}
+
+#[cfg(not(windows))]
+fn process_heap() -> Option<Value> { None }
+
 fn continuation_bytes(frame: &Cont) -> usize {
     let f = &frame.f;
     vec_bytes(&frame.words) + vec_bytes(&frame.stack) + vec_bytes(&f.args) + vec_bytes(&f.locals)
@@ -87,6 +116,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
     let index = vm.world.mutation_index.borrow();
     let contents = vm.contents.borrow();
     json!({
+        "process_heap": process_heap(),
         "zero_stored_counts": {"live_objects": zero_objects, "live_unpinned_lists": zero_lists,
             "list_item_bytes": zero_items, "assoc_heap_bytes": zero_assoc, "gc_shape_lists": zero_gc_entries},
         "objects": {"slot_bytes": size_of::<crate::runtime::ObjSlot>(), "capacity": objects.capacity(),
