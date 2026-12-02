@@ -129,12 +129,10 @@ impl<'a> Vm<'a> {
         if a.tag != 0x29 || self.builtin_types.borrow().contains_key(&a.data) {
             return Ok(None);
         }
-        let Some(class) = self.objects.borrow().get(a.data as usize).map(|slot| slot.class_id) else {
+        let Some(class) = self.heap().class_of(a.data) else {
             return Ok(None);
         };
-        if class == DELETED_CLASS
-            || self.class_paths.get(class as usize).is_some_and(|p| p == "/icon" || p == "/matrix" || p == "/sound")
-        {
+        if self.class_paths.get(class as usize).is_some_and(|p| p == "/icon" || p == "/matrix" || p == "/sound") {
             return Ok(None);
         }
         let Some(proc) = self.class_method(class as usize, &format!("operator{symbol}")) else {
@@ -159,10 +157,10 @@ impl<'a> Vm<'a> {
         if v.tag != 0x29 {
             return false;
         }
-        let Some(class) = self.objects.borrow().get(v.data as usize).map(|o| o.class_id as usize) else {
+        let Some(class) = self.heap().class_of(v.data) else {
             return false;
         };
-        let mut class = class;
+        let mut class = class as usize;
         for _ in 0..64 {
             let Some(path) = self.class_paths.get(class) else { return false };
             if path == "/matrix" || path == "/icon"
