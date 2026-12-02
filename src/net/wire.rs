@@ -722,20 +722,30 @@ pub(super) trait AppearanceSource<'a> {
 
     fn recorded(&self, _id: u32) -> Option<&crate::runtime::Fields> { None }
 
-    fn own(&self, id: u32, field: u32) -> Option<Val> {
-        match self.recorded(id) {
-            Some(snapshot) => snapshot.get(&field).copied(),
-            None => self.vm().heap().own(id, field),
+    fn named_own(&self, id: u32, name: &str, ids: &[u32], skip_null: bool) -> Option<Val> {
+        let accept = |value: Val| !skip_null || value.tag != 0;
+        if let Some(snapshot) = self.recorded(id) {
+            return ids.iter().find_map(|field| snapshot.get(field).copied().filter(|v| accept(*v)));
         }
+        let vm = self.vm();
+        let heap = vm.heap();
+        let own = ids.iter().find_map(|&field| heap.own(id, field).filter(|v| accept(*v)));
+        // A stale receiver can acquire detached fields, notably `verbs`. Use the
+        // named reader until Heap exposes exact-id reads on an allocated tombstone.
+        own.or_else(|| {
+            (id < heap.arena_len() && !heap.exists(id) && !ids.is_empty())
+                .then(|| vm.field_by_name(Val::object(id), name)).flatten().filter(|v| accept(*v))
+        })
     }
 
     fn layers(&self, value: Val) -> (Vec<Val>, Vec<Val>) {
         let vm = self.vm();
-        if value.tag == 0x29 && let Some(snapshot) = self.recorded(value.data) {
+        if value.tag == 0x29 && let Some(snapshot) = self.recorded(value.data)
+            && let Some(class) = vm.heap().class_of(value.data) {
             let ids = vm.appearance_var_ids();
             let list = |field| snapshot.get(&field).copied()
                 .or_else(|| class_default_value(&vm.class_defaults, &vm.class_tags_rc,
-                    vm.heap().class_of(value.data)?, field))
+                    class, field))
                 .filter(|v| v.tag == 0x28)
                 .map(|v| vm.lists().items(v.data)).unwrap_or_default();
             (list(ids.overlays), list(ids.underlays))
@@ -827,7 +837,7 @@ fn non_null(value: Val) -> Option<Val> {
 fn own_field<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Option<Val> {
     let vm = source.vm();
     let ids = field_ids(vm, name);
-    ids.iter().find_map(|&field| source.own(id, field)).and_then(non_null)
+    source.named_own(id, name, &ids, false).and_then(non_null)
 }
 
 fn own_number<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Option<f32> {
@@ -841,9 +851,7 @@ fn field_any_ex<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, hon
     let vm = source.vm();
     let ids = field_ids(vm, name);
     let class_id = object_class_id(vm, id)?;
-    if let Some(value) = ids.iter()
-        .find_map(|&field| source.own(id, field)
-            .filter(|value| honor_null_own || non_null(*value).is_some())) {
+    if let Some(value) = source.named_own(id, name, &ids, !honor_null_own) {
         return Some(value);
     }
     let mut class_id = class_id;
@@ -922,7 +930,12 @@ fn hud_number<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Op
 }
 
 fn field_of(vm: &Vm<'_>, id: u32, field: Option<u32>) -> Option<Val> {
-    vm.heap().get(id, field?)
+    let field = field?;
+    let heap = vm.heap();
+    heap.get(id, field).or_else(|| {
+        (id < heap.arena_len() && !heap.exists(id))
+            .then(|| vm.field_by_name(Val::object(id), &vm.string_of(field))).flatten()
+    })
 }
 
 fn text_of(vm: &Vm<'_>, value: Option<Val>) -> String {
@@ -2620,7 +2633,7 @@ pub(super) fn atom_record_body<'a>(
     // made map-loaded floors/walls report the wrong name to the client hover and
     // right-click stack. An explicitly empty name remains a real value.
     let name_ids = field_ids(vm, "name");
-    let own_name = name_ids.iter().find_map(|&field| source.own(object_id, field));
+    let own_name = source.named_own(object_id, "name", &name_ids, false);
     let mut name = match own_name {
         Some(value) => text_of(vm, Some(value)),
         None => vm.class_obj_names.get(class_id as usize).cloned().unwrap_or_default(),
@@ -3007,7 +3020,7 @@ fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
 pub fn hud_fingerprint(vm: &Vm<'_>, client_id: u32) -> Option<u64> {
     let screen = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28)?;
     let ids = vm.appearance_var_ids();
-    let digest = Digest { heap: vm.heap(), lists: vm.lists(), transform: ids.transform, filters: ids.lists[3] };
+    let digest = Digest { vm, lists: vm.lists(), transform: ids.transform, filters: ids.lists[3] };
     Some(digest.lists.with_positions(screen.data, |items| {
         let mut h = 0;
         for item in items.iter().filter(|item| item.tag == 0x29) {
@@ -3027,23 +3040,33 @@ fn val_word(v: Val) -> u64 {
     (u64::from(v.tag) << 32) | u64::from(v.data)
 }
 
-struct Digest<'a> {
-    heap: crate::runtime::heap::Heap<'a>,
-    lists: crate::runtime::Lists<'a>,
+struct Digest<'v, 'a> {
+    vm: &'v Vm<'a>,
+    lists: crate::runtime::Lists<'v>,
     transform: u32,
     filters: u32,
 }
 
-impl Digest<'_> {
+impl Digest<'_, '_> {
     /// An object's class, creation number and fields, order-independent (a
     /// field map need not iterate in a fixed order). `atom` marks a screen
     /// atom, whose `filters` and `transform` datums are followed.
     fn object(&self, object: u32, depth: u32, atom: bool) -> u64 {
-        if object >= self.heap.arena_len() { return 0; }
-        let class = self.heap.class_of(object).unwrap_or(crate::runtime::DELETED_CLASS);
-        let mut sum = mix(u64::from(class), u64::from(self.heap.created_seq(object)));
+        let heap = self.vm.heap();
+        let Some(class) = object_class_id(self.vm, object) else { return 0 };
+        let mut sum = mix(u64::from(class), u64::from(heap.created_seq(object)));
         let mut fields = Vec::new();
-        self.heap.own_fields(object, &mut fields);
+        if class == crate::runtime::DELETED_CLASS {
+            // The named compatibility reader still sees detached writes on this slot.
+            // Include each field id used by the wire readers, including duplicate names.
+            for (name, ids) in self.vm.wire_field_ids.borrow().iter() {
+                if let Some(value) = self.vm.field_by_name(Val::object(object), name) {
+                    fields.extend(ids.iter().map(|&id| (id, value)));
+                }
+            }
+        } else {
+            heap.own_fields(object, &mut fields);
+        }
         for (id, v) in fields {
             let mut e = mix(u64::from(id), val_word(v));
             if depth > 0 {
