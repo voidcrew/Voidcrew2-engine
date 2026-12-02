@@ -637,6 +637,16 @@ impl TileMap {
         Ok(id)
     }
 
+    pub(crate) fn class_images(&self, class: u32) -> Vec<u16> {
+        self.images
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.class == class)
+            .map(|(i, _)| (i + 1) as u16)
+            .collect()
+    }
+
     pub(crate) fn image_class(&self, image: u16) -> Option<u32> {
         self.images
             .borrow()

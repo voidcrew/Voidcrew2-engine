@@ -253,6 +253,7 @@ fn tile_class(cx: &BridgeCx, id: TypeId, value: Val) -> Result<TileClass, String
             _ => (), // explicitly null, nullable property
         }
     }
+    crate::engine::level::bridge::resolve_planet_images(cx.vm, id, &mut tile)?;
     Ok(tile)
 }
 
@@ -389,6 +390,7 @@ const PLAN_KINDS: [&str; 9] = [
 
 enum Plan<'a> {
     Typed(&'a [(u32, TypeId)]),
+    Committed(std::cell::Ref<'a, Vec<(u32, TypeId)>>),
     Cells(&'a [u32]),
 }
 
@@ -396,6 +398,7 @@ impl Plan<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Typed(entries) => entries.len(),
+            Self::Committed(entries) => entries.len(),
             Self::Cells(entries) => entries.len(),
         }
     }
@@ -403,6 +406,7 @@ impl Plan<'_> {
     fn entry(&self, index: usize) -> (u32, Option<TypeId>) {
         match self {
             Self::Typed(entries) => (entries[index].0, Some(entries[index].1)),
+            Self::Committed(entries) => (entries[index].0, Some(entries[index].1)),
             Self::Cells(entries) => (entries[index], None),
         }
     }
@@ -417,8 +421,9 @@ pub(super) struct Output {
     special_ore: BTreeSet<TypeId>,
     river: usize,
     caves: usize,
-    // VM-thread consumption is independent for each kind. Keep the worker result
-    // immutable so info, the replay hash and dump always describe the original job.
+    // Installing into a lit or stacked area can add eager cells. Retain the
+    // original worker plan separately for conversion, retries and the replay hash.
+    committed_eager: RefCell<Option<Vec<(u32, TypeId)>>>,
     offsets: Cell<[usize; PLAN_KINDS.len()]>,
 }
 
@@ -479,6 +484,7 @@ pub(super) fn generate(
         special_ore,
         river,
         caves,
+        committed_eager: RefCell::default(),
         offsets: Cell::default(),
     }))
 }
@@ -487,7 +493,12 @@ impl Output {
     fn plan(&self, index: usize) -> Plan<'_> {
         let plans = &self.level.plans;
         match PLAN_KINDS[index] {
-            "eager" => Plan::Typed(&plans.eager),
+            "eager" => {
+                match std::cell::Ref::filter_map(self.committed_eager.borrow(), Option::as_ref) {
+                    Ok(plan) => Plan::Committed(plan),
+                    Err(_) => Plan::Typed(&plans.eager),
+                }
+            }
             "objects" => Plan::Typed(&plans.objects),
             "mobs" => Plan::Typed(&plans.mobs),
             "spawners" => Plan::Typed(&plans.spawners),
@@ -557,6 +568,60 @@ impl Output {
     }
 }
 
+pub(crate) fn commit_level(
+    cx: &BridgeCx,
+    job: JobHandle,
+    index: usize,
+    z: u16,
+    x: u16,
+    y: u16,
+    areas: &[(u8, u32)],
+) -> BridgeResult {
+    use crate::engine::level::{self, Rect};
+    cx.vm.engine.jobs.with_output(job, |out: &Output| {
+        if index != 0 {
+            return Err("missing planet job level".into());
+        }
+        let start = std::time::Instant::now();
+        let data = super::super::commit::convert(cx, &out.level)?;
+        let convert_ms = start.elapsed().as_secs_f64() * 1000.;
+        let rect = Rect {
+            z,
+            x,
+            y,
+            w: data.width,
+            h: data.height,
+        };
+        let stats = level::install(cx.vm, z, x, y, data, areas)?;
+        // A failed install changes neither the exposed plan nor any cursor.
+        let consumed = out.offsets.get()[0];
+        let mut eager = stats.eager.clone();
+        if consumed != 0 {
+            let old = out.plan(0);
+            let consumed: Vec<_> = (0..consumed)
+                .map(|i| {
+                    let (cell, class) = old.entry(i);
+                    (cell, class.unwrap())
+                })
+                .collect();
+            let seen: std::collections::HashSet<_> = consumed.iter().map(|v| v.0).collect();
+            eager.retain(|v| !seen.contains(&v.0));
+            eager.splice(..0, consumed);
+        }
+        *out.committed_eager.borrow_mut() = Some(eager);
+        cx.vm.engine.jobs.record_commit(cx.vm.now.get(), job)?;
+        let receipt = level::bridge::receipt(cx, rect, stats);
+        if let BridgeOut::Value(list) = receipt {
+            cx.vm.lists().set(
+                list.data,
+                api::make_text(cx, "convert_ms"),
+                api::make_num(convert_ms),
+            );
+        }
+        Ok(receipt)
+    })?
+}
+
 pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let handle = job(cx, args[0])?;
     let name = api::arg_text(cx, args, 1)?;
@@ -591,5 +656,59 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         offsets[kind] = end;
         out.offsets.set(offsets);
         BridgeOut::Value(result)
+    })
+}
+
+/// Probe-only independent readback of the immutable, pre-install worker rows.
+/// The DM probe compares actual turf vars/areas and classes at every coordinate.
+pub(crate) const WORKER_ROWS: BridgeEntry = entry("rd_test_planet_rows", 3, worker_rows);
+fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let job = job(cx, args[0])?;
+    let start = uint(args[1], "offset", 0, u32::MAX)? as usize;
+    let count = uint(args[2], "count", 0, 512)? as usize;
+    cx.vm.engine.jobs.with_output(job, |out: &Output| {
+        let level = &out.level;
+        let d = &level.data;
+        let col = |name| &d.columns.iter().find(|c| c.name == name).unwrap().bytes;
+        let (biome, flags, river, ore, amt, scan, floor, junction) = (
+            col("generating_biome"),
+            col("turf_flags"),
+            col("planet_river"),
+            col("mineralType"),
+            col("mineralAmt"),
+            col("scan_state"),
+            col("turf_type"),
+            col("smoothing_junction"),
+        );
+        let mut rows = vec![];
+        for i in start..start.saturating_add(count).min(d.cells.len()) {
+            let cell = d.cells[i];
+            let nullable =
+                |b: &[u8]| usize::from(u16::from_le_bytes([b[i * 2], b[i * 2 + 1]])).checked_sub(1);
+            let path = |data| Val {
+                tag: cx.frame.class_tags[data as usize],
+                data,
+            };
+            rows.push(api::make_list(
+                cx,
+                &[
+                    path(d.classes[usize::from(cell.class)]),
+                    Val::num(f32::from(d.area_keys[usize::from(cell.area)])),
+                    path(level.biome_keys[usize::from(biome[i])]),
+                    Val::num(
+                        u32::from_le_bytes(flags[4 * i..4 * i + 4].try_into().unwrap()) as f32,
+                    ),
+                    Val::num(f32::from((river[i / 8] >> (i % 8)) & 1)),
+                    nullable(ore).map_or_else(Val::null, |j| path(level.mineral_types[j])),
+                    Val::num(f32::from(amt[i])),
+                    nullable(scan)
+                        .map_or_else(Val::null, |j| api::make_text(cx, &level.scan_states[j])),
+                    nullable(floor).map_or_else(Val::null, |j| path(level.mineral_floors[j])),
+                    Val::num(f32::from(junction[i])),
+                    api::make_text(cx, &level.icon_states[usize::from(cell.look)]),
+                ],
+            ));
+        }
+        BridgeOut::Value(api::make_list(cx, &rows))
     })
 }

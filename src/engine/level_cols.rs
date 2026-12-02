@@ -1,5 +1,5 @@
 //! WP-35's temporary implementation of the WP-33 tile-column interface.
-//! Only the synthetic probe declares a binding here. Production uses engine::vars.
+//! Only engine probes declare bindings here. Production uses engine::vars.
 use crate::engine::bridge::{self as api, BridgeEntry, BridgeOut};
 use crate::engine::tiles::TileMap;
 use crate::runtime::Val;
@@ -20,25 +20,57 @@ pub(crate) const TEST_BIND: BridgeEntry = BridgeEntry {
             .ok_or("test binding requires tiles")?;
         for row in api::list_items(cx, args[0])? {
             let values = api::list_items(cx, row)?;
-            if values.len() != 4
-                || api::arg_text(cx, &values, 2)? != "tile"
-                || api::arg_text(cx, &values, 3)? != "u8"
-            {
-                return Err("test stand-in expects a tile u8 binding".into());
+            if values.len() != 4 || api::arg_text(cx, &values, 2)? != "tile" {
+                return Err("test stand-in expects a tile binding".into());
             }
+            let kind = match api::arg_text(cx, &values, 3)?.as_str() {
+                "bit" => ColKind::Bit,
+                "u8" => ColKind::U8,
+                "u32" => ColKind::U32,
+                "val" => ColKind::Val,
+                "palette8" => ColKind::Palette8,
+                "palette16" => ColKind::Palette16,
+                _ => return Err("unsupported test binding".into()),
+            };
             let class = api::arg_class(cx, &values, 0)?;
             let name = api::arg_text(cx, &values, 1)?;
-            let field = cx
-                .vm
-                .string_ids(&name)
-                .into_iter()
-                .find(|&id| {
-                    cx.vm.class_defaults[class as usize]
-                        .binary_search_by_key(&id, |v| v.0)
-                        .is_ok()
+            let ids = cx.vm.string_ids(&name);
+            let mut fields = std::collections::HashMap::new();
+            for (i, &tag) in cx.frame.class_tags.iter().enumerate() {
+                let mut parents = std::iter::successors(Some(i as u32), |&p| {
+                    cx.vm
+                        .class_parents
+                        .get(p as usize)
+                        .copied()
+                        .filter(|&next| next != 0xffff && next != p)
                 })
-                .unwrap_or(values[1].data);
-            tiles.bindings.declare(&name, class, field, ColKind::U8);
+                .take(cx.vm.class_paths.len());
+                if tag == 0x0a && parents.any(|p| p == class) {
+                    if let Some(&field) = ids
+                        .iter()
+                        .find(|&&f| crate::runtime::vars_known(cx.frame, i, f))
+                    {
+                        fields.insert(i as u32, field);
+                    }
+                }
+            }
+            if !fields.contains_key(&class) {
+                return Err(format!("undeclared test field {name}"));
+            }
+            if let Some(id) = tiles.bindings.column(&name) {
+                let mut cols = tiles.bindings.columns.borrow_mut();
+                let col = &mut cols[usize::from(id.0)];
+                if col.kind != kind {
+                    return Err(format!("conflicting test binding for {name}"));
+                }
+                col.fields.extend(fields);
+            } else {
+                tiles
+                    .bindings
+                    .columns
+                    .borrow_mut()
+                    .push(Column { name, kind, fields });
+            }
         }
         Ok(BridgeOut::Value(Val::num(
             tiles.bindings.columns.borrow().len() as f32,
@@ -64,24 +96,13 @@ pub(crate) enum ColKind {
 struct Column {
     name: String,
     kind: ColKind,
-    class: u32,
-    field: u32,
+    fields: std::collections::HashMap<u32, u32>,
 }
 #[derive(Default)]
 pub(crate) struct Bindings {
     columns: RefCell<Vec<Column>>,
 }
 impl Bindings {
-    pub(crate) fn declare(&self, name: &str, class: u32, field: u32, kind: ColKind) {
-        if self.column(name).is_none() {
-            self.columns.borrow_mut().push(Column {
-                name: name.into(),
-                class,
-                field,
-                kind,
-            });
-        }
-    }
     pub(crate) fn column(&self, name: &str) -> Option<ColumnId> {
         self.columns
             .borrow()
@@ -93,29 +114,34 @@ impl Bindings {
         self.columns
             .borrow()
             .iter()
-            .position(|c| c.class == class && c.field == field)
+            .position(|c| c.fields.get(&class) == Some(&field))
             .map(|i| ColumnId(i as u16))
     }
     pub(crate) fn kind(&self, c: ColumnId) -> ColKind {
         self.columns.borrow()[usize::from(c.0)].kind
     }
     pub(crate) fn class_has(&self, class: u32) -> bool {
-        self.columns.borrow().iter().any(|c| c.class == class)
+        self.columns
+            .borrow()
+            .iter()
+            .any(|c| c.fields.contains_key(&class))
     }
     // Stand-in values are ordinary counted fields, already cleared on replacement.
     pub(crate) fn clear(&self, _id: u32, _class: u32, _release: impl FnMut(Val)) {}
 }
 #[allow(dead_code)]
 pub(crate) fn col_get(tiles: &TileMap, c: ColumnId, tile: u32) -> Val {
-    let field = tiles.bindings.columns.borrow()[usize::from(c.0)].field;
-    tiles.own(tile, field).unwrap_or_else(Val::null)
+    let cols = tiles.bindings.columns.borrow();
+    tiles
+        .class_of(tile)
+        .and_then(|class| cols[usize::from(c.0)].fields.get(&class))
+        .and_then(|&field| tiles.own(tile, field))
+        .unwrap_or_else(Val::null)
 }
 pub(crate) fn col_set(tiles: &TileMap, c: ColumnId, tile: u32, v: Val) -> Result<(), ()> {
     let cols = tiles.bindings.columns.borrow();
     let col = cols.get(usize::from(c.0)).ok_or(())?;
-    if tiles.class_of(tile) != Some(col.class) {
-        return Err(());
-    }
-    tiles.set_own(tile, col.field, v);
+    let field = col.fields.get(&tiles.class_of(tile).ok_or(())?).ok_or(())?;
+    tiles.set_own(tile, *field, v);
     Ok(())
 }
