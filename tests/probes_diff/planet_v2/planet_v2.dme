@@ -1,1 +1,3 @@
 #include "planet_v2.dm"
+#include "placement.dm"
+#include "paths.dm"

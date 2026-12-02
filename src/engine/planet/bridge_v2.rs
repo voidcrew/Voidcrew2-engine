@@ -490,6 +490,25 @@ pub(super) fn generate(
 }
 
 impl Output {
+    fn publish_eager(&self, installed: &[(u32, TypeId)]) {
+        let mut published = self.committed_eager.borrow_mut();
+        let previous = published.as_deref().unwrap_or(&self.level.plans.eager);
+        if previous == installed {
+            return;
+        }
+        let consumed = &previous[..self.offsets.get()[0]];
+        if consumed.is_empty() {
+            *published = Some(installed.to_vec());
+            return;
+        }
+        // Keep rows already seen by DM. A lit area can add fallback cells on
+        // either side of the old cursor, so a numeric cursor alone cannot merge.
+        let seen: std::collections::HashSet<_> = consumed.iter().map(|v| v.0).collect();
+        let mut next = consumed.to_vec();
+        next.extend(installed.iter().filter(|v| !seen.contains(&v.0)));
+        *published = Some(next);
+    }
+
     fn plan(&self, index: usize) -> Plan<'_> {
         let plans = &self.level.plans;
         match PLAN_KINDS[index] {
@@ -594,21 +613,7 @@ pub(crate) fn commit_level(
         };
         let stats = level::install(cx.vm, z, x, y, data, areas)?;
         // A failed install changes neither the exposed plan nor any cursor.
-        let consumed = out.offsets.get()[0];
-        let mut eager = stats.eager.clone();
-        if consumed != 0 {
-            let old = out.plan(0);
-            let consumed: Vec<_> = (0..consumed)
-                .map(|i| {
-                    let (cell, class) = old.entry(i);
-                    (cell, class.unwrap())
-                })
-                .collect();
-            let seen: std::collections::HashSet<_> = consumed.iter().map(|v| v.0).collect();
-            eager.retain(|v| !seen.contains(&v.0));
-            eager.splice(..0, consumed);
-        }
-        *out.committed_eager.borrow_mut() = Some(eager);
+        out.publish_eager(&stats.eager);
         cx.vm.engine.jobs.record_commit(cx.vm.now.get(), job)?;
         let receipt = level::bridge::receipt(cx, rect, stats);
         if let BridgeOut::Value(list) = receipt {

@@ -40,7 +40,7 @@ var/global/waited
         "ore" = list("walls" = list(/turf/rock = list(ore_profile,ore_profile,ore_profile)), \
             "minerals" = list(/obj/item/stack/ore/iron = list("spread_chance" = 35, "scan_state" = "iron"))), \
         "tile_classes" = list(/turf/ground = list("gas" = "O2=20"), \
-            /turf/rock = list("dense" = 1, "opaque" = 1, "mineral_floor" = /turf/ground, \
+            /turf/rock = list("dense" = 1, "opaque" = 1, "image" = 123, "mineral_floor" = /turf/ground, \
                 "smoothing_flags" = 9, "smoothing_groups" = list(57), "can_smooth_with" = list(57)), \
             /turf/river = list("gas" = "CO2=10")), \
         "rivers" = list("turf_type" = /turf/river, "node_count" = 4, "spread_chance" = 20, \
@@ -66,6 +66,7 @@ var/global/waited
         if(!findtext(e.name, "typo"))
             return "unexpected definition error [e.name]"
     rock -= "typo"
+    placement_setup(s)
     var/handle = RD("rd_planet_define")(s)
     var/list/params = list("seed"=41, "width"=63, "height"=38, "band"=2, "deadline"=null, "levels"=1)
     job = RD("rd_planet_submit")(handle, params)
@@ -81,6 +82,15 @@ var/global/waited
         return "done: dimensions"
     if(length(gases) != 2 || !("O2=20" in gases) || !("CO2=10" in gases) || info["eager"] != 2394)
         return "done: palette or eager count"
+    try
+        RD("rd_level_commit")(job,1,1,2,3,list(surface))
+        return "done:missing cave accepted"
+    catch(var/exception/e)
+        if(!findtext(e.name,"area key")) return "done:wrong error [e.name]"
+    var/list/receipt = RD("rd_level_commit")(job,1,1,2,3,list(surface,cave))
+    var/error = verify_cells(receipt,63,38)
+    if(error) return "done:[error]"
+    var/hash = RD("rd_world_hash")(1,2,3,63,38)
     var/dump = RD("rd_planet_dump")(job)
     if(!findtext(dump, "/obj/item/stack/ore/iron") || !findtext(dump, "/turf/river"))
         return "done: dump lacks ore or river"
@@ -125,4 +135,4 @@ var/global/waited
     if(dump != RD("rd_planet_dump")(job))
         return "done: dump changed after draining"
     RD("rd_job_free")(job)
-    return "done:ok [info["hash"]] [md5(dump)]"
+    return "done:ok [info["hash"]] [md5(dump)] [hash]"
