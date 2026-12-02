@@ -137,17 +137,16 @@ impl Heap<'_> {
         self.objects.try_borrow().ok().map(|slots| slots.len() as u32)
     }
 
-    /// Visit the original id range. Release each borrow before calling user code:
-    /// a callback can change a later slot or append new objects.
+    /// Storage identities in scan order. Callers use class_of to skip dead slots or cells.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.arena_len()).chain(self.tiles.into_iter().flat_map(TileMap::ids))
+    }
+
+    /// Release each borrow before calling user code: a callback can change a later slot.
     pub(crate) fn for_each(&self, f: &mut dyn FnMut(u32, u32)) {
-        for id in 0..self.arena_len() {
+        for id in self.ids() {
             if let Some(class) = self.class_of(id) {
                 f(id, class);
-            }
-        }
-        if let Some(tiles) = self.tiles {
-            for id in tiles.ids() {
-                if let Some(class) = tiles.class_of(id) { f(id, class); }
             }
         }
     }
