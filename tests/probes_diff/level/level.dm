@@ -113,7 +113,7 @@ var/global/side
         job=RD("rd_test_level")(side,side,FLOOR,image_id,STONE,3,stone)
     else
         before=RD("rd_world_hash")(1,3,4,32,32)
-        RD("rd_var_bind")(list(list(FLOOR,"smoothing_junction","tile","u8")))
+        RD("rd_var_bind")(list(list(FLOOR,"smoothing_junction","tile","u8"),list(FLOOR,"baseturfs","tile","val")))
         job=RD("rd_test_level")(32,32,FLOOR,image_id,/turf/eager,1)
         mixed=RD("rd_test_level")(4,3,FLOOR,image_id,/turf/eager,2)
         var/path=/turf/open/floor/plating/rubble
@@ -150,7 +150,19 @@ var/global/side
         if(!findtext(e.name,"movable")) return "wrong occupied error [e.name]"
     del(blocker)
     if(RD("rd_world_hash")(1,3,4,32,32)!=before) return "failed commit changed block"
+    // Only a vars view refers to the old tile's storage at this coordinate.
+    var/list/old_view=held.vars
+    var/view_refs=refcount(old_view)
+    var/datum/spill=new
+    var/datum/packed=new
+    var/datum/ordinary=new
+    var/datum/shared_air=GLOB.planetary_shared_turf_air["O2=20"]
+    var/spill_refs=refcount(spill)
+    var/packed_refs=refcount(packed)
+    var/ordinary_refs=refcount(ordinary)
+    var/air_refs=refcount(shared_air)
     var/list/I=RD("rd_level_commit")(job,1,1,3,4,list(A))
+    if(refcount(old_view)!=view_refs-1) return "commit retained old vars view"
     if(I["eager"] || I["tiles"]!=1024 || I["area_tiles"][A]!=1024) return "bad receipt"
     if(held.type!=FLOOR || held.loc!=A || held.flags_1!=32 || held.air!=GLOB.planetary_shared_turf_air["O2=20"] || held.baseturfs!=FLOOR) return "bad image"
     var/turf/next=locate(4,4,1)
@@ -168,7 +180,19 @@ var/global/side
     catch(var/exception/release_error)
         if(!findtext(release_error.name,"movable")) return "wrong release error"
     del(blocker)
+    if(!RD("rd_var_bound")(FLOOR,"smoothing_junction") || !RD("rd_var_bound")(FLOOR,"baseturfs")) return "missing tile bindings"
+    if(next.smoothing_junction!=1 || next.vars["baseturfs"]!=FLOOR || next.air!=shared_air) return "wrong column or image fallback"
+    next.smoothing_junction=spill
+    next.vars["baseturfs"]=packed
+    next.air=ordinary
+    if(next.vars["smoothing_junction"]!=spill || next.baseturfs!=packed || next.vars["air"]!=ordinary) return "wrong tile override"
+    if(held.smoothing_junction!=0 || held.baseturfs!=FLOOR || held.air!=shared_air) return "override affected neighbor"
+    if(refcount(spill)!=spill_refs+1 || refcount(packed)!=packed_refs+1 || refcount(ordinary)!=ordinary_refs+1) return "wrong tile reference increment"
+    var/list/new_view=next.vars
+    view_refs=refcount(new_view)
     RD("rd_level_release")(1,3,4,32,32,/turf/base,original)
+    if(refcount(spill)!=spill_refs || refcount(packed)!=packed_refs || refcount(ordinary)!=ordinary_refs || refcount(shared_air)!=air_refs) return "release leaked tile reference"
+    if(refcount(new_view)!=view_refs-1) return "release retained old vars view"
     if(held!=locate(3,4,1) || held.type!=/turf/base || held.loc!=original || RD("rd_world_hash")(1,3,4,32,32)!=before) return "bad release"
     build_old(32,3,4,1)
     var/old_hash=RD("rd_world_hash")(1,3,4,32,32)

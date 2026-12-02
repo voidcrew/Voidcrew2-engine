@@ -19,7 +19,7 @@ PROBES = ROOT / "tests/probes_diff"
 WORKER = Path(__file__).with_name("measurements.py")
 PS = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
 PY = [sys.executable, "-B"]
-ENGINES = {"bridge": "run_bridge.py", "jobs": "run_jobs.py", "planet_bridge": "run_planet.py",
+ENGINE_ONLY = {"bridge": "run_bridge.py", "jobs": "run_jobs.py", "planet_bridge": "run_planet.py",
            "planet_v2": "run_planet_v2.py", "level": "run_level.py"}
 STAGES = ("unit", "engines", "diff", "boots", "micro")
 
@@ -106,12 +106,13 @@ class Verifier:
 
     def engines(self):
         dm = Path(self.env.get("BYOND_BIN", r"C:\Program Files (x86)\BYOND\bin")) / "dm.exe"
-        for pack, script in ENGINES.items():
+        for pack, script in {**ENGINE_ONLY, "varbind": "run_varbind.py"}.items():
             cwd = PROBES / pack
             log = self.run("compile-" + pack, "cargo", [dm, pack + ".dme"], cwd)
             if b"0 errors" not in log.read_bytes() or not (cwd / (pack + ".dmb")).is_file():
                 raise RuntimeError(f"{pack} failed to compile, see {log}")
-            self.run(pack, "probe", [*PY, cwd / script, "--runtime", self.a.candidate, "--skip-compile"])
+            args = ["--parent", self.a.base] if pack == "varbind" else ["--skip-compile"]
+            self.run(pack, "probe", [*PY, cwd / script, "--runtime", self.a.candidate, *args])
             self.result(pack, "-", "passed")
 
     def diff(self):
@@ -146,7 +147,7 @@ class Verifier:
         invalid = []
         for label, index in zip(self.binaries, tables):
             for (pack, case), row in index.items():
-                if row["Status"] == "SKIPPED" and case == "<prepare>" and pack in {*ENGINES, "byondapi"}:
+                if row["Status"] == "SKIPPED" and case == "<prepare>" and pack in {*ENGINE_ONLY, "byondapi"}:
                     continue
                 if row["Status"] not in allowed:
                     invalid.append([label, pack, case, row["Status"]])

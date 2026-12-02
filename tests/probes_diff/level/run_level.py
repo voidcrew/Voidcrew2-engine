@@ -38,7 +38,7 @@ def main():
     ok = re.search(r" -> done:ok ([0-9a-f]{16}) ", result)
     if not ok:
         raise RuntimeError(result[-8000:])
-    print(f"PASS mixed, occupied, release, handles, areas, columns, images and 32x32 hash {ok[1]}", flush=True)
+    print(f"PASS mixed, occupied, release, handles, areas, image and column overrides, release reference counts and 32x32 hash {ok[1]}", flush=True)
     if a.parent is None:
         return
     parent = a.parent.resolve()
