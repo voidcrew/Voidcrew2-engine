@@ -1443,10 +1443,10 @@ impl MapLink {
         }
     }
 
-    /// Flush as much of the output buffer as the socket accepts.
 }
 
 impl Client {
+    /// Flush as much of the output buffer as the socket accepts.
     fn flush(&mut self) -> io::Result<()> {
         while !self.out.is_empty() {
             match self.stream.write(&self.map.out) {
@@ -2561,7 +2561,7 @@ impl Server {
             return false;
         };
         self.bind_self_mob(idx, mob);
-        let c = &mut self.clients[idx];
+        let c = &mut self.clients[idx].map;
         if c.identity_mob == Some(mob)
             && c.identity_appid == Some(appid)
             && c.identity_body.as_deref() == Some(body)
@@ -3325,7 +3325,7 @@ impl Server {
         let viewport = self.viewport_for(idx, self.world.as_ref(), target.view);
         self.resolve_tiles(vm, (x, y, z), viewport);
         let Some(world) = self.world.as_ref() else { return false };
-        let c = &mut self.clients[idx];
+        let c = &mut self.clients[idx].map;
         let dir = target.dir;
         let prev_position = (c.player_x, c.player_y);
         c.player_x = x;
@@ -5501,6 +5501,7 @@ impl Server {
         for o in &map_items {
             c.hold(super::ids::Table::for_kind(o.kind), o);
         }
+        let c = &mut c.map;
         let sent = c.view.get_or_insert_with(|| ClientView::from_viewport(0, x, y, z, dir, viewport));
         if sent.mob == 0 {
             sent.focus_mob(c.self_mob.unwrap_or(snapshot.player.object_id));
