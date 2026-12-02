@@ -259,6 +259,24 @@ var/global/side
     if(installed["eager"] || !(original in installed["previous_areas"])) return "wrong install receipt"
     var/turf/centre = locate(4,4,1)
     var/turf/edge = locate(4,3,1)
+    var/obj/later = new(centre)
+    var/obj/first = new(edge)
+    var/obj/second = new(edge)
+    var/obj/nested = new(first)
+    var/obj/other = new(locate(4,2,1))
+    var/list/region = RD("rd_region_contents")(1,3,3,3,3)
+    if(region.len!=3 || region[1]!=first || region[2]!=second || region[3]!=later) return "wrong region contents or order"
+    later.loc = other.loc
+    second.loc = first
+    region = RD("rd_region_contents")(1,4,3,1,1)
+    if(region.len!=1 || region[1]!=first) return "stale contents after movement"
+    first.loc = other.loc
+    if(length(RD("rd_region_contents")(1,3,3,3,3))) return "vacated region still occupied"
+    del(nested)
+    del(second)
+    del(first)
+    del(later)
+    del(other)
     if(length(centre.atmos_adjacent_turfs)!=4 || length(edge.atmos_adjacent_turfs)!=3) return "wrong adjacency"
     if(centre.atmos_adjacent_turfs[edge]!=1 || edge.atmos_adjacent_turfs[centre]!=1) return "one-way edge"
     if(length(RD("rd_region_touched")(1,3,3,3,3,1))) return "native lists entered the DM scrub set"

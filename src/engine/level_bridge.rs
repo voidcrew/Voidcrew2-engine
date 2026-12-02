@@ -69,19 +69,14 @@ fn hash(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
 }
 fn contents(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let r = rect(cx, a)?;
-    let mut tiles: Vec<_> = cx
-        .vm
-        .contents
-        .borrow()
-        .members_iter()
-        .filter(|(id, _)| r.contains(**id))
-        .map(|(&id, m)| (id, m.clone()))
-        .collect();
-    tiles.sort_unstable_by_key(|v| v.0);
-    ids(
-        cx,
-        tiles.into_iter().flat_map(|(_, members)| members).collect(),
-    )
+    let occupied = tiles(cx)?.occupied_tiles_in(r);
+    let contents = cx.vm.contents.borrow();
+    let mut members = Vec::new();
+    for tile in occupied {
+        members.extend_from_slice(contents.get(tile));
+    }
+    drop(contents);
+    ids(cx, members)
 }
 fn touched(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let r = rect(cx, a)?;
