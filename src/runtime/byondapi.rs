@@ -170,10 +170,6 @@ fn queue(job: Job) {
 /// Every value a native Byondapi caller still holds. These are reported by
 /// `Byond_Refcount` but deliberately excluded from the VM's own `refcount()`;
 /// `native_root_holds` uses them to keep a candidate from being collapsed.
-pub(crate) fn for_each_native_value(mut visit: impl FnMut(Val)) {
-    let _ = try_native_roots(&mut visit);
-}
-
 // vc: roots. Held values are acquired/released on the VM thread. Worker jobs
 // are opaque until dispatched, so a pending callback prevents collection.
 pub(crate) fn try_native_roots(mut visit: impl FnMut(Val)) -> Option<()> {

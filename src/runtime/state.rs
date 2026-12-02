@@ -1638,7 +1638,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
         Var::Local(n) => {
             if n < f.locals.len() {
                 let old = f.locals[n];
-                counted::candidate(&f.world.ref_counts, old);
+                super::refcount::dropped_local(f, old);
                 f.locals[n] = val;
             }
         }

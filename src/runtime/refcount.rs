@@ -261,6 +261,10 @@ impl RefCounts {
     }
 
     fn queue(&mut self, tag: u8, id: u32, origin: usize) {
+        if self.large.is_none() {
+            let other_slots = if tag == 0x29 { self.lists.len() } else { self.objects.len() };
+            if id as usize + other_slots >= 200_000 { self.enter_large_world(); }
+        }
         if let Some(pending) = &mut self.large {
             pending.insert(tag, id);
         } else {
@@ -389,14 +393,20 @@ pub(crate) struct CurrentFrame {
     exec: std::rc::Rc<ExecCtx>,
     previous: usize,
     previous_first_list: u32,
+    previous_first_object: u32,
+    releases_at_entry: usize,
 }
 
 impl CurrentFrame {
     pub(crate) fn enter(f: &Frame) -> Self {
         let exec = ExecCtx::current();
         let previous = exec.current_frame.replace(f as *const Frame as usize);
-        let previous_first_list = exec.first_frame_list.replace(f.dmlists.borrow().len() as u32);
-        CurrentFrame { exec, previous, previous_first_list }
+        let first_list = f.dmlists.try_borrow().map_or(u32::MAX, |s| s.len() as u32);
+        let first_object = f.objects.try_borrow().map_or(u32::MAX, |s| s.len() as u32);
+        let previous_first_list = exec.first_frame_list.replace(first_list);
+        let previous_first_object = exec.first_frame_object.replace(first_object);
+        let releases_at_entry = exec.released_locals.borrow().len();
+        CurrentFrame { exec, previous, previous_first_list, previous_first_object, releases_at_entry }
     }
 }
 
@@ -404,6 +414,8 @@ impl Drop for CurrentFrame {
     fn drop(&mut self) {
         self.exec.current_frame.set(self.previous);
         self.exec.first_frame_list.set(self.previous_first_list);
+        self.exec.first_frame_object.set(self.previous_first_object);
+        self.exec.released_locals.borrow_mut().truncate(self.releases_at_entry);
     }
 }
 
@@ -570,6 +582,22 @@ impl Drop for ActiveFrame<'_> {
 
 fn key(v: Val) -> u64 {
     (u64::from(v.tag) << 32) | u64::from(v.data)
+}
+
+/// A finalizer released explicitly by a local assignment can acquire another
+/// local before the rest of the frame is dropped. Retain that ordering for
+/// fresh datums. The general pending bitmap still owns every transition.
+pub(crate) fn dropped_local(f: &Frame, old: Val) {
+    counted::candidate(&f.world.ref_counts, old);
+    if old.tag != 0x29 { return; }
+    let counts = f.world.ref_counts.borrow();
+    if counts.large.is_none() || counts.object(old.data) != 0 { return; }
+    let Some(exec) = counts.exec.upgrade() else { return };
+    let frame = f as *const Frame as usize;
+    if exec.current_frame.get() == frame && old.data >= exec.first_frame_object.get() {
+        let mut releases = exec.released_locals.borrow_mut();
+        if releases.len() < 128 { releases.push((frame, old.data)); }
+    }
 }
 
 /// Values a frame holds directly. The compiler's `cache` is a borrow used for
@@ -886,6 +914,58 @@ impl<'a> Vm<'a> {
             && self.contents.borrow().vis.view(id).is_none() && !self.vars_proxies.borrow().contains_key(&id)
     }
 
+    fn datum_can_finalize(&self, id: u32, class: u32) -> bool {
+        let path = self.class_paths.get(class as usize).map(String::as_str).unwrap_or("");
+        let ordinary = path == "/datum" || path.starts_with("/datum/");
+        // Matrices use ordinary counted fields except for the VM's permanently
+        // shared default transforms, which have an uncounted reserved ID range.
+        let matrix = path == "/matrix" && !(self.shared_transform.get()..self.shared_transform_end.get()).contains(&id)
+            && id != self.shared_transform.get();
+        (ordinary || matrix) && self.heap().kind_of(id) == 0x20 && !self.is_image_family(class)
+            && !self.class_is_client(class) && !self.has_gc_tag(id)
+            && !self.world.ref_counts.borrow().proxy_owners.contains(&id)
+    }
+
+    fn frame_inventory(&self, f: &Frame, stack: &[Val], aug: Val, extra: Val) -> Option<HashSet<u64>> {
+        let mut roots = self.transient_roots()?;
+        let mut protect = |v| { if counted::tracked(v) { roots.insert(key(v)); } };
+        for_each_direct_value(f, stack, aug, &mut protect);
+        for_each_frame_native_value(f, &mut protect);
+        protect(extra);
+        for trace in self.exec.trace.try_borrow().ok()?.iter() { protect(trace.aug_rhs); }
+        with_frames(&self.exec, |frames| {
+            for frame in frames {
+                for_each_frame_value(frame, &mut protect);
+                for_each_frame_native_value(frame, &mut protect);
+            }
+        });
+        Some(roots)
+    }
+
+    fn run_released_finalizers(&self, f: &Frame, returned: Val) {
+        let frame = f as *const Frame as usize;
+        loop {
+            let id = {
+                let mut releases = self.exec.released_locals.borrow_mut();
+                if releases.last().is_none_or(|(origin, _)| *origin != frame) { return; }
+                releases.pop().unwrap().1
+            };
+            let v = Val::object(id);
+            let Some(class) = self.heap().class_of(id) else { continue };
+            if !self.stored_zero(v) || !self.datum_can_finalize(id, class)
+                || self.world.ref_counts.borrow().finalizing.contains(&id) { continue; }
+            let Some(proc) = self.class_method(class as usize, "Del") else { continue };
+            let Some(roots) = self.frame_inventory(f, &[], Val::null(), returned) else { return };
+            if roots.contains(&key(v)) { continue; }
+            self.world.ref_counts.borrow_mut().finalizing.insert(id);
+            let suspended = self.exec.suspended.replace(false);
+            let _ = self.call_frame(proc, Vec::new(), 0, v, f);
+            self.exec.suspended.set(suspended);
+            // Physical release is checked again at quiescence, including the
+            // saved src of a Del that yielded and references it republished.
+        }
+    }
+
     /// A caller's hidden Rust operands existed before this call began. A list
     /// allocated since entry cannot be one of those operands. At the refcount
     /// opcode the interpreter supplies *this* call's complete operand stack.
@@ -913,17 +993,7 @@ impl<'a> Vm<'a> {
             counts.query_checks_left -= ids.len();
         }
         if ids.is_empty() { return; }
-        let Some(mut roots) = self.transient_roots() else { return };
-        let mut protect = |v| { roots.insert(key(v)); };
-        for_each_direct_value(f, stack, aug, &mut protect);
-        for_each_frame_native_value(f, &mut protect);
-        protect(target);
-        with_frames(&self.exec, |frames| {
-            for frame in frames {
-                for_each_frame_value(frame, &mut protect);
-                for_each_frame_native_value(frame, &mut protect);
-            }
-        });
+        let Some(roots) = self.frame_inventory(f, stack, aug, target) else { return };
         for id in ids {
             let v = Val { tag: 0x28, data: id };
             if !roots.contains(&key(v)) && self.stored_zero(v) && self.ordinary_list(id) {
@@ -971,11 +1041,7 @@ impl<'a> Vm<'a> {
             };
             // Atom, image, client and built-in handles have additional native
             // lifetime rules. Only ordinary DM datums use this disposal path.
-            if self.heap().kind_of(id) != 0x20 || self.is_image_family(class)
-                || !self.class_paths.get(class as usize).is_some_and(|p| p == "/datum" || p.starts_with("/datum/"))
-                || self.class_is_client(class) || self.has_gc_tag(id)
-                || self.world.ref_counts.borrow().proxy_owners.contains(&id)
-            { continue; }
+            if !self.datum_can_finalize(id, class) { continue; }
             if !self.world.ref_counts.borrow().finalizing.contains(&id)
                 && let Some(proc) = self.class_method(class as usize, "Del")
             {
@@ -1280,7 +1346,7 @@ impl<'a> Vm<'a> {
     /// Native owners that `refcount()` deliberately does not report, but that
     /// must still stop collapse. The queue and image store release their mutable
     /// borrows before running DM or dispatching events.
-    fn for_each_native_root_value(&self, f: &Frame, include_frame: bool, mut visit: impl FnMut(Val)) {
+    fn for_each_native_root_value(&self, f: &Frame, include_frame: bool, mut visit: impl FnMut(Val)) -> Option<()> {
         if include_frame {
             for_each_frame_native_value(f, &mut visit);
         }
@@ -1310,13 +1376,15 @@ impl<'a> Vm<'a> {
         if let Some(value) = self.exec.move_obstacle.get() {
             visit(value);
         }
-        self.regex_store.try_for_each_value(&mut visit);
+        self.regex_store.try_for_each_value(&mut visit)?;
         // Interned appearance values and animation snapshots are already in the
         // maintained table: appearance interning calls `track_add`, and an
         // animation step calls it when pushed and `track_remove` when released.
         // Their pinned overlay lists never enter the candidate queue.
-        self.client_images.borrow().for_each_value(&mut visit);
-        super::byondapi::for_each_native_value(&mut visit);
+        self.client_images.try_borrow().ok()?.for_each_value(&mut visit);
+        self.lifecycle.try_hook_roots(&mut visit)?;
+        super::animate::try_owner_roots(&mut visit)?;
+        super::byondapi::try_native_roots(&mut visit)
     }
 
     /// Scan every value held outside the heap once. This serves both sides of
@@ -1399,13 +1467,20 @@ impl<'a> Vm<'a> {
         // when deciding whether a zero-count candidate can be collapsed, so a
         // plain query with no candidates must not walk client images, byondapi
         // held values or suspended frames.
-        if candidates.is_some() {
+        if let Some(set) = candidates {
             let native_start = stats.then(std::time::Instant::now);
-            self.for_each_native_root_value(f, frame_roots, |value| {
-                if candidates.is_some_and(|set| set.contains(&key(value))) {
+            let complete = self.for_each_native_root_value(f, frame_roots, |value| {
+                if set.contains(&key(value)) {
                     root_hits.insert(key(value));
                 }
             });
+            if complete.is_none() {
+                let mut counts = self.world.ref_counts.borrow_mut();
+                for &v in set {
+                    root_hits.insert(v);
+                    counts.queue((v >> 32) as u8, v as u32, 0);
+                }
+            }
             if let Some(start) = native_start {
                 QUERY_NATIVE_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1567,7 +1642,7 @@ impl<'a> Vm<'a> {
                 key(value)
             })
             .collect();
-        let (d, o, root_hits) =
+        let (d, o, mut root_hits) =
             self.scan_query_roots(
                 f,
                 stack,
@@ -1608,7 +1683,7 @@ impl<'a> Vm<'a> {
                 });
             }
             self.for_each_root_value(|value| walk.reach(value));
-            self.for_each_native_root_value(f, frame_roots, |value| walk.reach(value));
+            let _ = self.for_each_native_root_value(f, frame_roots, |value| walk.reach(value));
             // walk() already seeded every interned appearance.
             super::animate::for_each_value(&mut |value| walk.reach(value));
             walk.run(|_| {});
@@ -1718,16 +1793,26 @@ impl<'a> Vm<'a> {
                 // DD runs `Del()` when the last reference is released, before
                 // the object's fields are dropped. `forget_object()` only clears
                 // side tables, so the proc has to be invoked explicitly here.
-                if let Some(proc) = self.class_method(class as usize, "Del") {
+                if !self.world.ref_counts.borrow().finalizing.contains(&id)
+                    && let Some(proc) = self.class_method(class as usize, "Del") {
+                    self.world.ref_counts.borrow_mut().finalizing.insert(id);
                     let suspended = self.exec.suspended.replace(false);
                     let result = self.call_frame(proc, Vec::new(), 0, Val::object(id), f);
                     self.exec.suspended.set(suspended);
                     let _ = result;
+                    root_hits = self.scan_query_roots(f, stack, aug, target, Some(&candidate_keys),
+                        frame_roots, extra_roots, false).2;
                 }
                 self.world.ref_counts.borrow_mut().end_collapse(id);
                 if !self.heap().exists(id) {
+                    self.world.ref_counts.borrow_mut().finalizing.remove(&id);
                     continue;
                 }
+                if !self.stored_zero(Val::object(id)) || self.has_gc_tag(id) || root_hits.contains(&key(Val::object(id))) {
+                    counted::candidate(&self.world.ref_counts, Val::object(id));
+                    continue;
+                }
+                self.world.ref_counts.borrow_mut().finalizing.remove(&id);
                 self.forget_object(id);
                 if stats {
                     SETTLE_KILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1826,7 +1911,10 @@ impl<'a> Vm<'a> {
     /// Drain zero-count candidates as a proc returns. The ending frame's slots
     /// are no longer roots; only the value handed back to the caller is.
     pub(crate) fn settle_zero_queue_on_exit(&self, f: &Frame, returned: Val) {
-        if self.uses_tick_collector() { return; }
+        if self.uses_tick_collector() {
+            self.run_released_finalizers(f, returned);
+            return;
+        }
         self.world.ref_counts.borrow_mut().promote_deferred(f as *const Frame as usize);
         // Small worlds keep the immediate proc-exit semantics the probes cover.
         // A large world settles at explicit `refcount()`/`del` safe points and
