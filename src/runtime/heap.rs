@@ -387,9 +387,12 @@ impl Heap<'_> {
 
     pub(crate) fn replace(&self, id: u32, class: u32, fields: &[(u32, Val)]) {
         if is_tile(id) {
-            if let Some(tiles) = self.tiles && let Some(old_class) = tiles.class_of(id) {
-                probe::lifecycle(id, old_class, "<clear>");
+            if let Some(tiles) = self.tiles {
+                if let Some(old_class) = tiles.class_of(id) {
+                    probe::lifecycle(id, old_class, "<clear>");
+                }
                 tiles.set_class(id, class);
+                if tiles.class_of(id).is_none() { return; }
                 probe::placement(id, class, fields);
                 // Placement reports the initial fields together, as it does for arena slots.
                 for &(field, v) in fields {
