@@ -156,6 +156,7 @@ pub(crate) struct RefCounts {
     keyed_mobs: std::collections::HashSet<u32>,
     /// Object vars views carry an uncounted raw owner ID.
     pub(crate) proxy_owners: HashSet<u32>,
+    ambiguous_proxy_owners: HashSet<u32>,
 }
 
 /// One bit per stable identity and at most one FIFO entry per nonempty word.
@@ -199,6 +200,10 @@ impl Pending {
 }
 
 impl RefCounts {
+    pub(crate) fn register_vars_view(&mut self, owner: u32) {
+        if !self.proxy_owners.insert(owner) { self.ambiguous_proxy_owners.insert(owner); }
+    }
+
     pub(crate) fn forwarding_parent(&mut self, src: Val, caller: usize) {
         if src.tag == 0x29 && self.soft_dels.get(&src.data) == Some(&caller) {
             self.soft_dels.remove(&src.data);
@@ -949,7 +954,18 @@ impl<'a> Vm<'a> {
             && id != self.shared_transform.get();
         (ordinary || matrix) && self.heap().kind_of(id) == 0x20 && !self.is_image_family(class)
             && !self.class_is_client(class) && !self.has_gc_tag(id)
-            && !self.world.ref_counts.borrow().proxy_owners.contains(&id)
+    }
+
+    /// DD's vars view keeps its owner alive while the view is held, even when
+    /// the datum has no stored owners of its own. The owner's memo is an
+    /// implementation detail. That one edge, by itself, never escapes the pair.
+    fn vars_view_holds(&self, id: u32, roots: &HashSet<u64>) -> bool {
+        let counts = self.world.ref_counts.borrow();
+        if !counts.proxy_owners.contains(&id) { return false; }
+        if counts.ambiguous_proxy_owners.contains(&id) { return true; }
+        let Some(view) = self.heap().own(id, self.vars_id).filter(|v| v.tag == 0x28) else { return true };
+        self.vars_proxies.borrow().get(&view.data) != Some(&VarProxy::Obj(id))
+            || counts.list(view.data) != 1 || counts.is_pinned(view.data) || roots.contains(&key(view))
     }
 
     fn begin_soft_del(&self, id: u32, proc: usize) {
@@ -999,7 +1015,8 @@ impl<'a> Vm<'a> {
             let v = Val::object(id);
             let Some(class) = self.heap().class_of(id) else { continue };
             if !self.stored_zero(v) || !self.datum_can_finalize(id, class)
-                || self.world.ref_counts.borrow().finalizing.contains(&id) { continue; }
+                || self.world.ref_counts.borrow().finalizing.contains(&id)
+                || self.world.ref_counts.borrow().proxy_owners.contains(&id) { continue; }
             let Some(proc) = self.class_method(class as usize, "Del") else { continue };
             let Some(roots) = self.frame_inventory(f, &[], Val::null(), returned) else { return };
             if roots.contains(&key(v)) { continue; }
@@ -1076,7 +1093,8 @@ impl<'a> Vm<'a> {
             if i < parent_requests {
                 let id = self.world.ref_counts.borrow_mut().parent_deletes.pop_front().unwrap();
                 let Some(class) = self.heap().class_of(id) else { continue };
-                if roots.contains(&key(Val::object(id))) || !self.datum_can_finalize(id, class) {
+                if roots.contains(&key(Val::object(id))) || !self.datum_can_finalize(id, class)
+                    || self.vars_view_holds(id, &roots) {
                     self.world.ref_counts.borrow_mut().parent_deletes.push_back(id);
                 } else {
                     // The native parent, like del(x), explicitly invalidates
@@ -1099,6 +1117,20 @@ impl<'a> Vm<'a> {
             if v.tag == 0x28 {
                 if self.ordinary_list(id) {
                     self.lists().kill(id);
+                } else {
+                    let proxy = self.vars_proxies.borrow().get(&id).copied();
+                    if let Some(VarProxy::Obj(owner)) = proxy
+                        && !self.heap().exists(owner) && !self.world.ref_counts.borrow().is_pinned(id)
+                    {
+                        // The owner memo has been cleared. An external stored
+                        // or transient alias was already ruled out above.
+                        self.vars_proxies.borrow_mut().remove(&id);
+                        let mut counts = self.world.ref_counts.borrow_mut();
+                        counts.proxy_owners.remove(&owner);
+                        counts.ambiguous_proxy_owners.remove(&owner);
+                        drop(counts);
+                        self.lists().kill(id);
+                    }
                 }
                 continue;
             }
@@ -1109,6 +1141,7 @@ impl<'a> Vm<'a> {
             // Atom, image, client and built-in handles have additional native
             // lifetime rules. Only ordinary DM datums use this disposal path.
             if !self.datum_can_finalize(id, class) { continue; }
+            if self.vars_view_holds(id, &roots) { retry.push(v); continue; }
             if !self.world.ref_counts.borrow().finalizing.contains(&id)
                 && let Some(proc) = self.class_method(class as usize, "Del")
             {
@@ -1126,7 +1159,7 @@ impl<'a> Vm<'a> {
                     continue;
                 }
                 if !self.stored_zero(v) || self.has_gc_tag(id) || roots.contains(&key(v))
-                    || self.world.ref_counts.borrow().proxy_owners.contains(&id) {
+                    || self.vars_view_holds(id, &roots) {
                     retry.push(v);
                     continue;
                 }

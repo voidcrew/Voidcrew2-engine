@@ -20,6 +20,31 @@ var/global/parent_revived
 var/global/parent_ref
 var/global/datum/item
 var/global/wrapper_counts
+var/global/list/held_vars
+var/global/view_owner_ref
+var/global/unheld_owner_ref
+
+/datum/viewed
+	var/marker
+
+/proc/largegc_views()
+	var/datum/viewed/a = new
+	var/datum/viewed/b = new
+	a.marker = "held"
+	b.marker = "unheld"
+	view_owner_ref = ref(a)
+	unheld_owner_ref = ref(b)
+	held_vars = a.vars
+	var/list/temporary = b.vars
+	return temporary["marker"]
+
+/proc/largegc_release_view()
+	var/datum/viewed/a = locate(view_owner_ref)
+	wrapper_counts = "[a?.marker]|[held_vars["marker"]]|[isnull(locate(unheld_owner_ref))]"
+	held_vars = null
+
+/proc/t4()
+	return "[wrapper_counts]|[isnull(locate(view_owner_ref))]"
 
 /datum/label_base/New()
 	..()
@@ -121,4 +146,9 @@ var/global/wrapper_counts
 	var/second = t2()
 	largegc_drop_revived()
 	sleep(2)
-	text2file("T1=[result]\nT2=[second]\nT3=[t3()]\n", "oracle_largegc.txt")
+	var/third = t3()
+	largegc_views()
+	sleep(3)
+	largegc_release_view()
+	sleep(3)
+	text2file("T1=[result]\nT2=[second]\nT3=[third]\nT4=[t4()]\n", "oracle_largegc.txt")

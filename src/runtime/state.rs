@@ -932,7 +932,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
     let id = f.push_list(keys);
     f.vars_proxies.borrow_mut().insert(id, proxy);
     if let VarProxy::Obj(owner) = proxy {
-        f.world.ref_counts.borrow_mut().proxy_owners.insert(owner);
+        f.world.ref_counts.borrow_mut().register_vars_view(owner);
     }
     let list = Val { tag: 0x28, data: id };
     match proxy {
