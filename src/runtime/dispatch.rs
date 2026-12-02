@@ -565,6 +565,7 @@ impl<'a> Vm<'a> {
             src,
             usr,
             dot: Val::null(),
+            aug_rhs: Val::null(),
             cache: Cell::new(Val::null()),
             cache_key: Cell::new(Val::null()),
             contents: self.contents.clone(),

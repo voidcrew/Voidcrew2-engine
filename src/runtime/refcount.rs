@@ -718,7 +718,7 @@ fn for_each_frame_value_inner(f: &Frame, include_cache: bool, mut visit: impl Fn
             visit(value);
         }
     }
-    for value in [f.src, f.usr, f.dot] {
+    for value in [f.src, f.usr, f.dot, f.aug_rhs] {
         visit(value);
     }
     if include_cache {
@@ -797,7 +797,6 @@ pub(crate) fn release_cont_roots(cont: &Cont) {
 fn for_each_direct_value_inner(
     f: &Frame,
     stack: &[Val],
-    aug: Val,
     include_cache: bool,
     mut visit: impl FnMut(Val),
 ) {
@@ -805,11 +804,10 @@ fn for_each_direct_value_inner(
     for &value in stack {
         visit(value);
     }
-    visit(aug);
 }
 
-fn for_each_direct_value(f: &Frame, stack: &[Val], aug: Val, visit: impl FnMut(Val)) {
-    for_each_direct_value_inner(f, stack, aug, true, visit);
+fn for_each_direct_value(f: &Frame, stack: &[Val], visit: impl FnMut(Val)) {
+    for_each_direct_value_inner(f, stack, true, visit);
 }
 
 #[derive(Default)]
@@ -1290,12 +1288,12 @@ impl<'a> Vm<'a> {
     /// In DM a reference to D.vars is also a reference to D. RustDream uses
     /// a list and an owner memo for that view. Count the external list edges
     /// (stored or on a DM frame), excluding exactly that internal memo edge.
-    fn vars_owner_refcount(&self, f: &Frame, stack: &[Val], aug: Val, id: u32) -> u32 {
+    fn vars_owner_refcount(&self, f: &Frame, stack: &[Val], id: u32) -> u32 {
         let counts = self.world.ref_counts.borrow();
         if counts.large.is_none() || !counts.proxy_owners.contains(&id) { return 0; }
         let memo = self.heap().own(id, self.vars_id);
         let view_count = |view: Val| {
-            let (direct, outer, _) = self.scan_query_roots(f, stack, aug, view, None, true, &[], true);
+            let (direct, outer, _) = self.scan_query_roots(f, stack, view, None, true, &[], true);
             counts.list(view.data).saturating_sub(u32::from(memo == Some(view))) + direct + outer
         };
         let owner = VarProxy::Obj(id);
@@ -1331,14 +1329,13 @@ impl<'a> Vm<'a> {
         self.exec.suspended.set(suspended);
     }
 
-    fn frame_inventory(&self, f: &Frame, stack: &[Val], aug: Val, extra: Val) -> Option<HashSet<u64>> {
+    fn frame_inventory(&self, f: &Frame, stack: &[Val], extra: Val) -> Option<HashSet<u64>> {
         drop(self.exec.active.try_borrow().ok()?);
         let mut roots = self.transient_roots().ok()?;
         let mut protect = |v| { if counted::tracked(v) { roots.insert(key(v)); } };
-        for_each_direct_value(f, stack, aug, &mut protect);
+        for_each_direct_value(f, stack, &mut protect);
         for_each_frame_native_value(f, &mut protect);
         protect(extra);
-        for trace in self.exec.trace.try_borrow().ok()?.iter() { protect(trace.aug_rhs); }
         with_frames(&self.exec, |frames| {
             for frame in frames {
                 for_each_frame_value(frame, &mut protect);
@@ -1366,7 +1363,7 @@ impl<'a> Vm<'a> {
                 || self.world.ref_counts.borrow().finalizing.contains(&id)
                 || self.world.ref_counts.borrow().proxy_owners.contains(&id) { continue; }
             let Some(proc) = self.class_method(class as usize, "Del") else { continue };
-            let Some(roots) = self.frame_inventory(f, &[], Val::null(), returned) else { return };
+            let Some(roots) = self.frame_inventory(f, &[], returned) else { return };
             if roots.contains(&key(v)) { continue; }
             // The native parent may explicitly destroy src inside the callback.
             // Prove eligibility before giving user code that authority.
@@ -1389,7 +1386,7 @@ impl<'a> Vm<'a> {
     /// opcode the interpreter supplies *this* call's complete operand stack.
     /// Release small, recent containers here so a Cut followed by refcount()
     /// can observe the removal before the next tick. Older IDs stay pending.
-    fn collect_query_lists(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) {
+    fn collect_query_lists(&self, f: &Frame, stack: &[Val], target: Val) {
         if self.exec.current_frame.get() != f as *const Frame as usize {
             self.gc_limit("query in a frame without a registered operand stack");
             return;
@@ -1424,7 +1421,7 @@ impl<'a> Vm<'a> {
             counts.query_checks_left -= ids.len();
         }
         if ids.is_empty() { return; }
-        let Some(roots) = self.frame_inventory(f, stack, aug, target) else { return };
+        let Some(roots) = self.frame_inventory(f, stack, target) else { return };
         let mut guard = None;
         for id in ids {
             let v = Val { tag: 0x28, data: id };
@@ -1597,16 +1594,15 @@ impl<'a> Vm<'a> {
 
     /// World vars, client config sets, active frames and sleeping tasks.
     fn for_each_root_value(&self, visit: impl FnMut(Val)) {
-        self.for_each_root_value_filtered(0, None, visit);
+        self.for_each_root_value_except(None, visit);
     }
 
     /// A settle query only cares about its target and the current candidate
     /// batch. Checking those ids directly keeps the keyed-mob scan off the hot
     /// proc-exit path; scanning every object there made large boots much slower.
-    fn for_each_root_value_filtered(
+    fn for_each_root_value_except(
         &self,
-        _wanted: u64,
-        _candidates: Option<&std::collections::HashSet<u64>>,
+        direct_frame: Option<&Frame>,
         mut visit: impl FnMut(Val),
     ) {
         for &value in self.world.fields.values() {
@@ -1637,7 +1633,11 @@ impl<'a> Vm<'a> {
             }
         }
         with_frames(&self.exec, |frames| {
-            for frame in frames { for_each_frame_value(frame, &mut visit); }
+            for frame in frames {
+                if !direct_frame.is_some_and(|f| std::ptr::eq(f, *frame)) {
+                    for_each_frame_value(frame, &mut visit);
+                }
+            }
         });
         for task in self.pending.borrow().iter() {
             for cont in &task.frames {
@@ -1652,11 +1652,11 @@ impl<'a> Vm<'a> {
     /// Root values for the reachability oracle. Globals are counted by the
     /// maintained table on the normal path; the walker must seed them too or it
     /// cannot see global-only owners.
-    fn for_each_audit_root_value(&self, mut visit: impl FnMut(Val)) {
+    fn for_each_audit_root_value(&self, direct_frame: &Frame, mut visit: impl FnMut(Val)) {
         for &value in self.globals.borrow().iter() {
             visit(value);
         }
-        self.for_each_root_value(&mut visit);
+        self.for_each_root_value_except(Some(direct_frame), &mut visit);
     }
 
     fn walk(&self) -> Walk<'_, 'a> {
@@ -1695,7 +1695,7 @@ impl<'a> Vm<'a> {
 
     /// Debug oracle: the old reachability walk. Only used when
     /// `RUSTYOND_REFCOUNT_AUDIT` is set.
-    fn refcount_walk(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) -> u32 {
+    fn refcount_walk(&self, f: &Frame, stack: &[Val], target: Val) -> u32 {
         let mut walk = self.walk();
         let wanted = key(target);
         let mut count = u32::from(target.tag == 0x29 && self.has_gc_tag(target.data));
@@ -1705,8 +1705,8 @@ impl<'a> Vm<'a> {
             }
             walk.reach(value);
         };
-        for_each_direct_value(f, stack, aug, &mut seed);
-        self.for_each_audit_root_value(&mut seed);
+        for_each_direct_value(f, stack, &mut seed);
+        self.for_each_audit_root_value(f, &mut seed);
         walk.run(|value| {
             if key(value) == wanted {
                 count += 1;
@@ -1946,7 +1946,6 @@ impl<'a> Vm<'a> {
         &self,
         f: &Frame,
         stack: &[Val],
-        aug: Val,
         target: Val,
         candidates: Option<&std::collections::HashSet<u64>>,
         frame_roots: bool,
@@ -1960,14 +1959,14 @@ impl<'a> Vm<'a> {
         let mut root_hits = std::collections::HashSet::new();
         let direct_start = stats.then(std::time::Instant::now);
         if frame_roots {
-            for_each_direct_value(f, stack, aug, |value| {
+            for_each_direct_value(f, stack, |value| {
                 if count_target && key(value) == wanted {
                     direct += 1;
                 }
             });
             // The compiler cache is a transient borrow: `refcount()` counts it,
             // but it must not keep a dropped value alive for collapse checks.
-            for_each_direct_value_inner(f, stack, aug, false, |value| {
+            for_each_direct_value_inner(f, stack, false, |value| {
                 let k = key(value);
                 if candidates.is_some_and(|set| set.contains(&k)) {
                     root_hits.insert(k);
@@ -2003,7 +2002,7 @@ impl<'a> Vm<'a> {
             QUERY_DIRECT_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         let roots_start = stats.then(std::time::Instant::now);
-        self.for_each_root_value_filtered(wanted, candidates, |value| {
+        self.for_each_root_value_except(Some(f), |value| {
             if count_target && key(value) == wanted {
                 outer += 1;
             }
@@ -2041,14 +2040,14 @@ impl<'a> Vm<'a> {
 
     /// The ending frame has released its locals. A still-running frame owns its
     /// operands but the compiler's cache is a borrow at legacy settle points.
-    fn settle_guard_roots(&self, f: &Frame, stack: &[Val], aug: Val,
+    fn settle_guard_roots(&self, f: &Frame, stack: &[Val],
                           frame_roots: bool, extra_roots: &[Val]) -> Option<HashSet<u64>> {
         if collector_mode() != CollectorMode::Guard { return Some(HashSet::new()); }
         let mut roots = self.transient_roots().ok()?;
         let mut visit = |v| { if counted::tracked(v) { roots.insert(key(v)); } };
         for &v in extra_roots { visit(v); }
         if frame_roots {
-            for_each_direct_value_inner(f, stack, aug, false, &mut visit);
+            for_each_direct_value_inner(f, stack, false, &mut visit);
             for_each_frame_native_value(f, &mut visit);
         }
         with_frames(&self.exec, |frames| {
@@ -2071,7 +2070,6 @@ impl<'a> Vm<'a> {
         &self,
         f: &Frame,
         stack: &[Val],
-        aug: Val,
         target: Val,
         direct: &mut u32,
         outer: &mut u32,
@@ -2109,8 +2107,8 @@ impl<'a> Vm<'a> {
         // A nested caller can own operands which are not in its Frame.
         if self.uses_tick_collector() {
             if count_target {
-                self.collect_query_lists(f, stack, aug, target);
-                let (d, o, _) = self.scan_query_roots(f, stack, aug, target, None, frame_roots, extra_roots, true);
+                self.collect_query_lists(f, stack, target);
+                let (d, o, _) = self.scan_query_roots(f, stack, target, None, frame_roots, extra_roots, true);
                 *direct = d;
                 *outer = o;
             } else {
@@ -2123,7 +2121,7 @@ impl<'a> Vm<'a> {
         if !reclamation_allowed(self.heap().arena_len() as usize + self.dmlists.borrow().len()) {
             self.world.ref_counts.borrow_mut().zero.clear();
             if count_target {
-                (*direct, *outer, _) = self.scan_query_roots(f, stack, aug, target, None, frame_roots, extra_roots, true);
+                (*direct, *outer, _) = self.scan_query_roots(f, stack, target, None, frame_roots, extra_roots, true);
             }
             return;
         }
@@ -2204,7 +2202,7 @@ impl<'a> Vm<'a> {
         }
         if candidates.is_empty() {
             if count_target {
-                let (d, o, _) = self.scan_query_roots(f, stack, aug, target, None, frame_roots, extra_roots, true);
+                let (d, o, _) = self.scan_query_roots(f, stack, target, None, frame_roots, extra_roots, true);
                 *direct = d;
                 *outer = o;
             } else {
@@ -2229,7 +2227,6 @@ impl<'a> Vm<'a> {
             self.scan_query_roots(
                 f,
                 stack,
-                aug,
                 target,
                 Some(&candidate_keys),
                 frame_roots,
@@ -2251,7 +2248,7 @@ impl<'a> Vm<'a> {
             let started = std::time::Instant::now();
             let mut walk = self.walk();
             if frame_roots {
-                for_each_direct_value(f, stack, aug, |value| walk.reach(value));
+                for_each_direct_value(f, stack, |value| walk.reach(value));
             } else {
                 for &value in extra_roots {
                     walk.reach(value);
@@ -2292,7 +2289,7 @@ impl<'a> Vm<'a> {
         };
 
         let mut batch_guard = None;
-        let mut batch_roots = self.settle_guard_roots(f, stack, aug, frame_roots, extra_roots);
+        let mut batch_roots = self.settle_guard_roots(f, stack, frame_roots, extra_roots);
         for (tag, id, origin) in candidates {
             let Some(roots) = batch_roots.as_ref() else {
                 self.world.ref_counts.borrow_mut().queue(tag, id, origin);
@@ -2391,8 +2388,8 @@ impl<'a> Vm<'a> {
                     self.begin_soft_del(id);
                     self.collector_del(proc, Val::object(id), f);
                     batch_guard = None;
-                    batch_roots = self.settle_guard_roots(f, stack, aug, frame_roots, extra_roots);
-                    root_hits = self.scan_query_roots(f, stack, aug, target, Some(&candidate_keys),
+                    batch_roots = self.settle_guard_roots(f, stack, frame_roots, extra_roots);
+                    root_hits = self.scan_query_roots(f, stack, target, Some(&candidate_keys),
                         frame_roots, extra_roots, false).2;
                 }
                 self.world.ref_counts.borrow_mut().end_collapse(id);
@@ -2423,8 +2420,8 @@ impl<'a> Vm<'a> {
     }
 
     /// `refcount(target)` evaluated in frame `f` with operand stack `stack` (the
-    /// argument already popped) and `aug` the frame's last augmented operand.
-    pub(crate) fn refcount(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) -> u32 {
+    /// argument already popped).
+    pub(crate) fn refcount(&self, f: &Frame, stack: &[Val], target: Val) -> u32 {
         self.check_gc_read(f, target);
         let counted = match target.tag {
             0x28 => target.data != u32::MAX,
@@ -2439,7 +2436,7 @@ impl<'a> Vm<'a> {
         }
         let mut local = 0u32;
         let mut outer = 0u32;
-        self.settle_refcounts(f, stack, aug, target, &mut local, &mut outer, true, &[], true);
+        self.settle_refcounts(f, stack, target, &mut local, &mut outer, true, &[], true);
 
         let heap = {
             let counts = self.world.ref_counts.borrow();
@@ -2456,7 +2453,7 @@ impl<'a> Vm<'a> {
             );
         }
         let implicit = if target.tag == 0x29 {
-            u32::from(self.has_gc_tag(target.data)) + self.vars_owner_refcount(f, stack, aug, target.data)
+            u32::from(self.has_gc_tag(target.data)) + self.vars_owner_refcount(f, stack, target.data)
         } else { 0 };
         let total = local + outer + heap + implicit;
         // A legitimate additional owner agrees with the count table and the
@@ -2482,7 +2479,7 @@ impl<'a> Vm<'a> {
                 .unwrap_or(1);
             let call = AUDIT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if call % every == 0 {
-                let walked = self.refcount_walk(f, stack, aug, target);
+                let walked = self.refcount_walk(f, stack, target);
                 if walked != total {
                     let (kind, detail) = if target.tag == 0x29 {
                         let class = self.heap().class_of(target.data)
@@ -2504,7 +2501,7 @@ impl<'a> Vm<'a> {
 
     /// Drain zero-count candidates at an explicit `del` safe point. The current
     /// frame is still live, so its locals and operand stack stay roots.
-    pub(crate) fn settle_zero_queue_in_frame(&self, f: &Frame, stack: &[Val], aug: Val) {
+    pub(crate) fn settle_zero_queue_in_frame(&self, f: &Frame, stack: &[Val]) {
         if !self.world.ref_counts.borrow().has_zero() {
             return;
         }
@@ -2513,7 +2510,6 @@ impl<'a> Vm<'a> {
         self.settle_refcounts(
             f,
             stack,
-            aug,
             Val::null(),
             &mut direct,
             &mut outer,
@@ -2546,7 +2542,6 @@ impl<'a> Vm<'a> {
         self.settle_refcounts(
             f,
             &[],
-            Val::null(),
             Val::null(),
             &mut direct,
             &mut outer,

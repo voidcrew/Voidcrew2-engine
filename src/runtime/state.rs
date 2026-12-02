@@ -552,6 +552,8 @@ pub(crate) struct Frame {
     pub(crate) src: Val,
     pub(crate) usr: Val,
     pub(crate) dot: Val,
+    /// DD retains the last augmented-assignment operand until replacement or frame exit.
+    pub(crate) aug_rhs: Val,
     pub(crate) cache: Cell<Val>,
     pub(crate) cache_key: Cell<Val>,
     pub(crate) contents: Rc<RefCell<ContentsIndex>>,

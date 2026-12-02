@@ -710,7 +710,7 @@ impl<'a> Vm<'a> {
         };
         let args = self.exec.ctx.borrow().iter()
             .map(|cx| cx.args.iter().filter(|a| **a == v).count() as u32).sum::<u32>();
-        self.refcount(f, &[], Val::null(), v) + args + held(&PERSISTENT) + held(&TEMPORARY)
+        self.refcount(f, &[], v) + args + held(&PERSISTENT) + held(&TEMPORARY)
     }
 
     /// call_ext(library, "byond:fn")(args), or the await form.

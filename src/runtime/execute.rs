@@ -1711,6 +1711,7 @@ impl<'a> Vm<'a> {
                     let delay = stack.pop().unwrap_or_else(Val::null).as_f32();
                     let mut spawned = f.clone();
                     spawned.detached_spawn = true;
+                    spawned.aug_rhs = Val::null();
                     // A spawned body starts its own loop budget, as a new frame does.
                     spawned.loop_slice = LoopSlice::new(
                         self.procs.get(self.exec.cur_proc.get()).is_some_and(ProcInfo::is_background),
@@ -1719,6 +1720,7 @@ impl<'a> Vm<'a> {
                     // A spawned body is its own thread: the spawner's `try` blocks don't cover it.
                     spawned.tries.clear();
                     if delay < 0.0 {
+                        let _caller = super::refcount::ActiveFrame::enter(f);
                         let suspended = self.exec.suspended.replace(false);
                         let outer_tries = self.exec.open_tries.replace(0);
                         let result = self.exec(words, &mut spawned, depth + 1, &mut Vec::new(), pc);
@@ -1727,6 +1729,7 @@ impl<'a> Vm<'a> {
                         if let Err(error) = result {
                             self.report_frame_error(self.exec.cur_proc.get(), &spawned, &error);
                         }
+                        super::refcount::release_frame_roots(&spawned);
                     } else {
                         let ticks = wake_ticks_for_delay(delay, self.world.tick_lag.get());
                         self.pending.borrow_mut().push(TaskState {
@@ -2564,7 +2567,7 @@ impl<'a> Vm<'a> {
                     // A built-in call is a GC safe point. `locate()` here lets
                     // values dropped earlier in the proc run `Del()` before the
                     // return string is built (probe T4).
-                    self.settle_zero_queue_in_frame(f, stack, Val::null());
+                    self.settle_zero_queue_in_frame(f, stack);
                     let z = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
                     let y = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
                     let x = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
@@ -2993,8 +2996,7 @@ impl<'a> Vm<'a> {
                 0x178 => {
                     // refcount(x): references to x besides the one just pushed.
                     let target = stack.pop().unwrap_or(Val::null());
-                    let aug = self.exec.trace.borrow().last().map_or(Val::null(), |t| t.aug_rhs);
-                    let n = self.refcount(f, stack, aug, target);
+                    let n = self.refcount(f, stack, target);
                     stack.push(Val::num(n as f32));
                 }
                 0x69 => {
@@ -4248,8 +4250,9 @@ impl<'a> Vm<'a> {
                     last_aug_operand = Some(pc);
                     let var = self.assignment_target(f, decode_var(words, &mut pc))?;
                     let b = stack.pop().unwrap_or(Val::null());
-                    if let Some(t) = self.exec.trace.borrow_mut().last_mut() {
-                        t.aug_rhs = b;
+                    if f.aug_rhs != b {
+                        super::refcount::counted::candidate(&f.world.ref_counts, f.aug_rhs);
+                        f.aug_rhs = b;
                     }
                     let receiver = f.cache.get();
                     if op == 0x45 && matches!(var, Var::Field(id) if id == f.contents_id)
@@ -4761,7 +4764,7 @@ impl<'a> Vm<'a> {
                         self.delete_object(f, v, depth)?;
                         // Clearing the object's fields can make dependents zero;
                         // run their `Del()` before this proc returns.
-                        self.settle_zero_queue_in_frame(f, stack, Val::null());
+                        self.settle_zero_queue_in_frame(f, stack);
                     } else if v == WORLD {
                         // `del world` is ShutdownWorld: deferred, the proc carries on.
                         self.request_shutdown();
@@ -4775,7 +4778,7 @@ impl<'a> Vm<'a> {
                         // The id is not recycled, so stale values and weakrefs
                         // keep their meaning.
                         self.lists().kill(v.data);
-                        self.settle_zero_queue_in_frame(f, stack, Val::null());
+                        self.settle_zero_queue_in_frame(f, stack);
                     } else if matches!(v.tag, 0x06 | 0x2A | 0x20 | 0x08..=0x0B) {
                         // del of a number, text or typepath (OPCODES 0x00c; dd.exe,
                         // probe `worldfix`).
