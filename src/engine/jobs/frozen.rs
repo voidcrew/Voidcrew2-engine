@@ -152,19 +152,22 @@ impl JobSystem {
     #[inline]
     pub(crate) fn run_window(&self, world: &World) {
         if self.frozen_pending.get() {
-            self.run_queued_window(world);
+            self.run_send_window(world, 0, |_| {});
         }
     }
 
-    #[inline(never)]
-    fn run_queued_window(&self, world: &World) {
+    /// Native output partitions join at this boundary without consuming DM slots or
+    /// pumping waiters. The caller supplies disjoint link states in connection order.
+    pub(crate) fn run_send_window(&self, world: &World, links: usize, send: impl Fn(usize) + Sync) {
+        if links == 0 && !self.frozen_pending.get() { return; }
         let _priority = WindowPriority::enter(&self.pool);
         world.freeze(|_, read| {
             // After successful reservation: a refused boundary leaves the queue intact.
             let batch = self.frozen.take();
             self.frozen_pending.set(false);
             let pool = &*self.pool;
-            pool.par_for(Lane::Window, batch.len(), 1, &|i, _| {
+            pool.par_for(Lane::Window, batch.len() + links, 1, &|i, _| {
+                if i >= batch.len() { return send(i - batch.len()); }
                 let work = &batch[i];
                 let run = work.run.lock().unwrap().take().expect("unique frozen job");
                 work.signal.started.store(true, Ordering::Release);

@@ -358,6 +358,11 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn advance_tick(&self) {
         self.engine.jobs.run_window(self.world.shared());
+        self.advance_clock();
+    }
+
+    /// Served ticks publish their frozen jobs at the prepared network pass.
+    pub(crate) fn advance_clock(&self) {
         self.now.set(self.now.get() + 1);
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
         if let Some(p) = &self.world.region_profile { p.tick(self.now.get(), self.world.time.get()); }
