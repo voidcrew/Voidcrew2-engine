@@ -1,0 +1,21 @@
+// Run --boot and --exec-seq together. /world/New and check_shared_world
+// execute on successive VMs sharing the same world.
+var/obj/box
+var/obj/member
+var/list/member_vars
+var/alist/by_number
+
+/world/New()
+	box = new
+	member = new(box)
+	member.name = "member [length(box.contents)]"
+	member_vars = member.vars
+	by_number = alist(7 = member)
+	world.params["boot name"] = member.name
+
+/proc/check_shared_world()
+	if(!member || member.loc != box || !(member in box.contents))
+		return "missing object or contents"
+	if(!istype(by_number, /alist) || by_number[7] != member)
+		return "missing alist or association"
+	return "[member_vars["name"]]|[world.params["boot name"]]"
