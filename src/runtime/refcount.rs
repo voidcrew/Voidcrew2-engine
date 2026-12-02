@@ -52,9 +52,10 @@ enum CollectorMode { Off, On, Guard }
 fn collector_mode() -> CollectorMode {
     static MODE: std::sync::OnceLock<CollectorMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("RUSTYOND_LARGE_GC").as_deref() {
-        Ok("on") => CollectorMode::On,
+        Ok("on") | Err(std::env::VarError::NotPresent) => CollectorMode::On,
         Ok("guard") => CollectorMode::Guard,
-        Ok("off") | Err(_) => CollectorMode::Off,
+        Ok("off") => CollectorMode::Off,
+        Err(std::env::VarError::NotUnicode(_)) => panic!("RUSTYOND_LARGE_GC must be off, on, or guard"),
         Ok(other) => panic!("unknown RUSTYOND_LARGE_GC={other:?}; expected off, on, or guard"),
     })
 }

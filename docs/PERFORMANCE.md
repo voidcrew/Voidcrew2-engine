@@ -236,6 +236,6 @@ queue shortcuts, and fast-math/FP reassociation.
 
 ## Large-world garbage collection
 
-Set `RUSTYOND_LARGE_GC=on` to process zero-reference values in scheduler slices after 200,000 combined object and list IDs. The default, `off`, retains the legacy large-world policy. Use `guard` for verification. Its reverse walk checks direct roots and reads incoming edges independently from physical storage. A candidate with a possible incoming edge requires a full forward mark from the roots. Each pass can share the resulting marks between automatic releases until DM runs again. Underflow and reachability violations terminate a guarded run. Explicit parent deletion uses the normal destruction path and can invalidate aliases.
+The default `RUSTYOND_LARGE_GC=on` processes zero-reference values in scheduler slices after 200,000 combined object and list IDs. Use `off` for the legacy large-world policy. Use `guard` for verification. Its reverse walk checks direct roots and reads incoming edges independently from physical storage. A candidate with a possible incoming edge requires a full forward mark from the roots. Each pass can share the resulting marks between automatic releases until DM runs again. Underflow and reachability violations terminate a guarded run. Explicit parent deletion uses the normal destruction path and can invalidate aliases.
 
 For differential tests set `RUSTYOND_TEST_GC_THRESHOLD=0` together with `RUSTYOND_LARGE_GC=guard`. The default threshold is appropriate for workload measurements.
