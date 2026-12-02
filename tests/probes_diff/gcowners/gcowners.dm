@@ -150,8 +150,9 @@ var/global/obj/blocker
 var/global/base_blocker_count
 var/global/mutable_blocker_count
 var/global/resumed_blocker_count
-var/global/replaced_blocker_count
+var/global/nested_blocker_count
 var/global/unwound_blocker_count
+var/global/replaced_blocker_count
 
 /proc/blocker_count()
 	return refcount(blocker)
@@ -160,6 +161,8 @@ var/global/unwound_blocker_count
 	var/list/temporary = list()
 	temporary += blocker
 	temporary.Cut()
+	// Both frames now retain the same RHS. Only the outer overlay still holds it.
+	nested_blocker_count = blocker_count() - base_blocker_count
 	throw "release operand"
 
 /proc/make_mutable_overlay()
@@ -170,17 +173,17 @@ var/global/unwound_blocker_count
 	mutable_blocker_count = blocker_count() - base_blocker_count
 	sleep(1)
 	resumed_blocker_count = blocker_count() - base_blocker_count
-	// Replace this frame's retained operand without changing the overlay.
-	var/list/other = list()
-	other += "replace"
-	replaced_blocker_count = blocker_count() - base_blocker_count
 	try
 		throw_with_operand()
 	catch
 		unwound_blocker_count = blocker_count() - base_blocker_count
+	// Replace this frame's retained operand without changing the overlay.
+	var/list/other = list()
+	other += "replace"
+	replaced_blocker_count = blocker_count() - base_blocker_count
 
 /proc/t8()
-	return "[mutable_blocker_count]|[resumed_blocker_count]|[replaced_blocker_count]|[unwound_blocker_count]|[blocker_count() - base_blocker_count]"
+	return "[mutable_blocker_count]|[resumed_blocker_count]|[nested_blocker_count]|[unwound_blocker_count]|[replaced_blocker_count]|[blocker_count() - base_blocker_count]"
 
 /world/New()
 	..()
