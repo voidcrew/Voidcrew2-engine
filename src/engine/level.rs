@@ -1,5 +1,5 @@
 //! The worker builds a row-major rectangle with local class, area and look palettes.
-use super::vars::{ColKind, ColumnId, col_get, col_set};
+use super::vars::{ColKind, ColumnId, col_set};
 pub(crate) use crate::engine::tiles::{Cell, Proto};
 use crate::engine::tiles::{TileMap, is_tile, tile_id, tile_xyz};
 use crate::runtime::{MapMutation, Val, Vm, class_default_value};
@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 #[path = "level_bridge.rs"]
 pub(crate) mod bridge;
+#[path = "level_stack.rs"]
+pub(crate) mod stack;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct LookKey {
@@ -39,6 +41,9 @@ pub(crate) struct InstallStats {
     pub previous_areas: Vec<u32>,
     /// Row-major offsets and class ids to initialize on the VM thread.
     pub eager: Vec<(u32, u32)>,
+    pub sources: Vec<u32>,
+    pub lighting: Vec<u32>,
+    pub air_boundary: Vec<u32>,
     pub objects: usize,
     pub area_tiles: std::collections::BTreeMap<u32, u32>,
     pub ms: f64,
@@ -107,35 +112,45 @@ impl Rect {
     /// An outside turf survives a replacement and keeps its mutable adjacency
     /// list. Remove its old inside endpoint before control returns to DM.
     fn unlink_boundary_air(self, vm: &Vm, tiles: &TileMap) {
-        let Some(column) = tiles.bindings.column("atmos_adjacent_turfs") else { return };
-        if tiles.bindings.kind(column) != ColKind::Val { return }
-        let (width, height, _) = tiles.dims();
-        let unlink = |ix, iy, ox, oy| {
-            if ox == 0 || oy == 0 || ox > width || oy > height { return }
-            let outside = tile_id(ox, oy, self.z);
-            let list = col_get(tiles, column, outside);
-            if list.tag != 0x28 { return }
-            let inside = Val::object(tile_id(ix, iy, self.z));
+        let fields = vm.string_ids("atmos_adjacent_turfs");
+        if fields.is_empty() { return }
+        let (width, height, depth) = tiles.dims();
+        let unlink = |inside: u32, x, y, z| {
+            if x == 0 || y == 0 || z == 0 || x > width || y > height || z > depth { return }
+            let outside = tile_id(x,y,z);
             let lists = vm.lists();
-            if let Some(index) = lists.items(list.data).iter().position(|v| *v == inside) {
-                lists.cut(list.data, index..index + 1);
+            for &field in &fields {
+                let Some(list) = vm.heap().get(outside, field).filter(|v| v.tag == 0x28) else { continue };
+                let target = Val::object(inside);
+                if !lists.contains(list.data, target) { continue; }
+                let items = lists.items(list.data);
+                for (i, _) in items.iter().enumerate().rev().filter(|(_, v)| **v == target) {
+                    lists.cut(list.data,i..i+1);
+                }
                 if lists.len(list.data) == 0 {
-                    let _ = col_set(tiles, column, outside, Val::null());
+                    vm.heap().set(outside, field, Val::null());
                 }
             }
         };
         let right = self.x + self.w - 1;
         let top = self.y + self.h - 1;
         for x in self.x..=right {
-            unlink(x, self.y, x, self.y - 1);
-            unlink(x, top, x, top + 1);
+            unlink(tile_id(x,self.y,self.z), x,self.y-1,self.z);
+            unlink(tile_id(x,top,self.z), x,top+1,self.z);
         }
         for y in self.y..=top {
-            unlink(self.x, y, self.x - 1, y);
-            unlink(right, y, right + 1, y);
+            unlink(tile_id(self.x,y,self.z), self.x-1,y,self.z);
+            unlink(tile_id(right,y,self.z), right+1,y,self.z);
+        }
+        for id in self.ids() {
+            let (x,y,z) = tile_xyz(id);
+            unlink(id,x,y,z-1);
+            unlink(id,x,y,z+1);
         }
     }
     fn scrub(self, vm: &Vm, tiles: &TileMap) {
+        vm.heap().remove_rect_tags(self);
+        vm.world.light_release(self);
         self.unlink_boundary_air(vm, tiles);
         let mut touched = Vec::new();
         tiles.touched_in(self.z, self.x, self.y, self.w, self.h, &mut touched);
@@ -226,14 +241,23 @@ fn values(vm: &Vm, col: &ColumnData, kind: ColKind, n: usize) -> Result<Vec<Val>
         .collect()
 }
 
+pub(crate) fn reciprocal(mask: u8, other: u8, direction: usize) -> bool {
+    mask & (1 << direction) != 0 && other & (1 << (direction ^ 1)) != 0
+}
+
 pub(crate) fn install(
     vm: &Vm,
     z: u16,
     x: u16,
     y: u16,
-    mut data: LevelData,
+    data: LevelData,
     areas: &[(u8, u32)],
 ) -> Result<InstallStats, String> {
+    install_masked(vm, z, x, y, data, areas, None)
+}
+
+pub(crate) fn install_masked(vm: &Vm, z: u16, x: u16, y: u16, mut data: LevelData,
+    areas: &[(u8, u32)], masks: Option<&[u8]>) -> Result<InstallStats, String> {
     let start = Instant::now();
     let _timer = super::metrics::Timer::start(super::metrics::Stage::Commit);
     let rect = Rect {
@@ -245,6 +269,7 @@ pub(crate) fn install(
     };
     let tiles = rect.empty(vm)?;
     let n = usize::from(rect.w) * usize::from(rect.h);
+    if masks.is_some_and(|m| m.len() != n) { return Err("invalid cardinal masks".into()) }
     if n != data.cells.len() || data.classes.is_empty() || data.area_keys.is_empty() {
         return Err("invalid level dimensions or palettes".into());
     }
@@ -273,7 +298,11 @@ pub(crate) fn install(
     }
     let mut eager = Vec::new();
     let mut counts = vec![0; areas.len()];
-    let stacked = bridge::stacked(vm, z);
+    let stack = stack::Plane::read(vm, z);
+    let stacked = stack.as_ref().is_none_or(|p| p.stacked());
+    if let Some(plane) = &stack && plane.offset > 0 {
+        stack::resolve_rows(vm, tiles, &mut data, &areas, plane)?;
+    }
     let lit: Vec<_> = areas
         .iter()
         .map(|&a| {
@@ -281,11 +310,19 @@ pub(crate) fn install(
                 .is_some_and(|v| v.truthy())
         })
         .collect();
+    let ambient: Vec<_> = areas.iter().map(|&area| {
+        let area = Val::object(area);
+        (vm.field_by_name(area, "ambient_lighting").is_some_and(|v| v.truthy()),
+         vm.field_by_name(area, "base_lighting_alpha").is_some_and(|v| v.truthy()))
+    }).collect();
     let eligible: Vec<_> = data
         .looks
         .iter()
         .map(|&look| look.image != 0 && bridge::current_air(vm, tiles, look))
         .collect();
+    let emitting: Vec<_> = data.looks.iter().map(|&look| look.image != 0 && bridge::source_obligation(vm, tiles, look)).collect();
+    let mut sources = Vec::new();
+    let mut lighting = Vec::new();
     let mut eager_looks = BTreeMap::new();
     for (i, cell) in data.cells.iter_mut().enumerate() {
         let class = data
@@ -303,7 +340,10 @@ pub(crate) fn install(
             .get_mut(usize::from(cell.area))
             .ok_or("invalid area index")? += 1;
         if cell.image != 0
-            && (stacked || lit[usize::from(cell.area)] || !eligible[usize::from(cell.look)])
+            && (stack.is_none() || ((stacked || lit[usize::from(cell.area)]) && tiles.image_version(cell.image) < 3)
+                || !eligible[usize::from(cell.look)]
+                || stack.as_ref().is_some_and(|p| p.live_above_or_below(vm, tiles, tile_id(
+                    x + (i % usize::from(rect.w)) as u16, y + (i / usize::from(rect.w)) as u16, z))))
         {
             let key = LookKey {
                 class: *class,
@@ -325,6 +365,12 @@ pub(crate) fn install(
         }
         if cell.image == 0 {
             eager.push((i as u32, *class));
+        } else if tiles.image_version(cell.image) >= 3 {
+            let id = tile_id(x + (i % usize::from(rect.w)) as u16, y + (i / usize::from(rect.w)) as u16, z);
+            let source = emitting[usize::from(cell.look)];
+            if source { sources.push(id); }
+            let ai = usize::from(cell.area);
+            if lit[ai] || (ambient[ai].0 && (!ambient[ai].1 || source)) { lighting.push(id); }
         }
     }
     let mut prepared = Vec::new();
@@ -395,6 +441,12 @@ pub(crate) fn install(
         );
         prepared.push((c, field, vals, separate_look));
     }
+    let adjacency_kind = tiles.bindings.column("atmos_adjacent_turfs").map(|id| tiles.bindings.kind(id));
+    if adjacency_kind.is_some_and(|kind| kind != ColKind::Val)
+        && data.looks.iter().any(|look| tiles.image_version(look.image) >= 3)
+    {
+        return Err("v3 adjacency requires a val binding".into());
+    }
     let previous_areas = rect.previous_areas(tiles);
     rect.scrub(vm, tiles);
     let proto = Proto {
@@ -418,33 +470,51 @@ pub(crate) fn install(
             }
         }
     }
-    // Reviewed open ground has shared air and no movables, vertical links or
-    // passability hooks. Build image-image edges here. Eager turfs and subsequent
-    // edits run the game's normal two-sided adjacency update.
-    if let Some(column) = tiles.bindings.column("atmos_adjacent_turfs")
-        && tiles.bindings.kind(column) == ColKind::Val
+    if data.classes.iter().any(|&class| vm.heap().tagged_class(class)) {
+        for id in rect.ids() { vm.heap().add_tile_tag(id); }
+    }
+    // Interior matching pairs can settle now. Return open image cells that touch
+    // an unverified neighbour for live finish/rebuild after eager initialization.
+    let mut air_boundary = Vec::new();
     {
-        for (cell, id) in data.cells.iter().zip(rect.ids()) {
-            if cell.image == 0 {
+        let legacy_adjacency = adjacency_kind == Some(ColKind::Val);
+        let adjacency_field = vm.alloc_string("atmos_adjacent_turfs".into());
+        let air_fields = vm.string_ids("air");
+        let air: Vec<_> = data.looks.iter().map(|look| {
+            if tiles.image_version(look.image) >= 3 && !bridge::image_passes_air(vm, look.class) {
+                return None;
+            }
+            air_fields.iter().find_map(|&field| tiles.image_value(look.image, field))
+                .filter(|v| v.tag == 0x29)
+        }).collect();
+        for (i, (cell, id)) in data.cells.iter().zip(rect.ids()).enumerate() {
+            if cell.image == 0 || cell.flags & 1 != 0 || (!legacy_adjacency && tiles.image_version(cell.image) < 3) {
                 continue;
             }
             let (cx, cy, _) = tile_xyz(id);
             let mut neighbours = Vec::with_capacity(4);
-            for (nx, ny) in [(cx, cy + 1), (cx, cy - 1), (cx + 1, cy), (cx - 1, cy)] {
+            let mut fallback = air[usize::from(cell.look)].is_none();
+            for (d, (nx, ny)) in [(cx, cy + 1), (cx, cy - 1), (cx + 1, cy), (cx - 1, cy)].into_iter().enumerate() {
                 if nx < x || ny < y || nx - x >= rect.w || ny - y >= rect.h {
+                    fallback = true;
                     continue;
                 }
                 let index = usize::from(ny - y) * usize::from(rect.w) + usize::from(nx - x);
-                if data.cells[index].image != 0 {
+                let other = data.cells[index];
+                if other.image != 0 && other.flags & 1 == 0
+                    && air[usize::from(cell.look)].is_some()
+                    && air[usize::from(cell.look)] == air[usize::from(other.look)]
+                    && masks.is_none_or(|m| reciprocal(m[i], m[index], d)) {
                     neighbours.push(Val::object(tile_id(nx, ny, z)));
-                }
+                } else if other.flags & 1 == 0 { fallback = true; }
             }
+            if fallback && tiles.image_version(cell.image) >= 3 { air_boundary.push(id); }
             if !neighbours.is_empty() {
                 let list = vm.lists().create(vec![], false);
                 for neighbour in neighbours {
                     vm.lists().set(list, neighbour, Val::num(1.0));
                 }
-                let _ = col_set(tiles, column, id, Val { tag: 0x28, data: list });
+                vm.heap().set(id, adjacency_field, Val { tag: 0x28, data: list });
             }
         }
     }
@@ -458,6 +528,9 @@ pub(crate) fn install(
     Ok(InstallStats {
         tiles: n,
         previous_areas,
+        sources,
+        lighting,
+        air_boundary,
         eager,
         objects: 0,
         area_tiles,
@@ -571,6 +644,7 @@ pub(crate) fn release(
     let previous_areas = rect.previous_areas(tiles);
     rect.scrub(vm, tiles);
     let freed_bytes = tiles.replace_rect(rect, proto, None);
+    if vm.heap().tagged_class(proto.class) { for id in rect.ids() { vm.heap().add_tile_tag(id); } }
     rect.notify(vm);
     Ok(ReleaseStats {
         tiles: usize::from(w) * usize::from(h),

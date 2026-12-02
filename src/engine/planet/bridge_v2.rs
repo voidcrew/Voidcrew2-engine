@@ -2,6 +2,9 @@
 use super::*;
 use crate::engine::jobs::{GenCx, JobOutput};
 use std::cell::Cell;
+#[path = "finish_air.rs"]
+pub(crate) mod air;
+pub(crate) use air::finish_air;
 
 pub(super) const OPTIONS: &[&str] = &[
     "ore",
@@ -482,7 +485,36 @@ pub(super) struct Output {
     stamped: RefCell<BTreeSet<usize>>,
 }
 
+use crate::engine::level::Rect as InstalledRect;
+use crate::engine::tiles::{TileMap, tile_id, tile_xyz};
+
+struct Installed {
+    rect: InstalledRect,
+    first: u32,
+    plane: Option<crate::engine::level::stack::Plane>,
+    areas: Vec<u32>,
+    lighting: Vec<u32>,
+    cursor: Cell<usize>,
+}
+
+impl Installed {
+    fn offset(&self, id: u32) -> Option<usize> {
+        let (x,y,_) = tile_xyz(id);
+        self.rect.contains(id).then(|| usize::from(y-self.rect.y) * usize::from(self.rect.w) + usize::from(x-self.rect.x))
+    }
+
+    fn current(&self, tiles: &TileMap, data: &emit::LevelData, id: u32) -> Option<usize> {
+        let i = self.offset(id)?;
+        let cell = &data.cells[i];
+        let serial = self.first.checked_add(i as u32)?;
+        (serial != u32::MAX && serial == tiles.created_seq(id)
+            && tiles.class_of(id) == Some(data.classes[usize::from(cell.class)])
+            && tiles.area_of(id) == Some(self.areas[usize::from(cell.area)])).then_some(i)
+    }
+}
+
 struct LevelOutput {
+    installed: RefCell<Option<Installed>>,
     level: emit::GeneratedLevel,
     // Installing into a lit or stacked area can add eager cells. Retain the
     // original worker plan separately for conversion, retries and the replay hash.
@@ -546,6 +578,7 @@ pub(super) fn generate(
             .map(|level| LevelOutput {
                 level,
                 committed_eager: RefCell::default(),
+                installed: RefCell::default(),
                 offsets: Cell::default(),
                 terrain_offset: Cell::new(0),
             })
@@ -723,6 +756,8 @@ impl Output {
                 Val::num((data.cells.len() * self.levels.len()) as f32),
             ),
             ("terrain", Val::num(data.cells.len() as f32)),
+            ("lighting", Val::num(self.levels.iter().filter_map(|l| l.installed.borrow().as_ref().map(|c| c.lighting.len())).sum::<usize>() as f32)),
+            ("lighting_remaining", Val::num(self.levels.iter().filter_map(|l| l.installed.borrow().as_ref().map(|c| c.lighting.len() - c.cursor.get())).sum::<usize>() as f32)),
             ("cave_tiles", Val::num(self.caves as f32)),
             ("turf_types", paths(0x0a, classes)),
             ("biomes", paths(0x20, biomes)),
@@ -782,12 +817,22 @@ pub(crate) fn commit_level(
             w: data.width,
             h: data.height,
         };
-        let stats = level::install(cx.vm, z, x, y, data, areas)?;
+        let masks = selected.level.data.columns.iter().find(|c| c.name == "atmos_adjacent_turfs")
+            .ok_or("missing worker cardinal masks")?;
+        let stats = level::install_masked(cx.vm, z, x, y, data, areas, Some(&masks.bytes))?;
+        let tiles = cx.vm.world.tiles.as_deref().unwrap();
+        selected.installed.replace(Some(Installed {
+            rect, first: tiles.created_seq(tile_id(x,y,z)), plane: level::stack::Plane::read(cx.vm,z),
+            areas: selected.level.data.area_keys.iter().map(|key| areas.iter().find(|p| p.0 == *key).unwrap().1).collect(),
+            lighting: stats.lighting.clone(), cursor: Cell::new(0),
+        }));
         // A failed install changes neither the exposed plan nor any cursor.
         selected.publish_eager(&stats.eager);
         cx.vm.engine.jobs.record_commit(cx.vm.now.get(), job)?;
+        let eager_masks: Vec<_> = stats.eager.iter().map(|&(i,_)| Val::num(f32::from(masks.bytes[i as usize]))).collect();
         let receipt = level::bridge::receipt(cx, rect, stats);
         if let BridgeOut::Value(list) = receipt {
+            cx.vm.lists().set(list.data, api::make_text(cx,"eager_masks"), api::make_list(cx,&eager_masks));
             cx.vm.lists().set(
                 list.data,
                 api::make_text(cx, "convert_ms"),
@@ -802,6 +847,29 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let handle = job(cx, args[0])?;
     let name = api::arg_text(cx, args, 1)?;
     let max = uint(args[2], "max", 0, u32::MAX)? as usize;
+    if name == "lighting" {
+        let tiles = cx.vm.world.tiles.as_deref().ok_or("lighting requires tiles")?;
+        return cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+            let mut budget = max;
+            let mut rows = Vec::new();
+            for level in &out.levels {
+                if budget == 0 { break }
+                let guard = level.installed.borrow();
+                let Some(c) = guard.as_ref() else { continue };
+                let start = c.cursor.get();
+                let end = start.saturating_add(budget).min(c.lighting.len());
+                for &id in &c.lighting[start..end] {
+                    if c.current(tiles, &level.level.data, id).is_some()
+                        && !cx.vm.heap().get(id, cx.vm.alloc_string("lighting_object".into())).is_some_and(|v| v.truthy()) {
+                        rows.push(Val::object(id));
+                    }
+                }
+                c.cursor.set(end);
+                budget -= end - start;
+            }
+            BridgeOut::Value(api::make_list(cx, &rows))
+        });
+    }
     if name == "terrain" {
         return cx
             .vm

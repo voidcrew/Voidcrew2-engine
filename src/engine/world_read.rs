@@ -54,6 +54,7 @@ pub(crate) struct WorldRead<'a> {
     globals: FrozenCell<'a, Vec<Val>>,
     vectors: &'a [Vector],
     classes: ClassTables<'a>,
+    tag_index: &'a HashMap<String, std::collections::BTreeSet<u32>>,
     static_text: &'a [String],
     dynamic_text: &'a [String],
     intern: &'a HashMap<String, u32>,
@@ -114,6 +115,7 @@ impl World {
                                     builtin_vars: &world.builtin_var_ids,
                                     client_classes: world.dir_set.client_class_flags(),
                                 },
+                                tag_index: &world.tag_index.borrow(),
                                 static_text: &world.strings,
                                 dynamic_text: strings.read(token),
                                 intern: intern.read(token),
@@ -163,7 +165,7 @@ impl WorldState {
     fn assert_idle(&self) {
         drop(self.mutations.borrow_mut());
         drop(self.mutation_index.borrow_mut());
-        drop(self.tag_cache.borrow_mut());
+        drop(self.tag_index.borrow_mut());
         drop(self.ref_counts.borrow_mut());
         self.filters.assert_idle();
         self.animations.assert_idle();
@@ -484,25 +486,9 @@ impl WorldRead<'_> {
             .chain(existing)
     }
 
-    /// A cold tag lookup scans live arena slots in the VM's order, using the
-    /// first populated tag field when a DMB has duplicate spellings.
     pub(crate) fn locate_by_tag(&self, tag: &str) -> Option<u32> {
-        self.objects().find_map(|(id, class)| {
-            if self
-                .classes
-                .tags
-                .get(class as usize)
-                .is_none_or(|&t| t == 0)
-            {
-                return None;
-            }
-            let v = self.string_ids("tag").find_map(|field| {
-                self.own(id, field).or_else(|| {
-                    class_default_value(self.classes.defaults, self.classes.tags, class, field)
-                })
-            })?;
-            (v.tag == 0x06 && self.string(v.data) == Some(tag)).then_some(id)
-        })
+        self.token.check();
+        self.tag_index.get(tag)?.first().copied()
     }
 
     /// Existing decoded text IDs only. Cold DMB lookup preserves first-match order.

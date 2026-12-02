@@ -10,7 +10,7 @@ use super::state::*;
 use std::collections::HashMap;
 
 #[inline]
-fn cached_tag_value(
+pub(super) fn cached_tag_value(
     class: u32,
     ids: &[u32],
     defaults: &(usize, Vec<Option<Val>>),
@@ -40,44 +40,9 @@ impl<'a> Vm<'a> {
         self.string_ids(name).into_iter().find_map(|id| heap.allocated_get(object.data, id))
     }
 
-    /// The live object whose `tag` var is `tag`, or null. The name is resolved to
-    /// its field ids once, so the scan costs one field lookup per object; resolving
-    /// it per object made each call scan the whole string table that many times.
-    /// TG's weakrefs use `REF()`'s tag form, so this runs hundreds of times a tick:
-    /// a validated text -> id cache keeps stable tags O(1) while still following
-    /// renames and deletes.
     pub(crate) fn locate_by_tag(&self, tag: &str) -> Val {
-        let ids = self.world.tag_ids.get_or_init(|| self.string_ids("tag"));
-        let defaults = self.tag_class_defaults.get_or_init(|| {
-            let mut values = Vec::with_capacity(self.world.class_defaults.len() * ids.len());
-            for class in 0..self.world.class_defaults.len() {
-                for &field in ids {
-                    values.push(class_default_value(&self.world.class_defaults,
-                        &self.world.class_tags, class as u32, field));
-                }
-            }
-            (ids.len(), values)
-        });
-
-        let heap = self.heap();
-        let matches = |id: u32| {
-            let Some(class) = heap.class_of(id) else { return false };
-            if self.world.class_tags.get(class as usize).is_none_or(|&tag| tag == 0) {
-                return false;
-            }
-            cached_tag_value(class, ids, defaults, |field| heap.own(id, field))
-                .is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == tag)
-        };
-        if let Some(&id) = self.world.tag_cache.borrow().get(tag)
-            && matches(id)
-        {
-            return Val::object(id);
-        }
-        if let Some(id) = (0..heap.arena_len()).find(|&id| matches(id)) {
-            self.world.tag_cache.borrow_mut().insert(tag.to_owned(), id);
-            return Val::object(id);
-        }
-        Val::null()
+        self.world.tag_index.borrow().get(tag).and_then(|ids| ids.first()).copied()
+            .map_or_else(Val::null, Val::object)
     }
 
     /// Write a field by DM name under every interned id. Some large DMBs carry

@@ -1,0 +1,264 @@
+use super::*;
+use crate::engine::bridge::{
+    self as api, BridgeCx, BridgeEntry, BridgeFn, BridgeOut, BridgeResult,
+};
+use crate::runtime::{Val, colors};
+
+const fn entry(name: &'static str, min_args: u8, max_args: u8, call: BridgeFn) -> BridgeEntry {
+    BridgeEntry {
+        name,
+        system: "lighting",
+        min_args,
+        max_args,
+        call,
+    }
+}
+pub(crate) fn entries() -> &'static [BridgeEntry] {
+    const ENTRIES: &[BridgeEntry] = &[
+        entry("rd_light_set", 4, 9, set),
+        entry("rd_light_remove", 1, 1, remove),
+        entry("rd_light_batch", 1, 1, batch),
+        entry("rd_light_region", 6, 6, region),
+        entry("rd_light_stack", 4, 4, stack),
+        entry("rd_light_links", 4, 4, links),
+        entry("rd_light_lum", 1, 4, lum),
+        entry("rd_light_colors", 1, 1, tile_colors),
+        entry("rd_light_drain", 1, 1, drain),
+        entry("rd_light_pending", 0, 0, pending),
+        entry("rd_light_receiver", 1, 1, receiver),
+    ];
+    ENTRIES
+}
+
+fn registry<'a>(cx: &'a BridgeCx) -> &'a RefCell<Lighting> {
+    cx.vm
+        .world
+        .lighting
+        .get_or_init(|| RefCell::new(Lighting::new(cx.vm)))
+}
+fn ok() -> BridgeResult {
+    Ok(BridgeOut::Value(Val::num(1.)))
+}
+fn num(cx: &BridgeCx, args: &[Val], i: usize, default: f32) -> Result<f32, String> {
+    if args.get(i).is_none_or(|v| v.tag == 0) {
+        return Ok(default);
+    }
+    let n = api::arg_num(cx, args, i)?;
+    n.is_finite()
+        .then_some(n)
+        .ok_or_else(|| format!("argument {} must be finite", i + 1))
+}
+fn integer(cx: &BridgeCx, a: &[Val], i: usize) -> Result<i32, String> {
+    api::arg_int(cx, a, i)?
+        .try_into()
+        .map_err(|_| format!("argument {} exceeds i32", i + 1))
+}
+fn atom(cx: &BridgeCx, a: &[Val]) -> Result<u32, String> {
+    let id = api::arg_object(cx, a, 0)?;
+    matches!(cx.vm.heap().kind_of(id), 0x08..=0x0a)
+        .then_some(id)
+        .ok_or("expected a turf or movable".into())
+}
+fn turf(cx: &BridgeCx, a: &[Val], i: usize) -> Result<Coords, String> {
+    let id = api::arg_object(cx, a, i)?;
+    if cx.vm.heap().kind_of(id) == 0x0a
+        && let Some(p) = cx.vm.world.grid.borrow().positions.coords(id)
+    {
+        return Ok(p);
+    }
+    Err(format!("argument {} must be a mapped turf", i + 1))
+}
+
+fn source(cx: &BridgeCx, a: &[Val]) -> Result<(u32, Option<Source>), String> {
+    if !(4..=9).contains(&a.len()) {
+        return Err("source rows require 4..9 values".into());
+    }
+    let id = atom(cx, a)?;
+    let range = num(cx, a, 1, 0.)?;
+    let power = num(cx, a, 2, 0.)?;
+    if range == 0. || power == 0. {
+        return Ok((id, None));
+    }
+    let rgb = if a[3].tag == 0 {
+        0xffffff
+    } else {
+        colors::parse(&api::arg_text(cx, a, 3)?)
+            .ok_or("bad light color")?
+            .0
+    };
+    let [_, r, g, b] = rgb.to_be_bytes();
+    let src = Source {
+        range,
+        power,
+        rgb: [r, g, b].map(|v| f32::from(v) / 255.),
+        height: num(cx, a, 4, 1.)?,
+        dir: num(cx, a, 5, 0.)? as i32,
+        angle: num(cx, a, 6, 360.)?,
+        offset: [num(cx, a, 7, 0.)?, num(cx, a, 8, 0.)?],
+    };
+    Ok((id, Some(src)))
+}
+
+fn apply(lights: &mut Lighting, (id, src): (u32, Option<Source>)) {
+    if let Some(s) = src {
+        lights.set(id, s);
+    } else {
+        lights.remove(id);
+    }
+}
+fn set(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let row = source(cx, a)?;
+    apply(&mut registry(cx).borrow_mut(), row);
+    ok()
+}
+fn batch(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let rows = api::list_items(cx, a[0])?
+        .into_iter()
+        .map(|row| source(cx, &api::list_items(cx, row)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    let count = rows.len();
+    let mut lights = registry(cx).borrow_mut();
+    for row in rows {
+        apply(&mut lights, row);
+    }
+    Ok(BridgeOut::Value(Val::num(count as f32)))
+}
+fn remove(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let id = atom(cx, a)?;
+    cx.vm.world.light_deleted(id);
+    ok()
+}
+
+fn region(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let (z, x, y, w, h) = (
+        integer(cx, a, 0)?,
+        integer(cx, a, 1)?,
+        integer(cx, a, 2)?,
+        integer(cx, a, 3)?,
+        integer(cx, a, 4)?,
+    );
+    let dims = cx.vm.world.grid.borrow().dimensions;
+    if !(1..=dims.2).contains(&z)
+        || x < 1
+        || y < 1
+        || w < 1
+        || h < 1
+        || i64::from(x) + i64::from(w) - 1 > i64::from(dims.0)
+        || i64::from(y) + i64::from(h) - 1 > i64::from(dims.1)
+    {
+        return Err("receiver rectangle outside map".into());
+    }
+    registry(cx)
+        .borrow_mut()
+        .region((x, y, z), x + (w - 1), y + (h - 1), a[5].truthy());
+    ok()
+}
+fn stack(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let z = integer(cx, a, 0)?;
+    let links = (a[1].truthy(), integer(cx, a, 2)?, integer(cx, a, 3)?);
+    let depth = cx.vm.world.grid.borrow().dimensions.2;
+    if !(1..=depth).contains(&z)
+        || [links.1, links.2]
+            .iter()
+            .any(|n| *n == z || !(0..=depth).contains(n))
+    {
+        return Err("invalid stack levels".into());
+    }
+    let mut lights = registry(cx).borrow_mut();
+    if lights.topology.levels.get(&z).copied().unwrap_or_default() != links {
+        lights.topology.levels.insert(z, links);
+        lights.invalidate_all();
+    }
+    ok()
+}
+fn links(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let p = turf(cx, a, 0)?;
+    let dest = |i: usize| {
+        if a[i].tag == 0 {
+            Ok(None)
+        } else {
+            turf(cx, a, i).map(Some)
+        }
+    };
+    let row = source::Links {
+        transparent: a[1].truthy(),
+        below: dest(2)?,
+        above: dest(3)?,
+    };
+    let mut lights = registry(cx).borrow_mut();
+    if lights.topology.tiles.insert(p, row) != Some(row) {
+        lights.invalidate(page(p));
+    }
+    ok()
+}
+
+fn receiver(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let p = turf(cx, a, 0)?;
+    let enabled = cx
+        .vm
+        .world
+        .lighting
+        .get()
+        .is_some_and(|r| r.borrow().receivers.has(p));
+    Ok(BridgeOut::Value(Val::num(u8::from(enabled) as f32)))
+}
+
+fn lum(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let p = turf(cx, a, 0)?;
+    let Some(reg) = cx.vm.world.lighting.get() else {
+        return ok();
+    };
+    let dynamic = if a.len() < 4 {
+        cx.vm
+            .field_by_name(a[0], "dynamic_lumcount")
+            .filter(|v| v.tag == 0x2a)
+            .map_or(0., |v| v.as_f32())
+    } else {
+        num(cx, a, 3, 0.)?
+    };
+    let result = reg
+        .borrow()
+        .lum(p, num(cx, a, 1, 0.)?, num(cx, a, 2, 1.)?, dynamic)?;
+    Ok(BridgeOut::Value(Val::num(result)))
+}
+
+fn append_colors(row: &mut Vec<Val>, tile: TileLight) {
+    row.push(Val::num(u8::from(tile.lit) as f32));
+    row.extend(tile.colors.into_iter().flatten().map(Val::num));
+}
+fn tile_colors(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let p = turf(cx, a, 0)?;
+    let Some(tile) = cx.vm.world.lighting.get().and_then(|r| r.borrow().tile(p)) else {
+        return Ok(BridgeOut::Value(Val::null()));
+    };
+    let mut row = Vec::with_capacity(13);
+    append_colors(&mut row, tile);
+    Ok(BridgeOut::Value(api::make_list(cx, &row)))
+}
+fn drain(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let limit = usize::try_from(api::arg_int(cx, a, 0)?).map_err(|_| "negative drain limit")?;
+    let mut rows = Vec::new();
+    if let Some(reg) = cx.vm.world.lighting.get() {
+        let mut lights = reg.borrow_mut();
+        for p in lights.dirty.take(limit) {
+            if let Some(turf) = cx.vm.turf_at(p.0, p.1, p.2) {
+                let mut row = Vec::with_capacity(14);
+                row.push(Val::object(turf));
+                if let Some(tile) = lights.tile(p) {
+                    append_colors(&mut row, tile);
+                }
+                rows.push(api::make_list(cx, &row));
+            }
+        }
+    }
+    Ok(BridgeOut::Value(api::make_list(cx, &rows)))
+}
+fn pending(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
+    let count = cx
+        .vm
+        .world
+        .lighting
+        .get()
+        .map_or(0, |r| r.borrow().pending.len());
+    Ok(BridgeOut::Value(Val::num(count as f32)))
+}

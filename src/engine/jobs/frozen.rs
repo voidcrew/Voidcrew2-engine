@@ -149,18 +149,19 @@ impl JobSystem {
         Ok(Some(handle))
     }
 
-    #[inline]
-    pub(crate) fn run_window(&self, world: &World) {
-        if self.frozen_pending.get() {
-            self.run_send_window(world, &[], |_| {});
-        }
+    pub(crate) fn has_pending_frozen(&self) -> bool {
+        self.frozen_pending.get()
     }
 
-    /// Native output partitions join at this boundary without consuming DM slots or
-    /// pumping waiters. The caller supplies disjoint link states in connection order.
-    pub(crate) fn run_send_window(&self, world: &World, connections: &[u64], send: impl Fn(usize) + Sync) {
-        let links = connections.len();
-        if links == 0 && !self.frozen_pending.get() { return; }
+    /// Publish built-in system output under the reservation, then lend it to
+    /// the disjoint connection sends. Neither needs a DM slot or pumps waiters.
+    pub(crate) fn run_window<T: Sync>(
+        &self,
+        world: &World,
+        connections: &[u64],
+        system: impl FnOnce(&WorldRead<'_>, &FrozenCx<'_>) -> T,
+        send: impl Fn(usize, &T) + Sync,
+    ) {
         #[cfg(any(debug_assertions, feature = "checked-phase"))]
         {
             let queue = self.frozen.borrow();
@@ -168,18 +169,23 @@ impl JobSystem {
             for &id in connections {
                 assert!(seen.insert(id), "duplicate client-map partition {id}");
                 let access = Access::new(&[], Some((Store::Engine("client-map"), id)));
-                assert!(!queue.iter().any(|job| access.conflicts(&job.access)),
-                    "frozen job conflicts with client-map partition {id}");
+                assert!(
+                    !queue.iter().any(|job| access.conflicts(&job.access)),
+                    "frozen job conflicts with client-map partition {id}"
+                );
             }
         }
         let _priority = WindowPriority::enter(&self.pool);
         world.freeze(|_, read| {
             // After successful reservation: a refused boundary leaves the queue intact.
+            let pool = &*self.pool;
+            let published = system(read, &FrozenCx { pool, seed: 0 });
             let batch = self.frozen.take();
             self.frozen_pending.set(false);
-            let pool = &*self.pool;
-            pool.par_for(Lane::Window, batch.len() + links, 1, &|i, _| {
-                if i >= batch.len() { return send(i - batch.len()); }
+            pool.par_for(Lane::Window, batch.len() + connections.len(), 1, &|i, _| {
+                if i >= batch.len() {
+                    return send(i - batch.len(), &published);
+                }
                 let work = &batch[i];
                 let run = work.run.lock().unwrap().take().expect("unique frozen job");
                 work.signal.started.store(true, Ordering::Release);
@@ -197,7 +203,7 @@ impl JobSystem {
                     },
                 );
             });
-        });
+        })
     }
 
     pub(super) fn cancel_work(&self, job: &Job) {

@@ -29,6 +29,7 @@ struct Stamp {
 type Definition = Result<Rc<Stamp>, String>;
 #[derive(Default)]
 pub(crate) struct Registry {
+    pub(super) footprints: super::footprint::Cache,
     entries: RefCell<HashMap<u32, (String, Definition)>>,
 }
 
@@ -392,5 +393,6 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
             max_args: 3,
             call: spawn,
         },
+        BridgeEntry { name: "rd_template_footprint", system: "ruin", min_args: 4, max_args: 4, call: super::footprint::read },
     ]
 }

@@ -3,6 +3,8 @@ use super::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod level_lighting;
+
 struct Capture(Vec<Value>);
 impl Capture {
     fn checkpoint(&mut self, label: &str, server: &mut Server) {

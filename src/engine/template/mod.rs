@@ -3,6 +3,7 @@
 #![allow(dead_code)] // The standalone parser also exposes model inspection for corpus tests.
 
 mod constant;
+mod footprint;
 mod parser;
 pub(crate) mod spawn;
 #[cfg(test)]

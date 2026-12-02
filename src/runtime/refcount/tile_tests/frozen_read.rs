@@ -410,3 +410,34 @@ fn census_bridge_matches_serial_counts_and_bytes_after_mutation() {
         reference.unwrap()
     );
 }
+
+#[test]
+fn tag_index_tracks_cold_duplicates_rename_delete_and_slot_replacement() {
+    with_fixture(0, |vm, _, fixture| {
+        let heap = vm.heap();
+        let key = fixture.tag;
+        let older = fixture.obj;
+        let newer = heap.alloc(4, &[(key, fixture.label)]);
+        assert_eq!(vm.locate_by_tag("frozen fixture"), Val::object(older));
+        heap.set(older, key, fixture.other);
+        assert_eq!(vm.locate_by_tag("frozen fixture"), Val::object(newer));
+        heap.allocated_set(older, key, fixture.label);
+        assert_eq!(vm.locate_text_ref("[frozen fixture]", false).0, Val::object(older));
+        heap.tombstone(older);
+        assert_eq!(vm.locate_by_tag("frozen fixture"), Val::object(newer));
+        heap.unset(newer, key);
+        assert_eq!(vm.locate_by_tag("frozen fixture"), Val::null());
+        heap.replace(older, 4, &[(key, fixture.other)]);
+        assert_eq!(vm.locate_by_tag("image fixture"), Val::object(older));
+        heap.clear(older);
+        assert_eq!(vm.locate_by_tag("image fixture"), Val::null());
+
+        let tile = fixture.last;
+        heap.set(tile,key,fixture.other);
+        assert_eq!(vm.locate_by_tag("image fixture"), Val::object(tile));
+        let (x,y,z) = crate::engine::tiles::tile_xyz(tile);
+        let area = vm.world.tiles.as_ref().unwrap().area_of(tile).unwrap();
+        level::release(vm,z,x,y,1,1,Proto { class: vm.world.default_turf, area }).unwrap();
+        assert_eq!(vm.locate_by_tag("image fixture"), Val::null());
+    });
+}

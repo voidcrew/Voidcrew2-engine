@@ -41,7 +41,7 @@ pub(crate) use state::multi_vm_tests::with_test_vm;
 pub(crate) mod statpanel;
 mod text;
 mod textref;
-mod vision;
+pub(crate) mod vision;
 mod task_queue;
 pub(crate) mod ticker;
 mod vis;

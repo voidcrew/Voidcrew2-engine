@@ -190,6 +190,7 @@ pub(crate) struct WorldState {
     /// Journal position of each recorded (kind, atom), for O(1) dedupe.
     pub(crate) mutation_index: RefCell<HashMap<MutationKey, usize>>,
     /// Set by the serve loop; nothing is recorded until something drains it.
+    pub(crate) lighting: crate::engine::lighting::Registry,
     pub(crate) journal_enabled: Cell<bool>,
     pub(crate) time: Cell<f64>,
     /// Native active clock is one saved tick ahead between main-tick passes.
@@ -248,13 +249,10 @@ pub(crate) struct WorldState {
     pub(crate) assoc_only: PhaseCell<std::collections::HashSet<u32>>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
-    /// Every DMB string id spelling `tag`, filled on the first tag lookup so a
-    /// `tag` write can invalidate the cache without another string-table scan.
     pub(crate) tag_ids: std::cell::OnceCell<Vec<u32>>,
-    /// Tag text -> object id, filled by `locate_by_tag`. Entries are validated
-    /// on every hit, and tag writes remove the old and new tag keys, so
-    /// duplicate tags fall back to the same ordered scan as before.
-    pub(crate) tag_cache: RefCell<HashMap<String, u32>>,
+    pub(crate) tag_index: RefCell<HashMap<String, std::collections::BTreeSet<u32>>>,
+    pub(crate) tagged_tiles: RefCell<std::collections::BTreeSet<u32>>,
+    pub(crate) tag_defaults: std::cell::OnceCell<(usize, Vec<Option<Val>>)>,
     /// Maintained DM reference counts for objects and lists.
     pub(crate) ref_counts: Rc<RefCell<super::refcount::RefCounts>>,
     /// Loop budget and `world.cpu`/`map_cpu` (`runtime/ticker.rs`).
@@ -381,6 +379,9 @@ impl std::ops::DerefMut for MapPositions {
 
 impl WorldState {
     pub(crate) fn note_mutation(&self, mutation: MapMutation) {
+        if mutation == MapMutation::WorldResized && let Some(lights) = self.lighting.get() {
+            lights.borrow_mut().resize(self);
+        }
         if let MapMutation::Visual(id) = mutation && is_tile(id) && let Some(tiles) = &self.tiles {
             tiles.invalidate_look(id);
         }
@@ -776,19 +777,6 @@ pub(crate) fn class_list_default(f: &Frame, class_id: u32, field: u32) -> Option
 }
 
 
-fn frame_string(f: &Frame, id: u32) -> String {
-    if let Some(text) = f.world.strings.get(id as usize) {
-        return text.clone();
-    }
-    let base = f.world.strings.len() as u32;
-    if id >= base
-        && let Some(text) = f.world.dyn_strings.borrow().get((id - base) as usize)
-    {
-        return text.clone();
-    }
-    String::new()
-}
-
 fn cell_rank(dimensions: (i32, i32, i32), coords: (i32, i32, i32)) -> usize {
     let (w, h, _) = dimensions;
     if w <= 0 || h <= 0 { return usize::MAX; }
@@ -847,6 +835,9 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
         }
     }
     if is_turf && previous_data != next_data {
+        if let Some(reg) = f.world.lighting.get() {
+            reg.borrow_mut().area_changed(&f.world, id);
+        }
         f.world.note_mutation(MapMutation::Visual(id));
         if is_tile(id) { return; } // TileMap maintains the area coordinate on every area write.
         let coords = f.world.grid.borrow().positions.coords(id);
@@ -875,6 +866,7 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
             if let Some(loc) = previous_data.filter(|id| is_tile(*id)) { tiles.move_member(loc, false); }
             if let Some(loc) = next_data.filter(|id| is_tile(*id)) { tiles.move_member(loc, true); }
         }
+        f.world.light_moved(id, previous_data, next_data);
         f.world.note_mutation(MapMutation::Moved {
             id,
             from: previous_data,
@@ -1838,24 +1830,6 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 let old = heap.set(object, id, val).or_else(|| {
                     class_default_value(&f.world.class_defaults, &f.world.class_tags, class, id)
                 });
-                let dynamic_tag = id as usize >= f.world.strings.len()
-                    && f.world.intern.try_borrow().is_ok_and(|names| names.get("tag") == Some(&id));
-                if dynamic_tag || f.world.tag_ids.get().is_some_and(|ids| ids.contains(&id)) {
-                    // BYOND's tag registry removes only the written object's old
-                    // mapping. TG's base Destroy() writes `tag = null` on every
-                    // qdel, including untagged datums; clearing the whole cache
-                    // for those no-op writes made the weakref cache useless.
-                    let old_tag = old.filter(|v| v.tag == 0x06).map(|v| frame_string(f, v.data));
-                    let new_tag = (val.tag == 0x06).then(|| frame_string(f, val.data));
-                    let mut cache = f.world.tag_cache.borrow_mut();
-                    if let Some(old) = old_tag {
-                        cache.remove(&old);
-                        counted::candidate(&f.world.ref_counts, Val::object(object));
-                    }
-                    if let Some(new) = new_tag {
-                        cache.remove(&new);
-                    }
-                }
                 if is_dir {
                     f.world.dir_set.note_write(object, class, kind, old, val);
                 }
@@ -1865,6 +1839,9 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     && is_visual_field(f, id)
                 {
                     f.world.note_mutation(MapMutation::Visual(o as u32));
+                }
+                if is_atom && old != Some(val) {
+                    f.world.light_field_changed(object, kind, id);
                 }
                 super::filters::after_var_write(f, object, id, old != Some(val));
             }
@@ -2285,7 +2262,6 @@ pub(crate) struct Vm<'a> {
     /// Every DMB string-table id spelling each name (the table has duplicates),
     /// built on first use so name lookups don't scan the whole table.
     pub(crate) static_string_ids: std::cell::OnceCell<HashMap<String, Vec<u32>>>,
-    pub(crate) tag_class_defaults: std::cell::OnceCell<(usize, Vec<Option<Val>>)>,
     /// Stable reference-counted views of interned strings. Hot builtins such as
     /// `/regex/proc/Find` used to clone the entire subject on every call; TG's
     /// map parser calls it hundreds of times per tick with the same 190 KiB text.
@@ -3078,6 +3054,7 @@ pub(super) mod multi_vm_tests {
                 }),
                 mutations: RefCell::new(Vec::new()),
                 mutation_index: RefCell::new(HashMap::new()),
+                lighting: Default::default(),
                 journal_enabled: Cell::new(false),
                 time: Cell::new(0.0),
                 animation_clock_gap: Cell::new(0.0),
@@ -3117,7 +3094,9 @@ pub(super) mod multi_vm_tests {
                 assoc_only: Default::default(),
                 lent_ids: Default::default(),
                 tag_ids: Default::default(),
-                tag_cache: RefCell::new(HashMap::new()),
+                tag_index: Default::default(),
+                tagged_tiles: Default::default(),
+                tag_defaults: Default::default(),
                 ref_counts: Rc::new(RefCell::new(Default::default())),
                 ticker: TickerWorld::default(),
             });
@@ -3180,8 +3159,7 @@ pub(super) mod multi_vm_tests {
                 now: Cell::new(0),
                 rng: RefCell::new(MtRand::new(5489)),
                 static_string_ids: std::cell::OnceCell::new(),
-                tag_class_defaults: std::cell::OnceCell::new(),
-                string_cache: RefCell::new(HashMap::new()),
+                    string_cache: RefCell::new(HashMap::new()),
                 base_dir: String::new(),
                 exec: Rc::new(ExecCtx::new()),
                 debug: DebugFlags::default(),

@@ -245,7 +245,7 @@ fn inline_map_partitions_join_pending_jobs_before_the_next_pump() {
         let ids = [9, 2, 8];
         let busy = vm.world.globals.borrow();
         let run = || {
-            jobs.run_send_window(vm.world.shared(), &ids, |i| {
+            vm.run_tick_window(&ids, |i, _| {
                 events.lock().unwrap().push(ids[i]);
             })
         };
@@ -272,7 +272,7 @@ fn map_partitions_reject_conflicting_jobs_and_duplicate_generations() {
                 ..spec(|_, _| Ok(Box::new(())))
             },
         );
-        let run = |ids: &[u64]| jobs.run_send_window(vm.world.shared(), ids, |_| {});
+        let run = |ids: &[u64]| vm.run_tick_window(ids, |_, _| {});
         assert!(catch_unwind(AssertUnwindSafe(|| run(&[19]))).is_err());
         jobs.cancel(handle).unwrap();
         assert!(catch_unwind(AssertUnwindSafe(|| run(&[19, 19]))).is_err());
@@ -285,15 +285,14 @@ fn empty_and_single_job_tick_dispatch() {
     with_test_vm(|vm| {
         vm.engine.jobs = JobSystem::new(1);
         let jobs = &vm.engine.jobs;
-        let world = vm.world.shared();
         let borrowed = vm.world.globals.borrow();
         let start = Instant::now();
-        std::hint::black_box(jobs).run_window(std::hint::black_box(world));
+        std::hint::black_box(&*vm).run_tick_window(&[], |_, _| {});
         let empty = start.elapsed();
         drop(borrowed);
         let h = submit(jobs, spec(|read, _| Ok(Box::new(read.globals().len()))));
         let start = Instant::now();
-        jobs.run_window(world);
+        vm.run_tick_window(&[], |_, _| {});
         let trivial = start.elapsed();
         jobs.collect(1);
         assert_eq!(

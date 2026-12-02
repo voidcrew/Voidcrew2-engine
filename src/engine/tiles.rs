@@ -312,8 +312,10 @@ type Coord = (i32, i32, i32);
 type CoordPage = std::cell::OnceCell<Box<[Coord; 256]>>;
 type CoordLevel = std::cell::OnceCell<Box<[CoordPage]>>;
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ImageRow {
+    version: u8,
+    derived: bool,
     class: u32,
     values: Vec<(u32, Val)>,
     aliases: HashMap<u32, u32>,
@@ -724,12 +726,38 @@ impl TileMap {
         values: Vec<(u32, Val)>,
         aliases: HashMap<u32, u32>,
     ) -> Result<u16, String> {
+        self.register_image(class, values, aliases, 2)
+    }
+
+    pub(crate) fn register_image(&self, class: u32, values: Vec<(u32, Val)>,
+        aliases: HashMap<u32, u32>, version: u8) -> Result<u16, String> {
+        self.intern_image(ImageRow { class, values, aliases, version, derived: false })
+    }
+
+    pub(crate) fn cached_overlay_list(&self, field: u32, matches: impl Fn(Val) -> bool) -> Option<Val> {
+        self.images.borrow().iter().filter_map(|row| row.value(field)).find(|&v| matches(v))
+    }
+
+    pub(crate) fn image_version(&self, image: u16) -> u8 {
+        image.checked_sub(1).and_then(|i| self.images.borrow().get(i as usize).map(|r| r.version)).unwrap_or(0)
+    }
+
+    pub(crate) fn specialize_image(&self, image: u16, fields: &[(u32, Val)]) -> Result<u16, String> {
+        if fields.is_empty() { return Ok(image) }
+        let mut row = self.images.borrow()[usize::from(image - 1)].clone();
+        row.derived = true;
+        for &(field, value) in fields {
+            let field = row.canonical(field);
+            match row.values.binary_search_by_key(&field, |pair| pair.0) {
+                Ok(i) => row.values[i].1 = value,
+                Err(i) => row.values.insert(i, (field, value)),
+            }
+        }
+        self.intern_image(row)
+    }
+
+    fn intern_image(&self, row: ImageRow) -> Result<u16, String> {
         let mut images = self.images.borrow_mut();
-        let row = ImageRow {
-            class,
-            values,
-            aliases,
-        };
         if let Some(i) = images.iter().position(|r| r == &row) {
             return Ok((i + 1) as u16);
         }
@@ -760,7 +788,7 @@ impl TileMap {
             .borrow()
             .iter()
             .enumerate()
-            .filter(|(_, row)| row.class == class)
+            .filter(|(_, row)| row.class == class && !row.derived)
             .map(|(i, _)| (i + 1) as u16)
             .collect()
     }

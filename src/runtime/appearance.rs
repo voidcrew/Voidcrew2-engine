@@ -543,8 +543,13 @@ impl<'a> Vm<'a> {
             };
             owned.push((id, v));
         }
+        let lighting_kind = f.world.lighting.get().map(|_| f.heap().kind_of(target))
+            .filter(|kind| matches!(kind, 0x08..=0x0b));
         for (id, value) in owned {
-            f.heap().set(target, id, value);
+            let old = f.heap().set(target, id, value);
+            if old != Some(value) && let Some(kind) = lighting_kind {
+                f.world.light_field_changed(target, kind, id);
+            }
         }
         if with_mutable_extras {
             let bits = self.appearance_bits(source);
@@ -827,6 +832,16 @@ impl<'a> Vm<'a> {
         fields.push((ids.dir, Val::num(0.0)));
         let stripped = AppearanceBits { dir_valid: false, ..bits };
         (self.intern_appearance(f, fields, stripped), raw)
+    }
+
+    /// Immutable copy for an installed mineral mask on a different world plane.
+    pub(crate) fn appearance_on_plane(&self, frame: &Frame, app: Val, plane: Val) -> Val {
+        let plane_id = self.appearance_var_ids().plane;
+        let mut fields: Vec<_> = self.appearances.borrow().entries[app.data as usize].entries()
+            .filter(|(id,_)| !matches!(*id, DIR_VALID_FLAG | PRESERVE_DIR_FLAG | VISIBLE_FLAG) && *id != plane_id)
+            .collect();
+        fields.push((plane_id, plane));
+        self.intern_appearance(frame, fields, self.appearance_bits(app))
     }
 
     /// A fresh `overlays` / `underlays` list for `owner` holding `items` converted.

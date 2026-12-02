@@ -357,11 +357,11 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn advance_tick(&self) {
-        self.engine.jobs.run_window(self.world.shared());
+        self.run_tick_window(&[], |_, _| {});
         self.advance_clock();
     }
 
-    /// Served ticks publish their frozen jobs at the prepared network pass.
+    /// Served ticks publish their frozen work at the prepared network pass.
     pub(crate) fn advance_clock(&self) {
         self.now.set(self.now.get() + 1);
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));

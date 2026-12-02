@@ -169,7 +169,13 @@ impl MapLink {
 impl Server {
     pub(crate) fn begin_map_tick(&mut self, vm: &Vm<'_>) {
         self.map_checkpoint("tick-start", vm);
-        if self.clients.is_empty() || self.capture_serial {
+        if self.capture_serial {
+            // The serial oracle encodes during preparation. Publish lighting
+            // before its first action and skip the join at the end of the pass.
+            vm.run_tick_window(&[], |_, _| {});
+            return;
+        }
+        if self.clients.is_empty() {
             return;
         }
         if self.world.is_some() {
@@ -191,7 +197,6 @@ impl Server {
 
     pub(crate) fn finish_map_tick(&mut self, vm: &Vm<'_>) {
         if self.capture_serial {
-            vm.engine.jobs.run_window(vm.world.shared());
             return;
         }
         let ids: Vec<_> = self.clients.iter().map(|c| c.conn_id).collect();
@@ -200,21 +205,19 @@ impl Server {
             .iter_mut()
             .map(|c| Mutex::new(&mut c.map))
             .collect();
-        vm.engine
-            .jobs
-            .run_send_window(vm.world.shared(), &ids, |i| {
-                // Taking the plan inside the reservation leaves it intact if another
-                // outstanding VM borrow refuses the freeze before a job starts.
-                let mut slot = links[i].lock().unwrap();
-                let link = &mut **slot;
-                let plan = link.plan.take().expect("prepared link");
-                let original = *plan.original;
-                assert_eq!(ids[i], original.conn_id);
-                *link = original;
-                for action in plan.actions {
-                    action(link);
-                }
-            });
+        vm.run_tick_window(&ids, |i, _lights| {
+            // Taking the plan inside the reservation leaves it intact if another
+            // outstanding VM borrow refuses the freeze before a job starts.
+            let mut slot = links[i].lock().unwrap();
+            let link = &mut **slot;
+            let plan = link.plan.take().expect("prepared link");
+            let original = *plan.original;
+            assert_eq!(ids[i], original.conn_id);
+            *link = original;
+            for action in plan.actions {
+                action(link);
+            }
+        });
         self.vis.changed.clear();
     }
 }
