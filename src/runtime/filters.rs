@@ -491,10 +491,13 @@ impl Vm<'_> {
         // Most object values are not even of the class filters use; gate the
         // builtin-type lookup on that cheap id comparison.
         let Some(class) = self.world.filters.filter_class.get() else { return false };
-        if self.heap().class_of(v.data) != Some(class) {
-            return false;
-        }
-        self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == FILTER_PATH)
+        self.heap().class_of(v.data) == Some(class)
+            && self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == FILTER_PATH)
+    }
+
+    pub(crate) fn is_filter_class(&self, object: u32, class: u32) -> bool {
+        self.world.filters.filter_class.get() == Some(class)
+            && self.builtin_types.borrow().get(&object).is_some_and(|t| t.path == FILTER_PATH)
     }
 
     /// A filter's tag byte (0 until it joins an atom's list).

@@ -114,6 +114,7 @@ fn immediate_member_operands_preserve_nested_receiver_and_null_error() {
         let child = Val::object(vm.heap().alloc(4, &[(name, Val::num(27.0))]));
         let parent = Val::object(vm.heap().alloc(4, &[(name, child)]));
         let f = vm.standalone_frame(parent, 0);
+        assert!(!vm.is_filter_class(child.data, 4));
         let mut pc = 0;
         let words = [AM_SET_CACHE, AM_SET_CACHE, AM_SRC, name, name];
         assert_eq!(vm.read_operand(&f, &words, &mut pc), Ok(Val::num(27.0)));
@@ -6682,43 +6683,32 @@ impl<'a> Vm<'a> {
         if matches!(var, Var::Caller | Var::Callee) {
             return Ok(self.active_proc_ref(f, matches!(var, Var::Caller)));
         }
-        // Direct reads of a declared ordinary datum field have no special
-        // behaviour: the existing full gate chain only matters for magic names or
-        // special receiver kinds. Skipping it is the hot path for TG's datums.
-        if let Var::Field(id) = *var
-            && f.cache.get().tag == 0x29
-        {
+        if let Var::Field(id) = *var && f.cache.get().tag == 0x29 {
             let receiver = f.cache.get();
             let heap = f.heap();
-            if let Some(class) = heap.class_of(receiver.data)
-                && f.world.class_tags.get(class as usize) == Some(&0x20)
-                && !self.class_is_client(class)
-                && !self.is_image_family(class)
-                && !self.is_filter(receiver)
-                && !self.is_savefile(receiver)
-                && self.is_plain_field(class, id)
-            {
-                let out = heap.get(receiver.data, id).unwrap_or(Val::null());
-                self.check_gc_read(f, out);
-                return Ok(if out.tag == 0x28 && f.lists().is_dead(out.data) { Val::null() } else { out });
-            }
-        }
-        // A duplicate-name filter proxy late-binds before parameter validation, so
-        // filter_read validates the newest live filter with that name.
-        if let Var::Field(_) = var {
-            let cache = f.cache.get();
-            if cache.tag == 0x29 && self.is_filter(cache) {
-                let resolved = self.resolve_filter_ref(f, cache);
-                if resolved != cache {
+            if let Some(class) = heap.class_of(receiver.data) {
+                // Named filter proxies resolve before parameter validation.
+                if self.is_filter_class(receiver.data, class) {
+                    let resolved = self.resolve_filter_ref(f, receiver);
+                    if resolved == receiver {
+                        return self.filter_read(f, receiver, id);
+                    }
                     f.set_cache(resolved);
-                    let out = self.read_var(f, var);
-                    f.set_cache(cache);
-                    return out;
+                    let result = self.read_var(f, var);
+                    f.set_cache(receiver);
+                    return result;
+                }
+                if f.world.class_tags.get(class as usize) == Some(&0x20)
+                    && !self.class_is_client(class)
+                    && !self.is_image_family(class)
+                    && !self.is_savefile(receiver)
+                    && self.is_plain_field(class, id)
+                {
+                    let out = heap.get(receiver.data, id).unwrap_or(Val::null());
+                    self.check_gc_read(f, out);
+                    return Ok(if out.tag == 0x28 && f.lists().is_dead(out.data) { Val::null() } else { out });
                 }
             }
-        }
-        if let Var::Field(id) = *var && self.is_filter(f.cache.get()) {
-            return self.filter_read(f, f.cache.get(), id);
         }
         if let Var::Field(id) = *var && f.cache.get().tag == super::proc_refs::PROC_REF {
             return self.proc_ref_var(f.cache.get(), id);
@@ -6747,7 +6737,7 @@ impl<'a> Vm<'a> {
         }
         // Filters do not have the generic `vars` pseudo-list: dd.exe treats `vars`
         // as an unknown filter argument and throws before any index is used.
-        if self.is_filter_vars_access(f, var) {
+        if matches!(var, Var::CacheIndex) && self.is_filter_vars_access(f, var) {
             return Err("filter argument vars not found".into());
         }
         if let Var::SetCache(base, member) = var {
@@ -6863,20 +6853,6 @@ impl<'a> Vm<'a> {
                 .then(|| field_target(f).map(|owner| Val::object(owner as u32)))
                 .flatten()
         };
-        // A duplicate-name filter proxy reads through to the newest live filter with
-        // its name, falling back to its own empty-named stub (filterprobe T43/T44).
-        if let Var::Field(_) = var {
-            let cache = f.cache.get();
-            if cache.tag == 0x29 && self.is_filter(cache) {
-                let resolved = self.resolve_filter_ref(f, cache);
-                if resolved != cache {
-                    f.set_cache(resolved);
-                    let out = get_var(f, var);
-                    f.set_cache(cache);
-                    return Ok(out);
-                }
-            }
-        }
         let mut out = get_var(f, var);
         if out.tag == 0 && let Var::Field(id) = *var {
             let receiver = f.cache.get();
