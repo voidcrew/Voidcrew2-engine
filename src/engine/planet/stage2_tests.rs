@@ -783,3 +783,19 @@ fn river_exclusion_flag_is_independent_of_biome_and_dock_reservation() {
 
 #[path = "levels_tests.rs"]
 mod stacks;
+
+#[test]
+fn lighting_alone_can_promote_a_legacy_eager_site() {
+    let mut spec = recipe();
+    spec.tile_classes.get_mut(&3).unwrap().image = 5;
+    let mut base = level(3, 3, vec![3; 9]);
+    base.area[4] = AREA_CAVE;
+    let mut grid = Grid::new(base, &spec);
+    grid.landings = vec![false; 9];
+    grid.landings[0] = true;
+    let encode_grid = |g: &Grid| encode(g, &spec, 1, Plans::default(), &Runner::new(1)).unwrap();
+    let result = encode_grid(&grid);
+    assert!(result.image_candidates[0] && result.image_candidates[4]);
+    grid.classes.get_mut(&3).unwrap().smoothing_flags |= 32;
+    assert!(encode_grid(&grid).image_candidates.iter().all(|v| !v));
+}

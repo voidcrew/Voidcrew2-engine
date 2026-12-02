@@ -146,6 +146,7 @@ pub(crate) fn receipt(cx: &BridgeCx, r: Rect, stats: InstallStats) -> BridgeOut 
             ("tiles", Val::num(stats.tiles as f32)),
             ("objects", Val::num(stats.objects as f32)),
             ("eager", Val::num(eager.len() as f32)),
+            ("lighting_tiles", object_list(cx, stats.lighting)),
             ("source_tiles", object_list(cx, stats.sources)),
             ("eager_tiles", api::make_list(cx, &eager)),
             ("previous_areas", object_list(cx, stats.previous_areas)),

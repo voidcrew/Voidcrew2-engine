@@ -141,7 +141,8 @@ pub(super) fn convert(cx: &BridgeCx, src: &GeneratedLevel) -> Result<LevelData, 
     let mut eager = src.plans.eager.iter().peekable();
     for (i, c) in d.cells.iter().enumerate() {
         let look = d.looks[usize::from(c.look)];
-        let deferred = eager.next_if(|e| e.0 as usize == i).is_some();
+        let deferred = eager.next_if(|e| e.0 as usize == i).is_some()
+            && !(src.image_candidates[i] && tiles.image_version(look.image) >= 3);
         let wall = crate::engine::level::bridge::mineral(&cx.vm.class_paths[look.class as usize]);
         let width = usize::from(d.width);
         let edge = i < width || i + width >= d.cells.len() || i % width == 0 || i % width == width - 1;

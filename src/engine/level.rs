@@ -40,6 +40,7 @@ pub(crate) struct InstallStats {
     /// Row-major offsets and class ids to initialize on the VM thread.
     pub eager: Vec<(u32, u32)>,
     pub sources: Vec<u32>,
+    pub lighting: Vec<u32>,
     pub objects: usize,
     pub area_tiles: std::collections::BTreeMap<u32, u32>,
     pub ms: f64,
@@ -283,6 +284,11 @@ pub(crate) fn install(
                 .is_some_and(|v| v.truthy())
         })
         .collect();
+    let ambient: Vec<_> = areas.iter().map(|&area| {
+        let area = Val::object(area);
+        (vm.field_by_name(area, "ambient_lighting").is_some_and(|v| v.truthy()),
+         vm.field_by_name(area, "base_lighting_alpha").is_some_and(|v| v.truthy()))
+    }).collect();
     let eligible: Vec<_> = data
         .looks
         .iter()
@@ -290,6 +296,7 @@ pub(crate) fn install(
         .collect();
     let emitting: Vec<_> = data.looks.iter().map(|&look| look.image != 0 && bridge::source_obligation(vm, tiles, look)).collect();
     let mut sources = Vec::new();
+    let mut lighting = Vec::new();
     let mut eager_looks = BTreeMap::new();
     for (i, cell) in data.cells.iter_mut().enumerate() {
         let class = data
@@ -307,7 +314,7 @@ pub(crate) fn install(
             .get_mut(usize::from(cell.area))
             .ok_or("invalid area index")? += 1;
         if cell.image != 0
-            && (stacked || lit[usize::from(cell.area)] || !eligible[usize::from(cell.look)])
+            && (stacked || (lit[usize::from(cell.area)] && tiles.image_version(cell.image) < 3) || !eligible[usize::from(cell.look)])
         {
             let key = LookKey {
                 class: *class,
@@ -329,8 +336,12 @@ pub(crate) fn install(
         }
         if cell.image == 0 {
             eager.push((i as u32, *class));
-        } else if emitting[usize::from(cell.look)] {
-            sources.push(tile_id(x + (i % usize::from(rect.w)) as u16, y + (i / usize::from(rect.w)) as u16, z));
+        } else if tiles.image_version(cell.image) >= 3 {
+            let id = tile_id(x + (i % usize::from(rect.w)) as u16, y + (i / usize::from(rect.w)) as u16, z);
+            let source = emitting[usize::from(cell.look)];
+            if source { sources.push(id); }
+            let ai = usize::from(cell.area);
+            if lit[ai] || (ambient[ai].0 && (!ambient[ai].1 || source)) { lighting.push(id); }
         }
     }
     let mut prepared = Vec::new();
@@ -468,6 +479,7 @@ pub(crate) fn install(
         tiles: n,
         previous_areas,
         sources,
+        lighting,
         eager,
         objects: 0,
         area_tiles,

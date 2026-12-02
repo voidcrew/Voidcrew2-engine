@@ -59,6 +59,8 @@ pub(crate) struct Plans {
 pub(crate) struct GeneratedLevel {
     pub data: LevelData,
     pub plans: Plans,
+    /// Legacy eager sites whose only reason was cave lighting or a landing.
+    pub image_candidates: Vec<bool>,
     /// generating_biome indexes biome_keys directly. The nullable palettes
     /// (air, mineralType, scan_state, turf_type) reserve index zero for null.
     pub biome_keys: Vec<TypeId>,
@@ -401,6 +403,7 @@ pub(super) fn encode(
     );
     let n = grid.level.turf.len();
     let mut cells = Vec::with_capacity(n);
+    let mut image_candidates = Vec::with_capacity(n);
     let mut icon_states = Vec::new();
     let mut flags = Vec::with_capacity(n * 4);
     let mut biome = Vec::with_capacity(n);
@@ -439,12 +442,10 @@ pub(super) fn encode(
             image,
             flags: u8::from(class.dense) | (u8::from(class.opaque) << 1),
         });
-        if image == 0
-            || v.deferred
-            || smooth::corner(class, v.junction)
-            || area == AREA_CAVE
-            || grid.landings.get(c) == Some(&true)
-        {
+        let needs_init = image == 0 || v.deferred || smooth::corner(class, v.junction);
+        let legacy_eager = area == AREA_CAVE || grid.landings.get(c) == Some(&true);
+        image_candidates.push(!needs_init && legacy_eager);
+        if needs_init || legacy_eager {
             plans.eager.push((c as u32, id));
         }
         if v.bleed {
@@ -494,6 +495,7 @@ pub(super) fn encode(
             columns,
         },
         plans,
+        image_candidates,
         biome_keys: biomes.values,
         mineral_types: minerals.values,
         mineral_floors: floors.values,
