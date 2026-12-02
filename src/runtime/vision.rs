@@ -338,10 +338,9 @@ impl Vm<'_> {
     /// A numeric var through its field ids (resolved once per call with
     /// `string_ids`, not once per atom); anything else reads 0.
     fn num_in(&self, id: u32, ids: &[u32]) -> f32 {
-        let objects = self.objects.borrow();
-        let Some(slot) = objects.get(id as usize) else { return 0.0 };
+        let heap = self.heap();
         ids.iter()
-            .find_map(|&field| object_field_from(slot, field, &self.class_defaults, self.class_tags_rc.as_slice()))
+            .find_map(|&field| heap.get(id, field))
             .filter(|v| v.tag == 0x2A)
             .map_or(0.0, |v| v.as_f32())
     }
@@ -473,7 +472,7 @@ impl Vm<'_> {
     }
 
     fn mob_vision_of(&self, id: u32) -> Option<crate::format::MobVision> {
-        let mut class = self.objects.borrow().get(id as usize)?.class_id;
+        let mut class = self.heap().class_of(id)?;
         for _ in 0..64 {
             if let Some(vision) = self.mob_vision.get(class as usize).copied().flatten() {
                 return Some(vision);
@@ -513,7 +512,7 @@ impl Vm<'_> {
         }
         // view(client): the client's eye (or mob), and its view size by default.
         let mut default = None;
-        let class = f.objects.borrow().get(center.data as usize).map(|slot| slot.class_id);
+        let class = f.heap().class_of(center.data);
         if class.is_some_and(|class| self.class_is_client(class)) {
             default = self.field_by_name(center, "view");
             let eye = self.field_by_name(center, "eye").filter(|v| v.tag == 0x29);

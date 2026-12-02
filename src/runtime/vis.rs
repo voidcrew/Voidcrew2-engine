@@ -26,6 +26,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::state::*;
+use super::Lists;
+use super::refcount::counted;
 
 #[derive(Copy, Clone)]
 struct VisIds {
@@ -99,6 +101,42 @@ enum VisKind {
     Image,
 }
 
+impl Lists<'_> {
+    /// The inverse vis_locs relation is sorted and holds no counted references.
+    fn insert_vis_holder(&self, list: u32, holder: Val) {
+        let key = self.key(holder);
+        self.dirty(list);
+        let mut slots = self.items.borrow_mut();
+        let Some(items) = slots.get_mut(list as usize) else { return };
+        if !items.contains(&holder) {
+            let at = items.partition_point(|v| self.key(*v) < key);
+            items.insert(at, holder);
+        }
+    }
+
+    fn insert_vis_item(&self, list: u32, item: Val, at: Option<usize>) -> bool {
+        self.dirty(list);
+        let mut slots = self.items.borrow_mut();
+        let Some(items) = slots.get_mut(list as usize) else { return false };
+        items.insert(at.unwrap_or(items.len()).min(items.len()), item);
+        true
+    }
+
+    /// Remove only positional occurrences. The caller counts forward links only.
+    fn remove_vis_item(&self, list: u32, item: Val) -> usize {
+        self.dirty(list);
+        let mut slots = self.items.borrow_mut();
+        let Some(items) = slots.get_mut(list as usize) else { return 0 };
+        let before = items.len();
+        items.retain(|&v| v != item);
+        before - items.len()
+    }
+
+    fn has_positional_items(&self, list: u32) -> bool {
+        self.items.borrow().get(list as usize).is_some_and(|items| !items.is_empty())
+    }
+}
+
 impl Vm<'_> {
     fn vis_ids(&self) -> VisIds {
         if let Some(ids) = self.contents.borrow().vis.ids {
@@ -114,10 +152,7 @@ impl Vm<'_> {
     }
 
     fn vis_kind(&self, id: u32) -> Option<VisKind> {
-        let class = self.objects.borrow().get(id as usize).map(|slot| slot.class_id)?;
-        if class == DELETED_CLASS {
-            return None;
-        }
+        let class = self.heap().class_of(id)?;
         match self.class_tags_rc.get(class as usize).copied().unwrap_or(0) {
             0x0A => Some(VisKind::Turf),
             0x08 | 0x09 => Some(VisKind::Movable),
@@ -142,7 +177,7 @@ impl Vm<'_> {
         // The special list itself is held by the atom's vis_contents/vis_locs
         // slot in DD, even before the field is first read. Count that owner
         // reference so zero-collapse cannot destroy a native-only vis list.
-        super::refcount::track_add(Val { tag: 0x28, data: list });
+        counted::track_add(&self.world.ref_counts, Val { tag: 0x28, data: list });
         let mut contents = self.contents.borrow_mut();
         match side {
             VisSide::Contents => contents.vis.contents.insert(owner, list),
@@ -153,7 +188,7 @@ impl Vm<'_> {
     }
 
     fn vis_items(&self, list: u32) -> Vec<Val> {
-        self.dmlists.borrow().get(list as usize).cloned().unwrap_or_default()
+        self.lists().positional_items(list)
     }
 
     /// Does `from` reach `target` through visual contents?
@@ -184,24 +219,12 @@ impl Vm<'_> {
             return;
         }
         let list = self.vis_list(item, VisSide::Locs);
-        let lists = self.lists();
-        let key = lists.key(Val::object(holder));
-        lists.dirty(list);
-        let mut ls = self.dmlists.borrow_mut();
-        let Some(items) = ls.get_mut(list as usize) else { return };
-        if items.iter().any(|v| v.tag == 0x29 && v.data == holder) {
-            return;
-        }
-        let at = items.partition_point(|v| lists.key(*v) < key);
-        items.insert(at, Val::object(holder));
+        self.lists().insert_vis_holder(list, Val::object(holder));
     }
 
     fn vis_unlink_back(&self, item: u32, holder: u32) {
         let Some(list) = self.contents.borrow().vis.locs.get(&item).copied() else { return };
-        self.lists().dirty(list);
-        if let Some(items) = self.dmlists.borrow_mut().get_mut(list as usize) {
-            items.retain(|v| !(v.tag == 0x29 && v.data == holder));
-        }
+        self.lists().remove_vis_item(list, Val::object(holder));
     }
 
     /// Can `item` go into `holder`'s vis_contents now?
@@ -226,11 +249,8 @@ impl Vm<'_> {
             return false;
         }
         let list = self.vis_list(holder, VisSide::Contents);
-        self.lists().dirty(list);
-        if let Some(items) = self.dmlists.borrow_mut().get_mut(list as usize) {
-            let at = at.unwrap_or(items.len()).min(items.len());
-            items.insert(at, item);
-            super::refcount::track_add(item);
+        if self.lists().insert_vis_item(list, item, at) {
+            counted::track_add(&self.world.ref_counts, item);
         }
         self.vis_link_back(item.data, holder);
         self.vis_mark(holder);
@@ -242,29 +262,15 @@ impl Vm<'_> {
             return false;
         }
         let Some(list) = self.contents.borrow().vis.contents_list(holder) else { return false };
-        self.lists().dirty(list);
-        let removed = {
-            let mut ls = self.dmlists.borrow_mut();
-            let Some(items) = ls.get_mut(list as usize) else { return false };
-            let before = items.len();
-            let mut removed_values = Vec::new();
-            items.retain(|v| {
-                let keep = !(v.tag == 0x29 && v.data == item.data);
-                if !keep {
-                    removed_values.push(*v);
-                }
-                keep
-            });
-            for value in removed_values {
-                super::refcount::track_remove(value);
-            }
-            items.len() != before
-        };
-        if removed {
+        let removed = self.lists().remove_vis_item(list, item);
+        for _ in 0..removed {
+            counted::track_remove(&self.world.ref_counts, item);
+        }
+        if removed != 0 {
             self.vis_unlink_back(item.data, holder);
             self.vis_mark(holder);
         }
-        removed
+        removed != 0
     }
 
     /// The values a right operand stands for: a list's items, or the value itself.
@@ -368,7 +374,7 @@ impl Vm<'_> {
                     self.vis_unlink_back(item.data, id);
                 }
             }
-            super::refcount::track_remove(Val { tag: 0x28, data: list });
+            counted::track_remove(&self.world.ref_counts, Val { tag: 0x28, data: list });
             self.lists().kill(list);
         }
         if let Some(list) = locs {
@@ -377,7 +383,7 @@ impl Vm<'_> {
                     self.vis_remove(holder.data, Val::object(id));
                 }
             }
-            super::refcount::track_remove(Val { tag: 0x28, data: list });
+            counted::track_remove(&self.world.ref_counts, Val { tag: 0x28, data: list });
             self.lists().kill_without_counts(list);
         }
         // Both lists die with their owner (lists.rs): a reference still held to
@@ -407,11 +413,10 @@ impl Vm<'_> {
             if let Some(owner) = field_target(f).map(|o| o as u32)
                 && matches!(self.vis_kind(owner), Some(VisKind::Turf | VisKind::Movable))
             {
-                let missing = f.objects.borrow().get(owner as usize)
-                    .and_then(|o| object_field(f, o, id))
+                let missing = f.heap().get(owner, id)
                     .is_none_or(|v| v.tag == 0);
-                if missing && let Some(slot) = f.objects.borrow_mut().get_mut(owner as usize) {
-                    slot.fields.insert(id, Val::num(0.0));
+                if missing {
+                    f.heap().set(owner, id, Val::num(0.0));
                 }
             }
             return true;
@@ -423,7 +428,7 @@ impl Vm<'_> {
             (Some(VisKind::Turf | VisKind::Movable), _) | (Some(VisKind::Image), VisSide::Contents) => {}
             _ => return true,
         }
-        let current = f.objects.borrow().get(owner as usize).and_then(|o| object_field(f, o, id));
+        let current = f.heap().get(owner, id);
         let registered = {
             let index = self.contents.borrow();
             match side {
@@ -438,9 +443,7 @@ impl Vm<'_> {
             return true;
         }
         let list = self.vis_list(owner, side);
-        if let Some(slot) = f.objects.borrow_mut().get_mut(owner as usize) {
-            slot.fields.insert(id, Val { tag: 0x28, data: list });
-        }
+        f.heap().set(owner, id, Val { tag: 0x28, data: list });
         // A class default such as `vis_contents = list(...)` fills the new list the
         // way an assignment would.
         if registered.is_none()
@@ -593,9 +596,9 @@ impl Vm<'_> {
     /// Every atom that has a non-empty vis_contents.
     pub(crate) fn vis_holders(&self) -> Vec<u32> {
         let index = self.contents.borrow();
-        let lists = self.dmlists.borrow();
+        let lists = self.lists();
         let mut out: Vec<u32> = index.vis.contents.iter()
-            .filter(|(_, list)| lists.get(**list as usize).is_some_and(|l| !l.is_empty()))
+            .filter(|(_, list)| lists.has_positional_items(**list))
             .map(|(holder, _)| *holder)
             .collect();
         out.sort_unstable();

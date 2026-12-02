@@ -22,6 +22,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::state::*;
+use super::heap::Heap;
+use super::refcount::counted;
 
 /// One change dd.exe sends to a client, in the order the VM made them.
 #[derive(Clone, Debug)]
@@ -68,8 +70,7 @@ pub(crate) struct ClientImages {
 }
 
 impl ClientImages {
-    /// Every value held by queued looks. Called through `try_borrow` so a nested
-    /// `refcount()` during an image write cannot panic on this RefCell.
+    /// Every value held by queued looks at the time of a root scan.
     pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
         for event in &self.events {
             event.for_each_value(&mut visit);
@@ -115,7 +116,7 @@ impl<'a> Vm<'a> {
             let gone = matches!(event,
                 ImageEvent::Add { client: c, .. } | ImageEvent::Remove { client: c, .. } if *c == client);
             if gone {
-                event.for_each_value(super::refcount::candidate);
+                event.for_each_value(|v| counted::candidate(&self.world.ref_counts, v));
             }
             !gone
         });
@@ -181,17 +182,17 @@ impl<'a> Vm<'a> {
     /// A value `client.images` accepts: an object of `/image` or a subtype. A
     /// `/mutable_appearance` is an appearance in dd.exe, not an image.
     pub(crate) fn is_image_value(&self, f: &Frame, v: Val) -> bool {
-        if v.tag != 0x29 {
-            return false;
-        }
-        let slot = f.objects.borrow().get(v.data as usize).map(|slot| (slot.class_id, slot.fields.get(&self.type_field).copied()));
-        slot.is_some_and(|(class, ty)| self.image_family(ty) && self.is_image_class(class))
+        v.tag == 0x29 && self.image_in_heap(f.heap(), v.data)
     }
 
     /// Whether VM object `id` is a live `/image` (used by the net layer).
     pub(crate) fn is_image_object(&self, id: u32) -> bool {
-        let slot = self.objects.borrow().get(id as usize).map(|slot| (slot.class_id, slot.fields.get(&self.type_field).copied()));
-        slot.is_some_and(|(class, ty)| self.image_family(ty) && self.is_image_class(class))
+        self.image_in_heap(self.heap(), id)
+    }
+
+    fn image_in_heap(&self, heap: Heap<'_>, id: u32) -> bool {
+        self.image_family(heap.own(id, self.type_field))
+            && heap.class_of(id).is_some_and(|class| self.is_image_class(class))
     }
 
     /// Image-family objects (/image, /mutable_appearance) are created with a
@@ -337,8 +338,7 @@ impl<'a> Vm<'a> {
     /// The client `images` list a field write on `owner` would replace, if any.
     pub(crate) fn client_images_field(&self, f: &Frame, owner: u32, field: u32) -> Option<u32> {
         let list = self.client_images_list(owner)?;
-        let current = f.objects.borrow().get(owner as usize)
-            .and_then(|slot| slot.fields.get(&field).copied())?;
+        let current = f.heap().own(owner, field)?;
         (current.tag == 0x28 && current.data == list).then_some(list)
     }
 
@@ -379,14 +379,11 @@ impl<'a> Vm<'a> {
                 if item.tag != 0x29 || seen.contains(&item.data) {
                     continue;
                 }
-                let on_atom = f.objects.borrow().get(item.data as usize)
-                    .and_then(|slot| slot.fields.get(&loc_id).copied())
+                let on_atom = f.heap().own(item.data, loc_id)
                     == Some(Val::object(atom));
                 if on_atom {
                     seen.insert(item.data);
-                    if let Some(slot) = f.objects.borrow_mut().get_mut(item.data as usize) {
-                        slot.fields.insert(loc_id, Val::null());
-                    }
+                    f.heap().set(item.data, loc_id, Val::null());
                     self.record_image_update(item.data, self.fields_of(item.data), 0);
                 }
             }
@@ -420,14 +417,14 @@ impl<'a> Vm<'a> {
         if !self.is_image_visual_var(field) {
             return None;
         }
-        let before = f.objects.borrow().get(owner as usize).and_then(|slot| slot.fields.get(&field).copied());
+        let before = f.heap().own(owner, field);
         Some(ImageWrite { image: owner, field, before })
     }
 
     /// After the assignment: record an update when the value changed. A list
     /// var (overlays, filters, ...) keeps its list id, so any write counts.
     pub(crate) fn image_write_done(&self, f: &Frame, write: ImageWrite) {
-        let after = f.objects.borrow().get(write.image as usize).and_then(|slot| slot.fields.get(&write.field).copied());
+        let after = f.heap().own(write.image, write.field);
         let changed = after != write.before || write.before.is_some_and(|v| v.tag == 0x28);
         if changed {
             // animate() records one snapshot for the whole call after its writes.

@@ -7,17 +7,43 @@
 //! preferences, tgui and persistent-client bookkeeping.
 
 use super::state::*;
+use super::{Lists, refcount::{RefCounts, counted}};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 #[inline]
-fn cached_tag_value(slot: &ObjSlot, ids: &[u32], defaults: &(usize, Vec<Option<Val>>)) -> Option<Val> {
+fn cached_tag_value(
+    class: u32,
+    ids: &[u32],
+    defaults: &(usize, Vec<Option<Val>>),
+    own: impl Fn(u32) -> Option<Val>,
+) -> Option<Val> {
     ids.iter().enumerate().find_map(|(index, field)| {
-        slot.fields.get(field).copied().or_else(|| {
+        own(*field).or_else(|| {
             (index < defaults.0).then(|| {
-                defaults.1.get(slot.class_id as usize * defaults.0 + index).copied().flatten()
+                defaults.1.get(class as usize * defaults.0 + index).copied().flatten()
             }).flatten()
         })
     })
+}
+
+impl Lists<'_> {
+    /// Built-in client lists start with positional items and an empty association
+    /// table. Even empty client lists start outside the assoc-only fast path.
+    fn create_client_list(&self, counts: &RefCell<RefCounts>, items: Vec<Val>) -> u32 {
+        let id = {
+            let mut slots = self.items.borrow_mut();
+            let id = slots.len() as u32;
+            for &item in &items {
+                counted::track_add(counts, item);
+            }
+            slots.push(items);
+            self.assoc.borrow_mut().resize(slots.len(), Assoc::default());
+            id
+        };
+        counted::candidate(counts, Val { tag: 0x28, data: id });
+        id
+    }
 }
 
 fn wire_log() -> bool {
@@ -31,12 +57,8 @@ impl<'a> Vm<'a> {
         if object.tag != 0x29 {
             return None;
         }
-        let ids = self.string_ids(name);
-        let objects = self.objects.borrow();
-        let slot = objects.get(object.data as usize)?;
-        ids.into_iter().find_map(|id| {
-            object_field_from(slot, id, &self.class_defaults, self.class_tags_rc.as_slice())
-        })
+        let heap = self.heap();
+        self.string_ids(name).into_iter().find_map(|id| heap.get(object.data, id))
     }
 
     /// The live object whose `tag` var is `tag`, or null. The name is resolved to
@@ -58,30 +80,23 @@ impl<'a> Vm<'a> {
             (ids.len(), values)
         });
 
-        if let Some(&id) = self.world.tag_cache.borrow().get(tag) {
-            let objects = self.objects.borrow();
-            let still_tagged = objects.get(id as usize)
-                .filter(|slot| slot.class_id != DELETED_CLASS)
-                .filter(|slot| self.class_tags_rc.get(slot.class_id as usize)
-                    .is_some_and(|&class_tag| class_tag != 0))
-                .and_then(|slot| cached_tag_value(slot, &ids, defaults))
-                .is_some_and(|value| value.tag == 0x06 && self.string_of(value.data) == tag);
-            if still_tagged {
-                return Val::object(id);
+        let heap = self.heap();
+        let matches = |id: u32| {
+            let Some(class) = heap.class_of(id) else { return false };
+            if self.class_tags_rc.get(class as usize).is_none_or(|&tag| tag == 0) {
+                return false;
             }
+            cached_tag_value(class, ids, defaults, |field| heap.own(id, field))
+                .is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == tag)
+        };
+        if let Some(&id) = self.world.tag_cache.borrow().get(tag)
+            && matches(id)
+        {
+            return Val::object(id);
         }
-
-        let objects = self.objects.borrow();
-        for (id, slot) in objects.iter().enumerate() {
-            if self.class_tags_rc.get(slot.class_id as usize).is_none_or(|&class_tag| class_tag == 0) {
-                continue;
-            }
-            // As `field_by_name`: the first populated binding is the object's tag.
-            let value = cached_tag_value(slot, &ids, defaults);
-            if value.is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == tag) {
-                self.world.tag_cache.borrow_mut().insert(tag.to_owned(), id as u32);
-                return Val::object(id as u32);
-            }
+        if let Some(id) = (0..heap.arena_len()).find(|&id| matches(id)) {
+            self.world.tag_cache.borrow_mut().insert(tag.to_owned(), id);
+            return Val::object(id);
         }
         Val::null()
     }
@@ -96,11 +111,9 @@ impl<'a> Vm<'a> {
         if ids.is_empty() {
             ids.push(self.alloc_string(name.to_owned()));
         }
-        let mut objects = self.objects.borrow_mut();
-        if let Some(slot) = objects.get_mut(object.data as usize) {
-            for id in ids {
-                slot.fields.insert(id, value);
-            }
+        let heap = self.heap();
+        for id in ids {
+            heap.set(object.data, id, value);
         }
     }
 
@@ -113,32 +126,16 @@ impl<'a> Vm<'a> {
         if let Some(verbs) = self.field_by_name(client, "verbs")
             && verbs.tag == 0x28
         {
-            let items = self.dmlists.borrow().get(verbs.data as usize).cloned().unwrap_or_default();
-            let id = {
-                let mut lists = self.dmlists.borrow_mut();
-                let id = lists.len() as u32;
-                for &item in &items {
-                    super::refcount::track_add(item);
-                }
-                lists.push(items);
-                self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
-                id
-            };
-            super::refcount::candidate(Val { tag: 0x28, data: id });
+            let lists = self.lists();
+            let items = lists.positional_items(verbs.data);
+            let id = lists.create_client_list(&self.world.ref_counts, items);
             self.set_field_by_name(client, "verbs", Val { tag: 0x28, data: id });
         }
         for name in ["verbs", "screen", "images"] {
             if self.field_by_name(client, name).is_some_and(|v| v.tag != 0x00) {
                 continue;
             }
-            let id = {
-                let mut lists = self.dmlists.borrow_mut();
-                let id = lists.len() as u32;
-                lists.push(Vec::new());
-                self.assoc.borrow_mut().resize(lists.len(), Assoc::default());
-                id
-            };
-            super::refcount::candidate(Val { tag: 0x28, data: id });
+            let id = self.lists().create_client_list(&self.world.ref_counts, Vec::new());
             self.set_field_by_name(client, name, Val { tag: 0x28, data: id });
         }
         // `client.view` starts as `world.view` (DM reference, client.view).
@@ -175,7 +172,7 @@ impl<'a> Vm<'a> {
         f: &Frame,
         depth: usize,
     ) -> Option<Result<Val, String>> {
-        let class = self.objects.borrow().get(src.data as usize).map(|slot| slot.class_id)?;
+        let class = self.heap().class_of(src.data)?;
         if self.class_is_client(class) {
             match name {
                 "New" | "Login" => {
@@ -225,8 +222,7 @@ impl<'a> Vm<'a> {
                     if hsrc.tag != 0x29 || hsrc == src {
                         return Some(Ok(Val::null()));
                     }
-                    let class = self.objects.borrow().get(hsrc.data as usize)
-                        .map(|slot| slot.class_id as usize);
+                    let class = self.heap().class_of(hsrc.data).map(|class| class as usize);
                     let Some(proc) = class.and_then(|class| self.class_method(class, "Topic")) else {
                         return Some(Ok(Val::null()));
                     };
@@ -249,7 +245,7 @@ impl<'a> Vm<'a> {
                     if object.tag != 0x29 {
                         return Some(Ok(Val::null()));
                     }
-                    let class = self.objects.borrow().get(object.data as usize).map(|slot| slot.class_id as usize);
+                    let class = self.heap().class_of(object.data).map(|class| class as usize);
                     let Some(proc) = class.and_then(|class| self.class_method(class, name)) else {
                         return Some(Ok(Val::null()));
                     };
@@ -415,24 +411,22 @@ impl<'a> Vm<'a> {
     }
 
     fn find_mob_by_ckey(&self, ckey: &str) -> Option<Val> {
-        let objects = self.objects.borrow();
-        for (i, slot) in objects.iter().enumerate() {
-            if self.class_tags_rc.get(slot.class_id as usize) != Some(&0x08) {
+        let heap = self.heap();
+        for mob in 0..heap.arena_len() {
+            if heap.kind_of(mob) != 0x08 {
                 continue;
             }
             // Compare canonically: a mob may carry only a `key` (class default
             // or a savefile-created NPC waiting for its player).
-            let matches = self.ckey_ids.iter().any(|id| {
-                slot.fields
-                    .get(id)
+            let matches = self.ckey_ids.iter().any(|&field| {
+                heap.own(mob, field)
                     .is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == ckey)
-            }) || self.key_ids.iter().any(|id| {
-                slot.fields
-                    .get(id)
+            }) || self.key_ids.iter().any(|&field| {
+                heap.own(mob, field)
                     .is_some_and(|v| v.tag == 0x06 && super::text::ckey(&self.string_of(v.data)) == ckey)
             });
             if matches {
-                return Some(Val::object(i as u32));
+                return Some(Val::object(mob));
             }
         }
         None
@@ -495,9 +489,7 @@ impl<'a> Vm<'a> {
                 if self.truthy(&moved) || !unplaced(self) {
                     break;
                 }
-                if self.objects.borrow().get(mob.data as usize)
-                    .is_none_or(|slot| slot.class_id == super::state::DELETED_CLASS)
-                {
+                if !self.heap().exists(mob.data) {
                     return Ok(());
                 }
             }
@@ -507,7 +499,7 @@ impl<'a> Vm<'a> {
     }
 
     fn finish_mob_login(&self, client: Val, mob: Val, depth: usize, f: &Frame) -> Result<Val, String> {
-        let class = self.objects.borrow().get(mob.data as usize).map(|slot| slot.class_id as usize);
+        let class = self.heap().class_of(mob.data).map(|class| class as usize);
         let Some(proc) = class.and_then(|class| self.class_method(class, "Login")) else {
             self.builtin_login_basics(client, mob, f, depth)?;
             return Ok(Val::null());
@@ -529,7 +521,7 @@ impl<'a> Vm<'a> {
         value: Val,
         depth: usize,
     ) -> Result<bool, String> {
-        let Some(class) = self.objects.borrow().get(owner as usize).map(|slot| slot.class_id) else {
+        let Some(class) = self.heap().class_of(owner) else {
             return Ok(false);
         };
         if self.class_is_client(class) {
@@ -593,11 +585,7 @@ impl<'a> Vm<'a> {
         if value.tag != 0x29 {
             return Ok(());
         }
-        let is_client = self
-            .objects
-            .borrow()
-            .get(value.data as usize)
-            .is_some_and(|slot| self.class_is_client(slot.class_id));
+        let is_client = self.heap().class_of(value.data).is_some_and(|class| self.class_is_client(class));
         if !is_client || self.mob_client(mob) == Some(value) {
             return Ok(());
         }
@@ -614,11 +602,7 @@ impl<'a> Vm<'a> {
         let client = Val::object(client);
         let current = self.field_by_name(client, "mob").filter(|v| v.tag == 0x29);
         let is_mob = value.tag == 0x29
-            && self
-                .objects
-                .borrow()
-                .get(value.data as usize)
-                .is_some_and(|slot| self.class_is_mob(slot.class_id));
+            && self.heap().class_of(value.data).is_some_and(|class| self.class_is_mob(class));
         if is_mob {
             if current == Some(value) {
                 return Ok(());
@@ -660,15 +644,7 @@ impl<'a> Vm<'a> {
                     return Ok(());
                 }
             } else {
-                set_mob_identity(
-                    self.objects.as_ref(),
-                    self.class_tags_rc.as_slice(),
-                    self.key_ids.as_slice(),
-                    self.ckey_ids.as_slice(),
-                    old.data,
-                    Val::null(),
-                    Val::null(),
-                );
+                self.store_mob_identity(old, Val::null(), Val::null());
                 self.set_field_by_name(old, "client", Val::null());
                 if wire_log() {
                     eprintln!("[client] transfer Logout old={} client={}", old.data, client.data);
@@ -694,32 +670,20 @@ impl<'a> Vm<'a> {
             eprintln!("[client] kick mob={} client={}", mob.data, client.data);
         }
         self.set_field_by_name(client, "mob", Val::null());
-        let class = self.objects.borrow().get(client.data as usize).map(|slot| slot.class_id);
+        let class = self.heap().class_of(client.data);
         if let Some(proc) = class.and_then(|class| self.class_method(class as usize, "Del")) {
             let suspended = self.exec.suspended.replace(false);
             let _ = self.call_as(proc, Vec::new(), 0, client, Val::null());
             self.exec.suspended.set(suspended);
         }
-        set_mob_identity(
-            self.objects.as_ref(),
-            self.class_tags_rc.as_slice(),
-            self.key_ids.as_slice(),
-            self.ckey_ids.as_slice(),
-            mob.data,
-            Val::null(),
-            Val::null(),
-        );
+        self.store_mob_identity(mob, Val::null(), Val::null());
         self.set_field_by_name(mob, "client", Val::null());
         self.call_mob_logout(mob, 0);
         self.set_field_by_name(client, "statobj", Val::null());
         self.set_field_by_name(client, "eye", Val::null());
         self.outbound.borrow_mut().push(Outbound::Disconnect { client: client.data });
         self.forget_client_images(client.data);
-        if let Some(slot) = self.objects.borrow_mut().get_mut(client.data as usize) {
-            slot.class_id = DELETED_CLASS;
-            slot.fields.clear();
-            slot.fields = Default::default();
-        }
+        self.heap().tombstone(client.data);
         self.vm_clients.borrow_mut().retain(|&id| id != client.data);
     }
 
@@ -743,7 +707,7 @@ impl<'a> Vm<'a> {
     /// href_list, hsrc, hsrc_command)` as for a topic link the client follows
     /// (hsrc and hsrc_command only when named, `crate::topic_args`).
     fn call_connect_topic(&self, client: Val, mob: Val, href: Val, depth: usize) -> Result<Val, String> {
-        let class = self.objects.borrow().get(client.data as usize).map(|slot| slot.class_id as usize);
+        let class = self.heap().class_of(client.data).map(|class| class as usize);
         let Some(proc) = class.and_then(|class| self.class_method(class, "Topic")) else {
             return Ok(Val::null());
         };
@@ -755,27 +719,20 @@ impl<'a> Vm<'a> {
     /// then the built-in detach, then destroy the VM client object.
     pub(crate) fn client_gone(&self, client: u32) {
         let object = Val::object(client);
-        let class = self.objects.borrow().get(client as usize).map(|slot| slot.class_id);
-        if class.is_none_or(|class| class == DELETED_CLASS) {
-            return;
-        }
-        if let Some(proc) = class.and_then(|class| self.class_method(class as usize, "Del")) {
+        let Some(class) = self.heap().class_of(client) else { return };
+        if let Some(proc) = self.class_method(class as usize, "Del") {
             // usr is a mob or null in DM, never the client (the kick path's
             // dd.exe oracle runs client/Del with usr null).
             let _ = self.call_as(proc, Vec::new(), 0, object, Val::null());
         }
         self.detach_client(object, 0);
         self.forget_client_images(client);
-        if let Some(slot) = self.objects.borrow_mut().get_mut(client as usize) {
-            slot.class_id = DELETED_CLASS;
-            slot.fields.clear();
-            slot.fields = Default::default();
-        }
+        self.heap().tombstone(client);
         self.vm_clients.borrow_mut().retain(|&id| id != client);
     }
 
     fn call_mob_logout(&self, mob: Val, depth: usize) {
-        let class = self.objects.borrow().get(mob.data as usize).map(|slot| slot.class_id as usize);
+        let class = self.heap().class_of(mob.data).map(|class| class as usize);
         if let Some(proc) = class.and_then(|class| self.class_method(class, "Logout")) {
             // The engine does not wait for `Logout()`: a sleeping callback is
             // resumed later while the transfer/logout sequence moves on.
@@ -786,15 +743,7 @@ impl<'a> Vm<'a> {
     }
 
     fn store_mob_identity(&self, mob: Val, key: Val, ckey: Val) {
-        set_mob_identity(
-            self.objects.as_ref(),
-            self.class_tags_rc.as_slice(),
-            self.key_ids.as_slice(),
-            self.ckey_ids.as_slice(),
-            mob.data,
-            key,
-            ckey,
-        );
+        self.heap().set_mob_identity(&self.key_ids, &self.ckey_ids, mob.data, key, ckey);
     }
 
     fn mob_client(&self, mob: Val) -> Option<Val> {
@@ -802,11 +751,7 @@ impl<'a> Vm<'a> {
         if client.tag != 0x29 {
             return None;
         }
-        let is_client = self
-            .objects
-            .borrow()
-            .get(client.data as usize)
-            .is_some_and(|slot| self.class_is_client(slot.class_id));
+        let is_client = self.heap().class_of(client.data).is_some_and(|class| self.class_is_client(class));
         is_client.then_some(client)
     }
 
@@ -816,15 +761,13 @@ impl<'a> Vm<'a> {
         }
         let wanted = self.string_of(ckey.data);
         let clients = self.vm_clients.borrow().clone();
-        let objects = self.objects.borrow();
+        let heap = self.heap();
         for client in clients.into_iter().rev() {
-            let Some(slot) = objects.get(client as usize) else { continue };
-            if slot.class_id == DELETED_CLASS {
+            if !heap.exists(client) {
                 continue;
             }
-            let matches = self.ckey_ids.iter().any(|id| {
-                slot.fields
-                    .get(id)
+            let matches = self.ckey_ids.iter().any(|&field| {
+                heap.own(client, field)
                     .is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == wanted)
             });
             if matches {
@@ -885,15 +828,7 @@ impl<'a> Vm<'a> {
                 text(ckey)
             );
         }
-        set_mob_identity(
-            self.objects.as_ref(),
-            self.class_tags_rc.as_slice(),
-            self.key_ids.as_slice(),
-            self.ckey_ids.as_slice(),
-            mob.data,
-            key,
-            ckey,
-        );
+        self.store_mob_identity(mob, key, ckey);
     }
 
     fn world_mob_class(&self) -> Option<u32> {
@@ -947,22 +882,11 @@ impl<'a> Vm<'a> {
         self.class_defaults.get(class as usize)?;
         // Inherited defaults stay in `class_defaults` and are resolved on read;
         // copying them per mob is the main source of RSS growth on TG.
-        let mut fields: HashMap<u32, Val> = HashMap::new();
         let tag = class_type_tag(self.class_paths.get(class as usize).map_or("", String::as_str));
-        fields.insert(self.type_field, Val { tag, data: class });
-        fields.insert(self.loc_id_spatial, Val::null());
-        let id = {
-            let mut objects = self.objects.borrow_mut();
-            let id = objects.len() as u32;
-            objects.push(ObjSlot {
-                class_id: class,
-                fields: fields.into(),
-                created: alloc_creation_seq(&self.world),
-            });
-            objects[id as usize].fields.set_owner(id);
-            super::refcount::candidate(Val::object(id));
-            id
-        };
+        let id = self.heap().alloc(class, &[
+            (self.type_field, Val { tag, data: class }),
+            (self.loc_id_spatial, Val::null()),
+        ]);
         let object = Val::object(id);
         if let Err(error) = self.run_initializers(class, object, depth, None) {
             return Some(Err(error));
@@ -1029,27 +953,31 @@ mod tag_default_tests {
         }
         let cached = (ids.len(), values);
         for class_id in 0..rows.len() as u32 {
-            let mut slot = ObjSlot { class_id, ..Default::default() };
+            let mut own = HashMap::new();
             for (field, value) in [(12, Val { tag: 0x06, data: 20 }),
                 (11, Val::null()), (11, Val { tag: 0x06, data: 21 }),
                 (12, Val::null())]
             {
-                let expected = ids.iter().find_map(|&id| object_field_from(&slot, id, &rows, &tags));
-                assert_eq!(cached_tag_value(&slot, &ids, &cached), expected);
-                slot.fields.insert(field, value);
+                let expected = ids.iter().find_map(|&id| {
+                    own.get(&id).copied().or_else(|| class_default_value(&rows, &tags, class_id, id))
+                });
+                assert_eq!(cached_tag_value(class_id, &ids, &cached, |id| own.get(&id).copied()), expected);
+                own.insert(field, value);
             }
-            assert_eq!(cached_tag_value(&slot, &ids, &cached),
-                ids.iter().find_map(|&id| object_field_from(&slot, id, &rows, &tags)));
+            assert_eq!(cached_tag_value(class_id, &ids, &cached, |id| own.get(&id).copied()),
+                ids.iter().find_map(|&id| {
+                    own.get(&id).copied().or_else(|| class_default_value(&rows, &tags, class_id, id))
+                }));
         }
     }
 
     #[test]
     fn runtime_tag_name_after_empty_cache_still_reads_instance_fields() {
         let cached = (0, Vec::new());
-        let mut slot = ObjSlot::default();
-        assert_eq!(cached_tag_value(&slot, &[99], &cached), None);
+        let mut own = HashMap::new();
+        assert_eq!(cached_tag_value(0, &[99], &cached, |id| own.get(&id).copied()), None);
         let value = Val { tag: 0x06, data: 22 };
-        slot.fields.insert(99, value);
-        assert_eq!(cached_tag_value(&slot, &[99], &cached), Some(value));
+        own.insert(99, value);
+        assert_eq!(cached_tag_value(0, &[99], &cached, |id| own.get(&id).copied()), Some(value));
     }
 }

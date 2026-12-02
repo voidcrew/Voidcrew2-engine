@@ -40,7 +40,7 @@ impl<'a> Vm<'a> {
             return Ok(None);
         };
         let frame = self.standalone_frame(mob, depth);
-        let client_class = self.objects.borrow().get(client.data as usize).map(|o| o.class_id as usize);
+        let client_class = self.heap().class_of(client.data).map(|class| class as usize);
         let moved = match client_class.and_then(|class| self.class_method(class, name)) {
             Some(proc) => self.call_as(proc, Vec::new(), depth + 1, client, mob)?,
             None => match self.client_builtin(name, client, &[], &frame, depth) {
