@@ -2229,6 +2229,7 @@ pub(crate) struct Vm<'a> {
     /// returned on every call.
     pub(crate) type_descendants: RefCell<HashMap<u32, Rc<Vec<usize>>>>,
     pub(crate) proc_paths: &'a [String],
+    pub(crate) native_sample_proc: Option<usize>,
     pub(crate) dmb_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) pending: RefCell<super::task_queue::TaskQueue>,
     /// Cached name → interned-id sets for the wire's structural field reads. The
@@ -3144,6 +3145,7 @@ pub(super) mod multi_vm_tests {
                 type_order: &self.type_order,
                 type_descendants: RefCell::new(HashMap::new()),
                 proc_paths: &self.proc_paths,
+                native_sample_proc: None,
                 dmb_defaults: Rc::new(vec![Vec::new(); class_count]),
                 pending: RefCell::new(Default::default()),
                 wire_field_ids: RefCell::new(HashMap::new()),

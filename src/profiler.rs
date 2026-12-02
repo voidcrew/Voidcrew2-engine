@@ -16,6 +16,15 @@ const MAX_DEPTH: usize = 64;
 const MAX_EVENTS: usize = 2048;
 const SLOW: Duration = Duration::from_millis(100);
 
+pub(crate) fn native_sample_proc(paths: &[String]) -> Option<usize> {
+    let path = std::env::var("RUSTYOND_NATIVE_SAMPLE_PROC").ok()?;
+    let index = paths.iter().position(|candidate| candidate == &path);
+    if index.is_none() {
+        eprintln!("[native-sample] unknown proc {path}");
+    }
+    index
+}
+
 thread_local! {
     static CAPTURE_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static TRACE: Cell<bool> = const { Cell::new(false) };

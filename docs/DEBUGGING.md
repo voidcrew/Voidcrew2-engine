@@ -71,6 +71,7 @@ Set to any value to enable unless noted.
 | Variable | Effect |
 |---|---|
 | `RUSTYOND_REGION_PROFILE` | Output path for the region and fault profiler described below. Optional `RUSTYOND_REGION_BEGIN` and `RUSTYOND_REGION_END` select DM proc paths that open and close the sample. |
+| `RUSTYOND_NATIVE_SAMPLE_PROC` | Exact DMB proc path. Each executed slice of this proc writes a UTC start in microseconds, elapsed microseconds and return kind to stderr. Use these windows to select native CPU samples, including calls nested inside the proc. |
 | `RUSTYOND_PROFILE` | Per-proc inclusive (`[prof]`), self (`[proself]`) and root-action (`[proaction]`) time, plus per-opcode time (`[profop]`, `[proftarget]`), with totals and percentages. Printed every `RUSTYOND_PROFILE_EVERY` seconds (default 30) for the interval just ended, and at the end of a headless run even when MC initialization times out. Roughly doubles run time. |
 | `RUSTYOND_PROFILE_PROCS` | Like `RUSTYOND_PROFILE` but skips the per-opcode timer: proc/action timing only, lower overhead. |
 | `RUSTYOND_PROFILE_OPS` | Adds the per-opcode timer when `RUSTYOND_PROFILE_PROCS` is set. |

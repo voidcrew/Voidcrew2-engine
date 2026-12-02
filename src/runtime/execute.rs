@@ -294,6 +294,9 @@ impl<'a> Vm<'a> {
         let _region = self.world.region_profile.as_ref().and_then(|p| p.enter(self, f, self.exec.cur_proc.get()));
         self.exec.open_tries.set(self.exec.open_tries.get() + f.tries.len());
         let profile_proc = self.exec.cur_proc.get();
+        let native_start = (self.native_sample_proc == Some(profile_proc)).then(|| {
+            (std::time::SystemTime::now(), std::time::Instant::now())
+        });
         let profile_root = self.exec.call_stack.borrow().len() == 1;
         let capture = crate::profiler::active();
         let capture_root = capture && self.exec.call_stack.borrow().len() == 1;
@@ -380,6 +383,17 @@ impl<'a> Vm<'a> {
                             _ => None,
                         };
                         crate::profiler::trace_end(trace, kind, path, self.world.time.get(), self.capture_src(f, returned));
+                    }
+                    if let Some((utc, timer)) = native_start {
+                        let elapsed = timer.elapsed().as_micros();
+                        let start = utc.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+                        let kind = match &other {
+                            Ok(Outcome::Done(v)) if v.tag == 0x29 => "object",
+                            Ok(Outcome::Done(_)) => "return",
+                            Ok(Outcome::Yielded) => "yield",
+                            Err(_) => "error",
+                        };
+                        eprintln!("[native-sample] proc={profile_proc} start_us={start} duration_us={elapsed} outcome={kind}");
                     }
                     return other;
                 }
