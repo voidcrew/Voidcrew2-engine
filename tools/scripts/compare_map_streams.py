@@ -25,6 +25,8 @@ def load(path):
             link = row["connection"]
             data[link].extend(bytes.fromhex(row["bytes"]))
             marks[link].append((row["pass"], len(data[link]), row["cache"]))
+        if not data:
+            raise ValueError(f"no connection streams in {path}")
         return {k: Stream(bytes(v), marks[k]) for k, v in data.items()}
 
     result = {}
@@ -50,13 +52,17 @@ def load(path):
 def frame_at(data, offset):
     pos = 0
     while pos < len(data):
+        if len(data) - pos < 4:
+            return f"incomplete header at {pos}"
         typ, size = struct.unpack_from(">HH", data, pos)
         body = pos + 4
         if typ == 0xA0 and size >= 6:
+            if len(data) - body < 6:
+                return f"incomplete extended header at {pos}"
             typ, size = struct.unpack_from(">HI", data, body)
             body += 6
         if body + size > len(data):
-            raise ValueError(f"truncated frame at byte {pos}")
+            return f"0x{typ:04x} (truncated at {len(data)})"
         if offset < body + size:
             return f"0x{typ:04x}"
         pos = body + size
