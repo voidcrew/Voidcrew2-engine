@@ -102,7 +102,7 @@ impl Assoc {
         self.get(key).is_some()
     }
 
-    pub(crate) fn set(&mut self, akey: AKey, key: Val, value: Val) {
+    pub(crate) fn set(&mut self, akey: AKey, key: Val, value: Val) -> Option<Val> {
         let storage = self.storage.get_or_insert_with(Box::default).as_mut();
         match storage {
             AssocStorage::Empty => {
@@ -110,7 +110,7 @@ impl Assoc {
             }
             AssocStorage::Single { key: k, pair } => {
                 if *k == akey {
-                    *pair = (key, value);
+                    return Some(std::mem::replace(pair, (key, value)).1);
                 } else if akey < *k {
                     *storage = AssocStorage::Pair(Box::new(PairData {
                         first: (akey, (key, value)),
@@ -125,9 +125,9 @@ impl Assoc {
             }
             AssocStorage::Pair(pair) => {
                 if pair.first.0 == akey {
-                    pair.first.1 = (key, value);
+                    return Some(std::mem::replace(&mut pair.first.1, (key, value)).1);
                 } else if pair.second.0 == akey {
-                    pair.second.1 = (key, value);
+                    return Some(std::mem::replace(&mut pair.second.1, (key, value)).1);
                 } else {
                     let mut map = BTreeMap::new();
                     map.insert(pair.first.0, pair.first.1);
@@ -137,9 +137,10 @@ impl Assoc {
                 }
             }
             AssocStorage::Large(map) => {
-                map.insert(akey, (key, value));
+                return map.insert(akey, (key, value)).map(|(_, previous)| previous);
             }
         }
+        None
     }
 
     pub(crate) fn remove(&mut self, key: AKey) -> Option<Val> {
@@ -647,10 +648,13 @@ impl Lists<'_> {
         if let Some(p) = self.region_profile { p.list(id, true, "list.set"); }
         self.ensure(id);
         let akey = self.key(key);
-        let old_value = self.assoc.borrow().get(id as usize).and_then(|a| a.get(akey));
-        let (assoc_has_key, assoc_len) = self.assoc.borrow().get(id as usize)
-            .map_or((false, 0), |a| (a.contains(akey), a.len()));
-        if !self.is_alist(id) && !assoc_has_key {
+        let (old_value, assoc_len) = {
+            let mut rows = self.assoc.borrow_mut();
+            let row = &mut rows[id as usize];
+            let len = row.len();
+            (row.set(akey, key, value), len)
+        };
+        if !self.is_alist(id) && old_value.is_none() {
             let pure = self.assoc_only.borrow().contains(&id);
             let mut lists = self.items.borrow_mut();
             if let Some(items) = lists.get_mut(id as usize) {
@@ -663,11 +667,10 @@ impl Lists<'_> {
                 }
             }
         }
-        if !assoc_has_key {
+        if old_value.is_none() {
             counted::track_add(self.counts, key);
         }
         counted::track_replace(self.counts, old_value, Some(value));
-        self.assoc.borrow_mut()[id as usize].set(akey, key, value);
     }
 
     /// `L[key]`: a number indexes a `/list`'s vector (one-based); anything else, and
@@ -756,12 +759,11 @@ impl Lists<'_> {
         self.ensure(id);
         self.dirty(id);
         let akey = self.key(key);
-        let old_value = self.assoc.borrow().get(id as usize).and_then(|a| a.get(akey));
+        let old_value = self.assoc.borrow_mut()[id as usize].set(akey, key, value);
         if old_value.is_none() {
             counted::track_add(self.counts, key);
         }
         counted::track_replace(self.counts, old_value, Some(value));
-        self.assoc.borrow_mut()[id as usize].set(akey, key, value);
     }
 
     /// Drop every text-keyed association from a list's tree. Used when rebuilding
@@ -1045,6 +1047,26 @@ impl Vm<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_null_associations_preserves_keys_and_value_ownership() {
+        crate::runtime::with_test_vm(|vm| {
+            let lists = vm.lists();
+            let id = lists.create(Vec::new(), false);
+            let child = Val { tag: 0x28, data: lists.create(Vec::new(), false) };
+            for n in 1..=4 {
+                let key = Val::num(n as f32);
+                lists.set(id, key, Val::null());
+                lists.set(id, key, child);
+                assert_eq!(lists.len(id), n);
+                assert_eq!(vm.world.ref_counts.borrow().list(child.data), n as u32);
+                lists.set_assoc(id, key, Val::null());
+                assert_eq!(lists.get(id, key), Some(Val::null()));
+                assert_eq!(vm.world.ref_counts.borrow().list(child.data), n as u32 - 1);
+                lists.set(id, key, child);
+            }
+        });
+    }
 
     #[test]
     fn indexed_membership_matches_value_equality_for_mixed_keys() {
