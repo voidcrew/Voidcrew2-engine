@@ -1,6 +1,8 @@
 //! Bytecode instruction execution.
 
+use super::dispatch::slot_class;
 use super::icons::PIXELS;
+use super::refcount::counted;
 use super::state::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -218,8 +220,7 @@ impl<'a> Vm<'a> {
                 return json!({"tag": value.tag, "data": value.data,
                     "number": (value.tag == 0x2a).then(|| value.as_f32())});
             }
-            let exists = self.objects.borrow().get(value.data as usize)
-                .is_some_and(|slot| slot.class_id != DELETED_CLASS);
+            let exists = self.heap().exists(value.data);
             let mut appearance = Map::new();
             for name in ["alpha", "color", "plane", "layer", "screen_loc"] {
                 if let Some(v) = field(value, name) {
@@ -469,7 +470,7 @@ impl<'a> Vm<'a> {
         if let Some(value) = thrown {
             // The catch stack takes over this root; the candidate is deferred by
             // `root_holds` while the value is on the stack.
-            super::refcount::candidate(value);
+            counted::candidate(&f.world.ref_counts, value);
         }
         let value = thrown.unwrap_or_else(|| self.new_exception(f, &origin));
         stack.push(value);
@@ -481,25 +482,16 @@ impl<'a> Vm<'a> {
         let Some(cls) = self.class_paths.iter().position(|p| p == "/exception") else {
             return Val { tag: 0x06, data: name };
         };
-        let mut fields = HashMap::new();
-        fields.insert(self.alloc_string("name".to_owned()), Val { tag: 0x06, data: name });
+        let mut fields = Vec::with_capacity(4);
+        fields.push((self.alloc_string("name".to_owned()), Val { tag: 0x06, data: name }));
         let desc = self.alloc_string(origin.desc.clone());
-        fields.insert(self.alloc_string("desc".to_owned()), Val { tag: 0x06, data: desc });
+        fields.push((self.alloc_string("desc".to_owned()), Val { tag: 0x06, data: desc }));
         if let Some(file) = &origin.file {
             let file = self.alloc_string(file.clone());
-            fields.insert(self.alloc_string("file".to_owned()), Val { tag: 0x06, data: file });
-            fields.insert(self.alloc_string("line".to_owned()), Val::num(origin.line as f32));
+            fields.push((self.alloc_string("file".to_owned()), Val { tag: 0x06, data: file }));
+            fields.push((self.alloc_string("line".to_owned()), Val::num(origin.line as f32)));
         }
-        let mut objs = f.objects.borrow_mut();
-        objs.push(ObjSlot {
-            class_id: cls as u32,
-            fields: fields.into(),
-            created: alloc_creation_seq(&f.world),
-        });
-        let id = objs.len() as u32 - 1;
-        objs[id as usize].fields.set_owner(id);
-        super::refcount::candidate(Val::object(id));
-        Val { tag: 0x29, data: id }
+        Val::object(f.heap().alloc(cls as u32, &fields))
     }
 
     /// Leave every open `try` whose body does not contain `dest` (`Catch`, `TryJmp`).
@@ -795,8 +787,11 @@ impl<'a> Vm<'a> {
             return true;
         };
         let id = id as u32;
-        let set = self.world.dynamic_fields.borrow().get(&id).copied().or_else(|| self.world.fields.get(&id).copied());
-        set.is_none_or(|v| self.truthy(&v))
+        if self.world.fields.contains_key(&id) || self.world.dynamic_fields.borrow().contains_key(&id) {
+            self.truthy(&self.world.get(id))
+        } else {
+            true
+        }
     }
 
     fn exec_body(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, capture: bool) -> Result<Outcome, String> {
@@ -989,24 +984,25 @@ impl<'a> Vm<'a> {
                         if let (Some(vid), Some(&loc)) = (verbs_id, nargs.first())
                             && loc.tag == 0x29
                         {
-                            let current = {
-                                let objs = f.objects.borrow();
-                                objs.get(loc.data as usize).and_then(|slot| {
-                                    object_field_from(
-                                        slot,
-                                        vid,
-                                        &self.class_defaults,
-                                        self.class_tags_rc.as_slice(),
-                                    )
-                                })
+                            let heap = f.heap();
+                            // A stale receiver can still carry a detached verbs list. The
+                            // live heap view intentionally hides fields on deleted slots.
+                            let deleted = slot_class(heap, loc.data) == Some(DELETED_CLASS);
+                            let current = if deleted {
+                                self.field_by_name(loc, "verbs")
+                            } else {
+                                heap.get(loc.data, vid)
                             };
                             let list = match current {
                                 Some(Val { tag: 0x28, data: id }) => id,
                                 _ => {
                                     let id = f.push_list(Vec::new());
-                                    f.objects.borrow_mut()
-                                        .get_mut(loc.data as usize)
-                                        .map(|slot| slot.fields.insert(vid, Val { tag: 0x28, data: id }));
+                                    let value = Val { tag: 0x28, data: id };
+                                    if deleted {
+                                        self.set_field_by_name(loc, "verbs", value);
+                                    } else {
+                                        heap.set(loc.data, vid, value);
+                                    }
                                     id
                                 }
                             };
@@ -1089,12 +1085,13 @@ impl<'a> Vm<'a> {
                     // Class defaults are resolved lazily on field reads. The
                     // new opcode used to copy ~174 entries into every object,
                     // which is what made a TG world grow to several GB.
-                    let mut fields: HashMap<u32, Val> = HashMap::new();
                     let tag = class_type_tag(&self.class_paths[class_id as usize]);
                     let type_tag = if tp.tag == 0x3F { 0x3F } else { tag };
-                    fields.insert(self.type_field, Val { tag: type_tag, data: class_id });
+                    let mut fields = vec![(self.type_field, Val { tag: type_tag, data: class_id })];
                     if tp.tag == 0x3F {
-                        self.image_defaults(class_id, &mut fields);
+                        let mut defaults = HashMap::new();
+                        self.image_defaults(class_id, &mut defaults);
+                        fields.extend(defaults);
                     }
                     let location = nargs.first().copied().unwrap_or_else(Val::null);
                     let replaced_turf = tag == 0x0a && location.tag == 0x29
@@ -1104,39 +1101,43 @@ impl<'a> Vm<'a> {
                     // the location is not in the grid's turf table (a previous raw
                     // turf swap can leave it out). Otherwise /turf/Initialize reads
                     // a null `loc` and reports `Cannot read null.area_has_base_lighting`.
-                    if tag == 0x0a && !replaced_turf && location.tag == 0x29
-                        && let Some(area) = object_loc(f, location.data)
-                    {
-                        fields.insert(f.loc_id_spatial, Val::object(area));
-                    }
-                    let id = {
-                        let mut objs = f.objects.borrow_mut();
-                        if replaced_turf {
-                            // A map cell and references to its turf keep the same identity.
-                            let slot = &mut objs[location.data as usize];
-                            if let Some(area) = slot.fields.get(&f.loc_id_spatial) {
-                                fields.insert(f.loc_id_spatial, *area);
-                            }
-                            slot.fields.clear();
-                            *slot = ObjSlot {
-                                class_id,
-                                fields: fields.into(),
-                                created: alloc_creation_seq(&f.world),
-                            };
-                            objs[location.data as usize].fields.set_owner(location.data);
-                            location.data
-                        } else {
-                            objs.push(ObjSlot {
-                                class_id,
-                                fields: fields.into(),
-                                created: alloc_creation_seq(&f.world),
-                            });
-                            let id = (objs.len() - 1) as u32;
-                            objs[id as usize].fields.set_owner(id);
-                            id
-                        }
+                    let heap = f.heap();
+                    let area = if replaced_turf {
+                        heap.own(location.data, f.loc_id_spatial)
+                    } else if tag == 0x0a && location.tag == 0x29 {
+                        heap.loc_of(location.data).map(Val::object)
+                    } else {
+                        None
                     };
-                    let obj = Val { tag: 0x29, data: id };
+                    let id = if replaced_turf {
+                        // The old bulk clear released all edges, including loc, in field-id order.
+                        if area.is_some() {
+                            let mut old = Vec::new();
+                            heap.own_fields(location.data, &mut old);
+                            for (field, value) in old {
+                                if field == f.loc_id_spatial {
+                                    counted::track_remove(&f.world.ref_counts, value);
+                                    break;
+                                }
+                                heap.unset(location.data, field);
+                            }
+                        }
+                        location.data
+                    } else {
+                        // Heap::alloc queues live objects immediately. Reserve an id so a
+                        // constructor's nested safe point cannot reclaim it before return.
+                        heap.alloc(DELETED_CLASS, &[])
+                    };
+                    if let Some(area) = area {
+                        fields.push((f.loc_id_spatial, area));
+                    }
+                    heap.replace(id, class_id, &fields);
+                    // This opcode historically claimed the inherited turf loc as an edge.
+                    // Other turf loc writes use the heap's untracked map link.
+                    if let Some(area) = area {
+                        counted::track_add(&f.world.ref_counts, area);
+                    }
+                    let obj = Val::object(id);
                     f.world.dir_set.init_image_family(id, class_id);
                     if matches!(tag, 0x08 | 0x09 | 0x0a | 0x0b) {
                         if replaced_turf {
@@ -1171,7 +1172,7 @@ impl<'a> Vm<'a> {
                     // Only now is `obj` about to be owned by the caller's stack
                     // or a local. Queueing it earlier let a constructor's exit
                     // safe point reclaim an object that had no owner yet.
-                    super::refcount::candidate(obj);
+                    counted::candidate(&f.world.ref_counts, obj);
                     stack.push(obj);
                 }
                 0x09b => {
@@ -1328,7 +1329,7 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or_else(Val::null);
                     let text = self.render_val(&v);
                     if let Some(old) = self.exec.pending_throw.replace(Some(v)) {
-                        super::refcount::candidate(old);
+                        counted::candidate(&f.world.ref_counts, old);
                     }
                     return Err(text);
                 }
@@ -1754,7 +1755,7 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let arglist = (argc == u16::MAX as usize).then(|| stack.pop().unwrap_or_else(Val::null));
                     let argv = if let Some(list) = arglist {
-                        f.dmlists.borrow().get(list.data as usize).filter(|_| list.tag == 0x28).cloned().unwrap_or_default()
+                        self.positional_items(list, Some(f))
                     } else {
                         let mut args: Vec<_> = (0..argc).map(|_| stack.pop().unwrap_or_else(Val::null)).collect();
                         args.reverse();
@@ -1868,8 +1869,7 @@ impl<'a> Vm<'a> {
                     } else {
                         // No DM parent: `..()` runs BYOND's built-in proc of the same name.
                         let argv = match arglist {
-                            Some(list) => f.dmlists.borrow().get(list.data as usize)
-                                .filter(|_| list.tag == 0x28).cloned().unwrap_or_default(),
+                            Some(list) => self.positional_items(list, Some(f)),
                             None => argv,
                         };
                         if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
@@ -1979,7 +1979,7 @@ impl<'a> Vm<'a> {
                     let list_op = op == 0x3f && (a.tag == 0x28 || b.tag == 0x28);
                     let r = if list_op {
                         let a_items = if a.tag == 0x28 {
-                            f.dmlists.borrow().get(a.data as usize).cloned().unwrap_or_default()
+                            self.positional_items(a, Some(f))
                         } else {
                             vec![a]
                         };
@@ -1987,7 +1987,7 @@ impl<'a> Vm<'a> {
                             let mut out = a_items;
                             if b.tag == 0x28 {
                                 out.extend(
-                                    f.dmlists.borrow().get(b.data as usize).cloned().unwrap_or_default(),
+                                    self.positional_items(b, Some(f)),
                                 );
                             } else {
                                 out.push(b);
@@ -1995,7 +1995,7 @@ impl<'a> Vm<'a> {
                             out
                         } else {
                             let rm = if b.tag == 0x28 {
-                                f.dmlists.borrow().get(b.data as usize).cloned().unwrap_or_default()
+                                self.positional_items(b, Some(f))
                             } else {
                                 vec![b]
                             };
@@ -2038,19 +2038,14 @@ impl<'a> Vm<'a> {
                 0x13 | 0x14 | 0x15 | 0x16 | 0x17 => {
                     let v = stack.pop().unwrap_or(Val::null());
                     let ok = if v.tag == 0x29 {
-                        let objs = f.objects.borrow();
-                        if let Some(o) = objs.get(v.data as usize) {
-                            let kind = f.class_tags.get(o.class_id as usize).copied().unwrap_or(0x20);
-                            match op {
-                                // isloc(): mob, obj, turf or area only (DM reference).
-                                0x13 => matches!(kind, 0x08..=0x0B),
-                                0x14 => kind == 0x08,
-                                0x15 => kind == 0x09,
-                                0x16 => kind == 0x0B,
-                                _ => kind == 0x0A,
-                            }
-                        } else {
-                            false
+                        let kind = f.heap().kind_of(v.data);
+                        match op {
+                            // isloc(): mob, obj, turf or area only (DM reference).
+                            0x13 => matches!(kind, 0x08..=0x0B),
+                            0x14 => kind == 0x08,
+                            0x15 => kind == 0x09,
+                            0x16 => kind == 0x0B,
+                            _ => kind == 0x0A,
                         }
                     } else {
                         false
@@ -2520,10 +2515,11 @@ impl<'a> Vm<'a> {
                 0xae => {
                     if let Some(top) = stack.last_mut() {
                         if top.tag == 0x28 {
-                            if f.dmlists.borrow().get(top.data as usize).is_none() {
+                            let lists = f.lists();
+                            if !lists.is_live(top.data) && !lists.is_dead(top.data) {
                                 return Err(format!("invalid list {} in CopyList", top.data));
                             }
-                            top.data = f.lists().copy(top.data, None);
+                            top.data = lists.copy(top.data, None);
                         }
                     }
                 }
@@ -2745,18 +2741,16 @@ impl<'a> Vm<'a> {
                         }
                         _ if typed.is_some() => {
                             let ty = typed.unwrap_or_else(Val::null);
-                            items = if ty.tag == 0x3b {
-                                self.vm_clients.borrow().iter().copied().map(Val::object).collect()
+                            if ty.tag == 0x3b {
+                                items = self.vm_clients.borrow().iter().copied().map(Val::object).collect();
                             } else {
-                                let count = f.objects.borrow().len();
-                                (0..count as u32)
-                                    .map(Val::object)
-                                    .filter(|&v| {
-                                        f.objects.borrow().get(v.data as usize).is_some_and(|o| o.class_id != DELETED_CLASS)
-                                            && self.istype_value(f, v, ty)
-                                    })
-                                    .collect()
-                            };
+                                f.heap().for_each(&mut |id, _| {
+                                    let value = Val::object(id);
+                                    if self.istype_value(f, value, ty) {
+                                        items.push(value);
+                                    }
+                                });
+                            }
                         }
                         _ if world_atoms => {
                             items = f.list_items(WORLD_CONTENTS.data);
@@ -2817,7 +2811,7 @@ impl<'a> Vm<'a> {
                         && let Some(it) = f.iters.pop()
                     {
                         for &value in &it.items {
-                            super::refcount::candidate(value);
+                            counted::candidate(&f.world.ref_counts, value);
                         }
                     }
                     f.flag = more;
@@ -2841,7 +2835,7 @@ impl<'a> Vm<'a> {
                 0x55 => {
                     if let Some(it) = f.iters.pop() {
                         for &value in &it.items {
-                            super::refcount::candidate(value);
+                            counted::candidate(&f.world.ref_counts, value);
                         }
                     }
                     match f.saved_iters.pop() {
@@ -2849,7 +2843,7 @@ impl<'a> Vm<'a> {
                         None => {
                             for it in f.iters.drain(..) {
                                 for &value in &it.items {
-                                    super::refcount::candidate(value);
+                                    counted::candidate(&f.world.ref_counts, value);
                                 }
                             }
                             return Err("bad loop operation".into());
@@ -3042,8 +3036,7 @@ impl<'a> Vm<'a> {
                             if pp.ends_with("/datum/controller/master/Initialize") {
                                 self.tag3e_seen.set(self.tag3e_seen.get() + 1);
                                 let n = if v.tag == 0x28 {
-                                    f.dmlists.borrow().get(v.data as usize).map(|l| l.len()).unwrap_or(0)
-                                        + f.assoc.borrow().get(v.data as usize).map(|a| a.len()).unwrap_or(0)
+                                    self.positional_items(v, Some(f)).len() + f.lists().values_of(v.data).len()
                                 } else { 0 };
                                 eprintln!("[len] pc={} tag=0x{:x} listlen={} raw3e={}", pc - 1, v.tag, n, v.data);
                             }
@@ -3598,8 +3591,7 @@ impl<'a> Vm<'a> {
                 }
                 0x9e => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let deleted = v.tag == 0x29 && f.objects.borrow().get(v.data as usize)
-                        .is_some_and(|slot| slot.class_id == DELETED_CLASS);
+                    let deleted = v.tag == 0x29 && slot_class(f.heap(), v.data) == Some(DELETED_CLASS);
                     stack.push(Val::num(f32::from(v.tag == 0 || deleted)));
                 }
                 0x9f => {
@@ -3724,17 +3716,7 @@ impl<'a> Vm<'a> {
                             items.push(Val { tag: self.class_tags_rc[i], data: i as u32 });
                         }
                     }
-                    let id = {
-                        let mut ls = f.dmlists.borrow_mut();
-                        for &item in &items {
-                            crate::runtime::refcount::track_add(item);
-                        }
-                        ls.push(items);
-                        let id = (ls.len() - 1) as u32;
-                        drop(ls);
-                        crate::runtime::refcount::candidate(Val { tag: 0x28, data: id });
-                        id
-                    };
+                    let id = f.push_list(items);
                     stack.push(Val { tag: 0x28, data: id });
                 }
                 0xa9 => {
@@ -3943,11 +3925,7 @@ impl<'a> Vm<'a> {
                             self.call_frame(pid, self.bind_arglist(pid, list, f)?, depth + 1, receiver, f)?
                         }
                         0x06 => {
-                            let args = if list.tag == 0x28 {
-                                f.dmlists.borrow().get(list.data as usize).cloned().unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
+                            let args = self.positional_items(list, Some(f));
                             self.invoke(Var::DynamicProc(proc.data), args, f, depth, Some(list), Some(receiver))?
                         }
                         _ => return Err("invalid procedure in call()".into()),
@@ -4265,7 +4243,7 @@ impl<'a> Vm<'a> {
                         && receiver.tag == 0x29 && object_tag(f, receiver.data) == 0x0b
                     {
                         let turfs = if b.tag == 0x28 {
-                            f.dmlists.borrow().get(b.data as usize).cloned().unwrap_or_default()
+                            self.positional_items(b, Some(f))
                         } else { vec![b] };
                         for turf in turfs {
                             if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0a {
@@ -4791,7 +4769,7 @@ impl<'a> Vm<'a> {
                     let a = stack.pop().unwrap_or(Val::null());
                     let target = self.type_class_id(b).or_else(|| {
                         if b.tag == 0x29 {
-                            f.objects.borrow().get(b.data as usize).map(|o| o.class_id as usize)
+                            slot_class(f.heap(), b.data).map(|class| class as usize)
                         } else {
                             None
                         }
@@ -5507,14 +5485,12 @@ impl<'a> Vm<'a> {
                     || w == "/datum"
             });
         }
-        let objects = f.objects.borrow();
-        let Some(object) = objects.get(value.data as usize) else { return false };
+        let Some(mut class) = slot_class(f.heap(), value.data) else { return false };
         // Tag 0x3B with data 0 is the built-in `/client` type path. It carries no
         // class id, unlike 0x08..=0x0B/0x20/0x3F type paths.
         if expected.tag == 0x3b && expected.data == 0 {
-            return self.class_is_client(object.class_id);
+            return self.class_is_client(class);
         }
-        let mut class = object.class_id;
         for _ in 0..64 {
             if class == expected.data {
                 return true;
@@ -5537,7 +5513,7 @@ impl<'a> Vm<'a> {
         if target.tag != 0x29 {
             return None;
         }
-        let class = self.objects.borrow().get(target.data as usize)?.class_id;
+        let class = self.heap().class_of(target.data)?;
         let path = self.class_paths.get(class as usize)?.as_str();
         let kind = match class_type_tag(path) {
             0x08 => 3, // mob
@@ -5547,6 +5523,24 @@ impl<'a> Vm<'a> {
             _ => return None,
         };
         Some((target.data, kind))
+    }
+
+    /// The positional storage used by these opcodes excludes virtual contents and alist keys.
+    /// An alist can still have positional entries written through the native list API.
+    fn positional_items(&self, list: Val, frame: Option<&Frame>) -> Vec<Val> {
+        if list.tag != 0x28 {
+            return Vec::new();
+        }
+        let mut lists = self.lists();
+        if lists.is_alist(list.data) {
+            return match frame {
+                Some(f) => f.list_items(list.data),
+                None => self.standalone_frame(Val::null(), 0).list_items(list.data),
+            };
+        }
+        // The original vector read did not record a region-profiler access.
+        lists.region_profile = None;
+        lists.items(list.data)
     }
 
     /// Resolve a DM output target to VM object ids of `/client` instances.
@@ -5565,27 +5559,18 @@ impl<'a> Vm<'a> {
             match v.tag {
                 0x0e => broadcast = true, // world
                 0x28 => {
-                    let items = self.dmlists.borrow().get(v.data as usize).cloned().unwrap_or_default();
-                    todo.extend(items);
+                    todo.extend(self.positional_items(v, None));
                 }
                 0x29 => {
-                    let class = self.objects.borrow().get(v.data as usize).map(|s| s.class_id);
-                    let Some(class) = class else { continue };
+                    let Some(class) = self.heap().class_of(v.data) else { continue };
                     if self.class_is_client(class) {
                         out.push(v.data);
                         continue;
                     }
                     if self.class_tags_rc.get(class as usize) == Some(&0x08) {
-                        let bound = self.objects.borrow().get(v.data as usize)
-                            .and_then(|slot| object_field_from(
-                                slot,
-                                self.client_field,
-                                &self.class_defaults,
-                                self.class_tags_rc.as_slice(),
-                            ))
-                            .filter(|c| c.tag == 0x29);
+                        let bound = self.heap().get(v.data, self.client_field).filter(|c| c.tag == 0x29);
                         if let Some(c) = bound {
-                            let client_class = self.objects.borrow().get(c.data as usize).map(|s| s.class_id);
+                            let client_class = self.heap().class_of(c.data);
                             if client_class.is_some_and(|class| self.class_is_client(class)) {
                                 out.push(c.data);
                             }
@@ -5671,7 +5656,7 @@ impl<'a> Vm<'a> {
             0x06 => (0x06, v.data),
             0x2a => (0x01, v.data),
             0x29 => {
-                let class = self.objects.borrow().get(v.data as usize).map(|slot| slot.class_id);
+                let class = self.heap().class_of(v.data);
                 let path = class.and_then(|c| self.class_paths.get(c as usize)).map_or("", String::as_str);
                 match class_type_tag(path) {
                     0x08 => (0x02, v.data), // mob
@@ -5780,7 +5765,7 @@ impl<'a> Vm<'a> {
         let size_var = |name: &str, tile: i32| {
             let value = var(name, tile);
             let id = self.alloc_string(name.to_owned());
-            let explicit = f.objects.borrow().get(atom.data as usize).is_some_and(|slot| slot.fields.get(&id).is_some());
+            let explicit = f.heap().own(atom.data, id).is_some();
             if value == PIXELS_PER_TILE && !explicit { tile } else { value }
         };
         let left = x0 + var("step_x", 0) + var("bound_x", 0);
@@ -6094,7 +6079,7 @@ impl<'a> Vm<'a> {
     /// /image values in dd.exe). None for any other Type.
     pub(crate) fn istype_instance_or_appearance(&self, f: &Frame, v: Val, ty: Val) -> Option<bool> {
         let class = match ty.tag {
-            0x29 => f.objects.borrow().get(ty.data as usize).map(|o| o.class_id),
+            0x29 => slot_class(f.heap(), ty.data),
             super::appearance::APPEARANCE => self.world.dir_set.image_class(),
             _ => return None,
         };
@@ -6138,12 +6123,12 @@ impl<'a> Vm<'a> {
         if !matches!(kind.tag, 0x08..=0x0b | 0x20) {
             return Val::null();
         }
-        let objects = f.objects.borrow();
+        let heap = f.heap();
         let matches_type = |value: &Val| {
             if value.tag != 0x29 {
                 return false;
             }
-            let mut class = objects.get(value.data as usize).map_or(DELETED_CLASS, |o| o.class_id);
+            let mut class = heap.class_of(value.data).unwrap_or(DELETED_CLASS);
             for _ in 0..64 {
                 if class == kind.data {
                     return true;
@@ -6154,16 +6139,14 @@ impl<'a> Vm<'a> {
             false
         };
         let found = match container {
-            WORLD => objects.iter().enumerate()
-                .filter(|(_, obj)| matches!(f.class_tags.get(obj.class_id as usize), Some(0x08..=0x0b)))
-                .map(|(id, _)| Val::object(id as u32)).find(matches_type),
+            WORLD => (0..heap.arena_len())
+                .filter(|&id| matches!(heap.kind_of(id), 0x08..=0x0b))
+                .map(Val::object).find(matches_type),
             Val { tag: 0x28, data } => f.list_items(data).into_iter().find(matches_type),
             Val { tag: 0x29, data } => {
                 let contents = f.contents.borrow();
                 let direct = contents.get(data).iter().copied();
-                let is_area = objects.get(data as usize).is_some_and(|object| {
-                    f.class_tags.get(object.class_id as usize) == Some(&0x0b)
-                });
+                let is_area = heap.kind_of(data) == 0x0b;
                 if is_area {
                     direct.flat_map(|id| std::iter::once(id).chain(contents.get(id).iter().copied()))
                         .map(Val::object).find(matches_type)
@@ -6562,9 +6545,8 @@ impl<'a> Vm<'a> {
         let saved = field.is_some_and(|id| {
             let receiver = f.cache.get();
             if receiver.tag != 0x29 { return false; }
-            let objects = f.objects.borrow();
-            let Some(object) = objects.get(receiver.data as usize) else { return false };
-            let class = object.class_id as usize;
+            let Some(class) = slot_class(f.heap(), receiver.data) else { return false };
+            let class = class as usize;
             if f.class_var_order.get(class).is_some_and(|vars| vars.contains(&id)) {
                 return self.class_saved_vars.get(class).is_some_and(|vars| vars.contains(&id));
             }
@@ -6643,17 +6625,16 @@ impl<'a> Vm<'a> {
             && f.cache.get().tag == 0x29
         {
             let receiver = f.cache.get();
-            let objects = f.objects.borrow();
-            if let Some(slot) = objects.get(receiver.data as usize)
-                && slot.class_id != DELETED_CLASS
-                && f.class_tags.get(slot.class_id as usize) == Some(&0x20)
-                && !self.class_is_client(slot.class_id)
-                && !self.is_image_family(slot.class_id)
+            let heap = f.heap();
+            if let Some(class) = heap.class_of(receiver.data)
+                && f.class_tags.get(class as usize) == Some(&0x20)
+                && !self.class_is_client(class)
+                && !self.is_image_family(class)
                 && !self.is_filter(receiver)
                 && !self.is_savefile(receiver)
-                && self.is_plain_field(slot.class_id, id)
+                && self.is_plain_field(class, id)
             {
-                let out = object_field(f, slot, id).unwrap_or(Val::null());
+                let out = heap.get(receiver.data, id).unwrap_or(Val::null());
                 return Ok(if out.tag == 0x28 && f.lists().is_dead(out.data) { Val::null() } else { out });
             }
         }
@@ -6769,7 +6750,7 @@ impl<'a> Vm<'a> {
             }
             if id == f.vars_id && cache.tag == 0x29 {
                 let path = self.builtin_types.borrow().get(&cache.data).map(|t| t.path.clone()).or_else(|| {
-                    let class = f.objects.borrow().get(cache.data as usize)?.class_id;
+                    let class = f.heap().class_of(cache.data)?;
                     self.class_paths.get(class as usize).cloned()
                 });
                 if let Some((names, class_vars)) = path.and_then(|p| self.builtin_vars_order(&p)) {
@@ -6842,15 +6823,21 @@ impl<'a> Vm<'a> {
         if out.tag == 0 && let Var::Field(id) = *var {
             let receiver = f.cache.get();
             if receiver.tag == 0x29 && !self.builtin_types.borrow().contains_key(&receiver.data) {
-                let objects = f.objects.borrow();
-                if let Some(object) = objects.get(receiver.data as usize)
-                    && object.fields.get(&id).is_none()
-                    && !vars_known(f, object.class_id as usize, id)
-                    && !(self.is_image_family(object.class_id)
-                        && self.is_image_visual_var(id))
+                let heap = f.heap();
+                if let Some(class) = slot_class(heap, receiver.data)
+                    && heap.own(receiver.data, id).is_none()
+                    && !vars_known(f, class as usize, id)
+                    && !(self.is_image_family(class) && self.is_image_visual_var(id))
                 {
-                    let path = self.class_paths.get(object.class_id as usize).map_or("", String::as_str);
-                    return Err(format!("undefined variable {path}/var/{}", self.string_of(id)));
+                    let name = self.string_of(id);
+                    // Verb construction uses the first compiled spelling of "verbs".
+                    let detached = class == DELETED_CLASS
+                        && (name != "verbs" || self.string_ids("verbs").first() == Some(&id))
+                        && self.field_by_name(receiver, &name).is_some();
+                    if !detached {
+                        let path = self.class_paths.get(class as usize).map_or("", String::as_str);
+                        return Err(format!("undefined variable {path}/var/{name}"));
+                    }
                 }
             }
         }
@@ -6889,7 +6876,7 @@ impl<'a> Vm<'a> {
     /// (tests/probes_diff/generator T1, T26, particlesdefaults T3); /savefile and
     /// /datum itself report null, and other root classes are left alone.
     fn root_parented_datum(&self, f: &Frame, object: u32) -> Option<Val> {
-        let class = f.objects.borrow().get(object as usize)?.class_id as usize;
+        let class = f.heap().class_of(object)? as usize;
         let path = self.class_paths.get(class)?;
         if !ROOT_PARENTED_DATUMS.contains(&path.as_str()) {
             return None;
@@ -6909,7 +6896,7 @@ impl<'a> Vm<'a> {
     fn initial_builtin_quirk(&self, f: &Frame, id: u32) -> Option<Val> {
         let subject = f.cache.get();
         let class = if subject.tag == 0x29 {
-            f.objects.borrow().get(subject.data as usize).map(|o| o.class_id)?
+            f.heap().class_of(subject.data)?
         } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B) {
             subject.data
         } else {
@@ -6936,7 +6923,7 @@ impl<'a> Vm<'a> {
     fn initial_type_var(&self, f: &Frame, parent: bool) -> Val {
         let subject = f.cache.get();
         let class = if subject.tag == 0x29 {
-            f.objects.borrow().get(subject.data as usize).map(|o| o.class_id as usize)
+            slot_class(f.heap(), subject.data).map(|class| class as usize)
         } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
             Some(subject.data as usize)
         } else {
@@ -6987,7 +6974,7 @@ fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
         return Ok(());
     }
     if f.vars_proxies.borrow().contains_key(&lst.data)
-        || f.alist_ids.borrow().contains(&lst.data)
+        || f.lists().is_alist(lst.data)
         || f.area_contents_index(lst.data, idx).is_some()
     {
         return Ok(());

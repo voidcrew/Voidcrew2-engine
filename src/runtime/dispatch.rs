@@ -4,6 +4,11 @@ use super::state::*;
 use std::cell::Cell;
 use std::collections::HashMap;
 
+/// Some opcode paths distinguish an allocated tombstone from an out-of-range id.
+pub(super) fn slot_class(heap: heap::Heap<'_>, id: u32) -> Option<u32> {
+    heap.class_of(id).or_else(|| (id < heap.arena_len()).then_some(DELETED_CLASS))
+}
+
 fn index_class_methods(procs: &HashMap<String, usize>) -> HashMap<&str, HashMap<&str, usize>> {
     let mut index: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
     for (path, &proc) in procs {
@@ -94,7 +99,7 @@ impl<'a> Vm<'a> {
     /// the type itself for a type value.
     pub(crate) fn dispatch_classes(&self, v: Val) -> Option<usize> {
         if v.tag == 0x29 {
-            self.objects.borrow().get(v.data as usize).map(|o| o.class_id as usize)
+            slot_class(self.heap(), v.data).map(|class| class as usize)
         } else if matches!(v.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
             Some(v.data as usize)
         } else {
@@ -242,8 +247,8 @@ impl<'a> Vm<'a> {
                 if pp.ends_with("/proc/init_subsystem") {
                     let a0 = f.argument(0);
                     let cls = if a0.tag == 0x29 {
-                        self.objects.borrow().get(a0.data as usize)
-                            .and_then(|o| self.class_paths.get(o.class_id as usize).cloned())
+                        self.heap().class_of(a0.data)
+                            .and_then(|class| self.class_paths.get(class as usize).cloned())
                             .unwrap_or_default()
                     } else { format!("argtag0x{:x}", a0.tag) };
                     eprintln!("[initsub] ss={} now={}", cls, self.now.get());
@@ -252,8 +257,8 @@ impl<'a> Vm<'a> {
             if let Var::DynamicProc(nid) | Var::Field(nid) = &var {
                 let nm = self.string_of(*nid);
                 if nm == "Initialize" && f.cache.get().tag == 0x29 {
-                    let cls = self.objects.borrow().get(f.cache.get().data as usize)
-                        .and_then(|o| self.class_paths.get(o.class_id as usize).cloned())
+                    let cls = self.heap().class_of(f.cache.get().data)
+                        .and_then(|class| self.class_paths.get(class as usize).cloned())
                         .unwrap_or_default();
                     if cls.contains("/subsystem/") {
                         eprintln!("[ssinit] {} now={}", cls, self.now.get());
