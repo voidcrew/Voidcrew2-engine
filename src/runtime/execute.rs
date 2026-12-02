@@ -95,6 +95,26 @@ fn verb_list(heap: heap::Heap<'_>, object: u32, field: u32, create: impl FnOnce(
 
 #[cfg(test)]
 #[test]
+fn immediate_member_operands_preserve_nested_receiver_and_null_error() {
+    use crate::bytecode::{AM_NULL, AM_SET_CACHE, AM_SRC};
+    super::state::multi_vm_tests::with_test_vm(|vm| {
+        let name = vm.alloc_string("name".into());
+        let child = Val::object(vm.heap().alloc(4, &[(name, Val::num(27.0))]));
+        let parent = Val::object(vm.heap().alloc(4, &[(name, child)]));
+        let f = vm.standalone_frame(parent, 0);
+        let mut pc = 0;
+        let words = [AM_SET_CACHE, AM_SET_CACHE, AM_SRC, name, name];
+        assert_eq!(vm.read_operand(&f, &words, &mut pc), Ok(Val::num(27.0)));
+        assert_eq!((pc, f.cache.get()), (words.len(), child));
+        pc = 0;
+        assert_eq!(vm.read_operand(&f, &[AM_SET_CACHE, AM_NULL, name], &mut pc),
+            Err("Cannot read null.name".to_owned()));
+        assert_eq!((pc, f.cache.get()), (3, Val::null()));
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn verb_installation_reuses_only_the_first_interned_verbs_id() {
     heap::with_test_heap(|heap, counts| {
         let receiver = heap.alloc(0, &[]);
@@ -1487,10 +1507,7 @@ impl<'a> Vm<'a> {
                 }
                 0x13f => {
                     let value = match last_aug_operand {
-                        Some(mut operand) => {
-                            let var = decode_var(words, &mut operand);
-                            self.read_var(f, &var)?
-                        }
+                        Some(mut operand) => self.read_operand(f, words, &mut operand)?,
                         None => Val::null(),
                     };
                     stack.push(value);
@@ -1952,8 +1969,7 @@ impl<'a> Vm<'a> {
                     stack.push(r);
                 }
                 0x33 => {
-                    let var = decode_var(words, &mut pc);
-                    let v = self.read_var(f, &var)?;
+                    let v = self.read_operand(f, words, &mut pc)?;
                     stack.push(v);
                 }
                 0x34 | 0x35 => {
@@ -6630,6 +6646,27 @@ impl<'a> Vm<'a> {
         self.plain_class_fields().get(class_id as usize).is_some_and(|ids| ids.contains(&field))
     }
 
+    fn read_operand(&self, f: &Frame, words: &[u32], pc: &mut usize) -> Result<Val, String> {
+        // The usual receiver.member read consumes both operands immediately.
+        // The region profiler also records the composite SetCache operand.
+        if words.get(*pc) == Some(&crate::bytecode::AM_SET_CACHE) && self.world.region_profile.is_none() {
+            *pc += 1;
+            let base = decode_var(words, pc);
+            let member = decode_var(words, pc);
+            return self.read_member(f, &base, &member);
+        }
+        self.read_var(f, &decode_var(words, pc))
+    }
+
+    fn read_member(&self, f: &Frame, base: &Var, member: &Var) -> Result<Val, String> {
+        let receiver = self.read_var(f, base)?;
+        f.set_cache(receiver);
+        if receiver.tag == 0 && let Var::Field(id) = *member {
+            return Err(format!("Cannot read null.{}", self.string_of(id)));
+        }
+        self.read_var(f, member)
+    }
+
     pub(crate) fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
         if matches!(var, Var::Field(_) | Var::CacheIndex) { self.check_gc_read(f, f.cache.get()); }
         let value = self.read_var_inner(f, var)?;
@@ -6715,14 +6752,7 @@ impl<'a> Vm<'a> {
             return Err("filter argument vars not found".into());
         }
         if let Var::SetCache(base, member) = var {
-            let receiver = self.read_var(f, base)?;
-            f.set_cache(receiver);
-            if receiver.tag == 0 && let Var::Field(id) = **member {
-                // dd.exe: every member read on null is a runtime error, `.len` too
-                // (tests/probes_diff/typepathbuiltin T9).
-                return Err(format!("Cannot read null.{}", self.string_of(id)));
-            }
-            return self.read_var(f, member);
+            return self.read_member(f, base, member);
         }
         if matches!(var, Var::CacheIndex) {
             self.check_list_index(f)?;
