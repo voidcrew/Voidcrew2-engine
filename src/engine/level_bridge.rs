@@ -70,7 +70,7 @@ fn hash(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
 fn contents(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let r = rect(cx, a)?;
     let occupied = tiles(cx)?.occupied_tiles_in(r);
-    let contents = cx.vm.contents.borrow();
+    let contents = cx.vm.world.contents.borrow();
     let mut members = Vec::new();
     for tile in occupied {
         members.extend_from_slice(contents.get(tile));
@@ -207,9 +207,9 @@ const REVIEWED: &[&str] = &[
 
 fn global(vm: &Vm, name: &str) -> Option<Val> {
     vm.string_ids(name).iter().find_map(|id| {
-        let entries = &vm.global_vars.entries;
+        let entries = &vm.world.global_vars.entries;
         let i = entries.binary_search_by_key(id, |e| e.0).ok()?;
-        vm.globals.borrow().get(entries[i].1).copied()
+        vm.world.globals.borrow().get(entries[i].1).copied()
     })
 }
 pub(crate) fn table(vm: &Vm, owner: &str, name: &str, key: Val) -> Option<Val> {
@@ -241,7 +241,7 @@ pub(super) fn stacked(vm: &Vm, z: u16) -> bool {
 pub(crate) fn class_field(vm: &Vm, class: u32, name: &str) -> Option<Val> {
     vm.string_ids(name)
         .into_iter()
-        .find_map(|f| class_default_value(&vm.class_defaults, &vm.class_tags_rc, class, f))
+        .find_map(|f| class_default_value(&vm.world.class_defaults, &vm.world.class_tags, class, f))
 }
 
 // The exporter supplies the weighted roll. At definition time verify its result
@@ -438,7 +438,7 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         .or_else(|| {
             vm.string_ids("initial_gas_mix")
                 .into_iter()
-                .find_map(|f| class_default_value(&vm.class_defaults, &vm.class_tags_rc, class, f))
+                .find_map(|f| class_default_value(&vm.world.class_defaults, &vm.world.class_tags, class, f))
         })
         .ok_or("image has no gas string")?;
     let air = *row.get("air").ok_or("image has no shared air")?;
@@ -446,7 +446,7 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         return Err("shared turf air and the separate atmosphere above must be registered for the gas string".into());
     }
     match row.get("baseturfs").copied() {
-        Some(v) if v.tag == 0x0a && vm.class_tags_rc.get(v.data as usize) == Some(&0x0a) => (),
+        Some(v) if v.tag == 0x0a && vm.world.class_tags.get(v.data as usize) == Some(&0x0a) => (),
         Some(v) if v.tag == 0x28 => {
             let list = vm.lists().items(v.data);
             let names = list
@@ -483,7 +483,7 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
             .iter()
             .copied()
             .find(|&f| {
-                class_default_value(&vm.class_defaults, &vm.class_tags_rc, class, f).is_some()
+                class_default_value(&vm.world.class_defaults, &vm.world.class_tags, class, f).is_some()
             })
             .unwrap_or(ids[0]);
         fields.push((field, v));

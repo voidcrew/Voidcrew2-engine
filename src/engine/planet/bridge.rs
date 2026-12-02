@@ -78,7 +78,7 @@ pub(super) fn uint(value: Val, name: &str, min: u32, max: u32) -> Result<u32, St
 }
 
 pub(super) fn class(cx: &BridgeCx, value: Val, tag: u8, name: &str) -> Result<TypeId, String> {
-    if value.tag == tag && cx.frame.class_tags.get(value.data as usize) == Some(&tag) {
+    if value.tag == tag && cx.frame.world.class_tags.get(value.data as usize) == Some(&tag) {
         Ok(value.data)
     } else {
         Err(format!("expected {name} type path"))

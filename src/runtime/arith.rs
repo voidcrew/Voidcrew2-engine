@@ -168,7 +168,7 @@ impl<'a> Vm<'a> {
             {
                 return true;
             }
-            match self.class_parents.get(class) {
+            match self.world.class_parents.get(class) {
                 Some(&parent) if parent != 0xFFFF => class = parent as usize,
                 _ => return false,
             }

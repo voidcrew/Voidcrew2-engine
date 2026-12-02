@@ -80,7 +80,7 @@ impl Vm<'_> {
                 if list.tag != 0x28 || key.tag != 0x06 {
                     return Ok(false);
                 }
-                match f.vars_proxies.borrow().get(&list.data).copied() {
+                match f.world.vars_proxies.borrow().get(&list.data).copied() {
                     Some(VarProxy::World) => (WORLD, key.data),
                     Some(VarProxy::Obj(object)) => (Val::object(object), key.data),
                     Some(VarProxy::Global) => return self.global_var_write(f, key.data, value),
@@ -113,18 +113,18 @@ impl Vm<'_> {
     pub(crate) fn global_var_read(&self, f: &Frame, key: Val) -> Result<Val, String> {
         match key.tag {
             0x06 => {
-                let i = f.global_vars.entries.binary_search_by_key(&key.data, |&(name, _, _)| name)
+                let i = f.world.global_vars.entries.binary_search_by_key(&key.data, |&(name, _, _)| name)
                     .map_err(|_| format!("Global var {} does not exist.", self.string_of(key.data)))?;
-                let value = f.globals.borrow()[f.global_vars.entries[i].1];
+                let value = f.world.globals.borrow()[f.world.global_vars.entries[i].1];
                 if let Some(p) = &f.world.region_profile { p.proxy(f, VarProxy::Global, key.data, value, false); }
                 Ok(if value.tag == 0x52 { make_global_vars(f) } else { value })
             }
             0x2a => {
                 let i = key.as_f32();
-                if !(i >= 1.0) || i as usize > f.global_vars.entries.len() {
+                if !(i >= 1.0) || i as usize > f.world.global_vars.entries.len() {
                     return Err("list index out of bounds".into());
                 }
-                Ok(Val { tag: 0x06, data: f.global_vars.entries[i as usize - 1].0 })
+                Ok(Val { tag: 0x06, data: f.world.global_vars.entries[i as usize - 1].0 })
             }
             _ => Err("bad index".into()),
         }
@@ -140,12 +140,12 @@ impl Vm<'_> {
 
     fn global_var_write(&self, f: &Frame, id: u32, value: Val) -> Result<bool, String> {
         let name = self.string_of(id);
-        let i = f.global_vars.entries.binary_search_by_key(&id, |&(name, _, _)| name)
+        let i = f.world.global_vars.entries.binary_search_by_key(&id, |&(name, _, _)| name)
             .map_err(|_| format!("Global var {name} does not exist."))?;
-        let (_, slot, flags) = f.global_vars.entries[i];
+        let (_, slot, flags) = f.world.global_vars.entries[i];
         if flags & 2 != 0 { return Err(format!("Cannot modify {name}.")); }
         if let Some(p) = &f.world.region_profile { p.var(f, &Var::Global(slot), value, true); }
-        let mut globals = f.globals.borrow_mut();
+        let mut globals = f.world.globals.borrow_mut();
         super::refcount::counted::track_replace(&f.world.ref_counts, Some(globals[slot]), Some(value));
         super::refcount::RefCounts::guard_dirty_global(&f.world.ref_counts, slot);
         globals[slot] = value;
@@ -158,14 +158,14 @@ impl Vm<'_> {
             APPEARANCE => {
                 return Err(format!("Static appearances are not modifiable. (Attempted to assign appearance.{name}.)"));
             }
-            0x28 if owner != WORLD_CONTENTS && id == f.len_id && f.lists().is_alist(owner.data) => {
+            0x28 if owner != WORLD_CONTENTS && id == f.world.len_id && f.lists().is_alist(owner.data) => {
                 if value.as_f32() != 0.0 {
                     return Err("length of strict associative list can only be set to 0".into());
                 }
                 f.lists().clear(owner.data);
                 return Ok(true);
             }
-            VEC_TAG if id == f.len_id => {
+            VEC_TAG if id == f.world.len_id => {
                 let n = value.as_f32();
                 if value.tag != 0x2A || (n != 2.0 && n != 3.0) {
                     return Err("bad vector size".into());
@@ -235,7 +235,7 @@ impl Vm<'_> {
         if wanted.iter().any(|v| v.tag != 0x29 || !matches!(object_tag(f, v.data), 0x08 | 0x09)) {
             return Err("cannot append to list".into());
         }
-        let current: Vec<u32> = f.contents.borrow().get(owner).to_vec();
+        let current: Vec<u32> = f.world.contents.borrow().get(owner).to_vec();
         for id in current {
             if !wanted.contains(&Val::object(id)) {
                 set_loc(f, id, Val::null());

@@ -44,7 +44,7 @@ fn targets(cx: &BridgeCx, out: &Output, args: &[Val]) -> Result<Vec<Tile>, Strin
     let areas = [area(cx, surface, "surface")?, area(cx, cave, "cave")?];
     let name = api::arg_text(cx, &[field], 0).map_err(|_| "biome_var must be a field name")?;
     let aliases = cx.vm.string_ids(&name);
-    let builtins = cx.frame.builtin_var_ids.get(&0x0a);
+    let builtins = cx.frame.world.builtin_var_ids.get(&0x0a);
     if aliases.is_empty()
         || builtins.is_some_and(|fields| aliases.iter().any(|id| fields.contains(id)))
     {
@@ -54,7 +54,7 @@ fn targets(cx: &BridgeCx, out: &Output, args: &[Val]) -> Result<Vec<Tile>, Strin
     }
     let mut fields = HashMap::new();
     for &t in out.counts.keys() {
-        let declared = &cx.frame.class_var_order[t as usize];
+        let declared = &cx.frame.world.class_var_order[t as usize];
         let id = aliases
             .iter()
             .find(|id| declared.contains(id))
@@ -139,7 +139,7 @@ pub(super) fn apply(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             data: tile.class,
                         },
                     ),
-                    (f.loc_id_spatial, tile.area),
+                    (f.world.loc_id_spatial, tile.area),
                 ],
             );
             f.world.dir_set.init_image_family(tile.id, tile.class);

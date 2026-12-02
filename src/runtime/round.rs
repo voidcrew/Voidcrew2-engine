@@ -4,7 +4,7 @@ impl Vm<'_> {
     /// Exercise the game's own lobby-to-playing transition without a client.
     pub(crate) fn headless_round(&self, timeout: u64, simulate: u64) -> Result<(), String> {
         let global = |name: &str| {
-            let values = self.globals.borrow();
+            let values = self.world.globals.borrow();
             self.var_names
                 .iter()
                 .enumerate()

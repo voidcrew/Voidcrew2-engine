@@ -508,7 +508,7 @@ impl CurrentFrame {
     pub(crate) fn enter(f: &Frame) -> Self {
         let exec = ExecCtx::current();
         let previous = exec.current_frame.replace(f as *const Frame as usize);
-        let first_list = f.dmlists.try_borrow().map_or(u32::MAX, |s| s.len() as u32);
+        let first_list = f.world.dmlists.try_borrow().map_or(u32::MAX, |s| s.len() as u32);
         let first_object = f.heap().allocation_bound().unwrap_or(u32::MAX);
         let previous_first_list = exec.first_frame_list.replace(first_list);
         let previous_first_object = exec.first_frame_object.replace(first_object);
@@ -580,13 +580,13 @@ impl Vm<'_> {
         {
             let mut counts = self.world.ref_counts.borrow_mut();
             counts.exec = std::rc::Rc::downgrade(&self.exec);
-            counts.alists = std::rc::Rc::downgrade(&self.alist_ids);
+            counts.alists = std::rc::Rc::downgrade(&self.world.alist_ids);
         }
         self.exec.set_world(&self.world);
         let heap = self.heap();
         heap.claim_boot_fields();
         let add = |v| counted::track_add(&self.world.ref_counts, v);
-        for &value in self.globals.borrow().iter() { add(value); }
+        for &value in self.world.globals.borrow().iter() { add(value); }
         // DMB defaults (and `var/static` writes resolved through them) are live
         // references. Reads fall back to them instead of copying into each
         // instance, so they must be counted once here.
@@ -594,17 +594,17 @@ impl Vm<'_> {
         self.appearances.borrow().for_each_value(add);
         for id in 0..heap.arena_len() {
             let Some(class) = heap.class_of(id) else { continue };
-            match self.class_tags_rc.get(class as usize) {
+            match self.world.class_tags.get(class as usize) {
                 Some(0x0b) => add(Val::object(id)),
                 Some(0x08) if self.mob_has_key(id) => self.world.ref_counts.borrow_mut().set_keyed_mob(id, true),
                 _ => {}
             }
         }
         self.lists().track_all();
-        self.contents.borrow().track_all(&self.world.ref_counts);
+        self.world.contents.borrow().track_all(&self.world.ref_counts);
         // Lists that predate tracker activation never got a creation zero-check.
         // Queue them once; referenced lists will be skipped by their count.
-        let list_count = self.dmlists.borrow().len();
+        let list_count = self.world.dmlists.borrow().len();
         let mut counts = self.world.ref_counts.borrow_mut();
         for id in 0..list_count as u32 {
             counts.queue(0x28, id, 0);
@@ -833,7 +833,7 @@ impl Walk<'_, '_> {
             heap.strong_fields(id, class, &mut fields);
             if counts.vars_memo(id) == Some(target) { return Some(format!("object id={id} vars view")); }
             if target.tag == 0x28 {
-                let contents = vm.contents.borrow();
+                let contents = vm.world.contents.borrow();
                 if contents.vis.contents_list(id as u32) == Some(target.data) {
                     return Some(format!("object id={id} vis_contents view"));
                 }
@@ -849,16 +849,16 @@ impl Walk<'_, '_> {
                 }
             }
         }
-        let lists = vm.dmlists.borrow();
-        let assoc = vm.assoc.borrow();
+        let lists = vm.world.dmlists.borrow();
+        let assoc = vm.world.assoc.borrow();
         for (id, seen) in self.seen_lists.iter().enumerate() {
             if !seen {
                 continue;
             }
-            if target.tag == 0x29 && vm.vars_proxies.borrow().get(&(id as u32)) == Some(&VarProxy::Obj(target.data)) {
+            if target.tag == 0x29 && vm.world.vars_proxies.borrow().get(&(id as u32)) == Some(&VarProxy::Obj(target.data)) {
                 return Some(format!("vars view list id={id} owner"));
             }
-            if let Some(items) = lists.get(id).filter(|_| !vm.contents.borrow().vis.is_locs_view(id as u32)) {
+            if let Some(items) = lists.get(id).filter(|_| !vm.world.contents.borrow().vis.is_locs_view(id as u32)) {
                 for (index, value) in items.iter().enumerate() {
                     if value.tag == target.tag && value.data == target.data {
                         return Some(format!("list id={id} item[{index}]"));
@@ -879,16 +879,16 @@ impl Walk<'_, '_> {
         drop(lists);
         drop(assoc);
         if target.tag == 0x29 {
-            let contents = vm.contents.borrow();
+            let contents = vm.world.contents.borrow();
             for (&holder, members) in contents.members_iter() {
                 if members.contains(&target.data) {
                     return Some(format!("contents of object id={holder}"));
                 }
             }
         }
-        for (slot, &value) in vm.globals.borrow().iter().enumerate() {
+        for (slot, &value) in vm.world.globals.borrow().iter().enumerate() {
             if value.tag == target.tag && value.data == target.data {
-                let name = vm.global_vars.entries.iter()
+                let name = vm.world.global_vars.entries.iter()
                     .find(|entry| entry.1 == slot)
                     .and_then(|entry| vm.strings.get(entry.0 as usize))
                     .map_or("?", String::as_str);
@@ -923,9 +923,9 @@ impl Walk<'_, '_> {
         let vm = self.vm;
         let heap = vm.heap();
         let mut fields = Vec::new();
-        let lists = vm.dmlists.borrow();
-        let assoc = vm.assoc.borrow();
-        let contents = vm.contents.borrow();
+        let lists = vm.world.dmlists.borrow();
+        let assoc = vm.world.assoc.borrow();
+        let contents = vm.world.contents.borrow();
         while let Some(v) = self.work.pop() {
             if v.tag == 0x29 {
                 let kind = heap.kind_of(v.data);
@@ -958,7 +958,7 @@ impl Walk<'_, '_> {
                 }
             } else {
                 let id = v.data as usize;
-                if let Some(VarProxy::Obj(owner)) = vm.vars_proxies.borrow().get(&v.data) {
+                if let Some(VarProxy::Obj(owner)) = vm.world.vars_proxies.borrow().get(&v.data) {
                     self.reach(Val::object(*owner));
                 }
                 // Being in a vis_locs is not a reference (DM reference, vis_locs).
@@ -984,7 +984,7 @@ impl Walk<'_, '_> {
 impl<'a> Vm<'a> {
     fn uses_tick_collector(&self) -> bool {
         if self.world.ref_counts.borrow().large.is_some() { return true; }
-        if collector_mode() == CollectorMode::Off || self.heap().arena_len() as usize + self.dmlists.borrow().len() < large_threshold() { return false; }
+        if collector_mode() == CollectorMode::Off || self.heap().arena_len() as usize + self.world.dmlists.borrow().len() < large_threshold() { return false; }
         self.world.ref_counts.borrow_mut().enter_large_world();
         true
     }
@@ -1019,12 +1019,12 @@ impl<'a> Vm<'a> {
                 let direct = |value| roots.contains(&key(value)) || batch.direct.contains(&key(value));
                 let isolated_pair = v.tag == 0x29 && counts.edges.one_incoming_edge(v)
                     && counts.vars_memo(v.data).is_some_and(|view| {
-                        view.tag == 0x28 && self.vars_proxies.borrow().get(&view.data) == Some(&VarProxy::Obj(v.data))
+                        view.tag == 0x28 && self.world.vars_proxies.borrow().get(&view.data) == Some(&VarProxy::Obj(v.data))
                             && counts.edges.one_incoming_edge(view) && !direct(view)
-                            && !counts.is_pinned(view.data) && self.contents.borrow().vis.view(view.data).is_none()
+                            && !counts.is_pinned(view.data) && self.world.contents.borrow().vis.view(view.data).is_none()
                     });
                 (counts.edges.might_hold(v) && !isolated_pair) || direct(v)
-                    || (v.tag == 0x28 && (counts.is_pinned(v.data) || self.contents.borrow().vis.view(v.data).is_some()))
+                    || (v.tag == 0x28 && (counts.is_pinned(v.data) || self.world.contents.borrow().vis.view(v.data).is_some()))
                     || (v.tag == 0x29 && (counts.keyed_mobs.contains(&v.data) || counts.soft_dels.contains(&v.data)))
             };
             if v.tag == 0x29 && matches!(self.heap().kind_of(v.data), 0x08 | 0x09) {
@@ -1125,7 +1125,7 @@ impl<'a> Vm<'a> {
         }
         let ids = self.world.tag_ids.get().map_or(&[][..], Vec::as_slice);
         let value = if ids.is_empty() {
-            let Ok(intern) = self.intern.try_borrow() else { return true };
+            let Ok(intern) = self.world.intern.try_borrow() else { return true };
             intern.get("tag").and_then(|field| self.heap().get(id, *field))
         } else {
             ids.iter().find_map(|&field| self.heap().get(id, field))
@@ -1138,10 +1138,10 @@ impl<'a> Vm<'a> {
     /// escapes the inventory. A busy inventory makes the whole pass ineligible.
     fn transient_roots(&self) -> Result<HashSet<u64>, &'static str> {
         if collector_mode() == CollectorMode::Guard &&
-            (self.globals.try_borrow().is_err() || self.heap().allocation_bound().is_none()
-                || self.contents.try_borrow().is_err() || self.dmlists.try_borrow().is_err()
-                || self.assoc.try_borrow().is_err() || self.appearances.try_borrow().is_err()
-                || self.vars_proxies.try_borrow().is_err() || self.vm_clients.try_borrow().is_err()) {
+            (self.world.globals.try_borrow().is_err() || self.heap().allocation_bound().is_none()
+                || self.world.contents.try_borrow().is_err() || self.world.dmlists.try_borrow().is_err()
+                || self.world.assoc.try_borrow().is_err() || self.appearances.try_borrow().is_err()
+                || self.world.vars_proxies.try_borrow().is_err() || self.vm_clients.try_borrow().is_err()) {
             return Err("physical reference inventory");
         }
         if !self.exec.ctx.try_borrow().map_err(|_| "native contexts")?.is_empty() { return Err("active native call"); }
@@ -1180,7 +1180,7 @@ impl<'a> Vm<'a> {
             }
             if let Some(p) = &task.prompt { for &v in &p.choices { visit(v); } }
         }
-        if let Some(id) = self.global_vars.list.get() { visit(Val { tag: 0x28, data: id }); }
+        if let Some(id) = self.world.global_vars.list.get() { visit(Val { tag: 0x28, data: id }); }
         Ok(roots)
     }
 
@@ -1193,11 +1193,11 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn ordinary_list(&self, id: u32) -> bool {
         self.lists().is_live(id) && !self.world.ref_counts.borrow().is_pinned(id)
-            && self.contents.borrow().vis.view(id).is_none() && !self.vars_proxies.borrow().contains_key(&id)
+            && self.world.contents.borrow().vis.view(id).is_none() && !self.world.vars_proxies.borrow().contains_key(&id)
     }
 
     pub(super) fn list_has_mutation_protocol(&self, id: u32) -> bool {
-        self.contents.borrow().vis.view(id).is_some() || self.overlay_list_owner(id).is_some()
+        self.world.contents.borrow().vis.view(id).is_some() || self.overlay_list_owner(id).is_some()
             || self.client_image_list_owner(id).is_some() || self.client_screen_owner(id).is_some()
             || self.verb_list_owners.borrow().contains_key(&id)
             || self.known_filter_list_owner(Val { tag: 0x28, data: id }).is_some()
@@ -1222,7 +1222,7 @@ impl<'a> Vm<'a> {
     // delete_movable recursively destroys contents. Only empty nullspace leaves
     // qualify; keys and connected clients have their own native lifetimes.
     fn nullspace_leaf(&self, id: u32) -> bool {
-        let contents = self.contents.borrow();
+        let contents = self.world.contents.borrow();
         self.heap().loc_of(id).is_none() && contents.get(id).is_empty()
             // Objects can declare ordinary fields named key or ckey.
             && !(self.heap().kind_of(id) == 0x08 && self.mob_has_key(id))
@@ -1287,7 +1287,7 @@ impl<'a> Vm<'a> {
         if !counts.proxy_owners.contains(&id) { return false; }
         if counts.ambiguous_proxy_owners.contains(&id) { return true; }
         let Some(view) = counts.vars_memo(id) else { return true };
-        self.vars_proxies.borrow().get(&view.data) != Some(&VarProxy::Obj(id))
+        self.world.vars_proxies.borrow().get(&view.data) != Some(&VarProxy::Obj(id))
             || counts.list(view.data) != 1 || counts.is_pinned(view.data) || roots.contains(&key(view))
     }
 
@@ -1303,7 +1303,7 @@ impl<'a> Vm<'a> {
             counts.list(view.data).saturating_sub(u32::from(memo == Some(view))) + direct + outer
         };
         let owner = VarProxy::Obj(id);
-        let views = self.vars_proxies.borrow();
+        let views = self.world.vars_proxies.borrow();
         if counts.ambiguous_proxy_owners.contains(&id) {
             return views.iter().filter(|(_, proxy)| **proxy == owner)
                 .map(|(&index, _)| view_count(Val { tag: 0x28, data: index })).sum();
@@ -1399,11 +1399,11 @@ impl<'a> Vm<'a> {
         }
         // A nested builtin can retain a guard across DM re-entry. Check that
         // each store this path will edit is writable before scanning it.
-        if self.heap().allocation_bound().is_none() || self.globals.try_borrow().is_err() || self.appearances.try_borrow().is_err()
+        if self.heap().allocation_bound().is_none() || self.world.globals.try_borrow().is_err() || self.appearances.try_borrow().is_err()
             || !self.lists().can_mutate_storage()
-            || self.contents.try_borrow().is_err() || self.vars_proxies.try_borrow().is_err()
+            || self.world.contents.try_borrow().is_err() || self.world.vars_proxies.try_borrow().is_err()
         { return; }
-        let end = self.dmlists.borrow().len() as u32;
+        let end = self.world.dmlists.borrow().len() as u32;
         let first = self.exec.first_frame_list.get().max(end.saturating_sub(256));
         if first > self.exec.first_frame_list.get() { self.gc_limit("recent list window"); }
         if first >= end { return; }
@@ -1416,7 +1416,7 @@ impl<'a> Vm<'a> {
                 return;
             }
             let pending = counts.large.as_ref().unwrap();
-            let lists = self.dmlists.borrow();
+            let lists = self.world.dmlists.borrow();
             for id in (first..end).rev() {
                 if pending.contains_list(id) && counts.list(id) == 0
                     && lists.get(id as usize).is_some_and(|items| items.contains(&target))
@@ -1504,14 +1504,14 @@ impl<'a> Vm<'a> {
             }
             let id = v.data;
             if v.tag == 0x28 {
-                if self.ordinary_list(id) || self.contents.borrow().vis.expired.contains(&id)
+                if self.ordinary_list(id) || self.world.contents.borrow().vis.expired.contains(&id)
                     || self.detach_unheld_overlay(id)
                 {
                     self.guard_release(&mut guard, &roots, v);
-                    self.contents.borrow_mut().vis.expired.remove(&id);
+                    self.world.contents.borrow_mut().vis.expired.remove(&id);
                     self.lists().kill(id);
                 } else {
-                    let proxy = self.vars_proxies.borrow().get(&id).copied();
+                    let proxy = self.world.vars_proxies.borrow().get(&id).copied();
                     if let Some(VarProxy::Obj(owner)) = proxy
                         && (!self.heap().exists(owner) || (is_tile(owner)
                             && self.world.ref_counts.borrow().vars_memo(owner) != Some(v)))
@@ -1520,7 +1520,7 @@ impl<'a> Vm<'a> {
                         // The owner memo has been cleared. An external stored
                         // or transient alias was already ruled out above.
                         self.guard_release(&mut guard, &roots, v);
-                        self.vars_proxies.borrow_mut().remove(&id);
+                        self.world.vars_proxies.borrow_mut().remove(&id);
                         let mut counts = self.world.ref_counts.borrow_mut();
                         counts.proxy_owners.remove(&owner);
                         counts.ambiguous_proxy_owners.remove(&owner);
@@ -1589,7 +1589,7 @@ impl<'a> Vm<'a> {
     /// that has not shadowed the field, so a fresh object can still reach them
     /// long after the object that first used them went away.
     fn for_each_class_default_value(&self, mut visit: impl FnMut(Val)) {
-        for row in self.class_defaults.iter() {
+        for row in self.world.class_defaults.iter() {
             for &(_, value) in row {
                 visit(value);
             }
@@ -1597,7 +1597,7 @@ impl<'a> Vm<'a> {
     }
 
     fn mob_has_key(&self, id: u32) -> bool {
-        self.key_ids.iter().chain(self.ckey_ids.iter())
+        self.world.key_ids.iter().chain(self.world.ckey_ids.iter())
             .any(|&field| self.heap().own(id, field).is_some_and(|value| value.truthy()))
     }
 
@@ -1662,7 +1662,7 @@ impl<'a> Vm<'a> {
     /// maintained table on the normal path; the walker must seed them too or it
     /// cannot see global-only owners.
     fn for_each_audit_root_value(&self, direct_frame: &Frame, mut visit: impl FnMut(Val)) {
-        for &value in self.globals.borrow().iter() {
+        for &value in self.world.globals.borrow().iter() {
             visit(value);
         }
         self.for_each_root_value_except(Some(direct_frame), &mut visit);
@@ -1671,7 +1671,7 @@ impl<'a> Vm<'a> {
     fn tile_root_owners(&self, memos: &HashMap<u32, Val>, owners: &mut HashSet<u32>) {
         let Some(tiles) = &self.world.tiles else { return };
         tiles.field_owners(owners);
-        let contents = self.contents.borrow();
+        let contents = self.world.contents.borrow();
         owners.extend(contents.members_iter().map(|(&id, _)| id).filter(|&id| is_tile(id)));
         owners.extend(contents.vis.owners().filter(|&id| is_tile(id)));
         owners.extend(memos.keys().copied().filter(|&id| is_tile(id)));
@@ -1685,7 +1685,7 @@ impl<'a> Vm<'a> {
         let mut walk = Walk {
             vm: self,
             seen_objects: vec![false; self.heap().arena_len() as usize],
-            seen_lists: vec![false; self.dmlists.borrow().len()],
+            seen_lists: vec![false; self.world.dmlists.borrow().len()],
             work: Vec::new(),
         };
         // The map keeps its turfs and areas, and through their contents everything
@@ -1693,7 +1693,7 @@ impl<'a> Vm<'a> {
         let heap = self.heap();
         for id in 0..heap.arena_len() {
             let Some(class) = heap.class_of(id) else { continue };
-            let kind = self.class_tags_rc.get(class as usize);
+            let kind = self.world.class_tags.get(class as usize);
             if matches!(kind, Some(0x0a | 0x0b)) || (kind == Some(&0x08) && self.mob_has_key(id)) || self.has_gc_tag(id) {
                 walk.reach(Val::object(id));
             }
@@ -1707,7 +1707,7 @@ impl<'a> Vm<'a> {
         for &client in self.vm_clients.borrow().iter() {
             walk.reach(Val { tag: 0x29, data: client });
         }
-        for &value in self.globals.borrow().iter() {
+        for &value in self.world.globals.borrow().iter() {
             walk.reach(value);
         }
         self.for_each_class_default_value(|value| walk.reach(value));
@@ -1804,9 +1804,9 @@ impl<'a> Vm<'a> {
         if appearance {
             return Some("interned appearance store".into());
         }
-        for (slot, &value) in self.globals.borrow().iter().enumerate() {
+        for (slot, &value) in self.world.globals.borrow().iter().enumerate() {
             if value.tag == target.tag && value.data == target.data {
-                let name = self.global_vars.entries.iter()
+                let name = self.world.global_vars.entries.iter()
                     .find(|entry| entry.1 == slot)
                     .and_then(|entry| self.strings.get(entry.0 as usize))
                     .map_or("?", String::as_str);
@@ -1830,7 +1830,7 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        for (class, row) in self.class_defaults.iter().enumerate() {
+        for (class, row) in self.world.class_defaults.iter().enumerate() {
             for (field, value) in row {
                 if value.tag == target.tag && value.data == target.data {
                     let path = self.class_paths.get(class).map_or("?", String::as_str);
@@ -1888,8 +1888,8 @@ impl<'a> Vm<'a> {
     fn debug_holders(&self, target: Val, mut visit_object: impl FnMut(u32)) {
         let heap = self.heap();
         let mut fields = Vec::new();
-        let lists = self.dmlists.borrow();
-        let assoc = self.assoc.borrow();
+        let lists = self.world.dmlists.borrow();
+        let assoc = self.world.assoc.borrow();
         let counts = self.world.ref_counts.borrow();
         let mut owners = HashSet::new();
         self.tile_root_owners(&counts.vars_memos, &mut owners);
@@ -2163,7 +2163,7 @@ impl<'a> Vm<'a> {
             report("awaiting tick");
             return;
         }
-        if !reclamation_allowed(self.heap().arena_len() as usize + self.dmlists.borrow().len()) {
+        if !reclamation_allowed(self.heap().arena_len() as usize + self.world.dmlists.borrow().len()) {
             self.world.ref_counts.borrow_mut().zero.clear();
             if count_target {
                 (*direct, *outer, _) = self.scan_query_roots(f, stack, target, None, frame_roots, extra_roots, true);
@@ -2219,13 +2219,13 @@ impl<'a> Vm<'a> {
                 continue;
             }
             if tag == 0x28 {
-                if id == u32::MAX || (self.lists().is_dead(id) && !self.contents.borrow().vis.expired.contains(&id))
+                if id == u32::MAX || (self.lists().is_dead(id) && !self.world.contents.borrow().vis.expired.contains(&id))
                     || self.world.ref_counts.borrow().is_pinned(id) {
                     continue;
                 }
             } else {
                 let Some(class) = self.heap().class_of(id) else { continue };
-                let kind = self.class_tags_rc.get(class as usize).copied().unwrap_or(0x20);
+                let kind = self.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
                 if self.world.ref_counts.borrow().is_collapsing(id)
                     || kind == 0x0A
                     || kind == 0x0B
@@ -2376,19 +2376,19 @@ impl<'a> Vm<'a> {
                         let count = self.world.ref_counts.borrow().list(id);
                         eprintln!(
                             "[refcount-guard] saved list id={id} count={count} items={} edge={edge}",
-                            self.dmlists.borrow().get(id as usize).map_or(0, Vec::len)
+                            self.world.dmlists.borrow().get(id as usize).map_or(0, Vec::len)
                         );
                     }
                 }
                 continue;
             }
             if tag == 0x28 {
-                if id == u32::MAX || (self.lists().is_dead(id) && !self.contents.borrow().vis.expired.contains(&id))
+                if id == u32::MAX || (self.lists().is_dead(id) && !self.world.contents.borrow().vis.expired.contains(&id))
                     || self.world.ref_counts.borrow().is_pinned(id) {
                     continue;
                 }
                 if collapse_log() {
-                    let lists = self.dmlists.borrow();
+                    let lists = self.world.dmlists.borrow();
                     let preview = lists.get(id as usize).map_or_else(Vec::new, |items| {
                         items.iter().take(6).map(|v| format!("{:02x}:{}", v.tag, v.data)).collect()
                     });
@@ -2400,17 +2400,17 @@ impl<'a> Vm<'a> {
                 self.guard_release(&mut batch_guard, roots, target);
                 // A replaced turf has a stable handle, but its former vars
                 // view stops identifying a live proxy when its last alias dies.
-                if matches!(self.vars_proxies.borrow().get(&id), Some(VarProxy::Obj(owner)) if is_tile(*owner)) {
-                    self.vars_proxies.borrow_mut().remove(&id);
+                if matches!(self.world.vars_proxies.borrow().get(&id), Some(VarProxy::Obj(owner)) if is_tile(*owner)) {
+                    self.world.vars_proxies.borrow_mut().remove(&id);
                 }
-                self.contents.borrow_mut().vis.expired.remove(&id);
+                self.world.contents.borrow_mut().vis.expired.remove(&id);
                 self.lists().kill(id);
                 if stats {
                     SETTLE_KILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             } else {
                 let Some(class) = self.heap().class_of(id) else { continue };
-                let kind = self.class_tags_rc.get(class as usize).copied().unwrap_or(0x20);
+                let kind = self.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
                 if self.world.ref_counts.borrow().is_collapsing(id)
                     || kind == 0x0A
                     || kind == 0x0B
@@ -2550,7 +2550,7 @@ impl<'a> Vm<'a> {
                             .map_or("?", String::as_str);
                         ("object", class.to_string())
                     } else {
-                        ("list", self.dmlists.borrow().get(target.data as usize).map_or(0, Vec::len).to_string())
+                        ("list", self.world.dmlists.borrow().get(target.data as usize).map_or(0, Vec::len).to_string())
                     };
                     eprintln!(
                         "[refcount-audit] tag=0x{:02x} id={} {kind}={detail} table={} walk={} delta={}",
@@ -2593,7 +2593,7 @@ impl<'a> Vm<'a> {
         // Small worlds keep immediate proc-exit semantics.
         let threshold = exit_settle_threshold();
         if threshold == 0 || (collector_mode() == CollectorMode::Off
-            && self.heap().arena_len() as usize + self.dmlists.borrow().len() >= 200_000
+            && self.heap().arena_len() as usize + self.world.dmlists.borrow().len() >= 200_000
             && self.world.ref_counts.borrow().zero.len() < threshold) {
             return;
         }

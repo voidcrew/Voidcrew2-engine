@@ -358,7 +358,7 @@ impl Vm<'_> {
 
     fn tile_opaque(&self, f: &Frame, turf: u32) -> bool {
         self.atom_flag(f, turf, self.opacity_id)
-            || f.contents.borrow().get(turf).iter().any(|&id| self.atom_flag(f, id, self.opacity_id))
+            || f.world.contents.borrow().get(turf).iter().any(|&id| self.atom_flag(f, id, self.opacity_id))
     }
 
     /// How each tile within `r` of the centre is lit (`UNLIT`, `SPREAD`, `AREA_LIT`).
@@ -395,7 +395,7 @@ impl Vm<'_> {
                     }
                     let Some(turf) = self.turf_at(x, y, z) else { continue };
                     let mut lum = self.num_in(turf, &luminosity);
-                    for &id in f.contents.borrow().get(turf) {
+                    for &id in f.world.contents.borrow().get(turf) {
                         lum = lum.max(self.num_in(id, &luminosity));
                     }
                     if lum > 0.0 {
@@ -477,7 +477,7 @@ impl Vm<'_> {
             if let Some(vision) = self.mob_vision.get(class as usize).copied().flatten() {
                 return Some(vision);
             }
-            class = self.class_parents.get(class as usize).copied().filter(|&p| p != 0xFFFF && p != class)?;
+            class = self.world.class_parents.get(class as usize).copied().filter(|&p| p != 0xFFFF && p != class)?;
         }
         None
     }
@@ -540,14 +540,14 @@ impl Vm<'_> {
         let shown = |item: u32| Some(item) != skip && self.shows(item, sight.see_invisible, &invisibility);
         if tag == 0x0B {
             out.push(center);
-            out.extend(f.contents.borrow().area_items(id).map(Val::object));
+            out.extend(f.world.contents.borrow().area_items(id).map(Val::object));
             return Ok(out);
         }
         if !matches!(tag, 0x08..=0x0A) {
             return Ok(out);
         }
         if !outer && tag != 0x0A {
-            out.extend(f.contents.borrow().get(id).iter().copied().filter(|&item| shown(item)).map(Val::object));
+            out.extend(f.world.contents.borrow().get(id).iter().copied().filter(|&item| shown(item)).map(Val::object));
         }
         let Some(extent) = extent else {
             return Ok(out);
@@ -558,7 +558,7 @@ impl Vm<'_> {
                 if self.shows(parent, sight.see_invisible, &invisibility) {
                     out.push(Val::object(parent));
                 }
-                let items: Vec<u32> = f.contents.borrow().get(parent).to_vec();
+                let items: Vec<u32> = f.world.contents.borrow().get(parent).to_vec();
                 out.extend(items.into_iter().filter(|&item| shown(item)).map(Val::object));
             } else if !outer && self.shows(id, sight.see_invisible, &invisibility) {
                 out.push(center);
@@ -627,7 +627,7 @@ impl Vm<'_> {
                             // An unlit tile shows only what glows in infrared to an
                             // infrared viewer (probe `visibility` T25).
                             if sight.infrared {
-                                let glowing: Vec<u32> = f.contents.borrow().get(turf).iter().copied()
+                                let glowing: Vec<u32> = f.world.contents.borrow().get(turf).iter().copied()
                                     .filter(|&item| self.num_in(item, &infra_luminosity) > dist as f32)
                                     .collect();
                                 out.extend(glowing.into_iter().filter(|&item| shown(item)).map(Val::object));
@@ -647,7 +647,7 @@ impl Vm<'_> {
                         out.push(Val::object(area));
                     }
                     // A turf lists its objs before its mobs (dd.exe, probe `viewrules2`).
-                    let mut items: Vec<u32> = f.contents.borrow().get(turf).to_vec();
+                    let mut items: Vec<u32> = f.world.contents.borrow().get(turf).to_vec();
                     items.sort_by_key(|&item| object_tag(f, item) == 0x08);
                     out.extend(items.into_iter().filter(|&item| shown(item)).map(Val::object));
                 }
@@ -683,7 +683,7 @@ impl Vm<'_> {
         for y in (cy - extent.down).max(1)..=(cy + extent.up).min(h) {
             for x in (cx - extent.left).max(1)..=(cx + extent.right).min(w) {
                 let Some(tile) = self.turf_at(x, y, z) else { continue };
-                for &id in f.contents.borrow().get(tile) {
+                for &id in f.world.contents.borrow().get(tile) {
                     if object_tag(f, id) == 0x08 && !(outer && id == center.data) {
                         mobs.push((x, y, id));
                     }

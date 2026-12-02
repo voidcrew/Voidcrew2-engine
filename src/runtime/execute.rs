@@ -253,7 +253,7 @@ impl<'a> Vm<'a> {
                 }
             }
             let (vis_list, locs) = {
-                let contents = self.contents.borrow();
+                let contents = self.world.contents.borrow();
                 (contents.vis.contents_list(value.data), contents.vis.locs_list(value.data))
             };
             let related_ids = |list: Option<u32>| list.map(|id| (1..=self.lists().len(id).min(12))
@@ -544,7 +544,7 @@ impl<'a> Vm<'a> {
             index.get(text).copied()
         };
         if let Some(i) = found {
-            return Val { tag: self.class_tags_rc[i], data: i as u32 };
+            return Val { tag: self.world.class_tags[i], data: i as u32 };
         }
         let declared = text.contains("/proc/") || text.contains("/verb/");
         match self.proc_index.get(text) {
@@ -650,7 +650,7 @@ impl<'a> Vm<'a> {
                 let size = (a.x * a.x + a.y * a.y + a.z * a.z).sqrt();
                 if size != 0.0 {
                     let inverse = 1.0 / size;
-                    if let Some(a) = self.vectors.borrow_mut().get_mut(value.data as usize) {
+                    if let Some(a) = self.world.vectors.borrow_mut().get_mut(value.data as usize) {
                         a.x *= inverse;
                         a.y *= inverse;
                         a.z *= inverse;
@@ -1108,7 +1108,7 @@ impl<'a> Vm<'a> {
                     // a null `loc` and reports `Cannot read null.area_has_base_lighting`.
                     let heap = f.heap();
                     let area = if replaced_turf {
-                        heap.own(location.data, f.loc_id_spatial)
+                        heap.own(location.data, f.world.loc_id_spatial)
                     } else if tag == 0x0a && location.tag == 0x29 {
                         heap.loc_of(location.data).map(Val::object)
                     } else {
@@ -1120,7 +1120,7 @@ impl<'a> Vm<'a> {
                             let mut old = Vec::new();
                             heap.own_fields(location.data, &mut old);
                             for (field, value) in old {
-                                if field == f.loc_id_spatial {
+                                if field == f.world.loc_id_spatial {
                                     counted::track_remove(&f.world.ref_counts, value);
                                     break;
                                 }
@@ -1134,7 +1134,7 @@ impl<'a> Vm<'a> {
                         heap.alloc(DELETED_CLASS, &[])
                     };
                     if let Some(area) = area {
-                        fields.push((f.loc_id_spatial, area));
+                        fields.push((f.world.loc_id_spatial, area));
                     }
                     heap.replace(id, class_id, &fields);
                     // This opcode historically claimed the inherited turf loc as an edge.
@@ -1839,7 +1839,7 @@ impl<'a> Vm<'a> {
                         let cid = *self.proc_class.get(cur).unwrap_or(&0xFFFF);
                         let suffix = self.proc_suffix.get(cur).map(String::as_str).unwrap_or("");
                         let seg = suffix.trim_start_matches('/');
-                        let mut parent = *self.class_parents.get(cid as usize).unwrap_or(&0xFFFF);
+                        let mut parent = *self.world.class_parents.get(cid as usize).unwrap_or(&0xFFFF);
 
                         while parent != 0xFFFF {
                             let Some(ppath) = self.class_paths.get(parent as usize) else {
@@ -1858,7 +1858,7 @@ impl<'a> Vm<'a> {
                                 return Some(pidx);
                             }
 
-                            parent = *self.class_parents.get(parent as usize).unwrap_or(&0xFFFF);
+                            parent = *self.world.class_parents.get(parent as usize).unwrap_or(&0xFFFF);
                         }
 
                         None
@@ -1974,7 +1974,7 @@ impl<'a> Vm<'a> {
                         continue;
                     }
                     if op == 0x3f && a.tag == 0x28 {
-                        let id = if f.vars_proxies.borrow().contains_key(&a.data) || f.area_contents_len(a.data).is_some()
+                        let id = if f.world.vars_proxies.borrow().contains_key(&a.data) || f.area_contents_len(a.data).is_some()
                             || a == WORLD_CONTENTS
                         {
                             f.push_list(f.list_items(a.data))
@@ -3204,7 +3204,7 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     self.check_gc_read(f, lst);
-                    if lst.tag == 0x28 && f.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
+                    if lst.tag == 0x28 && f.world.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
                         let value = self.global_var_read(f, idx)?;
                         self.check_gc_read(f, value);
                         stack.push(value);
@@ -3232,7 +3232,7 @@ impl<'a> Vm<'a> {
                             stack.push(value);
                             continue;
                         }
-                        let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
+                        let proxy_opt = f.world.vars_proxies.borrow().get(&lst.data).copied();
                         if idx.tag == 0x06
                             && idx.data == self.transform_id
                             && matches!(proxy_opt, Some(VarProxy::Obj(_)))
@@ -3247,7 +3247,7 @@ impl<'a> Vm<'a> {
                                     f.set_cache(cache);
                                 }
                                 out = match proxy {
-                                    VarProxy::Obj(owner) if idx.data == f.parent_type_id => self
+                                    VarProxy::Obj(owner) if idx.data == f.world.parent_type_id => self
                                         .root_parented_datum(f, owner)
                                         .unwrap_or_else(|| vars_value(f, proxy, idx.data)),
                                     _ => vars_value(f, proxy, idx.data),
@@ -3298,7 +3298,7 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     let value = stack.pop().unwrap_or(Val::null());
-                    if lst.tag == 0x28 && f.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
+                    if lst.tag == 0x28 && f.world.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
                         self.global_index_write(f, idx, value)?;
                         continue;
                     }
@@ -3327,7 +3327,7 @@ impl<'a> Vm<'a> {
                         continue;
                     }
                     if lst.tag == 0x28 {
-                        let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
+                        let proxy_opt = f.world.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
                                 if let Some(p) = &f.world.region_profile { p.proxy(f, proxy, idx.data, value, true); }
@@ -3695,7 +3695,7 @@ impl<'a> Vm<'a> {
                             let mut memo = vec![0u8; self.class_paths.len()];
                             memo[root as usize] = 1;
                             let classes = memo.len();
-                            let parent_of = |class: usize| match self.class_parents.get(class) {
+                            let parent_of = |class: usize| match self.world.class_parents.get(class) {
                                 Some(&parent) if parent != 0xFFFF && (parent as usize) < classes => Some(parent as usize),
                                 _ => None,
                             };
@@ -3733,7 +3733,7 @@ impl<'a> Vm<'a> {
                             ids
                         };
                         for &i in ids.iter() {
-                            items.push(Val { tag: self.class_tags_rc[i], data: i as u32 });
+                            items.push(Val { tag: self.world.class_tags[i], data: i as u32 });
                         }
                     }
                     let id = f.push_list(items);
@@ -4260,7 +4260,7 @@ impl<'a> Vm<'a> {
                         f.aug_rhs = b;
                     }
                     let receiver = f.cache.get();
-                    if op == 0x45 && matches!(var, Var::Field(id) if id == f.contents_id)
+                    if op == 0x45 && matches!(var, Var::Field(id) if id == f.world.contents_id)
                         && receiver.tag == 0x29 && object_tag(f, receiver.data) == 0x0b
                     {
                         let turfs = if b.tag == 0x28 {
@@ -4361,7 +4361,7 @@ impl<'a> Vm<'a> {
                         }
                         if let Some(result) = self.vector_arith(symbol, a, b) {
                             // dd.exe changes the vector itself: an alias sees the result.
-                            let mut vectors = self.vectors.borrow_mut();
+                            let mut vectors = self.world.vectors.borrow_mut();
                             let computed = vectors[result.data as usize];
                             vectors[a.data as usize] = computed;
                             continue;
@@ -4809,7 +4809,7 @@ impl<'a> Vm<'a> {
                                 ok = true;
                                 break;
                             }
-                            let p = *self.class_parents.get(current).unwrap_or(&0xFFFF);
+                            let p = *self.world.class_parents.get(current).unwrap_or(&0xFFFF);
                             if p == 0xFFFF || p as usize >= self.class_paths.len() {
                                 break;
                             }
@@ -5521,7 +5521,7 @@ impl<'a> Vm<'a> {
             if class == expected.data {
                 return true;
             }
-            let Some(&parent) = self.class_parents.get(class as usize) else { break };
+            let Some(&parent) = self.world.class_parents.get(class as usize) else { break };
             class = parent;
         }
         false
@@ -5581,7 +5581,7 @@ impl<'a> Vm<'a> {
                         out.push(v.data);
                         continue;
                     }
-                    if self.class_tags_rc.get(class as usize) == Some(&0x08) {
+                    if self.world.class_tags.get(class as usize) == Some(&0x08) {
                         let bound = self.heap().get(v.data, self.client_field).filter(|c| c.tag == 0x29);
                         if let Some(c) = bound {
                             let client_class = self.heap().class_of(c.data);
@@ -5734,7 +5734,7 @@ impl<'a> Vm<'a> {
                 if turf_box.overlaps(&query) && Some(turf) != skip {
                     out.push(Val::object(turf));
                 }
-                let members: Vec<u32> = f.contents.borrow().get(turf).to_vec();
+                let members: Vec<u32> = f.world.contents.borrow().get(turf).to_vec();
                 for item in members {
                     if Some(item) == skip || !matches!(object_tag(f, item), 0x08 | 0x09) {
                         continue;
@@ -6122,7 +6122,7 @@ impl<'a> Vm<'a> {
                 WORLD => true,
                 Val { tag: 0x28, data } => f.list_items(data).iter().any(|item| val_eq(item, &found)),
                 Val { tag: 0x29, data } if found.tag == 0x29 => {
-                    let contents = f.contents.borrow();
+                    let contents = f.world.contents.borrow();
                     if object_tag(f, data) == 0x0b {
                         contents.area_items(data).any(|id| id == found.data)
                     } else {
@@ -6146,7 +6146,7 @@ impl<'a> Vm<'a> {
                 if class == kind.data {
                     return true;
                 }
-                let Some(&parent) = self.class_parents.get(class as usize) else { break };
+                let Some(&parent) = self.world.class_parents.get(class as usize) else { break };
                 class = parent;
             }
             false
@@ -6157,7 +6157,7 @@ impl<'a> Vm<'a> {
                 .map(Val::object).find(matches_type),
             Val { tag: 0x28, data } => f.list_items(data).into_iter().find(matches_type),
             Val { tag: 0x29, data } => {
-                let contents = f.contents.borrow();
+                let contents = f.world.contents.borrow();
                 let is_area = heap.kind_of(data) == 0x0b;
                 if is_area {
                     contents.area_items(data).map(Val::object).find(matches_type)
@@ -6298,7 +6298,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
         let var = self.assignment_target(f, var)?;
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
-            && f.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
+            && f.world.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
         {
             return self.global_index_write(f, f.cache_key.get(), value);
         }
@@ -6363,7 +6363,7 @@ impl<'a> Vm<'a> {
         }
         // `AL.len = n` on an alist: 0 (or a non-number) empties it; nothing else is allowed.
         if let Var::Field(id) = var
-            && id == f.len_id
+            && id == f.world.len_id
             && f.cache.get().tag == 0x28
             && f.lists().is_alist(f.cache.get().data)
         {
@@ -6376,7 +6376,7 @@ impl<'a> Vm<'a> {
         if f.cache.get() == WORLD_CONTENTS {
             match var {
                 Var::CacheIndex => return Err("cannot write to indexed value in this type of list".into()),
-                Var::Field(id) if id == f.len_id => return Err("special list may not be cut".into()),
+                Var::Field(id) if id == f.world.len_id => return Err("special list may not be cut".into()),
                 _ => {}
             }
         }
@@ -6400,7 +6400,7 @@ impl<'a> Vm<'a> {
             self.check_list_index(f)?;
             self.overlay_index_write(receiver)?;
         }
-        if matches!(var, Var::Field(id) if id == f.len_id)
+        if matches!(var, Var::Field(id) if id == f.world.len_id)
             && self.overlay_len_write(f, f.cache.get(), value)?
         {
             return Ok(());
@@ -6493,7 +6493,7 @@ impl<'a> Vm<'a> {
         // the same player-linkage path so `.vars` writes behave like `M.key`.
         if matches!(var, Var::CacheIndex) {
             let list = f.cache.get();
-            let proxy = f.vars_proxies.borrow().get(&list.data).copied();
+            let proxy = f.world.vars_proxies.borrow().get(&list.data).copied();
             if list.tag == 0x28
                 && let Some(VarProxy::Obj(owner)) = proxy
             {
@@ -6545,7 +6545,7 @@ impl<'a> Vm<'a> {
             }
             Var::Field(id) => Some(*id),
             Var::CacheIndex if f.cache_key.get().tag == 0x06 => {
-                let proxy = f.vars_proxies.borrow().get(&f.cache.get().data).copied();
+                let proxy = f.world.vars_proxies.borrow().get(&f.cache.get().data).copied();
                 if let Some(VarProxy::Obj(owner)) = proxy {
                     f.set_cache(Val::object(owner));
                     Some(f.cache_key.get().data)
@@ -6558,7 +6558,7 @@ impl<'a> Vm<'a> {
             if receiver.tag != 0x29 { return false; }
             let Some(class) = f.heap().allocated_class(receiver.data) else { return false };
             let class = class as usize;
-            if f.class_var_order.get(class).is_some_and(|vars| vars.contains(&id)) {
+            if f.world.class_var_order.get(class).is_some_and(|vars| vars.contains(&id)) {
                 return self.class_saved_vars.get(class).is_some_and(|vars| vars.contains(&id));
             }
             matches!(self.string_of(id).as_str(),
@@ -6593,10 +6593,10 @@ impl<'a> Vm<'a> {
                 .filter(|(_, text)| names.contains(text.as_str()))
                 .map(|(id, _)| id as u32)
                 .collect();
-            let mut sets: Vec<std::collections::HashSet<u32>> = self.class_var_order.iter()
+            let mut sets: Vec<std::collections::HashSet<u32>> = self.world.class_var_order.iter()
                 .map(|ids| ids.iter().copied().filter(|id| !excluded.contains(id)).collect())
                 .collect();
-            for (class_id, defaults) in self.class_defaults.iter().enumerate() {
+            for (class_id, defaults) in self.world.class_defaults.iter().enumerate() {
                 if sets.len() <= class_id {
                     sets.resize(class_id + 1, std::collections::HashSet::new());
                 }
@@ -6623,7 +6623,7 @@ impl<'a> Vm<'a> {
 
     fn read_var_inner(&self, f: &Frame, var: &Var) -> Result<Val, String> {
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
-            && f.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
+            && f.world.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
         {
             return self.global_var_read(f, f.cache_key.get());
         }
@@ -6639,7 +6639,7 @@ impl<'a> Vm<'a> {
             let receiver = f.cache.get();
             let heap = f.heap();
             if let Some(class) = heap.class_of(receiver.data)
-                && f.class_tags.get(class as usize) == Some(&0x20)
+                && f.world.class_tags.get(class as usize) == Some(&0x20)
                 && !self.class_is_client(class)
                 && !self.is_image_family(class)
                 && !self.is_filter(receiver)
@@ -6684,7 +6684,7 @@ impl<'a> Vm<'a> {
         if is_typepath_list_default(f.cache.get()) {
             match var {
                 Var::CacheIndex => return Err("cannot read from list".into()),
-                Var::Field(id) if *id == f.len_id => {
+                Var::Field(id) if *id == f.world.len_id => {
                     return Err("Cannot read .len".into());
                 }
                 _ => {}
@@ -6724,7 +6724,7 @@ impl<'a> Vm<'a> {
                 Var::CacheIndex => {
                     let list = f.cache.get();
                     let key = f.cache_key.get();
-                    let proxy = (list.tag == 0x28).then(|| f.vars_proxies.borrow().get(&list.data).copied()).flatten();
+                    let proxy = (list.tag == 0x28).then(|| f.world.vars_proxies.borrow().get(&list.data).copied()).flatten();
                     if key.tag == 0x06 && let Some(VarProxy::Obj(owner)) = proxy {
                         f.set_cache(Val::object(owner));
                         let value = self.read_var(f, &Var::Initial(Box::new(Var::Field(key.data))));
@@ -6738,9 +6738,9 @@ impl<'a> Vm<'a> {
         }
         if let Var::Initial(inner) = var
             && let Var::Field(id) = **inner
-            && (id == self.type_field || id == f.parent_type_id)
+            && (id == self.type_field || id == f.world.parent_type_id)
         {
-            return Ok(self.initial_type_var(f, id == f.parent_type_id));
+            return Ok(self.initial_type_var(f, id == f.world.parent_type_id));
         }
         if let Var::Initial(inner) = var
             && let Var::Field(id) = **inner
@@ -6750,7 +6750,7 @@ impl<'a> Vm<'a> {
         }
         self.ensure_overlay_list(f, var);
         if let Var::Field(id) = *var
-            && id == f.parent_type_id
+            && id == f.world.parent_type_id
             && f.cache.get().tag == 0x29
             && let Some(datum) = self.root_parented_datum(f, f.cache.get().data)
         {
@@ -6761,7 +6761,7 @@ impl<'a> Vm<'a> {
             if self.is_savefile(cache) && let Some(v) = self.savefile_var(f, cache.data, id) {
                 return Ok(v);
             }
-            if id == f.vars_id && cache.tag == 0x29 {
+            if id == f.world.vars_id && cache.tag == 0x29 {
                 let path = self.builtin_types.borrow().get(&cache.data).map(|t| t.path.clone()).or_else(|| {
                     let class = f.heap().class_of(cache.data)?;
                     self.class_paths.get(class as usize).cloned()
@@ -6806,10 +6806,10 @@ impl<'a> Vm<'a> {
             && f.cache.get().tag == 0x28
             && f.cache_key.get().tag == 0x06
             && f.cache_key.get().data == self.transform_id
-            && f.vars_proxies.borrow().get(&f.cache.get().data).copied().is_some();
+            && f.world.vars_proxies.borrow().get(&f.cache.get().data).copied().is_some();
         let is_transform = field_id == Some(self.transform_id) || vars_transform;
         let transform_owner = if vars_transform {
-            f.vars_proxies.borrow().get(&f.cache.get().data).copied().and_then(|proxy| match proxy {
+            f.world.vars_proxies.borrow().get(&f.cache.get().data).copied().and_then(|proxy| match proxy {
                 VarProxy::Obj(owner) => Some(Val::object(owner)),
                 VarProxy::World | VarProxy::Global => None,
             })
@@ -6895,7 +6895,7 @@ impl<'a> Vm<'a> {
         if !ROOT_PARENTED_DATUMS.contains(&path.as_str()) {
             return None;
         }
-        let parent = *self.class_parents.get(class)?;
+        let parent = *self.world.class_parents.get(class)?;
         if !(parent == 0 || parent == 0xFFFF) {
             return None;
         }
@@ -6916,7 +6916,7 @@ impl<'a> Vm<'a> {
         } else {
             return None;
         };
-        let tag = *f.class_tags.get(class as usize)?;
+        let tag = *f.world.class_tags.get(class as usize)?;
         if !matches!(tag, 0x08..=0x0B) {
             return None;
         }
@@ -6945,13 +6945,13 @@ impl<'a> Vm<'a> {
         };
         let Some(mut cid) = class else { return Val::null() };
         if parent {
-            match f.parents.get(cid) {
+            match f.world.class_parents.get(cid) {
                 Some(&p) if p != 0xFFFF && (p as usize) < self.class_paths.len()
                     && !matches!(self.class_paths[p as usize].as_str(), "" | "/") => cid = p as usize,
                 _ => return Val::null(),
             }
         }
-        Val { tag: *f.class_tags.get(cid).unwrap_or(&0x20), data: cid as u32 }
+        Val { tag: *f.world.class_tags.get(cid).unwrap_or(&0x20), data: cid as u32 }
     }
 
 }
@@ -6987,7 +6987,7 @@ fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
     if lst.tag != 0x28 || idx.tag != 0x2a || lst == WORLD_CONTENTS {
         return Ok(());
     }
-    if f.vars_proxies.borrow().contains_key(&lst.data)
+    if f.world.vars_proxies.borrow().contains_key(&lst.data)
         || f.lists().is_alist(lst.data)
         || f.area_contents_index(lst.data, idx).is_some()
     {
@@ -7354,7 +7354,7 @@ fn trunc_to_i32(f: f32) -> i64 {
 }
 
 fn push_vector(vm: &Vm<'_>, dim: u8, coords: [f32; 3]) -> Val {
-    let mut vecs = vm.vectors.borrow_mut();
+    let mut vecs = vm.world.vectors.borrow_mut();
     let id = vecs.len() as u32;
     vecs.push(Vector { dim, x: coords[0], y: coords[1], z: coords[2] });
     Val { tag: VEC_TAG, data: id }
@@ -7364,6 +7364,6 @@ fn vector_of(vm: &Vm<'_>, v: Val) -> Option<Vector> {
     if v.tag != VEC_TAG {
         return None;
     }
-    vm.vectors.borrow().get(v.data as usize).copied()
+    vm.world.vectors.borrow().get(v.data as usize).copied()
 }
 

@@ -56,7 +56,7 @@ impl<'a> Vm<'a> {
             {
                 return Some(i);
             }
-            c = *self.class_parents.get(c)? as usize;
+            c = *self.world.class_parents.get(c)? as usize;
             if c == 0xffff { break; }
         }
         None
@@ -132,7 +132,7 @@ impl<'a> Vm<'a> {
 
     /// Atoms directly inside `loc` other than `except`, snapshotted.
     fn contents_except(&self, f: &Frame, loc: u32, except: u32) -> Vec<Val> {
-        f.contents.borrow().get(loc).iter().copied()
+        f.world.contents.borrow().get(loc).iter().copied()
             .filter(|&id| id != except)
             .map(Val::object)
             .collect()

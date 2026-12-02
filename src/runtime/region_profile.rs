@@ -214,7 +214,7 @@ impl RegionProfile {
                     return;
                 }
                 let name = f
-                    .global_vars
+                    .world.global_vars
                     .entries
                     .iter()
                     .find(|e| e.1 == slot)
@@ -223,7 +223,7 @@ impl RegionProfile {
             }
             Var::CacheIndex if f.cache.get().tag == 0x28 => {
                 let list = f.cache.get().data;
-                let proxy = f.vars_proxies.borrow().get(&list).copied();
+                let proxy = f.world.vars_proxies.borrow().get(&list).copied();
                 match proxy {
                     Some(VarProxy::Obj(id)) => (Val::object(id), f.cache_key.get().data),
                     Some(VarProxy::World) => (WORLD, f.cache_key.get().data),

@@ -457,7 +457,7 @@ impl Vm<'_> {
                 None => return None,
                 _ => {}
             }
-            let parent = *self.class_parents.get(class)? as usize;
+            let parent = *self.world.class_parents.get(class)? as usize;
             if parent == 0xFFFF || parent >= self.class_paths.len() {
                 return None;
             }

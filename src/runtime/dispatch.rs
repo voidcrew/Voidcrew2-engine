@@ -104,7 +104,7 @@ impl<'a> Vm<'a> {
 
     fn class_chain(&self, start: Option<usize>) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(start, |&c| {
-            self.class_parents.get(c).map(|&p| p as usize).filter(|&p| p != 0xFFFF && p < self.class_paths.len())
+            self.world.class_parents.get(c).map(|&p| p as usize).filter(|&p| p != 0xFFFF && p < self.class_paths.len())
         }).take(64)
     }
 
@@ -230,7 +230,7 @@ impl<'a> Vm<'a> {
                     return Some(*proc);
                 }
             }
-            class = *self.class_parents.get(class)? as usize;
+            class = *self.world.class_parents.get(class)? as usize;
         }
         None
     }
@@ -563,39 +563,9 @@ impl<'a> Vm<'a> {
             aug_rhs: Val::null(),
             cache: Cell::new(Val::null()),
             cache_key: Cell::new(Val::null()),
-            contents: self.contents.clone(),
             flag: false,
-            globals: self.globals.clone(),
-            global_vars: self.global_vars.clone(),
-            objects: self.objects.clone(),
-            dmlists: self.dmlists.clone(),
-            assoc: self.assoc.clone(),
-            class_defaults: self.class_defaults.clone(),
-            class_list_defaults: self.class_list_defaults.clone(),
-            strings: self.strings_rc.clone(),
-            dyn_strings: self.dyn_strings.clone(),
-            intern: self.intern.clone(),
-            key_ids: self.key_ids.clone(),
-            ckey_ids: self.ckey_ids.clone(),
             iters: Vec::new(),
             saved_iters: Vec::new(),
-            len_id: self.len_id,
-            parents: self.parents_rc.clone(),
-            class_tags: self.class_tags_rc.clone(),
-            parent_type_id: self.parent_type_id,
-            contents_id: self.contents_id,
-            x_id: self.x_id,
-            y_id: self.y_id,
-            z_id: self.z_id,
-            size_id: self.size_id,
-            vectors: self.vectors.clone(),
-            loc_id_spatial: self.loc_id_spatial,
-            vars_id: self.vars_id,
-            class_var_order: self.class_var_order.clone(),
-            builtin_var_ids: self.builtin_var_ids.clone(),
-            world_var_ids: self.world_var_ids.clone(),
-            vars_proxies: self.vars_proxies.clone(),
-            alist_ids: self.alist_ids.clone(),
             tries: Vec::new(),
             dbg_file: super::errors::NO_FILE,
             dbg_line: 0,

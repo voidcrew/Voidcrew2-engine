@@ -164,7 +164,7 @@ impl<'a> Vm<'a> {
             if class == ancestor {
                 return true;
             }
-            match self.class_parents.get(class as usize).copied() {
+            match self.world.class_parents.get(class as usize).copied() {
                 Some(p) if p != 0xFFFF && p as u32 != class => class = p as u32,
                 _ => return false,
             }
@@ -223,17 +223,17 @@ impl<'a> Vm<'a> {
             src_kind::USR_LOC => match object_loc(&f, usr.data) {
                 Some(loc) => {
                     let mut out = vec![Val::object(loc)];
-                    out.extend(f.contents.borrow().get(loc).iter().copied().map(Val::object));
+                    out.extend(f.world.contents.borrow().get(loc).iter().copied().map(Val::object));
                     out
                 }
                 None => Vec::new(),
             },
-            src_kind::USR_CONTENTS => f.contents.borrow().get(usr.data).iter().copied().map(Val::object).collect(),
+            src_kind::USR_CONTENTS => f.world.contents.borrow().get(usr.data).iter().copied().map(Val::object).collect(),
             src_kind::USR => vec![usr],
             src_kind::USR_GROUP => self
                 .field_by_name(usr, "group")
                 .filter(|v| v.tag == 0x28)
-                .and_then(|l| self.dmlists.borrow().get(l.data as usize).cloned())
+                .and_then(|l| self.world.dmlists.borrow().get(l.data as usize).cloned())
                 .unwrap_or_default(),
             src_kind::WORLD => return None,
             _ => Vec::new(),

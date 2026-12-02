@@ -101,8 +101,8 @@ fn continuation_bytes(frame: &Cont) -> usize {
 pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
     let heap = vm.heap();
     let objects = heap.memory_sample(vm.class_paths.len());
-    let lists = vm.dmlists.borrow();
-    let assoc = vm.assoc.borrow();
+    let lists = vm.world.dmlists.borrow();
+    let assoc = vm.world.assoc.borrow();
     // A zero stored count alone does not prove reclaimability. Native and transient
     // roots are considered separately by the collector. Never settle queues here.
     let counts = vm.world.ref_counts.borrow();
@@ -124,14 +124,14 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
     }
     let mut zero_objects = 0;
     heap.for_each(&mut |id, _| zero_objects += usize::from(counts.object(id) == 0));
-    let strings = vm.dyn_strings.borrow();
-    let intern = vm.intern.borrow();
+    let strings = vm.world.dyn_strings.borrow();
+    let intern = vm.world.intern.borrow();
     let string_cache = vm.string_cache.borrow();
     let pending = vm.pending.borrow();
     let grid = vm.world.grid.borrow();
     let journal = vm.world.mutations.borrow();
     let index = vm.world.mutation_index.borrow();
-    let contents = vm.contents.borrow();
+    let contents = vm.world.contents.borrow();
     json!({
         "allocator": allocator_stats(),
         "zero_stored_counts": {"live_objects": zero_objects, "live_unpinned_lists": zero_lists,

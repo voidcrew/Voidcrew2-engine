@@ -109,7 +109,7 @@ enum VisKind {
 
 impl Vm<'_> {
     fn vis_ids(&self) -> VisIds {
-        if let Some(ids) = self.contents.borrow().vis.ids {
+        if let Some(ids) = self.world.contents.borrow().vis.ids {
             return ids;
         }
         let ids = VisIds {
@@ -117,13 +117,13 @@ impl Vm<'_> {
             locs: self.alloc_string("vis_locs".to_owned()),
             flags: self.alloc_string("vis_flags".to_owned()),
         };
-        self.contents.borrow_mut().vis.ids = Some(ids);
+        self.world.contents.borrow_mut().vis.ids = Some(ids);
         ids
     }
 
     fn vis_kind(&self, id: u32) -> Option<VisKind> {
         let class = self.heap().class_of(id)?;
-        match self.class_tags_rc.get(class as usize).copied().unwrap_or(0) {
+        match self.world.class_tags.get(class as usize).copied().unwrap_or(0) {
             0x0A => Some(VisKind::Turf),
             0x08 | 0x09 => Some(VisKind::Movable),
             _ if self.is_image_class(class) => Some(VisKind::Image),
@@ -134,7 +134,7 @@ impl Vm<'_> {
     /// The registered list for one side of `owner`, created empty on first use.
     fn vis_list(&self, owner: u32, side: VisSide) -> u32 {
         let existing = {
-            let contents = self.contents.borrow();
+            let contents = self.world.contents.borrow();
             match side {
                 VisSide::Contents => contents.vis.contents.get(&owner).copied(),
                 VisSide::Locs => contents.vis.locs.get(&owner).copied(),
@@ -148,7 +148,7 @@ impl Vm<'_> {
         // slot in DD, even before the field is first read. Count that owner
         // reference so zero-collapse cannot destroy a native-only vis list.
         counted::track_add(&self.world.ref_counts, Val { tag: 0x28, data: list });
-        let mut contents = self.contents.borrow_mut();
+        let mut contents = self.world.contents.borrow_mut();
         match side {
             VisSide::Contents => contents.vis.contents.insert(owner, list),
             VisSide::Locs => contents.vis.locs.insert(owner, list),
@@ -173,14 +173,14 @@ impl Vm<'_> {
             if !seen.insert(id) {
                 continue;
             }
-            let Some(list) = self.contents.borrow().vis.contents_list(id) else { continue };
+            let Some(list) = self.world.contents.borrow().vis.contents_list(id) else { continue };
             work.extend(self.vis_items(list).into_iter().filter(|v| v.tag == 0x29).map(|v| v.data));
         }
         false
     }
 
     fn vis_mark(&self, holder: u32) {
-        self.contents.borrow_mut().vis.dirty.insert(holder);
+        self.world.contents.borrow_mut().vis.dirty.insert(holder);
     }
 
     /// Records `holder` in `item`'s `vis_locs`, keeping BYOND's sorted order.
@@ -194,7 +194,7 @@ impl Vm<'_> {
     }
 
     fn vis_unlink_back(&self, item: u32, holder: u32) {
-        let Some(list) = self.contents.borrow().vis.locs.get(&item).copied() else { return };
+        let Some(list) = self.world.contents.borrow().vis.locs.get(&item).copied() else { return };
         self.lists().remove_vis_item(list, Val::object(holder));
     }
 
@@ -232,7 +232,7 @@ impl Vm<'_> {
         if item.tag != 0x29 {
             return false;
         }
-        let Some(list) = self.contents.borrow().vis.contents_list(holder) else { return false };
+        let Some(list) = self.world.contents.borrow().vis.contents_list(holder) else { return false };
         let removed = self.lists().remove_vis_item(list, item);
         for _ in 0..removed {
             counted::track_remove(&self.world.ref_counts, item);
@@ -276,7 +276,7 @@ impl Vm<'_> {
         if list.tag != 0x28 {
             return None;
         }
-        self.contents.borrow().vis.view(list.data)
+        self.world.contents.borrow().vis.view(list.data)
     }
 
     /// `L += x` / `L |= x` on a vis list.
@@ -336,7 +336,7 @@ impl Vm<'_> {
     /// Drops every visual-contents relation of an atom that is being deleted.
     pub(crate) fn vis_forget(&self, id: u32) {
         let (contents, locs) = {
-            let index = self.contents.borrow();
+            let index = self.world.contents.borrow();
             (index.vis.contents.get(&id).copied(), index.vis.locs.get(&id).copied())
         };
         if let Some(list) = contents {
@@ -357,7 +357,7 @@ impl Vm<'_> {
         }
         // A strong reference to the list does not keep the atom alive. DD
         // nulls every handle when the atom dies (gcowners T6 / visdeadnull).
-        let mut index = self.contents.borrow_mut();
+        let mut index = self.world.contents.borrow_mut();
         for list in contents.into_iter().chain(locs) {
             index.vis.views.remove(&list);
             index.vis.expired.insert(list);
@@ -405,7 +405,7 @@ impl Vm<'_> {
         }
         let current = f.heap().get(owner, id);
         let registered = {
-            let index = self.contents.borrow();
+            let index = self.world.contents.borrow();
             match side {
                 VisSide::Contents => index.vis.contents.get(&owner).copied(),
                 VisSide::Locs => index.vis.locs.get(&owner).copied(),
@@ -440,7 +440,7 @@ impl Vm<'_> {
                 }
                 Ok(VisWrite::Pass)
             }
-            Var::Field(id) if id == f.len_id => {
+            Var::Field(id) if id == f.world.len_id => {
                 let list = f.cache.get();
                 let Some((owner, side)) = self.vis_view(list) else { return Ok(VisWrite::Pass) };
                 let items = self.vis_items(list.data);
@@ -565,12 +565,12 @@ impl Vm<'_> {
 
     /// Holders whose `vis_contents` changed since the last call (for the wire).
     pub(crate) fn take_vis_dirty(&self) -> Vec<u32> {
-        self.contents.borrow_mut().vis.take_dirty()
+        self.world.contents.borrow_mut().vis.take_dirty()
     }
 
     /// Every atom that has a non-empty vis_contents.
     pub(crate) fn vis_holders(&self) -> Vec<u32> {
-        let index = self.contents.borrow();
+        let index = self.world.contents.borrow();
         let lists = self.lists();
         let mut out: Vec<u32> = index.vis.contents.iter()
             .filter(|(_, list)| lists.has_positional_items(**list))
@@ -582,7 +582,7 @@ impl Vm<'_> {
 
     /// The objects in `holder`'s vis_contents, in list order.
     pub(crate) fn vis_contents_of(&self, holder: u32) -> Vec<u32> {
-        let Some(list) = self.contents.borrow().vis.contents_list(holder) else { return Vec::new() };
+        let Some(list) = self.world.contents.borrow().vis.contents_list(holder) else { return Vec::new() };
         self.vis_items(list).into_iter().filter(|v| v.tag == 0x29).map(|v| v.data).collect()
     }
 }

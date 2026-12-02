@@ -148,7 +148,7 @@ impl<'a> Vm<'a> {
             0x24 if builtin_type_path(v.data).is_some() => builtin_type_path(v.data).unwrap_or_default().to_string(),
             0x27 if *v != CONSOLE_LOG => self.string_of(v.data),
             0x2b => {
-                let vecs = self.vectors.borrow();
+                let vecs = self.world.vectors.borrow();
                 match vecs.get(v.data as usize) {
                     Some(vec) if vec.dim >= 3 => format!(
                         "vector({},{},{})",
@@ -235,7 +235,7 @@ impl<'a> Vm<'a> {
             .filter(|key| key.tag != 0x00);
         let name = converted.or(client_key).or_else(|| self.heap().get(value.data, self.name_id));
         let Some(name) = name else { return path.to_owned() };
-        let atom = matches!(self.class_tags_rc.get(class as usize), Some(0x08..=0x0B));
+        let atom = matches!(self.world.class_tags.get(class as usize), Some(0x08..=0x0B));
         if !atom && !articled {
             return self.render_val(&name);
         }
@@ -324,7 +324,7 @@ impl<'a> Vm<'a> {
         }
         let base = self.strings.len() as u32;
         if id >= base {
-            if let Some(s) = self.dyn_strings.borrow().get((id - base) as usize) {
+            if let Some(s) = self.world.dyn_strings.borrow().get((id - base) as usize) {
                 return s.clone();
             }
         }
@@ -342,7 +342,7 @@ impl<'a> Vm<'a> {
             text.clone()
         } else {
             let base = self.strings.len() as u32;
-            self.dyn_strings.borrow().get(id.wrapping_sub(base) as usize)
+            self.world.dyn_strings.borrow().get(id.wrapping_sub(base) as usize)
                 .cloned()
                 .unwrap_or_default()
         };
@@ -352,7 +352,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn alloc_string(&self, s: String) -> u32 {
-        let mut map = self.intern.borrow_mut();
+        let mut map = self.world.intern.borrow_mut();
         if map.is_empty() {
             for (i, t) in self.strings.iter().enumerate() {
                 map.entry(t.clone()).or_insert(i as u32);
@@ -364,7 +364,7 @@ impl<'a> Vm<'a> {
             return id;
         }
         let base = self.strings.len() as u32;
-        let mut d = self.dyn_strings.borrow_mut();
+        let mut d = self.world.dyn_strings.borrow_mut();
         d.push(s.clone());
         let id = base + (d.len() as u32 - 1);
         drop(d);
@@ -658,7 +658,7 @@ impl<'a> Vm<'a> {
 
     /// `list -= value` removes the last copy of each item in place, with its value.
     pub(crate) fn dm_sub_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
-        let is_area_contents = a.tag == 0x28 && f.contents.borrow().area_of_view(a.data).is_some();
+        let is_area_contents = a.tag == 0x28 && f.world.contents.borrow().area_of_view(a.data).is_some();
         if is_area_contents {
             let rm = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
             for turf in rm {
@@ -1187,7 +1187,7 @@ impl<'a> Vm<'a> {
                                     ok = true;
                                     break;
                                 }
-                                let p = *self.class_parents.get(ci).unwrap_or(&0xFFFF);
+                                let p = *self.world.class_parents.get(ci).unwrap_or(&0xFFFF);
                                 if p == 0xFFFF || p as usize >= self.class_paths.len() {
                                     break;
                                 }
@@ -1283,7 +1283,7 @@ impl<'a> Vm<'a> {
         if let Some(result) = self.vis_list_method(name, id, argv)? {
             return Ok(result);
         }
-        let area = f.contents.borrow().area_of_view(id);
+        let area = f.world.contents.borrow().area_of_view(id);
         if let Some(area) = area {
             match name {
                 "Join" | "Find" | "Copy" => {}
@@ -1300,7 +1300,7 @@ impl<'a> Vm<'a> {
                 }
                 "Remove" | "RemoveAll" => {
                     let members: Vec<Val> = if name == "RemoveAll" || argv.is_empty() {
-                        f.contents.borrow().area_items(area).map(Val::object).collect()
+                        f.world.contents.borrow().area_items(area).map(Val::object).collect()
                     } else {
                         argv.iter().copied().collect()
                     };

@@ -199,7 +199,7 @@ fn construct_mapped_atoms(vm: &Vm<'_>, instances: &[(u32, u32, u32)], areas: &[(
         }
     }
     vm.boot_progress("mapped_atom_constructors", true, None);
-    let tag_of = |class_id: u32| vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
+    let tag_of = |class_id: u32| vm.world.class_tags.get(class_id as usize).copied().unwrap_or(0x20);
     let turfs = instances.iter().rev().filter(|&&(_, class, _)| tag_of(class) == 0x0A);
     let movables = instances.iter().filter(|&&(_, class, _)| matches!(tag_of(class), 0x08 | 0x09));
     let calls = areas.iter().chain(turfs).map(|&(id, class, _)| (id, class, false))
@@ -244,18 +244,18 @@ impl BootStorage {
         id
     }
 
-    fn install(self, vm: &mut Vm<'_>) {
-        vm.lists().install_boot_positions(self.lists);
-        let heap = vm.heap();
+    fn install(self, world: &mut WorldState, type_field: u32) {
+        world.lists().install_boot_positions(self.lists);
+        let heap = world.heap();
         let alloc = |class, fields: &[(u32, Val)]| {
             // Boot fields are counted, but boot objects never had a creation zero-check.
             let id = heap.alloc(DELETED_CLASS, &[]);
             heap.replace(id, class, fields);
         };
         for (ty, loc) in self.atoms {
-            let identity = (vm.type_field, ty);
+            let identity = (type_field, ty);
             match loc {
-                Some(loc) => alloc(ty.data, &[identity, (vm.loc_id_spatial, Val::object(loc))]),
+                Some(loc) => alloc(ty.data, &[identity, (world.loc_id_spatial, Val::object(loc))]),
                 None => alloc(ty.data, &[identity]),
             }
         }
@@ -264,20 +264,20 @@ impl BootStorage {
         }
         // The existing index constructor accepts the unpublished slot slice. Frames
         // and the optional second execution mode share this arena only after install.
-        let slots = Rc::get_mut(&mut vm.objects).expect("exclusive boot arena").get_mut();
-        let mut index = ContentsIndex::from_objects(slots, vm.loc_id_spatial);
-        if let Some(tiles) = &vm.world.tiles {
+        let slots = world.objects.get_mut();
+        let mut index = ContentsIndex::from_objects(slots, world.loc_id_spatial);
+        if let Some(tiles) = &world.tiles {
             index.tiles = Some(tiles.clone());
             for (&loc, members) in index.members_iter() {
                 if tiles::is_tile(loc) {
                     let count = members.iter().filter(|&&id| {
-                        matches!(vm.class_tags_rc.get(slots[id as usize].class_id as usize), Some(0x08 | 0x09))
+                        matches!(world.class_tags.get(slots[id as usize].class_id as usize), Some(0x08 | 0x09))
                     }).count();
                     tiles.set_movables(loc, count as u32);
                 }
             }
         }
-        *vm.contents.borrow_mut() = index;
+        *world.contents.get_mut() = index;
     }
 }
 
@@ -302,11 +302,11 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
         return Some(id);
     }
 
-    vm.class_defaults.get(class_id as usize)?;
+    vm.world.class_defaults.get(class_id as usize)?;
     // Inherited defaults are resolved from `class_defaults` on read; copying
     // all ~174 fields into every instance is what made the TG world use
     // gigabytes of RSS. Keep only the fields this instance actually sets.
-    let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x08);
+    let tag = vm.world.class_tags.get(class_id as usize).copied().unwrap_or(0x08);
     let id = heap.alloc(class_id, &[(vm.type_field, Val { tag, data: class_id })]);
     let object = Val::object(id);
     if let Err(error) = vm.run_initializers(class_id, object, 0, None) {
@@ -334,8 +334,8 @@ fn intern_world_text(vm: &Vm<'_>, fields: &[(u32, String)]) {
 /// without calling New. The engine uses this for the `/client` instance before
 /// invoking the DMB's real `/client/New`.
 fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
-    vm.class_defaults.get(class_id as usize)?;
-    let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
+    vm.world.class_defaults.get(class_id as usize)?;
+    let tag = vm.world.class_tags.get(class_id as usize).copied().unwrap_or(0x20);
     let id = vm.heap().alloc(class_id, &[(vm.type_field, Val { tag, data: class_id })]);
     if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0, None) {
         let path = vm.class_paths.get(class_id as usize).map_or("?", String::as_str);
@@ -2533,7 +2533,7 @@ fn run() {
         }
     }
 
-    let globals: Rc<RefCell<Vec<Val>>> = Rc::new(RefCell::new(Vec::new()));
+    let globals = RefCell::new(Vec::new());
     let mut var_names: Vec<u32> = Vec::new();
     let mut global_var_entries = Vec::new();
     // The loader resolves ids in file order before the VM and its count table exist.
@@ -2678,7 +2678,7 @@ fn run() {
             global_var_entries.sort_by_key(|&(name, _, _)| name);
         }
     }
-    let global_vars = Rc::new(GlobalVars { entries: global_var_entries, list: Cell::new(None) });
+    let global_vars = GlobalVars { entries: global_var_entries, list: Cell::new(None) };
 
     if layout.is_none() {
         if let (Some((classes, class_end)), Some((str_start, str_count, _))) =
@@ -3163,7 +3163,6 @@ fn run() {
             }
         }
     }
-    let parents_rc: Rc<Vec<u32>> = Rc::new(class_parents.clone());
     // DMB-compiled appearance words, used only by the desktop wire layer. The
     // VM must not apply these as runtime defaults: TG's initializer chain can
     // overwrite them, and doing that here broke world boot.
@@ -3176,9 +3175,7 @@ fn run() {
     let mob_vision_rc: Rc<Vec<Option<MobVision>>> = Rc::new(
         layout.as_ref().map(|l| l.mob_vision.clone()).unwrap_or_default(),
     );
-    let class_tags_rc: Rc<Vec<u8>> = Rc::new(
-        class_paths.iter().map(|p| class_type_tag(p)).collect(),
-    );
+    let class_tags: Vec<u8> = class_paths.iter().map(|p| class_type_tag(p)).collect();
     let parent_type_id: u32 = strings
         .iter()
         .position(|s| s == "parent_type")
@@ -3263,7 +3260,7 @@ fn run() {
     // The tile store is on unless RUSTYOND_TILES=off asks for arena turfs.
     let tiles = (std::env::var("RUSTYOND_TILES").as_deref() != Ok("off")).then(|| {
         let flags = (0..defaults.len() as u32).map(|class| {
-            let flag = |field, mask| if class_default_value(&defaults, &class_tags_rc, class, field)
+            let flag = |field, mask| if class_default_value(&defaults, &class_tags, class, field)
                 .is_some_and(|v| v.truthy()) { mask } else { 0 };
             flag(density_id, tiles::F_DENSE) | flag(opacity_id, tiles::F_OPAQUE)
         }).collect();
@@ -3297,7 +3294,6 @@ fn run() {
         .position(|s| s == "size")
         .map(|i| i as u32)
         .unwrap_or(0xFFFF);
-    let vectors: Rc<RefCell<Vec<Vector>>> = Rc::new(RefCell::new(Vec::new()));
     let loc_id_spatial: u32 = strings
         .iter()
         .position(|s| s == "loc")
@@ -3472,8 +3468,6 @@ fn run() {
             }
         }
     }
-    let defaults_rc: Rc<Vec<Vec<(u32, Val)>>> = Rc::new(defaults.clone());
-    let list_defaults_rc: Rc<Vec<Vec<(u32, u32)>>> = Rc::new(list_defaults.clone());
     let class_index: HashMap<String, u32> = class_paths
         .iter()
         .enumerate()
@@ -3520,19 +3514,15 @@ fn run() {
         .iter()
         .position(|s| s == "vars")
         .map_or(0xFFFF, |i| i as u32);
-    let string_ids = |name: &str| -> Rc<Vec<u32>> {
-        Rc::new(
-            strings
-                .iter()
-                .enumerate()
-                .filter(|(_, text)| text.as_str() == name)
-                .map(|(i, _)| i as u32)
-                .collect(),
-        )
+    let string_ids = |name: &str| -> Vec<u32> {
+        strings.iter().enumerate()
+            .filter(|(_, text)| text.as_str() == name)
+            .map(|(i, _)| i as u32)
+            .collect()
     };
     let key_ids = string_ids("key");
     let ckey_ids = string_ids("ckey");
-    let mob_ids = string_ids("mob");
+    let mob_ids = Rc::new(string_ids("mob"));
     let mut builtin_var_ids: HashMap<u8, Vec<u32>> = HashMap::new();
     {
         let resolve = |names: &[&str]| -> Vec<u32> {
@@ -3696,11 +3686,7 @@ fn run() {
             class_saved_vars.push(saved);
         }
     }
-    let class_var_order = Rc::new(class_var_order);
     let class_saved_vars = Rc::new(class_saved_vars);
-    let builtin_var_ids = Rc::new(builtin_var_ids);
-    let world_var_ids = Rc::new(world_var_ids);
-    let vars_proxies = Rc::new(RefCell::new(HashMap::new()));
 
     let world_name = layout.as_ref().map_or(0xFFFF, |l| l.world_name);
     let tick_lag = layout.as_ref().map_or(1.0, |l| l.tick_millis.max(1) as f32 / 100.0);
@@ -3797,7 +3783,36 @@ fn run() {
         map.compact_chunks();
     }
     let world_epoch = next_filter_epoch();
-    let world = Rc::new(WorldState {
+    let mut world = WorldState {
+        objects: Default::default(),
+        dmlists: Default::default(),
+        assoc: Default::default(),
+        contents: Default::default(),
+        globals,
+        global_vars,
+        class_defaults: defaults,
+        class_list_defaults: list_defaults,
+        class_tags,
+        class_var_order,
+        builtin_var_ids,
+        world_var_ids,
+        strings: strings.clone(),
+        dyn_strings: Default::default(),
+        intern: Default::default(),
+        key_ids,
+        ckey_ids,
+        len_id: strings.iter().position(|s| s == "len").map_or(57, |i| i as u32),
+        parent_type_id,
+        contents_id: id_of("contents"),
+        x_id,
+        y_id,
+        z_id,
+        size_id,
+        vectors: Default::default(),
+        loc_id_spatial,
+        vars_id,
+        vars_proxies: Default::default(),
+        alist_ids: Default::default(),
         bindings: tiles.as_ref().map(|map| map.bindings.clone()).unwrap_or_default(),
         region_profile: runtime::region_profile::RegionProfile::open(&proc_paths),
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: MapPositions { arena: turf_pos_map, tiles: tiles.clone() } }),
@@ -3842,19 +3857,19 @@ fn run() {
             ..Default::default()
         },
         dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
+        class_parents,
         dead_lists: Default::default(),
         assoc_only: Default::default(),
         lent_ids: Default::default(),
         tag_ids: Default::default(),
         tag_cache: RefCell::new(HashMap::new()),
         ref_counts,
-    });
+    };
+    if exec_idx != usize::MAX || boot || !exec_seq.is_empty() {
+        boot_storage.install(&mut world, type_field);
+    }
+    let world = Rc::new(world);
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
-    let contents = Rc::new(RefCell::new(ContentsIndex::default()));
-    let mut initialized_objects = None;
-    let lists_h = Rc::new(RefCell::new(ListRows::default()));
-    let assoc_h = Rc::new(RefCell::new(ListRows::default()));
-    let mut boot_storage = Some(boot_storage);
     // TG declares many verbs as ordinary procs with `set category = "..."`, so
     // path matching alone misses them. DMB proc metadata carries the category
     // for every verb; use both sources to build the client's verb table.
@@ -3878,7 +3893,7 @@ fn run() {
     // class verb arrays, MakeProtoObjAppearance). Those lists are DMB list ids
     // recorded in `list_defaults`; their procs need definitions too.
     if verbs_id != 0xFFFF {
-        for fields in &list_defaults {
+        for fields in &world.class_list_defaults {
             if let Some(&(_, list_id)) = fields.iter().find(|(field, _)| *field == verbs_id) {
                 for &item in lists.get(list_id as usize).into_iter().flatten() {
                     let id = item as usize;
@@ -3953,47 +3968,16 @@ fn run() {
             procs: &proc_infos,
             argprocs: &argprocs,
             proc_refs: RefCell::new(Vec::new()),
-            len_id: strings
-                .iter()
-                .position(|s| s == "len")
-                .map(|i| i as u32)
-                .unwrap_or(57),
-            contents_id: id_of("contents"),
-            x_id,
-            y_id,
-            z_id,
-            size_id,
-            vectors: vectors.clone(),
             genesis_seen: Cell::new(false),
-            loc_id_spatial,
-            vars_id,
-            class_var_order: class_var_order.clone(),
             plain_class_fields: std::cell::OnceCell::new(),
-            builtin_var_ids: builtin_var_ids.clone(),
-            world_var_ids: world_var_ids.clone(),
-            vars_proxies: vars_proxies.clone(),
-            alist_ids: Rc::new(RefCell::new(std::collections::HashSet::new())),
             density_id,
-            contents: contents.clone(),
             opacity_id,
             view_size,
-            parents_rc: parents_rc.clone(),
             class_flags_rc: class_flags_rc.clone(),
-            class_tags_rc: class_tags_rc.clone(),
-            parent_type_id,
-            globals: globals.clone(),
-            global_vars: global_vars.clone(),
-            objects: Default::default(),
-            dmlists: lists_h.clone(),
-            assoc: assoc_h.clone(),
             strings: strings.as_slice(),
-            strings_rc: strings.clone(),
-            key_ids: key_ids.clone(),
-            ckey_ids: ckey_ids.clone(),
             string_raw: &string_raw,
             class_paths: &class_paths,
             class_obj_names: &class_obj_names,
-            class_parents: &class_parents,
             proc_class: &proc_class,
             proc_suffix: &proc_suffix,
             proc_index: &proc_index,
@@ -4002,8 +3986,6 @@ fn run() {
             previous_proc: &previous_proc,
             type_order: &type_order,
             proc_paths: &proc_paths,
-            class_defaults: defaults_rc.clone(),
-            class_list_defaults: list_defaults_rc.clone(),
             dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(runtime::TaskQueue::default()),
             wire_field_ids: RefCell::new(HashMap::new()),
@@ -4018,8 +4000,6 @@ fn run() {
             vm_clients: RefCell::new(Vec::new()),
             now: Cell::new(0),
             rng: RefCell::new(MtRand::new(5489)),
-            dyn_strings: Rc::new(RefCell::new(Vec::new())),
-            intern: Rc::new(RefCell::new(HashMap::new())),
             static_string_ids: std::cell::OnceCell::new(),
             tag_class_defaults: std::cell::OnceCell::new(),
             string_cache: RefCell::new(HashMap::new()),
@@ -4069,8 +4049,6 @@ fn run() {
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };
-        boot_storage.take().unwrap().install(&mut vm);
-        initialized_objects = Some(vm.objects.clone());
         let _execution = vm.exec.bind_world(&vm.world);
         vm.world.byondapi.set_vm(&vm);
         vm.rebuild_ref_counts();
@@ -4638,7 +4616,7 @@ fn run() {
     }
 
     if !exec_seq.is_empty() {
-        let mut vm = Vm {
+        let vm = Vm {
             engine: engine::Engine::new(workers), // vc: bridge
             regex_store: RegexStore::new(strings.as_slice()),
             database_store: Default::default(),
@@ -4662,47 +4640,16 @@ fn run() {
             procs: &proc_infos,
             argprocs: &argprocs,
             proc_refs: RefCell::new(Vec::new()),
-            len_id: strings
-                .iter()
-                .position(|s| s == "len")
-                .map(|i| i as u32)
-                .unwrap_or(57),
-            contents_id: id_of("contents"),
-            x_id,
-            y_id,
-            z_id,
-            size_id,
-            vectors: vectors.clone(),
             genesis_seen: Cell::new(false),
-            loc_id_spatial,
-            vars_id,
-            class_var_order: class_var_order.clone(),
             plain_class_fields: std::cell::OnceCell::new(),
-            builtin_var_ids: builtin_var_ids.clone(),
-            world_var_ids: world_var_ids.clone(),
-            vars_proxies: vars_proxies.clone(),
-            alist_ids: Rc::new(RefCell::new(std::collections::HashSet::new())),
             density_id,
-            contents,
             opacity_id,
             view_size,
-            parents_rc: parents_rc.clone(),
             class_flags_rc: class_flags_rc.clone(),
-            class_tags_rc: class_tags_rc.clone(),
-            parent_type_id,
-            globals: globals.clone(),
-            global_vars: global_vars.clone(),
-            objects: initialized_objects.unwrap_or_default(),
-            dmlists: lists_h.clone(),
-            assoc: assoc_h.clone(),
             strings: strings.as_slice(),
-            strings_rc: strings.clone(),
-            key_ids: key_ids.clone(),
-            ckey_ids: ckey_ids.clone(),
             string_raw: &string_raw,
             class_paths: &class_paths,
             class_obj_names: &class_obj_names,
-            class_parents: &class_parents,
             proc_class: &proc_class,
             proc_suffix: &proc_suffix,
             proc_index: &proc_index,
@@ -4711,8 +4658,6 @@ fn run() {
             previous_proc: &previous_proc,
             type_order: &type_order,
             proc_paths: &proc_paths,
-            class_defaults: defaults_rc.clone(),
-            class_list_defaults: list_defaults_rc.clone(),
             dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(runtime::TaskQueue::default()),
             wire_field_ids: RefCell::new(HashMap::new()),
@@ -4727,8 +4672,6 @@ fn run() {
             vm_clients: RefCell::new(Vec::new()),
             now: Cell::new(0),
             rng: RefCell::new(MtRand::new(5489)),
-            dyn_strings: Rc::new(RefCell::new(Vec::new())),
-            intern: Rc::new(RefCell::new(HashMap::new())),
             static_string_ids: std::cell::OnceCell::new(),
             tag_class_defaults: std::cell::OnceCell::new(),
             string_cache: RefCell::new(HashMap::new()),
@@ -4778,7 +4721,6 @@ fn run() {
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };
-        if let Some(storage) = boot_storage { storage.install(&mut vm); }
         let _execution = vm.exec.bind_world(&vm.world);
         vm.world.byondapi.set_vm(&vm);
         vm.rebuild_ref_counts();

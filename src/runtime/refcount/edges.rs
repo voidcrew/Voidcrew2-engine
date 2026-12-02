@@ -97,11 +97,11 @@ impl Edges {
     }
 
     pub(super) fn refresh(&mut self, vm: &Vm<'_>, memos: &HashMap<u32, Val>) {
-        let lists = vm.dmlists.borrow();
-        let assoc = vm.assoc.borrow();
-        let contents = vm.contents.borrow();
-        let proxies = vm.vars_proxies.borrow();
-        let globals = vm.globals.borrow();
+        let lists = vm.world.dmlists.borrow();
+        let assoc = vm.world.assoc.borrow();
+        let contents = vm.world.contents.borrow();
+        let proxies = vm.world.vars_proxies.borrow();
+        let globals = vm.world.globals.borrow();
         self.globals.refresh(globals.len(), &mut self.incoming, |id, values| {
             if counted::tracked(globals[id]) { values.push(globals[id]); }
         });

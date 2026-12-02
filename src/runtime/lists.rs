@@ -1007,37 +1007,35 @@ impl Lists<'_> {
     }
 }
 
-impl Frame {
+impl WorldState {
+    #[inline]
     pub(crate) fn lists(&self) -> Lists<'_> {
         Lists {
-            counts: &self.world.ref_counts,
-            region_profile: self.world.region_profile.as_deref(),
+            counts: &self.ref_counts,
+            region_profile: self.region_profile.as_deref(),
             items: &self.dmlists,
             assoc: &self.assoc,
             alists: &self.alist_ids,
-            dead: &self.world.dead_lists,
-            assoc_only: &self.world.assoc_only,
-            filters: &self.world.filters,
+            dead: &self.dead_lists,
+            assoc_only: &self.assoc_only,
+            filters: &self.filters,
             objects: &self.objects,
             class_tags: &self.class_tags,
         }
     }
 }
 
-impl Vm<'_> {
+impl Frame {
+    #[inline]
     pub(crate) fn lists(&self) -> Lists<'_> {
-        Lists {
-            counts: &self.world.ref_counts,
-            region_profile: self.world.region_profile.as_deref(),
-            items: &self.dmlists,
-            assoc: &self.assoc,
-            alists: &self.alist_ids,
-            dead: &self.world.dead_lists,
-            assoc_only: &self.world.assoc_only,
-            filters: &self.world.filters,
-            objects: &self.objects,
-            class_tags: &self.class_tags_rc,
-        }
+        self.world.lists()
+    }
+}
+
+impl Vm<'_> {
+    #[inline]
+    pub(crate) fn lists(&self) -> Lists<'_> {
+        self.world.lists()
     }
 }
 

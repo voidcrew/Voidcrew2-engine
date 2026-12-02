@@ -179,8 +179,8 @@ impl Vm<'_> {
 
         let turf_class = self.world.default_turf;
         let area_class = self.world.default_area;
-        if f.class_tags.get(turf_class as usize) != Some(&0x0a)
-            || f.class_tags.get(area_class as usize) != Some(&0x0b)
+        if f.world.class_tags.get(turf_class as usize) != Some(&0x0a)
+            || f.world.class_tags.get(area_class as usize) != Some(&0x0b)
         {
             return Err("world defaults do not identify a turf and area class".into());
         }
@@ -295,8 +295,8 @@ impl Vm<'_> {
 
         let turf_class = self.world.default_turf;
         let area_class = self.world.default_area;
-        if f.class_tags.get(turf_class as usize) != Some(&0x0a)
-            || f.class_tags.get(area_class as usize) != Some(&0x0b)
+        if f.world.class_tags.get(turf_class as usize) != Some(&0x0a)
+            || f.world.class_tags.get(area_class as usize) != Some(&0x0b)
         {
             return Err("world defaults do not identify a turf and area class".into());
         }
@@ -532,7 +532,7 @@ impl Vm<'_> {
         f.world.note_mutation(MapMutation::Deleted(id));
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
-            pending.extend_from_slice(f.contents.borrow().get(id));
+            pending.extend_from_slice(f.world.contents.borrow().get(id));
             self.vis_forget(id);
             self.image_loc_deleted(f, id);
             set_loc(f, id, Val::null());

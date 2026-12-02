@@ -236,7 +236,7 @@ pub(crate) fn list_items(cx: &BridgeCx, v: Val) -> Result<Vec<Val>, String> {
 
 pub(crate) fn assoc_items(cx: &BridgeCx, v: Val) -> Result<Vec<(Val, Val)>, String> {
     let keys = list_items(cx, v)?;
-    let proxy = cx.frame.vars_proxies.borrow().get(&v.data).copied();
+    let proxy = cx.frame.world.vars_proxies.borrow().get(&v.data).copied();
     let lists = cx.frame.lists();
     keys.into_iter()
         .map(|key| {

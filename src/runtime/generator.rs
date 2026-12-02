@@ -173,7 +173,7 @@ impl Vm<'_> {
         match v.tag {
             0x00 => Ok(End::Vec { c: [0.0; 3], dim: 2 }),
             VEC_TAG => {
-                let vec = self.vectors.borrow().get(v.data as usize).copied().ok_or("expected vector or list")?;
+                let vec = self.world.vectors.borrow().get(v.data as usize).copied().ok_or("expected vector or list")?;
                 Ok(End::Vec { c: [vec.x, vec.y, vec.z], dim: vec.dim.max(2) })
             }
             0x28 => {
@@ -285,7 +285,7 @@ impl Vm<'_> {
             if self.class_paths.get(class as usize).is_some_and(|p| p == "/generator") {
                 return true;
             }
-            let Some(&parent) = self.class_parents.get(class as usize) else { break };
+            let Some(&parent) = self.world.class_parents.get(class as usize) else { break };
             if parent == class || parent == 0xFFFF {
                 break;
             }
@@ -360,7 +360,7 @@ impl Vm<'_> {
     }
 
     fn push_gen_vector(&self, dim: u8, c: [f32; 3]) -> Val {
-        let mut vecs = self.vectors.borrow_mut();
+        let mut vecs = self.world.vectors.borrow_mut();
         let id = vecs.len() as u32;
         vecs.push(Vector { dim, x: c[0], y: c[1], z: c[2] });
         Val { tag: VEC_TAG, data: id }

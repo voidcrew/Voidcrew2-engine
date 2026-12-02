@@ -145,7 +145,7 @@ impl Rect {
         // A tile can occur in a different holder's vis_contents without its own fields.
         for id in self.ids() {
             let indexed = {
-                let ci = vm.contents.borrow();
+                let ci = vm.world.contents.borrow();
                 ci.vis.contents_list(id).is_some() || ci.vis.locs_list(id).is_some()
             };
             if indexed {
@@ -177,10 +177,10 @@ fn values(vm: &Vm, col: &ColumnData, kind: ColKind, n: usize) -> Result<Vec<Val>
         match val.tag {
             0 if val.data == 0 => (),
             0x2a => (),
-            0x06 if (val.data as usize) < vm.strings.len() + vm.dyn_strings.borrow().len() => (),
+            0x06 if (val.data as usize) < vm.strings.len() + vm.world.dyn_strings.borrow().len() => (),
             0x28 if vm.lists().is_live(val.data) => (),
             0x29 if vm.heap().exists(val.data) => (),
-            tag if vm.class_tags_rc.get(val.data as usize) == Some(&tag) => (),
+            tag if vm.world.class_tags.get(val.data as usize) == Some(&tag) => (),
             _ => return Err(bad()),
         }
         Ok(val)
@@ -251,7 +251,7 @@ pub(crate) fn install(
     if data
         .classes
         .iter()
-        .any(|&c| vm.class_tags_rc.get(c as usize) != Some(&0x0a))
+        .any(|&c| vm.world.class_tags.get(c as usize) != Some(&0x0a))
     {
         return Err("level class is not a turf".into());
     }
@@ -361,8 +361,8 @@ pub(crate) fn install(
                 };
                 let expected = tiles.image_value(cell.image, f).or_else(|| {
                     class_default_value(
-                        &vm.class_defaults,
-                        &vm.class_tags_rc,
+                        &vm.world.class_defaults,
+                        &vm.world.class_tags,
                         data.classes[usize::from(cell.class)],
                         f,
                     )
@@ -536,7 +536,7 @@ pub(crate) fn world_hash(vm: &Vm, z: u16, x: u16, y: u16, w: u16, h: u16) -> u64
             {
                 continue;
             }
-            let default = class_default_value(&vm.class_defaults, &vm.class_tags_rc, class, f)
+            let default = class_default_value(&vm.world.class_defaults, &vm.world.class_tags, class, f)
                 .unwrap_or_else(Val::null);
             if v != default {
                 row.insert(name, v);
@@ -563,7 +563,7 @@ pub(crate) fn release(
     let start = Instant::now();
     let rect = Rect { z, x, y, w, h };
     let tiles = rect.empty(vm)?;
-    if vm.class_tags_rc.get(proto.class as usize) != Some(&0x0a)
+    if vm.world.class_tags.get(proto.class as usize) != Some(&0x0a)
         || vm.heap().kind_of(proto.area) != 0x0b
     {
         return Err("release requires a turf class and live area".into());

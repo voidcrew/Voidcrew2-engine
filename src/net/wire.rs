@@ -788,7 +788,7 @@ pub(super) trait AppearanceSource<'a> {
             && let Some(class) = vm.heap().class_of(value.data) {
             let ids = vm.appearance_var_ids();
             let list = |field| snapshot.get(&field).copied()
-                .or_else(|| class_default_value(&vm.class_defaults, &vm.class_tags_rc,
+                .or_else(|| class_default_value(&vm.world.class_defaults, &vm.world.class_tags,
                     class, field))
                 .filter(|v| v.tag == 0x28)
                 .map(|v| vm.lists().items(v.data)).unwrap_or_default();
@@ -846,7 +846,7 @@ fn field_ids(vm: &Vm<'_>, name: &str) -> Vec<u32> {
         .map(|(i, _)| i as u32)
         .collect();
     let base = vm.strings.len() as u32;
-    ids.extend(vm.dyn_strings.borrow().iter().enumerate()
+    ids.extend(vm.world.dyn_strings.borrow().iter().enumerate()
         .filter(|(_, text)| text.as_str() == name)
         .map(|(i, _)| base + i as u32));
     vm.wire_field_ids.borrow_mut().insert(name.to_owned(), ids.clone());
@@ -892,7 +892,7 @@ fn field_any_ex<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, hon
     }
     let mut class_id = class_id;
     for _ in 0..64 {
-        if let Some(defaults) = vm.class_defaults.get(class_id as usize) {
+        if let Some(defaults) = vm.world.class_defaults.get(class_id as usize) {
             if let Some(value) = ids.iter().find_map(|&field| {
                 defaults.iter().find(|(key, _)| *key == field).map(|(_, value)| *value)
                     .filter(|value| honor_null_own || non_null(*value).is_some())
@@ -911,7 +911,7 @@ fn field_any_ex<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, hon
                 return Some(value);
             }
         }
-        let Some(parent) = vm.class_parents.get(class_id as usize).copied()
+        let Some(parent) = vm.world.class_parents.get(class_id as usize).copied()
             .filter(|&parent| parent != 0xFFFF) else { break };
         class_id = parent;
     }
@@ -945,7 +945,7 @@ fn dmb_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
                 return Some(value);
             }
         }
-        let Some(parent) = vm.class_parents.get(class_id as usize).copied()
+        let Some(parent) = vm.world.class_parents.get(class_id as usize).copied()
             .filter(|&parent| parent != 0xFFFF) else { break };
         class_id = parent;
     }
@@ -1011,7 +1011,7 @@ fn mob_vision(vm: &Vm<'_>, id: u32) -> Option<MobVision> {
         if let Some(vision) = vm.mob_vision.get(class_id as usize).copied().flatten() {
             return Some(vision);
         }
-        let Some(parent) = vm.class_parents.get(class_id as usize).copied()
+        let Some(parent) = vm.world.class_parents.get(class_id as usize).copied()
             .filter(|&parent| parent != 0xFFFF) else { break };
         class_id = parent;
     }
@@ -1053,7 +1053,7 @@ fn eye_values(vm: &Vm<'_>, id: u32, name: &str) -> Vec<f32> {
         push(vm.heap().allocated_own(id, field));
     }
     for _ in 0..64 {
-        if let Some(row) = vm.class_defaults.get(class_id as usize) {
+        if let Some(row) = vm.world.class_defaults.get(class_id as usize) {
             for &field in &ids {
                 push(row.iter().find(|(key, _)| *key == field).map(|(_, value)| *value));
             }
@@ -1063,7 +1063,7 @@ fn eye_values(vm: &Vm<'_>, id: u32, name: &str) -> Vec<f32> {
                 push(row.iter().find(|(key, _)| *key == field).map(|(_, value)| *value));
             }
         }
-        let Some(parent) = vm.class_parents.get(class_id as usize).copied()
+        let Some(parent) = vm.world.class_parents.get(class_id as usize).copied()
             .filter(|&parent| parent != 0xFFFF) else { break };
         class_id = parent;
     }
@@ -1116,7 +1116,7 @@ fn eye_flags(vm: &Vm<'_>, id: u32) -> u32 {
     let class_mask = if vm.large_ids { !0x7f } else { !0 };
     for _ in 0..64 {
         flags |= vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0) & class_mask;
-        let Some(parent) = vm.class_parents.get(class_id as usize).copied()
+        let Some(parent) = vm.world.class_parents.get(class_id as usize).copied()
             .filter(|&parent| parent != 0xFFFF) else { break };
         class_id = parent;
     }
@@ -1678,7 +1678,7 @@ fn verbs_for_class(vm: &Vm<'_>, path: &str) -> Vec<u16> {
         return Vec::new();
     };
     let field = field_id(vm, "verbs");
-    let value = vm.class_defaults.get(class_id).and_then(|defaults| {
+    let value = vm.world.class_defaults.get(class_id).and_then(|defaults| {
         defaults.iter().find(|(key, _)| Some(*key) == field).map(|(_, value)| *value)
     });
     verb_ids(vm, value)
@@ -1979,7 +1979,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// is supplied by the caller so it stays with the atom for its lifetime.
     fn register_hud(&mut self, object_id: u32, sink: &mut dyn OverlaySink) -> Option<(u32, u8, u32)> {
         let class_id = object_class_id(self.vm, object_id)?;
-        let tag = self.vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
+        let tag = self.vm.world.class_tags.get(class_id as usize).copied().unwrap_or(0x20);
         let kind = visual_kind(self.vm, class_id, tag);
         let icon = self.icon_ordinal(field_any(self.vm, object_id, "icon"));
 
@@ -2145,7 +2145,7 @@ fn object_created(vm: &Vm<'_>, id: u32) -> Option<u32> {
 
 fn object_visual_kind(vm: &Vm<'_>, id: u32) -> Option<u8> {
     let class = object_class_id(vm, id)?;
-    let tag = vm.class_tags_rc.get(class as usize).copied().unwrap_or(0x20);
+    let tag = vm.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
     Some(visual_kind(vm, class, tag))
 }
 
@@ -2174,7 +2174,7 @@ pub fn mob_has_map_appearance(vm: &Vm<'_>, mob: u32) -> bool {
 }
 
 fn object_area_id(vm: &Vm<'_>, id: u32) -> Option<u32> {
-    let value = field_of(vm, id, Some(vm.loc_id_spatial))?;
+    let value = field_of(vm, id, Some(vm.world.loc_id_spatial))?;
     (value.tag == 0x29 && value.data != u32::MAX).then_some(value.data)
 }
 
@@ -2278,7 +2278,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     let mut seen_movables = std::collections::HashSet::new();
     let mut player: Option<WireObject> = None;
     {
-        let contents = vm.contents.borrow();
+        let contents = vm.world.contents.borrow();
         for z in 0..depth {
             for y in 0..height {
                 for x in 0..width {
@@ -2339,7 +2339,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     let mut default_turf_used = false;
     let mut default_area_used = false;
     {
-        let contents = vm.contents.borrow();
+        let contents = vm.world.contents.borrow();
         for gy in 0..cache_h {
             for gx in 0..cache_w {
                 let wx = origin_x as i32 + gx as i32;
@@ -2740,7 +2740,7 @@ pub(super) fn atom_record_body<'a>(
     let vm = source.vm();
     let class_id = object_class_id(vm, object_id)?;
     let class_flags = vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0);
-    let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
+    let tag = vm.world.class_tags.get(class_id as usize).copied().unwrap_or(0x20);
     let kind = visual_kind(vm, class_id, tag);
     // dd.exe writes the instance's own name, or the DMB class record's initial
     // name when it has none. Inheriting `/turf`'s "turf" or `/obj`'s name here

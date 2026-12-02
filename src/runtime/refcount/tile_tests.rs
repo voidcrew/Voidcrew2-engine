@@ -20,6 +20,7 @@ fn with_tiles(test: impl FnOnce(&Vm<'_>, &TileMap, Proto)) {
         let class = vm.world.default_turf;
         let area = vm.heap().alloc(vm.world.default_area, &[]);
         let proto = Proto { class, area };
+        let air = vm.alloc_string("atmos_adjacent_turfs".to_owned());
         let world = Rc::get_mut(&mut vm.world).unwrap();
         let tiles = Rc::new(TileMap::new(
             vm.type_field,
@@ -37,9 +38,8 @@ fn with_tiles(test: impl FnOnce(&Vm<'_>, &TileMap, Proto)) {
         grid.dimensions = (WIDTH.into(), HEIGHT.into(), 1);
         grid.turfs.clear();
         grid.positions.tiles = Some(tiles.clone());
-        vm.contents.borrow_mut().tiles = Some(tiles.clone());
-        let air = vm.alloc_string("atmos_adjacent_turfs".to_owned());
-        Rc::make_mut(&mut vm.class_var_order)[class as usize].extend([vm.name_id, air]);
+        world.contents.get_mut().tiles = Some(tiles.clone());
+        world.class_var_order[class as usize].extend([vm.name_id, air]);
 
         let _binding = vm.exec.bind_world(&vm.world);
         GUARDED.set(true);
@@ -302,7 +302,7 @@ fn tile_contents_and_native_views_survive_only_while_owned() {
         tick(vm);
         assert!(!vm.heap().exists(member.data));
         assert!(
-            !vm.lists().is_live(vars.data) && !vm.vars_proxies.borrow().contains_key(&vars.data)
+            !vm.lists().is_live(vars.data) && !vm.world.vars_proxies.borrow().contains_key(&vars.data)
         );
         assert!(!vm.lists().is_live(vis.data));
     });
@@ -387,7 +387,7 @@ fn a_small_world_releases_a_replaced_vars_view_after_its_external_alias() {
         }
         vm.heap().unset(outside, vm.name_id);
         tick(vm);
-        assert!(!vm.lists().is_live(old.data) && !vm.vars_proxies.borrow().contains_key(&old.data));
+        assert!(!vm.lists().is_live(old.data) && !vm.world.vars_proxies.borrow().contains_key(&old.data));
         assert!(vm.lists().is_live(new.data) && vm.lists().is_live(other.data));
     });
 }

@@ -258,7 +258,7 @@ impl Vm<'_> {
             "tag":value.tag,"data":value.data,"text":self.render_val(&value)
         });
         let global = |name: &str| {
-            let globals = self.globals.borrow();
+            let globals = self.world.globals.borrow();
             self.var_names.iter().enumerate().filter_map(|(slot, &id)| {
                 if self.strings.get(id as usize).is_none_or(|s| s != name) {
                     return None;
@@ -613,7 +613,7 @@ impl<'a> Vm<'a> {
         let lists = list_memory.slots;
         let list_items = list_memory.items;
         let assoc = list_memory.assoc_slots;
-        let dyn_strings = self.dyn_strings.borrow().len();
+        let dyn_strings = self.world.dyn_strings.borrow().len();
         let (pending, pending_frames, pending_stack) = {
             let p = self.pending.borrow();
             (
@@ -663,8 +663,8 @@ impl<'a> Vm<'a> {
             "list_slots": lists, "dead_lists": list_memory.dead, "list_storage_bytes": list_memory.bytes,
             "assoc_entries": list_memory.assoc_entries,
             "assoc_header_bytes": list_memory.assoc_header_bytes,
-            "dynamic_string_bytes": self.dyn_strings.borrow().iter().map(String::capacity).sum::<usize>(),
-            "intern_key_bytes": self.intern.borrow().keys().map(String::capacity).sum::<usize>(),
+            "dynamic_string_bytes": self.world.dyn_strings.borrow().iter().map(String::capacity).sum::<usize>(),
+            "intern_key_bytes": self.world.intern.borrow().keys().map(String::capacity).sum::<usize>(),
             "icon_slots": icon_slots, "unique_pixel_bytes": pixel_bytes, "dynamic_resource_bytes": resource_bytes,
             "decoded_cache_entries": cache_entries, "decoded_cache_bytes": cache_bytes,
             "decoded_cache_limit": cache_limit, "decoded_base_weak_entries": weak_entries,

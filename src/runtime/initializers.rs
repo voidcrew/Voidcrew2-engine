@@ -22,7 +22,7 @@ impl Vm<'_> {
             return Ok(program.clone());
         }
         if depth >= 128 { return Err("initializer inheritance cycle".into()); }
-        let parent = self.class_parents.get(class as usize).copied().unwrap_or(0xffff);
+        let parent = self.world.class_parents.get(class as usize).copied().unwrap_or(0xffff);
         let inherited = if parent != 0xffff { self.initializer(parent, depth + 1)? } else { None };
         let own = self.class_inits.get(class as usize).copied()
             .filter(|&p| p != 0xffff && (p as usize) < self.procs.len());

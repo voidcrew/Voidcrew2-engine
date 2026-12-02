@@ -61,7 +61,7 @@ fn weighted<T>(
 fn ancestry(cx: &BridgeCx, id: TypeId) -> Vec<TypeId> {
     std::iter::successors(Some(id), |&c| {
         cx.vm
-            .class_parents
+            .world.class_parents
             .get(c as usize)
             .copied()
             .filter(|&p| p != 0xffff && p != c && (p as usize) < cx.vm.class_paths.len())
@@ -660,7 +660,7 @@ impl Output {
         let amount = column("mineralAmt")?;
         let floor = column("turf_type")?;
         let path = |id: u32| Val {
-            tag: cx.frame.class_tags[id as usize],
+            tag: cx.frame.world.class_tags[id as usize],
             data: id,
         };
         let optional = |bytes: &[u8], i: usize, palette: &[u32]| {
@@ -833,7 +833,7 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         Val::num((cell / w) as f32),
                         Val::num((depth + 1) as f32),
                         path.map_or_else(Val::null, |data| Val {
-                            tag: cx.frame.class_tags[data as usize],
+                            tag: cx.frame.world.class_tags[data as usize],
                             data,
                         }),
                     ],
@@ -874,7 +874,7 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             let nullable =
                 |b: &[u8]| usize::from(u16::from_le_bytes([b[i * 2], b[i * 2 + 1]])).checked_sub(1);
             let path = |data| Val {
-                tag: cx.frame.class_tags[data as usize],
+                tag: cx.frame.world.class_tags[data as usize],
                 data,
             };
             rows.push(api::make_list(

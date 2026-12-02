@@ -444,7 +444,7 @@ impl<'a> Vm<'a> {
             if self.class_paths.get(id).is_some_and(|p| p == "/mutable_appearance") {
                 return true;
             }
-            c = self.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
+            c = self.world.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
         }
         false
     }
@@ -705,7 +705,7 @@ impl<'a> Vm<'a> {
         let mut fields = std::mem::take(&mut self.appearances.borrow_mut().field_scratch);
         fields.extend(ids.base.iter().chain(&ids.extra)
             .filter_map(|&id| {
-                class_default_value(&self.class_defaults, self.class_tags_rc.as_slice(), class, id)
+                class_default_value(&self.world.class_defaults, self.world.class_tags.as_slice(), class, id)
                     .map(|v| (id, v))
             }));
         let bits = AppearanceBits::from_word(
@@ -1045,8 +1045,8 @@ impl<'a> Vm<'a> {
         // private copy the first time an object's still-shared list is read.
         let shared = f.heap().class_of(owner as u32).and_then(|class| {
             let default = class_default_value(
-                f.class_defaults.as_slice(),
-                f.class_tags.as_slice(),
+                f.world.class_defaults.as_slice(),
+                f.world.class_tags.as_slice(),
                 class,
                 id,
             )?;
@@ -1146,7 +1146,7 @@ impl<'a> Vm<'a> {
                 mutable = true;
                 break;
             }
-            c = self.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
+            c = self.world.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
         }
         let plane = if mutable { 0.0 } else { FLOAT_PLANE };
         // dd.exe: a /mutable_appearance has an `override` var too (imagevars t9).
@@ -1331,7 +1331,7 @@ impl<'a> Vm<'a> {
     /// Whether `v` is something with an appearance var: an atom or an image-family object.
     pub(crate) fn has_appearance_var(&self, f: &Frame, v: Val) -> bool {
         v.tag == 0x29 && f.heap().class_of(v.data).is_some_and(|class| {
-            matches!(f.class_tags.get(class as usize), Some(0x08..=0x0B)) || self.is_image_family(class)
+            matches!(f.world.class_tags.get(class as usize), Some(0x08..=0x0B)) || self.is_image_family(class)
         })
     }
 }

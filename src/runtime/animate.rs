@@ -479,7 +479,7 @@ impl Vm<'_> {
                     let owner = self.filter_owner(object).unwrap_or(object.data);
                     return Ok(Target { write: object.data, owner });
                 }
-                let atom = matches!(f.class_tags.get(class as usize), Some(0x08..=0x0B));
+                let atom = matches!(f.world.class_tags.get(class as usize), Some(0x08..=0x0B));
                 if atom || self.is_image_family(class) || self.class_is_client(class) {
                     return Ok(Target { write: object.data, owner: object.data });
                 }

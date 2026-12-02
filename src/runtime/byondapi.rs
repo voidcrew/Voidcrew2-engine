@@ -556,7 +556,7 @@ impl<'a> Vm<'a> {
         match v.tag {
             0x28 => v.data != u32::MAX,
             0x29 => self.heap().class_of(v.data)
-                .is_some_and(|class| self.class_tags_rc.get(class as usize) != Some(&0x0A)),
+                .is_some_and(|class| self.world.class_tags.get(class as usize) != Some(&0x0A)),
             _ => false,
         }
     }
@@ -617,7 +617,7 @@ impl<'a> Vm<'a> {
 
     fn find_string_id(&self, s: &str) -> Option<u32> {
         {
-            let mut map = self.intern.borrow_mut();
+            let mut map = self.world.intern.borrow_mut();
             if map.is_empty() {
                 for (i, t) in self.strings.iter().enumerate() {
                     map.entry(t.clone()).or_insert(i as u32);
@@ -661,7 +661,7 @@ impl<'a> Vm<'a> {
                     || heap.allocated_class(loc.data).is_some_and(|class| vars_known(f, class as usize, name))
             }
             0x0E => {
-                f.world_var_ids.contains(&name)
+                f.world.world_var_ids.contains(&name)
                     || self.world.dynamic_fields.borrow().contains_key(&name)
             }
             _ => true,
@@ -1505,7 +1505,7 @@ unsafe extern "C" fn value_is_type(src: *const CByondValue, ty: *const c_char) -
             match c {
                 Some(id) if id == class => return Ok(true),
                 Some(id) => {
-                    let parent = vm.class_parents.get(id).copied().map(|p| p as usize);
+                    let parent = vm.world.class_parents.get(id).copied().map(|p| p as usize);
                     c = parent.filter(|p| *p != 0xFFFF && *p < vm.class_paths.len());
                 }
                 None => break,

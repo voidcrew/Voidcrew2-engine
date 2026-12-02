@@ -212,7 +212,7 @@ impl<'a> Vm<'a> {
                 None => return false,
                 _ => {}
             }
-            c = self.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
+            c = self.world.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
         }
         false
     }
@@ -397,7 +397,7 @@ impl<'a> Vm<'a> {
             return visual;
         }
         // Do not cache an invalid id: a future interned string could acquire it.
-        if field as usize >= self.strings.len() + self.dyn_strings.borrow().len() {
+        if field as usize >= self.strings.len() + self.world.dyn_strings.borrow().len() {
             return false;
         }
         let visual = IMAGE_VISUAL_VARS.contains(&self.string_of(field).as_str());

@@ -202,8 +202,8 @@ fn begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         start: 0,
         events: Vec::new(),
         truncated: false,
-        first_list: cx.frame.dmlists.borrow().len() as u32,
-        globals: cx.frame.globals.borrow().clone(),
+        first_list: cx.frame.world.dmlists.borrow().len() as u32,
+        globals: cx.frame.world.globals.borrow().clone(),
         tick: cx.vm.now.get(),
         errors: errors(cx),
         tasks: cx.vm.pending.borrow().len(),
@@ -243,12 +243,12 @@ fn end(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     }
     // Scalar global slots have their own backing vector, outside the heap/list API.
     // End-state changes are observable here; source review is needed for transient writes.
-    let globals = cx.frame.globals.borrow();
+    let globals = cx.frame.world.globals.borrow();
     for (slot, (old, new)) in s.globals.iter().zip(globals.iter()).enumerate() {
         if old != new {
             let member = cx
                 .frame
-                .global_vars
+                .world.global_vars
                 .entries
                 .iter()
                 .find(|&&(_, index, _)| index == slot)

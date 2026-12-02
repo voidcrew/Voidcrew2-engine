@@ -544,7 +544,7 @@ impl<'a> Vm<'a> {
             ),
             0x29 => {
                 let class = self.heap().class_of(v.data).map(|class| class as usize);
-                match class.and_then(|c| self.class_tags_rc.get(c).copied()).unwrap_or(0) {
+                match class.and_then(|c| self.world.class_tags.get(c).copied()).unwrap_or(0) {
                     0x08 => StatValue::Movable { object: v.data, kind: 3 },
                     0x09 => StatValue::Movable { object: v.data, kind: 2 },
                     0x0a => self.stat_turf_cell(v.data).map_or(StatValue::Null, |cell| StatValue::Turf { cell }),

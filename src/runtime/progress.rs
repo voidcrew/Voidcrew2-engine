@@ -68,8 +68,8 @@ impl Vm<'_> {
         let tripped = progress.sample(phase, force, || {
             let heap = self.heap();
             let objects = heap.memory_sample(self.class_paths.len());
-            let lists = self.dmlists.borrow();
-            let assoc = self.assoc.borrow();
+            let lists = self.world.dmlists.borrow();
+            let assoc = self.world.assoc.borrow();
             let pending = self.pending.borrow();
             let grid = self.world.grid.borrow();
             let (maxx, maxy, maxz) = grid.dimensions;
@@ -85,14 +85,14 @@ impl Vm<'_> {
                 "proc_calls": self.proc_calls.get(),
                 "grid": {"maxx": maxx, "maxy": maxy, "maxz": maxz,
                     "cells": grid.turfs.len(), "positions": grid.positions.len(), "turfs_by_z": turfs_by_z},
-                "contents_index_entries": self.contents.borrow().entry_count(),
+                "contents_index_entries": self.world.contents.borrow().entry_count(),
                 "object_slots": heap.arena_len(),
                 "live_objects": objects.known_class_objects,
                 "object_fields": objects.fields,
                 "lists": lists.len(), "list_elements": lists.iter().map(Vec::len).sum::<usize>(),
                 "assoc_entries": assoc.iter().map(crate::runtime::Assoc::len).sum::<usize>(),
-                "interned_string_bytes": self.intern.borrow().keys().map(String::len).sum::<usize>(),
-                "dynamic_string_bytes": self.dyn_strings.borrow().iter().map(String::len).sum::<usize>(),
+                "interned_string_bytes": self.world.intern.borrow().keys().map(String::len).sum::<usize>(),
+                "dynamic_string_bytes": self.world.dyn_strings.borrow().iter().map(String::len).sum::<usize>(),
                 "icons": icons, "decoded_icon_bytes": decoded, "dynamic_resource_bytes": resources,
                 "pending_tasks": pending.len(), "pending_frames": pending.iter().map(|t| t.frames.len()).sum::<usize>(),
                 "audit": self.boot_audit.as_ref().map(|audit| audit.borrow().retained()),
@@ -118,7 +118,7 @@ impl Vm<'_> {
             path.starts_with("/obj/modular_map_root/") &&
                 (path.ends_with("/New") || path.ends_with("/load_map"))
         }) {
-            let loc = frame.heap().allocated_get(frame.src.data, self.loc_id_spatial);
+            let loc = frame.heap().allocated_get(frame.src.data, self.world.loc_id_spatial);
             eprintln!("BOOT-SHIP-MARKER {}", json!({
                 "proc": path, "tick": self.now.get(), "id": frame.src.data,
                 "stage": if result.is_some() { "return" } else { "entry" },
@@ -172,12 +172,12 @@ impl Vm<'_> {
         let placement = result.filter(|value| value.tag == 0x29).and_then(|ship| {
             let shuttle_id = self.strings.iter().position(|name| name == "shuttle")? as u32;
             let port = field(ship.data, shuttle_id)?;
-            let turf = field(port.data, self.loc_id_spatial)?;
-            let area = field(turf.data, self.loc_id_spatial)?;
+            let turf = field(port.data, self.world.loc_id_spatial)?;
+            let area = field(turf.data, self.world.loc_id_spatial)?;
             let coords = self.world.grid.borrow().positions.get(&turf.data).copied()?;
             Some(json!({
                 "coords": coords, "turf": class_name(turf), "area": class_name(area),
-                "area_turfs": self.contents.borrow().get(area.data).len(),
+                "area_turfs": self.world.contents.borrow().get(area.data).len(),
             }))
         });
         let args: Vec<_> = (0..4).map(|index| {

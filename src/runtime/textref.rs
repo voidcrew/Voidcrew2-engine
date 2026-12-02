@@ -108,7 +108,7 @@ impl Vm<'_> {
     /// area 0x04, client 0x05, image family 0x0d, anything else a /datum (0x21).
     pub(crate) fn instance_type_id(&self, id: u32) -> u8 {
         let Some(class) = self.heap().class_of(id) else { return 0x21 };
-        match self.class_tags_rc.get(class as usize) {
+        match self.world.class_tags.get(class as usize) {
             Some(0x0A) => 0x01,
             Some(0x09) => 0x02,
             Some(0x08) => 0x03,
@@ -203,13 +203,13 @@ impl Vm<'_> {
             table.borrow().get(&type_id).map(|slots| slots.handle(id))
         }).unwrap_or(id);
         let live = match type_id {
-            0x06 => (id as usize) < self.strings.len() + self.dyn_strings.borrow().len(),
+            0x06 => (id as usize) < self.strings.len() + self.world.dyn_strings.borrow().len(),
             0x0e => id == 0,
             0x08..=0x0b | 0x20 => self.class_paths.get(id as usize)
                 .is_some_and(|path| class_type_tag(path) == type_id),
             0x26 => (id as usize) < self.procs.len(),
             0x2a => true,
-            0x0f | 0x55 => self.lists().is_live(id) && !matches!(self.vars_proxies.borrow().get(&id), Some(VarProxy::Obj(_))) && self.lists().is_alist(id) == (type_id == 0x55),
+            0x0f | 0x55 => self.lists().is_live(id) && !matches!(self.world.vars_proxies.borrow().get(&id), Some(VarProxy::Obj(_))) && self.lists().is_alist(id) == (type_id == 0x55),
             0x0c => {
                 // Resource values: `locate("[0xcXXXXXX]")` is how
                 // /datum/asset/json/icon_ref_map discovers every compiled DMI.

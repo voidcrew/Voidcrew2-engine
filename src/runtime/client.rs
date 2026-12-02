@@ -49,11 +49,11 @@ impl<'a> Vm<'a> {
     pub(crate) fn locate_by_tag(&self, tag: &str) -> Val {
         let ids = self.world.tag_ids.get_or_init(|| self.string_ids("tag"));
         let defaults = self.tag_class_defaults.get_or_init(|| {
-            let mut values = Vec::with_capacity(self.class_defaults.len() * ids.len());
-            for class in 0..self.class_defaults.len() {
+            let mut values = Vec::with_capacity(self.world.class_defaults.len() * ids.len());
+            for class in 0..self.world.class_defaults.len() {
                 for &field in ids {
-                    values.push(class_default_value(&self.class_defaults,
-                        &self.class_tags_rc, class as u32, field));
+                    values.push(class_default_value(&self.world.class_defaults,
+                        &self.world.class_tags, class as u32, field));
                 }
             }
             (ids.len(), values)
@@ -62,7 +62,7 @@ impl<'a> Vm<'a> {
         let heap = self.heap();
         let matches = |id: u32| {
             let Some(class) = heap.class_of(id) else { return false };
-            if self.class_tags_rc.get(class as usize).is_none_or(|&tag| tag == 0) {
+            if self.world.class_tags.get(class as usize).is_none_or(|&tag| tag == 0) {
                 return false;
             }
             cached_tag_value(class, ids, defaults, |field| heap.own(id, field))
@@ -397,10 +397,10 @@ impl<'a> Vm<'a> {
             }
             // Compare canonically: a mob may carry only a `key` (class default
             // or a savefile-created NPC waiting for its player).
-            let matches = self.ckey_ids.iter().any(|&field| {
+            let matches = self.world.ckey_ids.iter().any(|&field| {
                 heap.own(mob, field)
                     .is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == ckey)
-            }) || self.key_ids.iter().any(|&field| {
+            }) || self.world.key_ids.iter().any(|&field| {
                 heap.own(mob, field)
                     .is_some_and(|v| v.tag == 0x06 && super::text::ckey(&self.string_of(v.data)) == ckey)
             });
@@ -414,14 +414,14 @@ impl<'a> Vm<'a> {
     /// A mob type whose `key`/`ckey` class default carries this player's key.
     /// BYOND treats that as a prototype the player should log into.
     fn prototype_mob_class(&self, ckey: &str) -> Option<u32> {
-        for (class, defaults) in self.class_defaults.iter().enumerate() {
+        for (class, defaults) in self.world.class_defaults.iter().enumerate() {
             if !self.class_is_mob(class as u32) {
                 continue;
             }
             let matches = defaults.iter().any(|(id, v)| {
                 v.tag == 0x06
-                    && ((self.ckey_ids.contains(id) && self.string_of(v.data) == ckey)
-                        || (self.key_ids.contains(id)
+                    && ((self.world.ckey_ids.contains(id) && self.string_of(v.data) == ckey)
+                        || (self.world.key_ids.contains(id)
                             && super::text::ckey(&self.string_of(v.data)) == ckey))
             });
             if matches {
@@ -532,7 +532,7 @@ impl<'a> Vm<'a> {
             self.assign_mob_client(f, mob, value, depth)?;
             return Ok(true);
         }
-        if self.key_ids.contains(&field) || self.ckey_ids.contains(&field) {
+        if self.world.key_ids.contains(&field) || self.world.ckey_ids.contains(&field) {
             self.assign_mob_key(f, mob, value, depth)?;
             return Ok(true);
         }
@@ -726,7 +726,7 @@ impl<'a> Vm<'a> {
     }
 
     fn store_mob_identity(&self, mob: Val, key: Val, ckey: Val) {
-        self.heap().set_mob_identity(&self.key_ids, &self.ckey_ids, mob.data, key, ckey);
+        self.heap().set_mob_identity(&self.world.key_ids, &self.world.ckey_ids, mob.data, key, ckey);
     }
 
     fn mob_client(&self, mob: Val) -> Option<Val> {
@@ -749,7 +749,7 @@ impl<'a> Vm<'a> {
             if !heap.exists(client) {
                 continue;
             }
-            let matches = self.ckey_ids.iter().any(|&field| {
+            let matches = self.world.ckey_ids.iter().any(|&field| {
                 heap.own(client, field)
                     .is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == wanted)
             });
@@ -862,13 +862,13 @@ impl<'a> Vm<'a> {
     /// Allocate an object from DMB defaults, run its field initializers and its
     /// DM `New`, exactly as the VM's `new` opcode does for a mob.
     fn new_mob(&self, class: u32, depth: usize) -> Option<Result<Val, String>> {
-        self.class_defaults.get(class as usize)?;
+        self.world.class_defaults.get(class as usize)?;
         // Inherited defaults stay in `class_defaults` and are resolved on read;
         // copying them per mob is the main source of RSS growth on TG.
         let tag = class_type_tag(self.class_paths.get(class as usize).map_or("", String::as_str));
         let id = self.heap().alloc(class, &[
             (self.type_field, Val { tag, data: class }),
-            (self.loc_id_spatial, Val::null()),
+            (self.world.loc_id_spatial, Val::null()),
         ]);
         let object = Val::object(id);
         if let Err(error) = self.run_initializers(class, object, depth, None) {
@@ -895,7 +895,7 @@ impl<'a> Vm<'a> {
         // one dynamic id, and only when the DMB table doesn't spell it.
         let base = self.strings.len() as u32;
         if out.is_empty()
-            && let Some(&id) = self.intern.borrow().get(name)
+            && let Some(&id) = self.world.intern.borrow().get(name)
             && id >= base
         {
             out.push(id);
@@ -908,7 +908,7 @@ impl<'a> Vm<'a> {
             if self.class_paths.get(class as usize).is_some_and(|p| p == "/mob") {
                 return true;
             }
-            let Some(&parent) = self.class_parents.get(class as usize) else { break };
+            let Some(&parent) = self.world.class_parents.get(class as usize) else { break };
             if parent == class || parent == 0xFFFF {
                 break;
             }

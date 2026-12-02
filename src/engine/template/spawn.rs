@@ -318,7 +318,7 @@ fn ground(cx: &BridgeCx, t: &Target, m: &Model, hook: Option<usize>) -> Result<(
         f.heap().replace(
             t.tile,
             turf.kind.data,
-            &[(cx.vm.type_field, turf.kind), (f.loc_id_spatial, area)],
+            &[(cx.vm.type_field, turf.kind), (f.world.loc_id_spatial, area)],
         );
         f.world.dir_set.init_image_family(t.tile, turf.kind.data);
         f.world.note_mutation(MapMutation::Visual(t.tile));

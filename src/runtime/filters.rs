@@ -212,11 +212,11 @@ pub(crate) fn after_var_write(f: &Frame, object: u32, field: u32, changed: bool)
 }
 
 fn frame_string(f: &Frame, id: u32) -> String {
-    if let Some(s) = f.strings.get(id as usize) {
+    if let Some(s) = f.world.strings.get(id as usize) {
         return s.clone();
     }
-    let base = f.strings.len() as u32;
-    f.dyn_strings.borrow().get(id.wrapping_sub(base) as usize).cloned().unwrap_or_default()
+    let base = f.world.strings.len() as u32;
+    f.world.dyn_strings.borrow().get(id.wrapping_sub(base) as usize).cloned().unwrap_or_default()
 }
 
 /// Bloom's threshold colour text and alpha after a write: a given `alpha`
@@ -406,7 +406,7 @@ impl Vm<'_> {
         let cache = f.cache.get();
         match *var {
             Var::Field(id) => cache.tag == 0x29 && self.is_filter(cache) && id == self.filter_vars_id(),
-            Var::CacheIndex => cache.tag == 0x28 && f.vars_proxies.borrow().get(&cache.data).copied()
+            Var::CacheIndex => cache.tag == 0x28 && f.world.vars_proxies.borrow().get(&cache.data).copied()
                 .is_some_and(|proxy| matches!(proxy, VarProxy::Obj(owner) if self.is_filter(Val::object(owner)))),
             _ => false,
         }

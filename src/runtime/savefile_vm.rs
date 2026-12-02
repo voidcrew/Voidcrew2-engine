@@ -334,7 +334,7 @@ impl Vm<'_> {
         let read = |name: &str| {
             self.string_ids_of(name)
                 .into_iter()
-                .find_map(|id| class_default_value(&self.class_defaults, &self.class_tags_rc, class as u32, id))
+                .find_map(|id| class_default_value(&self.world.class_defaults, &self.world.class_tags, class as u32, id))
                 .map(|v| v.as_f32() as u32 & 0xFFFF)
         };
         read("byond_version").unwrap_or(fallback) | read("byond_build").unwrap_or(0) << 16
@@ -828,8 +828,8 @@ impl Vm<'_> {
                 out.push((id, self.string_of(id)));
             }
         }
-        let tag = self.class_tags_rc.get(class as usize).copied().unwrap_or(0x20);
-        if let Some(builtins) = self.builtin_var_ids.get(&tag) {
+        let tag = self.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
+        if let Some(builtins) = self.world.builtin_var_ids.get(&tag) {
             for &id in builtins {
                 let name = self.string_of(id);
                 let tmp = TMP_BUILTINS.contains(&name.as_str())
@@ -855,7 +855,7 @@ impl Vm<'_> {
         let Some(class) = f.heap().allocated_class(obj.data) else { return Ok(()) };
         for (id, name) in self.saved_vars(class) {
             let Some(value) = f.heap().own(obj.data, id) else { continue };
-            let initial = class_default_value(&self.class_defaults, &self.class_tags_rc, class, id).unwrap_or_else(Val::null);
+            let initial = class_default_value(&self.world.class_defaults, &self.world.class_tags, class, id).unwrap_or_else(Val::null);
             if self.same_value(value, initial) {
                 continue;
             }

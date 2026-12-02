@@ -1,6 +1,6 @@
 //! Object arena shared by a VM and its frames. The view borrows world handles;
 //! its operations return values or copy entries into caller-owned storage.
-use super::{DELETED_CLASS, Frame, Val, Vm, class_default_value};
+use super::{DELETED_CLASS, Frame, Val, Vm, WorldState, class_default_value};
 use crate::engine::probe;
 use crate::engine::vars::{Bindings, Member};
 use crate::runtime::exec_ctx::ExecCtx;
@@ -41,37 +41,34 @@ pub(crate) struct Heap<'a> {
     next_creation: &'a Cell<u32>,
 }
 
-impl Vm<'_> {
+impl WorldState {
     #[inline]
     pub(crate) fn heap(&self) -> Heap<'_> {
         Heap {
-            bindings: &self.world.bindings,
-            tiles: self.world.tiles.as_deref(),
+            bindings: &self.bindings,
+            tiles: self.tiles.as_deref(),
             objects: &self.objects,
             defaults: &self.class_defaults,
-            tags: &self.class_tags_rc,
-            appearance: &self.world.dir_set,
+            tags: &self.class_tags,
+            appearance: &self.dir_set,
             loc: self.loc_id_spatial,
-            counts: &self.world.ref_counts,
-            next_creation: &self.world.next_object_creation,
+            counts: &self.ref_counts,
+            next_creation: &self.next_object_creation,
         }
+    }
+}
+
+impl Vm<'_> {
+    #[inline]
+    pub(crate) fn heap(&self) -> Heap<'_> {
+        self.world.heap()
     }
 }
 
 impl Frame {
     #[inline]
     pub(crate) fn heap(&self) -> Heap<'_> {
-        Heap {
-            bindings: &self.world.bindings,
-            tiles: self.world.tiles.as_deref(),
-            objects: &self.objects,
-            defaults: &self.class_defaults,
-            tags: &self.class_tags,
-            appearance: &self.world.dir_set,
-            loc: self.loc_id_spatial,
-            counts: &self.world.ref_counts,
-            next_creation: &self.world.next_object_creation,
-        }
+        self.world.heap()
     }
 }
 

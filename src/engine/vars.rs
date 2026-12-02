@@ -455,7 +455,7 @@ fn bind(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let class = bridge::arg_class(cx, &row, 0)?;
         let name = bridge::arg_text(cx, &row, 1)?;
         let tile = match bridge::arg_text(cx, &row, 2)?.as_str() {
-            "tile" if cx.frame.class_tags[class as usize] == 0x0a => true,
+            "tile" if cx.frame.world.class_tags[class as usize] == 0x0a => true,
             "tile" => return Err("tile store requires a turf type".into()),
             "object" => false,
             _ => return Err("unknown var store".into()),
@@ -482,7 +482,7 @@ fn bind(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             return Err(format!("undeclared field {name}"));
         }
         // These values live in VM-owned indexes or are computed by the interpreter.
-        let atom = matches!(cx.frame.class_tags[class as usize], 0x08..=0x0b);
+        let atom = matches!(cx.frame.world.class_tags[class as usize], 0x08..=0x0b);
         if matches!(name.as_str(), "type" | "parent_type" | "vars")
             || (atom && matches!(name.as_str(), "loc" | "x" | "y" | "z" | "contents"))
         {
@@ -514,7 +514,7 @@ fn bind(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 if parent == class {
                     break;
                 }
-                let Some(&next) = cx.vm.class_parents.get(parent as usize) else {
+                let Some(&next) = cx.vm.world.class_parents.get(parent as usize) else {
                     break;
                 };
                 if next == 0xffff || parent == next {
@@ -530,7 +530,7 @@ fn bind(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 continue;
             }
             let field_default = aliases.iter().find_map(|&f| {
-                class_default_value(&cx.frame.class_defaults, &cx.frame.class_tags, id as u32, f)
+                class_default_value(&cx.frame.world.class_defaults, &cx.frame.world.class_tags, id as u32, f)
                     .map(|v| (f, v))
             });
             let field = field_default

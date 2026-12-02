@@ -145,6 +145,40 @@ pub(crate) fn timer_backlogged(now: Instant, due: Instant) -> bool {
 }
 
 pub(crate) struct WorldState {
+    pub(crate) contents: RefCell<ContentsIndex>,
+    pub(crate) globals: RefCell<Vec<Val>>,
+    pub(crate) global_vars: GlobalVars,
+    pub(crate) objects: RefCell<Vec<ObjSlot>>,
+    pub(crate) dmlists: RefCell<ListRows<Vec<Val>>>,
+    pub(crate) assoc: RefCell<ListRows<Assoc>>,
+    pub(crate) class_defaults: Vec<Vec<(u32, Val)>>,
+    /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
+    /// read must return a non-list sentinel, not the first element.
+    pub(crate) class_list_defaults: Vec<Vec<(u32, u32)>>,
+    pub(crate) strings: Rc<Vec<String>>,
+    pub(crate) dyn_strings: RefCell<Vec<String>>,
+    pub(crate) intern: RefCell<HashMap<String, u32>>,
+    pub(crate) key_ids: Vec<u32>,
+    pub(crate) ckey_ids: Vec<u32>,
+    /// Interned string id of `len`, the only built-in var a list carries.
+    pub(crate) len_id: u32,
+    pub(crate) class_parents: Vec<u32>,
+    pub(crate) class_tags: Vec<u8>,
+    pub(crate) parent_type_id: u32,
+    pub(crate) contents_id: u32,
+    pub(crate) x_id: u32,
+    pub(crate) y_id: u32,
+    pub(crate) z_id: u32,
+    pub(crate) size_id: u32,
+    pub(crate) vectors: RefCell<Vec<Vector>>,
+    pub(crate) loc_id_spatial: u32,
+    pub(crate) vars_id: u32,
+    pub(crate) class_var_order: Vec<Vec<u32>>,
+    pub(crate) builtin_var_ids: HashMap<u8, Vec<u32>>,
+    pub(crate) world_var_ids: Vec<u32>,
+    pub(crate) vars_proxies: RefCell<HashMap<u32, VarProxy>>,
+    /// The collector keeps a weak handle to identify alist references in diagnostics.
+    pub(crate) alist_ids: Rc<RefCell<std::collections::HashSet<u32>>>,
     pub(crate) bindings: Rc<crate::engine::vars::Bindings>,
     pub(crate) tiles: Option<Rc<TileMap>>,
     pub(crate) region_profile: Option<Box<super::region_profile::RegionProfile>>,
@@ -603,42 +637,9 @@ pub(crate) struct Frame {
     pub(crate) aug_rhs: Val,
     pub(crate) cache: Cell<Val>,
     pub(crate) cache_key: Cell<Val>,
-    pub(crate) contents: Rc<RefCell<ContentsIndex>>,
     pub(crate) flag: bool,
-    pub(crate) globals: Rc<RefCell<Vec<Val>>>,
-    pub(crate) global_vars: Rc<GlobalVars>,
-    pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
-    pub(crate) dmlists: Rc<RefCell<ListRows<Vec<Val>>>>,
-    pub(crate) assoc: Rc<RefCell<ListRows<Assoc>>>,
-    pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
-    /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
-    /// read must return a non-list sentinel, not the first element.
-    pub(crate) class_list_defaults: Rc<Vec<Vec<(u32, u32)>>>,
-    pub(crate) strings: Rc<Vec<String>>,
-    pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
-    pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
-    pub(crate) key_ids: Rc<Vec<u32>>,
-    pub(crate) ckey_ids: Rc<Vec<u32>>,
     pub(crate) iters: Vec<IterState>,
     pub(crate) saved_iters: Vec<IterState>,
-    /// Interned string id of `len`, the only built-in var a list carries.
-    pub(crate) len_id: u32,
-    pub(crate) parents: Rc<Vec<u32>>,
-    pub(crate) class_tags: Rc<Vec<u8>>,
-    pub(crate) parent_type_id: u32,
-    pub(crate) contents_id: u32,
-    pub(crate) x_id: u32,
-    pub(crate) y_id: u32,
-    pub(crate) z_id: u32,
-    pub(crate) size_id: u32,
-    pub(crate) vectors: Rc<RefCell<Vec<Vector>>>,
-    pub(crate) loc_id_spatial: u32,
-    pub(crate) vars_id: u32,
-    pub(crate) class_var_order: Rc<Vec<Vec<u32>>>,
-    pub(crate) builtin_var_ids: Rc<HashMap<u8, Vec<u32>>>,
-    pub(crate) world_var_ids: Rc<Vec<u32>>,
-    pub(crate) vars_proxies: Rc<RefCell<HashMap<u32, VarProxy>>>,
-    pub(crate) alist_ids: Rc<RefCell<std::collections::HashSet<u32>>>,
     /// Open `try` blocks in this frame, innermost last.
     pub(crate) tries: Vec<TryFrame>,
     /// Last `DbgFile` string id executed (`errors::NO_FILE` before any) and `DbgLine`.
@@ -737,7 +738,7 @@ pub(crate) fn object_loc(f: &Frame, id: u32) -> Option<u32> {
 /// Record a runtime `dir` write for dd.exe's "dir set" appearance bit.
 pub(crate) fn note_dir_write(f: &Frame, object: u32, old: Option<Val>, new: Val) {
     let Some(class) = f.heap().class_of(object) else { return };
-    let tag = f.class_tags.get(class as usize).copied().unwrap_or(0);
+    let tag = f.world.class_tags.get(class as usize).copied().unwrap_or(0);
     f.world.dir_set.note_write(object, class, tag, old, new);
 }
 
@@ -767,19 +768,19 @@ pub(crate) fn class_default_value(
 /// True when a class default was a DMB list (tag 0x3E). Instances get the real
 /// list from their initializer; bare typepaths and `initial()` do not.
 pub(crate) fn class_list_default(f: &Frame, class_id: u32, field: u32) -> Option<Val> {
-    let fields = f.class_list_defaults.get(class_id as usize)?;
+    let fields = f.world.class_list_defaults.get(class_id as usize)?;
     let index = fields.binary_search_by_key(&field, |(id, _)| *id).ok()?;
     Some(typepath_list_default(fields[index].1))
 }
 
 
 fn frame_string(f: &Frame, id: u32) -> String {
-    if let Some(text) = f.strings.get(id as usize) {
+    if let Some(text) = f.world.strings.get(id as usize) {
         return text.clone();
     }
-    let base = f.strings.len() as u32;
+    let base = f.world.strings.len() as u32;
     if id >= base
-        && let Some(text) = f.dyn_strings.borrow().get((id - base) as usize)
+        && let Some(text) = f.world.dyn_strings.borrow().get((id - base) as usize)
     {
         return text.clone();
     }
@@ -826,12 +827,12 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
         .then_some(loc.data);
     if f.heap().exists(id) {
         if is_turf {
-            f.heap().set_untracked(id, f.loc_id_spatial, loc);
+            f.heap().set_untracked(id, f.world.loc_id_spatial, loc);
         } else {
-            f.heap().set(id, f.loc_id_spatial, loc);
+            f.heap().set(id, f.world.loc_id_spatial, loc);
         }
         if !is_tile(id) {
-            let mut contents = f.contents.borrow_mut();
+            let mut contents = f.world.contents.borrow_mut();
             if let Some(previous) = previous { contents.remove(previous, id); }
             if let Some(next) = next_data { contents.insert(next, id); }
             if previous_data != next_data {
@@ -892,7 +893,7 @@ fn builtin_var_tag(f: &Frame, cid: usize) -> u8 {
     if frame_class_is_client(f, cid) {
         CLIENT_BUILTIN_VARS_TAG
     } else {
-        f.class_tags.get(cid).copied().unwrap_or(0x20)
+        f.world.class_tags.get(cid).copied().unwrap_or(0x20)
     }
 }
 
@@ -900,11 +901,11 @@ fn builtin_var_tag(f: &Frame, cid: usize) -> u8 {
 /// declared vars in declaration order, then the built-in vars for the class's
 /// object-tree type. Reads/writes through the list alias the object's vars.
 pub(crate) fn make_global_vars(f: &Frame) -> Val {
-    let id = f.global_vars.list.get().unwrap_or_else(|| {
-        let keys = f.global_vars.entries.iter().map(|&(name, _, _)| Val { tag: 0x06, data: name }).collect();
+    let id = f.world.global_vars.list.get().unwrap_or_else(|| {
+        let keys = f.world.global_vars.entries.iter().map(|&(name, _, _)| Val { tag: 0x06, data: name }).collect();
         let id = f.push_list(keys);
-        f.vars_proxies.borrow_mut().insert(id, VarProxy::Global);
-        f.global_vars.list.set(Some(id));
+        f.world.vars_proxies.borrow_mut().insert(id, VarProxy::Global);
+        f.world.global_vars.list.set(Some(id));
         // `global.vars` is an engine-owned view with no DM slot to take its
         // last reference away.
         f.world.ref_counts.borrow_mut().pin_list(id);
@@ -945,11 +946,11 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
     // List/vars_list). Object views have a native owner memo, including its GC edge.
     let memo = match proxy {
         VarProxy::Global => return make_global_vars(f),
-        VarProxy::World => f.world.dynamic_fields.borrow().get(&f.vars_id).copied(),
+        VarProxy::World => f.world.dynamic_fields.borrow().get(&f.world.vars_id).copied(),
         VarProxy::Obj(oid) => f.world.ref_counts.borrow().vars_memo(oid),
     };
     if let Some(memo) = memo.filter(|v| v.tag == 0x28)
-        && f.vars_proxies.borrow().get(&memo.data) == Some(&proxy)
+        && f.world.vars_proxies.borrow().get(&memo.data) == Some(&proxy)
     {
         return memo;
     }
@@ -958,7 +959,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
     match proxy {
         VarProxy::Global => unreachable!(),
         VarProxy::World => {
-            for id in f.world_var_ids.iter() {
+            for id in f.world.world_var_ids.iter() {
                 if seen.insert(*id) {
                     keys.push(Val { tag: 0x06, data: *id });
                 }
@@ -971,7 +972,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
                     keys.push(Val { tag: 0x06, data: *id });
                 }
             }
-            if let Some(order) = f.class_var_order.get(cid).filter(|_| class_vars) {
+            if let Some(order) = f.world.class_var_order.get(cid).filter(|_| class_vars) {
                 for id in order {
                     if seen.insert(*id) {
                         keys.push(Val { tag: 0x06, data: *id });
@@ -979,7 +980,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
                 }
             }
             let tag = builtin_var_tag(f, cid);
-            if let Some(list) = f.builtin_var_ids.get(&tag) {
+            if let Some(list) = f.world.builtin_var_ids.get(&tag) {
                 for id in list {
                     if seen.insert(*id) {
                         keys.push(Val { tag: 0x06, data: *id });
@@ -989,12 +990,12 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
         }
     }
     let id = f.push_list(keys);
-    f.vars_proxies.borrow_mut().insert(id, proxy);
+    f.world.vars_proxies.borrow_mut().insert(id, proxy);
     let list = Val { tag: 0x28, data: id };
     match proxy {
         VarProxy::Global => unreachable!(),
         VarProxy::World => {
-            f.world.dynamic_fields.borrow_mut().insert(f.vars_id, list);
+            f.world.dynamic_fields.borrow_mut().insert(f.world.vars_id, list);
         }
         VarProxy::Obj(oid) => {
             f.world.ref_counts.borrow_mut().register_vars_view(oid, list);
@@ -1004,21 +1005,21 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
 }
 
 pub(crate) fn vars_known(f: &Frame, cid: usize, id: u32) -> bool {
-    if id == f.vars_id {
+    if id == f.world.vars_id {
         return true;
     }
-    if let Some(order) = f.class_var_order.get(cid) {
+    if let Some(order) = f.world.class_var_order.get(cid) {
         if order.contains(&id) {
             return true;
         }
     }
-    if let Some(defaults) = f.class_defaults.get(cid) {
+    if let Some(defaults) = f.world.class_defaults.get(cid) {
         if defaults.iter().any(|(k, _)| *k == id) {
             return true;
         }
     }
     let tag = builtin_var_tag(f, cid);
-    if let Some(list) = f.builtin_var_ids.get(&tag) {
+    if let Some(list) = f.world.builtin_var_ids.get(&tag) {
         if list.contains(&id) {
             return true;
         }
@@ -1029,7 +1030,7 @@ pub(crate) fn vars_known(f: &Frame, cid: usize, id: u32) -> bool {
     // An area inherits the atom's spatial vars, but dd.exe does not list them in
     // an area's `.vars`. They are still readable (loc null; x/y/z from its turfs),
     // so accept them here without changing the vars list.
-    if tag == 0x0B && (id == f.loc_id_spatial || id == f.x_id || id == f.y_id || id == f.z_id) {
+    if tag == 0x0B && (id == f.world.loc_id_spatial || id == f.world.x_id || id == f.world.y_id || id == f.world.z_id) {
         return true;
     }
     false
@@ -1044,8 +1045,8 @@ pub(crate) fn vars_value(f: &Frame, proxy: VarProxy, name: u32) -> Val {
 fn vars_value_inner(f: &Frame, proxy: VarProxy, name: u32) -> Val {
     match proxy {
         VarProxy::Global => {
-            let value = f.global_vars.entries.binary_search_by_key(&name, |&(name, _, _)| name).ok()
-                .and_then(|i| f.globals.borrow().get(f.global_vars.entries[i].1).copied()).unwrap_or_else(Val::null);
+            let value = f.world.global_vars.entries.binary_search_by_key(&name, |&(name, _, _)| name).ok()
+                .and_then(|i| f.world.globals.borrow().get(f.world.global_vars.entries[i].1).copied()).unwrap_or_else(Val::null);
             if value.tag == 0x52 { make_global_vars(f) } else { value }
         }
         VarProxy::World => f.world.get(name),
@@ -1054,7 +1055,7 @@ fn vars_value_inner(f: &Frame, proxy: VarProxy, name: u32) -> Val {
                 Some(class) => class as usize,
                 None => return Val::null(),
             };
-            if name == f.vars_id {
+            if name == f.world.vars_id {
                 let old = f.cache.get();
                 f.set_cache(Val::object(oid));
                 let v = make_vars_list(f);
@@ -1078,10 +1079,10 @@ fn vars_value_inner(f: &Frame, proxy: VarProxy, name: u32) -> Val {
 pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
     match proxy {
         VarProxy::Global => {
-            if let Ok(i) = f.global_vars.entries.binary_search_by_key(&name, |&(name, _, _)| name) {
-                let (_, slot, flags) = f.global_vars.entries[i];
+            if let Ok(i) = f.world.global_vars.entries.binary_search_by_key(&name, |&(name, _, _)| name) {
+                let (_, slot, flags) = f.world.global_vars.entries[i];
                 if flags & 2 == 0 {
-                    let mut globals = f.globals.borrow_mut();
+                    let mut globals = f.world.globals.borrow_mut();
                     counted::track_replace(&f.world.ref_counts, Some(globals[slot]), Some(val));
                     super::refcount::RefCounts::guard_dirty_global(&f.world.ref_counts, slot);
                     globals[slot] = val;
@@ -1095,7 +1096,7 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
                 None => return,
             };
             let stored = f.heap().own(oid, name).is_some();
-            if name == f.vars_id || (!stored && !vars_known(f, cid, name)) {
+            if name == f.world.vars_id || (!stored && !vars_known(f, cid, name)) {
                 return;
             }
             let old = f.cache.get();
@@ -1234,7 +1235,7 @@ impl Frame {
         if id == WORLD_CONTENTS.data {
             return self.world_atoms().collect();
         }
-        let contents = self.contents.borrow();
+        let contents = self.world.contents.borrow();
         if let Some(area) = contents.area_of_view(id) {
             return contents.area_items(area).map(Val::object).collect();
         }
@@ -1244,14 +1245,14 @@ impl Frame {
     /// What `for (x in L)` visits: the vector of a `/list` (every key is in it), an
     /// alist's keys in tree order, or a world/area contents view.
     pub(crate) fn list_keys(&self, id: u32) -> Vec<Val> {
-        if self.alist_ids.borrow().contains(&id) {
+        if self.world.alist_ids.borrow().contains(&id) {
             return self.lists().items(id);
         }
         self.list_items(id)
     }
 
     pub(crate) fn contained_atoms(&self, id: u32) -> Vec<Val> {
-        let contents = self.contents.borrow();
+        let contents = self.world.contents.borrow();
         if object_tag(self, id) == 0x0b {
             return contents.area_items(id).map(Val::object).collect();
         }
@@ -1259,13 +1260,13 @@ impl Frame {
     }
 
     pub(crate) fn area_contents_len(&self, list: u32) -> Option<usize> {
-        let contents = self.contents.borrow();
+        let contents = self.world.contents.borrow();
         let area = contents.area_of_view(list)?;
         Some(contents.area_items(area).count())
     }
 
     pub(crate) fn area_contents_index(&self, list: u32, key: Val) -> Option<Val> {
-        let contents = self.contents.borrow();
+        let contents = self.world.contents.borrow();
         let area = contents.area_of_view(list)?;
         let index = key.as_f32() as usize;
         Some(index.checked_sub(1).and_then(|index| contents.area_items(area).nth(index))
@@ -1312,7 +1313,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 if let Some(value) = f.area_contents_index(lst.data, key) {
                     return value;
                 }
-                let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
+                let proxy_opt = f.world.vars_proxies.borrow().get(&lst.data).copied();
                 if let Some(proxy) = proxy_opt {
                     if key.tag == 0x06 {
                         return vars_value(f, proxy, key.data);
@@ -1335,7 +1336,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     None
                 };
                 if let Some(cid) = class_id {
-                    if let Some(defs) = f.class_defaults.get(cid) {
+                    if let Some(defs) = f.world.class_defaults.get(cid) {
                         for (k, v) in defs {
                             if k == id {
                                 if let Some(sentinel) = class_list_default(f, cid as u32, *id) {
@@ -1343,7 +1344,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                                 }
                                 let mut out = *v;
                                 if out.tag == 0x3E {
-                                    if let Some(&tag) = f.class_tags.get(out.data as usize) {
+                                    if let Some(&tag) = f.world.class_tags.get(out.data as usize) {
                                         out.tag = tag;
                                     }
                                 }
@@ -1361,35 +1362,35 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             let receiver = f.cache.get();
             // A verb/type path value is its own `type`, just like an object's.
             if receiver.tag == 0x26
-                && f.strings.get(*id as usize).is_some_and(|s| s == "type")
+                && f.world.strings.get(*id as usize).is_some_and(|s| s == "type")
             {
                 return receiver;
             }
             if receiver.tag == VEC_TAG {
-                let vecs = f.vectors.borrow();
+                let vecs = f.world.vectors.borrow();
                 if let Some(vec) = vecs.get(receiver.data as usize) {
-                    if *id == f.x_id {
+                    if *id == f.world.x_id {
                         return Val::num(vec.x);
                     }
-                    if *id == f.y_id {
+                    if *id == f.world.y_id {
                         return Val::num(vec.y);
                     }
-                    if *id == f.z_id {
+                    if *id == f.world.z_id {
                         return Val::num(vec.z);
                     }
                     // `len` is the vector's dimension (2 or 3; tests/probes_diff/generator T7).
-                    if *id == f.len_id {
+                    if *id == f.world.len_id {
                         return Val::num(f32::from(vec.dim));
                     }
-                    if *id == f.size_id {
+                    if *id == f.world.size_id {
                         let z = if vec.dim >= 3 { vec.z } else { 0.0 };
                         return Val::num((vec.x * vec.x + vec.y * vec.y + z * z).sqrt());
                     }
                     // `V.len` is the dimension, 2 or 3 (dd.exe, builtinwrites T13).
-                    if *id == f.len_id {
+                    if *id == f.world.len_id {
                         return Val::num(f32::from(vec.dim));
                     }
-                    if f.strings.get(*id as usize).is_some_and(|s| s == "type") {
+                    if f.world.strings.get(*id as usize).is_some_and(|s| s == "type") {
                         return VECTOR_TYPE;
                     }
                 }
@@ -1397,28 +1398,28 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             }
             // `L.type` is /list, or /alist for an alist (OpenDream Stdlib/List/type).
             if receiver.tag == 0x28
-                && *id != f.len_id
-                && f.strings.get(*id as usize).is_some_and(|s| s == "type")
+                && *id != f.world.len_id
+                && f.world.strings.get(*id as usize).is_some_and(|s| s == "type")
             {
-                return if f.alist_ids.borrow().contains(&receiver.data) { ALIST_TYPE } else { LIST_TYPE };
+                return if f.world.alist_ids.borrow().contains(&receiver.data) { ALIST_TYPE } else { LIST_TYPE };
             }
-            if *id == f.vars_id {
+            if *id == f.world.vars_id {
                 return make_vars_list(f);
             }
             if f.cache.get() == WORLD {
-                if *id == f.contents_id {
+                if *id == f.world.contents_id {
                     return WORLD_CONTENTS;
                 }
                 return f.world.get(*id);
             }
-            if *id == f.contents_id && let Some(receiver) = field_target(f)
+            if *id == f.world.contents_id && let Some(receiver) = field_target(f)
                 && object_tag(f, receiver as u32) == 0x0b
             {
                 let area = receiver as u32;
-                let list = f.contents.borrow().area_views.get(&area).copied();
+                let list = f.world.contents.borrow().area_views.get(&area).copied();
                 let id = list.unwrap_or_else(|| {
                     let id = f.push_list(Vec::new());
-                    let mut contents = f.contents.borrow_mut();
+                    let mut contents = f.world.contents.borrow_mut();
                     contents.area_views.insert(area, id);
                     contents.view_areas.insert(id, area);
                     // The view lives in the contents index, not in a DM slot;
@@ -1431,15 +1432,15 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             // A turf, obj or mob's contents are what the contents index holds (dd.exe:
             // `new /obj(T)` shows up in T.contents). Returned as a snapshot list, so
             // adding to or removing from it does not move anything yet.
-            if *id == f.contents_id && let Some(receiver) = field_target(f)
+            if *id == f.world.contents_id && let Some(receiver) = field_target(f)
                 && matches!(object_tag(f, receiver as u32), 0x08 | 0x09 | 0x0A)
             {
-                let items: Vec<Val> = f.contents.borrow().get(receiver as u32).iter().copied().map(Val::object).collect();
+                let items: Vec<Val> = f.world.contents.borrow().get(receiver as u32).iter().copied().map(Val::object).collect();
                 return Val { tag: 0x28, data: f.push_list(items) };
             }
             // `.len` is the built-in length var of a list (real BYOND: 516 accepts
             // `L.len` reads and `L.len = n` resizes the list).
-            if *id == f.parent_type_id {
+            if *id == f.world.parent_type_id {
                 let cache = f.cache.get();
                 let cid = if cache.tag == 0x29 {
                     f.heap().class_of(cache.data).map(|class| class as usize)
@@ -1449,9 +1450,9 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     None
                 };
                 if let Some(cid) = cid {
-                    let par = *f.parents.get(cid).unwrap_or(&0xFFFF);
+                    let par = *f.world.class_parents.get(cid).unwrap_or(&0xFFFF);
                     if par != 0xFFFF && par != 0 {
-                        let tag = *f.class_tags.get(par as usize).unwrap_or(&0x20);
+                        let tag = *f.world.class_tags.get(par as usize).unwrap_or(&0x20);
                         return Val {
                             tag,
                             data: par,
@@ -1460,14 +1461,14 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 }
                 return Val::null();
             }
-            if *id == f.x_id || *id == f.y_id || *id == f.z_id {
+            if *id == f.world.x_id || *id == f.world.y_id || *id == f.world.z_id {
                 let cache = f.cache.get();
                 let is_atom = cache.tag == 0x29 && matches!(f.heap().kind_of(cache.data), 0x08..=0x0B);
                 if is_atom {
                     if let Some((x, y, z)) = atom_coords(f, cache.data) {
-                        return Val::num(if *id == f.x_id {
+                        return Val::num(if *id == f.world.x_id {
                             x as f32
-                        } else if *id == f.y_id {
+                        } else if *id == f.world.y_id {
                             y as f32
                         } else {
                             z as f32
@@ -1476,7 +1477,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     return Val::num(0.0);
                 }
             }
-            if *id == f.len_id {
+            if *id == f.world.len_id {
                 let subject = if f.cache.get().tag == 0x28 {
                     Some(f.cache.get())
                 } else if f.src.tag == 0x28 {
@@ -1500,15 +1501,15 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             // loop silently reads the hairstyle datum's state instead of the
             // /datum/hair_mask path's state.
             if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
-                if f.strings.get(*id as usize).is_some_and(|s| s == "type") {
+                if f.world.strings.get(*id as usize).is_some_and(|s| s == "type") {
                     return receiver;
                 }
                 if let Some(sentinel) = class_list_default(f, receiver.data, *id) {
                     return sentinel;
                 }
                 if let Some(value) = class_default_value(
-                    f.class_defaults.as_slice(),
-                    f.class_tags.as_slice(),
+                    f.world.class_defaults.as_slice(),
+                    f.world.class_tags.as_slice(),
                     receiver.data,
                     *id,
                 ) {
@@ -1517,7 +1518,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 // Never src's value: a typepath's x/y/z are 0 and anything else
                 // without a class default (vars, loc, ...) is null (dd.exe,
                 // tests/probes_diff/typepathbuiltin).
-                if *id == f.x_id || *id == f.y_id || *id == f.z_id {
+                if *id == f.world.x_id || *id == f.world.y_id || *id == f.world.z_id {
                     return Val::num(0.0);
                 }
                 return Val::null();
@@ -1525,7 +1526,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             field_target(f).and_then(|object| f.heap().get(object as u32, *id)).unwrap_or_else(Val::null)
         }
         Var::Global(n) => {
-            let value = f.globals.borrow().get(*n).copied().unwrap_or(Val::null());
+            let value = f.world.globals.borrow().get(*n).copied().unwrap_or(Val::null());
             if value.tag == 0x52 { make_global_vars(f) } else { value }
         }
         Var::SetCache(lhs, rhs) => {
@@ -1538,17 +1539,17 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
 }
 
 pub(crate) fn intern_text(f: &Frame, text: String) -> u32 {
-    let mut map = f.intern.borrow_mut();
+    let mut map = f.world.intern.borrow_mut();
     if map.is_empty() {
-        for (i, known) in f.strings.iter().enumerate() {
+        for (i, known) in f.world.strings.iter().enumerate() {
             map.entry(known.clone()).or_insert(i as u32);
         }
     }
     if let Some(&id) = map.get(&text) {
         return id;
     }
-    let base = f.strings.len() as u32;
-    let mut dynamic = f.dyn_strings.borrow_mut();
+    let base = f.world.strings.len() as u32;
+    let mut dynamic = f.world.dyn_strings.borrow_mut();
     dynamic.push(text.clone());
     let id = base + dynamic.len() as u32 - 1;
     drop(dynamic);
@@ -1563,12 +1564,12 @@ pub(crate) fn identity_values(f: &Frame, val: Val) -> (Val, Val) {
     if val.tag != 0x06 {
         return (Val::null(), Val::null());
     }
-    let text = if let Some(text) = f.strings.get(val.data as usize) {
+    let text = if let Some(text) = f.world.strings.get(val.data as usize) {
         text.clone()
     } else {
         val.data
-            .checked_sub(f.strings.len() as u32)
-            .and_then(|i| f.dyn_strings.borrow().get(i as usize).cloned())
+            .checked_sub(f.world.strings.len() as u32)
+            .and_then(|i| f.world.dyn_strings.borrow().get(i as usize).cloned())
             .unwrap_or_default()
     };
     if text.is_empty() {
@@ -1625,7 +1626,7 @@ pub(crate) fn readonly_write_error(f: &Frame, owner: Val, name: &str, is_client:
 /// tests/probes_diff/builtinwrites T8/T10): the flag vars keep one bit, and the
 /// text vars keep only text.
 fn coerce_atom_var(f: &Frame, id: u32, val: Val) -> Val {
-    let Some(name) = f.strings.get(id as usize).map(String::as_str) else { return val };
+    let Some(name) = f.world.strings.get(id as usize).map(String::as_str) else { return val };
     // Numeric appearance vars are converted to their stored width before they are
     // read back. Non-numbers store 0; NaN stores 0 for the integer fields. `dir` is
     // handled by set_var because obj/mob zero/unchanged writes are skipped.
@@ -1664,7 +1665,7 @@ fn coerce_atom_var(f: &Frame, id: u32, val: Val) -> Val {
 
 /// Var ids that can change an atom's `0x0026` appearance or its map placement.
 fn is_visual_field(f: &Frame, id: u32) -> bool {
-    let Some(name) = f.strings.get(id as usize).map(String::as_str) else {
+    let Some(name) = f.world.strings.get(id as usize).map(String::as_str) else {
         return false;
     };
     // Every appearance field the wire encodes (MakeProtoObjAppearance/SetAnimVar).
@@ -1734,7 +1735,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             if lst.tag != 0x28 || lst == WORLD_CONTENTS {
                 return;
             }
-            let proxy_opt = f.vars_proxies.borrow().get(&lst.data).copied();
+            let proxy_opt = f.world.vars_proxies.borrow().get(&lst.data).copied();
             if let Some(proxy) = proxy_opt {
                 if key.tag == 0x06 {
                     vars_set(f, proxy, key.data, val);
@@ -1746,21 +1747,21 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
         Var::Field(id) => {
             let receiver = f.cache.get();
             if receiver.tag == VEC_TAG {
-                let mut vecs = f.vectors.borrow_mut();
+                let mut vecs = f.world.vectors.borrow_mut();
                 if let Some(vec) = vecs.get_mut(receiver.data as usize) {
-                    if id == f.x_id {
+                    if id == f.world.x_id {
                         vec.x = val.as_f32();
-                    } else if id == f.y_id {
+                    } else if id == f.world.y_id {
                         vec.y = val.as_f32();
-                    } else if id == f.z_id {
+                    } else if id == f.world.z_id {
                         vec.z = val.as_f32();
-                    } else if id == f.len_id {
+                    } else if id == f.world.len_id {
                         // `assign` has already refused anything but 2 or 3.
                         vec.dim = val.as_f32() as u8;
                         if vec.dim < 3 {
                             vec.z = 0.0;
                         }
-                    } else if id == f.size_id {
+                    } else if id == f.world.size_id {
                         // Rescale to the new length; a zero vector stays zero.
                         let z = if vec.dim >= 3 { vec.z } else { 0.0 };
                         let old = (vec.x * vec.x + vec.y * vec.y + z * z).sqrt();
@@ -1778,7 +1779,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 f.world.set(id, val);
                 return;
             }
-            if id == f.len_id && f.cache.get().tag == 0x28 {
+            if id == f.world.len_id && f.cache.get().tag == 0x28 {
                 let lid = f.cache.get().data;
                 f.lists().resize(lid, val.as_f32().max(0.0) as usize);
                 return;
@@ -1787,14 +1788,14 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 let object = o as u32;
                 let heap = f.heap();
                 let Some(class) = heap.class_of(object) else { return };
-                let kind = f.class_tags.get(class as usize).copied().unwrap_or(0x20);
-                if id == f.loc_id_spatial && matches!(kind, 0x08 | 0x09) {
+                let kind = f.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
+                if id == f.world.loc_id_spatial && matches!(kind, 0x08 | 0x09) {
                     set_loc(f, object, val);
                     return;
                 }
-                if kind == 0x08 && (f.key_ids.contains(&id) || f.ckey_ids.contains(&id)) {
+                if kind == 0x08 && (f.world.key_ids.contains(&id) || f.world.ckey_ids.contains(&id)) {
                     let (key, ckey) = identity_values(f, val);
-                    heap.set_mob_identity(&f.key_ids, &f.ckey_ids, object, key, ckey);
+                    heap.set_mob_identity(&f.world.key_ids, &f.world.ckey_ids, object, key, ckey);
                     return;
                 }
                 let mut val = val;
@@ -1833,10 +1834,10 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 // Insertion already found the previous own value. Only an absent
                 // entry needs the class row to recover the old effective value.
                 let old = heap.set(object, id, val).or_else(|| {
-                    class_default_value(&f.class_defaults, &f.class_tags, class, id)
+                    class_default_value(&f.world.class_defaults, &f.world.class_tags, class, id)
                 });
-                let dynamic_tag = id as usize >= f.strings.len()
-                    && f.intern.try_borrow().is_ok_and(|names| names.get("tag") == Some(&id));
+                let dynamic_tag = id as usize >= f.world.strings.len()
+                    && f.world.intern.try_borrow().is_ok_and(|names| names.get("tag") == Some(&id));
                 if dynamic_tag || f.world.tag_ids.get().is_some_and(|ids| ids.contains(&id)) {
                     // BYOND's tag registry removes only the written object's old
                     // mapping. TG's base Destroy() writes `tag = null` on every
@@ -1867,7 +1868,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             }
         }
         Var::Global(n) => {
-            let mut g = f.globals.borrow_mut();
+            let mut g = f.world.globals.borrow_mut();
             if n < g.len() {
                 counted::track_replace(&f.world.ref_counts, Some(g[n]), Some(val));
                 super::refcount::RefCounts::guard_dirty_global(&f.world.ref_counts, n);
@@ -2223,17 +2224,7 @@ pub(crate) struct Vm<'a> {
     /// DMB verb-argument proc ids, indexed by a c2s 0x003f / 0x0039 `Filter`.
     pub(crate) argprocs: &'a [u32],
     pub(crate) proc_refs: RefCell<Vec<std::rc::Weak<super::proc_refs::ProcRef>>>,
-    /// Interned string id of `len` (built-in list length var).
-    pub(crate) len_id: u32,
-    pub(crate) globals: Rc<RefCell<Vec<Val>>>,
-    pub(crate) global_vars: Rc<GlobalVars>,
-    pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
-    pub(crate) dmlists: Rc<RefCell<ListRows<Vec<Val>>>>,
-    pub(crate) assoc: Rc<RefCell<ListRows<Assoc>>>,
     pub(crate) strings: &'a [String],
-    pub(crate) strings_rc: Rc<Vec<String>>,
-    pub(crate) key_ids: Rc<Vec<u32>>,
-    pub(crate) ckey_ids: Rc<Vec<u32>>,
     pub(crate) string_raw: &'a [Vec<u8>],
     pub(crate) class_paths: &'a [String],
     /// DMB class-record initial object names, by class id.
@@ -2241,7 +2232,6 @@ pub(crate) struct Vm<'a> {
     /// Built lazily by `text2path`. The old linear scan cost ~40 ms per tick
     /// while TG built map-model caches, because the DM calls it thousands of times.
     pub(crate) class_index: RefCell<HashMap<String, usize>>,
-    pub(crate) class_parents: &'a [u32],
     pub(crate) proc_class: &'a [u32],
     pub(crate) proc_suffix: &'a [String],
     pub(crate) proc_index: &'a HashMap<String, usize>,
@@ -2256,8 +2246,6 @@ pub(crate) struct Vm<'a> {
     /// returned on every call.
     pub(crate) type_descendants: RefCell<HashMap<u32, Rc<Vec<usize>>>>,
     pub(crate) proc_paths: &'a [String],
-    pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
-    pub(crate) class_list_defaults: Rc<Vec<Vec<(u32, u32)>>>,
     pub(crate) dmb_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) pending: RefCell<super::task_queue::TaskQueue>,
     /// Cached name → interned-id sets for the wire's structural field reads. The
@@ -2288,8 +2276,6 @@ pub(crate) struct Vm<'a> {
     pub(crate) now: Cell<u64>,
     /// dd.exe's generator (Mersenne Twister, seeded by `rand_seed`).
     pub(crate) rng: RefCell<super::pure::MtRand>,
-    pub(crate) dyn_strings: Rc<RefCell<Vec<String>>>,
-    pub(crate) intern: Rc<RefCell<HashMap<String, u32>>>,
     /// Every DMB string-table id spelling each name (the table has duplicates),
     /// built on first use so name lookups don't scan the whole table.
     pub(crate) static_string_ids: std::cell::OnceCell<HashMap<String, Vec<u32>>>,
@@ -2350,30 +2336,13 @@ pub(crate) struct Vm<'a> {
     pub(crate) class_inits: Vec<u32>,
     pub(crate) class_init_overrides: Vec<Vec<u32>>,
     pub(crate) class_init_programs: RefCell<HashMap<u32, Option<Rc<super::initializers::Initializer>>>>,
-    pub(crate) parents_rc: Rc<Vec<u32>>,
     /// Compiled appearance words from the DMB class table, for wire generation.
     pub(crate) class_flags_rc: Rc<Vec<u32>>,
-    pub(crate) class_tags_rc: Rc<Vec<u8>>,
-    pub(crate) parent_type_id: u32,
-    pub(crate) contents_id: u32,
-    pub(crate) x_id: u32,
-    pub(crate) y_id: u32,
-    pub(crate) z_id: u32,
-    pub(crate) size_id: u32,
-    pub(crate) vectors: Rc<RefCell<Vec<Vector>>>,
     pub(crate) genesis_seen: Cell<bool>,
-    pub(crate) loc_id_spatial: u32,
-    pub(crate) vars_id: u32,
-    pub(crate) class_var_order: Rc<Vec<Vec<u32>>>,
     /// Declared field ids that have no special read/write behaviour, per class.
     /// Built lazily from `class_var_order` and `class_defaults`.
     pub(crate) plain_class_fields: std::cell::OnceCell<Vec<std::collections::HashSet<u32>>>,
-    pub(crate) builtin_var_ids: Rc<HashMap<u8, Vec<u32>>>,
-    pub(crate) world_var_ids: Rc<Vec<u32>>,
-    pub(crate) vars_proxies: Rc<RefCell<HashMap<u32, VarProxy>>>,
-    pub(crate) alist_ids: Rc<RefCell<std::collections::HashSet<u32>>>,
     pub(crate) density_id: u32,
-    pub(crate) contents: Rc<RefCell<ContentsIndex>>,
     pub(crate) opacity_id: u32,
     pub(crate) view_size: (i32, i32),
     pub(crate) created_cfg: Cell<u32>,
@@ -3040,8 +3009,59 @@ pub(super) mod multi_vm_tests {
 
         fn vm(&self) -> Vm<'_> {
             let id_of = |name: &str| self.id_of(name);
+            let class_count = self.class_paths.len();
+            let probe_vars = vec![
+                id_of("name"),
+                id_of("alpha"),
+                id_of("pixel_x"),
+                id_of("pixel_y"),
+                id_of("filters"),
+            ];
+            let mut class_defaults = vec![Vec::new(); class_count];
+            let mut probe_defaults = vec![
+                (id_of("alpha"), Val::num(255.0)),
+                (id_of("pixel_x"), Val::num(0.0)),
+                (id_of("pixel_y"), Val::num(0.0)),
+                (id_of("filters"), Val::null()),
+            ];
+            probe_defaults.sort_by_key(|(id, _)| *id);
+            class_defaults[4] = probe_defaults.clone();
+            let mut class_var_order = vec![Vec::new(); class_count];
+            class_var_order[4] = probe_vars;
+            let class_tags: Vec<u8> = self.class_paths.iter().map(|p| class_type_tag(p)).collect();
+
             let epoch = next_filter_epoch();
             let world = Rc::new(WorldState {
+                objects: Default::default(),
+                dmlists: Default::default(),
+                assoc: Default::default(),
+                contents: Default::default(),
+                globals: RefCell::new(vec![Val::null(); 4]),
+                global_vars: GlobalVars { entries: Vec::new(), list: Cell::new(None) },
+                class_defaults,
+                class_list_defaults: vec![Vec::new(); class_count],
+                class_parents: self.class_parents.clone(),
+                class_tags,
+                class_var_order,
+                builtin_var_ids: Default::default(),
+                world_var_ids: Vec::new(),
+                strings: Rc::new(self.strings.clone()),
+                dyn_strings: Default::default(),
+                intern: Default::default(),
+                key_ids: vec![id_of("key")],
+                ckey_ids: vec![id_of("ckey")],
+                len_id: id_of("len"),
+                parent_type_id: id_of("parent_type"),
+                contents_id: id_of("contents"),
+                x_id: id_of("x"),
+                y_id: id_of("y"),
+                z_id: id_of("z"),
+                size_id: id_of("size"),
+                vectors: Default::default(),
+                loc_id_spatial: id_of("loc"),
+                vars_id: id_of("vars"),
+                vars_proxies: Default::default(),
+                alist_ids: Default::default(),
                 bindings: Default::default(),
                 tiles: None,
                 region_profile: None,
@@ -3096,27 +3116,6 @@ pub(super) mod multi_vm_tests {
                 ticker: TickerWorld::default(),
             });
 
-            let class_count = self.class_paths.len();
-            let probe_vars = vec![
-                id_of("name"),
-                id_of("alpha"),
-                id_of("pixel_x"),
-                id_of("pixel_y"),
-                id_of("filters"),
-            ];
-            let mut class_defaults = vec![Vec::new(); class_count];
-            let mut probe_defaults = vec![
-                (id_of("alpha"), Val::num(255.0)),
-                (id_of("pixel_x"), Val::num(0.0)),
-                (id_of("pixel_y"), Val::num(0.0)),
-                (id_of("filters"), Val::null()),
-            ];
-            probe_defaults.sort_by_key(|(id, _)| *id);
-            class_defaults[4] = probe_defaults.clone();
-            let mut class_var_order = vec![Vec::new(); class_count];
-            class_var_order[4] = probe_vars;
-            let class_tags: Vec<u8> = self.class_paths.iter().map(|p| class_type_tag(p)).collect();
-
             Vm {
                 engine: crate::engine::Engine::new(0),
                 regex_store: RegexStore::new(&self.strings),
@@ -3146,21 +3145,11 @@ pub(super) mod multi_vm_tests {
                 procs: &self.procs,
                 argprocs: &self.argprocs,
                 proc_refs: RefCell::new(Vec::new()),
-                len_id: id_of("len"),
-                globals: Rc::new(RefCell::new(vec![Val::null(); 4])),
-                global_vars: Rc::new(GlobalVars { entries: Vec::new(), list: Cell::new(None) }),
-                objects: Rc::new(RefCell::new(Vec::new())),
-                dmlists: Default::default(),
-                assoc: Default::default(),
                 strings: &self.strings,
-                strings_rc: Rc::new(self.strings.clone()),
-                key_ids: Rc::new(vec![id_of("key")]),
-                ckey_ids: Rc::new(vec![id_of("ckey")]),
                 string_raw: &self.string_raw,
                 class_paths: &self.class_paths,
                 class_obj_names: &self.class_obj_names,
                 class_index: RefCell::new(HashMap::new()),
-                class_parents: &self.class_parents,
                 proc_class: &self.proc_class,
                 proc_suffix: &self.proc_suffix,
                 proc_index: &self.proc_index,
@@ -3170,8 +3159,6 @@ pub(super) mod multi_vm_tests {
                 type_order: &self.type_order,
                 type_descendants: RefCell::new(HashMap::new()),
                 proc_paths: &self.proc_paths,
-                class_defaults: Rc::new(class_defaults),
-                class_list_defaults: Rc::new(vec![Vec::new(); class_count]),
                 dmb_defaults: Rc::new(vec![Vec::new(); class_count]),
                 pending: RefCell::new(Default::default()),
                 wire_field_ids: RefCell::new(HashMap::new()),
@@ -3186,8 +3173,6 @@ pub(super) mod multi_vm_tests {
                 vm_clients: RefCell::new(Vec::new()),
                 now: Cell::new(0),
                 rng: RefCell::new(MtRand::new(5489)),
-                dyn_strings: Rc::new(RefCell::new(Vec::new())),
-                intern: Rc::new(RefCell::new(HashMap::new())),
                 static_string_ids: std::cell::OnceCell::new(),
                 tag_class_defaults: std::cell::OnceCell::new(),
                 string_cache: RefCell::new(HashMap::new()),
@@ -3221,27 +3206,10 @@ pub(super) mod multi_vm_tests {
                 class_inits: vec![0xFFFF; class_count],
                 class_init_overrides: vec![Vec::new(); class_count],
                 class_init_programs: RefCell::new(HashMap::new()),
-                parents_rc: Rc::new(self.class_parents.clone()),
                 class_flags_rc: Rc::new(vec![0; class_count]),
-                class_tags_rc: Rc::new(class_tags),
-                parent_type_id: id_of("parent_type"),
-                contents_id: id_of("contents"),
-                x_id: id_of("x"),
-                y_id: id_of("y"),
-                z_id: id_of("z"),
-                size_id: id_of("size"),
-                vectors: Rc::new(RefCell::new(Vec::new())),
                 genesis_seen: Cell::new(false),
-                loc_id_spatial: id_of("loc"),
-                vars_id: id_of("vars"),
-                class_var_order: Rc::new(class_var_order),
                 plain_class_fields: std::cell::OnceCell::new(),
-                builtin_var_ids: Rc::new(HashMap::new()),
-                world_var_ids: Rc::new(Vec::new()),
-                vars_proxies: Rc::new(RefCell::new(HashMap::new())),
-                alist_ids: Rc::new(RefCell::new(Default::default())),
                 density_id: id_of("density"),
-                contents: Rc::new(RefCell::new(ContentsIndex::default())),
                 opacity_id: id_of("opacity"),
                 view_size: (15, 15),
                 created_cfg: Cell::new(0),
@@ -3272,14 +3240,14 @@ pub(super) mod multi_vm_tests {
             CodeRef::List(index) if index == list));
         vm.now.set(1);
         vm.drain();
-        assert_eq!(vm.globals.borrow()[3], Val::num(17.0));
+        assert_eq!(vm.world.globals.borrow()[3], Val::num(17.0));
 
         vm.call_as_program(proc, Vec::new(), 0, WORLD, WORLD, None, Some(&program(31.0))).unwrap();
         assert!(matches!(vm.pending.borrow().iter().next().unwrap().frames[0].code,
             CodeRef::Owned(_)));
         vm.now.set(2);
         vm.drain();
-        assert_eq!(vm.globals.borrow()[3], Val::num(31.0));
+        assert_eq!(vm.world.globals.borrow()[3], Val::num(31.0));
     }
 
     #[test]
@@ -3302,8 +3270,8 @@ pub(super) mod multi_vm_tests {
             // Phase 2: execute the probe bytecode up to sleep().
             let res = vm.call(0, Vec::new(), 0, Val::null()).expect("probe call");
             assert_eq!(res, Val::null(), "probe should yield at sleep()");
-            assert_eq!(vm.globals.borrow()[1], Val::num(1.0));
-            let atom = vm.globals.borrow()[0];
+            assert_eq!(vm.world.globals.borrow()[1], Val::num(1.0));
+            let atom = vm.world.globals.borrow()[0];
             assert_eq!(atom, Val::object(0), "both VMs allocate the same arena id 0");
             let filter_list_mid = vm.field_by_name(atom, "filters").expect("filters list");
             assert_eq!(vm.known_filter_list_owner(filter_list_mid), Some(atom.data));
@@ -3345,13 +3313,13 @@ pub(super) mod multi_vm_tests {
             let expected_ret = Val::num(cfg.await_return);
             let foreign = std::thread::spawn(move || byondapi::test_hooks::complete_await(waiting, expected_ret));
             let deadline = Instant::now() + Duration::from_secs(5);
-            while vm.globals.borrow()[3] == Val::null() {
+            while vm.world.globals.borrow()[3] == Val::null() {
                 assert!(Instant::now() < deadline, "timed out waiting for foreign Byond_Return");
                 vm.byondapi_pump();
                 std::thread::yield_now();
             }
             assert!(foreign.join().unwrap(), "foreign Byond_Return should succeed");
-            assert_eq!(vm.globals.borrow()[3], expected_ret);
+            assert_eq!(vm.world.globals.borrow()[3], expected_ret);
             barrier.wait();
 
             // Phase 4: interleaved animate() continuation and clear_last_target isolation.
@@ -3385,14 +3353,14 @@ pub(super) mod multi_vm_tests {
                 vm.advance_tick();
                 vm.drain();
                 if f32::from(tick as u16) < cfg.sleep_ticks {
-                    assert_eq!(vm.globals.borrow()[1], Val::num(1.0));
+                    assert_eq!(vm.world.globals.borrow()[1], Val::num(1.0));
                 } else {
-                    assert_eq!(vm.globals.borrow()[1], Val::num(2.0));
+                    assert_eq!(vm.world.globals.borrow()[1], Val::num(2.0));
                 }
                 barrier.wait();
             }
             assert_eq!(
-                vm.globals.borrow()[2].as_f32(),
+                vm.world.globals.borrow()[2].as_f32(),
                 cfg.target_alpha + cfg.second_blur
             );
 
@@ -3526,7 +3494,7 @@ pub(super) mod multi_vm_tests {
         vm_a.world.byondapi.set_vm(&vm_a);
         vm_a.rebuild_ref_counts();
         vm_a.call(0, Vec::new(), 0, Val::null()).unwrap();
-        let atom_a = vm_a.globals.borrow()[0];
+        let atom_a = vm_a.world.globals.borrow()[0];
         byondapi::test_hooks::inc_ref(&vm_a, atom_a);
         let filter_a = vm_a.lists().items(vm_a.field_by_name(atom_a, "filters").unwrap().data)[0];
         assert_eq!(byondapi::test_hooks::get_dmb_version(), 514);
@@ -3537,7 +3505,7 @@ pub(super) mod multi_vm_tests {
             vm_b.world.byondapi.set_vm(&vm_b);
             vm_b.rebuild_ref_counts();
             vm_b.call(0, Vec::new(), 0, Val::null()).unwrap();
-            let atom_b = vm_b.globals.borrow()[0];
+            let atom_b = vm_b.world.globals.borrow()[0];
             assert_eq!(atom_a, atom_b);
             assert_eq!(byondapi::test_hooks::get_dmb_version(), 516);
             assert_eq!(byondapi::test_hooks::persistent_count(&vm_b.world, atom_b), 0);
