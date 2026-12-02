@@ -136,11 +136,25 @@ pub(super) fn convert(cx: &BridgeCx, src: &GeneratedLevel) -> Result<LevelData, 
     let mut looks = Vec::new();
     let mut indices = BTreeMap::new();
     let mut cells = Vec::with_capacity(d.cells.len());
+    let tiles = cx.vm.world.tiles.as_deref().ok_or("planet commit requires tiles")?;
+    let mut variants = BTreeMap::new();
     let mut eager = src.plans.eager.iter().peekable();
     for (i, c) in d.cells.iter().enumerate() {
         let look = d.looks[usize::from(c.look)];
         let deferred = eager.next_if(|e| e.0 as usize == i).is_some();
-        let image = if deferred { 0 } else { look.image };
+        let wall = crate::engine::level::bridge::mineral(&cx.vm.class_paths[look.class as usize]);
+        let width = usize::from(d.width);
+        let edge = i < width || i + width >= d.cells.len() || i % width == 0 || i % width == width - 1;
+        // A neighbouring tenant can change a perimeter wall?s smoothing junction.
+        let image = if deferred || look.image == 0 || (wall && edge) { 0 } else if wall {
+            if let Some(&id) = variants.get(&c.look) { id } else {
+                let field = cx.vm.alloc_string("icon_state".into());
+                let state = api::make_text(cx, &src.icon_states[usize::from(c.look)]);
+                let image = tiles.specialize_image(look.image, &[(field, state)])?;
+                variants.insert(c.look, image);
+                image
+            }
+        } else { look.image };
         // Repeated weighted tickets and deferred cells can share their actual
         // look. A deferred cell never inherits a nonzero image via its palette.
         let key = LookKey {

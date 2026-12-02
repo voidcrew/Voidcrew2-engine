@@ -146,6 +146,7 @@ pub(crate) fn receipt(cx: &BridgeCx, r: Rect, stats: InstallStats) -> BridgeOut 
             ("tiles", Val::num(stats.tiles as f32)),
             ("objects", Val::num(stats.objects as f32)),
             ("eager", Val::num(eager.len() as f32)),
+            ("source_tiles", object_list(cx, stats.sources)),
             ("eager_tiles", api::make_list(cx, &eager)),
             ("previous_areas", object_list(cx, stats.previous_areas)),
             ("ms", api::make_num(stats.ms)),
@@ -186,6 +187,23 @@ fn commit(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let stats = install(cx.vm, z, x, y, data, &areas)?;
     cx.vm.engine.jobs.record_commit(cx.vm.now.get(), job)?;
     Ok(receipt(cx, r, stats))
+}
+
+const BANKS: &[&str] = &[
+    "/turf/open/misc/asteroid/basalt",
+    "/turf/open/misc/asteroid/basalt/lava_land_surface",
+    "/turf/open/misc/asteroid/snow/icemoon/breathable",
+];
+const WALLS: &[&str] = &[
+    "/turf/closed/mineral/random/volcanic/voidcrew",
+    "/turf/closed/mineral/random/high_chance/volcanic/voidcrew",
+    "/turf/closed/mineral/random/snow",
+];
+pub(crate) fn reviewed(path: &str) -> bool {
+    REVIEWED.contains(&path) || BANKS.contains(&path) || WALLS.contains(&path)
+}
+fn emitting(path: &str, state: &str) -> bool {
+    BANKS[..2].contains(&path) && matches!(state, "basalt1" | "basalt2" | "basalt3" | "basalt5" | "basalt9")
 }
 
 const REVIEWED: &[&str] = &[
@@ -269,10 +287,11 @@ fn reviewed_state(path: &str, state: &str) -> bool {
                 | "tunnelwastelandfullvar"
                 | "tunnelwasteland"
         ),
+        "/turf/open/misc/asteroid/basalt" | "/turf/open/misc/asteroid/basalt/lava_land_surface" |
         "/turf/open/misc/asteroid/planetary_basalt/lava_land_surface" => {
             state == "basalt" || numbered("basalt", 0, 12)
         }
-        "/turf/open/misc/asteroid/snow/breathable" => state == "snow" || numbered("snow", 0, 12),
+        "/turf/open/misc/asteroid/snow/icemoon/breathable" | "/turf/open/misc/asteroid/snow/breathable" => state == "snow" || numbered("snow", 0, 12),
         "/turf/open/misc/dirt/jungle/wasteland" => {
             state == "wasteland" || numbered("wasteland", 0, 12)
         }
@@ -291,7 +310,7 @@ pub(crate) fn resolve_planet_images(
     tile: &mut crate::engine::planet::spec::TileClass,
 ) -> Result<(), String> {
     let path = &vm.class_paths[class as usize];
-    if !REVIEWED.contains(&path.as_str()) {
+    if !reviewed(path) {
         tile.image = 0;
         for (image, _) in &mut tile.icon_variants {
             *image = 0;
@@ -313,7 +332,7 @@ pub(crate) fn resolve_planet_images(
             }) {
                 continue;
             }
-            let state = effective("icon_state")
+            let state = (if WALLS.contains(&path.as_str()) { class_field(vm, class, "base_icon_state") } else { effective("icon_state") })
                 .filter(|v| v.tag == 0x06)
                 .map(|v| vm.string_of(v.data))
                 .unwrap_or_default();
@@ -369,6 +388,7 @@ pub(super) fn current_air(vm: &Vm, tiles: &TileMap, key: LookKey) -> bool {
             .into_iter()
             .find_map(|f| tiles.image_value(key.image, f))
     };
+    if WALLS.contains(&vm.class_paths[key.class as usize].as_str()) { return true; }
     let Some(gas) =
         from_row("initial_gas_mix").or_else(|| class_field(vm, key.class, "initial_gas_mix"))
     else {
@@ -376,10 +396,19 @@ pub(super) fn current_air(vm: &Vm, tiles: &TileMap, key: LookKey) -> bool {
     };
     from_row("air").is_some_and(|air| shared_air(vm, gas, air))
 }
+pub(super) fn source_obligation(vm: &Vm, tiles: &TileMap, look: LookKey) -> bool {
+    let path = vm.class_paths[look.class as usize].as_str();
+    BANKS[..2].contains(&path) && vm.string_ids("icon_state").into_iter()
+        .find_map(|field| tiles.image_value(look.image, field)).is_some_and(|v| v.tag == 6 && emitting(path, &vm.string_of(v.data)))
+}
+pub(crate) fn mineral(path: &str) -> bool { WALLS.contains(&path) }
+
 fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let vm = cx.vm;
     let class = api::arg_class(cx, a, 0)?;
-    if !REVIEWED.contains(&vm.class_paths[class as usize].as_str()) {
+    let path = vm.class_paths[class as usize].as_str();
+    let wall = WALLS.contains(&path);
+    if !reviewed(path) {
         return Err("class is not a reviewed direct turf".into());
     }
     let mut row = BTreeMap::new();
@@ -393,7 +422,7 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         }
         if !matches!(
             name.as_str(),
-            "flags_1"
+            "flags_1" | "version" | "planetary_atmos" | "wall_overlay" | "directional_opacity"
                 | "air"
                 | "initial_gas_mix"
                 | "baseturfs"
@@ -432,18 +461,67 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
             }
         }
     }
-    let gas = row
-        .get("initial_gas_mix")
-        .copied()
-        .or_else(|| {
-            vm.string_ids("initial_gas_mix")
-                .into_iter()
-                .find_map(|f| class_default_value(&vm.world.class_defaults, &vm.world.class_tags, class, f))
-        })
-        .ok_or("image has no gas string")?;
-    let air = *row.get("air").ok_or("image has no shared air")?;
-    if !shared_air(vm, gas, air) {
-        return Err("shared turf air and the separate atmosphere above must be registered for the gas string".into());
+    let version = match row.remove("version") {
+        Some(v) if v == Val::num(3.) => 3,
+        None if REVIEWED.contains(&path) => 2,
+        None => 3,
+        _ => return Err("unsupported image version".into()),
+    };
+    if version >= 3 {
+        let initial = class_field(vm,class,"flags_1").filter(|v| v.tag == 0x2a).map_or(0, |v| v.as_f32() as u32);
+        let required = initial | 32 | if wall { 1 << 13 } else { 0 };
+        if row["flags_1"] != Val::num(required as f32) { return Err("image flags differ from reviewed initializer".into()) }
+    }
+    if wall {
+        if row.contains_key("air") || row.contains_key("planetary_atmos")
+            || row.get("directional_opacity") != Some(&Val::num(15.))
+            || row["flags_1"].as_f32() as u32 & (1 << 13) == 0 {
+            return Err("mineral image requires opaque initialized HTML wall flags and no shared air".into());
+        }
+        let overlay = row.remove("wall_overlay").ok_or("missing static wall_overlay")?;
+        let app = if overlay.tag == 0x29 && class_path(vm, overlay) == Some("/mutable_appearance") {
+            vm.read_appearance(cx.frame, overlay)
+        } else { overlay };
+        if app.tag != crate::runtime::APPEARANCE { return Err("expected wall appearance".into()) }
+        // Appearance entries omit engine defaults. Reject overlays with their own
+        // filters, children, colour, transparency, offsets or transforms.
+        let allowed = ["icon","icon_state","layer","plane","appearance_flags"].map(|name| vm.alloc_string(name.into()));
+        if !vm.appearances.borrow().entries.get(app.data as usize).is_some_and(|entry|
+            entry.entries().all(|(id,_)| id >= u32::MAX-3 || allowed.contains(&id))) {
+            return Err("wall_overlay must be a static rock mask".into());
+        }
+        let field = |name: &str| vm.appearance_field(app, vm.alloc_string(name.into()));
+        let icon = field("icon");
+        let state = field("icon_state");
+        if icon.tag != 0x0c || vm.icon_store.resource_name(icon.data).is_none_or(|p| p.replace('\\', "/") != "icons/turf/mining.dmi")
+            || state.tag != 0x06 || vm.string_of(state.data) != "rock"
+            || field("layer") != Val::num(-1.) || field("appearance_flags") != Val::num(8.) || field("plane") != Val::num(-5.) {
+            return Err("expected mining.dmi rock with RESET_TRANSFORM on WALL_PLANE".into());
+        }
+        let overlays = vm.special_list_ids()[0];
+        let cached = tiles(cx)?.class_images(class).into_iter()
+            .filter_map(|i| tiles(cx).ok()?.image_value(i, overlays))
+            .find(|v| vm.lists().items(v.data) == [app]);
+        row.insert("overlays".into(), cached.unwrap_or_else(|| api::make_list(cx, &[app])));
+    } else {
+        if row.contains_key("wall_overlay") || row.contains_key("directional_opacity")
+            || row.get("planetary_atmos").is_some_and(|v| *v != Val::num(1.)) {
+            return Err("invalid open image atmosphere or wall fields".into());
+        }
+        if version == 3 { row.insert("planetary_atmos".into(), Val::num(1.)); }
+        let gas = row
+            .get("initial_gas_mix")
+            .copied()
+            .or_else(|| {
+                vm.string_ids("initial_gas_mix")
+                    .into_iter()
+                    .find_map(|f| class_default_value(&vm.world.class_defaults, &vm.world.class_tags, class, f))
+            })
+            .ok_or("image has no gas string")?;
+        let air = *row.get("air").ok_or("image has no shared air")?;
+        if !shared_air(vm, gas, air) {
+            return Err("shared turf air and the separate atmosphere above must be registered for the gas string".into());
+        }
     }
     match row.get("baseturfs").copied() {
         Some(v) if v.tag == 0x0a && vm.world.class_tags.get(v.data as usize) == Some(&0x0a) => (),
@@ -495,7 +573,7 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     }
     fields.sort_unstable_by_key(|v| v.0);
     Ok(BridgeOut::Value(Val::num(f32::from(
-        tiles(cx)?.define_image(class, fields, aliases)?,
+        tiles(cx)?.register_image(class, fields, aliases, version)?,
     ))))
 }
 
@@ -576,4 +654,22 @@ fn fixture(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         .submit(cx.vm.now.get(), spec)
         .ok_or("job queue full")?;
     Ok(BridgeOut::Value(Val::num(h.0 as f32)))
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    #[test]
+    fn reviewed_classes_and_rolled_source_states_are_exact() {
+        for path in WALLS.iter().chain(BANKS) { assert!(reviewed(path)); }
+        assert!(!reviewed("/turf/closed/mineral/random"));
+        for path in &BANKS[..2] {
+            for n in 0..=12 {
+                let state = format!("basalt{n}");
+                assert!(reviewed_state(path, &state));
+                assert_eq!(emitting(path, &state), matches!(n, 1|2|3|5|9));
+            }
+        }
+        assert!(!emitting(REVIEWED[3], "basalt1"));
+    }
 }

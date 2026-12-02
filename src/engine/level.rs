@@ -39,6 +39,7 @@ pub(crate) struct InstallStats {
     pub previous_areas: Vec<u32>,
     /// Row-major offsets and class ids to initialize on the VM thread.
     pub eager: Vec<(u32, u32)>,
+    pub sources: Vec<u32>,
     pub objects: usize,
     pub area_tiles: std::collections::BTreeMap<u32, u32>,
     pub ms: f64,
@@ -287,6 +288,8 @@ pub(crate) fn install(
         .iter()
         .map(|&look| look.image != 0 && bridge::current_air(vm, tiles, look))
         .collect();
+    let emitting: Vec<_> = data.looks.iter().map(|&look| look.image != 0 && bridge::source_obligation(vm, tiles, look)).collect();
+    let mut sources = Vec::new();
     let mut eager_looks = BTreeMap::new();
     for (i, cell) in data.cells.iter_mut().enumerate() {
         let class = data
@@ -326,6 +329,8 @@ pub(crate) fn install(
         }
         if cell.image == 0 {
             eager.push((i as u32, *class));
+        } else if emitting[usize::from(cell.look)] {
+            sources.push(tile_id(x + (i % usize::from(rect.w)) as u16, y + (i / usize::from(rect.w)) as u16, z));
         }
     }
     let mut prepared = Vec::new();
@@ -429,7 +434,7 @@ pub(crate) fn install(
         && tiles.bindings.kind(column) == ColKind::Val
     {
         for (cell, id) in data.cells.iter().zip(rect.ids()) {
-            if cell.image == 0 {
+            if cell.image == 0 || cell.flags & 1 != 0 {
                 continue;
             }
             let (cx, cy, _) = tile_xyz(id);
@@ -439,7 +444,7 @@ pub(crate) fn install(
                     continue;
                 }
                 let index = usize::from(ny - y) * usize::from(rect.w) + usize::from(nx - x);
-                if data.cells[index].image != 0 {
+                if data.cells[index].image != 0 && data.cells[index].flags & 1 == 0 {
                     neighbours.push(Val::object(tile_id(nx, ny, z)));
                 }
             }
@@ -462,6 +467,7 @@ pub(crate) fn install(
     Ok(InstallStats {
         tiles: n,
         previous_areas,
+        sources,
         eager,
         objects: 0,
         area_tiles,
