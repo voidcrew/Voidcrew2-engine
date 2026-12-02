@@ -1,0 +1,771 @@
+//! DM field bindings. A presence bit distinguishes an explicit default (including
+//! null) from an inherited value. Only chunks containing non-default writes
+//! allocate a typed payload. Column IDs are stable for the life of this world.
+use crate::engine::bridge::{self, BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
+use crate::engine::tiles::{TileMap, is_tile};
+use crate::runtime::{Val, class_default_value};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ColKind {
+    Bit,
+    U8,
+    U16,
+    U32,
+    F32,
+    Val,
+    Palette8,
+    Palette16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ColumnId(pub u16);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Member {
+    pub(crate) column: ColumnId,
+    pub(crate) field: u32,
+    pub(crate) default: Option<Val>,
+}
+
+#[derive(Clone, Default)]
+struct Class {
+    aliases: HashMap<u32, usize>,
+    members: Vec<Member>,
+}
+
+#[derive(Clone, Default)]
+struct Schema {
+    names: HashMap<String, ColumnId>,
+    kinds: Vec<(ColKind, bool)>,
+    classes: HashMap<u32, Class>,
+    declarations: HashSet<(u32, ColumnId)>,
+}
+
+#[derive(Default)]
+pub(crate) struct Bindings {
+    flags: OnceCell<Box<[Cell<bool>]>>,
+    schema: RefCell<Schema>,
+    data: RefCell<Vec<Column>>,
+}
+
+impl Bindings {
+    #[inline]
+    pub(crate) fn class_has(&self, class: u32) -> bool {
+        self.flags
+            .get()
+            .and_then(|v| v.get(class as usize))
+            .is_some_and(Cell::get)
+    }
+
+    pub(crate) fn find(&self, class: u32, field: u32) -> Option<ColumnId> {
+        self.member(class, field).map(|m| m.column)
+    }
+
+    pub(crate) fn column(&self, name: &str) -> Option<ColumnId> {
+        self.schema.borrow().names.get(name).copied()
+    }
+
+    /// Decode a level builder's byte stream using the kind declared by DM.
+    pub(crate) fn kind(&self, column: ColumnId) -> ColKind {
+        self.schema.borrow().kinds[usize::from(column.0)].0
+    }
+
+    pub(crate) fn member(&self, class: u32, field: u32) -> Option<Member> {
+        if !self.class_has(class) {
+            return None;
+        }
+        let schema = self.schema.borrow();
+        let row = schema.classes.get(&class)?;
+        Some(row.members[*row.aliases.get(&field)?])
+    }
+
+    fn by_column(&self, class: u32, column: ColumnId) -> Option<Member> {
+        self.schema
+            .borrow()
+            .classes
+            .get(&class)?
+            .members
+            .iter()
+            .find(|m| m.column == column)
+            .copied()
+    }
+
+    pub(crate) fn own(&self, id: u32, m: Member) -> Option<Val> {
+        self.data.borrow()[usize::from(m.column.0)].get(id, m.default)
+    }
+
+    pub(crate) fn store(&self, id: u32, m: Member, v: Val) -> Result<Option<Val>, ()> {
+        self.data.borrow_mut()[usize::from(m.column.0)].put(id, m.default, v)
+    }
+
+    pub(crate) fn take(&self, id: u32, m: Member) -> Option<Val> {
+        self.data.borrow_mut()[usize::from(m.column.0)].remove(id, m.default)
+    }
+
+    pub(crate) fn entries(&self, id: u32, class: u32, mut visit: impl FnMut(Member, Val)) {
+        if !self.class_has(class) {
+            return;
+        }
+        let schema = self.schema.borrow();
+        let columns = self.data.borrow();
+        for &m in &schema.classes[&class].members {
+            if let Some(v) = columns[usize::from(m.column.0)].get(id, m.default) {
+                visit(m, v);
+            }
+        }
+    }
+
+    pub(crate) fn clear(&self, id: u32, class: u32, mut release: impl FnMut(Val)) {
+        if !self.class_has(class) {
+            return;
+        }
+        let schema = self.schema.borrow();
+        let mut columns = self.data.borrow_mut();
+        for &m in &schema.classes[&class].members {
+            if let Some(v) = columns[usize::from(m.column.0)].remove(id, m.default) {
+                release(v);
+            }
+        }
+    }
+
+    fn install(&self, schema: Schema, class_count: usize) {
+        let flags = self
+            .flags
+            .get_or_init(|| (0..class_count).map(|_| Cell::new(false)).collect());
+        for &class in schema.classes.keys() {
+            flags[class as usize].set(true);
+        }
+        let mut columns = self.data.borrow_mut();
+        for &(kind, _) in &schema.kinds[columns.len()..] {
+            columns.push(Column::new(kind));
+        }
+        self.schema.replace(schema);
+    }
+
+    pub(crate) fn touched_in(&self, z: u16, x: u16, y: u16, w: u16, h: u16, out: &mut Vec<u32>) {
+        use crate::engine::tiles::tile_xyz;
+        for column in self.data.borrow().iter() {
+            for (&base, page) in &column.pages {
+                if !is_tile(base) {
+                    continue;
+                }
+                let (left, bottom, depth) = tile_xyz(base);
+                if depth != z
+                    || left >= x.saturating_add(w)
+                    || left + 16 <= x
+                    || bottom >= y.saturating_add(h)
+                    || bottom + 16 <= y
+                {
+                    continue;
+                }
+                for (word, &bits) in page.present.iter().enumerate() {
+                    let mut remaining = bits;
+                    while remaining != 0 {
+                        let i = word as u32 * 64 + remaining.trailing_zeros();
+                        remaining &= remaining - 1;
+                        let id = base | (i & 15) | ((i >> 4) << 10);
+                        let (tx, ty, _) = tile_xyz(id);
+                        if (x..x.saturating_add(w)).contains(&tx)
+                            && (y..y.saturating_add(h)).contains(&ty)
+                        {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Contiguous 16x16 pages in coordinate space, or 256 adjacent arena slots.
+fn address(id: u32) -> (u32, usize) {
+    if is_tile(id) {
+        (id & !0x3c0f, ((id & 15) | ((id >> 6) & 0xf0)) as usize)
+    } else {
+        (id & !255, (id & 255) as usize)
+    }
+}
+
+type Mask = [u64; 4];
+fn marked(mask: &Mask, index: usize) -> bool {
+    mask[index / 64] & (1 << (index % 64)) != 0
+}
+fn mark(mask: &mut Mask, index: usize, on: bool) {
+    let bit = 1 << (index % 64);
+    if on {
+        mask[index / 64] |= bit;
+    } else {
+        mask[index / 64] &= !bit;
+    }
+}
+
+enum Payload {
+    Bits(Box<Mask>),
+    Bytes(Box<[u8; 256]>),
+    Shorts(Box<[u16; 256]>),
+    Words(Box<[u32; 256]>),
+    Values(Box<[Val; 256]>),
+}
+impl Payload {
+    fn new(kind: ColKind) -> Self {
+        match kind {
+            ColKind::Bit => Self::Bits(Box::default()),
+            ColKind::U8 | ColKind::Palette8 => Self::Bytes(Box::new([0; 256])),
+            ColKind::U16 | ColKind::Palette16 => Self::Shorts(Box::new([0; 256])),
+            ColKind::U32 | ColKind::F32 => Self::Words(Box::new([0; 256])),
+            ColKind::Val => Self::Values(Box::new([Val::null(); 256])),
+        }
+    }
+    fn set(&mut self, index: usize, v: Val, word: u32) {
+        match self {
+            Self::Bits(bits) => mark(bits, index, word != 0),
+            Self::Bytes(data) => data[index] = word as u8,
+            Self::Shorts(data) => data[index] = word as u16,
+            Self::Words(data) => data[index] = word,
+            Self::Values(data) => data[index] = v,
+        }
+    }
+    fn get(&self, index: usize, kind: ColKind, palette: &Palette) -> Val {
+        let word = match self {
+            Self::Bits(bits) => u32::from(marked(bits, index)),
+            Self::Bytes(data) => u32::from(data[index]),
+            Self::Shorts(data) => u32::from(data[index]),
+            Self::Words(data) => data[index],
+            Self::Values(data) => return data[index],
+        };
+        match kind {
+            ColKind::Palette8 | ColKind::Palette16 => palette.values[word as usize].0,
+            ColKind::F32 => Val {
+                tag: 0x2a,
+                data: word,
+            },
+            _ => Val::num(word as f32),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Page {
+    present: Mask,
+    changed: Mask,
+    payload: Option<Payload>,
+}
+
+// Used indices never move. The palette itself holds no DM reference. Each
+// populated cell owns one reference, just as it would in the field table.
+#[derive(Default)]
+struct Palette {
+    indices: HashMap<(u8, u32), u32>,
+    values: Vec<(Val, usize)>,
+    free: Vec<u32>,
+}
+impl Palette {
+    fn acquire(&mut self, v: Val, limit: usize) -> Result<u32, ()> {
+        let key = (v.tag, v.data);
+        if let Some(&i) = self.indices.get(&key) {
+            self.values[i as usize].1 += 1;
+            return Ok(i);
+        }
+        let i = if let Some(i) = self.free.pop() {
+            self.values[i as usize] = (v, 1);
+            i
+        } else {
+            if self.values.len() == limit {
+                return Err(());
+            }
+            let i = self.values.len() as u32;
+            self.values.push((v, 1));
+            i
+        };
+        self.indices.insert(key, i);
+        Ok(i)
+    }
+    fn release(&mut self, v: Val) {
+        let key = (v.tag, v.data);
+        let i = self.indices[&key];
+        let entry = &mut self.values[i as usize];
+        entry.1 -= 1;
+        if entry.1 == 0 {
+            entry.0 = Val::null();
+            self.indices.remove(&key);
+            self.free.push(i);
+        }
+    }
+}
+
+struct Column {
+    kind: ColKind,
+    pages: HashMap<u32, Page>,
+    palette: Palette,
+    warned: bool,
+}
+impl Column {
+    fn new(kind: ColKind) -> Self {
+        Self {
+            kind,
+            pages: HashMap::new(),
+            palette: Palette::default(),
+            warned: false,
+        }
+    }
+    fn get(&self, id: u32, default: Option<Val>) -> Option<Val> {
+        let (key, i) = address(id);
+        let page = self.pages.get(&key)?;
+        if !marked(&page.present, i) {
+            return None;
+        }
+        if !marked(&page.changed, i) {
+            return default;
+        }
+        Some(page.payload.as_ref()?.get(i, self.kind, &self.palette))
+    }
+    fn put(&mut self, id: u32, default: Option<Val>, v: Val) -> Result<Option<Val>, ()> {
+        let old = self.get(id, default);
+        if old == Some(v) {
+            return Ok(old);
+        }
+        let changed = Some(v) != default;
+        let word = match self.kind {
+            ColKind::Val => 0,
+            ColKind::Palette8 | ColKind::Palette16 if !changed => 0,
+            ColKind::Palette8 => self.palette.acquire(v, 256)?,
+            ColKind::Palette16 => self.palette.acquire(v, 65536)?,
+            ColKind::F32 if v.tag == 0x2a => v.data,
+            ColKind::F32 => return Err(()),
+            kind => {
+                let max = match kind {
+                    ColKind::Bit => 1,
+                    ColKind::U8 => 255,
+                    ColKind::U16 => 65535,
+                    _ => u32::MAX,
+                };
+                let n = v.as_f32();
+                // An integer column must round-trip even the sign of zero.
+                if v.tag != 0x2a
+                    || n.is_sign_negative()
+                    || n.fract() != 0.0
+                    || f64::from(n) > f64::from(max)
+                {
+                    return Err(());
+                }
+                n as u32
+            }
+        };
+        let (key, i) = address(id);
+        let page = self.pages.entry(key).or_default();
+        if marked(&page.changed, i) && matches!(self.kind, ColKind::Palette8 | ColKind::Palette16) {
+            self.palette.release(old.unwrap());
+        }
+        mark(&mut page.present, i, true);
+        mark(&mut page.changed, i, changed);
+        if changed {
+            page.payload
+                .get_or_insert_with(|| Payload::new(self.kind))
+                .set(i, v, word);
+        } else if page.changed == [0; 4] {
+            page.payload = None;
+        }
+        Ok(old)
+    }
+    fn remove(&mut self, id: u32, default: Option<Val>) -> Option<Val> {
+        let old = self.get(id, default)?;
+        let (key, i) = address(id);
+        let page = self.pages.get_mut(&key).unwrap();
+        if marked(&page.changed, i) && matches!(self.kind, ColKind::Palette8 | ColKind::Palette16) {
+            self.palette.release(old);
+        }
+        mark(&mut page.present, i, false);
+        mark(&mut page.changed, i, false);
+        if page.present == [0; 4] {
+            self.pages.remove(&key);
+        } else if page.changed == [0; 4] {
+            page.payload = None;
+        }
+        Some(old)
+    }
+}
+
+pub(crate) fn col_get(tiles: &TileMap, c: ColumnId, tile: u32) -> Val {
+    let Some(m) = tiles
+        .class_of(tile)
+        .and_then(|class| tiles.bindings.by_column(class, c))
+    else {
+        return Val::null();
+    };
+    if let Some(value) = tiles.bindings.own(tile, m) {
+        return value;
+    }
+    if tiles.raw_own(tile, m.field).is_some() {
+        let mut columns = tiles.bindings.data.borrow_mut();
+        let warned = &mut columns[c.0 as usize].warned;
+        if !*warned {
+            eprintln!(
+                "rustdream: var column {} has a DM override at tile {tile}; native read uses the class default",
+                c.0
+            );
+            *warned = true;
+        }
+    }
+    m.default.unwrap_or_else(Val::null)
+}
+
+pub(crate) fn col_set(tiles: &TileMap, c: ColumnId, tile: u32, v: Val) -> Result<(), ()> {
+    let m = tiles
+        .bindings
+        .by_column(tiles.class_of(tile).ok_or(())?, c)
+        .ok_or(())?;
+    tiles.set_bound(tile, m, v, false).map(|_| ())
+}
+
+fn bound(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let class = bridge::arg_class(cx, args, 0)?;
+    let name = bridge::arg_text(cx, args, 1)?;
+    let bindings = &cx.vm.world.bindings;
+    let found = bindings
+        .column(&name)
+        .is_some_and(|c| bindings.by_column(class, c).is_some());
+    Ok(BridgeOut::Value(Val::num(u8::from(found) as f32)))
+}
+
+fn bind(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let bindings = &cx.vm.world.bindings;
+    let mut schema = bindings.schema.borrow().clone();
+    let initial = schema.declarations.len();
+    for entry in bridge::list_items(cx, args[0])? {
+        let row = bridge::list_items(cx, entry)?;
+        if row.len() != 4 {
+            return Err("expected [type path, var name, store, kind]".into());
+        }
+        let class = bridge::arg_class(cx, &row, 0)?;
+        let name = bridge::arg_text(cx, &row, 1)?;
+        let tile = match bridge::arg_text(cx, &row, 2)?.as_str() {
+            "tile" if cx.frame.class_tags[class as usize] == 0x0a => true,
+            "tile" => return Err("tile store requires a turf type".into()),
+            "object" => false,
+            _ => return Err("unknown var store".into()),
+        };
+        let kind = match bridge::arg_text(cx, &row, 3)?.as_str() {
+            "bit" => ColKind::Bit,
+            "u8" => ColKind::U8,
+            "u16" => ColKind::U16,
+            "u32" => ColKind::U32,
+            "f32" => ColKind::F32,
+            "val" => ColKind::Val,
+            "palette8" => ColKind::Palette8,
+            "palette16" => ColKind::Palette16,
+            _ => return Err("unknown column kind".into()),
+        };
+        let aliases = cx.vm.string_ids(&name);
+        let declared = |id: usize| {
+            let order = &cx.frame.class_var_order[id];
+            let builtin = cx.frame.builtin_var_ids.get(&cx.frame.class_tags[id]);
+            aliases
+                .iter()
+                .copied()
+                .find(|f| order.contains(f) || builtin.is_some_and(|b| b.contains(f)))
+        };
+        if declared(class as usize).is_none() {
+            return Err(format!("undeclared field {name}"));
+        }
+        // These values live in VM-owned indexes or are computed by the interpreter.
+        if matches!(
+            name.as_str(),
+            "type" | "parent_type" | "loc" | "x" | "y" | "z" | "vars" | "contents"
+        ) {
+            return Err(format!("field {name} has native storage"));
+        }
+        let c = if let Some(&c) = schema.names.get(&name) {
+            if schema.kinds[c.0 as usize] != (kind, tile) {
+                return Err(format!("conflicting declaration for {name}"));
+            }
+            c
+        } else {
+            let c = ColumnId(
+                schema
+                    .kinds
+                    .len()
+                    .try_into()
+                    .map_err(|_| "too many var columns")?,
+            );
+            schema.names.insert(name.clone(), c);
+            schema.kinds.push((kind, tile));
+            c
+        };
+        if !schema.declarations.insert((class, c)) {
+            continue;
+        }
+        for id in 0..cx.vm.class_paths.len() {
+            let mut parent = id as u32;
+            for _ in 0..cx.vm.class_paths.len() {
+                if parent == class {
+                    break;
+                }
+                let Some(&next) = cx.vm.class_parents.get(parent as usize) else {
+                    break;
+                };
+                if next == 0xffff || parent == next {
+                    break;
+                }
+                parent = next;
+            }
+            if parent != class {
+                continue;
+            }
+            let binding = schema.classes.entry(id as u32).or_default();
+            if binding.members.iter().any(|m| m.column == c) {
+                continue;
+            }
+            let field_default = aliases.iter().find_map(|&f| {
+                class_default_value(&cx.frame.class_defaults, &cx.frame.class_tags, id as u32, f)
+                    .map(|v| (f, v))
+            });
+            let field = field_default
+                .map(|p| p.0)
+                .or_else(|| declared(id))
+                .unwrap_or(aliases[0]);
+            let index = binding.members.len();
+            binding.members.push(Member {
+                column: c,
+                field,
+                default: field_default.map(|p| p.1),
+            });
+            for &alias in &aliases {
+                binding.aliases.insert(alias, index);
+            }
+        }
+    }
+    let count = schema.declarations.len();
+    if count != initial {
+        bindings.install(schema, cx.vm.class_paths.len());
+        cx.frame.heap().sweep_bindings();
+    }
+    Ok(BridgeOut::Value(Val::num(count as f32)))
+}
+
+pub(super) fn bridge_entries() -> &'static [BridgeEntry] {
+    &[
+        BridgeEntry {
+            name: "rd_var_bind",
+            system: "vars",
+            min_args: 1,
+            max_args: 1,
+            call: bind,
+        },
+        BridgeEntry {
+            name: "rd_var_bound",
+            system: "vars",
+            min_args: 2,
+            max_args: 2,
+            call: bound,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::tiles::{Proto, tile_id};
+    use crate::runtime::heap::with_binding_test_heap;
+
+    fn schema(kind: ColKind, default: Val) -> Schema {
+        let m = Member {
+            column: ColumnId(0),
+            field: 5,
+            default: Some(default),
+        };
+        Schema {
+            names: HashMap::from([("sample".into(), m.column)]),
+            kinds: vec![(kind, true)],
+            classes: HashMap::from([(
+                0,
+                Class {
+                    aliases: HashMap::from([(5, 0), (55, 0)]),
+                    members: vec![m],
+                },
+            )]),
+            declarations: HashSet::from([(0, m.column)]),
+        }
+    }
+
+    #[test]
+    fn installing_bindings_sweeps_existing_instances_and_balances_edges() {
+        let bindings = Bindings::default();
+        with_binding_test_heap(&bindings, |heap, counts| {
+            let id = heap.alloc(0, &[]);
+            let target = heap.alloc(0, &[]);
+            heap.set(id, 55, Val::object(target));
+            bindings.install(schema(ColKind::Val, Val::num(20.0)), 1);
+            heap.sweep_bindings();
+            let m = bindings.member(0, 5).unwrap();
+            assert_eq!(bindings.own(id, m), Some(Val::object(target)));
+            assert_eq!(heap.memory_sample(1).fields, 0);
+            assert_eq!(counts.borrow().object(target), 1);
+            assert_eq!(heap.allocated_own(id, 55), Some(Val::object(target)));
+            assert_eq!(
+                heap.allocated_set(id, 5, Val::null()),
+                Some(Val::object(target))
+            );
+            assert_eq!(counts.borrow().object(target), 0);
+            let mut fields = Vec::new();
+            heap.allocated_own_fields(id, &mut fields);
+            assert_eq!(fields, [(5, Val::null())]);
+            heap.replace(id, 0, &[(55, Val::object(target))]);
+            assert_eq!(counts.borrow().object(target), 1);
+            heap.tombstone(id);
+            assert_eq!(counts.borrow().object(target), 0);
+            assert_eq!(bindings.own(id, m), None);
+        });
+    }
+
+    #[test]
+    fn native_column_and_dm_overlay_share_lifecycle_and_default() {
+        let counts = std::rc::Rc::default();
+        let map = TileMap::new(3, 5, 4, vec![0], counts, Default::default());
+        map.resize_xy(17, 18);
+        map.grow_z(2, Proto { class: 0, area: 1 });
+        let id = tile_id(16, 17, 1);
+        map.set_own(id, 55, Val::num(18.0));
+        map.bindings.install(schema(ColKind::U8, Val::num(0.0)), 1);
+        map.migrate_bindings(id, 0, &mut Vec::new());
+        let c = map.bindings.column("sample").unwrap();
+        assert_eq!(map.raw_own(id, 55), None);
+        assert_eq!(col_get(&map, c, id), Val::num(18.0));
+        let text = Val { tag: 6, data: 8 };
+        assert!(col_set(&map, c, id, text).is_err());
+        assert_eq!(map.set_own(id, 55, text), Some(Val::num(18.0)));
+        assert_eq!(col_get(&map, c, id), Val::num(0.0));
+        assert_eq!(map.own(id, 5), Some(text));
+        col_set(&map, c, id, Val::num(0.0)).unwrap();
+        assert_eq!(map.raw_own(id, 5), None);
+        assert_eq!(map.own(id, 55), Some(Val::num(0.0)));
+        let mut touched = Vec::new();
+        map.touched_in(1, 16, 17, 1, 1, &mut touched);
+        assert_eq!(touched, [id]);
+        map.reset_class(id, 0);
+        assert_eq!(map.own(id, 5), None);
+        assert_eq!(col_get(&map, c, id), Val::num(0.0));
+        assert!(!map.has_own(id));
+        assert!(map.bindings.data.borrow()[0].pages.is_empty());
+    }
+
+    #[test]
+    fn typed_columns_round_trip_limits_and_preserve_exact_values() {
+        for (kind, max) in [
+            (ColKind::Bit, 1.0),
+            (ColKind::U8, 255.0),
+            (ColKind::U16, 65535.0),
+            (ColKind::U32, 4294967040.0),
+        ] {
+            let mut col = Column::new(kind);
+            let default = Some(Val::num(0.0));
+            col.put(35, default, default.unwrap()).unwrap();
+            assert!(col.pages[&0].payload.is_none());
+            col.put(35, default, Val::num(max)).unwrap();
+            assert_eq!(col.get(35, default), Some(Val::num(max)));
+            for n in [-0.0, -1.0, 1.5, f32::NAN, max * 2.0] {
+                assert!(col.put(35, default, Val::num(n)).is_err());
+            }
+            col.put(35, default, default.unwrap()).unwrap();
+            assert!(col.pages[&0].payload.is_none());
+        }
+        for kind in [
+            ColKind::F32,
+            ColKind::Val,
+            ColKind::Palette8,
+            ColKind::Palette16,
+        ] {
+            let mut col = Column::new(kind);
+            for (i, bits) in [0x80000000, 0x7fc00011, 0x7f800000].into_iter().enumerate() {
+                let id = tile_id(16 + i as u16, 17, 2);
+                let v = Val {
+                    tag: 0x2a,
+                    data: bits,
+                };
+                col.put(id, None, v).unwrap();
+                assert_eq!(col.get(id, None), Some(v));
+            }
+        }
+    }
+
+    #[test]
+    fn palette_exhaustion_preserves_cells_and_reuses_vacated_indices() {
+        let mut col = Column::new(ColKind::Palette8);
+        for i in 0..256 {
+            col.put(i, None, Val::object(i)).unwrap();
+        }
+        assert_eq!(col.put(256, None, Val::object(256)), Err(()));
+        col.put(256, None, Val::object(255)).unwrap();
+        col.remove(255, None);
+        assert_eq!(col.put(257, None, Val::object(256)), Err(()));
+        col.remove(256, None);
+        col.put(257, None, Val::object(256)).unwrap();
+        assert_eq!(col.get(257, None), Some(Val::object(256)));
+        assert_eq!(col.palette.values.len(), 256);
+    }
+
+    #[test]
+    fn planet_footprint_stores_five_writes_per_tile_without_ordinary_fields() {
+        let map = TileMap::new(
+            99,
+            100,
+            101,
+            vec![0],
+            Default::default(),
+            Default::default(),
+        );
+        map.resize_xy(123, 123);
+        map.grow_z(1, Proto { class: 0, area: 1 });
+        let fields = [
+            ("generating_biome", ColKind::Palette8, Val::object(3)),
+            ("turf_flags", ColKind::U32, Val::num(512.0)),
+            ("mineralAmt", ColKind::U8, Val::num(3.0)),
+            ("smoothing_junction", ColKind::U8, Val::num(42.0)),
+            ("icon_state", ColKind::Palette16, Val { tag: 6, data: 7 }),
+        ];
+        let mut schema = Schema::default();
+        let row = schema.classes.entry(0).or_default();
+        for (i, &(name, kind, _)) in fields.iter().enumerate() {
+            let column = ColumnId(i as u16);
+            schema.kinds.push((kind, true));
+            schema.names.insert(name.into(), column);
+            schema.declarations.insert((0, column));
+            row.members.push(Member {
+                column,
+                field: i as u32,
+                default: None,
+            });
+            row.aliases.insert(i as u32, i);
+        }
+        let ordinary_fields = || {
+            map.ids()
+                .map(|id| {
+                    (0..5)
+                        .filter(|&field| map.raw_own(id, field).is_some())
+                        .count()
+                })
+                .sum::<usize>()
+        };
+        for id in map.ids() {
+            for (i, &(_, _, value)) in fields.iter().enumerate() {
+                map.set_own(id, i as u32, value);
+            }
+        }
+        assert_eq!(ordinary_fields(), 75645);
+        map.bindings.install(schema, 1);
+        let mut scratch = Vec::new();
+        for id in map.ids() {
+            map.migrate_bindings(id, 0, &mut scratch);
+        }
+        assert_eq!(ordinary_fields(), 0);
+        let columns = map.bindings.data.borrow();
+        assert_eq!(columns.iter().map(|c| c.pages.len()).sum::<usize>(), 320);
+        drop(columns);
+        for id in map.ids() {
+            for (i, &(_, _, value)) in fields.iter().enumerate() {
+                assert_eq!(col_get(&map, ColumnId(i as u16), id), value);
+            }
+        }
+    }
+}

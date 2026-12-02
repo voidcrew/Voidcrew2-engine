@@ -6,6 +6,7 @@ use crate::runtime::{
 use std::cell::{Cell as Counter, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use crate::engine::vars::{Bindings, Member};
 
 pub(crate) const TILE_BASE: u32 = 0x8000_0000;
 pub(crate) const F_DENSE: u8 = 1;
@@ -261,6 +262,7 @@ type CoordPage = std::cell::OnceCell<Box<[Coord; 256]>>;
 type CoordLevel = std::cell::OnceCell<Box<[CoordPage]>>;
 
 pub(crate) struct TileMap {
+    pub(crate) bindings: Rc<Bindings>,
     borrowed: std::cell::OnceCell<Box<[CoordLevel]>>,
     width: Counter<u16>,
     height: Counter<u16>,
@@ -285,6 +287,7 @@ impl TileMap {
     ) -> Self {
         Self {
             borrowed: Default::default(),
+            bindings: Rc::default(),
             width: Counter::new(0),
             height: Counter::new(0),
             levels: RefCell::default(),
@@ -412,6 +415,8 @@ impl TileMap {
         let Some(level) = levels.get_mut(zi) else {
             return;
         };
+        self.counts.borrow_mut().clear_vars_memo(id);
+        self.bindings.clear(id, level.class(id), |v| counted::track_remove(&self.counts, v));
         if let Some(fields) = level.fields.remove(&id) {
             for (_, v) in fields.entries() {
                 counted::track_remove(&self.counts, v);
@@ -475,6 +480,14 @@ impl TileMap {
         }
     }
     pub(crate) fn own(&self, id: u32, field: u32) -> Option<Val> {
+        let levels = self.levels.borrow();
+        let level = levels.get(self.level(id)?)?;
+        if let Some(m) = self.bindings.member(level.class(id), field) {
+            return self.bindings.own(id, m).or_else(|| level.fields.get(&id)?.get(&m.field).copied());
+        }
+        level.fields.get(&id)?.get(&field).copied()
+    }
+    pub(crate) fn raw_own(&self, id: u32, field: u32) -> Option<Val> {
         self.levels
             .borrow()
             .get(self.level(id)?)?
@@ -496,28 +509,63 @@ impl TileMap {
         let zi = self.level(id)?;
         let mut levels = self.levels.borrow_mut();
         let level = levels.get_mut(zi)?;
-        if level.class(id) == DELETED_CLASS {
+        let class = level.class(id);
+        if class == DELETED_CLASS {
             return None;
+        }
+        if let Some(m) = self.bindings.member(class, field) {
+            return self.write_bound(level, id, m, v, true).unwrap();
         }
         let old = level.fields.entry(id).or_default().insert_detached(field, v);
         counted::track_replace(&self.counts, old, Some(v));
+        self.note_write(level, id, field, v);
+        old
+    }
+    pub(crate) fn set_bound(&self, id: u32, m: Member, v: Val, accept_override: bool) -> Result<Option<Val>, ()> {
+        let mut levels = self.levels.borrow_mut();
+        let level = levels.get_mut(self.level(id).ok_or(())?).ok_or(())?;
+        self.write_bound(level, id, m, v, accept_override)
+    }
+    fn write_bound(&self, level: &mut Level, id: u32, m: Member, v: Val, accept_override: bool) -> Result<Option<Val>, ()> {
+        let old = match self.bindings.store(id, m, v) {
+            Ok(packed) => {
+                let raw = level.fields.get_mut(&id).and_then(|f| f.remove_detached(m.field));
+                if raw.is_some() && level.fields[&id].len() == 0 { level.fields.remove(&id); }
+                packed.or(raw)
+            }
+            Err(()) if accept_override => {
+                let packed = self.bindings.take(id, m);
+                let raw = level.fields.entry(id).or_default().insert_detached(m.field, v);
+                packed.or(raw)
+            }
+            Err(()) => return Err(()),
+        };
+        counted::track_replace(&self.counts, old, Some(v));
+        self.note_write(level, id, m.field, v);
+        Ok(old)
+    }
+    fn note_write(&self, level: &mut Level, id: u32, field: u32, v: Val) {
         let flag = self.field_flag(field);
         let mut cell = level.cell(id);
         cell.flags = (cell.flags & !flag) | F_OWN | if v.truthy() { flag } else { 0 };
         level.write(id, cell);
-        old
     }
     pub(crate) fn unset(&self, id: u32, field: u32) -> Option<Val> {
         let zi = self.level(id)?;
         let mut levels = self.levels.borrow_mut();
         let level = levels.get_mut(zi)?;
-        let fields = level.fields.get_mut(&id)?;
-        let old = fields.remove_detached(field)?;
+        let m = self.bindings.member(level.class(id), field);
+        let field = m.map_or(field, |m| m.field);
+        let old = m.and_then(|m| self.bindings.take(id, m))
+            .or_else(|| level.fields.get_mut(&id)?.remove_detached(field))?;
         counted::track_remove(&self.counts, old);
         let mut cell = level.cell(id);
-        if level.fields[&id].len() == 0 {
+        if level.fields.get(&id).is_some_and(|f| f.len() == 0) {
             level.fields.remove(&id);
+        }
+        if !level.fields.contains_key(&id) {
             cell.flags &= !F_OWN;
+            self.bindings.entries(id, level.class(id), |_, _| cell.flags |= F_OWN);
         }
         let flag = self.field_flag(field);
         cell.flags = (cell.flags & !flag) | (self.flags(level.class(id)) & flag);
@@ -526,10 +574,24 @@ impl TileMap {
     }
     pub(crate) fn own_fields(&self, id: u32, out: &mut Vec<(u32, Val)>) {
         out.clear();
-        if let Some(zi) = self.level(id)
-            && let Some(fields) = self.levels.borrow().get(zi).and_then(|l| l.fields.get(&id))
-        {
-            out.extend(fields.entries());
+        let levels = self.levels.borrow();
+        if let Some(level) = self.level(id).and_then(|zi| levels.get(zi)) {
+            if let Some(fields) = level.fields.get(&id) { out.extend(fields.entries()); }
+            self.bindings.entries(id, level.class(id), |m, v| out.push((m.field, v)));
+            if self.bindings.class_has(level.class(id)) { out.sort_unstable_by_key(|p| p.0); }
+        }
+    }
+    pub(crate) fn migrate_bindings(&self, id: u32, class: u32, scratch: &mut Vec<(u32, Val)>) {
+        let mut levels = self.levels.borrow_mut();
+        let level = &mut levels[usize::from(tile_xyz(id).2 - 1)];
+        if let Some(fields) = level.fields.get_mut(&id) {
+            fields.extract_bound(&self.bindings, class, scratch);
+            for &(field, value) in scratch.iter() {
+                counted::track_remove(&self.counts, value);
+                let m = self.bindings.member(class, field).unwrap();
+                self.write_bound(level, id, m, value, true).unwrap();
+            }
+            if level.fields.get(&id).is_some_and(|f| f.len() == 0) { level.fields.remove(&id); }
         }
     }
     pub(crate) fn has_own(&self, id: u32) -> bool {
@@ -692,7 +754,9 @@ impl TileMap {
                 let (cx, cy, _) = tile_xyz(id);
                 (x..x.saturating_add(w)).contains(&cx) && (y..y.saturating_add(h)).contains(&cy)
             }));
+            self.bindings.touched_in(z, x, y, w, h, out);
             out.sort_unstable();
+            out.dedup();
         }
     }
 }

@@ -8,6 +8,7 @@ pub(crate) mod park;
 pub(crate) mod planet;
 pub(crate) mod probe;
 pub(crate) mod template;
+pub(crate) mod vars;
 
 use bridge::BridgeEntry;
 
@@ -52,6 +53,10 @@ const SYSTEMS: &[System] = &[System {
     name: "probe",
     version: 1,
     entries: probe::bridge_entries,
+}, System {
+    name: "vars",
+    version: 1,
+    entries: vars::bridge_entries,
 }];
 
 pub(crate) fn system_versions() -> Vec<(&'static str, u32)> {
