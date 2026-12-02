@@ -3260,7 +3260,8 @@ fn run() {
     let mut grid_turfs: Vec<u32> = Vec::new();
     let ref_counts = Rc::new(RefCell::new(refcount::RefCounts::default()));
     let next_object_creation = Rc::new(Cell::new(1));
-    let tiles = (std::env::var("RUSTYOND_TILES").as_deref() == Ok("all")).then(|| {
+    // The tile store is on unless RUSTYOND_TILES=off asks for arena turfs.
+    let tiles = (std::env::var("RUSTYOND_TILES").as_deref() != Ok("off")).then(|| {
         let flags = (0..defaults.len() as u32).map(|class| {
             let flag = |field, mask| if class_default_value(&defaults, &class_tags_rc, class, field)
                 .is_some_and(|v| v.truthy()) { mask } else { 0 };
