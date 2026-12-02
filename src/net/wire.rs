@@ -839,7 +839,7 @@ fn field_id(vm: &Vm<'_>, name: &str) -> Option<u32> {
 /// once, so structural reads must consider all of them. The result is cached:
 /// these names are fixed by the DMB, and scanning its ~386k strings once per
 /// screen atom per tick is orders of magnitude more expensive than the lookup.
-fn field_ids(vm: &Vm<'_>, name: &str) -> Vec<u32> {
+fn field_ids(vm: &Vm<'_>, name: &str) -> std::rc::Rc<[u32]> {
     if let Some(ids) = vm.wire_field_ids.borrow().get(name) {
         return ids.clone();
     }
@@ -851,6 +851,7 @@ fn field_ids(vm: &Vm<'_>, name: &str) -> Vec<u32> {
     ids.extend(vm.world.dyn_strings.borrow().iter().enumerate()
         .filter(|(_, text)| text.as_str() == name)
         .map(|(i, _)| base + i as u32));
+    let ids: std::rc::Rc<[u32]> = ids.into();
     vm.wire_field_ids.borrow_mut().insert(name.to_owned(), ids.clone());
     ids
 }
@@ -859,7 +860,7 @@ fn field_ids(vm: &Vm<'_>, name: &str) -> Vec<u32> {
 /// TG's MC initialization completes, so the boot scene's name is still the DMB
 /// value; the serve loop polls this and republishes 0x72 on every later change.
 pub(crate) fn live_world_name(vm: &Vm<'_>) -> String {
-    field_ids(vm, "name").into_iter()
+    field_ids(vm, "name").iter().copied()
         .map(|id| text_of(vm, Some(vm.world.get(id))))
         .find(|name| !name.is_empty())
         .unwrap_or_else(|| "Rustyond Test".to_string())
@@ -885,6 +886,16 @@ fn own_number<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Op
         .filter(|v| v.is_finite())
 }
 
+// Both runtime and compiled wire default rows are sorted by their unique field ID.
+// Use the raw value here: wire lookup preserves type tags and alias precedence.
+fn wire_default(row: &[(u32, Val)], field: u32) -> Option<Val> {
+    row.binary_search_by_key(&field, |&(id, _)| id).ok().map(|index| row[index].1)
+}
+
+fn alias_default(row: &[(u32, Val)], ids: &[u32], keep_null: bool) -> Option<Val> {
+    ids.iter().find_map(|&field| wire_default(row, field).filter(|v| keep_null || v.tag != 0))
+}
+
 fn field_any_ex<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, honor_null_own: bool) -> Option<Val> {
     let vm = source.vm();
     let ids = field_ids(vm, name);
@@ -895,10 +906,7 @@ fn field_any_ex<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, hon
     let mut class_id = class_id;
     for _ in 0..64 {
         if let Some(defaults) = vm.world.class_defaults.get(class_id as usize) {
-            if let Some(value) = ids.iter().find_map(|&field| {
-                defaults.iter().find(|(key, _)| *key == field).map(|(_, value)| *value)
-                    .filter(|value| honor_null_own || non_null(*value).is_some())
-            }) {
+            if let Some(value) = alias_default(defaults, &ids, honor_null_own) {
                 return Some(value);
             }
         }
@@ -906,10 +914,7 @@ fn field_any_ex<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, hon
         // runtime broke TG initialization, but the wire still needs values such
         // as `screen_loc` that failed to materialize on the live instance.
         if let Some(defaults) = vm.dmb_defaults.get(class_id as usize) {
-            if let Some(value) = ids.iter().find_map(|&field| {
-                defaults.iter().find(|(key, _)| *key == field).map(|(_, value)| *value)
-                    .filter(|value| honor_null_own || non_null(*value).is_some())
-            }) {
+            if let Some(value) = alias_default(defaults, &ids, honor_null_own) {
                 return Some(value);
             }
         }
@@ -941,9 +946,7 @@ fn dmb_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
     let mut class_id = object_class_id(vm, id)?;
     for _ in 0..64 {
         if let Some(defaults) = vm.dmb_defaults.get(class_id as usize) {
-            if let Some(value) = ids.iter().find_map(|&field| {
-                defaults.iter().find(|(key, _)| *key == field).map(|(_, value)| *value).and_then(non_null)
-            }) {
+            if let Some(value) = alias_default(defaults, &ids, false) {
                 return Some(value);
             }
         }
@@ -1051,18 +1054,18 @@ fn eye_values(vm: &Vm<'_>, id: u32, name: &str) -> Vec<f32> {
     };
 
     let Some(mut class_id) = object_class_id(vm, id) else { return out };
-    for &field in &ids {
+    for &field in ids.iter() {
         push(vm.heap().allocated_own(id, field));
     }
     for _ in 0..64 {
         if let Some(row) = vm.world.class_defaults.get(class_id as usize) {
-            for &field in &ids {
-                push(row.iter().find(|(key, _)| *key == field).map(|(_, value)| *value));
+            for &field in ids.iter() {
+                push(wire_default(row, field));
             }
         }
         if let Some(row) = vm.dmb_defaults.get(class_id as usize) {
-            for &field in &ids {
-                push(row.iter().find(|(key, _)| *key == field).map(|(_, value)| *value));
+            for &field in ids.iter() {
+                push(wire_default(row, field));
             }
         }
         let Some(parent) = vm.world.class_parents.get(class_id as usize).copied()
@@ -4758,6 +4761,15 @@ pub(crate) fn capture_world_for_tests() -> WireWorld {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wire_defaults_preserve_alias_order_null_policy_and_raw_tags() {
+        let raw = super::Val { tag: 0x3e, data: 9 };
+        let null = super::Val::null();
+        let row = [(1, raw), (22, null)];
+        assert_eq!(super::alias_default(&row, &[7, 22, 1], true), Some(null));
+        assert_eq!(super::alias_default(&row, &[7, 22, 1], false), Some(raw));
+        assert_eq!(super::alias_default(&row, &[5, 7], false), None);
+    }
     use super::*;
 
     /// A movement from one tile west, for the test-only builders that do not

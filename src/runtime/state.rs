@@ -2235,7 +2235,7 @@ pub(crate) struct Vm<'a> {
     /// Cached name → interned-id sets for the wire's structural field reads. The
     /// DMB has ~386k strings and HUD generation asks for the same ~20 names for
     /// every screen atom, so rescanning the table per read dominates refreshes.
-    pub(crate) wire_field_ids: RefCell<HashMap<String, Vec<u32>>>,
+    pub(crate) wire_field_ids: RefCell<HashMap<String, Rc<[u32]>>>,
     /// Client-bound output/browse/winset/winget messages waiting for the net loop.
     pub(crate) outbound: RefCell<Vec<Outbound>>,
     /// Per-client legacy stat panels (`stat()`/`statpanel()`, `client/Stat`).

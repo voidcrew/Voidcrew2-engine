@@ -3276,7 +3276,9 @@ fn run() {
                         map.insert(layer_id, Val::num(c.layer));
                     }
                 }
-                map.into_iter().collect()
+                let mut row: Vec<_> = map.into_iter().collect();
+                row.sort_unstable_by_key(|&(field, _)| field);
+                row
             })
             .collect()
     } else {
