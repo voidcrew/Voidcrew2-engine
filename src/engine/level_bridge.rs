@@ -399,16 +399,38 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         _ => return Err("missing baseturfs path or interned stack".into()),
     }
     let mut fields = vec![];
+    let mut aliases = std::collections::HashMap::new();
     for (name, v) in row {
         let ids = vm.string_ids(&name);
         if ids.is_empty() {
             return Err(format!("unknown image var {name}"));
         }
-        fields.extend(ids.into_iter().map(|id| (id, v)));
+        let field = ids
+            .iter()
+            .copied()
+            .find(|&f| {
+                class_default_value(&vm.class_defaults, &vm.class_tags_rc, class, f).is_some()
+            })
+            .unwrap_or(ids[0]);
+        fields.push((field, v));
+        aliases.extend(
+            ids.into_iter()
+                .filter(|&alias| alias != field)
+                .map(|alias| (alias, field)),
+        );
     }
     fields.sort_unstable_by_key(|v| v.0);
     Ok(BridgeOut::Value(Val::num(f32::from(
-        tiles(cx)?.define_image(class, fields)?,
+        tiles(cx)?.define_image(class, fields, aliases, |row| {
+            // Native rows survive even with no installed cells. A pinned list
+            // supplies both counted edges and roots for cycle collection.
+            let roots = row
+                .iter()
+                .map(|&(_, v)| v)
+                .filter(|v| matches!(v.tag, 0x28 | 0x29))
+                .collect();
+            vm.lists().create_pinned(roots, false);
+        })?,
     ))))
 }
 

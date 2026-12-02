@@ -293,9 +293,16 @@ type Coord = (i32, i32, i32);
 type CoordPage = std::cell::OnceCell<Box<[Coord; 256]>>;
 type CoordLevel = std::cell::OnceCell<Box<[CoordPage]>>;
 
+#[derive(PartialEq)]
+struct ImageRow {
+    class: u32,
+    values: Vec<(u32, Val)>,
+    aliases: HashMap<u32, u32>,
+}
+
 pub(crate) struct TileMap {
     pub(crate) bindings: crate::engine::level_cols::Bindings,
-    images: RefCell<Vec<(u32, Vec<(u32, Val)>)>>,
+    images: RefCell<Vec<ImageRow>>,
     has_installed_looks: Counter<bool>,
     borrowed: std::cell::OnceCell<Box<[CoordLevel]>>,
     width: Counter<u16>,
@@ -517,11 +524,13 @@ impl TileMap {
     pub(crate) fn own(&self, id: u32, field: u32) -> Option<Val> {
         let levels = self.levels.borrow();
         let level = levels.get(self.level(id)?)?;
+        let image = level.cell(id).image;
+        let field = self.image_field(image, field);
         level
             .fields
             .get(&id)
             .and_then(|row| row.get(&field).copied())
-            .or_else(|| self.image_value(level.cell(id).image, field))
+            .or_else(|| self.image_value(image, field))
     }
     fn field_flag(&self, field: u32) -> u8 {
         if field == self.density {
@@ -539,6 +548,7 @@ impl TileMap {
         if level.class(id) == DELETED_CLASS {
             return None;
         }
+        let field = self.image_field(level.cell(id).image, field);
         let old = level
             .fields
             .entry(id)
@@ -555,6 +565,7 @@ impl TileMap {
         let zi = self.level(id)?;
         let mut levels = self.levels.borrow_mut();
         let level = levels.get_mut(zi)?;
+        let field = self.image_field(level.cell(id).image, field);
         let fields = level.fields.get_mut(&id)?;
         let old = fields.remove_detached(field)?;
         counted::track_remove(&self.counts, old);
@@ -577,7 +588,7 @@ impl TileMap {
             if let Some(i) = level.cell(id).image.checked_sub(1) {
                 out.extend(
                     self.images.borrow()[usize::from(i)]
-                        .1
+                        .values
                         .iter()
                         .copied()
                         .filter(|(f, _)| row.is_none_or(|r| r.get(f).is_none())),
@@ -589,19 +600,25 @@ impl TileMap {
         }
     }
 
-    pub(crate) fn define_image(&self, class: u32, fields: Vec<(u32, Val)>) -> Result<u16, String> {
+    pub(crate) fn define_image(
+        &self,
+        class: u32,
+        values: Vec<(u32, Val)>,
+        aliases: HashMap<u32, u32>,
+        root_values: impl FnOnce(&[(u32, Val)]),
+    ) -> Result<u16, String> {
         let mut images = self.images.borrow_mut();
-        if let Some(i) = images
-            .iter()
-            .position(|(c, row)| *c == class && row == &fields)
-        {
+        let row = ImageRow {
+            class,
+            values,
+            aliases,
+        };
+        if let Some(i) = images.iter().position(|r| r == &row) {
             return Ok((i + 1) as u16);
         }
         let id = u16::try_from(images.len() + 1).map_err(|_| "image palette full")?;
-        for &(_, v) in &fields {
-            counted::track_add(&self.counts, v);
-        }
-        images.push((class, fields));
+        root_values(&row.values);
+        images.push(row);
         Ok(id)
     }
 
@@ -609,12 +626,25 @@ impl TileMap {
         self.images
             .borrow()
             .get(usize::from(image.checked_sub(1)?))
-            .map(|r| r.0)
+            .map(|r| r.class)
     }
 
+    fn image_field(&self, image: u16, field: u32) -> u32 {
+        let Some(i) = image.checked_sub(1) else {
+            return field;
+        };
+        self.images.borrow()[usize::from(i)]
+            .aliases
+            .get(&field)
+            .copied()
+            .unwrap_or(field)
+    }
     pub(crate) fn image_value(&self, image: u16, field: u32) -> Option<Val> {
+        let i = usize::from(image.checked_sub(1)?);
         let images = self.images.borrow();
-        let row = &images.get(usize::from(image.checked_sub(1)?))?.1;
+        let image = images.get(i)?;
+        let field = image.aliases.get(&field).copied().unwrap_or(field);
+        let row = &image.values;
         row.binary_search_by_key(&field, |v| v.0)
             .ok()
             .map(|i| row[i].1)
@@ -1052,7 +1082,14 @@ mod tests {
         for id in [inside, outside] {
             map.set_own(id, 11, Val::object(19));
         }
-        let image = map.define_image(2, vec![(12, Val::num(7.))]).unwrap();
+        let image = map
+            .define_image(
+                2,
+                vec![(12, Val::num(7.))],
+                HashMap::from([(15, 12)]),
+                |_| {},
+            )
+            .unwrap();
         let cells = vec![
             Cell {
                 image,
@@ -1077,7 +1114,8 @@ mod tests {
         assert_eq!(map.created_seq(outside), stamp);
         assert_eq!(map.area_tile_count(42, 1), 30);
         assert_eq!(map.area_tile_count(7, 1), 630);
-        map.set_own(inside, 12, Val::null());
+        map.set_own(inside, 15, Val::null());
+        assert_eq!(map.own(inside, 12), Some(Val::null()));
         map.invalidate_look(inside);
         assert_eq!(map.look(inside), None);
         map.unset(inside, 12);
