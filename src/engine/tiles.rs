@@ -1,4 +1,5 @@
 //! Coordinate handles for mapped turfs. The VM owns the map and every mutation is synchronous.
+use crate::engine::level::{LookKey, Rect};
 use crate::runtime::{
     DELETED_CLASS, Fields, Val,
     refcount::{RefCounts, counted},
@@ -138,6 +139,7 @@ impl BirthRange {
 }
 
 struct Level {
+    looks: Vec<LookKey>,
     uniform: Cell,
     chunks: HashMap<u16, Chunk>,
     classes: Palette,
@@ -154,6 +156,36 @@ struct Level {
 }
 
 impl Level {
+    // Reserved payload bytes in level-owned buffers. Hash table control bytes and
+    // allocator headers are deliberately excluded from the release receipt.
+    fn payload_bytes(&self) -> usize {
+        fn map_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+            map.capacity() * size_of::<(K, V)>()
+        }
+        let palette = |p: &Palette| {
+            p.ids.capacity() * size_of::<u32>() + map_bytes(&p.indices) + map_bytes(&p.overflow)
+        };
+        map_bytes(&self.chunks)
+            + self
+                .chunks
+                .values()
+                .filter(|c| matches!(c, Chunk::Dense(_)))
+                .count()
+                * size_of::<[Cell; 256]>()
+            + self.looks.capacity() * size_of::<LookKey>()
+            + palette(&self.classes)
+            + palette(&self.areas)
+            + map_bytes(&self.area_counts)
+            + map_bytes(&self.first.borrow())
+            + map_bytes(&self.fields)
+            + self.fields.values().map(Fields::dense_bytes).sum::<usize>()
+            + map_bytes(&self.creation)
+            + self.births.capacity() * size_of::<BirthRange>()
+            + map_bytes(&self.arrivals)
+            + map_bytes(&self.movable_counts)
+            + map_bytes(&self.chunk_movables)
+    }
+
     fn new(proto: Proto, cells: u32, flags: u8) -> Self {
         let mut classes = Palette::default();
         let mut areas = Palette::default();
@@ -169,6 +201,7 @@ impl Level {
         }
         Self {
             uniform,
+            looks: Vec::new(),
             chunks: HashMap::new(),
             creation: HashMap::new(),
             births: Vec::new(),
@@ -260,7 +293,17 @@ type Coord = (i32, i32, i32);
 type CoordPage = std::cell::OnceCell<Box<[Coord; 256]>>;
 type CoordLevel = std::cell::OnceCell<Box<[CoordPage]>>;
 
+#[derive(PartialEq)]
+struct ImageRow {
+    class: u32,
+    values: Vec<(u32, Val)>,
+    aliases: HashMap<u32, u32>,
+}
+
 pub(crate) struct TileMap {
+    pub(crate) bindings: crate::engine::level_cols::Bindings,
+    images: RefCell<Vec<ImageRow>>,
+    has_installed_looks: Counter<bool>,
     borrowed: std::cell::OnceCell<Box<[CoordLevel]>>,
     width: Counter<u16>,
     height: Counter<u16>,
@@ -287,6 +330,9 @@ impl TileMap {
         next_creation: Rc<Counter<u32>>,
     ) -> Self {
         Self {
+            images: RefCell::default(),
+            has_installed_looks: Counter::new(false),
+            bindings: Default::default(),
             borrowed: Default::default(),
             width: Counter::new(0),
             height: Counter::new(0),
@@ -452,6 +498,7 @@ impl TileMap {
                 level
                     .births
                     .iter()
+                    .rev()
                     .find_map(|range| range.offset(x, y).map(|n| range.first.saturating_add(n)))
             })
             .unwrap_or(0)
@@ -490,13 +537,15 @@ impl TileMap {
         }
     }
     pub(crate) fn own(&self, id: u32, field: u32) -> Option<Val> {
-        self.levels
-            .borrow()
-            .get(self.level(id)?)?
+        let levels = self.levels.borrow();
+        let level = levels.get(self.level(id)?)?;
+        let image = level.cell(id).image;
+        let field = self.image_field(image, field);
+        level
             .fields
-            .get(&id)?
-            .get(&field)
-            .copied()
+            .get(&id)
+            .and_then(|row| row.get(&field).copied())
+            .or_else(|| self.image_value(image, field))
     }
     fn field_flag(&self, field: u32) -> u8 {
         if field == self.density {
@@ -514,7 +563,12 @@ impl TileMap {
         if level.class(id) == DELETED_CLASS {
             return None;
         }
-        let old = level.fields.entry(id).or_default().insert_detached(field, v);
+        let field = self.image_field(level.cell(id).image, field);
+        let old = level
+            .fields
+            .entry(id)
+            .or_default()
+            .insert_detached(field, v);
         counted::track_replace(&self.counts, old, Some(v));
         let flag = self.field_flag(field);
         let mut cell = level.cell(id);
@@ -526,6 +580,7 @@ impl TileMap {
         let zi = self.level(id)?;
         let mut levels = self.levels.borrow_mut();
         let level = levels.get_mut(zi)?;
+        let field = self.image_field(level.cell(id).image, field);
         let fields = level.fields.get_mut(&id)?;
         let old = fields.remove_detached(field)?;
         counted::track_remove(&self.counts, old);
@@ -542,10 +597,292 @@ impl TileMap {
     pub(crate) fn own_fields(&self, id: u32, out: &mut Vec<(u32, Val)>) {
         out.clear();
         if let Some(zi) = self.level(id)
-            && let Some(fields) = self.levels.borrow().get(zi).and_then(|l| l.fields.get(&id))
+            && let Some(level) = self.levels.borrow().get(zi)
         {
-            out.extend(fields.entries());
+            let row = level.fields.get(&id);
+            if let Some(i) = level.cell(id).image.checked_sub(1) {
+                out.extend(
+                    self.images.borrow()[usize::from(i)]
+                        .values
+                        .iter()
+                        .copied()
+                        .filter(|(f, _)| row.is_none_or(|r| r.get(f).is_none())),
+                );
+            }
+            if let Some(row) = row {
+                out.extend(row.entries());
+            }
         }
+    }
+
+    pub(crate) fn define_image(
+        &self,
+        class: u32,
+        values: Vec<(u32, Val)>,
+        aliases: HashMap<u32, u32>,
+        root_values: impl FnOnce(&[(u32, Val)]),
+    ) -> Result<u16, String> {
+        let mut images = self.images.borrow_mut();
+        let row = ImageRow {
+            class,
+            values,
+            aliases,
+        };
+        if let Some(i) = images.iter().position(|r| r == &row) {
+            return Ok((i + 1) as u16);
+        }
+        let id = u16::try_from(images.len() + 1).map_err(|_| "image palette full")?;
+        root_values(&row.values);
+        images.push(row);
+        Ok(id)
+    }
+
+    pub(crate) fn image_class(&self, image: u16) -> Option<u32> {
+        self.images
+            .borrow()
+            .get(usize::from(image.checked_sub(1)?))
+            .map(|r| r.class)
+    }
+
+    fn image_field(&self, image: u16, field: u32) -> u32 {
+        let Some(i) = image.checked_sub(1) else {
+            return field;
+        };
+        self.images.borrow()[usize::from(i)]
+            .aliases
+            .get(&field)
+            .copied()
+            .unwrap_or(field)
+    }
+    pub(crate) fn image_value(&self, image: u16, field: u32) -> Option<Val> {
+        let i = usize::from(image.checked_sub(1)?);
+        let images = self.images.borrow();
+        let image = images.get(i)?;
+        let field = image.aliases.get(&field).copied().unwrap_or(field);
+        let row = &image.values;
+        row.binary_search_by_key(&field, |v| v.0)
+            .ok()
+            .map(|i| row[i].1)
+    }
+
+    pub(crate) fn look(&self, id: u32) -> Option<LookKey> {
+        let levels = self.levels.borrow();
+        let level = levels.get(self.level(id)?)?;
+        let cell = level.cell(id);
+        if let Some(i) = cell.look.checked_sub(1) {
+            return level.looks.get(usize::from(i)).copied();
+        }
+        (cell.image == 0 && cell.flags & F_OWN == 0).then(|| LookKey {
+            class: level.class(id),
+            image: 0,
+            junction: 0,
+            variant: 0,
+        })
+    }
+    pub(crate) fn invalidate_look(&self, id: u32) {
+        if !self.has_installed_looks.get() {
+            return;
+        }
+        let Some(zi) = self.level(id) else { return };
+        let mut levels = self.levels.borrow_mut();
+        let Some(level) = levels.get_mut(zi) else {
+            return;
+        };
+        let mut cell = level.cell(id);
+        if cell.look != 0 {
+            cell.look = 0;
+            level.write(id, cell);
+        }
+    }
+
+    // A whole-plane replacement can drop every old chunk and palette together.
+    // Preserve birth ranges for coordinates outside a partial replacement.
+    pub(crate) fn replace_rect(
+        &self,
+        rect: Rect,
+        proto: Proto,
+        block: Option<(&[Cell], &[u32], &[u32], &[LookKey])>,
+    ) -> usize {
+        let (w, h, _) = self.dims();
+        let whole = (rect.x, rect.y, rect.w, rect.h) == (1, 1, w, h);
+        let mut levels = self.levels.borrow_mut();
+        let level = &mut levels[usize::from(rect.z - 1)];
+        // Only release reports freed space. An install should not scan all of the
+        // old level's buffers to compute a value its caller will discard.
+        let before = block.is_none().then(|| level.payload_bytes());
+        if level
+            .classes
+            .ids
+            .iter()
+            .chain(level.classes.overflow.values())
+            .any(|&c| self.bindings.class_has(c))
+        {
+            for id in rect.ids() {
+                self.bindings.clear(id, level.class(id), |v| {
+                    counted::track_remove(&self.counts, v)
+                });
+            }
+        }
+        level.fields.retain(|&id, fields| {
+            if !rect.contains(id) {
+                return true;
+            }
+            for (_, v) in fields.entries() {
+                counted::track_remove(&self.counts, v);
+            }
+            false
+        });
+        if whole {
+            *level = Level::new(proto, u32::from(w) * u32::from(h), self.flags(proto.class));
+        } else {
+            level.creation.retain(|&id, _| !rect.contains(id));
+            level.arrivals.retain(|&id, _| !rect.contains(id));
+            level.births.retain(|r| {
+                !(r.left >= rect.x
+                    && r.bottom >= rect.y
+                    && r.right < rect.x + rect.w
+                    && r.top < rect.y + rect.h)
+            });
+        }
+        level.reserve_births(
+            rect.x,
+            rect.y,
+            rect.x + rect.w - 1,
+            rect.y + rect.h - 1,
+            self,
+        );
+        level.first.get_mut().clear();
+        if let Some((cells, classes, areas, looks)) = block {
+            self.has_installed_looks.set(true);
+            let class_index: Vec<_> = classes
+                .iter()
+                .map(|&c| level.classes.encode(0, c))
+                .collect();
+            let area_index: Vec<_> = areas.iter().map(|&a| level.areas.encode(0, a)).collect();
+            let mut seen: HashMap<_, _> = level
+                .looks
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, k)| (k, i as u16 + 1))
+                .collect();
+            let look_index: Vec<_> = looks
+                .iter()
+                .map(|&key| {
+                    *seen.entry(key).or_insert_with(|| {
+                        // Overflow looks still resolve correctly through the ordinary per-cell path.
+                        if level.looks.len() == u16::MAX as usize {
+                            return 0;
+                        }
+                        level.looks.push(key);
+                        level.looks.len() as u16
+                    })
+                })
+                .collect();
+            let mut counts = vec![0u32; areas.len()];
+            if whole {
+                level.area_counts.clear();
+            }
+            if whole && !class_index.contains(&u16::MAX) && !area_index.contains(&u16::MAX) {
+                // Dense input is row-major. Translate palette indices while copying
+                // sixteen adjacent cells at a time, with one hash insertion per chunk.
+                for cy in 0..h.div_ceil(16) {
+                    for cx in 0..w.div_ceil(16) {
+                        let mut chunk = [level.uniform; 256];
+                        for dy in 0..(h - cy * 16).min(16) {
+                            let i =
+                                usize::from(cy * 16 + dy) * usize::from(w) + usize::from(cx * 16);
+                            let len = usize::from((w - cx * 16).min(16));
+                            for (dst, src) in chunk[usize::from(dy) * 16..]
+                                .iter_mut()
+                                .zip(&cells[i..i + len])
+                            {
+                                let ai = usize::from(src.area);
+                                counts[ai] += 1;
+                                *dst = Cell {
+                                    class: class_index[usize::from(src.class)],
+                                    area: area_index[ai],
+                                    look: look_index[usize::from(src.look)],
+                                    ..*src
+                                };
+                            }
+                        }
+                        let first = chunk[0];
+                        let data = if chunk[1..].iter().all(|&v| v == first) {
+                            if first == level.uniform {
+                                continue;
+                            }
+                            Chunk::Uniform(first)
+                        } else {
+                            Chunk::Dense(Box::new(chunk))
+                        };
+                        level.chunks.insert(cy * 64 + cx, data);
+                    }
+                }
+            } else {
+                for (id, mut cell) in rect.ids().zip(cells.iter().copied()) {
+                    let ai = usize::from(cell.area);
+                    let ci = usize::from(cell.class);
+                    if whole {
+                        counts[ai] += 1;
+                    } else {
+                        level.change_area(id, areas[ai], None);
+                    }
+                    cell.class = class_index[ci];
+                    cell.area = area_index[ai];
+                    if cell.class == u16::MAX {
+                        level.classes.overflow.insert(id, classes[ci]);
+                    } else if !level.classes.overflow.is_empty() {
+                        level.classes.overflow.remove(&id);
+                    }
+                    if cell.area == u16::MAX {
+                        level.areas.overflow.insert(id, areas[ai]);
+                    } else if !level.areas.overflow.is_empty() {
+                        level.areas.overflow.remove(&id);
+                    }
+                    cell.look = look_index[usize::from(cell.look)];
+                    level.write(id, cell);
+                }
+            }
+            if whole {
+                for (&a, n) in areas.iter().zip(counts) {
+                    if n != 0 {
+                        *level.area_counts.entry(a).or_default() += n;
+                    }
+                }
+            }
+        } else if !whole {
+            for id in rect.ids() {
+                level.change_area(id, proto.area, None);
+                let cell = Cell {
+                    class: level.classes.encode(id, proto.class),
+                    area: level.cell(id).area,
+                    flags: self.flags(proto.class),
+                    ..Cell::default()
+                };
+                level.write(id, cell);
+            }
+        }
+        // Compact just the overlapping chunks. Border padding still names the old prototype.
+        if !whole {
+            for cy in (rect.y - 1) / 16..=(rect.y + rect.h - 2) / 16 {
+                for cx in (rect.x - 1) / 16..=(rect.x + rect.w - 2) / 16 {
+                    let key = cy * 64 + cx;
+                    if let Some(chunk) = level.chunks.get_mut(&key) {
+                        if let Chunk::Dense(cells) = chunk {
+                            let first = cells[0];
+                            if cells[1..].iter().all(|v| *v == first) {
+                                *chunk = Chunk::Uniform(first);
+                            }
+                        }
+                        if matches!(chunk,Chunk::Uniform(c) if *c==level.uniform) {
+                            level.chunks.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+        before.map_or(0, |n| n.saturating_sub(level.payload_bytes()))
     }
     pub(crate) fn has_own(&self, id: u32) -> bool {
         self.level(id)
@@ -624,6 +961,7 @@ impl TileMap {
                     level
                         .births
                         .iter()
+                        .rev()
                         .find_map(|r| r.offset(x, y).map(|n| r.arrival + u64::from(n)))
                         .expect("live mapped member has a creation range")
                 });
@@ -742,6 +1080,73 @@ mod tests {
         }
         assert_eq!(tile_id(1, 1, 1), TILE_BASE);
         assert_eq!(tile_id(1024, 1024, 2048), u32::MAX);
+    }
+    #[test]
+    fn rectangle_releases_only_its_own_edges_and_compacts_the_plane() {
+        let map = map();
+        let rect = Rect {
+            z: 1,
+            x: 15,
+            y: 14,
+            w: 6,
+            h: 5,
+        };
+        let inside = tile_id(16, 16, 1);
+        let outside = tile_id(14, 16, 1);
+        let stamp = map.created_seq(outside);
+        for id in [inside, outside] {
+            map.set_own(id, 11, Val::object(19));
+        }
+        let image = map
+            .define_image(
+                2,
+                vec![(12, Val::num(7.))],
+                HashMap::from([(15, 12)]),
+                |_| {},
+            )
+            .unwrap();
+        let cells = vec![
+            Cell {
+                image,
+                ..Default::default()
+            };
+            30
+        ];
+        let key = LookKey {
+            class: 2,
+            image,
+            junction: 0,
+            variant: 0,
+        };
+        map.replace_rect(
+            rect,
+            Proto { class: 1, area: 7 },
+            Some((&cells, &[2], &[42], &[key])),
+        );
+        assert_eq!(map.counts.borrow().object(19), 1);
+        assert_eq!(map.own(inside, 12), Some(Val::num(7.)));
+        assert_eq!(map.look(inside), Some(key));
+        assert_eq!(map.created_seq(outside), stamp);
+        assert_eq!(map.area_tile_count(42, 1), 30);
+        assert_eq!(map.area_tile_count(7, 1), 630);
+        map.set_own(inside, 15, Val::null());
+        assert_eq!(map.own(inside, 12), Some(Val::null()));
+        map.invalidate_look(inside);
+        assert_eq!(map.look(inside), None);
+        map.unset(inside, 12);
+        assert_eq!(map.own(inside, 12), Some(Val::num(7.)));
+        let full = Rect {
+            z: 1,
+            x: 1,
+            y: 1,
+            w: 33,
+            h: 20,
+        };
+        assert!(map.replace_rect(full, Proto { class: 1, area: 7 }, None) > 0);
+        assert!(map.levels.borrow()[0].chunks.is_empty());
+        assert_eq!(map.counts.borrow().object(19), 0);
+        assert_eq!(map.own(inside, 12), None);
+        assert_eq!(map.area_tile_count(7, 1), 660);
     }
     #[test]
     fn creation_stamps_distinguish_replacements_and_recycled_coordinates() {

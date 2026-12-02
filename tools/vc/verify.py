@@ -20,7 +20,7 @@ WORKER = Path(__file__).with_name("measurements.py")
 PS = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
 PY = [sys.executable, "-B"]
 ENGINES = {"bridge": "run_bridge.py", "jobs": "run_jobs.py", "planet_bridge": "run_planet.py",
-           "planet_v2": "run_planet_v2.py"}
+           "planet_v2": "run_planet_v2.py", "level": "run_level.py"}
 STAGES = ("unit", "engines", "diff", "boots", "micro")
 
 
@@ -55,6 +55,8 @@ class Verifier:
                     if not k.startswith(("RUSTYOND_", "RUSTDREAM_"))}
         self.env.update(TMP=str(temporary), TEMP=str(temporary), CARGO_NET_OFFLINE="true",
                         CARGO_TARGET_DIR=str(ROOT / "target"), PYTHONDONTWRITEBYTECODE="1")
+        if args.tiles:
+            self.env["RUSTYOND_TILES"] = args.tiles
         self.packs = sorted(p.parent.name for p in PROBES.glob("*/*.dme")
                             if p.stem == p.parent.name)
 
@@ -228,6 +230,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path, help="new results directory")
     parser.add_argument("--oracle-cache", type=existing, help="optional tests/probes_diff cache to seed")
     parser.add_argument("--port", required=True, type=int, help="assigned port for serial DD oracles")
+    parser.add_argument("--tiles", choices=["all"], help="explicit tile-store configuration for both engines")
     parser.add_argument("--boots", type=int, default=5, help="alternating pairs (minimum 3)")
     parser.add_argument("--stages", nargs="+", choices=STAGES, default=list(STAGES))
     args = parser.parse_args()
