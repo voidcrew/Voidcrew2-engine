@@ -2326,7 +2326,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) genesis_seen: Cell<bool>,
     /// Declared field ids that have no special read/write behaviour, per class.
     /// Built lazily from `class_var_order` and `class_defaults`.
-    pub(crate) plain_class_fields: std::cell::OnceCell<Vec<std::collections::HashSet<u32>>>,
+    pub(crate) plain_class_fields: std::cell::OnceCell<Vec<std::cell::OnceCell<std::collections::HashSet<u32>>>>,
     pub(crate) density_id: u32,
     pub(crate) opacity_id: u32,
     pub(crate) view_size: (i32, i32),

@@ -95,6 +95,18 @@ fn verb_list(heap: heap::Heap<'_>, object: u32, field: u32, create: impl FnOnce(
 
 #[cfg(test)]
 #[test]
+fn plain_field_lookup_only_builds_the_requested_class() {
+    crate::runtime::with_test_vm(|vm| {
+        assert!(vm.is_plain_field(4, vm.alloc_string("name".into())));
+        assert!(!vm.is_plain_field(4, vm.alloc_string("filters".into())));
+        assert!(!vm.is_plain_field(4, vm.alloc_string("not declared".into())));
+        let rows = vm.plain_class_fields.get().unwrap();
+        assert_eq!(rows.iter().filter(|row| row.get().is_some()).count(), 1);
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn immediate_member_operands_preserve_nested_receiver_and_null_error() {
     use crate::bytecode::{AM_NULL, AM_SET_CACHE, AM_SRC};
     super::state::multi_vm_tests::with_test_vm(|vm| {
@@ -6618,32 +6630,19 @@ impl<'a> Vm<'a> {
         "dir", "loc", "fps", "tick_lag", "color",
     ];
 
-    fn plain_class_fields(&self) -> &Vec<std::collections::HashSet<u32>> {
-        self.plain_class_fields.get_or_init(|| {
-            let names: std::collections::HashSet<&str> = Self::NON_PLAIN_FIELD_NAMES.iter().copied().collect();
-            let excluded: std::collections::HashSet<u32> = self.strings.iter().enumerate()
-                .filter(|(_, text)| names.contains(text.as_str()))
-                .map(|(id, _)| id as u32)
-                .collect();
-            let mut sets: Vec<std::collections::HashSet<u32>> = self.world.class_var_order.iter()
-                .map(|ids| ids.iter().copied().filter(|id| !excluded.contains(id)).collect())
-                .collect();
-            for (class_id, defaults) in self.world.class_defaults.iter().enumerate() {
-                if sets.len() <= class_id {
-                    sets.resize(class_id + 1, std::collections::HashSet::new());
-                }
-                for (id, _) in defaults {
-                    if !excluded.contains(id) {
-                        sets[class_id].insert(*id);
-                    }
-                }
-            }
-            sets
-        })
-    }
-
     fn is_plain_field(&self, class_id: u32, field: u32) -> bool {
-        self.plain_class_fields().get(class_id as usize).is_some_and(|ids| ids.contains(&field))
+        let class = class_id as usize;
+        let rows = self.plain_class_fields.get_or_init(|| {
+            let count = self.world.class_var_order.len().max(self.world.class_defaults.len());
+            (0..count).map(|_| std::cell::OnceCell::new()).collect()
+        });
+        let Some(row) = rows.get(class) else { return false };
+        row.get_or_init(|| {
+            let declared = self.world.class_var_order.get(class).into_iter().flatten().copied();
+            let defaults = self.world.class_defaults.get(class).into_iter().flatten().map(|&(id, _)| id);
+            declared.chain(defaults).filter(|&id| self.strings.get(id as usize)
+                .is_none_or(|name| !Self::NON_PLAIN_FIELD_NAMES.contains(&name.as_str()))).collect()
+        }).contains(&field)
     }
 
     fn read_operand(&self, f: &Frame, words: &[u32], pc: &mut usize) -> Result<Val, String> {
