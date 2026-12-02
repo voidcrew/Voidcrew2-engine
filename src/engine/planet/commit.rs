@@ -7,8 +7,7 @@ use crate::runtime::Val;
 use std::collections::BTreeMap;
 
 fn palette_bytes(
-    bytes: &[u8],
-    narrow: bool,
+    indices: impl ExactSizeIterator<Item = u16>,
     kind: ColKind,
     dictionary: &[Val],
 ) -> Result<Vec<u8>, String> {
@@ -16,13 +15,8 @@ fn palette_bytes(
         buf.push(v.tag);
         buf.extend_from_slice(&v.data.to_le_bytes());
     };
-    let mut out = Vec::with_capacity(bytes.len() + dictionary.len() * 5);
-    for part in bytes.chunks_exact(if narrow { 1 } else { 2 }) {
-        let i = if narrow {
-            u16::from(part[0])
-        } else {
-            u16::from_le_bytes([part[0], part[1]])
-        };
+    let mut out = Vec::with_capacity(indices.len() + dictionary.len() * 5);
+    for i in indices {
         match kind {
             ColKind::Palette8 => {
                 out.push(u8::try_from(i).map_err(|_| "planet dictionary exceeds palette8")?)
@@ -69,7 +63,7 @@ fn columns(cx: &BridgeCx, src: &GeneratedLevel) -> Result<Vec<ColumnData>, Strin
                             })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                palette_bytes(&col.bytes, true, kind, &dictionary)?
+                palette_bytes(col.bytes.iter().copied().map(u16::from), kind, &dictionary)?
             }
             "mineralType" | "turf_type" | "scan_state" => {
                 // The worker reserves zero for a missing roll. Paths and text are
@@ -88,7 +82,40 @@ fn columns(cx: &BridgeCx, src: &GeneratedLevel) -> Result<Vec<ColumnData>, Strin
                     ),
                     _ => dictionary.extend(src.scan_states.iter().map(|s| api::make_text(cx, s))),
                 }
-                palette_bytes(&col.bytes, false, kind, &dictionary)?
+                // Special veins encode their ore in the final turf class instead
+                // of rolling a mineral. A null ordinary roll must preserve it.
+                let mut defaults = vec![0; src.data.classes.len()];
+                if col.name == "mineralType" {
+                    for (i, &class) in src.data.classes.iter().enumerate() {
+                        if let Some(v) =
+                            crate::engine::level::bridge::class_field(cx.vm, class, col.name)
+                                .filter(|v| v.tag == 0x09)
+                        {
+                            let index = dictionary
+                                .iter()
+                                .position(|&item| item == v)
+                                .unwrap_or_else(|| {
+                                    dictionary.push(v);
+                                    dictionary.len() - 1
+                                });
+                            defaults[i] = u16::try_from(index)
+                                .map_err(|_| "planet ore dictionary exceeds u16")?;
+                        }
+                    }
+                }
+                let indices = col
+                    .bytes
+                    .chunks_exact(2)
+                    .zip(&src.data.cells)
+                    .map(|(b, cell)| {
+                        let index = u16::from_le_bytes([b[0], b[1]]);
+                        if index == 0 {
+                            defaults[usize::from(cell.class)]
+                        } else {
+                            index
+                        }
+                    });
+                palette_bytes(indices, kind, &dictionary)?
             }
             "turf_flags" if kind == ColKind::U32 => col.bytes.clone(),
             "planet_river" if kind == ColKind::Bit => col.bytes.clone(),

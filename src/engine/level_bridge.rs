@@ -232,7 +232,7 @@ pub(super) fn stacked(vm: &Vm, z: u16) -> bool {
         || level("z_level_to_stack").is_some_and(|v| v.tag == 0x28 && vm.lists().len(v.data) > 1)
 }
 
-fn class_field(vm: &Vm, class: u32, name: &str) -> Option<Val> {
+pub(crate) fn class_field(vm: &Vm, class: u32, name: &str) -> Option<Val> {
     vm.string_ids(name)
         .into_iter()
         .find_map(|f| class_default_value(&vm.class_defaults, &vm.class_tags_rc, class, f))
@@ -285,13 +285,15 @@ pub(crate) fn resolve_planet_images(
     tile: &mut crate::engine::planet::spec::TileClass,
 ) -> Result<(), String> {
     let path = &vm.class_paths[class as usize];
+    if !REVIEWED.contains(&path.as_str()) {
+        tile.image = 0;
+        for (image, _) in &mut tile.icon_variants {
+            *image = 0;
+        }
+        return Ok(());
+    }
     let mut by_state = BTreeMap::<String, Vec<u16>>::new();
-    if let Some(tiles) = vm
-        .world
-        .tiles
-        .as_deref()
-        .filter(|_| REVIEWED.contains(&path.as_str()))
-    {
+    if let Some(tiles) = vm.world.tiles.as_deref() {
         for image in tiles.class_images(class) {
             let effective = |name| {
                 vm.string_ids(name)
