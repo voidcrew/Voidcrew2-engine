@@ -139,6 +139,9 @@ pub(crate) struct RefCounts {
     /// reports 0x70000000 even after the last reference is cleared. Until
     /// we witness the built-in call, the override owns its disposition.
     soft_dels: std::collections::HashMap<u32, usize>,
+    /// A witnessed native Del is an explicit destruction request even if the
+    /// override put src into a global first. Wait for native/parked users.
+    parent_deletes: VecDeque<u32>,
     /// Monotonic count of zero transitions, so a frame can tell whether it
     /// produced work worth settling at its exit.
     candidate_seq: u64,
@@ -196,6 +199,7 @@ impl RefCounts {
     pub(crate) fn forwarding_parent(&mut self, src: Val, caller: usize) {
         if src.tag == 0x29 && self.soft_dels.get(&src.data) == Some(&caller) {
             self.soft_dels.remove(&src.data);
+            self.parent_deletes.push_back(src.data);
         }
     }
 
@@ -1046,13 +1050,28 @@ impl<'a> Vm<'a> {
             counts.query_checks_left = 256;
         }
         if !self.uses_tick_collector() { return; }
-        if self.world.ref_counts.borrow().large.as_ref().is_none_or(|p| p.len == 0) { return; }
+        let parent_requests = self.world.ref_counts.borrow().parent_deletes.len();
+        if parent_requests == 0 && self.world.ref_counts.borrow().large.as_ref().is_none_or(|p| p.len == 0) { return; }
         let start = std::time::Instant::now();
         let Some(mut roots) = self.tick_roots() else { return };
         let mut retry = Vec::new();
         let mut frame = None;
         for i in 0..131072 {
             if i != 0 && i % 128 == 0 && start.elapsed() >= std::time::Duration::from_millis(7) { break; }
+            if i < parent_requests {
+                let id = self.world.ref_counts.borrow_mut().parent_deletes.pop_front().unwrap();
+                let Some(class) = self.heap().class_of(id) else { continue };
+                if roots.contains(&key(Val::object(id))) || !self.datum_can_finalize(id, class) {
+                    self.world.ref_counts.borrow_mut().parent_deletes.push_back(id);
+                } else {
+                    // The native parent, like del(x), explicitly invalidates
+                    // stored aliases. No active or parked user of src remains.
+                    self.world.ref_counts.borrow_mut().finalizing.remove(&id);
+                    self.forget_object(id);
+                    self.heap().tombstone(id);
+                }
+                continue;
+            }
             // Lists carry the outgoing references. Give them most of a slice
             // while allowing standalone datums to make progress every tick.
             let Some(v) = self.world.ref_counts.borrow_mut().large.as_mut().and_then(|p| p.pop(i % 16 == 0)) else { break };

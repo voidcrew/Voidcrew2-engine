@@ -16,6 +16,8 @@ var/global/tag_counts
 var/global/tag_ref
 var/global/revived
 var/global/revive_ref
+var/global/parent_revived
+var/global/parent_ref
 var/global/datum/item
 var/global/wrapper_counts
 
@@ -39,6 +41,10 @@ var/global/wrapper_counts
 /datum/reviver/Del()
 	revived = src
 
+/datum/parent_reviver/Del()
+	parent_revived = src
+	..()
+
 /proc/largegc_cut()
 	var/list/queue = list(list(5, item, 0))
 	queue.Cut()
@@ -53,6 +59,8 @@ var/global/wrapper_counts
 	tag_counts += "|[refcount(d)]"
 	var/datum/reviver/r = new
 	revive_ref = ref(r)
+	var/datum/parent_reviver/p = new
+	parent_ref = ref(p)
 	item = new
 	wrapper_counts = "[refcount(item)]"
 	largegc_cut()
@@ -66,7 +74,7 @@ var/global/wrapper_counts
 
 /proc/t3()
 	var/datum/r = locate(revive_ref)
-	return "[!!r]|[refcount(r) == 0x70000000]"
+	return "[!!r]|[refcount(r) == 0x70000000]|[isnull(parent_revived)]|[isnull(locate(parent_ref))]"
 
 /proc/largegc_sleep(list/held)
 	set waitfor = FALSE
