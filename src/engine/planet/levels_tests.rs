@@ -1,0 +1,218 @@
+use super::*;
+use std::collections::VecDeque;
+
+// Inspect the encoded cells, exactly as the level converter consumes them.
+// Flood from a single endpoint (stronger than reaching an arbitrary endpoint).
+fn assert_reachable(level: &GeneratedLevel, root: usize, dry_only: bool) {
+    let data = &level.data;
+    let w = usize::from(data.width);
+    let pass = |c: usize| data.cells[c].flags & 1 == 0 && (!dry_only || !river_at(level, c));
+    assert!(pass(root));
+    let mut seen = vec![false; data.cells.len()];
+    let mut work = VecDeque::from([root]);
+    seen[root] = true;
+    while let Some(c) = work.pop_front() {
+        let (x, y) = (c % w, c / w);
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if nx < w && ny < usize::from(data.height) {
+                let next = ny * w + nx;
+                if !seen[next] && pass(next) {
+                    seen[next] = true;
+                    work.push_back(next);
+                }
+            }
+        }
+    }
+    assert!((0..seen.len()).all(|c| !pass(c) || seen[c]));
+}
+
+fn verify(result: &PlanetResultV2, spec: &PlanetSpecV2) {
+    let levels = &result.levels;
+    let mut roots = vec![None; levels.len()];
+    for (i, level) in levels.iter().enumerate() {
+        let sites = &level.plans.links;
+        if i + 1 == levels.len() {
+            assert!(sites.is_empty());
+            break;
+        }
+        let settings = &spec.level_specs[i];
+        assert!((1..=usize::from(settings.links_down)).contains(&sites.len()));
+        for (j, &(cell, object)) in sites.iter().enumerate() {
+            assert_eq!(object, settings.link_type);
+            for &(other, _) in &sites[..j] {
+                assert!(
+                    distance(cell, other, level.data.width.into()) >= settings.link_spacing.into()
+                );
+            }
+            for depth in [i, i + 1] {
+                let l = &levels[depth];
+                let c = cell as usize;
+                roots[depth] = Some(c);
+                assert_eq!(l.data.cells[c].flags & 1, 0);
+                assert!(!river_at(l, c));
+                assert_ne!(flags(l, c) & NO_RUINS, 0);
+                let turf = class_at(l, c);
+                if let Some(id) = spec.level_specs[depth].landing_turf {
+                    assert_eq!(turf, id);
+                }
+                assert!(l.plans.eager.contains(&(cell, turf)));
+                for plan in [
+                    &l.plans.objects,
+                    &l.plans.mobs,
+                    &l.plans.spawners,
+                    &l.plans.megafauna,
+                    &l.plans.anomalies,
+                ] {
+                    assert!(plan.iter().all(|row| row.0 != cell));
+                }
+            }
+        }
+    }
+    for (root, level) in roots.into_iter().zip(levels) {
+        let root = root.expect("each level has an incident link");
+        assert_reachable(level, root, false);
+        assert_reachable(level, root, true);
+    }
+}
+
+#[test]
+fn stacked_open_space_and_both_link_ends_are_connected() {
+    let mut spec = recipe();
+    spec.level_specs[0].link_type = Some(601);
+    spec.level_specs[1].link_type = Some(602);
+    spec.level_specs[1].landing_turf = Some(2);
+    for count in [2, 3] {
+        for (w, h) in [(1, 1), (1, 19), (27, 1), (23, 37), (64, 43)] {
+            for seed in [0, 41, u64::MAX] {
+                let p = GenParams {
+                    levels: count,
+                    ..params(seed, w, h, 2)
+                };
+                let result = generate(&spec, &p, &Runner::new(1)).unwrap();
+                assert_eq!(result.levels.len(), usize::from(count));
+                verify(&result, &spec);
+                for level in &result.levels[1..] {
+                    assert_eq!(level.data.area_keys, [AREA_CAVE]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stack_is_identical_across_worker_counts_and_hashes_links() {
+    let mut spec = recipe();
+    spec.level_specs[0].links_down = 4;
+    spec.level_specs[0].link_spacing = 5;
+    let p = GenParams {
+        levels: 3,
+        ..params(410001, 79, 53, 1)
+    };
+    let one = generate(&spec, &p, &Runner::new(1)).unwrap();
+    let four = generate(&spec, &p, &Runner::new(4)).unwrap();
+    assert_eq!(one.hash, four.hash);
+    assert_eq!(one.levels, four.levels);
+    assert_eq!(one.levels[0].plans.links.len(), 4);
+    assert_ne!(one.levels[1].data, one.levels[2].data);
+    spec.level_specs[0].link_type = Some(1234);
+    let changed = generate(&spec, &p, &Runner::new(1)).unwrap();
+    assert_eq!(one.levels[0].data, changed.levels[0].data);
+    assert_ne!(one.hash, changed.hash);
+}
+
+#[test]
+fn walls_without_natural_landings_and_overworld_only_recipes() {
+    let mut spec = recipe();
+    spec.terrain.ca.iterations = 0;
+    for s in &mut spec.level_specs {
+        s.initial_closed_chance = 100;
+        s.cave_only = true;
+        s.rivers = false;
+        s.link_spacing = 4;
+    }
+    let p = GenParams {
+        levels: 3,
+        ..params(8, 31, 29, 0)
+    };
+    let solid = generate(&spec, &p, &Runner::new(1)).unwrap();
+    verify(&solid, &spec);
+    for l in &solid.levels {
+        assert!(l.data.cells.iter().any(|c| c.flags & 1 != 0));
+    }
+    spec.terrain.caves.clear();
+    let open = generate(&spec, &p, &Runner::new(1)).unwrap();
+    verify(&open, &spec);
+    for l in &open.levels {
+        assert!(l.data.cells.iter().all(|c| c.flags & 1 == 0));
+    }
+}
+
+#[test]
+fn stack_respects_ruin_reservations_and_cancellation() {
+    let spec = recipe();
+    let p = GenParams {
+        levels: 3,
+        ..params(22, 30, 20, 0)
+    };
+    let blocked = Rect {
+        x: 0,
+        y: 0,
+        width: 30,
+        height: 20,
+    };
+    assert!(
+        generate_with_ruins(&spec, &p, &Runner::new(1), &[blocked])
+            .err()
+            .unwrap()
+            .contains("link site")
+    );
+    let partial = Rect {
+        x: 5,
+        y: 6,
+        width: 3,
+        height: 4,
+    };
+    let result = generate_with_ruins(&spec, &p, &Runner::new(4), &[partial]).unwrap();
+    for (c, _) in &result.levels[0].plans.links {
+        assert!(!(5..8).contains(&(c % 30)) || !(6..10).contains(&(c / 30)));
+    }
+    let cx = Runner {
+        stop: 60,
+        ..Runner::new(4)
+    };
+    assert!(
+        generate(&spec, &p, &cx)
+            .err()
+            .unwrap()
+            .contains("cancelled")
+    );
+    for count in [0, 4] {
+        let p = GenParams {
+            levels: count,
+            ..p.clone()
+        };
+        assert!(generate(&spec, &p, &Runner::new(1)).is_err());
+    }
+}
+
+#[test]
+#[ignore = "single-run full stack timings on demand"]
+fn stack_generation_times() {
+    let spec = recipe();
+    for size in [123, 255] {
+        let p = GenParams {
+            levels: 3,
+            ..params(410001, size, size, 1)
+        };
+        let result = generate(&spec, &p, &Runner::new(4)).unwrap();
+        println!(
+            "WP44 {size}x{size}x3 seed={} band={} workers=4 gen_us={} hash={:016x}",
+            p.seed, p.band, result.gen_micros, result.hash
+        );
+    }
+}

@@ -10,6 +10,7 @@ pub(super) const OPTIONS: &[&str] = &[
     "bands",
     "dock_strip_rows",
     "smooth_areas",
+    "level_specs",
 ];
 pub(super) const BIOME_OPTIONS: &[&str] = &[
     "flora",
@@ -285,6 +286,50 @@ fn band(cx: &BridgeCx, band: &mut ZoneBand, value: Val) -> Result<(), String> {
     Ok(())
 }
 
+fn level_specs(cx: &BridgeCx, spec: &mut PlanetSpecV2, value: Val) -> Result<(), String> {
+    let rows = api::list_items(cx, value)?;
+    if rows.len() > spec.level_specs.len() {
+        return Err("level_specs accepts at most three surface-first records".into());
+    }
+    for (settings, row) in spec.level_specs.iter_mut().zip(rows) {
+        let fields = api::spec_fields(
+            cx,
+            row,
+            &[
+                "cave_only",
+                "initial_closed_chance",
+                "rivers",
+                "dock_strip_rows",
+                "landing_turf",
+                "links_down",
+                "link_spacing",
+                "link_type",
+            ],
+        )?;
+        for (key, v) in fields {
+            match key.as_str() {
+                "cave_only" => settings.cave_only = boolean(v, &key)?,
+                "initial_closed_chance" => {
+                    settings.initial_closed_chance = uint(v, &key, 0, 100)? as u8
+                }
+                "rivers" => settings.rivers = boolean(v, &key)?,
+                "dock_strip_rows" => settings.dock_strip_rows = Some(word(v, &key)?),
+                "links_down" => settings.links_down = uint(v, &key, 1, 64)? as u8,
+                "link_spacing" => settings.link_spacing = uint(v, &key, 1, u16::MAX.into())? as u16,
+                "landing_turf" if v.tag != 0 => {
+                    settings.landing_turf = Some(class(cx, v, 0x0a, "landing turf")?)
+                }
+                "link_type" if v.tag != 0 => {
+                    settings.link_type = Some(class(cx, v, 0x09, "link object")?)
+                }
+                "landing_turf" | "link_type" => (),
+                _ => unreachable!("validated level_specs key"),
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn parse(
     cx: &BridgeCx,
     terrain: PlanetSpec,
@@ -297,6 +342,7 @@ pub(super) fn parse(
     spec.structure_parents = parents;
     for (key, v) in options {
         match key.as_str() {
+            "level_specs" => level_specs(cx, &mut spec, v)?,
             "ore" => spec.ore = ore(cx, v)?,
             "rivers" if v.tag != 0 => spec.rivers = Some(rivers(cx, v)?),
             "rivers" => (),
@@ -392,6 +438,7 @@ enum Plan<'a> {
     Typed(&'a [(u32, TypeId)]),
     Committed(std::cell::Ref<'a, Vec<(u32, TypeId)>>),
     Cells(&'a [u32]),
+    Links(&'a [(u32, Option<TypeId>)]),
 }
 
 impl Plan<'_> {
@@ -400,6 +447,7 @@ impl Plan<'_> {
             Self::Typed(entries) => entries.len(),
             Self::Committed(entries) => entries.len(),
             Self::Cells(entries) => entries.len(),
+            Self::Links(entries) => entries.len(),
         }
     }
 
@@ -408,12 +456,13 @@ impl Plan<'_> {
             Self::Typed(entries) => (entries[index].0, Some(entries[index].1)),
             Self::Committed(entries) => (entries[index].0, Some(entries[index].1)),
             Self::Cells(entries) => (entries[index], None),
+            Self::Links(entries) => entries[index],
         }
     }
 }
 
 pub(super) struct Output {
-    level: emit::GeneratedLevel,
+    levels: Vec<LevelOutput>,
     pub(super) hash: u64,
     gen_micros: u64,
     turfs: BTreeMap<TypeId, usize>,
@@ -421,6 +470,10 @@ pub(super) struct Output {
     special_ore: BTreeSet<TypeId>,
     river: usize,
     caves: usize,
+}
+
+struct LevelOutput {
+    level: emit::GeneratedLevel,
     // Installing into a lit or stacked area can add eager cells. Retain the
     // original worker plan separately for conversion, retries and the replay hash.
     committed_eager: RefCell<Option<Vec<(u32, TypeId)>>>,
@@ -433,33 +486,37 @@ pub(super) fn generate(
     cx: &dyn GenCx,
 ) -> Result<JobOutput, String> {
     let result = emit::generate(spec, p, cx)?;
-    let [level]: [_; 1] = result
-        .levels
-        .try_into()
-        .map_err(|_| "expected one generated planet level")?;
     let mut turfs = BTreeMap::new();
-    let mut caves = 0;
-    for cell in &level.data.cells {
-        *turfs
-            .entry(level.data.classes[usize::from(cell.class)])
-            .or_default() += 1;
-        caves += usize::from(level.data.area_keys[usize::from(cell.area)] == AREA_CAVE);
-    }
-    let column = |name| {
-        level
-            .data
-            .columns
-            .iter()
-            .find(|c| c.name == name)
-            .map(|c| &c.bytes)
-            .ok_or_else(|| format!("missing stage-2 output column {name}"))
-    };
     let mut ore = BTreeMap::new();
-    for pair in column("mineralType")?.chunks_exact(2) {
-        let index = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
-        if index != 0 {
-            *ore.entry(level.mineral_types[index - 1]).or_default() += 1;
+    let mut caves = 0;
+    let mut river = 0;
+    for level in &result.levels {
+        super::super::check_cancelled(cx)?;
+        for cell in &level.data.cells {
+            *turfs
+                .entry(level.data.classes[usize::from(cell.class)])
+                .or_default() += 1;
+            caves += usize::from(level.data.area_keys[usize::from(cell.area)] == AREA_CAVE);
         }
+        let column = |name| {
+            level
+                .data
+                .columns
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| &c.bytes)
+                .ok_or_else(|| format!("missing stage-2 output column {name}"))
+        };
+        for pair in column("mineralType")?.chunks_exact(2) {
+            let index = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
+            if index != 0 {
+                *ore.entry(level.mineral_types[index - 1]).or_default() += 1;
+            }
+        }
+        river += column("planet_river")?
+            .iter()
+            .map(|byte| byte.count_ones() as usize)
+            .sum::<usize>();
     }
     let special_ore = spec
         .ore
@@ -471,12 +528,16 @@ pub(super) fn generate(
             _ => None,
         })
         .collect();
-    let river = column("planet_river")?
-        .iter()
-        .map(|byte| byte.count_ones() as usize)
-        .sum();
     Ok(Box::new(Output {
-        level,
+        levels: result
+            .levels
+            .into_iter()
+            .map(|level| LevelOutput {
+                level,
+                committed_eager: RefCell::default(),
+                offsets: Cell::default(),
+            })
+            .collect(),
         hash: result.hash,
         gen_micros: result.gen_micros,
         turfs,
@@ -484,12 +545,10 @@ pub(super) fn generate(
         special_ore,
         river,
         caves,
-        committed_eager: RefCell::default(),
-        offsets: Cell::default(),
     }))
 }
 
-impl Output {
+impl LevelOutput {
     fn publish_eager(&self, installed: &[(u32, TypeId)]) {
         let mut published = self.committed_eager.borrow_mut();
         let previous = published.as_deref().unwrap_or(&self.level.plans.eager);
@@ -524,42 +583,57 @@ impl Output {
             "megafauna" => Plan::Typed(&plans.megafauna),
             "anomalies" => Plan::Typed(&plans.anomalies),
             "bleed" => Plan::Cells(&plans.bleed),
-            // These planners are supplied by WP-41 and WP-44.
-            "ruins" | "links" => Plan::Cells(&[]),
+            "links" => Plan::Links(&plans.links),
+            "ruins" => Plan::Cells(&[]),
             _ => unreachable!("known plan kind"),
         }
     }
+}
+
+// Preserve the original first-use palette order, including on a one-level job.
+fn palette<'a, T: Ord + 'a>(items: impl Iterator<Item = &'a T>) -> Vec<&'a T> {
+    let mut seen = BTreeSet::new();
+    items.filter(|v| seen.insert(*v)).collect()
+}
+
+impl Output {
+    fn count(&self, kind: usize) -> usize {
+        self.levels.iter().map(|l| l.plan(kind).len()).sum()
+    }
 
     pub(super) fn info(&self, cx: &BridgeCx) -> BridgeOut {
-        let data = &self.level.data;
-        let paths = |tag, ids: &[TypeId]| {
+        let data = &self.levels[0].level.data;
+        let paths = |tag, ids: Vec<&TypeId>| {
             api::make_list(
                 cx,
-                &ids.iter()
+                &ids.into_iter()
                     .map(|&data| Val { tag, data })
                     .collect::<Vec<_>>(),
             )
         };
-        let gas = self
-            .level
-            .gas_strings
-            .iter()
+        let classes = palette(self.levels.iter().flat_map(|l| &l.level.data.classes));
+        let biomes = palette(self.levels.iter().flat_map(|l| &l.level.biome_keys));
+        let gas = palette(self.levels.iter().flat_map(|l| &l.level.gas_strings))
+            .into_iter()
             .map(|v| api::make_text(cx, v))
             .collect::<Vec<_>>();
         let mut fields = vec![
             ("width", Val::num(f32::from(data.width))),
             ("height", Val::num(f32::from(data.height))),
-            ("levels", Val::num(1.)),
-            ("tiles", Val::num(data.cells.len() as f32)),
+            ("levels", Val::num(self.levels.len() as f32)),
+            (
+                "tiles",
+                Val::num((data.cells.len() * self.levels.len()) as f32),
+            ),
             ("cave_tiles", Val::num(self.caves as f32)),
-            ("turf_types", paths(0x0a, &data.classes)),
-            ("biomes", paths(0x20, &self.level.biome_keys)),
+            ("turf_types", paths(0x0a, classes)),
+            ("biomes", paths(0x20, biomes)),
             ("gas_strings", api::make_list(cx, &gas)),
             ("hash", api::make_text(cx, &format!("{:016x}", self.hash))),
             ("gen_ms", api::make_num(self.gen_micros as f64 / 1000.)),
         ];
         for (i, name) in PLAN_KINDS.iter().enumerate() {
-            fields.push((name, Val::num(self.plan(i).len() as f32)));
+            fields.push((name, Val::num(self.count(i) as f32)));
         }
         BridgeOut::Value(api::make_assoc(cx, &fields))
     }
@@ -580,7 +654,7 @@ impl Output {
             rows.push(format!("ore\t{}\t{count}", cx.vm.class_paths[id as usize]));
         }
         for (i, name) in PLAN_KINDS.iter().enumerate() {
-            rows.push(format!("plan\t{name}\t{}", self.plan(i).len()));
+            rows.push(format!("plan\t{name}\t{}", self.count(i)));
         }
         rows.sort_unstable();
         BridgeOut::Value(api::make_text(cx, &rows.join("\n")))
@@ -598,11 +672,9 @@ pub(crate) fn commit_level(
 ) -> BridgeResult {
     use crate::engine::level::{self, Rect};
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
-        if index != 0 {
-            return Err("missing planet job level".into());
-        }
+        let selected = out.levels.get(index).ok_or("missing planet job level")?;
         let start = std::time::Instant::now();
-        let data = super::super::commit::convert(cx, &out.level)?;
+        let data = super::super::commit::convert(cx, &selected.level)?;
         let convert_ms = start.elapsed().as_secs_f64() * 1000.;
         let rect = Rect {
             z,
@@ -613,7 +685,7 @@ pub(crate) fn commit_level(
         };
         let stats = level::install(cx.vm, z, x, y, data, areas)?;
         // A failed install changes neither the exposed plan nor any cursor.
-        out.publish_eager(&stats.eager);
+        selected.publish_eager(&stats.eager);
         cx.vm.engine.jobs.record_commit(cx.vm.now.get(), job)?;
         let receipt = level::bridge::receipt(cx, rect, stats);
         if let BridgeOut::Value(list) = receipt {
@@ -636,30 +708,35 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .ok_or_else(|| format!("unknown planet plan kind '{name}'"))?;
     let max = uint(args[2], "max", 0, u32::MAX)? as usize;
     cx.vm.engine.jobs.with_output(handle, |out: &Output| {
-        let plan = out.plan(kind);
-        let mut offsets = out.offsets.get();
-        let start = offsets[kind];
-        let end = start.saturating_add(max).min(plan.len());
-        let mut rows = Vec::with_capacity(end - start);
-        let w = u32::from(out.level.data.width);
-        for i in start..end {
-            let (cell, path) = plan.entry(i);
-            rows.push(api::make_list(
-                cx,
-                &[
-                    Val::num((cell % w) as f32),
-                    Val::num((cell / w) as f32),
-                    Val::num(1.),
-                    path.map_or_else(Val::null, |data| Val {
-                        tag: cx.frame.class_tags[data as usize],
-                        data,
-                    }),
-                ],
-            ));
+        let mut rows = Vec::new();
+        for (depth, level) in out.levels.iter().enumerate() {
+            if rows.len() == max {
+                break;
+            }
+            let plan = level.plan(kind);
+            let mut offsets = level.offsets.get();
+            let start = offsets[kind];
+            let end = start.saturating_add(max - rows.len()).min(plan.len());
+            let w = u32::from(level.level.data.width);
+            for i in start..end {
+                let (cell, path) = plan.entry(i);
+                rows.push(api::make_list(
+                    cx,
+                    &[
+                        Val::num((cell % w) as f32),
+                        Val::num((cell / w) as f32),
+                        Val::num((depth + 1) as f32),
+                        path.map_or_else(Val::null, |data| Val {
+                            tag: cx.frame.class_tags[data as usize],
+                            data,
+                        }),
+                    ],
+                ));
+            }
+            offsets[kind] = end;
+            level.offsets.set(offsets);
         }
         let result = api::make_list(cx, &rows);
-        offsets[kind] = end;
-        out.offsets.set(offsets);
         BridgeOut::Value(result)
     })
 }
@@ -672,7 +749,7 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let start = uint(args[1], "offset", 0, u32::MAX)? as usize;
     let count = uint(args[2], "count", 0, 512)? as usize;
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
-        let level = &out.level;
+        let level = &out.levels[0].level;
         let d = &level.data;
         let col = |name| &d.columns.iter().find(|c| c.name == name).unwrap().bytes;
         let (biome, flags, river, ore, amt, scan, floor, junction) = (

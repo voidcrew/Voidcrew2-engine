@@ -50,6 +50,8 @@ pub(crate) struct Plans {
     pub anomalies: Vec<(u32, TypeId)>,
     pub eager: Vec<(u32, TypeId)>,
     pub bleed: Vec<u32>,
+    /// A site connects this level to the next deeper one at the same cell.
+    pub links: Vec<(u32, Option<TypeId>)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,6 +88,7 @@ pub(super) struct Grid {
     classes: BTreeMap<TypeId, TileClass>,
     pub ruins: Vec<bool>,
     pub river: Vec<bool>,
+    pub landings: Vec<bool>,
     pub flags: Vec<u32>,
     pub mineral: Vec<Option<TypeId>>,
     pub amount: Vec<u8>,
@@ -142,8 +145,23 @@ impl Grid {
             classes,
             ruins: vec![false; len],
             river: vec![false; len],
+            landings: vec![],
             mineral: vec![None; len],
         }
+    }
+
+    /// A wall-only roll can still need a biome floor to excavate a landing.
+    pub(super) fn prepare_landings(&mut self, spec: &PlanetSpecV2) {
+        self.landings.resize(self.level.turf.len(), false);
+        for biome in &spec.terrain.biomes {
+            for &(id, _) in &biome.open {
+                self.classes.entry(id).or_default();
+            }
+        }
+    }
+
+    pub(super) fn dense_type(&self, id: TypeId) -> bool {
+        self.classes[&id].dense
     }
 
     pub fn class(&self, cell: usize) -> &TileClass {
@@ -267,14 +285,18 @@ pub(crate) fn generate_with_ruins(
     let start = Instant::now();
     check_cancelled(cx)?;
     spec.validate()?;
-    let terrain = r#gen::generate(&spec.terrain, params, &TerrainProgress(cx))?;
-    let mut grid = Grid::new(terrain.levels.into_iter().next().unwrap(), spec);
-    ore::place(&mut grid, &spec.ore, params, cx)?;
-    grid.reserve(spec.dock_strip_rows, ruins)?;
-    cx.set_progress(60);
-    if let Some(r) = &spec.rivers {
-        rivers::carve(&mut grid, spec, r, params.seed, cx)?;
+    if params.levels != 1 {
+        return levels::generate_stack(spec, params, cx, ruins, start);
     }
+    let grid = prepare_grid(
+        spec,
+        &spec.terrain,
+        params,
+        cx,
+        spec.dock_strip_rows,
+        ruins,
+        true,
+    )?;
     cx.set_progress(72);
     let plans = populate::plan(&grid, spec, params, cx)?;
     cx.set_progress(85);
@@ -287,6 +309,26 @@ pub(crate) fn generate_with_ruins(
         hash,
         gen_micros: start.elapsed().as_micros() as u64,
     })
+}
+
+pub(super) fn prepare_grid(
+    spec: &PlanetSpecV2,
+    terrain: &PlanetSpec,
+    params: &GenParams,
+    cx: &dyn GenCx,
+    dock_rows: u16,
+    ruins: &[Rect],
+    allow_rivers: bool,
+) -> Result<Grid, String> {
+    let terrain = r#gen::generate(terrain, params, &TerrainProgress(cx))?;
+    let mut grid = Grid::new(terrain.levels.into_iter().next().unwrap(), spec);
+    ore::place(&mut grid, &spec.ore, params, cx)?;
+    grid.reserve(dock_rows, ruins)?;
+    cx.set_progress(60);
+    if allow_rivers && let Some(r) = &spec.rivers {
+        rivers::carve(&mut grid, spec, r, params.seed, cx)?;
+    }
+    Ok(grid)
 }
 
 /// Assign indices on first row-major use, independent of map iteration order.
@@ -325,7 +367,7 @@ impl<T: Ord + Copy> Palette<T> {
     }
 }
 
-fn encode(
+pub(super) fn encode(
     grid: &Grid,
     spec: &PlanetSpecV2,
     seed: u64,
@@ -381,7 +423,12 @@ fn encode(
             image,
             flags: u8::from(class.dense) | (u8::from(class.opaque) << 1),
         });
-        if image == 0 || v.deferred || smooth::corner(class, v.junction) || area == AREA_CAVE {
+        if image == 0
+            || v.deferred
+            || smooth::corner(class, v.junction)
+            || area == AREA_CAVE
+            || grid.landings.get(c) == Some(&true)
+        {
             plans.eager.push((c as u32, id));
         }
         if v.bleed {
@@ -511,6 +558,16 @@ pub(crate) fn hash_level(level: &GeneratedLevel) -> u64 {
         });
     }
     h.ids(&p.bleed);
+    if !p.links.is_empty() {
+        h.bytes(b"links");
+        h.list(&p.links, |h, (cell, kind)| {
+            h.bytes(&cell.to_le_bytes());
+            h.bytes(&[u8::from(kind.is_some())]);
+            if let Some(id) = kind {
+                h.bytes(&id.to_le_bytes());
+            }
+        });
+    }
     h.0
 }
 
