@@ -507,17 +507,27 @@ impl Output {
     fn take_terrain(&self, cx: &BridgeCx, max: usize) -> BridgeResult {
         let level = &self.level;
         let data = &level.data;
-        let column = |name| data.columns.iter().find(|c| c.name == name)
-            .map(|c| c.bytes.as_slice()).ok_or_else(|| format!("missing planet column {name}"));
+        let column = |name| {
+            data.columns
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| c.bytes.as_slice())
+                .ok_or_else(|| format!("missing planet column {name}"))
+        };
         let biome = column("generating_biome")?;
         let river = column("planet_river")?;
         let ore = column("mineralType")?;
         let amount = column("mineralAmt")?;
         let floor = column("turf_type")?;
-        let path = |id: u32| Val { tag: cx.frame.class_tags[id as usize], data: id };
+        let path = |id: u32| Val {
+            tag: cx.frame.class_tags[id as usize],
+            data: id,
+        };
         let optional = |bytes: &[u8], i: usize, palette: &[u32]| {
-            let index = u16::from_le_bytes([bytes[2*i], bytes[2*i+1]]);
-            index.checked_sub(1).map_or_else(Val::null, |k| path(palette[usize::from(k)]))
+            let index = u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]);
+            index
+                .checked_sub(1)
+                .map_or_else(Val::null, |k| path(palette[usize::from(k)]))
         };
         let start = self.terrain_offset.get();
         let end = start.saturating_add(max).min(data.cells.len());
@@ -525,14 +535,23 @@ impl Output {
         let mut rows = Vec::with_capacity(end - start);
         for i in start..end {
             let cell = &data.cells[i];
-            rows.push(api::make_list(cx, &[
-                Val::num((i % w) as f32), Val::num((i / w) as f32), Val::num(1.),
-                path(data.classes[usize::from(cell.class)]), path(level.biome_keys[usize::from(biome[i])]),
-                Val::num(f32::from(data.area_keys[usize::from(cell.area)] == AREA_CAVE)),
-                Val::num(f32::from(river[i / 8] & (1 << (i % 8)) != 0)),
-                optional(ore, i, &level.mineral_types), Val::num(f32::from(amount[i])),
-                optional(floor, i, &level.mineral_floors),
-            ]));
+            rows.push(api::make_list(
+                cx,
+                &[
+                    Val::num((i % w) as f32),
+                    Val::num((i / w) as f32),
+                    Val::num(1.),
+                    path(data.classes[usize::from(cell.class)]),
+                    path(level.biome_keys[usize::from(biome[i])]),
+                    Val::num(f32::from(
+                        data.area_keys[usize::from(cell.area)] == AREA_CAVE,
+                    )),
+                    Val::num(f32::from(river[i / 8] & (1 << (i % 8)) != 0)),
+                    optional(ore, i, &level.mineral_types),
+                    Val::num(f32::from(amount[i])),
+                    optional(floor, i, &level.mineral_floors),
+                ],
+            ));
         }
         let batch = api::make_list(cx, &rows);
         self.terrain_offset.set(end);
@@ -602,7 +621,11 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let name = api::arg_text(cx, args, 1)?;
     let max = uint(args[2], "max", 0, u32::MAX)? as usize;
     if name == "terrain" {
-        return cx.vm.engine.jobs.with_output(handle, |out: &Output| out.take_terrain(cx, max))?;
+        return cx
+            .vm
+            .engine
+            .jobs
+            .with_output(handle, |out: &Output| out.take_terrain(cx, max))?;
     }
     let kind = PLAN_KINDS
         .iter()
