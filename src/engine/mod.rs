@@ -11,6 +11,7 @@ pub(crate) mod planet;
 pub(crate) mod probe;
 pub(crate) mod template;
 pub(crate) mod vars;
+pub(crate) mod world_read;
 
 use bridge::BridgeEntry;
 

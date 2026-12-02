@@ -99,6 +99,13 @@ pub(crate) struct RegionProfile {
 }
 
 impl RegionProfile {
+    pub(crate) fn assert_idle(&self) {
+        drop(self.rects.borrow_mut());
+        drop(self.owners.borrow_mut());
+        drop(self.sites.borrow_mut());
+        drop(self.out.borrow_mut());
+    }
+
     pub(crate) fn open(paths: &[String]) -> Option<Box<Self>> {
         let path = std::env::var_os("RUSTYOND_REGION_PROFILE")?;
         let begin = std::env::var("RUSTYOND_REGION_BEGIN").ok();

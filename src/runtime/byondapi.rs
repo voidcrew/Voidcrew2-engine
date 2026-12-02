@@ -218,6 +218,13 @@ impl Default for ByondApiState {
 }
 
 impl ByondApiState {
+    pub(crate) fn assert_idle(&self) {
+        drop(self.awaits.borrow_mut());
+        drop(self.persistent.borrow_mut());
+        drop(self.temporary.borrow_mut());
+        drop(self.queue.borrow_mut());
+    }
+
     pub(crate) fn new(dmb_version: u32, world_epoch: u64) -> Self {
         Self {
             awaits: RefCell::new(HashMap::new()),

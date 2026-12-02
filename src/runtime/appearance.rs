@@ -162,6 +162,13 @@ fn classes_under(class_paths: &[String], class_parents: &[u32], roots: &[&str]) 
 }
 
 impl DirSet {
+    pub(crate) fn assert_idle(&self) {
+        drop(self.attached_images.borrow_mut());
+        drop(self.dir_valid.borrow_mut());
+        drop(self.preserve_dir.borrow_mut());
+        drop(self.visible.borrow_mut());
+    }
+
     pub(crate) fn new(dir_id: u32, class_paths: &[String], class_parents: &[u32]) -> Self {
         let image_classes = classes_under(class_paths, class_parents, &["/image", "/mutable_appearance"]);
         let mutable_classes = classes_under(class_paths, class_parents, &["/mutable_appearance"]);
@@ -177,6 +184,8 @@ impl DirSet {
     }
 
     /// Whether the class is `/client` or a subtype of it.
+    pub(crate) fn client_class_flags(&self) -> &[bool] { &self.client_classes }
+
     pub(crate) fn is_client_class(&self, class_id: u32) -> bool {
         self.client_classes.get(class_id as usize).copied().unwrap_or(false)
     }

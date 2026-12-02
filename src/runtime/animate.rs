@@ -140,6 +140,10 @@ pub(crate) struct AnimRegistry {
 }
 
 impl AnimRegistry {
+    pub(crate) fn assert_idle(&self) {
+        drop(self.inner.borrow_mut());
+    }
+
     /// The steps still held by the animation registry. They are native snapshots,
     /// so they keep their values alive until the net loop takes them.
     pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {

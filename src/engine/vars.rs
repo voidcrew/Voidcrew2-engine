@@ -8,6 +8,9 @@ use std::cell::{Cell, OnceCell};
 use crate::engine::phase::{PhaseCell, FrozenToken};
 use std::collections::{HashMap, HashSet};
 
+mod frozen;
+pub(crate) use frozen::FrozenBindings;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ColKind {
     Bit,

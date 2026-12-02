@@ -839,6 +839,10 @@ pub(crate) struct ObjSlot {
     pub(crate) created: u32,
 }
 
+impl ObjSlot {
+    pub(crate) fn stored_fields(&self) -> &ObjectFields { &self.fields }
+}
+
 /// Read-only field storage shared by object slots and detached appearance snapshots.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ObjectFields(Fields);

@@ -34,6 +34,14 @@ pub(crate) struct LentIds {
     overflow: OnceCell<RefCell<HashMap<u8, TextSlots>>>,
 }
 
+impl LentIds {
+    pub(crate) fn assert_idle(&self) {
+        drop(self.by_slot.borrow_mut());
+        drop(self.by_icon.borrow_mut());
+        if let Some(overflow) = self.overflow.get() { drop(overflow.borrow_mut()); }
+    }
+}
+
 /// Long-lived Rust handles keep their full identity, including after deletion.
 /// Only the type-specific number printed in DM text may be recycled.
 #[derive(Default)]

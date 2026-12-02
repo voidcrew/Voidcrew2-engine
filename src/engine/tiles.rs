@@ -10,6 +10,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use crate::engine::vars::{Bindings, Member};
 
+mod frozen;
+pub(crate) use frozen::{FrozenTiles, TileInfo};
+
 pub(crate) const TILE_BASE: u32 = 0x8000_0000;
 pub(crate) const F_DENSE: u8 = 1;
 pub(crate) const F_OPAQUE: u8 = 2;
@@ -238,6 +241,13 @@ impl Level {
             arrival,
         });
     }
+    fn row(&self, id: u32) -> Option<&Fields> { self.fields.get(&id) }
+
+    fn look_key(&self, cell: Cell, class: u32) -> Option<LookKey> {
+        if let Some(i) = cell.look.checked_sub(1) { return self.looks.get(usize::from(i)).copied(); }
+        (cell.image == 0 && cell.flags & F_OWN == 0).then_some(LookKey { class, image: 0, junction: 0, variant: 0 })
+    }
+
     fn cell(&self, id: u32) -> Cell {
         let (chunk, index) = slot(id);
         self.chunks
@@ -300,6 +310,15 @@ struct ImageRow {
     class: u32,
     values: Vec<(u32, Val)>,
     aliases: HashMap<u32, u32>,
+}
+
+impl ImageRow {
+    fn canonical(&self, field: u32) -> u32 { self.aliases.get(&field).copied().unwrap_or(field) }
+
+    fn value(&self, field: u32) -> Option<Val> {
+        let field = self.canonical(field);
+        self.values.binary_search_by_key(&field, |p| p.0).ok().map(|i| self.values[i].1)
+    }
 }
 
 pub(crate) struct TileMap {
@@ -402,8 +421,9 @@ impl TileMap {
 
     pub(crate) fn resize_xy(&self, w: u16, h: u16) {
         assert!(w <= 1024 && h <= 1024);
+        let mut levels = self.levels.borrow_mut();
         let (old_w, old_h) = (self.width.replace(w), self.height.replace(h));
-        for (zi, level) in self.levels.borrow_mut().iter_mut().enumerate() {
+        for (zi, level) in levels.iter_mut().enumerate() {
             level.first.clear();
             level.births.retain_mut(|range| {
                 range.right = range.right.min(w);
@@ -749,36 +769,19 @@ impl TileMap {
         let Some(i) = image.checked_sub(1) else {
             return field;
         };
-        self.images.borrow()[usize::from(i)]
-            .aliases
-            .get(&field)
-            .copied()
-            .unwrap_or(field)
+        self.images.borrow()[usize::from(i)].canonical(field)
     }
     pub(crate) fn image_value(&self, image: u16, field: u32) -> Option<Val> {
         let i = usize::from(image.checked_sub(1)?);
         let images = self.images.borrow();
-        let image = images.get(i)?;
-        let field = image.aliases.get(&field).copied().unwrap_or(field);
-        let row = &image.values;
-        row.binary_search_by_key(&field, |v| v.0)
-            .ok()
-            .map(|i| row[i].1)
+        images.get(i)?.value(field)
     }
 
     pub(crate) fn look(&self, id: u32) -> Option<LookKey> {
         let levels = self.levels.borrow();
         let level = levels.get(self.level(id)?)?;
         let cell = level.cell(id);
-        if let Some(i) = cell.look.checked_sub(1) {
-            return level.looks.get(usize::from(i)).copied();
-        }
-        (cell.image == 0 && cell.flags & F_OWN == 0).then(|| LookKey {
-            class: level.class(id),
-            image: 0,
-            junction: 0,
-            variant: 0,
-        })
+        level.look_key(cell, level.class(id))
     }
     pub(crate) fn has_installed_looks(&self) -> bool {
         self.has_installed_looks.get()

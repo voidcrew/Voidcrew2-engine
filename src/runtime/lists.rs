@@ -16,6 +16,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod frozen;
+pub(crate) use frozen::FrozenLists;
 mod rows;
 pub(crate) use rows::ListRows;
 

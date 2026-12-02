@@ -1946,6 +1946,10 @@ impl ContentsIndex {
         self.members.values().map(Vec::len).sum()
     }
 
+    pub(crate) fn membership(&self) -> &HashMap<u32, Vec<u32>> { &self.members }
+
+    pub(crate) fn area_views_by_list(&self) -> &HashMap<u32, u32> { &self.view_areas }
+
     pub(crate) fn members_iter(&self) -> impl Iterator<Item = (&u32, &Vec<u32>)> {
         self.members.iter()
     }

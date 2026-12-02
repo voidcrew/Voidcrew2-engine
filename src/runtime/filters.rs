@@ -132,6 +132,13 @@ pub(crate) struct FilterState {
 }
 
 impl FilterState {
+    pub(crate) fn assert_idle(&self) {
+        drop(self.owners.borrow_mut());
+        drop(self.detached.borrow_mut());
+        drop(self.filter_lists.borrow_mut());
+        drop(self.non_filter_lists.borrow_mut());
+    }
+
     pub(crate) fn cache_sizes(&self) -> [usize; 4] {
         [
             self.owners.borrow().len(),
