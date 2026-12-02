@@ -402,7 +402,7 @@ impl CurrentFrame {
         let exec = ExecCtx::current();
         let previous = exec.current_frame.replace(f as *const Frame as usize);
         let first_list = f.dmlists.try_borrow().map_or(u32::MAX, |s| s.len() as u32);
-        let first_object = f.objects.try_borrow().map_or(u32::MAX, |s| s.len() as u32);
+        let first_object = f.heap().allocation_bound().unwrap_or(u32::MAX);
         let previous_first_list = exec.first_frame_list.replace(first_list);
         let previous_first_object = exec.first_frame_object.replace(first_object);
         let releases_at_entry = exec.released_locals.borrow().len();
@@ -919,7 +919,7 @@ impl<'a> Vm<'a> {
         let ordinary = path == "/datum" || path.starts_with("/datum/");
         // Matrices use ordinary counted fields except for the VM's permanently
         // shared default transforms, which have an uncounted reserved ID range.
-        let matrix = path == "/matrix" && !(self.shared_transform.get()..self.shared_transform_end.get()).contains(&id)
+        let matrix = path == "/matrix" && !(self.shared_transform.get()..self.shared_transform_end).contains(&id)
             && id != self.shared_transform.get();
         (ordinary || matrix) && self.heap().kind_of(id) == 0x20 && !self.is_image_family(class)
             && !self.class_is_client(class) && !self.has_gc_tag(id)
