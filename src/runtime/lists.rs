@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::state::*;
+use crate::engine::probe;
 
 /// A value's position in BYOND's tree order. Two keys are the same key exactly when
 /// their `AKey`s are equal (numbers by value with `-0 == 0`, every null alike).
@@ -339,6 +340,7 @@ impl Lists<'_> {
     }
 
     fn kill_with(&self, id: u32, counts: bool) {
+        probe::list(id);
         super::filters::forget_cached_list(id);
         self.assoc_only.borrow_mut().remove(&id);
         let items = self.items.borrow_mut().get_mut(id as usize).map(std::mem::take);
@@ -371,6 +373,7 @@ impl Lists<'_> {
     /// membership scan on the next new assoc key. Also called by the few
     /// callers that still mutate `dmlists` directly.
     pub(crate) fn dirty(&self, id: u32) {
+        probe::list(id);
         if let Some(p) = self.region_profile { p.list(id, true, "list.dirty"); }
         self.assoc_only.borrow_mut().remove(&id);
     }
@@ -387,6 +390,7 @@ impl Lists<'_> {
             (lists.len() - 1) as u32
         };
         self.ensure(id);
+        probe::list(id);
         if alist {
             self.alists.borrow_mut().insert(id);
         } else if assoc_only {
@@ -437,6 +441,7 @@ impl Lists<'_> {
     /// `L[key] = value` for a non-positional key. On a `/list` the key joins the vector
     /// when no copy of it is there.
     pub(crate) fn set(&self, id: u32, key: Val, value: Val) {
+        probe::list(id);
         if let Some(p) = self.region_profile { p.list(id, true, "list.set"); }
         self.ensure(id);
         let akey = self.key(key);

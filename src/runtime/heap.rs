@@ -1,9 +1,21 @@
 //! Object arena shared by a VM and its frames. The view borrows world handles;
 //! its operations return values or copy entries into caller-owned storage.
 use super::{DELETED_CLASS, Frame, Val, Vm, class_default_value};
+use crate::engine::probe;
+use crate::runtime::exec_ctx::ExecCtx;
 use crate::runtime::refcount::{self, RefCounts, counted};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+
+impl ExecCtx {
+    /// A write barrier can run while the arena is borrowed. Source attribution
+    /// reads only the interpreter's existing debug stack.
+    pub(crate) fn probe_site(&self) -> (usize, u32) {
+        self.trace.try_borrow().ok().and_then(|stack| {
+            stack.last().map(|frame| (frame.proc, frame.line))
+        }).unwrap_or((self.current_proc(), 0))
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Heap<'a> {
@@ -119,6 +131,7 @@ impl Heap<'_> {
             .get_mut(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)?;
         let old = slot.fields.0.insert(field, v);
+        probe::field(id, slot.class_id, field);
         if !self.turf_loc(slot.class_id, field) {
             counted::track_replace(self.counts, old, Some(v));
         }
@@ -134,6 +147,7 @@ impl Heap<'_> {
             self.turf_loc(slot.class_id, field),
             "only turf loc is untracked"
         );
+        probe::field(id, slot.class_id, field);
         slot.fields.0.insert(field, v)
     }
 
@@ -143,6 +157,7 @@ impl Heap<'_> {
             .get_mut(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)?;
         let old = slot.fields.0.remove(field)?;
+        probe::field(id, slot.class_id, field);
         if !self.turf_loc(slot.class_id, field) {
             counted::track_remove(self.counts, old);
         }
@@ -171,6 +186,9 @@ impl Heap<'_> {
     }
 
     fn clear_slot(&self, slot: &mut ObjSlot) {
+        if slot.class_id != DELETED_CLASS {
+            probe::lifecycle(slot.fields.0.owner(), slot.class_id, "<clear>");
+        }
         for (field, value) in slot.fields.entries() {
             if !self.turf_loc(slot.class_id, field) {
                 counted::track_remove(self.counts, value);
@@ -200,6 +218,7 @@ impl Heap<'_> {
             };
         }
         let mut own = Fields::default();
+        probe::placement(id, class, fields);
         for &(field, value) in fields {
             own.insert(field, value);
         }
@@ -241,6 +260,7 @@ impl Heap<'_> {
             .filter(|s| s.class_id != DELETED_CLASS)
         {
             self.clear_slot(slot);
+            probe::lifecycle(id, slot.class_id, "<deleted>");
             slot.class_id = DELETED_CLASS;
             slot.fields = ObjectFields::default();
         }
@@ -562,6 +582,7 @@ impl ObjectFields {
     pub(crate) fn insert(&mut self, field: u32, value: Val) -> Option<Val> {
         let old = self.0.insert(field, value);
         if self.0.owner() != u32::MAX {
+            probe::field(self.0.owner(), DELETED_CLASS, field);
             refcount::track_replace(old, Some(value));
         }
         old
@@ -569,6 +590,7 @@ impl ObjectFields {
 
     pub(crate) fn clear(&mut self) {
         if self.0.owner() != u32::MAX {
+            probe::lifecycle(self.0.owner(), DELETED_CLASS, "<clear>");
             for (_, value) in self.entries() {
                 refcount::track_remove(value);
             }

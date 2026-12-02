@@ -6,6 +6,7 @@ pub(crate) mod metrics;
 pub(crate) mod memory;
 pub(crate) mod park;
 pub(crate) mod planet;
+pub(crate) mod probe;
 pub(crate) mod template;
 
 use bridge::BridgeEntry;
@@ -14,6 +15,7 @@ pub(crate) struct Engine {
     pub(crate) jobs: jobs::JobSystem,
     pub(crate) planet: planet::Registry,
     pub(crate) bridge: bridge::Bridge,
+    pub(crate) probe: probe::Probe,
 }
 
 impl Engine {
@@ -22,6 +24,7 @@ impl Engine {
             jobs: jobs::JobSystem::new(workers),
             planet: planet::Registry::default(),
             bridge: bridge::Bridge::from_env(),
+            probe: probe::Probe::default(),
         }
     }
 }
@@ -45,6 +48,10 @@ const SYSTEMS: &[System] = &[System {
     name: "planet",
     version: 1,
     entries: planet::bridge::bridge_entries,
+}, System {
+    name: "probe",
+    version: 1,
+    entries: probe::bridge_entries,
 }];
 
 pub(crate) fn system_versions() -> Vec<(&'static str, u32)> {
