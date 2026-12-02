@@ -51,6 +51,9 @@ pub(crate) struct Bindings {
 }
 
 impl Bindings {
+    pub(crate) fn active(&self) -> bool {
+        self.flags.get().is_some()
+    }
     #[inline]
     pub(crate) fn class_has(&self, class: u32) -> bool {
         self.flags
@@ -142,40 +145,6 @@ impl Bindings {
             columns.push(Column::new(kind));
         }
         self.schema.replace(schema);
-    }
-
-    pub(crate) fn touched_in(&self, z: u16, x: u16, y: u16, w: u16, h: u16, out: &mut Vec<u32>) {
-        use crate::engine::tiles::tile_xyz;
-        for column in self.data.borrow().iter() {
-            for (&base, page) in &column.pages {
-                if !is_tile(base) {
-                    continue;
-                }
-                let (left, bottom, depth) = tile_xyz(base);
-                if depth != z
-                    || left >= x.saturating_add(w)
-                    || left + 16 <= x
-                    || bottom >= y.saturating_add(h)
-                    || bottom + 16 <= y
-                {
-                    continue;
-                }
-                for (word, &bits) in page.present.iter().enumerate() {
-                    let mut remaining = bits;
-                    while remaining != 0 {
-                        let i = word as u32 * 64 + remaining.trailing_zeros();
-                        remaining &= remaining - 1;
-                        let id = base | (i & 15) | ((i >> 4) << 10);
-                        let (tx, ty, _) = tile_xyz(id);
-                        if (x..x.saturating_add(w)).contains(&tx)
-                            && (y..y.saturating_add(h)).contains(&ty)
-                        {
-                            out.push(id);
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -459,21 +428,19 @@ fn bind(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         };
         let aliases = cx.vm.string_ids(&name);
         let declared = |id: usize| {
-            let order = &cx.frame.class_var_order[id];
-            let builtin = cx.frame.builtin_var_ids.get(&cx.frame.class_tags[id]);
             aliases
                 .iter()
                 .copied()
-                .find(|f| order.contains(f) || builtin.is_some_and(|b| b.contains(f)))
+                .find(|&f| crate::runtime::vars_known(cx.frame, id, f))
         };
         if declared(class as usize).is_none() {
             return Err(format!("undeclared field {name}"));
         }
         // These values live in VM-owned indexes or are computed by the interpreter.
-        if matches!(
-            name.as_str(),
-            "type" | "parent_type" | "loc" | "x" | "y" | "z" | "vars" | "contents"
-        ) {
+        let atom = matches!(cx.frame.class_tags[class as usize], 0x08..=0x0b);
+        if matches!(name.as_str(), "type" | "parent_type" | "vars")
+            || (atom && matches!(name.as_str(), "loc" | "x" | "y" | "z" | "contents"))
+        {
             return Err(format!("field {name} has native storage"));
         }
         let c = if let Some(&c) = schema.names.get(&name) {
@@ -703,6 +670,26 @@ mod tests {
         col.put(257, None, Val::object(256)).unwrap();
         assert_eq!(col.get(257, None), Some(Val::object(256)));
         assert_eq!(col.palette.values.len(), 256);
+    }
+
+    #[test]
+    fn vars_memo_is_one_counted_edge_outside_tile_fields() {
+        let counts = std::rc::Rc::new(RefCell::new(crate::runtime::refcount::RefCounts::default()));
+        let map = TileMap::new(99, 100, 101, vec![0], counts.clone(), Default::default());
+        map.resize_xy(1, 1);
+        map.grow_z(1, Proto { class: 0, area: 1 });
+        let tile = tile_id(1, 1, 1);
+        let view = Val {
+            tag: 0x28,
+            data: 12,
+        };
+        counts.borrow_mut().register_vars_view(tile, view);
+        assert_eq!(counts.borrow().vars_memo(tile), Some(view));
+        assert_eq!(counts.borrow().list(view.data), 1);
+        assert!(!map.has_own(tile));
+        map.set_class(tile, 0);
+        assert_eq!(counts.borrow().vars_memo(tile), None);
+        assert_eq!(counts.borrow().list(view.data), 0);
     }
 
     #[test]

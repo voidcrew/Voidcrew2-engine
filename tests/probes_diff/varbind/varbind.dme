@@ -1,0 +1,2 @@
+#define RD(name) call_ext("rustdream", "byond:" + name)
+#include "varbind.dm"

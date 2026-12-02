@@ -1006,6 +1006,9 @@ pub(crate) fn vars_known(f: &Frame, cid: usize, id: u32) -> bool {
             return true;
         }
     }
+    if f.world.bindings.find(cid as u32, id).is_some() {
+        return true;
+    }
     // An area inherits the atom's spatial vars, but dd.exe does not list them in
     // an area's `.vars`. They are still readable (loc null; x/y/z from its turfs),
     // so accept them here without changing the vars list.

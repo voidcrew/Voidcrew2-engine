@@ -480,6 +480,7 @@ impl TileMap {
         }
     }
     pub(crate) fn own(&self, id: u32, field: u32) -> Option<Val> {
+        if !self.bindings.active() { return self.raw_own(id, field); }
         let levels = self.levels.borrow();
         let level = levels.get(self.level(id)?)?;
         if let Some(m) = self.bindings.member(level.class(id), field) {
@@ -750,13 +751,24 @@ impl TileMap {
         out.clear();
         let levels = self.levels.borrow();
         if let Some(level) = z.checked_sub(1).and_then(|i| levels.get(i as usize)) {
+            if self.bindings.active() {
+                // F_OWN covers both representations. Visit each coordinate once
+                // even when all planet columns are populated.
+                let right = x.saturating_add(w).min(self.width.get() + 1);
+                let top = y.saturating_add(h).min(self.height.get() + 1);
+                for cy in y.max(1)..top {
+                    for cx in x.max(1)..right {
+                        let id = tile_id(cx, cy, z);
+                        if level.cell(id).flags & F_OWN != 0 { out.push(id); }
+                    }
+                }
+                return;
+            }
             out.extend(level.fields.keys().copied().filter(|&id| {
                 let (cx, cy, _) = tile_xyz(id);
                 (x..x.saturating_add(w)).contains(&cx) && (y..y.saturating_add(h)).contains(&cy)
             }));
-            self.bindings.touched_in(z, x, y, w, h, out);
             out.sort_unstable();
-            out.dedup();
         }
     }
 }
