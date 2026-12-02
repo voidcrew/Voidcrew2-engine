@@ -2,6 +2,7 @@
 //! its operations return values or copy entries into caller-owned storage.
 use super::{DELETED_CLASS, Frame, Val, Vm, class_default_value};
 use crate::engine::probe;
+use crate::engine::vars::{Bindings, Member};
 use crate::runtime::exec_ctx::ExecCtx;
 use crate::runtime::refcount::{RefCounts, counted};
 use crate::engine::tiles::{TileMap, is_tile};
@@ -28,6 +29,7 @@ pub(crate) struct ObjectMemory {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Heap<'a> {
+    bindings: &'a Bindings,
     tiles: Option<&'a TileMap>,
     objects: &'a RefCell<Vec<ObjSlot>>,
     defaults: &'a [Vec<(u32, Val)>],
@@ -41,6 +43,7 @@ impl Vm<'_> {
     #[inline]
     pub(crate) fn heap(&self) -> Heap<'_> {
         Heap {
+            bindings: &self.world.bindings,
             tiles: self.world.tiles.as_deref(),
             objects: &self.objects,
             defaults: &self.class_defaults,
@@ -56,6 +59,7 @@ impl Frame {
     #[inline]
     pub(crate) fn heap(&self) -> Heap<'_> {
         Heap {
+            bindings: &self.world.bindings,
             tiles: self.world.tiles.as_deref(),
             objects: &self.objects,
             defaults: &self.class_defaults,
@@ -165,31 +169,47 @@ impl Heap<'_> {
         let slot = arena
             .get(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)?;
-        slot.fields.get(&field).copied()
+        self.read_slot(id, slot, field, false)
     }
 
     /// Physical field id, without class defaults. Includes detached tombstone fields.
     pub(crate) fn allocated_own(&self, id: u32, field: u32) -> Option<Val> {
         if is_tile(id) { return self.own(id, field); }
-        self.objects.borrow().get(id as usize)?.fields.get(&field).copied()
+        self.read_slot(id, self.objects.borrow().get(id as usize)?, field, false)
     }
 
     /// Read by exact id with the usual own-field / class-default precedence.
     pub(crate) fn allocated_get(&self, id: u32, field: u32) -> Option<Val> {
         if is_tile(id) { return self.get(id, field); }
-        object_field_from(self.objects.borrow().get(id as usize)?, field, self.defaults, self.tags)
+        self.read_slot(id, self.objects.borrow().get(id as usize)?, field, true)
     }
 
     #[inline]
     pub(crate) fn get(&self, id: u32, field: u32) -> Option<Val> {
         if is_tile(id) {
-            return self.own(id, field).or_else(|| class_default_value(self.defaults, self.tags, self.class_of(id)?, field));
+            return self.own(id, field).or_else(|| {
+                let class = self.class_of(id)?;
+                self.bindings.member(class, field).and_then(|m| m.default)
+                    .or_else(|| class_default_value(self.defaults, self.tags, class, field))
+            });
         }
         let arena = self.objects.borrow();
         let slot = arena
             .get(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)?;
-        object_field_from(slot, field, self.defaults, self.tags)
+        self.read_slot(id, slot, field, true)
+    }
+
+    #[inline]
+    fn read_slot(&self, id: u32, slot: &ObjSlot, field: u32, defaults: bool) -> Option<Val> {
+        if let Some(m) = self.bindings.member(slot.class_id, field) {
+            self.bindings.own(id, m).or_else(|| slot.fields.get(&m.field).copied())
+                .or_else(|| if defaults { m.default } else { None })
+        } else if defaults {
+            object_field_from(slot, field, self.defaults, self.tags)
+        } else {
+            slot.fields.get(&field).copied()
+        }
     }
 
     fn turf_loc(&self, class: u32, field: u32) -> bool {
@@ -225,12 +245,51 @@ impl Heap<'_> {
 
     #[inline]
     fn set_live_field(&self, id: u32, slot: &mut ObjSlot, field: u32, v: Val) -> Option<Val> {
-        let old = slot.fields.0.insert(field, v);
+        let old = if let Some(m) = self.bindings.member(slot.class_id, field) {
+            self.store_bound(id, &mut slot.fields, m, v)
+        } else {
+            slot.fields.0.insert(field, v)
+        };
         probe::field(id, slot.class_id, field);
         if !self.turf_loc(slot.class_id, field) {
             counted::track_replace(self.counts, old, Some(v));
         }
         old
+    }
+
+    fn store_bound(&self, id: u32, fields: &mut ObjectFields, m: Member, v: Val) -> Option<Val> {
+        match self.bindings.store(id, m, v) {
+            Ok(packed) => packed.or_else(|| fields.0.remove(m.field)),
+            Err(()) => {
+                let packed = self.bindings.take(id, m);
+                let raw = fields.0.insert(m.field, v);
+                packed.or(raw)
+            }
+        }
+    }
+
+    /// A validated batch reaches the heap in one pass. Only physical fields
+    /// need migration. Existing column values already reside in the right place.
+    pub(crate) fn sweep_bindings(&self) {
+        let mut scratch = Vec::new();
+        self.for_each(&mut |id, class| {
+            if !self.bindings.class_has(class) { return; }
+            if is_tile(id) {
+                self.tiles.unwrap().migrate_bindings(id, class, &mut scratch);
+            } else {
+                let mut arena = self.objects.borrow_mut();
+                let fields = &mut arena[id as usize].fields;
+                fields.extract_bound(self.bindings, class, &mut scratch);
+                for &(field, v) in &scratch {
+                    let m = self.bindings.member(class, field).unwrap();
+                    // This edge already belongs to the slot. A duplicate alias
+                    // displaced in the sweep relinquishes exactly one owner.
+                    if let Some(old) = self.store_bound(id, fields, m, v) {
+                        counted::track_remove(self.counts, old);
+                    }
+                }
+            }
+        });
     }
 
     pub(crate) fn set_untracked(&self, id: u32, field: u32, v: Val) -> Option<Val> {
@@ -267,7 +326,9 @@ impl Heap<'_> {
         let slot = arena
             .get_mut(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)?;
-        let old = slot.fields.0.remove(field)?;
+        let old = if let Some(m) = self.bindings.member(slot.class_id, field) {
+            self.bindings.take(id, m).or_else(|| slot.fields.0.remove(m.field))
+        } else { slot.fields.0.remove(field) }?;
         probe::field(id, slot.class_id, field);
         if !self.turf_loc(slot.class_id, field) {
             counted::track_remove(self.counts, old);
@@ -294,7 +355,7 @@ impl Heap<'_> {
             .get(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)
         {
-            out.extend(slot.fields.entries());
+            self.slot_entries(id, slot, out);
         }
     }
 
@@ -302,7 +363,15 @@ impl Heap<'_> {
         if is_tile(id) { return self.own_fields(id, out); }
         out.clear();
         if let Some(slot) = self.objects.borrow().get(id as usize) {
-            out.extend(slot.fields.entries());
+            self.slot_entries(id, slot, out);
+        }
+    }
+
+    fn slot_entries(&self, id: u32, slot: &ObjSlot, out: &mut Vec<(u32, Val)>) {
+        out.extend(slot.fields.entries());
+        if self.bindings.class_has(slot.class_id) {
+            self.bindings.entries(id, slot.class_id, |m, v| out.push((m.field, v)));
+            out.sort_unstable_by_key(|p| p.0);
         }
     }
 
@@ -316,10 +385,17 @@ impl Heap<'_> {
             .borrow()
             .get(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)
-            .map_or(0, |s| s.fields.len())
+            .map_or(0, |s| {
+                let mut len = s.fields.len();
+                self.bindings.entries(id, s.class_id, |_, _| len += 1);
+                len
+            })
     }
 
     fn clear_slot(&self, slot: &mut ObjSlot) {
+        let id = slot.fields.0.owner();
+        self.counts.borrow_mut().clear_vars_memo(id);
+        self.bindings.clear(id, slot.class_id, |v| counted::track_remove(self.counts, v));
         if slot.class_id != DELETED_CLASS {
             probe::lifecycle(slot.fields.0.owner(), slot.class_id, "<clear>");
         }
@@ -369,11 +445,22 @@ impl Heap<'_> {
                 counted::track_add(self.counts, value);
             }
         }
-        ObjSlot {
+        let mut slot = ObjSlot {
             class_id: class,
             fields: ObjectFields(own),
             created: next_sequence(self.next_creation),
+        };
+        if self.bindings.class_has(class) && !fields.is_empty() {
+            let mut existing = Vec::new();
+            slot.fields.extract_bound(self.bindings, class, &mut existing);
+            for (field, v) in existing {
+                let m = self.bindings.member(class, field).unwrap();
+                if let Some(old) = self.store_bound(id, &mut slot.fields, m, v) {
+                    counted::track_remove(self.counts, old);
+                }
+            }
         }
+        slot
     }
 
     pub(crate) fn alloc(&self, class: u32, fields: &[(u32, Val)]) -> u32 {
@@ -709,6 +796,13 @@ pub(crate) struct ObjSlot {
 pub(crate) struct ObjectFields(Fields);
 
 impl ObjectFields {
+    pub(crate) fn extract_bound(&mut self, bindings: &Bindings, class: u32, out: &mut Vec<(u32, Val)>) {
+        out.clear();
+        out.extend(self.entries().filter(|&(f, _)| bindings.find(class, f).is_some()));
+        // If pre-registration aliases disagree, prefer the DMB declaration.
+        out.sort_by_key(|&(f, _)| bindings.member(class, f).is_some_and(|m| m.field == f));
+        for &(f, _) in out.iter() { self.0.remove(f); }
+    }
     /// Write to a field table that no arena slot owns. The caller tracks references.
     pub(crate) fn insert_detached(&mut self, field: u32, value: Val) -> Option<Val> {
         self.0.insert(field, value)
@@ -788,10 +882,16 @@ impl Heap<'_> {
 
 #[cfg(test)]
 pub(crate) fn with_test_heap(test: impl FnOnce(Heap<'_>, &RefCell<RefCounts>)) {
+    with_binding_test_heap(&Bindings::default(), test)
+}
+
+#[cfg(test)]
+pub(crate) fn with_binding_test_heap(bindings: &Bindings, test: impl FnOnce(Heap<'_>, &RefCell<RefCounts>)) {
     let objects = RefCell::new(Vec::with_capacity(8));
     let counts = RefCell::default();
     let next_creation = Cell::new(17);
     test(Heap {
+        bindings,
         tiles: None,
         objects: &objects,
         defaults: &[vec![(5, Val::num(20.0))]],
@@ -919,6 +1019,7 @@ mod storage_tests {
         let tags = [0x20, 0x0a, 0x0b, 0x09];
         let defaults = [vec![(9, Val { tag: 0x3e, data: 1 })]];
         let heap = Heap {
+            bindings: &Bindings::default(),
             tiles: None,
             objects: &arena,
             tags: &tags,

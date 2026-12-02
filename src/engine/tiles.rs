@@ -7,6 +7,7 @@ use crate::runtime::{
 use std::cell::{Cell as Counter, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use crate::engine::vars::{Bindings, Member};
 
 pub(crate) const TILE_BASE: u32 = 0x8000_0000;
 pub(crate) const F_DENSE: u8 = 1;
@@ -301,7 +302,7 @@ struct ImageRow {
 }
 
 pub(crate) struct TileMap {
-    pub(crate) bindings: crate::engine::level_cols::Bindings,
+    pub(crate) bindings: Rc<Bindings>,
     images: RefCell<Vec<ImageRow>>,
     has_installed_looks: Counter<bool>,
     borrowed: std::cell::OnceCell<Box<[CoordLevel]>>,
@@ -332,8 +333,8 @@ impl TileMap {
         Self {
             images: RefCell::default(),
             has_installed_looks: Counter::new(false),
-            bindings: Default::default(),
             borrowed: Default::default(),
+            bindings: Rc::default(),
             width: Counter::new(0),
             height: Counter::new(0),
             levels: RefCell::default(),
@@ -462,12 +463,16 @@ impl TileMap {
         let Some(level) = levels.get_mut(zi) else {
             return;
         };
+        self.counts.borrow_mut().clear_vars_memo(id);
+        let old = level.cell(id);
+        if old.flags & F_OWN != 0 {
+            self.bindings.clear(id, level.class(id), |v| counted::track_remove(&self.counts, v));
+        }
         if let Some(fields) = level.fields.remove(&id) {
             for (_, v) in fields.entries() {
                 counted::track_remove(&self.counts, v);
             }
         }
-        let old = level.cell(id);
         let cell = Cell {
             area: old.area,
             class: level.classes.encode(id, class),
@@ -539,13 +544,18 @@ impl TileMap {
     pub(crate) fn own(&self, id: u32, field: u32) -> Option<Val> {
         let levels = self.levels.borrow();
         let level = levels.get(self.level(id)?)?;
-        let image = level.cell(id).image;
-        let field = self.image_field(image, field);
-        level
-            .fields
-            .get(&id)
-            .and_then(|row| row.get(&field).copied())
-            .or_else(|| self.image_value(image, field))
+        let cell = level.cell(id);
+        let field = self.image_field(cell.image, field);
+        let member = self.bindings.member(level.classes.decode(id, cell.class), field);
+        let stored_field = member.map_or(field, |m| m.field);
+        member.and_then(|m| self.bindings.own(id, m))
+            .or_else(|| level.fields.get(&id)?.get(&stored_field).copied())
+            .or_else(|| self.image_value(cell.image, field))
+    }
+    /// A physical override, excluding image values and packed entries.
+    pub(crate) fn raw_own(&self, id: u32, field: u32) -> Option<Val> {
+        let levels = self.levels.borrow();
+        levels.get(self.level(id)?)?.fields.get(&id)?.get(&field).copied()
     }
     fn field_flag(&self, field: u32) -> u8 {
         if field == self.density {
@@ -560,58 +570,116 @@ impl TileMap {
         let zi = self.level(id)?;
         let mut levels = self.levels.borrow_mut();
         let level = levels.get_mut(zi)?;
-        if level.class(id) == DELETED_CLASS {
+        let class = level.class(id);
+        if class == DELETED_CLASS {
             return None;
         }
-        let field = self.image_field(level.cell(id).image, field);
-        let old = level
-            .fields
-            .entry(id)
-            .or_default()
-            .insert_detached(field, v);
+        let image = level.cell(id).image;
+        let field = self.image_field(image, field);
+        let old = if let Some(m) = self.bindings.member(class, field) {
+            self.write_bound(level, id, m, v, true).unwrap()
+        } else {
+            let old = level.fields.entry(id).or_default().insert_detached(field, v);
+            counted::track_replace(&self.counts, old, Some(v));
+            self.note_write(level, id, field, v);
+            old
+        };
+        // Visual writes compare against the previous effective value. The
+        // image row retains its own counted edge when a tile shadows it.
+        old.or_else(|| self.image_value(image, field))
+    }
+    pub(crate) fn set_bound(&self, id: u32, m: Member, v: Val, accept_override: bool) -> Result<Option<Val>, ()> {
+        let mut levels = self.levels.borrow_mut();
+        let level = levels.get_mut(self.level(id).ok_or(())?).ok_or(())?;
+        self.write_bound(level, id, m, v, accept_override)
+    }
+    fn write_bound(&self, level: &mut Level, id: u32, m: Member, v: Val, accept_override: bool) -> Result<Option<Val>, ()> {
+        let old = match self.bindings.store(id, m, v) {
+            Ok(packed) => {
+                let raw = level.fields.get_mut(&id).and_then(|f| f.remove_detached(m.field));
+                if raw.is_some() && level.fields[&id].len() == 0 { level.fields.remove(&id); }
+                packed.or(raw)
+            }
+            Err(()) if accept_override => {
+                let packed = self.bindings.take(id, m);
+                let raw = level.fields.entry(id).or_default().insert_detached(m.field, v);
+                packed.or(raw)
+            }
+            Err(()) => return Err(()),
+        };
         counted::track_replace(&self.counts, old, Some(v));
+        self.note_write(level, id, m.field, v);
+        Ok(old)
+    }
+    fn note_write(&self, level: &mut Level, id: u32, field: u32, v: Val) {
         let flag = self.field_flag(field);
         let mut cell = level.cell(id);
         cell.flags = (cell.flags & !flag) | F_OWN | if v.truthy() { flag } else { 0 };
         level.write(id, cell);
-        old
     }
     pub(crate) fn unset(&self, id: u32, field: u32) -> Option<Val> {
         let zi = self.level(id)?;
         let mut levels = self.levels.borrow_mut();
         let level = levels.get_mut(zi)?;
         let field = self.image_field(level.cell(id).image, field);
-        let fields = level.fields.get_mut(&id)?;
-        let old = fields.remove_detached(field)?;
+        let m = self.bindings.member(level.class(id), field);
+        let field = m.map_or(field, |m| m.field);
+        let old = m.and_then(|m| self.bindings.take(id, m))
+            .or_else(|| level.fields.get_mut(&id)?.remove_detached(field))?;
         counted::track_remove(&self.counts, old);
         let mut cell = level.cell(id);
-        if level.fields[&id].len() == 0 {
+        if level.fields.get(&id).is_some_and(|f| f.len() == 0) {
             level.fields.remove(&id);
+        }
+        if !level.fields.contains_key(&id) {
             cell.flags &= !F_OWN;
+            self.bindings.entries(id, level.class(id), |_, _| cell.flags |= F_OWN);
         }
         let flag = self.field_flag(field);
         cell.flags = (cell.flags & !flag) | (self.flags(level.class(id)) & flag);
         level.write(id, cell);
         Some(old)
     }
-    pub(crate) fn own_fields(&self, id: u32, out: &mut Vec<(u32, Val)>) {
+    // Image references belong to the rooted image row. The collector only
+    // visits edges stored on the tile itself.
+    pub(crate) fn stored_fields(&self, id: u32, out: &mut Vec<(u32, Val)>) {
         out.clear();
-        if let Some(zi) = self.level(id)
-            && let Some(level) = self.levels.borrow().get(zi)
-        {
-            let row = level.fields.get(&id);
-            if let Some(i) = level.cell(id).image.checked_sub(1) {
-                out.extend(
-                    self.images.borrow()[usize::from(i)]
-                        .values
-                        .iter()
-                        .copied()
-                        .filter(|(f, _)| row.is_none_or(|r| r.get(f).is_none())),
-                );
-            }
-            if let Some(row) = row {
+        let levels = self.levels.borrow();
+        if let Some(level) = self.level(id).and_then(|zi| levels.get(zi)) {
+            if let Some(row) = level.fields.get(&id) {
                 out.extend(row.entries());
             }
+            self.bindings.entries(id, level.class(id), |m, v| out.push((m.field, v)));
+        }
+    }
+    pub(crate) fn own_fields(&self, id: u32, out: &mut Vec<(u32, Val)>) {
+        self.stored_fields(id, out);
+        out.sort_unstable_by_key(|p| p.0);
+        let stored = out.len();
+        let levels = self.levels.borrow();
+        let Some(level) = self.level(id).and_then(|zi| levels.get(zi)) else { return };
+        if let Some(index) = level.cell(id).image.checked_sub(1) {
+            let class = level.class(id);
+            for &(field, value) in &self.images.borrow()[usize::from(index)].values {
+                let field = self.bindings.member(class, field).map_or(field, |m| m.field);
+                if out[..stored].binary_search_by_key(&field, |p| p.0).is_err() {
+                    out.push((field, value));
+                }
+            }
+            out.sort_unstable_by_key(|p| p.0);
+        }
+    }
+    pub(crate) fn migrate_bindings(&self, id: u32, class: u32, scratch: &mut Vec<(u32, Val)>) {
+        let mut levels = self.levels.borrow_mut();
+        let level = &mut levels[usize::from(tile_xyz(id).2 - 1)];
+        if let Some(fields) = level.fields.get_mut(&id) {
+            fields.extract_bound(&self.bindings, class, scratch);
+            for &(field, value) in scratch.iter() {
+                counted::track_remove(&self.counts, value);
+                let m = self.bindings.member(class, field).unwrap();
+                self.write_bound(level, id, m, value, true).unwrap();
+            }
+            if level.fields.get(&id).is_some_and(|f| f.len() == 0) { level.fields.remove(&id); }
         }
     }
 
@@ -679,6 +747,9 @@ impl TileMap {
             variant: 0,
         })
     }
+    pub(crate) fn has_installed_looks(&self) -> bool {
+        self.has_installed_looks.get()
+    }
     pub(crate) fn invalidate_look(&self, id: u32) {
         if !self.has_installed_looks.get() {
             return;
@@ -710,6 +781,7 @@ impl TileMap {
         // Only release reports freed space. An install should not scan all of the
         // old level's buffers to compute a value its caller will discard.
         let before = block.is_none().then(|| level.payload_bytes());
+        self.counts.borrow_mut().clear_vars_memos(rect.ids());
         if level
             .classes
             .ids
@@ -1041,6 +1113,19 @@ impl TileMap {
         out.clear();
         let levels = self.levels.borrow();
         if let Some(level) = z.checked_sub(1).and_then(|i| levels.get(i as usize)) {
+            if self.bindings.active() {
+                // F_OWN covers both representations. Visit each coordinate once
+                // even when all planet columns are populated.
+                let right = x.saturating_add(w).min(self.width.get() + 1);
+                let top = y.saturating_add(h).min(self.height.get() + 1);
+                for cy in y.max(1)..top {
+                    for cx in x.max(1)..right {
+                        let id = tile_id(cx, cy, z);
+                        if level.cell(id).flags & F_OWN != 0 { out.push(id); }
+                    }
+                }
+                return;
+            }
             out.extend(level.fields.keys().copied().filter(|&id| {
                 let (cx, cy, _) = tile_xyz(id);
                 (x..x.saturating_add(w)).contains(&cx) && (y..y.saturating_add(h)).contains(&cy)

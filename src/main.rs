@@ -3796,6 +3796,7 @@ fn run() {
         map.compact_chunks();
     }
     let world = Rc::new(WorldState {
+        bindings: tiles.as_ref().map(|map| map.bindings.clone()).unwrap_or_default(),
         region_profile: runtime::region_profile::RegionProfile::open(&proc_paths),
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: MapPositions { arena: turf_pos_map, tiles: tiles.clone() } }),
         tiles,

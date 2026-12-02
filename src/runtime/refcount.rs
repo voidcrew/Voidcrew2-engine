@@ -20,7 +20,7 @@
 //! debug oracle; it is not used for normal queries.
 
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::exec_ctx::ExecCtx;
 use super::state::*;
@@ -157,6 +157,7 @@ pub(crate) struct RefCounts {
     /// Object vars views carry an uncounted raw owner ID.
     pub(crate) proxy_owners: HashSet<u32>,
     ambiguous_proxy_owners: HashSet<u32>,
+    vars_memos: HashMap<u32, Val>,
 }
 
 /// One bit per stable identity and at most one FIFO entry per nonempty word.
@@ -203,8 +204,25 @@ impl Pending {
 }
 
 impl RefCounts {
-    pub(crate) fn register_vars_view(&mut self, owner: u32) {
+    pub(crate) fn register_vars_view(&mut self, owner: u32, view: Val) {
+        if let Some(old) = self.vars_memos.insert(owner, view) { self.remove(old); }
+        self.add(view);
         if !self.proxy_owners.insert(owner) { self.ambiguous_proxy_owners.insert(owner); }
+    }
+
+    pub(crate) fn vars_memo(&self, owner: u32) -> Option<Val> {
+        self.vars_memos.get(&owner).copied()
+    }
+
+    pub(crate) fn clear_vars_memo(&mut self, owner: u32) {
+        if let Some(view) = self.vars_memos.remove(&owner) { self.remove(view); }
+    }
+
+    pub(crate) fn clear_vars_memos(&mut self, owners: impl Iterator<Item = u32>) {
+        for owner in owners {
+            if self.vars_memos.is_empty() { break; }
+            self.clear_vars_memo(owner);
+        }
     }
 
     pub(crate) fn forwarding_parent(&mut self, src: Val, caller: usize) {
@@ -798,7 +816,15 @@ impl Walk<'_, '_> {
             if v.tag == 0x29 {
                 let kind = heap.kind_of(v.data);
                 if kind == 0 { continue; }
-                heap.own_fields(v.data, &mut fields);
+                if is_tile(v.data) && let Some(tiles) = &vm.world.tiles {
+                    tiles.stored_fields(v.data, &mut fields);
+                } else {
+                    heap.own_fields(v.data, &mut fields);
+                }
+                if let Some(view) = vm.world.ref_counts.borrow().vars_memo(v.data) {
+                    count(view);
+                    self.reach(view);
+                }
                 for &(id, value) in &fields {
                     // A turf's `loc` is its area, which keeps one fixed count.
                     if id == loc_id && kind == 0x0A {
@@ -948,7 +974,7 @@ impl<'a> Vm<'a> {
         let counts = self.world.ref_counts.borrow();
         if !counts.proxy_owners.contains(&id) { return false; }
         if counts.ambiguous_proxy_owners.contains(&id) { return true; }
-        let Some(view) = self.heap().own(id, self.vars_id).filter(|v| v.tag == 0x28) else { return true };
+        let Some(view) = counts.vars_memo(id) else { return true };
         self.vars_proxies.borrow().get(&view.data) != Some(&VarProxy::Obj(id))
             || counts.list(view.data) != 1 || counts.is_pinned(view.data) || roots.contains(&key(view))
     }
@@ -959,7 +985,7 @@ impl<'a> Vm<'a> {
     fn vars_owner_refcount(&self, f: &Frame, stack: &[Val], aug: Val, id: u32) -> u32 {
         let counts = self.world.ref_counts.borrow();
         if counts.large.is_none() || !counts.proxy_owners.contains(&id) { return 0; }
-        let memo = self.heap().own(id, self.vars_id);
+        let memo = counts.vars_memo(id);
         let view_count = |view: Val| {
             let (direct, outer, _) = self.scan_query_roots(f, stack, aug, view, None, true, &[], true);
             counts.list(view.data).saturating_sub(u32::from(memo == Some(view))) + direct + outer
@@ -1270,6 +1296,7 @@ impl<'a> Vm<'a> {
             let kind = self.class_tags_rc.get(class as usize);
             if is_tile(id) {
                 if self.world.tiles.as_ref().is_some_and(|tiles| tiles.has_own(id))
+                    || self.world.ref_counts.borrow().vars_memo(id).is_some()
                     || !self.contents.borrow().get(id).is_empty() { walk.work.push(Val::object(id)); }
             } else if matches!(kind, Some(0x0a | 0x0b)) || (kind == Some(&0x08) && self.mob_has_key(id)) || self.has_gc_tag(id) {
                 walk.reach(Val::object(id));

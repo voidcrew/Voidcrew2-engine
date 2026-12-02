@@ -1,5 +1,5 @@
 //! The worker builds a row-major rectangle with local class, area and look palettes.
-use super::level_cols::{ColKind, ColumnId, col_set};
+use super::vars::{ColKind, ColumnId, col_set};
 pub(crate) use crate::engine::tiles::{Cell, Proto};
 use crate::engine::tiles::{TileMap, is_tile, tile_id, tile_xyz};
 use crate::runtime::{MapMutation, Val, Vm, class_default_value};

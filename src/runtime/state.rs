@@ -156,6 +156,7 @@ pub(crate) fn timer_backlogged(now: Instant, due: Instant) -> bool {
 }
 
 pub(crate) struct WorldState {
+    pub(crate) bindings: Rc<crate::engine::vars::Bindings>,
     pub(crate) tiles: Option<Rc<TileMap>>,
     pub(crate) region_profile: Option<Box<super::region_profile::RegionProfile>>,
     pub(crate) grid: RefCell<MapGrid>,
@@ -930,11 +931,11 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
         (VarProxy::Obj(oid), Some(cid))
     };
     // Every read hands out the same list (`D.vars["vars"] == D.vars`, OpenDream
-    // List/vars_list). The proxy id is kept in the owner's own `vars` slot.
+    // List/vars_list). Object views have a native owner memo, including its GC edge.
     let memo = match proxy {
         VarProxy::Global => return make_global_vars(f),
         VarProxy::World => f.world.dynamic_fields.borrow().get(&f.vars_id).copied(),
-        VarProxy::Obj(oid) => f.heap().own(oid, f.vars_id),
+        VarProxy::Obj(oid) => f.world.ref_counts.borrow().vars_memo(oid),
     };
     if let Some(memo) = memo.filter(|v| v.tag == 0x28)
         && f.vars_proxies.borrow().get(&memo.data) == Some(&proxy)
@@ -978,9 +979,6 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
     }
     let id = f.push_list(keys);
     f.vars_proxies.borrow_mut().insert(id, proxy);
-    if let VarProxy::Obj(owner) = proxy {
-        f.world.ref_counts.borrow_mut().register_vars_view(owner);
-    }
     let list = Val { tag: 0x28, data: id };
     match proxy {
         VarProxy::Global => unreachable!(),
@@ -988,7 +986,7 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
             f.world.dynamic_fields.borrow_mut().insert(f.vars_id, list);
         }
         VarProxy::Obj(oid) => {
-            f.heap().set(oid, f.vars_id, list);
+            f.world.ref_counts.borrow_mut().register_vars_view(oid, list);
         }
     }
     list
@@ -1013,6 +1011,9 @@ pub(crate) fn vars_known(f: &Frame, cid: usize, id: u32) -> bool {
         if list.contains(&id) {
             return true;
         }
+    }
+    if f.world.bindings.find(cid as u32, id).is_some() {
+        return true;
     }
     // An area inherits the atom's spatial vars, but dd.exe does not list them in
     // an area's `.vars`. They are still readable (loc null; x/y/z from its turfs),
@@ -1838,7 +1839,10 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 if is_dir {
                     f.world.dir_set.note_write(object, class, kind, old, val);
                 }
-                if is_atom && f.world.journal_enabled.get() && old != Some(val) && is_visual_field(f, id)
+                if is_atom && old != Some(val)
+                    && (f.world.journal_enabled.get()
+                        || (is_tile(object) && f.world.tiles.as_ref().is_some_and(|tiles| tiles.has_installed_looks())))
+                    && is_visual_field(f, id)
                 {
                     f.world.note_mutation(MapMutation::Visual(o as u32));
                 }

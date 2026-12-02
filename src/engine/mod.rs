@@ -3,13 +3,13 @@
 pub(crate) mod bridge;
 pub(crate) mod jobs;
 pub(crate) mod level;
-pub(crate) mod level_cols;
 pub(crate) mod metrics;
 pub(crate) mod memory;
 pub(crate) mod park;
 pub(crate) mod planet;
 pub(crate) mod probe;
 pub(crate) mod template;
+pub(crate) mod vars;
 
 use bridge::BridgeEntry;
 
@@ -58,6 +58,10 @@ const SYSTEMS: &[System] = &[System {
     name: "level",
     version: 1,
     entries: level::bridge::entries,
+}, System {
+    name: "vars",
+    version: 1,
+    entries: vars::bridge_entries,
 }];
 
 pub(crate) fn system_versions() -> Vec<(&'static str, u32)> {

@@ -333,7 +333,6 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
 // Opt-in only in probe processes, including release builds.
 const TEST_ENTRIES: &[BridgeEntry] = &[
     super::level::bridge::FIXTURE,
-    super::level_cols::TEST_BIND,
     BridgeEntry {
         name: "rd_test_panic",
         system: "core",
