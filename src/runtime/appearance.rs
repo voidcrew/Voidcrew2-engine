@@ -829,6 +829,16 @@ impl<'a> Vm<'a> {
         (self.intern_appearance(f, fields, stripped), raw)
     }
 
+    /// Immutable copy for an installed mineral mask on a different world plane.
+    pub(crate) fn appearance_on_plane(&self, frame: &Frame, app: Val, plane: Val) -> Val {
+        let plane_id = self.appearance_var_ids().plane;
+        let mut fields: Vec<_> = self.appearances.borrow().entries[app.data as usize].entries()
+            .filter(|(id,_)| !matches!(*id, DIR_VALID_FLAG | PRESERVE_DIR_FLAG | VISIBLE_FLAG) && *id != plane_id)
+            .collect();
+        fields.push((plane_id, plane));
+        self.intern_appearance(frame, fields, self.appearance_bits(app))
+    }
+
     /// A fresh `overlays` / `underlays` list for `owner` holding `items` converted.
     fn new_overlay_list(&self, f: &Frame, owner: u32, under: bool, items: Vec<Val>) -> u32 {
         let id = self.lists().create_pinned(Vec::new(), false);

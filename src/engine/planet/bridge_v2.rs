@@ -491,6 +491,7 @@ use crate::engine::tiles::{TileMap, tile_id, tile_xyz};
 struct Installed {
     rect: InstalledRect,
     first: u32,
+    plane: Option<crate::engine::level::stack::Plane>,
     areas: Vec<u32>,
     lighting: Vec<u32>,
     cursor: Cell<usize>,
@@ -505,7 +506,8 @@ impl Installed {
     fn current(&self, tiles: &TileMap, data: &emit::LevelData, id: u32) -> Option<usize> {
         let i = self.offset(id)?;
         let cell = &data.cells[i];
-        (self.first.checked_add(i as u32) == Some(tiles.created_seq(id))
+        let serial = self.first.checked_add(i as u32)?;
+        (serial != u32::MAX && serial == tiles.created_seq(id)
             && tiles.class_of(id) == Some(data.classes[usize::from(cell.class)])
             && tiles.area_of(id) == Some(self.areas[usize::from(cell.area)])).then_some(i)
     }
@@ -820,7 +822,7 @@ pub(crate) fn commit_level(
         let stats = level::install_masked(cx.vm, z, x, y, data, areas, Some(&masks.bytes))?;
         let tiles = cx.vm.world.tiles.as_deref().unwrap();
         selected.installed.replace(Some(Installed {
-            rect, first: tiles.created_seq(tile_id(x,y,z)),
+            rect, first: tiles.created_seq(tile_id(x,y,z)), plane: level::stack::Plane::read(cx.vm,z),
             areas: selected.level.data.area_keys.iter().map(|key| areas.iter().find(|p| p.0 == *key).unwrap().1).collect(),
             lighting: stats.lighting.clone(), cursor: Cell::new(0),
         }));

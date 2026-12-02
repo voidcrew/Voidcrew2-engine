@@ -226,7 +226,7 @@ const REVIEWED: &[&str] = &[
     "/turf/open/misc/wasteland",
 ];
 
-fn global(vm: &Vm, name: &str) -> Option<Val> {
+pub(crate) fn global(vm: &Vm, name: &str) -> Option<Val> {
     vm.string_ids(name).iter().find_map(|id| {
         let entries = &vm.world.global_vars.entries;
         let i = entries.binary_search_by_key(id, |e| e.0).ok()?;
@@ -243,20 +243,6 @@ pub(crate) fn table(vm: &Vm, owner: &str, name: &str, key: Val) -> Option<Val> {
     (list.tag == 0x28)
         .then(|| vm.lists().get(list.data, key))
         .flatten()
-}
-
-pub(crate) fn stacked(vm: &Vm, z: u16) -> bool {
-    let Some(mapping) = global(vm, "SSmapping") else {
-        return false;
-    };
-    let index = Val::num(f32::from(z));
-    let level = |name| {
-        vm.field_by_name(mapping, name)
-            .filter(|v| v.tag == 0x28)
-            .map(|v| vm.lists().index_get(v.data, index))
-    };
-    level("z_level_to_plane_offset").is_some_and(|v| v.truthy())
-        || level("z_level_to_stack").is_some_and(|v| v.tag == 0x28 && vm.lists().len(v.data) > 1)
 }
 
 pub(crate) fn class_field(vm: &Vm, class: u32, name: &str) -> Option<Val> {

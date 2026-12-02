@@ -1,0 +1,216 @@
+//! Voidcrew stacks are consecutive world z levels, in surface-first order.
+use super::*;
+use crate::runtime::WORLD;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Plane {
+    pub offset: u16,
+    pub above: Option<u16>,
+    pub below: Option<u16>,
+}
+
+impl Plane {
+    fn flat() -> Self {
+        Self {
+            offset: 0,
+            above: None,
+            below: None,
+        }
+    }
+    pub fn stacked(self) -> bool {
+        self.above.is_some() || self.below.is_some()
+    }
+
+    pub fn read(vm: &Vm, z: u16) -> Option<Self> {
+        let Some(mapping) = bridge::global(vm, "SSmapping") else {
+            return Some(Self::flat());
+        };
+        let at = |s| {
+            vm.field_by_name(mapping, s)
+                .filter(|v| v.tag == 0x28)
+                .map(|v| vm.lists().index_get(v.data, Val::num(f32::from(z))))
+        };
+        let stack = at("z_level_to_stack");
+        let offset = at("z_level_to_plane_offset");
+        if !stack.is_some_and(|v| v.tag == 0x28) {
+            return (!offset.is_some_and(|v| v.truthy())).then(Self::flat);
+        }
+        let levels = vm.lists().items(stack?.data);
+        Self::from_levels(z, offset?, &levels)
+    }
+
+    fn from_levels(z: u16, offset: Val, levels: &[Val]) -> Option<Self> {
+        let i = levels.iter().position(|v| *v == Val::num(f32::from(z)))?;
+        if offset != Val::num(i as f32)
+            || levels.iter().enumerate().any(|(j, v)| {
+                *v != Val::num(f32::from(z) + i as f32 - j as f32)
+                    || !(1.0..=2048.0).contains(&v.as_f32())
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            offset: u16::try_from(i).ok()?,
+            above: (i > 0).then_some(z + 1),
+            below: (i + 1 < levels.len()).then_some(z - 1),
+        })
+    }
+
+    pub fn shifted(self, vm: &Vm, plane: Val) -> Option<Val> {
+        if plane.tag != 0x2a {
+            return None;
+        }
+        let base = plane.as_f32();
+        let blocked = self.offset != 0
+            && bridge::table(
+                vm,
+                "SSmapping",
+                "plane_offset_blacklist",
+                Val {
+                    tag: 6,
+                    data: vm.alloc_string(base.to_string()),
+                },
+            )
+            .is_some_and(|v| v.truthy());
+        Some(if blocked {
+            plane
+        } else {
+            Val::num(base - 100. * f32::from(self.offset))
+        })
+    }
+
+    // A live registration can observe multiz_turf_new, and an existing shaft
+    // can own transparency state. Preserve the full initializer at these sites.
+    pub fn live_above_or_below(self, vm: &Vm, tiles: &TileMap, id: u32) -> bool {
+        let (x, y, _) = tile_xyz(id);
+        [self.above, self.below].into_iter().flatten().any(|z| {
+            let other = tile_id(x, y, z);
+            tiles.class_of(other).is_some_and(|class| {
+                vm.class_paths[class as usize].starts_with("/turf/open/openspace")
+            }) || vm
+                .field_by_name(Val::object(other), "_listen_lookup")
+                .is_some_and(|v| v.truthy())
+        })
+    }
+}
+
+pub(super) fn resolve_rows(
+    vm: &Vm,
+    tiles: &TileMap,
+    data: &mut LevelData,
+    areas: &[u32],
+    plane: &Plane,
+) -> Result<(), String> {
+    let frame = vm.standalone_frame(WORLD, 0);
+    let plane_field = vm.alloc_string("plane".into());
+    let overlays = vm.special_list_ids()[0];
+    let luminosity = vm.alloc_string("luminosity".into());
+    let mut variants = BTreeMap::new();
+    let mut lists = BTreeMap::<Vec<u32>, Val>::new();
+    let base_looks = data.looks.len();
+    for cell in &mut data.cells {
+        let index = usize::from(cell.look);
+        if index >= base_looks {
+            return Err("invalid stack look".into());
+        }
+        let base = data.looks[index];
+        let class = *data
+            .classes
+            .get(usize::from(cell.class))
+            .ok_or("invalid class")?;
+        let area = *areas.get(usize::from(cell.area)).ok_or("invalid area")?;
+        if base.class != class || base.image != cell.image {
+            return Err("inconsistent stack cell".into());
+        }
+        if tiles.image_version(base.image) < 3 {
+            continue;
+        }
+        let key = (cell.look, area);
+        let (look, image) = if let Some(&pair) = variants.get(&key) {
+            pair
+        } else {
+            let specialized = (|| -> Option<Result<u16, String>> {
+                let shifted = plane.shifted(vm, bridge::class_field(vm, class, "plane")?)?;
+                let mut fields = vec![(plane_field, shifted)];
+                let mut apps = Vec::new();
+                if let Some(list) = tiles.image_value(base.image, overlays) {
+                    let wall = plane.shifted(vm, Val::num(-5.))?;
+                    for app in vm.lists().items(list.data) {
+                        apps.push(vm.appearance_on_plane(&frame, app, wall));
+                    }
+                }
+                let area = Val::object(area);
+                let effects = vm
+                    .field_by_name(area, "lighting_effects")
+                    .filter(|v| v.tag == 0x28);
+                if let Some(effects) = effects {
+                    let effect = vm
+                        .lists()
+                        .index_get(effects.data, Val::num(f32::from(plane.offset) + 1.));
+                    let app = match effect.tag {
+                        crate::runtime::APPEARANCE => effect,
+                        0x29 => vm.read_appearance(&frame, effect),
+                        _ => return None,
+                    };
+                    if vm.appearance_field(app, plane_field) != plane.shifted(vm, Val::num(10.))? {
+                        return None;
+                    }
+                    apps.push(app);
+                    fields.push((luminosity, Val::num(1.)));
+                } else if vm
+                    .field_by_name(area, "area_has_base_lighting")
+                    .is_some_and(|v| v.truthy())
+                {
+                    return None;
+                }
+                if !apps.is_empty() {
+                    let key = apps.iter().map(|v| v.data).collect();
+                    let value = *lists.entry(key).or_insert_with(|| {
+                        tiles
+                            .cached_overlay_list(overlays, |v| vm.lists().items(v.data) == apps)
+                            .unwrap_or_else(|| Val {
+                                tag: 0x28,
+                                data: vm.lists().create(apps, false),
+                            })
+                    });
+                    fields.push((overlays, value));
+                }
+                Some(tiles.specialize_image(base.image, &fields))
+            })()
+            .transpose()?
+            .unwrap_or(0);
+            let look = u16::try_from(data.looks.len()).map_err(|_| "too many stacked looks")?;
+            data.looks.push(LookKey {
+                image: specialized,
+                variant: specialized,
+                ..base
+            });
+            variants.insert(key, (look, specialized));
+            (look, specialized)
+        };
+        cell.image = image;
+        cell.look = look;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stack_topology_checks_depth_and_rejects_noncontiguous_planes() {
+        let levels = [5., 4., 3.].map(Val::num);
+        let middle = Plane::from_levels(4, Val::num(1.), &levels).unwrap();
+        assert_eq!((middle.above, middle.below), (Some(5), Some(3)));
+        assert_eq!(
+            Plane::from_levels(5, Val::num(0.), &levels).unwrap().above,
+            None
+        );
+        assert_eq!(
+            Plane::from_levels(3, Val::num(2.), &levels).unwrap().below,
+            None
+        );
+        assert!(Plane::from_levels(3, Val::num(1.), &levels).is_none());
+        assert!(Plane::from_levels(5, Val::num(0.), &[5., 3.].map(Val::num)).is_none());
+    }
+}

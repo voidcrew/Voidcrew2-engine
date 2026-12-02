@@ -734,6 +734,10 @@ impl TileMap {
         self.intern_image(ImageRow { class, values, aliases, version, derived: false })
     }
 
+    pub(crate) fn cached_overlay_list(&self, field: u32, matches: impl Fn(Val) -> bool) -> Option<Val> {
+        self.images.borrow().iter().filter_map(|row| row.value(field)).find(|&v| matches(v))
+    }
+
     pub(crate) fn image_version(&self, image: u16) -> u8 {
         image.checked_sub(1).and_then(|i| self.images.borrow().get(i as usize).map(|r| r.version)).unwrap_or(0)
     }

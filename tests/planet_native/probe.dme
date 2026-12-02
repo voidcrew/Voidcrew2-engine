@@ -1,0 +1,4 @@
+#include "../probes_diff/planet_v2/planet_v2.dm"
+#include "../probes_diff/planet_v2/placement.dm"
+#include "../probes_diff/planet_v2/paths.dm"
+#include "probe.dm"

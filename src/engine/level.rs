@@ -1,5 +1,5 @@
 //! The worker builds a row-major rectangle with local class, area and look palettes.
-use super::vars::{ColKind, ColumnId, col_get, col_set};
+use super::vars::{ColKind, ColumnId, col_set};
 pub(crate) use crate::engine::tiles::{Cell, Proto};
 use crate::engine::tiles::{TileMap, is_tile, tile_id, tile_xyz};
 use crate::runtime::{MapMutation, Val, Vm, class_default_value};
@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 #[path = "level_bridge.rs"]
 pub(crate) mod bridge;
+#[path = "level_stack.rs"]
+pub(crate) mod stack;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct LookKey {
@@ -120,11 +122,12 @@ impl Rect {
             for &field in &fields {
                 let Some(list) = vm.heap().get(outside, field).filter(|v| v.tag == 0x28) else { continue };
                 let target = Val::object(inside);
+                if !lists.contains(list.data, target) { continue; }
                 let items = lists.items(list.data);
                 for (i, _) in items.iter().enumerate().rev().filter(|(_, v)| **v == target) {
                     lists.cut(list.data,i..i+1);
                 }
-                if items.contains(&target) && lists.len(list.data) == 0 {
+                if lists.len(list.data) == 0 {
                     vm.heap().set(outside, field, Val::null());
                 }
             }
@@ -294,7 +297,11 @@ pub(crate) fn install_masked(vm: &Vm, z: u16, x: u16, y: u16, mut data: LevelDat
     }
     let mut eager = Vec::new();
     let mut counts = vec![0; areas.len()];
-    let stacked = bridge::stacked(vm, z);
+    let stack = stack::Plane::read(vm, z);
+    let stacked = stack.as_ref().is_none_or(|p| p.stacked());
+    if let Some(plane) = &stack && plane.offset > 0 {
+        stack::resolve_rows(vm, tiles, &mut data, &areas, plane)?;
+    }
     let lit: Vec<_> = areas
         .iter()
         .map(|&a| {
@@ -332,7 +339,10 @@ pub(crate) fn install_masked(vm: &Vm, z: u16, x: u16, y: u16, mut data: LevelDat
             .get_mut(usize::from(cell.area))
             .ok_or("invalid area index")? += 1;
         if cell.image != 0
-            && (stacked || (lit[usize::from(cell.area)] && tiles.image_version(cell.image) < 3) || !eligible[usize::from(cell.look)])
+            && (stack.is_none() || ((stacked || lit[usize::from(cell.area)]) && tiles.image_version(cell.image) < 3)
+                || !eligible[usize::from(cell.look)]
+                || stack.as_ref().is_some_and(|p| p.live_above_or_below(vm, tiles, tile_id(
+                    x + (i % usize::from(rect.w)) as u16, y + (i / usize::from(rect.w)) as u16, z))))
         {
             let key = LookKey {
                 class: *class,
