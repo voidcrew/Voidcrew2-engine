@@ -262,26 +262,16 @@ impl ImageCache {
         }
     }
 
-    /// Build an image's `0x0026` from a recorded look. The live fields stand in
-    /// for the snapshot only while the body is built; animate() writes later
-    /// looks immediately, so reading the live object would publish the wrong
-    /// look at `0x0033`/`0x0035`.
+    /// Encode the recorded look even when a later animate() call has changed the image.
     fn snapshot_appearance_body(
         vm: &Vm<'_>,
         resources: &[ResourceFile],
         object: u32,
         fields: &Rc<Fields>,
     ) -> Option<Vec<u8>> {
-        let saved = {
-            let mut objects = vm.objects.borrow_mut();
-            let slot = objects.get_mut(object as usize)?;
-            std::mem::replace(&mut slot.fields, (**fields).clone())
-        };
-        let body = image_appearance_body(vm, resources, object, 0);
-        if let Some(slot) = vm.objects.borrow_mut().get_mut(object as usize) {
-            slot.fields = saved;
-        }
-        body
+        if object >= vm.heap().arena_len() { return None; }
+        let snapshot = super::wire::RecordedAppearance { vm, object, fields, filters: &[] };
+        image_appearance_body(&snapshot, resources, object, 0)
     }
 
     fn wire_record(
@@ -379,7 +369,7 @@ impl ImageCache {
         if value.tag != 0x29 {
             return None;
         }
-        let class = vm.objects.borrow().get(value.data as usize).map(|slot| slot.class_id)?;
+        let class = vm.heap().class_of(value.data)?;
         let path = vm.class_paths.get(class as usize)?;
         match crate::runtime::class_type_tag(path) {
             0x0A => super::server::vm_turf_cell(vm, world, value.data).map(|cell| (1, cell as u32)),
@@ -403,7 +393,7 @@ impl ImageCache {
         let Some(list) = vm.field_by_name(Val::object(object), "vis_contents").filter(|v| v.tag == 0x28) else {
             return Vec::new();
         };
-        let items = vm.dmlists.borrow().get(list.data as usize).cloned().unwrap_or_default();
+        let items = vm.lists().with_positions(list.data, <[Val]>::to_vec);
         items.into_iter().filter_map(|item| self.wire_value(vm, world, item)).collect()
     }
 
@@ -475,7 +465,7 @@ fn net_ref_kind(kind: u8) -> Option<u8> {
 /// The image objects in a client's `images` list, in list order, each once.
 pub fn client_image_objects(vm: &Vm<'_>, client_id: u32) -> Vec<u32> {
     let Some(list) = vm.client_images_list(client_id) else { return Vec::new() };
-    let items = vm.dmlists.borrow().get(list as usize).cloned().unwrap_or_default();
+    let items = vm.lists().with_positions(list, <[Val]>::to_vec);
     let mut out: Vec<u32> = Vec::with_capacity(items.len());
     for item in items {
         if item.tag == 0x29 && vm.is_image_object(item.data) && !out.contains(&item.data) {

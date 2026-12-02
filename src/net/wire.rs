@@ -715,6 +715,84 @@ impl OverlaySink for LiveOverlays<'_> {
 }
 
 
+/// Field source for one wire appearance. Snapshot encoding must not install historical
+/// references in the live heap or enqueue their owners for reclamation.
+pub(super) trait AppearanceSource<'a> {
+    fn vm(&self) -> &Vm<'a>;
+
+    fn recorded(&self, _id: u32) -> Option<&crate::runtime::Fields> { None }
+
+    fn named_own(&self, id: u32, name: &str, ids: &[u32], skip_null: bool) -> Option<Val> {
+        let accept = |value: Val| !skip_null || value.tag != 0;
+        if let Some(snapshot) = self.recorded(id) {
+            return ids.iter().find_map(|field| snapshot.get(field).copied().filter(|v| accept(*v)));
+        }
+        let vm = self.vm();
+        let heap = vm.heap();
+        let own = ids.iter().find_map(|&field| heap.own(id, field).filter(|v| accept(*v)));
+        // A stale receiver can acquire detached fields, notably `verbs`. Use the
+        // named reader until Heap exposes exact-id reads on an allocated tombstone.
+        own.or_else(|| {
+            (id < heap.arena_len() && !heap.exists(id) && !ids.is_empty())
+                .then(|| vm.field_by_name(Val::object(id), name)).flatten().filter(|v| accept(*v))
+        })
+    }
+
+    fn layers(&self, value: Val) -> (Vec<Val>, Vec<Val>) {
+        let vm = self.vm();
+        if value.tag == 0x29 && let Some(snapshot) = self.recorded(value.data)
+            && let Some(class) = vm.heap().class_of(value.data) {
+            let ids = vm.appearance_var_ids();
+            let list = |field| snapshot.get(&field).copied()
+                .or_else(|| class_default_value(&vm.class_defaults, &vm.class_tags_rc,
+                    class, field))
+                .filter(|v| v.tag == 0x28)
+                .map(|v| vm.lists().items(v.data)).unwrap_or_default();
+            (list(ids.overlays), list(ids.underlays))
+        } else {
+            vm.layered_appearances(value)
+        }
+    }
+
+    fn filter_tag(&self, value: Val) -> u8 {
+        let vm = self.vm();
+        match self.recorded(value.data) {
+            Some(snapshot) => snapshot.get(&vm.alloc_string("__filter_tag".to_owned()))
+                .map_or(0, |tag| tag.as_f32() as u8),
+            None => vm.filter_tag(value),
+        }
+    }
+}
+
+impl<'a> AppearanceSource<'a> for Vm<'a> {
+    fn vm(&self) -> &Vm<'a> { self }
+}
+
+pub(super) struct RecordedAppearance<'v, 'a> {
+    pub vm: &'v Vm<'a>,
+    pub object: u32,
+    pub fields: &'v crate::runtime::Fields,
+    pub filters: &'v [(u32, crate::runtime::Fields)],
+}
+
+impl<'a> AppearanceSource<'a> for RecordedAppearance<'_, 'a> {
+    fn vm(&self) -> &Vm<'a> { self.vm }
+
+    fn recorded(&self, id: u32) -> Option<&crate::runtime::Fields> {
+        self.filters.iter().rev().find(|(filter, _)| *filter == id)
+            .map(|(_, fields)| fields)
+            .or_else(|| (id == self.object).then_some(self.fields))
+    }
+}
+
+impl crate::runtime::Lists<'_> {
+    /// Inspect the physical positions used by the wire encoding, including for an alist.
+    /// This read never materializes tree keys or records a DM list-profile event.
+    pub(crate) fn with_positions<R>(&self, id: u32, read: impl FnOnce(&[Val]) -> R) -> R {
+        read(self.items.borrow().get(id as usize).map(Vec::as_slice).unwrap_or_default())
+    }
+}
+
 fn field_id(vm: &Vm<'_>, name: &str) -> Option<u32> {
     vm.strings.iter().position(|s| s == name).map(|i| i as u32)
 }
@@ -756,30 +834,24 @@ fn non_null(value: Val) -> Option<Val> {
 /// A value set on the instance itself, without falling back to inherited class
 /// defaults. dd.exe's appearance snapshot omits several compiled defaults
 /// (notably TG plane masters' `blend_mode` and `color` matrices).
-fn own_field(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
+fn own_field<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Option<Val> {
+    let vm = source.vm();
     let ids = field_ids(vm, name);
-    let objects = vm.objects.borrow();
-    let slot = objects.get(id as usize)?;
-    ids.iter().find_map(|&field| slot.fields.get(&field).copied()).and_then(non_null)
+    source.named_own(id, name, &ids, false).and_then(non_null)
 }
 
-fn own_number(vm: &Vm<'_>, id: u32, name: &str) -> Option<f32> {
-    own_field(vm, id, name)
+fn own_number<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Option<f32> {
+    own_field(source, id, name)
         .filter(|v| v.tag == 0x2a)
         .map(|v| v.as_f32())
         .filter(|v| v.is_finite())
 }
 
-fn field_any_ex(vm: &Vm<'_>, id: u32, name: &str, honor_null_own: bool) -> Option<Val> {
+fn field_any_ex<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, honor_null_own: bool) -> Option<Val> {
+    let vm = source.vm();
     let ids = field_ids(vm, name);
-    let class_id = {
-        let objects = vm.objects.borrow();
-        objects.get(id as usize)?.class_id
-    };
-    if let Some(value) = ids.iter()
-        .find_map(|&field| vm.objects.borrow().get(id as usize)
-            .and_then(|slot| slot.fields.get(&field).copied())
-            .filter(|value| honor_null_own || non_null(*value).is_some())) {
+    let class_id = object_class_id(vm, id)?;
+    if let Some(value) = source.named_own(id, name, &ids, !honor_null_own) {
         return Some(value);
     }
     let mut class_id = class_id;
@@ -812,15 +884,15 @@ fn field_any_ex(vm: &Vm<'_>, id: u32, name: &str, honor_null_own: bool) -> Optio
 
 /// Own field or inherited class default. A null own field is ignored so a
 /// failed runtime proc cannot hide a DMB default from the wire snapshot.
-fn field_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
-    field_any_ex(vm, id, name, false)
+fn field_any<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Option<Val> {
+    field_any_ex(source, id, name, false)
 }
 
 /// Like `field_any`, but explicit nulls stop inheritance. TG clears inherited
 /// appearance fields this way, including HUD positions and colour.
 
-fn field_any_live(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
-    field_any_ex(vm, id, name, true)
+fn field_any_live<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Option<Val> {
+    field_any_ex(source, id, name, true)
 }
 
 /// Structural class defaults only. TG's runtime often leaves HUD vars at a
@@ -828,10 +900,7 @@ fn field_any_live(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
 /// when the live object did not actually initialise the var.
 fn dmb_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
     let ids = field_ids(vm, name);
-    let mut class_id = {
-        let objects = vm.objects.borrow();
-        objects.get(id as usize)?.class_id
-    };
+    let mut class_id = object_class_id(vm, id)?;
     for _ in 0..64 {
         if let Some(defaults) = vm.dmb_defaults.get(class_id as usize) {
             if let Some(value) = ids.iter().find_map(|&field| {
@@ -849,9 +918,10 @@ fn dmb_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
 
 /// A live zero can be an unmaterialised var rather than a deliberate wire value.
 /// Prefer an explicit live value, then fall back to a nonzero DMB class default.
-fn hud_number(vm: &Vm<'_>, id: u32, name: &str) -> Option<f32> {
+fn hud_number<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Option<f32> {
+    let vm = source.vm();
     let nonzero = |v: f32| v.is_finite() && v != 0.0;
-    number_any(vm, id, name).filter(|&v| nonzero(v)).or_else(|| {
+    number_any(source, id, name).filter(|&v| nonzero(v)).or_else(|| {
         dmb_any(vm, id, name)
             .filter(|v| v.tag == 0x2A)
             .map(|v| v.as_f32())
@@ -861,17 +931,11 @@ fn hud_number(vm: &Vm<'_>, id: u32, name: &str) -> Option<f32> {
 
 fn field_of(vm: &Vm<'_>, id: u32, field: Option<u32>) -> Option<Val> {
     let field = field?;
-    let objects = vm.objects.borrow();
-    let slot = objects.get(id as usize)?;
-    if let Some(v) = slot.fields.get(&field) {
-        return Some(*v);
-    }
-    class_default_value(
-        &vm.class_defaults,
-        vm.class_tags_rc.as_slice(),
-        slot.class_id,
-        field,
-    )
+    let heap = vm.heap();
+    heap.get(id, field).or_else(|| {
+        (id < heap.arena_len() && !heap.exists(id))
+            .then(|| vm.field_by_name(Val::object(id), &vm.string_of(field))).flatten()
+    })
 }
 
 fn text_of(vm: &Vm<'_>, value: Option<Val>) -> String {
@@ -900,8 +964,8 @@ fn num_of(value: Option<Val>, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
-fn number_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<f32> {
-    field_any(vm, id, name)
+fn number_any<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Option<f32> {
+    field_any(source, id, name)
         .filter(|v| v.tag == 0x2a)
         .map(|v| v.as_f32())
         .filter(|v| v.is_finite())
@@ -911,10 +975,7 @@ fn number_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<f32> {
 /// mob type table, not in class defaults. Resolve the nearest class with an
 /// extended entry so a player mob inherits its base mob's vision.
 fn mob_vision(vm: &Vm<'_>, id: u32) -> Option<MobVision> {
-    let mut class_id = {
-        let objects = vm.objects.borrow();
-        objects.get(id as usize)?.class_id
-    };
+    let mut class_id = object_class_id(vm, id)?;
     for _ in 0..64 {
         if let Some(vision) = vm.mob_vision.get(class_id as usize).copied().flatten() {
             return Some(vision);
@@ -956,15 +1017,10 @@ fn eye_values(vm: &Vm<'_>, id: u32, name: &str) -> Vec<f32> {
         }
     };
 
-    let class_id = {
-        let objects = vm.objects.borrow();
-        let Some(slot) = objects.get(id as usize) else { return out };
-        for &field in &ids {
-            push(slot.fields.get(&field).copied());
-        }
-        slot.class_id
-    };
-    let mut class_id = class_id;
+    let Some(mut class_id) = object_class_id(vm, id) else { return out };
+    for &field in &ids {
+        push(vm.heap().own(id, field));
+    }
     for _ in 0..64 {
         if let Some(row) = vm.class_defaults.get(class_id as usize) {
             for &field in &ids {
@@ -998,16 +1054,10 @@ fn effective_eye_number(own: Option<f32>, inherited: &[f32], fallback: f32) -> f
 
 fn eye_number(vm: &Vm<'_>, id: u32, name: &str, fallback: f32) -> f32 {
     let ids = field_ids(vm, name);
-    let own = {
-        let objects = vm.objects.borrow();
-        ids.iter().filter_map(|&field| {
-            objects.get(id as usize)
-                .and_then(|slot| slot.fields.get(&field).copied())
-                .filter(|v| v.tag == 0x2a)
-                .map(|v| v.as_f32())
-        })
-        .find(|v| v.is_finite() && *v != 0.0)
-    };
+    let own = ids.iter().filter_map(|&field| vm.heap().own(id, field))
+        .filter(|v| v.tag == 0x2a)
+        .map(|v| v.as_f32())
+        .find(|v| v.is_finite() && *v != 0.0);
     effective_eye_number(own, &eye_values(vm, id, name), fallback)
 }
 
@@ -1027,11 +1077,7 @@ fn eye_flags(vm: &Vm<'_>, id: u32) -> u32 {
         .into_iter()
         .fold(0u32, |flags, value| flags | value as u32);
     let reserved = reserved_flags(vm);
-    let mut class_id = {
-        let objects = vm.objects.borrow();
-        let Some(slot) = objects.get(id as usize) else { return flags | reserved };
-        slot.class_id
-    };
+    let Some(mut class_id) = object_class_id(vm, id) else { return flags | reserved };
     // In large-ID DMBs the class word's lowest seven bits carry animation bits
     // that DD does not put in the `0x0007` appearance word. Bit 0x80 is a real
     // compiled appearance bit and must survive. Small-ID worlds expose the full
@@ -1057,12 +1103,7 @@ pub fn eye_state_for_vm(vm: &Vm<'_>, id: u32, view_mode: u8) -> Option<EyeState>
     if id == 0 || id == u32::MAX {
         return None;
     }
-    let objects = vm.objects.borrow();
-    let slot = objects.get(id as usize)?;
-    if slot.class_id == crate::runtime::DELETED_CLASS {
-        return None;
-    }
-    drop(objects);
+    vm.heap().class_of(id)?;
     let vision = live_vision(vm, id);
     Some(EyeState {
         eye_flags: eye_flags(vm, id),
@@ -1097,27 +1138,29 @@ pub fn live_vision(vm: &Vm<'_>, mob: u32) -> LiveVision {
     }
 }
 
-fn text_any(vm: &Vm<'_>, id: u32, name: &str) -> String {
-    text_of(vm, field_any(vm, id, name))
+fn text_any<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> String {
+    let vm = source.vm();
+    text_of(vm, field_any(source, id, name))
 }
 
-fn text_any_live(vm: &Vm<'_>, id: u32, name: &str) -> String {
-    text_of(vm, field_any_live(vm, id, name))
+fn text_any_live<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> String {
+    let vm = source.vm();
+    text_of(vm, field_any_live(source, id, name))
 }
 
 /// The plain colour word an atom's `color` and `alpha` give: RGB from a colour
 /// string (any form `rgb()` and the colour names accept), alpha from `alpha`
 /// when it is set, else from the string's alpha, else opaque.
-fn color_any(vm: &Vm<'_>, id: u32) -> [u8; 4] {
+fn color_any<'a>(source: &impl AppearanceSource<'a>, id: u32) -> [u8; 4] {
     let mut rgba = [255u8; 4];
-    let text = text_any_live(vm, id, "color");
+    let text = text_any_live(source, id, "color");
     if let Some((rgb, alpha)) = crate::runtime::colors::parse(&text) {
         rgba[..3].copy_from_slice(&rgb.to_be_bytes()[1..]);
         if let Some(alpha) = alpha {
             rgba[3] = alpha;
         }
     }
-    if let Some(alpha) = number_any(vm, id, "alpha") {
+    if let Some(alpha) = number_any(source, id, "alpha") {
         rgba[3] = alpha.clamp(0.0, 255.0) as u8;
     }
     rgba
@@ -1128,34 +1171,22 @@ fn color_value_from(vm: &Vm<'_>, value: Val, rgba: [u8; 4]) -> Option<ColorValue
     if value.tag != 0x28 {
         return None;
     }
-    let lists = vm.dmlists.borrow();
-    let items = lists.get(value.data as usize)?;
-    let entries: Vec<MatrixEntry> = items.iter().map(|item| match item.tag {
-        0x2a => MatrixEntry::Num(item.as_f32()),
-        0x06 | 0x0d => MatrixEntry::Color(crate::runtime::colors::parse(&vm.string_of(item.data))
-            .map(|(rgb, alpha)| {
-                let b = rgb.to_be_bytes();
-                ([b[1], b[2], b[3]], alpha)
-            })),
-        0x28 => MatrixEntry::Row(lists.get(item.data as usize).map(|row| row.iter()
-            .map(|v| if v.tag == 0x2a { v.as_f32() } else { 0.0 }).collect()).unwrap_or_default()),
-        _ => MatrixEntry::Other,
-    }).collect();
-    color_matrix(&entries, rgba)
+    color_matrix(&filter_matrix_entries(vm, value), rgba)
 }
 
-fn color_value_own(vm: &Vm<'_>, id: u32, rgba: [u8; 4]) -> Option<ColorValue> {
-    let value = own_field(vm, id, "color")?;
+fn color_value_own<'a>(source: &impl AppearanceSource<'a>, id: u32, rgba: [u8; 4]) -> Option<ColorValue> {
+    let vm = source.vm();
+    let value = own_field(source, id, "color")?;
     color_value_from(vm, value, rgba)
 }
 
 /// The atom's `transform`: the six components (a..f) of its `/matrix`, or
 /// `None` for the identity, which the record does not send.
-fn transform_any(vm: &Vm<'_>, id: u32) -> Option<[f32; 6]> {
-    let matrix = field_any(vm, id, "transform").filter(|v| v.tag == 0x29)?;
+fn transform_any<'a>(source: &impl AppearanceSource<'a>, id: u32) -> Option<[f32; 6]> {
+    let matrix = field_any(source, id, "transform").filter(|v| v.tag == 0x29)?;
     let mut out = IDENTITY_TRANSFORM;
     for (slot, name) in out.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
-        if let Some(value) = number_any(vm, matrix.data, name) {
+        if let Some(value) = number_any(source, matrix.data, name) {
             *slot = value;
         }
     }
@@ -1185,8 +1216,9 @@ fn filter_kind(name: &str) -> Option<u8> {
 
 /// A direct filter colour slot, as little-endian RGBA. `alpha` is a separate
 /// parameter on `bloom`, so it overrides the alpha parsed from the colour.
-fn filter_color_word(vm: &Vm<'_>, id: u32, name: &str, alpha: Option<f32>) -> Option<u32> {
-    let value = field_any(vm, id, name)?;
+fn filter_color_word<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, alpha: Option<f32>) -> Option<u32> {
+    let vm = source.vm();
+    let value = field_any(source, id, name)?;
     let (rgb, parsed_alpha) = crate::runtime::colors::parse(&text_of(vm, Some(value)))?;
     let bytes = rgb.to_be_bytes();
     let alpha = alpha
@@ -1200,19 +1232,18 @@ fn filter_matrix_entries(vm: &Vm<'_>, value: Val) -> Vec<MatrixEntry> {
     if value.tag != 0x28 {
         return Vec::new();
     }
-    let lists = vm.dmlists.borrow();
-    let Some(items) = lists.get(value.data as usize) else { return Vec::new() };
-    items.iter().map(|item| match item.tag {
+    let lists = vm.lists();
+    lists.with_positions(value.data, |items| items.iter().map(|item| match item.tag {
         0x2a => MatrixEntry::Num(item.as_f32()),
         0x06 | 0x0d => MatrixEntry::Color(crate::runtime::colors::parse(&vm.string_of(item.data))
             .map(|(rgb, alpha)| {
                 let b = rgb.to_be_bytes();
                 ([b[1], b[2], b[3]], alpha)
             })),
-        0x28 => MatrixEntry::Row(lists.get(item.data as usize).map(|row| row.iter()
-            .map(|v| if v.tag == 0x2a { v.as_f32() } else { 0.0 }).collect()).unwrap_or_default()),
+        0x28 => MatrixEntry::Row(lists.with_positions(item.data, |row| row.iter()
+            .map(|v| if v.tag == 0x2a { v.as_f32() } else { 0.0 }).collect())),
         _ => MatrixEntry::Other,
-    }).collect()
+    }).collect())
 }
 
 fn plain_color_matrix(c: [u8; 4]) -> [f32; 20] {
@@ -1226,8 +1257,9 @@ fn plain_color_matrix(c: [u8; 4]) -> [f32; 20] {
 /// The 20-float matrix carried by a filter's `color` slot. A plain colour is
 /// expanded to its diagonal matrix; unlike an atom's `color`, a filter matrix
 /// is always sent even when it is the identity.
-fn filter_color_matrix(vm: &Vm<'_>, id: u32, fallback: [f32; 20]) -> [f32; 20] {
-    let Some(value) = field_any(vm, id, "color") else { return fallback };
+fn filter_color_matrix<'a>(source: &impl AppearanceSource<'a>, id: u32, fallback: [f32; 20]) -> [f32; 20] {
+    let vm = source.vm();
+    let Some(value) = field_any(source, id, "color") else { return fallback };
     let text = text_of(vm, Some(value));
     if !text.is_empty() {
         if let Some((rgb, alpha)) = crate::runtime::colors::parse(&text) {
@@ -1243,35 +1275,37 @@ fn filter_color_matrix(vm: &Vm<'_>, id: u32, fallback: [f32; 20]) -> [f32; 20] {
     }
 }
 
-fn filter_icon(vm: &Vm<'_>, resources: &[ResourceFile], id: u32, default: u32) -> u32 {
-    match field_any(vm, id, "icon") {
+fn filter_icon<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], id: u32, default: u32) -> u32 {
+    let vm = source.vm();
+    match field_any(source, id, "icon") {
         Some(value) => icon_ordinal(vm, resources, Some(value)),
         None => default,
     }
 }
 
-fn filter_transform(vm: &Vm<'_>, id: u32) -> Option<[f32; 6]> {
-    let matrix = field_any(vm, id, "transform").filter(|v| v.tag == 0x29)?;
+fn filter_transform<'a>(source: &impl AppearanceSource<'a>, id: u32) -> Option<[f32; 6]> {
+    let matrix = field_any(source, id, "transform").filter(|v| v.tag == 0x29)?;
     let mut out = IDENTITY_TRANSFORM;
     for (slot, name) in out.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
-        if let Some(value) = number_any(vm, matrix.data, name) {
+        if let Some(value) = number_any(source, matrix.data, name) {
             *slot = value;
         }
     }
     Some(out)
 }
 
-fn filters_any(vm: &Vm<'_>, resources: &[ResourceFile], id: u32) -> Option<Vec<FilterRecord>> {
+fn filters_any<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], id: u32) -> Option<Vec<FilterRecord>> {
+    let vm = source.vm();
     let items = {
-        let list = field_any(vm, id, "filters").filter(|v| v.tag == 0x28)?;
-        vm.dmlists.borrow().get(list.data as usize)?.to_vec()
+        let list = field_any(source, id, "filters").filter(|v| v.tag == 0x28)?;
+        vm.lists().with_positions(list.data, <[Val]>::to_vec)
     };
-    filter_records(vm, resources, items)
+    filter_records(source, resources, items)
 }
 
-fn filter_records(vm: &Vm<'_>, resources: &[ResourceFile], items: Vec<Val>) -> Option<Vec<FilterRecord>> {
+fn filter_records<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], items: Vec<Val>) -> Option<Vec<FilterRecord>> {
     let records: Vec<FilterRecord> = items.into_iter()
-        .filter_map(|value| filter_record(vm, resources, value))
+        .filter_map(|value| filter_record(source, resources, value))
         .collect();
     (!records.is_empty()).then_some(records)
 }
@@ -1283,17 +1317,18 @@ fn filter_records(vm: &Vm<'_>, resources: &[ResourceFile], items: Vec<Val>) -> O
 /// object somehow lacks. The tag byte is the one the filter got on joining the
 /// list (it keeps it while others are removed or when it is copied); the u32
 /// after it is the filter's `name` string id, 0 without one.
-fn filter_record(vm: &Vm<'_>, resources: &[ResourceFile], value: Val) -> Option<FilterRecord> {
+fn filter_record<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], value: Val) -> Option<FilterRecord> {
+    let vm = source.vm();
     if !vm.is_filter(value) {
         return None;
     }
-    let kind = filter_kind(&text_any(vm, value.data, "type"))?;
+    let kind = filter_kind(&text_any(source, value.data, "type"))?;
     let id = value.data;
-    let tag = match vm.filter_tag(value) { 0 => 1, tag => tag };
-    let name = field_any(vm, id, "name")
+    let tag = match source.filter_tag(value) { 0 => 1, tag => tag };
+    let name = field_any(source, id, "name")
         .filter(|v| matches!(v.tag, 0x06 | 0x0d) && !vm.string_of(v.data).is_empty())
         .map_or(0, |v| v.data);
-    filter_slots(kind, tag, name, &VmFilter { vm, resources, id })
+    filter_slots(kind, tag, name, &VmFilter { source, resources, id })
 }
 
 /// What a filter record reads from one filter object, so the per-type slot
@@ -1309,22 +1344,22 @@ trait FilterParams {
     fn half_icon_width(&self) -> f32;
 }
 
-struct VmFilter<'v, 'a> {
-    vm: &'v Vm<'a>,
+struct VmFilter<'v, S> {
+    source: &'v S,
     resources: &'v [ResourceFile],
     id: u32,
 }
 
-impl FilterParams for VmFilter<'_, '_> {
-    fn num(&self, name: &str) -> Option<f32> { number_any(self.vm, self.id, name) }
+impl<'a, S: AppearanceSource<'a>> FilterParams for VmFilter<'_, S> {
+    fn num(&self, name: &str) -> Option<f32> { number_any(self.source, self.id, name) }
     fn colour(&self, name: &str, alpha: Option<f32>) -> Option<u32> {
-        filter_color_word(self.vm, self.id, name, alpha)
+        filter_color_word(self.source, self.id, name, alpha)
     }
-    fn matrix(&self) -> [f32; 20] { filter_color_matrix(self.vm, self.id, IDENTITY_COLOR_MATRIX) }
-    fn icon(&self, default: u32) -> u32 { filter_icon(self.vm, self.resources, self.id, default) }
-    fn render_source(&self) -> String { text_any(self.vm, self.id, "render_source") }
-    fn transform(&self) -> Option<[f32; 6]> { filter_transform(self.vm, self.id) }
-    fn half_icon_width(&self) -> f32 { f32::from(self.vm.world.tile_w) * 0.5 }
+    fn matrix(&self) -> [f32; 20] { filter_color_matrix(self.source, self.id, IDENTITY_COLOR_MATRIX) }
+    fn icon(&self, default: u32) -> u32 { filter_icon(self.source, self.resources, self.id, default) }
+    fn render_source(&self) -> String { text_any(self.source, self.id, "render_source") }
+    fn transform(&self) -> Option<[f32; 6]> { filter_transform(self.source, self.id) }
+    fn half_icon_width(&self) -> f32 { f32::from(self.source.vm().world.tile_w) * 0.5 }
 }
 
 /// The record for a filter of wire type `kind` with tag byte `tag` and name
@@ -1456,43 +1491,43 @@ pub fn pixel_offsets(vm: &Vm<'_>, id: u32) -> [i16; 4] {
 /// Fill an appearance record's text fields, word and variable tail from the
 /// live atom. A var that is not set anywhere (own field or class default)
 /// keeps the record's template value, which is that var's built-in default.
-fn fill_live_record(vm: &Vm<'_>, resources: &[ResourceFile], id: u32, record: &mut AppearanceRecord) {
-    record.suffix = text_any(vm, id, "suffix");
-    let text = text_any(vm, id, "text");
+fn fill_live_record<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], id: u32, record: &mut AppearanceRecord) {
+    record.suffix = text_any(source, id, "suffix");
+    let text = text_any(source, id, "text");
     if !text.is_empty() {
         record.text = text;
     }
-    record.maptext = text_any(vm, id, "maptext");
+    record.maptext = text_any(source, id, "maptext");
     for (slot, name) in record.maptext_size.iter_mut().zip(["maptext_width", "maptext_height"]) {
-        if let Some(v) = number_any(vm, id, name) {
+        if let Some(v) = number_any(source, id, name) {
             *slot = v.clamp(0.0, 65535.0) as u16;
         }
     }
     for (slot, name) in record.maptext_offset.iter_mut().zip(["maptext_x", "maptext_y"]) {
-        if let Some(v) = number_any(vm, id, name) {
+        if let Some(v) = number_any(source, id, name) {
             *slot = clamp_i16(v);
         }
     }
-    record.word = live_word(vm, id, record.word);
+    record.word = live_word(source, id, record.word);
 
     let v = &mut record.vars;
-    if let Some(n) = number_any(vm, id, "infra_luminosity") {
+    if let Some(n) = number_any(source, id, "infra_luminosity") {
         v.infra_luminosity = clamp_i8(n) as u8;
     }
-    if let Some(n) = number_any(vm, id, "luminosity") {
+    if let Some(n) = number_any(source, id, "luminosity") {
         v.luminosity = clamp_i8(n);
     }
-    if let Some(n) = number_any(vm, id, "invisibility") {
+    if let Some(n) = number_any(source, id, "invisibility") {
         v.invisibility = clamp_i8(n) as u8;
     }
     v.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"]
-        .map(|name| hud_number(vm, id, name).map_or(0, clamp_i16));
-    if let Some(glide) = hud_number(vm, id, "glide_size") {
+        .map(|name| hud_number(source, id, name).map_or(0, clamp_i16));
+    if let Some(glide) = hud_number(source, id, "glide_size") {
         v.glide_size = glide.abs();
     }
-    v.transform = transform_any(vm, id);
-    let rgba = color_any(vm, id);
-    match color_value_own(vm, id, rgba) {
+    v.transform = transform_any(source, id);
+    let rgba = color_any(source, id);
+    match color_value_own(source, id, rgba) {
         Some(ColorValue::Matrix(m)) => {
             v.color = [255, 255, 255, rgba[3]];
             v.color_matrix = Some(m);
@@ -1500,26 +1535,26 @@ fn fill_live_record(vm: &Vm<'_>, resources: &[ResourceFile], id: u32, record: &m
         Some(ColorValue::Plain(c)) => v.color = c,
         None => v.color = rgba,
     }
-    if let Some(n) = number_any(vm, id, "blend_mode") {
+    if let Some(n) = number_any(source, id, "blend_mode") {
         v.blend_mode = n.clamp(0.0, 255.0) as u8;
     }
-    if let Some(n) = hud_number(vm, id, "plane") {
+    if let Some(n) = hud_number(source, id, "plane") {
         v.plane = clamp_i16(n);
     }
-    v.render_source = text_any(vm, id, "render_source");
-    v.render_target = text_any(vm, id, "render_target");
-    if let Some(n) = number_any(vm, id, "vis_flags") {
+    v.render_source = text_any(source, id, "render_source");
+    v.render_target = text_any(source, id, "render_target");
+    if let Some(n) = number_any(source, id, "vis_flags") {
         v.vis_flags = n.clamp(0.0, 65535.0) as u16;
     }
-    if let Some(n) = number_any(vm, id, "appearance_flags") {
+    if let Some(n) = number_any(source, id, "appearance_flags") {
         v.flags2 = (v.flags2 & !1) | ((n.clamp(0.0, 65535.0) as u32 >> 11) & 1);
     }
     for (slot, name) in v.icon_wz.iter_mut().zip(["icon_w", "icon_z"]) {
-        if let Some(n) = number_any(vm, id, name) {
+        if let Some(n) = number_any(source, id, name) {
             *slot = clamp_i16(n);
         }
     }
-    v.filters = filters_any(vm, resources, id);
+    v.filters = filters_any(source, resources, id);
 }
 
 /// `animate_movement` as BYOND packs it into the appearance word
@@ -1542,22 +1577,22 @@ fn animate_movement_bits(value: f32) -> u32 {
 /// Reading class defaults here would add bits DD never sends: a plain `/obj`
 /// has no density bit on the wire even though the VM reports the movable
 /// default. Only vars set on the instance after boot should override `base`.
-fn live_word(vm: &Vm<'_>, id: u32, base: u32) -> u32 {
+fn live_word<'a>(source: &impl AppearanceSource<'a>, id: u32, base: u32) -> u32 {
     let mut word = base;
-    if let Some(opacity) = own_number(vm, id, "opacity") {
+    if let Some(opacity) = own_number(source, id, "opacity") {
         word = (word & !1) | u32::from(opacity != 0.0);
     }
-    if let Some(density) = own_number(vm, id, "density") {
+    if let Some(density) = own_number(source, id, "density") {
         word = (word & !2) | (u32::from(density != 0.0) << 1);
     }
-    if let Some(mouse) = own_number(vm, id, "mouse_opacity") {
+    if let Some(mouse) = own_number(source, id, "mouse_opacity") {
         let encoded = (i32::from(clamp_i8(mouse)) - 1) as u32 & 3;
         word = (word & !0x3000) | (encoded << 12);
     }
-    if let Some(animation) = own_number(vm, id, "animate_movement") {
+    if let Some(animation) = own_number(source, id, "animate_movement") {
         word = (word & !0xc400) | animate_movement_bits(animation);
     }
-    if let Some(flags) = own_number(vm, id, "appearance_flags") {
+    if let Some(flags) = own_number(source, id, "appearance_flags") {
         word = (word & !(0x7ff << 21)) | ((flags.clamp(0.0, 65535.0) as u32 & 0x7ff) << 21);
     }
     word
@@ -1591,14 +1626,10 @@ fn verb_ids(vm: &Vm<'_>, value: Option<Val>) -> Vec<u16> {
     if value.tag != 0x28 {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for item in vm.dmlists.borrow().get(value.data as usize).into_iter().flatten() {
-        if item.tag == 0x26 && let Ok(id) = u16::try_from(item.data) {
-            out.push(id);
-        }
-    }
-    out.reverse();
-    out
+    vm.lists().with_positions(value.data, |items| items.iter().rev()
+        .filter(|item| item.tag == 0x26)
+        .filter_map(|item| u16::try_from(item.data).ok())
+        .collect())
 }
 
 /// Extract the proc ids from an object's live `verbs` field, for dynamic updates.
@@ -1916,10 +1947,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// each appearance change; the `0x0076` version is the atom's inview key and
     /// is supplied by the caller so it stays with the atom for its lifetime.
     fn register_hud(&mut self, object_id: u32, sink: &mut dyn OverlaySink) -> Option<(u32, u8, u32)> {
-        let class_id = {
-            let objects = self.vm.objects.borrow();
-            objects.get(object_id as usize)?.class_id
-        };
+        let class_id = object_class_id(self.vm, object_id)?;
         let tag = self.vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
         let kind = visual_kind(self.vm, class_id, tag);
         let icon = self.icon_ordinal(field_any(self.vm, object_id, "icon"));
@@ -2009,17 +2037,19 @@ fn grid_index(x: usize, y: usize, z: usize, width: usize, height: usize) -> usiz
 }
 
 fn object_class_id(vm: &Vm<'_>, id: u32) -> Option<u32> {
-    vm.objects.borrow().get(id as usize).map(|slot| slot.class_id)
+    let heap = vm.heap();
+    heap.class_of(id).or_else(|| (id < heap.arena_len()).then_some(crate::runtime::DELETED_CLASS))
 }
 
 fn object_created(vm: &Vm<'_>, id: u32) -> Option<u32> {
-    vm.objects.borrow().get(id as usize).map(|slot| slot.created)
+    let heap = vm.heap();
+    (id < heap.arena_len()).then(|| heap.created_seq(id))
 }
 
 fn object_visual_kind(vm: &Vm<'_>, id: u32) -> Option<u8> {
-    let slot = vm.objects.borrow().get(id as usize)?.clone();
-    let tag = vm.class_tags_rc.get(slot.class_id as usize).copied().unwrap_or(0x20);
-    Some(visual_kind(vm, slot.class_id, tag))
+    let class = object_class_id(vm, id)?;
+    let tag = vm.class_tags_rc.get(class as usize).copied().unwrap_or(0x20);
+    Some(visual_kind(vm, class, tag))
 }
 
 /// Public entry point for the network journal, which needs the same atom-kind
@@ -2571,29 +2601,30 @@ pub fn map_appearance_body(
 /// animation carries its pixel offsets in the variable tail. Keeping them here
 /// gives the client distinct `from`/`to` appearances to interpolate, including
 /// for nullspace objects reached through `vis_contents`.
-pub fn animation_appearance_body(
-    vm: &Vm<'_>,
+pub(super) fn animation_appearance_body<'a>(
+    source: &impl AppearanceSource<'a>,
     resources: &[ResourceFile],
     object_id: u32,
     appid: u32,
     sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
-    atom_record_body(vm, resources, object_id, appid, AtomRole::AnimationStep, sink)
+    atom_record_body(source, resources, object_id, appid, AtomRole::AnimationStep, sink)
 }
 
 /// The one `0x0026` record builder for atoms: map atoms, screen objects and the
 /// client's own mob. Overlay and underlay members are built and interned through
 /// `sink` first; the caller sends each member before the record
 /// (`Client::send_appearance`, `ensure_appid`).
-pub fn atom_record_body(
-    vm: &Vm<'_>,
+pub(super) fn atom_record_body<'a>(
+    source: &impl AppearanceSource<'a>,
     resources: &[ResourceFile],
     object_id: u32,
     appid: u32,
     role: AtomRole,
     sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
-    let class_id = vm.objects.borrow().get(object_id as usize)?.class_id;
+    let vm = source.vm();
+    let class_id = object_class_id(vm, object_id)?;
     let class_flags = vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0);
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
     let kind = visual_kind(vm, class_id, tag);
@@ -2602,11 +2633,7 @@ pub fn atom_record_body(
     // made map-loaded floors/walls report the wrong name to the client hover and
     // right-click stack. An explicitly empty name remains a real value.
     let name_ids = field_ids(vm, "name");
-    let own_name = {
-        let objects = vm.objects.borrow();
-        objects.get(object_id as usize)
-            .and_then(|slot| name_ids.iter().find_map(|&field| slot.fields.get(&field).copied()))
-    };
+    let own_name = source.named_own(object_id, "name", &name_ids, false);
     let mut name = match own_name {
         Some(value) => text_of(vm, Some(value)),
         None => vm.class_obj_names.get(class_id as usize).cloned().unwrap_or_default(),
@@ -2617,17 +2644,17 @@ pub fn atom_record_body(
             .unwrap_or("turf")
             .to_string();
     }
-    let icon = icon_ordinal(vm, resources, field_any(vm, object_id, "icon"));
+    let icon = icon_ordinal(vm, resources, field_any(source, object_id, "icon"));
     // A runtime `icon_state = null` is a deliberate clear, not a request to
     // inherit the compiled state. TG does this to hide areas after LateInitialize;
     // using the fallback resolver here republished their compiled icons on the
     // 0x00f1 area-binding refresh.
-    let icon_state = text_any_live(vm, object_id, "icon_state");
+    let icon_state = text_any_live(source, object_id, "icon_state");
     let dir = match role {
         AtomRole::OwnMob { dir, .. } => dir,
-        _ => number_any(vm, object_id, "dir").unwrap_or(2.0) as u8,
+        _ => number_any(source, object_id, "dir").unwrap_or(2.0) as u8,
     };
-    let layer = number_any(vm, object_id, "layer").unwrap_or_else(|| default_layer(kind));
+    let layer = number_any(source, object_id, "layer").unwrap_or_else(|| default_layer(kind));
     let (record_template, short, word) = match role {
         // Every atom kind starts from its class's compiled flags word, unmasked
         // (MakeProtoObjAppearance copies it for turfs, objs and mobs, and the
@@ -2648,7 +2675,7 @@ pub fn atom_record_body(
             // it later through `SetInvisibility()`, so clear it again from the
             // live value.
             let mut word = class_flags | 0x200;
-            if number_any(vm, object_id, "invisibility").is_some_and(|v| v != 0.0) {
+            if number_any(source, object_id, "invisibility").is_some_and(|v| v != 0.0) {
                 word &= !0x4;
             }
             (template(kind, dir), short, word)
@@ -2665,7 +2692,7 @@ pub fn atom_record_body(
     };
     let mut record = AppearanceRecord::template(record_template)?;
     record.id = appid;
-    let raw_name = text_bytes_of(vm, field_any(vm, object_id, "name"));
+    let raw_name = text_bytes_of(vm, field_any(source, object_id, "name"));
     record.name = if raw_name.is_empty() { text_macro_bytes(&name) } else { raw_name };
     record.icon = icon;
     record.icon_state = icon_state;
@@ -2679,23 +2706,23 @@ pub fn atom_record_body(
     // Icon-valued pointers need a pointer appearance id and are left at the
     // template default for now; numeric engine pointers are sent as-is.
     for (index, name) in ["mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer"].iter().enumerate() {
-        if let Some(pointer) = number_any(vm, object_id, name) {
+        if let Some(pointer) = number_any(source, object_id, name) {
             record.pointers[index] = Pointer::Number(pointer.clamp(0.0, 255.0) as u8);
         }
     }
     if role == AtomRole::Screen {
         // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
-        record.screen_loc = text_any_live(vm, object_id, "screen_loc");
+        record.screen_loc = text_any_live(source, object_id, "screen_loc");
     }
-    record.verbs = verb_ids(vm, field_any(vm, object_id, "verbs")).into_iter().map(u32::from).collect();
-    fill_live_record(vm, resources, object_id, &mut record);
+    record.verbs = verb_ids(vm, field_any(source, object_id, "verbs")).into_iter().map(u32::from).collect();
+    fill_live_record(source, resources, object_id, &mut record);
     // `hud_number` deliberately falls back to a nonzero DMB default when a live
     // HUD var reads zero. An animation step's zero is a real endpoint value: DD
     // derives it from the fields written by animate(), so read those fields
     // directly and keep an explicit zero in the body.
     if role == AtomRole::AnimationStep {
         record.vars.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"]
-            .map(|name| number_any(vm, object_id, name).map_or(0, clamp_i16));
+            .map(|name| number_any(source, object_id, name).map_or(0, clamp_i16));
     }
     // A normal map movable's pixel offsets travel in its inview record (the
     // fifth `0x0008`/`0x0007` array, `pixel_offsets`); the engine sends obj and
@@ -2705,7 +2732,7 @@ pub fn atom_record_body(
     if role == AtomRole::Map && matches!(kind, 0x08 | 0x09) {
         record.vars.pixel = [0; 4];
     }
-    let layered = layered_ids(vm, resources, Val::object(object_id), sink);
+    let layered = layered_ids(source, resources, Val::object(object_id), sink);
     record.overlays = sort_layered(&layered.over, false);
     record.underlays = sort_layered(&layered.under, true);
     Some(live_record_body(vm, &record))
@@ -2726,13 +2753,14 @@ fn appearance_number(vm: &Vm<'_>, value: Val, name: &str) -> Option<f32> {
 /// or an appearance value). Each entry's body is built (its own overlays first)
 /// and handed to `intern`, which returns the appid it goes out under. A null
 /// entry is sent as 0xffff, as DD does.
-fn layered_ids(
-    vm: &Vm<'_>,
+fn layered_ids<'a>(
+    source: &impl AppearanceSource<'a>,
     resources: &[ResourceFile],
-    source: Val,
+    value: Val,
     sink: &mut dyn OverlaySink,
 ) -> Layered {
-    let (over, under) = vm.layered_appearances(source);
+    let vm = source.vm();
+    let (over, under) = source.layers(value);
     let layer_id = vm.appearance_var_ids().layer;
     let one = |entry: Val, sink: &mut dyn OverlaySink| -> (u32, f32) {
         if entry.tag != APPEARANCE {
@@ -2748,7 +2776,7 @@ fn layered_ids(
             .filter(|v| v.is_finite())
             .unwrap_or(-1.0);
         let missed = vm.icon_store.missed_ordinals();
-        match appearance_value_body(vm, resources, entry, sink) {
+        match appearance_value_body(source, resources, entry, sink) {
             Some(body) => {
                 let keep = vm.icon_store.missed_ordinals() == missed;
                 (sink.intern(entry.data, body, layer, keep), layer)
@@ -2784,12 +2812,13 @@ fn own_mob_word(base: u32, moved: bool) -> u32 {
 
 /// The `0x0026` body (id 0) of an appearance value: what an overlay or underlay
 /// goes out as. Its own overlays are interned first.
-fn appearance_value_body(
-    vm: &Vm<'_>,
+fn appearance_value_body<'a>(
+    source: &impl AppearanceSource<'a>,
     resources: &[ResourceFile],
     value: Val,
     sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
+    let vm = source.vm();
     let text = |name: &str| text_of(vm, Some(appearance_var(vm, value, name)));
     let num = |name: &str| appearance_number(vm, value, name);
     let name = text("name");
@@ -2818,7 +2847,7 @@ fn appearance_value_body(
     let transform = Some(appearance_var(vm, value, "transform")).filter(|m| m.tag == 0x29).map(|m| {
         let mut out = IDENTITY_TRANSFORM;
         for (slot, cell) in out.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
-            if let Some(n) = number_any(vm, m.data, cell) {
+            if let Some(n) = number_any(source, m.data, cell) {
                 *slot = n;
             }
         }
@@ -2859,8 +2888,8 @@ fn appearance_value_body(
     v.vis_flags = num("vis_flags").map_or(0, |n| n.clamp(0.0, 65535.0) as u16);
     // TILE_MOVER does not fit the word; it is bit 0 of the second flag word.
     v.flags2 = (flags >> 11) & 1;
-    v.filters = filter_records(vm, resources, vm.appearance_filters(value));
-    let layered = layered_ids(vm, resources, value, sink);
+    v.filters = filter_records(source, resources, vm.appearance_filters(value));
+    let layered = layered_ids(source, resources, value, sink);
     record.overlays = sort_layered(&layered.over, false);
     record.underlays = sort_layered(&layered.under, true);
     Some(live_record_body(vm, &record))
@@ -2873,37 +2902,38 @@ pub const IMAGE_OVERRIDE_BIT: u32 = 0x40000;
 /// The `0x0026` body of a `/image`. An image is not an atom: no name fallback
 /// to the type, no density, opacity, verbs or mouse-proc bits, so its word is
 /// the visible bit plus `override`. `text` is only what the image sets.
-pub fn image_appearance_body(
-    vm: &Vm<'_>,
+pub(super) fn image_appearance_body<'a>(
+    source: &impl AppearanceSource<'a>,
     resources: &[ResourceFile],
     object_id: u32,
     appid: u32,
 ) -> Option<Vec<u8>> {
+    let vm = source.vm();
     let mut record = AppearanceRecord::template(world::APP_OBSTACLE)?;
     record.id = appid;
-    record.name = text_bytes_of(vm, field_any(vm, object_id, "name"));
-    record.icon = icon_ordinal(vm, resources, field_any_live(vm, object_id, "icon"));
-    record.icon_state = text_any(vm, object_id, "icon_state");
-    record.dir = number_any(vm, object_id, "dir").unwrap_or(2.0) as u8;
-    record.layer = number_any(vm, object_id, "layer").unwrap_or(-1.0);
+    record.name = text_bytes_of(vm, field_any(source, object_id, "name"));
+    record.icon = icon_ordinal(vm, resources, field_any_live(source, object_id, "icon"));
+    record.icon_state = text_any(source, object_id, "icon_state");
+    record.dir = number_any(source, object_id, "dir").unwrap_or(2.0) as u8;
+    record.layer = number_any(source, object_id, "layer").unwrap_or(-1.0);
     // No derived label: `text` is only what the image sets (filled below).
     record.text = String::new();
-    let overrides = field_any(vm, object_id, "override").is_some_and(|v| v.truthy());
+    let overrides = field_any(source, object_id, "override").is_some_and(|v| v.truthy());
     record.word = 0x04 | if overrides { IMAGE_OVERRIDE_BIT } else { 0 };
-    fill_live_record(vm, resources, object_id, &mut record);
+    fill_live_record(source, resources, object_id, &mut record);
     Some(live_record_body(vm, &record))
 }
 
 /// Build one screen atom's `0x0026` body (id 0) from the live VM, as the HUD
 /// builder does, for appearances that live outside a client's HUD table
 /// (animate() steps).
-pub fn screen_appearance_body(
-    vm: &Vm<'_>,
+pub(super) fn screen_appearance_body<'a>(
+    source: &impl AppearanceSource<'a>,
     resources: &[ResourceFile],
     object_id: u32,
     sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
-    atom_record_body(vm, resources, object_id, 0, AtomRole::Screen, sink)
+    atom_record_body(source, resources, object_id, 0, AtomRole::Screen, sink)
 }
 
 /// Read one client's live `screen` list into generated HUD frames.
@@ -2975,8 +3005,8 @@ pub fn hud_from_vm_with(
 /// The atoms in a client's `screen` list, in list order; `None` when it has no list.
 fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
     let screen = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28)?;
-    let items = vm.dmlists.borrow().get(screen.data as usize).cloned().unwrap_or_default();
-    Some(items.into_iter().filter(|item| item.tag == 0x29).map(|item| item.data).collect())
+    Some(vm.lists().with_positions(screen.data, |items| items.iter()
+        .filter(|item| item.tag == 0x29).map(|item| item.data).collect()))
 }
 
 /// A digest of everything a client's HUD snapshot is built from: the `screen`
@@ -2990,16 +3020,15 @@ fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
 pub fn hud_fingerprint(vm: &Vm<'_>, client_id: u32) -> Option<u64> {
     let screen = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28)?;
     let ids = vm.appearance_var_ids();
-    let digest = Digest { objects: &vm.objects.borrow(), lists: &vm.lists(), transform: ids.transform, filters: ids.lists[3] };
-    let items = digest.lists.items.borrow();
-    let mut h = 0u64;
-    for item in items.get(screen.data as usize).map(Vec::as_slice).unwrap_or_default() {
-        if item.tag == 0x29 {
+    let digest = Digest { vm, lists: vm.lists(), transform: ids.transform, filters: ids.lists[3] };
+    Some(digest.lists.with_positions(screen.data, |items| {
+        let mut h = 0;
+        for item in items.iter().filter(|item| item.tag == 0x29) {
             h = mix(h, u64::from(item.data));
             h = mix(h, digest.object(item.data, 2, true));
         }
-    }
-    Some(h)
+        h
+    }))
 }
 
 /// FxHash's step: rotate, xor, multiply.
@@ -3011,21 +3040,34 @@ fn val_word(v: Val) -> u64 {
     (u64::from(v.tag) << 32) | u64::from(v.data)
 }
 
-struct Digest<'a> {
-    objects: &'a [crate::runtime::ObjSlot],
-    lists: &'a crate::runtime::Lists<'a>,
+struct Digest<'v, 'a> {
+    vm: &'v Vm<'a>,
+    lists: crate::runtime::Lists<'v>,
     transform: u32,
     filters: u32,
 }
 
-impl Digest<'_> {
+impl Digest<'_, '_> {
     /// An object's class, creation number and fields, order-independent (a
     /// field map need not iterate in a fixed order). `atom` marks a screen
     /// atom, whose `filters` and `transform` datums are followed.
     fn object(&self, object: u32, depth: u32, atom: bool) -> u64 {
-        let Some(slot) = self.objects.get(object as usize) else { return 0 };
-        let mut sum = mix(u64::from(slot.class_id), u64::from(slot.created));
-        for (id, v) in slot.fields.entries() {
+        let heap = self.vm.heap();
+        let Some(class) = object_class_id(self.vm, object) else { return 0 };
+        let mut sum = mix(u64::from(class), u64::from(heap.created_seq(object)));
+        let mut fields = Vec::new();
+        if class == crate::runtime::DELETED_CLASS {
+            // The named compatibility reader still sees detached writes on this slot.
+            // Include each field id used by the wire readers, including duplicate names.
+            for (name, ids) in self.vm.wire_field_ids.borrow().iter() {
+                if let Some(value) = self.vm.field_by_name(Val::object(object), name) {
+                    fields.extend(ids.iter().map(|&id| (id, value)));
+                }
+            }
+        } else {
+            heap.own_fields(object, &mut fields);
+        }
+        for (id, v) in fields {
             let mut e = mix(u64::from(id), val_word(v));
             if depth > 0 {
                 match v.tag {
@@ -3042,17 +3084,18 @@ impl Digest<'_> {
     /// A list's items in order; nested lists to `depth`, and datum items when
     /// `datums`.
     fn list(&self, list: u32, depth: u32, datums: bool) -> u64 {
-        let items = self.lists.items.borrow();
-        let mut h = 0u64;
-        for &item in items.get(list as usize).map(Vec::as_slice).unwrap_or_default() {
-            h = mix(h, val_word(item));
-            match item.tag {
-                0x28 if depth > 0 => h = mix(h, self.list(item.data, depth - 1, false)),
-                0x29 if datums => h = mix(h, self.object(item.data, depth, false)),
-                _ => {}
+        self.lists.with_positions(list, |items| {
+            let mut h = 0;
+            for &item in items {
+                h = mix(h, val_word(item));
+                match item.tag {
+                    0x28 if depth > 0 => h = mix(h, self.list(item.data, depth - 1, false)),
+                    0x29 if datums => h = mix(h, self.object(item.data, depth, false)),
+                    _ => {}
+                }
             }
-        }
-        h
+            h
+        })
     }
 }
 

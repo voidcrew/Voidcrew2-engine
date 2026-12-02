@@ -2058,47 +2058,6 @@ fn map_body_snapshot(
     body
 }
 
-/// One animation-step endpoint's `0x0026`, with overlay members interned as for
-/// `map_body_snapshot` but with the movable's pixel offsets kept in the body.
-fn animation_body_snapshot(
-    vm: &Vm<'_>,
-    resources: &[ResourceFile],
-    world: &mut WireWorld,
-    object: u32,
-    recycled: &mut Vec<u32>,
-) -> Option<Vec<u8>> {
-    let mut sink = LiveOverlays::new(world);
-    let body = animation_appearance_body(vm, resources, object, 0, &mut sink);
-    recycled.append(&mut sink.recycled);
-    body
-}
-
-/// One animation-step endpoint's `0x0026` for an `/image`. It uses the same
-/// builder as a `client.images` record, so the from/to appids DD interns for an
-/// image animation name the same look the client was given at `0x0033`.
-fn image_animation_body_snapshot(
-    vm: &Vm<'_>,
-    resources: &[ResourceFile],
-    object: u32,
-) -> Option<Vec<u8>> {
-    image_appearance_body(vm, resources, object, 0)
-}
-
-/// A screen atom's `0x0026` (id 0), with its overlay members interned into
-/// `world` first, as `map_body` does for map atoms.
-fn screen_body(
-    vm: &Vm<'_>,
-    resources: &[ResourceFile],
-    world: &mut WireWorld,
-    object: u32,
-    recycled: &mut Vec<u32>,
-) -> Option<Vec<u8>> {
-    let mut sink = LiveOverlays::new(world);
-    let body = screen_appearance_body(vm, resources, object, &mut sink);
-    recycled.append(&mut sink.recycled);
-    body
-}
-
 /// `RUSTYOND_WIRE_LOG=hud`: every 500 per-client HUD refreshes, the mean time
 /// spent on the screen fingerprint and on rebuilds, and how many were skipped.
 fn hud_timing(fingerprint: Duration, build: Option<Duration>) {
@@ -2141,21 +2100,19 @@ fn hud_detail_trace(vm: &Vm<'_>, connection: u64, client_id: u32, hud: &WireHud)
         eprintln!("[hud_detail] conn={connection} client={client_id} no screen list");
         return;
     };
-    let items = vm.dmlists.borrow().get(screen.data as usize).cloned().unwrap_or_default();
-    let objects = vm.objects.borrow();
+    let items = vm.lists().with_positions(screen.data, <[Val]>::to_vec);
+    let heap = vm.heap();
     let mut parts = Vec::with_capacity(items.len());
     for item in items {
         if item.tag != 0x29 {
             continue;
         }
-        let (state, path) = match objects.get(item.data as usize) {
+        let (state, path) = match heap.class_of(item.data) {
+            None if item.data < heap.arena_len() => ("DELETED", String::new()),
             None => ("MISSING", "?".to_string()),
-            Some(slot) if slot.class_id == crate::runtime::DELETED_CLASS => {
-                ("DELETED", String::new())
-            }
-            Some(slot) => (
+            Some(class) => (
                 "alive",
-                vm.class_paths.get(slot.class_id as usize)
+                vm.class_paths.get(class as usize)
                     .cloned()
                     .unwrap_or_else(|| "?".to_string()),
             ),
@@ -2163,7 +2120,6 @@ fn hud_detail_trace(vm: &Vm<'_>, connection: u64, client_id: u32, hud: &WireHud)
         let short = path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&path);
         parts.push(format!("{}:{state}:{short}", item.data));
     }
-    drop(objects);
     let placements: Vec<u32> = hud.placements.iter().map(|p| p.object_id).collect();
     eprintln!(
         "[hud_detail] conn={connection} client={client_id} screen=[{}] placements={placements:?}",
@@ -3815,10 +3771,8 @@ impl Server {
         }
         let Some(cell) = cell else { return };
         let Some(old_appid) = old_appid else { return };
-        let area_object = vm.objects.borrow().get(object as usize)
-            .and_then(|slot| slot.fields.get(&vm.loc_id_spatial).copied())
-            .filter(|loc| loc.tag == 0x29 && live_object_kind(vm, loc.data) == Some(0x0b))
-            .map(|loc| loc.data);
+        let area_object = vm.heap().loc_of(object)
+            .filter(|&loc| live_object_kind(vm, loc) == Some(0x0b));
         let mut fresh = Vec::new();
         let area = match area_object {
             Some(area) => {
@@ -4227,45 +4181,24 @@ impl Server {
             if !animatable && !update.steps.is_empty() {
                 super::animate::note_unsent("turf, area, client and filter targets");
             }
-            // The step's recorded fields stand in for the live ones while its body is built.
-            // A filter-target step also has to swap the filter objects' fields, because
-            // the filter write changed those objects rather than the owner's own fields.
+            // A filter animation records both the owner's fields and its attached filters.
             let mut build = |fields: Option<&std::rc::Rc<crate::runtime::animate::StepFields>>,
                              filters: Option<&std::rc::Rc<crate::runtime::animate::FilterSnapshot>>|
              -> Option<Vec<u8>> {
-                let fields = fields?;
-                let saved = {
-                    let mut objects = vm.objects.borrow_mut();
-                    let slot = objects.get_mut(object as usize)?;
-                    std::mem::replace(&mut slot.fields, (**fields).clone())
+                let snapshot = super::wire::RecordedAppearance {
+                    vm, object, fields: fields?, filters: filters.map_or(&[][..], |f| f.as_slice()),
                 };
-                let mut saved_filters = Vec::new();
-                if let Some(filters) = filters {
-                    let mut objects = vm.objects.borrow_mut();
-                    for (filter, filter_fields) in filters.iter() {
-                        if let Some(slot) = objects.get_mut(*filter as usize) {
-                            saved_filters.push((*filter, std::mem::replace(&mut slot.fields, filter_fields.clone())));
-                        }
-                    }
+                if object >= vm.heap().arena_len() { return None; }
+                if image && !on_hud {
+                    return image_appearance_body(&snapshot, &config.resources, object, 0);
                 }
+                let mut sink = LiveOverlays::new(world);
                 let body = if on_hud {
-                    screen_body(vm, &config.resources, world, object, &mut fresh)
-                } else if image {
-                    image_animation_body_snapshot(vm, &config.resources, object)
+                    screen_appearance_body(&snapshot, &config.resources, object, &mut sink)
                 } else {
-                    animation_body_snapshot(vm, &config.resources, world, object, &mut fresh)
+                    animation_appearance_body(&snapshot, &config.resources, object, 0, &mut sink)
                 };
-                if let Some(slot) = vm.objects.borrow_mut().get_mut(object as usize) {
-                    slot.fields = saved;
-                }
-                if !saved_filters.is_empty() {
-                    let mut objects = vm.objects.borrow_mut();
-                    for (filter, filter_fields) in saved_filters {
-                        if let Some(slot) = objects.get_mut(filter as usize) {
-                            slot.fields = filter_fields;
-                        }
-                    }
-                }
+                fresh.append(&mut sink.recycled);
                 body
             };
             let steps = if animatable {
