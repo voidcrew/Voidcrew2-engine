@@ -185,6 +185,63 @@ var/global/replaced_blocker_count
 /proc/t8()
 	return "[mutable_blocker_count]|[resumed_blocker_count]|[nested_blocker_count]|[unwound_blocker_count]|[replaced_blocker_count]|[blocker_count() - base_blocker_count]"
 
+var/global/datum/scratch_target
+var/global/scratch_base
+var/global/scratch_nested
+var/global/scratch_caught
+var/global/scratch_parked
+var/global/scratch_awake
+
+/proc/scratch_count()
+	return refcount(scratch_target) - scratch_base
+
+/proc/scratch_child()
+	var/list/temporary = list()
+	temporary += scratch_target
+	temporary.Cut()
+	scratch_nested = scratch_count()
+	throw "release child"
+
+/proc/read_parked_scratch()
+	set waitfor = 0
+	sleep(1)
+	scratch_parked = scratch_count()
+
+/proc/park_scratch()
+	scratch_target = new
+	scratch_base = 0
+	scratch_base = scratch_count()
+	var/list/temporary = list()
+	temporary += scratch_target
+	temporary.Cut()
+	try
+		scratch_child()
+	catch
+		scratch_caught = scratch_count()
+	read_parked_scratch()
+	sleep(3)
+	scratch_awake = scratch_count()
+
+/proc/t9()
+	return "[scratch_nested]|[scratch_caught]|[scratch_parked]|[scratch_awake]"
+
+var/global/list/held_overlay
+var/global/obj/layer_owner
+
+/proc/replace_aliased_overlay()
+	layer_owner = new(locate(1, 1, 1))
+	layer_owner.overlays = list("one")
+	held_overlay = layer_owner.overlays
+	layer_owner.overlays = list("two")
+
+/proc/t10()
+	var/was_list = islist(held_overlay)
+	var/old_len = length(held_overlay)
+	held_overlay.Cut()
+	var/cleared = !length(held_overlay)
+	held_overlay = null
+	return "[was_list]|[old_len]|[cleared]"
+
 /world/New()
 	..()
 	prepare_chain()
@@ -195,7 +252,9 @@ var/global/replaced_blocker_count
 	prepare_holders()
 	make_leaf_views()
 	make_mutable_overlay()
+	park_scratch()
+	replace_aliased_overlay()
 	sleep(5)
 	drop_leaf_views()
 	sleep(2)
-	text2file("T1=[chain_result]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\n", "oracle_gcowners.txt")
+	text2file("T1=[chain_result]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\nT9=[t9()]\nT10=[t10()]\n", "oracle_gcowners.txt")

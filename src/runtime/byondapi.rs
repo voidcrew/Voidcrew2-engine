@@ -812,7 +812,7 @@ impl<'a> Vm<'a> {
                 words: words.to_vec(),
                 pc,
                 stack: saved,
-                f: f.clone(),
+                f: f.parked(),
                 proc: self.exec.cur_proc.get(),
                 action: ResumeAction::None,
                 hook: None,

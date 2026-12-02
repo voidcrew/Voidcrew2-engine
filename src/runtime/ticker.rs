@@ -141,7 +141,7 @@ impl<'a> Vm<'a> {
                 words: words.to_vec(),
                 pc: resume_pc,
                 stack: stack.to_vec(),
-                f: f.clone(),
+                f: f.parked(),
                 proc: self.exec.cur_proc.get(),
                 action: ResumeAction::None,
                 hook: None,

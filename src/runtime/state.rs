@@ -552,7 +552,7 @@ pub(crate) struct Frame {
     pub(crate) src: Val,
     pub(crate) usr: Val,
     pub(crate) dot: Val,
-    /// DD retains the last augmented-assignment operand until replacement or frame exit.
+    /// The running slice retains its last augmented operand until replacement or yield.
     pub(crate) aug_rhs: Val,
     pub(crate) cache: Cell<Val>,
     pub(crate) cache_key: Cell<Val>,
@@ -1129,6 +1129,14 @@ pub(crate) fn delta_dir(dx: i32, dy: i32) -> f32 {
 }
 
 impl Frame {
+    /// Sleep and other waits save the DM frame. The interpreter's augmented
+    /// assignment scratch belongs to the active slice and is released on yield.
+    pub(crate) fn parked(&self) -> Self {
+        let mut saved = self.clone();
+        saved.aug_rhs = Val::null();
+        saved
+    }
+
     pub(crate) fn argument(&self, index: usize) -> Val {
         let value = if let Some(id) = self.args_list.get() {
             self.dmlists.borrow().get(id as usize).and_then(|args| args.get(index)).copied()

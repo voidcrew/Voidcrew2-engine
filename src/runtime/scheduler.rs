@@ -418,7 +418,7 @@ impl<'a> Vm<'a> {
             words: words.to_vec(),
             pc,
             stack: stack.to_vec(),
-            f: f.clone(),
+            f: f.parked(),
             proc: self.exec.cur_proc.get(),
             action,
             hook: None,
@@ -506,6 +506,8 @@ impl<'a> Vm<'a> {
                     .collect();
                 self.exec_slice(&c.words, &mut c.f, 0, &mut c.stack, c.pc, true)
             };
+            // This slice can acquire a new operand after its saved entry frame.
+            super::refcount::counted::candidate(&self.world.ref_counts, c.f.aug_rhs);
             drop(parents);
             self.exec.open_tries.set(saved_tries);
             self.exec.call_stack.borrow_mut().pop();

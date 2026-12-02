@@ -156,6 +156,7 @@ pub(crate) struct RefCounts {
     reported_limits: HashSet<&'static str>,
     deferred_ticks: usize,
     guard_candidates: u64,
+    detached_overlay_views: u64,
     guard_walks: u64,
     tick_passes: u64,
     budget_stops: u64,
@@ -398,6 +399,7 @@ impl RefCounts {
             "proc_exit_threshold": exit_settle_threshold(),
             "tick_collector": self.large.is_some(), "tick_passes": self.tick_passes,
             "guard_candidates": self.guard_candidates, "guard_forward_walks": self.guard_walks,
+            "detached_overlay_views": self.detached_overlay_views,
             "budget_stops": self.budget_stops, "refcount_underflows": UNDERFLOWS.load(std::sync::atomic::Ordering::Relaxed),
             "soft_del_holds": self.soft_dels.len(),
             "vars_view_owners": self.proxy_owners.len(),
@@ -1259,6 +1261,22 @@ impl<'a> Vm<'a> {
             .any(|(list, is_under)| external(list, if is_under { under } else { over }))
     }
 
+    /// Called at quiescence only after ruling out both stored and transient
+    /// holders. A replaced field or retired owner no longer needs its native
+    /// registration. A DM alias keeps the protocol until that alias goes away.
+    fn detach_unheld_overlay(&self, list: u32) -> bool {
+        let Some((owner, under)) = self.overlay_list_owner(list) else { return false };
+        let fields = self.special_list_ids();
+        if self.heap().own(owner, fields[usize::from(under)]) == Some(Val { tag: 0x28, data: list }) {
+            return false;
+        }
+        self.appearances.borrow_mut().detach_view(list);
+        let mut counts = self.world.ref_counts.borrow_mut();
+        counts.pinned.remove(&list);
+        counts.detached_overlay_views += 1;
+        true
+    }
+
     fn retire_private_movable_views(&self, id: u32) {
         self.appearances.borrow_mut().detach_owner_views(id, |list| {
             self.world.ref_counts.borrow_mut().pinned.remove(&list);
@@ -1499,7 +1517,9 @@ impl<'a> Vm<'a> {
             }
             let id = v.data;
             if v.tag == 0x28 {
-                if self.ordinary_list(id) || self.contents.borrow().vis.expired.contains(&id) {
+                if self.ordinary_list(id) || self.contents.borrow().vis.expired.contains(&id)
+                    || self.detach_unheld_overlay(id)
+                {
                     self.guard_release(&mut guard, &roots, v);
                     self.contents.borrow_mut().vis.expired.remove(&id);
                     self.lists().kill(id);

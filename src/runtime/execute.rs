@@ -1695,7 +1695,7 @@ impl<'a> Vm<'a> {
                             words: words.to_vec(),
                             pc,
                             stack: stack.clone(),
-                            f: f.clone(),
+                            f: f.parked(),
                             proc: self.exec.cur_proc.get(),
                             action: ResumeAction::None, hook: None, stat_cycle: None,
                         }],
@@ -5084,7 +5084,7 @@ impl<'a> Vm<'a> {
                                     words: words.to_vec(),
                                     pc,
                                     stack: stack.clone(),
-                                    f: f.clone(),
+                                    f: f.parked(),
                                     proc: self.exec.cur_proc.get(),
                                     action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
@@ -5123,7 +5123,7 @@ impl<'a> Vm<'a> {
                                     words: words.to_vec(),
                                     pc,
                                     stack: stack.clone(),
-                                    f: f.clone(),
+                                    f: f.parked(),
                                     proc: self.exec.cur_proc.get(),
                                     action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
@@ -5171,7 +5171,7 @@ impl<'a> Vm<'a> {
                             self.pending.borrow_mut().push(TaskState {
                                 frames: vec![Cont {
                                     words: words.to_vec(), pc,
-                                    stack: stack.clone(), f: f.clone(),
+                                    stack: stack.clone(), f: f.parked(),
                                     proc: self.exec.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX, winget: None,
@@ -5250,7 +5250,7 @@ impl<'a> Vm<'a> {
                                 self.pending.borrow_mut().push(TaskState {
                                     frames: vec![Cont {
                                         words: words.to_vec(), pc,
-                                        stack: stack.clone(), f: f.clone(),
+                                        stack: stack.clone(), f: f.parked(),
                                         proc: self.exec.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                     }],
                                     wake: u64::MAX, winget: None,

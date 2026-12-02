@@ -316,6 +316,7 @@ struct OverlayView {
     owner: u32,
     under: bool,
     previous: Option<u32>,
+    next: Option<u32>,
 }
 
 #[derive(Default)]
@@ -337,6 +338,28 @@ impl AppearanceStore {
     pub(super) fn owner_views(&self, owner: u32) -> impl Iterator<Item = (u32, bool)> + '_ {
         std::iter::successors(self.latest_view.get(&owner).copied(), |id| self.special[id].previous)
             .map(|id| (id, self.special[&id].under))
+    }
+
+    fn register_view(&mut self, owner: u32, under: bool, id: u32) {
+        let previous = self.latest_view.insert(owner, id);
+        if let Some(older) = previous {
+            self.special.get_mut(&older).expect("previous overlay view").next = Some(id);
+        }
+        self.special.insert(id, OverlayView { owner, under, previous, next: None });
+    }
+
+    pub(super) fn detach_view(&mut self, id: u32) {
+        let view = self.special.remove(&id).expect("registered overlay view");
+        if let Some(older) = view.previous {
+            self.special.get_mut(&older).expect("previous overlay view").next = view.next;
+        }
+        if let Some(newer) = view.next {
+            self.special.get_mut(&newer).expect("next overlay view").previous = view.previous;
+        } else if let Some(older) = view.previous {
+            self.latest_view.insert(view.owner, older);
+        } else {
+            self.latest_view.remove(&view.owner);
+        }
     }
 
     pub(super) fn detach_owner_views(&mut self, owner: u32, mut detach: impl FnMut(u32)) {
@@ -787,11 +810,7 @@ impl<'a> Vm<'a> {
     /// A fresh `overlays` / `underlays` list for `owner` holding `items` converted.
     fn new_overlay_list(&self, f: &Frame, owner: u32, under: bool, items: Vec<Val>) -> u32 {
         let id = self.lists().create_pinned(Vec::new(), false);
-        {
-            let mut store = self.appearances.borrow_mut();
-            let previous = store.latest_view.insert(owner, id);
-            store.special.insert(id, OverlayView { owner, under, previous });
-        }
+        self.appearances.borrow_mut().register_view(owner, under, id);
         if !items.is_empty() {
             self.edit_overlay_items(f, id, (owner, under), OverlayOp::Add, items);
         }
@@ -1315,5 +1334,26 @@ impl<'a> Vm<'a> {
         v.tag == 0x29 && f.heap().class_of(v.data).is_some_and(|class| {
             matches!(f.class_tags.get(class as usize), Some(0x08..=0x0B)) || self.is_image_family(class)
         })
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::AppearanceStore;
+
+    #[test]
+    fn removing_an_overlay_registration_preserves_other_live_views() {
+        let mut store = AppearanceStore::default();
+        store.register_view(7, false, 11);
+        store.register_view(7, true, 15);
+        store.register_view(7, false, 19);
+        store.register_view(9, true, 23);
+        store.detach_view(15);
+        assert_eq!(store.owner_views(7).collect::<Vec<_>>(), [(19, false), (11, false)]);
+        store.detach_view(19);
+        assert_eq!(store.owner_views(7).collect::<Vec<_>>(), [(11, false)]);
+        store.detach_view(11);
+        assert_eq!(store.owner_views(7).count(), 0);
+        assert_eq!(store.owner_views(9).collect::<Vec<_>>(), [(23, true)]);
     }
 }
