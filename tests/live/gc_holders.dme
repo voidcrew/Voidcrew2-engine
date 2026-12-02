@@ -70,10 +70,10 @@
 	prompt_returned = TRUE
 
 /client/Stat()
-	if(!statpanel("Holders"))
-		return
 	var/mob/observer/player = mob
-	if(!istype(player) || !player.started)
+	if(!istype(player) || !player.started || !usr)
+		return
+	if(!statpanel("Holders"))
 		return
 	var/datum/stat_sample/row
 	if(!player.stat_token)
