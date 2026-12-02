@@ -19,7 +19,8 @@ PROBES = ROOT / "tests/probes_diff"
 WORKER = Path(__file__).with_name("measurements.py")
 PS = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
 PY = [sys.executable, "-B"]
-ENGINES = {"bridge": "run_bridge.py", "jobs": "run_jobs.py", "planet_bridge": "run_planet.py"}
+ENGINES = {"bridge": "run_bridge.py", "jobs": "run_jobs.py", "planet_bridge": "run_planet.py",
+           "planet_v2": "run_planet_v2.py"}
 STAGES = ("unit", "engines", "diff", "boots", "micro")
 
 

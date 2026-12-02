@@ -1,0 +1,128 @@
+#define RD(name) call_ext("rustdream", "byond:" + name)
+
+/datum/biome/surface
+/datum/biome/cave
+/turf/ground
+/turf/rock
+/turf/river
+/obj/flower
+/obj/structure/spawner/nest
+/obj/item/stack/ore/iron
+/obj/anomaly
+/mob/grazer
+/mob/hunter
+/mob/boss
+
+var/global/job
+var/global/waited
+
+/proc/climate(key, n)
+    var/list/rows = list()
+    for(var/i in 1 to n)
+        rows += list(list(key, key, key, key, key))
+    return rows
+
+/proc/biome(key)
+    return list("key" = key, "open" = list(/turf/ground = 1), "closed" = list(/turf/rock = 1), \
+        "flora" = list(/obj/flower = 1), "flora_chance" = 15, \
+        "features" = list(/obj/structure/spawner/nest = 1), "feature_chance" = 10, \
+        "mobs" = list(/mob/grazer = 2, "megafauna" = 1), "mob_chance" = 70, \
+        "dangerous" = list(/mob/hunter = 1), "megafauna" = list(/mob/boss = 1))
+
+/proc/recipe()
+    var/list/ore_profile = list("chance" = 80, "choices" = list(/obj/item/stack/ore/iron = 1))
+    var/list/band = list("mob_chance_mult" = 1, "mob_upgrade_prob" = 40, "spawner_budget" = 3, \
+        "anomaly_budget" = 2, "megafauna_allowed" = 1, "anomalies" = list(/obj/anomaly = 1))
+    return list("v" = 2, "name" = "bridge fixture", "mountain_height" = 0.52, "perlin_zoom" = 17, \
+        "heat_shares" = list(1,1,1,1,1,1), "cave_heat_shares" = list(1,1,1,1), "humidity_shares" = list(1,1,1,1,1), \
+        "ca" = list(47,3,4,3), "biomes" = list(biome(/datum/biome/surface), biome(/datum/biome/cave)), \
+        "overworld" = climate(/datum/biome/surface,6), "caves" = climate(/datum/biome/cave,4), \
+        "ore" = list("walls" = list(/turf/rock = list(ore_profile,ore_profile,ore_profile)), \
+            "minerals" = list(/obj/item/stack/ore/iron = list("spread_chance" = 35, "scan_state" = "iron"))), \
+        "tile_classes" = list(/turf/ground = list("gas" = "O2=20"), \
+            /turf/rock = list("dense" = 1, "opaque" = 1, "mineral_floor" = /turf/ground, \
+                "smoothing_flags" = 9, "smoothing_groups" = list(57), "can_smooth_with" = list(57)), \
+            /turf/river = list("gas" = "CO2=10")), \
+        "rivers" = list("turf_type" = /turf/river, "node_count" = 4, "spread_chance" = 20, \
+            "spread_loss" = 11, "detour_chance" = 20, "biomes" = null), \
+        "bands" = list(band,band,band), "dock_strip_rows" = 4)
+
+/proc/await_plan()
+    set waitfor = 0
+    waited = RD("rd_job_wait")(job)
+
+/proc/start_plan()
+    var/list/caps = RD("rd_caps")()
+    if(caps["planet"] < 2)
+        return "planet capability"
+    var/list/s = recipe()
+    var/list/classes = s["tile_classes"]
+    var/list/rock = classes[/turf/rock]
+    rock["typo"] = 1
+    try
+        RD("rd_planet_define")(s)
+        return "unknown nested field accepted"
+    catch(var/exception/e)
+        if(!findtext(e.name, "typo"))
+            return "unexpected definition error [e.name]"
+    rock -= "typo"
+    var/handle = RD("rd_planet_define")(s)
+    var/list/params = list("seed"=41, "width"=63, "height"=38, "band"=2, "deadline"=null, "levels"=1)
+    job = RD("rd_planet_submit")(handle, params)
+    await_plan()
+    return "started"
+
+/proc/finish_plan()
+    if(!waited)
+        return "pending"
+    var/list/info = RD("rd_planet_info")(job)
+    var/list/gases = info["gas_strings"]
+    if(info["width"] != 63 || info["height"] != 38 || info["levels"] != 1 || info["tiles"] != 2394 || info["ruins"] != 0)
+        return "done: dimensions"
+    if(length(gases) != 2 || !("O2=20" in gases) || !("CO2=10" in gases) || info["eager"] != 2394)
+        return "done: palette or eager count"
+    var/dump = RD("rd_planet_dump")(job)
+    if(!findtext(dump, "/obj/item/stack/ore/iron") || !findtext(dump, "/turf/river"))
+        return "done: dump lacks ore or river"
+    var/chunk = text2num(world.GetConfig("env", "PLANET_TEST_CHUNK"))
+    for(var/kind in list("mobs", "links", "eager", "bleed", "objects", "anomalies", "spawners", "ruins", "megafauna"))
+        var/list/empty = RD("rd_planet_take")(job, kind, 0)
+        if(!islist(empty) || length(empty))
+            return "done: zero request [kind]"
+        var/list/entries = list()
+        var/list/seen = list()
+        while(TRUE)
+            var/list/batch = RD("rd_planet_take")(job, kind, chunk)
+            if(!islist(batch) || length(batch) > chunk)
+                return "done: batch size [kind]"
+            if(!length(batch))
+                break
+            for(var/list/row in batch)
+                var/x = row[1]
+                var/y = row[2]
+                var/path = row[4]
+                if(length(row) != 4 || !isnum(x) || !isnum(y) || round(x) != x || round(y) != y || x < 0 || x >= 63 || y < 0 || y >= 38 || row[3] != 1)
+                    return "done: invalid coordinate [kind]"
+                var/key = "[x],[y]"
+                if(key in seen)
+                    return "done: duplicate [kind] at [key]"
+                seen[key] = 1
+                if(kind == "bleed" && !isnull(path) || kind == "eager" && !ispath(path,/turf) || \
+                    kind == "objects" && path != /obj/flower || kind == "mobs" && !(path in list(/mob/grazer,/mob/hunter)) || \
+                    kind == "anomalies" && path != /obj/anomaly || kind == "spawners" && path != /obj/structure/spawner/nest || \
+                    kind == "megafauna" && path != /mob/boss)
+                    return "done: wrong payload [kind] [path]"
+                entries += "[x],[y],[row[3]],[path]"
+        if(length(rd_again(kind)))
+            return "done: repeated exhausted read [kind]"
+        var/expected_empty = kind == "ruins" || kind == "links"
+        if((length(entries) == 0) != expected_empty || ((kind in list("mobs","eager","objects","ruins")) && length(entries) != info[kind]))
+            return "done: wrong count [kind] [length(entries)]"
+        world.log << "V2 [kind] [length(entries)] [md5(jointext(entries,"\n"))]"
+    if(dump != RD("rd_planet_dump")(job))
+        return "done: dump changed after draining"
+    RD("rd_job_free")(job)
+    return "done:ok [info["hash"]] [md5(dump)]"
+
+/proc/rd_again(kind)
+    return RD("rd_planet_take")(job, kind, 10)
