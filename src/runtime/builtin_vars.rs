@@ -146,7 +146,7 @@ impl Vm<'_> {
         if flags & 2 != 0 { return Err(format!("Cannot modify {name}.")); }
         if let Some(p) = &f.world.region_profile { p.var(f, &Var::Global(slot), value, true); }
         let mut globals = f.globals.borrow_mut();
-        super::refcount::track_replace(Some(globals[slot]), Some(value));
+        super::refcount::counted::track_replace(&f.world.ref_counts, Some(globals[slot]), Some(value));
         globals[slot] = value;
         Ok(true)
     }
@@ -178,12 +178,12 @@ impl Vm<'_> {
         if !is_rule_var(name) {
             return Ok(false);
         }
-        let class = (owner.tag == 0x29).then(|| f.objects.borrow().get(owner.data as usize).map(|slot| slot.class_id)).flatten();
+        let class = (owner.tag == 0x29).then(|| f.heap().class_of(owner.data)).flatten();
         let is_client = class.is_some_and(|class| self.class_is_client(class));
         if let Some(error) = readonly_write_error(f, owner, name, is_client) {
             // `verbs += x` changes the list in place and then stores it again.
-            let unchanged = value.tag == 0x28 && owner.tag == 0x29 && f.objects.borrow().get(owner.data as usize)
-                .and_then(|slot| object_field(f, slot, id)) == Some(value);
+            let unchanged = value.tag == 0x28 && owner.tag == 0x29
+                && f.heap().get(owner.data, id) == Some(value);
             if !unchanged {
                 return Err(error);
             }

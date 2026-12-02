@@ -1,4 +1,5 @@
-use super::state::{alloc_creation_seq, object_field, Frame, ObjSlot, Val, Vm};
+use super::state::{Frame, Val, Vm};
+use super::{Lists, refcount::{RefCounts, counted}};
 
 // Indexes into `RegexStore::fields`.
 const NAME: usize = 0;
@@ -11,6 +12,26 @@ const FLAGS: usize = 6;
 use fancy_regex::{Regex, RegexBuilder};
 use std::cell::RefCell;
 use std::collections::HashMap;
+
+impl Lists<'_> {
+    /// The regex group list refreshes its positional captures in place. DM may
+    /// have attached keys to it between matches, and their values survive.
+    fn set_captures(&self, counts: &RefCell<RefCounts>, id: u32, captures: Vec<Val>) {
+        self.dirty(id);
+        let mut slots = self.items.borrow_mut();
+        if let Some(old) = slots.get(id as usize) {
+            for &value in old {
+                counted::track_remove(counts, value);
+            }
+        }
+        for &value in &captures {
+            counted::track_add(counts, value);
+        }
+        if let Some(slot) = slots.get_mut(id as usize) {
+            *slot = captures;
+        }
+    }
+}
 
 pub(crate) struct RegexStore {
     states: RefCell<HashMap<u32, RegexState>>,
@@ -58,9 +79,7 @@ impl RegexStore {
 
     fn set(&self, f: &Frame, subject: Val, field: usize, value: Val) {
         if let Some(id) = self.fields[field] {
-            f.objects.borrow_mut()[subject.data as usize]
-                .fields
-                .insert(id, value);
+            f.heap().set(subject.data, id, value);
         }
     }
 }
@@ -118,18 +137,9 @@ impl Vm<'_> {
                     return Err("missing /regex class".into());
                 }
                 // The same class and `type` setup as every other built-in datum.
-                let mut fields = super::state::Fields::default();
+                let mut fields = Vec::new();
                 let class_id = self.builtin_class("/regex", &mut fields);
-                let mut objects = f.objects.borrow_mut();
-                let id = objects.len() as u32;
-                objects.push(ObjSlot {
-                    class_id,
-                    fields,
-                    created: alloc_creation_seq(&f.world),
-                });
-                objects[id as usize].fields.set_owner(id);
-                super::refcount::candidate(Val::object(id));
-                Val::object(id)
+                Val::object(f.heap().alloc(class_id, &fields))
             }
         };
         self.regex_store.states.borrow_mut().insert(
@@ -190,7 +200,7 @@ impl Vm<'_> {
         };
         let Some(captures) = captures else {
             if let Some((value, _)) = state.cursor.take() {
-                crate::runtime::refcount::candidate(value);
+                counted::candidate(&f.world.ref_counts, value);
             }
             self.regex_store.set(f, subject, NEXT, Val::null());
             return Ok(Val::num(0.0));
@@ -219,23 +229,10 @@ impl Vm<'_> {
                 })
                 .collect();
             let existing = self.regex_store.fields[2]
-                .and_then(|id| {
-                    let objects = f.objects.borrow();
-                    object_field(f, objects.get(subject.data as usize)?, id)
-                })
+                .and_then(|id| f.heap().get(subject.data, id))
                 .unwrap_or(Val::null());
             if existing.tag == 0x28 {
-                f.lists().dirty(existing.data);
-                let old = f.dmlists.borrow().get(existing.data as usize).cloned().unwrap_or_default();
-                for &value in &old {
-                    crate::runtime::refcount::track_remove(value);
-                }
-                for &value in &entries {
-                    crate::runtime::refcount::track_add(value);
-                }
-                if let Some(list) = f.dmlists.borrow_mut().get_mut(existing.data as usize) {
-                    *list = entries;
-                }
+                f.lists().set_captures(&f.world.ref_counts, existing.data, entries);
                 existing
             } else {
                 Val { tag: 0x28, data: f.push_list(entries) }
@@ -245,7 +242,7 @@ impl Vm<'_> {
         };
         let cursor = state.global.then_some((hay, next));
         if let Some((old, _)) = std::mem::replace(&mut state.cursor, cursor) {
-            crate::runtime::refcount::candidate(old);
+            counted::candidate(&f.world.ref_counts, old);
         }
         // A global Find keeps the text it searched in `text`.
         if state.global {

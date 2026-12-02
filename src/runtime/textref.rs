@@ -51,7 +51,7 @@ impl Vm<'_> {
     /// The engine type id of an object instance: turf 0x01, obj 0x02, mob 0x03,
     /// area 0x04, client 0x05, image family 0x0d, anything else a /datum (0x21).
     pub(crate) fn instance_type_id(&self, id: u32) -> u8 {
-        let Some(class) = self.objects.borrow().get(id as usize).map(|o| o.class_id) else { return 0x21 };
+        let Some(class) = self.heap().class_of(id) else { return 0x21 };
         match self.class_tags_rc.get(class as usize) {
             Some(0x0A) => 0x01,
             Some(0x09) => 0x02,
@@ -90,11 +90,7 @@ impl Vm<'_> {
         if let Some(&slot) = lent.by_icon.borrow().get(&icon) {
             return slot;
         }
-        let slot = {
-            let mut objects = self.objects.borrow_mut();
-            objects.push(ObjSlot { class_id: DELETED_CLASS, fields: Default::default(), created: 0 });
-            (objects.len() - 1) as u32
-        };
+        let slot = self.heap().alloc(DELETED_CLASS, &[]);
         lent.by_icon.borrow_mut().insert(icon, slot);
         lent.by_slot.borrow_mut().insert(slot, icon);
         slot
@@ -124,7 +120,7 @@ impl Vm<'_> {
                 if type_id == 0x21 && let Some(&icon) = self.world.lent_ids.by_slot.borrow().get(&id) {
                     return Val { tag: super::icons::PIXELS, data: icon };
                 }
-                let alive = self.objects.borrow().get(id as usize).is_some_and(|o| o.class_id != DELETED_CLASS);
+                let alive = self.heap().exists(id);
                 return if alive && self.ref_type_id(Val::object(id)) == type_id {
                     Val::object(id)
                 } else {

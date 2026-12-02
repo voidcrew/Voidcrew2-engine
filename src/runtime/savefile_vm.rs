@@ -734,8 +734,7 @@ impl Vm<'_> {
             }
             _ => {}
         }
-        let class = f.objects.borrow().get(v.data as usize).map(|o| o.class_id);
-        let Some(class) = class.filter(|&c| c != DELETED_CLASS) else { return Value::Null };
+        let Some(class) = f.heap().class_of(v.data) else { return Value::Null };
         let path = builtin.or_else(|| self.class_paths.get(class as usize).cloned()).unwrap_or_default();
         if path == "/icon" {
             return self.icon_object_value(sf, node, v);
@@ -790,8 +789,7 @@ impl Vm<'_> {
 
     /// Fill an object's directory: its `type`, then its `Write()`.
     fn write_object(&self, f: &Frame, sf: u32, obj: Val, dir: Vec<String>, depth: usize) -> Result<(), String> {
-        let class = f.objects.borrow().get(obj.data as usize).map(|o| o.class_id);
-        let Some(class) = class else { return Ok(()) };
+        let Some(class) = f.heap().class_of(obj.data) else { return Ok(()) };
         let path = self
             .builtin_types
             .borrow()
@@ -851,13 +849,9 @@ impl Vm<'_> {
     /// BYOND's default `datum/Write()`: every saved var that differs from its
     /// initial value, each into the directory of the same name.
     fn default_write(&self, f: &Frame, sf: u32, obj: Val, depth: usize) -> Result<(), String> {
-        let class = match f.objects.borrow().get(obj.data as usize) {
-            Some(o) => o.class_id,
-            None => return Ok(()),
-        };
+        let Some(class) = f.heap().class_of(obj.data) else { return Ok(()) };
         for (id, name) in self.saved_vars(class) {
-            let own = f.objects.borrow().get(obj.data as usize).and_then(|o| o.fields.get(&id).copied());
-            let Some(value) = own else { continue };
+            let Some(value) = f.heap().own(obj.data, id) else { continue };
             let initial = class_default_value(&self.class_defaults, &self.class_tags_rc, class, id).unwrap_or_else(Val::null);
             if self.same_value(value, initial) {
                 continue;
@@ -1076,16 +1070,7 @@ impl Vm<'_> {
     /// argument (dd.exe).
     fn savefile_new_object(&self, f: &Frame, class_id: u32, depth: usize) -> Result<Val, String> {
         let tag = class_type_tag(&self.class_paths[class_id as usize]);
-        let mut fields: HashMap<u32, Val> = HashMap::new();
-        fields.insert(self.type_field, Val { tag, data: class_id });
-        let id = {
-            let mut objs = f.objects.borrow_mut();
-            objs.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
-            let id = (objs.len() - 1) as u32;
-            objs[id as usize].fields.set_owner(id);
-            super::refcount::candidate(Val::object(id));
-            id
-        };
+        let id = f.heap().alloc(class_id, &[(self.type_field, Val { tag, data: class_id })]);
         let obj = Val::object(id);
         if matches!(tag, 0x08 | 0x09 | 0x0B) {
             f.world.note_mutation(MapMutation::Created(id));
@@ -1103,10 +1088,7 @@ impl Vm<'_> {
 
     /// BYOND's default `datum/Read()`: each saved var that has a directory.
     fn default_read(&self, f: &Frame, sf: u32, obj: Val, depth: usize) -> Result<(), String> {
-        let class = match f.objects.borrow().get(obj.data as usize) {
-            Some(o) => o.class_id,
-            None => return Ok(()),
-        };
+        let Some(class) = f.heap().class_of(obj.data) else { return Ok(()) };
         let Some(cursor) = self.cursor(sf) else { return Ok(()) };
         let Some(file) = self.handle_file(sf) else { return Ok(()) };
         for (_, name) in self.saved_vars(class) {
@@ -1168,9 +1150,8 @@ impl Vm<'_> {
                 file.borrow_mut().tree.ensure(&cursor.cd);
                 let existing = self.savefiles.borrow().handles.get(&sf).and_then(|h| h.dir_list);
                 let id = existing.unwrap_or_else(|| {
-                    let id = f.push_list(Vec::new());
-                    // `F.dir` is held by the savefile handle, not by a DM slot.
-                    super::refcount::pin_list(id);
+                    // The savefile handle holds its directory view.
+                    let id = f.lists().create_pinned(Vec::new(), false);
                     let mut store = self.savefiles.borrow_mut();
                     if let Some(h) = store.handles.get_mut(&sf) {
                         h.dir_list = Some(id);

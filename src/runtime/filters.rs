@@ -197,7 +197,7 @@ pub(crate) fn after_var_write(f: &Frame, object: u32, field: u32, changed: bool)
         return;
     }
     let class = FILTER_CLASS.with(Cell::get);
-    if f.objects.borrow().get(object as usize).map(|slot| slot.class_id) != class {
+    if f.heap().class_of(object) != class {
         return;
     }
     if let Some(owner) = owner_of(object) {
@@ -206,15 +206,11 @@ pub(crate) fn after_var_write(f: &Frame, object: u32, field: u32, changed: bool)
     if field != alpha && field != threshold {
         return;
     }
-    if !f.objects.borrow().get(object as usize).is_some_and(|slot| slot.fields.get(&tag).is_some()) {
+    if f.heap().own(object, tag).is_none() {
         return;
     }
-    let (kind, colour, alpha_val) = {
-        let objects = f.objects.borrow();
-        let Some(slot) = objects.get(object as usize) else { return };
-        let get = |id: u32| slot.fields.get(&id).copied().unwrap_or(Val::null());
-        (get(type_id), get(threshold), get(alpha))
-    };
+    let get = |id| f.heap().own(object, id).unwrap_or(Val::null());
+    let (kind, colour, alpha_val) = (get(type_id), get(threshold), get(alpha));
     if !matches!(kind.tag, 0x06 | 0x0d) || frame_string(f, kind.data) != "bloom" {
         return;
     }
@@ -222,10 +218,8 @@ pub(crate) fn after_var_write(f: &Frame, object: u32, field: u32, changed: bool)
     let given = (field == alpha).then_some(alpha_val);
     let (text, a) = bloom_colour(&text, given);
     let colour = Val { tag: 0x06, data: intern_text(f, text) };
-    if let Some(slot) = f.objects.borrow_mut().get_mut(object as usize) {
-        slot.fields.insert(threshold, colour);
-        slot.fields.insert(alpha, Val::num(f32::from(a)));
-    }
+    f.heap().set(object, threshold, colour);
+    f.heap().set(object, alpha, Val::num(f32::from(a)));
 }
 
 fn frame_string(f: &Frame, id: u32) -> String {
@@ -361,7 +355,7 @@ impl Vm<'_> {
             return Err(format!("filter argument {name} not found\n"));
         }
         let value = self.filter_parameter(f, &kind, &name, value)?;
-        let old = f.objects.borrow_mut()[filter.data as usize].fields.insert(id, value);
+        let old = f.heap().set(filter.data, id, value);
         after_var_write(f, filter.data, id, old != Some(value));
         if name == "name" { return Err(format!("filter argument {name} not found\n")); }
         Ok(())
@@ -397,9 +391,7 @@ impl Vm<'_> {
         if !self.is_filter(filter) {
             return false;
         }
-        let objects = f.objects.borrow();
-        let Some(slot) = objects.get(owner as usize) else { return false };
-        if slot.class_id == DELETED_CLASS {
+        if !f.heap().exists(owner) {
             return false;
         }
         let Some(list) = self.field_by_name(Val::object(owner), "filters").filter(|l| l.tag == 0x28) else {
@@ -471,11 +463,8 @@ impl Vm<'_> {
         } else {
             // An empty attached list has no filter to infer from.
             let filters_id = self.filters_id();
-            f.objects
-                .borrow()
-                .iter()
-                .enumerate()
-                .find_map(|(id, slot)| (slot.fields.get(&filters_id) == Some(&list)).then_some(id as u32))
+            let heap = f.heap();
+            (0..heap.arena_len()).find(|&id| heap.own(id, filters_id) == Some(list))
         };
         if let Some(owner) = owner {
             FILTER_LISTS.with(|m| { m.borrow_mut().insert(list.data, owner); });
@@ -518,7 +507,7 @@ impl Vm<'_> {
         // Most object values are not even of the class filters use; gate the
         // builtin-type lookup on that cheap id comparison.
         let Some(class) = FILTER_CLASS.with(Cell::get) else { return false };
-        if self.objects.borrow().get(v.data as usize).map(|slot| slot.class_id) != Some(class) {
+        if self.heap().class_of(v.data) != Some(class) {
             return false;
         }
         self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == FILTER_PATH)
@@ -527,8 +516,7 @@ impl Vm<'_> {
     /// A filter's tag byte (0 until it joins an atom's list).
     pub(crate) fn filter_tag(&self, v: Val) -> u8 {
         let id = self.tag_id();
-        self.objects.borrow().get(v.data as usize)
-            .and_then(|slot| slot.fields.get(&id).copied())
+        self.heap().own(v.data, id)
             .map_or(0, |t| t.as_f32() as u8)
     }
 
@@ -536,20 +524,11 @@ impl Vm<'_> {
         self.field_by_name(v, "type").map(|t| self.render_val(&t)).unwrap_or_default()
     }
 
-    fn filter_object(&self, f: &Frame, params: Vec<(u32, Val)>) -> Val {
+    fn filter_object(&self, f: &Frame, mut params: Vec<(u32, Val)>) -> Val {
         self.sync_filters();
-        let mut fields = Fields::default();
-        for (id, value) in params {
-            fields.insert(id, value);
-        }
-        let class_id = self.builtin_class(FILTER_PATH, &mut fields);
+        let class_id = self.builtin_class(FILTER_PATH, &mut params);
         FILTER_CLASS.with(|c| c.set(Some(class_id)));
-        let mut objects = f.objects.borrow_mut();
-        let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields, created: alloc_creation_seq(&f.world) });
-        objects[id as usize].fields.set_owner(id);
-        super::refcount::candidate(Val::object(id));
-        drop(objects);
+        let id = f.heap().alloc(class_id, &params);
         self.register_builtin(id, FILTER_PATH);
         Val::object(id)
     }
@@ -633,19 +612,18 @@ impl Vm<'_> {
         let (text, a) = bloom_colour(&text, alpha);
         let colour = Val { tag: 0x06, data: self.alloc_string(text) };
         let (threshold, alpha_id) = (self.threshold_id(), self.alpha_id());
-        if let Some(slot) = f.objects.borrow_mut().get_mut(filter.data as usize) {
-            slot.fields.insert(threshold, colour);
-            slot.fields.insert(alpha_id, Val::num(f32::from(a)));
-        }
+        f.heap().set(filter.data, threshold, colour);
+        f.heap().set(filter.data, alpha_id, Val::num(f32::from(a)));
     }
 
     /// A filter's parameters with its tag left out: what the engine interns a
     /// filter by (FilterBase::Compare covers type, name and every parameter).
     fn filter_params(&self, f: &Frame, v: Val) -> Vec<(u32, Val)> {
         let hidden = [self.tag_id(), self.ref_name_id(), self.inline_ref_id()];
-        f.objects.borrow().get(v.data as usize)
-            .map(|slot| slot.fields.entries().filter(|(k, _)| !hidden.contains(k)).collect())
-            .unwrap_or_default()
+        let mut params = Vec::new();
+        f.heap().own_fields(v.data, &mut params);
+        params.retain(|(id, _)| !hidden.contains(id));
+        params
     }
 
     fn filter_name(&self, v: Val) -> String {
@@ -667,7 +645,7 @@ impl Vm<'_> {
             return String::new();
         }
         let id = self.ref_name_id();
-        let Some(value) = f.objects.borrow().get(v.data as usize).and_then(|slot| slot.fields.get(&id).copied()) else {
+        let Some(value) = f.heap().own(v.data, id) else {
             return String::new();
         };
         if matches!(value.tag, 0x06 | 0x0d) { frame_string(f, value.data) } else { String::new() }
@@ -678,18 +656,12 @@ impl Vm<'_> {
             return false;
         }
         let id = self.inline_ref_id();
-        f.objects.borrow().get(v.data as usize)
-            .and_then(|slot| slot.fields.get(&id).copied())
+        f.heap().own(v.data, id)
             .is_some_and(|v| v.as_f32() != 0.0)
     }
 
     fn set_filter_hidden(&self, f: &Frame, object: u32, id: u32, value: Option<Val>) {
-        if let Some(slot) = f.objects.borrow_mut().get_mut(object as usize) {
-            match value {
-                Some(value) => { slot.fields.insert(id, value); }
-                None => { slot.fields.insert(id, Val::null()); }
-            }
-        }
+        f.heap().set(object, id, value.unwrap_or_else(Val::null));
     }
 
     /// A standalone copy of a filter value with only its inline-proxy marker changed.
@@ -700,11 +672,11 @@ impl Vm<'_> {
             return v;
         }
         let inline_id = self.inline_ref_id();
-        let params: Vec<(u32, Val)> = f.objects.borrow().get(v.data as usize)
-            .map(|slot| slot.fields.entries()
-                .map(|(id, value)| (id, if id == inline_id { Val::null() } else { value }))
-                .collect())
-            .unwrap_or_default();
+        let mut params = Vec::new();
+        f.heap().own_fields(v.data, &mut params);
+        if let Some((_, value)) = params.iter_mut().find(|(id, _)| *id == inline_id) {
+            *value = Val::null();
+        }
         let copy = self.filter_object(f, params);
         if let Some(owner) = owner_of(v.data) {
             OWNERS.with(|o| { o.borrow_mut().insert(copy.data, owner); });
@@ -718,9 +690,8 @@ impl Vm<'_> {
         if !self.is_filter(v) || self.filter_inline_ref(f, v) {
             return v;
         }
-        let mut params: Vec<(u32, Val)> = f.objects.borrow().get(v.data as usize)
-            .map(|slot| slot.fields.entries().collect())
-            .unwrap_or_default();
+        let mut params = Vec::new();
+        f.heap().own_fields(v.data, &mut params);
         let inline_id = self.inline_ref_id();
         params.retain(|(id, _)| *id != inline_id);
         params.push((inline_id, Val::num(1.0)));
@@ -805,9 +776,8 @@ impl Vm<'_> {
     /// A filter equal in parameters to one already there is the same interned
     /// filter in the engine, so it carries that one's tag.
     fn attached_copy(&self, f: &Frame, owner: u32, v: Val, siblings: &[Val], ref_name: Option<&str>) -> Val {
-        let params: Vec<(u32, Val)> = f.objects.borrow().get(v.data as usize)
-            .map(|slot| slot.fields.entries().collect())
-            .unwrap_or_default();
+        let mut params = Vec::new();
+        f.heap().own_fields(v.data, &mut params);
         let kind = self.filter_type_name(v);
         let same_kind: Vec<Val> = siblings.iter().copied()
             .filter(|s| self.is_filter(*s) && self.filter_type_name(*s) == kind)
@@ -822,9 +792,7 @@ impl Vm<'_> {
         };
         let copy = self.filter_object(f, params);
         let tag_id = self.tag_id();
-        if let Some(slot) = f.objects.borrow_mut().get_mut(copy.data as usize) {
-            slot.fields.insert(tag_id, Val::num(f32::from(tag)));
-        }
+        f.heap().set(copy.data, tag_id, Val::num(f32::from(tag)));
         let ref_id = self.ref_name_id();
         let ref_value = ref_name.filter(|n| !n.is_empty())
             .map(|name| Val { tag: 0x06, data: self.alloc_string(name.to_owned()) });
@@ -842,20 +810,16 @@ impl Vm<'_> {
         let name_id = self.filter_name_id();
         let ref_id = self.ref_name_id();
         let inline_id = self.inline_ref_id();
-        let mut params: Vec<(u32, Val)> = f.objects.borrow().get(old.data as usize)
-            .map(|slot| slot.fields.entries()
-                .filter(|(id, _)| *id != name_id && *id != ref_id && *id != inline_id)
-                .collect())
-            .unwrap_or_default();
+        let mut params = Vec::new();
+        f.heap().own_fields(old.data, &mut params);
+        params.retain(|(id, _)| *id != name_id && *id != ref_id && *id != inline_id);
         params.push((name_id, Val { tag: 0x06, data: self.alloc_string(String::new()) }));
         params.push((ref_id, Val { tag: 0x06, data: self.alloc_string(ref_name.to_owned()) }));
         params.push((inline_id, Val::null()));
         let stub = self.filter_object(f, params);
         let tag = self.filter_tag(old);
         let tag_id = self.tag_id();
-        if let Some(slot) = f.objects.borrow_mut().get_mut(stub.data as usize) {
-            slot.fields.insert(tag_id, Val::num(f32::from(tag)));
-        }
+        f.heap().set(stub.data, tag_id, Val::num(f32::from(tag)));
         OWNERS.with(|o| o.borrow_mut().insert(stub.data, owner));
         stub
     }

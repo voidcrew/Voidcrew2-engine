@@ -42,6 +42,7 @@
 
 use super::exec_ctx::ExecCtx;
 use super::state::*;
+use super::refcount::counted;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -206,12 +207,12 @@ pub(crate) fn for_each_native_value(mut visit: impl FnMut(Val)) {
 }
 
 /// Once per tick: the references handed out during it on the VM thread end.
-pub(crate) fn end_tick() {
+pub(crate) fn end_tick(vm: &Vm) {
     TEMPORARY.with(|t| {
         let mut held = t.borrow_mut();
         for (&(tag, data), &count) in held.iter() {
             for _ in 0..count {
-                crate::runtime::refcount::candidate(Val { tag, data });
+                counted::candidate(&vm.world.ref_counts, Val { tag, data });
             }
         }
         held.clear();
@@ -397,9 +398,8 @@ impl<'a> Vm<'a> {
     fn refcounted(&self, v: Val) -> bool {
         match v.tag {
             0x28 => v.data != u32::MAX,
-            0x29 => self.objects.borrow().get(v.data as usize).is_some_and(|slot| {
-                slot.class_id != DELETED_CLASS && self.class_tags_rc.get(slot.class_id as usize) != Some(&0x0A)
-            }),
+            0x29 => self.heap().class_of(v.data)
+                .is_some_and(|class| self.class_tags_rc.get(class as usize) != Some(&0x0A)),
             _ => false,
         }
     }
@@ -487,7 +487,7 @@ impl<'a> Vm<'a> {
     }
 
     fn class_path_of(&self, id: u32) -> Option<String> {
-        let class = self.objects.borrow().get(id as usize)?.class_id;
+        let class = self.heap().class_of(id)?;
         self.class_paths.get(class as usize).cloned()
     }
 
@@ -495,14 +495,9 @@ impl<'a> Vm<'a> {
     fn has_var(&self, f: &Frame, loc: Val, name: u32) -> bool {
         match loc.tag {
             0x29 => {
-                let objects = self.objects.borrow();
-                let Some(slot) = objects.get(loc.data as usize) else { return false };
-                if slot.fields.get(&name).is_some() {
-                    return true;
-                }
-                let class = slot.class_id as usize;
-                drop(objects);
-                vars_known(f, class, name)
+                let heap = f.heap();
+                heap.own(loc.data, name).is_some()
+                    || heap.class_of(loc.data).is_some_and(|class| vars_known(f, class as usize, name))
             }
             0x0E => {
                 f.world_var_ids.contains(&name)
@@ -706,8 +701,8 @@ impl<'a> Vm<'a> {
 
     fn api_test_ref(&self, v: Val) -> bool {
         match v.tag {
-            0x29 => self.objects.borrow().get(v.data as usize).is_some_and(|s| s.class_id != DELETED_CLASS),
-            0x28 => v.data == u32::MAX || (v.data as usize) < self.dmlists.borrow().len(),
+            0x29 => self.heap().exists(v.data),
+            0x28 => v.data == u32::MAX || self.lists().has_slot(v.data),
             _ => true,
         }
     }
@@ -796,7 +791,7 @@ impl<'a> Vm<'a> {
         };
         let cx = self.exec.ctx.borrow_mut().pop().expect("context pushed above");
         for &value in &cx.args {
-            crate::runtime::refcount::candidate(value);
+            counted::candidate(&self.world.ref_counts, value);
         }
         self.exec.suspended.set(false);
         if let Some(msg) = cx.abort {
@@ -804,7 +799,7 @@ impl<'a> Vm<'a> {
                 && let Some(slot) = AWAITS.with(|a| a.borrow_mut().remove(&id))
                 && let Some(value) = slot.result
             {
-                crate::runtime::refcount::candidate(value);
+                counted::candidate(&self.world.ref_counts, value);
             }
             return Err(msg);
         }
@@ -864,7 +859,7 @@ impl<'a> Vm<'a> {
                 job(self);
                 if let Some(cx) = self.exec.ctx.borrow_mut().pop() {
                     for &value in &cx.args {
-                        crate::runtime::refcount::candidate(value);
+                        counted::candidate(&self.world.ref_counts, value);
                     }
                 }
                 self.exec.suspended.set(false);
@@ -877,7 +872,7 @@ impl<'a> Vm<'a> {
             if let Some(slot) = AWAITS.with(|a| a.borrow_mut().remove(&id))
                 && let Some(held) = slot.result
             {
-                crate::runtime::refcount::candidate(held);
+                counted::candidate(&self.world.ref_counts, held);
             }
             let mark = Val { tag: AWAIT_MARK, data: id };
             let pos = self.pending.borrow().iter().position(|t| {
@@ -1331,7 +1326,7 @@ unsafe extern "C" fn value_is_type(src: *const CByondValue, ty: *const c_char) -
         if src.tag != 0x29 {
             return Ok(false);
         }
-        let mut c = vm.objects.borrow().get(src.data as usize).map(|s| s.class_id as usize);
+        let mut c = vm.heap().class_of(src.data).map(|class| class as usize);
         for _ in 0..256 {
             match c {
                 Some(id) if id == class => return Ok(true),
@@ -1459,14 +1454,14 @@ unsafe extern "C" fn value_inc_ref(src: *const CByondValue) {
     });
 }
 
-fn dec(table: &'static std::thread::LocalKey<RefCell<HashMap<(u8, u32), u32>>>, v: Val) {
+fn dec(table: &'static std::thread::LocalKey<RefCell<HashMap<(u8, u32), u32>>>, v: Val, on_zero: impl FnOnce(Val)) {
     table.with(|t| {
         let mut t = t.borrow_mut();
         if let Some(n) = t.get_mut(&key(v)) {
             *n -= 1;
             if *n == 0 {
                 t.remove(&key(v));
-                crate::runtime::refcount::candidate(v);
+                on_zero(v);
             }
         }
     });
@@ -1474,8 +1469,8 @@ fn dec(table: &'static std::thread::LocalKey<RefCell<HashMap<(u8, u32), u32>>>, 
 
 unsafe extern "C" fn value_dec_ref(src: *const CByondValue) {
     let src = unsafe { read(src) };
-    api(move |_, _| {
-        dec(&PERSISTENT, src);
+    api(move |vm, _| {
+        dec(&PERSISTENT, src, |v| counted::candidate(&vm.world.ref_counts, v));
         Ok(())
     });
 }
@@ -1483,7 +1478,7 @@ unsafe extern "C" fn value_dec_ref(src: *const CByondValue) {
 unsafe extern "C" fn value_dec_temp_ref(src: *const CByondValue) {
     // "Only works on the main thread. Does nothing on other threads."
     if on_vm_thread() {
-        dec(&TEMPORARY, unsafe { read(src) });
+        dec(&TEMPORARY, unsafe { read(src) }, super::refcount::candidate);
     }
 }
 

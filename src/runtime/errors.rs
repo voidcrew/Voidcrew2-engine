@@ -164,8 +164,8 @@ impl<'a> Vm<'a> {
             return "null".into();
         }
         if v.tag == 0x29 {
-            let class = f.objects.borrow().get(v.data as usize).map(|o| o.class_id as usize);
-            let path = class.and_then(|c| self.class_paths.get(c)).cloned().unwrap_or_default();
+            let path = f.heap().class_of(v.data).and_then(|class| self.class_paths.get(class as usize))
+                .cloned().unwrap_or_default();
             // The text a plain "[v]" embed produces (code 1): "the thingy".
             let mut text = self.render_interpolation(v, 1, 0);
             if object_tag(f, v.data) == 0x0A

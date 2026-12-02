@@ -365,7 +365,7 @@ impl<'a> Vm<'a> {
     }
 
     fn is_mutable_appearance(&self, f: &Frame, v: Val) -> bool {
-        let class = (v.tag == 0x29).then(|| f.objects.borrow().get(v.data as usize).map(|o| o.class_id)).flatten();
+        let class = (v.tag == 0x29).then(|| f.heap().class_of(v.data)).flatten();
         let mut c = class.map(|c| c as usize);
         for _ in 0..64 {
             let Some(id) = c else { return false };
@@ -381,11 +381,7 @@ impl<'a> Vm<'a> {
     /// appearance value.
     fn appearance_source_var(&self, f: &Frame, source: Val, id: u32) -> Option<Val> {
         match source.tag {
-            0x29 => {
-                let objects = f.objects.borrow();
-                let slot = objects.get(source.data as usize)?;
-                object_field_from(slot, id, &self.class_defaults, self.class_tags_rc.as_slice())
-            }
+            0x29 => f.heap().get(source.data, id),
             // The default identity transform is omitted from an interned
             // appearance, but a copy into an object must get a matrix it owns.
             APPEARANCE if id == self.transform_id => {
@@ -409,7 +405,7 @@ impl<'a> Vm<'a> {
                 })
                 .unwrap_or_default(),
             0x29 => {
-                let class = self.objects.borrow().get(value.data as usize).map(|slot| slot.class_id);
+                let class = self.heap().class_of(value.data);
                 match class {
                     Some(class) if self.world.dir_set.is_image_class(class) => {
                         self.world.dir_set.bits(value.data)
@@ -452,10 +448,8 @@ impl<'a> Vm<'a> {
             };
             owned.push((id, v));
         }
-        if let Some(slot) = f.objects.borrow_mut().get_mut(target as usize) {
-            for (id, v) in owned {
-                slot.fields.insert(id, v);
-            }
+        for (id, value) in owned {
+            f.heap().set(target, id, value);
         }
         if with_mutable_extras {
             let bits = self.appearance_bits(source);
@@ -480,10 +474,8 @@ impl<'a> Vm<'a> {
             };
             owned.push((id, v));
         }
-        if let Some(slot) = f.objects.borrow_mut().get_mut(image as usize) {
-            for (id, v) in owned {
-                slot.fields.insert(id, v);
-            }
+        for (id, value) in owned {
+            f.heap().set(image, id, value);
         }
         let bits = self.appearance_bits(app);
         self.world.dir_set.set_bits(image, bits);
@@ -610,7 +602,7 @@ impl<'a> Vm<'a> {
         let mut store = self.appearances.borrow_mut();
         let id = store.entries.len() as u32;
         for &(_, value) in &stored {
-            super::refcount::track_add(value);
+            super::refcount::counted::track_add(&self.world.ref_counts, value);
         }
         store.entries.push(stored.into());
         store.index.insert(key, id);
@@ -769,9 +761,7 @@ impl<'a> Vm<'a> {
             let list = match source.tag {
                 APPEARANCE => self.appearances.borrow().entries.get(source.data as usize)
                     .and_then(|e| e.get(&id).copied()),
-                0x29 => self.objects.borrow().get(source.data as usize).and_then(|slot| {
-                    object_field_from(slot, id, &self.class_defaults, self.class_tags_rc.as_slice())
-                }),
+                0x29 => self.heap().get(source.data, id),
                 _ => None,
             };
             list.filter(|l| l.tag == 0x28).map(|l| self.lists().items(l.data)).unwrap_or_default()
@@ -955,7 +945,7 @@ impl<'a> Vm<'a> {
         if !self.has_appearance_var(f, Val::object(owner as u32)) {
             return;
         }
-        let current = f.objects.borrow().get(owner).and_then(|o| object_field(f, o, id));
+        let current = f.heap().get(owner as u32, id);
         if (id == over || id == under) && !self.is_mutable_appearance(f, Val::object(owner as u32)) {
             // The atom's own overlays list; a class default list or one stored
             // behind our back becomes a converted private copy.
@@ -964,18 +954,14 @@ impl<'a> Vm<'a> {
             if !own {
                 let items = current.filter(|v| v.tag == 0x28).map(|v| f.list_keys(v.data)).unwrap_or_default();
                 let list = self.new_overlay_list(f, owner as u32, id == under, items);
-                if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
-                    slot.fields.insert(id, Val { tag: 0x28, data: list });
-                }
+                f.heap().set(owner as u32, id, Val { tag: 0x28, data: list });
             }
             return;
         }
         let missing = current.is_none_or(|v| v.tag == 0);
         if missing {
             let list = f.push_list(Vec::new());
-            if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
-                slot.fields.insert(id, Val { tag: 0x28, data: list });
-            }
+            f.heap().set(owner as u32, id, Val { tag: 0x28, data: list });
             return;
         }
         if id != verbs {
@@ -985,28 +971,26 @@ impl<'a> Vm<'a> {
         // instance starts out pointing at it. dd.exe keeps the list per object
         // (`A.verbs += X` leaves another instance's verbs alone), so hand out a
         // private copy the first time an object's still-shared list is read.
-        let shared = f.objects.borrow().get(owner).and_then(|o| {
+        let shared = f.heap().class_of(owner as u32).and_then(|class| {
             let default = class_default_value(
                 f.class_defaults.as_slice(),
                 f.class_tags.as_slice(),
-                o.class_id,
+                class,
                 id,
             )?;
             if default.tag != 0x28 {
                 return None;
             }
-            match o.fields.get(&id).copied() {
+            match f.heap().own(owner as u32, id) {
                 None => Some(default.data),
                 Some(own) if own == default => Some(own.data),
                 _ => None,
             }
         });
         if let Some(shared) = shared {
-            let items = f.dmlists.borrow().get(shared as usize).cloned().unwrap_or_default();
+            let items = f.lists().items(shared);
             let list = f.push_list(items);
-            if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
-                slot.fields.insert(id, Val { tag: 0x28, data: list });
-            }
+            f.heap().set(owner as u32, id, Val { tag: 0x28, data: list });
         }
     }
 
@@ -1027,8 +1011,7 @@ impl<'a> Vm<'a> {
         let items = match name {
             "group" => {
                 let applies = tag == 0x08;
-                let missing = f.objects.borrow().get(owner)
-                    .and_then(|o| object_field(f, o, id))
+                let missing = f.heap().get(owner as u32, id)
                     .is_none_or(|v| v.tag != 0x28);
                 if !applies || !missing {
                     return;
@@ -1039,9 +1022,7 @@ impl<'a> Vm<'a> {
             _ => return,
         };
         let list = f.push_list(items);
-        if let Some(slot) = f.objects.borrow_mut().get_mut(owner) {
-            slot.fields.insert(id, Val { tag: 0x28, data: list });
-        }
+        f.heap().set(owner as u32, id, Val { tag: 0x28, data: list });
     }
 
     /// A movable's `locs`: the turfs its bounding box covers on the map, its loc
@@ -1056,8 +1037,7 @@ impl<'a> Vm<'a> {
         };
         let num = |name: &str, default: f32| {
             let id = self.alloc_string(name.to_owned());
-            f.objects.borrow().get(atom as usize)
-                .and_then(|slot| object_field(f, slot, id))
+            f.heap().get(atom, id)
                 .filter(|v| v.tag == 0x2A)
                 .map_or(default, |v| v.as_f32())
         };
@@ -1221,18 +1201,9 @@ impl<'a> Vm<'a> {
             fields.insert(self.alloc_string(name.clone()), *value);
         }
         let _ = class_tag;
-        let mut fields: Fields = fields.into();
+        let mut fields: Vec<_> = fields.into_iter().collect();
         let class_id = self.builtin_class(path, &mut fields);
-        let mut objects = f.objects.borrow_mut();
-        let id = objects.len() as u32;
-        objects.push(ObjSlot {
-            class_id,
-            fields,
-            created: alloc_creation_seq(&f.world),
-        });
-        objects[id as usize].fields.set_owner(id);
-        super::refcount::candidate(Val::object(id));
-        drop(objects);
+        let id = f.heap().alloc(class_id, &fields);
         // Record the tag so `istype(x, /sound)` and `"[x]"` can name it.
         self.register_builtin(id, path);
         if path == "/savefile" {
@@ -1246,13 +1217,13 @@ impl<'a> Vm<'a> {
     /// class gives method dispatch (`/datum/proc/x()` on a sound, TG's
     /// `/matrix/proc/get_x_shift()`) and `parent_type` (/datum). A table without
     /// the type falls back to /datum.
-    pub(crate) fn builtin_class(&self, path: &str, fields: &mut Fields) -> u32 {
+    pub(super) fn builtin_class(&self, path: &str, fields: &mut Vec<(u32, Val)>) -> u32 {
         let own = self.class_paths.iter().position(|p| p == path);
         if let Some(class) = own {
-            fields.insert(self.type_field, Val { tag: 0x20, data: class as u32 });
+            fields.push((self.type_field, Val { tag: 0x20, data: class as u32 }));
         } else if let Some(id) = (0..64).find(|&id| builtin_type_path(id) == Some(path)) {
             // /savefile is a built-in type id (0x24), not a class.
-            fields.insert(self.type_field, Val { tag: 0x24, data: id });
+            fields.push((self.type_field, Val { tag: 0x24, data: id }));
         }
         own.or_else(|| self.class_paths.iter().position(|p| p == "/datum")).unwrap_or(0) as u32
     }
@@ -1287,8 +1258,8 @@ impl<'a> Vm<'a> {
 
     /// Whether `v` is something with an appearance var: an atom or an image-family object.
     pub(crate) fn has_appearance_var(&self, f: &Frame, v: Val) -> bool {
-        v.tag == 0x29 && f.objects.borrow().get(v.data as usize).is_some_and(|o| {
-            matches!(f.class_tags.get(o.class_id as usize), Some(0x08..=0x0B)) || self.is_image_family(o.class_id)
+        v.tag == 0x29 && f.heap().class_of(v.data).is_some_and(|class| {
+            matches!(f.class_tags.get(class as usize), Some(0x08..=0x0B)) || self.is_image_family(class)
         })
     }
 }

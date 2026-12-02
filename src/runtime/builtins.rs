@@ -2,6 +2,60 @@
 
 use super::icons::PIXELS;
 use super::state::*;
+use super::{Lists, refcount::{RefCounts, counted}};
+use std::cell::RefCell;
+
+impl Lists<'_> {
+    /// Includes slots invalidated by del(list). Native TestRef and list2params
+    /// check the allocated range before applying their own rules.
+    pub(super) fn has_slot(&self, id: u32) -> bool {
+        (id as usize) < self.items.borrow().len()
+    }
+
+    fn last_position(&self, id: u32, value: Val) -> Option<usize> {
+        self.items.borrow().get(id as usize)?.iter().rposition(|v| val_eq(v, &value))
+    }
+
+    fn has_associations(&self, id: u32) -> bool {
+        self.assoc.borrow().get(id as usize).is_some_and(|a| !a.is_empty())
+    }
+
+    /// Insert positional items while retaining every existing key and its value.
+    fn insert_items(&self, counts: &RefCell<RefCounts>, id: u32, mut at: usize, items: &[Val]) -> usize {
+        if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
+            at = at.min(list.len());
+            list.splice(at..at, items.iter().copied());
+        }
+        for &value in items {
+            counted::track_add(counts, value);
+        }
+        at + items.len()
+    }
+
+    fn swap_items(&self, id: u32, a: usize, b: usize) -> Result<(), String> {
+        self.dirty(id);
+        let mut slots = self.items.borrow_mut();
+        let list = &mut slots[id as usize];
+        if a < 1 || b < 1 || a > list.len() || b > list.len() {
+            return Err("list index out of bounds".into());
+        }
+        list.swap(a - 1, b - 1);
+        Ok(())
+    }
+
+    fn remove_all(&self, counts: &RefCell<RefCounts>, id: u32, items: &[Val], matches: impl Fn(&Val) -> bool) -> usize {
+        let (kept, removed): (Vec<Val>, Vec<Val>) = items.iter().partition(|v| !matches(v));
+        self.dirty(id);
+        if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
+            *list = kept;
+        }
+        for &value in &removed {
+            counted::track_remove(counts, value);
+        }
+        self.forget(id, &removed);
+        removed.len()
+    }
+}
 
 /// Text as dd.exe writes it to disk (`text2file`, `file << x`): every `\n` becomes
 /// `\r\n`, other bytes (a lone `\r` too) are kept, and one `\r\n` ends the write.
@@ -86,7 +140,7 @@ impl<'a> Vm<'a> {
         if value.tag != 0x28 {
             return Err("list2params requires a list".into());
         }
-        if f.dmlists.borrow().get(value.data as usize).is_none() {
+        if !f.lists().has_slot(value.data) {
             return Err("invalid list2params list".into());
         }
         let lists = f.lists();
@@ -123,7 +177,7 @@ impl<'a> Vm<'a> {
         }
         // A deleted object's references read as null.
         if v.tag == 0x29 {
-            return self.objects.borrow().get(v.data as usize).is_some_and(|slot| slot.class_id != DELETED_CLASS);
+            return self.heap().exists(v.data);
         }
         // `del(list)` kills the list id; every surviving reference reads as null.
         if v.tag == 0x28 && v.data != u32::MAX {
@@ -208,13 +262,11 @@ impl<'a> Vm<'a> {
         if value.tag != 0x29 {
             return self.render_val(&value);
         }
-        let objects = self.objects.borrow();
-        let Some(object) = objects.get(value.data as usize) else { return String::new() };
+        if value.data >= self.heap().arena_len() { return String::new(); }
         // A built-in datum (`/sound`, `/savefile`, ...) has no DMB class, so its
         // type path comes from the built-in registry. dd.exe prints the path.
         if let Some(builtin) = self.builtin_types.borrow().get(&value.data) {
             if builtin.path == super::filters::FILTER_PATH {
-                drop(objects);
                 return self.filter_text(value);
             }
             return builtin.path.clone();
@@ -223,38 +275,30 @@ impl<'a> Vm<'a> {
         if let Some(text) = self.database_display(value) {
             return text;
         }
-        let class = object.class_id as usize;
-        let path = self.class_paths.get(class).map_or("", String::as_str);
+        let class = self.heap().class_of(value.data).unwrap_or(DELETED_CLASS);
+        let path = self.class_paths.get(class as usize).map_or("", String::as_str);
         // A /generator (or a subtype) prints the description of the generator it holds.
-        if self.class_is_generator(object.class_id) {
-            drop(objects);
+        if self.class_is_generator(class) {
             return self.generator_value(value).and_then(|g| self.generator_text(g)).unwrap_or_default();
         }
         // BYOND stringifies a `/client` as its display `key`, not its type path
         // or `name`. TG's adminwho interpolates the client object directly, so
         // without this it renders `/client` instead of e.g. `Guest`.
-        let client_key = self.class_is_client(object.class_id)
+        let client_key = self.class_is_client(class)
             .then(|| self.field_by_name(value, "key"))
             .flatten()
             .filter(|key| key.tag != 0x00);
-        let name = converted.or(client_key)
-            .or_else(|| object_field_from(
-                object,
-                self.name_id,
-                &self.class_defaults,
-                self.class_tags_rc.as_slice(),
-            ));
+        let name = converted.or(client_key).or_else(|| self.heap().get(value.data, self.name_id));
         let Some(name) = name else { return path.to_owned() };
-        let atom = matches!(self.class_tags_rc.get(class), Some(0x08..=0x0B));
+        let atom = matches!(self.class_tags_rc.get(class as usize), Some(0x08..=0x0B));
         if !atom && !articled {
             return self.render_val(&name);
         }
         // dd.exe's GetLocGendId reads gender for atoms (value types 1..=4) and
         // clients (type 5); every other datum gets gender 0. A /datum with
         // gender = PLURAL therefore still takes "a"/"A", not "some"/"Some".
-        let has_gender = atom || self.class_is_client(object.class_id);
+        let has_gender = atom || self.class_is_client(class);
         let plural = has_gender && self.field_by_name(value, "gender").is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == "plural");
-        drop(objects);
         self.article_text(name, code, article, plural)
     }
 
@@ -617,10 +661,8 @@ impl<'a> Vm<'a> {
         if list.tag != 0x28 || self.client_screen_owner(list.data).is_none() { return false; }
         let values = if value.tag == 0x28 { f.list_items(value.data) } else { vec![value] };
         for value in values {
-            let movable = value.tag == 0x29 && self.objects.borrow().get(value.data as usize)
-                .is_some_and(|o| matches!(self.class_tags_rc.get(o.class_id as usize), Some(0x08 | 0x09)));
-            let present = f.dmlists.borrow().get(list.data as usize)
-                .is_some_and(|items| items.iter().any(|item| val_eq(item, &value)));
+            let movable = value.tag == 0x29 && matches!(f.heap().kind_of(value.data), 0x08 | 0x09);
+            let present = f.lists().last_position(list.data, value).is_some();
             if movable && !present { f.lists().append(list.data, &[value], &[]); }
         }
         true
@@ -634,8 +676,7 @@ impl<'a> Vm<'a> {
         }
         let mut kept = Vec::with_capacity(f.list_items(value.data).len());
         for item in f.list_items(value.data) {
-            let movable = item.tag == 0x29 && self.objects.borrow().get(item.data as usize)
-                .is_some_and(|o| matches!(self.class_tags_rc.get(o.class_id as usize), Some(0x08 | 0x09)));
+            let movable = item.tag == 0x29 && matches!(f.heap().kind_of(item.data), 0x08 | 0x09);
             if movable && kept.iter().any(|prior| val_eq(prior, &item)) {
                 continue;
             }
@@ -726,16 +767,9 @@ impl<'a> Vm<'a> {
                 lists.subtract_items(a.data, &rm);
             } else {
                 for r in &rm {
-                    let position = f.dmlists.borrow().get(a.data as usize)
-                        .and_then(|l| l.iter().rposition(|x| val_eq(x, r)));
-                    if let Some(position) = position {
-                        if screen_client.is_some()
-                            && let Some(id) = f.dmlists.borrow().get(a.data as usize)
-                            .and_then(|l| l.get(position))
-                            .filter(|v| v.tag == 0x29)
-                            .map(|v| v.data)
-                        {
-                            removed.push(id);
+                    if let Some(position) = lists.last_position(a.data, *r) {
+                        if screen_client.is_some() && r.tag == 0x29 {
+                            removed.push(r.data);
                         }
                         lists.cut(a.data, position..position + 1);
                     }
@@ -1157,10 +1191,8 @@ impl<'a> Vm<'a> {
                     // A built-in datum (`/sound`, `/savefile`, ...) has no class
                     // id, so compare the recorded type path directly, including
                     // its ancestors (`/sound` is a `/datum`).
-                    if let Some(builtin) = (v.tag == 0x29)
-                        .then(|| f.objects.borrow().get(v.data as usize).is_some())
-                        .filter(|&exists| exists)
-                        .and_then(|_| self.builtin_types.borrow().get(&v.data).cloned())
+                    if let Some(builtin) = (v.tag == 0x29 && v.data < f.heap().arena_len())
+                        .then(|| self.builtin_types.borrow().get(&v.data).cloned()).flatten()
                     {
                         let wanted = if ty.tag == 0x24 {
                             Some(self.string_of(ty.data))
@@ -1189,8 +1221,7 @@ impl<'a> Vm<'a> {
                     } else if ty.tag == 0x3b {
                         // The built-in /client type path has no class id.
                         ok = ty.data == 0 && if v.tag == 0x29 {
-                            f.objects.borrow().get(v.data as usize)
-                                .is_some_and(|o| self.class_is_client(o.class_id))
+                            f.heap().class_of(v.data).is_some_and(|class| self.class_is_client(class))
                         } else {
                             v.tag == 0x3b && v.data == 0
                         };
@@ -1199,7 +1230,8 @@ impl<'a> Vm<'a> {
                     } else if type_tags.contains(&ty.tag) {
                         let target = ty.data as usize;
                         let subj = if v.tag == 0x29 {
-                            f.objects.borrow().get(v.data as usize).map(|o| o.class_id as usize)
+                            (v.data < f.heap().arena_len())
+                                .then(|| f.heap().class_of(v.data).unwrap_or(DELETED_CLASS) as usize)
                         } else if type_tags.contains(&v.tag) {
                             Some(v.data as usize)
                         } else {
@@ -1378,9 +1410,7 @@ impl<'a> Vm<'a> {
                         removed |= lists.remove_key(id, v);
                         continue;
                     }
-                    let position = f.dmlists.borrow().get(id as usize)
-                        .and_then(|l| l.iter().rposition(|x| val_eq(x, &v)));
-                    if let Some(position) = position {
+                    if let Some(position) = lists.last_position(id, v) {
                         lists.cut(id, position..position + 1);
                         removed = true;
                     }
@@ -1399,16 +1429,8 @@ impl<'a> Vm<'a> {
                     let removed = items.iter().filter(|key| matches(key) && lists.remove_key(id, **key)).count();
                     return Ok(Val::num(removed as f32));
                 }
-                let (kept, removed): (Vec<Val>, Vec<Val>) = items.iter().partition(|v| !matches(v));
-                lists.dirty(id);
-                if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
-                    *list = kept;
-                }
-                for &value in &removed {
-                    super::refcount::track_remove(value);
-                }
-                lists.forget(id, &removed);
-                Ok(Val::num(removed.len() as f32))
+                let removed = lists.remove_all(&f.world.ref_counts, id, &items, matches);
+                Ok(Val::num(removed as f32))
             }
             "Find" => {
                 // Find(Elem, Start=1, End=0) searches [Start, End); End 0 is len+1, and an
@@ -1476,17 +1498,10 @@ impl<'a> Vm<'a> {
                 if idx > items.len() as i64 + 1 {
                     return Err("list index out of bounds".into());
                 }
-                let mut n = if idx < 1 { items.len() } else { idx as usize - 1 };
+                let at = if idx < 1 { items.len() } else { idx as usize - 1 };
                 let inserted = spread(argv.get(1..).unwrap_or(&[]));
-                f.lists().dirty(id);
-                if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
-                    n = n.min(list.len());
-                    list.splice(n..n, inserted.iter().copied());
-                }
-                for &value in &inserted {
-                    super::refcount::track_add(value);
-                }
-                n += inserted.len();
+                lists.dirty(id);
+                let n = lists.insert_items(&f.world.ref_counts, id, at, &inserted);
                 Ok(Val::num((n + 1) as f32))
             }
             "Swap" => {
@@ -1495,13 +1510,7 @@ impl<'a> Vm<'a> {
                 }
                 let a = argv.first().map(|v| v.as_f32()).unwrap_or(0.0) as usize;
                 let b = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0) as usize;
-                f.lists().dirty(id);
-                let mut ls = f.dmlists.borrow_mut();
-                let list = &mut ls[id as usize];
-                if a < 1 || b < 1 || a > list.len() || b > list.len() {
-                    return Err("list index out of bounds".into());
-                }
-                list.swap(a - 1, b - 1);
+                lists.swap_items(id, a, b)?;
                 Ok(Val::null())
             }
             "Splice" => {
@@ -1521,13 +1530,7 @@ impl<'a> Vm<'a> {
                 };
                 let repl = spread(argv.get(2..).unwrap_or(&[]));
                 lists.cut(id, s0..e0);
-                if let Some(list) = f.dmlists.borrow_mut().get_mut(id as usize) {
-                    let s0 = s0.min(list.len());
-                    list.splice(s0..s0, repl.iter().copied());
-                }
-                for &value in &repl {
-                    super::refcount::track_add(value);
-                }
+                lists.insert_items(&f.world.ref_counts, id, s0, &repl);
                 Ok(Val::null())
             }
             _ => Ok(Val::null()),
@@ -1575,8 +1578,7 @@ impl<'a> Vm<'a> {
             0x28 => {
                 let lists = f.lists();
                 let items = f.list_keys(v.data);
-                let has_values = lists.is_alist(v.data)
-                    || f.assoc.borrow().get(v.data as usize).is_some_and(|a| !a.is_empty());
+                let has_values = lists.is_alist(v.data) || lists.has_associations(v.data);
                 open.push(v.data);
                 let node = if !has_values {
                     JsonNode::Array(items.iter().map(|x| self.json_node(f, x, open)).collect())
@@ -1679,9 +1681,8 @@ impl<'a> Vm<'a> {
         if self.builtin_types.borrow().get(&v.data).is_some_and(|t| t.path == "/matrix") {
             return true;
         }
-        let objects = f.objects.borrow();
-        objects.get(v.data as usize)
-            .and_then(|slot| self.class_paths.get(slot.class_id as usize))
+        f.heap().class_of(v.data)
+            .and_then(|class| self.class_paths.get(class as usize))
             .is_some_and(|path| path == "/matrix")
     }
 
@@ -1721,18 +1722,11 @@ impl<'a> Vm<'a> {
         if !self.is_matrix_value(f, v) {
             return None;
         }
-        let objects = f.objects.borrow();
-        let slot = objects.get(v.data as usize)?;
+        if v.data >= f.heap().arena_len() { return None; }
         let mut out = [0.0f32; 6];
         for (i, name) in MATRIX_VARS.iter().enumerate() {
             let id = self.alloc_string((*name).to_owned());
-            out[i] = slot.fields.get(&id).copied()
-                .or_else(|| class_default_value(
-                    self.class_defaults.as_slice(),
-                    self.class_tags_rc.as_slice(),
-                    slot.class_id,
-                    id,
-                ))
+            out[i] = f.heap().get(v.data, id)
                 .unwrap_or_else(|| Val::num(if i == 0 || i == 4 { 1.0 } else { 0.0 }))
                 .as_f32();
         }
@@ -1741,11 +1735,8 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn write_matrix(&self, f: &Frame, v: Val, m: [f32; 6]) {
         let ids: Vec<u32> = MATRIX_VARS.iter().map(|n| self.alloc_string((*n).to_owned())).collect();
-        let mut objects = f.objects.borrow_mut();
-        if let Some(slot) = objects.get_mut(v.data as usize) {
-            for (i, id) in ids.into_iter().enumerate() {
-                slot.fields.insert(id, Val::num(m[i]));
-            }
+        for (i, id) in ids.into_iter().enumerate() {
+            f.heap().set(v.data, id, Val::num(m[i]));
         }
     }
 

@@ -1,4 +1,4 @@
-use super::state::{alloc_creation_seq, object_field_from, Frame, ObjSlot, Val, Vm};
+use super::state::{Frame, Val, Vm};
 use crate::format::resources::Resources;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
@@ -1086,8 +1086,8 @@ impl Vm<'_> {
             PIXELS => true,
             0x0c => self.icon_store.resource(value.data)
                 .is_some_and(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n")),
-            0x29 => self.objects.borrow().get(value.data as usize)
-                .and_then(|object| self.class_paths.get(object.class_id as usize))
+            0x29 => self.heap().class_of(value.data)
+                .and_then(|class| self.class_paths.get(class as usize))
                 .is_some_and(|path| path == "/icon"),
             _ => false,
         }
@@ -1105,14 +1105,7 @@ impl Vm<'_> {
                 .get(value.data as usize)
                 .map(|icon| icon.file_bytes()),
             0x29 => {
-                let inner = self.objects.borrow().get(value.data as usize).and_then(|obj| {
-                    object_field_from(
-                        obj,
-                        self.icon_field,
-                        &self.class_defaults,
-                        self.class_tags_rc.as_slice(),
-                    )
-                });
+                let inner = self.heap().get(value.data, self.icon_field);
                 if let Some(inner) = inner.filter(|inner| inner.tag == PIXELS) {
                     return self.icon_file_bytes(inner);
                 }
@@ -1129,14 +1122,7 @@ impl Vm<'_> {
                 .get(value.data as usize)
                 .map(|icon| icon.ref_bytes()),
             0x29 => {
-                let inner = self.objects.borrow().get(value.data as usize).and_then(|obj| {
-                    object_field_from(
-                        obj,
-                        self.icon_field,
-                        &self.class_defaults,
-                        self.class_tags_rc.as_slice(),
-                    )
-                });
+                let inner = self.heap().get(value.data, self.icon_field);
                 if let Some(inner) = inner.filter(|inner| inner.tag == PIXELS) {
                     return self.icon_ref_bytes(inner);
                 }
@@ -1166,24 +1152,13 @@ impl Vm<'_> {
         if value.tag != 0x29 {
             return false;
         }
-        let has_pixels = self
-            .objects
-            .borrow()
-            .get(value.data as usize)
-            .and_then(|object| object_field_from(
-                object,
-                self.icon_field,
-                &self.class_defaults,
-                self.class_tags_rc.as_slice(),
-            ))
+        let has_pixels = self.heap().get(value.data, self.icon_field)
             .is_some_and(|inner| inner.tag == PIXELS);
         if has_pixels {
             return false;
         }
-        self.objects
-            .borrow()
-            .get(value.data as usize)
-            .and_then(|object| self.class_paths.get(object.class_id as usize))
+        self.heap().class_of(value.data)
+            .and_then(|class| self.class_paths.get(class as usize))
             .is_some_and(|path| path == "/icon")
     }
 
@@ -1244,10 +1219,8 @@ impl Vm<'_> {
                 let explicit: Vec<(u32, Val)> = IMAGE_ARGS.iter().enumerate().skip(2)
                     .filter_map(|(index, name)| Some((self.alloc_string((*name).to_owned()), values[index]?)))
                     .collect();
-                if let Some(slot) = f.objects.borrow_mut().get_mut(image as usize) {
-                    for (id, value) in explicit {
-                        slot.fields.insert(id, value);
-                    }
+                for (id, value) in explicit {
+                    f.heap().set(image, id, value);
                 }
             }
         }
@@ -1284,10 +1257,8 @@ impl Vm<'_> {
         let supplied: Vec<(u32, Val)> = IMAGE_ARGS.iter().enumerate()
             .filter_map(|(index, name)| Some((self.alloc_string((*name).to_owned()), values[index]?)))
             .collect();
-        if let Some(slot) = f.objects.borrow_mut().get_mut(image as usize) {
-            for (id, value) in supplied {
-                slot.fields.insert(id, value);
-            }
+        for (id, value) in supplied {
+            f.heap().set(image, id, value);
         }
         self.image_take_source(f, image, &values);
         Ok(())
@@ -1309,10 +1280,7 @@ impl Vm<'_> {
                 data: class_id,
             },
         );
-        let objects = f.objects.borrow();
-        let donor = values[0]
-            .filter(|value| value.tag == 0x29)
-            .and_then(|value| objects.get(value.data as usize));
+        let donor = values[0].filter(|v| v.tag == 0x29 && v.data < f.heap().arena_len());
         let defaults = [
             Val::null(),
             Val::null(),
@@ -1334,25 +1302,15 @@ impl Vm<'_> {
                     if index == 0 {
                         supplied = None;
                     }
-                    let inherited = object_field_from(
-                        donor,
-                        id,
-                        &self.class_defaults,
-                        self.class_tags_rc.as_slice(),
-                    );
+                    let inherited = f.heap().get(donor.data, id);
                     supplied = supplied.or(inherited);
                 }
                 fields.insert(id, supplied.unwrap_or(defaults[index]));
             }
         }
-        drop(objects);
         self.image_defaults(class_id, &mut fields);
-        let mut objects = f.objects.borrow_mut();
-        let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&f.world) });
-        objects[id as usize].fields.set_owner(id);
-        super::refcount::candidate(Val::object(id));
-        drop(objects);
+        let fields: Vec<_> = fields.into_iter().collect();
+        let id = f.heap().alloc(class_id, &fields);
         f.world.dir_set.init_image_family(id, class_id);
         self.image_take_source(f, id, &values);
         Ok(Val::object(id))
@@ -1369,16 +1327,7 @@ impl Vm<'_> {
                 .ok_or_else(|| "invalid icon pixel value".into());
         }
         if value.tag == 0x29 {
-            let inner = self
-                .objects
-                .borrow()
-                .get(value.data as usize)
-                .and_then(|obj| object_field_from(
-                    obj,
-                    self.icon_field,
-                    &self.class_defaults,
-                    self.class_tags_rc.as_slice(),
-                ));
+            let inner = self.heap().get(value.data, self.icon_field);
             if let Some(inner) = inner.filter(|inner| inner.tag == PIXELS) {
                 return self.icon_pixels(inner);
             }
@@ -1973,12 +1922,9 @@ impl Vm<'_> {
     fn icon_slot(&self, value: Val) -> Option<u32> {
         match value.tag {
             PIXELS => Some(value.data),
-            0x29 => self
-                .objects
-                .borrow()
-                .get(value.data as usize)
-                .filter(|obj| self.class_paths.get(obj.class_id as usize).is_some_and(|path| path == "/icon"))
-                .and_then(|obj| object_field_from(obj, self.icon_field, &self.class_defaults, self.class_tags_rc.as_slice()))
+            0x29 => self.heap().class_of(value.data)
+                .filter(|&class| self.class_paths.get(class as usize).is_some_and(|path| path == "/icon"))
+                .and_then(|_| self.heap().get(value.data, self.icon_field))
                 .filter(|inner| inner.tag == PIXELS)
                 .map(|inner| inner.data),
             _ => None,

@@ -3,6 +3,38 @@
 use super::state::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+struct ListMemory {
+    slots: usize,
+    dead: usize,
+    items: usize,
+    bytes: usize,
+    assoc_slots: usize,
+    assoc_entries: usize,
+    assoc_header_bytes: usize,
+}
+
+impl super::Lists<'_> {
+    /// The boot audit reports positional storage and association keys separately.
+    pub(super) fn positional_items(&self, id: u32) -> Vec<Val> {
+        self.items.borrow().get(id as usize).cloned().unwrap_or_default()
+    }
+
+    fn memory_sample(&self) -> ListMemory {
+        let slots = self.items.borrow();
+        let assoc = self.assoc.borrow();
+        ListMemory {
+            slots: slots.len(),
+            dead: (0..slots.len()).filter(|&id| self.is_dead(id as u32)).count(),
+            items: slots.iter().map(Vec::len).sum(),
+            bytes: crate::engine::memory::vec_bytes(&slots)
+                + slots.iter().map(crate::engine::memory::vec_bytes).sum::<usize>(),
+            assoc_slots: assoc.len(),
+            assoc_entries: assoc.iter().map(Assoc::len).sum(),
+            assoc_header_bytes: crate::engine::memory::vec_bytes(&assoc),
+        }
+    }
+}
+
 fn memory_sample_due(
     last: &std::cell::Cell<Option<(u64, std::time::Instant)>>,
     epoch: u64,
@@ -80,7 +112,7 @@ impl Vm<'_> {
     pub(crate) fn report_frame_error(&self, proc: usize, frame: &Frame, error: &str) {
         let thrown = self.exec.pending_throw.take();
         if let Some(value) = thrown {
-            super::refcount::candidate(value);
+            super::refcount::counted::candidate(&self.world.ref_counts, value);
         }
         self.audit_initializer_outcome(proc, "failed");
         if !frame.detached_spawn {
@@ -144,8 +176,8 @@ impl Vm<'_> {
         let entry = audit.errors.entry((proc, error.to_owned(), callers)).or_insert_with(|| {
             let describe = |v: &Val| {
                 let class = if v.tag == 0x29 {
-                    self.objects.borrow().get(v.data as usize)
-                        .and_then(|slot| self.class_paths.get(slot.class_id as usize)).cloned()
+                    self.heap().class_of(v.data)
+                        .and_then(|class| self.class_paths.get(class as usize)).cloned()
                 } else { None };
                 format!("tag={:#04x} data={} value={:?} class={class:?}", v.tag, v.data, self.render_val(v))
             };
@@ -173,10 +205,9 @@ impl Vm<'_> {
             None => {
                 counts.entered += 1;
                 if path.ends_with("/init_subsystem") && counts.entered == 1 {
-                    let objects = self.objects.borrow();
-                    if let Some(object) = objects.get(target.data as usize) {
+                    if target.data < self.heap().arena_len() {
                         let field = |name: &str| self.strings.iter().position(|s| s == name)
-                            .and_then(|id| object.fields.get(&(id as u32))).copied();
+                            .and_then(|id| self.heap().own(target.data, id as u32));
                         counts.initialized_before = Some(field("initialized").is_some_and(|v| self.truthy(&v)));
                         counts.flags_before = field("flags").map(|v| v.as_f32());
                     }
@@ -204,32 +235,30 @@ impl Vm<'_> {
         if proc == "/datum/controller/master/proc/CheckQueue"
             && audit.borrow().queue_trace_ticks.contains(&self.now.get())
         {
-            let objects = self.objects.borrow();
-            let lists = self.dmlists.borrow();
+            let heap = self.heap();
             let list = args.first().copied().unwrap_or_else(Val::null);
             let candidates = if list.tag == 0x28 {
-                lists.get(list.data as usize).map_or(&[][..], Vec::as_slice)
-            } else { &[] };
+                self.lists().positional_items(list.data)
+            } else { Vec::new() };
             let master_names = ["current_runlevel", "processing", "queue_head", "iteration"];
             let subsystem_names = ["state", "can_fire", "flags", "next_fire", "last_fire", "wait", "postponed_fires"];
             let field_ids: BTreeMap<_, _> = master_names.iter().chain(&subsystem_names).map(|&name| {
                 (name, self.strings.iter().position(|s| s == name).map(|i| i as u32))
             }).collect();
-            let fields = |obj: &ObjSlot, names: &[&str]| {
+            let fields = |object: u32, names: &[&str]| {
                 names.iter().map(|&name| {
-                    let value = field_ids[name].and_then(|id| obj.fields.get(&id)).copied();
+                    let value = field_ids[name].and_then(|field| heap.own(object, field));
                     (name.to_owned(), value.map(|v| (v.tag, v.data, v.as_f32())))
                 }).collect::<BTreeMap<_, _>>()
             };
-            let master = objects.get(src.data as usize)
-                .filter(|_| src.tag == 0x29)
-                .map(|obj| fields(obj, &master_names));
-            let subsystems = candidates.iter().filter_map(|v| {
-                let obj = objects.get(v.data as usize).filter(|_| v.tag == 0x29)?;
-                Some(serde_json::json!({
-                    "id":v.data, "path":self.class_paths.get(obj.class_id as usize),
-                    "fields":fields(obj, &subsystem_names)
-                }))
+            let master = (src.tag == 0x29 && src.data < heap.arena_len())
+                .then(|| fields(src.data, &master_names));
+            let subsystems = candidates.iter().filter(|v| v.tag == 0x29 && v.data < heap.arena_len()).map(|v| {
+                let path = heap.class_of(v.data).and_then(|class| self.class_paths.get(class as usize));
+                serde_json::json!({
+                    "id":v.data, "path":path,
+                    "fields":fields(v.data, &subsystem_names)
+                })
             }).collect::<Vec<_>>();
             let pending = self.pending.borrow().iter().map(|task| {
                 (task.wake, task.frames.iter().filter_map(|f| self.proc_paths.get(f.proc)).collect::<Vec<_>>())
@@ -267,14 +296,10 @@ impl Vm<'_> {
                     return None;
                 }
                 let value = globals.get(slot).copied().unwrap_or_else(Val::null);
-                let positional = self.dmlists.borrow();
-                let assoc = self.assoc.borrow();
-                let items = if value.tag == 0x28 {
-                    positional.get(value.data as usize).map_or(&[][..], Vec::as_slice)
-                } else { &[] };
-                let entries: Vec<(Val, Val)> = if value.tag == 0x28 {
-                    assoc.get(value.data as usize).map(|a| a.iter().collect()).unwrap_or_default()
-                } else { Vec::new() };
+                let (items, entries) = if value.tag == 0x28 {
+                    let lists = self.lists();
+                    (lists.positional_items(value.data), lists.values_of(value.data))
+                } else { (Vec::new(), Vec::new()) };
                 let matches = |candidate| key.is_some_and(|needle| val_eq(&needle, &candidate));
                 Some(serde_json::json!({
                     "slot":slot, "is_null":value.tag == 0, "value":describe(value),
@@ -322,14 +347,14 @@ impl Vm<'_> {
         }
         let initialized = self.strings.iter().position(|s| s == "initialized").map(|id| id as u32);
         for (&id, calls) in &audit.subsystem_init {
-            if let Some(object) = self.objects.borrow().get(id as usize) {
-                let status = initialized.and_then(|field| object.fields.get(&field)).is_some_and(Val::truthy);
+            if let Some(class) = self.heap().class_of(id) {
+                let status = initialized.and_then(|field| self.heap().own(id, field)).is_some_and(|v| v.truthy());
                 let calls: Vec<_> = calls.iter().map(|(path, count)| serde_json::json!({
                     "proc":path, "entered":count.entered, "returned":count.returned, "failed":count.failed,
                     "initialized_before":count.initialized_before, "flags_before":count.flags_before,
                 })).collect();
                 println!("AUDIT-SUBSYSTEM {}", serde_json::json!({
-                    "type":self.class_paths[object.class_id as usize], "id":id, "initialized":status, "calls":calls,
+                    "type":self.class_paths[class as usize], "id":id, "initialized":status, "calls":calls,
                 }));
             }
         }
@@ -373,7 +398,7 @@ impl<'a> Vm<'a> {
         self.world.set_tick_deadline(started + std::time::Duration::from_secs_f64(
             (f64::from(self.world.tick_lag.get()) / 10.0).max(0.001),
         ));
-        super::byondapi::end_tick();
+        super::byondapi::end_tick(self);
         self.boot_progress("tick", self.now.get() % 10 == 0 && self.master_completed.get().is_none(), None);
         self.maybe_dump_proc_profile();
     }
@@ -441,7 +466,7 @@ impl<'a> Vm<'a> {
             // (DM reference, sleep; dd.exe, tests/probes_diff/lifecycle2 T2).
             let src = frames[k].f.src;
             if src.tag == 0x29
-                && self.objects.borrow().get(src.data as usize).is_some_and(|slot| slot.class_id == DELETED_CLASS)
+                && src.data < self.heap().arena_len() && !self.heap().exists(src.data)
             {
                 value = Some(Val::null());
                 k += 1;
@@ -609,22 +634,12 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn memory_sample(&self, label: &str, request: Option<serde_json::Value>, server: Option<&crate::net::server::Server>) {
-        let objects = self.objects.borrow().len();
-        let fields: usize = self.objects.borrow().iter().map(|o| o.fields.len()).sum();
-        let (lists, list_items, list_bytes, dead_lists) = {
-            let lists = self.dmlists.borrow();
-            let dead = self.world.dead_lists.borrow();
-            let mut items = 0;
-            let mut bytes = lists.capacity() * size_of::<Vec<Val>>();
-            let mut killed = 0;
-            for (id, list) in lists.iter().enumerate() {
-                items += list.len();
-                bytes += list.capacity() * size_of::<Val>();
-                killed += usize::from(dead.get(id / 64).is_some_and(|word| word >> (id % 64) & 1 != 0));
-            }
-            (lists.len(), items, bytes, killed)
-        };
-        let assoc = self.assoc.borrow().len();
+        let heap = self.heap();
+        let objects = heap.arena_len() as usize;
+        let list_memory = self.lists().memory_sample();
+        let lists = list_memory.slots;
+        let list_items = list_memory.items;
+        let assoc = list_memory.assoc_slots;
         let dyn_strings = self.dyn_strings.borrow().len();
         let (pending, pending_frames, pending_stack) = {
             let p = self.pending.borrow();
@@ -638,10 +653,13 @@ impl<'a> Vm<'a> {
         // Which classes dominate, so a runaway allocation names itself instead
         // of showing up only as a field count.
         let mut by_class: HashMap<usize, usize> = HashMap::new();
-        for slot in self.objects.borrow().iter() {
-            *by_class.entry(slot.class_id as usize).or_insert(0) += 1;
-        }
-        let dead_objects = by_class.remove(&(DELETED_CLASS as usize)).unwrap_or(0);
+        let mut fields = 0;
+        let mut dead_objects = objects;
+        heap.for_each(&mut |id, class| {
+            fields += heap.own_len(id);
+            *by_class.entry(class as usize).or_insert(0) += 1;
+            dead_objects -= 1;
+        });
         let mut top: Vec<(usize, usize)> = by_class.into_iter().collect();
         top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         let top_text: String = top
@@ -663,14 +681,16 @@ impl<'a> Vm<'a> {
         let cache = self.icon_store.decoded.borrow();
         let (cache_entries, cache_bytes, cache_limit, weak_entries) = cache.memory_stats();
         let (rss, private, _) = super::progress::process_memory();
+        let stores = crate::engine::memory::stores(self, server);
+        let object_capacity = stores["objects"]["capacity"].as_u64().expect("census object capacity");
         eprintln!("[mem-detail] {}", serde_json::json!({
-            "request": request, "stores": crate::engine::memory::stores(self, server),
+            "request": request, "stores": stores,
             "label": label, "tick": self.now.get(), "rss_bytes": rss, "private_bytes": private,
             "object_slots": objects, "live_objects": objects - dead_objects, "dead_objects": dead_objects,
-            "object_table_bytes": self.objects.borrow().capacity() * size_of::<ObjSlot>(),
-            "list_slots": lists, "dead_lists": dead_lists, "list_storage_bytes": list_bytes,
-            "assoc_entries": self.assoc.borrow().iter().map(Assoc::len).sum::<usize>(),
-            "assoc_header_bytes": self.assoc.borrow().capacity() * size_of::<Assoc>(),
+            "object_table_bytes": object_capacity * size_of::<ObjSlot>() as u64,
+            "list_slots": lists, "dead_lists": list_memory.dead, "list_storage_bytes": list_memory.bytes,
+            "assoc_entries": list_memory.assoc_entries,
+            "assoc_header_bytes": list_memory.assoc_header_bytes,
             "dynamic_string_bytes": self.dyn_strings.borrow().iter().map(String::capacity).sum::<usize>(),
             "intern_key_bytes": self.intern.borrow().keys().map(String::capacity).sum::<usize>(),
             "icon_slots": icon_slots, "unique_pixel_bytes": pixel_bytes, "dynamic_resource_bytes": resource_bytes,
@@ -730,7 +750,7 @@ impl<'a> Vm<'a> {
         let mut frames = task.frames;
         let choices = task.prompt.map(|p| p.choices).unwrap_or_default();
         for &value in &choices {
-            super::refcount::candidate(value);
+            super::refcount::counted::candidate(&self.world.ref_counts, value);
         }
         let val = match answer {
             PromptValue::Text(s) => Val { tag: 0x06, data: self.alloc_string(s) },

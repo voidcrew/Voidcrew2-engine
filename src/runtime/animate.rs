@@ -147,13 +147,13 @@ pub(crate) fn for_each_value(mut visit: impl FnMut(Val)) {
     }).ok();
 }
 
-fn release_step(step: &AnimStep) {
-    for_each_step_value(step, crate::runtime::refcount::track_remove);
+fn release_step(counts: &RefCell<super::refcount::RefCounts>, step: &AnimStep) {
+    for_each_step_value(step, |v| super::refcount::counted::track_remove(counts, v));
 }
 
-fn clear_steps(steps: &mut Vec<AnimStep>) {
+fn clear_steps(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>) {
     for step in steps.iter() {
-        release_step(step);
+        release_step(counts, step);
     }
     steps.clear();
 }
@@ -324,7 +324,7 @@ impl Vm<'_> {
                     Some(anim) => {
                         let steps = anim.steps.clone();
                         for step in &mut anim.steps {
-                            release_step(step);
+                            release_step(&self.world.ref_counts, step);
                             step.from = None;
                             step.to = None;
                             step.from_filters = None;
@@ -342,13 +342,12 @@ impl Vm<'_> {
     /// Forget deleted objects and sequences that have run out; the emptied objects are
     /// marked so the net loop can release the appearances it kept for them.
     fn prune_animations(&self, r: &mut Registry, now: f64) {
-        let objects = self.objects.borrow();
+        let heap = self.heap();
         let mut gone = Vec::new();
         for (&id, anim) in r.objects.iter_mut() {
-            let alive = objects.get(id as usize)
-                .is_some_and(|slot| slot.class_id != DELETED_CLASS && slot.created == anim.created);
+            let alive = heap.exists(id) && heap.created_seq(id) == anim.created;
             if alive {
-                remove_sequences(&mut anim.steps, |head| head.end >= 0.0 && head.end < now - 3.5);
+                remove_sequences(&self.world.ref_counts, &mut anim.steps, |head| head.end >= 0.0 && head.end < now - 3.5);
             }
             if !alive || anim.steps.is_empty() {
                 gone.push(id);
@@ -357,7 +356,7 @@ impl Vm<'_> {
         for id in gone {
             if let Some(anim) = r.objects.remove(&id) {
                 for step in &anim.steps {
-                    release_step(step);
+                    release_step(&self.world.ref_counts, step);
                 }
             }
             r.mark(id, false);
@@ -365,7 +364,7 @@ impl Vm<'_> {
     }
 
     fn creation_of(&self, object: u32) -> u32 {
-        self.objects.borrow().get(object as usize).map_or(0, |slot| slot.created)
+        self.heap().created_seq(object)
     }
 
     fn animate_args(&self, f: &Frame, args: Val) -> Result<Args, String> {
@@ -453,8 +452,7 @@ impl Vm<'_> {
         match v.tag {
             0x28 => true,
             super::appearance::APPEARANCE => true,
-            0x29 => f.objects.borrow().get(v.data as usize)
-                .is_some_and(|slot| self.is_image_family(slot.class_id)),
+            0x29 => f.heap().class_of(v.data).is_some_and(|class| self.is_image_family(class)),
             _ => false,
         }
     }
@@ -462,10 +460,7 @@ impl Vm<'_> {
     /// Resolve an explicit animate() object.
     fn animate_target(&self, f: &Frame, object: Val) -> Result<Target, String> {
         if object.tag == 0x29 {
-            let class = f.objects.borrow().get(object.data as usize).map(|slot| slot.class_id);
-            if let Some(class) = class
-                && class != DELETED_CLASS
-            {
+            if let Some(class) = f.heap().class_of(object.data) {
                 if self.is_filter(object) {
                     let owner = self.filter_owner(object).unwrap_or(object.data);
                     return Ok(Target { write: object.data, owner });
@@ -489,8 +484,7 @@ impl Vm<'_> {
         let continue_flag = args.flags & ANIMATION_CONTINUE != 0;
         let last = REGISTRY.with(|r| r.borrow().last);
         let last_alive = last.filter(|&(target, created)| {
-            f.objects.borrow().get(target.owner as usize)
-                .is_some_and(|slot| slot.class_id != DELETED_CLASS && slot.created == created)
+            f.heap().exists(target.owner) && f.heap().created_seq(target.owner) == created
         });
         let (target, mut chain) = match args.object {
             Some(object) => {
@@ -646,7 +640,7 @@ impl Vm<'_> {
                 }
                 step.tag = head.tag;
                 step.flags &= !(ANIMATION_PARALLEL | ANIMATION_END_LOOP);
-                for_each_step_value(&step, super::refcount::track_add);
+                for_each_step_value(&step, |v| super::refcount::counted::track_add(&f.world.ref_counts, v));
                 anim.steps.push(step);
             } else {
                 // Only a new sequence takes the next global sequence id.
@@ -656,7 +650,7 @@ impl Vm<'_> {
                 }
                 step.seq = *seq;
                 let mut delay = f64::from(args.delay);
-                start_sequence(&mut anim.steps, &mut step, flags, tag, now, &mut delay);
+                start_sequence(&self.world.ref_counts, &mut anim.steps, &mut step, flags, tag, now, &mut delay);
                 step.start = now + delay;
                 step.loops = if args.loops == 0 { 1 } else { args.loops };
                 step.end = if step.loops < 1 {
@@ -667,7 +661,7 @@ impl Vm<'_> {
                 if step.command.is_some() {
                     step.flags |= SEQ_HAS_COMMAND;
                 }
-                for_each_step_value(&step, super::refcount::track_add);
+                for_each_step_value(&step, |v| super::refcount::counted::track_add(&f.world.ref_counts, v));
                 anim.steps.push(step);
             }
             *dirty.entry(target.owner).or_insert(false) |= true;
@@ -691,33 +685,32 @@ impl Vm<'_> {
                     }
                 }
             } else if tag == 0 {
-                clear_steps(&mut anim.steps);
+                clear_steps(&self.world.ref_counts, &mut anim.steps);
             } else {
-                remove_sequences(&mut anim.steps, |head| head.tag == tag);
+                remove_sequences(&self.world.ref_counts, &mut anim.steps, |head| head.tag == tag);
             }
             r.mark(owner, true);
         });
     }
 
     pub(crate) fn fields_of(&self, object: u32) -> Fields {
-        self.objects.borrow().get(object as usize).map(|slot| slot.fields.clone()).unwrap_or_default()
+        let mut fields = Vec::new();
+        self.heap().own_fields(object, &mut fields);
+        fields.into()
     }
 
     /// The fields of every filter attached to `owner`. Filter writes change the
     /// filter object, so these are the only record of a filter animation step's
     /// before/after look.
     fn filter_snapshot(&self, owner: u32) -> FilterSnapshot {
-        let list = self.objects.borrow().get(owner as usize)
-            .and_then(|slot| slot.fields.get(&self.filters_id()).copied());
+        let list = self.heap().own(owner, self.filters_id());
         let Some(list) = list.filter(|value| value.tag == 0x28) else { return Vec::new() };
         let ids: Vec<u32> = self.lists().items(list.data).into_iter()
             .filter(|value| self.is_filter(*value))
             .map(|value| value.data)
             .collect();
-        let objects = self.objects.borrow();
-        ids.into_iter()
-            .filter_map(|id| objects.get(id as usize).map(|slot| (id, slot.fields.clone())))
-            .collect()
+        ids.into_iter().filter(|&id| id < self.heap().arena_len())
+            .map(|id| (id, self.fields_of(id))).collect()
     }
 
     /// Give the target its final values.
@@ -870,14 +863,14 @@ fn sequences(steps: &[AnimStep]) -> Vec<(usize, usize)> {
     out
 }
 
-fn remove_sequences(steps: &mut Vec<AnimStep>, mut doomed: impl FnMut(&AnimStep) -> bool) {
+fn remove_sequences(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>, mut doomed: impl FnMut(&AnimStep) -> bool) {
     let mut keep = Vec::with_capacity(steps.len());
     for (start, end) in sequences(steps) {
         if !doomed(&steps[start]) {
             keep.extend_from_slice(&steps[start..end]);
         } else {
             for step in &steps[start..end] {
-                release_step(step);
+                release_step(counts, step);
             }
         }
     }
@@ -903,18 +896,18 @@ fn end_loop(head: &mut AnimStep, at: f64) {
 }
 
 /// Settle the existing sequences before a new one starts.
-fn start_sequence(steps: &mut Vec<AnimStep>, step: &mut AnimStep, flags: u32, tag: u32, now: f64, delay: &mut f64) {
+fn start_sequence(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>, step: &mut AnimStep, flags: u32, tag: u32, now: f64, delay: &mut f64) {
     // Sequences that have run out are dropped (DD allows 3.5 ticks of grace).
-    remove_sequences(steps, |head| head.end >= 0.0 && head.end < now - 3.5);
+    remove_sequences(counts, steps, |head| head.end >= 0.0 && head.end < now - 3.5);
     if flags & ANIMATION_END_NOW != 0 {
         if tag == 0 {
-            clear_steps(steps);
+            clear_steps(counts, steps);
         } else {
-            remove_sequences(steps, |head| head.tag == tag);
+            remove_sequences(counts, steps, |head| head.tag == tag);
         }
     } else if tag != 0 {
         // A named sequence always replaces an earlier one with the same name.
-        remove_sequences(steps, |head| head.tag == tag);
+        remove_sequences(counts, steps, |head| head.tag == tag);
     }
     if flags & ANIMATION_END_LOOP != 0 {
         let mut latest = now;
@@ -934,7 +927,7 @@ fn start_sequence(steps: &mut Vec<AnimStep>, step: &mut AnimStep, flags: u32, ta
     // A plain sequence supersedes the earlier ones, unless they have not started yet,
     // in which case they are dropped.
     if steps[0].start > now + *delay {
-        clear_steps(steps);
+        clear_steps(counts, steps);
         return;
     }
     step.flags |= SEQ_HEAD;
@@ -943,7 +936,7 @@ fn start_sequence(steps: &mut Vec<AnimStep>, step: &mut AnimStep, flags: u32, ta
     // test that this approximates (Known gaps).
     let started = steps.iter().any(|s| s.flags & SEQ_HEAD != 0 && s.start <= now);
     if started {
-        remove_sequences(steps, |head| head.flags & STEP_SUPERSEDED != 0);
+        remove_sequences(counts, steps, |head| head.flags & STEP_SUPERSEDED != 0);
     }
     for head in sequence_heads(steps) {
         head.flags |= STEP_SUPERSEDED;
@@ -1039,7 +1032,7 @@ mod tests {
         let mut steps = vec![step(0, 0, 0.0, -1.0), step(ANIMATION_PARALLEL, 7, 0.0, -1.0)];
         let mut new = step(ANIMATION_PARALLEL, 7, 0.0, -1.0);
         let mut delay = 0.0;
-        start_sequence(&mut steps, &mut new, ANIMATION_PARALLEL, 7, 1.0, &mut delay);
+        start_sequence(&Default::default(), &mut steps, &mut new, ANIMATION_PARALLEL, 7, 1.0, &mut delay);
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].tag, 0);
     }
@@ -1049,12 +1042,12 @@ mod tests {
         let mut steps = vec![step(0, 0, 0.0, -1.0)];
         let mut new = step(0, 0, 1.0, -1.0);
         let mut delay = 0.0;
-        start_sequence(&mut steps, &mut new, 0, 0, 1.0, &mut delay);
+        start_sequence(&Default::default(), &mut steps, &mut new, 0, 0, 1.0, &mut delay);
         assert_eq!(steps[0].flags & STEP_SUPERSEDED, STEP_SUPERSEDED);
         assert_eq!(new.flags & SEQ_HEAD, SEQ_HEAD);
         // Finished sequences are dropped.
         let mut steps = vec![step(0, 0, 0.0, 2.0)];
-        start_sequence(&mut steps, &mut new, 0, 0, 10.0, &mut delay);
+        start_sequence(&Default::default(), &mut steps, &mut new, 0, 0, 10.0, &mut delay);
         assert!(steps.is_empty());
     }
 
@@ -1064,7 +1057,7 @@ mod tests {
         steps[0].duration = 4.0;
         let mut new = step(0, 0, 0.0, -1.0);
         let mut delay = 0.0;
-        start_sequence(&mut steps, &mut new, ANIMATION_END_LOOP, 0, 5.0, &mut delay);
+        start_sequence(&Default::default(), &mut steps, &mut new, ANIMATION_END_LOOP, 0, 5.0, &mut delay);
         assert_eq!(steps[0].end, 8.0);
         assert_eq!(delay, 3.0);
     }
