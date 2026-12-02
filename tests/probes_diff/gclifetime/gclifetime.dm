@@ -46,3 +46,12 @@ var/global/error_log = ""
 	catch(var/exception/e)
 		caught = e.name
 	return "[!!findtext(error_log, "in Del")]|[caught != "in Del"]"
+
+/datum/marked
+	var/marker = "present"
+
+/proc/t3()
+	var/datum/marked/owner = new
+	var/list/fields = owner.vars
+	var/list/ordinary = list("present")
+	return "[fields["marker"]]|[isnull(locate(ref(fields)))]|[locate(ref(ordinary)) == ordinary]"
