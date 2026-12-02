@@ -61,7 +61,7 @@ var/global/precheck
 
 /proc/start_planet()
     var/list/caps = RD("rd_caps")()
-    if(caps["planet"] != 1)
+    if(caps["planet"] < 1)
         return "missing planet capability"
     var/list/s = spec()
     s["typo"] = 1

@@ -46,7 +46,7 @@ const SYSTEMS: &[System] = &[System {
     entries: jobs::bridge_entries,
 }, System {
     name: "planet",
-    version: 1,
+    version: 2,
     entries: planet::bridge::bridge_entries,
 }, System {
     name: "probe",
