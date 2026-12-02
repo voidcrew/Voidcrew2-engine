@@ -200,6 +200,7 @@ impl Heap<'_> {
             let tiles = self.tiles?;
             if field == self.loc { return self.set_untracked(id, field, v); }
             if field == tiles.type_field { return self.own(id, field); }
+            probe::field(id, tiles.class_of(id)?, field);
             return tiles.set_own(id, field, v);
         }
         let mut arena = self.objects.borrow_mut();
@@ -235,6 +236,7 @@ impl Heap<'_> {
             let tiles = self.tiles?;
             assert_eq!(field, self.loc);
             let old = tiles.area_of(id);
+            probe::field(id, tiles.class_of(id)?, field);
             tiles.set_area(id, if v.tag == 0x29 { v.data } else { u32::MAX });
             return old.map(Val::object);
         }
@@ -255,7 +257,9 @@ impl Heap<'_> {
             let tiles = self.tiles?;
             if field == self.loc { return self.set_untracked(id, field, Val::null()); }
             if field == tiles.type_field { return self.own(id, field); }
-            return tiles.unset(id, field);
+            let old = tiles.unset(id, field)?;
+            probe::field(id, tiles.class_of(id)?, field);
+            return Some(old);
         }
         let mut arena = self.objects.borrow_mut();
         let slot = arena
@@ -328,6 +332,7 @@ impl Heap<'_> {
     pub(crate) fn clear(&self, id: u32) {
         if is_tile(id) {
             if let Some(tiles) = self.tiles && let Some(class) = tiles.class_of(id) {
+                probe::lifecycle(id, class, "<clear>");
                 tiles.reset_class(id, class);
             }
             return;
@@ -382,9 +387,18 @@ impl Heap<'_> {
 
     pub(crate) fn replace(&self, id: u32, class: u32, fields: &[(u32, Val)]) {
         if is_tile(id) {
-            if let Some(tiles) = self.tiles {
+            if let Some(tiles) = self.tiles && let Some(old_class) = tiles.class_of(id) {
+                probe::lifecycle(id, old_class, "<clear>");
                 tiles.set_class(id, class);
-                for &(field, v) in fields { self.set(id, field, v); }
+                probe::placement(id, class, fields);
+                // Placement reports the initial fields together, as it does for arena slots.
+                for &(field, v) in fields {
+                    if field == self.loc {
+                        tiles.set_area(id, if v.tag == 0x29 { v.data } else { u32::MAX });
+                    } else if field != tiles.type_field {
+                        tiles.set_own(id, field, v);
+                    }
+                }
             }
             return;
         }
@@ -398,7 +412,11 @@ impl Heap<'_> {
 
     pub(crate) fn tombstone(&self, id: u32) {
         if is_tile(id) {
-            if let Some(tiles) = self.tiles { tiles.erase(id); }
+            if let Some(tiles) = self.tiles && let Some(class) = tiles.class_of(id) {
+                probe::lifecycle(id, class, "<clear>");
+                tiles.erase(id);
+                probe::lifecycle(id, class, "<deleted>");
+            }
             return;
         }
         if let Some(slot) = self
