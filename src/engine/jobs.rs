@@ -484,7 +484,7 @@ impl Table {
 }
 
 /// Stable FNV-1a on canonical bytes; never hash an address or an Any type id.
-fn digest(bytes: impl IntoIterator<Item = u8>) -> u64 {
+pub(super) fn digest(bytes: impl IntoIterator<Item = u8>) -> u64 {
     bytes.into_iter().fold(0xcbf29ce484222325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     })

@@ -214,6 +214,26 @@ impl WorldRead<'_> {
         self.proxies.get(&list).copied()
     }
 
+    pub(crate) fn arena_len(&self) -> usize {
+        self.objects.read(self.token).len()
+    }
+
+    /// Physical coordinate range, including unoccupied map positions.
+    pub(crate) fn tile_slots(&self) -> usize {
+        self.token.check();
+        self.tiles
+            .as_ref()
+            .map_or(self.turfs.len(), FrozenTiles::len)
+    }
+
+    pub(crate) fn tile_slot(&self, index: usize) -> Option<u32> {
+        self.token.check();
+        match &self.tiles {
+            Some(tiles) => tiles.id_at(index),
+            None => self.turfs.get(index).copied().filter(|&id| id != u32::MAX),
+        }
+    }
+
     pub(crate) fn objects(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.token.check();
         self.objects

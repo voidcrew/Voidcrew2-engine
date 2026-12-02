@@ -1,6 +1,7 @@
 //! Native systems owned by one VM.
 
 pub(crate) mod bridge;
+mod census;
 pub(crate) mod jobs;
 pub(crate) mod level;
 pub(crate) mod metrics;
@@ -51,6 +52,10 @@ const SYSTEMS: &[System] = &[System {
     name: "job",
     version: 1,
     entries: jobs::bridge_entries,
+}, System {
+    name: "census",
+    version: 1,
+    entries: census::entries,
 }, System {
     name: "planet",
     version: 2,

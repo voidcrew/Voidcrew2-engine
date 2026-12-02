@@ -45,6 +45,22 @@ pub(crate) struct TileInfo {
 }
 
 impl FrozenTiles<'_> {
+    pub(crate) fn len(&self) -> usize {
+        usize::from(self.width) * usize::from(self.height) * self.levels.len()
+    }
+
+    pub(crate) fn id_at(&self, index: usize) -> Option<u32> {
+        if index >= self.len() {
+            return None;
+        }
+        let (w, h) = (usize::from(self.width), usize::from(self.height));
+        Some(tile_id(
+            (index % w + 1) as u16,
+            (index / w % h + 1) as u16,
+            (index / w / h + 1) as u16,
+        ))
+    }
+
     pub(crate) fn ids(&self) -> impl Iterator<Item = u32> + use<> {
         let (w, h, d) = (self.width, self.height, self.levels.len() as u16);
         (1..=d).flat_map(move |z| (1..=h).flat_map(move |y| (1..=w).map(move |x| tile_id(x, y, z))))
