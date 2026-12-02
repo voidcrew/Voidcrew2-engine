@@ -36,6 +36,8 @@ mod savefile_vm;
 mod scheduler;
 mod spatial;
 mod state;
+#[cfg(test)]
+pub(crate) use state::multi_vm_tests::with_test_vm;
 pub(crate) mod statpanel;
 mod text;
 mod textref;

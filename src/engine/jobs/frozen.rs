@@ -2,6 +2,8 @@
 use super::*;
 use crate::engine::{phase::World, random::Random, world_read::WorldRead};
 
+/// Identities shared by read declarations and partition-write declarations.
+#[allow(dead_code)] // Includes stores exposed by WorldRead for later native systems.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Store {
     Objects,
@@ -10,6 +12,12 @@ pub(crate) enum Store {
     Columns,
     Contents,
     Classes,
+    Globals,
+    Strings,
+    Vectors,
+    WorldFields,
+    VarsProxies,
+    Visuals,
     Engine(&'static str),
 }
 
@@ -19,11 +27,11 @@ pub(crate) struct Access {
     #[cfg(any(debug_assertions, feature = "checked-phase"))]
     reads: &'static [Store],
     #[cfg(any(debug_assertions, feature = "checked-phase"))]
-    write: Option<(&'static str, u64)>,
+    write: Option<(Store, u64)>,
 }
 
 impl Access {
-    pub(crate) fn new(reads: &'static [Store], write: Option<(&'static str, u64)>) -> Self {
+    pub(crate) fn new(reads: &'static [Store], write: Option<(Store, u64)>) -> Self {
         #[cfg(not(any(debug_assertions, feature = "checked-phase")))]
         let _ = (reads, write);
         Self {
@@ -39,7 +47,7 @@ impl Access {
         let writes_read = |writer: &Self, reader: &Self| {
             writer
                 .write
-                .is_some_and(|(store, _)| reader.reads.contains(&Store::Engine(store)))
+                .is_some_and(|(store, _)| reader.reads.contains(&store))
         };
         (self.write.is_some() && self.write == other.write)
             || writes_read(self, other)
@@ -117,6 +125,8 @@ impl JobSystem {
                 spec.system, other.seq
             ));
         }
+        #[cfg(not(any(debug_assertions, feature = "checked-phase")))]
+        let _ = spec.access;
         let trace = Trace {
             input: digest(spec.system.bytes().chain(spec.seed.to_le_bytes())),
             output: None,
@@ -194,3 +204,6 @@ impl JobSystem {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

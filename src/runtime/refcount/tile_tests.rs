@@ -17,7 +17,7 @@ thread_local! {
 const WIDTH: u16 = 19;
 const HEIGHT: u16 = 18;
 
-fn with_tiles(test: impl FnOnce(&Vm<'_>, &TileMap, Proto)) {
+fn with_tiles(test: impl FnOnce(&mut Vm<'_>, &TileMap, Proto)) {
     with_test_vm(|vm| {
         let class = vm.world.default_turf;
         let area = vm.heap().alloc(vm.world.default_area, &[]);

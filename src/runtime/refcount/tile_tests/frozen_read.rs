@@ -84,9 +84,22 @@ fn reader_checksum(read: &WorldRead<'_>) -> u64 {
     h.finish()
 }
 
-#[test]
-fn frozen_workers_match_serial_world_checksum() {
+struct Fixture {
+    label: Val,
+    other: Val,
+    obj: u32,
+    first: u32,
+    last: u32,
+    look: level::LookKey,
+    tag: u32,
+    vis: u32,
+    empty: u32,
+    dead: u32,
+}
+
+fn with_fixture(workers: usize, test: impl FnOnce(&Vm<'_>, Proto, Fixture)) {
     with_tiles(|vm, tiles, proto| {
+        vm.engine.jobs = crate::engine::jobs::JobSystem::new(workers);
         let label = Val {
             tag: 0x06,
             data: vm.alloc_string("frozen fixture".into()),
@@ -151,6 +164,40 @@ fn frozen_workers_match_serial_world_checksum() {
         vm.lists().kill(dead);
         vm.world.globals.borrow_mut()[1] = Val::num(123.0);
 
+        test(
+            vm,
+            proto,
+            Fixture {
+                label,
+                other,
+                obj,
+                first,
+                last,
+                look,
+                tag,
+                vis,
+                empty,
+                dead,
+            },
+        );
+    });
+}
+
+#[test]
+fn frozen_workers_match_serial_world_checksum() {
+    with_fixture(0, |vm, proto, fixture| {
+        let Fixture {
+            label,
+            other,
+            obj,
+            first,
+            last,
+            look,
+            tag,
+            vis,
+            empty,
+            dead,
+        } = fixture;
         let expected = vm_checksum(vm);
         let census = || {
             (
@@ -278,4 +325,88 @@ fn frozen_window_rejects_live_borrows_and_recovers_from_unwind() {
         globals.borrow_mut()[0] = Val::num(7.0);
         world.freeze(|_, r| assert_eq!(r.globals()[0], Val::num(7.0)));
     });
+}
+
+fn bridge_value(vm: &Vm<'_>, name: &str, args: &[Val]) -> Val {
+    let text = |s: &str| Val {
+        tag: 0x06,
+        data: vm.alloc_string(s.into()),
+    };
+    let call = bridge::try_call(
+        vm,
+        &vm.standalone_frame(WORLD, 0),
+        0,
+        text("rustdream"),
+        text(&format!("byond:{name}")),
+        args,
+    )
+    .unwrap()
+    .unwrap();
+    match call {
+        crate::runtime::byondapi::ApiCall::Value(v) => v,
+        _ => panic!("unexpected suspension in {name}"),
+    }
+}
+
+fn census_at_boundary(vm: &Vm<'_>) -> String {
+    use std::collections::BTreeMap;
+    let h = bridge_value(vm, "rd_census", &[]);
+    assert!(h.as_f32() > 0.0);
+    assert_eq!(bridge_value(vm, "rd_job_poll", &[h]), Val::num(0.0));
+
+    // Independent serial inventory of the live classes and list bitmap.
+    let mut objects = BTreeMap::<u32, u64>::new();
+    let mut tiles = BTreeMap::<u32, u64>::new();
+    vm.heap().for_each(&mut |id, class| {
+        let counts = if crate::engine::tiles::is_tile(id) {
+            &mut tiles
+        } else {
+            &mut objects
+        };
+        *counts.entry(class).or_default() += 1;
+    });
+    let lists = vm.lists();
+    let live: Vec<_> = (0..lists.items.borrow().len() as u32)
+        .filter(|&id| lists.is_live(id))
+        .collect();
+    let alists = live.iter().filter(|&&id| lists.is_alist(id)).count();
+    vm.advance_tick();
+    vm.drain();
+    assert_eq!(bridge_value(vm, "rd_job_wait", &[h]), Val::num(2.0));
+    let output = bridge_value(vm, "rd_census_result", &[h]);
+    let text = vm.string_of(output.data);
+    let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(result["objects"], objects.values().sum::<u64>());
+    assert_eq!(result["objects_by_class"], serde_json::json!(objects));
+    assert_eq!(result["tiles"], tiles.values().sum::<u64>());
+    assert_eq!(result["tiles_by_class"], serde_json::json!(tiles));
+    assert_eq!(result["lists"], live.len());
+    assert_eq!(result["alists"], alists);
+    assert_eq!(result["checksum"].as_str().unwrap().len(), 16);
+    bridge_value(vm, "rd_job_free", &[h]);
+    text
+}
+
+#[test]
+fn census_bridge_matches_serial_counts_and_bytes_after_mutation() {
+    let mut reference = None;
+    for workers in [0, 1, 8] {
+        with_fixture(workers, |vm, _, f| {
+            let original = census_at_boundary(vm);
+            vm.heap().set(f.obj, vm.name_id, f.other);
+            vm.heap().alloc(4, &[]);
+            vm.lists().create(vec![Val::num(17.0)], true);
+            vm.heap().tombstone(f.last);
+            let changed = census_at_boundary(vm);
+            let checksum =
+                |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap()["checksum"].clone();
+            assert_ne!(checksum(&original), checksum(&changed));
+            let pair = [original, changed];
+            assert_eq!(reference.get_or_insert_with(|| pair.clone()), &pair);
+        });
+    }
+    println!(
+        "census fixture and mutated fixture: {:?}",
+        reference.unwrap()
+    );
 }

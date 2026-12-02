@@ -2772,7 +2772,7 @@ pub(super) mod multi_vm_tests {
     use std::sync::{Arc, Barrier};
 
     /// Borrow the same in-process VM fixture used by the world isolation tests.
-    pub(in crate::runtime) fn with_test_vm(test: impl FnOnce(&mut Vm<'_>)) {
+    pub(crate) fn with_test_vm(test: impl FnOnce(&mut Vm<'_>)) {
         let fixture = TestFixture::new(&ProbeConfig {
             dmb_version: 516, tag: "collector fixture", ..Default::default()
         });
