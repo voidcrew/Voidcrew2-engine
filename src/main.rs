@@ -3758,6 +3758,7 @@ fn run() {
     if let Some(v) = world_view {
         world_fields.insert(view_id, v);
     }
+    let class_paths = Rc::new(class_paths);
     let world = Rc::new(WorldState {
         region_profile: runtime::region_profile::RegionProfile::open(&proc_paths),
         grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: turf_pos_map }),
@@ -3802,7 +3803,7 @@ fn run() {
         lent_ids: Default::default(),
         tag_ids: Default::default(),
         tag_cache: RefCell::new(HashMap::new()),
-        ref_counts: RefCell::new(Default::default()),
+        ref_counts: RefCell::new(runtime::refcount::RefCounts::with_class_paths(class_paths.clone())),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::default()));

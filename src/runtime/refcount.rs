@@ -129,7 +129,11 @@ fn watch_log(id: u32, action: &str, count: u32) {
 pub(crate) struct RefCounts {
     /// Execution context that owns the origins of this world's zero transitions.
     exec: std::rc::Weak<ExecCtx>,
-    arena: std::rc::Weak<RefCell<Vec<ObjSlot>>>,
+    // Keep the original type available when a decrement happens inside a mutable
+    // arena borrow or after its object has already been tombstoned.
+    class_paths: std::rc::Rc<Vec<String>>,
+    object_classes: Vec<u32>,
+    alists: std::rc::Weak<RefCell<HashSet<u32>>>,
     objects: Vec<u32>,
     lists: Vec<u32>,
     /// Lists owned by native stores (interned appearances, vis indexes, wire
@@ -225,6 +229,30 @@ impl Pending {
 }
 
 impl RefCounts {
+    pub(crate) fn with_class_paths(class_paths: std::rc::Rc<Vec<String>>) -> Self {
+        Self { class_paths, ..Self::default() }
+    }
+
+    pub(crate) fn remember_class(&mut self, id: u32, class: u32) {
+        if self.object_classes.len() <= id as usize {
+            self.object_classes.resize(id as usize + 1, DELETED_CLASS);
+        }
+        self.object_classes[id as usize] = class;
+    }
+
+    fn underflow_class(&self, value: Val) -> &str {
+        if value.tag == 0x28 {
+            return if self.alists.upgrade().is_some_and(|a| a.try_borrow().is_ok_and(|ids| ids.contains(&value.data))) {
+                "/alist"
+            } else { "/list" };
+        }
+        match self.object_classes.get(value.data as usize).copied() {
+            Some(BUILTIN_CLIENT_CLASS) => "/client",
+            Some(id) if id != DELETED_CLASS => self.class_paths.get(id as usize).map_or("<unknown class>", String::as_str),
+            _ => "<unallocated object>",
+        }
+    }
+
     pub(crate) fn register_vars_view(&mut self, owner: u32) {
         if !self.proxy_owners.insert(owner) { self.ambiguous_proxy_owners.insert(owner); }
     }
@@ -298,9 +326,8 @@ impl RefCounts {
         if count.as_ref().is_none_or(|n| **n == 0) {
             UNDERFLOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let kind = if object { "object" } else { "/list" };
-            let class = self.arena.upgrade().and_then(|a|
-                a.try_borrow().ok()?.get(value.data as usize).map(|s| s.class_id));
-            let message = format!("[rustyond] reference count underflow {kind} id={} class={class:?}", value.data);
+            let class = self.underflow_class(value);
+            let message = format!("[rustyond] reference count underflow {kind} id={} class={class}", value.data);
             if collector_mode() == CollectorMode::Guard { panic!("{message}"); }
             eprintln!("{message}");
             return;
@@ -362,6 +389,7 @@ impl RefCounts {
         serde_json::json!({
             "object_slots": self.objects.len(), "list_slots": self.lists.len(),
             "counter_bytes": (self.objects.capacity() + self.lists.capacity()) * size_of::<u32>(),
+            "diagnostic_class_bytes": self.object_classes.capacity() * size_of::<u32>(),
             "queued": self.zero.len() + self.large.as_ref().map_or(0, |p| p.len), "deferred": self.deferred.len(),
             "queue_bytes": (self.zero.capacity() + self.deferred.capacity()) * size_of::<(u8, u32, usize)>()
                 + self.large.as_ref().map_or(0, |p| p.words.capacity() * 8
@@ -562,7 +590,11 @@ impl Vm<'_> {
     /// Establish maintained counts once the world and boot heap exist.
     pub(crate) fn rebuild_ref_counts(&self) {
         self.world.ref_counts.borrow_mut().exec = std::rc::Rc::downgrade(&self.exec);
-        self.world.ref_counts.borrow_mut().arena = std::rc::Rc::downgrade(&self.objects);
+        {
+            let mut counts = self.world.ref_counts.borrow_mut();
+            counts.alists = std::rc::Rc::downgrade(&self.alist_ids);
+            counts.object_classes = self.objects.borrow().iter().map(|slot| slot.class_id).collect();
+        }
         LEGACY_WORLDS.with(|worlds| {
             let mut worlds = worlds.borrow_mut();
             worlds.retain(|(ctx, world)| ctx.strong_count() != 0 && world.strong_count() != 0);

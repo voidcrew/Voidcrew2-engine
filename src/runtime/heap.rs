@@ -219,6 +219,7 @@ impl Heap<'_> {
                 ..Default::default()
             };
         }
+        self.counts.borrow_mut().remember_class(id, class);
         let mut own = Fields::default();
         for &(field, value) in fields {
             own.insert(field, value);
