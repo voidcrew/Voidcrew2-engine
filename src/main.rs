@@ -210,15 +210,11 @@ fn construct_mapped_atoms(vm: &Vm<'_>, instances: &[(u32, u32, u32)], areas: &[(
     }
 }
 
-/// Give an object allocated in Rust the same refcount ownership as one created
-/// by the VM's `new` opcode: count the fields it already has and queue its first
-/// zero check. Later writes are counted by `Fields::insert`.
-fn claim_new_object(vm: &Vm<'_>, id: u32) {
-    {
-        let mut objects = vm.objects.borrow_mut();
-        objects[id as usize].fields.set_owner(id);
-    }
-    runtime::refcount::candidate(Val::object(id));
+/// A detached map or matrix slot. Boot fields are claimed together by rebuild_ref_counts.
+fn push_boot_slot(slots: &mut Vec<ObjSlot>, class_id: u32, fields: HashMap<u32, Val>) -> u32 {
+    let id = slots.len() as u32;
+    slots.push(ObjSlot { class_id, fields: fields.into(), created: id + 1 });
+    id
 }
 
 fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
@@ -236,14 +232,9 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
         vm.class_paths.iter().position(|p| class_type_tag(p) == 0x08).map(|id| id as u32)
     })?;
 
-    let already_created = {
-        let objects = vm.objects.borrow();
-        objects.iter().enumerate().find_map(|(id, slot)| {
-            let placed = slot.fields.get(&vm.loc_id_spatial).is_some_and(|v| v.tag == 0x29);
-            (slot.class_id == class_id && placed).then_some(id as u32)
-        })
-    };
-    if let Some(id) = already_created {
+    let heap = vm.heap();
+    if let Some(id) = (0..heap.arena_len())
+        .find(|&id| heap.class_of(id) == Some(class_id) && heap.loc_of(id).is_some()) {
         return Some(id);
     }
 
@@ -251,16 +242,8 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
     // Inherited defaults are resolved from `class_defaults` on read; copying
     // all ~174 fields into every instance is what made the TG world use
     // gigabytes of RSS. Keep only the fields this instance actually sets.
-    let mut fields: HashMap<u32, Val> = HashMap::new();
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x08);
-    fields.insert(vm.type_field, Val { tag, data: class_id });
-    let id = {
-        let mut objects = vm.objects.borrow_mut();
-        let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
-        id
-    };
-    claim_new_object(vm, id);
+    let id = heap.alloc(class_id, &[(vm.type_field, Val { tag, data: class_id })]);
     let object = Val::object(id);
     if let Err(error) = vm.run_initializers(class_id, object, 0, None) {
         eprintln!("[net] player initializer error: {error}");
@@ -288,16 +271,8 @@ fn intern_world_text(vm: &Vm<'_>, fields: &[(u32, String)]) {
 /// invoking the DMB's real `/client/New`.
 fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
     vm.class_defaults.get(class_id as usize)?;
-    let mut fields: HashMap<u32, Val> = HashMap::new();
     let tag = vm.class_tags_rc.get(class_id as usize).copied().unwrap_or(0x20);
-    fields.insert(vm.type_field, Val { tag, data: class_id });
-    let id = {
-        let mut objects = vm.objects.borrow_mut();
-        let id = objects.len() as u32;
-        objects.push(ObjSlot { class_id, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
-        id
-    };
-    claim_new_object(vm, id);
+    let id = vm.heap().alloc(class_id, &[(vm.type_field, Val { tag, data: class_id })]);
     if let Err(error) = vm.run_initializers(class_id, Val::object(id), 0, None) {
         let path = vm.class_paths.get(class_id as usize).map_or("?", String::as_str);
         eprintln!("[net] initializer error for {path}: {error}");
@@ -318,17 +293,8 @@ fn start_client(
     let client_class = vm.class_paths.iter().position(|p| p == "/client")
         .map_or(runtime::BUILTIN_CLIENT_CLASS, |index| index as u32);
     let client_id = if client_class == runtime::BUILTIN_CLIENT_CLASS {
-        let mut fields: HashMap<u32, Val> = HashMap::new();
         // Tag 0x3B with data 0 is the built-in `/client` type path.
-        fields.insert(vm.type_field, Val { tag: 0x3b, data: 0 });
-        let id = {
-            let mut objects = vm.objects.borrow_mut();
-            let id = objects.len() as u32;
-            objects.push(ObjSlot { class_id: client_class, fields: fields.into(), created: alloc_creation_seq(&vm.world) });
-            id
-        };
-        claim_new_object(vm, id);
-        id
+        vm.heap().alloc(client_class, &[(vm.type_field, Val { tag: 0x3b, data: 0 })])
     } else {
         make_object(vm, client_class)?
     };
@@ -432,7 +398,7 @@ fn wire_atom_val(
     if kind == 4 {
         // An area resolved by a runtime list is named by its VM object id
         // (NetRef_EncodeTypeId's wire type 4), not by an atom-table ref.
-        let class = vm.objects.borrow().get(ref_id as usize).map(|slot| slot.class_id);
+        let class = vm.heap().class_of(ref_id);
         let area = class.is_some_and(|class| {
             vm.class_paths.get(class as usize).is_some_and(|path| class_type_tag(path) == 0x0B)
         });
@@ -440,7 +406,7 @@ fn wire_atom_val(
     }
     let Some(table) = net::ids::Table::for_input_kind(kind) else { return Val::null() };
     match refs.get(&(table, ref_id)) {
-        Some(&object_id) if vm.objects.borrow().get(object_id as usize).is_some() => Val::object(object_id),
+        Some(&object_id) if object_id < vm.heap().arena_len() => Val::object(object_id),
         _ => Val::null(),
     }
 }
@@ -463,11 +429,7 @@ fn verb_arg_atom_val(
         return value;
     }
     let expected_type = if kind == 1 { 0x09 } else { 0x08 };
-    let class = {
-        let objects = vm.objects.borrow();
-        let Some(slot) = objects.get(ref_id as usize) else { return Val::null() };
-        slot.class_id
-    };
+    let Some(class) = vm.heap().class_of(ref_id) else { return Val::null() };
     let direct = vm.class_paths.get(class as usize)
         .is_some_and(|path| class_type_tag(path) == expected_type);
     if direct { Val::object(ref_id) } else { Val::null() }
@@ -577,7 +539,7 @@ fn dispatch_topics(
         // (Client_CallTopic does not depend on the mob).
         let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
             .unwrap_or(Val::null());
-        let class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
+        let class = vm.heap().class_of(client_id).map(|class| class as usize);
         let proc = class.and_then(|class| vm.class_method(class, "Topic"));
         let href = Val { tag: 0x06, data: vm.alloc_string(topic.href.clone()) };
         let href_list = vm.params2list(&topic.href);
@@ -969,7 +931,7 @@ fn dm_wire_ref(vm: &Vm<'_>, value: Val) -> (u8, u32) {
     match value.tag {
         0x00 => (0x00, 0x0000_ffff),
         0x29 => {
-            let class = vm.objects.borrow().get(value.data as usize).map(|slot| slot.class_id);
+            let class = vm.heap().class_of(value.data);
             let type_tag = class.and_then(|class| vm.class_paths.get(class as usize))
                 .map_or(0, |path| class_type_tag(path));
             match type_tag {
@@ -1032,7 +994,7 @@ fn verb_type_mask_accepts(vm: &Vm<'_>, mask: u32, value: Val) -> bool {
         0x06 => arg_type::TEXT | arg_type::MESSAGE,
         0x2A => arg_type::NUM,
         0x29 => {
-            let class = vm.objects.borrow().get(value.data as usize).map(|slot| slot.class_id);
+            let class = vm.heap().class_of(value.data);
             class.and_then(|class| vm.class_paths.get(class as usize))
                 .map_or(0, |path| match class_type_tag(path) {
                     0x08 => arg_type::MOB,
@@ -1104,15 +1066,7 @@ fn verb_choice_name(vm: &Vm<'_>, value: Val) -> String {
 /// creation order. The c2s 0x007c popup and plain-name 0x002d resolve use this
 /// same atom set, without calling a DMB argproc.
 fn world_arg_atoms(vm: &Vm<'_>) -> Vec<Val> {
-    let objects = vm.objects.borrow();
-    [0x08u8, 0x09, 0x0b, 0x0a].into_iter()
-        .flat_map(|kind| {
-            objects.iter().enumerate().filter_map(move |(id, slot)| {
-                (vm.class_tags_rc.get(slot.class_id as usize) == Some(&kind))
-                    .then(|| Val::object(id as u32))
-            })
-        })
-        .collect()
+    vm.standalone_frame(Val::null(), 0).list_items(runtime::WORLD_CONTENTS.data)
 }
 
 /// Answer c2s 0x003f with the names in the argproc's filtered list, and c2s
@@ -1322,7 +1276,7 @@ fn atom_mouse_proc(
     if object.tag != 0x29 {
         return Ok(Val::null());
     }
-    let class = vm.objects.borrow().get(object.data as usize).map(|slot| slot.class_id as usize);
+    let class = vm.heap().class_of(object.data).map(|class| class as usize);
     let Some(proc) = class.and_then(|class| vm.class_method(class, name)) else {
         return Ok(Val::null());
     };
@@ -1379,7 +1333,7 @@ fn call_mouse_proc(
         Val { tag: 0x06, data: vm.alloc_string(control.to_owned()) },
         Val { tag: 0x06, data: vm.alloc_string(params.to_owned()) },
     ];
-    let client_class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
+    let client_class = vm.heap().class_of(client_id).map(|class| class as usize);
     if let Some(proc) = client_class.and_then(|class| vm.class_method(class, name)) {
         vm.call_as(proc, args, 0, client, player)
     } else {
@@ -1545,7 +1499,7 @@ fn dispatch_mouse_ext(
                 continue;
             }
         }
-        let client_class = vm.objects.borrow().get(client_id as usize).map(|slot| slot.class_id as usize);
+        let client_class = vm.heap().class_of(client_id).map(|class| class as usize);
         let result = if let Some(proc) = client_class.and_then(|class| vm.class_method(class, name)) {
             vm.call_as(proc, args, 0, client, player)
         } else {
@@ -2519,10 +2473,9 @@ fn run() {
     let globals: Rc<RefCell<Vec<Val>>> = Rc::new(RefCell::new(Vec::new()));
     let mut var_names: Vec<u32> = Vec::new();
     let mut global_var_entries = Vec::new();
-    let objects: Rc<RefCell<Vec<ObjSlot>>> = Rc::new(RefCell::new(Vec::new()));
-    let mut next_created = 1u32;
-    let lists_h: Rc<RefCell<Vec<Vec<Val>>>> = Rc::new(RefCell::new(Vec::new()));
-    let assoc_h: Rc<RefCell<Vec<Assoc>>> = Rc::new(RefCell::new(Vec::new()));
+    // The loader resolves ids in file order before the VM and its count table exist.
+    let mut boot_slots = Vec::new();
+    let mut boot_lists = Vec::new();
     let class_paths: Vec<String> = layout
         .as_ref()
         .map(|l| {
@@ -2974,13 +2927,8 @@ fn run() {
                 }
                 // A compiled colour matrix reads as its 20-number list.
                 if let (Some(m), true) = (c.color_matrix, color_id != 0xFFFF) {
-                    let list_id = {
-                        let mut lists = lists_h.borrow_mut();
-                        let id = lists.len() as u32;
-                        lists.push(m.iter().map(|&v| Val::num(v)).collect());
-                        assoc_h.borrow_mut().resize(lists.len(), Assoc::default());
-                        id
-                    };
+                    let list_id = boot_lists.len() as u32;
+                    boot_lists.push(m.iter().map(|&v| Val::num(v)).collect());
                     map.insert(color_id, Val { tag: 0x28, data: list_id });
                 }
                 let f = c.flags64();
@@ -3089,13 +3037,8 @@ fn run() {
                     }
                 }
                 if !procs.is_empty() {
-                    let list_id = {
-                        let mut lists = lists_h.borrow_mut();
-                        let id = lists.len() as u32;
-                        lists.push(procs);
-                        assoc_h.borrow_mut().resize(lists.len(), Assoc::default());
-                        id
-                    };
+                    let list_id = boot_lists.len() as u32;
+                    boot_lists.push(procs);
                     map.insert(verbs_id, Val { tag: 0x28, data: list_id });
                 }
             }
@@ -3303,19 +3246,13 @@ fn run() {
             let mut cell_turf: Vec<u32> = Vec::with_capacity(cells as usize);
             let mut turf_hist: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
             {
-                let mut o = objects.borrow_mut();
                 for (t, a, _, dup) in &runs {
                     for _ in 0..*dup {
                         let area = if let Some(&(0x0B, class_id)) = l.inst_list.get(*a as usize) {
                             *area_ids.entry(*a).or_insert_with(|| {
                                 first_area_class.get_or_insert(class_id);
-                                let id = o.len() as u32;
-                                // Defaults are resolved lazily on read; only
-                                // materialize the identity vars of a mapped atom.
-                                let mut fields: HashMap<_, _> = HashMap::new();
-                                fields.insert(type_field, Val { tag: 0x0B, data: class_id });
-                                o.push(ObjSlot { class_id, fields: fields.into(), created: next_created });
-                                next_created += 1;
+                                let id = push_boot_slot(&mut boot_slots, class_id,
+                                    HashMap::from([(type_field, Val { tag: 0x0B, data: class_id })]));
                                 mapped_areas.push((id, class_id, init_for(*a)));
                                 mapped_instances.push((id, class_id, init_for(*a)));
                                 areas += 1;
@@ -3330,14 +3267,19 @@ fn run() {
                                 if first_turf_class.is_none() {
                                     first_turf_class = Some(val);
                                 }
-                                turf_id = o.len() as u32;
-                                let mut fields: HashMap<u32, Val> = HashMap::new();
-                                fields.insert(type_field, Val { tag: 0x0A, data: val });
+                                let mut fields = HashMap::from([(type_field, Val { tag: 0x0A, data: val })]);
                                 if area != u32::MAX {
                                     fields.insert(loc_id_spatial, Val::object(area));
                                 }
-                                o.push(ObjSlot { class_id: val, fields: fields.into(), created: next_created });
-                                next_created += 1;
+                                let loc = fields.get(&loc_id_spatial).map(|v| v.data);
+                                turf_id = push_boot_slot(&mut boot_slots, val, fields);
+                                let pos = cell_turf.len();
+                                let (w, h) = (mw as usize, mh as usize);
+                                let coords = ((pos % w) as i32 + 1, (pos / w % h) as i32 + 1, (pos / w / h) as i32 + 1);
+                                turf_pos_map.insert(turf_id, coords);
+                                if let Some(area) = loc {
+                                    turf_pos_map.entry(area).or_insert(coords);
+                                }
                                 mapped_instances.push((turf_id, val, init_for(*t)));
                                 *turf_hist.entry(val).or_insert(0) += 1;
                                 turfs += 1;
@@ -3348,20 +3290,6 @@ fn run() {
                 }
                 grid_turfs = cell_turf.clone();
                 world_dims = (mw as i32, mh as i32, mz as i32);
-                let mwu = mw as usize;
-                let mhu = mh as usize;
-                for (idx, tid) in cell_turf.iter().enumerate() {
-                    if *tid != u32::MAX {
-                        let x0 = idx % mwu;
-                        let y0 = (idx / mwu) % mhu;
-                        let z0 = idx / (mwu * mhu);
-                        let coords = (x0 as i32 + 1, y0 as i32 + 1, z0 as i32 + 1);
-                        turf_pos_map.insert(*tid, coords);
-                        if let Some(area) = o[*tid as usize].fields.get(&loc_id_spatial) {
-                            turf_pos_map.entry(area.data).or_insert(coords);
-                        }
-                    }
-                }
                 let mut pos = 0usize;
                 let mut extra_cells: Vec<usize> = Vec::new();
                 let mut first_extra_class: Option<u32> = None;
@@ -3378,9 +3306,7 @@ fn run() {
                                 fields.insert(loc_id_spatial, Val::object(tid));
                             }
                         }
-                        let extra_id = o.len() as u32;
-                        o.push(ObjSlot { class_id: val, fields: fields.into(), created: next_created });
-                        next_created += 1;
+                        let extra_id = push_boot_slot(&mut boot_slots, val, fields);
                         mapped_instances.push((extra_id, val, init_for(*inst)));
                         extras += 1;
                         extra_cells.push(pos);
@@ -3413,7 +3339,7 @@ fn run() {
                 .unwrap_or_default();
             println!(
                 "MAP {mw}x{mh}x{mz} cells={cells} turfs={turfs}({tn}) areas={areas}({an}) extras={extras} objects={}",
-                objects.borrow().len()
+                boot_slots.len()
             );
         }
     }
@@ -3429,13 +3355,7 @@ fn run() {
             matrix_fields.insert(*id, Val::num(value));
         }
     }
-    let identity_matrix = {
-        let mut o = objects.borrow_mut();
-        let id = o.len() as u32;
-        o.push(ObjSlot { class_id: 0, fields: matrix_fields.into(), created: next_created });
-        next_created += 1;
-        id
-    };
+    let identity_matrix = push_boot_slot(&mut boot_slots, 0, matrix_fields);
     let mut builtin_types_seed = HashMap::new();
     builtin_types_seed.insert(
         identity_matrix,
@@ -3454,13 +3374,7 @@ fn run() {
                     fields.insert(*id, Val::num(value));
                 }
             }
-            let id = {
-                let mut o = objects.borrow_mut();
-                let id = o.len() as u32;
-                o.push(ObjSlot { class_id: 0, fields: fields.into(), created: next_created });
-                next_created += 1;
-                id
-            };
+            let id = push_boot_slot(&mut boot_slots, 0, fields);
             builtin_types_seed.insert(id, BuiltinType { tag: 0x24, path: "/matrix".to_owned() });
             match row.binary_search_by_key(&transform_id, |(k, _)| *k) {
                 Ok(at) => row[at].1 = Val::object(id),
@@ -3468,7 +3382,7 @@ fn run() {
             }
         }
     }
-    let shared_transform_end = objects.borrow().len() as u32;
+    let shared_transform_end = boot_slots.len() as u32;
     if transform_id != 0xFFFF {
         for (i, row) in defaults.iter_mut().enumerate() {
             let appearance_default = class_paths.get(i).is_some_and(|p| {
@@ -3720,12 +3634,8 @@ fn run() {
     let tile_h = layout.as_ref().map_or(32, |l| l.tile_h);
     let map_format = layout.as_ref().map_or(0, |l| l.map_format);
     // world.params is always a list in dd.exe (empty without launch parameters).
-    let world_params = {
-        let mut lists = lists_h.borrow_mut();
-        lists.push(Vec::new());
-        assoc_h.borrow_mut().resize(lists.len(), Assoc::default());
-        Val { tag: 0x28, data: (lists.len() - 1) as u32 }
-    };
+    let world_params = Val { tag: 0x28, data: boot_lists.len() as u32 };
+    boot_lists.push(Vec::new());
     // The DMB stores `world.mob` as an index into its mobtype table immediately
     // before the world header. TG's DMB leaves no populated world field for it,
     // so read the real value here instead of guessing from mobtypes[0].
@@ -3836,7 +3746,7 @@ fn run() {
         tile_w,
         tile_h,
         map_format,
-        next_object_creation: Cell::new(next_created),
+        next_object_creation: Cell::new(boot_slots.len() as u32 + 1),
         filter_epoch: Cell::new(next_filter_epoch()),
         ticker: runtime::TickerWorld {
             loop_budget: if h.flags & 0x2 != 0 { u32::MAX } else { runtime::LOOP_BUDGET },
@@ -3853,10 +3763,12 @@ fn run() {
         ref_counts: RefCell::new(Default::default()),
     });
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
-    let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(
-        &objects.borrow(),
-        loc_id_spatial,
-    )));
+    let contents = Rc::new(RefCell::new(ContentsIndex::from_objects(&boot_slots, loc_id_spatial)));
+    let objects = Rc::new(RefCell::new(boot_slots));
+    let mut boot_assoc = Vec::with_capacity(boot_lists.capacity());
+    boot_assoc.resize_with(boot_lists.len(), Assoc::default);
+    let lists_h = Rc::new(RefCell::new(boot_lists));
+    let assoc_h = Rc::new(RefCell::new(boot_assoc));
     // TG declares many verbs as ordinary procs with `set category = "..."`, so
     // path matching alone misses them. DMB proc metadata carries the category
     // for every verb; use both sources to build the client's verb table.
@@ -4120,9 +4032,8 @@ fn run() {
                 let preview_mob = ensure_listen_player(&vm);
                 if let Some(player_id) = preview_mob {
                     vm.drain();
-                    let class_path = vm.objects.borrow()
-                        .get(player_id as usize)
-                        .and_then(|slot| vm.class_paths.get(slot.class_id as usize))
+                    let class_path = vm.heap().class_of(player_id)
+                        .and_then(|class| vm.class_paths.get(class as usize))
                         .cloned()
                         .unwrap_or_else(|| "?".to_string());
                     eprintln!("[net] VM snapshot mob object={player_id} class={class_path}");
@@ -4560,31 +4471,25 @@ fn run() {
                     let dep_id = vm.strings.iter().position(|s| s == "dependencies").map(|i| i as u32);
                     let dependents_id = vm.strings.iter().position(|s| s == "dependents").map(|i| i as u32);
                     let mut out = String::new();
-                    let objs = vm.objects.borrow();
-                    for o in objs.iter() {
-                        let path = vm.class_paths.get(o.class_id as usize).cloned().unwrap_or_default();
+                    let heap = vm.heap();
+                    heap.for_each(&mut |object, class| {
+                        let path = vm.class_paths.get(class as usize).cloned().unwrap_or_default();
                         if !path.starts_with("/datum/controller/subsystem/") {
-                            continue;
+                            return;
                         }
-                        let items: Vec<Val> = dep_id
-                            .and_then(|id| o.fields.get(&id).copied())
+                        let linked = |field: Option<u32>| field.and_then(|id| heap.own(object, id))
                             .filter(|v| v.tag == 0x28)
-                            .and_then(|v| vm.dmlists.borrow().get(v.data as usize).cloned())
+                            .map(|v| vm.lists().with_positions(v.data, <[Val]>::to_vec))
                             .unwrap_or_default();
-                        let deps: Vec<String> = items
-                            .iter()
+                        let deps: Vec<String> = linked(dep_id).iter()
                             .map(|v| vm.class_paths.get(v.data as usize).cloned().unwrap_or_default())
                             .collect();
-                        let items2: Vec<Val> = dependents_id
-                            .and_then(|id| o.fields.get(&id).copied())
-                            .filter(|v| v.tag == 0x28)
-                            .and_then(|v| vm.dmlists.borrow().get(v.data as usize).cloned())
-                            .unwrap_or_default();
+                        let items2 = linked(dependents_id);
                         let mut depnts: Vec<String> = items2
                             .iter()
                             .map(|v| {
                                 if v.tag == 0x29 {
-                                    vm.objects.borrow().get(v.data as usize).and_then(|x| vm.class_paths.get(x.class_id as usize).cloned()).unwrap_or_default()
+                                    heap.class_of(v.data).and_then(|c| vm.class_paths.get(c as usize)).cloned().unwrap_or_default()
                                 } else {
                                     format!("tag0x{:x}", v.tag)
                                 }
@@ -4592,7 +4497,7 @@ fn run() {
                             .collect();
                         depnts.sort();
                         out.push_str(&format!("EDGE\t{}\tDEPS\t{}\tDEPENDENTS\t{}\n", path, deps.join(","), depnts.join(",")));
-                    }
+                    });
                     let _ = std::fs::write("edge_dump.txt", out);
                 }
                 let errs = vm.err_log.borrow();
