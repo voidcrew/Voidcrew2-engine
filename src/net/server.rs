@@ -3402,11 +3402,33 @@ impl Server {
                     let view = c.viewport_in(world);
                     self.resolve_tiles(vm, centre, view);
                     if let Some(world) = self.world.as_ref() {
-                        if self.clients[i].plan.is_some() {
-                            let (ox,oy,w,h)=world.cache_rect(centre.0,centre.1,view);
-                            self.clients[i].cache=Some((ox,oy,centre.2,w,h));
-                        }
-                        self.clients[i].publish_scene(world, move |c,w| c.send_full_cache(w,centre.0,centre.1,centre.2,view));
+                        // Refresh only the overlap with the cache sent to this connection.
+                        let left = cx.max(x - 1);
+                        let right = cx.saturating_add(cw).min(x - 1 + w).min(world.width);
+                        let bottom = cy.max(y - 1);
+                        let top = cy.saturating_add(ch).min(y - 1 + h).min(world.height);
+                        self.clients[i].publish_scene(world, move |c, world| {
+                            let mut cells = Vec::new();
+                            let mut bindings = Vec::new();
+                            for row in bottom..top {
+                                for col in left..right {
+                                    let cell = (u32::from(cz) * u32::from(world.height) + u32::from(row))
+                                        * u32::from(world.width) + u32::from(col);
+                                    let app = world.turf_appid(col, row, cz);
+                                    let area = world.turf_area_index_at_cell(cell as usize).unwrap_or(0xffff);
+                                    c.ensure_appid(world, app);
+                                    if area != 0xffff && c.areas_bound.insert(area)
+                                        && let Some(&(_, id)) = world.area_appids.iter().find(|p| p.0 == area) {
+                                        c.ensure_appid(world, id);
+                                        bindings.push((area, id));
+                                    }
+                                    cells.push((cell, app, area));
+                                }
+                            }
+                            for body in WireWorld::cell_refresh_bodies(&cells, &bindings) {
+                                c.send(S2C_CELL_REFRESH, &body);
+                            }
+                        });
                     }
                 }
             }
