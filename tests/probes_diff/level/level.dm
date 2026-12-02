@@ -21,6 +21,7 @@
     color = "#ff0000"
 /turf/eager
 /turf
+    var/list/atmos_adjacent_turfs
     var/smoothing_junction = 0
     var/initial_gas_mix = "O2=20"
     var/flags_1 = 0
@@ -28,7 +29,7 @@
     var/air
 /datum/gas_mixture/immutable/planetary/shared_turf
 /datum/controller
-    var/list/planetary_shared_turf_air = list()
+    var/global/list/planetary_shared_turf_air = list()
     var/list/planetary = list()
     var/list/string_lists = list()
 var/global/datum/controller/GLOB = new
@@ -242,3 +243,52 @@ var/global/side
     client.eye=src
     client.perspective=MOB_PERSPECTIVE
     world.log << "LEVEL LIVE standing on [loc.type]"
+
+// Small game-caller fixture for the class static cache, distinct neighbour lists,
+// sparse cleanup and per-z area-index reconciliation.
+/proc/game_level_start()
+    setup(8)
+    GLOB.planetary_shared_turf_air = list("O2=20" = new /datum/gas_mixture/immutable/planetary/shared_turf)
+    RD("rd_var_bind")(list(list(/turf,"atmos_adjacent_turfs","tile","val")))
+    image_id = RD("rd_image_define")(FLOOR,row())
+    job = RD("rd_test_level")(3,3,FLOOR,image_id,/turf/eager,0)
+    return "submitted"
+
+/proc/game_level_finish()
+    var/list/installed = RD("rd_level_commit")(job,1,1,3,3,list(A,B))
+    if(installed["eager"] || !(original in installed["previous_areas"])) return "wrong install receipt"
+    var/turf/centre = locate(4,4,1)
+    var/turf/edge = locate(4,3,1)
+    var/obj/later = new(centre)
+    var/obj/first = new(edge)
+    var/obj/second = new(edge)
+    var/obj/nested = new(first)
+    var/obj/other = new(locate(4,2,1))
+    var/list/region = RD("rd_region_contents")(1,3,3,3,3)
+    if(region.len!=3 || region[1]!=first || region[2]!=second || region[3]!=later) return "wrong region contents or order"
+    later.loc = other.loc
+    second.loc = first
+    region = RD("rd_region_contents")(1,4,3,1,1)
+    if(region.len!=1 || region[1]!=first) return "stale contents after movement"
+    first.loc = other.loc
+    if(length(RD("rd_region_contents")(1,3,3,3,3))) return "vacated region still occupied"
+    del(nested)
+    del(second)
+    del(first)
+    del(later)
+    del(other)
+    if(length(centre.atmos_adjacent_turfs)!=4 || length(edge.atmos_adjacent_turfs)!=3) return "wrong adjacency"
+    if(centre.atmos_adjacent_turfs[edge]!=1 || edge.atmos_adjacent_turfs[centre]!=1) return "one-way edge"
+    if(length(RD("rd_region_touched")(1,3,3,3,3,1))) return "native lists entered the DM scrub set"
+    edge.flags_1 = 96
+    var/list/touched = RD("rd_region_touched")(1,3,3,3,3,1)
+    if(touched.len!=1 || touched[1]!=edge) return "lost DM override"
+    var/turf/outside = locate(4,2,1)
+    outside.atmos_adjacent_turfs = list()
+    outside.atmos_adjacent_turfs[edge] = 1
+    var/list/r = RD("rd_level_release")(1,3,3,3,3,/turf/base,original)
+    if(outside.atmos_adjacent_turfs) return "outside turf kept a released air edge"
+    if(!(A in r["previous_areas"]) || centre.atmos_adjacent_turfs || centre.loc!=original) return "bad release"
+    if(RD("rd_area_turf_count")(A,1) || RD("rd_area_turf_count")(original,1)!=64) return "bad area indexes"
+    RD("rd_job_free")(job)
+    return "game level ok"

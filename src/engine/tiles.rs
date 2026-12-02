@@ -1141,6 +1141,27 @@ impl TileMap {
         }
         count
     }
+    /// Occupied turf locations in row-major order, scoped to a validated rectangle.
+    pub(crate) fn occupied_tiles_in(&self, rect: Rect) -> Vec<u32> {
+        let levels = self.levels.borrow();
+        let occupied = &levels[usize::from(rect.z) - 1].movable_counts;
+        if usize::from(rect.w) * usize::from(rect.h) <= occupied.len() {
+            return rect.ids().filter(|id| occupied.contains_key(id)).collect();
+        }
+        let mut ids: Vec<_> = occupied.keys().copied().filter(|&id| rect.contains(id)).collect();
+        ids.sort_unstable();
+        ids
+    }
+    /// Exclude engine columns (including the materialized air adjacency list).
+    /// Game lighting, signals, components and active-atmos flags live in fields.
+    pub(crate) fn unbound_fields_in(&self, rect: Rect, out: &mut Vec<u32>) {
+        out.clear();
+        let levels = self.levels.borrow();
+        if let Some(level) = levels.get(usize::from(rect.z) - 1) {
+            out.extend(level.fields.keys().copied().filter(|&id| rect.contains(id)));
+            out.sort_unstable();
+        }
+    }
     pub(crate) fn touched_in(&self, z: u16, x: u16, y: u16, w: u16, h: u16, out: &mut Vec<u32>) {
         out.clear();
         let levels = self.levels.borrow();

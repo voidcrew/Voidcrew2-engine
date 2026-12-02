@@ -488,6 +488,7 @@ struct LevelOutput {
     // original worker plan separately for conversion, retries and the replay hash.
     committed_eager: RefCell<Option<Vec<(u32, TypeId)>>>,
     offsets: Cell<[usize; PLAN_KINDS.len()]>,
+    terrain_offset: Cell<usize>,
 }
 
 pub(super) fn generate(
@@ -546,6 +547,7 @@ pub(super) fn generate(
                 level,
                 committed_eager: RefCell::default(),
                 offsets: Cell::default(),
+                terrain_offset: Cell::new(0),
             })
             .collect(),
         hash: result.hash,
@@ -638,6 +640,64 @@ impl Output {
         self.levels.iter().map(|l| l.plan(kind).len()).sum()
     }
 
+    // Transitional materialization for DM runtimes without level commit. This cursor
+    // is independent of all nine placement plans and never changes the replay hash.
+    fn take_terrain(&self, cx: &BridgeCx, max: usize) -> BridgeResult {
+        // The transitional reader covers the surface level only.
+        let surface = &self.levels[0];
+        let level = &surface.level;
+        let data = &level.data;
+        let column = |name| {
+            data.columns
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| c.bytes.as_slice())
+                .ok_or_else(|| format!("missing planet column {name}"))
+        };
+        let biome = column("generating_biome")?;
+        let river = column("planet_river")?;
+        let ore = column("mineralType")?;
+        let amount = column("mineralAmt")?;
+        let floor = column("turf_type")?;
+        let path = |id: u32| Val {
+            tag: cx.frame.class_tags[id as usize],
+            data: id,
+        };
+        let optional = |bytes: &[u8], i: usize, palette: &[u32]| {
+            let index = u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]);
+            index
+                .checked_sub(1)
+                .map_or_else(Val::null, |k| path(palette[usize::from(k)]))
+        };
+        let start = surface.terrain_offset.get();
+        let end = start.saturating_add(max).min(data.cells.len());
+        let w = usize::from(data.width);
+        let mut rows = Vec::with_capacity(end - start);
+        for i in start..end {
+            let cell = &data.cells[i];
+            rows.push(api::make_list(
+                cx,
+                &[
+                    Val::num((i % w) as f32),
+                    Val::num((i / w) as f32),
+                    Val::num(1.),
+                    path(data.classes[usize::from(cell.class)]),
+                    path(level.biome_keys[usize::from(biome[i])]),
+                    Val::num(f32::from(
+                        data.area_keys[usize::from(cell.area)] == AREA_CAVE,
+                    )),
+                    Val::num(f32::from(river[i / 8] & (1 << (i % 8)) != 0)),
+                    optional(ore, i, &level.mineral_types),
+                    Val::num(f32::from(amount[i])),
+                    optional(floor, i, &level.mineral_floors),
+                ],
+            ));
+        }
+        let batch = api::make_list(cx, &rows);
+        surface.terrain_offset.set(end);
+        Ok(BridgeOut::Value(batch))
+    }
+
     pub(super) fn info(&self, cx: &BridgeCx) -> BridgeOut {
         let data = &self.levels[0].level.data;
         let paths = |tag, ids: Vec<&TypeId>| {
@@ -662,6 +722,7 @@ impl Output {
                 "tiles",
                 Val::num((data.cells.len() * self.levels.len()) as f32),
             ),
+            ("terrain", Val::num(data.cells.len() as f32)),
             ("cave_tiles", Val::num(self.caves as f32)),
             ("turf_types", paths(0x0a, classes)),
             ("biomes", paths(0x20, biomes)),
@@ -740,11 +801,18 @@ pub(crate) fn commit_level(
 pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let handle = job(cx, args[0])?;
     let name = api::arg_text(cx, args, 1)?;
+    let max = uint(args[2], "max", 0, u32::MAX)? as usize;
+    if name == "terrain" {
+        return cx
+            .vm
+            .engine
+            .jobs
+            .with_output(handle, |out: &Output| out.take_terrain(cx, max))?;
+    }
     let kind = PLAN_KINDS
         .iter()
         .position(|&k| k == name)
         .ok_or_else(|| format!("unknown planet plan kind '{name}'"))?;
-    let max = uint(args[2], "max", 0, u32::MAX)? as usize;
     cx.vm.engine.jobs.with_output(handle, |out: &Output| {
         let mut rows = Vec::new();
         for (depth, level) in out.levels.iter().enumerate() {
