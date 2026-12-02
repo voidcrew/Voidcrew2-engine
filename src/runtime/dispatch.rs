@@ -4,6 +4,29 @@ use super::state::*;
 use std::cell::Cell;
 use std::collections::HashMap;
 
+pub(crate) struct MethodIndex<'a> {
+    methods: Vec<HashMap<&'a str, usize>>,
+    classes: Vec<Option<usize>>,
+    world: Option<usize>,
+}
+
+impl<'a> MethodIndex<'a> {
+    fn new(paths: &[String], procs: &'a HashMap<String, usize>) -> Self {
+        let mut methods = Vec::new();
+        let owners: HashMap<_, _> = index_class_methods(procs).into_iter().map(|(path, row)| {
+            let index = methods.len();
+            methods.push(row);
+            (path, index)
+        }).collect();
+        let classes = paths.iter().map(|path| owners.get(path.as_str()).copied()).collect();
+        Self { methods, classes, world: owners.get("/world").copied() }
+    }
+
+    fn lookup(&self, row: Option<usize>, name: &str) -> Option<usize> {
+        self.methods[row?].get(name).copied()
+    }
+}
+
 fn index_class_methods(procs: &HashMap<String, usize>) -> HashMap<&str, HashMap<&str, usize>> {
     let mut index: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
     for (path, &proc) in procs {
@@ -110,11 +133,8 @@ impl<'a> Vm<'a> {
 
     /// The proc or verb `name` (underscored) that `class` resolves, nearest class first.
     pub(crate) fn class_method(&self, class: usize, name: &str) -> Option<usize> {
-        let methods = self.method_index.get_or_init(|| index_class_methods(self.proc_index));
-        self.class_chain(Some(class)).find_map(|c| {
-            let cp = self.class_paths.get(c)?;
-            methods.get(cp.as_str()).and_then(|names| names.get(name)).copied()
-        })
+        let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
+        self.class_chain(Some(class)).find_map(|c| methods.lookup(*methods.classes.get(c)?, name))
     }
 
     /// The type path dd.exe names in `undefined proc or verb <path>/<name>()`, and the
@@ -196,8 +216,8 @@ impl<'a> Vm<'a> {
         // declared it: TG ships a null TGS stub first and the real override
         // second, while other DMBs do the reverse. The method index already
         // keeps the highest (latest) proc id for duplicate names.
-        let methods = self.method_index.get_or_init(|| index_class_methods(self.proc_index));
-        methods.get("/world").and_then(|names| names.get(name)).copied()
+        let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
+        methods.lookup(methods.world, name)
     }
 
     /// A user override of a built-in `/client` proc uses the built-in as its

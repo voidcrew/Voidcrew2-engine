@@ -2218,7 +2218,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) proc_class: &'a [u32],
     pub(crate) proc_suffix: &'a [String],
     pub(crate) proc_index: &'a HashMap<String, usize>,
-    pub(crate) method_index: std::cell::OnceCell<HashMap<&'a str, HashMap<&'a str, usize>>>,
+    pub(crate) method_index: std::cell::OnceCell<super::dispatch::MethodIndex<'a>>,
     /// Includes misses so native movement hooks also skip the class walk on reuse.
     pub(crate) movement_hooks: RefCell<HashMap<(u32, &'static str), Option<usize>>>,
     pub(crate) previous_proc: &'a [Option<usize>],
@@ -3206,6 +3206,21 @@ pub(super) mod multi_vm_tests {
                 err_log: RefCell::new(Vec::new()),
             }
         }
+    }
+
+    #[test]
+    fn class_id_dispatch_preserves_inheritance_and_world_namespace() {
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "methods", ..Default::default() });
+        fixture.proc_index.extend([
+            ("/atom/proc/ping".into(), 1),
+            ("/obj/verb/ping".into(), 2),
+            ("/world/proc/ping".into(), 3),
+        ]);
+        let vm = fixture.vm();
+        assert_eq!(vm.class_method(4, "ping"), Some(2));
+        assert_eq!(vm.class_method(5, "ping"), Some(1));
+        assert_eq!(vm.class_method(0, "ping"), None);
+        assert_eq!(vm.world_proc("ping"), Some(3));
     }
 
     #[test]
