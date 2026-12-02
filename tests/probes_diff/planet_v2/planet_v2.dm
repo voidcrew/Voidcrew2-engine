@@ -106,6 +106,8 @@ var/global/waited
                 var/key = "[x],[y]"
                 if(key in seen)
                     return "done: duplicate [kind] at [key]"
+                if(kind == "eager" && y * 63 + x != length(entries))
+                    return "done: eager scan order at [key]"
                 seen[key] = 1
                 if(kind == "bleed" && !isnull(path) || kind == "eager" && !ispath(path,/turf) || \
                     kind == "objects" && path != /obj/flower || kind == "mobs" && !(path in list(/mob/grazer,/mob/hunter)) || \
@@ -113,16 +115,14 @@ var/global/waited
                     kind == "megafauna" && path != /mob/boss)
                     return "done: wrong payload [kind] [path]"
                 entries += "[x],[y],[row[3]],[path]"
-        if(length(rd_again(kind)))
+        var/list/exhausted = RD("rd_planet_take")(job, kind, 10)
+        if(!islist(exhausted) || length(exhausted))
             return "done: repeated exhausted read [kind]"
         var/expected_empty = kind == "ruins" || kind == "links"
-        if((length(entries) == 0) != expected_empty || ((kind in list("mobs","eager","objects","ruins")) && length(entries) != info[kind]))
+        if((length(entries) == 0) != expected_empty || !(kind in info) || length(entries) != info[kind])
             return "done: wrong count [kind] [length(entries)]"
         world.log << "V2 [kind] [length(entries)] [md5(jointext(entries,"\n"))]"
     if(dump != RD("rd_planet_dump")(job))
         return "done: dump changed after draining"
     RD("rd_job_free")(job)
     return "done:ok [info["hash"]] [md5(dump)]"
-
-/proc/rd_again(kind)
-    return RD("rd_planet_take")(job, kind, 10)
