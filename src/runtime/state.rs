@@ -2319,6 +2319,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) class_inits: Vec<u32>,
     pub(crate) class_init_overrides: Vec<Vec<u32>>,
     pub(crate) class_init_programs: RefCell<HashMap<u32, Option<Rc<super::initializers::Initializer>>>>,
+    /// Per-DMB constructor resolution, including classes with no New proc.
+    pub(crate) constructors: RefCell<HashMap<u32, Option<usize>>>,
     /// Compiled appearance words from the DMB class table, for wire generation.
     pub(crate) class_flags_rc: Rc<Vec<u32>>,
     pub(crate) genesis_seen: Cell<bool>,
@@ -3192,6 +3194,7 @@ pub(super) mod multi_vm_tests {
                 class_inits: vec![0xFFFF; class_count],
                 class_init_overrides: vec![Vec::new(); class_count],
                 class_init_programs: RefCell::new(HashMap::new()),
+                constructors: RefCell::new(HashMap::new()),
                 class_flags_rc: Rc::new(vec![0; class_count]),
                 genesis_seen: Cell::new(false),
                 plain_class_fields: std::cell::OnceCell::new(),
@@ -3203,6 +3206,25 @@ pub(super) mod multi_vm_tests {
                 err_log: RefCell::new(Vec::new()),
             }
         }
+    }
+
+    #[test]
+    fn constructors_cache_inherited_overridden_and_absent_new() {
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "constructors", ..Default::default() });
+        fixture.proc_index.extend([
+            ("/atom/movable/proc/New".into(), 1),
+            ("/obj/New".into(), 2),
+            ("/obj/proc/New".into(), 3),
+        ]);
+        let vm = fixture.vm();
+        for _ in 0..2 {
+            assert_eq!(vm.find_new_proc(2), Some(1));
+            assert_eq!(vm.find_new_proc(3), Some(2));
+            assert_eq!(vm.find_new_proc(4), Some(2));
+            assert_eq!(vm.find_new_proc(6), None);
+            assert_eq!(vm.find_new_proc(u32::MAX), None);
+        }
+        assert_eq!(vm.constructors.borrow().len(), 4);
     }
 
     #[test]

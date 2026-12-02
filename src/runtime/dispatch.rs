@@ -220,6 +220,11 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn find_new_proc(&self, class_id: u32) -> Option<usize> {
+        self.class_paths.get(class_id as usize)?;
+        *self.constructors.borrow_mut().entry(class_id).or_insert_with(|| self.resolve_new_proc(class_id))
+    }
+
+    fn resolve_new_proc(&self, class_id: u32) -> Option<usize> {
         let mut class = class_id as usize;
         for _ in 0..64 {
             let path = self.class_paths.get(class)?;

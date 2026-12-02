@@ -4079,6 +4079,7 @@ fn run() {
                 names
             }).collect()).unwrap_or_default(),
             class_init_programs: RefCell::new(HashMap::new()),
+            constructors: RefCell::new(HashMap::new()),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
@@ -4752,6 +4753,7 @@ fn run() {
                 names
             }).collect()).unwrap_or_default(),
             class_init_programs: RefCell::new(HashMap::new()),
+            constructors: RefCell::new(HashMap::new()),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
