@@ -123,6 +123,58 @@ impl Chunk {
     }
 }
 
+// A level has at most 64 x 64 chunks. Index by the two six-bit coordinates;
+// allocate a row only when it contains an explicit chunk.
+type ChunkRow = [Option<Chunk>; 64];
+
+#[derive(Default)]
+struct ChunkRows(Vec<Option<Box<ChunkRow>>>);
+
+impl ChunkRows {
+    fn get(&self, key: u16) -> Option<&Chunk> {
+        let key = usize::from(key);
+        self.0.get(key / 64)?.as_ref()?[key % 64].as_ref()
+    }
+
+    fn slot_mut(&mut self, key: u16) -> &mut Option<Chunk> {
+        let key = usize::from(key);
+        let row = key / 64;
+        if self.0.len() <= row {
+            self.0.resize_with(row + 1, || None);
+        }
+        &mut self.0[row].get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)))[key % 64]
+    }
+
+    fn compact(&mut self, left: usize, bottom: usize, right: usize, top: usize, uniform: Cell) {
+        for entry in self.0.iter_mut().take(top + 1).skip(bottom) {
+            let Some(row) = entry else { continue };
+            for slot in &mut row[left..=right] {
+                if let Some(Chunk::Dense(cells)) = slot {
+                    let first = cells[0];
+                    if cells[1..].iter().all(|cell| *cell == first) {
+                        *slot = Some(Chunk::Uniform(first));
+                    }
+                }
+                if matches!(slot, Some(Chunk::Uniform(cell)) if *cell == uniform) {
+                    *slot = None;
+                }
+            }
+            if row.iter().all(Option::is_none) { *entry = None; }
+        }
+    }
+
+    fn payload_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<Option<Box<ChunkRow>>>() + self.0.iter().flatten()
+            .map(|row| size_of::<ChunkRow>() + row.iter().flatten().filter(|c| matches!(c, Chunk::Dense(_)))
+                .count() * size_of::<[Cell; 256]>()).sum::<usize>()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.iter().flatten().map(|row| row.iter().flatten().count()).sum()
+    }
+}
+
 // One creation range covers a whole level or a newly exposed strip. Clipping a
 // range keeps its original stride, so resizing never changes a retained stamp.
 struct BirthRange {
@@ -146,7 +198,7 @@ impl BirthRange {
 struct Level {
     looks: Vec<LookKey>,
     uniform: Cell,
-    chunks: HashMap<u16, Chunk>,
+    chunks: ChunkRows,
     classes: Palette,
     areas: Palette,
     area_counts: HashMap<u32, u32>,
@@ -170,13 +222,7 @@ impl Level {
         let palette = |p: &Palette| {
             p.ids.capacity() * size_of::<u32>() + map_bytes(&p.indices) + map_bytes(&p.overflow)
         };
-        map_bytes(&self.chunks)
-            + self
-                .chunks
-                .values()
-                .filter(|c| matches!(c, Chunk::Dense(_)))
-                .count()
-                * size_of::<[Cell; 256]>()
+        self.chunks.payload_bytes()
             + self.looks.capacity() * size_of::<LookKey>()
             + palette(&self.classes)
             + palette(&self.areas)
@@ -207,7 +253,7 @@ impl Level {
         Self {
             uniform,
             looks: Vec::new(),
-            chunks: HashMap::new(),
+            chunks: ChunkRows::default(),
             creation: HashMap::new(),
             births: Vec::new(),
             classes,
@@ -251,16 +297,13 @@ impl Level {
     fn cell(&self, id: u32) -> Cell {
         let (chunk, index) = slot(id);
         self.chunks
-            .get(&chunk)
+            .get(chunk)
             .map_or(self.uniform, |chunk| chunk.read(index))
     }
     fn write(&mut self, id: u32, cell: Cell) {
         let (chunk, index) = slot(id);
-        if cell != self.uniform || self.chunks.contains_key(&chunk) {
-            self.chunks
-                .entry(chunk)
-                .or_insert(Chunk::Uniform(self.uniform))
-                .write(index, cell);
+        if cell != self.uniform || self.chunks.get(chunk).is_some() {
+            self.chunks.slot_mut(chunk).get_or_insert(Chunk::Uniform(self.uniform)).write(index, cell);
         }
     }
     fn area(&self, id: u32) -> u32 {
@@ -457,15 +500,7 @@ impl TileMap {
     }
     pub(crate) fn compact_chunks(&self) {
         for level in self.levels.borrow_mut().iter_mut() {
-            level.chunks.retain(|_, chunk| {
-                if let Chunk::Dense(cells) = chunk {
-                    let first = cells[0];
-                    if cells.iter().all(|cell| *cell == first) {
-                        *chunk = Chunk::Uniform(first);
-                    }
-                }
-                !matches!(chunk, Chunk::Uniform(cell) if *cell == level.uniform)
-            });
+            level.chunks.compact(0, 0, 63, 63, level.uniform);
         }
     }
     pub(crate) fn class_of(&self, id: u32) -> Option<u32> {
@@ -600,12 +635,12 @@ impl TileMap {
         let zi = self.level(id)?;
         let mut levels = self.levels.borrow_mut();
         let level = levels.get_mut(zi)?;
-        let class = level.class(id);
+        let cell = level.cell(id);
+        let class = level.classes.decode(id, cell.class);
         if class == DELETED_CLASS {
             return None;
         }
-        let image = level.cell(id).image;
-        let field = self.image_field(image, field);
+        let field = self.image_field(cell.image, field);
         let old = if let Some(m) = self.bindings.member(class, field) {
             self.write_bound(level, id, m, v, true).unwrap()
         } else {
@@ -616,7 +651,7 @@ impl TileMap {
         };
         // Visual writes compare against the previous effective value. The
         // image row retains its own counted edge when a tile shadows it.
-        old.or_else(|| self.image_value(image, field))
+        old.or_else(|| self.image_value(cell.image, field))
     }
     pub(crate) fn set_bound(&self, id: u32, m: Member, v: Val, accept_override: bool) -> Result<Option<Val>, ()> {
         let mut levels = self.levels.borrow_mut();
@@ -959,7 +994,7 @@ impl TileMap {
                         } else {
                             Chunk::Dense(Box::new(chunk))
                         };
-                        level.chunks.insert(cy * 64 + cx, data);
+                        *level.chunks.slot_mut(cy * 64 + cx) = Some(data);
                     }
                 }
             } else {
@@ -1008,22 +1043,9 @@ impl TileMap {
         }
         // Compact just the overlapping chunks. Border padding still names the old prototype.
         if !whole {
-            for cy in (rect.y - 1) / 16..=(rect.y + rect.h - 2) / 16 {
-                for cx in (rect.x - 1) / 16..=(rect.x + rect.w - 2) / 16 {
-                    let key = cy * 64 + cx;
-                    if let Some(chunk) = level.chunks.get_mut(&key) {
-                        if let Chunk::Dense(cells) = chunk {
-                            let first = cells[0];
-                            if cells[1..].iter().all(|v| *v == first) {
-                                *chunk = Chunk::Uniform(first);
-                            }
-                        }
-                        if matches!(chunk,Chunk::Uniform(c) if *c==level.uniform) {
-                            level.chunks.remove(&key);
-                        }
-                    }
-                }
-            }
+            level.chunks.compact(usize::from((rect.x - 1) / 16), usize::from((rect.y - 1) / 16),
+                usize::from((rect.x + rect.w - 2) / 16), usize::from((rect.y + rect.h - 2) / 16),
+                level.uniform);
         }
         before.map_or(0, |n| n.saturating_sub(level.payload_bytes()))
     }
@@ -1222,6 +1244,22 @@ impl TileMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compacting_a_chunk_range_preserves_neighbours_and_frees_empty_rows() {
+        let mut chunks = ChunkRows::default();
+        let default = Cell::default();
+        let special = Cell { area: 7, ..default };
+        *chunks.slot_mut(63) = Some(Chunk::Uniform(special));
+        *chunks.slot_mut(4094) = Some(Chunk::Uniform(special));
+        *chunks.slot_mut(4095) = Some(Chunk::Dense(Box::new([default; 256])));
+        chunks.compact(63, 63, 63, 63, default);
+        assert!(chunks.get(4095).is_none());
+        assert_eq!(chunks.get(4094).unwrap().read(0), special);
+        chunks.compact(62, 63, 62, 63, special);
+        assert!(chunks.0[63].is_none());
+        assert_eq!(chunks.get(63).unwrap().read(255), special);
+    }
     fn map() -> TileMap {
         let map = TileMap::new(
             2,
@@ -1311,7 +1349,7 @@ mod tests {
             h: 20,
         };
         assert!(map.replace_rect(full, Proto { class: 1, area: 7 }, None) > 0);
-        assert!(map.levels.borrow()[0].chunks.is_empty());
+        assert_eq!(map.levels.borrow()[0].chunks.len(), 0);
         assert_eq!(map.counts.borrow().object(19), 0);
         assert_eq!(map.own(inside, 12), None);
         assert_eq!(map.area_tile_count(7, 1), 660);
@@ -1392,7 +1430,7 @@ mod tests {
     fn uniform_growth_promotes_only_the_edited_chunk() {
         let map = map();
         let id = tile_id(17, 17, 2);
-        assert!(map.levels.borrow()[1].chunks.is_empty());
+        assert_eq!(map.levels.borrow()[1].chunks.len(), 0);
         map.set_area(id, 42);
         assert_eq!(map.area_tile_count(7, 2), 659);
         assert_eq!(map.area_tile_count(42, 2), 1);
@@ -1404,7 +1442,7 @@ mod tests {
         assert_eq!(map.class_of(tile_id(34, 1, 1)), None);
         map.set_area(id, 7);
         map.compact_chunks();
-        assert!(map.levels.borrow()[1].chunks.is_empty());
+        assert_eq!(map.levels.borrow()[1].chunks.len(), 0);
     }
     #[test]
     fn tile_fields_balance_edges_and_reset_on_replacement() {
