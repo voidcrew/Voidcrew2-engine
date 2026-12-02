@@ -2,6 +2,9 @@
 use super::*;
 use crate::engine::jobs::{GenCx, JobOutput};
 use std::cell::Cell;
+#[path = "finish_air.rs"]
+pub(crate) mod air;
+pub(crate) use air::finish_air;
 
 pub(super) const OPTIONS: &[&str] = &[
     "ore",
@@ -812,7 +815,9 @@ pub(crate) fn commit_level(
             w: data.width,
             h: data.height,
         };
-        let stats = level::install(cx.vm, z, x, y, data, areas)?;
+        let masks = selected.level.data.columns.iter().find(|c| c.name == "atmos_adjacent_turfs")
+            .ok_or("missing worker cardinal masks")?;
+        let stats = level::install_masked(cx.vm, z, x, y, data, areas, Some(&masks.bytes))?;
         let tiles = cx.vm.world.tiles.as_deref().unwrap();
         selected.installed.replace(Some(Installed {
             rect, first: tiles.created_seq(tile_id(x,y,z)),
@@ -822,8 +827,10 @@ pub(crate) fn commit_level(
         // A failed install changes neither the exposed plan nor any cursor.
         selected.publish_eager(&stats.eager);
         cx.vm.engine.jobs.record_commit(cx.vm.now.get(), job)?;
+        let eager_masks: Vec<_> = stats.eager.iter().map(|&(i,_)| Val::num(f32::from(masks.bytes[i as usize]))).collect();
         let receipt = level::bridge::receipt(cx, rect, stats);
         if let BridgeOut::Value(list) = receipt {
+            cx.vm.lists().set(list.data, api::make_text(cx,"eager_masks"), api::make_list(cx,&eager_masks));
             cx.vm.lists().set(
                 list.data,
                 api::make_text(cx, "convert_ms"),

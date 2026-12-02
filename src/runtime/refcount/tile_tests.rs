@@ -393,3 +393,31 @@ fn a_small_world_releases_a_replaced_vars_view_after_its_external_alias() {
         assert!(vm.lists().is_live(new.data) && vm.lists().is_live(other.data));
     });
 }
+
+#[test]
+fn finished_air_pairs_have_independent_counted_lists() {
+    with_large_tiles(|vm, _, _| {
+        use crate::engine::planet::bridge::v2::air::publish;
+        use crate::engine::level::reciprocal;
+        assert!(reciprocal(4, 8, 2));
+        assert!(!reciprocal(4, 4, 2));
+        bind(vm, "atmos_adjacent_turfs", "val");
+        let field = vm.string_ids("atmos_adjacent_turfs")[0];
+        let a = tile_id(2,2,1);
+        let b = tile_id(3,2,1);
+        let shared = Val { tag: 0x28, data: vm.lists().create(vec![], false) };
+        for id in [a,b] { vm.heap().set(id, field, shared); }
+        publish(vm, [(a, vec![b]), (b, vec![a])].into());
+        let left = vm.heap().get(a, field).unwrap();
+        let right = vm.heap().get(b, field).unwrap();
+        assert_ne!(left, right);
+        assert_eq!(right, shared);
+        assert_ownership(vm, shared, 1);
+        for (value, target) in [(left,b),(right,a)] {
+            assert_ownership(vm, value, 1);
+            assert_eq!(vm.lists().get(value.data, Val::object(target)), Some(Val::num(1.)));
+        }
+        vm.lists().cut(left.data, 0..1);
+        assert_eq!(vm.lists().len(right.data), 1);
+    });
+}

@@ -21,6 +21,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_area_turf_count", 2, area_count),
         entry("rd_image_define", 2, define),
         entry("rd_world_hash", 5, hash),
+        entry("rd_level_finish_air", 6, crate::engine::planet::bridge::v2::finish_air),
     ];
     CALLS
 }
@@ -146,6 +147,7 @@ pub(crate) fn receipt(cx: &BridgeCx, r: Rect, stats: InstallStats) -> BridgeOut 
             ("tiles", Val::num(stats.tiles as f32)),
             ("objects", Val::num(stats.objects as f32)),
             ("eager", Val::num(eager.len() as f32)),
+            ("air_boundary", object_list(cx, stats.air_boundary)),
             ("lighting_tiles", object_list(cx, stats.lighting)),
             ("source_tiles", object_list(cx, stats.sources)),
             ("eager_tiles", api::make_list(cx, &eager)),
@@ -243,7 +245,7 @@ pub(crate) fn table(vm: &Vm, owner: &str, name: &str, key: Val) -> Option<Val> {
         .flatten()
 }
 
-pub(super) fn stacked(vm: &Vm, z: u16) -> bool {
+pub(crate) fn stacked(vm: &Vm, z: u16) -> bool {
     let Some(mapping) = global(vm, "SSmapping") else {
         return false;
     };
@@ -375,7 +377,18 @@ fn class_path<'a>(vm: &'a Vm, value: Val) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-fn shared_air(vm: &Vm, gas: Val, air: Val) -> bool {
+/// The worker's passability bit alone cannot certify a class with a live hook.
+pub(super) fn image_passes_air(vm: &Vm, class: u32) -> bool {
+    let open = vm.text_to_path("/turf/open");
+    open.tag == 0x0a
+        && !mineral(&vm.class_paths[class as usize])
+        && vm.class_method(class as usize, "can_atmos_pass") == vm.class_method(open.data as usize, "can_atmos_pass")
+        && class_field(vm, class, "can_atmos_pass").is_some_and(|v| matches!(v.as_f32(), 1. | -1.))
+        && ["blocks_air", "density", "requires_activation", "_listen_lookup"].iter()
+            .all(|name| !class_field(vm, class, name).is_some_and(|v| v.truthy()))
+}
+
+pub(crate) fn shared_air(vm: &Vm, gas: Val, air: Val) -> bool {
     gas.tag == 0x06
         && class_path(vm, air) == Some("/datum/gas_mixture/immutable/planetary/shared_turf")
         && table(vm, "GLOB", "planetary_shared_turf_air", gas) == Some(air)
