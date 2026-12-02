@@ -427,6 +427,14 @@ fn partial_border_stops_view_but_can_supply_its_own_corners() {
         vm.advance_tick();
         assert_eq!(reg.borrow().raw((4, 5, 1)), [0.; 3]);
 
+        // Bulk appearance assignment bypasses DM's ordinary field setter.
+        let clear = Val::object(vm.heap().alloc(3, &[]));
+        vm.heap().set(clear.data, vm.opacity_id, N(0.));
+        vm.write_appearance(&frame, door.data, clear);
+        assert_eq!(call(vm, "rd_light_pending", &[]).unwrap(), N(1.));
+        vm.advance_tick();
+        assert!(reg.borrow().raw((5, 5, 1))[0] > 0.);
+
         // Negative and positive ties in DM round(x,1/64) go towards +infinity.
         assert_eq!(
             display([-1. / 128., 1. / 128., 3. / 128.]),
