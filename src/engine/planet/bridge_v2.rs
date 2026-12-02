@@ -6,6 +6,7 @@ use std::cell::Cell;
 pub(super) const OPTIONS: &[&str] = &[
     "ore",
     "rivers",
+    "ruins",
     "tile_classes",
     "bands",
     "dock_strip_rows",
@@ -297,6 +298,7 @@ pub(super) fn parse(
     for (key, v) in options {
         match key.as_str() {
             "ore" => spec.ore = ore(cx, v)?,
+            "ruins" => spec.ruins = super::super::ruins::decode(cx, v)?,
             "rivers" if v.tag != 0 => spec.rivers = Some(rivers(cx, v)?),
             "rivers" => (),
             "tile_classes" => {
@@ -388,6 +390,7 @@ const PLAN_KINDS: [&str; 9] = [
 ];
 
 enum Plan<'a> {
+    Ruins(&'a [super::super::ruins::Placement], u32),
     Typed(&'a [(u32, TypeId)]),
     Cells(&'a [u32]),
 }
@@ -395,6 +398,7 @@ enum Plan<'a> {
 impl Plan<'_> {
     fn len(&self) -> usize {
         match self {
+            Self::Ruins(entries, _) => entries.len(),
             Self::Typed(entries) => entries.len(),
             Self::Cells(entries) => entries.len(),
         }
@@ -402,6 +406,10 @@ impl Plan<'_> {
 
     fn entry(&self, index: usize) -> (u32, Option<TypeId>) {
         match self {
+            Self::Ruins(entries, w) => {
+                let p = entries[index];
+                (u32::from(p.rect.y) * w + u32::from(p.rect.x), Some(p.kind))
+            }
             Self::Typed(entries) => (entries[index].0, Some(entries[index].1)),
             Self::Cells(entries) => (entries[index], None),
         }
@@ -420,6 +428,7 @@ pub(super) struct Output {
     // VM-thread consumption is independent for each kind. Keep the worker result
     // immutable so info, the replay hash and dump always describe the original job.
     offsets: Cell<[usize; PLAN_KINDS.len()]>,
+    stamped: RefCell<BTreeSet<usize>>,
 }
 
 pub(super) fn generate(
@@ -480,7 +489,33 @@ pub(super) fn generate(
         river,
         caves,
         offsets: Cell::default(),
+        stamped: RefCell::default(),
     }))
+}
+
+/// Drop all table and state borrows before any game callback can enter the bridge again.
+pub(crate) fn placement(
+    cx: &BridgeCx,
+    args: &[Val],
+    claim: bool,
+) -> Result<super::super::ruins::Placement, String> {
+    let handle = job(cx, args[0])?;
+    let i = uint(args[1], "one-based ruin index", 1, 0xffffff)? as usize - 1;
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        let p = *out
+            .level
+            .plans
+            .ruins
+            .get(i)
+            .ok_or("ruin index outside plan")?;
+        if out.stamped.borrow().contains(&i) {
+            return Err("ruin already stamped".into());
+        }
+        if claim {
+            out.stamped.borrow_mut().insert(i);
+        }
+        Ok(p)
+    })?
 }
 
 impl Output {
@@ -495,7 +530,8 @@ impl Output {
             "anomalies" => Plan::Typed(&plans.anomalies),
             "bleed" => Plan::Cells(&plans.bleed),
             // These planners are supplied by WP-41 and WP-44.
-            "ruins" | "links" => Plan::Cells(&[]),
+            "ruins" => Plan::Ruins(&plans.ruins, u32::from(self.level.data.width)),
+            "links" => Plan::Cells(&[]),
             _ => unreachable!("known plan kind"),
         }
     }

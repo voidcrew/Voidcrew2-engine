@@ -5,6 +5,7 @@ pub(crate) mod bridge;
 mod caves;
 pub(crate) mod r#gen;
 mod noise;
+pub(crate) mod ruins;
 pub(crate) mod spec;
 
 use super::jobs::GenCx;

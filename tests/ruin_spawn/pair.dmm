@@ -1,0 +1,7 @@
+"a" = (/obj/relic{dir = 4; note = "etched"; marks = list("left" = 3)},/obj/relic,/turf/rock,/area/chamber)
+"b" = (/turf/template_noop,/area/template_noop)
+
+(1,1,1) = {"
+ab
+aa
+"}

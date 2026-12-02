@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 #[path = "bridge_v2.rs"]
-mod v2;
+pub(crate) mod v2;
 
 #[derive(Default)]
 pub(crate) struct Registry(RefCell<Vec<(Recipe, u64)>>);

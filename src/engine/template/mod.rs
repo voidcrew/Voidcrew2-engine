@@ -4,6 +4,7 @@
 
 mod constant;
 mod parser;
+pub(crate) mod spawn;
 #[cfg(test)]
 mod tests;
 
