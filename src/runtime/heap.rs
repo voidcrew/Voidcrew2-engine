@@ -1,6 +1,7 @@
 //! Object arena shared by a VM and its frames. The view borrows world handles;
 //! its operations return values or copy entries into caller-owned storage.
 use super::{DELETED_CLASS, Frame, Val, Vm, class_default_value};
+use crate::runtime::DirSet;
 use crate::runtime::refcount::{self, RefCounts, counted};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ pub(crate) struct Heap<'a> {
     objects: &'a RefCell<Vec<ObjSlot>>,
     defaults: &'a [Vec<(u32, Val)>],
     tags: &'a [u8],
-    appearance: &'a super::appearance::DirSet,
+    appearance: &'a DirSet,
     loc: u32,
     counts: &'a RefCell<RefCounts>,
     next_creation: &'a Cell<u32>,
@@ -198,6 +199,7 @@ impl Heap<'_> {
     }
 
     pub(crate) fn clear(&self, id: u32) {
+        RefCounts::guard_dirty(self.counts, true, id);
         if let Some(slot) = self
             .objects
             .borrow_mut()
@@ -681,7 +683,7 @@ mod storage_tests {
         let counts = RefCell::new(RefCounts::default());
         let next = Cell::new(17);
         let tags = [0x20, 0x0a, 0x0b, 0x09];
-        let appearance = super::super::appearance::DirSet::new(0, &[], &[]);
+        let appearance = DirSet::new(0, &[], &[]);
         let defaults = [vec![(9, Val { tag: 0x3e, data: 1 })]];
         let heap = Heap {
             objects: &arena,
