@@ -165,12 +165,16 @@ fn commit(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         .enumerate()
         .map(|(i, v)| Ok((u8::try_from(i).map_err(|_| "too many areas")?, area(cx, v)?)))
         .collect::<Result<Vec<_>, String>>()?;
-    let data = cx
+    // The level fixture is the only other producer. Keep its existing receipt.
+    let Ok(data) = cx
         .vm
         .engine
         .jobs
-        .with_output(job, |levels: &Vec<LevelData>| levels.get(index).cloned())?
-        .ok_or("missing job level")?;
+        .with_output(job, |levels: &Vec<LevelData>| levels.get(index).cloned())
+    else {
+        return crate::engine::planet::bridge::commit_level(cx, job, index, z, x, y, &areas);
+    };
+    let data = data.ok_or("missing job level")?;
     let r = Rect {
         z,
         x,
@@ -207,7 +211,7 @@ fn global(vm: &Vm, name: &str) -> Option<Val> {
         vm.globals.borrow().get(entries[i].1).copied()
     })
 }
-fn table(vm: &Vm, owner: &str, name: &str, key: Val) -> Option<Val> {
+pub(crate) fn table(vm: &Vm, owner: &str, name: &str, key: Val) -> Option<Val> {
     let list = vm.field_by_name(global(vm, owner)?, name)?;
     (list.tag == 0x28)
         .then(|| vm.lists().get(list.data, key))
@@ -228,7 +232,7 @@ pub(super) fn stacked(vm: &Vm, z: u16) -> bool {
         || level("z_level_to_stack").is_some_and(|v| v.tag == 0x28 && vm.lists().len(v.data) > 1)
 }
 
-fn class_field(vm: &Vm, class: u32, name: &str) -> Option<Val> {
+pub(crate) fn class_field(vm: &Vm, class: u32, name: &str) -> Option<Val> {
     vm.string_ids(name)
         .into_iter()
         .find_map(|f| class_default_value(&vm.class_defaults, &vm.class_tags_rc, class, f))
@@ -270,6 +274,70 @@ fn reviewed_state(path: &str, state: &str) -> bool {
         "/turf/open/misc/dust" => numbered("dust", 1, 2),
         _ => true,
     }
+}
+
+/// Match the registered image in this world's gas context. A class can have
+/// more than one row per state (e.g. different baseturfs). In that case the
+/// caller must identify its row explicitly or leave those cells eager.
+pub(crate) fn resolve_planet_images(
+    vm: &Vm,
+    class: u32,
+    tile: &mut crate::engine::planet::spec::TileClass,
+) -> Result<(), String> {
+    let path = &vm.class_paths[class as usize];
+    if !REVIEWED.contains(&path.as_str()) {
+        tile.image = 0;
+        for (image, _) in &mut tile.icon_variants {
+            *image = 0;
+        }
+        return Ok(());
+    }
+    let mut by_state = BTreeMap::<String, Vec<u16>>::new();
+    if let Some(tiles) = vm.world.tiles.as_deref() {
+        for image in tiles.class_images(class) {
+            let effective = |name| {
+                vm.string_ids(name)
+                    .into_iter()
+                    .find_map(|field| tiles.image_value(image, field))
+                    .or_else(|| class_field(vm, class, name))
+            };
+            let gas = effective("initial_gas_mix");
+            if tile.gas.as_ref().is_some_and(|want| {
+                !gas.is_some_and(|v| v.tag == 0x06 && vm.string_of(v.data) == *want)
+            }) {
+                continue;
+            }
+            let state = effective("icon_state")
+                .filter(|v| v.tag == 0x06)
+                .map(|v| vm.string_of(v.data))
+                .unwrap_or_default();
+            by_state.entry(state).or_default().push(image);
+        }
+    }
+    let resolve = |id: &mut u16, state: &str| -> Result<(), String> {
+        let matches = by_state.get(state).map(Vec::as_slice).unwrap_or_default();
+        if *id != 0 && !matches.contains(id) {
+            return Err(format!(
+                "planet image {} does not match {path} state '{state}' and gas",
+                *id
+            ));
+        }
+        if *id == 0
+            && let [only] = matches
+        {
+            *id = *only;
+        }
+        Ok(())
+    };
+    if tile.icon_variants.is_empty() {
+        resolve(&mut tile.image, &tile.base_icon_state)?;
+    }
+    // Each exported ticket keeps its place. Repeated states encode the no-roll
+    // probability independently of the conditional uniform suffix selection.
+    for (id, state) in &mut tile.icon_variants {
+        resolve(id, state)?;
+    }
+    Ok(())
 }
 
 fn class_path<'a>(vm: &'a Vm, value: Val) -> Option<&'a str> {

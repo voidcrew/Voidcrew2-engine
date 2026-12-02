@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 #[path = "bridge_v2.rs"]
 mod v2;
+pub(crate) use v2::{WORKER_ROWS, commit_level};
 
 #[derive(Default)]
 pub(crate) struct Registry(RefCell<Vec<(Recipe, u64)>>);

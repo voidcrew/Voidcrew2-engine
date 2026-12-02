@@ -3,6 +3,7 @@
 mod apply;
 pub(crate) mod bridge;
 mod caves;
+mod commit;
 pub(crate) mod r#gen;
 mod noise;
 pub(crate) mod spec;
