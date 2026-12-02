@@ -212,7 +212,12 @@ fn global(vm: &Vm, name: &str) -> Option<Val> {
     })
 }
 pub(crate) fn table(vm: &Vm, owner: &str, name: &str, key: Val) -> Option<Val> {
-    let list = vm.field_by_name(global(vm, owner)?, name)?;
+    // Voidcrew declares the GLOB caches as /var/global on its controller.
+    // Those names resolve through the compiled global table. Smaller worlds
+    // often store the same tables as normal controller instance fields.
+    let list = vm.field_by_name(global(vm, owner)?, name)
+        .filter(|v| v.tag == 0x28)
+        .or_else(|| (owner == "GLOB").then(|| global(vm, name)).flatten())?;
     (list.tag == 0x28)
         .then(|| vm.lists().get(list.data, key))
         .flatten()
