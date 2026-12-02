@@ -35,7 +35,7 @@ pub(crate) struct Member {
 
 #[derive(Clone, Default)]
 struct Class {
-    aliases: HashMap<u32, usize>,
+    aliases: Vec<(u32, usize)>,
     members: Vec<Member>,
 }
 
@@ -43,8 +43,20 @@ struct Class {
 struct Schema {
     names: HashMap<String, ColumnId>,
     kinds: Vec<(ColKind, bool)>,
-    classes: HashMap<u32, Class>,
+    classes: Vec<Option<Box<Class>>>,
     declarations: HashSet<(u32, ColumnId)>,
+}
+
+impl Schema {
+    fn row(&self, class: u32) -> Option<&Class> {
+        self.classes.get(class as usize)?.as_deref()
+    }
+
+    fn member(&self, class: u32, field: u32) -> Option<Member> {
+        let row = self.row(class)?;
+        let at = row.aliases.binary_search_by_key(&field, |&(id, _)| id).ok()?;
+        Some(row.members[row.aliases[at].1])
+    }
 }
 
 #[derive(Default)]
@@ -80,19 +92,13 @@ impl Bindings {
     }
 
     pub(crate) fn member(&self, class: u32, field: u32) -> Option<Member> {
-        if !self.class_has(class) {
-            return None;
-        }
-        let schema = self.schema.borrow();
-        let row = schema.classes.get(&class)?;
-        Some(row.members[*row.aliases.get(&field)?])
+        self.schema.borrow().member(class, field)
     }
 
     fn by_column(&self, class: u32, column: ColumnId) -> Option<Member> {
         self.schema
             .borrow()
-            .classes
-            .get(&class)?
+            .row(class)?
             .members
             .iter()
             .find(|m| m.column == column)
@@ -112,12 +118,10 @@ impl Bindings {
     }
 
     pub(crate) fn entries(&self, id: u32, class: u32, mut visit: impl FnMut(Member, Val)) {
-        if !self.class_has(class) {
-            return;
-        }
         let schema = self.schema.borrow();
+        let Some(row) = schema.row(class) else { return };
         let columns = self.data.borrow();
-        for &m in &schema.classes[&class].members {
+        for &m in &row.members {
             if let Some(v) = columns[usize::from(m.column.0)].get(id, m.default) {
                 visit(m, v);
             }
@@ -145,24 +149,25 @@ impl Bindings {
     }
 
     pub(crate) fn clear(&self, id: u32, class: u32, mut release: impl FnMut(u32, Val)) {
-        if !self.class_has(class) {
-            return;
-        }
         let schema = self.schema.borrow();
+        let Some(row) = schema.row(class) else { return };
         let mut columns = self.data.borrow_mut();
-        for &m in &schema.classes[&class].members {
+        for &m in &row.members {
             if let Some(v) = columns[usize::from(m.column.0)].remove(id, m.default) {
                 release(m.field, v);
             }
         }
     }
 
-    fn install(&self, schema: Schema, class_count: usize) {
+    fn install(&self, mut schema: Schema, class_count: usize) {
         let flags = self
             .flags
             .get_or_init(|| (0..class_count).map(|_| Cell::new(false)).collect());
-        for &class in schema.classes.keys() {
-            flags[class as usize].set(true);
+        for (id, row) in schema.classes.iter_mut().enumerate() {
+            if let Some(row) = row {
+                row.aliases.sort_unstable_by_key(|&(field, _)| field);
+                flags[id].set(true);
+            }
         }
         let mut columns = self.data.borrow_mut();
         for &(kind, _) in &schema.kinds[columns.len()..] {
@@ -450,6 +455,7 @@ fn bound(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 fn bind(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let bindings = &cx.vm.world.bindings;
     let mut schema = bindings.schema.borrow().clone();
+    schema.classes.resize_with(cx.vm.class_paths.len(), || None);
     let initial = schema.declarations.len();
     for entry in bridge::list_items(cx, args[0])? {
         let row = bridge::list_items(cx, entry)?;
@@ -529,7 +535,7 @@ fn bind(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             if parent != class {
                 continue;
             }
-            let binding = schema.classes.entry(id as u32).or_default();
+            let binding = schema.classes[id].get_or_insert_with(Box::default);
             if binding.members.iter().any(|m| m.column == c) {
                 continue;
             }
@@ -548,7 +554,7 @@ fn bind(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 default: field_default.map(|p| p.1),
             });
             for &alias in &aliases {
-                binding.aliases.insert(alias, index);
+                binding.aliases.push((alias, index));
             }
         }
     }
@@ -594,13 +600,10 @@ mod tests {
         Schema {
             names: HashMap::from([("sample".into(), m.column)]),
             kinds: vec![(kind, true)],
-            classes: HashMap::from([(
-                0,
-                Class {
-                    aliases: HashMap::from([(5, 0), (55, 0)]),
-                    members: vec![m],
-                },
-            )]),
+            classes: vec![Some(Box::new(Class {
+                aliases: vec![(55, 0), (5, 0)],
+                members: vec![m],
+            }))],
             declarations: HashSet::from([(0, m.column)]),
         }
     }
@@ -614,6 +617,9 @@ mod tests {
             heap.set(id, 55, Val::object(target));
             bindings.install(schema(ColKind::Val, Val::num(20.0)), 1);
             heap.sweep_bindings();
+            assert!(bindings.member(u32::MAX, 5).is_none());
+            assert!(bindings.member(0, 54).is_none());
+            assert_eq!(bindings.member(0, 55).unwrap().field, 5);
             let m = bindings.member(0, 5).unwrap();
             assert_eq!(bindings.own(id, m), Some(Val::object(target)));
             assert_eq!(heap.memory_sample(1).fields, 0);
@@ -817,7 +823,8 @@ mod tests {
             ("icon_state", ColKind::Palette16, Val { tag: 6, data: 7 }),
         ];
         let mut schema = Schema::default();
-        let row = schema.classes.entry(0).or_default();
+        schema.classes.push(Some(Box::default()));
+        let row = schema.classes[0].as_mut().unwrap();
         for (i, &(name, kind, _)) in fields.iter().enumerate() {
             let column = ColumnId(i as u16);
             schema.kinds.push((kind, true));
@@ -828,7 +835,7 @@ mod tests {
                 field: i as u32,
                 default: None,
             });
-            row.aliases.insert(i as u32, i);
+            row.aliases.push((i as u32, i));
         }
         let ordinary_fields = || {
             map.ids()

@@ -28,14 +28,12 @@ impl FrozenBindings<'_> {
     }
 
     pub(crate) fn member(&self, class: u32, field: u32) -> Option<Member> {
-        let row = self.schema.classes.get(&class)?;
-        Some(row.members[*row.aliases.get(&field)?])
+        self.schema.member(class, field)
     }
 
     pub(crate) fn by_column(&self, class: u32, id: ColumnId) -> Option<Member> {
         self.schema
-            .classes
-            .get(&class)?
+            .row(class)?
             .members
             .iter()
             .find(|m| m.column == id)
@@ -49,7 +47,7 @@ impl FrozenBindings<'_> {
     }
 
     pub(crate) fn entries(&self, id: u32, class: u32, mut visit: impl FnMut(u32, Val)) {
-        if let Some(row) = self.schema.classes.get(&class) {
+        if let Some(row) = self.schema.row(class) {
             for &m in &row.members {
                 if let Some(value) = self.own(id, m) {
                     visit(m.field, value);
