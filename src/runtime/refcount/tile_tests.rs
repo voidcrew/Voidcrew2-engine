@@ -8,6 +8,8 @@ use crate::runtime::state::multi_vm_tests::with_test_vm;
 use std::cell::Cell;
 use std::rc::Rc;
 
+mod frozen_read;
+
 thread_local! {
     pub(super) static GUARDED: Cell<bool> = const { Cell::new(false) };
 }
