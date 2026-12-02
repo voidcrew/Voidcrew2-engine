@@ -1,6 +1,11 @@
 //! Command-line entry point and orchestration for the BYOND DMB runtime.
 
-mod engine; // vc: bridge
+mod engine {
+    #[path = "mod.rs"]
+    mod systems;
+    pub(crate) use systems::*;
+    pub(crate) mod tiles;
+}
 mod binary;
 mod bytecode;
 mod commands;
@@ -275,7 +280,12 @@ impl BootStorage {
         if let Some(tiles) = &vm.world.tiles {
             index.tiles = Some(tiles.clone());
             for (&loc, members) in index.members_iter() {
-                if tiles::is_tile(loc) { tiles.set_movables(loc, members.len() as u32); }
+                if tiles::is_tile(loc) {
+                    let count = members.iter().filter(|&&id| {
+                        matches!(vm.class_tags_rc.get(slots[id as usize].class_id as usize), Some(0x08 | 0x09))
+                    }).count();
+                    tiles.set_movables(loc, count as u32);
+                }
             }
         }
         *vm.contents.borrow_mut() = index;

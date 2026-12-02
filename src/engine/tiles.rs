@@ -50,7 +50,6 @@ pub(crate) struct Cell {
     pub flags: u8,
 }
 
-// A uniform chunk is implicit and shares the level's prototype until its first edit.
 #[derive(Default)]
 struct Palette {
     ids: Vec<u32>,
@@ -306,6 +305,7 @@ impl TileMap {
         assert!(w <= 1024 && h <= 1024);
         let (old_w, old_h) = (self.width.replace(w), self.height.replace(h));
         for (zi, level) in self.levels.borrow_mut().iter_mut().enumerate() {
+            level.first.get_mut().clear();
             // Outside the previous bounds an implicit cell still has the level prototype.
             // Account for those cells before the caller installs the new strip.
             for y in 1..=h {
@@ -542,6 +542,25 @@ impl TileMap {
         members.extend(moved.into_iter().map(|(_, id)| id));
         members
     }
+    pub(crate) fn move_member(&self, id: u32, arriving: bool) {
+        let Some(zi) = self.level(id) else { return };
+        let count = {
+            let levels = self.levels.borrow();
+            let Some(level) = levels.get(zi) else { return };
+            if level.class(id) == DELETED_CLASS {
+                return;
+            }
+            level.movable_counts.get(&id).copied().unwrap_or(0)
+        };
+        self.set_movables(
+            id,
+            if arriving {
+                count + 1
+            } else {
+                count.saturating_sub(1)
+            },
+        );
+    }
     pub(crate) fn set_movables(&self, id: u32, n: u32) {
         let Some(zi) = self.level(id) else { return };
         let mut levels = self.levels.borrow_mut();
@@ -626,6 +645,45 @@ mod tests {
         assert_eq!(tile_id(1, 1, 1), TILE_BASE);
         assert_eq!(tile_id(1024, 1024, 2048), u32::MAX);
     }
+    #[test]
+    fn tile_handles_never_allocate_collector_slots() {
+        let mut counts = RefCounts::default();
+        for id in [TILE_BASE, u32::MAX] {
+            counts.add(Val::object(id));
+            counts.remove(Val::object(id));
+            assert_eq!(counts.object(id), 0);
+        }
+        let counts = RefCell::new(counts);
+        counted::candidate(&counts, Val::object(u32::MAX));
+        assert_eq!(counts.borrow().candidate_seq(), 0);
+        assert_eq!(counts.borrow().memory_stats()["object_slots"], 0);
+    }
+
+    #[test]
+    fn changing_membership_preserves_arrival_order_and_recomputes_first_tile() {
+        let map = map();
+        let a = tile_id(1, 1, 1);
+        let b = tile_id(2, 1, 1);
+        map.set_area(b, 42);
+        assert_eq!(map.first_in_area(42), Some(b));
+        map.set_area(a, 42);
+        assert_eq!(map.area_members(42), vec![b, a]);
+        assert_eq!(map.first_in_area(42), Some(a));
+        map.set_area(a, 7);
+        assert_eq!(map.first_in_area(42), Some(b));
+        map.move_member(b, true);
+        map.move_member(b, true);
+        map.move_member(b, false);
+        assert_eq!(map.movables_in(1, 1, 1, 16, 16), 1);
+        map.erase(b);
+        assert_eq!(map.movables_in(1, 1, 1, 16, 16), 0);
+        assert_eq!(map.class_of(b), None);
+        assert_eq!(map.first_in_area(42), None);
+        map.resize_xy(34, 20);
+        assert_eq!(map.area_tile_count(7, 1), 679);
+        assert_eq!(map.class_of(tile_id(34, 20, 1)), Some(1));
+    }
+
     #[test]
     fn uniform_growth_promotes_only_the_edited_chunk() {
         let map = map();

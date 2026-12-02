@@ -850,6 +850,10 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
         }
     }
     if previous_data != next_data && matches!(object_tag(f, id), 0x08 | 0x09) {
+        if let Some(tiles) = &f.world.tiles {
+            if let Some(loc) = previous_data.filter(|id| is_tile(*id)) { tiles.move_member(loc, false); }
+            if let Some(loc) = next_data.filter(|id| is_tile(*id)) { tiles.move_member(loc, true); }
+        }
         f.world.note_mutation(MapMutation::Moved {
             id,
             from: previous_data,
@@ -1953,7 +1957,6 @@ impl ContentsIndex {
 
     fn insert(&mut self, loc: u32, id: u32) {
         self.members.entry(loc).or_default().push(id);
-        self.sync_tile_contents(loc);
     }
 
     fn remove(&mut self, loc: u32, id: u32) {
@@ -1965,12 +1968,6 @@ impl ContentsIndex {
             if ids.is_empty() {
                 entry.remove();
             }
-            self.sync_tile_contents(loc);
-        }
-    }
-    fn sync_tile_contents(&self, loc: u32) {
-        if is_tile(loc) && let Some(tiles) = &self.tiles {
-            tiles.set_movables(loc, self.get(loc).len() as u32);
         }
     }
 }
