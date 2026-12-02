@@ -1,0 +1,30 @@
+// WP-32: world.maxz++ must still run class initializers even if New() is a bare return.
+/datum/probe_first
+
+/turf/with_list
+	var/list/bag = list(1, 2)
+
+/turf/with_list/New()
+	return
+
+/area/with_list
+
+/world
+	turf = /turf/with_list
+	area = /area/with_list
+
+/proc/t1()
+	world.maxz++
+	var/turf/with_list/A = locate(1, 1, world.maxz)
+	var/turf/with_list/B = locate(2, 2, world.maxz)
+	var/len_a0 = islist(A.bag) ? A.bag.len : -1
+	var/len_b0 = islist(B.bag) ? B.bag.len : -1
+	A.bag += 3
+	var/len_a1 = islist(A.bag) ? A.bag.len : -1
+	var/len_b1 = islist(B.bag) ? B.bag.len : -1
+	return "[world.maxz]|[len_a0]|[len_b0]|[len_a1]|[len_b1]|[A.bag != B.bag]"
+
+/world/New()
+	text2file("T1=[t1()]\n", "oracle_growz_init.txt")
+
+#include "growz_init.dmm"

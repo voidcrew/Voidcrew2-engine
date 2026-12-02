@@ -1,0 +1,31 @@
+// WP-32: world.maxz++ must still call default turf's New() when it has a side effect.
+var/global/side_count = 0
+
+/datum/probe_first
+
+/turf/counted
+	var/born_id = 0
+
+/turf/counted/New()
+	side_count++
+	born_id = side_count
+
+/area/counted
+
+/world
+	turf = /turf/counted
+	area = /area/counted
+
+/proc/t1()
+	var/before = side_count
+	world.maxz++
+	var/delta = side_count - before
+	var/turf/counted/first = locate(1, 1, world.maxz)
+	var/turf/counted/last = locate(3, 2, world.maxz)
+	var/in_world = (first in world.contents) ? 1 : 0
+	return "[world.maxz]|[delta]|[istype(first, /turf/counted)]|[istype(first.loc, /area/counted)]|[first.born_id - before]|[last.born_id - before]|[in_world]"
+
+/world/New()
+	text2file("T1=[t1()]\n", "oracle_growz_sideeffect.txt")
+
+#include "growz_sideeffect.dmm"

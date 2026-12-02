@@ -138,15 +138,18 @@ pub struct WireWorld {
     pub world_name: String,
     /// `world.tick_lag` in milliseconds, the first word of `0x0037`.
     pub tick_ms: u32,
-    /// VM turf object id per z-major grid cell; `u32::MAX` means no turf.
-    pub turf_ids: Vec<u32>,
-    /// Appearance id per z-major grid cell. `0` is the implicit default turf;
-    /// no cell uses the `0xffff` sentinel in a normal map cache.
-    pub turf_appids: Vec<u32>,
-    /// Compact area index per z-major grid cell, matching the first word of an
-    /// `area_appids` binding. `0` is the implicit default area and `0xffff`
-    /// means no area.
-    pub turf_area_index: Vec<u32>,
+    /// Per-level VM turf object id (row-major `y * width + x`); `u32::MAX` means
+    /// no turf. An empty inner `Vec` represents a uniform all-zero level.
+    pub turf_ids: Vec<Vec<u32>>,
+    /// Per-level appearance id (row-major `y * width + x`). `0` is the implicit
+    /// default turf; no cell uses the `0xffff` sentinel in a normal map cache.
+    /// An empty inner `Vec` represents a uniform all-zero level.
+    pub turf_appids: Vec<Vec<u32>>,
+    /// Per-level compact area index (row-major `y * width + x`), matching the
+    /// first word of an `area_appids` binding. `0` is the implicit default area
+    /// and `0xffff` means no area. An empty inner `Vec` represents a uniform
+    /// all-zero level.
+    pub turf_area_index: Vec<Vec<u32>>,
     /// `(compact area index, appearance id)` bindings sent by `0x0020`.
     pub area_appids: Vec<(u32, u32)>,
     /// Compact area index (the area's wire id) per VM area object.
@@ -2016,6 +2019,74 @@ fn grid_index(x: usize, y: usize, z: usize, width: usize, height: usize) -> usiz
     (z * height + y) * width + x
 }
 
+fn level_index(x: usize, y: usize, width: usize) -> usize {
+    y * width + x
+}
+
+fn split_levels(flat: Vec<u32>, plane: usize, depth: usize) -> Vec<Vec<u32>> {
+    let mut levels = Vec::with_capacity(depth);
+    if plane == 0 {
+        levels.resize_with(depth, Vec::new);
+        return levels;
+    }
+    for z in 0..depth {
+        let start = z * plane;
+        if start >= flat.len() {
+            levels.push(Vec::new());
+            continue;
+        }
+        let end = (start + plane).min(flat.len());
+        let slice = &flat[start..end];
+        if slice.len() == plane && slice.iter().all(|&v| v == 0) {
+            levels.push(Vec::new());
+        } else {
+            levels.push(slice.to_vec());
+        }
+    }
+    levels
+}
+
+fn resize_level_plane(
+    levels: &mut Vec<Vec<u32>>,
+    old_w: usize,
+    old_h: usize,
+    new_w: usize,
+    new_h: usize,
+    new_d: usize,
+) {
+    if new_d < levels.len() {
+        levels.truncate(new_d);
+    }
+    if (old_w, old_h) != (new_w, new_h) {
+        let copy_w = old_w.min(new_w);
+        let copy_h = old_h.min(new_h);
+        let new_plane = new_w * new_h;
+        for level in levels.iter_mut() {
+            if level.is_empty() {
+                continue;
+            }
+            let mut next = vec![0u32; new_plane];
+            for y in 0..copy_h {
+                let old_row = y * old_w;
+                if old_row >= level.len() {
+                    break;
+                }
+                let avail = (level.len() - old_row).min(copy_w);
+                let new_row = y * new_w;
+                next[new_row..new_row + avail].copy_from_slice(&level[old_row..old_row + avail]);
+            }
+            if next.iter().all(|&v| v == 0) {
+                *level = Vec::new();
+            } else {
+                *level = next;
+            }
+        }
+    }
+    if levels.len() < new_d {
+        levels.resize_with(new_d, Vec::new);
+    }
+}
+
 fn object_class_id(vm: &Vm<'_>, id: u32) -> Option<u32> {
     vm.heap().allocated_class(id)
 }
@@ -2112,9 +2183,25 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     // normal projection descriptor (3) on a scrolling grid.
     let map_scrolls = width >= view_w && height >= view_h;
     let view_mode = if map_scrolls { 3 } else { 48 };
-    let grid = vm.world.grid.borrow();
-    let mut turfs = grid.turfs.clone();
-    drop(grid);
+    let mut turfs = if let Some(tiles) = &vm.world.tiles
+        && tiles.dims().2 > 0
+        && tiles.dims().0 == width
+        && tiles.dims().1 == height
+    {
+        let mut ids = Vec::with_capacity(width as usize * height as usize * depth as usize);
+        for z in 1..=depth {
+            for y in 1..=height {
+                for x in 1..=width {
+                    let id = crate::engine::tiles::tile_id(x, y, z);
+                    ids.push(if tiles.class_of(id).is_some() { id } else { u32::MAX });
+                }
+            }
+        }
+        ids
+    } else {
+        let grid = vm.world.grid.borrow();
+        grid.turfs.clone()
+    };
     if turfs.len() < width as usize * height as usize {
         turfs.resize(width as usize * height as usize, vm.world.default_turf);
     }
@@ -2482,6 +2569,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         }
     }
 
+    let plane = width as usize * height as usize;
     WireWorld {
         width,
         height,
@@ -2492,9 +2580,9 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         view_h,
         world_name,
         tick_ms: tick_ms(vm),
-        turf_ids: turfs,
-        turf_appids,
-        turf_area_index,
+        turf_ids: split_levels(turfs, plane, depth as usize),
+        turf_appids: split_levels(turf_appids, plane, depth as usize),
+        turf_area_index: split_levels(turf_area_index, plane, depth as usize),
         area_appids: builder.area_appids,
         area_index: builder.by_area,
         objects: ObjectIndex::from_objects(objects),
@@ -3332,11 +3420,10 @@ impl WireWorld {
         if z >= self.depth || x >= self.width || y >= self.height {
             return 0xffff;
         }
-        // `turf_appids` is z-major over the same grid the VM loaded. A client
-        // whose eye is on a mapped upper level must reference that level's
-        // appearances, not layer 0's (or the `0xffff` empty sentinel).
-        let index = grid_index(x as usize, y as usize, z as usize, self.width as usize, self.height as usize);
-        self.turf_appids.get(index).copied().unwrap_or(0xffff)
+        // `turf_appids` is stored per z-level, row-major within each level.
+        // An empty level vec represents a uniform default level (appid 0).
+        let xy = level_index(x as usize, y as usize, self.width as usize);
+        Self::read_level_cell(&self.turf_appids, z as usize, xy).unwrap_or(0xffff)
     }
 
     /// 0x0061: y-outer/x-inner RLE of turf appearance ids.
@@ -3400,14 +3487,8 @@ impl WireWorld {
         if z >= self.depth || x >= self.width || y >= self.height {
             return 0xffff;
         }
-        let index = grid_index(
-            x as usize,
-            y as usize,
-            z as usize,
-            self.width as usize,
-            self.height as usize,
-        );
-        self.turf_area_index.get(index).copied().unwrap_or(0xffff)
+        let xy = level_index(x as usize, y as usize, self.width as usize);
+        Self::read_level_cell(&self.turf_area_index, z as usize, xy).unwrap_or(0xffff)
     }
 
     /// Appearance ids the map grids and inview records at `(x, y, z)` reference.
@@ -3574,41 +3655,22 @@ impl WireWorld {
         self.resize_grid(width, height, depth)
     }
 
-    /// Re-index the z-major map arrays without rebuilding appearances.
-    fn resize_grid(&mut self, width: u16, height: u16, depth: u16) -> bool {
+    /// Re-index the per-level map arrays without rebuilding appearances or
+    /// reallocating untouched levels when only `depth` changes.
+    pub(super) fn resize_grid(&mut self, width: u16, height: u16, depth: u16) -> bool {
         if (width, height, depth) == (self.width, self.height, self.depth) {
             return false;
         }
-        let (old_w, old_h, old_d) = (self.width as usize, self.height as usize, self.depth as usize);
+        let (old_w, old_h) = (self.width as usize, self.height as usize);
         let (new_w, new_h, new_d) = (width as usize, height as usize, depth as usize);
-        let mut turf_ids = vec![0u32; new_w * new_h * new_d];
-        let mut turf_appids = vec![0u32; turf_ids.len()];
-        let mut turf_area_index = vec![0u32; turf_ids.len()];
-        for z in 0..old_d.min(new_d) {
-            for y in 0..old_h.min(new_h) {
-                for x in 0..old_w.min(new_w) {
-                    let old = grid_index(x, y, z, old_w, old_h);
-                    let new = grid_index(x, y, z, new_w, new_h);
-                    if let Some(&id) = self.turf_ids.get(old) {
-                        turf_ids[new] = id;
-                    }
-                    if let Some(&appid) = self.turf_appids.get(old) {
-                        turf_appids[new] = appid;
-                    }
-                    if let Some(&area) = self.turf_area_index.get(old) {
-                        turf_area_index[new] = area;
-                    }
-                }
-            }
-        }
+        resize_level_plane(&mut self.turf_ids, old_w, old_h, new_w, new_h, new_d);
+        resize_level_plane(&mut self.turf_appids, old_w, old_h, new_w, new_h, new_d);
+        resize_level_plane(&mut self.turf_area_index, old_w, old_h, new_w, new_h, new_d);
         self.width = width;
         self.height = height;
         self.depth = depth;
-        self.turf_ids = turf_ids;
-        self.turf_appids = turf_appids;
-        self.turf_area_index = turf_area_index;
-        if self.turf_area_index.iter().any(|&index| index == 0)
-            && !self.area_appids.iter().any(|(index, _)| *index == 0)
+        if !self.area_appids.iter().any(|(index, _)| *index == 0)
+            && self.has_default_area_cell()
         {
             self.area_appids.insert(0, (0, 1));
         }
@@ -3618,6 +3680,17 @@ impl WireWorld {
             48
         };
         true
+    }
+
+    fn has_default_area_cell(&self) -> bool {
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        // Check from the top level down so a newly appended uniform level is
+        // found in O(1) without scanning existing dense levels.
+        self.turf_area_index.iter().rev().any(|level| {
+            level.is_empty() || level.iter().any(|&index| index == 0)
+        })
     }
 
     /// First id of an unused contiguous run, where the HUD builder starts.
@@ -3690,10 +3763,83 @@ impl WireWorld {
         self.visual_appids.insert(object, appid);
     }
 
-    pub fn set_turf_appid(&mut self, cell: usize, appid: u32) {
-        if let Some(id) = self.turf_appids.get_mut(cell) {
-            *id = appid;
+    #[inline]
+    fn split_cell(&self, cell: usize) -> Option<(usize, usize)> {
+        let plane = self.width as usize * self.height as usize;
+        if plane == 0 {
+            return None;
         }
+        let z = cell / plane;
+        if z >= self.depth as usize {
+            return None;
+        }
+        Some((z, cell % plane))
+    }
+
+    #[inline]
+    fn read_level_cell(levels: &[Vec<u32>], z: usize, xy: usize) -> Option<u32> {
+        let level = levels.get(z)?;
+        if level.is_empty() {
+            Some(0)
+        } else {
+            level.get(xy).copied()
+        }
+    }
+
+    #[inline]
+    fn write_level_cell(&mut self, which: u8, cell: usize, value: u32) {
+        let Some((z, xy)) = self.split_cell(cell) else { return };
+        let plane = self.width as usize * self.height as usize;
+        let levels = match which {
+            0 => &mut self.turf_ids,
+            1 => &mut self.turf_appids,
+            _ => &mut self.turf_area_index,
+        };
+        if z >= levels.len() {
+            return;
+        }
+        let level = &mut levels[z];
+        if level.is_empty() {
+            if value == 0 {
+                return;
+            }
+            *level = vec![0u32; plane];
+        }
+        if let Some(slot) = level.get_mut(xy) {
+            *slot = value;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn turf_id_at_cell(&self, cell: usize) -> Option<u32> {
+        let (z, xy) = self.split_cell(cell)?;
+        Self::read_level_cell(&self.turf_ids, z, xy)
+    }
+
+    pub fn turf_appid_at_cell(&self, cell: usize) -> Option<u32> {
+        let (z, xy) = self.split_cell(cell)?;
+        Self::read_level_cell(&self.turf_appids, z, xy)
+    }
+
+    pub fn turf_area_index_at_cell(&self, cell: usize) -> Option<u32> {
+        let (z, xy) = self.split_cell(cell)?;
+        Self::read_level_cell(&self.turf_area_index, z, xy)
+    }
+
+    pub fn set_turf_id(&mut self, cell: usize, id: u32) {
+        self.write_level_cell(0, cell, id);
+    }
+
+    pub fn set_turf_appid(&mut self, cell: usize, appid: u32) {
+        self.write_level_cell(1, cell, appid);
+    }
+
+    pub fn set_turf_area_index(&mut self, cell: usize, area: u32) {
+        self.write_level_cell(2, cell, area);
+    }
+
+    pub fn total_cells(&self) -> usize {
+        self.width as usize * self.height as usize * self.depth as usize
     }
 
     /// Targeted turf refresh (`0x00f1`). Each tuple is the flat cell index,
@@ -4731,7 +4877,7 @@ mod tests {
             win_h: 15,
             view_w: 13,
             view_h: 13,
-            turf_appids: vec![0xffff; 144],
+            turf_appids: vec![vec![0xffff; 144]],
             area_appids: vec![(0, 1)],
             player: WireObject { pixel: [0; 4], object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
             base_appid: 7,
@@ -4754,7 +4900,7 @@ mod tests {
             win_h: 25,
             view_w: 17,
             view_h: 17,
-            turf_appids: vec![0xffff; 25 * 32],
+            turf_appids: vec![vec![0xffff; 25 * 32]],
             area_appids: vec![(0, 1)],
             player: WireObject { pixel: [0; 4], object_id: 0, reference: 0, key: 1, appid: 8, x: 7, y: 22, z: 0, dir: 2, kind: 8 },
             base_appid: 8,
@@ -4785,7 +4931,7 @@ mod tests {
             win_h: 23,
             view_w: 15,
             view_h: 15,
-            turf_appids: vec![0xffff; 144],
+            turf_appids: vec![vec![0xffff; 144]],
             area_appids: vec![(0, 1)],
             player: WireObject { pixel: [0; 4], object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
             base_appid: 7,
@@ -4805,16 +4951,25 @@ mod tests {
             depth: 1,
             view_w: 1,
             view_h: 1,
-            turf_ids: vec![10, 11, 12, 13],
-            turf_appids: vec![20, 21, 22, 23],
-            turf_area_index: vec![1, 1, 2, 2],
+            turf_ids: vec![vec![10, 11, 12, 13]],
+            turf_appids: vec![vec![20, 21, 22, 23]],
+            turf_area_index: vec![vec![1, 1, 2, 2]],
             area_appids: vec![(1, 100), (2, 101)],
             ..capture_defaults()
         };
         assert!(world.resize_grid(3, 3, 2));
-        assert_eq!(world.turf_ids, vec![10, 11, 0, 12, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(world.turf_appids, vec![20, 21, 0, 22, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(world.turf_area_index, vec![1, 1, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(world.turf_ids[0], vec![10, 11, 0, 12, 13, 0, 0, 0, 0]);
+        assert_eq!(world.turf_appids[0], vec![20, 21, 0, 22, 23, 0, 0, 0, 0]);
+        assert_eq!(world.turf_area_index[0], vec![1, 1, 0, 2, 2, 0, 0, 0, 0]);
+        assert!(world.turf_ids[1].is_empty());
+        assert!(world.turf_appids[1].is_empty());
+        assert!(world.turf_area_index[1].is_empty());
+        for y in 0..3 {
+            for x in 0..3 {
+                assert_eq!(world.turf_appid(x, y, 1), 0);
+                assert_eq!(world.area_index(x, y, 1), 0);
+            }
+        }
         assert_eq!(world.area_appids.first(), Some(&(0, 1)));
         assert_eq!(world.view_mode, 3);
     }
@@ -4872,10 +5027,10 @@ mod tests {
             win_h: 23,
             view_w: 15,
             view_h: 15,
-            turf_ids: vec![1; 144],
-            turf_appids: vec![2; 144],
+            turf_ids: vec![vec![1; 144]],
+            turf_appids: vec![vec![2; 144]],
             // The stock 0x0020 capture carries an all-default-area run.
-            turf_area_index: vec![0; 144],
+            turf_area_index: vec![vec![0; 144]],
             area_appids: vec![(0, 1)],
             objects: ObjectIndex::from_objects(vec![WireObject { pixel: [0; 4],
                 object_id: 1,
@@ -5441,9 +5596,9 @@ mod tests {
         let mut world = capture_world();
         world.width = 60;
         world.height = 60;
-        world.turf_ids = vec![1; 3600];
-        world.turf_appids = (0..3600).collect();
-        world.turf_area_index = vec![0; 3600];
+        world.turf_ids = vec![vec![1; 3600]];
+        world.turf_appids = vec![(0..3600).collect()];
+        world.turf_area_index = vec![vec![0; 3600]];
         let view = world.viewport();
         let (cache_w, cache_h) = view.cache();
         let (ox, oy, _, _) = world.cache_rect(20, 20, view);
@@ -5475,9 +5630,9 @@ mod tests {
             view_h: 3,
             win_w: 5,
             win_h: 5,
-            turf_ids: vec![1, 2, 3, 4],
-            turf_appids: vec![10, 20, 30, 40],
-            turf_area_index: vec![0; 4],
+            turf_ids: vec![vec![1, 2], vec![3, 4]],
+            turf_appids: vec![vec![10, 20], vec![30, 40]],
+            turf_area_index: vec![vec![0; 2], vec![0; 2]],
             ..capture_defaults()
         };
         assert_eq!(world.turf_appid(0, 0, 0), 10);
@@ -5657,5 +5812,71 @@ mod tests {
         world.release_appearance(a);
         assert!(world.appearance_body(a).is_some());
         assert_eq!(world.layered_appids.len(), 3);
+    }
+
+    #[test]
+    fn depth_resize_keeps_existing_level_allocations_untouched() {
+        let plane = 255 * 255;
+        let mut world = WireWorld {
+            width: 255,
+            height: 255,
+            depth: 1,
+            view_w: 15,
+            view_h: 15,
+            turf_ids: vec![vec![7; plane]],
+            turf_appids: vec![vec![11; plane]],
+            turf_area_index: vec![vec![2; plane]],
+            area_appids: vec![(2, 50)],
+            ..capture_defaults()
+        };
+        let ids_ptr = world.turf_ids[0].as_ptr();
+        let app_ptr = world.turf_appids[0].as_ptr();
+        let area_ptr = world.turf_area_index[0].as_ptr();
+
+        for d in 2..=4u16 {
+            assert!(world.resize_grid(255, 255, d));
+            assert_eq!(world.turf_ids[0].as_ptr(), ids_ptr);
+            assert_eq!(world.turf_appids[0].as_ptr(), app_ptr);
+            assert_eq!(world.turf_area_index[0].as_ptr(), area_ptr);
+        }
+        assert_eq!(world.area_appids.first(), Some(&(0, 1)));
+        // Newly added levels start uniform (no per-cell heap allocation).
+        for z in 1..4usize {
+            assert!(world.turf_ids[z].is_empty());
+            assert!(world.turf_appids[z].is_empty());
+            assert!(world.turf_area_index[z].is_empty());
+            assert_eq!(world.turf_appid(0, 0, z as u16), 0);
+            assert_eq!(world.area_index(254, 254, z as u16), 0);
+        }
+        // Writing a zero value keeps a uniform level unallocated.
+        let z3_cell = 3 * plane + 10;
+        world.set_turf_appid(z3_cell, 0);
+        assert!(world.turf_appids[3].is_empty());
+        // Writing a non-zero cell materializes only that level.
+        let z2_cell = 2 * plane + 512;
+        world.set_turf_id(z2_cell, 0x8020_0005);
+        world.set_turf_appid(z2_cell, 77);
+        world.set_turf_area_index(z2_cell, 2);
+        assert_eq!(world.turf_ids[2].len(), plane);
+        assert_eq!(world.turf_id_at_cell(z2_cell), Some(0x8020_0005));
+        assert_eq!(world.turf_id_at_cell(2 * plane), Some(0));
+        assert_eq!(world.turf_appids[2].len(), plane);
+        assert_eq!(world.turf_appid_at_cell(z2_cell), Some(77));
+        assert_eq!(world.turf_appid_at_cell(2 * plane), Some(0));
+        assert_eq!(world.turf_area_index[2].len(), plane);
+        assert_eq!(world.turf_area_index_at_cell(z2_cell), Some(2));
+        assert_eq!(world.turf_area_index_at_cell(2 * plane), Some(0));
+        assert!(world.turf_appids[1].is_empty());
+        assert!(world.turf_appids[3].is_empty());
+        assert_eq!(world.turf_appids[0].as_ptr(), app_ptr);
+
+        // Shrinking depth drops upper levels without touching level 0.
+        assert!(world.resize_grid(255, 255, 2));
+        assert_eq!(world.turf_ids.len(), 2);
+        assert_eq!(world.turf_ids[0].as_ptr(), ids_ptr);
+        assert_eq!(world.turf_appids[0].as_ptr(), app_ptr);
+        assert_eq!(world.turf_area_index[0].as_ptr(), area_ptr);
+        assert_eq!(world.turf_appid(0, 0, 2), 0xffff);
+        assert_eq!(world.turf_appid_at_cell(z2_cell), None);
     }
 }

@@ -1,0 +1,68 @@
+// WP-32: world.maxz++ when default turf has a bare-return New() and no initializer.
+/datum/probe_first
+
+/turf/fast
+	var/tag_val = 42
+
+/turf/fast/New()
+	return
+
+/turf/painted
+	var/tag_val = 99
+
+/area/fast
+
+/obj/marker
+
+/world
+	turf = /turf/fast
+	area = /area/fast
+
+/proc/t1()
+	world.maxz = 1
+	world.maxz++
+	var/turf/fast/T = locate(1, 1, world.maxz)
+	var/turf/fast/corner = locate(4, 3, world.maxz)
+	var/in_world = (T in world.contents) ? 1 : 0
+	var/corner_in_world = (corner in world.contents) ? 1 : 0
+	var/turf_count = 0
+	for(var/turf/X in world)
+		turf_count++
+	var/area/A = T.loc
+	return "[world.maxz]|[T.type]|[istype(A, /area/fast)]|[T.x],[T.y],[T.z]|[T.tag_val]|[corner.type == /turf/fast]|[corner.loc == A]|[in_world]|[corner_in_world]|[turf_count]|[A.contents.len]"
+
+/proc/t2()
+	world.maxz = 2
+	world.maxz = 3
+	var/turf/mid = locate(2, 2, 3)
+	new /turf/painted(mid)
+	var/turf/painted_check = locate(2, 2, 3)
+	var/painted_ok = (painted_check.type == /turf/painted) ? 1 : 0
+	var/obj/marker/M = new(locate(1, 1, 3))
+	world.maxz = 2
+	var/after_shrink_top = isnull(locate(1, 1, 3)) ? 1 : 0
+	var/after_shrink_marker = isnull(M) ? 1 : 0
+	var/turf/kept = locate(1, 1, 2)
+	var/kept_ok = (kept.type == /turf/fast) ? 1 : 0
+	world.maxz = 3
+	var/turf/reg1 = locate(1, 1, 3)
+	var/turf/reg2 = locate(2, 2, 3)
+	var/regrown_1 = (reg1.type == /turf/fast) ? 1 : 0
+	var/regrown_2 = (reg2.type == /turf/fast) ? 1 : 0
+	return "[world.maxz]|[painted_ok]|[after_shrink_top]|[after_shrink_marker]|[kept_ok]|[regrown_1]|[regrown_2]"
+
+/proc/t3()
+	world.maxz = 3
+	var/turf/T = locate(2, 2, 2)
+	var/turf/R = locate(ref(T))
+	var/list/B = block(locate(1, 1, 2), locate(4, 3, 2))
+	var/all_fast = 1
+	for(var/turf/X in B)
+		if(X.type != /turf/fast)
+			all_fast = 0
+	return "[T == R]|[B.len]|[all_fast]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\n", "oracle_growz_empty.txt")
+
+#include "growz_empty.dmm"
