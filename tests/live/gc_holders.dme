@@ -1,0 +1,111 @@
+// Connect one stock client on loopback. Leave the prompt open. For RustDream,
+// use guard mode and a lowered threshold to collect in this one-turf world.
+/world
+	name = "GC holders"
+	visibility = 0
+	mob = /mob/observer
+	maxx = 1
+	maxy = 1
+	maxz = 1
+	tick_lag = 1
+
+/obj/screen_sample
+	name = "GC screen sample"
+	screen_loc = "CENTER"
+	var/payload = 0
+
+/datum/choice_sample
+	var/payload = 0
+
+/datum/stat_sample
+	var/payload = 0
+
+/datum/discard_sample
+
+/mob/observer
+	var/started = FALSE
+	var/screen_token
+	var/image_token
+	var/stat_token
+	var/choice_token
+	var/discard_token
+	var/stat_cycles = 0
+	var/stat_failed = FALSE
+	var/prompt_returned = FALSE
+
+/mob/observer/Login()
+	..()
+	if(started)
+		return
+	started = TRUE
+	client.statpanel = "Holders"
+	install_display()
+	spawn(1)
+		park_prompt()
+	spawn(2)
+		measure_holders()
+
+/mob/observer/proc/install_display()
+	var/obj/screen_sample/hud = new
+	hud.payload = 37
+	screen_token = ref(hud)
+	client.screen += hud
+	var/image/marker = image(null, src)
+	marker.pixel_x = 23
+	image_token = ref(marker)
+	client.images += marker
+
+/mob/observer/proc/prompt_choices()
+	var/datum/choice_sample/choice = new
+	choice.payload = 71
+	choice_token = ref(choice)
+	return list(choice, "second choice")
+
+/mob/observer/proc/park_prompt()
+	try
+		input(src, "Leave this prompt open.", "GC holders") as null|anything in prompt_choices()
+	catch
+		prompt_returned = TRUE
+		return
+	prompt_returned = TRUE
+
+/client/Stat()
+	var/mob/observer/player = mob
+	if(!istype(player) || !player.started || !usr)
+		return
+	if(!statpanel("Holders"))
+		return
+	var/datum/stat_sample/row
+	if(!player.stat_token)
+		row = new
+		row.payload = 43
+		player.stat_token = ref(row)
+	else
+		row = locate(player.stat_token)
+		if(!istype(row) || row.payload != 43)
+			player.stat_failed = TRUE
+	stat("held value", row)
+	player.stat_cycles++
+
+/mob/observer/proc/drop_control()
+	var/datum/discard_sample/unheld = new
+	discard_token = ref(unheld)
+
+/mob/observer/proc/measure_holders()
+	drop_control()
+	for(var/tick in 1 to 240)
+		var/list/temporary = list(list(tick))
+		temporary.Cut()
+		sleep(1)
+		if(tick >= 12 && stat_cycles >= 4 && choice_token)
+			break
+	var/obj/screen_sample/hud = locate(screen_token)
+	var/image/marker = locate(image_token)
+	var/datum/choice_sample/choice = locate(choice_token)
+	var/datum/stat_sample/row = locate(stat_token)
+	var/screen_ok = istype(hud) && hud.payload == 37 && (hud in client.screen)
+	var/image_ok = istype(marker) && marker.loc == src && marker.pixel_x == 23 && (marker in client.images)
+	var/choice_ok = istype(choice) && choice.payload == 71 && !prompt_returned
+	var/stat_ok = !stat_failed && stat_cycles >= 4 && istype(row) && row.payload == 43
+	var/control_ok = !istype(locate(discard_token), /datum/discard_sample)
+	text2file("screen=[screen_ok] images=[image_ok] prompt=[choice_ok] stat=[stat_ok] released=[control_ok]", "gc-holders-result.txt")

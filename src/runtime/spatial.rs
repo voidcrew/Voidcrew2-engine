@@ -496,6 +496,12 @@ impl Vm<'_> {
         if !f.heap().exists(v.data) {
             return Ok(());
         }
+        self.finish_delete(f, v);
+        Ok(())
+    }
+
+    pub(crate) fn finish_delete(&self, f: &Frame, v: Val) {
+        let kind = object_tag(f, v.data);
         if self.database_store.delete_crashes(v.data) {
             self.diagnose(f, super::database::SECOND_CLOSE.into());
         }
@@ -508,11 +514,11 @@ impl Vm<'_> {
             self.forget_object(v.data);
             f.heap().tombstone(v.data);
         }
-        Ok(())
     }
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        self.world.ref_counts.borrow_mut().forget_finalizer(id);
         super::filters::forget_cached_object(self.world.filter_epoch.get(), id);
         self.vis_forget(id);
         self.regex_store.remove(id);

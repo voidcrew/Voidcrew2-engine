@@ -489,16 +489,7 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     }
     fields.sort_unstable_by_key(|v| v.0);
     Ok(BridgeOut::Value(Val::num(f32::from(
-        tiles(cx)?.define_image(class, fields, aliases, |row| {
-            // Native rows survive even with no installed cells. A pinned list
-            // supplies both counted edges and roots for cycle collection.
-            let roots = row
-                .iter()
-                .map(|&(_, v)| v)
-                .filter(|v| matches!(v.tag, 0x28 | 0x29))
-                .collect();
-            vm.lists().create_pinned(roots, false);
-        })?,
+        tiles(cx)?.define_image(class, fields, aliases)?,
     ))))
 }
 

@@ -41,10 +41,6 @@ pub(crate) struct TraceFrame {
     pub(crate) args: Vec<Val>,
     pub(crate) file: u32,
     pub(crate) line: u32,
-    /// The right operand of the frame's last augmented assignment (`x += y`). dd.exe
-    /// keeps it referenced until the next one or the proc's end, which `refcount()`
-    /// sees.
-    pub(crate) aug_rhs: Val,
 }
 
 impl TraceFrame {
@@ -55,7 +51,6 @@ impl TraceFrame {
             args: f.args.clone(),
             file: f.dbg_file,
             line: f.dbg_line,
-            aug_rhs: Val::null(),
         }
     }
 }

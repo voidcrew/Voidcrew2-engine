@@ -16,6 +16,10 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod rows;
+pub(crate) use rows::ListRows;
+
+use super::refcount::RefCounts;
 use super::state::*;
 use super::refcount::counted;
 use crate::engine::probe;
@@ -267,8 +271,8 @@ fn object_rank(class_tag: Option<u8>) -> u8 {
 pub(crate) struct Lists<'a> {
     counts: &'a RefCell<super::refcount::RefCounts>,
     pub(crate) region_profile: Option<&'a super::region_profile::RegionProfile>,
-    pub(crate) items: &'a RefCell<Vec<Vec<Val>>>,
-    pub(crate) assoc: &'a RefCell<Vec<Assoc>>,
+    pub(crate) items: &'a RefCell<ListRows<Vec<Val>>>,
+    pub(crate) assoc: &'a RefCell<ListRows<Assoc>>,
     pub(crate) alists: &'a RefCell<HashSet<u32>>,
     /// Lists whose owner is gone (a deleted atom's vis lists), one bit per list id:
     /// a held reference to one reads as null, its procs fail as on null, and
@@ -332,6 +336,7 @@ impl Lists<'_> {
 
     /// Insert positional items while retaining every existing key and its value.
     pub(super) fn insert_items(&self, id: u32, mut at: usize, items: &[Val]) -> usize {
+        RefCounts::guard_dirty(self.counts, false, id);
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
             at = at.min(list.len());
             list.splice(at..at, items.iter().copied());
@@ -376,7 +381,7 @@ impl Lists<'_> {
                 counted::track_add(self.counts, item);
             }
             slots.push(items);
-            self.assoc.borrow_mut().resize(slots.len(), Assoc::default());
+            self.assoc.borrow_mut().grow_empty(slots.len());
             id
         };
         counted::candidate(self.counts, Val { tag: 0x28, data: id });
@@ -446,11 +451,11 @@ impl Lists<'_> {
             slots: slots.len(),
             dead: (0..slots.len()).filter(|&id| self.is_dead(id as u32)).count(),
             items: slots.iter().map(Vec::len).sum(),
-            bytes: crate::engine::memory::vec_bytes(&slots)
+            bytes: slots.header_bytes()
                 + slots.iter().map(crate::engine::memory::vec_bytes).sum::<usize>(),
             assoc_slots: assoc.len(),
             assoc_entries: assoc.iter().map(Assoc::len).sum(),
-            assoc_header_bytes: crate::engine::memory::vec_bytes(&assoc),
+            assoc_header_bytes: assoc.header_bytes(),
         }
     }
 
@@ -463,9 +468,11 @@ impl Lists<'_> {
     /// Publish the loader's positional data before reference counting begins.
     /// Each list starts with an empty association table and no side-table flags.
     pub(crate) fn install_boot_positions(&self, positions: Vec<Vec<Val>>) {
-        let mut associations = Vec::with_capacity(positions.capacity());
-        associations.resize_with(positions.len(), Assoc::default);
-        self.items.replace(positions);
+        let mut associations = ListRows::default();
+        associations.grow_empty(positions.len());
+        let mut lists = ListRows::default();
+        for items in positions { lists.push(items); }
+        self.items.replace(lists);
         self.assoc.replace(associations);
     }
 
@@ -521,29 +528,31 @@ impl Lists<'_> {
 
     /// The owner of this list went away: empty it and mark it dead.
     pub(crate) fn kill(&self, id: u32) {
-        self.kill_with(id, true)
-    }
-
-    /// Kill a derived list whose entries are not DM references (vis_locs).
-    pub(crate) fn kill_without_counts(&self, id: u32) {
-        self.kill_with(id, false)
-    }
-
-    fn kill_with(&self, id: u32, counts: bool) {
         probe::list(id);
+        RefCounts::guard_dirty(self.counts, false, id);
         super::filters::forget_cached_list(id);
         self.assoc_only.borrow_mut().remove(&id);
-        let items = self.items.borrow_mut().get_mut(id as usize).map(std::mem::take);
-        let assoc = self.assoc.borrow_mut().get_mut(id as usize).map(std::mem::take);
-        if counts {
-            let mut table = self.counts.borrow_mut();
-            if let Some(items) = items {
-                for v in items { table.remove(v); }
-            }
-            if let Some(assoc) = assoc {
-                for (key, value) in assoc.iter() { table.remove(key); table.remove(value); }
-            }
+        let items = self.items.borrow_mut().take(id as usize);
+        let assoc = self.assoc.borrow_mut().take(id as usize);
+        let mut table = self.counts.borrow_mut();
+        if let Some(items) = items {
+            for v in items { table.remove(v); }
         }
+        if let Some(assoc) = assoc {
+            for (key, value) in assoc.iter() { table.remove(key); table.remove(value); }
+        }
+        self.mark_dead(id);
+    }
+
+    /// A native vis view ceases to exist with its owner even if DM holds a
+    /// handle to it. Invalidate the handle now. Once its aliases leave, the
+    /// collector can independently check and free its empty backing storage.
+    pub(super) fn expire_empty_view(&self, id: u32) {
+        debug_assert_eq!(self.len(id), 0);
+        self.mark_dead(id);
+    }
+
+    fn mark_dead(&self, id: u32) {
         let mut dead = self.dead.borrow_mut();
         let word = id as usize / 64;
         if dead.len() <= word {
@@ -553,10 +562,7 @@ impl Lists<'_> {
     }
 
     fn ensure(&self, id: u32) {
-        let mut assoc = self.assoc.borrow_mut();
-        if assoc.len() <= id as usize {
-            assoc.resize(id as usize + 1, Assoc::default());
-        }
+        self.assoc.borrow_mut().grow_empty(id as usize + 1);
     }
 
     /// The vector no longer holds exactly the assoc keys; fall back to the
@@ -564,6 +570,7 @@ impl Lists<'_> {
     /// callers that still mutate `dmlists` directly.
     pub(crate) fn dirty(&self, id: u32) {
         probe::list(id);
+        RefCounts::guard_dirty(self.counts, false, id);
         if let Some(p) = self.region_profile { p.list(id, true, "list.dirty"); }
         self.assoc_only.borrow_mut().remove(&id);
     }
@@ -632,6 +639,7 @@ impl Lists<'_> {
     /// when no copy of it is there.
     pub(crate) fn set(&self, id: u32, key: Val, value: Val) {
         probe::list(id);
+        RefCounts::guard_dirty(self.counts, false, id);
         if let Some(p) = self.region_profile { p.list(id, true, "list.set"); }
         self.ensure(id);
         let akey = self.key(key);

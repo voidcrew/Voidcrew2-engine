@@ -22,7 +22,7 @@ pub(crate) struct Val {
     pub(crate) data: u32,
 }
 
-pub(crate) use super::lists::Assoc;
+pub(crate) use super::lists::{Assoc, ListRows};
 
 pub(crate) const WORLD: Val = Val { tag: 0x0E, data: 0 };
 pub(crate) const WORLD_CONTENTS: Val = Val { tag: 0x28, data: u32::MAX };
@@ -593,6 +593,8 @@ pub(crate) struct Frame {
     pub(crate) src: Val,
     pub(crate) usr: Val,
     pub(crate) dot: Val,
+    /// The running slice retains its last augmented operand until replacement or yield.
+    pub(crate) aug_rhs: Val,
     pub(crate) cache: Cell<Val>,
     pub(crate) cache_key: Cell<Val>,
     pub(crate) contents: Rc<RefCell<ContentsIndex>>,
@@ -600,8 +602,8 @@ pub(crate) struct Frame {
     pub(crate) globals: Rc<RefCell<Vec<Val>>>,
     pub(crate) global_vars: Rc<GlobalVars>,
     pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
-    pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
-    pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
+    pub(crate) dmlists: Rc<RefCell<ListRows<Vec<Val>>>>,
+    pub(crate) assoc: Rc<RefCell<ListRows<Assoc>>>,
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
     /// read must return a non-list sentinel, not the first element.
@@ -1072,6 +1074,7 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
                 if flags & 2 == 0 {
                     let mut globals = f.globals.borrow_mut();
                     counted::track_replace(&f.world.ref_counts, Some(globals[slot]), Some(val));
+                    super::refcount::RefCounts::guard_dirty_global(&f.world.ref_counts, slot);
                     globals[slot] = val;
                 }
             }
@@ -1178,6 +1181,14 @@ pub(crate) fn delta_dir(dx: i32, dy: i32) -> f32 {
 }
 
 impl Frame {
+    /// Sleep and other waits save the DM frame. The interpreter's augmented
+    /// assignment scratch belongs to the active slice and is released on yield.
+    pub(crate) fn parked(&self) -> Self {
+        let mut saved = self.clone();
+        saved.aug_rhs = Val::null();
+        saved
+    }
+
     pub(crate) fn argument(&self, index: usize) -> Val {
         let value = if let Some(id) = self.args_list.get() {
             self.lists().with_positions(id, |args| args.get(index).copied())
@@ -1197,9 +1208,6 @@ impl Frame {
     }
 
     pub(crate) fn forwarded_args(&self) -> Vec<Val> {
-        // The no-argument CallParent opcode is the sole caller. A soft Del
-        // relinquishes its special reference when it reaches its native parent.
-        self.world.ref_counts.borrow_mut().forwarding_parent(self.src, self.proc_index);
         self.args_list.get().map_or_else(|| self.args.clone(), |id| self.list_items(id))
     }
 
@@ -1853,6 +1861,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             let mut g = f.globals.borrow_mut();
             if n < g.len() {
                 counted::track_replace(&f.world.ref_counts, Some(g[n]), Some(val));
+                super::refcount::RefCounts::guard_dirty_global(&f.world.ref_counts, n);
                 g[n] = val;
             }
         }
@@ -1953,10 +1962,12 @@ impl ContentsIndex {
     }
 
     fn insert(&mut self, loc: u32, id: u32) {
+        super::refcount::guard_dirty_object(loc);
         self.members.entry(loc).or_default().push(id);
     }
 
     fn remove(&mut self, loc: u32, id: u32) {
+        super::refcount::guard_dirty_object(loc);
         if let std::collections::hash_map::Entry::Occupied(mut entry) = self.members.entry(loc) {
             let ids = entry.get_mut();
             if let Some(pos) = ids.iter().position(|&item| item == id) {
@@ -2183,8 +2194,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) globals: Rc<RefCell<Vec<Val>>>,
     pub(crate) global_vars: Rc<GlobalVars>,
     pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
-    pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
-    pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
+    pub(crate) dmlists: Rc<RefCell<ListRows<Vec<Val>>>>,
+    pub(crate) assoc: Rc<RefCell<ListRows<Assoc>>>,
     pub(crate) strings: &'a [String],
     pub(crate) strings_rc: Rc<Vec<String>>,
     pub(crate) key_ids: Rc<Vec<u32>>,

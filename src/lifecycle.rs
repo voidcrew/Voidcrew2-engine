@@ -62,7 +62,8 @@ impl PendingLogins {
     /// Returns the logins now admitted, in the order their checks finished.
     pub fn poll(&mut self, vm: &Vm<'_>, server: &mut Server) -> Vec<ClientLogin> {
         let mut admitted = Vec::new();
-        for (id, value) in vm.take_hook_results() {
+        for _ in 0..vm.hook_result_count() {
+            let Some((id, value)) = vm.pop_hook_result() else { break };
             if let Some(login) = self.bans.remove(&id) {
                 if finish_gate(vm, server, &login, vm.ban_verdict(value)) {
                     admitted.push(login);

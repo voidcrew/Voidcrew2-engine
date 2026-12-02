@@ -127,6 +127,9 @@ pub(crate) struct DirSet {
     dir_id: u32,
     /// Per class: `/image`, `/mutable_appearance` or a subtype.
     image_classes: Vec<bool>,
+    /// An image's displayed location is weak. These ids let deletion clear
+    /// every attachment, including images which no client is currently using.
+    attached_images: RefCell<HashMap<u32, HashSet<u32>>>,
     /// Per class: `/mutable_appearance` or a subtype.
     mutable_classes: Vec<bool>,
     image_class: Option<u32>,
@@ -166,6 +169,7 @@ impl DirSet {
         let image_class = class_paths.iter().position(|p| p == "/image").map(|c| c as u32);
         Self {
             dir_id, image_classes, mutable_classes, image_class, client_classes,
+            attached_images: RefCell::new(HashMap::new()),
             dir_valid: RefCell::new(HashSet::new()),
             preserve_dir: RefCell::new(HashSet::new()),
             visible: RefCell::new(HashSet::new()),
@@ -180,6 +184,24 @@ impl DirSet {
     /// Whether the class is `/image`, `/mutable_appearance` or a subtype.
     pub(crate) fn is_image_class(&self, class_id: u32) -> bool {
         self.image_classes.get(class_id as usize).copied().unwrap_or(false)
+    }
+
+    pub(super) fn move_attachment(&self, image: u32, old: Option<u32>, new: Option<u32>) {
+        if old == new { return; }
+        let mut attached = self.attached_images.borrow_mut();
+        if let Some(old) = old
+            && let Some(images) = attached.get_mut(&old)
+        {
+            images.remove(&image);
+            if images.is_empty() { attached.remove(&old); }
+        }
+        if let Some(new) = new {
+            attached.entry(new).or_default().insert(image);
+        }
+    }
+
+    pub(super) fn take_attached_images(&self, target: u32) -> Option<HashSet<u32>> {
+        self.attached_images.borrow_mut().remove(&target)
     }
 
     /// Whether the class is `/mutable_appearance` or a subtype.
@@ -288,12 +310,22 @@ pub(crate) struct VarIds {
     empty: u32,
 }
 
+#[derive(Clone, Copy)]
+struct OverlayView {
+    owner: u32,
+    under: bool,
+    previous: Option<u32>,
+    next: Option<u32>,
+}
+
 #[derive(Default)]
 pub(crate) struct AppearanceStore {
     pub(crate) entries: Vec<Fields>,
     index: HashMap<Vec<(u32, u8, u32)>, u32>,
-    /// `overlays` / `underlays` list id -> (owner object, is underlays).
-    special: HashMap<u32, (u32, bool)>,
+    /// Replacing an overlay list can leave an older view in DM code. Keep
+    /// every registration for the owner until its last view is unaliased.
+    special: HashMap<u32, OverlayView>,
+    latest_view: HashMap<u32, u32>,
     ids: Option<Rc<VarIds>>,
     /// Objects being turned into an appearance right now, to break cycles of
     /// mutable appearances that hold each other.
@@ -302,24 +334,64 @@ pub(crate) struct AppearanceStore {
 }
 
 impl AppearanceStore {
+    pub(super) fn owner_views(&self, owner: u32) -> impl Iterator<Item = (u32, bool)> + '_ {
+        std::iter::successors(self.latest_view.get(&owner).copied(), |id| self.special[id].previous)
+            .map(|id| (id, self.special[&id].under))
+    }
+
+    fn register_view(&mut self, owner: u32, under: bool, id: u32) {
+        let previous = self.latest_view.insert(owner, id);
+        if let Some(older) = previous {
+            self.special.get_mut(&older).expect("previous overlay view").next = Some(id);
+        }
+        self.special.insert(id, OverlayView { owner, under, previous, next: None });
+    }
+
+    pub(super) fn detach_view(&mut self, id: u32) {
+        let view = self.special.remove(&id).expect("registered overlay view");
+        if let Some(older) = view.previous {
+            self.special.get_mut(&older).expect("previous overlay view").next = view.next;
+        }
+        if let Some(newer) = view.next {
+            self.special.get_mut(&newer).expect("next overlay view").previous = view.previous;
+        } else if let Some(older) = view.previous {
+            self.latest_view.insert(view.owner, older);
+        } else {
+            self.latest_view.remove(&view.owner);
+        }
+    }
+
+    pub(super) fn detach_owner_views(&mut self, owner: u32, mut detach: impl FnMut(u32)) {
+        let mut next = self.latest_view.remove(&owner);
+        while let Some(id) = next {
+            next = self.special.remove(&id).expect("registered overlay view").previous;
+            detach(id);
+        }
+    }
+
     pub(crate) fn memory_stats(&self) -> serde_json::Value {
         use crate::engine::memory::{field_bytes, map_bytes, vec_bytes};
         let bytes = vec_bytes(&self.entries) + self.entries.iter().map(field_bytes).sum::<usize>()
             + map_bytes(&self.index) + self.index.keys().map(vec_bytes).sum::<usize>()
-            + map_bytes(&self.special) + vec_bytes(&self.field_scratch) + vec_bytes(&self.converting);
+            + map_bytes(&self.special) + map_bytes(&self.latest_view)
+            + vec_bytes(&self.field_scratch) + vec_bytes(&self.converting);
         serde_json::json!({"entries": self.entries.len(), "overlay_lists": self.special.len(), "bytes": bytes})
     }
 
     /// Values owned by interned appearances. DD appearance records hold counted
     /// `Value`s; these are native roots/counters for the refcount table.
-    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
+    pub(crate) fn for_each_value(&self, visit: impl FnMut(Val)) {
+        self.for_each_except_view_pins(&[], visit);
+    }
+
+    pub(super) fn for_each_except_view_pins(&self, ignore: &[u32], mut visit: impl FnMut(Val)) {
         for fields in &self.entries {
             for (_, value) in fields.entries() {
                 visit(value);
             }
         }
         for &list in self.special.keys() {
-            visit(Val { tag: 0x28, data: list });
+            if !ignore.contains(&list) { visit(Val { tag: 0x28, data: list }); }
         }
     }
 }
@@ -737,7 +809,7 @@ impl<'a> Vm<'a> {
     /// A fresh `overlays` / `underlays` list for `owner` holding `items` converted.
     fn new_overlay_list(&self, f: &Frame, owner: u32, under: bool, items: Vec<Val>) -> u32 {
         let id = self.lists().create_pinned(Vec::new(), false);
-        self.appearances.borrow_mut().special.insert(id, (owner, under));
+        self.appearances.borrow_mut().register_view(owner, under, id);
         if !items.is_empty() {
             self.edit_overlay_items(f, id, (owner, under), OverlayOp::Add, items);
         }
@@ -771,7 +843,7 @@ impl<'a> Vm<'a> {
 
     /// The owner and kind of a live `overlays` / `underlays` list.
     pub(crate) fn overlay_list_owner(&self, list: u32) -> Option<(u32, bool)> {
-        self.appearances.borrow().special.get(&list).copied()
+        self.appearances.borrow().special.get(&list).map(|view| (view.owner, view.under))
     }
 
     /// Whether `var` is `overlays` or `underlays` on an atom or image-family object.
@@ -1261,5 +1333,26 @@ impl<'a> Vm<'a> {
         v.tag == 0x29 && f.heap().class_of(v.data).is_some_and(|class| {
             matches!(f.class_tags.get(class as usize), Some(0x08..=0x0B)) || self.is_image_family(class)
         })
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::AppearanceStore;
+
+    #[test]
+    fn removing_an_overlay_registration_preserves_other_live_views() {
+        let mut store = AppearanceStore::default();
+        store.register_view(7, false, 11);
+        store.register_view(7, true, 15);
+        store.register_view(7, false, 19);
+        store.register_view(9, true, 23);
+        store.detach_view(15);
+        assert_eq!(store.owner_views(7).collect::<Vec<_>>(), [(19, false), (11, false)]);
+        store.detach_view(19);
+        assert_eq!(store.owner_views(7).collect::<Vec<_>>(), [(11, false)]);
+        store.detach_view(11);
+        assert_eq!(store.owner_views(7).count(), 0);
+        assert_eq!(store.owner_views(9).collect::<Vec<_>>(), [(23, true)]);
     }
 }

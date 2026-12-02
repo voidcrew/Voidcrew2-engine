@@ -5,7 +5,8 @@
 //! (the FText value printer behind opcode 0x148 and `\ref`). The OR is done in 32
 //! bits, so an id of 0x1000000 or more spills into the type byte; the engine has
 //! a wider `[0x<type><8 hex digits>]` form only in its client-side id printer, never
-//! for `ref()`.
+//! for `ref()`. As DreamDaemon recycles these numbers, heap and list handles
+//! beyond 24 bits borrow a free text slot of the appropriate type.
 //!
 //! Reading one back (DDEngine::LocateTextRef and the value form used by `locate()`):
 //! text starting `[0x` whose hex number (read as a C `long`, so it saturates at
@@ -18,7 +19,9 @@
 
 use super::state::*;
 use std::collections::HashMap;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
+
+const MAX_TEXT_SLOT: u32 = 0x00ff_ffff;
 
 /// Datum ids lent to values that rustyond keeps outside the object table
 /// (`/icon`s): the engine gives them a /datum id (0x21), and both kinds have to
@@ -27,6 +30,59 @@ use std::cell::RefCell;
 pub(crate) struct LentIds {
     by_icon: RefCell<HashMap<u32, u32>>,
     by_slot: RefCell<HashMap<u32, u32>>,
+    // Per-type text slots used once an internal object or list id outgrows 24 bits.
+    overflow: OnceCell<RefCell<HashMap<u8, TextSlots>>>,
+}
+
+/// Long-lived Rust handles keep their full identity, including after deletion.
+/// Only the type-specific number printed in DM text may be recycled.
+#[derive(Default)]
+struct TextSlots {
+    by_handle: HashMap<u32, u32>,
+    by_slot: HashMap<u32, u32>,
+    next: u32,
+    prune_at: usize,
+    exhausted: bool,
+}
+
+impl TextSlots {
+    fn handle(&self, slot: u32) -> u32 {
+        self.by_slot.get(&slot).copied().unwrap_or(slot)
+    }
+
+    fn assign(&mut self, handle: u32, max_slot: u32, live: impl Fn(u32) -> bool) -> Option<u32> {
+        debug_assert!(handle > max_slot);
+        if let Some(&slot) = self.by_handle.get(&handle) {
+            return Some(slot);
+        }
+        // Drop bindings to old targets in amortized batches. Without this a
+        // long round that formats short-lived lists would fill both maps.
+        if self.by_slot.len() >= self.prune_at {
+            let mut first_free: Option<u32> = None;
+            self.by_slot.retain(|slot, old| {
+                if live(*old) { return true; }
+                self.by_handle.remove(old);
+                first_free = Some(first_free.map_or(*slot, |first| first.min(*slot)));
+                false
+            });
+            if let Some(slot) = first_free { self.next = slot; }
+            self.prune_at = self.by_slot.len().saturating_mul(2).max(64);
+        }
+        let start = self.next;
+        loop {
+            let slot = self.next;
+            self.next = if slot == max_slot { 0 } else { slot + 1 };
+            let previous = self.handle(slot);
+            if !live(previous) {
+                self.by_handle.remove(&previous);
+                self.by_slot.insert(slot, handle);
+                self.by_handle.insert(handle, slot);
+                self.exhausted = false;
+                return Some(slot);
+            }
+            if self.next == start { return None; }
+        }
+    }
 }
 
 /// The `(type id, id)` of text that starts with a well-formed hex ref, and the
@@ -44,7 +100,7 @@ pub(crate) fn parse_text_ref(text: &str) -> Option<(u8, u32, &str)> {
     } else {
         u64::from_str_radix(significant, 16).unwrap_or(0).min(0x7fff_ffff) as u32
     };
-    Some(((value >> 24) as u8, value & 0x00ff_ffff, &hex[digits + 1..]))
+    Some(((value >> 24) as u8, value & MAX_TEXT_SLOT, &hex[digits + 1..]))
 }
 
 impl Vm<'_> {
@@ -89,7 +145,44 @@ impl Vm<'_> {
             }
         }
         let id = if v.tag == super::icons::PIXELS { self.lent_icon_id(v.data) } else { v.data };
-        format!("[0x{:x}]", (u32::from(self.ref_type_id(v)) << 24) | id)
+        let kind = self.ref_type_id(v);
+        let lent = &self.world.lent_ids;
+        let slot = if id <= MAX_TEXT_SLOT {
+            // A stale VM handle must not turn into a reference to the new
+            // occupant of its former text slot.
+            if lent.overflow.get().is_some_and(|table| {
+                table.borrow().get(&kind).is_some_and(|slots| slots.handle(id) != id)
+            }) {
+                return "[0x0]".into();
+            }
+            id
+        } else if matches!(v.tag, 0x28 | 0x29 | super::icons::PIXELS) && v != WORLD_CONTENTS {
+            if !self.text_handle_live(kind, id) { return "[0x0]".into(); }
+            let mut table = lent.overflow.get_or_init(Default::default).borrow_mut();
+            let slots = table.entry(kind).or_default();
+            let Some(slot) = slots.assign(id, MAX_TEXT_SLOT, |candidate| self.text_handle_live(kind, candidate)) else {
+                if !slots.exhausted {
+                    eprintln!("[rustyond] exhausted 24-bit text references of type 0x{kind:02x}");
+                    slots.exhausted = true;
+                }
+                return "[0x0]".into();
+            };
+            slot
+        } else {
+            // Numeric values and engine sentinel values use their raw bits.
+            id
+        };
+        format!("[0x{:x}]", (u32::from(kind) << 24) | slot)
+    }
+
+    // A live special view owns its number even when locate(ref(view)) is
+    // deliberately null. Icons occupy reserved holes in the datum arena.
+    fn text_handle_live(&self, kind: u8, id: u32) -> bool {
+        match kind {
+            0x0f | 0x55 => self.lists().is_live(id) && self.lists().is_alist(id) == (kind == 0x55),
+            0x21 if self.world.lent_ids.by_slot.borrow().contains_key(&id) => true,
+            _ => self.heap().exists(id) && self.ref_type_id(Val::object(id)) == kind,
+        }
     }
 
     /// The datum id an icon's ref uses, lent from the object table on first use.
@@ -106,6 +199,9 @@ impl Vm<'_> {
 
     /// The live value a `(type id, id)` pair names, or null (TestRef per type).
     pub(crate) fn ref_target(&self, type_id: u8, id: u32) -> Val {
+        let id = self.world.lent_ids.overflow.get().and_then(|table| {
+            table.borrow().get(&type_id).map(|slots| slots.handle(id))
+        }).unwrap_or(id);
         let live = match type_id {
             0x06 => (id as usize) < self.strings.len() + self.dyn_strings.borrow().len(),
             0x0e => id == 0,
@@ -113,7 +209,7 @@ impl Vm<'_> {
                 .is_some_and(|path| class_type_tag(path) == type_id),
             0x26 => (id as usize) < self.procs.len(),
             0x2a => true,
-            0x0f | 0x55 => self.lists().is_live(id) && self.lists().is_alist(id) == (type_id == 0x55),
+            0x0f | 0x55 => self.lists().is_live(id) && !matches!(self.vars_proxies.borrow().get(&id), Some(VarProxy::Obj(_))) && self.lists().is_alist(id) == (type_id == 0x55),
             0x0c => {
                 // Resource values: `locate("[0xcXXXXXX]")` is how
                 // /datum/asset/json/icon_ref_map discovers every compiled DMI.
@@ -168,7 +264,37 @@ impl Vm<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_text_ref;
+    use super::{parse_text_ref, TextSlots};
+
+    #[test]
+    fn weak_slots_preserve_live_ids_and_reuse_only_dead_identities() {
+        use std::collections::HashSet;
+        let mut slots = TextSlots::default();
+        let mut live: HashSet<u32> = [0, 2, 3, 4, 5].into_iter().collect();
+        assert_eq!(slots.assign(4, 3, |id| live.contains(&id)), Some(1));
+        assert_eq!(slots.handle(0), 0);
+        assert_eq!(slots.handle(1), 4);
+        assert_eq!(slots.assign(4, 3, |id| live.contains(&id)), Some(1));
+        assert_eq!(slots.assign(5, 3, |id| live.contains(&id)), None);
+        live.remove(&4);
+        assert!(!live.contains(&slots.handle(1)));
+        assert_eq!(slots.assign(5, 3, |id| live.contains(&id)), Some(1));
+        assert_eq!(slots.handle(1), 5);
+        assert!(!slots.by_handle.contains_key(&4));
+        assert!(!live.contains(&4));
+    }
+
+    #[test]
+    fn bindings_for_transient_overflow_handles_are_pruned() {
+        let mut slots = TextSlots::default();
+        for handle in 0x100_0000..0x100_2000 {
+            let slot = slots.assign(handle, super::MAX_TEXT_SLOT, |id| id == handle || id == 0).unwrap();
+            assert!(slot > 0 && slot <= super::MAX_TEXT_SLOT);
+            assert_eq!(slots.handle(slot), handle);
+            assert!(slots.by_slot.len() <= 64);
+            assert_eq!(slots.by_slot.len(), slots.by_handle.len());
+        }
+    }
 
     #[test]
     fn hex_refs_parse_up_to_the_first_bracket() {

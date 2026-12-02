@@ -233,3 +233,19 @@ previews; no visual or wire differences.
 Caching mutable DM results, skipping game subsystem work, stale refcounts,
 approximate pathfinding/view order, parallelizing VM execution, game-specific
 queue shortcuts, and fast-math/FP reassociation.
+
+## Large-world garbage collection
+
+The default `RUSTYOND_LARGE_GC=on` processes zero-reference values in scheduler slices after 200,000 combined object and list IDs. Use `off` for the legacy large-world policy. Use `guard` for verification. Its reverse walk checks direct roots and reads incoming edges independently from physical storage. A candidate with a possible incoming edge requires a full forward mark from the roots. Each pass can share the resulting marks between automatic releases until DM runs again. Underflow and reachability violations terminate a guarded run. Explicit parent deletion uses the normal destruction path and can invalidate aliases.
+
+For differential tests set `RUSTYOND_TEST_GC_THRESHOLD=0` together with `RUSTYOND_LARGE_GC=guard`. The default threshold is appropriate for workload measurements.
+
+Three independently restarted Voidcrew lava benchmarks per mode measured the following medians. Startup ends at completed Master initialization and pregame. Each load and teardown figure is the median of the three process medians. Idle tick usage comes from 100 pregame ticks per process at 20 FPS.
+
+| Mode | Startup (s) | Lava load (s) | Teardown (s) | Mean idle tick wall (ms) | Idle tick budget used |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `off` | 32.42 | 14.52 | 10.88 | 49.43 | 1.20% |
+| `on` | 31.53 | 13.72 | 10.74 | 49.49 | 1.24% |
+| `guard` | 31.74 | 14.75 | 11.79 | 49.48 | 1.64% |
+
+Guarded process-median load times ranged from 14.25 to 16.94 s. The first lava load created a reusable turf plane and retained 94.9–122.0 MiB RSS after teardown. Later guarded cycles retained 31.6–52.3 MiB. The separate six-minute guarded playing idle grew 16.3 MiB and the game recorded zero hard deletes.

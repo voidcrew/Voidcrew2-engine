@@ -595,7 +595,7 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn client_screen_owner(&self, list: u32) -> Option<u32> {
+    pub(super) fn client_screen_owner(&self, list: u32) -> Option<u32> {
         self.vm_clients.borrow().iter().copied().find(|&client| {
             self.field_by_name(Val::object(client), "screen")
                 .is_some_and(|screen| screen.tag == 0x28 && screen.data == list)

@@ -36,6 +36,57 @@ impl Census {
     }
 }
 
+/// Snapshot the allocator used by the VM. Its public C API returns a
+/// mimalloc-owned C string. Ordinary release builds retain the essential OS
+/// counters; a diagnostic C build with MI_STAT=1 also counts allocated blocks.
+fn allocator_stats() -> Option<Value> {
+    if std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_none() { return None; }
+    use std::ffi::{CStr, c_char, c_void};
+    unsafe extern "C" {
+        fn mi_stats_get_json(size: usize, buf: *mut c_char) -> *mut c_char;
+        fn mi_free(p: *mut c_void);
+    }
+    // The v3 process snapshot merges each visited heap's thread statistics.
+    let raw = unsafe { mi_stats_get_json(0, std::ptr::null_mut()) };
+    if raw.is_null() { return None; }
+    let stats = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(raw) }.to_bytes()).ok();
+    unsafe { mi_free(raw.cast()); }
+    let stats = stats?;
+    Some(json!({"mimalloc_version": stats["mimalloc_version"], "reserved": stats["reserved"],
+                "committed": stats["committed"], "pages": stats["pages"],
+                "page_committed": stats["page_committed"], "purged": stats["purged"],
+                "malloc_normal": stats["malloc_normal"], "malloc_huge": stats["malloc_huge"],
+                "malloc_requested": stats["malloc_requested"], "windows_process_heap": process_heap()}))
+}
+
+/// Optional allocator census on Windows. RSS includes image mappings and
+/// touched pages. The process heap reports its live and committed allocations.
+#[cfg(windows)]
+fn process_heap() -> Option<Value> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Summary {
+        size: u32,
+        allocated: usize,
+        committed: usize,
+        reserved: usize,
+        maximum_reserve: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessHeap() -> *mut std::ffi::c_void;
+        fn HeapSummary(heap: *mut std::ffi::c_void, flags: u32, summary: *mut Summary) -> i32;
+    }
+    let mut summary = Summary { size: size_of::<Summary>() as u32, ..Summary::default() };
+    // The handle belongs to this process, and the OS fills the SDK-layout struct.
+    if unsafe { HeapSummary(GetProcessHeap(), 0, &mut summary) } == 0 { return None; }
+    Some(json!({"allocated_bytes": summary.allocated, "committed_bytes": summary.committed,
+                "reserved_bytes": summary.reserved}))
+}
+
+#[cfg(not(windows))]
+fn process_heap() -> Option<Value> { None }
+
 fn continuation_bytes(frame: &Cont) -> usize {
     let f = &frame.f;
     vec_bytes(&frame.words) + vec_bytes(&frame.stack) + vec_bytes(&f.args) + vec_bytes(&f.locals)
@@ -78,13 +129,14 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
     let index = vm.world.mutation_index.borrow();
     let contents = vm.contents.borrow();
     json!({
+        "allocator": allocator_stats(),
         "zero_stored_counts": {"live_objects": zero_objects, "live_unpinned_lists": zero_lists,
             "list_item_bytes": zero_items, "assoc_heap_bytes": zero_assoc, "gc_shape_lists": zero_gc_entries},
         "objects": {"slot_bytes": size_of::<crate::runtime::ObjSlot>(), "capacity": heap.arena_capacity(),
                     "live_field_bytes": objects.live_field_bytes, "dead_field_bytes": objects.dead_field_bytes,
                     "fields": objects.fields},
         "lists": {"empty": lists.iter().filter(|v| v.is_empty()).count(),
-                  "items": lists.iter().map(Vec::len).sum::<usize>(), "header_bytes": vec_bytes(&lists),
+                  "items": lists.iter().map(Vec::len).sum::<usize>(), "header_bytes": lists.header_bytes(),
                   "assoc_nonempty": assoc.iter().filter(|a| !a.is_empty()).count(),
                   "assoc_heap_bytes": assoc.iter().map(|a| a.heap_bytes()).sum::<usize>(),
                   "dead_bitmap_bytes": vec_bytes(&vm.world.dead_lists.borrow()),

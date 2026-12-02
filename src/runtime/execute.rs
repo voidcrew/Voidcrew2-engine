@@ -1700,7 +1700,7 @@ impl<'a> Vm<'a> {
                             words: words.to_vec(),
                             pc,
                             stack: stack.clone(),
-                            f: f.clone(),
+                            f: f.parked(),
                             proc: self.exec.cur_proc.get(),
                             action: ResumeAction::None, hook: None, stat_cycle: None,
                         }],
@@ -1716,6 +1716,7 @@ impl<'a> Vm<'a> {
                     let delay = stack.pop().unwrap_or_else(Val::null).as_f32();
                     let mut spawned = f.clone();
                     spawned.detached_spawn = true;
+                    spawned.aug_rhs = Val::null();
                     // A spawned body starts its own loop budget, as a new frame does.
                     spawned.loop_slice = LoopSlice::new(
                         self.procs.get(self.exec.cur_proc.get()).is_some_and(ProcInfo::is_background),
@@ -1724,6 +1725,7 @@ impl<'a> Vm<'a> {
                     // A spawned body is its own thread: the spawner's `try` blocks don't cover it.
                     spawned.tries.clear();
                     if delay < 0.0 {
+                        let _caller = super::refcount::ActiveFrame::enter(f);
                         let suspended = self.exec.suspended.replace(false);
                         let outer_tries = self.exec.open_tries.replace(0);
                         let result = self.exec(words, &mut spawned, depth + 1, &mut Vec::new(), pc);
@@ -1732,6 +1734,7 @@ impl<'a> Vm<'a> {
                         if let Err(error) = result {
                             self.report_frame_error(self.exec.cur_proc.get(), &spawned, &error);
                         }
+                        super::refcount::release_frame_roots(&spawned);
                     } else {
                         let ticks = wake_ticks_for_delay(delay, self.world.tick_lag.get());
                         self.pending.borrow_mut().push(TaskState {
@@ -1877,7 +1880,12 @@ impl<'a> Vm<'a> {
                             Some(list) => self.positional_items(list),
                             None => argv,
                         };
-                        if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
+                        if name == "Del" && self.world.ref_counts.borrow_mut().native_del(f.src) {
+                            // The resolved native parent is an explicit delete, including when
+                            // its DM override published an alias. Do it at the call site.
+                            self.finish_delete(f, f.src);
+                            f.flag = false;
+                        } else if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
                             out = v?;
                             f.flag = false;
                         } else if let Some(result) = self.world_builtin(name, f.src, f) {
@@ -2535,7 +2543,9 @@ impl<'a> Vm<'a> {
                 0xb0 => {
                     let index = stack.pop().unwrap_or(Val::null());
                     let container = stack.pop().unwrap_or(Val::null());
+                    self.check_gc_read(f, container);
                     let value = self.index_value(f, container, index);
+                    self.check_gc_read(f, value);
                     if self.is_savefile(container) {
                         let key = self.render_val(&index);
                         *self.exec.last_savefile_slot.borrow_mut() =
@@ -2562,7 +2572,7 @@ impl<'a> Vm<'a> {
                     // A built-in call is a GC safe point. `locate()` here lets
                     // values dropped earlier in the proc run `Del()` before the
                     // return string is built (probe T4).
-                    self.settle_zero_queue_in_frame(f, stack, Val::null());
+                    self.settle_zero_queue_in_frame(f, stack);
                     let z = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
                     let y = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
                     let x = stack.pop().unwrap_or(Val::null()).as_f32() as i32;
@@ -2991,8 +3001,7 @@ impl<'a> Vm<'a> {
                 0x178 => {
                     // refcount(x): references to x besides the one just pushed.
                     let target = stack.pop().unwrap_or(Val::null());
-                    let aug = self.exec.trace.borrow().last().map_or(Val::null(), |t| t.aug_rhs);
-                    let n = self.refcount(f, stack, aug, target);
+                    let n = self.refcount(f, stack, target);
                     stack.push(Val::num(n as f32));
                 }
                 0x69 => {
@@ -3194,11 +3203,15 @@ impl<'a> Vm<'a> {
                 0x7b => {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
+                    self.check_gc_read(f, lst);
                     if lst.tag == 0x28 && f.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
-                        stack.push(self.global_var_read(f, idx)?);
+                        let value = self.global_var_read(f, idx)?;
+                        self.check_gc_read(f, value);
+                        stack.push(value);
                         continue;
                     }
                     if let Some(result) = self.call_operator(f, lst, "[]", idx, depth)? {
+                        self.check_gc_read(f, result);
                         stack.push(result);
                         continue;
                     }
@@ -3215,6 +3228,7 @@ impl<'a> Vm<'a> {
                         out = f.world_contents_index(idx);
                     } else if lst.tag == 0x28 {
                         if let Some(value) = f.area_contents_index(lst.data, idx) {
+                            self.check_gc_read(f, value);
                             stack.push(value);
                             continue;
                         }
@@ -3273,6 +3287,7 @@ impl<'a> Vm<'a> {
                     if lst.tag == 0x28 && self.is_filter(out) && self.filter_list_owner(f, lst).is_some() {
                         out = self.mark_inline_from_list(f, lst, out);
                     }
+                    self.check_gc_read(f, out);
                     stack.push(out);
                 }
                 0x7c => {
@@ -4240,8 +4255,9 @@ impl<'a> Vm<'a> {
                     last_aug_operand = Some(pc);
                     let var = self.assignment_target(f, decode_var(words, &mut pc))?;
                     let b = stack.pop().unwrap_or(Val::null());
-                    if let Some(t) = self.exec.trace.borrow_mut().last_mut() {
-                        t.aug_rhs = b;
+                    if f.aug_rhs != b {
+                        super::refcount::counted::candidate(&f.world.ref_counts, f.aug_rhs);
+                        f.aug_rhs = b;
                     }
                     let receiver = f.cache.get();
                     if op == 0x45 && matches!(var, Var::Field(id) if id == f.contents_id)
@@ -4753,16 +4769,21 @@ impl<'a> Vm<'a> {
                         self.delete_object(f, v, depth)?;
                         // Clearing the object's fields can make dependents zero;
                         // run their `Del()` before this proc returns.
-                        self.settle_zero_queue_in_frame(f, stack, Val::null());
+                        self.settle_zero_queue_in_frame(f, stack);
                     } else if v == WORLD {
                         // `del world` is ShutdownWorld: deferred, the proc carries on.
                         self.request_shutdown();
-                    } else if v.tag == 0x28 && v.data != u32::MAX {
+                    } else if let Some((owner, side)) = self.vis_view(v) {
+                        // DD clears both sides and leaves previously held view handles live.
+                        self.vis_clear(owner, side);
+                    } else if v.tag == 0x28 && self.list_has_mutation_protocol(v.data) {
+                        self.list_method("Cut", v.data, &[], f)?;
+                    } else if v.tag == 0x28 && self.ordinary_list(v.data) {
                         // A killed list drops its item/assoc buffers immediately.
                         // The id is not recycled, so stale values and weakrefs
                         // keep their meaning.
                         self.lists().kill(v.data);
-                        self.settle_zero_queue_in_frame(f, stack, Val::null());
+                        self.settle_zero_queue_in_frame(f, stack);
                     } else if matches!(v.tag, 0x06 | 0x2A | 0x20 | 0x08..=0x0B) {
                         // del of a number, text or typepath (OPCODES 0x00c; dd.exe,
                         // probe `worldfix`).
@@ -5068,7 +5089,7 @@ impl<'a> Vm<'a> {
                                     words: words.to_vec(),
                                     pc,
                                     stack: stack.clone(),
-                                    f: f.clone(),
+                                    f: f.parked(),
                                     proc: self.exec.cur_proc.get(),
                                     action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
@@ -5107,7 +5128,7 @@ impl<'a> Vm<'a> {
                                     words: words.to_vec(),
                                     pc,
                                     stack: stack.clone(),
-                                    f: f.clone(),
+                                    f: f.parked(),
                                     proc: self.exec.cur_proc.get(),
                                     action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
@@ -5155,7 +5176,7 @@ impl<'a> Vm<'a> {
                             self.pending.borrow_mut().push(TaskState {
                                 frames: vec![Cont {
                                     words: words.to_vec(), pc,
-                                    stack: stack.clone(), f: f.clone(),
+                                    stack: stack.clone(), f: f.parked(),
                                     proc: self.exec.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
                                 wake: u64::MAX, winget: None,
@@ -5234,7 +5255,7 @@ impl<'a> Vm<'a> {
                                 self.pending.borrow_mut().push(TaskState {
                                     frames: vec![Cont {
                                         words: words.to_vec(), pc,
-                                        stack: stack.clone(), f: f.clone(),
+                                        stack: stack.clone(), f: f.parked(),
                                         proc: self.exec.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                     }],
                                     wake: u64::MAX, winget: None,
@@ -6594,6 +6615,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        if matches!(var, Var::Field(_) | Var::CacheIndex) { self.check_gc_read(f, f.cache.get()); }
         let value = self.read_var_inner(f, var)?;
         if let Some(p) = &self.world.region_profile { p.var(f, var, value, false); }
         Ok(value)
@@ -6625,6 +6647,7 @@ impl<'a> Vm<'a> {
                 && self.is_plain_field(class, id)
             {
                 let out = heap.get(receiver.data, id).unwrap_or(Val::null());
+                self.check_gc_read(f, out);
                 return Ok(if out.tag == 0x28 && f.lists().is_dead(out.data) { Val::null() } else { out });
             }
         }
@@ -6835,6 +6858,7 @@ impl<'a> Vm<'a> {
             out = Val::object(self.shared_transform.get());
         }
         // A list that died with its owner reads as null (dd.exe, probe vislists).
+        self.check_gc_read(f, out);
         if out.tag == 0x28 && f.lists().is_dead(out.data) {
             return Ok(Val::null());
         }

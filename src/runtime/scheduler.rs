@@ -390,7 +390,7 @@ impl<'a> Vm<'a> {
             words: words.to_vec(),
             pc,
             stack: stack.to_vec(),
-            f: f.clone(),
+            f: f.parked(),
             proc: self.exec.cur_proc.get(),
             action,
             hook: None,
@@ -452,6 +452,8 @@ impl<'a> Vm<'a> {
                     ResumeAction::None | ResumeAction::Discard => {}
                 }
             }
+            let host_roots = super::refcount::HostRoots::enter(&self.exec);
+            for outer in &frames[k + 1..] { host_roots.continuation(outer); }
             let prev_proc = self.exec.cur_proc.get();
             self.exec.cur_proc.set(c.proc);
             self.exec.call_stack.borrow_mut().push(c.proc);
@@ -476,6 +478,8 @@ impl<'a> Vm<'a> {
                     .collect();
                 self.exec_slice(&c.words, &mut c.f, 0, &mut c.stack, c.pc, true)
             };
+            // This slice can acquire a new operand after its saved entry frame.
+            super::refcount::counted::candidate(&self.world.ref_counts, c.f.aug_rhs);
             drop(parents);
             self.exec.open_tries.set(saved_tries);
             self.exec.call_stack.borrow_mut().pop();
@@ -551,6 +555,7 @@ impl<'a> Vm<'a> {
                         k = j;
                         continue;
                     }
+                    host_roots.continuation(&c);
                     self.report_frame_error(c.proc, &c.f, &e);
                     value = Some(c.f.dot);
                     k += 1;
@@ -665,8 +670,7 @@ impl<'a> Vm<'a> {
             "decoded_cache_limit": cache_limit, "decoded_base_weak_entries": weak_entries,
             "filter_cache_entries": super::filters::cache_sizes(),
             "refcounts": self.world.ref_counts.borrow().memory_stats(),
-            "zero_count_reclamation_allowed": objects + lists < 200_000
-                || std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE").is_some_and(|value| value != "0"),
+            "zero_count_reclamation_allowed": super::refcount::reclamation_allowed(objects + lists),
         }));
     }
 

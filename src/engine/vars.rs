@@ -120,7 +120,27 @@ impl Bindings {
         }
     }
 
-    pub(crate) fn clear(&self, id: u32, class: u32, mut release: impl FnMut(Val)) {
+    pub(crate) fn tile_reference_owners(&self, owners: &mut HashSet<u32>) {
+        for column in self.data.borrow().iter() {
+            if !matches!(column.kind, ColKind::Val | ColKind::Palette8 | ColKind::Palette16) {
+                continue;
+            }
+            for (&base, page) in &column.pages {
+                if !is_tile(base) { continue; }
+                for (word, &bits) in page.present.iter().enumerate() {
+                    let mut bits = bits;
+                    while bits != 0 {
+                        let i = word as u32 * 64 + bits.trailing_zeros();
+                        // Inverse of address(): four low x bits and four low y bits.
+                        owners.insert(base | (i & 15) | ((i & 0xf0) << 6));
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear(&self, id: u32, class: u32, mut release: impl FnMut(u32, Val)) {
         if !self.class_has(class) {
             return;
         }
@@ -128,7 +148,7 @@ impl Bindings {
         let mut columns = self.data.borrow_mut();
         for &m in &schema.classes[&class].members {
             if let Some(v) = columns[usize::from(m.column.0)].remove(id, m.default) {
-                release(v);
+                release(m.field, v);
             }
         }
     }
@@ -655,7 +675,7 @@ mod tests {
         let other = (12, Val::object(19));
         // The image and the binding chose different canonical spelling IDs.
         let image = map.define_image(0, vec![other, (55, image_value)],
-            HashMap::from([(5, 55)]), |_| {}).unwrap();
+            HashMap::from([(5, 55)])).unwrap();
         let look = LookKey { class: 0, image, junction: 0, variant: 0 };
         let cells = [TileCell { image, ..Default::default() }];
         let rect = Rect { z: 1, x: 1, y: 1, w: 1, h: 1 };

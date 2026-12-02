@@ -14,6 +14,7 @@ pub(crate) struct ExecCtx {
     /// Open tries on the native stack and in the outer frames of a resumed chain.
     pub(super) open_tries: Cell<usize>,
     pub(super) pending_throw: Cell<Option<Val>>,
+    pub(super) host_roots: RefCell<Vec<Val>>,
     pub(super) in_error_handler: Cell<bool>,
     /// The obstacle from Cross that the built-in Move will bump.
     pub(super) move_obstacle: Cell<Option<Val>>,
@@ -61,6 +62,7 @@ impl ExecCtx {
             suspended: Default::default(),
             open_tries: Default::default(),
             pending_throw: Default::default(),
+            host_roots: Default::default(),
             in_error_handler: Default::default(),
             move_obstacle: Default::default(),
             trace: Default::default(),

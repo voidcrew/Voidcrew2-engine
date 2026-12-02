@@ -10,7 +10,7 @@
 //! The engine calls some procs and acts on their result (`world/IsBanned`,
 //! `client/New`). When such a proc sleeps, DreamDaemon waits for it and acts
 //! when it returns. `hook_suspended_call` tags the sleeping call; when the
-//! scheduler finishes it, the result is queued for `take_hook_results`.
+//! scheduler finishes it, the result is queued for `pop_hook_result`.
 
 use super::state::*;
 use std::cell::{Cell, RefCell};
@@ -24,7 +24,7 @@ pub(crate) struct WorldLifecycle {
     serve_loop: Cell<bool>,
     next_hook: Cell<u32>,
     /// Engine calls that slept and have since returned: (hook id, result).
-    hook_results: RefCell<Vec<(u32, Val)>>,
+    hook_results: RefCell<std::collections::VecDeque<(u32, Val)>>,
 }
 
 impl WorldLifecycle {
@@ -121,7 +121,7 @@ impl Vm<'_> {
     }
 
     /// Tag the call that just slept (the newest pending task's outermost
-    /// frame) so its return value is reported by `take_hook_results`.
+    /// frame) so its return value is reported by `pop_hook_result`.
     pub(crate) fn hook_suspended_call(&self) -> Option<u32> {
         let id = self.lifecycle.next_hook.get().wrapping_add(1);
         self.lifecycle.next_hook.set(id);
@@ -141,12 +141,16 @@ impl Vm<'_> {
     }
 
     pub(crate) fn deliver_hook(&self, id: u32, value: Val) {
-        self.lifecycle.hook_results.borrow_mut().push((id, value));
+        self.lifecycle.hook_results.borrow_mut().push_back((id, value));
     }
 
     /// Hooked calls that returned since the previous call.
-    pub(crate) fn take_hook_results(&self) -> Vec<(u32, Val)> {
-        std::mem::take(&mut *self.lifecycle.hook_results.borrow_mut())
+    pub(crate) fn hook_result_count(&self) -> usize {
+        self.lifecycle.hook_results.borrow().len()
+    }
+
+    pub(crate) fn pop_hook_result(&self) -> Option<(u32, Val)> {
+        self.lifecycle.hook_results.borrow_mut().pop_front()
     }
 
     /// The built-in `/world` procs reached through `..()` or a call with no

@@ -287,6 +287,7 @@ impl<'a> Vm<'a> {
             var = *rhs;
             explicit = true;
         }
+        self.check_gc_read(f, target);
         let method = match &var {
             Var::StaticProc(id) => self.proc_paths.get(*id as usize).and_then(|p| p.rsplit('/').next()).map(str::to_owned),
             Var::DynamicProc(id) | Var::Field(id) => Some(self.string_of(*id)),
@@ -493,6 +494,7 @@ impl<'a> Vm<'a> {
         src: Val,
         f: &Frame,
     ) -> Result<Val, String> {
+        self.check_gc_read(f, src);
         let _caller = super::refcount::ActiveFrame::enter(f);
         self.call_as(idx, args, depth, src, f.usr)
     }
@@ -558,6 +560,7 @@ impl<'a> Vm<'a> {
             src,
             usr,
             dot: Val::null(),
+            aug_rhs: Val::null(),
             cache: Cell::new(Val::null()),
             cache_key: Cell::new(Val::null()),
             contents: self.contents.clone(),

@@ -300,7 +300,8 @@ impl Vm<'_> {
         // never writes the remembered animate target (animate T47).
         REGISTRY.with(|r| {
             let mut r = r.borrow_mut();
-            if r.objects.remove(&target.owner).is_some_and(|a| !a.steps.is_empty()) {
+            if let Some(mut old) = r.objects.remove(&target.owner) && !old.steps.is_empty() {
+                clear_steps(&f.world.ref_counts, &mut old.steps);
                 r.mark(target.owner, true);
             }
         });
@@ -608,7 +609,8 @@ impl Vm<'_> {
             let uid = *next_uid;
             let anim = objects.entry(target.owner).or_default();
             if anim.created != creation {
-                *anim = ObjAnim { created: creation, steps: Vec::new() };
+                clear_steps(&f.world.ref_counts, &mut anim.steps);
+                anim.created = creation;
             }
             let step_time = args.time.max(0.0);
             let mut step = AnimStep {

@@ -1,0 +1,3 @@
+#define PROBE "gclifetime"
+#include "gclifetime.dm"
+#include "../_shared/oracle.dm"

@@ -470,7 +470,7 @@ fn wire_atom_val(
     }
     let Some(table) = net::ids::Table::for_input_kind(kind) else { return Val::null() };
     match refs.get(&(table, ref_id)) {
-        Some(&object_id) if object_id < vm.heap().arena_len() => Val::object(object_id),
+        Some(&object_id) if vm.heap().exists(object_id) => Val::object(object_id),
         _ => Val::null(),
     }
 }
@@ -3258,7 +3258,8 @@ fn run() {
 
     if let Some(p) = &progress { p.report("map_load", true, || serde_json::Value::Null); }
     let mut grid_turfs: Vec<u32> = Vec::new();
-    let ref_counts = Rc::new(RefCell::new(refcount::RefCounts::default()));
+    let class_paths = Rc::new(class_paths);
+    let ref_counts = Rc::new(RefCell::new(refcount::RefCounts::with_class_paths(class_paths.clone())));
     let next_object_creation = Rc::new(Cell::new(1));
     // The tile store is on unless RUSTYOND_TILES=off asks for arena turfs.
     let tiles = (std::env::var("RUSTYOND_TILES").as_deref() != Ok("off")).then(|| {
@@ -3847,8 +3848,8 @@ fn run() {
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::default()));
     let mut initialized_objects = None;
-    let lists_h = Rc::new(RefCell::new(Vec::new()));
-    let assoc_h = Rc::new(RefCell::new(Vec::new()));
+    let lists_h = Rc::new(RefCell::new(ListRows::default()));
+    let assoc_h = Rc::new(RefCell::new(ListRows::default()));
     let mut boot_storage = Some(boot_storage);
     // TG declares many verbs as ordinary procs with `set category = "..."`, so
     // path matching alone misses them. DMB proc metadata carries the category

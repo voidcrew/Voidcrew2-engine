@@ -466,11 +466,11 @@ impl TileMap {
         self.counts.borrow_mut().clear_vars_memo(id);
         let old = level.cell(id);
         if old.flags & F_OWN != 0 {
-            self.bindings.clear(id, level.class(id), |v| counted::track_remove(&self.counts, v));
+            self.bindings.clear(id, level.class(id), |_, v| self.replace_reference(id, Some(v), None));
         }
         if let Some(fields) = level.fields.remove(&id) {
             for (_, v) in fields.entries() {
-                counted::track_remove(&self.counts, v);
+                self.replace_reference(id, Some(v), None);
             }
         }
         let cell = Cell {
@@ -580,7 +580,7 @@ impl TileMap {
             self.write_bound(level, id, m, v, true).unwrap()
         } else {
             let old = level.fields.entry(id).or_default().insert_detached(field, v);
-            counted::track_replace(&self.counts, old, Some(v));
+            self.replace_reference(id, old, Some(v));
             self.note_write(level, id, field, v);
             old
         };
@@ -607,10 +607,17 @@ impl TileMap {
             }
             Err(()) => return Err(()),
         };
-        counted::track_replace(&self.counts, old, Some(v));
+        self.replace_reference(id, old, Some(v));
         self.note_write(level, id, m.field, v);
         Ok(old)
     }
+    fn replace_reference(&self, id: u32, old: Option<Val>, new: Option<Val>) {
+        if old.is_some_and(counted::tracked) || new.is_some_and(counted::tracked) {
+            RefCounts::guard_dirty(&self.counts, true, id);
+            counted::track_replace(&self.counts, old, new);
+        }
+    }
+
     fn note_write(&self, level: &mut Level, id: u32, field: u32, v: Val) {
         let flag = self.field_flag(field);
         let mut cell = level.cell(id);
@@ -626,7 +633,7 @@ impl TileMap {
         let field = m.map_or(field, |m| m.field);
         let old = m.and_then(|m| self.bindings.take(id, m))
             .or_else(|| level.fields.get_mut(&id)?.remove_detached(field))?;
-        counted::track_remove(&self.counts, old);
+        self.replace_reference(id, Some(old), None);
         let mut cell = level.cell(id);
         if level.fields.get(&id).is_some_and(|f| f.len() == 0) {
             level.fields.remove(&id);
@@ -675,7 +682,7 @@ impl TileMap {
         if let Some(fields) = level.fields.get_mut(&id) {
             fields.extract_bound(&self.bindings, class, scratch);
             for &(field, value) in scratch.iter() {
-                counted::track_remove(&self.counts, value);
+                self.replace_reference(id, Some(value), None);
                 let m = self.bindings.member(class, field).unwrap();
                 self.write_bound(level, id, m, value, true).unwrap();
             }
@@ -688,7 +695,6 @@ impl TileMap {
         class: u32,
         values: Vec<(u32, Val)>,
         aliases: HashMap<u32, u32>,
-        root_values: impl FnOnce(&[(u32, Val)]),
     ) -> Result<u16, String> {
         let mut images = self.images.borrow_mut();
         let row = ImageRow {
@@ -700,9 +706,25 @@ impl TileMap {
             return Ok((i + 1) as u16);
         }
         let id = u16::try_from(images.len() + 1).map_err(|_| "image palette full")?;
-        root_values(&row.values);
+        // An interned row remains usable by its image id across level releases.
+        for &(_, value) in &row.values { counted::track_add(&self.counts, value); }
         images.push(row);
         Ok(id)
+    }
+
+    /// Enumerate each registered row once, including rows with no installed tiles.
+    pub(crate) fn visit_image_values(&self, first: usize, mut visit: impl FnMut(u16, Val)) -> usize {
+        let images = self.images.borrow();
+        for (index, row) in images.iter().enumerate().skip(first) {
+            for &(_, value) in &row.values { visit((index + 1) as u16, value); }
+        }
+        images.len()
+    }
+
+    /// Candidate map roots from physical overrides and allocated reference columns.
+    pub(crate) fn field_owners(&self, owners: &mut std::collections::HashSet<u32>) {
+        for level in self.levels.borrow().iter() { owners.extend(level.fields.keys().copied()); }
+        self.bindings.tile_reference_owners(owners);
     }
 
     pub(crate) fn class_images(&self, class: u32) -> Vec<u16> {
@@ -800,8 +822,8 @@ impl TileMap {
             .any(|&c| self.bindings.class_has(c))
         {
             for id in rect.ids() {
-                self.bindings.clear(id, level.class(id), |v| {
-                    counted::track_remove(&self.counts, v)
+                self.bindings.clear(id, level.class(id), |_, v| {
+                    self.replace_reference(id, Some(v), None)
                 });
             }
         }
@@ -810,7 +832,7 @@ impl TileMap {
                 return true;
             }
             for (_, v) in fields.entries() {
-                counted::track_remove(&self.counts, v);
+                self.replace_reference(id, Some(v), None);
             }
             false
         });
@@ -1197,7 +1219,6 @@ mod tests {
                 2,
                 vec![(12, Val::num(7.))],
                 HashMap::from([(15, 12)]),
-                |_| {},
             )
             .unwrap();
         let cells = vec![

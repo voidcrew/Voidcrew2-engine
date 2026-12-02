@@ -76,14 +76,18 @@ Set to any value to enable unless noted.
 | `RUSTYOND_PROFILE_OPS` | Adds the per-opcode timer when `RUSTYOND_PROFILE_PROCS` is set. |
 | `RUSTYOND_CAPTURE_FLAG` | [Live round profiler](PROFILER.md) with sampled DM call trees, serve timings, optional game-flow trace, and a local HTML report. |
 | `RUSTYOND_MEM_REQUEST` | Path to a JSON request file. Create or atomically replace it with a distinct JSON value (for example `{"seq":1,"tag":"post-build"}`). Each new value emits one `[mem-detail]` JSON line on stderr at a serve or headless tick boundary. The line echoes the request. Leave the file in place and wait for that line before issuing another request. |
+| `RUSTYOND_MEM_ALLOCATOR` | Add mimalloc reservation, commit and purge counters to each memory census. Windows also reports the native process heap separately. A diagnostic build with `MI_STAT=1` in the allocator compiler flags adds normal block allocation counts. On Windows MSVC use `CXXFLAGS=/DMI_STAT=1` for the mimalloc crate. |
 | `RUSTYOND_MEM_LOG` | Initial and 15-second `[mem]` / `[mem-detail]` samples: live/dead IDs, reserved tables, list payloads, strings, unique pixels, caches, refcount queues and RSS/private bytes. Header estimates exclude some container/allocator overhead. |
 | `RUSTYOND_ICON_CACHE_MIB` | Estimated decoded-icon LRU retention budget in MiB (default 64; 0 disables strong retention). Live values and stable resource bytes are separate owners. |
-| `RUSTYOND_REFCOUNT_COLLAPSE` | `1` enables zero-count reclamation on large worlds; unset or `0` keeps the maintained counters but skips deletion. |
+| `RUSTYOND_LARGE_GC` | Large-world collection mode. `on` (default) runs the tick collector. `off` uses the legacy policy. `guard` checks automatic releases against independent reachability and terminates on a reachable candidate or count underflow. |
+| `RUSTYOND_TEST_GC_THRESHOLD` | Test-only combined object/list ID threshold for `on` and `guard` (normally 200,000). Use 0 to exercise small probe worlds through the tick collector. |
+| `RUSTYOND_TEST_GC_BATCH` | Test-only candidate limit per tick (normally 131,072). Set 128 in the gcowners partial-drain probe. |
+| `RUSTYOND_REFCOUNT_COLLAPSE` | `1` enables the legacy eager settler on large worlds in `off` mode. `on` and `guard` select the scheduler collector independently. |
 | `RUSTYOND_REFCOUNT_COLLAPSE_LOG_LIMIT` | Maximum `[refcount-collapse]` reclamation lines (default 50). |
 | `RUSTYOND_REFCOUNT_GUARD`, `RUSTYOND_REFCOUNT_GUARD_LOG`, `RUSTYOND_REFCOUNT_GUARD_STATS` | Reachability safety net for collapse: skip reachable candidates, and log or time the walk. |
 | `RUSTYOND_REFCOUNT_SETTLE_STATS` | `[refcount-settle]` queue counters: pops, stale entries, root-held deferrals, candidates and kills. |
 | `RUSTYOND_REFCOUNT_EXIT_THRESHOLD` | Minimum queued zero transitions before a large world settles on proc exit (default 4096). `0` disables proc-exit settling; explicit `refcount()`/`del` safe points still settle. |
-| `RUSTYOND_REFCOUNT_AUDIT`, `RUSTYOND_REFCOUNT_AUDIT_EVERY`, `RUSTYOND_REFCOUNT_WATCH`, `RUSTYOND_REFCOUNT_HOLDERS` | Compare maintained counts with the old walk, watch one id, or dump its holders. |
+| `RUSTYOND_REFCOUNT_AUDIT`, `RUSTYOND_REFCOUNT_AUDIT_EVERY`, `RUSTYOND_REFCOUNT_WATCH`, `RUSTYOND_REFCOUNT_HOLDERS` | Compare maintained counts with the old walk, watch one id, or dump holders of an id or class path. Add `@<first_tick>` to the holder selector to inspect a later queue stage and the incoming edges to up to four object holders. |
 | `RUSTYOND_WIRE_LOG` | Network logging by category, a comma list: `net` (frames, per-client events), `ui` (outbound browse/output/winset, topics, verbs, mouse), `map` (every map, journal and visual mutation; millions of lines on a TG boot), `hud` (every 500 per-client HUD refreshes: mean fingerprint and rebuild time, skips). `all` turns on all three; any other value (`1`) means `net,ui`. Client lifecycle lines (`[client]` New/Login/Logout) are `net`. |
 | `DM_DEBUG_LAYOUT` | DMB layout parsing: offsets, view size, icon size, map format. |
 | `DM_DEBUG_CLS` | Class table discovery when the layout walk fails. |

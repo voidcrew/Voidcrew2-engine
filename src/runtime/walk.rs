@@ -92,6 +92,7 @@ impl<'a> Vm<'a> {
             src,
             usr: src,
             dot: Val::null(),
+            aug_rhs: Val::null(),
             cache: std::cell::Cell::new(Val::null()),
             cache_key: std::cell::Cell::new(Val::null()),
             contents: self.contents.clone(),
