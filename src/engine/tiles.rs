@@ -265,6 +265,9 @@ pub(crate) struct TileMap {
     width: Counter<u16>,
     height: Counter<u16>,
     levels: RefCell<Vec<Level>>,
+    // Only map shrink needs tombstones. Keep the last stamp per erased coordinate
+    // so held values read as deleted and wire fingerprints retain their identity.
+    erased: RefCell<HashMap<(u16, u16), Box<[u32; 256]>>>,
     sequence: Counter<u64>,
     counts: Rc<RefCell<RefCounts>>,
     next_creation: Rc<Counter<u32>>,
@@ -288,6 +291,7 @@ impl TileMap {
             width: Counter::new(0),
             height: Counter::new(0),
             levels: RefCell::default(),
+            erased: RefCell::default(),
             sequence: Counter::new(0),
             counts,
             next_creation,
@@ -453,6 +457,11 @@ impl TileMap {
             .unwrap_or(0)
     }
     pub(crate) fn erase(&self, id: u32) {
+        let stamp = self.created_seq(id);
+        if stamp == 0 { return; }
+        let (_, _, z) = tile_xyz(id);
+        let (chunk, index) = slot(id);
+        self.erased.borrow_mut().entry((z, chunk)).or_insert_with(|| Box::new([0; 256]))[index] = stamp;
         self.set_movables(id, 0);
         self.set_area(id, NONE);
         self.reset_class(id, DELETED_CLASS);
@@ -461,6 +470,12 @@ impl TileMap {
         {
             level.creation.remove(&id);
         }
+    }
+    pub(crate) fn erased_stamp(&self, id: u32) -> Option<u32> {
+        let (_, _, z) = tile_xyz(id);
+        let (chunk, index) = slot(id);
+        let stamp = self.erased.borrow().get(&(z, chunk))?[index];
+        (stamp != 0).then_some(stamp)
     }
     pub(crate) fn set_area(&self, id: u32, area: u32) {
         let Some(zi) = self.level(id) else { return };

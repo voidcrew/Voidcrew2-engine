@@ -81,7 +81,10 @@ impl Heap<'_> {
     /// Physical class, including the sentinel on reserved or deleted slots.
     #[inline]
     pub(crate) fn allocated_class(&self, id: u32) -> Option<u32> {
-        if is_tile(id) { return self.tiles?.class_of(id); }
+        if is_tile(id) {
+            let tiles = self.tiles?;
+            return tiles.class_of(id).or_else(|| tiles.erased_stamp(id).map(|_| DELETED_CLASS));
+        }
         self.objects.borrow().get(id as usize).map(|slot| slot.class_id)
     }
 
@@ -103,8 +106,8 @@ impl Heap<'_> {
     pub(crate) fn allocated_created_seq(&self, id: u32) -> Option<u32> {
         if is_tile(id) {
             let tiles = self.tiles?;
-            tiles.class_of(id)?;
-            return Some(tiles.created_seq(id));
+            let stamp = tiles.created_seq(id);
+            return (stamp != 0).then_some(stamp).or_else(|| tiles.erased_stamp(id));
         }
         self.objects.borrow().get(id as usize).map(|slot| slot.created)
     }
@@ -843,12 +846,18 @@ mod storage_tests {
         assert_eq!(fields, expected);
 
         tiles.set_class(id, 1);
-        assert!(heap.allocated_created_seq(id).unwrap() > original);
+        let replacement = heap.allocated_created_seq(id).unwrap();
+        assert!(replacement > original);
         assert_eq!(heap.allocated_get(id, 5), Some(Val::num(30.0)));
         assert_eq!(counts.borrow().object(23), 0);
         tiles.erase(id);
-        assert_eq!(heap.allocated_class(id), None);
-        assert_eq!(heap.allocated_created_seq(id), None);
+        tiles.resize_xy(1, 1);
+        assert!(!heap.exists(id));
+        assert_eq!(heap.allocated_class(id), Some(DELETED_CLASS));
+        assert_eq!(heap.allocated_created_seq(id), Some(replacement));
+        let never_allocated = tile_id(3, 1, 1);
+        assert_eq!(heap.allocated_class(never_allocated), None);
+        assert_eq!(heap.allocated_created_seq(never_allocated), None);
         assert_eq!(heap.allocated_set(id, 5, edge), None);
         heap.allocated_own_fields(id, &mut fields);
         assert!(fields.is_empty());
