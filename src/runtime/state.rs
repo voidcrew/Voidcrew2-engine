@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::bytecode::*;
+pub(crate) use crate::engine::phase::WorldOwner;
+use crate::engine::phase::PhaseCell;
 use crate::format::MobVision;
 use super::refcount::counted;
 use crate::engine::tiles::{TileMap, is_tile, tile_xyz};
@@ -145,19 +147,19 @@ pub(crate) fn timer_backlogged(now: Instant, due: Instant) -> bool {
 }
 
 pub(crate) struct WorldState {
-    pub(crate) contents: RefCell<ContentsIndex>,
-    pub(crate) globals: RefCell<Vec<Val>>,
+    pub(crate) contents: PhaseCell<ContentsIndex>,
+    pub(crate) globals: PhaseCell<Vec<Val>>,
     pub(crate) global_vars: GlobalVars,
-    pub(crate) objects: RefCell<Vec<ObjSlot>>,
-    pub(crate) dmlists: RefCell<ListRows<Vec<Val>>>,
-    pub(crate) assoc: RefCell<ListRows<Assoc>>,
+    pub(crate) objects: PhaseCell<Vec<ObjSlot>>,
+    pub(crate) dmlists: PhaseCell<ListRows<Vec<Val>>>,
+    pub(crate) assoc: PhaseCell<ListRows<Assoc>>,
     pub(crate) class_defaults: Vec<Vec<(u32, Val)>>,
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
     /// read must return a non-list sentinel, not the first element.
     pub(crate) class_list_defaults: Vec<Vec<(u32, u32)>>,
     pub(crate) strings: Rc<Vec<String>>,
-    pub(crate) dyn_strings: RefCell<Vec<String>>,
-    pub(crate) intern: RefCell<HashMap<String, u32>>,
+    pub(crate) dyn_strings: PhaseCell<Vec<String>>,
+    pub(crate) intern: PhaseCell<HashMap<String, u32>>,
     pub(crate) key_ids: Vec<u32>,
     pub(crate) ckey_ids: Vec<u32>,
     /// Interned string id of `len`, the only built-in var a list carries.
@@ -170,19 +172,19 @@ pub(crate) struct WorldState {
     pub(crate) y_id: u32,
     pub(crate) z_id: u32,
     pub(crate) size_id: u32,
-    pub(crate) vectors: RefCell<Vec<Vector>>,
+    pub(crate) vectors: PhaseCell<Vec<Vector>>,
     pub(crate) loc_id_spatial: u32,
     pub(crate) vars_id: u32,
     pub(crate) class_var_order: Vec<Vec<u32>>,
     pub(crate) builtin_var_ids: HashMap<u8, Vec<u32>>,
     pub(crate) world_var_ids: Vec<u32>,
-    pub(crate) vars_proxies: RefCell<HashMap<u32, VarProxy>>,
+    pub(crate) vars_proxies: PhaseCell<HashMap<u32, VarProxy>>,
     /// The collector keeps a weak handle to identify alist references in diagnostics.
-    pub(crate) alist_ids: Rc<RefCell<std::collections::HashSet<u32>>>,
+    pub(crate) alist_ids: Rc<PhaseCell<std::collections::HashSet<u32>>>,
     pub(crate) bindings: Rc<crate::engine::vars::Bindings>,
     pub(crate) tiles: Option<Rc<TileMap>>,
     pub(crate) region_profile: Option<Box<super::region_profile::RegionProfile>>,
-    pub(crate) grid: RefCell<MapGrid>,
+    pub(crate) grid: PhaseCell<MapGrid>,
     /// VM-owned journal drained by the net layer after each VM quiescence.
     pub(crate) mutations: RefCell<Vec<MapMutation>>,
     /// Journal position of each recorded (kind, atom), for O(1) dedupe.
@@ -203,7 +205,7 @@ pub(crate) struct WorldState {
     pub(crate) tick_deadline: Cell<Instant>,
     pub(crate) log: Cell<Val>,
     pub(crate) initial_fields: HashMap<u32, Val>,
-    pub(crate) dynamic_fields: RefCell<HashMap<u32, Val>>,
+    pub(crate) dynamic_fields: PhaseCell<HashMap<u32, Val>>,
     pub(crate) time_id: u32,
     pub(crate) timeofday_id: u32,
     pub(crate) realtime_id: u32,
@@ -240,10 +242,10 @@ pub(crate) struct WorldState {
     /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
     pub(crate) dir_set: super::appearance::DirSet,
     /// Lists killed with their owner (`runtime/lists.rs`).
-    pub(crate) dead_lists: RefCell<Vec<u64>>,
+    pub(crate) dead_lists: PhaseCell<Vec<u64>>,
     /// `/list`s whose vector is exactly their assoc keys in insertion order, so a
     /// new assoc key cannot already be an item and needs no linear membership scan.
-    pub(crate) assoc_only: RefCell<std::collections::HashSet<u32>>,
+    pub(crate) assoc_only: PhaseCell<std::collections::HashSet<u32>>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
     /// Every DMB string id spelling `tag`, filled on the first tag lookup so a
@@ -626,7 +628,7 @@ pub(crate) struct Frame {
     pub(crate) detached_spawn: bool,
     pub(crate) proc_index: usize,
     pub(crate) proc_ref: RefCell<Option<Rc<super::proc_refs::ProcRef>>>,
-    pub(crate) world: Rc<WorldState>,
+    pub(crate) world: Rc<WorldOwner>,
     pub(crate) args: Vec<Val>,
     pub(crate) args_list: Cell<Option<u32>>,
     pub(crate) locals: Vec<Val>,
@@ -2212,7 +2214,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) name_id: u32,
     pub(crate) boot_audit: Option<RefCell<super::scheduler::BootAudit>>,
     pub(crate) var_names: &'a [u32],
-    pub(crate) world: Rc<WorldState>,
+    pub(crate) world: Rc<WorldOwner>,
     /// DMB id width. Small-ID worlds reserve `0x86` atom bits on the wire;
     /// large-ID worlds reserve `0x200` instead.
     pub(crate) large_ids: bool,
@@ -3031,12 +3033,12 @@ pub(super) mod multi_vm_tests {
             let class_tags: Vec<u8> = self.class_paths.iter().map(|p| class_type_tag(p)).collect();
 
             let epoch = next_filter_epoch();
-            let world = Rc::new(WorldState {
+            let world = WorldOwner::new(WorldState {
                 objects: Default::default(),
                 dmlists: Default::default(),
                 assoc: Default::default(),
                 contents: Default::default(),
-                globals: RefCell::new(vec![Val::null(); 4]),
+                globals: PhaseCell::new(vec![Val::null(); 4]),
                 global_vars: GlobalVars { entries: Vec::new(), list: Cell::new(None) },
                 class_defaults,
                 class_list_defaults: vec![Vec::new(); class_count],
@@ -3065,7 +3067,7 @@ pub(super) mod multi_vm_tests {
                 bindings: Default::default(),
                 tiles: None,
                 region_profile: None,
-                grid: RefCell::new(MapGrid {
+                grid: PhaseCell::new(MapGrid {
                     dimensions: (1, 1, 1),
                     turfs: vec![u32::MAX],
                     positions: MapPositions { arena: HashMap::new(), tiles: None },
@@ -3080,7 +3082,7 @@ pub(super) mod multi_vm_tests {
                 tick_deadline: Cell::new(Instant::now() + Duration::from_millis(100)),
                 log: Cell::new(CONSOLE_LOG),
                 initial_fields: HashMap::new(),
-                dynamic_fields: RefCell::new(HashMap::new()),
+                dynamic_fields: Default::default(),
                 time_id: id_of("time"),
                 timeofday_id: id_of("timeofday"),
                 realtime_id: id_of("realtime"),

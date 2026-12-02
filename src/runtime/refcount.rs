@@ -141,7 +141,7 @@ pub(crate) struct RefCounts {
     // arena borrow or after its object has already been tombstoned.
     class_paths: std::rc::Rc<Vec<String>>,
     object_classes: Vec<u32>,
-    alists: std::rc::Weak<RefCell<HashSet<u32>>>,
+    alists: std::rc::Weak<crate::engine::phase::PhaseCell<HashSet<u32>>>,
     objects: Counters,
     lists: Counters,
     /// Lists owned by native stores (interned appearances, vis indexes, wire

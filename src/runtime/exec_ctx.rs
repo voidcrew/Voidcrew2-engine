@@ -2,7 +2,7 @@
 use super::byondapi::Ctx;
 use super::errors::{ErrorOrigin, TraceFrame};
 use super::region_profile::RegionExec;
-use super::state::{Frame, Val, Vm, WorldState};
+use super::state::{Frame, Val, Vm, WorldOwner};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -42,7 +42,7 @@ pub(crate) struct ExecCtx {
     pub(crate) parents: RefCell<Vec<usize>>,
     pub(super) region: RegionExec,
     /// World this execution context belongs to, for FFI/legacy callbacks without a Vm handle.
-    pub(super) world: RefCell<Weak<WorldState>>,
+    pub(super) world: RefCell<Weak<WorldOwner>>,
 }
 
 thread_local! {
@@ -87,15 +87,15 @@ impl ExecCtx {
         }
     }
 
-    pub(crate) fn set_world(&self, world: &Rc<WorldState>) {
+    pub(crate) fn set_world(&self, world: &Rc<WorldOwner>) {
         *self.world.borrow_mut() = Rc::downgrade(world);
     }
 
-    pub(crate) fn world(&self) -> Option<Rc<WorldState>> {
+    pub(crate) fn world(&self) -> Option<Rc<WorldOwner>> {
         self.world.borrow().upgrade()
     }
 
-    pub(crate) fn current_world() -> Option<Rc<WorldState>> {
+    pub(crate) fn current_world() -> Option<Rc<WorldOwner>> {
         Self::try_current()?.world()
     }
 
@@ -107,7 +107,7 @@ impl ExecCtx {
         }
     }
 
-    pub(crate) fn bind_world(self: &Rc<Self>, world: &Rc<WorldState>) -> Binding {
+    pub(crate) fn bind_world(self: &Rc<Self>, world: &Rc<WorldOwner>) -> Binding {
         let previous_world = self.world.replace(Rc::downgrade(world));
         Binding {
             previous: SELECTED.replace(Some(Rc::clone(self))),
@@ -130,7 +130,7 @@ impl ExecCtx {
 #[must_use]
 pub(crate) struct Binding {
     previous: Option<Rc<ExecCtx>>,
-    world_restore: Option<(Rc<ExecCtx>, Weak<WorldState>)>,
+    world_restore: Option<(Rc<ExecCtx>, Weak<WorldOwner>)>,
 }
 
 // The host lifecycle code still reads vm.suspended when it parks a login.

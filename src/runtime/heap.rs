@@ -2,6 +2,7 @@
 //! its operations return values or copy entries into caller-owned storage.
 use super::{DELETED_CLASS, Frame, Val, Vm, WorldState, class_default_value};
 use crate::engine::probe;
+use crate::engine::phase::PhaseCell;
 use crate::engine::vars::{Bindings, Member};
 use crate::runtime::exec_ctx::ExecCtx;
 use crate::runtime::refcount::{RefCounts, counted};
@@ -32,7 +33,7 @@ pub(crate) struct ObjectMemory {
 pub(crate) struct Heap<'a> {
     bindings: &'a Bindings,
     tiles: Option<&'a TileMap>,
-    objects: &'a RefCell<Vec<ObjSlot>>,
+    objects: &'a PhaseCell<Vec<ObjSlot>>,
     defaults: &'a [Vec<(u32, Val)>],
     tags: &'a [u8],
     appearance: &'a DirSet,
@@ -934,7 +935,7 @@ pub(crate) fn with_test_heap(test: impl FnOnce(Heap<'_>, &RefCell<RefCounts>)) {
 
 #[cfg(test)]
 pub(crate) fn with_binding_test_heap(bindings: &Bindings, test: impl FnOnce(Heap<'_>, &RefCell<RefCounts>)) {
-    let objects = RefCell::new(Vec::with_capacity(8));
+    let objects = PhaseCell::new(Vec::with_capacity(8));
     let counts = RefCell::default();
     let next_creation = Cell::new(17);
     test(Heap {
@@ -966,7 +967,7 @@ mod storage_tests {
         let heap = Heap {
             bindings: &tiles.bindings,
             tiles: Some(&tiles),
-            objects: &RefCell::default(),
+            objects: &PhaseCell::default(),
             defaults: &[vec![(5, Val::num(20.0))], vec![(5, Val::num(30.0))]],
             tags: &[0x0a, 0x0a],
             appearance: &DirSet::new(0, &[], &[]),
@@ -1063,7 +1064,7 @@ mod storage_tests {
 
     #[test]
     fn heap_lifecycle_balances_fields_and_preserves_arena_identity() {
-        let arena = RefCell::new(Vec::new());
+        let arena = PhaseCell::new(Vec::new());
         let counts = RefCell::new(RefCounts::default());
         let next = Cell::new(17);
         let tags = [0x20, 0x0a, 0x0b, 0x09];

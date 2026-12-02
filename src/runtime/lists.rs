@@ -23,6 +23,7 @@ use super::refcount::RefCounts;
 use super::state::*;
 use super::refcount::counted;
 use crate::engine::probe;
+use crate::engine::phase::PhaseCell;
 
 /// A value's position in BYOND's tree order. Two keys are the same key exactly when
 /// their `AKey`s are equal (numbers by value with `-0 == 0`, every null alike).
@@ -271,17 +272,17 @@ fn object_rank(class_tag: Option<u8>) -> u8 {
 pub(crate) struct Lists<'a> {
     counts: &'a RefCell<super::refcount::RefCounts>,
     pub(crate) region_profile: Option<&'a super::region_profile::RegionProfile>,
-    pub(crate) items: &'a RefCell<ListRows<Vec<Val>>>,
-    pub(crate) assoc: &'a RefCell<ListRows<Assoc>>,
-    pub(crate) alists: &'a RefCell<HashSet<u32>>,
+    pub(crate) items: &'a PhaseCell<ListRows<Vec<Val>>>,
+    pub(crate) assoc: &'a PhaseCell<ListRows<Assoc>>,
+    pub(crate) alists: &'a PhaseCell<HashSet<u32>>,
     /// Lists whose owner is gone (a deleted atom's vis lists), one bit per list id:
     /// a held reference to one reads as null, its procs fail as on null, and
     /// `locate()` no longer finds it. A bitset keeps the read-time test to a bit.
-    pub(crate) dead: &'a RefCell<Vec<u64>>,
+    pub(crate) dead: &'a PhaseCell<Vec<u64>>,
     /// Lists whose vector is exactly their assoc keys (see `WorldState::assoc_only`).
-    pub(crate) assoc_only: &'a RefCell<HashSet<u32>>,
+    pub(crate) assoc_only: &'a PhaseCell<HashSet<u32>>,
     pub(crate) filters: &'a super::filters::FilterState,
-    pub(crate) objects: &'a RefCell<Vec<ObjSlot>>,
+    pub(crate) objects: &'a PhaseCell<Vec<ObjSlot>>,
     pub(crate) class_tags: &'a [u8],
 }
 

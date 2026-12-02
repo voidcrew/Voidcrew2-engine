@@ -2533,7 +2533,7 @@ fn run() {
         }
     }
 
-    let globals = RefCell::new(Vec::new());
+    let globals = engine::phase::PhaseCell::new(Vec::new());
     let mut var_names: Vec<u32> = Vec::new();
     let mut global_var_entries = Vec::new();
     // The loader resolves ids in file order before the VM and its count table exist.
@@ -3815,7 +3815,7 @@ fn run() {
         alist_ids: Default::default(),
         bindings: tiles.as_ref().map(|map| map.bindings.clone()).unwrap_or_default(),
         region_profile: runtime::region_profile::RegionProfile::open(&proc_paths),
-        grid: RefCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: MapPositions { arena: turf_pos_map, tiles: tiles.clone() } }),
+        grid: engine::phase::PhaseCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: MapPositions { arena: turf_pos_map, tiles: tiles.clone() } }),
         tiles,
         mutations: RefCell::new(Vec::new()),
         mutation_index: RefCell::new(HashMap::new()),
@@ -3827,7 +3827,7 @@ fn run() {
         tick_deadline: Cell::new(std::time::Instant::now()
             + std::time::Duration::from_secs_f64((f64::from(tick_lag) / 10.0).max(0.001))),
         log: Cell::new(CONSOLE_LOG),
-        dynamic_fields: RefCell::new(HashMap::new()),
+        dynamic_fields: Default::default(),
         initial_fields: world_fields,
         time_id: id_of("time"),
         timeofday_id: id_of("timeofday"),
@@ -3868,7 +3868,7 @@ fn run() {
     if exec_idx != usize::MAX || boot || !exec_seq.is_empty() {
         boot_storage.install(&mut world, type_field);
     }
-    let world = Rc::new(world);
+    let world = WorldOwner::new(world);
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     // TG declares many verbs as ordinary procs with `set category = "..."`, so
     // path matching alone misses them. DMB proc metadata carries the category

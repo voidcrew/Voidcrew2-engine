@@ -4,7 +4,8 @@
 use crate::engine::bridge::{self, BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
 use crate::engine::tiles::{TileMap, is_tile};
 use crate::runtime::{Val, class_default_value};
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell};
+use crate::engine::phase::{PhaseCell, FrozenToken};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,8 +47,8 @@ struct Schema {
 #[derive(Default)]
 pub(crate) struct Bindings {
     flags: OnceCell<Box<[Cell<bool>]>>,
-    schema: RefCell<Schema>,
-    data: RefCell<Vec<Column>>,
+    schema: PhaseCell<Schema>,
+    data: PhaseCell<Vec<Column>>,
 }
 
 impl Bindings {
@@ -775,7 +776,7 @@ mod tests {
 
     #[test]
     fn vars_memo_is_one_counted_edge_outside_tile_fields() {
-        let counts = std::rc::Rc::new(RefCell::new(crate::runtime::refcount::RefCounts::default()));
+        let counts = std::rc::Rc::new(std::cell::RefCell::new(crate::runtime::refcount::RefCounts::default()));
         let map = TileMap::new(99, 100, 101, vec![0], counts.clone(), Default::default());
         map.resize_xy(1, 1);
         map.grow_z(1, Proto { class: 0, area: 1 });

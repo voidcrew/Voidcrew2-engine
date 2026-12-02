@@ -6,6 +6,7 @@ pub(crate) mod level;
 pub(crate) mod metrics;
 pub(crate) mod memory;
 pub(crate) mod park;
+pub(crate) mod phase;
 pub(crate) mod planet;
 pub(crate) mod probe;
 pub(crate) mod template;

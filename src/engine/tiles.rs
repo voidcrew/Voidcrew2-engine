@@ -1,5 +1,6 @@
 //! Coordinate handles for mapped turfs. The VM owns the map and every mutation is synchronous.
 use crate::engine::level::{LookKey, Rect};
+use crate::engine::phase::{PhaseCell, FrozenToken};
 use crate::runtime::{
     DELETED_CLASS, Fields, Val,
     refcount::{RefCounts, counted},
@@ -146,7 +147,7 @@ struct Level {
     classes: Palette,
     areas: Palette,
     area_counts: HashMap<u32, u32>,
-    first: RefCell<HashMap<u32, u32>>,
+    first: HashMap<u32, u32>,
     fields: HashMap<u32, Fields>,
     creation: HashMap<u32, u32>,
     births: Vec<BirthRange>,
@@ -177,7 +178,7 @@ impl Level {
             + palette(&self.classes)
             + palette(&self.areas)
             + map_bytes(&self.area_counts)
-            + map_bytes(&self.first.borrow())
+            + map_bytes(&self.first)
             + map_bytes(&self.fields)
             + self.fields.values().map(Fields::dense_bytes).sum::<usize>()
             + map_bytes(&self.creation)
@@ -209,7 +210,7 @@ impl Level {
             classes,
             areas,
             area_counts,
-            first: RefCell::default(),
+            first: HashMap::new(),
             fields: HashMap::new(),
             arrivals: HashMap::new(),
             movable_counts: HashMap::new(),
@@ -263,7 +264,7 @@ impl Level {
         if old == area {
             return;
         }
-        let first = self.first.get_mut();
+        let first = &mut self.first;
         if first.get(&old) == Some(&id) {
             first.remove(&old);
         }
@@ -303,12 +304,12 @@ struct ImageRow {
 
 pub(crate) struct TileMap {
     pub(crate) bindings: Rc<Bindings>,
-    images: RefCell<Vec<ImageRow>>,
+    images: PhaseCell<Vec<ImageRow>>,
     has_installed_looks: Counter<bool>,
     borrowed: std::cell::OnceCell<Box<[CoordLevel]>>,
     width: Counter<u16>,
     height: Counter<u16>,
-    levels: RefCell<Vec<Level>>,
+    levels: PhaseCell<Vec<Level>>,
     // Only map shrink needs tombstones. Keep the last stamp per erased coordinate
     // so held values read as deleted and wire fingerprints retain their identity.
     erased: RefCell<HashMap<(u16, u16), Box<[u32; 256]>>>,
@@ -331,13 +332,13 @@ impl TileMap {
         next_creation: Rc<Counter<u32>>,
     ) -> Self {
         Self {
-            images: RefCell::default(),
+            images: PhaseCell::default(),
             has_installed_looks: Counter::new(false),
             borrowed: Default::default(),
             bindings: Rc::default(),
             width: Counter::new(0),
             height: Counter::new(0),
-            levels: RefCell::default(),
+            levels: PhaseCell::default(),
             erased: RefCell::default(),
             sequence: Counter::new(0),
             counts,
@@ -403,7 +404,7 @@ impl TileMap {
         assert!(w <= 1024 && h <= 1024);
         let (old_w, old_h) = (self.width.replace(w), self.height.replace(h));
         for (zi, level) in self.levels.borrow_mut().iter_mut().enumerate() {
-            level.first.get_mut().clear();
+            level.first.clear();
             level.births.retain_mut(|range| {
                 range.right = range.right.min(w);
                 range.top = range.top.min(h);
@@ -855,7 +856,7 @@ impl TileMap {
             rect.y + rect.h - 1,
             self,
         );
-        level.first.get_mut().clear();
+        level.first.clear();
         if let Some((cells, classes, areas, looks)) = block {
             self.has_installed_looks.set(true);
             let class_index: Vec<_> = classes
@@ -1033,18 +1034,18 @@ impl TileMap {
             .unwrap_or(0)
     }
     pub(crate) fn first_in_area(&self, area: u32) -> Option<u32> {
-        for (zi, level) in self.levels.borrow().iter().enumerate() {
+        for (zi, level) in self.levels.borrow_mut().iter_mut().enumerate() {
             if !level.area_counts.contains_key(&area) {
                 continue;
             }
-            if let Some(&id) = level.first.borrow().get(&area) {
+            if let Some(&id) = level.first.get(&area) {
                 return Some(id);
             }
             for y in 1..=self.height.get() {
                 for x in 1..=self.width.get() {
                     let id = tile_id(x, y, zi as u16 + 1);
                     if level.area(id) == area {
-                        level.first.borrow_mut().insert(area, id);
+                        level.first.insert(area, id);
                         return Some(id);
                     }
                 }

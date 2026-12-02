@@ -438,7 +438,7 @@ fn current() -> Option<Ctx> {
 }
 
 /// The world currently bound on this VM thread, inside or outside `call_ext()`.
-fn current_world_for_api() -> Option<Rc<WorldState>> {
+fn current_world_for_api() -> Option<Rc<WorldOwner>> {
     if let Some(cx) = current() {
         // SAFETY: the context's VM outlives every context pushed for it.
         return Some(unsafe { &*cx.vm }.world.clone());
