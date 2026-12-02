@@ -12,6 +12,11 @@ impl Lists<'_> {
         (id as usize) < self.items.borrow().len()
     }
 
+    /// The physical sequence. An alist's iteration keys live in its association table.
+    pub(super) fn positional_items(&self, id: u32) -> Vec<Val> {
+        self.items.borrow().get(id as usize).cloned().unwrap_or_default()
+    }
+
     fn last_position(&self, id: u32, value: Val) -> Option<usize> {
         self.items.borrow().get(id as usize)?.iter().rposition(|v| val_eq(v, &value))
     }
@@ -262,7 +267,7 @@ impl<'a> Vm<'a> {
         if value.tag != 0x29 {
             return self.render_val(&value);
         }
-        if value.data >= self.heap().arena_len() { return String::new(); }
+        let Some(class) = self.heap().allocated_class(value.data) else { return String::new() };
         // A built-in datum (`/sound`, `/savefile`, ...) has no DMB class, so its
         // type path comes from the built-in registry. dd.exe prints the path.
         if let Some(builtin) = self.builtin_types.borrow().get(&value.data) {
@@ -275,7 +280,6 @@ impl<'a> Vm<'a> {
         if let Some(text) = self.database_display(value) {
             return text;
         }
-        let class = self.heap().class_of(value.data).unwrap_or(DELETED_CLASS);
         let path = self.class_paths.get(class as usize).map_or("", String::as_str);
         // A /generator (or a subtype) prints the description of the generator it holds.
         if self.class_is_generator(class) {
@@ -1230,8 +1234,7 @@ impl<'a> Vm<'a> {
                     } else if type_tags.contains(&ty.tag) {
                         let target = ty.data as usize;
                         let subj = if v.tag == 0x29 {
-                            (v.data < f.heap().arena_len())
-                                .then(|| f.heap().class_of(v.data).unwrap_or(DELETED_CLASS) as usize)
+                            f.heap().allocated_class(v.data).map(|class| class as usize)
                         } else if type_tags.contains(&v.tag) {
                             Some(v.data as usize)
                         } else {

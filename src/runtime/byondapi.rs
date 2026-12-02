@@ -497,7 +497,7 @@ impl<'a> Vm<'a> {
             0x29 => {
                 let heap = f.heap();
                 heap.own(loc.data, name).is_some()
-                    || heap.class_of(loc.data).is_some_and(|class| vars_known(f, class as usize, name))
+                    || heap.allocated_class(loc.data).is_some_and(|class| vars_known(f, class as usize, name))
             }
             0x0E => {
                 f.world_var_ids.contains(&name)

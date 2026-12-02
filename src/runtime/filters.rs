@@ -197,7 +197,7 @@ pub(crate) fn after_var_write(f: &Frame, object: u32, field: u32, changed: bool)
         return;
     }
     let class = FILTER_CLASS.with(Cell::get);
-    if f.heap().class_of(object) != class {
+    if f.heap().allocated_class(object) != class {
         return;
     }
     if let Some(owner) = owner_of(object) {

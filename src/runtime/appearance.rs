@@ -405,7 +405,7 @@ impl<'a> Vm<'a> {
                 })
                 .unwrap_or_default(),
             0x29 => {
-                let class = self.heap().class_of(value.data);
+                let class = self.heap().allocated_class(value.data);
                 match class {
                     Some(class) if self.world.dir_set.is_image_class(class) => {
                         self.world.dir_set.bits(value.data)
@@ -988,7 +988,7 @@ impl<'a> Vm<'a> {
             }
         });
         if let Some(shared) = shared {
-            let items = f.lists().items(shared);
+            let items = f.lists().positional_items(shared);
             let list = f.push_list(items);
             f.heap().set(owner as u32, id, Val { tag: 0x28, data: list });
         }
