@@ -61,6 +61,13 @@ var/global/wrapper_counts
 /proc/t2()
 	return "[tag_counts]|[isnull(locate(tag_ref))]|[isnull(revived)]|[isnull(locate(revive_ref))]|[wrapper_counts]|[refcount(item)]"
 
+/proc/largegc_drop_revived()
+	revived = null
+
+/proc/t3()
+	var/datum/r = locate(revive_ref)
+	return "[!!r]|[refcount(r) == 0x70000000]"
+
 /proc/largegc_sleep(list/held)
 	set waitfor = FALSE
 	sleep(2)
@@ -103,4 +110,7 @@ var/global/wrapper_counts
 	var/result = t1()
 	largegc_release()
 	sleep(3)
-	text2file("T1=[result]\nT2=[t2()]\n", "oracle_largegc.txt")
+	var/second = t2()
+	largegc_drop_revived()
+	sleep(2)
+	text2file("T1=[result]\nT2=[second]\nT3=[t3()]\n", "oracle_largegc.txt")

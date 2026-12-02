@@ -59,9 +59,7 @@ fn collapse_debug() -> bool {
     })
 }
 
-/// Minimum queued zero transitions before a large world settles on proc exit.
-/// Raising it trades peak memory for fewer root scans during boot; `0` disables
-/// proc-exit settling entirely, leaving explicit `refcount()`/`del` safe points.
+/// Keep the diagnostic opt-out for immediate small-world proc-exit settling.
 fn exit_settle_threshold() -> usize {
     static THRESHOLD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *THRESHOLD.get_or_init(|| {
@@ -137,6 +135,10 @@ pub(crate) struct RefCounts {
     query_checks_left: usize,
     /// Soft Del already started. A parked Del must finish before final disposal.
     finalizing: HashSet<u32>,
+    /// A user Del may omit the built-in parent. DD keeps that identity and
+    /// reports 0x70000000 even after the last reference is cleared. Until
+    /// we witness the built-in call, the override owns its disposition.
+    soft_dels: std::collections::HashMap<u32, usize>,
     /// Monotonic count of zero transitions, so a frame can tell whether it
     /// produced work worth settling at its exit.
     candidate_seq: u64,
@@ -191,6 +193,12 @@ impl Pending {
 }
 
 impl RefCounts {
+    pub(crate) fn forwarding_parent(&mut self, src: Val, caller: usize) {
+        if src.tag == 0x29 && self.soft_dels.get(&src.data) == Some(&caller) {
+            self.soft_dels.remove(&src.data);
+        }
+    }
+
     fn frame_origin(&self) -> usize {
         self.exec.upgrade().map_or(0, |exec| exec.current_frame.get())
     }
@@ -926,6 +934,24 @@ impl<'a> Vm<'a> {
             && !self.world.ref_counts.borrow().proxy_owners.contains(&id)
     }
 
+    fn begin_soft_del(&self, id: u32, proc: usize) {
+        // Only forwarding from the last DM implementation reaches the native
+        // parent. A child calling another override cannot authorize disposal.
+        let mut terminal = proc;
+        loop {
+            let class = self.proc_class.get(terminal).copied().unwrap_or(0xffff);
+            let next = self.previous_proc.get(terminal).copied().flatten().or_else(|| {
+                let parent = *self.class_parents.get(class as usize)?;
+                (parent != 0xffff).then(|| self.class_method(parent as usize, "Del")).flatten()
+            });
+            let Some(parent) = next else { break };
+            terminal = parent;
+        }
+        let mut counts = self.world.ref_counts.borrow_mut();
+        counts.finalizing.insert(id);
+        counts.soft_dels.insert(id, terminal);
+    }
+
     fn frame_inventory(&self, f: &Frame, stack: &[Val], aug: Val, extra: Val) -> Option<HashSet<u64>> {
         let mut roots = self.transient_roots()?;
         let mut protect = |v| { if counted::tracked(v) { roots.insert(key(v)); } };
@@ -944,12 +970,13 @@ impl<'a> Vm<'a> {
 
     fn run_released_finalizers(&self, f: &Frame, returned: Val) {
         let frame = f as *const Frame as usize;
-        loop {
-            let id = {
-                let mut releases = self.exec.released_locals.borrow_mut();
-                if releases.last().is_none_or(|(origin, _)| *origin != frame) { return; }
-                releases.pop().unwrap().1
-            };
+        let released = {
+            let mut releases = self.exec.released_locals.borrow_mut();
+            if releases.last().is_none_or(|(origin, _)| *origin != frame) { return; }
+            let first = releases.partition_point(|(origin, _)| *origin != frame);
+            releases.split_off(first)
+        };
+        for (_, id) in released {
             let v = Val::object(id);
             let Some(class) = self.heap().class_of(id) else { continue };
             if !self.stored_zero(v) || !self.datum_can_finalize(id, class)
@@ -957,7 +984,7 @@ impl<'a> Vm<'a> {
             let Some(proc) = self.class_method(class as usize, "Del") else { continue };
             let Some(roots) = self.frame_inventory(f, &[], Val::null(), returned) else { return };
             if roots.contains(&key(v)) { continue; }
-            self.world.ref_counts.borrow_mut().finalizing.insert(id);
+            self.begin_soft_del(id, proc);
             let suspended = self.exec.suspended.replace(false);
             let _ = self.call_frame(proc, Vec::new(), 0, v, f);
             self.exec.suspended.set(suspended);
@@ -973,6 +1000,12 @@ impl<'a> Vm<'a> {
     /// can observe the removal before the next tick. Older IDs stay pending.
     fn collect_query_lists(&self, f: &Frame, stack: &[Val], aug: Val, target: Val) {
         if self.exec.current_frame.get() != f as *const Frame as usize { return; }
+        // A nested builtin can retain a guard across DM re-entry. Check that
+        // each store this path will edit is writable before scanning it.
+        if self.dmlists.try_borrow_mut().is_err() || self.assoc.try_borrow_mut().is_err()
+            || self.world.assoc_only.try_borrow_mut().is_err() || self.world.dead_lists.try_borrow_mut().is_err()
+            || self.contents.try_borrow().is_err() || self.vars_proxies.try_borrow().is_err()
+        { return; }
         let end = self.dmlists.borrow().len() as u32;
         let first = self.exec.first_frame_list.get().max(end.saturating_sub(256));
         if first >= end { return; }
@@ -1045,7 +1078,7 @@ impl<'a> Vm<'a> {
             if !self.world.ref_counts.borrow().finalizing.contains(&id)
                 && let Some(proc) = self.class_method(class as usize, "Del")
             {
-                self.world.ref_counts.borrow_mut().finalizing.insert(id);
+                self.begin_soft_del(id, proc);
                 let f = frame.get_or_insert_with(|| self.standalone_frame(WORLD, 0));
                 let suspended = self.exec.suspended.replace(false);
                 let _ = self.call_frame(proc, Vec::new(), 0, v, f);
@@ -1064,6 +1097,7 @@ impl<'a> Vm<'a> {
                     continue;
                 }
             }
+            if self.world.ref_counts.borrow().soft_dels.contains_key(&id) { continue; }
             self.world.ref_counts.borrow_mut().finalizing.remove(&id);
             self.forget_object(id);
             self.heap().tombstone(id);
@@ -1834,6 +1868,9 @@ impl<'a> Vm<'a> {
         if !counted {
             return 0;
         }
+        if target.tag == 0x29 && self.world.ref_counts.borrow().soft_dels.contains_key(&target.data) {
+            return 0x7000_0000;
+        }
         let mut local = 0u32;
         let mut outer = 0u32;
         self.settle_refcounts(f, stack, aug, target, &mut local, &mut outer, true, &[], true);
@@ -1916,11 +1953,7 @@ impl<'a> Vm<'a> {
             return;
         }
         self.world.ref_counts.borrow_mut().promote_deferred(f as *const Frame as usize);
-        // Small worlds keep the immediate proc-exit semantics the probes cover.
-        // A large world settles at explicit `refcount()`/`del` safe points and
-        // only here when the queue grows past a bound: an unconditional root
-        // scan per return still stalled TG even after native snapshots became
-        // maintained counts, without changing what those safe points observe.
+        // Small worlds keep immediate proc-exit semantics.
         let threshold = exit_settle_threshold();
         if threshold == 0 {
             return;

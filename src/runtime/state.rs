@@ -1145,6 +1145,9 @@ impl Frame {
     }
 
     pub(crate) fn forwarded_args(&self) -> Vec<Val> {
+        // The no-argument CallParent opcode is the sole caller. A soft Del
+        // relinquishes its special reference when it reaches its native parent.
+        self.world.ref_counts.borrow_mut().forwarding_parent(self.src, self.proc_index);
         self.args_list.get().map_or_else(|| self.args.clone(), |id| self.list_items(id))
     }
 
