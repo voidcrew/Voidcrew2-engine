@@ -334,7 +334,7 @@ impl Heap<'_> {
     }
 }
 
-pub(super) fn next_sequence(counter: &Cell<u32>) -> u32 {
+fn next_sequence(counter: &Cell<u32>) -> u32 {
     let seq = counter.get();
     counter.set(seq.saturating_add(1));
     seq

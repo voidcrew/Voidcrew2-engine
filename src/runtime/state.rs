@@ -1833,11 +1833,6 @@ pub(crate) fn decode_value_val(words: &[u32], i: &mut usize) -> Val {
 }
 
 
-/// Allocate the next creation sequence number for a runtime object.
-pub(crate) fn alloc_creation_seq(world: &WorldState) -> u32 {
-    heap::next_sequence(&world.next_object_creation)
-}
-
 pub(crate) const DELETED_CLASS: u32 = u32::MAX;
 
 /// Class id of a `/client` in a world whose DMB never declares `/client` (no
