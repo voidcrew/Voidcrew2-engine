@@ -12,9 +12,18 @@ var/global/rescue_ref
 var/global/woke = ""
 var/global/del_log = ""
 var/global/sleep_log = ""
+var/global/tag_counts
+var/global/tag_ref
+var/global/revived
+var/global/revive_ref
+var/global/datum/item
+var/global/wrapper_counts
 
-/datum/inherited_label
+/datum/label_base/New()
+	..()
 	tag = "largegc-inherited"
+
+/datum/label_base/child
 
 /datum/rescuer/Del()
 	rescued = locate(rescue_ref)
@@ -27,6 +36,31 @@ var/global/sleep_log = ""
 	sleep_log += "|resume"
 	..()
 
+/datum/reviver/Del()
+	revived = src
+
+/proc/largegc_cut()
+	var/list/queue = list(list(5, item, 0))
+	queue.Cut()
+
+/proc/largegc_release()
+	var/datum/d = new
+	tag_ref = ref(d)
+	tag_counts = "[refcount(d)]"
+	d.tag = "largegc-count"
+	tag_counts += "|[refcount(d)]"
+	d.tag = null
+	tag_counts += "|[refcount(d)]"
+	var/datum/reviver/r = new
+	revive_ref = ref(r)
+	item = new
+	wrapper_counts = "[refcount(item)]"
+	largegc_cut()
+	wrapper_counts += "|[refcount(item)]"
+
+/proc/t2()
+	return "[tag_counts]|[isnull(locate(tag_ref))]|[isnull(revived)]|[isnull(locate(revive_ref))]|[wrapper_counts]|[refcount(item)]"
+
 /proc/largegc_sleep(list/held)
 	set waitfor = FALSE
 	sleep(2)
@@ -34,9 +68,10 @@ var/global/sleep_log = ""
 
 /proc/largegc_setup()
 	ballast = list()
+	ballast.len = 200050
 	for(var/i in 1 to 200050)
-		ballast += list(list())
-	var/datum/inherited_label/tagged = new
+		ballast[i] = list()
+	var/datum/label_base/child/tagged = new
 	var/datum/renamed = new
 	renamed.tag = "largegc-runtime"
 	var/list/l = list("alias")
@@ -48,6 +83,8 @@ var/global/sleep_log = ""
 	rescue_ref = ref(other)
 	var/datum/rescuer/r = new
 	var/datum/sleeping_del/s = new
+	if(!r || !s)
+		return "constructor failed"
 	// Keep the target on this frame across the rescuer's final release.
 	r = null
 	s = null
@@ -63,4 +100,7 @@ var/global/sleep_log = ""
 	..()
 	largegc_setup()
 	sleep(4)
-	text2file("T1=[t1()]\n", "oracle_largegc.txt")
+	var/result = t1()
+	largegc_release()
+	sleep(3)
+	text2file("T1=[result]\nT2=[t2()]\n", "oracle_largegc.txt")
