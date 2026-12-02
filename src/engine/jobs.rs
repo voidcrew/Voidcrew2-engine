@@ -1,4 +1,4 @@
-//! Detached native jobs. Worker-owned data is Send. Slots, DM waiters and publication
+//! Native jobs. Worker-owned data is Send. Slots, DM waiters and publication
 //! are owned by the VM thread. Only the scheduler pump makes a result visible.
 use super::bridge::{self, BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
 use crate::runtime::{Val, Vm};
@@ -78,6 +78,17 @@ impl Default for Limits {
     }
 }
 
+fn job_result(run: impl FnOnce() -> Result<JobOutput, String>) -> Result<JobOutput, String> {
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|p| {
+        let msg = p
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| p.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic");
+        Err(format!("job panicked: {msg}"))
+    })
+}
+
 struct Finished {
     value: Result<JobOutput, String>,
     duration: Duration,
@@ -142,6 +153,7 @@ impl Loan {
 struct LoanGuard<'a> {
     loan: Arc<Loan>,
     pool: &'a Pool,
+    lane: Lane,
     _chunks: &'a Chunks<'a>,
 }
 impl Drop for LoanGuard<'_> {
@@ -152,7 +164,7 @@ impl Drop for LoanGuard<'_> {
             .queue
             .lock()
             .unwrap()
-            .helpers
+            .helpers(self.lane)
             .retain(|x| !Arc::ptr_eq(x, &self.loan));
     }
 }
@@ -160,6 +172,8 @@ impl Drop for LoanGuard<'_> {
 struct Queue {
     jobs: Vec<Work>,
     helpers: VecDeque<Arc<Loan>>,
+    window_helpers: VecDeque<Arc<Loan>>,
+    window_open: bool,
     running: HashMap<&'static str, usize>,
     limits: HashMap<&'static str, Limits>,
     stop: bool,
@@ -181,7 +195,13 @@ impl Pool {
             if q.stop {
                 break;
             }
-            if let Some(helper) = q.helpers.pop_front() {
+            if let Some(helper) = q.window_helpers.pop_front() {
+                drop(q);
+                helper.help();
+            } else if q.window_open {
+                q = self.ready.wait(q).unwrap();
+                continue;
+            } else if let Some(helper) = q.helpers.pop_front() {
                 drop(q);
                 helper.help();
             } else if let Some(index) = q
@@ -217,19 +237,13 @@ impl Pool {
     fn run(&self, work: Work, threaded: bool) {
         let signal = work.signal;
         let cx = WorkerCx {
+            lane: Lane::Background,
             pool: self,
             signal: &signal,
             seed: work.spec.seed,
         };
         let start = Instant::now();
-        let result = catch_unwind(AssertUnwindSafe(|| (work.spec.run)(&cx))).unwrap_or_else(|p| {
-            let msg = p
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| p.downcast_ref::<&str>().copied())
-                .unwrap_or("unknown panic");
-            Err(format!("job panicked: {msg}"))
-        });
+        let result = job_result(|| (work.spec.run)(&cx));
         if threaded {
             let mut q = self.queue.lock().unwrap();
             *q.running.get_mut(work.spec.system).unwrap() -= 1;
@@ -268,6 +282,7 @@ impl Pool {
 }
 
 struct WorkerCx<'a> {
+    lane: Lane,
     pool: &'a Pool,
     signal: &'a Signal,
     seed: u64,
@@ -285,9 +300,38 @@ impl GenCx for WorkerCx<'_> {
         self.seed
     }
     fn par_for(&self, len: usize, chunk: usize, body: &(dyn Fn(usize, Range<usize>) + Sync)) {
+        self.pool.par_for(self.lane, len, chunk, body);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Background,
+    Window,
+}
+
+impl Queue {
+    fn helpers(&mut self, lane: Lane) -> &mut VecDeque<Arc<Loan>> {
+        match lane {
+            Lane::Window => &mut self.window_helpers,
+            Lane::Background => &mut self.helpers,
+        }
+    }
+}
+
+impl Pool {
+    fn par_for(
+        &self,
+        lane: Lane,
+        len: usize,
+        chunk: usize,
+        body: &(dyn Fn(usize, Range<usize>) + Sync),
+    ) {
+        // An open window has the VM thread in addition to the pool workers.
+        let participants = self.count + usize::from(lane == Lane::Window);
         let count = len.div_ceil(chunk);
-        if self.pool.count <= 1 || count <= 1 {
-            return NoCx(self.seed).par_for(len, chunk, body);
+        if participants <= 1 || count <= 1 {
+            return NoCx(0).par_for(len, chunk, body);
         }
         let chunks = Chunks {
             next: AtomicUsize::new(0),
@@ -299,14 +343,15 @@ impl GenCx for WorkerCx<'_> {
         };
         let guard = LoanGuard {
             loan: Arc::new(Loan(RwLock::new(Some(&chunks as *const _ as usize)))),
-            pool: self.pool,
+            pool: self,
+            lane,
             _chunks: &chunks,
         };
         {
-            let mut q = self.pool.queue.lock().unwrap();
-            q.helpers
-                .extend((1..self.pool.count.min(count)).map(|_| guard.loan.clone()));
-            self.pool.ready.notify_all();
+            let mut q = self.queue.lock().unwrap();
+            q.helpers(lane)
+                .extend((1..participants.min(count)).map(|_| guard.loan.clone()));
+            self.ready.notify_all();
         }
         chunks.help();
         drop(guard);
@@ -512,62 +557,18 @@ impl JobSystem {
         input: u64,
         output_hash: fn(&dyn Any) -> Option<u64>,
     ) -> Option<JobHandle> {
-        let mut t = self.table.borrow_mut();
-        let limits = self
-            .pool
-            .queue
-            .lock()
-            .unwrap()
-            .limits
-            .get(spec.system)
-            .copied()
-            .unwrap_or_default();
-        let outstanding = t
-            .jobs
-            .values()
-            .filter(|j| j.pending() && j.system == spec.system)
-            .count();
-        if limits.running == 0
-            || outstanding >= limits.running.saturating_add(limits.queued)
-            || spec.bytes_hint > BYTE_LIMIT - t.reserved
-        {
-            return None;
-        }
-        let (handle, seq) = t.allocate()?;
-        let signal = Arc::new(Signal::default());
-        let due = spec
-            .latency_ticks
-            .or(self.latency)
-            .map(|l| now.saturating_add(u64::from(l)));
-        let job = Job {
-            handle,
-            seq,
-            system: spec.system,
-            tick: now,
-            due,
-            hold: limits.hold,
-            bytes: spec.bytes_hint,
-            expires: None,
-            signal: signal.clone(),
-            status: JobStatus::Queued,
-            freed: false,
-            waiters: 0,
-            error: None,
-            output: None,
-            trace: Trace {
+        let (handle, seq, signal) = self.reserve(
+            now,
+            spec.system,
+            spec.bytes_hint,
+            spec.latency_ticks,
+            Trace {
                 input,
                 output: None,
                 output_hash,
             },
-        };
-        self.log(job.event(now, "submit"));
-        t.reserved += job.bytes;
-        t.jobs.insert(seq, job);
-        drop(t);
+        )?;
         let work = Work { seq, spec, signal };
-        if let Some(tick) = due {
-            self.pool.schedule(tick);
-        }
         if self.pool.count == 0 {
             work.signal.started.store(true, Ordering::Release);
             self.pool.run(work, false);
@@ -576,6 +577,66 @@ impl JobSystem {
             self.pool.ready.notify_one();
         }
         Some(handle)
+    }
+
+    fn reserve(
+        &self,
+        now: u64,
+        system: &'static str,
+        bytes: usize,
+        latency: Option<u32>,
+        trace: Trace,
+    ) -> Option<(JobHandle, u64, Arc<Signal>)> {
+        let mut t = self.table.borrow_mut();
+        let limits = self
+            .pool
+            .queue
+            .lock()
+            .unwrap()
+            .limits
+            .get(system)
+            .copied()
+            .unwrap_or_default();
+        let outstanding = t
+            .jobs
+            .values()
+            .filter(|j| j.pending() && j.system == system)
+            .count();
+        if limits.running == 0
+            || outstanding >= limits.running.saturating_add(limits.queued)
+            || bytes > BYTE_LIMIT - t.reserved
+        {
+            return None;
+        }
+        let (handle, seq) = t.allocate()?;
+        let signal = Arc::new(Signal::default());
+        let due = latency
+            .or(self.latency)
+            .map(|l| now.saturating_add(u64::from(l)));
+        let job = Job {
+            handle,
+            seq,
+            system,
+            tick: now,
+            due,
+            hold: limits.hold,
+            bytes,
+            expires: None,
+            signal: signal.clone(),
+            status: JobStatus::Queued,
+            freed: false,
+            waiters: 0,
+            error: None,
+            output: None,
+            trace,
+        };
+        self.log(job.event(now, "submit"));
+        t.reserved += job.bytes;
+        t.jobs.insert(seq, job);
+        if let Some(tick) = due {
+            self.pool.schedule(tick);
+        }
+        Some((handle, seq, signal))
     }
 
     pub(crate) fn status(&self, h: JobHandle) -> Result<JobStatus, String> {
