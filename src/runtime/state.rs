@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::bytecode::*;
 use crate::format::MobVision;
 use super::refcount::counted;
+use crate::engine::tiles::{TileMap, is_tile, tile_xyz};
 
 #[path = "heap.rs"]
 pub(crate) mod heap;
@@ -152,6 +153,7 @@ pub(crate) fn timer_backlogged(now: Instant, due: Instant) -> bool {
 }
 
 pub(crate) struct WorldState {
+    pub(crate) tiles: Option<Rc<TileMap>>,
     pub(crate) region_profile: Option<Box<super::region_profile::RegionProfile>>,
     pub(crate) grid: RefCell<MapGrid>,
     /// VM-owned journal drained by the net layer after each VM quiescence.
@@ -196,7 +198,7 @@ pub(crate) struct WorldState {
     /// cells consume the first numbers during load; replacing a turf with
     /// `new /turf/...` allocates a new number even though it reuses the slot.
     /// The wire layer needs this order to match stock appearance ids.
-    pub(crate) next_object_creation: Cell<u32>,
+    pub(crate) next_object_creation: Rc<Cell<u32>>,
     /// Distinguishes worlds that reuse object and list ids in one process.
     pub(crate) filter_epoch: Cell<u64>,
     /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
@@ -216,7 +218,7 @@ pub(crate) struct WorldState {
     /// duplicate tags fall back to the same ordered scan as before.
     pub(crate) tag_cache: RefCell<HashMap<String, u32>>,
     /// Maintained DM reference counts for objects and lists.
-    pub(crate) ref_counts: RefCell<super::refcount::RefCounts>,
+    pub(crate) ref_counts: Rc<RefCell<super::refcount::RefCounts>>,
     /// Loop budget and `world.cpu`/`map_cpu` (`runtime/ticker.rs`).
     pub(crate) ticker: TickerWorld,
 }
@@ -304,7 +306,39 @@ impl LoopSlice {
 pub(crate) struct MapGrid {
     pub(crate) dimensions: (i32, i32, i32),
     pub(crate) turfs: Vec<u32>,
-    pub(crate) positions: HashMap<u32, (i32, i32, i32)>,
+    pub(crate) positions: MapPositions,
+}
+
+pub(crate) type Coords = (i32, i32, i32);
+
+pub(crate) struct MapPositions {
+    pub(crate) arena: HashMap<u32, Coords>,
+    pub(crate) tiles: Option<Rc<TileMap>>,
+}
+
+// Older movement and wire callers borrow tuples. Only these callers need a
+// stable address. VM spatial reads use coords() and allocate nothing.
+impl MapPositions {
+    pub(crate) fn coords(&self, id: u32) -> Option<Coords> {
+        if !is_tile(id) { return self.arena.get(&id).copied(); }
+        self.tiles.as_ref()?.class_of(id)?;
+        let (x,y,z) = tile_xyz(id);
+        Some((x.into(), y.into(), z.into()))
+    }
+    pub(crate) fn get(&self, id: &u32) -> Option<&Coords> {
+        if !is_tile(*id) { return self.arena.get(id); }
+        self.tiles.as_ref()?.borrowed_coords(*id)
+    }
+    pub(crate) fn contains_key(&self, id: &u32) -> bool {
+        self.coords(*id).is_some()
+    }
+}
+impl std::ops::Deref for MapPositions {
+    type Target = HashMap<u32, Coords>;
+    fn deref(&self) -> &Self::Target { &self.arena }
+}
+impl std::ops::DerefMut for MapPositions {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.arena }
 }
 
 impl WorldState {
@@ -781,17 +815,20 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
         } else {
             f.heap().set(id, f.loc_id_spatial, loc);
         }
-        let mut contents = f.contents.borrow_mut();
-        if let Some(previous) = previous { contents.remove(previous, id); }
-        if let Some(next) = next_data { contents.insert(next, id); }
-        if previous_data != next_data {
-            if previous_data.is_some() { counted::track_remove(&f.world.ref_counts, Val::object(id)); }
-            if next_data.is_some() { counted::track_add(&f.world.ref_counts, Val::object(id)); }
+        if !is_tile(id) {
+            let mut contents = f.contents.borrow_mut();
+            if let Some(previous) = previous { contents.remove(previous, id); }
+            if let Some(next) = next_data { contents.insert(next, id); }
+            if previous_data != next_data {
+                if previous_data.is_some() { counted::track_remove(&f.world.ref_counts, Val::object(id)); }
+                if next_data.is_some() { counted::track_add(&f.world.ref_counts, Val::object(id)); }
+            }
         }
     }
     if is_turf && previous_data != next_data {
         f.world.note_mutation(MapMutation::Visual(id));
-        let coords = f.world.grid.borrow().positions.get(&id).copied();
+        if is_tile(id) { return; } // TileMap maintains the area coordinate on every area write.
+        let coords = f.world.grid.borrow().positions.coords(id);
         if let Some(coords) = coords {
             let mut grid = f.world.grid.borrow_mut();
             // A turf leaving an area invalidates that area's cached first turf;
@@ -813,6 +850,10 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
         }
     }
     if previous_data != next_data && matches!(object_tag(f, id), 0x08 | 0x09) {
+        if let Some(tiles) = &f.world.tiles {
+            if let Some(loc) = previous_data.filter(|id| is_tile(*id)) { tiles.move_member(loc, false); }
+            if let Some(loc) = next_data.filter(|id| is_tile(*id)) { tiles.move_member(loc, true); }
+        }
         f.world.note_mutation(MapMutation::Moved {
             id,
             from: previous_data,
@@ -1063,6 +1104,10 @@ pub(crate) fn atom_turf(f: &Frame, id: u32) -> Option<u32> {
 pub(crate) fn atom_coords(f: &Frame, id: u32) -> Option<(i32, i32, i32)> {
     let tag = object_tag(f, id);
     if tag == 0x0B {
+        if let Some(tiles) = &f.world.tiles {
+            let (x,y,z) = tile_xyz(tiles.first_in_area(id)?);
+            return Some((x.into(), y.into(), z.into()));
+        }
         let mut grid = f.world.grid.borrow_mut();
         if let Some(coords) = grid.positions.get(&id).copied() {
             return Some(coords);
@@ -1095,7 +1140,7 @@ pub(crate) fn atom_coords(f: &Frame, id: u32) -> Option<(i32, i32, i32)> {
         }
         _ => return None,
     };
-    f.world.grid.borrow().positions.get(&position_id).copied()
+    f.world.grid.borrow().positions.coords(position_id)
 }
 
 /// Coordinate delta for a BYOND direction bitfield.
@@ -1158,7 +1203,7 @@ impl Frame {
         let end = heap.arena_len();
         [0x08u8, 0x09, 0x0B, 0x0A].into_iter().flat_map(move |kind| {
             (0..end).filter(move |&id| heap.kind_of(id) == kind).map(Val::object)
-        })
+        }).chain(self.world.tiles.iter().flat_map(|tiles| tiles.ids().filter(|&id| tiles.class_of(id).is_some()).map(Val::object)))
     }
 
     pub(crate) fn list_items(&self, id: u32) -> Vec<Val> {
@@ -1857,6 +1902,7 @@ pub(crate) struct BuiltinType {
 /// Direct contents of turfs, areas and movable containers in insertion order.
 #[derive(Default)]
 pub(crate) struct ContentsIndex {
+    pub(crate) tiles: Option<Rc<TileMap>>,
     members: HashMap<u32, Vec<u32>>,
     area_views: HashMap<u32, u32>,
     view_areas: HashMap<u32, u32>,
@@ -1891,7 +1937,8 @@ impl ContentsIndex {
     }
 
     pub(crate) fn area_items(&self, area: u32) -> impl Iterator<Item = u32> + '_ {
-        self.get(area).iter().copied()
+        let mapped = self.tiles.as_ref().map(|tiles| tiles.area_members(area));
+        self.get(area).iter().copied().chain(mapped.into_iter().flatten())
             .flat_map(|turf| std::iter::once(turf).chain(self.get(turf).iter().copied()))
     }
 

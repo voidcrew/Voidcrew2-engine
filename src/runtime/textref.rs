@@ -80,6 +80,14 @@ impl Vm<'_> {
     }
 
     pub(crate) fn ref_text(&self, v: Val) -> String {
+        if v.tag == 0x29 && crate::engine::tiles::is_tile(v.data) {
+            let grid = self.world.grid.borrow();
+            if let Some((x,y,z)) = grid.positions.coords(v.data) {
+                let (w,h,_) = grid.dimensions;
+                let cell = ((z-1) as u32 * h as u32 + (y-1) as u32) * w as u32 + (x-1) as u32;
+                return format!("[0x{:x}]", (1 << 24) | cell);
+            }
+        }
         let id = if v.tag == super::icons::PIXELS { self.lent_icon_id(v.data) } else { v.data };
         format!("[0x{:x}]", (u32::from(self.ref_type_id(v)) << 24) | id)
     }
@@ -116,6 +124,9 @@ impl Vm<'_> {
                 return Val::null();
             }
             super::appearance::APPEARANCE => self.appearances.borrow().entries.get(id as usize).is_some(),
+            0x01 if self.world.tiles.is_some() => {
+                return self.turf_by_cell(id).map_or_else(Val::null, Val::object);
+            }
             0x01..=0x05 | 0x0d | 0x21 | 0x53 => {
                 if type_id == 0x21 && let Some(&icon) = self.world.lent_ids.by_slot.borrow().get(&id) {
                     return Val { tag: super::icons::PIXELS, data: icon };

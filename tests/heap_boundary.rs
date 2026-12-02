@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 #[test]
 fn raw_object_and_mutable_list_access_stays_in_the_storage_modules() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let storage = [src.join("runtime/heap.rs"), src.join("runtime/lists.rs")];
+    let storage = [src.join("runtime/heap.rs"), src.join("runtime/lists.rs"), src.join("engine/tiles.rs")];
     let forbidden = Regex::new(concat!(
         r"\bobjects\s*\.\s*(?:try_)?borrow(?:_mut)?\s*\(",
         r"|\.\s*fields\s*\.\s*(?:get|insert|entries)\s*\(",

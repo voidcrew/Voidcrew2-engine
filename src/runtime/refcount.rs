@@ -168,11 +168,14 @@ struct Pending {
     len: usize,
 }
 
+use crate::engine::tiles::is_tile;
+
 impl Pending {
     fn contains_list(&self, id: u32) -> bool {
         self.words.get((id / 64 * 2) as usize).is_some_and(|word| word & (1 << (id % 64)) != 0)
     }
     fn insert(&mut self, tag: u8, id: u32) {
+        if tag == 0x29 && is_tile(id) { return; }
         let page = (id / 64) * 2 + u32::from(tag == 0x29);
         if self.words.len() <= page as usize {
             self.words.resize(page as usize + 1, 0);
@@ -229,7 +232,7 @@ impl RefCounts {
 
     pub(crate) fn add(&mut self, value: Val) {
         match value.tag {
-            0x29 => {
+            0x29 if !is_tile(value.data) => {
                 self.grow_objects(value.data);
                 self.objects[value.data as usize] =
                     self.objects[value.data as usize].saturating_add(1);
@@ -245,7 +248,7 @@ impl RefCounts {
 
     pub(crate) fn remove(&mut self, value: Val) {
         match value.tag {
-            0x29 => {
+            0x29 if !is_tile(value.data) => {
                 if let Some(count) = self.objects.get_mut(value.data as usize) {
                     if *count == 0 && track_debug() && UNDERFLOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
                         eprintln!("[refcount-underflow] object id={} (already zero)", value.data);
@@ -273,6 +276,7 @@ impl RefCounts {
     }
 
     pub(crate) fn object(&self, id: u32) -> u32 {
+        if is_tile(id) { return 0; }
         self.objects.get(id as usize).copied().unwrap_or(0)
     }
 
@@ -281,6 +285,7 @@ impl RefCounts {
     }
 
     fn queue(&mut self, tag: u8, id: u32, origin: usize) {
+        if tag == 0x29 && is_tile(id) { return; }
         if self.large.is_none() {
             let other_slots = if tag == 0x29 { self.lists.len() } else { self.objects.len() };
             if id as usize + other_slots >= 200_000 { self.enter_large_world(); }
@@ -448,7 +453,7 @@ pub(crate) mod counted {
 
     #[inline]
     pub(super) fn tracked(v: Val) -> bool {
-        v.tag == 0x29 || (v.tag == 0x28 && v.data != u32::MAX)
+        (v.tag == 0x29 && !super::is_tile(v.data)) || (v.tag == 0x28 && v.data != u32::MAX)
     }
 
     #[inline]
@@ -589,7 +594,7 @@ fn key(v: Val) -> u64 {
 /// fresh datums. The general pending bitmap still owns every transition.
 pub(crate) fn dropped_local(f: &Frame, old: Val) {
     counted::candidate(&f.world.ref_counts, old);
-    if old.tag != 0x29 { return; }
+    if old.tag != 0x29 || is_tile(old.data) { return; }
     let counts = f.world.ref_counts.borrow();
     if counts.large.is_none() || counts.object(old.data) != 0 { return; }
     let Some(exec) = counts.exec.upgrade() else { return };
@@ -689,6 +694,7 @@ struct Walk<'v, 'a> {
 impl Walk<'_, '_> {
     fn reachable(&self, tag: u8, id: u32) -> bool {
         match tag {
+            0x29 if is_tile(id) => self.vm.heap().exists(id),
             0x29 => self.seen_objects.get(id as usize).copied().unwrap_or(false),
             0x28 => self.seen_lists.get(id as usize).copied().unwrap_or(false),
             _ => false,
@@ -761,6 +767,7 @@ impl Walk<'_, '_> {
 
     fn reach(&mut self, v: Val) {
         match v.tag {
+            0x29 if is_tile(v.data) => {} // Map roots are seeded once by walk().
             0x29 => {
                 if let Some(seen) = self.seen_objects.get_mut(v.data as usize) && !*seen {
                     *seen = true;
@@ -1261,7 +1268,10 @@ impl<'a> Vm<'a> {
         // placed on it; connected clients keep their mobs.
         self.heap().for_each(&mut |id, class| {
             let kind = self.class_tags_rc.get(class as usize);
-            if matches!(kind, Some(0x0a | 0x0b)) || (kind == Some(&0x08) && self.mob_has_key(id)) || self.has_gc_tag(id) {
+            if is_tile(id) {
+                if self.world.tiles.as_ref().is_some_and(|tiles| tiles.has_own(id))
+                    || !self.contents.borrow().get(id).is_empty() { walk.work.push(Val::object(id)); }
+            } else if matches!(kind, Some(0x0a | 0x0b)) || (kind == Some(&0x08) && self.mob_has_key(id)) || self.has_gc_tag(id) {
                 walk.reach(Val::object(id));
             }
         });
