@@ -75,6 +75,16 @@ impl VisIndex {
         self.locs.get(&atom).copied()
     }
 
+    /// The collector has established these views are empty and private. Drop
+    /// their registration; the ordinary list collector can now retire them.
+    pub(super) fn detach_empty_views(&mut self, owner: u32) -> [Option<u32>; 2] {
+        let views = [self.contents.remove(&owner), self.locs.remove(&owner)];
+        for list in views.into_iter().flatten() {
+            self.views.remove(&list);
+        }
+        views
+    }
+
     /// Holders whose `vis_contents` changed since the last call, in id order.
     pub(crate) fn take_dirty(&mut self) -> Vec<u32> {
         let mut out: Vec<u32> = self.dirty.drain().collect();
@@ -293,7 +303,7 @@ impl Vm<'_> {
         }
     }
 
-    fn vis_clear(&self, owner: u32, side: VisSide) {
+    pub(super) fn vis_clear(&self, owner: u32, side: VisSide) {
         let list = self.vis_list(owner, side);
         for v in self.vis_items(list) {
             self.vis_remove_side(owner, side, v);

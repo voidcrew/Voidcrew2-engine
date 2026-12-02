@@ -15,6 +15,8 @@ var/global/image/sprite
 var/global/regex/matcher
 var/global/savefile/file
 
+/datum/victim
+
 /datum/chain/Del()
 	chain_log += "base"
 	..(arglist(list()))
@@ -31,22 +33,26 @@ var/global/savefile/file
 /proc/prepare_chain()
 	var/datum/chain/second/third/d = new
 	chain_ref = ref(d)
-	sibling = new /datum
+	sibling = new /datum/victim
 	other_ref = ref(sibling)
 
 /proc/t1()
-	return "[chain_log]|[isnull(locate(chain_ref))]|[isnull(locate(other_ref))]"
+	return "[chain_log]|[isnull(locate(chain_ref))]|[!istype(locate(other_ref), /datum/victim)]"
 
 /proc/make_transients()
 	dead_tokens = list()
+	var/list/all = list()
 	for(var/i in 1 to 512)
-		var/list/v = list(i)
+		var/list/v = list("gcowners-payload", i)
+		all += list(v)
 		dead_tokens += ref(v)
+	all.Cut()
 
 /proc/t2()
 	var/living = 0
-	for(var/token in dead_tokens)
-		if(locate(token))
+	for(var/i in 1 to length(dead_tokens))
+		var/list/v = locate(dead_tokens[i])
+		if(islist(v) && length(v) == 2 && v[1] == "gcowners-payload" && v[2] == i)
 			living++
 	return "[length(dead_tokens)]|[living]"
 
@@ -83,10 +89,58 @@ var/global/savefile/file
 /proc/tick_gc()
 	return 0
 
+/datum/retains_identity/Del()
+	return
+
+var/global/retained_ref
+
+/proc/drop_retained()
+	var/datum/retains_identity/value = new
+	retained_ref = ref(value)
+
+/proc/t5()
+	var/datum/retains_identity/value = locate(retained_ref)
+	return "[istype(value)]|[refcount(value) == 0x70000000]"
+
+/obj/leaf
+	var/datum/victim/port
+
+var/global/datum/victim/queued_port
+var/global/private_leaf_ref
+var/global/aliased_leaf_ref
+var/global/list/escaped_view
+var/global/before_drop
+
+/proc/make_leaf_views()
+	queued_port = new
+	var/obj/leaf/private_leaf = new
+	private_leaf.port = queued_port
+	private_leaf_ref = ref(private_leaf)
+	private_leaf.overlays = list()
+	private_leaf.overlays = list()
+	private_leaf.underlays.Cut()
+	private_leaf.filters.Cut()
+	private_leaf.vis_contents.Cut()
+	private_leaf.vis_locs = null
+	var/obj/leaf/aliased_leaf = new
+	aliased_leaf_ref = ref(aliased_leaf)
+	escaped_view = aliased_leaf.vis_contents
+
+/proc/drop_leaf_views()
+	before_drop = "[islist(escaped_view)]|[istype(locate(aliased_leaf_ref), /obj/leaf)]"
+	escaped_view = null
+
+/proc/t6()
+	return "[before_drop]|[!istype(locate(private_leaf_ref), /obj/leaf)]|[!istype(locate(aliased_leaf_ref), /obj/leaf)]|[refcount(queued_port)]"
+
 /world/New()
 	..()
 	prepare_chain()
+	drop_retained()
 	make_transients()
 	prepare_holders()
+	make_leaf_views()
 	sleep(5)
-	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\n", "oracle_gcowners.txt")
+	drop_leaf_views()
+	sleep(2)
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\n", "oracle_gcowners.txt")

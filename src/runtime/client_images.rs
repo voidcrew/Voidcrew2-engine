@@ -70,6 +70,8 @@ pub(crate) struct ClientImages {
 }
 
 impl ClientImages {
+    pub(super) fn event_count(&self) -> usize { self.events.len() }
+
     /// Every value held by queued looks at the time of a root scan.
     pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
         for event in &self.events {

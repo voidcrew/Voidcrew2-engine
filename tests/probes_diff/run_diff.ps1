@@ -160,6 +160,8 @@ $seqSpecs = @{
         't1' = @('prepare_chain', 'tick_gc', 'tick_gc', 't1')
         't2' = @('make_transients') + (@('tick_gc') * 10) + @('t2')
         't3' = @('prepare_holders', 'tick_gc', 'tick_gc', 't3')
+        't5' = @('drop_retained', 'tick_gc', 't5')
+        't6' = @('make_leaf_views', 'tick_gc', 'tick_gc', 'drop_leaf_views', 'tick_gc', 'tick_gc', 't6')
     }
     'largegc' = @{
         't1' = @('largegc_setup', 'largegc_tick', 'largegc_tick', 'largegc_tick', 't1')

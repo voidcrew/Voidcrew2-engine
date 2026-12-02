@@ -147,6 +147,7 @@ impl Vm<'_> {
         if let Some(p) = &f.world.region_profile { p.var(f, &Var::Global(slot), value, true); }
         let mut globals = f.globals.borrow_mut();
         super::refcount::counted::track_replace(&f.world.ref_counts, Some(globals[slot]), Some(value));
+        super::refcount::RefCounts::guard_dirty_global(&f.world.ref_counts, slot);
         globals[slot] = value;
         Ok(true)
     }

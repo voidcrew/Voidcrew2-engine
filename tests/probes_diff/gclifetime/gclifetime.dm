@@ -16,12 +16,13 @@ var/global/obj/held
 	parent.vis_contents += child
 	var/list/forward_view = parent.vis_contents
 	var/list/inverse_view = child.vis_locs
-	var/before = "[length(forward_view)]|[length(inverse_view)]|[held_count()]"
+	var/before = "[length(forward_view)]|[length(inverse_view)]"
+	var/count_before = held_count()
 	try
 		del(child.vis_locs)
 	catch
 		.
-	return "[before]|[held_count()]|[isnull(inverse_view)]|[length(forward_view)]|[length(child.vis_locs)]"
+	return "[before]|[held_count() - count_before]|[isnull(inverse_view)]|[length(forward_view)]|[length(child.vis_locs)]"
 
 var/global/error_log = ""
 

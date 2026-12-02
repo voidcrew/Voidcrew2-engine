@@ -292,6 +292,7 @@ impl<'a> Vm<'a> {
             var = *rhs;
             explicit = true;
         }
+        self.check_gc_read(f, target);
         let method = match &var {
             Var::StaticProc(id) => self.proc_paths.get(*id as usize).and_then(|p| p.rsplit('/').next()).map(str::to_owned),
             Var::DynamicProc(id) | Var::Field(id) => Some(self.string_of(*id)),

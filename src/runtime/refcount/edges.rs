@@ -35,6 +35,8 @@ impl Pages {
                 if counts.len() <= v.data as usize { counts.resize(v.data as usize + 1, 0); }
                 counts[v.data as usize] += 1;
             }
+            // Historical pages normally empty permanently once their lists die.
+            if values.is_empty() { *values = Vec::new(); }
         }
     }
 }
@@ -42,6 +44,7 @@ impl Pages {
 #[derive(Default)]
 pub(super) struct Edges {
     pages: [Pages; 2],
+    globals: Pages,
     incoming: [Vec<u32>; 2],
     permanent: HashSet<u64>,
     defaults_seen: bool,
@@ -53,12 +56,24 @@ impl Edges {
         self.pages[usize::from(object)].dirty.insert(id as usize / PAGE);
     }
 
+    pub(super) fn dirty_global(&mut self, slot: usize) {
+        self.globals.dirty.insert(slot / PAGE);
+    }
+
     pub(super) fn refresh(&mut self, vm: &Vm<'_>) {
         let lists = vm.dmlists.borrow();
         let assoc = vm.assoc.borrow();
         let objects = vm.objects.borrow();
         let contents = vm.contents.borrow();
+        let proxies = vm.vars_proxies.borrow();
+        let globals = vm.globals.borrow();
+        self.globals.refresh(globals.len(), &mut self.incoming, |id, values| {
+            if counted::tracked(globals[id]) { values.push(globals[id]); }
+        });
         self.pages[0].refresh(lists.len(), &mut self.incoming, |id, values| {
+            if let Some(VarProxy::Obj(owner)) = proxies.get(&(id as u32)) {
+                values.push(Val::object(*owner));
+            }
             if !contents.vis.is_locs_view(id as u32) {
                 values.extend(lists[id].iter().copied().filter(|v| counted::tracked(*v)));
             }
@@ -91,15 +106,47 @@ impl Edges {
         self.appearances_seen = appearances.entries.len();
     }
 
+    fn incoming_count(&self, v: Val) -> u32 {
+        self.incoming[usize::from(v.tag == 0x29)].get(v.data as usize).copied().unwrap_or(0)
+    }
+
     pub(super) fn might_hold(&self, v: Val) -> bool {
-        self.incoming[usize::from(v.tag == 0x29)].get(v.data as usize).copied().unwrap_or(0) != 0
-            || self.permanent.contains(&key(v))
+        self.incoming_count(v) != 0 || self.permanent.contains(&key(v))
+    }
+
+    pub(super) fn has_external_edge(&self, v: Val, internal: u32) -> bool {
+        self.incoming_count(v) > internal || self.permanent.contains(&key(v))
+    }
+
+    pub(super) fn one_incoming_edge(&self, v: Val) -> bool {
+        self.incoming_count(v) == 1 && !self.permanent.contains(&key(v))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_count_does_not_hide_the_physical_holder() {
+        let target = Val::object(7);
+        let owner = Val { tag: 0x28, data: 9 };
+        let mut counts = RefCounts::default();
+        counts.add(target);
+        counts.remove(target); // inject an incorrect decrement while the list still holds target
+        let mut edges = Edges::default();
+        edges.globals.refresh(1, &mut edges.incoming, |_, vs| vs.push(owner));
+        edges.pages[0].refresh(10, &mut edges.incoming, |id, vs| {
+            if id == owner.data as usize { vs.push(target); }
+        });
+        assert_eq!(counts.object(target.data), 0);
+        assert!(edges.might_hold(target));
+        assert!(edges.might_hold(owner));
+        edges.dirty(false, owner.data);
+        edges.pages[0].refresh(10, &mut edges.incoming, |_, _| {});
+        assert!(!edges.might_hold(target));
+        assert!(edges.might_hold(owner));
+    }
 
     #[test]
     fn reverse_walk_refreshes_changed_and_partially_allocated_pages() {

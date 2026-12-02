@@ -2535,7 +2535,9 @@ impl<'a> Vm<'a> {
                 0xb0 => {
                     let index = stack.pop().unwrap_or(Val::null());
                     let container = stack.pop().unwrap_or(Val::null());
+                    self.check_gc_read(f, container);
                     let value = self.index_value(f, container, index);
+                    self.check_gc_read(f, value);
                     if self.is_savefile(container) {
                         let key = self.render_val(&index);
                         *self.exec.last_savefile_slot.borrow_mut() =
@@ -3196,10 +3198,13 @@ impl<'a> Vm<'a> {
                     let lst = stack.pop().unwrap_or(Val::null());
                     self.check_gc_read(f, lst);
                     if lst.tag == 0x28 && f.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
-                        stack.push(self.global_var_read(f, idx)?);
+                        let value = self.global_var_read(f, idx)?;
+                        self.check_gc_read(f, value);
+                        stack.push(value);
                         continue;
                     }
                     if let Some(result) = self.call_operator(f, lst, "[]", idx, depth)? {
+                        self.check_gc_read(f, result);
                         stack.push(result);
                         continue;
                     }
@@ -3216,6 +3221,7 @@ impl<'a> Vm<'a> {
                         out = f.world_contents_index(idx);
                     } else if lst.tag == 0x28 {
                         if let Some(value) = f.area_contents_index(lst.data, idx) {
+                            self.check_gc_read(f, value);
                             stack.push(value);
                             continue;
                         }
@@ -3274,6 +3280,7 @@ impl<'a> Vm<'a> {
                     if lst.tag == 0x28 && self.is_filter(out) && self.filter_list_owner(f, lst).is_some() {
                         out = self.mark_inline_from_list(f, lst, out);
                     }
+                    self.check_gc_read(f, out);
                     stack.push(out);
                 }
                 0x7c => {
@@ -4758,6 +4765,11 @@ impl<'a> Vm<'a> {
                     } else if v == WORLD {
                         // `del world` is ShutdownWorld: deferred, the proc carries on.
                         self.request_shutdown();
+                    } else if let Some((owner, side)) = self.vis_view(v) {
+                        // DD clears both sides and leaves previously held view handles live.
+                        self.vis_clear(owner, side);
+                    } else if v.tag == 0x28 && self.list_has_mutation_protocol(v.data) {
+                        self.list_method("Cut", v.data, &[], f)?;
                     } else if v.tag == 0x28 && self.ordinary_list(v.data) {
                         // A killed list drops its item/assoc buffers immediately.
                         // The id is not recycled, so stale values and weakrefs

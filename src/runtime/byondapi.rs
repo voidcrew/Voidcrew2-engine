@@ -1163,10 +1163,15 @@ unsafe extern "C" fn byond_write_list(loc: *const CByondValue, items: *const CBy
         let id = vm.list_id(loc)?;
         let f = vm.standalone(cx);
         // A vars list (and world.contents) can't be cut, so it can't be rewritten (t43).
+        let items: Vec<Val> = items.into_iter().map(|v| vm.live(v)).collect();
+        if vm.list_has_mutation_protocol(id) {
+            vm.list_method("Cut", id, &[], &f).map_err(ApiError::Runtime)?;
+            vm.list_method("Add", id, &items, &f).map_err(ApiError::Runtime)?;
+            return Ok(());
+        }
         if !vm.ordinary_list(id) {
             return Err(ApiError::Runtime("special list may not be cut".into()));
         }
-        let items: Vec<Val> = items.into_iter().map(|v| vm.live(v)).collect();
         let lists = f.lists();
         // In place of the old contents, associations included (t14).
         let old = lists.len(id);

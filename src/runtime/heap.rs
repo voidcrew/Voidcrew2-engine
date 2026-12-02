@@ -145,6 +145,7 @@ impl Heap<'_> {
             .get_mut(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)?;
         let old = slot.fields.0.remove(field)?;
+        RefCounts::guard_dirty(self.counts, true, id);
         if !self.turf_loc(slot.class_id, field) {
             counted::track_remove(self.counts, old);
         }
@@ -574,6 +575,7 @@ impl ObjectFields {
 
     pub(crate) fn clear(&mut self) {
         if self.0.owner() != u32::MAX {
+            refcount::guard_dirty_object(self.0.owner());
             for (_, value) in self.entries() {
                 refcount::track_remove(value);
             }

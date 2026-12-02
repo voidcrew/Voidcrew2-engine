@@ -1024,6 +1024,7 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
                 if flags & 2 == 0 {
                     let mut globals = f.globals.borrow_mut();
                     counted::track_replace(&f.world.ref_counts, Some(globals[slot]), Some(val));
+                    super::refcount::RefCounts::guard_dirty_global(&f.world.ref_counts, slot);
                     globals[slot] = val;
                 }
             }
@@ -1803,6 +1804,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             let mut g = f.globals.borrow_mut();
             if n < g.len() {
                 counted::track_replace(&f.world.ref_counts, Some(g[n]), Some(val));
+                super::refcount::RefCounts::guard_dirty_global(&f.world.ref_counts, n);
                 g[n] = val;
             }
         }
@@ -1911,6 +1913,7 @@ impl ContentsIndex {
     }
 
     fn remove(&mut self, loc: u32, id: u32) {
+        super::refcount::guard_dirty_object(loc);
         if let std::collections::hash_map::Entry::Occupied(mut entry) = self.members.entry(loc) {
             let ids = entry.get_mut();
             if let Some(pos) = ids.iter().position(|&item| item == id) {

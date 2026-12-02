@@ -10,7 +10,7 @@
 //! The engine calls some procs and acts on their result (`world/IsBanned`,
 //! `client/New`). When such a proc sleeps, DreamDaemon waits for it and acts
 //! when it returns. `hook_suspended_call` tags the sleeping call; when the
-//! scheduler finishes it, the result is queued for `take_hook_results`.
+//! scheduler finishes it, the result is queued for `pop_hook_result`.
 
 use super::state::*;
 use std::cell::{Cell, RefCell};
@@ -121,7 +121,7 @@ impl Vm<'_> {
     }
 
     /// Tag the call that just slept (the newest pending task's outermost
-    /// frame) so its return value is reported by `take_hook_results`.
+    /// frame) so its return value is reported by `pop_hook_result`.
     pub(crate) fn hook_suspended_call(&self) -> Option<u32> {
         let id = self.lifecycle.next_hook.get().wrapping_add(1);
         self.lifecycle.next_hook.set(id);

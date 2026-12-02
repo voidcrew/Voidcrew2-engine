@@ -289,13 +289,21 @@ pub(crate) struct VarIds {
     empty: u32,
 }
 
+#[derive(Clone, Copy)]
+struct OverlayView {
+    owner: u32,
+    under: bool,
+    previous: Option<u32>,
+}
+
 #[derive(Default)]
 pub(crate) struct AppearanceStore {
     pub(crate) entries: Vec<Fields>,
     index: HashMap<Vec<(u32, u8, u32)>, u32>,
-    /// `overlays` / `underlays` list id -> (owner object, is underlays).
-    special: HashMap<u32, (u32, bool)>,
-    view_owners: std::collections::HashSet<u32>,
+    /// Replacing an overlay list can leave an older view in DM code. Keep
+    /// every registration for the owner until its last view is unaliased.
+    special: HashMap<u32, OverlayView>,
+    latest_view: HashMap<u32, u32>,
     ids: Option<Rc<VarIds>>,
     /// Objects being turned into an appearance right now, to break cycles of
     /// mutable appearances that hold each other.
@@ -304,26 +312,42 @@ pub(crate) struct AppearanceStore {
 }
 
 impl AppearanceStore {
-    pub(crate) fn has_view_owner(&self, id: u32) -> bool { self.view_owners.contains(&id) }
+    pub(super) fn owner_views(&self, owner: u32) -> impl Iterator<Item = (u32, bool)> + '_ {
+        std::iter::successors(self.latest_view.get(&owner).copied(), |id| self.special[id].previous)
+            .map(|id| (id, self.special[&id].under))
+    }
+
+    pub(super) fn detach_owner_views(&mut self, owner: u32, mut detach: impl FnMut(u32)) {
+        let mut next = self.latest_view.remove(&owner);
+        while let Some(id) = next {
+            next = self.special.remove(&id).expect("registered overlay view").previous;
+            detach(id);
+        }
+    }
 
     pub(crate) fn memory_stats(&self) -> serde_json::Value {
         use crate::engine::memory::{field_bytes, map_bytes, vec_bytes};
         let bytes = vec_bytes(&self.entries) + self.entries.iter().map(field_bytes).sum::<usize>()
             + map_bytes(&self.index) + self.index.keys().map(vec_bytes).sum::<usize>()
-            + map_bytes(&self.special) + vec_bytes(&self.field_scratch) + vec_bytes(&self.converting);
+            + map_bytes(&self.special) + map_bytes(&self.latest_view)
+            + vec_bytes(&self.field_scratch) + vec_bytes(&self.converting);
         serde_json::json!({"entries": self.entries.len(), "overlay_lists": self.special.len(), "bytes": bytes})
     }
 
     /// Values owned by interned appearances. DD appearance records hold counted
     /// `Value`s; these are native roots/counters for the refcount table.
-    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
+    pub(crate) fn for_each_value(&self, visit: impl FnMut(Val)) {
+        self.for_each_except_view_pins(&[], visit);
+    }
+
+    pub(super) fn for_each_except_view_pins(&self, ignore: &[u32], mut visit: impl FnMut(Val)) {
         for fields in &self.entries {
             for (_, value) in fields.entries() {
                 visit(value);
             }
         }
         for &list in self.special.keys() {
-            visit(Val { tag: 0x28, data: list });
+            if !ignore.contains(&list) { visit(Val { tag: 0x28, data: list }); }
         }
     }
 }
@@ -743,8 +767,8 @@ impl<'a> Vm<'a> {
         let id = self.lists().create_pinned(Vec::new(), false);
         {
             let mut store = self.appearances.borrow_mut();
-            store.special.insert(id, (owner, under));
-            store.view_owners.insert(owner);
+            let previous = store.latest_view.insert(owner, id);
+            store.special.insert(id, OverlayView { owner, under, previous });
         }
         if !items.is_empty() {
             self.edit_overlay_items(f, id, (owner, under), OverlayOp::Add, items);
@@ -779,7 +803,7 @@ impl<'a> Vm<'a> {
 
     /// The owner and kind of a live `overlays` / `underlays` list.
     pub(crate) fn overlay_list_owner(&self, list: u32) -> Option<(u32, bool)> {
-        self.appearances.borrow().special.get(&list).copied()
+        self.appearances.borrow().special.get(&list).map(|view| (view.owner, view.under))
     }
 
     /// Whether `var` is `overlays` or `underlays` on an atom or image-family object.
