@@ -469,10 +469,25 @@ struct Transfer {
 }
 
 struct Client {
-    conn_id: u64,
     stream: TcpStream,
-    addr: SocketAddr,
     reader: C2sFrameReader,
+    transfers: HashMap<u32, Transfer>,
+    map: MapLink,
+}
+
+impl std::ops::Deref for Client {
+    type Target = MapLink;
+    fn deref(&self) -> &MapLink { &self.map }
+}
+
+impl std::ops::DerefMut for Client {
+    fn deref_mut(&mut self) -> &mut MapLink { &mut self.map }
+}
+
+#[derive(Clone)]
+struct MapLink {
+    conn_id: u64,
+    addr: SocketAddr,
     out: Vec<u8>,
     /// UI frames the VM emits during client login. DreamSeeker has no skin yet
     /// at that point, so winsets would produce "Element ... not found" and the
@@ -492,7 +507,6 @@ struct Client {
     /// The login burst's resource list has gone out, so later entries reach
     /// this connection as incremental `0x000e` frames.
     res_listed: bool,
-    transfers: HashMap<u32, Transfer>,
     sent_refresh: bool,
     /// The world's initial `0x0037` has gone out. This can precede the world
     /// burst: a sleeping `/client/New` may set `client.fps` before its mob is
@@ -649,11 +663,15 @@ fn wire_eye_ref(world: &WireWorld, eye: u32, mob: u32) -> Option<EyeRef> {
 
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
+        Self { stream, reader: C2sFrameReader::new(), transfers: HashMap::new(), map: MapLink::new(addr, conn_id) }
+    }
+}
+
+impl MapLink {
+    fn new(addr: SocketAddr, conn_id: u64) -> Self {
         Self {
             conn_id,
-            stream,
             addr,
-            reader: C2sFrameReader::new(),
             out: Vec::new(),
             pending_ui: Vec::new(),
             pending_ui_bytes: 0,
@@ -664,7 +682,6 @@ impl Client {
             seq: 1,
             res_sent: 0,
             res_listed: false,
-            transfers: HashMap::new(),
             sent_refresh: false,
             timing_sent: false,
             vm_bound: false,
@@ -1070,7 +1087,7 @@ impl Client {
         let me = self.self_mob;
         let mut updates: Vec<WireObject> = Vec::new();
         let mut gone: Vec<(Table, u32, u16)> = Vec::new();
-        let consider = |c: &mut Client, o: &WireObject, updates: &mut Vec<WireObject>| {
+        let consider = |c: &mut MapLink, o: &WireObject, updates: &mut Vec<WireObject>| {
             let table = Table::for_kind(o.kind);
             if c.held.get(&(table, o.reference)) != Some(&Held::of(o)) {
                 updates.push(o.clone());
@@ -1087,12 +1104,13 @@ impl Client {
                     keep.insert((Table::for_kind(o.kind), o.reference));
                     consider(self, o, &mut updates);
                 }
-                let stale: Vec<u32> = self.held.iter()
+                let mut stale: Vec<u32> = self.held.iter()
                     .filter(|(k, held)| !keep.contains(k)
                         && !self.vis_required.contains(&held.object)
                         && !self.image_children.contains_key(&held.object))
                     .map(|(_, held)| held.object)
                     .collect();
+                stale.sort_unstable();
                 for object in stale {
                     if let Some(g) = self.unhold(object) {
                         gone.push(g);
@@ -1426,9 +1444,12 @@ impl Client {
     }
 
     /// Flush as much of the output buffer as the socket accepts.
+}
+
+impl Client {
     fn flush(&mut self) -> io::Result<()> {
         while !self.out.is_empty() {
-            match self.stream.write(&self.out) {
+            match self.stream.write(&self.map.out) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closed")),
                 Ok(n) => {
                     self.out.drain(..n);
@@ -1756,6 +1777,7 @@ fn image_retractions_for_removed(
         let Some(record) = client.held.get(&(table, reference)) else { continue };
         out.push(ImageRetraction { object, table, reference, key: record.key });
     }
+    out.sort_by_key(|r| r.object);
     out
 }
 
@@ -2269,7 +2291,9 @@ impl Server {
             // Remove only this connection's visual ownership; another holder may
             // still use the same child, and the VM atom remains alive.
             let mut gone = Vec::new();
-            for id in old.difference(&c.vis_required).copied().collect::<Vec<_>>() {
+            let mut removed: Vec<_> = old.difference(&c.vis_required).copied().collect();
+            removed.sort_unstable();
+            for id in removed {
                 if !c.vis_root(world, id) && let Some(record) = c.unhold(id) { gone.push(record); }
             }
             for table in [Table::Obj, Table::Mob] {
@@ -6210,6 +6234,7 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod map_fixture;
     use super::super::cipher::decrypt_body;
     use super::super::frame::{encode_c2s, encode_frame, FrameReader};
     use super::super::view::ViewTarget;
