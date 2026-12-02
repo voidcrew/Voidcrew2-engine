@@ -330,6 +330,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         .collect();
     versions.push(("tag_index", Val::num(1.)));
     if versions.iter().any(|(name, _)| *name == "level") { versions.push(("level_image", Val::num(3.))); versions.push(("level_lighting", Val::num(1.))); versions.push(("level_air", Val::num(1.))); }
+    if versions.iter().any(|(name, _)| *name == "ruin") { versions.push(("template_footprint", Val::num(1.))); }
     Ok(BridgeOut::Value(make_assoc(cx, &versions)))
 }
 
