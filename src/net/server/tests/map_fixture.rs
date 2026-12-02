@@ -35,7 +35,7 @@ fn fixture(
     clients: usize,
     workers: Option<usize>,
     checkpoints: bool,
-) -> (Capture, Duration) {
+) -> (Capture, [Duration; 4]) {
     let config = ServerConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         ..Default::default()
@@ -91,8 +91,8 @@ fn fixture(
         vm.engine.jobs = crate::engine::jobs::JobSystem::new(n);
     }
     let mut capture = Capture(Vec::new());
-    let mut total = Duration::ZERO;
-    for pass in 0..4 {
+    let mut elapsed = [Duration::ZERO; 4];
+    for (pass, duration) in elapsed.iter_mut().enumerate() {
         let started = Instant::now();
         if workers.is_some() {
             server.begin_map_tick(vm);
@@ -228,7 +228,7 @@ fn fixture(
         if workers.is_some() {
             server.finish_map_tick(vm);
         }
-        total += started.elapsed();
+        *duration = started.elapsed();
         if let Some(middle) = middle {
             capture
                 .0
@@ -236,7 +236,7 @@ fn fixture(
         }
         capture.checkpoint(&format!("outbound-{pass}"), &mut server);
     }
-    (capture, total)
+    (capture, elapsed)
 }
 
 fn verify(expected: &[Value], actual: &[Value]) {
@@ -293,7 +293,7 @@ fn verify(expected: &[Value], actual: &[Value]) {
     }
 }
 
-fn run(clients: usize, workers: Option<usize>, checkpoints: bool) -> (Capture, Duration) {
+fn run(clients: usize, workers: Option<usize>, checkpoints: bool) -> (Capture, [Duration; 4]) {
     let mut result = None;
     crate::runtime::with_test_vm(|vm| result = Some(fixture(vm, clients, workers, checkpoints)));
     result.unwrap()
@@ -373,9 +373,9 @@ fn map_pass_single_observations() {
         let (split, parallel) = run(clients, Some(8), false);
         verify(&reference.0, &split.0);
         println!(
-            "map fixture {clients} clients serial_us={} split_8_us={}",
-            serial.as_micros(),
-            parallel.as_micros()
+            "map fixture {clients} clients serial_us={:?} split_8_us={:?}",
+            serial.map(|d| d.as_micros()),
+            parallel.map(|d| d.as_micros())
         );
     }
 }
