@@ -9,21 +9,33 @@ const PAGE: usize = 32;
 
 #[derive(Default)]
 struct Pages {
-    dirty: HashSet<usize>,
+    dirty: Vec<usize>,
+    marked: Vec<bool>,
     outgoing: Vec<Vec<Val>>,
     slots: usize,
 }
 
 impl Pages {
+    fn invalidate(&mut self, page: usize) {
+        // An unallocated page will be queued in order by refresh at first use.
+        if let Some(marked) = self.marked.get_mut(page) && !*marked {
+            *marked = true;
+            self.dirty.push(page);
+        }
+    }
+
     fn refresh(&mut self, slots: usize, incoming: &mut [Vec<u32>; 2],
                mut scan: impl FnMut(usize, &mut Vec<Val>)) {
         if slots > self.slots {
-            self.dirty.extend(self.slots / PAGE..slots.div_ceil(PAGE));
+            let pages = slots.div_ceil(PAGE);
+            self.marked.resize(pages, false);
+            self.outgoing.resize_with(pages, Vec::new);
+            for page in self.slots / PAGE..pages { self.invalidate(page); }
             self.slots = slots;
-            self.outgoing.resize_with(slots.div_ceil(PAGE), Vec::new);
         }
-        for page in self.dirty.drain() {
-            let Some(values) = self.outgoing.get_mut(page) else { continue };
+        for page in self.dirty.drain(..) {
+            self.marked[page] = false;
+            let values = &mut self.outgoing[page];
             for v in values.drain(..) {
                 incoming[usize::from(v.tag == 0x29)][v.data as usize] -= 1;
             }
@@ -53,11 +65,11 @@ pub(super) struct Edges {
 
 impl Edges {
     pub(super) fn dirty(&mut self, object: bool, id: u32) {
-        self.pages[usize::from(object)].dirty.insert(id as usize / PAGE);
+        self.pages[usize::from(object)].invalidate(id as usize / PAGE);
     }
 
     pub(super) fn dirty_global(&mut self, slot: usize) {
-        self.globals.dirty.insert(slot / PAGE);
+        self.globals.invalidate(slot / PAGE);
     }
 
     pub(super) fn refresh(&mut self, vm: &Vm<'_>) {
@@ -160,7 +172,7 @@ mod tests {
         pages.refresh(physical.len(), &mut incoming, |i, vs| vs.extend_from_slice(&physical[i]));
         assert_eq!((incoming[1][42], incoming[0][42]), (2, 1));
         physical[0].clear();
-        pages.dirty.insert(0);
+        pages.invalidate(0);
         physical.push(vec![b]);
         pages.refresh(physical.len(), &mut incoming, |i, vs| vs.extend_from_slice(&physical[i]));
         assert_eq!((incoming[1][42], incoming[0][42]), (0, 2));

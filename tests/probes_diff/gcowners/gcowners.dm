@@ -133,6 +133,18 @@ var/global/before_drop
 /proc/t6()
 	return "[before_drop]|[!istype(locate(private_leaf_ref), /obj/leaf)]|[!istype(locate(aliased_leaf_ref), /obj/leaf)]|[refcount(queued_port)]"
 
+/proc/t7()
+	var/obj/first = new
+	var/obj/second = new
+	var/before_first = refcount(first)
+	var/before_second = refcount(second)
+	var/image/marker = image(null, first)
+	var/attached = "[marker.loc == first]|[refcount(first) - before_first]"
+	marker.loc = second
+	var/moved = "[marker.loc == second]|[refcount(first) - before_first]|[refcount(second) - before_second]"
+	marker.loc = null
+	return "[attached]|[moved]|[isnull(marker.loc)]|[refcount(second) - before_second]"
+
 /world/New()
 	..()
 	prepare_chain()
@@ -143,4 +155,4 @@ var/global/before_drop
 	sleep(5)
 	drop_leaf_views()
 	sleep(2)
-	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\n", "oracle_gcowners.txt")
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\n", "oracle_gcowners.txt")

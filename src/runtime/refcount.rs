@@ -872,7 +872,7 @@ impl Walk<'_, '_> {
                 return Some(format!("global slot={slot} name={name}"));
             }
         }
-        Some("root or map seed (not a heap container edge)".into())
+        None
     }
 
     fn reach(&mut self, v: Val) {
@@ -1012,7 +1012,8 @@ impl<'a> Vm<'a> {
             if batch.walk.as_ref().is_none_or(|old| old.reachable(v.tag, v.data)) {
                 let walk = self.guard_walk(roots, &[]);
                 if walk.reachable(v.tag, v.data) {
-                    self.reject_gc_candidate(v, self.root_source(v).or_else(|| walk.reference_path(v)));
+                    self.reject_gc_candidate(v, self.guard_native_holder(v)
+                        .or_else(|| self.root_source(v)).or_else(|| walk.reference_path(v)));
                 }
                 batch.walk = Some(walk);
             }
@@ -1050,7 +1051,8 @@ impl<'a> Vm<'a> {
             let walk = self.guard_walk(roots, &views);
             for v in suspect {
                 if walk.reachable(v.tag, v.data) {
-                    let holder = walk.reference_path(v).unwrap_or_else(|| "native or frame root".to_owned());
+                    let holder = walk.reference_path(v).or_else(|| self.guard_native_holder(v))
+                        .unwrap_or_else(|| "guarded frame operand".to_owned());
                     self.reject_gc_candidate(owner, Some(format!("{holder} holds native view id={}", v.data)));
                 }
             }
@@ -1669,6 +1671,45 @@ impl<'a> Vm<'a> {
             }
         });
         count
+    }
+
+    /// Native slots have no DM field path. Identify the table in a fatal report.
+    fn guard_native_holder(&self, target: Val) -> Option<String> {
+        if self.world.log.get() == target { return Some("world.log".into()); }
+        if self.exec.host_roots.borrow().contains(&target) { return Some("resuming chain or saved throw".into()); }
+        if self.exec.pending_throw.get() == Some(target) { return Some("pending throw".into()); }
+        if self.exec.move_obstacle.get() == Some(target) { return Some("movement obstacle".into()); }
+
+        let hit = std::cell::Cell::new(false);
+        let mut see = |v| { if v == target { hit.set(true); } };
+        self.client_images.borrow().for_each_value(&mut see);
+        if hit.get() { return Some("queued client image snapshot".into()); }
+        let _ = self.lifecycle.try_hook_roots(&mut see);
+        if hit.get() { return Some("pending lifecycle hook result".into()); }
+        let _ = self.regex_store.try_for_each_value(&mut see);
+        if hit.get() { return Some("regex cursor".into()); }
+        let _ = super::byondapi::try_native_roots(&mut see);
+        if hit.get() { return Some("native Byondapi reference".into()); }
+        let _ = super::animate::try_owner_roots(&mut see);
+        super::animate::for_each_value(&mut see);
+        if hit.get() { return Some("animation target or step".into()); }
+        for task in self.pending.borrow().iter() {
+            if task.prompt.as_ref().is_some_and(|p| p.choices.contains(&target)) {
+                return Some("pending input prompt".into());
+            }
+            for c in &task.frames {
+                for_each_frame_native_value(&c.f, &mut see);
+                if hit.get() || matches!(c.action, ResumeAction::PushConst(v) if v == target) {
+                    return Some(format!("sleeping {} continuation", self.proc_paths.get(c.proc).map_or("?", String::as_str)));
+                }
+            }
+        }
+        if target.tag == 0x29 {
+            if self.vm_clients.borrow().contains(&target.data) { return Some("client table".into()); }
+            if self.world.ref_counts.borrow().soft_dels.contains(&target.data) { return Some("soft-deleted identity".into()); }
+            if self.has_gc_tag(target.data) { return Some("tag".into()); }
+        }
+        None
     }
 
     /// Where a root-held value lives. Diagnostic only.
