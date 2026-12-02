@@ -177,6 +177,7 @@ pub(crate) struct ZoneBand {
 
 pub(crate) struct PlanetSpecV2 {
     terrain: PlanetSpec,
+    pub ruins: super::ruins::Pool,
     /// Per-biome v2 keys, indexed by the corresponding BiomeSpec.key.
     pub population: BTreeMap<TypeId, BiomePopulation>,
     pub ore: OreSpec,
@@ -201,6 +202,7 @@ impl PlanetSpecV2 {
         super::r#gen::validate(&terrain)?;
         Ok(Self {
             terrain,
+            ruins: Default::default(),
             population: BTreeMap::new(),
             ore: OreSpec::default(),
             rivers: None,

@@ -1,9 +1,10 @@
 //! Pure DMM/TGM parsing for ruin templates. Models and their members keep file
 //! order. Grid blocks keep source coordinates and share models by index.
-#![allow(dead_code)] // WP-41 supplies the first runtime caller.
+#![allow(dead_code)] // The standalone parser also exposes model inspection for corpus tests.
 
 mod constant;
 mod parser;
+pub(crate) mod spawn;
 #[cfg(test)]
 mod tests;
 

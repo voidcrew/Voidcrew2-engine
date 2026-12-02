@@ -6,6 +6,7 @@ mod caves;
 mod commit;
 pub(crate) mod r#gen;
 mod noise;
+pub(crate) mod ruins;
 pub(crate) mod spec;
 
 use super::jobs::GenCx;

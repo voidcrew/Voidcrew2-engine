@@ -6,6 +6,7 @@ use std::cell::Cell;
 pub(super) const OPTIONS: &[&str] = &[
     "ore",
     "rivers",
+    "ruins",
     "tile_classes",
     "bands",
     "dock_strip_rows",
@@ -298,6 +299,7 @@ pub(super) fn parse(
     for (key, v) in options {
         match key.as_str() {
             "ore" => spec.ore = ore(cx, v)?,
+            "ruins" => spec.ruins = super::super::ruins::decode(cx, v)?,
             "rivers" if v.tag != 0 => spec.rivers = Some(rivers(cx, v)?),
             "rivers" => (),
             "tile_classes" => {
@@ -389,6 +391,7 @@ const PLAN_KINDS: [&str; 9] = [
 ];
 
 enum Plan<'a> {
+    Ruins(&'a [super::super::ruins::Placement], u32),
     Typed(&'a [(u32, TypeId)]),
     Committed(std::cell::Ref<'a, Vec<(u32, TypeId)>>),
     Cells(&'a [u32]),
@@ -397,6 +400,7 @@ enum Plan<'a> {
 impl Plan<'_> {
     fn len(&self) -> usize {
         match self {
+            Self::Ruins(entries, _) => entries.len(),
             Self::Typed(entries) => entries.len(),
             Self::Committed(entries) => entries.len(),
             Self::Cells(entries) => entries.len(),
@@ -405,6 +409,10 @@ impl Plan<'_> {
 
     fn entry(&self, index: usize) -> (u32, Option<TypeId>) {
         match self {
+            Self::Ruins(entries, w) => {
+                let p = entries[index];
+                (u32::from(p.rect.y) * w + u32::from(p.rect.x), Some(p.kind))
+            }
             Self::Typed(entries) => (entries[index].0, Some(entries[index].1)),
             Self::Committed(entries) => (entries[index].0, Some(entries[index].1)),
             Self::Cells(entries) => (entries[index], None),
@@ -416,6 +424,7 @@ pub(super) struct Output {
     level: emit::GeneratedLevel,
     pub(super) hash: u64,
     gen_micros: u64,
+    ruin_plan_micros: u64,
     turfs: BTreeMap<TypeId, usize>,
     ore: BTreeMap<TypeId, usize>,
     special_ore: BTreeSet<TypeId>,
@@ -425,6 +434,7 @@ pub(super) struct Output {
     // original worker plan separately for conversion, retries and the replay hash.
     committed_eager: RefCell<Option<Vec<(u32, TypeId)>>>,
     offsets: Cell<[usize; PLAN_KINDS.len()]>,
+    stamped: RefCell<BTreeSet<usize>>,
 }
 
 pub(super) fn generate(
@@ -479,6 +489,7 @@ pub(super) fn generate(
         level,
         hash: result.hash,
         gen_micros: result.gen_micros,
+        ruin_plan_micros: result.ruin_plan_micros,
         turfs,
         ore,
         special_ore,
@@ -486,7 +497,33 @@ pub(super) fn generate(
         caves,
         committed_eager: RefCell::default(),
         offsets: Cell::default(),
+        stamped: RefCell::default(),
     }))
+}
+
+/// Drop all table and state borrows before any game callback can enter the bridge again.
+pub(crate) fn placement(
+    cx: &BridgeCx,
+    args: &[Val],
+    claim: bool,
+) -> Result<super::super::ruins::Placement, String> {
+    let handle = job(cx, args[0])?;
+    let i = uint(args[1], "one-based ruin index", 1, 0xffffff)? as usize - 1;
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        let p = *out
+            .level
+            .plans
+            .ruins
+            .get(i)
+            .ok_or("ruin index outside plan")?;
+        if out.stamped.borrow().contains(&i) {
+            return Err("ruin already stamped".into());
+        }
+        if claim {
+            out.stamped.borrow_mut().insert(i);
+        }
+        Ok(p)
+    })?
 }
 
 impl Output {
@@ -524,8 +561,9 @@ impl Output {
             "megafauna" => Plan::Typed(&plans.megafauna),
             "anomalies" => Plan::Typed(&plans.anomalies),
             "bleed" => Plan::Cells(&plans.bleed),
-            // These planners are supplied by WP-41 and WP-44.
-            "ruins" | "links" => Plan::Cells(&[]),
+            "ruins" => Plan::Ruins(&plans.ruins, u32::from(self.level.data.width)),
+            // Multi-level link sites are supplied by WP-44.
+            "links" => Plan::Cells(&[]),
             _ => unreachable!("known plan kind"),
         }
     }
@@ -557,6 +595,7 @@ impl Output {
             ("gas_strings", api::make_list(cx, &gas)),
             ("hash", api::make_text(cx, &format!("{:016x}", self.hash))),
             ("gen_ms", api::make_num(self.gen_micros as f64 / 1000.)),
+            ("ruin_plan_ms", api::make_num(self.ruin_plan_micros as f64 / 1000.)),
         ];
         for (i, name) in PLAN_KINDS.iter().enumerate() {
             fields.push((name, Val::num(self.plan(i).len() as f32)));

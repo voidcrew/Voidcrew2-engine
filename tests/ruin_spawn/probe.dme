@@ -1,0 +1,3 @@
+#include "../probes_diff/planet_v2/planet_v2.dm"
+#include "probe.dm"
+#include "world.dmm"
