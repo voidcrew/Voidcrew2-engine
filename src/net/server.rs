@@ -1793,7 +1793,7 @@ fn note_unsent_vis(count: usize) {
 /// Every map cell holds its own turf object, so this is one lookup instead of
 /// a scan of the grid.
 fn vm_turf_wire_coords(vm: &Vm<'_>, turf: u32) -> Option<(u16, u16, u16)> {
-    let (x, y, z) = vm.world.grid.borrow().positions.get(&turf).copied()?;
+    let (x, y, z) = vm.world.grid.borrow().positions.coords(turf)?;
     if x < 1 || y < 1 || z < 1 {
         return None;
     }
@@ -1901,7 +1901,7 @@ fn put_stat_value(c: &mut Client, world: Option<&WireWorld>, w: &mut Writer, v: 
             w.u8(0x2a).f32le(*n);
         }
         StatValue::Turf { cell } => {
-            let appid = world.and_then(|w| w.turf_appids.get(*cell as usize).copied()).unwrap_or(0);
+            let appid = world.and_then(|w| w.turf_appid_at_cell(*cell as usize)).unwrap_or(0);
             if let Some(world) = world {
                 c.ensure_appid(world, appid);
             }
@@ -2139,12 +2139,15 @@ impl Server {
     pub(crate) fn scene_memory(&self) -> Option<serde_json::Value> {
         use crate::engine::memory::{map_bytes, vec_bytes};
         let w = self.world.as_ref()?;
-        let bytes = vec_bytes(&w.turf_ids) + vec_bytes(&w.turf_appids) + vec_bytes(&w.turf_area_index)
+        let level_bytes = |levels: &Vec<Vec<u32>>| {
+            vec_bytes(levels) + levels.iter().map(vec_bytes).sum::<usize>()
+        };
+        let bytes = level_bytes(&w.turf_ids) + level_bytes(&w.turf_appids) + level_bytes(&w.turf_area_index)
             + vec_bytes(&w.area_appids) + map_bytes(&w.area_index) + map_bytes(&w.visual_appids)
             + map_bytes(&w.layered_appids) + map_bytes(&w.layered_missed) + w.objects.memory_bytes()
             + w.appearances.values().map(|v| vec_bytes(v) + size_of::<(u32, Vec<u8>)>()).sum::<usize>()
             + w.appids.memory_bytes() + w.refs.memory_bytes();
-        Some(serde_json::json!({"cells": w.turf_ids.len(), "objects": w.objects.len(),
+        Some(serde_json::json!({"cells": w.total_cells(), "objects": w.objects.len(),
             "appearances": w.appearances.len(), "bytes": bytes,
             "manifest_count": self.config.resources.len(), "manifest_bytes": self.config.resources.iter().map(|r| r.data.len()).sum::<usize>()}))
     }
@@ -3754,20 +3757,38 @@ impl Server {
 
     fn apply_world_resize(&mut self, vm: &Vm<'_>) {
         let Some(world) = self.world.as_mut() else { return };
+        let old_xy = (world.width, world.height);
+        let old_depth = world.depth;
         if !world.resize_from_vm(vm) {
             return;
         }
-        for client in &mut self.clients {
-            if !client.sent_refresh {
-                continue;
+        self.notify_world_resize(old_xy, old_depth);
+    }
+
+    fn notify_world_resize(&mut self, old_xy: (u16, u16), old_depth: u16) {
+        let Some(world) = self.world.as_ref() else { return };
+        let xy_changed = (world.width, world.height) != old_xy;
+        let z_shrunk = world.depth < old_depth;
+        if xy_changed || z_shrunk {
+            for client in &mut self.clients {
+                if !client.sent_refresh {
+                    continue;
+                }
+                if xy_changed {
+                    // Keep the runtime-negotiated viewport: a full snapshot resize must
+                    // not put the DMB's compile-time view dimensions back on the wire.
+                    let viewport = client.viewport_in(world);
+                    client.send(0x003e, &world.bounds_body_with(true, viewport));
+                    // The map cache origin depends on world dimensions, so an already
+                    // connected client cannot reuse its last viewport refresh.
+                    client.view_sent = None;
+                } else if client.player_z >= world.depth
+                    || client.cache.is_some_and(|(_, _, z, _, _)| z >= world.depth)
+                {
+                    client.cache = None;
+                    client.view_sent = None;
+                }
             }
-            // Keep the runtime-negotiated viewport: a full snapshot resize must
-            // not put the DMB's compile-time view dimensions back on the wire.
-            let viewport = client.viewport_in(world);
-            client.send(0x003e, &world.bounds_body_with(true, viewport));
-            // The map cache origin depends on world dimensions, so an already
-            // connected client cannot reuse its last viewport refresh.
-            client.view_sent = None;
         }
         if crate::net::trace("map") {
             eprintln!("[map] world resized");
@@ -3792,7 +3813,7 @@ impl Server {
         let Some(world) = self.world.as_mut() else { return };
         let cell = vm_turf_cell(vm, world, object);
         let old_appid = world.visual_appid(object)
-            .or_else(|| cell.and_then(|cell| world.turf_appids.get(cell).copied()));
+            .or_else(|| cell.and_then(|cell| world.turf_appid_at_cell(cell)));
         if trace {
             eprintln!("[map] visual={object} kind={kind:#x} old={old_appid:?} cell={cell:?}");
         }
@@ -3849,7 +3870,7 @@ impl Server {
             }
             None => 0xffff,
         };
-        let previous_area = world.turf_area_index.get(cell).copied().unwrap_or(0xffff);
+        let previous_area = world.turf_area_index_at_cell(cell).unwrap_or(0xffff);
         let area_appid = world.area_appids.iter().find(|&&(index, _)| index == area).map(|&(_, appid)| appid);
         let Some(probe) = map_body(vm, &config.resources, world, object, 0, &mut fresh) else { return };
         let (appid, _, recycled) = world.intern_appearance(probe);
@@ -3860,10 +3881,8 @@ impl Server {
         }
         let Some(world) = self.world.as_mut() else { return };
         // A turf replaced in place (ChangeTurf) is a new object in the same cell.
-        if let Some(id) = world.turf_ids.get_mut(cell) {
-            *id = object;
-        }
-        let previous = world.turf_appids.get(cell).copied().unwrap_or(old_appid);
+        world.set_turf_id(cell, object);
+        let previous = world.turf_appid_at_cell(cell).unwrap_or(old_appid);
         if appid == previous {
             // Interning acquired a second use of the id this cell already has.
             world.release_appearance(appid);
@@ -3872,9 +3891,7 @@ impl Server {
             world.set_turf_appid(cell, appid);
         }
         world.set_visual_appid(object, appid);
-        if let Some(index) = world.turf_area_index.get_mut(cell) {
-            *index = area;
-        }
+        world.set_turf_area_index(cell, area);
         if appid == previous && area == previous_area {
             return;
         }
@@ -7186,9 +7203,9 @@ mod tests {
         let mut world = crate::net::wire::capture_world_for_tests();
         world.width = 60;
         world.height = 60;
-        world.turf_ids = vec![1; 3600];
-        world.turf_appids = vec![2; 3600];
-        world.turf_area_index = vec![0; 3600];
+        world.turf_ids = vec![vec![1; 3600]];
+        world.turf_appids = vec![vec![2; 3600]];
+        world.turf_area_index = vec![vec![0; 3600]];
         world.refs.assign(Table::Obj, 1, 0, 1);
         world.refs.reserve(Table::Mob, 0, 2);
         server.set_world(world);
@@ -7257,9 +7274,9 @@ mod tests {
         let mut world = crate::net::wire::capture_world_for_tests();
         world.width = 60;
         world.height = 60;
-        world.turf_ids = vec![1; 3600];
-        world.turf_appids = vec![2; 3600];
-        world.turf_area_index = vec![0; 3600];
+        world.turf_ids = vec![vec![1; 3600]];
+        world.turf_appids = vec![vec![2; 3600]];
+        world.turf_area_index = vec![vec![0; 3600]];
         world.refs.assign(Table::Obj, 1, 0, 1);
         world.refs.reserve(Table::Mob, 0, 2);
         server.set_world(world);
@@ -8337,5 +8354,54 @@ mod tests {
         let named = recv_frame(&mut stream, &mut reader);
         assert_eq!(named.typ, S2C_BROWSE_RSC);
         assert_eq!(le32(&decrypt_body(&named.payload, key).unwrap()[..4]), Some(later_ordinal));
+    }
+
+    #[test]
+    fn z_only_growth_leaves_clients_on_lower_levels_undisturbed() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.width = 60;
+        world.height = 60;
+        world.depth = 1;
+        world.turf_ids = vec![vec![1; 3600]];
+        world.turf_appids = vec![vec![2; 3600]];
+        world.turf_area_index = vec![vec![0; 3600]];
+        world.refs.assign(Table::Obj, 1, 0, 1);
+        world.refs.reserve(Table::Mob, 0, 2);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((20, 20, 0)), dir: 2, view: (0, 0), eye_perspective: false, mob_mapped: true };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        a.read_until(S2C_STAT_PANEL);
+        assert!(server.clients[0].view_sent.is_some());
+        let saved_view = server.clients[0].view_sent.clone();
+
+        // Growing maxz only: no 0x003e sent, client keeps its view_sent and cache.
+        let level0_ptr = server.world.as_ref().unwrap().turf_appids[0].as_ptr();
+        assert!(server.world.as_mut().unwrap().resize_grid(60, 60, 2));
+        server.notify_world_resize((60, 60), 1);
+        assert_eq!(server.world.as_ref().unwrap().turf_appids[0].as_ptr(), level0_ptr);
+        assert!(server.clients[0].view_sent.is_some());
+        assert!(server.clients[0].out.is_empty());
+
+        // Shrinking maxz below a client's z invalidates only that client.
+        server.clients[0].player_z = 1;
+        server.clients[0].cache = Some((0, 0, 1, 27, 27));
+        assert!(server.world.as_mut().unwrap().resize_grid(60, 60, 1));
+        server.notify_world_resize((60, 60), 2);
+        assert!(server.clients[0].view_sent.is_none());
+        assert!(server.clients[0].cache.is_none());
+
+        // Changing width sends 0x003e and clears view_sent.
+        server.clients[0].player_z = 0;
+        server.clients[0].view_sent = saved_view;
+        assert!(server.world.as_mut().unwrap().resize_grid(70, 60, 1));
+        server.notify_world_resize((60, 60), 1);
+        assert!(server.clients[0].view_sent.is_none());
+        assert!(!server.clients[0].out.is_empty());
     }
 }

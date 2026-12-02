@@ -459,7 +459,11 @@ impl<'a> Vm<'a> {
         }
         let unplaced = |vm: &Self| vm.field_by_name(mob, "loc").is_none_or(|v| v.tag == 0x00);
         if unplaced(self) {
-            let turfs: Vec<u32> = self.world.grid.borrow().turfs.clone();
+            let turfs: Vec<u32> = if let Some(tiles) = &self.world.tiles {
+                tiles.ids().filter(|&id| tiles.class_of(id).is_some()).collect()
+            } else {
+                self.world.grid.borrow().turfs.clone()
+            };
             for turf in turfs {
                 if turf == u32::MAX || self.atom_flag(f, turf, self.density_id) {
                     continue;

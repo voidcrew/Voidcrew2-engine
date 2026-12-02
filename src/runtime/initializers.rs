@@ -60,6 +60,10 @@ impl Vm<'_> {
         Ok(program)
     }
 
+    pub(crate) fn has_initializer(&self, class: u32) -> Result<bool, String> {
+        Ok(self.initializer(class, 0)?.is_some())
+    }
+
     pub(crate) fn run_initializers(
         &self,
         class: u32,

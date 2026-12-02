@@ -1,11 +1,76 @@
 use super::state::*;
-use crate::engine::tiles::{self, Proto, tile_id};
+use crate::engine::tiles::{Proto, tile_id};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
 type Coords = (i32, i32, i32);
 
+/// Whether a proc's bytecode unconditionally returns without observable side
+/// effects (an empty body or a bare `return` / `return <scalar literal>`).
+pub(crate) fn is_bare_return_code(words: &[u32]) -> bool {
+    let mut pc = 0;
+    while pc < words.len() {
+        let op = words[pc];
+        pc += 1;
+        match op {
+            // End (`return .`) or Ret (`return <top>`): immediate return.
+            0x00 | 0x12 => return true,
+            // Debug file/line annotations and explicit nop have no side effects.
+            0x84 | 0x85 => {
+                if pc >= words.len() {
+                    return false;
+                }
+                pc += 1;
+            }
+            0x9c => {}
+            // Bare `return` compiles to `GetVar(Var::Dot); Ret` (or `PushVal(null); Ret`).
+            // Allow only pure stack pushes of dot/null or scalar literals.
+            0x33 => {
+                let var = decode_var(words, &mut pc);
+                if pc > words.len() || !matches!(var, Var::Dot | Var::Null) {
+                    return false;
+                }
+            }
+            0x50 => {
+                if pc >= words.len() {
+                    return false;
+                }
+                pc += 1;
+            }
+            0x60 => {
+                if pc + 2 > words.len() {
+                    return false;
+                }
+                let v = decode_value_val(words, &mut pc);
+                if pc > words.len() || !matches!(v.tag, 0x00 | 0x2A | 0x06) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 impl Vm<'_> {
+    /// True when instantiating `class` runs no initializer program and its `New`
+    /// proc is absent or a bare return with no observable side effects.
+    pub(crate) fn can_skip_turf_init(&self, class: u32) -> Result<bool, String> {
+        if self.has_initializer(class)? {
+            return Ok(false);
+        }
+        let Some(proc) = self.find_new_proc(class) else {
+            return Ok(true);
+        };
+        let Some(info) = self.procs.get(proc) else {
+            return Ok(false);
+        };
+        let Some(code) = self.lists.get(info.code) else {
+            return Ok(false);
+        };
+        Ok(is_bare_return_code(code))
+    }
+
     pub(crate) fn turf_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         let grid = self.world.grid.borrow();
         let (w, h, d) = grid.dimensions;
@@ -54,13 +119,18 @@ impl Vm<'_> {
             && (old_z < 1 || width < 1 || height < 1)
         {
             self.world.grid.borrow_mut().dimensions.2 = n as i32;
+            if let Some(tiles) = &self.world.tiles {
+                tiles.truncate_z(0);
+            }
             return Ok(());
         }
         if !n.is_finite() || n < 1.0 || n.fract() != 0.0 || n >= i32::MAX as f32 {
             return Err("invalid world.maxz".into());
         }
         let new_z = n as i32;
-        if self.world.tiles.is_some() && new_z > 2048 { return Err("world.maxz exceeds tile handle range".into()); }
+        if self.world.tiles.is_some() && new_z > 2048 {
+            return Err("world.maxz exceeds tile handle range".into());
+        }
         let old_z = old_z.max(0);
         if new_z == old_z {
             return Ok(());
@@ -68,6 +138,28 @@ impl Vm<'_> {
         let plane = (width as usize).checked_mul(height as usize).ok_or("map size overflow")?;
         let size = plane.checked_mul(new_z as usize).ok_or("map size overflow")?;
         if new_z < old_z {
+            if let Some(tiles) = &self.world.tiles {
+                {
+                    let mut grid = self.world.grid.borrow_mut();
+                    grid.dimensions.2 = new_z;
+                    if grid.turfs.len() > size {
+                        grid.turfs.truncate(size);
+                    }
+                }
+                for z in new_z + 1..=old_z {
+                    for y in 1..=height {
+                        for x in 1..=width {
+                            let id = tile_id(x as u16, y as u16, z as u16);
+                            if tiles.class_of(id).is_some() {
+                                self.delete_movable(f, id);
+                            }
+                        }
+                    }
+                }
+                tiles.truncate_z(new_z as u16);
+                f.world.note_mutation(MapMutation::WorldResized);
+                return Ok(());
+            }
             let removed = {
                 let mut grid = self.world.grid.borrow_mut();
                 grid.dimensions.2 = new_z;
@@ -81,7 +173,6 @@ impl Vm<'_> {
             for id in removed.into_iter().filter(|&id| id != u32::MAX) {
                 self.delete_movable(f, id);
             }
-            if let Some(tiles) = &self.world.tiles { tiles.truncate_z(new_z as u16); }
             f.world.note_mutation(MapMutation::WorldResized);
             return Ok(());
         }
@@ -93,43 +184,11 @@ impl Vm<'_> {
         {
             return Err("world defaults do not identify a turf and area class".into());
         }
+        let skip_turf_init = self.can_skip_turf_init(turf_class)?;
         let heap = f.heap();
         let create = |class, tag| heap.alloc(class, &[(self.type_field, Val { tag, data: class })]);
         let existing_area = (0..heap.arena_len()).find(|&id| heap.class_of(id) == Some(area_class));
         let area = existing_area.unwrap_or_else(|| create(area_class, 0x0b));
-        let new_turfs = {
-            let mut grid = self.world.grid.borrow_mut();
-            let additional = size.saturating_sub(grid.turfs.len());
-            grid.turfs.try_reserve(additional).map_err(|err| format!("allocating map: {err}"))?;
-            grid.turfs.resize(plane * old_z as usize, u32::MAX);
-            grid.dimensions.2 = new_z;
-            if let Some(tiles) = &self.world.tiles {
-                tiles.grow_z(new_z as u16, Proto { class: turf_class, area });
-            }
-            let mut created = Vec::new();
-            for z in old_z + 1..=new_z {
-                for y in 1..=height {
-                    for x in 1..=width {
-                        let id = if self.world.tiles.is_some() {
-                            tile_id(x as u16,y as u16,z as u16)
-                        } else {
-                            let id = create(turf_class, 0x0a);
-                            grid.positions.insert(id, (x, y, z));
-                            id
-                        };
-                        grid.turfs.push(id);
-                        created.push(id);
-                    }
-                }
-            }
-            grid.positions.entry(area).or_insert((1, 1, old_z + 1));
-            created
-        };
-        if self.world.tiles.is_none() {
-            for &id in &new_turfs { set_loc(f, id, Val::object(area)); }
-        }
-        self.boot_progress("z_allocated", true, None);
-        f.world.note_mutation(MapMutation::WorldResized);
         let initialize = |class, id| -> Result<(), String> {
             let obj = Val::object(id);
             self.run_initializers(class, obj, depth, Some(f))?;
@@ -139,11 +198,63 @@ impl Vm<'_> {
             }
             Ok(())
         };
+
+        if let Some(tiles) = &self.world.tiles {
+            {
+                let mut grid = self.world.grid.borrow_mut();
+                grid.dimensions.2 = new_z;
+                tiles.grow_z(new_z as u16, Proto { class: turf_class, area });
+                grid.positions.entry(area).or_insert((1, 1, old_z + 1));
+            }
+            self.boot_progress("z_allocated", true, None);
+            f.world.note_mutation(MapMutation::WorldResized);
+            if existing_area.is_none() {
+                initialize(area_class, area)?;
+            }
+            if !skip_turf_init {
+                for z in old_z + 1..=new_z {
+                    for y in 1..=height {
+                        for x in 1..=width {
+                            initialize(turf_class, tile_id(x as u16, y as u16, z as u16))?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let new_turfs = {
+            let mut grid = self.world.grid.borrow_mut();
+            let additional = size.saturating_sub(grid.turfs.len());
+            grid.turfs.try_reserve(additional).map_err(|err| format!("allocating map: {err}"))?;
+            grid.turfs.resize(plane * old_z as usize, u32::MAX);
+            grid.dimensions.2 = new_z;
+            let mut created = Vec::with_capacity(plane * (new_z - old_z) as usize);
+            for z in old_z + 1..=new_z {
+                for y in 1..=height {
+                    for x in 1..=width {
+                        let id = create(turf_class, 0x0a);
+                        grid.positions.insert(id, (x, y, z));
+                        grid.turfs.push(id);
+                        created.push(id);
+                    }
+                }
+            }
+            grid.positions.entry(area).or_insert((1, 1, old_z + 1));
+            created
+        };
+        for &id in &new_turfs {
+            set_loc(f, id, Val::object(area));
+        }
+        self.boot_progress("z_allocated", true, None);
+        f.world.note_mutation(MapMutation::WorldResized);
         if existing_area.is_none() {
             initialize(area_class, area)?;
         }
-        for id in new_turfs {
-            initialize(turf_class, id)?;
+        if !skip_turf_init {
+            for id in new_turfs {
+                initialize(turf_class, id)?;
+            }
         }
         Ok(())
     }
@@ -163,7 +274,9 @@ impl Vm<'_> {
             return Err(format!("invalid world dimension field {id}"));
         }
         let requested = n as i32;
-        if self.world.tiles.is_some() && requested > 1024 { return Err("world width or height exceeds tile handle range".into()); }
+        if self.world.tiles.is_some() && requested > 1024 {
+            return Err("world width or height exceeds tile handle range".into());
+        }
         let (old_w, old_h, old_d) = self.world.grid.borrow().dimensions;
         let is_x = id == f.world.maxx_id;
         let (new_w, new_h) = if is_x {
@@ -177,7 +290,7 @@ impl Vm<'_> {
         }
         let new_size = (new_w as usize)
             .checked_mul(new_h as usize)
-            .and_then(|plane| plane.checked_mul(old_d as usize))
+            .and_then(|plane| plane.checked_mul(old_d.max(0) as usize))
             .ok_or("map size overflow")?;
 
         let turf_class = self.world.default_turf;
@@ -187,18 +300,84 @@ impl Vm<'_> {
         {
             return Err("world defaults do not identify a turf and area class".into());
         }
+        let skip_turf_init = self.can_skip_turf_init(turf_class)?;
         let heap = f.heap();
         let create = |class, tag| heap.alloc(class, &[(self.type_field, Val { tag, data: class })]);
         let existing_area = (0..heap.arena_len()).find(|&id| heap.class_of(id) == Some(area_class));
         let area = existing_area.unwrap_or_else(|| create(area_class, 0x0b));
+        let initialize = |class, id| -> Result<(), String> {
+            let obj = Val::object(id);
+            self.run_initializers(class, obj, depth, Some(f))?;
+            if let Some(proc) = self.find_new_proc(class) {
+                self.call_frame(proc, Vec::new(), depth + 1, obj, f)?;
+                self.exec.suspended.set(false);
+            }
+            Ok(())
+        };
+
+        if let Some(tiles) = &self.world.tiles {
+            let mut removed = Vec::new();
+            let mut added = Vec::new();
+            if new_w < old_w || new_h < old_h {
+                for z in 1..=old_d {
+                    for y in 1..=old_h {
+                        for x in 1..=old_w {
+                            if x > new_w || y > new_h {
+                                let tile = tile_id(x as u16, y as u16, z as u16);
+                                if tiles.class_of(tile).is_some() {
+                                    removed.push(tile);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if new_w > old_w || new_h > old_h {
+                tiles.resize_xy(new_w as u16, new_h as u16);
+                for z in 1..=old_d {
+                    for y in 1..=new_h {
+                        for x in 1..=new_w {
+                            if x <= old_w && y <= old_h {
+                                continue;
+                            }
+                            let tile = tile_id(x as u16, y as u16, z as u16);
+                            tiles.install(tile, Proto { class: turf_class, area });
+                            if !skip_turf_init {
+                                added.push(tile);
+                            }
+                        }
+                    }
+                }
+            }
+            {
+                let mut grid = self.world.grid.borrow_mut();
+                grid.dimensions = (new_w, new_h, old_d);
+                grid.turfs.clear();
+                if existing_area.is_none() {
+                    grid.positions.entry(area).or_insert((1, 1, 1));
+                }
+            }
+            for turf in removed {
+                self.delete_movable(f, turf);
+            }
+            if new_w < old_w || new_h < old_h {
+                tiles.resize_xy(new_w as u16, new_h as u16);
+            }
+            self.world.set(id, value);
+            f.world.note_mutation(MapMutation::WorldResized);
+            if existing_area.is_none() {
+                initialize(area_class, area)?;
+            }
+            for turf in added {
+                initialize(turf_class, turf)?;
+            }
+            return Ok(());
+        }
 
         let old_turfs = self.world.grid.borrow().turfs.clone();
         let mut new_turfs = vec![u32::MAX; new_size];
         let mut removed = Vec::new();
         let mut added = Vec::new();
-        if let Some(tiles) = &self.world.tiles && (new_w > old_w || new_h > old_h) {
-            tiles.resize_xy(new_w as u16,new_h as u16);
-        }
         for z in 0..old_d as usize {
             for y in 0..old_h as usize {
                 for x in 0..old_w as usize {
@@ -217,11 +396,7 @@ impl Vm<'_> {
                     if x < old_w as usize && y < old_h as usize {
                         continue;
                     }
-                    let turf = if let Some(tiles) = &self.world.tiles {
-                        let id = tile_id(x as u16+1,y as u16+1,z as u16+1);
-                        tiles.install(id, Proto { class: turf_class, area });
-                        id
-                    } else { create(turf_class, 0x0a) };
+                    let turf = create(turf_class, 0x0a);
                     new_turfs[(z * new_h as usize + y) * new_w as usize + x] = turf;
                     added.push((turf, x as i32 + 1, y as i32 + 1, z as i32 + 1));
                 }
@@ -235,39 +410,29 @@ impl Vm<'_> {
                 grid.positions.remove(turf);
             }
             for (turf, x, y, z) in &added {
-                if !tiles::is_tile(*turf) { grid.positions.insert(*turf, (*x, *y, *z)); }
+                grid.positions.insert(*turf, (*x, *y, *z));
             }
             if existing_area.is_none() {
                 grid.positions.entry(area).or_insert((1, 1, 1));
             }
         }
         for (turf, _, _, _) in &added {
-            if !tiles::is_tile(*turf) { set_loc(f, *turf, Val::object(area)); }
+            set_loc(f, *turf, Val::object(area));
         }
         // dd.exe deletes the turfs past the new edge together with everything on
         // them, as shrinking `maxz` does (probe: worldshrink).
         for turf in removed {
             self.delete_movable(f, turf);
         }
-        if let Some(tiles) = &self.world.tiles && (new_w < old_w || new_h < old_h) {
-            tiles.resize_xy(new_w as u16,new_h as u16);
-        }
         self.world.set(id, value);
         f.world.note_mutation(MapMutation::WorldResized);
-        let initialize = |class, id| -> Result<(), String> {
-            let obj = Val::object(id);
-            self.run_initializers(class, obj, depth, Some(f))?;
-            if let Some(proc) = self.find_new_proc(class) {
-                self.call_frame(proc, Vec::new(), depth + 1, obj, f)?;
-                self.exec.suspended.set(false);
-            }
-            Ok(())
-        };
         if existing_area.is_none() {
             initialize(area_class, area)?;
         }
-        for (turf, _, _, _) in added {
-            initialize(turf_class, turf)?;
+        if !skip_turf_init {
+            for (turf, _, _, _) in added {
+                initialize(turf_class, turf)?;
+            }
         }
         Ok(())
     }
@@ -624,5 +789,33 @@ impl Vm<'_> {
             return delta_dir(tx - x, ty - y);
         }
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_bare_return_code;
+    use crate::bytecode::{AM_ARG, AM_DOT, AM_NULL};
+
+    #[test]
+    fn bare_return_code_accepts_empty_and_bare_returns_only() {
+        assert!(is_bare_return_code(&[]));
+        assert!(is_bare_return_code(&[0x00]));
+        assert!(is_bare_return_code(&[0x12]));
+        // Voidcrew /turf/open/space/basic/New: DbgFile, DbgLine, DbgLine, End, End.
+        assert!(is_bare_return_code(&[0x84, 169255, 0x85, 90, 0x85, 92, 0x00, 0x00]));
+        // Explicit `return` (`GetVar(Dot); Ret`), `return null`, `return 0`, `Nop; Ret`.
+        assert!(is_bare_return_code(&[0x84, 1, 0x85, 5, 0x33, AM_DOT, 0x12, 0x00]));
+        assert!(is_bare_return_code(&[0x33, AM_NULL, 0x12]));
+        assert!(is_bare_return_code(&[0x60, 0x00, 0x0000, 0x12]));
+        assert!(is_bare_return_code(&[0x50, 0, 0x12]));
+        assert!(is_bare_return_code(&[0x9c, 0x12]));
+        // Side effects, parent calls, default-arg checks, and truncated streams are rejected.
+        assert!(!is_bare_return_code(&[0x2c, 0x00]));
+        assert!(!is_bare_return_code(&[0x33, AM_ARG, 0, 0x12]));
+        assert!(!is_bare_return_code(&[0x34, 5, 0x00]));
+        assert!(!is_bare_return_code(&[0x66, 5, 0x00]));
+        assert!(!is_bare_return_code(&[0x84]));
+        assert!(!is_bare_return_code(&[0x60, 0x00]));
     }
 }
