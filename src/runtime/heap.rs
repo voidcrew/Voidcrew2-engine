@@ -916,6 +916,7 @@ mod storage_tests {
         tiles.resize_xy(2, 1);
         tiles.grow_z(1, Proto { class: 0, area: 15 });
         let heap = Heap {
+            bindings: &tiles.bindings,
             tiles: Some(&tiles),
             objects: &RefCell::default(),
             defaults: &[vec![(5, Val::num(20.0))], vec![(5, Val::num(30.0))]],
