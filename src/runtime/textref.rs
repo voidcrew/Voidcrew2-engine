@@ -111,7 +111,7 @@ impl Vm<'_> {
                 .is_some_and(|path| class_type_tag(path) == type_id),
             0x26 => (id as usize) < self.procs.len(),
             0x2a => true,
-            0x0f | 0x55 => self.lists().is_live(id) && self.lists().is_alist(id) == (type_id == 0x55),
+            0x0f | 0x55 => self.lists().is_live(id) && !self.vars_proxies.borrow().contains_key(&id) && self.lists().is_alist(id) == (type_id == 0x55),
             0x0c => {
                 // Resource values: `locate("[0xcXXXXXX]")` is how
                 // /datum/asset/json/icon_ref_map discovers every compiled DMI.

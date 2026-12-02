@@ -24,7 +24,7 @@ pub(crate) struct WorldLifecycle {
     serve_loop: Cell<bool>,
     next_hook: Cell<u32>,
     /// Engine calls that slept and have since returned: (hook id, result).
-    hook_results: RefCell<Vec<(u32, Val)>>,
+    hook_results: RefCell<std::collections::VecDeque<(u32, Val)>>,
 }
 
 impl WorldLifecycle {
@@ -141,12 +141,16 @@ impl Vm<'_> {
     }
 
     pub(crate) fn deliver_hook(&self, id: u32, value: Val) {
-        self.lifecycle.hook_results.borrow_mut().push((id, value));
+        self.lifecycle.hook_results.borrow_mut().push_back((id, value));
     }
 
     /// Hooked calls that returned since the previous call.
-    pub(crate) fn take_hook_results(&self) -> Vec<(u32, Val)> {
-        std::mem::take(&mut *self.lifecycle.hook_results.borrow_mut())
+    pub(crate) fn hook_result_count(&self) -> usize {
+        self.lifecycle.hook_results.borrow().len()
+    }
+
+    pub(crate) fn pop_hook_result(&self) -> Option<(u32, Val)> {
+        self.lifecycle.hook_results.borrow_mut().pop_front()
     }
 
     /// The built-in `/world` procs reached through `..()` or a call with no

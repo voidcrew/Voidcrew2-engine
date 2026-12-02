@@ -295,6 +295,7 @@ pub(crate) struct AppearanceStore {
     index: HashMap<Vec<(u32, u8, u32)>, u32>,
     /// `overlays` / `underlays` list id -> (owner object, is underlays).
     special: HashMap<u32, (u32, bool)>,
+    view_owners: std::collections::HashSet<u32>,
     ids: Option<Rc<VarIds>>,
     /// Objects being turned into an appearance right now, to break cycles of
     /// mutable appearances that hold each other.
@@ -303,6 +304,8 @@ pub(crate) struct AppearanceStore {
 }
 
 impl AppearanceStore {
+    pub(crate) fn has_view_owner(&self, id: u32) -> bool { self.view_owners.contains(&id) }
+
     pub(crate) fn memory_stats(&self) -> serde_json::Value {
         use crate::engine::memory::{field_bytes, map_bytes, vec_bytes};
         let bytes = vec_bytes(&self.entries) + self.entries.iter().map(field_bytes).sum::<usize>()
@@ -738,7 +741,11 @@ impl<'a> Vm<'a> {
     /// A fresh `overlays` / `underlays` list for `owner` holding `items` converted.
     fn new_overlay_list(&self, f: &Frame, owner: u32, under: bool, items: Vec<Val>) -> u32 {
         let id = self.lists().create_pinned(Vec::new(), false);
-        self.appearances.borrow_mut().special.insert(id, (owner, under));
+        {
+            let mut store = self.appearances.borrow_mut();
+            store.special.insert(id, (owner, under));
+            store.view_owners.insert(owner);
+        }
         if !items.is_empty() {
             self.edit_overlay_items(f, id, (owner, under), OverlayOp::Add, items);
         }

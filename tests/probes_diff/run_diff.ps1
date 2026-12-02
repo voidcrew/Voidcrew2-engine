@@ -156,6 +156,11 @@ $seqSpecs = @{
         # Start, re-sleep the inner proc, finish it, then read the outer local.
         't1' = @('resleep_start', 'resleep_tick', 'resleep_tick', 'resleep_tick', 't1')
     }
+    'gcowners' = @{
+        't1' = @('prepare_chain', 'tick_gc', 'tick_gc', 't1')
+        't2' = @('make_transients') + (@('tick_gc') * 10) + @('t2')
+        't3' = @('prepare_holders', 'tick_gc', 'tick_gc', 't3')
+    }
     'largegc' = @{
         't1' = @('largegc_setup', 'largegc_tick', 'largegc_tick', 'largegc_tick', 't1')
         't2' = @('largegc_setup', 'largegc_tick', 'largegc_tick', 'largegc_tick', 'largegc_release', 'largegc_tick', 'largegc_tick', 't2')

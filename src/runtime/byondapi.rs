@@ -1163,7 +1163,7 @@ unsafe extern "C" fn byond_write_list(loc: *const CByondValue, items: *const CBy
         let id = vm.list_id(loc)?;
         let f = vm.standalone(cx);
         // A vars list (and world.contents) can't be cut, so it can't be rewritten (t43).
-        if id == WORLD_CONTENTS.data || f.vars_proxies.borrow().contains_key(&id) {
+        if !vm.ordinary_list(id) {
             return Err(ApiError::Runtime("special list may not be cut".into()));
         }
         let items: Vec<Val> = items.into_iter().map(|v| vm.live(v)).collect();

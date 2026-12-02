@@ -118,6 +118,7 @@ impl Heap<'_> {
         let slot = arena
             .get_mut(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)?;
+        RefCounts::guard_dirty(self.counts, true, id);
         let old = slot.fields.0.insert(field, v);
         if !self.turf_loc(slot.class_id, field) {
             counted::track_replace(self.counts, old, Some(v));
@@ -134,6 +135,7 @@ impl Heap<'_> {
             self.turf_loc(slot.class_id, field),
             "only turf loc is untracked"
         );
+        RefCounts::guard_dirty(self.counts, true, id);
         slot.fields.0.insert(field, v)
     }
 
@@ -227,6 +229,7 @@ impl Heap<'_> {
     }
 
     pub(crate) fn replace(&self, id: u32, class: u32, fields: &[(u32, Val)]) {
+        RefCounts::guard_dirty(self.counts, true, id);
         if let Some(slot) = self.objects.borrow_mut().get_mut(id as usize) {
             self.clear_slot(slot);
             *slot = self.new_slot(id, class, fields);
@@ -234,6 +237,7 @@ impl Heap<'_> {
     }
 
     pub(crate) fn tombstone(&self, id: u32) {
+        RefCounts::guard_dirty(self.counts, true, id);
         if let Some(slot) = self
             .objects
             .borrow_mut()
@@ -562,6 +566,7 @@ impl ObjectFields {
     pub(crate) fn insert(&mut self, field: u32, value: Val) -> Option<Val> {
         let old = self.0.insert(field, value);
         if self.0.owner() != u32::MAX {
+            refcount::guard_dirty_object(self.0.owner());
             refcount::track_replace(old, Some(value));
         }
         old

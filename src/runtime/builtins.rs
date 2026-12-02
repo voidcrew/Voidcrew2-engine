@@ -28,6 +28,7 @@ impl Lists<'_> {
 
     /// Insert positional items while retaining every existing key and its value.
     fn insert_items(&self, counts: &RefCell<RefCounts>, id: u32, mut at: usize, items: &[Val]) -> usize {
+        RefCounts::guard_dirty(counts, false, id);
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
             at = at.min(list.len());
             list.splice(at..at, items.iter().copied());

@@ -463,7 +463,7 @@ fn wire_atom_val(
     }
     let Some(table) = net::ids::Table::for_input_kind(kind) else { return Val::null() };
     match refs.get(&(table, ref_id)) {
-        Some(&object_id) if object_id < vm.heap().arena_len() => Val::object(object_id),
+        Some(&object_id) if vm.heap().exists(object_id) => Val::object(object_id),
         _ => Val::null(),
     }
 }

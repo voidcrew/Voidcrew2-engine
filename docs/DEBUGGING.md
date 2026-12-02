@@ -78,6 +78,9 @@ Set to any value to enable unless noted.
 | `RUSTYOND_MEM_REQUEST` | Path to a JSON request file. Create or atomically replace it with a distinct JSON value (for example `{"seq":1,"tag":"post-build"}`). Each new value emits one `[mem-detail]` JSON line on stderr at a serve or headless tick boundary. The line echoes the request. Leave the file in place and wait for that line before issuing another request. |
 | `RUSTYOND_MEM_LOG` | Initial and 15-second `[mem]` / `[mem-detail]` samples: live/dead IDs, reserved tables, list payloads, strings, unique pixels, caches, refcount queues and RSS/private bytes. Header estimates exclude some container/allocator overhead. |
 | `RUSTYOND_ICON_CACHE_MIB` | Estimated decoded-icon LRU retention budget in MiB (default 64; 0 disables strong retention). Live values and stable resource bytes are separate owners. |
+| `RUSTYOND_LARGE_GC` | Large-world collection mode. `off` (default) uses the legacy policy. `on` runs the tick collector. `guard` checks automatic releases against independent reachability and terminates on a reachable candidate or count underflow. |
+| `RUSTYOND_TEST_GC_THRESHOLD` | Test-only combined object/list ID threshold for `on` and `guard` (normally 200,000). Use 0 to exercise small probe worlds through the tick collector. |
+| `RUSTYOND_TEST_GC_BATCH` | Test-only candidate limit per tick (normally 131,072). Set 128 in the gcowners partial-drain probe. |
 | `RUSTYOND_REFCOUNT_COLLAPSE` | `1` enables zero-count reclamation on large worlds; unset or `0` keeps the maintained counters but skips deletion. |
 | `RUSTYOND_REFCOUNT_COLLAPSE_LOG_LIMIT` | Maximum `[refcount-collapse]` reclamation lines (default 50). |
 | `RUSTYOND_REFCOUNT_GUARD`, `RUSTYOND_REFCOUNT_GUARD_LOG`, `RUSTYOND_REFCOUNT_GUARD_STATS` | Reachability safety net for collapse: skip reachable candidates, and log or time the walk. |

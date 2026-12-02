@@ -498,6 +498,7 @@ impl<'a> Vm<'a> {
         src: Val,
         f: &Frame,
     ) -> Result<Val, String> {
+        self.check_gc_read(f, src);
         let _caller = super::refcount::ActiveFrame::enter(f);
         self.call_as(idx, args, depth, src, f.usr)
     }

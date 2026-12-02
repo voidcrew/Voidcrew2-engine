@@ -1872,7 +1872,12 @@ impl<'a> Vm<'a> {
                             Some(list) => self.positional_items(list, Some(f)),
                             None => argv,
                         };
-                        if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
+                        if name == "Del" && self.world.ref_counts.borrow_mut().native_del(f.src) {
+                            // The resolved native parent is an explicit delete, including when
+                            // its DM override published an alias. Do it at the call site.
+                            self.finish_delete(f, f.src);
+                            f.flag = false;
+                        } else if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
                             out = v?;
                             f.flag = false;
                         } else if let Some(result) = self.world_builtin(name, f.src, f) {
@@ -3189,6 +3194,7 @@ impl<'a> Vm<'a> {
                 0x7b => {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
+                    self.check_gc_read(f, lst);
                     if lst.tag == 0x28 && f.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
                         stack.push(self.global_var_read(f, idx)?);
                         continue;
@@ -4752,7 +4758,7 @@ impl<'a> Vm<'a> {
                     } else if v == WORLD {
                         // `del world` is ShutdownWorld: deferred, the proc carries on.
                         self.request_shutdown();
-                    } else if v.tag == 0x28 && v.data != u32::MAX {
+                    } else if v.tag == 0x28 && self.ordinary_list(v.data) {
                         // A killed list drops its item/assoc buffers immediately.
                         // The id is not recycled, so stale values and weakrefs
                         // keep their meaning.
@@ -6604,6 +6610,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        if matches!(var, Var::Field(_) | Var::CacheIndex) { self.check_gc_read(f, f.cache.get()); }
         let value = self.read_var_inner(f, var)?;
         if let Some(p) = &self.world.region_profile { p.var(f, var, value, false); }
         Ok(value)
@@ -6635,6 +6642,7 @@ impl<'a> Vm<'a> {
                 && self.is_plain_field(class, id)
             {
                 let out = heap.get(receiver.data, id).unwrap_or(Val::null());
+                self.check_gc_read(f, out);
                 return Ok(if out.tag == 0x28 && f.lists().is_dead(out.data) { Val::null() } else { out });
             }
         }
@@ -6845,6 +6853,7 @@ impl<'a> Vm<'a> {
             out = Val::object(self.shared_transform.get());
         }
         // A list that died with its owner reads as null (dd.exe, probe vislists).
+        self.check_gc_read(f, out);
         if out.tag == 0x28 && f.lists().is_dead(out.data) {
             return Ok(Val::null());
         }
