@@ -204,6 +204,54 @@ pub struct WireWorld {
     pub layered_missed: HashMap<u32, u32>,
 }
 
+/// Pending rectangle rows, keyed by stable one-based tile coordinates. A scene
+/// only resolves the bits covered by an actual viewport.
+#[derive(Default)]
+pub(super) struct PendingTiles {
+    rows: HashMap<(u16, u16, u16), u64>,
+    pub looks: HashMap<crate::engine::level::LookKey, u32>,
+}
+impl PendingTiles {
+    pub fn mark(&mut self, z: u16, x: u16, y: u16, w: u16, h: u16) {
+        for row in y..y + h {
+            for chunk in (x - 1) / 64..=(x + w - 2) / 64 {
+                let start = (x - 1).saturating_sub(chunk * 64);
+                let end = (x + w - 2 - chunk * 64).min(63);
+                *self.rows.entry((z, row, chunk)).or_default() |=
+                    (u64::MAX << start) & (u64::MAX >> (63 - end));
+            }
+        }
+    }
+    pub fn any(&self) -> bool { !self.rows.is_empty() }
+    pub fn take(&mut self, z: u16, x: u16, y: u16) -> bool {
+        let key = (z, y, (x - 1) / 64);
+        let Some(bits) = self.rows.get_mut(&key) else { return false };
+        let mask = 1u64 << ((x - 1) % 64);
+        let had = *bits & mask != 0;
+        *bits &= !mask;
+        if *bits == 0 { self.rows.remove(&key); }
+        had
+    }
+}
+
+#[test]
+fn pending_rectangles_merge_bits_and_preserve_other_levels() {
+    let mut tiles = PendingTiles::default();
+    tiles.mark(1, 63, 3, 4, 2);
+    tiles.mark(1, 64, 4, 2, 1);
+    tiles.mark(2, 64, 4, 1, 1);
+    assert!(!tiles.take(1, 62, 4));
+    for y in 3..5 {
+        for x in 63..67 {
+            assert!(tiles.take(1, x, y));
+            assert!(!tiles.take(1, x, y));
+        }
+    }
+    assert!(tiles.any());
+    assert!(tiles.take(2, 64, 4));
+    assert!(!tiles.any());
+}
+
 /// The typed value DD writes for an explicit `client.eye` map record.
 /// The tag is the eye atom's DM value tag: 2 for an obj, 3 for a mob
 /// (byond-re 101e4d00, 101d8480).

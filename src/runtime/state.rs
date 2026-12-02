@@ -98,6 +98,7 @@ pub(crate) enum MapMutation {
     Moved { id: u32, from: Option<u32>, to: Option<u32> },
     /// A visual var (icon, color, dir, ...) changed on an atom.
     Visual(u32),
+    TilesReplaced { z: u16, x: u16, y: u16, w: u16, h: u16 },
     /// `world.maxx`/`maxy`/`maxz` changed.
     WorldResized,
 }
@@ -105,6 +106,7 @@ pub(crate) enum MapMutation {
 /// Dedupe key for the map journal: the mutation kind and the atom it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MutationKey {
+    TilesReplaced(u16,u16,u16,u16,u16),
     Created(u32),
     Deleted(u32),
     Moved(u32),
@@ -115,6 +117,7 @@ pub(crate) enum MutationKey {
 impl MutationKey {
     fn of(mutation: &MapMutation) -> Self {
         match *mutation {
+            MapMutation::TilesReplaced{z,x,y,w,h} => Self::TilesReplaced(z,x,y,w,h),
             MapMutation::Created(id) => Self::Created(id),
             MapMutation::Deleted(id) => Self::Deleted(id),
             MapMutation::Moved { id, .. } => Self::Moved(id),
@@ -343,6 +346,9 @@ impl std::ops::DerefMut for MapPositions {
 
 impl WorldState {
     pub(crate) fn note_mutation(&self, mutation: MapMutation) {
+        if let MapMutation::Visual(id) = mutation && is_tile(id) && let Some(tiles) = &self.tiles {
+            tiles.invalidate_look(id);
+        }
         // Only the serve loop drains the journal. A headless boot or round has no
         // consumer, and recording there would grow without bound.
         if !self.journal_enabled.get() {

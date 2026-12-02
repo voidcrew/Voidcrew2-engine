@@ -1522,6 +1522,7 @@ pub struct Server {
     vis_scanned: bool,
     vis_objects: HashMap<u32, WireObject>,
     vis_dirty: HashSet<u32>,
+    pending_tiles: super::wire::PendingTiles,
     /// Dispatched commands whose response flush has not happened yet.
     pending_latency: HashMap<u64, Vec<(Instant, &'static str, Option<crate::input_trace::CommandTrace>)>>,
 }
@@ -2175,6 +2176,7 @@ impl Server {
             vis_scanned: false,
             vis_objects: HashMap::new(),
             vis_dirty: HashSet::new(),
+            pending_tiles: Default::default(),
             animations: Default::default(),
             pending_latency: HashMap::new(),
         })
@@ -2280,6 +2282,7 @@ impl Server {
     /// Install the initial VM-derived wire scene. Live updates patch this scene
     /// in place; a full snapshot should only be installed once at boot.
     pub fn set_world(&mut self, world: WireWorld) {
+        self.pending_tiles = Default::default();
         // Cached animation ids belong to the old scene's allocator.
         self.animations = Default::default();
         for client in &mut self.clients {
@@ -3293,6 +3296,7 @@ impl Server {
         // An eye in nullspace keeps the last view; there is no turf to centre on.
         let Some((x, y, z)) = target.pos else { return false };
         let viewport = self.viewport_for(idx, self.world.as_ref(), target.view);
+        self.resolve_tiles(vm, (x, y, z), viewport);
         let Some(world) = self.world.as_ref() else { return false };
         let c = &mut self.clients[idx];
         let dir = target.dir;
@@ -3440,6 +3444,12 @@ impl Server {
     /// its burst (skin, UI, HUD and the map at the fallback position) rather
     /// than waiting forever.
     pub fn bind_vm_mob(&mut self, vm: &Vm<'_>, connection: u64, target: ViewTarget) -> bool {
+        if let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) {
+            let view = self.viewport_for(idx, self.world.as_ref(), target.view);
+            if let Some(pos) = target.pos.or_else(|| self.world.as_ref().map(|w| (w.player.x, w.player.y, w.player.z))) {
+                self.resolve_tiles(vm, pos, view);
+            }
+        }
         let client = self.vm_client_for(connection);
         let eye = self.world.as_ref()
             .and_then(|world| eye_state_for_vm(vm, target.mob, world.view_mode))
@@ -3629,7 +3639,65 @@ impl Server {
                 self.apply_moved_mutation(vm, resources, id, from, to)
             }
             MapMutation::WorldResized => self.apply_world_resize(vm),
+            MapMutation::TilesReplaced { z, x, y, w, h } => {
+                self.pending_tiles.mark(z, x, y, w, h);
+                if let Some(world) = self.world.as_mut() {
+                    for (_, appid) in self.pending_tiles.looks.drain() { world.release_appearance(appid); }
+                }
+                for i in 0..self.clients.len() {
+                    let c = &self.clients[i];
+                    let Some((cx, cy, cz, cw, ch)) = c.cache else { continue };
+                    if !c.sent_refresh || cz + 1 != z || cx >= x + w - 1 || x - 1 >= cx.saturating_add(cw)
+                        || cy >= y + h - 1 || y - 1 >= cy.saturating_add(ch) { continue; }
+                    let Some(centre) = c.cache_centre else { continue };
+                    let Some(world) = self.world.as_ref() else { continue };
+                    let view = c.viewport_in(world);
+                    self.resolve_tiles(vm, centre, view);
+                    if let Some(world) = self.world.as_ref() {
+                        self.clients[i].send_full_cache(world, centre.0, centre.1, centre.2, view);
+                    }
+                }
+            }
         }
+    }
+
+    fn resolve_tiles(&mut self, vm: &Vm<'_>, (x, y, z): (u16, u16, u16), view: Viewport) {
+        if !self.pending_tiles.any() { return; }
+        let Some(world) = self.world.as_mut() else { return };
+        let Some(tiles) = vm.world.tiles.as_deref() else { return };
+        let (ox, oy, w, h) = world.cache_rect(x, y, view);
+        let mut fresh = Vec::new();
+        for cy in oy..oy.saturating_add(h).min(world.height) {
+            for cx in ox..ox.saturating_add(w).min(world.width) {
+                if !self.pending_tiles.take(z + 1, cx + 1, cy + 1) { continue; }
+                let turf = crate::engine::tiles::tile_id(cx + 1, cy + 1, z + 1);
+                let Some(cell) = vm_turf_cell(vm, world, turf) else { continue };
+                let area = tiles.area_of(turf)
+                    .and_then(|a| ensure_live_area(vm, &self.config.resources, world, a, &mut fresh))
+                    .unwrap_or(0xffff);
+                let key = tiles.look(turf);
+                let appid = if let Some(id) = key.and_then(|k| self.pending_tiles.looks.get(&k).copied()) {
+                    world.appids.acquire(id);
+                    id
+                } else {
+                    let Some(body) = map_body(vm, &self.config.resources, world, turf, 0, &mut fresh) else { continue };
+                    let (id, _, reused) = world.intern_appearance(body);
+                    if reused { fresh.push(id); }
+                    if let Some(key) = key {
+                        world.appids.acquire(id);
+                        self.pending_tiles.looks.insert(key, id);
+                    }
+                    id
+                };
+                let previous = world.turf_appids[cell];
+                world.release_appearance(previous);
+                world.set_turf_appid(cell, appid);
+                world.set_visual_appid(turf, appid);
+                world.turf_ids[cell] = turf;
+                world.turf_area_index[cell] = area;
+            }
+        }
+        for id in fresh { self.invalidate_appid(id); }
     }
 
     /// Send the movable changes collected since the last flush to every
@@ -5433,6 +5501,9 @@ impl Server {
             }
             return false;
         };
+        if let Some(c) = self.clients.iter().find(|c| c.conn_id == connection) && let Some(world) = self.world.as_ref() {
+            self.resolve_tiles(vm, (x, y, z), c.viewport_in(world));
+        }
         self.apply_moved_to(connection, mob, (x, y, z), dir)
     }
 
