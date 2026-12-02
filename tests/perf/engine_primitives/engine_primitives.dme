@@ -1,0 +1,93 @@
+// Standalone stock-DreamDaemon / RustDream timing fixture. Timings are diagnostic.
+// All measurements fit inside a single uninterrupted DM slice.
+#define REPS 16384
+
+/world
+    fps = 20
+    maxx = 32
+    maxy = 32
+    maxz = 1
+
+/datum/probe_base
+    var/value = 3
+
+/datum/probe_base/proc/read_value()
+    return value
+
+/datum/probe_base/child
+
+/proc/record(label, started, n, result)
+    var/us = (world.tick_usage - started) * world.tick_lag * 1000
+    world.log << "[label] n=[n] total_us=[us] us_per_op=[us / n] checksum=[result]"
+
+/world/New()
+    ..()
+    spawn(1)
+        run_probes()
+        shutdown()
+
+/proc/run_probes()
+    var/datum/probe_base/obj = new /datum/probe_base/child
+    var/list/keys = list()
+    var/list/map = list()
+    for(var/i in 1 to 512)
+        keys += "key-[i]"
+        map[keys[i]] = i
+    var/turf/tile = locate(32, 32, 1)
+    var/sum = 0
+    var/start = world.tick_usage
+    for(var/i in 1 to REPS)
+        obj.value = i
+        sum += obj.value == i
+    record("field_write_read", start, REPS, sum)
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to REPS)
+        sum += call(obj, "read_value")() == REPS
+    record("inherited_call", start, REPS, sum)
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to REPS)
+        var/key = keys[(i % 512) + 1]
+        map[key] = i
+        sum += map[key] == i
+    record("assoc_replace_read", start, REPS, sum)
+    sum = 0
+    var/last = keys[512]
+    start = world.tick_usage
+    for(var/i in 1 to REPS)
+        sum += (last in keys)
+    record("in_last_512", start, REPS, sum)
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to REPS)
+        sum += keys.Find(last) == 512
+    record("find_last_512", start, REPS, sum)
+    start = world.tick_usage
+    for(var/i in 1 to REPS)
+        keys += "temporary"
+        keys -= "temporary"
+    record("list_append_remove", start, REPS, keys.len)
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to 512)
+        var/list/copied = map.Copy()
+        sum += copied.len == 512
+    record("assoc_copy_512", start, 512, sum)
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to REPS)
+        sum += tile.x == 32
+    record("turf_read", start, REPS, sum)
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to 2048)
+        obj = new /datum/probe_base/child
+        sum += obj.value
+    record("inherited_new", start, 2048, sum)
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to 2048)
+        var/matrix/m = matrix()
+        sum += m.a
+    record("matrix_new", start, 2048, sum)
