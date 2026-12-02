@@ -81,7 +81,7 @@ Set to any value to enable unless noted.
 | `RUSTYOND_LARGE_GC` | Large-world collection mode. `off` (default) uses the legacy policy. `on` runs the tick collector. `guard` checks automatic releases against independent reachability and terminates on a reachable candidate or count underflow. |
 | `RUSTYOND_TEST_GC_THRESHOLD` | Test-only combined object/list ID threshold for `on` and `guard` (normally 200,000). Use 0 to exercise small probe worlds through the tick collector. |
 | `RUSTYOND_TEST_GC_BATCH` | Test-only candidate limit per tick (normally 131,072). Set 128 in the gcowners partial-drain probe. |
-| `RUSTYOND_REFCOUNT_COLLAPSE` | `1` enables zero-count reclamation on large worlds; unset or `0` keeps the maintained counters but skips deletion. |
+| `RUSTYOND_REFCOUNT_COLLAPSE` | `1` enables the legacy eager settler on large worlds in `off` mode. `on` and `guard` select the scheduler collector independently. |
 | `RUSTYOND_REFCOUNT_COLLAPSE_LOG_LIMIT` | Maximum `[refcount-collapse]` reclamation lines (default 50). |
 | `RUSTYOND_REFCOUNT_GUARD`, `RUSTYOND_REFCOUNT_GUARD_LOG`, `RUSTYOND_REFCOUNT_GUARD_STATS` | Reachability safety net for collapse: skip reachable candidates, and log or time the walk. |
 | `RUSTYOND_REFCOUNT_SETTLE_STATS` | `[refcount-settle]` queue counters: pops, stale entries, root-held deferrals, candidates and kills. |

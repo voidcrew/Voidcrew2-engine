@@ -71,6 +71,10 @@ fn collapse_debug() -> bool {
     })
 }
 
+pub(super) fn reclamation_allowed(allocated: usize) -> bool {
+    allocated < 200_000 || collector_mode() != CollectorMode::Off || collapse_debug()
+}
+
 /// Keep the diagnostic opt-out for immediate small-world proc-exit settling.
 fn exit_settle_threshold() -> usize {
     static THRESHOLD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -2084,10 +2088,7 @@ impl<'a> Vm<'a> {
             report("awaiting tick");
             return;
         }
-        if collector_mode() == CollectorMode::Off
-            && self.heap().arena_len() as usize + self.dmlists.borrow().len() >= 200_000
-            && !collapse_debug()
-        {
+        if !reclamation_allowed(self.heap().arena_len() as usize + self.dmlists.borrow().len()) {
             self.world.ref_counts.borrow_mut().zero.clear();
             if count_target {
                 (*direct, *outer, _) = self.scan_query_roots(f, stack, aug, target, None, frame_roots, extra_roots, true);

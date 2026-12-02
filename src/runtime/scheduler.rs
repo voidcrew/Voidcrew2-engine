@@ -697,8 +697,7 @@ impl<'a> Vm<'a> {
             "decoded_cache_limit": cache_limit, "decoded_base_weak_entries": weak_entries,
             "filter_cache_entries": super::filters::cache_sizes(),
             "refcounts": self.world.ref_counts.borrow().memory_stats(),
-            "zero_count_reclamation_allowed": objects + lists < 200_000
-                || std::env::var_os("RUSTYOND_REFCOUNT_COLLAPSE").is_some_and(|value| value != "0"),
+            "zero_count_reclamation_allowed": super::refcount::reclamation_allowed(objects + lists),
         }));
     }
 
