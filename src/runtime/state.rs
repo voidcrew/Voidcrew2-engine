@@ -21,7 +21,7 @@ pub(crate) struct Val {
     pub(crate) data: u32,
 }
 
-pub(crate) use super::lists::Assoc;
+pub(crate) use super::lists::{Assoc, ListRows};
 
 pub(crate) const WORLD: Val = Val { tag: 0x0E, data: 0 };
 pub(crate) const WORLD_CONTENTS: Val = Val { tag: 0x28, data: u32::MAX };
@@ -561,8 +561,8 @@ pub(crate) struct Frame {
     pub(crate) globals: Rc<RefCell<Vec<Val>>>,
     pub(crate) global_vars: Rc<GlobalVars>,
     pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
-    pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
-    pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
+    pub(crate) dmlists: Rc<RefCell<ListRows<Vec<Val>>>>,
+    pub(crate) assoc: Rc<RefCell<ListRows<Assoc>>>,
     pub(crate) class_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
     /// read must return a non-list sentinel, not the first element.
@@ -2142,8 +2142,8 @@ pub(crate) struct Vm<'a> {
     pub(crate) globals: Rc<RefCell<Vec<Val>>>,
     pub(crate) global_vars: Rc<GlobalVars>,
     pub(crate) objects: Rc<RefCell<Vec<ObjSlot>>>,
-    pub(crate) dmlists: Rc<RefCell<Vec<Vec<Val>>>>,
-    pub(crate) assoc: Rc<RefCell<Vec<Assoc>>>,
+    pub(crate) dmlists: Rc<RefCell<ListRows<Vec<Val>>>>,
+    pub(crate) assoc: Rc<RefCell<ListRows<Assoc>>>,
     pub(crate) strings: &'a [String],
     pub(crate) strings_rc: Rc<Vec<String>>,
     pub(crate) key_ids: Rc<Vec<u32>>,

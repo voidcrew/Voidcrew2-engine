@@ -214,9 +214,11 @@ impl Lists<'_> {
     /// Publish the loader's positional data before reference counting begins.
     /// Each list starts with an empty association table and no side-table flags.
     fn install_boot_positions(&self, positions: Vec<Vec<Val>>) {
-        let mut associations = Vec::with_capacity(positions.capacity());
-        associations.resize_with(positions.len(), Assoc::default);
-        self.items.replace(positions);
+        let mut associations = ListRows::default();
+        associations.grow_empty(positions.len());
+        let mut lists = ListRows::default();
+        for items in positions { lists.push(items); }
+        self.items.replace(lists);
         self.assoc.replace(associations);
     }
 }
@@ -3808,8 +3810,8 @@ fn run() {
     let mob_classes = layout.as_ref().map_or(&[][..], |l| l.mob_classes.as_slice());
     let contents = Rc::new(RefCell::new(ContentsIndex::default()));
     let mut initialized_objects = None;
-    let lists_h = Rc::new(RefCell::new(Vec::new()));
-    let assoc_h = Rc::new(RefCell::new(Vec::new()));
+    let lists_h = Rc::new(RefCell::new(ListRows::default()));
+    let assoc_h = Rc::new(RefCell::new(ListRows::default()));
     let mut boot_storage = Some(boot_storage);
     // TG declares many verbs as ordinary procs with `set category = "..."`, so
     // path matching alone misses them. DMB proc metadata carries the category

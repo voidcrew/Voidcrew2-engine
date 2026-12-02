@@ -38,7 +38,7 @@ impl Lists<'_> {
                 counted::track_add(counts, item);
             }
             slots.push(items);
-            self.assoc.borrow_mut().resize(slots.len(), Assoc::default());
+            self.assoc.borrow_mut().grow_empty(slots.len());
             id
         };
         counted::candidate(counts, Val { tag: 0x28, data: id });

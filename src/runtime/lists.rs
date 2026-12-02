@@ -16,6 +16,9 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod rows;
+pub(crate) use rows::ListRows;
+
 use super::refcount::RefCounts;
 use super::state::*;
 
@@ -266,8 +269,8 @@ fn object_rank(class_tag: Option<u8>) -> u8 {
 pub(crate) struct Lists<'a> {
     counts: &'a RefCell<super::refcount::RefCounts>,
     pub(crate) region_profile: Option<&'a super::region_profile::RegionProfile>,
-    pub(crate) items: &'a RefCell<Vec<Vec<Val>>>,
-    pub(crate) assoc: &'a RefCell<Vec<Assoc>>,
+    pub(crate) items: &'a RefCell<ListRows<Vec<Val>>>,
+    pub(crate) assoc: &'a RefCell<ListRows<Assoc>>,
     pub(crate) alists: &'a RefCell<HashSet<u32>>,
     /// Lists whose owner is gone (a deleted atom's vis lists), one bit per list id:
     /// a held reference to one reads as null, its procs fail as on null, and
@@ -334,8 +337,8 @@ impl Lists<'_> {
         RefCounts::guard_dirty(self.counts, false, id);
         super::filters::forget_cached_list(id);
         self.assoc_only.borrow_mut().remove(&id);
-        let items = self.items.borrow_mut().get_mut(id as usize).map(std::mem::take);
-        let assoc = self.assoc.borrow_mut().get_mut(id as usize).map(std::mem::take);
+        let items = self.items.borrow_mut().take(id as usize);
+        let assoc = self.assoc.borrow_mut().take(id as usize);
         let mut table = self.counts.borrow_mut();
         if let Some(items) = items {
             for v in items { table.remove(v); }
@@ -364,10 +367,7 @@ impl Lists<'_> {
     }
 
     fn ensure(&self, id: u32) {
-        let mut assoc = self.assoc.borrow_mut();
-        if assoc.len() <= id as usize {
-            assoc.resize(id as usize + 1, Assoc::default());
-        }
+        self.assoc.borrow_mut().grow_empty(id as usize + 1);
     }
 
     /// The vector no longer holds exactly the assoc keys; fall back to the

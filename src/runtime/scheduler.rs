@@ -22,11 +22,11 @@ impl super::Lists<'_> {
             slots: slots.len(),
             dead: (0..slots.len()).filter(|&id| self.is_dead(id as u32)).count(),
             items: slots.iter().map(Vec::len).sum(),
-            bytes: crate::engine::memory::vec_bytes(&slots)
+            bytes: slots.header_bytes()
                 + slots.iter().map(crate::engine::memory::vec_bytes).sum::<usize>(),
             assoc_slots: assoc.len(),
             assoc_entries: assoc.iter().map(Assoc::len).sum(),
-            assoc_header_bytes: crate::engine::memory::vec_bytes(&assoc),
+            assoc_header_bytes: assoc.header_bytes(),
         }
     }
 }

@@ -93,7 +93,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
                     "live_field_bytes": live_fields, "dead_field_bytes": dead_fields,
                     "fields": objects.iter().map(|s| s.fields.len()).sum::<usize>()},
         "lists": {"empty": lists.iter().filter(|v| v.is_empty()).count(),
-                  "items": lists.iter().map(Vec::len).sum::<usize>(), "header_bytes": vec_bytes(&lists),
+                  "items": lists.iter().map(Vec::len).sum::<usize>(), "header_bytes": lists.header_bytes(),
                   "assoc_nonempty": assoc.iter().filter(|a| !a.is_empty()).count(),
                   "assoc_heap_bytes": assoc.iter().map(|a| a.heap_bytes()).sum::<usize>(),
                   "dead_bitmap_bytes": vec_bytes(&vm.world.dead_lists.borrow()),
