@@ -44,11 +44,11 @@ use super::exec_ctx::ExecCtx;
 use super::state::*;
 use super::refcount::counted;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::mpsc;
-use std::sync::{Mutex, OnceLock};
-use std::thread::ThreadId;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 
 /// byondapi.h `CByondValue`: a 1-byte type, padding and a 4-byte ref or float.
 #[repr(C)]
@@ -122,15 +122,190 @@ struct AwaitSlot {
     parked: bool,
 }
 
-thread_local! {
-    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
-    static AWAITS: RefCell<HashMap<u32, AwaitSlot>> = RefCell::new(HashMap::new());
-    static NEXT_AWAIT: Cell<u32> = const { Cell::new(1) };
+type Job = Box<dyn FnOnce(&Vm) + Send>;
+
+struct QueueInner {
+    jobs: Vec<Job>,
+    ended: bool,
+    pending_awaits: HashSet<u32>,
+}
+
+struct ByondApiQueue {
+    inner: Mutex<QueueInner>,
+    dmb_version: AtomicU32,
+}
+
+impl ByondApiQueue {
+    fn new(dmb_version: u32) -> Self {
+        Self {
+            inner: Mutex::new(QueueInner {
+                jobs: Vec::new(),
+                ended: false,
+                pending_awaits: HashSet::new(),
+            }),
+            dmb_version: AtomicU32::new(dmb_version),
+        }
+    }
+
+    fn push(&self, job: Job) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.ended {
+            inner.jobs.push(job);
+        }
+    }
+
+    fn take_jobs(&self) -> Vec<Job> {
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).jobs)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).jobs.is_empty()
+    }
+
+    fn try_is_empty(&self) -> Option<bool> {
+        Some(self.inner.try_lock().ok()?.jobs.is_empty())
+    }
+
+    fn is_ended(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).ended
+    }
+
+    fn has_await(&self, id: u32) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).pending_awaits.contains(&id)
+    }
+
+    fn insert_await(&self, id: u32) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).pending_awaits.insert(id);
+    }
+
+    fn remove_await(&self, id: u32) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).pending_awaits.remove(&id);
+    }
+
+    fn end(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ended = true;
+        inner.jobs.clear();
+        inner.pending_awaits.clear();
+    }
+}
+
+/// Active worlds registered to receive calls from foreign (non-VM) library threads.
+/// The C `byondapi.h` ABI carries no world handle; VM-thread calls always dispatch
+/// directly through `ExecCtx` without touching this list.
+static QUEUES: Mutex<Vec<Weak<ByondApiQueue>>> = Mutex::new(Vec::new());
+
+/// Per-world Byondapi state stored on `WorldState`.
+pub(crate) struct ByondApiState {
+    awaits: RefCell<HashMap<u32, AwaitSlot>>,
+    next_await: Cell<u32>,
+    await_prefix: u32,
     /// Byondapi references, keyed by (tag, data) of the rustyond value.
-    static PERSISTENT: RefCell<HashMap<(u8, u32), u32>> = RefCell::new(HashMap::new());
-    static TEMPORARY: RefCell<HashMap<(u8, u32), u32>> = RefCell::new(HashMap::new());
-    /// The VM that last ran a Byondapi call on this thread, for calls made outside one.
-    static VM: Cell<*const Vm<'static>> = const { Cell::new(std::ptr::null()) };
+    persistent: RefCell<HashMap<(u8, u32), u32>>,
+    temporary: RefCell<HashMap<(u8, u32), u32>>,
+    /// The VM running this world, for VM-thread calls made outside `call_ext()`.
+    vm: Cell<*const Vm<'static>>,
+    dmb_version: Cell<u32>,
+    /// True once this world has registered its foreign-thread queue in `QUEUES`.
+    active: Cell<bool>,
+    queue: RefCell<Arc<ByondApiQueue>>,
+}
+
+impl Default for ByondApiState {
+    fn default() -> Self {
+        Self::new(0, 1)
+    }
+}
+
+impl ByondApiState {
+    pub(crate) fn new(dmb_version: u32, world_epoch: u64) -> Self {
+        Self {
+            awaits: RefCell::new(HashMap::new()),
+            next_await: Cell::new(1),
+            await_prefix: (world_epoch.saturating_sub(1) as u32) & 0xFF,
+            persistent: RefCell::new(HashMap::new()),
+            temporary: RefCell::new(HashMap::new()),
+            vm: Cell::new(std::ptr::null()),
+            dmb_version: Cell::new(dmb_version),
+            active: Cell::new(false),
+            queue: RefCell::new(Arc::new(ByondApiQueue::new(dmb_version))),
+        }
+    }
+
+    pub(crate) fn alloc_await_id(&self) -> u32 {
+        let local = self.next_await.get();
+        let next = if local >= 0x00FF_FFFF { 1 } else { local + 1 };
+        self.next_await.set(next);
+        (self.await_prefix << 24) | local
+    }
+
+    pub(crate) fn set_vm(&self, vm: &Vm<'_>) {
+        self.vm.set((vm as *const Vm<'_>).cast::<Vm<'static>>());
+    }
+
+    pub(crate) fn activate(&self) {
+        if !self.active.replace(true) {
+            let queue = self.queue.borrow().clone();
+            let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+            queues.retain(|w| w.strong_count() > 0 && !w.upgrade().is_some_and(|q| Arc::ptr_eq(&q, &queue)));
+            queues.push(Arc::downgrade(&queue));
+        }
+    }
+
+    pub(crate) fn end(&self) {
+        if !self.active.replace(false) {
+            return;
+        }
+        let fresh = Arc::new(ByondApiQueue::new(self.dmb_version.get()));
+        let old = self.queue.replace(fresh);
+        old.end();
+        let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        queues.retain(|w| w.upgrade().is_some_and(|q| !Arc::ptr_eq(&q, &old)));
+    }
+
+    pub(crate) fn unbind_vm(&self, vm: *const Vm<'_>) {
+        if self.vm.get() == vm.cast::<Vm<'static>>() {
+            self.vm.set(std::ptr::null());
+        }
+        self.end();
+    }
+
+    /// Every value a native Byondapi caller still holds. These are reported by
+    /// `Byond_Refcount` but deliberately excluded from the VM's own `refcount()`;
+    /// `native_root_holds` uses them to keep a candidate from being collapsed.
+    // vc: roots. Held values are acquired/released on the VM thread. Worker jobs
+    // are opaque until dispatched, so a pending callback prevents collection.
+    pub(crate) fn try_native_roots(&self, exec: &ExecCtx, mut visit: impl FnMut(Val)) -> Option<()> {
+        if self.active.get() {
+            let queue = self.queue.try_borrow().ok()?.clone();
+            if !queue.try_is_empty()? {
+                return None;
+            }
+        }
+        for cx in exec.ctx.try_borrow().ok()?.iter() {
+            for &value in &cx.args { visit(value); }
+        }
+        for slot in self.awaits.try_borrow().ok()?.values() {
+            if let Some(v) = slot.result { visit(v); }
+        }
+        for table in [&self.persistent, &self.temporary] {
+            for (&(tag, data), &count) in table.try_borrow().ok()?.iter() {
+                for _ in 0..count { visit(Val { tag, data }); }
+            }
+        }
+        Some(())
+    }
+}
+
+impl Drop for ByondApiState {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+thread_local! {
+    /// Per-calling-thread C string returned by `Byond_LastError()`.
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
 }
 
 /// The error a proc's exec returns when it must end because its callee was the first
@@ -149,84 +324,59 @@ pub(crate) fn is_extra_return(e: &str) -> bool {
     e == EXTRA_RETURN_MARK
 }
 
-/// Set once the world stops: later calls from other threads fail at once, and the ones
-/// still queued are dropped, which wakes their threads with an error.
-static ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
+/// Stop every active world's foreign-thread queue at process shutdown so waiting
+/// library threads wake with an error instead of hanging.
 pub(crate) fn end_world() {
-    let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
-    ENDED.store(true, std::sync::atomic::Ordering::SeqCst);
-    jobs.clear();
-}
-
-/// Queue a job for the VM thread; after the world ends it is dropped at once (its
-/// sender with it, so a waiting thread wakes with an error).
-fn queue(job: Job) {
-    let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
-    if !ENDED.load(std::sync::atomic::Ordering::SeqCst) {
-        jobs.push(job);
-    }
-}
-
-/// Every value a native Byondapi caller still holds. These are reported by
-/// `Byond_Refcount` but deliberately excluded from the VM's own `refcount()`;
-/// `native_root_holds` uses them to keep a candidate from being collapsed.
-// vc: roots. Held values are acquired/released on the VM thread. Worker jobs
-// are opaque until dispatched, so a pending callback prevents collection.
-pub(crate) fn try_native_roots(mut visit: impl FnMut(Val)) -> Option<()> {
-    let exec = ExecCtx::try_current()?;
-    if !JOBS.try_lock().ok()?.is_empty() { return None; }
-    for cx in exec.ctx.try_borrow().ok()?.iter() {
-        for &value in &cx.args { visit(value); }
-    }
-    AWAITS.try_with(|slots| {
-        for slot in slots.try_borrow().ok()?.values() {
-            if let Some(v) = slot.result { visit(v); }
+    let queues: Vec<Weak<ByondApiQueue>> = std::mem::take(
+        &mut *QUEUES.lock().unwrap_or_else(|e| e.into_inner()),
+    );
+    for weak in queues {
+        if let Some(q) = weak.upgrade() {
+            q.end();
         }
-        Some(())
-    }).ok()??;
-    for table in [&PERSISTENT, &TEMPORARY] {
-        table.try_with(|held| {
-            for (&(tag, data), &count) in held.try_borrow().ok()?.iter() {
-                for _ in 0..count { visit(Val { tag, data }); }
-            }
-            Some(())
-        }).ok()??;
     }
-    Some(())
+}
+
+/// Pick the active world queue for a call made on a foreign (non-VM) thread.
+fn foreign_queue(await_hint: Option<u32>) -> Option<Arc<ByondApiQueue>> {
+    let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut live: Vec<Arc<ByondApiQueue>> = Vec::new();
+    queues.retain(|w| match w.upgrade() {
+        Some(q) if !q.is_ended() => {
+            live.push(q);
+            true
+        }
+        _ => false,
+    });
+    if let Some(id) = await_hint
+        && let Some(q) = live.iter().find(|q| q.has_await(id))
+    {
+        return Some(q.clone());
+    }
+    live.pop()
 }
 
 /// Once per tick: the references handed out during it on the VM thread end.
 pub(crate) fn end_tick(vm: &Vm) {
-    TEMPORARY.with(|t| {
-        let mut held = t.borrow_mut();
-        for (&(tag, data), &count) in held.iter() {
-            for _ in 0..count {
-                counted::candidate(&vm.world.ref_counts, Val { tag, data });
-            }
+    let mut held = vm.world.byondapi.temporary.borrow_mut();
+    for (&(tag, data), &count) in held.iter() {
+        for _ in 0..count {
+            counted::candidate(&vm.world.ref_counts, Val { tag, data });
         }
-        held.clear();
-    });
+    }
+    held.clear();
 }
 
 /// Before any native library loads (either call_ext interface): a library may import
 /// byondcore.dll, so the generated one must already be loaded.
 pub(crate) fn prepare_loader() {
-    let _ = MAIN_THREAD.set(std::thread::current().id());
+    if let Some(world) = ExecCtx::current_world() {
+        world.byondapi.activate();
+    }
     if let Err(e) = shim::ensure() {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| eprintln!("{e}"));
     }
-}
-
-static MAIN_THREAD: OnceLock<ThreadId> = OnceLock::new();
-static DMB_VERSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-type Job = Box<dyn FnOnce(&Vm) + Send>;
-static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
-
-pub(crate) fn set_dmb_version(version: u32) {
-    DMB_VERSION.store(version, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A tick of dd.exe takes wall time, so a library thread that will `Byond_Return`
@@ -234,9 +384,9 @@ pub(crate) fn set_dmb_version(version: u32) {
 /// that advance instantly (`--exec-seq`) call this between ticks: while a proc is
 /// parked on an await with no result yet and no thread job is queued, wait up to
 /// `limit` for one to arrive. Returns at once when nothing is awaited.
-pub(crate) fn wait_for_await_progress(limit: std::time::Duration) {
-    let waiting = || AWAITS.with(|a| a.borrow().values().any(|s| s.parked && s.result.is_none()));
-    let queued = || !JOBS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+pub(crate) fn wait_for_await_progress(world: &WorldState, limit: std::time::Duration) {
+    let waiting = || world.byondapi.awaits.borrow().values().any(|s| s.parked && s.result.is_none());
+    let queued = || !world.byondapi.queue.borrow().is_empty();
     let end = std::time::Instant::now() + limit;
     while waiting() && !queued() && std::time::Instant::now() < end {
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -279,12 +429,21 @@ fn describe_exception(msg: &str) -> String {
 }
 
 fn on_vm_thread() -> bool {
-    MAIN_THREAD.get().is_some_and(|id| *id == std::thread::current().id())
+    ExecCtx::try_current().is_some()
 }
 
 /// A copy of the innermost context, if the VM is servicing calls on this thread.
 fn current() -> Option<Ctx> {
     ExecCtx::try_current()?.ctx.borrow().last().cloned()
+}
+
+/// The world currently bound on this VM thread, inside or outside `call_ext()`.
+fn current_world_for_api() -> Option<Rc<WorldState>> {
+    if let Some(cx) = current() {
+        // SAFETY: the context's VM outlives every context pushed for it.
+        return Some(unsafe { &*cx.vm }.world.clone());
+    }
+    ExecCtx::current_world()
 }
 
 fn with_top(f: impl FnOnce(&mut Ctx)) {
@@ -299,16 +458,24 @@ fn with_top(f: impl FnOnce(&mut Ctx)) {
 /// next `pump` while this thread blocks. `None` means it failed; Byond_LastError()
 /// has the reason on the calling thread.
 fn api<R: Send + 'static>(op: impl FnOnce(&Vm, &Ctx) -> Result<R, ApiError> + Send + 'static) -> Option<R> {
+    api_with_await_hint(None, op)
+}
+
+fn api_with_await_hint<R: Send + 'static>(
+    await_hint: Option<u32>,
+    op: impl FnOnce(&Vm, &Ctx) -> Result<R, ApiError> + Send + 'static,
+) -> Option<R> {
     if on_vm_thread() {
         let Some(cx) = current() else {
             // Outside any call_ext() (a library callback, say): run now with a fresh
             // context whose references are persistent, as a ThreadSync callback's are.
-            let vm = VM.with(Cell::get);
+            let vm = ExecCtx::current_world()
+                .map_or(std::ptr::null(), |world| world.byondapi.vm.get());
             if vm.is_null() {
                 set_last_error("no world is running Byondapi calls now");
                 return None;
             }
-            // SAFETY: VM is set by the VM itself and lives for the whole run.
+            // SAFETY: VM is set by the VM itself and cleared on Vm::drop.
             let vm = unsafe { &*vm };
             let frame = vm.standalone_frame(Val::null(), 0);
             vm.exec.ctx.borrow_mut().push(Ctx {
@@ -321,7 +488,7 @@ fn api<R: Send + 'static>(op: impl FnOnce(&Vm, &Ctx) -> Result<R, ApiError> + Se
                 args: Vec::new(),
                 abort: None,
             });
-            let out = api(op);
+            let out = api_with_await_hint(await_hint, op);
             vm.exec.ctx.borrow_mut().pop();
             vm.exec.suspended.set(false);
             return out;
@@ -350,10 +517,10 @@ fn api<R: Send + 'static>(op: impl FnOnce(&Vm, &Ctx) -> Result<R, ApiError> + Se
             }
         };
     }
-    if MAIN_THREAD.get().is_none() || ENDED.load(std::sync::atomic::Ordering::SeqCst) {
+    let Some(queue) = foreign_queue(await_hint) else {
         set_last_error("no world is running");
         return None;
-    }
+    };
     let (tx, rx) = mpsc::channel::<Result<R, String>>();
     let job: Job = Box::new(move |vm: &Vm| {
         let cx = current().expect("pump pushes a context");
@@ -366,7 +533,7 @@ fn api<R: Send + 'static>(op: impl FnOnce(&Vm, &Ctx) -> Result<R, ApiError> + Se
         };
         let _ = tx.send(out);
     });
-    queue(job);
+    queue.push(job);
     match rx.recv() {
         Ok(Ok(r)) => Some(r),
         Ok(Err(msg)) => {
@@ -400,8 +567,12 @@ impl<'a> Vm<'a> {
         if !self.refcounted(v) {
             return;
         }
-        let table = if cx.persistent { &PERSISTENT } else { &TEMPORARY };
-        table.with(|t| *t.borrow_mut().entry(key(v)).or_insert(0) += 1);
+        let table = if cx.persistent {
+            &self.world.byondapi.persistent
+        } else {
+            &self.world.byondapi.temporary
+        };
+        *table.borrow_mut().entry(key(v)).or_insert(0) += 1;
     }
 
     fn to_c(&self, v: Val) -> CByondValue {
@@ -704,12 +875,15 @@ impl<'a> Vm<'a> {
         }
         // SAFETY: a context's frame outlives the context.
         let f = unsafe { &*cx.frame };
-        let held = |t: &'static std::thread::LocalKey<RefCell<HashMap<(u8, u32), u32>>>| {
-            t.with(|t| t.borrow().get(&key(v)).copied().unwrap_or(0))
+        let held = |t: &RefCell<HashMap<(u8, u32), u32>>| {
+            t.borrow().get(&key(v)).copied().unwrap_or(0)
         };
         let args = self.exec.ctx.borrow().iter()
             .map(|cx| cx.args.iter().filter(|a| **a == v).count() as u32).sum::<u32>();
-        self.refcount(f, &[], Val::null(), v) + args + held(&PERSISTENT) + held(&TEMPORARY)
+        self.refcount(f, &[], Val::null(), v)
+            + args
+            + held(&self.world.byondapi.persistent)
+            + held(&self.world.byondapi.temporary)
     }
 
     /// call_ext(library, "byond:fn")(args), or the await form.
@@ -724,8 +898,9 @@ impl<'a> Vm<'a> {
         let Some((name, wait)) = parse_function(function) else {
             return Err(format!("not a byondapi function: {function}"));
         };
-        let _ = MAIN_THREAD.set(std::thread::current().id());
-        VM.with(|v| v.set((self as *const Vm<'a>).cast::<Vm<'static>>()));
+        self.exec.set_world(&self.world);
+        self.world.byondapi.set_vm(self);
+        self.world.byondapi.activate();
         if let Err(e) = shim::ensure() {
             // No Byondapi on this target yet: null and a warning, not a runtime error.
             static WARNED: std::sync::Once = std::sync::Once::new();
@@ -760,12 +935,9 @@ impl<'a> Vm<'a> {
         self.exec.ctx.borrow_mut().push(cx);
         let ptr = if argv.is_empty() { std::ptr::null() } else { argv.as_ptr() };
         let result = if wait {
-            let id = NEXT_AWAIT.with(|n| {
-                let id = n.get();
-                n.set(id.wrapping_add(1).max(1));
-                id
-            });
-            AWAITS.with(|a| a.borrow_mut().insert(id, AwaitSlot { result: None, parked: false }));
+            let id = self.world.byondapi.alloc_await_id();
+            self.world.byondapi.awaits.borrow_mut().insert(id, AwaitSlot { result: None, parked: false });
+            self.world.byondapi.queue.borrow().insert_await(id);
             let waiting = CByondValue { ty: CALLEE_TYPE, junk: [0; 3], data: id };
             type AwaitFn = unsafe extern "C" fn(u32, *const CByondValue, CByondValue);
             // SAFETY: a `byond,await:` export has this signature (byondapi.h).
@@ -785,11 +957,13 @@ impl<'a> Vm<'a> {
         }
         self.exec.suspended.set(false);
         if let Some(msg) = cx.abort {
-            if let ApiCall::Await(id) = result
-                && let Some(slot) = AWAITS.with(|a| a.borrow_mut().remove(&id))
-                && let Some(value) = slot.result
-            {
-                counted::candidate(&self.world.ref_counts, value);
+            if let ApiCall::Await(id) = result {
+                self.world.byondapi.queue.borrow().remove_await(id);
+                if let Some(slot) = self.world.byondapi.awaits.borrow_mut().remove(&id)
+                    && let Some(value) = slot.result
+                {
+                    counted::candidate(&self.world.ref_counts, value);
+                }
             }
             return Err(msg);
         }
@@ -801,11 +975,10 @@ impl<'a> Vm<'a> {
     pub(crate) fn byondapi_park(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, id: u32) {
         let mut saved = stack.to_vec();
         saved.push(Val { tag: AWAIT_MARK, data: id });
-        AWAITS.with(|a| {
-            if let Some(slot) = a.borrow_mut().get_mut(&id) {
-                slot.parked = true;
-            }
-        });
+        self.world.byondapi.activate();
+        if let Some(slot) = self.world.byondapi.awaits.borrow_mut().get_mut(&id) {
+            slot.parked = true;
+        }
         self.pending.borrow_mut().push(TaskState {
             frames: vec![Cont {
                 words: words.to_vec(),
@@ -826,11 +999,12 @@ impl<'a> Vm<'a> {
     /// At each scheduler drain: run calls queued by other threads, and resume procs
     /// whose await has a value.
     pub(crate) fn byondapi_pump(&self) {
-        if MAIN_THREAD.get().is_none() {
+        if !self.world.byondapi.active.get() && self.world.byondapi.awaits.borrow().is_empty() {
             return;
         }
         loop {
-            let jobs: Vec<Job> = std::mem::take(&mut *JOBS.lock().unwrap_or_else(|e| e.into_inner()));
+            let queue = self.world.byondapi.queue.borrow().clone();
+            let jobs: Vec<Job> = queue.take_jobs();
             if jobs.is_empty() {
                 break;
             }
@@ -855,11 +1029,13 @@ impl<'a> Vm<'a> {
                 self.exec.suspended.set(false);
             }
         }
-        let ready: Vec<(u32, Val)> = AWAITS.with(|a| {
-            a.borrow().iter().filter(|(_, s)| s.parked).filter_map(|(id, s)| s.result.map(|v| (*id, v))).collect()
-        });
+        let ready: Vec<(u32, Val)> = self.world.byondapi.awaits.borrow().iter()
+            .filter(|(_, s)| s.parked)
+            .filter_map(|(id, s)| s.result.map(|v| (*id, v)))
+            .collect();
         for (id, value) in ready {
-            if let Some(slot) = AWAITS.with(|a| a.borrow_mut().remove(&id))
+            self.world.byondapi.queue.borrow().remove_await(id);
+            if let Some(slot) = self.world.byondapi.awaits.borrow_mut().remove(&id)
                 && let Some(held) = slot.result
             {
                 counted::candidate(&self.world.ref_counts, held);
@@ -957,7 +1133,10 @@ unsafe extern "C" fn byond_get_version(version: *mut u32, build: *mut u32) {
 }
 
 unsafe extern "C" fn byond_get_dmb_version() -> u32 {
-    DMB_VERSION.load(std::sync::atomic::Ordering::Relaxed)
+    if let Some(world) = current_world_for_api() {
+        return world.byondapi.dmb_version.get();
+    }
+    foreign_queue(None).map_or(0, |q| q.dmb_version.load(Ordering::Relaxed))
 }
 
 unsafe extern "C" fn value_clear(v: *mut CByondValue) {
@@ -1067,12 +1246,12 @@ unsafe extern "C" fn byond_thread_sync(cb: Option<Callback>, data: *mut c_void, 
     if block || on_vm_thread() {
         api(run).map_or(C_NULL, |v| v.0)
     } else {
-        if MAIN_THREAD.get().is_some() {
+        if let Some(q) = foreign_queue(None) {
             let job: Job = Box::new(move |vm: &Vm| {
                 let cx = current().expect("pump pushes a context");
                 let _ = run(vm, &cx);
             });
-            queue(job);
+            q.push(job);
         }
         C_NULL
     }
@@ -1275,14 +1454,14 @@ unsafe extern "C" fn byond_return(waiting: *const CByondValue, retval: *const CB
         set_last_error("not a waiting proc");
         return false;
     }
-    api(move |_, _| {
-        AWAITS.with(|a| match a.borrow_mut().get_mut(&waiting.data) {
+    api_with_await_hint(Some(waiting.data), move |vm, _| {
+        match vm.world.byondapi.awaits.borrow_mut().get_mut(&waiting.data) {
             Some(slot) if slot.result.is_none() => {
                 slot.result = Some(value);
                 Ok(true)
             }
             _ => Ok(false),
-        })
+        }
     })
     .unwrap_or(false)
 }
@@ -1438,37 +1617,38 @@ unsafe extern "C" fn value_inc_ref(src: *const CByondValue) {
     let src = unsafe { read(src) };
     api(move |vm, _| {
         if vm.refcounted(src) {
-            PERSISTENT.with(|t| *t.borrow_mut().entry(key(src)).or_insert(0) += 1);
+            *vm.world.byondapi.persistent.borrow_mut().entry(key(src)).or_insert(0) += 1;
         }
         Ok(())
     });
 }
 
-fn dec(table: &'static std::thread::LocalKey<RefCell<HashMap<(u8, u32), u32>>>, v: Val, on_zero: impl FnOnce(Val)) {
-    table.with(|t| {
-        let mut t = t.borrow_mut();
-        if let Some(n) = t.get_mut(&key(v)) {
-            *n -= 1;
-            if *n == 0 {
-                t.remove(&key(v));
-                on_zero(v);
-            }
+fn dec(table: &RefCell<HashMap<(u8, u32), u32>>, v: Val, on_zero: impl FnOnce(Val)) {
+    let mut t = table.borrow_mut();
+    if let Some(n) = t.get_mut(&key(v)) {
+        *n -= 1;
+        if *n == 0 {
+            t.remove(&key(v));
+            drop(t);
+            on_zero(v);
         }
-    });
+    }
 }
 
 unsafe extern "C" fn value_dec_ref(src: *const CByondValue) {
     let src = unsafe { read(src) };
     api(move |vm, _| {
-        dec(&PERSISTENT, src, |v| counted::candidate(&vm.world.ref_counts, v));
+        dec(&vm.world.byondapi.persistent, src, |v| counted::candidate(&vm.world.ref_counts, v));
         Ok(())
     });
 }
 
 unsafe extern "C" fn value_dec_temp_ref(src: *const CByondValue) {
     // "Only works on the main thread. Does nothing on other threads."
-    if on_vm_thread() {
-        dec(&TEMPORARY, unsafe { read(src) }, super::refcount::candidate);
+    if let Some(world) = current_world_for_api() {
+        dec(&world.byondapi.temporary, unsafe { read(src) }, |v| {
+            counted::candidate(&world.ref_counts, v);
+        });
     }
 }
 
@@ -1757,6 +1937,111 @@ mod shim {
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     fn load() -> Result<(), String> {
         Err("[rustyond] byondapi is only implemented for 64-bit Windows so far".into())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use super::*;
+
+    /// Serialises tests that observe foreign-thread dispatch with no await hint.
+    pub(crate) static FOREIGN_DISPATCH_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn get_dmb_version() -> u32 {
+        unsafe { byond_get_dmb_version() }
+    }
+
+    pub(crate) fn read_var(vm: &Vm<'_>, obj: Val, name: &str) -> Option<Val> {
+        let loc = vm.to_c(obj);
+        let cname = CString::new(name).unwrap();
+        let mut out = C_NULL;
+        let ok = unsafe { byond_read_var(&loc, cname.as_ptr(), &mut out) };
+        ok.then(|| from_c(out))
+    }
+
+    pub(crate) fn write_var(vm: &Vm<'_>, obj: Val, name: &str, value: Val) -> bool {
+        let loc = vm.to_c(obj);
+        let cname = CString::new(name).unwrap();
+        let val = vm.to_c(value);
+        unsafe { byond_write_var(&loc, cname.as_ptr(), &val) }
+    }
+
+    pub(crate) fn inc_ref(vm: &Vm<'_>, value: Val) {
+        let c = vm.to_c(value);
+        unsafe { value_inc_ref(&c) };
+    }
+
+    pub(crate) fn dec_ref(vm: &Vm<'_>, value: Val) {
+        let c = vm.to_c(value);
+        unsafe { value_dec_ref(&c) };
+    }
+
+    pub(crate) fn dec_temp_ref(vm: &Vm<'_>, value: Val) {
+        let c = vm.to_c(value);
+        unsafe { value_dec_temp_ref(&c) };
+    }
+
+    pub(crate) fn refcount(vm: &Vm<'_>, value: Val) -> Option<u32> {
+        let c = vm.to_c(value);
+        let mut out = 0u32;
+        let ok = unsafe { byond_refcount(&c, &mut out) };
+        ok.then_some(out)
+    }
+
+    pub(crate) fn note_temp_ref(vm: &Vm<'_>, value: Val) {
+        let frame = vm.standalone_frame(Val::null(), 0);
+        let cx = Ctx {
+            vm: (vm as *const Vm<'_>).cast::<Vm<'static>>(),
+            frame: &frame as *const Frame,
+            caller_proc: None,
+            depth: 0,
+            in_try: false,
+            persistent: false,
+            args: Vec::new(),
+            abort: None,
+        };
+        vm.note_ref(&cx, value);
+    }
+
+    pub(crate) fn start_await(vm: &Vm<'_>, words: &[u32], pc: usize, f: &Frame) -> CByondValue {
+        let id = vm.world.byondapi.alloc_await_id();
+        vm.world.byondapi.awaits.borrow_mut().insert(id, AwaitSlot { result: None, parked: false });
+        vm.world.byondapi.queue.borrow().insert_await(id);
+        vm.byondapi_park(words, pc, &[], f, id);
+        CByondValue { ty: CALLEE_TYPE, junk: [0; 3], data: id }
+    }
+
+    pub(crate) fn complete_await(waiting: CByondValue, value: Val) -> bool {
+        let ret = CByondValue {
+            ty: match value.tag {
+                0x28 => 0x0F,
+                t => t,
+            },
+            junk: [0; 3],
+            data: value.data,
+        };
+        unsafe { byond_return(&waiting, &ret) }
+    }
+
+    pub(crate) fn last_error() -> String {
+        let ptr = unsafe { byond_last_error() };
+        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+    }
+
+    pub(crate) fn persistent_count(world: &WorldState, v: Val) -> u32 {
+        world.byondapi.persistent.borrow().get(&key(v)).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn temporary_count(world: &WorldState, v: Val) -> u32 {
+        world.byondapi.temporary.borrow().get(&key(v)).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn foreign_read_num_var(obj_ty: u8, obj_id: u32, name: &str) -> Option<f32> {
+        let loc = CByondValue { ty: obj_ty, junk: [0; 3], data: obj_id };
+        let cname = CString::new(name).unwrap();
+        let mut out = C_NULL;
+        let ok = unsafe { byond_read_var(&loc, cname.as_ptr(), &mut out) };
+        ok.then(|| from_c(out).as_f32())
     }
 }
 

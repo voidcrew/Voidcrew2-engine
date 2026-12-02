@@ -276,6 +276,7 @@ pub(crate) struct Lists<'a> {
     pub(crate) dead: &'a RefCell<Vec<u64>>,
     /// Lists whose vector is exactly their assoc keys (see `WorldState::assoc_only`).
     pub(crate) assoc_only: &'a RefCell<HashSet<u32>>,
+    pub(crate) filters: &'a super::filters::FilterState,
     pub(crate) objects: &'a RefCell<Vec<ObjSlot>>,
     pub(crate) class_tags: &'a [u8],
 }
@@ -531,7 +532,7 @@ impl Lists<'_> {
 
     fn kill_with(&self, id: u32, counts: bool) {
         probe::list(id);
-        super::filters::forget_cached_list(id);
+        self.filters.forget_list(id);
         self.assoc_only.borrow_mut().remove(&id);
         let items = self.items.borrow_mut().get_mut(id as usize).map(std::mem::take);
         let assoc = self.assoc.borrow_mut().get_mut(id as usize).map(std::mem::take);
@@ -1008,6 +1009,7 @@ impl Frame {
             alists: &self.alist_ids,
             dead: &self.world.dead_lists,
             assoc_only: &self.world.assoc_only,
+            filters: &self.world.filters,
             objects: &self.objects,
             class_tags: &self.class_tags,
         }
@@ -1024,6 +1026,7 @@ impl Vm<'_> {
             alists: &self.alist_ids,
             dead: &self.world.dead_lists,
             assoc_only: &self.world.assoc_only,
+            filters: &self.world.filters,
             objects: &self.objects,
             class_tags: &self.class_tags_rc,
         }
