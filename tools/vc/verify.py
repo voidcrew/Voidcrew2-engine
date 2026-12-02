@@ -75,7 +75,7 @@ class Verifier:
                     with log.open("rb") as tail:
                         tail.seek(max(0, log.stat().st_size - 2048))
                         lines = tail.read().decode(errors="replace").splitlines()
-                    print(f"  {name} active | {(lines or ['waiting'])[ -1][:130]}", flush=True)
+                    print(f"  {name} active | {(lines or ['waiting'])[-1][:130]}", flush=True)
         if code:
             raise RuntimeError(f"{name} exited {code}, see {log}")
         return log
@@ -158,9 +158,11 @@ class Verifier:
 
     def comparison(self, name, values, limit=False):
         base, cand = (values[k] for k in self.binaries)
-        delta = (statistics.median(cand) / statistics.median(base) - 1) * 100
+        base_median, candidate_median = statistics.median(base), statistics.median(cand)
+        delta = (candidate_median / base_median - 1) * 100
+        exceeds_limit = limit and candidate_median > base_median * 1.03
         self.result(name, metric(base), f"{metric(cand)} ({delta:+.2f}%)",
-                    "FAIL" if limit and delta > 3.0 else "PASS")
+                    "FAIL" if exceeds_limit else "PASS")
 
     def boots(self):
         boots = []

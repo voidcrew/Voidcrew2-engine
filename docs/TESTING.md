@@ -10,7 +10,7 @@ and test commands, and what results to expect, are in `AGENTS.md`; the tools are
 From the candidate source checkout, run the following command with Python 3.11 or newer.
 Supply an existing release executable, the pinned base executable, a compiled Voidcrew fixture,
 the shared `rdheavy/heavy.py` gate, your assigned owner and a free assigned port. Choose a
-new output directory for each run. In PowerShell, for example:
+new output directory for each run. The following command uses PowerShell variables for those inputs.
 
 ```powershell
 python -B tools/vc/verify.py --candidate target/release/byond-dmb.exe --base $baseExe --fixture $fixtureDir --gate $heavyPy --owner $owner --port $port --out $newRunDir
