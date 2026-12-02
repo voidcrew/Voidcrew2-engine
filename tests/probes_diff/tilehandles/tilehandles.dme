@@ -1,0 +1,36 @@
+// A retained turf reference must dispatch against the class currently at its cell.
+/world
+	maxx = 3
+	maxy = 2
+	maxz = 1
+	turf = /turf/floor
+
+/turf/floor
+	var/mark = 7
+
+/turf/floor/gate/Enter(atom/movable/mover, atom/oldloc)
+	mark++
+	return 0
+
+/turf/floor/gate/inherited
+
+/proc/t1()
+	var/turf/floor/target = locate(2, 1, 1)
+	var/turf/start = locate(1, 1, 1)
+	var/obj/mover = new(start)
+	var/area/home = target.loc
+	var/reftext = "\ref[target]"
+	var/first = mover.Move(target)
+	mover.loc = start
+	new /turf/floor/gate/inherited(target)
+	var/refused = mover.Move(target)
+	var/changed = target.mark
+	new /turf/floor(target)
+	var/again = mover.Move(target)
+	var/result = "[!!first]|[refused]|[changed]|[!!again]|[target.mark]|[locate(reftext) == target]|[target.loc == home]|[mover in view(0, home)]"
+	del(mover)
+	return result
+
+/world/New()
+	text2file("T1=[t1()]\n", "oracle_tilehandles.txt")
+	world.log << "TILEHANDLES_DONE"

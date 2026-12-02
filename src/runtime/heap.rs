@@ -101,6 +101,11 @@ impl Heap<'_> {
     }
 
     pub(crate) fn allocated_created_seq(&self, id: u32) -> Option<u32> {
+        if is_tile(id) {
+            let tiles = self.tiles?;
+            tiles.class_of(id)?;
+            return Some(tiles.created_seq(id));
+        }
         self.objects.borrow().get(id as usize).map(|slot| slot.created)
     }
 
@@ -777,6 +782,60 @@ pub(crate) fn with_test_heap(test: impl FnOnce(Heap<'_>, &RefCell<RefCounts>)) {
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+    #[test]
+    fn allocated_tile_fields_and_creation_follow_replacement_and_removal() {
+        use crate::engine::tiles::{Proto, tile_id};
+        use std::rc::Rc;
+
+        let counts = Rc::new(RefCell::default());
+        let creation = Rc::new(Cell::new(17));
+        let tiles = TileMap::new(1, 2, 3, vec![], counts.clone(), creation.clone());
+        tiles.resize_xy(2, 1);
+        tiles.grow_z(1, Proto { class: 0, area: 15 });
+        let heap = Heap {
+            tiles: Some(&tiles),
+            objects: &RefCell::default(),
+            defaults: &[vec![(5, Val::num(20.0))], vec![(5, Val::num(30.0))]],
+            tags: &[0x0a, 0x0a],
+            loc: 4,
+            counts: &counts,
+            next_creation: &creation,
+        };
+        let id = tile_id(2, 1, 1);
+        let original = heap.allocated_created_seq(id).unwrap();
+        let edge = Val::object(23);
+        assert_eq!(heap.allocated_class(id), Some(0));
+        assert_eq!(heap.allocated_own(id, 4), Some(Val::object(15)));
+        assert_eq!(heap.allocated_own(id, 5), None);
+        assert_eq!(heap.allocated_get(id, 5), Some(Val::num(20.0)));
+
+        // Spill the detached inline table, overwrite a reference, then replace the turf.
+        for field in (5..=10).rev() {
+            assert_eq!(heap.allocated_set(id, field, edge), None);
+        }
+        assert_eq!(heap.allocated_set(id, 5, Val::null()), Some(edge));
+        assert_eq!(heap.allocated_get(id, 5), Some(Val::null()));
+        assert_eq!(counts.borrow().object(23), 5);
+        let mut fields = vec![];
+        heap.allocated_own_fields(id, &mut fields);
+        let mut expected = vec![(1, Val { tag: 0x0a, data: 0 }), (4, Val::object(15)), (5, Val::null())];
+        expected.extend((6..=10).map(|field| (field, edge)));
+        assert_eq!(fields, expected);
+
+        tiles.set_class(id, 1);
+        assert!(heap.allocated_created_seq(id).unwrap() > original);
+        assert_eq!(heap.allocated_get(id, 5), Some(Val::num(30.0)));
+        assert_eq!(counts.borrow().object(23), 0);
+        tiles.erase(id);
+        assert_eq!(heap.allocated_class(id), None);
+        assert_eq!(heap.allocated_created_seq(id), None);
+        assert_eq!(heap.allocated_set(id, 5, edge), None);
+        heap.allocated_own_fields(id, &mut fields);
+        assert!(fields.is_empty());
+        assert_eq!(counts.borrow().object(23), 0);
+        assert_eq!(heap.arena_len(), 0);
+    }
+
     #[test]
     fn detached_fields_are_visible_by_exact_id_and_never_counted() {
         with_test_heap(|heap, counts| {
