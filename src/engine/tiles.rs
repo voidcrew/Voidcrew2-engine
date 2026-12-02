@@ -813,7 +813,7 @@ impl TileMap {
         // Only release reports freed space. An install should not scan all of the
         // old level's buffers to compute a value its caller will discard.
         let before = block.is_none().then(|| level.payload_bytes());
-        self.counts.borrow_mut().clear_vars_memos(rect.ids());
+        self.counts.borrow_mut().clear_tile_vars_memos(rect);
         if level
             .classes
             .ids

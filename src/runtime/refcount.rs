@@ -260,10 +260,12 @@ impl RefCounts {
         }
     }
 
-    pub(crate) fn clear_vars_memos(&mut self, owners: impl Iterator<Item = u32>) {
-        for owner in owners {
-            if self.vars_memos.is_empty() { break; }
-            self.clear_vars_memo(owner);
+    pub(crate) fn clear_tile_vars_memos(&mut self, rect: crate::engine::level::Rect) {
+        if self.vars_memos.len() < usize::from(rect.w) * usize::from(rect.h) {
+            let owners: Vec<_> = self.vars_memos.keys().copied().filter(|&id| rect.contains(id)).collect();
+            for owner in owners { self.clear_vars_memo(owner); }
+        } else {
+            for owner in rect.ids() { self.clear_vars_memo(owner); }
         }
     }
 

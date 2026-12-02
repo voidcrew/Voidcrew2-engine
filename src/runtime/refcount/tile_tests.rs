@@ -38,14 +38,21 @@ fn with_tiles(test: impl FnOnce(&Vm<'_>, &TileMap, Proto)) {
         grid.turfs.clear();
         grid.positions.tiles = Some(tiles.clone());
         vm.contents.borrow_mut().tiles = Some(tiles.clone());
-        Rc::make_mut(&mut vm.class_var_order)[class as usize].push(vm.name_id);
+        let air = vm.alloc_string("atmos_adjacent_turfs".to_owned());
+        Rc::make_mut(&mut vm.class_var_order)[class as usize].extend([vm.name_id, air]);
 
         let _binding = vm.exec.bind_world(&vm.world);
         GUARDED.set(true);
         vm.rebuild_ref_counts();
-        vm.world.ref_counts.borrow_mut().enter_large_world();
         test(vm, &tiles, proto);
         GUARDED.set(false);
+    });
+}
+
+fn with_large_tiles(test: impl FnOnce(&Vm<'_>, &TileMap, Proto)) {
+    with_tiles(|vm, tiles, proto| {
+        vm.world.ref_counts.borrow_mut().enter_large_world();
+        test(vm, tiles, proto);
     });
 }
 
@@ -93,7 +100,7 @@ fn assert_ownership(vm: &Vm, value: Val, expected: u32) {
     );
 }
 
-fn bind(vm: &Vm, kind: &str) {
+fn bind(vm: &Vm, field: &str, kind: &str) {
     let frame = vm.standalone_frame(WORLD, 0);
     let text = |s: &str| Val {
         tag: 0x06,
@@ -108,7 +115,7 @@ fn bind(vm: &Vm, kind: &str) {
             tag: 0x0a,
             data: vm.world.default_turf,
         },
-        text("name"),
+        text(field),
         text("tile"),
         text(kind),
     ]);
@@ -135,7 +142,7 @@ fn release(vm: &Vm, proto: Proto) {
 
 #[test]
 fn tile_field_owns_a_datum_until_class_replacement() {
-    with_tiles(|vm, _, proto| {
+    with_large_tiles(|vm, _, proto| {
         let tile = tile_id(WIDTH, HEIGHT, 1);
         let target = datum(vm);
         assert_ownership(vm, target, 0);
@@ -152,12 +159,12 @@ fn tile_field_owns_a_datum_until_class_replacement() {
 }
 
 fn column_lifetime(kind: &str, packed: bool) {
-    with_tiles(|vm, tiles, proto| {
+    with_large_tiles(|vm, tiles, proto| {
         let tile = tile_id(WIDTH, HEIGHT, 1);
         let target = datum(vm);
         // Bind after the DM write to exercise migration as well as direct writes.
         vm.heap().set(tile, vm.name_id, target);
-        bind(vm, kind);
+        bind(vm, "name", kind);
         let member = tiles.bindings.member(proto.class, vm.name_id).unwrap();
         assert_eq!(tiles.bindings.own(tile, member), packed.then_some(target));
         assert_eq!(tiles.raw_own(tile, vm.name_id), (!packed).then_some(target));
@@ -183,8 +190,8 @@ fn spilled_integer_binding_owns_a_datum_until_level_release() {
 
 #[test]
 fn palette_column_counts_shared_cells_and_preserves_the_outside_cell() {
-    with_tiles(|vm, _, proto| {
-        bind(vm, "palette8");
+    with_large_tiles(|vm, _, proto| {
+        bind(vm, "name", "palette8");
         let target = datum(vm);
         vm.heap().set(tile_id(1, 1, 1), vm.name_id, target);
         vm.heap().set(tile_id(WIDTH, HEIGHT, 1), vm.name_id, target);
@@ -202,7 +209,7 @@ fn palette_column_counts_shared_cells_and_preserves_the_outside_cell() {
 
 #[test]
 fn registered_image_owns_one_reference_across_install_override_and_release() {
-    with_tiles(|vm, tiles, proto| {
+    with_large_tiles(|vm, tiles, proto| {
         let shared = datum(vm);
         let field = vm.name_id;
         let define = || {
@@ -263,7 +270,7 @@ fn registered_image_owns_one_reference_across_install_override_and_release() {
 
 #[test]
 fn tile_contents_and_native_views_survive_only_while_owned() {
-    with_tiles(|vm, _, proto| {
+    with_large_tiles(|vm, _, proto| {
         let tile = tile_id(WIDTH, HEIGHT, 1);
         let frame = vm.standalone_frame(Val::object(tile), 0);
         let member = Val::object(vm.heap().alloc(3, &[])); // /obj in the fixture.
@@ -299,13 +306,83 @@ fn tile_contents_and_native_views_survive_only_while_owned() {
 #[test]
 #[should_panic(expected = "reachable collector candidate")]
 fn guard_rejects_a_false_zero_on_a_bound_tile_field() {
-    with_tiles(|vm, _, _| {
-        bind(vm, "val");
+    with_large_tiles(|vm, _, _| {
+        bind(vm, "name", "val");
         let target = datum(vm);
         let tile = tile_id(WIDTH, HEIGHT, 1);
         vm.world.ref_counts.borrow_mut().refresh_edges(vm);
         vm.heap().set(tile, vm.name_id, target);
         vm.world.ref_counts.borrow_mut().remove(target); // Only the maintained count is wrong.
         tick(vm);
+    });
+}
+
+#[test]
+fn releasing_image_air_adjacency_drops_only_the_removed_lists() {
+    with_large_tiles(|vm, tiles, proto| {
+        let name = "atmos_adjacent_turfs";
+        bind(vm, name, "val");
+        let field = vm.string_ids(name)[0];
+        let mut lists = Vec::new();
+        // Three image turfs have one mutable adjacency list each. Their keys
+        // are stable coordinate handles, including the coordinate being released.
+        for x in 1..=3 {
+            let id = vm.lists().create(Vec::new(), false);
+            for neighbour in [x - 1, x + 1].into_iter().filter(|n| (1..=3).contains(n)) {
+                vm.lists()
+                    .set(id, Val::object(tile_id(neighbour, 1, 1)), Val::num(1.));
+            }
+            let value = Val {
+                tag: 0x28,
+                data: id,
+            };
+            vm.heap().set(tile_id(x, 1, 1), field, value);
+            lists.push(value);
+        }
+        tick(vm);
+        for &list in &lists {
+            assert_ownership(vm, list, 1);
+        }
+
+        level::release(vm, 1, 1, 1, 1, 1, proto).unwrap();
+        assert_ownership(vm, lists[0], 0);
+        assert_ownership(vm, lists[1], 1);
+        assert_eq!(
+            vm.lists().items(lists[1].data),
+            [Val::object(tile_id(3, 1, 1))]
+        );
+        tick(vm);
+        assert!(!vm.lists().is_live(lists[0].data));
+
+        level::release(vm, 1, 2, 1, 1, 1, proto).unwrap();
+        assert_eq!(tiles.own(tile_id(3, 1, 1), field), Some(Val::null()));
+        for &list in &lists[1..] {
+            assert_ownership(vm, list, 0);
+        }
+        tick(vm);
+        assert!(lists.iter().all(|list| !vm.lists().is_live(list.data)));
+    });
+}
+
+#[test]
+fn a_small_world_releases_a_replaced_vars_view_after_its_external_alias() {
+    with_tiles(|vm, _, proto| {
+        let tile = tile_id(1, 1, 1);
+        let outside = tile_id(WIDTH, HEIGHT, 1);
+        let frame = vm.standalone_frame(Val::object(tile), 0);
+        let old = make_vars_list(&frame);
+        let other = make_vars_list(&vm.standalone_frame(Val::object(outside), 0));
+        vm.heap().set(outside, vm.name_id, old);
+        level::release(vm, 1, 1, 1, WIDTH - 1, HEIGHT, proto).unwrap();
+        let new = make_vars_list(&frame);
+        assert_ne!(old, new);
+        tick(vm);
+        for value in [old, new, other] {
+            assert_ownership(vm, value, 1);
+        }
+        vm.heap().unset(outside, vm.name_id);
+        tick(vm);
+        assert!(!vm.lists().is_live(old.data) && !vm.vars_proxies.borrow().contains_key(&old.data));
+        assert!(vm.lists().is_live(new.data) && vm.lists().is_live(other.data));
     });
 }

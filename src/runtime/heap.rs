@@ -293,25 +293,35 @@ impl Heap<'_> {
     /// need migration. Existing column values already reside in the right place.
     pub(crate) fn sweep_bindings(&self) {
         let mut scratch = Vec::new();
-        self.for_each(&mut |id, class| {
-            if !self.bindings.class_has(class) { return; }
-            if is_tile(id) {
-                self.tiles.unwrap().migrate_bindings(id, class, &mut scratch);
-            } else {
-                let mut arena = self.objects.borrow_mut();
-                let fields = &mut arena[id as usize].fields;
-                fields.extract_bound(self.bindings, class, &mut scratch);
-                for &(field, v) in &scratch {
-                    let m = self.bindings.member(class, field).unwrap();
-                    // This edge already belongs to the slot. A duplicate alias
-                    // displaced in the sweep relinquishes exactly one owner.
-                    if let Some(old) = self.store_bound(id, fields, m, v) {
-                        RefCounts::guard_dirty(self.counts, true, id);
-                        self.replace_edge(id, class, m.field, Some(old), None);
+        for (id, slot) in self.objects.borrow_mut().iter_mut().enumerate() {
+            let class = slot.class_id;
+            if !self.bindings.class_has(class) { continue; }
+            let id = id as u32;
+            slot.fields.extract_bound(self.bindings, class, &mut scratch);
+            for &(field, v) in &scratch {
+                let m = self.bindings.member(class, field).unwrap();
+                // This edge already belongs to the slot. A duplicate alias
+                // displaced in the sweep relinquishes exactly one owner.
+                if let Some(old) = self.store_bound(id, &mut slot.fields, m, v) {
+                    RefCounts::guard_dirty(self.counts, true, id);
+                    self.replace_edge(id, class, m.field, Some(old), None);
+                }
+            }
+        }
+        // Only sparse overrides can move into a new column. Preserve coordinate
+        // order for palette reservations without walking every uniform tile.
+        if let Some(tiles) = self.tiles {
+            let (w, h, depth) = tiles.dims();
+            let mut ids = Vec::new();
+            for z in 1..=depth {
+                tiles.unbound_fields_in(crate::engine::level::Rect { z, x: 1, y: 1, w, h }, &mut ids);
+                for &id in &ids {
+                    if let Some(class) = tiles.class_of(id) && self.bindings.class_has(class) {
+                        tiles.migrate_bindings(id, class, &mut scratch);
                     }
                 }
             }
-        });
+        }
     }
 
     pub(crate) fn set_untracked(&self, id: u32, field: u32, v: Val) -> Option<Val> {
