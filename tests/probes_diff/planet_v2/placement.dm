@@ -44,6 +44,8 @@ var/global/area/cave/cave
 var/global/planet_name
 
 /proc/placement_setup(list/spec)
+    world.maxx = 125
+    world.maxy = 126
     surface = new
     cave = new
     GLOB = new
@@ -108,10 +110,17 @@ var/global/planet_name
     if(!islist(value)) return value
     var/list/source = value
     var/list/result = list()
+    // A record may contain explicitly null fields (gas, scan_state or the
+    // river biome filter). Preserve each association, including null.
+    var/record = FALSE
+    for(var/key in source)
+        if(istext(key) && !isnull(source[key]))
+            record = TRUE
+            break
     for(var/i in 1 to length(source))
         var/key = source[i]
         var/restored = restore_paths(key)
-        if(istext(key) && !isnull(source[key]))
+        if(record)
             result[restored] = key == "name" ? source[key] : restore_paths(source[key])
         else
             result += list(restored)
