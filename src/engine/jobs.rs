@@ -752,6 +752,9 @@ impl JobSystem {
         wakes
     }
     pub(crate) fn pump(&self, vm: &Vm) {
+        // The scheduler has returned from native callbacks and has not taken
+        // any runnable continuation out of the world's root inventory yet.
+        vm.collect_tick();
         let now = vm.now.get();
         if self.pool.next_pump.load(Ordering::Acquire) > now {
             return;

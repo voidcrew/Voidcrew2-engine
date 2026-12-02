@@ -171,38 +171,32 @@ fn queue(job: Job) {
 /// `Byond_Refcount` but deliberately excluded from the VM's own `refcount()`;
 /// `native_root_holds` uses them to keep a candidate from being collapsed.
 pub(crate) fn for_each_native_value(mut visit: impl FnMut(Val)) {
-    if let Some(exec) = ExecCtx::try_current() {
-        if let Ok(contexts) = exec.ctx.try_borrow() {
-            for cx in contexts.iter() {
-                for &value in &cx.args {
-                    visit(value);
-                }
-            }
-        }
+    let _ = try_native_roots(&mut visit);
+}
+
+// vc: roots. Held values are acquired/released on the VM thread. Worker jobs
+// are opaque until dispatched, so a pending callback prevents collection.
+pub(crate) fn try_native_roots(mut visit: impl FnMut(Val)) -> Option<()> {
+    let exec = ExecCtx::try_current()?;
+    if !JOBS.try_lock().ok()?.is_empty() { return None; }
+    for cx in exec.ctx.try_borrow().ok()?.iter() {
+        for &value in &cx.args { visit(value); }
     }
-    let _ = AWAITS.try_with(|awaits| {
-        if let Ok(awaits) = awaits.try_borrow() {
-            for slot in awaits.values() {
-                if let Some(value) = slot.result {
-                    visit(value);
-                }
-            }
+    AWAITS.try_with(|slots| {
+        for slot in slots.try_borrow().ok()?.values() {
+            if let Some(v) = slot.result { visit(v); }
         }
-    });
-    let mut visit_table = |table: &'static std::thread::LocalKey<RefCell<HashMap<(u8, u32), u32>>>| {
-        let _ = table.try_with(|held| {
-            if let Ok(held) = held.try_borrow() {
-                for (&(tag, data), &count) in held.iter() {
-                    let value = Val { tag, data };
-                    for _ in 0..count {
-                        visit(value);
-                    }
-                }
+        Some(())
+    }).ok()??;
+    for table in [&PERSISTENT, &TEMPORARY] {
+        table.try_with(|held| {
+            for (&(tag, data), &count) in held.try_borrow().ok()?.iter() {
+                for _ in 0..count { visit(Val { tag, data }); }
             }
-        });
-    };
-    visit_table(&PERSISTENT);
-    visit_table(&TEMPORARY);
+            Some(())
+        }).ok()??;
+    }
+    Some(())
 }
 
 /// Once per tick: the references handed out during it on the VM thread end.

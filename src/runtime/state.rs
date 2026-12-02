@@ -931,6 +931,9 @@ pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -
     }
     let id = f.push_list(keys);
     f.vars_proxies.borrow_mut().insert(id, proxy);
+    if let VarProxy::Obj(owner) = proxy {
+        f.world.ref_counts.borrow_mut().proxy_owners.insert(owner);
+    }
     let list = Val { tag: 0x28, data: id };
     match proxy {
         VarProxy::Global => unreachable!(),
@@ -1778,6 +1781,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                     let mut cache = f.world.tag_cache.borrow_mut();
                     if let Some(old) = old_tag {
                         cache.remove(&old);
+                        counted::candidate(&f.world.ref_counts, Val::object(object));
                     }
                     if let Some(new) = new_tag {
                         cache.remove(&new);

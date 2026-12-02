@@ -27,6 +27,14 @@ pub(crate) struct WorldLifecycle {
     hook_results: RefCell<Vec<(u32, Val)>>,
 }
 
+impl WorldLifecycle {
+    // vc: roots
+    pub(crate) fn try_hook_roots(&self, mut visit: impl FnMut(Val)) -> Option<()> {
+        for &(_, value) in self.hook_results.try_borrow().ok()?.iter() { visit(value); }
+        Some(())
+    }
+}
+
 /// What `world/IsBanned` decided for a login.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BanVerdict {
