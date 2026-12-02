@@ -421,3 +421,31 @@ fn finished_air_pairs_have_independent_counted_lists() {
         assert_eq!(vm.lists().len(right.data), 1);
     });
 }
+
+#[test]
+fn releasing_upper_turf_unlinks_below_and_horizontal_without_losing_other_edges() {
+    with_large_tiles(|vm, tiles, proto| {
+        tiles.grow_z(3, proto);
+        bind(vm, "atmos_adjacent_turfs", "val");
+        let field = vm.string_ids("atmos_adjacent_turfs")[0];
+        let upper = tile_id(2,2,2);
+        let below = tile_id(2,2,1);
+        let above = tile_id(2,2,3);
+        let side = tile_id(3,2,2);
+        let retained = tile_id(3,2,1);
+        let mut original = Vec::new();
+        for (id, edges) in [(upper,vec![below,side,above]),(side,vec![upper]),
+            (below,vec![upper,retained]),(above,vec![upper])] {
+            let list = Val { tag: 0x28, data: vm.lists().create(vec![], false) };
+            for other in edges { vm.lists().set(list.data,Val::object(other),Val::num(1.)); }
+            vm.heap().set(id,field,list);
+            original.push(list);
+        }
+        level::release(vm,2,2,2,1,1,proto).unwrap();
+        assert_eq!(vm.heap().get(below,field),Some(original[2]));
+        assert_eq!(vm.lists().items(original[2].data),[Val::object(retained)]);
+        assert_eq!(vm.lists().get(original[2].data,Val::object(retained)),Some(Val::num(1.)));
+        for id in [side,above] { assert_eq!(vm.heap().get(id,field),Some(Val::null())); }
+        for (i,list) in original.into_iter().enumerate() { assert_ownership(vm,list,u32::from(i==2)); }
+    });
+}

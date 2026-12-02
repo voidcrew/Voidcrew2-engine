@@ -110,32 +110,39 @@ impl Rect {
     /// An outside turf survives a replacement and keeps its mutable adjacency
     /// list. Remove its old inside endpoint before control returns to DM.
     fn unlink_boundary_air(self, vm: &Vm, tiles: &TileMap) {
-        let Some(column) = tiles.bindings.column("atmos_adjacent_turfs") else { return };
-        if tiles.bindings.kind(column) != ColKind::Val { return }
-        let (width, height, _) = tiles.dims();
-        let unlink = |ix, iy, ox, oy| {
-            if ox == 0 || oy == 0 || ox > width || oy > height { return }
-            let outside = tile_id(ox, oy, self.z);
-            let list = col_get(tiles, column, outside);
-            if list.tag != 0x28 { return }
-            let inside = Val::object(tile_id(ix, iy, self.z));
+        let fields = vm.string_ids("atmos_adjacent_turfs");
+        if fields.is_empty() { return }
+        let (width, height, depth) = tiles.dims();
+        let unlink = |inside: u32, x, y, z| {
+            if x == 0 || y == 0 || z == 0 || x > width || y > height || z > depth { return }
+            let outside = tile_id(x,y,z);
             let lists = vm.lists();
-            if let Some(index) = lists.items(list.data).iter().position(|v| *v == inside) {
-                lists.cut(list.data, index..index + 1);
-                if lists.len(list.data) == 0 {
-                    let _ = col_set(tiles, column, outside, Val::null());
+            for &field in &fields {
+                let Some(list) = vm.heap().get(outside, field).filter(|v| v.tag == 0x28) else { continue };
+                let target = Val::object(inside);
+                let items = lists.items(list.data);
+                for (i, _) in items.iter().enumerate().rev().filter(|(_, v)| **v == target) {
+                    lists.cut(list.data,i..i+1);
+                }
+                if items.contains(&target) && lists.len(list.data) == 0 {
+                    vm.heap().set(outside, field, Val::null());
                 }
             }
         };
         let right = self.x + self.w - 1;
         let top = self.y + self.h - 1;
         for x in self.x..=right {
-            unlink(x, self.y, x, self.y - 1);
-            unlink(x, top, x, top + 1);
+            unlink(tile_id(x,self.y,self.z), x,self.y-1,self.z);
+            unlink(tile_id(x,top,self.z), x,top+1,self.z);
         }
         for y in self.y..=top {
-            unlink(self.x, y, self.x - 1, y);
-            unlink(right, y, right + 1, y);
+            unlink(tile_id(self.x,y,self.z), self.x-1,y,self.z);
+            unlink(tile_id(right,y,self.z), right+1,y,self.z);
+        }
+        for id in self.ids() {
+            let (x,y,z) = tile_xyz(id);
+            unlink(id,x,y,z-1);
+            unlink(id,x,y,z+1);
         }
     }
     fn scrub(self, vm: &Vm, tiles: &TileMap) {
