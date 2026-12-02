@@ -2,6 +2,7 @@
 
 use super::icons::PIXELS;
 use super::state::*;
+use super::textref::allocated_class;
 use super::{Lists, refcount::{RefCounts, counted}};
 use std::cell::RefCell;
 
@@ -267,7 +268,7 @@ impl<'a> Vm<'a> {
         if value.tag != 0x29 {
             return self.render_val(&value);
         }
-        let Some(class) = self.heap().allocated_class(value.data) else { return String::new() };
+        let Some(class) = allocated_class(self.heap(), value.data) else { return String::new() };
         // A built-in datum (`/sound`, `/savefile`, ...) has no DMB class, so its
         // type path comes from the built-in registry. dd.exe prints the path.
         if let Some(builtin) = self.builtin_types.borrow().get(&value.data) {
@@ -1234,7 +1235,7 @@ impl<'a> Vm<'a> {
                     } else if type_tags.contains(&ty.tag) {
                         let target = ty.data as usize;
                         let subj = if v.tag == 0x29 {
-                            f.heap().allocated_class(v.data).map(|class| class as usize)
+                            allocated_class(f.heap(), v.data).map(|class| class as usize)
                         } else if type_tags.contains(&v.tag) {
                             Some(v.data as usize)
                         } else {

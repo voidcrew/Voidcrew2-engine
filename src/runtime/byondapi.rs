@@ -42,6 +42,7 @@
 
 use super::exec_ctx::ExecCtx;
 use super::state::*;
+use super::textref::allocated_class;
 use super::refcount::counted;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -497,7 +498,7 @@ impl<'a> Vm<'a> {
             0x29 => {
                 let heap = f.heap();
                 heap.own(loc.data, name).is_some()
-                    || heap.allocated_class(loc.data).is_some_and(|class| vars_known(f, class as usize, name))
+                    || allocated_class(heap, loc.data).is_some_and(|class| vars_known(f, class as usize, name))
             }
             0x0E => {
                 f.world_var_ids.contains(&name)

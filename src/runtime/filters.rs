@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use super::state::*;
+use super::textref::allocated_class;
 
 /// The `builtin_types` path that marks a filter object. It is not a type path, so
 /// `istype(F, /dm_filter)` and `istype(F, /datum)` stay false as in dd.exe.
@@ -197,7 +198,7 @@ pub(crate) fn after_var_write(f: &Frame, object: u32, field: u32, changed: bool)
         return;
     }
     let class = FILTER_CLASS.with(Cell::get);
-    if f.heap().allocated_class(object) != class {
+    if allocated_class(f.heap(), object) != class {
         return;
     }
     if let Some(owner) = owner_of(object) {

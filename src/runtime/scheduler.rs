@@ -1,6 +1,7 @@
 //! Suspended call chains and task scheduling.
 
 use super::state::*;
+use super::textref::allocated_class;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 struct ListMemory {
@@ -342,7 +343,7 @@ impl Vm<'_> {
         }
         let initialized = self.strings.iter().position(|s| s == "initialized").map(|id| id as u32);
         for (&id, calls) in &audit.subsystem_init {
-            if let Some(class) = self.heap().allocated_class(id) {
+            if let Some(class) = allocated_class(self.heap(), id) {
                 let status = initialized.and_then(|field| self.heap().own(id, field)).is_some_and(|v| v.truthy());
                 let calls: Vec<_> = calls.iter().map(|(path, count)| serde_json::json!({
                     "proc":path, "entered":count.entered, "returned":count.returned, "failed":count.failed,
