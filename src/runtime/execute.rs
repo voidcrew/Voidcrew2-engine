@@ -984,12 +984,25 @@ impl<'a> Vm<'a> {
                         if let (Some(vid), Some(&loc)) = (verbs_id, nargs.first())
                             && loc.tag == 0x29
                         {
-                            let current = f.heap().get(loc.data, vid);
+                            let heap = f.heap();
+                            // A stale receiver can still carry a detached verbs list. The
+                            // live heap view intentionally hides fields on deleted slots.
+                            let deleted = slot_class(heap, loc.data) == Some(DELETED_CLASS);
+                            let current = if deleted {
+                                self.field_by_name(loc, "verbs")
+                            } else {
+                                heap.get(loc.data, vid)
+                            };
                             let list = match current {
                                 Some(Val { tag: 0x28, data: id }) => id,
                                 _ => {
                                     let id = f.push_list(Vec::new());
-                                    f.heap().set(loc.data, vid, Val { tag: 0x28, data: id });
+                                    let value = Val { tag: 0x28, data: id };
+                                    if deleted {
+                                        self.set_field_by_name(loc, "verbs", value);
+                                    } else {
+                                        heap.set(loc.data, vid, value);
+                                    }
                                     id
                                 }
                             };
@@ -6816,8 +6829,15 @@ impl<'a> Vm<'a> {
                     && !vars_known(f, class as usize, id)
                     && !(self.is_image_family(class) && self.is_image_visual_var(id))
                 {
-                    let path = self.class_paths.get(class as usize).map_or("", String::as_str);
-                    return Err(format!("undefined variable {path}/var/{}", self.string_of(id)));
+                    let name = self.string_of(id);
+                    // Verb construction uses the first compiled spelling of "verbs".
+                    let detached = class == DELETED_CLASS
+                        && (name != "verbs" || self.string_ids("verbs").first() == Some(&id))
+                        && self.field_by_name(receiver, &name).is_some();
+                    if !detached {
+                        let path = self.class_paths.get(class as usize).map_or("", String::as_str);
+                        return Err(format!("undefined variable {path}/var/{name}"));
+                    }
                 }
             }
         }
