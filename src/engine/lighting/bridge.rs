@@ -14,7 +14,7 @@ const fn entry(name: &'static str, min_args: u8, max_args: u8, call: BridgeFn) -
     }
 }
 pub(crate) fn entries() -> &'static [BridgeEntry] {
-    &[
+    const ENTRIES: &[BridgeEntry] = &[
         entry("rd_light_set", 4, 9, set),
         entry("rd_light_remove", 1, 1, remove),
         entry("rd_light_batch", 1, 1, batch),
@@ -25,7 +25,9 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_light_colors", 1, 1, tile_colors),
         entry("rd_light_drain", 1, 1, drain),
         entry("rd_light_pending", 0, 0, pending),
-    ]
+        entry("rd_light_receiver", 1, 1, receiver),
+    ];
+    ENTRIES
 }
 
 fn registry<'a>(cx: &'a BridgeCx) -> &'a RefCell<Lighting> {
@@ -146,13 +148,9 @@ fn region(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     {
         return Err("receiver rectangle outside map".into());
     }
-    let on = a[5].truthy();
-    let mut lights = registry(cx).borrow_mut();
-    for py in y..=y + (h - 1) {
-        for px in x..=x + (w - 1) {
-            lights.receiver((px, py, z), on);
-        }
-    }
+    registry(cx)
+        .borrow_mut()
+        .region((x, y, z), x + (w - 1), y + (h - 1), a[5].truthy());
     ok()
 }
 fn stack(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
@@ -192,6 +190,17 @@ fn links(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         lights.invalidate(page(p));
     }
     ok()
+}
+
+fn receiver(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let p = turf(cx, a, 0)?;
+    let enabled = cx
+        .vm
+        .world
+        .lighting
+        .get()
+        .is_some_and(|r| r.borrow().receivers.has(p));
+    Ok(BridgeOut::Value(Val::num(u8::from(enabled) as f32)))
 }
 
 fn lum(cx: &BridgeCx, a: &[Val]) -> BridgeResult {

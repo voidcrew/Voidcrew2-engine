@@ -42,6 +42,12 @@ fn corners((x, y, z): Coords) -> [Coords; 4] {
 struct Mask([u64; 4]);
 
 impl Mask {
+    fn union(&mut self, other: Self) {
+        for (word, bits) in self.0.iter_mut().zip(other.0) {
+            *word |= bits;
+        }
+    }
+
     fn set(&mut self, index: usize, enabled: bool) -> bool {
         let word = &mut self.0[index / 64];
         let bit = 1u64 << (index % 64);
@@ -91,6 +97,44 @@ impl TileSet {
         }
         changed
     }
+    /// Modify one receiver rectangle a page at a time. Report only transitions.
+    fn rectangle(
+        &mut self,
+        (x, y, z): Coords,
+        right: i32,
+        top: i32,
+        on: bool,
+        mut changed: impl FnMut(PageKey, Mask),
+    ) {
+        for py in y / SIDE..=top / SIDE {
+            for px in x / SIDE..=right / SIDE {
+                let key = (px, py, z);
+                let lo = (x - px * SIDE).max(0);
+                let hi = (right - px * SIDE).min(SIDE - 1);
+                let row = ((1u64 << (hi - lo + 1)) - 1) << lo;
+                let mut mask = self.0.get(&key).copied().unwrap_or_default();
+                let old = mask;
+                for i in (y - py * SIDE).max(0)..=(top - py * SIDE).min(SIDE - 1) {
+                    let bit = (i * SIDE) as usize;
+                    let bits = row << (bit % 64);
+                    if on {
+                        mask.0[bit / 64] |= bits;
+                    } else {
+                        mask.0[bit / 64] &= !bits;
+                    }
+                }
+                if mask != old {
+                    changed(key, Mask(std::array::from_fn(|i| old.0[i] ^ mask.0[i])));
+                    if mask == Mask::default() {
+                        self.0.remove(&key);
+                    } else {
+                        self.0.insert(key, mask);
+                    }
+                }
+            }
+        }
+    }
+
     fn take(&mut self, limit: usize) -> Vec<Coords> {
         let batch: Vec<_> = self
             .0
@@ -169,10 +213,11 @@ impl Lighting {
             self.pending.extend(ids);
         }
     }
-    fn receiver(&mut self, p: Coords, on: bool) {
-        if self.receivers.set(p, on) {
-            self.dirty.set(p, true);
-        }
+    fn region(&mut self, origin: Coords, right: i32, top: i32, enabled: bool) {
+        self.receivers
+            .rectangle(origin, right, top, enabled, |key, mask| {
+                self.dirty.0.entry(key).or_default().union(mask);
+            });
     }
     fn raw(&self, p: Coords) -> Rgb {
         self.pages
@@ -221,7 +266,7 @@ fn parallel_map<T: Send + Sync>(
 
 struct Publication {
     effects: BTreeMap<u32, Effect>,
-    pages: Vec<(PageKey, Option<CornerPage>, Mask)>,
+    pages: Vec<(PageKey, Option<CornerPage>, TileSet)>,
 }
 
 impl Lighting {
@@ -273,11 +318,16 @@ impl Lighting {
                     }
                 }
             }
-            let mut dirty = Mask::default();
+            let mut dirty = TileSet::default();
             for (i, &sum) in sums.iter().enumerate() {
                 let before = old.map_or([0.; 3], |p| p.sums[i]);
                 if before != sum && display(before) != display(sum) {
-                    dirty.set(i, true);
+                    let (x, y, z) = position(*key, i);
+                    for p in [(x, y, z), (x + 1, y, z), (x, y + 1, z), (x + 1, y + 1, z)] {
+                        if self.receivers.has(p) {
+                            dirty.set(p, true);
+                        }
+                    }
                 }
             }
             (
@@ -313,13 +363,8 @@ impl Lighting {
             } else {
                 self.pages.remove(&key);
             }
-            for i in dirty.indices() {
-                let (x, y, z) = position(key, i);
-                for p in [(x, y, z), (x + 1, y, z), (x, y + 1, z), (x + 1, y + 1, z)] {
-                    if self.receivers.has(p) {
-                        self.dirty.set(p, true);
-                    }
-                }
+            for (key, mask) in dirty.0 {
+                self.dirty.0.entry(key).or_default().union(mask);
             }
         }
         self.pending.clear();

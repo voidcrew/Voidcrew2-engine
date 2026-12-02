@@ -62,11 +62,20 @@ impl Lighting {
             }
         }
         let mut affected = BTreeSet::new();
-        for id in r.ids() {
-            let (x, y, _) = crate::engine::tiles::tile_xyz(id);
-            let p = (x.into(), y.into(), z);
-            self.receivers.set(p, false);
-            self.dirty.set(p, false);
+        self.receivers
+            .rectangle((x0, y0, z), x1 - 1, y1 - 1, false, |_, _| {});
+        self.dirty
+            .rectangle((x0, y0, z), x1 - 1, y1 - 1, false, |_, _| {});
+        // Packed turf IDs are contiguous within a row. The rectangle is
+        // guaranteed free of movables by level::Rect::empty.
+        let mut removed = BTreeSet::new();
+        for y in r.y..r.y + r.h {
+            let first = crate::engine::tiles::tile_id(r.x, y, r.z);
+            let last = first + u32::from(r.w - 1);
+            removed.extend(self.sources.range(first..=last).map(|(&id, _)| id));
+            removed.extend(self.pending.range(first..=last));
+        }
+        for id in removed {
             self.sources.remove(&id);
             self.pending.remove(&id);
             if let Some(effect) = self.effects.remove(&id) {
@@ -117,7 +126,21 @@ impl Lighting {
 impl WorldState {
     pub(crate) fn light_release(&self, r: Rect) {
         if let Some(reg) = self.lighting.get() {
-            reg.borrow_mut().release(r);
+            let mut lights = reg.borrow_mut();
+            lights.release(r);
+            let (w, h, _) = self.grid.borrow().dimensions;
+            if (r.x, r.y, i32::from(r.w), i32::from(r.h)) == (1, 1, w, h) {
+                let z = i32::from(r.z);
+                lights.topology.levels.remove(&z);
+                for (_, below, above) in lights.topology.levels.values_mut() {
+                    if *below == z {
+                        *below = 0;
+                    }
+                    if *above == z {
+                        *above = 0;
+                    }
+                }
+            }
         }
     }
     pub(crate) fn light_deleted(&self, id: u32) {

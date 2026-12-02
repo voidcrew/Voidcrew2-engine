@@ -87,7 +87,9 @@ impl Sample {
                 blocked: true,
                 skip_corners: true,
                 invisible: true,
-                area_lit: false,
+                // No turf is returned here. Mark the absent position bright
+                // so map edges do not force a darkness flood in a lit area.
+                area_lit: true,
                 lum: 0.,
             };
         };
