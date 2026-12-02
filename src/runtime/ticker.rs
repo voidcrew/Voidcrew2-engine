@@ -138,7 +138,7 @@ impl<'a> Vm<'a> {
         f.loop_slice = LoopSlice { parked_tick: Some(now), ..LoopSlice::background_now() };
         self.pending.borrow_mut().push(TaskState {
             frames: vec![Cont {
-                words: words.to_vec(),
+                code: CodeRef::capture(self, f.proc_index, words),
                 pc: resume_pc,
                 stack: stack.to_vec(),
                 f: f.parked(),

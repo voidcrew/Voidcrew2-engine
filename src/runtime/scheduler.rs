@@ -387,7 +387,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn suspend_frame(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, action: ResumeAction) {
         let cont = Cont {
-            words: words.to_vec(),
+            code: CodeRef::capture(self, f.proc_index, words),
             pc,
             stack: stack.to_vec(),
             f: f.parked(),
@@ -476,7 +476,7 @@ impl<'a> Vm<'a> {
                     .iter().rev()
                     .map(|outer| super::refcount::ActiveFrame::enter(&outer.f))
                     .collect();
-                self.exec_slice(&c.words, &mut c.f, 0, &mut c.stack, c.pc, true)
+                self.exec_slice(c.code.words(self), &mut c.f, 0, &mut c.stack, c.pc, true)
             };
             // This slice can acquire a new operand after its saved entry frame.
             super::refcount::counted::candidate(&self.world.ref_counts, c.f.aug_rhs);

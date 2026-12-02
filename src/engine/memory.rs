@@ -1,7 +1,7 @@
 //! Optional, tick-boundary memory census. A completed JSON request identifies a sample.
 use std::path::PathBuf;
 use serde_json::{Value, json};
-use crate::runtime::{Cont, Fields, MapMutation, MutationKey, TaskState, Vm};
+use crate::runtime::{CodeRef, Cont, Fields, MapMutation, MutationKey, TaskState, Vm};
 use crate::net::server::Server;
 
 pub(crate) fn vec_bytes<T>(values: &Vec<T>) -> usize {
@@ -89,7 +89,11 @@ fn process_heap() -> Option<Value> { None }
 
 fn continuation_bytes(frame: &Cont) -> usize {
     let f = &frame.f;
-    vec_bytes(&frame.words) + vec_bytes(&frame.stack) + vec_bytes(&f.args) + vec_bytes(&f.locals)
+    let code_bytes = match &frame.code {
+        CodeRef::List(_) => 0,
+        CodeRef::Owned(words) => size_of_val(words.as_ref()),
+    };
+    code_bytes + vec_bytes(&frame.stack) + vec_bytes(&f.args) + vec_bytes(&f.locals)
         + vec_bytes(&f.tries) + vec_bytes(&f.iters) + vec_bytes(&f.saved_iters)
         + f.iters.iter().chain(&f.saved_iters).map(|it| vec_bytes(&it.items)).sum::<usize>()
 }

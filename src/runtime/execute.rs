@@ -1697,7 +1697,7 @@ impl<'a> Vm<'a> {
                     self.audit_master_sleep(here, d, wake);
                     self.pending.borrow_mut().push(TaskState {
                         frames: vec![Cont {
-                            words: words.to_vec(),
+                            code: CodeRef::capture(self, f.proc_index, words),
                             pc,
                             stack: stack.clone(),
                             f: f.parked(),
@@ -1739,7 +1739,7 @@ impl<'a> Vm<'a> {
                         let ticks = wake_ticks_for_delay(delay, self.world.tick_lag.get());
                         self.pending.borrow_mut().push(TaskState {
                             frames: vec![Cont {
-                                words: words.to_vec(),
+                                code: CodeRef::capture(self, f.proc_index, words),
                                 pc,
                                 stack: Vec::new(),
                                 f: spawned,
@@ -5086,7 +5086,7 @@ impl<'a> Vm<'a> {
                             });
                             self.pending.borrow_mut().push(TaskState {
                                 frames: vec![Cont {
-                                    words: words.to_vec(),
+                                    code: CodeRef::capture(self, f.proc_index, words),
                                     pc,
                                     stack: stack.clone(),
                                     f: f.parked(),
@@ -5125,7 +5125,7 @@ impl<'a> Vm<'a> {
                             });
                             self.pending.borrow_mut().push(TaskState {
                                 frames: vec![Cont {
-                                    words: words.to_vec(),
+                                    code: CodeRef::capture(self, f.proc_index, words),
                                     pc,
                                     stack: stack.clone(),
                                     f: f.parked(),
@@ -5175,7 +5175,7 @@ impl<'a> Vm<'a> {
                             });
                             self.pending.borrow_mut().push(TaskState {
                                 frames: vec![Cont {
-                                    words: words.to_vec(), pc,
+                                    code: CodeRef::capture(self, f.proc_index, words), pc,
                                     stack: stack.clone(), f: f.parked(),
                                     proc: self.exec.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                 }],
@@ -5254,7 +5254,7 @@ impl<'a> Vm<'a> {
                                 });
                                 self.pending.borrow_mut().push(TaskState {
                                     frames: vec![Cont {
-                                        words: words.to_vec(), pc,
+                                        code: CodeRef::capture(self, f.proc_index, words), pc,
                                         stack: stack.clone(), f: f.parked(),
                                         proc: self.exec.cur_proc.get(), action: ResumeAction::None, hook: None, stat_cycle: None,
                                     }],

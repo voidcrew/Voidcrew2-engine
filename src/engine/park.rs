@@ -1,6 +1,6 @@
 //! VM-thread continuations for detached jobs. The task queue keeps their frames rooted.
 use super::jobs::JobHandle;
-use crate::runtime::{Cont, Frame, ResumeAction, TaskState, Val, Vm};
+use crate::runtime::{CodeRef, Cont, Frame, ResumeAction, TaskState, Val, Vm};
 
 fn mark(h: JobHandle) -> Val {
     Val {
@@ -15,7 +15,7 @@ pub(crate) fn park(vm: &Vm, words: &[u32], pc: usize, stack: &[Val], f: &Frame, 
     vm.engine.jobs.mark_wait(h);
     vm.pending.borrow_mut().push(TaskState {
         frames: vec![Cont {
-            words: words.to_vec(),
+            code: CodeRef::capture(vm, f.proc_index, words),
             pc,
             stack: saved,
             f: f.parked(),

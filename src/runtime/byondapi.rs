@@ -981,7 +981,7 @@ impl<'a> Vm<'a> {
         }
         self.pending.borrow_mut().push(TaskState {
             frames: vec![Cont {
-                words: words.to_vec(),
+                code: CodeRef::capture(self, f.proc_index, words),
                 pc,
                 stack: saved,
                 f: f.parked(),

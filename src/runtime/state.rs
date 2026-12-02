@@ -2054,10 +2054,37 @@ pub(crate) enum ResumeAction {
     PushConst(Val),
 }
 
+/// The DMB's code lists are immutable for the life of a VM. Only synthesized
+/// programs need their words retained when execution outlives the caller.
+#[derive(Clone)]
+pub(crate) enum CodeRef {
+    List(usize),
+    Owned(Rc<[u32]>),
+}
+
+impl CodeRef {
+    pub(crate) fn capture(vm: &Vm<'_>, proc_index: usize, words: &[u32]) -> Self {
+        if let Some(proc) = vm.procs.get(proc_index)
+            && let Some(code) = vm.lists.get(proc.code)
+            && std::ptr::eq(code.as_slice(), words)
+        {
+            return Self::List(proc.code);
+        }
+        Self::Owned(Rc::from(words))
+    }
+
+    pub(crate) fn words<'a>(&'a self, vm: &'a Vm<'_>) -> &'a [u32] {
+        match self {
+            Self::List(index) => &vm.lists[*index],
+            Self::Owned(words) => words,
+        }
+    }
+}
+
 /// One suspended frame of a call chain. `frames[0]` is the innermost (deepest) frame.
 #[derive(Clone)]
 pub(crate) struct Cont {
-    pub(crate) words: Vec<u32>,
+    pub(crate) code: CodeRef,
     pub(crate) pc: usize,
     pub(crate) stack: Vec<Val>,
     pub(crate) f: Frame,
@@ -3222,6 +3249,37 @@ pub(super) mod multi_vm_tests {
                 err_log: RefCell::new(Vec::new()),
             }
         }
+    }
+
+    #[test]
+    fn sleeping_proc_keeps_dmb_code_and_synthesized_programs_survive_their_caller() {
+        let program = |value| {
+            let mut words = Vec::new();
+            push_num(&mut words, 1.0);
+            words.push(0x24); // sleep
+            push_num(&mut words, value);
+            words.extend([0x35, AM_GLOBAL, 3, 0x12]);
+            words
+        };
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "resume", ..Default::default() });
+        let proc = 3;
+        let list = fixture.procs[proc].code;
+        fixture.lists[list] = program(17.0);
+        let vm = fixture.vm();
+        let _execution = vm.exec.bind_world(&vm.world);
+        vm.call(proc, Vec::new(), 0, WORLD).unwrap();
+        assert!(matches!(vm.pending.borrow().iter().next().unwrap().frames[0].code,
+            CodeRef::List(index) if index == list));
+        vm.now.set(1);
+        vm.drain();
+        assert_eq!(vm.globals.borrow()[3], Val::num(17.0));
+
+        vm.call_as_program(proc, Vec::new(), 0, WORLD, WORLD, None, Some(&program(31.0))).unwrap();
+        assert!(matches!(vm.pending.borrow().iter().next().unwrap().frames[0].code,
+            CodeRef::Owned(_)));
+        vm.now.set(2);
+        vm.drain();
+        assert_eq!(vm.globals.borrow()[3], Val::num(31.0));
     }
 
     #[test]
