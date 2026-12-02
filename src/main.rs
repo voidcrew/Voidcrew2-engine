@@ -880,6 +880,7 @@ fn refresh_client_huds(
         server.refresh_client_hud(vm, resources, connection, client_id);
     }
     server.refresh_client_images(vm, resources);
+    server.map_checkpoint("hud", vm);
 }
 
 fn dispatch_verbs(
@@ -1660,8 +1661,19 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
 /// A served tick can append the VM-free image/animation suffix to its map jobs.
 /// A disconnect writes the socket, and a reply can resume DM. Join before
 /// either can observe a link, then finish that pass synchronously.
-fn publish_outbound(server: &mut net::server::Server, vm: &Vm<'_>, mut map_window: bool) -> std::time::Duration {
+fn publish_outbound(
+    server: &mut net::server::Server,
+    vm: &Vm<'_>,
+    mut map_window: bool,
+) -> std::time::Duration {
     let mut window_time = std::time::Duration::ZERO;
+    let mut join = |server: &mut net::server::Server| {
+        if std::mem::take(&mut map_window) {
+            let started = std::time::Instant::now();
+            server.finish_map_tick(vm);
+            window_time = started.elapsed();
+        }
+    };
     let _stage = profiler::stage("outbound messages");
     let _timer = Timer::start(Stage::Send);
     // Opens a network pass when no map flush ran first (`flush_map_mutations`).
@@ -1743,11 +1755,9 @@ fn publish_outbound(server: &mut net::server::Server, vm: &Vm<'_>, mut map_windo
                 }
             }
         }
-        if map_window && matches!(action, Outbound::Disconnect { .. }) {
-            let start = std::time::Instant::now();
-            server.finish_map_tick(vm);
-            window_time += start.elapsed();
-            map_window = false;
+        if matches!(action, Outbound::Disconnect { .. }) {
+            server.map_checkpoint("before-disconnect", vm);
+            join(server);
         }
         deliver_outbound(server, vm, action);
     }
@@ -1759,12 +1769,8 @@ fn publish_outbound(server: &mut net::server::Server, vm: &Vm<'_>, mut map_windo
         if winget.is_empty() && prompts.is_empty() {
             break;
         }
-        if map_window {
-            let start = std::time::Instant::now();
-            server.finish_map_tick(vm);
-            window_time += start.elapsed();
-            map_window = false;
-        }
+        server.map_checkpoint("before-reply", vm);
+        join(server);
         for (req, value) in winget {
             vm.resolve_winget(req, &value);
         }
@@ -1782,11 +1788,7 @@ fn publish_outbound(server: &mut net::server::Server, vm: &Vm<'_>, mut map_windo
     // image create must be flushed after the prompt drain, not before it.
     server.flush_images_then_animations(vm);
     server.map_checkpoint("outbound", vm);
-    if map_window {
-        let start = std::time::Instant::now();
-        server.finish_map_tick(vm);
-        window_time += start.elapsed();
-    }
+    join(server);
     window_time
 }
 

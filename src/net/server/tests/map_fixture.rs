@@ -125,9 +125,18 @@ fn fixture(
                 .set(777, Some(vis_movable_holder(777, &[102, 103])));
             server.vis_scanned = true;
         } else if pass == 1 {
+            let prior = server
+                .world
+                .as_ref()
+                .unwrap()
+                .refs
+                .get(Table::Obj, 100)
+                .unwrap();
             server.apply_deleted_mutation(100);
             let w = server.world.as_mut().unwrap();
             let (r, k) = w.refs.ensure(Table::Obj, 450);
+            assert_eq!(prior.0, r);
+            assert_ne!(prior.1, k);
             let mut o = vis_obj(450, r, k);
             o.x = 21;
             o.y = 17;
@@ -295,26 +304,48 @@ fn recorded_map_streams() {
     let (serial, _) = run(3, None, true);
     // Digest of each complete queue stream captured before splitting the sender.
     use sha1::{Digest, Sha1};
-    for (id, expected) in [
-        (20, "c1826f1a17e95cba48b34a5e7a0afd576556b5cb"),
-        (21, "c38d0aec22d806774e18fb2134ea18698613ec13"),
-        (22, "8d4dcbdffe34df7eef57a68b2d9904955ef24f6c"),
+    for (id, expected_stream, expected_checkpoints) in [
+        (
+            20,
+            "c1826f1a17e95cba48b34a5e7a0afd576556b5cb",
+            "9e7d6d0e0a3ee38d6e3992e4fafce3da3fb2b90e",
+        ),
+        (
+            21,
+            "c38d0aec22d806774e18fb2134ea18698613ec13",
+            "a87b8ecce00b8e62e4f581af686df954a268af3b",
+        ),
+        (
+            22,
+            "8d4dcbdffe34df7eef57a68b2d9904955ef24f6c",
+            "40d9fb7356708f7df46a88d58249b963ecd3aadf",
+        ),
     ] {
-        let mut digest = Sha1::new();
+        let mut stream = Sha1::new();
+        let mut checkpoints = Sha1::new();
         for row in serial.0.iter().filter(|row| row["connection"] == id) {
-            digest.update(
-                row["bytes"]
-                    .as_str()
-                    .unwrap()
-                    .split_whitespace()
-                    .map(|s| u8::from_str_radix(s, 16).unwrap())
-                    .collect::<Vec<_>>(),
-            );
+            let bytes: Vec<_> = row["bytes"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .map(|s| u8::from_str_radix(s, 16).unwrap())
+                .collect();
+            checkpoints.update(row["pass"].as_str().unwrap().as_bytes());
+            checkpoints.update([0]);
+            checkpoints.update((bytes.len() as u64).to_le_bytes());
+            checkpoints.update(row["cache"].as_str().unwrap().as_bytes());
+            checkpoints.update([0]);
+            stream.update(bytes);
         }
         assert_eq!(
-            format!("{:x}", digest.finalize()),
-            expected,
+            format!("{:x}", stream.finalize()),
+            expected_stream,
             "legacy serial stream {id}"
+        );
+        assert_eq!(
+            format!("{:x}", checkpoints.finalize()),
+            expected_checkpoints,
+            "legacy serial checkpoints {id}"
         );
     }
     if let Ok(path) = std::env::var("RD_MAP_ORACLE") {

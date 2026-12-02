@@ -2939,7 +2939,15 @@ impl Server {
     fn send_image_frame(&mut self, pending: PendingImageFrame) {
         let Some(world) = self.world.as_ref() else { return };
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == pending.conn) else { return };
-        client.publish_scene(world, move |link,w| link.image_frame(w,pending));
+        client.publish_scene(world, move |link, world| {
+            if link.capture.is_some() {
+                link.record("image-input", &serde_json::json!({
+                    "order": pending.order, "frame": format!("{:?}", pending.frame),
+                    "children": format!("{:?}", pending.children),
+                }));
+            }
+            link.image_frame(world, pending);
+        });
     }
 
     /// Record pending `client.images` changes and animation steps, then send
@@ -3162,7 +3170,7 @@ impl Server {
             eye
         });
         if self.capture_dir.is_some() {
-            c.publish(move |link| link.record("view-input",serde_json::json!({
+            c.publish(move |link| link.record("view-input",&serde_json::json!({
                 "mob":target.mob,"eye":target.eye,"position":[x,y,z],"dir":target.dir,
                 "view":target.view,"eye_perspective":target.eye_perspective,"mob_mapped":target.mob_mapped,
                 "vision":format!("{eye:?}")
@@ -4021,6 +4029,9 @@ impl Server {
         image_updates: &HashMap<u64, Vec<(u64, super::images::WireImage)>>,
     ) {
         use super::animate::CachedAnimStep;
+        if self.capture_dir.is_some() {
+            self.record_animation_inputs(send_time, now, &inputs);
+        }
         // A frame may be built before a client can name its target: TG calls
         // animate() in SetElement() before show_to() publishes the holder's
         // vis_contents children. Track delivery per client, so the later replay
@@ -4683,7 +4694,7 @@ impl Server {
     fn handle_frame(&mut self, idx: usize, seq: u16, f: Frame) -> Result<(), String> {
         let typ = f.typ;
         if self.clients[idx].capture.is_some() && self.clients[idx].phase == Phase::Active {
-            self.clients[idx].record("input",serde_json::json!({"seq":seq,"type":typ,"payload":hex_dump(&f.payload)}));
+            self.clients[idx].record("input",&serde_json::json!({"seq":seq,"type":typ,"payload":hex_dump(&f.payload)}));
         }
 
         // The first handshake is unsequenced and unencrypted. C2sFrameReader
@@ -4778,7 +4789,7 @@ impl Server {
         c.reader.set_mode(C2sMode::Sequenced);
         c.key = Some(key);
         c.seq = seq;
-        if c.capture.is_some() { c.record("session",serde_json::json!({"key":key,"build":hs.build(),"seq":seq})); }
+        if c.capture.is_some() { c.record("session",&serde_json::json!({"key":key,"build":hs.build(),"seq":seq})); }
         c.phase = Phase::AwaitingLogin;
     }
 

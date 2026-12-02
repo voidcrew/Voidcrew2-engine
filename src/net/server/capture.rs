@@ -44,7 +44,7 @@ impl Capture {
         Ok(())
     }
 
-    fn record(&mut self, label: &str, value: serde_json::Value) -> io::Result<()> {
+    fn record(&mut self, label: &str, value: &serde_json::Value) -> io::Result<()> {
         serde_json::to_writer(
             &mut self.index,
             &json!({"event":label,"offset":self.offset,"data":value}),
@@ -66,7 +66,7 @@ impl MapLink {
         }
     }
 
-    pub(super) fn record(&mut self, label: &str, value: serde_json::Value) {
+    pub(super) fn record(&mut self, label: &str, value: &serde_json::Value) {
         if let Some(capture) = &mut self.capture
             && let Err(error) = capture.record(label, value)
         {
@@ -141,10 +141,33 @@ impl MapLink {
 
 impl Server {
     pub(super) fn scene_event(&mut self, label: &'static str, value: serde_json::Value) {
+        let value = Arc::new(value);
         for c in &mut self.clients {
-            let value = value.clone();
-            c.publish(move |link| link.record(label, value));
+            let value = Arc::clone(&value);
+            c.publish(move |link| link.record(label, &value));
         }
+    }
+
+    pub(super) fn record_animation_inputs(
+        &mut self,
+        send_time: f64,
+        now: f64,
+        inputs: &[super::super::animate::AnimInput],
+    ) {
+        let objects: Vec<_> = inputs.iter().map(|input| {
+            let steps: Vec<_> = input.steps.iter().map(|s| json!({
+                "uid":s.uid, "call":s.call_id, "continued":s.continued,
+                "from":s.from, "to":s.to, "retain_until":s.retain_until,
+                "time":s.step.time, "loops":s.step.loops, "easing":s.step.easing,
+                "flags":s.step.flags, "start":s.step.start, "sequence":s.step.seq,
+                "tag":s.step.tag, "command":s.step.command, "slice":s.step.slice
+            })).collect();
+            json!({"object":input.object, "send":input.send, "immediate":input.immediate, "steps":steps})
+        }).collect();
+        self.scene_event(
+            "animation-input",
+            json!({"send_time":send_time, "now":now, "objects":objects}),
+        );
     }
 
     /// A marker within the same action list as the frames on either side.
@@ -156,7 +179,7 @@ impl Server {
         for c in &mut self.clients {
             c.publish(move |link| {
                 let cache = link.cache_state();
-                link.record(label, json!({"tick":tick,"time":time,"cache":cache}));
+                link.record(label, &json!({"tick":tick,"time":time,"cache":cache}));
             });
         }
     }
