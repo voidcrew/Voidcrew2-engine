@@ -133,36 +133,44 @@ fn for_each_step_value(step: &AnimStep, mut visit: impl FnMut(Val)) {
     }
 }
 
-/// The steps still held by the animation registry. They are native snapshots,
-/// so they keep their values alive until the net loop takes them.
-pub(crate) fn for_each_value(mut visit: impl FnMut(Val)) {
-    REGISTRY.try_with(|registry| {
-        if let Ok(registry) = registry.try_borrow() {
+/// The steps still held by one world's animation registry.
+#[derive(Default)]
+pub(crate) struct AnimRegistry {
+    inner: RefCell<Registry>,
+}
+
+impl AnimRegistry {
+    /// The steps still held by the animation registry. They are native snapshots,
+    /// so they keep their values alive until the net loop takes them.
+    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
+        if let Ok(registry) = self.inner.try_borrow() {
             for anim in registry.objects.values() {
                 for step in &anim.steps {
                     for_each_step_value(step, &mut visit);
                 }
             }
         }
-    }).ok();
-}
+    }
 
-fn release_step(counts: &RefCell<super::refcount::RefCounts>, step: &AnimStep) {
-    for_each_step_value(step, |v| super::refcount::counted::track_remove(counts, v));
-}
-
-// vc: roots. Step field values have maintained counts. The remembered target
-// and owners are raw IDs, including when the target is a filter.
-pub(crate) fn try_owner_roots(mut visit: impl FnMut(Val)) -> Option<()> {
-    REGISTRY.try_with(|r| {
-        let r = r.try_borrow().ok()?;
+    // vc: roots. Step field values have maintained counts. The remembered target
+    // and owners are raw IDs, including when the target is a filter.
+    pub(crate) fn try_owner_roots(&self, mut visit: impl FnMut(Val)) -> Option<()> {
+        let r = self.inner.try_borrow().ok()?;
         if let Some((target, _)) = r.last {
             visit(Val::object(target.write));
             visit(Val::object(target.owner));
         }
         for &id in r.objects.keys() { visit(Val::object(id)); }
         Some(())
-    }).ok()?
+    }
+
+    pub(crate) fn clear_last_target(&self) {
+        self.inner.borrow_mut().last = None;
+    }
+}
+
+fn release_step(counts: &RefCell<super::refcount::RefCounts>, step: &AnimStep) {
+    for_each_step_value(step, |v| super::refcount::counted::track_remove(counts, v));
 }
 
 fn clear_steps(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>) {
@@ -208,11 +216,6 @@ impl Registry {
     }
 }
 
-thread_local! {
-    /// The VM and the net loop share one thread, like the filter owner table.
-    static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
-}
-
 /// Whether the current var write is animate()'s appearance-setter path.
 pub(crate) fn in_appearance_write() -> bool {
     super::exec_ctx::ExecCtx::try_current().is_some_and(|exec| exec.appearance_write.get())
@@ -229,8 +232,8 @@ pub(crate) fn in_animate_write() -> bool {
 /// queued client commands have been dispatched (`1017a1b0`, `101c40a0`), so a
 /// target does not survive into the next map-send phase. Sleep/spawn do not
 /// save or restore it.
-pub(crate) fn clear_last_target() {
-    REGISTRY.with(|r| r.borrow_mut().last = None);
+pub(crate) fn clear_last_target(world: &WorldState) {
+    world.animations.clear_last_target();
 }
 
 fn debug_enabled() -> bool {
@@ -298,12 +301,10 @@ impl Vm<'_> {
         let Ok(target) = self.animate_target(f, object) else { return Ok(()) };
         // NullAnimate is a one-shot SetSrc_Animate in dd.exe: it stops the object but
         // never writes the remembered animate target (animate T47).
-        REGISTRY.with(|r| {
-            let mut r = r.borrow_mut();
-            if r.objects.remove(&target.owner).is_some_and(|a| !a.steps.is_empty()) {
-                r.mark(target.owner, true);
-            }
-        });
+        let mut r = self.world.animations.inner.borrow_mut();
+        if r.objects.remove(&target.owner).is_some_and(|a| !a.steps.is_empty()) {
+            r.mark(target.owner, true);
+        }
         Ok(())
     }
 
@@ -318,39 +319,37 @@ impl Vm<'_> {
     }
 
     pub(crate) fn has_dirty_image_animations(&self) -> bool {
-        REGISTRY.with(|r| r.borrow().dirty.keys().any(|&object| self.is_image_object(object)))
+        self.world.animations.inner.borrow().dirty.keys().any(|&object| self.is_image_object(object))
     }
 
     fn take_animations_where(&self, images_only: bool) -> Vec<AnimUpdate> {
         let now = self.world.time.get();
-        REGISTRY.with(|r| {
-            let mut r = r.borrow_mut();
-            r.flushes = r.flushes.wrapping_add(1);
-            if r.flushes % 256 == 0 {
-                self.prune_animations(&mut r, now);
-            }
-            let dirty = std::mem::take(&mut r.dirty);
-            let (selected, deferred): (std::collections::BTreeMap<_, _>, _) = dirty.into_iter()
-                .partition(|(object, _)| !images_only || self.is_image_object(*object));
-            r.dirty = deferred;
-            selected.into_iter().map(|(object, by_call)| {
-                let steps = match r.objects.get_mut(&object) {
-                    Some(anim) => {
-                        let steps = anim.steps.clone();
-                        for step in &mut anim.steps {
-                            release_step(&self.world.ref_counts, step);
-                            step.from = None;
-                            step.to = None;
-                            step.from_filters = None;
-                            step.to_filters = None;
-                        }
-                        steps
+        let mut r = self.world.animations.inner.borrow_mut();
+        r.flushes = r.flushes.wrapping_add(1);
+        if r.flushes % 256 == 0 {
+            self.prune_animations(&mut r, now);
+        }
+        let dirty = std::mem::take(&mut r.dirty);
+        let (selected, deferred): (std::collections::BTreeMap<_, _>, _) = dirty.into_iter()
+            .partition(|(object, _)| !images_only || self.is_image_object(*object));
+        r.dirty = deferred;
+        selected.into_iter().map(|(object, by_call)| {
+            let steps = match r.objects.get_mut(&object) {
+                Some(anim) => {
+                    let steps = anim.steps.clone();
+                    for step in &mut anim.steps {
+                        release_step(&self.world.ref_counts, step);
+                        step.from = None;
+                        step.to = None;
+                        step.from_filters = None;
+                        step.to_filters = None;
                     }
-                    None => Vec::new(),
-                };
-                AnimUpdate { object, steps, by_call }
-            }).collect()
-        })
+                    steps
+                }
+                None => Vec::new(),
+            };
+            AnimUpdate { object, steps, by_call }
+        }).collect()
     }
 
     /// Forget deleted objects and sequences that have run out; the emptied objects are
@@ -496,7 +495,7 @@ impl Vm<'_> {
 
     fn animate_apply(&self, f: &mut Frame, args: Args, depth: usize) -> Result<(), String> {
         let continue_flag = args.flags & ANIMATION_CONTINUE != 0;
-        let last = REGISTRY.with(|r| r.borrow().last);
+        let last = self.world.animations.inner.borrow().last;
         let last_alive = last.filter(|&(target, created)| {
             f.heap().exists(target.owner) && f.heap().created_seq(target.owner) == created
         });
@@ -568,14 +567,14 @@ impl Vm<'_> {
         }
 
         let creation = self.creation_of(target.owner);
-        REGISTRY.with(|r| r.borrow_mut().last = Some((target, creation)));
         // The call id is the shared VM order, not a local animation counter:
         // image writes and frames need one timeline to interleave correctly.
-        let call_id = next_vm_order();
-        REGISTRY.with(|r| {
-            let mut r = r.borrow_mut();
+        let call_id = self.world.next_vm_order();
+        {
+            let mut r = self.world.animations.inner.borrow_mut();
+            r.last = Some((target, creation));
             r.calls = r.calls.wrapping_add(1);
-        });
+        }
         let filter_step = target.write != target.owner;
         let from = self.fields_of(target.owner);
         let from_filters = filter_step.then(|| Rc::new(self.filter_snapshot(target.owner)));
@@ -598,8 +597,8 @@ impl Vm<'_> {
         }
         let now = self.world.time.get() + self.world.animation_clock_gap.get();
         let command = args.command.filter(|v| v.tag != 0x00).map(|v| self.render_val(&v));
-        REGISTRY.with(|r| {
-            let mut r = r.borrow_mut();
+        {
+            let mut r = self.world.animations.inner.borrow_mut();
             if r.calls % PRUNE_EVERY == 0 {
                 self.prune_animations(&mut r, now);
             }
@@ -679,7 +678,7 @@ impl Vm<'_> {
                 anim.steps.push(step);
             }
             *dirty.entry(target.owner).or_insert(false) |= true;
-        });
+        }
         if debug_enabled() {
             eprintln!("[animate] object={} chain={chain} flags={flags:#x} time={}", target.owner, args.time);
         }
@@ -689,22 +688,20 @@ impl Vm<'_> {
     /// `animate(object)` or `animate(object, tag = t)` with nothing to change.
     fn animate_stop(&self, owner: u32, tag: u32, flags: u32) {
         let now = self.world.time.get() + self.world.animation_clock_gap.get();
-        REGISTRY.with(|r| {
-            let mut r = r.borrow_mut();
-            let Some(anim) = r.objects.get_mut(&owner) else { return };
-            if flags & ANIMATION_END_LOOP != 0 {
-                for head in sequence_heads(&mut anim.steps) {
-                    if tag == 0 || head.tag == tag {
-                        end_loop(head, now + 3.5);
-                    }
+        let mut r = self.world.animations.inner.borrow_mut();
+        let Some(anim) = r.objects.get_mut(&owner) else { return };
+        if flags & ANIMATION_END_LOOP != 0 {
+            for head in sequence_heads(&mut anim.steps) {
+                if tag == 0 || head.tag == tag {
+                    end_loop(head, now + 3.5);
                 }
-            } else if tag == 0 {
-                clear_steps(&self.world.ref_counts, &mut anim.steps);
-            } else {
-                remove_sequences(&self.world.ref_counts, &mut anim.steps, |head| head.tag == tag);
             }
-            r.mark(owner, true);
-        });
+        } else if tag == 0 {
+            clear_steps(&self.world.ref_counts, &mut anim.steps);
+        } else {
+            remove_sequences(&self.world.ref_counts, &mut anim.steps, |head| head.tag == tag);
+        }
+        r.mark(owner, true);
     }
 
     pub(crate) fn fields_of(&self, object: u32) -> Fields {

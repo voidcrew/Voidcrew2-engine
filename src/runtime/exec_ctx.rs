@@ -2,9 +2,9 @@
 use super::byondapi::Ctx;
 use super::errors::{ErrorOrigin, TraceFrame};
 use super::region_profile::RegionExec;
-use super::state::{Frame, Val, Vm};
+use super::state::{Frame, Val, Vm, WorldState};
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 pub(crate) struct ExecCtx {
     pub(super) cur_proc: Cell<usize>,
@@ -40,6 +40,8 @@ pub(crate) struct ExecCtx {
     /// Suspended ancestors for the sampling profiler.
     pub(crate) parents: RefCell<Vec<usize>>,
     pub(super) region: RegionExec,
+    /// World this execution context belongs to, for FFI/legacy callbacks without a Vm handle.
+    pub(super) world: RefCell<Weak<WorldState>>,
 }
 
 thread_local! {
@@ -79,11 +81,36 @@ impl ExecCtx {
             animate_call: Default::default(),
             parents: Default::default(),
             region: Default::default(),
+            world: RefCell::new(Weak::new()),
         }
     }
 
+    pub(crate) fn set_world(&self, world: &Rc<WorldState>) {
+        *self.world.borrow_mut() = Rc::downgrade(world);
+    }
+
+    pub(crate) fn world(&self) -> Option<Rc<WorldState>> {
+        self.world.borrow().upgrade()
+    }
+
+    pub(crate) fn current_world() -> Option<Rc<WorldState>> {
+        Self::try_current()?.world()
+    }
+
+    #[cfg(test)]
     pub(crate) fn bind(self: &Rc<Self>) -> Binding {
-        Binding(SELECTED.replace(Some(Rc::clone(self))))
+        Binding {
+            previous: SELECTED.replace(Some(Rc::clone(self))),
+            world_restore: None,
+        }
+    }
+
+    pub(crate) fn bind_world(self: &Rc<Self>, world: &Rc<WorldState>) -> Binding {
+        let previous_world = self.world.replace(Rc::downgrade(world));
+        Binding {
+            previous: SELECTED.replace(Some(Rc::clone(self))),
+            world_restore: Some((Rc::clone(self), previous_world)),
+        }
     }
 
     pub(crate) fn try_current() -> Option<Rc<Self>> {
@@ -99,7 +126,10 @@ impl ExecCtx {
 }
 
 #[must_use]
-pub(crate) struct Binding(Option<Rc<ExecCtx>>);
+pub(crate) struct Binding {
+    previous: Option<Rc<ExecCtx>>,
+    world_restore: Option<(Rc<ExecCtx>, Weak<WorldState>)>,
+}
 
 // The host lifecycle code still reads vm.suspended when it parks a login.
 // Forward that access to the same cell used by the interpreter.
@@ -113,7 +143,10 @@ impl std::ops::Deref for Vm<'_> {
 
 impl Drop for Binding {
     fn drop(&mut self) {
-        SELECTED.set(self.0.take());
+        SELECTED.set(self.previous.take());
+        if let Some((exec, previous_world)) = self.world_restore.take() {
+            exec.world.replace(previous_world);
+        }
     }
 }
 

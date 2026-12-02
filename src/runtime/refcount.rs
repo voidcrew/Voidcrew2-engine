@@ -410,20 +410,11 @@ impl RefCounts {
     }
 }
 
-// Only for the staged migration of callers without a world parameter. The
-// WP-20 binding selects the context (including nested runs); weak links never
-// own the world or its table. Remove this directory with the last legacy caller.
-thread_local! {
-    static LEGACY_WORLDS: RefCell<Vec<(std::rc::Weak<ExecCtx>, std::rc::Weak<WorldState>)>> =
-        const { RefCell::new(Vec::new()) };
-}
-
+// Only for callers without a world parameter (regex cursor drop). Resolves
+// through the bound ExecCtx's weak world link rather than a separate thread-local.
 fn with_legacy_world(f: impl FnOnce(&WorldState)) {
     let Some(exec) = ExecCtx::try_current() else { return }; // Detached DMB construction.
-    let world = LEGACY_WORLDS.with(|worlds| {
-        worlds.borrow().iter().rev().find(|(ctx, _)| ctx.as_ptr() == std::rc::Rc::as_ptr(&exec))
-            .and_then(|(_, world)| world.upgrade())
-    }).expect("bound execution context has no live world");
+    let world = exec.world().expect("bound execution context has no live world");
     f(&world);
 }
 
@@ -516,11 +507,7 @@ impl Vm<'_> {
     /// Establish maintained counts once the world and boot heap exist.
     pub(crate) fn rebuild_ref_counts(&self) {
         self.world.ref_counts.borrow_mut().exec = std::rc::Rc::downgrade(&self.exec);
-        LEGACY_WORLDS.with(|worlds| {
-            let mut worlds = worlds.borrow_mut();
-            worlds.retain(|(ctx, world)| ctx.strong_count() != 0 && world.strong_count() != 0);
-            worlds.push((std::rc::Rc::downgrade(&self.exec), std::rc::Rc::downgrade(&self.world)));
-        });
+        self.exec.set_world(&self.world);
         let heap = self.heap();
         heap.claim_boot_fields();
         let add = |v| counted::track_add(&self.world.ref_counts, v);
@@ -924,8 +911,8 @@ impl<'a> Vm<'a> {
         self.client_images.try_borrow().ok()?.for_each_value(&mut visit);
         self.lifecycle.try_hook_roots(&mut visit)?;
         self.regex_store.try_for_each_value(&mut visit)?;
-        super::byondapi::try_native_roots(&mut visit)?;
-        super::animate::try_owner_roots(&mut visit)?;
+        self.world.byondapi.try_native_roots(&self.exec, &mut visit)?;
+        self.world.animations.try_owner_roots(&mut visit)?;
         for v in [self.exec.pending_throw.get(), self.exec.move_obstacle.get()].into_iter().flatten() { visit(v); }
         for task in self.pending.try_borrow().ok()?.iter() {
             for c in &task.frames {
@@ -1518,8 +1505,8 @@ impl<'a> Vm<'a> {
         // Their pinned overlay lists never enter the candidate queue.
         self.client_images.try_borrow().ok()?.for_each_value(&mut visit);
         self.lifecycle.try_hook_roots(&mut visit)?;
-        super::animate::try_owner_roots(&mut visit)?;
-        super::byondapi::try_native_roots(&mut visit)
+        self.world.animations.try_owner_roots(&mut visit)?;
+        self.world.byondapi.try_native_roots(&self.exec, &mut visit)
     }
 
     /// Scan every value held outside the heap once. This serves both sides of
@@ -1820,7 +1807,7 @@ impl<'a> Vm<'a> {
             self.for_each_root_value(|value| walk.reach(value));
             let _ = self.for_each_native_root_value(f, frame_roots, |value| walk.reach(value));
             // walk() already seeded every interned appearance.
-            super::animate::for_each_value(&mut |value| walk.reach(value));
+            self.world.animations.for_each_value(&mut |value| walk.reach(value));
             walk.run(|_| {});
             let elapsed = started.elapsed();
             GUARD_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
