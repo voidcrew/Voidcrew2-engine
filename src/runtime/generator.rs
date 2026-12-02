@@ -301,7 +301,7 @@ impl Vm<'_> {
         match value.tag {
             BINOBJ => Some(value),
             0x29 => {
-                let class = self.objects.borrow().get(value.data as usize)?.class_id;
+                let class = self.heap().allocated_class(value.data)?;
                 if !self.class_is_generator(class) {
                     return None;
                 }

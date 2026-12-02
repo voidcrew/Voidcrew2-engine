@@ -2107,8 +2107,8 @@ fn hud_detail_trace(vm: &Vm<'_>, connection: u64, client_id: u32, hud: &WireHud)
         if item.tag != 0x29 {
             continue;
         }
-        let (state, path) = match heap.class_of(item.data) {
-            None if item.data < heap.arena_len() => ("DELETED", String::new()),
+        let (state, path) = match heap.allocated_class(item.data) {
+            Some(crate::runtime::DELETED_CLASS) => ("DELETED", String::new()),
             None => ("MISSING", "?".to_string()),
             Some(class) => (
                 "alive",

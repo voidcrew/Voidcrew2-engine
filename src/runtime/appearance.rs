@@ -40,7 +40,6 @@
 //! Appearance values use the `APPEARANCE` tag and index `Vm::appearances`.
 
 use super::state::*;
-use super::textref::allocated_class;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -406,7 +405,7 @@ impl<'a> Vm<'a> {
                 })
                 .unwrap_or_default(),
             0x29 => {
-                let class = allocated_class(self.heap(), value.data);
+                let class = self.heap().allocated_class(value.data);
                 match class {
                     Some(class) if self.world.dir_set.is_image_class(class) => {
                         self.world.dir_set.bits(value.data)

@@ -1,9 +1,17 @@
 //! Object arena shared by a VM and its frames. The view borrows world handles;
 //! its operations return values or copy entries into caller-owned storage.
 use super::{DELETED_CLASS, Frame, Val, Vm, class_default_value};
-use crate::runtime::refcount::{self, RefCounts, counted};
+use crate::runtime::refcount::{RefCounts, counted};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+
+#[derive(Default)]
+pub(crate) struct ObjectMemory {
+    pub(crate) known_class_objects: usize,
+    pub(crate) fields: usize,
+    pub(crate) live_field_bytes: usize,
+    pub(crate) dead_field_bytes: usize,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Heap<'a> {
@@ -50,11 +58,13 @@ impl Heap<'_> {
 
     #[inline]
     pub(crate) fn class_of(&self, id: u32) -> Option<u32> {
-        self.objects
-            .borrow()
-            .get(id as usize)
-            .map(|s| s.class_id)
-            .filter(|&c| c != DELETED_CLASS)
+        self.allocated_class(id).filter(|&class| class != DELETED_CLASS)
+    }
+
+    /// Physical class, including the sentinel on reserved or deleted slots.
+    #[inline]
+    pub(crate) fn allocated_class(&self, id: u32) -> Option<u32> {
+        self.objects.borrow().get(id as usize).map(|slot| slot.class_id)
     }
 
     pub(crate) fn kind_of(&self, id: u32) -> u8 {
@@ -71,8 +81,30 @@ impl Heap<'_> {
             .map_or(0, |s| s.created)
     }
 
+    pub(crate) fn allocated_created_seq(&self, id: u32) -> Option<u32> {
+        self.objects.borrow().get(id as usize).map(|slot| slot.created)
+    }
+
+    pub(crate) fn arena_capacity(&self) -> usize {
+        self.objects.borrow().capacity()
+    }
+
     pub(crate) fn arena_len(&self) -> u32 {
         self.objects.borrow().len() as u32
+    }
+
+    pub(crate) fn memory_sample(&self, class_count: usize) -> ObjectMemory {
+        let mut stats = ObjectMemory::default();
+        for slot in self.objects.borrow().iter() {
+            stats.known_class_objects += usize::from((slot.class_id as usize) < class_count);
+            stats.fields += slot.fields.len();
+            if slot.class_id == DELETED_CLASS {
+                stats.dead_field_bytes += slot.fields.dense_bytes();
+            } else {
+                stats.live_field_bytes += slot.fields.dense_bytes();
+            }
+        }
+        stats
     }
 
     /// A nested native call may already hold the arena. Without this bound
@@ -99,6 +131,16 @@ impl Heap<'_> {
         slot.fields.get(&field).copied()
     }
 
+    /// Physical field id, without class defaults. Includes detached tombstone fields.
+    pub(crate) fn allocated_own(&self, id: u32, field: u32) -> Option<Val> {
+        self.objects.borrow().get(id as usize)?.fields.get(&field).copied()
+    }
+
+    /// Read by exact id with the usual own-field / class-default precedence.
+    pub(crate) fn allocated_get(&self, id: u32, field: u32) -> Option<Val> {
+        object_field_from(self.objects.borrow().get(id as usize)?, field, self.defaults, self.tags)
+    }
+
     #[inline]
     pub(crate) fn get(&self, id: u32, field: u32) -> Option<Val> {
         let arena = self.objects.borrow();
@@ -118,6 +160,21 @@ impl Heap<'_> {
         let slot = arena
             .get_mut(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)?;
+        self.set_live_field(slot, field, v)
+    }
+
+    /// Deleted slots can hold detached values. They own no counted references.
+    pub(crate) fn allocated_set(&self, id: u32, field: u32, v: Val) -> Option<Val> {
+        let mut arena = self.objects.borrow_mut();
+        let slot = arena.get_mut(id as usize)?;
+        if slot.class_id == DELETED_CLASS {
+            return slot.fields.0.insert(field, v);
+        }
+        self.set_live_field(slot, field, v)
+    }
+
+    #[inline]
+    fn set_live_field(&self, slot: &mut ObjSlot, field: u32, v: Val) -> Option<Val> {
         let old = slot.fields.0.insert(field, v);
         if !self.turf_loc(slot.class_id, field) {
             counted::track_replace(self.counts, old, Some(v));
@@ -158,6 +215,13 @@ impl Heap<'_> {
             .get(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)
         {
+            out.extend(slot.fields.entries());
+        }
+    }
+
+    pub(crate) fn allocated_own_fields(&self, id: u32, out: &mut Vec<(u32, Val)>) {
+        out.clear();
+        if let Some(slot) = self.objects.borrow().get(id as usize) {
             out.extend(slot.fields.entries());
         }
     }
@@ -228,7 +292,9 @@ impl Heap<'_> {
 
     pub(crate) fn replace(&self, id: u32, class: u32, fields: &[(u32, Val)]) {
         if let Some(slot) = self.objects.borrow_mut().get_mut(id as usize) {
-            self.clear_slot(slot);
+            if slot.class_id != DELETED_CLASS {
+                self.clear_slot(slot);
+            }
             *slot = self.new_slot(id, class, fields);
         }
     }
@@ -276,7 +342,7 @@ pub(super) fn next_sequence(counter: &Cell<u32>) -> u32 {
 
 /// Own field first, then inherited class default. A null own field is returned
 /// as-is: BYOND treats an explicit null as a value, not as "unset".
-pub(crate) fn object_field_from(
+fn object_field_from(
     slot: &ObjSlot,
     field: u32,
     defaults: &[Vec<(u32, Val)>],
@@ -286,15 +352,6 @@ pub(crate) fn object_field_from(
         .get(&field)
         .copied()
         .or_else(|| class_default_value(defaults, class_tags, slot.class_id, field))
-}
-
-pub(crate) fn object_field(f: &Frame, slot: &ObjSlot, field: u32) -> Option<Val> {
-    object_field_from(
-        slot,
-        field,
-        f.class_defaults.as_slice(),
-        f.class_tags.as_slice(),
-    )
 }
 
 /// Object fields are usually a handful of associative writes, so a hash table
@@ -522,8 +579,7 @@ pub(crate) struct ObjSlot {
     pub(crate) created: u32,
 }
 
-/// Compatibility view for code that still holds an ObjSlot or a detached
-/// appearance snapshot. The backing Fields and its raw writer stay private.
+/// Read-only field storage shared by object slots and detached appearance snapshots.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ObjectFields(Fields);
 
@@ -547,34 +603,6 @@ impl ObjectFields {
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
-
-    // Used by the remaining arena allocators until they move to Heap::alloc.
-    pub(crate) fn set_owner(&mut self, id: u32) {
-        let previous = self.0.owner();
-        self.0.assign_owner(id);
-        if previous == u32::MAX && id != u32::MAX {
-            for (_, value) in self.entries() {
-                refcount::track_add(value);
-            }
-        }
-    }
-
-    pub(crate) fn insert(&mut self, field: u32, value: Val) -> Option<Val> {
-        let old = self.0.insert(field, value);
-        if self.0.owner() != u32::MAX {
-            refcount::track_replace(old, Some(value));
-        }
-        old
-    }
-
-    pub(crate) fn clear(&mut self) {
-        if self.0.owner() != u32::MAX {
-            for (_, value) in self.entries() {
-                refcount::track_remove(value);
-            }
-        }
-        self.0.reset();
-    }
 }
 
 impl super::ContentsIndex {
@@ -587,29 +615,6 @@ impl super::ContentsIndex {
         }
         index
     }
-}
-
-/// Legacy client entry point. The client package will pass its VM heap directly.
-pub(crate) fn set_mob_identity(
-    objects: &RefCell<Vec<ObjSlot>>,
-    class_tags: &[u8],
-    key_ids: &[u32],
-    ckey_ids: &[u32],
-    mob_id: u32,
-    key: Val,
-    ckey: Val,
-) {
-    refcount::with_legacy_world(|world| {
-        let heap = Heap {
-            objects,
-            defaults: &[],
-            tags: class_tags,
-            loc: u32::MAX,
-            counts: &world.ref_counts,
-            next_creation: &world.next_object_creation,
-        };
-        heap.set_mob_identity(key_ids, ckey_ids, mob_id, key, ckey);
-    });
 }
 
 impl Heap<'_> {
@@ -647,8 +652,69 @@ impl Heap<'_> {
 }
 
 #[cfg(test)]
+pub(crate) fn with_test_heap(test: impl FnOnce(Heap<'_>, &RefCell<RefCounts>)) {
+    let objects = RefCell::new(Vec::with_capacity(8));
+    let counts = RefCell::default();
+    let next_creation = Cell::new(17);
+    test(Heap {
+        objects: &objects,
+        defaults: &[vec![(5, Val::num(20.0))]],
+        tags: &[0x20],
+        loc: u32::MAX,
+        counts: &counts,
+        next_creation: &next_creation,
+    }, &counts);
+}
+
+#[cfg(test)]
 mod storage_tests {
     use super::*;
+    #[test]
+    fn detached_fields_are_visible_by_exact_id_and_never_counted() {
+        with_test_heap(|heap, counts| {
+            let owner = heap.alloc(0, &[]);
+            let target = heap.alloc(0, &[]);
+            let edge = Val::object(target);
+            heap.allocated_set(target, 9, edge);
+            assert_eq!(heap.allocated_get(owner, 5), Some(Val::num(20.0)));
+            assert_eq!(heap.allocated_own(owner, 5), None);
+            heap.allocated_set(owner, 5, edge);
+            assert_eq!(counts.borrow().object(target), 2);
+            heap.tombstone(owner);
+            assert_eq!(counts.borrow().object(target), 1);
+            assert_eq!(heap.allocated_get(owner, 5), None);
+            assert_eq!(heap.allocated_set(owner, 5, edge), None);
+            assert_eq!(heap.allocated_set(owner, 5, Val::null()), Some(edge));
+            assert_eq!(heap.allocated_own(owner, 5), Some(Val::null()));
+            assert_eq!(heap.allocated_set(owner, 5, edge), Some(Val::null()));
+            assert_eq!(heap.get(owner, 5), None);
+            assert_eq!(heap.allocated_get(owner, 5), Some(edge));
+            assert_eq!(heap.allocated_set(u32::MAX, 5, edge), None);
+            heap.replace(owner, 0, &[]);
+            assert_eq!(heap.allocated_own(owner, 5), None);
+            assert_eq!(counts.borrow().object(target), 1);
+        });
+    }
+
+    #[test]
+    fn allocated_creation_serial_survives_deletion_and_changes_on_replacement() {
+        with_test_heap(|heap, _| {
+            let id = heap.alloc(0, &[]);
+            let reserved = heap.alloc(DELETED_CLASS, &[]);
+            assert_eq!(heap.allocated_created_seq(id), Some(17));
+            heap.tombstone(id);
+            assert_eq!(heap.created_seq(id), 0);
+            assert_eq!(heap.allocated_class(id), Some(DELETED_CLASS));
+            assert_eq!(heap.allocated_created_seq(id), Some(17));
+            assert_eq!(heap.allocated_created_seq(reserved), Some(0));
+            assert_eq!(heap.allocated_created_seq(heap.arena_len()), None);
+            assert_eq!(heap.allocated_class(heap.arena_len()), None);
+            assert_eq!(heap.arena_capacity(), 8);
+            heap.replace(id, 0, &[]);
+            assert_eq!(heap.allocated_created_seq(id), Some(18));
+        });
+    }
+
     #[test]
     fn heap_lifecycle_balances_fields_and_preserves_arena_identity() {
         let arena = RefCell::new(Vec::new());

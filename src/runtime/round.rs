@@ -11,7 +11,7 @@ impl Vm<'_> {
                 .find_map(|(slot, &id)| {
                     let value = values.get(slot).copied()?;
                     (value.tag == 0x29 && self.strings.get(id as usize).is_some_and(|s| s == name))
-                        .then_some(value.data as usize)
+                        .then_some(value.data)
                 })
                 .ok_or_else(|| format!("missing object global {name}"))
         };
@@ -29,26 +29,12 @@ impl Vm<'_> {
         let setup_done = field("setup_done")?;
         let immediately = field("start_immediately")?;
         let debug = field("Debug2")?;
-        {
-            let mut objects = self.objects.borrow_mut();
-            objects[glob].fields.insert(debug, Val::num(1.0));
-            objects[ticker].fields.insert(immediately, Val::num(1.0));
-        }
+        let heap = self.heap();
+        heap.allocated_set(glob, debug, Val::num(1.0));
+        heap.allocated_set(ticker, immediately, Val::num(1.0));
         let read_state = || {
-            let objects = self.objects.borrow();
-            let ticker = &objects[ticker];
-            let state = object_field_from(
-                ticker,
-                state,
-                &self.class_defaults,
-                self.class_tags_rc.as_slice(),
-            ).unwrap_or_else(Val::null);
-            let done = object_field_from(
-                ticker,
-                setup_done,
-                &self.class_defaults,
-                self.class_tags_rc.as_slice(),
-            ).is_some_and(|v| v.truthy());
+            let state = heap.allocated_get(ticker, state).unwrap_or_else(Val::null);
+            let done = heap.allocated_get(ticker, setup_done).is_some_and(|v| v.truthy());
             (state.as_f32(), done)
         };
         println!(

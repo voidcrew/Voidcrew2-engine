@@ -13,7 +13,7 @@ use super::refcount::counted;
 
 #[path = "heap.rs"]
 pub(crate) mod heap;
-pub(crate) use heap::{ObjectFields as Fields, ObjSlot, object_field, object_field_from, set_mob_identity};
+pub(crate) use heap::{ObjectFields as Fields, ObjSlot};
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct Val {
@@ -173,7 +173,7 @@ pub(crate) struct WorldState {
     /// is the representative timer. Kept separate from `tick_usage`.
     pub(crate) tick_deadline: Cell<Instant>,
     pub(crate) log: Cell<Val>,
-    pub(crate) fields: HashMap<u32, Val>,
+    pub(crate) initial_fields: HashMap<u32, Val>,
     pub(crate) dynamic_fields: RefCell<HashMap<u32, Val>>,
     pub(crate) time_id: u32,
     pub(crate) timeofday_id: u32,
@@ -425,7 +425,7 @@ impl WorldState {
                 .borrow()
                 .get(&id)
                 .copied()
-                .or_else(|| self.fields.get(&id).copied())
+                .or_else(|| self.initial_fields.get(&id).copied())
                 .unwrap_or_else(Val::null),
         }
     }
@@ -1128,7 +1128,7 @@ pub(crate) fn delta_dir(dx: i32, dy: i32) -> f32 {
 impl Frame {
     pub(crate) fn argument(&self, index: usize) -> Val {
         let value = if let Some(id) = self.args_list.get() {
-            self.dmlists.borrow().get(id as usize).and_then(|args| args.get(index)).copied()
+            self.lists().with_positions(id, |args| args.get(index).copied())
         } else {
             self.args.get(index).copied()
         };
@@ -1169,7 +1169,7 @@ impl Frame {
         if let Some(area) = contents.area_of_view(id) {
             return contents.area_items(area).map(Val::object).collect();
         }
-        self.dmlists.borrow().get(id as usize).cloned().unwrap_or_default()
+        self.lists().positional_items(id)
     }
 
     /// What `for (x in L)` visits: the vector of a `/list` (every key is in it), an
@@ -1623,15 +1623,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
         }
         Var::Arg(n) => {
             if let Some(id) = f.args_list.get() {
-                f.lists().dirty(id);
-                let old = f.dmlists.borrow().get(id as usize).and_then(|args| args.get(n)).copied();
-                counted::track_replace(&f.world.ref_counts, old, Some(val));
-                let mut lists = f.dmlists.borrow_mut();
-                let args = &mut lists[id as usize];
-                if n >= args.len() {
-                    args.resize(n + 1, Val::null());
-                }
-                args[n] = val;
+                f.lists().set_argument(id, n, val);
             } else if n < f.args.len() {
                 let old = f.args[n];
                 counted::candidate(&f.world.ref_counts, old);

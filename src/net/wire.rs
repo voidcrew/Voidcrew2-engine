@@ -722,20 +722,13 @@ pub(super) trait AppearanceSource<'a> {
 
     fn recorded(&self, _id: u32) -> Option<&crate::runtime::Fields> { None }
 
-    fn named_own(&self, id: u32, name: &str, ids: &[u32], skip_null: bool) -> Option<Val> {
+    fn named_own(&self, id: u32, ids: &[u32], skip_null: bool) -> Option<Val> {
         let accept = |value: Val| !skip_null || value.tag != 0;
         if let Some(snapshot) = self.recorded(id) {
             return ids.iter().find_map(|field| snapshot.get(field).copied().filter(|v| accept(*v)));
         }
-        let vm = self.vm();
-        let heap = vm.heap();
-        let own = ids.iter().find_map(|&field| heap.own(id, field).filter(|v| accept(*v)));
-        // A stale receiver can acquire detached fields, notably `verbs`. Use the
-        // named reader until Heap exposes exact-id reads on an allocated tombstone.
-        own.or_else(|| {
-            (id < heap.arena_len() && !heap.exists(id) && !ids.is_empty())
-                .then(|| vm.field_by_name(Val::object(id), name)).flatten().filter(|v| accept(*v))
-        })
+        let heap = self.vm().heap();
+        ids.iter().find_map(|&field| heap.allocated_own(id, field).filter(|v| accept(*v)))
     }
 
     fn layers(&self, value: Val) -> (Vec<Val>, Vec<Val>) {
@@ -785,14 +778,6 @@ impl<'a> AppearanceSource<'a> for RecordedAppearance<'_, 'a> {
     }
 }
 
-impl crate::runtime::Lists<'_> {
-    /// Inspect the physical positions used by the wire encoding, including for an alist.
-    /// This read never materializes tree keys or records a DM list-profile event.
-    pub(crate) fn with_positions<R>(&self, id: u32, read: impl FnOnce(&[Val]) -> R) -> R {
-        read(self.items.borrow().get(id as usize).map(Vec::as_slice).unwrap_or_default())
-    }
-}
-
 fn field_id(vm: &Vm<'_>, name: &str) -> Option<u32> {
     vm.strings.iter().position(|s| s == name).map(|i| i as u32)
 }
@@ -837,7 +822,7 @@ fn non_null(value: Val) -> Option<Val> {
 fn own_field<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Option<Val> {
     let vm = source.vm();
     let ids = field_ids(vm, name);
-    source.named_own(id, name, &ids, false).and_then(non_null)
+    source.named_own(id, &ids, false).and_then(non_null)
 }
 
 fn own_number<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Option<f32> {
@@ -851,7 +836,7 @@ fn field_any_ex<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, hon
     let vm = source.vm();
     let ids = field_ids(vm, name);
     let class_id = object_class_id(vm, id)?;
-    if let Some(value) = source.named_own(id, name, &ids, !honor_null_own) {
+    if let Some(value) = source.named_own(id, &ids, !honor_null_own) {
         return Some(value);
     }
     let mut class_id = class_id;
@@ -930,12 +915,7 @@ fn hud_number<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Op
 }
 
 fn field_of(vm: &Vm<'_>, id: u32, field: Option<u32>) -> Option<Val> {
-    let field = field?;
-    let heap = vm.heap();
-    heap.get(id, field).or_else(|| {
-        (id < heap.arena_len() && !heap.exists(id))
-            .then(|| vm.field_by_name(Val::object(id), &vm.string_of(field))).flatten()
-    })
+    vm.heap().allocated_get(id, field?)
 }
 
 fn text_of(vm: &Vm<'_>, value: Option<Val>) -> String {
@@ -1019,7 +999,7 @@ fn eye_values(vm: &Vm<'_>, id: u32, name: &str) -> Vec<f32> {
 
     let Some(mut class_id) = object_class_id(vm, id) else { return out };
     for &field in &ids {
-        push(vm.heap().own(id, field));
+        push(vm.heap().allocated_own(id, field));
     }
     for _ in 0..64 {
         if let Some(row) = vm.class_defaults.get(class_id as usize) {
@@ -1054,7 +1034,7 @@ fn effective_eye_number(own: Option<f32>, inherited: &[f32], fallback: f32) -> f
 
 fn eye_number(vm: &Vm<'_>, id: u32, name: &str, fallback: f32) -> f32 {
     let ids = field_ids(vm, name);
-    let own = ids.iter().filter_map(|&field| vm.heap().own(id, field))
+    let own = ids.iter().filter_map(|&field| vm.heap().allocated_own(id, field))
         .filter(|v| v.tag == 0x2a)
         .map(|v| v.as_f32())
         .find(|v| v.is_finite() && *v != 0.0);
@@ -2037,13 +2017,11 @@ fn grid_index(x: usize, y: usize, z: usize, width: usize, height: usize) -> usiz
 }
 
 fn object_class_id(vm: &Vm<'_>, id: u32) -> Option<u32> {
-    let heap = vm.heap();
-    heap.class_of(id).or_else(|| (id < heap.arena_len()).then_some(crate::runtime::DELETED_CLASS))
+    vm.heap().allocated_class(id)
 }
 
 fn object_created(vm: &Vm<'_>, id: u32) -> Option<u32> {
-    let heap = vm.heap();
-    (id < heap.arena_len()).then(|| heap.created_seq(id))
+    vm.heap().allocated_created_seq(id)
 }
 
 fn object_visual_kind(vm: &Vm<'_>, id: u32) -> Option<u8> {
@@ -2633,7 +2611,7 @@ pub(super) fn atom_record_body<'a>(
     // made map-loaded floors/walls report the wrong name to the client hover and
     // right-click stack. An explicitly empty name remains a real value.
     let name_ids = field_ids(vm, "name");
-    let own_name = source.named_own(object_id, "name", &name_ids, false);
+    let own_name = source.named_own(object_id, &name_ids, false);
     let mut name = match own_name {
         Some(value) => text_of(vm, Some(value)),
         None => vm.class_obj_names.get(class_id as usize).cloned().unwrap_or_default(),
@@ -3040,6 +3018,43 @@ fn val_word(v: Val) -> u64 {
     (u64::from(v.tag) << 32) | u64::from(v.data)
 }
 
+/// Fingerprint every physical field, including detached values outside the wire-name cache.
+fn digest_object(heap: crate::runtime::heap::Heap<'_>, object: u32, field_hash: impl Fn(u32, Val) -> u64) -> u64 {
+    let Some(class) = heap.allocated_class(object) else { return 0 };
+    let serial = heap.allocated_created_seq(object).expect("allocated slot");
+    let mut sum = mix(u64::from(class), u64::from(serial));
+    let mut fields = Vec::new();
+    heap.allocated_own_fields(object, &mut fields);
+    for (field, value) in fields {
+        sum = sum.wrapping_add(field_hash(field, value));
+    }
+    sum
+}
+
+#[cfg(test)]
+#[test]
+fn hud_digest_includes_the_serial_and_every_physical_tombstone_field() {
+    crate::runtime::heap::with_test_heap(|heap, _| {
+        let id = heap.alloc(0, &[]);
+        let serial = heap.created_seq(id);
+        heap.tombstone(id);
+        let header = mix(u64::from(crate::runtime::DELETED_CLASS), u64::from(serial));
+        let entry = |field, value| mix(u64::from(field), val_word(value));
+        let digest = || digest_object(heap, id, entry);
+        assert_eq!(digest(), header);
+        // Two aliases carry different values. The third field has never been resolved by the wire.
+        for (field, value) in [(41, 7.0), (42, 9.0), (1001, 12.0)] {
+            heap.allocated_set(id, field, Val::num(value));
+        }
+        let expected = header.wrapping_add(entry(41, Val::num(7.0)))
+            .wrapping_add(entry(42, Val::num(9.0))).wrapping_add(entry(1001, Val::num(12.0)));
+        assert_eq!(digest(), expected);
+        heap.allocated_set(id, 1001, Val::null());
+        assert_ne!(digest(), expected);
+        assert_eq!(digest_object(heap, heap.arena_len(), entry), 0);
+    });
+}
+
 struct Digest<'v, 'a> {
     vm: &'v Vm<'a>,
     lists: crate::runtime::Lists<'v>,
@@ -3052,22 +3067,7 @@ impl Digest<'_, '_> {
     /// field map need not iterate in a fixed order). `atom` marks a screen
     /// atom, whose `filters` and `transform` datums are followed.
     fn object(&self, object: u32, depth: u32, atom: bool) -> u64 {
-        let heap = self.vm.heap();
-        let Some(class) = object_class_id(self.vm, object) else { return 0 };
-        let mut sum = mix(u64::from(class), u64::from(heap.created_seq(object)));
-        let mut fields = Vec::new();
-        if class == crate::runtime::DELETED_CLASS {
-            // The named compatibility reader still sees detached writes on this slot.
-            // Include each field id used by the wire readers, including duplicate names.
-            for (name, ids) in self.vm.wire_field_ids.borrow().iter() {
-                if let Some(value) = self.vm.field_by_name(Val::object(object), name) {
-                    fields.extend(ids.iter().map(|&id| (id, value)));
-                }
-            }
-        } else {
-            heap.own_fields(object, &mut fields);
-        }
-        for (id, v) in fields {
+        digest_object(self.vm.heap(), object, |id, v| {
             let mut e = mix(u64::from(id), val_word(v));
             if depth > 0 {
                 match v.tag {
@@ -3076,9 +3076,8 @@ impl Digest<'_, '_> {
                     _ => {}
                 }
             }
-            sum = sum.wrapping_add(e);
-        }
-        sum
+            e
+        })
     }
 
     /// A list's items in order; nested lists to `depth`, and datum items when

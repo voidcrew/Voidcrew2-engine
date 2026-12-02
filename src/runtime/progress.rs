@@ -1,4 +1,4 @@
-use super::state::{Frame, Val, Vm, object_field, object_field_from};
+use super::state::{Frame, Val, Vm};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -66,7 +66,8 @@ impl Vm<'_> {
             return;
         }
         let tripped = progress.sample(phase, force, || {
-            let objects = self.objects.borrow();
+            let heap = self.heap();
+            let objects = heap.memory_sample(self.class_paths.len());
             let lists = self.dmlists.borrow();
             let assoc = self.assoc.borrow();
             let pending = self.pending.borrow();
@@ -85,9 +86,9 @@ impl Vm<'_> {
                 "grid": {"maxx": maxx, "maxy": maxy, "maxz": maxz,
                     "cells": grid.turfs.len(), "positions": grid.positions.len(), "turfs_by_z": turfs_by_z},
                 "contents_index_entries": self.contents.borrow().entry_count(),
-                "object_slots": objects.len(),
-                "live_objects": objects.iter().filter(|o| (o.class_id as usize) < self.class_paths.len()).count(),
-                "object_fields": objects.iter().map(|o| o.fields.len()).sum::<usize>(),
+                "object_slots": heap.arena_len(),
+                "live_objects": objects.known_class_objects,
+                "object_fields": objects.fields,
                 "lists": lists.len(), "list_elements": lists.iter().map(Vec::len).sum::<usize>(),
                 "assoc_entries": assoc.iter().map(crate::runtime::Assoc::len).sum::<usize>(),
                 "interned_string_bytes": self.intern.borrow().keys().map(String::len).sum::<usize>(),
@@ -117,8 +118,7 @@ impl Vm<'_> {
             path.starts_with("/obj/modular_map_root/") &&
                 (path.ends_with("/New") || path.ends_with("/load_map"))
         }) {
-            let loc = self.objects.borrow().get(frame.src.data as usize)
-                .and_then(|obj| object_field(frame, obj, self.loc_id_spatial));
+            let loc = frame.heap().allocated_get(frame.src.data, self.loc_id_spatial);
             eprintln!("BOOT-SHIP-MARKER {}", json!({
                 "proc": path, "tick": self.now.get(), "id": frame.src.data,
                 "stage": if result.is_some() { "return" } else { "entry" },
@@ -155,10 +155,10 @@ impl Vm<'_> {
         if !self.is_ship_loader(proc) {
             return;
         }
-        let objects = self.objects.borrow();
+        let heap = self.heap();
         let class_name = |value: Val| {
             let class = if value.tag == 0x29 {
-                objects.get(value.data as usize).map(|object| object.class_id)
+                heap.allocated_class(value.data)
             } else if matches!(value.tag, 0x08..=0x0b | 0x20) {
                 Some(value.data)
             } else {
@@ -167,13 +167,7 @@ impl Vm<'_> {
             class.and_then(|id| self.class_paths.get(id as usize))
         };
         let field = |id: u32, field_id: u32| {
-            object_field_from(
-                objects.get(id as usize)?,
-                field_id,
-                &self.class_defaults,
-                self.class_tags_rc.as_slice(),
-            )
-            .filter(|value| value.tag == 0x29)
+            heap.allocated_get(id, field_id).filter(|value| value.tag == 0x29)
         };
         let placement = result.filter(|value| value.tag == 0x29).and_then(|ship| {
             let shuttle_id = self.strings.iter().position(|name| name == "shuttle")? as u32;

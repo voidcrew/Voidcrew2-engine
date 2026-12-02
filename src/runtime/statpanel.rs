@@ -37,12 +37,6 @@
 use super::state::*;
 use std::collections::HashMap;
 
-impl super::Lists<'_> {
-    fn stat_uses_keys(&self, id: u32) -> bool {
-        self.is_alist(id) || self.assoc.borrow().get(id as usize).is_some_and(|a| !a.is_empty())
-    }
-}
-
 /// The special panel name for the verb tabs.
 pub(crate) const VERBS_PANEL: &str = "verbs";
 

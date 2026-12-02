@@ -378,7 +378,7 @@ impl Vm<'_> {
     }
 
     fn creation_of(&self, object: u32) -> u32 {
-        self.heap().created_seq(object)
+        self.heap().allocated_created_seq(object).unwrap_or(0)
     }
 
     fn animate_args(&self, f: &Frame, args: Val) -> Result<Args, String> {
@@ -709,7 +709,7 @@ impl Vm<'_> {
 
     pub(crate) fn fields_of(&self, object: u32) -> Fields {
         let mut fields = Vec::new();
-        self.heap().own_fields(object, &mut fields);
+        self.heap().allocated_own_fields(object, &mut fields);
         fields.into()
     }
 
@@ -717,7 +717,7 @@ impl Vm<'_> {
     /// filter object, so these are the only record of a filter animation step's
     /// before/after look.
     fn filter_snapshot(&self, owner: u32) -> FilterSnapshot {
-        let list = self.heap().own(owner, self.filters_id());
+        let list = self.heap().allocated_own(owner, self.filters_id());
         let Some(list) = list.filter(|value| value.tag == 0x28) else { return Vec::new() };
         let ids: Vec<u32> = self.lists().items(list.data).into_iter()
             .filter(|value| self.is_filter(*value))
