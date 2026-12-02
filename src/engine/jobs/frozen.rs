@@ -152,14 +152,26 @@ impl JobSystem {
     #[inline]
     pub(crate) fn run_window(&self, world: &World) {
         if self.frozen_pending.get() {
-            self.run_send_window(world, 0, |_| {});
+            self.run_send_window(world, &[], |_| {});
         }
     }
 
     /// Native output partitions join at this boundary without consuming DM slots or
     /// pumping waiters. The caller supplies disjoint link states in connection order.
-    pub(crate) fn run_send_window(&self, world: &World, links: usize, send: impl Fn(usize) + Sync) {
+    pub(crate) fn run_send_window(&self, world: &World, connections: &[u64], send: impl Fn(usize) + Sync) {
+        let links = connections.len();
         if links == 0 && !self.frozen_pending.get() { return; }
+        #[cfg(any(debug_assertions, feature = "checked-phase"))]
+        {
+            let queue = self.frozen.borrow();
+            let mut seen = std::collections::HashSet::new();
+            for &id in connections {
+                assert!(seen.insert(id), "duplicate client-map partition {id}");
+                let access = Access::new(&[], Some((Store::Engine("client-map"), id)));
+                assert!(!queue.iter().any(|job| access.conflicts(&job.access)),
+                    "frozen job conflicts with client-map partition {id}");
+            }
+        }
         let _priority = WindowPriority::enter(&self.pool);
         world.freeze(|_, read| {
             // After successful reservation: a refused boundary leaves the queue intact.

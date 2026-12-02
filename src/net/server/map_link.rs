@@ -1,0 +1,845 @@
+//! VM-free map operations shared by immediate sends and frozen link jobs.
+use super::*;
+
+impl MapLink {
+    pub(super) fn identity(
+        &mut self,
+        world: Option<&WireWorld>,
+        mob: u32,
+        appid: u32,
+        body: &[u8],
+    ) -> bool {
+        if self.sent_refresh {
+            if let Some(world) = world {
+                self.send_appearance(world, body);
+            } else {
+                self.send(S2C_APPEARANCE, body);
+            }
+            self.send(
+                S2C_REFBIND,
+                &WireWorld::refbind_body(self.self_rec.reference, appid),
+            );
+            self.sent_appids.insert(appid);
+        }
+        self.identity_mob = Some(mob);
+        self.identity_appid = Some(appid);
+        self.identity_body = Some(body.into());
+        true
+    }
+
+    pub(super) fn bind_self(&mut self, mob: u32, me: SelfRec) {
+        let old = self.self_rec;
+        let had_old = self.self_mob.is_some();
+        self.self_mob = Some(mob);
+        self.self_rec = me;
+        self.anim_pending.push(mob);
+        // The new self may have been held as another client's mob.
+        self.unhold(mob);
+        if self.sent_refresh {
+            if had_old && old != me {
+                self.send_frames(WireWorld::offview_frames(
+                    Table::Mob,
+                    &[(old.reference, old.key)],
+                ));
+            }
+            self.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
+            self.view_sent = None;
+        }
+    }
+
+    pub(super) fn update_hud(&mut self, world: Option<&WireWorld>, hud: WireHud) -> bool {
+        let connection = self.conn_id;
+        // The first batch belongs in the world burst, which sends it as op 2
+        // exactly once. A tick refresh can regenerate the HUD before that
+        // burst runs; unchanged atoms then have no new bodies, so keep the
+        // pending bodies for every appid the placements still reference.
+        if !self.sent_refresh {
+            let referenced: std::collections::HashSet<u32> =
+                hud.placements.iter().map(|p| p.appid).collect();
+            let mut appearances: Vec<(u32, Vec<u8>)> = self
+                .hud
+                .as_ref()
+                .map(|old| {
+                    old.appearances
+                        .iter()
+                        .filter(|(id, _)| referenced.contains(id))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (id, body) in &hud.appearances {
+                if let Some(slot) = appearances.iter_mut().find(|(old, _)| old == id) {
+                    slot.1 = body.clone();
+                } else {
+                    appearances.push((*id, body.clone()));
+                }
+            }
+            appearances.sort_by_key(|(id, _)| *id);
+            self.hud = Some(Arc::new(WireHud { appearances, ..hud }));
+            return true;
+        }
+        let old = self.hud.clone();
+        if crate::net::trace("hud_detail") {
+            let old_ids: Vec<u32> = old
+                .as_ref()
+                .map(|h| h.placements.iter().map(|p| p.object_id).collect())
+                .unwrap_or_default();
+            let new_ids: Vec<u32> = hud.placements.iter().map(|p| p.object_id).collect();
+            eprintln!(
+                "[hud_detail] conn={connection} hud old={old_ids:?} new={new_ids:?} equal={}",
+                old.as_deref() == Some(&hud)
+            );
+        }
+        if old.as_deref() == Some(&hud) {
+            return true;
+        }
+        // Stock DD emits one `0x0076` frame: old-list updates/removals first,
+        // then new-list additions. Appearance bodies go out in that same order
+        // before the frame that references them.
+        let diff = WireHudDiff::between(old.as_deref(), &hud);
+        if crate::net::trace("hud_detail") {
+            eprintln!(
+                "[hud_detail] conn={connection} diff removals={} adds={} updates={}",
+                diff.removals, diff.adds, diff.updates
+            );
+        }
+        // Only nodes DD emits as op 2 get a fresh animate() list. A replaced
+        // UI block also re-adds the trailing item atoms, not just the new UI.
+        self.anim_pending.extend(diff.added_ids.iter().copied());
+        let mut appearances = 0usize;
+        for appid in &diff.appids {
+            let new_body = hud
+                .appearances
+                .iter()
+                .find(|(id, _)| id == appid)
+                .map(|(_, body)| body);
+            let old_body = old.as_ref().and_then(|o| {
+                o.appearances
+                    .iter()
+                    .find(|(id, _)| id == appid)
+                    .map(|(_, body)| body)
+            });
+            if let Some(body) = new_body.filter(|body| Some(*body) != old_body) {
+                match world {
+                    Some(world) => self.send_appearance(world, body),
+                    None => self.send(S2C_APPEARANCE, body),
+                }
+                self.sent_appids.insert(*appid);
+                appearances += 1;
+            }
+        }
+        if !diff.body.is_empty() {
+            self.send(S2C_HUD, &diff.body);
+        }
+        // A generated snapshot only carries bodies that changed on this tick.
+        // Keep the old bodies for placements that still reference them, or the
+        // next `hud_from_vm` loses its cache and needlessly allocates fresh ids.
+        let referenced: std::collections::HashSet<u32> =
+            hud.placements.iter().map(|p| p.appid).collect();
+        let mut stored_appearances: Vec<(u32, Vec<u8>)> = old
+            .as_ref()
+            .map(|old| {
+                old.appearances
+                    .iter()
+                    .filter(|(id, _)| referenced.contains(id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (id, body) in &hud.appearances {
+            if let Some(slot) = stored_appearances.iter_mut().find(|(old, _)| old == id) {
+                slot.1 = body.clone();
+            } else {
+                stored_appearances.push((*id, body.clone()));
+            }
+        }
+        stored_appearances.sort_by_key(|(id, _)| *id);
+        self.hud = Some(Arc::new(WireHud {
+            appearances: stored_appearances,
+            ..hud
+        }));
+        self.hud_sent = true;
+        if wire_log_enabled() && (appearances + diff.removals + diff.adds + diff.updates) > 0 {
+            eprintln!(
+                "[hud] conn={} appearances={} removals={} adds={} updates={}",
+                connection, appearances, diff.removals, diff.adds, diff.updates
+            );
+        }
+        true
+    }
+
+    pub(super) fn resync(
+        &mut self,
+        world: &WireWorld,
+        target: ViewTarget,
+        (x, y, z): (u16, u16, u16),
+        viewport: Viewport,
+        eye: Option<EyeState>,
+    ) -> bool {
+        let dir = target.dir;
+        let prev_position = (self.player_x, self.player_y);
+        self.player_x = x;
+        self.player_y = y;
+        self.player_z = z;
+        self.player_dir = dir;
+        let view = self
+            .view
+            .get_or_insert_with(|| ClientView::from_viewport(target.mob, x, y, z, dir, viewport));
+        view.mob = target.mob;
+        view.eye = target.eye;
+        view.mob_mapped = target.mob_mapped;
+        if let Some(eye) = eye {
+            view.eye_state = eye;
+        }
+        view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
+        view.dir = dir;
+        view.set_viewport(viewport);
+        // Compare against what was *sent*, not against an older desired state:
+        // binding a real mob over the lobby snapshot changes the target without
+        // the previous comparison noticing.
+        let bounds_changed = self
+            .view_sent
+            .as_ref()
+            .map_or(false, |sent| sent.viewport() != viewport);
+        if !self.sent_refresh {
+            return true;
+        }
+        // A turn in place is not a viewport change. Matching DD, the new
+        // facing goes out as a small `0x0007` self record; the map cache and
+        // grids a real recentre needs would only add a visible refresh pause.
+        let dir_only = self
+            .view_sent
+            .as_ref()
+            .is_some_and(|sent| only_dir_changed(sent, view));
+        if dir_only {
+            let eye = view.eye_state;
+            let eye_mob = view.mob;
+            let eye_atom = view.eye;
+            let sent = view.clone();
+            let delta = self.take_vision(&eye, Some(prev_position));
+            let self_appid = self.self_appearance_appid(Some(world), eye_mob, dir);
+            self.ensure_appid(world, self_appid);
+            let (record, mode) = self.take_self_record(Some(world), eye_mob, eye_atom);
+            self.send(
+                S2C_WORLDSTATE,
+                &world.worldstate_for_live_eye_mode(
+                    x, y, z, dir, false, viewport, &eye, record, &delta, self_appid, mode, eye_mob,
+                    eye_atom,
+                ),
+            );
+            self.view_sent = Some(sent);
+            if wire_log_enabled() {
+                self.log(format!(
+                    "direction-only update mob={eye_mob} dir={dir} at ({x},{y},{z})"
+                ));
+            }
+            return true;
+        }
+        // DD diffs the vision fields every map tick: a change with the eye
+        // still in place goes out alone, in a `0x0007` without an eye block.
+        let only_vision = self.view_sent.as_ref().is_some_and(|sent| {
+            ClientView {
+                eye_state: view.eye_state,
+                ..sent.clone()
+            } == *view
+        });
+        if only_vision {
+            let eye = view.eye_state;
+            let eye_mob = view.mob;
+            let eye_atom = view.eye;
+            let sent = view.clone();
+            // Of the eye block's values only the glide size is compared with
+            // what was sent; eye_flags and view_mode ride on the next frame
+            // that carries the eye block (byond-re 101e4d00).
+            let glided = self
+                .view_sent
+                .as_ref()
+                .is_some_and(|old| old.eye_state.glide_size.to_bits() != eye.glide_size.to_bits());
+            let delta = self.take_vision(&eye, Some(prev_position));
+            if glided {
+                let (record, mode) = self.take_self_record(Some(world), eye_mob, eye_atom);
+                self.send(
+                    S2C_WORLDSTATE,
+                    &world.glide_body(
+                        x, y, viewport, &eye, &delta, record, mode, eye_mob, eye_atom,
+                    ),
+                );
+            } else if !delta.is_empty() {
+                self.send(S2C_WORLDSTATE, &WireWorld::vision_body(&delta));
+                if wire_log_enabled() {
+                    self.log(format!("vision update {delta:?}"));
+                }
+            }
+            self.view_sent = Some(sent);
+            return true;
+        }
+        let sent = view.clone();
+        let eye = sent.eye_state;
+        // The snapshot caches appearance bodies around one estimated player,
+        // which is not necessarily where this client's eye is. Publish any body
+        // this viewport references before the grids that name its appid.
+        let mut needed: Vec<u32> = world
+            .view_appids_with(x, y, z, viewport)
+            .into_iter()
+            .collect();
+        needed.push(world.player.appid);
+        needed.push(world.client_appid);
+        needed.sort_unstable();
+        needed.dedup();
+        for id in needed {
+            self.ensure_appid(world, id);
+        }
+        // The client is already in the world; send the new viewport rather than
+        // waiting for it to move again. A direction-only change still needs the
+        // world state so the sprite turns.
+        if bounds_changed {
+            self.send(0x003e, &world.bounds_body_with(true, viewport));
+        }
+        self.send(S2C_MAPGRID, &world.map_grid_body_with(x, y, z, viewport));
+        let mut bound = std::mem::take(&mut self.areas_bound);
+        self.send(
+            S2C_TURFGRID,
+            &world.turf_grid_body_bound(x, y, z, viewport, &mut bound),
+        );
+        self.areas_bound = bound;
+        let (ox, oy, w, h) = world.cache_rect(x, y, viewport);
+        self.cache = Some((ox, oy, z, w, h));
+        self.cache_centre = Some((x, y, z));
+        self.sync_objects(world, None);
+        self.send_view_origin(world, x, y, viewport);
+        let delta = self.take_vision(&eye, Some(prev_position));
+        let self_appid = self.self_appearance_appid(Some(world), target.mob, dir);
+        let (record, mode) = self.take_self_record(Some(world), target.mob, target.eye);
+        self.send(
+            S2C_WORLDSTATE,
+            &world.worldstate_for_live_eye_mode(
+                x, y, z, dir, false, viewport, &eye, record, &delta, self_appid, mode, target.mob,
+                target.eye,
+            ),
+        );
+        self.note_view_origin(world, x, y, viewport);
+        self.view_sent = Some(sent);
+        if wire_log_enabled() {
+            self.log(format!(
+                "resync view mob={} eye={} to ({x},{y},{z}) viewport={}x{}",
+                target.mob, target.eye, viewport.view_w, viewport.view_h
+            ));
+        }
+        true
+    }
+
+    pub(super) fn publish_vis(
+        &mut self,
+        world: &WireWorld,
+        state: &VisState,
+        records: &HashMap<u32, WireObject>,
+        recycled: &[u32],
+        required: HashSet<u32>,
+    ) {
+        for id in recycled {
+            self.sent_appids.remove(id);
+        }
+        let old = std::mem::replace(&mut self.vis_required, required);
+        self.vis_full |= old != self.vis_required;
+        let mut updates = Vec::new();
+        let ordered: std::collections::BTreeSet<_> = self.vis_required.iter().copied().collect();
+        for id in ordered {
+            if self.self_mob == Some(id)
+                || self
+                    .hud
+                    .as_ref()
+                    .is_some_and(|h| h.placements.iter().any(|p| p.object_id == id))
+            {
+                continue;
+            }
+            if let Some(record) = records.get(&id) {
+                let table = Table::for_kind(record.kind);
+                if self.held.get(&(table, record.reference)) != Some(&Held::of(record)) {
+                    self.ensure_appid(world, record.appid);
+                    updates.push(record);
+                }
+            }
+        }
+        self.send_frames(WireWorld::object_frames(&updates));
+        for record in updates {
+            self.hold(Table::for_kind(record.kind), record);
+        }
+        let unsent = self.sync_vis(world, state);
+        // Remove only this connection's visual ownership; another holder may
+        // still use the same child, and the VM atom remains alive.
+        let mut gone = Vec::new();
+        let mut removed: Vec<_> = old.difference(&self.vis_required).copied().collect();
+        removed.sort_unstable();
+        for id in removed {
+            if !self.vis_root(world, id)
+                && let Some(record) = self.unhold(id)
+            {
+                gone.push(record);
+            }
+        }
+        for table in [Table::Obj, Table::Mob] {
+            let refs: Vec<_> = gone
+                .iter()
+                .filter(|(t, _, _)| *t == table)
+                .map(|&(_, reference, key)| (reference, key))
+                .collect();
+            self.send_frames(WireWorld::offview_frames(table, &refs));
+        }
+        note_unsent_vis(unsent);
+    }
+
+    pub(super) fn object_deltas(&mut self, world: &WireWorld, changed: &[u32], deleted: &[u32]) {
+        if !deleted.is_empty() {
+            self.forget_objects(deleted);
+        }
+        if !changed.is_empty() {
+            self.sync_objects(world, Some(changed));
+        }
+    }
+
+    pub(super) fn teleport(
+        &mut self,
+        world: &WireWorld,
+        id: u32,
+        (x, y, z): (u16, u16, u16),
+        mob_mapped: bool,
+    ) {
+        let mut eye = self
+            .view
+            .as_ref()
+            .map(|view| view.eye_state)
+            .unwrap_or_else(|| world.eye_state());
+        let eye_atom = self.view.as_ref().map_or(id, |view| view.eye);
+        eye.eye_ref = wire_eye_ref(world, eye_atom, id);
+        // A teleport can be the first notification that the mob entered a
+        // container, so arm its one bare record here too.
+        self.note_self_change(id, eye_atom, mob_mapped);
+        let view = self.viewport_in(world);
+        let prev = (self.player_x, self.player_y);
+        self.player_x = x;
+        self.player_y = y;
+        self.player_z = z;
+        if let Some(view) = self.view.as_mut() {
+            view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
+            view.mob_mapped = mob_mapped;
+        }
+        self.follow_eye(world, x, y, z, view);
+        self.send_view_origin(world, x, y, view);
+        self.sync_objects(world, None);
+        let delta = self.take_vision(&eye, Some(prev));
+        let (record, mode) = self.take_self_record(Some(world), id, eye_atom);
+        let worldstate = world.teleport_worldstate_body_with_eye(
+            (x, y, z),
+            prev,
+            view,
+            record,
+            &eye,
+            &delta,
+            mode,
+            id,
+            eye_atom,
+        );
+        self.send(S2C_WORLDSTATE, &worldstate);
+        self.note_view_origin(world, x, y, view);
+        if let Some(view) = self.view.clone() {
+            // The compact frames already moved the camera; do not let the
+            // generic view sync send a second full viewport refresh.
+            self.view_sent = Some(view);
+        }
+        if crate::net::trace("map") {
+            eprintln!("[map] teleport mob={id} to ({x},{y},{z})");
+        }
+    }
+
+    pub(super) fn project_position(&mut self, x: u16, y: u16, z: u16) {
+        self.player_x = x;
+        self.player_y = y;
+        self.player_z = z;
+        if let Some(view) = self.view.as_mut() {
+            view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
+        }
+    }
+
+    pub(super) fn moved(
+        &mut self,
+        world: Option<&WireWorld>,
+        mob: u32,
+        (x, y, z): (u16, u16, u16),
+        dir: u8,
+    ) -> bool {
+        // A move must not silently turn an eye on another atom back into the mob.
+        // Capture it before `focus_mob` and use both ids in the world state.
+        let eye_atom = self.view.as_ref().map_or(mob, |view| view.eye);
+        let self_appid = self.self_appearance_appid(world, mob, dir);
+        let prev_position = (self.player_x, self.player_y);
+        self.player_x = x;
+        self.player_y = y;
+        self.player_z = z;
+        self.player_dir = dir;
+        let view = self.view.get_or_insert_with(|| {
+            world.map_or_else(
+                || ClientView {
+                    mob,
+                    eye: mob,
+                    mob_mapped: true,
+                    x,
+                    y,
+                    z,
+                    dir,
+                    eye_state: EyeState::default(),
+                    view_w: 0,
+                    view_h: 0,
+                    win_w: 0,
+                    win_h: 0,
+                },
+                |world| ClientView::new(world),
+            )
+        });
+        view.focus_mob(mob);
+        view.eye = eye_atom;
+        view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
+        view.dir = dir;
+        let Some(snapshot) = world else {
+            self.send(S2C_APPEARANCE, world::appearance_for_dir(dir));
+            self.send(S2C_WORLDSTATE, &world::worldstate_for_move(dir, x, y));
+            self.send(S2C_STAT_PANEL, world::stat_for_dir(dir));
+            return true;
+        };
+        if !self.sent_refresh {
+            // The world burst reads the position when it goes out.
+            return true;
+        }
+        let me = self.self_rec;
+        // The stepped appid belongs to this connection, not to the shared boot
+        // map. Fall back to the snapshot only before the client has a live
+        // identity body.
+        let appid = self
+            .identity_appid
+            .unwrap_or_else(|| snapshot.player_appid(dir));
+        // The lobby fixture binds the client to the captured player. Rebind to
+        // the real VM mob the first time the desktop player moves.
+        if !self.vm_bound {
+            self.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, appid));
+            self.vm_bound = true;
+        }
+        // `ServerSendAppearanceMsg` (101e05e0) publishes a body only when this
+        // link has not already been sent that appid. The live identity body is
+        // this client's own look; the snapshot body is only the boot preview's.
+        if !self.sent_appids.contains(&appid) {
+            if self.identity_appid == Some(appid) {
+                if let Some(body) = self.identity_body.clone() {
+                    self.send_appearance(snapshot, &body);
+                    self.sent_appids.insert(appid);
+                }
+            } else if let Some(body) = snapshot.appearance_body(appid) {
+                self.send_appearance(snapshot, body);
+                self.sent_appids.insert(appid);
+            }
+        }
+        let viewport = self.viewport_in(snapshot);
+        let mut eye = self
+            .view
+            .as_ref()
+            .map(|view| view.eye_state)
+            .unwrap_or_else(|| snapshot.eye_state());
+        eye.eye_ref = wire_eye_ref(snapshot, eye_atom, mob);
+        self.follow_eye(snapshot, x, y, z, viewport);
+        self.send_view_origin(snapshot, x, y, viewport);
+        // Send any refreshed eye map record before the `0x0007` that may have
+        // to replace the mob's self record because of it.
+        self.sync_objects(snapshot, None);
+        let delta = self.take_vision(&eye, Some(prev_position));
+        let (record, mode) = self.take_self_record(Some(snapshot), mob, eye_atom);
+        self.send(
+            S2C_WORLDSTATE,
+            &snapshot.worldstate_for_live_eye_mode(
+                x, y, z, dir, false, viewport, &eye, record, &delta, self_appid, mode, mob,
+                eye_atom,
+            ),
+        );
+        self.note_view_origin(snapshot, x, y, viewport);
+        // The stat panel learns the new loc from the next stat cycle's frame
+        // (section 8): DD sends `0x006a` only at the end of a cycle.
+        if let Some(view) = self.view.clone() {
+            self.view_sent = Some(view);
+        }
+        if wire_log_enabled() {
+            self.log(format!("move mob={mob} dir={dir} to ({x},{y},{z})"));
+        }
+        true
+    }
+
+    pub(super) fn step_eye(
+        &mut self,
+        mob: u32,
+        eye_atom: u32,
+        mob_mapped: bool,
+        dir: u8,
+        eye: Option<EyeState>,
+    ) {
+        // Containment is read from the VM independently of whether an eye
+        // state could be built, so a bare record must not wait on `eye`.
+        self.note_self_change(mob, eye_atom, mob_mapped);
+        if let Some(view) = self.view.as_mut() {
+            view.eye = eye_atom;
+            view.mob_mapped = mob_mapped;
+            view.dir = dir;
+            if let Some(eye) = eye {
+                view.eye_state = eye;
+            }
+        }
+    }
+
+    pub(super) fn image_frame(&mut self, world: &WireWorld, pending: PendingImageFrame) {
+        use crate::net::images::{
+            Out, S2C_IMAGE_CREATE, S2C_IMAGE_DELETE, S2C_IMAGE_MODIFY, delete_body,
+        };
+        match pending.frame {
+            Out::Create { image, flush } => {
+                self.ensure_appid(world, image.appid);
+                if !flush.is_empty() {
+                    let ids: Vec<u32> = flush.iter().map(|gone| gone.image_id).collect();
+                    self.send(S2C_IMAGE_DELETE, &delete_body(&ids));
+                }
+                self.send(S2C_IMAGE_CREATE, &image.body());
+                // DD sends an image's current animate() list right after the
+                // 0x0033 that introduces it (101ce100 / 101daaa0).
+                self.anim_pending.push(image.object);
+            }
+            Out::Modify(image) => {
+                self.ensure_appid(world, image.appid);
+                self.send(S2C_IMAGE_MODIFY, &image.body());
+            }
+            Out::Delete(images) => {
+                let ids: Vec<u32> = images.iter().map(|gone| gone.image_id).collect();
+                self.send(S2C_IMAGE_DELETE, &delete_body(&ids));
+            }
+        }
+        // The removed image's children go out with the `0x0034`, as in DD's
+        // immediate rescan. Waiting for the end-of-tick state pass leaves the
+        // old radial slices clickable for another network pass.
+        if let Some(retracted) = pending.retracted {
+            Server::send_image_retractions(
+                self,
+                retracted
+                    .get()
+                    .expect("image deletion prepared before send"),
+            );
+        }
+        // The image frame named child refs; only now do those children get their
+        // appearance and atom records. Sending them earlier makes stock
+        // DreamSeeker ignore the blank holder's slices instead of drawing them.
+        for record in &pending.children {
+            let table = Table::for_kind(record.kind);
+            if self.held.get(&(table, record.reference)) != Some(&Held::of(record)) {
+                self.ensure_appid(world, record.appid);
+                self.send_frames(WireWorld::object_frames(std::slice::from_ref(&record)));
+                self.hold(table, record);
+            }
+            // Several images can name the same child. Remember provenance on
+            // every publish, not just when this frame created the record, so
+            // removing the last image that names it still retracts it.
+            self.image_children
+                .insert(record.object_id, (table, record.reference));
+            // TG animates the slice in SetElement() before show_to() publishes
+            // it as the holder image's vis_contents child. DD's image sender
+            // sends the child's cached list once the record lands, so queue the
+            // newly named child for the animation replay at the end of the pass.
+            self.anim_pending.push(record.object_id);
+        }
+    }
+
+    pub(super) fn reconcile_children(
+        &mut self,
+        world: &WireWorld,
+        wanted: Option<&HashMap<u32, (Table, u32)>>,
+    ) {
+        let mut stale: Vec<(u32, Table, u32)> = self
+            .image_children
+            .iter()
+            .filter(|(object, record)| wanted.map_or(true, |w| w.get(object) != Some(record)))
+            .map(|(&object, &(table, reference))| (object, table, reference))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        stale.sort_by_key(|&(object, _, _)| object);
+        let mut retracted = Vec::new();
+        for (object, table, reference) in stale {
+            self.image_children.remove(&object);
+            // Another image, an ordinary vis holder or a live map record can
+            // still make this atom visible; only its image provenance ends.
+            if self.vis_required.contains(&object)
+                || self.vis_root(world, object)
+                || world
+                    .objects
+                    .get(object)
+                    .is_some_and(|o| self.caches_cell(o.x, o.y, o.z))
+            {
+                continue;
+            }
+            if self.held_by_object.get(&object) != Some(&(table, reference)) {
+                continue;
+            }
+            let Some(record) = self.held.get(&(table, reference)) else {
+                continue;
+            };
+            retracted.push(ImageRetraction {
+                object,
+                table,
+                reference,
+                key: record.key,
+            });
+        }
+        Server::send_image_retractions(self, &retracted);
+    }
+
+    pub(super) fn animation(
+        &mut self,
+        world: &WireWorld,
+        object: u32,
+        frame: &AnimFrame,
+        send_time: f64,
+        image: Option<u32>,
+    ) {
+        use crate::net::animate::{S2C_ANIMATE, animate_body};
+        if !self.sent_refresh {
+            return;
+        }
+        let hud = self
+            .hud
+            .as_ref()
+            .and_then(|hud| hud.placements.iter().find(|p| p.object_id == object))
+            .map(|p| (p.kind, p.ref_id, p.ver));
+        let target = hud
+            .or_else(|| {
+                (self.self_mob == Some(object)).then_some((
+                    3u8,
+                    self.self_rec.reference,
+                    self.self_rec.key,
+                ))
+            })
+            .or_else(|| {
+                let &(table, reference) = self.held_by_object.get(&object)?;
+                let key = self.held.get(&(table, reference))?.key;
+                Some((if table == Table::Mob { 3 } else { 2 }, reference, key))
+            })
+            .or_else(|| image.map(|id| (0x0d, id, 0)));
+        let Some((kind, reference, ver)) = target else {
+            return;
+        };
+        for step in &frame.steps {
+            self.ensure_appid(world, step.from);
+            self.ensure_appid(world, step.to);
+        }
+        self.send(
+            S2C_ANIMATE,
+            &animate_body(
+                kind,
+                reference,
+                ver,
+                frame.continued,
+                &frame.steps,
+                send_time,
+            ),
+        );
+        self.anim_delivered.insert(object);
+    }
+
+    pub(super) fn flick(&mut self, world: Option<&WireWorld>, object: u32, kind: u8, state: &str) {
+        let mut target_kind = kind;
+        let mut ref_id = object;
+        let mut aux = 1u16;
+        let mut appid = 0xffffu32;
+        let mut icon = 0xffffu32;
+        let mut found = false;
+        if let Some(hud) = &self.hud {
+            if let Some(p) = hud.placements.iter().find(|p| p.object_id == object) {
+                target_kind = p.kind;
+                ref_id = p.ref_id;
+                aux = p.ver;
+                appid = p.appid;
+                icon = p.icon;
+                found = true;
+            }
+        }
+        if !found {
+            if let Some(w) = world {
+                // The `aux` word is the record's generation key, as the
+                // HUD path's `ver` is.
+                let mapped = if self.self_mob == Some(object) {
+                    let appid = self
+                        .identity_appid
+                        .unwrap_or_else(|| w.player_appid(self.player_dir));
+                    Some((self.self_rec.reference, self.self_rec.key, appid))
+                } else {
+                    self.held_by_object
+                        .get(&object)
+                        .and_then(|k| self.held.get(k).map(|h| (k.1, h.key, h.appid)))
+                };
+                if let Some((mapped_ref, key, mapped_appid)) = mapped {
+                    ref_id = mapped_ref;
+                    aux = key;
+                    appid = mapped_appid;
+                    icon = w
+                        .appearance_body(appid)
+                        .map(appearance_icon)
+                        .unwrap_or(0xffff);
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            return;
+        }
+        // Stock sends the target bind for objs/mobs; turfs and areas get
+        // only the state frame. Mob state frames use kind 0, not 3.
+        if target_kind == 2 || target_kind == 3 {
+            self.send(
+                S2C_FLICK_TARGET,
+                &flick_target(target_kind, ref_id, aux, appid),
+            );
+        }
+        let state_kind = if target_kind == 3 { 0 } else { target_kind };
+        self.send(
+            S2C_FLICK_STATE,
+            &flick_state(state, state_kind, ref_id, icon, aux),
+        );
+    }
+
+    pub(super) fn sound(&mut self, sound: &SoundFields) {
+        let atom = sound.atom.and_then(|(object, kind)| {
+            if self.self_mob == Some(object) {
+                return Some(SoundAtomRef {
+                    kind,
+                    ref_id: self.self_rec.reference,
+                    key: self.self_rec.key,
+                });
+            }
+            if let Some(p) = self
+                .hud
+                .as_ref()
+                .and_then(|h| h.placements.iter().find(|p| p.object_id == object))
+            {
+                return Some(SoundAtomRef {
+                    kind: p.kind,
+                    ref_id: p.ref_id,
+                    key: p.ver,
+                });
+            }
+            self.held_by_object.get(&object).and_then(|k| {
+                self.held.get(k).map(|h| SoundAtomRef {
+                    kind,
+                    ref_id: k.1,
+                    key: h.key,
+                })
+            })
+        });
+        if sound.atom.is_some() && atom.is_none() && wire_log_enabled() {
+            self.log(
+                "[rustyond] sound atom unknown to this client; 0x400 block omitted".to_string(),
+            );
+        }
+        self.send(S2C_SOUND, &sound_play(sound, atom));
+    }
+}

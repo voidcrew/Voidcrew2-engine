@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use super::snapshot::PagedMap;
 use super::wire::WireObject;
 
 /// One of the client's two atom tables.
@@ -337,14 +338,14 @@ fn chunk_of(o: &WireObject) -> (u16, u16, u16) {
 /// query touches only the chunks under the client's map cache.
 #[derive(Clone, Debug, Default)]
 pub struct ObjectIndex {
-    objects: HashMap<u32, WireObject>,
-    chunks: HashMap<(u16, u16, u16), Vec<u32>>,
+    objects: PagedMap<u32, WireObject>,
+    chunks: PagedMap<(u16, u16, u16), Vec<u32>>,
 }
 
 impl ObjectIndex {
     pub(crate) fn memory_bytes(&self) -> usize {
-        use crate::engine::memory::{map_bytes, vec_bytes};
-        map_bytes(&self.objects) + map_bytes(&self.chunks) + self.chunks.values().map(vec_bytes).sum::<usize>()
+        use crate::engine::memory::vec_bytes;
+        self.objects.memory_bytes() + self.chunks.memory_bytes() + self.chunks.values().map(vec_bytes).sum::<usize>()
     }
 
     pub fn from_objects(objects: impl IntoIterator<Item = WireObject>) -> Self {
@@ -377,7 +378,9 @@ impl ObjectIndex {
         if let Some(old) = self.objects.remove(&object.object_id) {
             self.unlink(&old);
         }
-        self.chunks.entry(chunk_of(&object)).or_default().push(object.object_id);
+        let chunk = chunk_of(&object);
+        if let Some(ids) = self.chunks.get_mut(&chunk) { ids.push(object.object_id); }
+        else { self.chunks.insert(chunk, vec![object.object_id]); }
         self.objects.insert(object.object_id, object);
     }
 

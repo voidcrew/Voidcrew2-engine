@@ -125,6 +125,8 @@ impl Viewport {
     }
 }
 
+use super::snapshot::{LevelGrid, Looks, Shared};
+
 #[derive(Clone, Debug)]
 pub struct WireWorld {
     pub width: u16,
@@ -140,18 +142,18 @@ pub struct WireWorld {
     pub tick_ms: u32,
     /// Per-level VM turf object id (row-major `y * width + x`); `u32::MAX` means
     /// no turf. An empty inner `Vec` represents a uniform all-zero level.
-    pub turf_ids: Vec<Vec<u32>>,
+    pub turf_ids: LevelGrid,
     /// Per-level appearance id (row-major `y * width + x`). `0` is the implicit
     /// default turf; no cell uses the `0xffff` sentinel in a normal map cache.
     /// An empty inner `Vec` represents a uniform all-zero level.
-    pub turf_appids: Vec<Vec<u32>>,
+    pub turf_appids: LevelGrid,
     /// Per-level compact area index (row-major `y * width + x`), matching the
     /// first word of an `area_appids` binding. `0` is the implicit default area
     /// and `0xffff` means no area. An empty inner `Vec` represents a uniform
     /// all-zero level.
-    pub turf_area_index: Vec<Vec<u32>>,
+    pub turf_area_index: LevelGrid,
     /// `(compact area index, appearance id)` bindings sent by `0x0020`.
-    pub area_appids: Vec<(u32, u32)>,
+    pub area_appids: Shared<Vec<(u32, u32)>>,
     /// Compact area index (the area's wire id) per VM area object.
     pub area_index: HashMap<u32, u32>,
     /// Every map movable on a turf, keyed by VM object id. The boot preview
@@ -166,10 +168,10 @@ pub struct WireWorld {
     #[allow(dead_code)]
     pub base_appid: u32,
     /// Player appearance id for each of the four BYOND directions.
-    pub player_apps: HashMap<u8, u32>,
+    pub player_apps: Shared<HashMap<u8, u32>>,
     pub client_appid: u32,
     /// Every appearance body the scene can reference, by id.
-    pub appearances: BTreeMap<u32, Vec<u8>>,
+    pub appearances: Looks,
     /// The server's single appearance-id allocator (boot, HUD, client verb
     /// refreshes and journaled map changes all draw from it).
     pub appids: AppidAllocator,
@@ -2095,7 +2097,7 @@ fn split_levels(flat: Vec<u32>, plane: usize, depth: usize) -> Vec<Vec<u32>> {
 }
 
 fn resize_level_plane(
-    levels: &mut Vec<Vec<u32>>,
+    levels: &mut LevelGrid,
     old_w: usize,
     old_h: usize,
     new_w: usize,
@@ -2124,14 +2126,14 @@ fn resize_level_plane(
                 next[new_row..new_row + avail].copy_from_slice(&level[old_row..old_row + avail]);
             }
             if next.iter().all(|&v| v == 0) {
-                *level = Vec::new();
+                *level = Default::default();
             } else {
-                *level = next;
+                *level = next.into();
             }
         }
     }
     if levels.len() < new_d {
-        levels.resize_with(new_d, Vec::new);
+        levels.resize_with(new_d, Default::default);
     }
 }
 
@@ -2628,17 +2630,17 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         view_h,
         world_name,
         tick_ms: tick_ms(vm),
-        turf_ids: split_levels(turfs, plane, depth as usize),
-        turf_appids: split_levels(turf_appids, plane, depth as usize),
-        turf_area_index: split_levels(turf_area_index, plane, depth as usize),
-        area_appids: builder.area_appids,
+        turf_ids: split_levels(turfs, plane, depth as usize).into(),
+        turf_appids: split_levels(turf_appids, plane, depth as usize).into(),
+        turf_area_index: split_levels(turf_area_index, plane, depth as usize).into(),
+        area_appids: builder.area_appids.into(),
         area_index: builder.by_area,
         objects: ObjectIndex::from_objects(objects),
         player: player.clone(),
         base_appid: player_appid,
-        player_apps,
+        player_apps: player_apps.into(),
         client_appid,
-        appearances,
+        appearances: appearances.into(),
         appids,
         refs,
         visual_appids,
@@ -3306,6 +3308,47 @@ pub fn live_mob_appearance(
 }
 
 impl WireWorld {
+    /// Only the stores read by a map encoder. Allocation tables and VM-side
+    /// caches stay with the live scene. Large read stores share their version.
+    pub(super) fn send_snapshot(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            depth: self.depth,
+            win_w: self.win_w,
+            win_h: self.win_h,
+            view_w: self.view_w,
+            view_h: self.view_h,
+            world_name: String::new(),
+            tick_ms: self.tick_ms,
+            turf_ids: Default::default(),
+            turf_appids: self.turf_appids.clone(),
+            turf_area_index: self.turf_area_index.clone(),
+            area_appids: self.area_appids.clone(),
+            area_index: Default::default(),
+            objects: self.objects.clone(),
+            player: self.player.clone(),
+            base_appid: self.base_appid,
+            player_apps: self.player_apps.clone(),
+            client_appid: self.client_appid,
+            appearances: self.appearances.clone(),
+            appids: Default::default(),
+            refs: Default::default(),
+            visual_appids: Default::default(),
+            view_mode: self.view_mode,
+            tile_w: self.tile_w,
+            tile_h: self.tile_h,
+            map_format: self.map_format,
+            glide_size: self.glide_size,
+            sight: self.sight,
+            see_in_dark: self.see_in_dark,
+            see_invisible: self.see_invisible,
+            eye_flags: self.eye_flags,
+            layered_appids: Default::default(),
+            layered_missed: Default::default(),
+        }
+    }
+
     pub fn viewport(&self) -> Viewport {
         Viewport { view_w: self.view_w, view_h: self.view_h, win_w: self.win_w, win_h: self.win_h }
     }
@@ -3671,7 +3714,7 @@ impl WireWorld {
     }
 
     pub fn appearance_body(&self, appid: u32) -> Option<&[u8]> {
-        self.appearances.get(&appid).map(Vec::as_slice)
+        self.appearances.get(&appid).map(|body| body.as_slice())
     }
 
     /// Build a client appearance `0x0026` body from a live DM `verbs` list. Stock
@@ -3759,7 +3802,7 @@ impl WireWorld {
 
     /// Replace or add an appearance body without changing its id.
     pub fn set_appearance_body(&mut self, appid: u32, body: Vec<u8>) {
-        self.appearances.insert(appid, body);
+        self.appearances.insert(appid, body.into());
     }
 
     /// Intern a body built with id 0: reuse an id that already carries the
@@ -3778,7 +3821,7 @@ impl WireWorld {
             body[..4].copy_from_slice(&id.to_le_bytes());
             self.appids.remember(id, body[4..].to_vec());
         }
-        self.appearances.insert(id, body.clone());
+        self.appearances.insert(id, body.clone().into());
         (id, body, recycled)
     }
 
@@ -3825,7 +3868,7 @@ impl WireWorld {
     }
 
     #[inline]
-    fn read_level_cell(levels: &[Vec<u32>], z: usize, xy: usize) -> Option<u32> {
+    fn read_level_cell(levels: &LevelGrid, z: usize, xy: usize) -> Option<u32> {
         let level = levels.get(z)?;
         if level.is_empty() {
             Some(0)
@@ -3843,15 +3886,11 @@ impl WireWorld {
             1 => &mut self.turf_appids,
             _ => &mut self.turf_area_index,
         };
-        if z >= levels.len() {
-            return;
-        }
+        let Some(previous) = Self::read_level_cell(levels,z,xy) else { return };
+        if previous == value { return; }
         let level = &mut levels[z];
         if level.is_empty() {
-            if value == 0 {
-                return;
-            }
-            *level = vec![0u32; plane];
+            *level = vec![0u32; plane].into();
         }
         if let Some(slot) = level.get_mut(xy) {
             *slot = value;
@@ -4925,11 +4964,11 @@ mod tests {
             win_h: 15,
             view_w: 13,
             view_h: 13,
-            turf_appids: vec![vec![0xffff; 144]],
-            area_appids: vec![(0, 1)],
+            turf_appids: vec![vec![0xffff; 144]].into(),
+            area_appids: vec![(0, 1)].into(),
             player: WireObject { pixel: [0; 4], object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
             base_appid: 7,
-            player_apps: HashMap::from([(DIR_SOUTH, 7)]),
+            player_apps: HashMap::from([(DIR_SOUTH, 7)]).into(),
             client_appid: 4,
             ..capture_defaults()
         };
@@ -4948,11 +4987,11 @@ mod tests {
             win_h: 25,
             view_w: 17,
             view_h: 17,
-            turf_appids: vec![vec![0xffff; 25 * 32]],
-            area_appids: vec![(0, 1)],
+            turf_appids: vec![vec![0xffff; 25 * 32]].into(),
+            area_appids: vec![(0, 1)].into(),
             player: WireObject { pixel: [0; 4], object_id: 0, reference: 0, key: 1, appid: 8, x: 7, y: 22, z: 0, dir: 2, kind: 8 },
             base_appid: 8,
-            player_apps: HashMap::from([(DIR_SOUTH, 8)]),
+            player_apps: HashMap::from([(DIR_SOUTH, 8)]).into(),
             client_appid: 4,
             ..capture_defaults()
         };
@@ -4979,11 +5018,11 @@ mod tests {
             win_h: 23,
             view_w: 15,
             view_h: 15,
-            turf_appids: vec![vec![0xffff; 144]],
-            area_appids: vec![(0, 1)],
+            turf_appids: vec![vec![0xffff; 144]].into(),
+            area_appids: vec![(0, 1)].into(),
             player: WireObject { pixel: [0; 4], object_id: 0, reference: 0, key: 1, appid: 7, x: 4, y: 5, z: 0, dir: 2, kind: 8 },
             base_appid: 7,
-            player_apps: HashMap::from([(DIR_SOUTH, 7)]),
+            player_apps: HashMap::from([(DIR_SOUTH, 7)]).into(),
             client_appid: 4,
             ..capture_defaults()
         };
@@ -4999,16 +5038,16 @@ mod tests {
             depth: 1,
             view_w: 1,
             view_h: 1,
-            turf_ids: vec![vec![10, 11, 12, 13]],
-            turf_appids: vec![vec![20, 21, 22, 23]],
-            turf_area_index: vec![vec![1, 1, 2, 2]],
-            area_appids: vec![(1, 100), (2, 101)],
+            turf_ids: vec![vec![10, 11, 12, 13]].into(),
+            turf_appids: vec![vec![20, 21, 22, 23]].into(),
+            turf_area_index: vec![vec![1, 1, 2, 2]].into(),
+            area_appids: vec![(1, 100), (2, 101)].into(),
             ..capture_defaults()
         };
         assert!(world.resize_grid(3, 3, 2));
-        assert_eq!(world.turf_ids[0], vec![10, 11, 0, 12, 13, 0, 0, 0, 0]);
-        assert_eq!(world.turf_appids[0], vec![20, 21, 0, 22, 23, 0, 0, 0, 0]);
-        assert_eq!(world.turf_area_index[0], vec![1, 1, 0, 2, 2, 0, 0, 0, 0]);
+        assert_eq!(world.turf_ids[0].as_slice(), vec![10, 11, 0, 12, 13, 0, 0, 0, 0]);
+        assert_eq!(world.turf_appids[0].as_slice(), vec![20, 21, 0, 22, 23, 0, 0, 0, 0]);
+        assert_eq!(world.turf_area_index[0].as_slice(), vec![1, 1, 0, 2, 2, 0, 0, 0, 0]);
         assert!(world.turf_ids[1].is_empty());
         assert!(world.turf_appids[1].is_empty());
         assert!(world.turf_area_index[1].is_empty());
@@ -5035,20 +5074,20 @@ mod tests {
             view_h: 0,
             world_name: "Rustyond Test".to_string(),
             tick_ms: 50,
-            turf_ids: Vec::new(),
-            turf_appids: Vec::new(),
-            turf_area_index: Vec::new(),
-            area_appids: Vec::new(),
+            turf_ids: Vec::new().into(),
+            turf_appids: Vec::new().into(),
+            turf_area_index: Vec::new().into(),
+            area_appids: Vec::new().into(),
             area_index: HashMap::new(),
             player: WireObject { pixel: [0; 4],
                 object_id: 0, reference: 0, key: 1, appid: 0,
                 x: 0, y: 0, z: 0, dir: DIR_SOUTH, kind: 0x08,
             },
             base_appid: 0,
-            player_apps: HashMap::new(),
+            player_apps: Default::default(),
             client_appid: 0,
             objects: ObjectIndex::default(),
-            appearances: BTreeMap::new(),
+            appearances: BTreeMap::new().into(),
             appids: AppidAllocator::new(6, 11),
             refs: WireRefs::default(),
             visual_appids: HashMap::new(),
@@ -5075,11 +5114,11 @@ mod tests {
             win_h: 23,
             view_w: 15,
             view_h: 15,
-            turf_ids: vec![vec![1; 144]],
-            turf_appids: vec![vec![2; 144]],
+            turf_ids: vec![vec![1; 144]].into(),
+            turf_appids: vec![vec![2; 144]].into(),
             // The stock 0x0020 capture carries an all-default-area run.
-            turf_area_index: vec![vec![0; 144]],
-            area_appids: vec![(0, 1)],
+            turf_area_index: vec![vec![0; 144]].into(),
+            area_appids: vec![(0, 1)].into(),
             objects: ObjectIndex::from_objects(vec![WireObject { pixel: [0; 4],
                 object_id: 1,
                 reference: 0,
@@ -5098,7 +5137,7 @@ mod tests {
                 (DIR_SOUTH, 8),
                 (DIR_EAST, 6),
                 (DIR_WEST, 9),
-            ]),
+            ]).into(),
             client_appid: 4,
             ..capture_defaults()
         }
@@ -5180,7 +5219,7 @@ mod tests {
     #[test]
     fn initial_inview_sends_every_frame() {
         let mut world = capture_world();
-        world.objects = ObjectIndex::from_objects(many(300, 0x09).into_iter().chain(many(2, 0x08)));
+        world.objects = ObjectIndex::from_objects(many(300, 0x09).into_iter().chain(many(2, 0x08))).into();
         let view = world.viewport();
         let items = world.visible_objects_with(4, 5, 0, view);
         assert_eq!(items.len(), 302);
@@ -5644,9 +5683,9 @@ mod tests {
         let mut world = capture_world();
         world.width = 60;
         world.height = 60;
-        world.turf_ids = vec![vec![1; 3600]];
-        world.turf_appids = vec![(0..3600).collect()];
-        world.turf_area_index = vec![vec![0; 3600]];
+        world.turf_ids = vec![vec![1; 3600]].into();
+        world.turf_appids = vec![(0..3600).collect()].into();
+        world.turf_area_index = vec![vec![0; 3600]].into();
         let view = world.viewport();
         let (cache_w, cache_h) = view.cache();
         let (ox, oy, _, _) = world.cache_rect(20, 20, view);
@@ -5678,9 +5717,9 @@ mod tests {
             view_h: 3,
             win_w: 5,
             win_h: 5,
-            turf_ids: vec![vec![1, 2], vec![3, 4]],
-            turf_appids: vec![vec![10, 20], vec![30, 40]],
-            turf_area_index: vec![vec![0; 2], vec![0; 2]],
+            turf_ids: vec![vec![1, 2], vec![3, 4]].into(),
+            turf_appids: vec![vec![10, 20], vec![30, 40]].into(),
+            turf_area_index: vec![vec![0; 2], vec![0; 2]].into(),
             ..capture_defaults()
         };
         assert_eq!(world.turf_appid(0, 0, 0), 10);
@@ -5871,10 +5910,10 @@ mod tests {
             depth: 1,
             view_w: 15,
             view_h: 15,
-            turf_ids: vec![vec![7; plane]],
-            turf_appids: vec![vec![11; plane]],
-            turf_area_index: vec![vec![2; plane]],
-            area_appids: vec![(2, 50)],
+            turf_ids: vec![vec![7; plane]].into(),
+            turf_appids: vec![vec![11; plane]].into(),
+            turf_area_index: vec![vec![2; plane]].into(),
+            area_appids: vec![(2, 50)].into(),
             ..capture_defaults()
         };
         let ids_ptr = world.turf_ids[0].as_ptr();

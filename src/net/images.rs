@@ -425,7 +425,8 @@ impl ImageCache {
                 world.release_appearance(appid);
             }
         }
-        let unheld: Vec<u32> = self.ids.keys().copied().filter(|&object| dead(object)).collect();
+        let mut unheld: Vec<u32> = self.ids.keys().copied().filter(|&object| dead(object)).collect();
+        unheld.sort_unstable();
         for object in unheld {
             if let Some(id) = self.ids.remove(&object) {
                 self.free_ids.push(id);

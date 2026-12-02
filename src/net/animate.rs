@@ -27,7 +27,8 @@
 //! reserves it for.
 
 use super::bytes::Writer;
-use std::collections::HashMap;
+use super::snapshot::PagedMap;
+use std::sync::Arc;
 
 pub const S2C_ANIMATE: u16 = 0x00f0;
 
@@ -152,24 +153,22 @@ pub struct CachedAnimStep {
 /// until their animation would have finished on the client.
 #[derive(Default)]
 pub struct AnimCache {
-    objects: HashMap<u32, Vec<CachedAnimStep>>,
+    objects: PagedMap<u32, Arc<Vec<CachedAnimStep>>>,
     retired: Vec<CachedAnimStep>,
 }
 
 impl AnimCache {
-    pub fn steps(&self, object: u32) -> Option<&[CachedAnimStep]> {
-        self.objects.get(&object).map(Vec::as_slice)
-    }
+    pub(super) fn snapshot(&self) -> PagedMap<u32, Arc<Vec<CachedAnimStep>>> { self.objects.clone() }
 
     pub fn take(&mut self, object: u32) -> Vec<CachedAnimStep> {
-        self.objects.remove(&object).unwrap_or_default()
+        self.objects.remove(&object).map(Arc::unwrap_or_clone).unwrap_or_default()
     }
 
     pub fn put(&mut self, object: u32, steps: Vec<CachedAnimStep>) {
         if steps.is_empty() {
             self.objects.remove(&object);
         } else {
-            self.objects.insert(object, steps);
+            self.objects.insert(object, Arc::new(steps));
         }
     }
 

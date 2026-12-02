@@ -864,6 +864,7 @@ fn sync_client_views(
             server.resync_view(vm, connection, target);
         }
     }
+    server.map_checkpoint("views", vm);
 }
 
 /// Regenerate each client's live `/client/screen` snapshot after VM work and
@@ -1645,6 +1646,7 @@ fn flush_map_mutations(
     server.flush_object_deltas();
     server.flush_vis_contents(vm);
     server.clear_key_moves();
+    server.map_checkpoint("map-mutations", vm);
 }
 
 /// Deliver the VM's queued client messages (browse, winset, output, ...) to the
@@ -1652,6 +1654,14 @@ fn flush_map_mutations(
 /// and animation frames go out last, after those resumed procs have queued their
 /// own effects. Runs between VM quiescence and the next poll, on the VM thread.
 fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
+    publish_outbound(server, vm, false);
+}
+
+/// A served tick can append the VM-free image/animation suffix to its map jobs.
+/// A disconnect writes the socket, and a reply can resume DM. Join before
+/// either can observe a link, then finish that pass synchronously.
+fn publish_outbound(server: &mut net::server::Server, vm: &Vm<'_>, mut map_window: bool) -> std::time::Duration {
+    let mut window_time = std::time::Duration::ZERO;
     let _stage = profiler::stage("outbound messages");
     let _timer = Timer::start(Stage::Send);
     // Opens a network pass when no map flush ran first (`flush_map_mutations`).
@@ -1733,6 +1743,12 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
                 }
             }
         }
+        if map_window && matches!(action, Outbound::Disconnect { .. }) {
+            let start = std::time::Instant::now();
+            server.finish_map_tick(vm);
+            window_time += start.elapsed();
+            map_window = false;
+        }
         deliver_outbound(server, vm, action);
     }
     // A prompt answer can resume a proc that immediately queues more output or
@@ -1742,6 +1758,12 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
         let prompts = server.take_prompt_replies();
         if winget.is_empty() && prompts.is_empty() {
             break;
+        }
+        if map_window {
+            let start = std::time::Instant::now();
+            server.finish_map_tick(vm);
+            window_time += start.elapsed();
+            map_window = false;
         }
         for (req, value) in winget {
             vm.resolve_winget(req, &value);
@@ -1759,6 +1781,13 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
     // resumes TG's runechat callback here, so its old-message fades and new
     // image create must be flushed after the prompt drain, not before it.
     server.flush_images_then_animations(vm);
+    server.map_checkpoint("outbound", vm);
+    if map_window {
+        let start = std::time::Instant::now();
+        server.finish_map_tick(vm);
+        window_time += start.elapsed();
+    }
+    window_time
 }
 
 /// Translate a decoded wire answer into the VM's prompt result type.
@@ -4282,7 +4311,7 @@ fn run() {
                         map_busy = std::time::Duration::ZERO;
                         last_tick = std::time::Instant::now();
                         let animation_clock_gap = f64::from(vm.world.tick_lag.get());
-                        vm.advance_tick();
+                        vm.advance_clock();
                         if profiler::active() {
                             profiler::set_tick(vm.now.get());
                         }
@@ -4316,14 +4345,15 @@ fn run() {
                         // DD sends the early client.screen/HUD 0x76 refresh before
                         // map sync. The late vis 0xd8 stays after object frames,
                         // inside flush_map_mutations.
+                        server.begin_map_tick(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
-                        map_busy += map_started.elapsed();
-                        if serve_timing_enabled() && map_started.elapsed().as_millis() >= 100 {
-                            eprintln!("[serve-stage] tick={} map_hud_us={}", vm.now.get(), map_started.elapsed().as_micros());
+                        let map_time = map_started.elapsed() + publish_outbound(&mut server, &vm, true);
+                        map_busy += map_time;
+                        if serve_timing_enabled() && map_time.as_millis() >= 100 {
+                            eprintln!("[serve-stage] tick={} map_hud_us={}", vm.now.get(), map_time.as_micros());
                         }
-                        flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                         // TG assigns world.name during MC initialization, well
                         // after the boot snapshot above. DD broadcasts 0x72 on

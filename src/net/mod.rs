@@ -53,3 +53,5 @@ pub fn trace(category: &str) -> bool {
     });
     enabled.iter().any(|c| c == category)
 }
+
+pub mod snapshot;
