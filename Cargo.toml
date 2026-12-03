@@ -23,6 +23,9 @@ serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Debug/iteration build: `cargo build --profile fast` -> target/fast/byond-dmb.exe.
 # An edit rebuilds in about 2 s instead of about 24 s (release), and the
 # differential suite runs just as fast with it (probe time is dm.exe and process

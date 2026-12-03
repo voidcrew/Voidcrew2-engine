@@ -163,6 +163,12 @@ pub fn answer_world_topics(vm: &Vm<'_>, server: &mut Server, pending: &mut Pendi
         return;
     }
     for topic in topics {
+        // A disconnected caller's sleeping DM can still finish. Keep its
+        // reservation until completion so reconnects cannot accumulate hooks.
+        if pending.topics.len() >= server.pending_topic_limit() {
+            server.close_world_topic(topic.connection);
+            continue;
+        }
         // The built-in world/Topic does nothing and returns null.
         let Some(proc) = vm.world_proc("Topic") else {
             server.close_world_topic(topic.connection);
@@ -203,6 +209,10 @@ fn send_topic_reply(vm: &Vm<'_>, server: &mut Server, connection: u64, value: Va
     let reply = match value.tag {
         0x2a => TopicReply::Num(value.as_f32()),
         0x06 => TopicReply::Text(vm.string_of(value.data)),
+        0x00 => {
+            server.close_world_topic(connection);
+            return;
+        }
         tag => {
             eprintln!(
                 "[rustyond] world/Topic returned a value of type 0x{tag:02x}; rustyond sends no reply for it (dd.exe's reply is not known)"

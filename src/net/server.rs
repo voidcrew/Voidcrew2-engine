@@ -476,9 +476,17 @@ struct Transfer {
     chunk: usize,
 }
 
+#[derive(Clone, Copy)]
+enum TopicIo {
+    Reading,
+    HalfClosed(Instant),
+    Writing(Instant),
+}
+
 struct Client {
     stream: TcpStream,
     reader: C2sFrameReader,
+    topic_io: TopicIo,
     transfers: HashMap<u32, Transfer>,
     map: MapLink,
 }
@@ -674,7 +682,7 @@ fn wire_eye_ref(world: &WireWorld, eye: u32, mob: u32) -> Option<EyeRef> {
 
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
-        Self { stream, reader: C2sFrameReader::new(), transfers: HashMap::new(), map: MapLink::new(addr, conn_id) }
+        Self { stream, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, transfers: HashMap::new(), map: MapLink::new(addr, conn_id) }
     }
 }
 
@@ -2259,7 +2267,7 @@ impl Server {
         self.now_instant().saturating_duration_since(self.started).as_secs()
     }
 
-    pub(super) fn log_reject(&mut self, addr: SocketAddr, reason: &str) {
+    pub(super) fn log_reject(&mut self, addr: SocketAddr, reason: impl std::fmt::Display) {
         let now = self.now_instant();
         if let Some(suppressed) = self.limits.should_log_reject(addr.ip(), now) {
             if suppressed > 0 {
@@ -2611,7 +2619,9 @@ impl Server {
 
     /// Completed logins since the previous poll, for the VM to start.
     pub fn take_logins(&mut self) -> Vec<ClientLogin> {
-        std::mem::take(&mut self.logins)
+        let mut logins = std::mem::take(&mut self.logins);
+        logins.retain(|login| self.lifecycle.last_input.contains_key(&login.connection));
+        logins
     }
 
     /// Bind a freshly created VM `/client` to one live connection.
@@ -4656,6 +4666,60 @@ impl Server {
         }
     }
 
+    /// Read through one framing boundary at a time. A handshake changes the
+    /// framing mode and admission can lift the limit on the very next header.
+    fn read_limited_client(&mut self, idx: usize, had_work: &mut bool) -> Result<(), String> {
+        let now = self.now_instant();
+        match self.clients[idx].topic_io {
+            TopicIo::Writing(_) => return Ok(()),
+            TopicIo::HalfClosed(start) => {
+                return if now.duration_since(start) < Duration::from_secs(30) {
+                    Ok(())
+                } else {
+                    Err("world topic peer closed while waiting for a reply".into())
+                };
+            }
+            TopicIo::Reading => {}
+        }
+        let mut buf = [0u8; 8192];
+        let mut budget = self.clients[idx].reader.max_payload().unwrap().saturating_add(12).min(65536);
+        let mut dispatched = 0;
+        while let Some(limit) = self.clients[idx].reader.max_payload() {
+            let c = &mut self.clients[idx];
+            let size = c.reader.limited_read_size(limit)?;
+            if size == 0 {
+                let (seq, frame) = c.reader.next()?.expect("complete limited frame");
+                self.handle_frame(idx, seq, frame)?;
+                dispatched += 1;
+                if dispatched == 16 { break; }
+                continue;
+            }
+            if budget == 0 { break; }
+            let pending = self.lifecycle.topic_pending.contains(&c.conn_id);
+            let read_len = size.min(budget).min(buf.len());
+            match c.stream.read(&mut buf[..read_len]) {
+                Ok(0) if pending => {
+                    // TCP FIN can be a query client half-closing its write side.
+                    c.topic_io = TopicIo::HalfClosed(now);
+                    break;
+                }
+                Ok(0) => return Err("peer closed".into()),
+                Ok(n) => {
+                    *had_work = true;
+                    if pending { return Err("unexpected data on world topic link".into()); }
+                    c.last_input_at = Instant::now();
+                    if wire_log_enabled() { eprintln!("[net] <- {} {}", c.addr, hex_dump(&buf[..n])); }
+                    c.reader.feed(&buf[..n]);
+                    budget -= n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(())
+    }
+
     /// One pass: accept new clients, read and handle frames, send keepalives, flush.
     /// Returns `Err` only when the listening socket itself has suffered a fatal
     /// error; per-connection and transient accept errors are logged and counted.
@@ -4665,30 +4729,34 @@ impl Server {
 
         let mut had_work = false;
         let mut transient_accept_errors = 0usize;
+        // Build the occupancy snapshot only if accept succeeds. During this
+        // loop new clients are the only change; all other transitions are read
+        // from the live client list on the next poll.
+        let mut occupancy = None;
         for _ in 0..MAX_ACCEPTS_PER_POLL {
             match self.accept_next() {
                 Ok((s, addr)) => {
                     let now = self.now_instant();
                     let ip_norm = super::limits::normalize_ip(addr.ip());
                     let total_links = self.clients.len();
-                    let mut preadmit_total = 0usize;
-                    let mut preadmit_for_ip = 0usize;
-                    for existing in &self.clients {
-                        if !self.is_link_admitted(existing) {
-                            preadmit_total += 1;
-                            if super::limits::normalize_ip(existing.addr.ip()) == ip_norm {
-                                preadmit_for_ip += 1;
-                            }
+                    let (preadmit_total, by_ip) = occupancy.get_or_insert_with(|| {
+                        let mut total = 0usize;
+                        let mut by_ip = HashMap::new();
+                        for c in self.clients.iter().filter(|c| !self.is_link_admitted(c)) {
+                            total += 1;
+                            *by_ip.entry(super::limits::normalize_ip(c.addr.ip())).or_insert(0usize) += 1;
                         }
-                    }
+                        (total, by_ip)
+                    });
+                    let preadmit_for_ip = by_ip.get(&ip_norm).copied().unwrap_or(0);
                     if let Err(reason) = self.limits.check_accept(
                         addr.ip(),
                         total_links,
-                        preadmit_total,
+                        *preadmit_total,
                         preadmit_for_ip,
                         now,
                     ) {
-                        self.log_reject(addr, &reason.to_string());
+                        self.log_reject(addr, reason);
                         let _ = s.shutdown(std::net::Shutdown::Both);
                         drop(s);
                         had_work = true;
@@ -4720,6 +4788,8 @@ impl Server {
                         }
                     }
                     eprintln!("[net] connect {} id={conn_id}", c.addr);
+                    *preadmit_total += 1;
+                    *by_ip.entry(ip_norm).or_default() += 1;
                     self.clients.push(c);
                     self.note_connect(conn_id);
                     had_work = true;
@@ -4767,19 +4837,9 @@ impl Server {
         //    bytes will arrive; frames already buffered must still be handled.
         for (i, client) in self.clients.iter_mut().enumerate() {
             let mut buf = [0u8; 65536];
-            let preadmit_buf_cap = client.reader.max_payload().map(|limit| limit.saturating_add(12));
+            if client.reader.max_payload().is_some() { continue; }
             loop {
-                let max_read = match preadmit_buf_cap {
-                    Some(cap) => {
-                        let buffered = client.reader.buffered();
-                        if buffered >= cap {
-                            break;
-                        }
-                        (cap - buffered).min(buf.len())
-                    }
-                    None => buf.len(),
-                };
-                match client.stream.read(&mut buf[..max_read]) {
+                match client.stream.read(&mut buf) {
                     Ok(0) => {
                         if !closed.contains(&i) {
                             closed.push(i);
@@ -4791,15 +4851,7 @@ impl Server {
                         if wire_log_enabled() {
                             eprintln!("[net] <- {} {}", client.addr, hex_dump(&buf[..n]));
                         }
-                        if let Err(e) = client.reader.feed_checked(&buf[..n]) {
-                            client.log(format!("!! framing error: {e}"));
-                            drop_frames.push(i);
-                            if !closed.contains(&i) {
-                                closed.push(i);
-                            }
-                            had_work = true;
-                            break;
-                        }
+                        client.reader.feed(&buf[..n]);
                         had_work = true;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -4819,9 +4871,7 @@ impl Server {
         //    `self.clients` ends before `handle_frame` mutably borrows `self`.
         let mut frames: Vec<Vec<(u16, Frame)>> = vec![Vec::new(); self.clients.len()];
         for (i, client) in self.clients.iter_mut().enumerate() {
-            if drop_frames.contains(&i) {
-                continue;
-            }
+            if client.reader.max_payload().is_some() { continue; }
             loop {
                 match client.reader.next() {
                     Ok(Some(item)) => frames[i].push(item),
@@ -4839,6 +4889,13 @@ impl Server {
         }
         for (i, fs) in frames.into_iter().enumerate() {
             if drop_frames.contains(&i) {
+                continue;
+            }
+            if self.clients[i].reader.max_payload().is_some() {
+                if let Err(e) = self.read_limited_client(i, &mut had_work) {
+                    if wire_log_enabled() { self.clients[i].log(e); }
+                    closed.push(i);
+                }
                 continue;
             }
             for (seq, f) in fs {
@@ -4895,12 +4952,14 @@ impl Server {
             self.send_world_burst(i);
         }
 
+        let flush_time = self.now_instant();
         // 3. Keepalives and writes. A client that reached EOF may still have
         //    queued replies (for example the handshake answer); flush those too.
         let has_world = self.world.is_some();
         for (i, client) in self.clients.iter_mut().enumerate() {
             if !closed.contains(&i)
                 && client.phase == Phase::Active
+                && !self.lifecycle.held.contains(&client.conn_id)
                 && client.last_keepalive.elapsed() >= Duration::from_secs(2)
             {
                 client.last_keepalive = Instant::now();
@@ -4918,6 +4977,11 @@ impl Server {
                 if !closed.contains(&i) {
                     closed.push(i);
                 }
+            }
+            if let TopicIo::Writing(start) = client.topic_io
+                && (client.out.is_empty() || flush_time.duration_since(start) >= Duration::from_secs(10))
+            {
+                closed.push(i);
             }
         }
 
@@ -5002,6 +5066,9 @@ impl Server {
             return Ok(());
         }
 
+        if self.lifecycle.held.contains(&self.clients[idx].conn_id) && typ != C2S_KEEPALIVE {
+            return Ok(());
+        }
         self.on_command(idx, typ, &plain)
     }
 
@@ -6946,7 +7013,7 @@ mod tests {
     }
 
     impl MockClient {
-        pub(super) fn login(server: &mut Server, addr: SocketAddr) -> Self {
+        fn handshake(server: &mut Server, addr: SocketAddr) -> Self {
             let mut stream = TcpStream::connect(addr).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let hs = Handshake {
@@ -6962,7 +7029,11 @@ mod tests {
             let reply = recv_handshake(server, &mut stream, &mut reader);
             let plain = decrypt_body(&reply.payload, base).unwrap();
             let key = login_key(base, &plain[11..]);
-            let mut client = Self { stream, reader, key, seq: 7 };
+            Self { stream, reader, key, seq: 7 }
+        }
+
+        pub(super) fn login(server: &mut Server, addr: SocketAddr) -> Self {
+            let mut client = Self::handshake(server, addr);
             client.send(server, C2S_LOGIN, b"guest");
             client
         }
@@ -8309,8 +8380,11 @@ mod tests {
 
     #[test]
     fn accept_limits_enforce_total_preadmit_per_ip_and_connect_rate() {
-        // 1. Pre-admission per-IP cap (default 4) and connect rate (default 10 / 10 s).
-        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        // Exercise strict loopback opt-in with deliberately small per-IP limits.
+        let limits = crate::net::limits::NetLimits {
+            limit_loopback: true, max_preadmit_per_ip: 4, max_connects_per_ip: 10, ..Default::default()
+        };
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), limits, ..ServerConfig::default() };
         let mut server = Server::bind(config).unwrap();
         let addr = server.local_addr().unwrap();
 
@@ -8394,6 +8468,76 @@ mod tests {
     }
 
     #[test]
+    fn admission_applies_before_the_next_coalesced_frame() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut peer = MockClient::handshake(&mut server, addr);
+        let mut batch = encode_c2s(peer.seq, C2S_LOGIN, b"guest", peer.key).unwrap();
+        let marker = vec![42; 5000];
+        batch.extend(encode_c2s(peer.seq + 1, C2S_SYNC_MARKER, &marker, peer.key).unwrap());
+        peer.stream.write_all(&batch).unwrap();
+        // The second frame may stay in TCP until the next poll.
+        server.poll(Duration::ZERO).unwrap();
+        server.poll(Duration::ZERO).unwrap();
+        assert_eq!(peer.read_until(S2C_SYNC_MARKER).last().unwrap().1, marker);
+    }
+
+    #[test]
+    fn loopback_mock_clients_can_wait_together_and_reconnect_with_defaults() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
+        let mut server = Server::bind(config).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+        for _ in 0..2 {
+            let mut peers: Vec<_> = (0..40).map(|_| MockClient::login(&mut server, addr)).collect();
+            let logins = server.take_logins();
+            assert_eq!(logins.len(), peers.len());
+            for (login, peer) in logins.into_iter().zip(&mut peers) {
+                assert!(server.admit_login(login.connection));
+                server.poll(Duration::ZERO).unwrap();
+                peer.read_until(S2C_CLIENT_READY);
+                peer.send(&mut server, C2S_KEEPALIVE, &[]);
+                assert_eq!(peer.read_until(S2C_KEEPALIVE).last().unwrap().1, Vec::<u8>::new());
+            }
+            drop(peers);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !server.clients.is_empty() {
+                server.poll(Duration::from_millis(2)).unwrap();
+                assert!(Instant::now() < deadline);
+            }
+        }
+    }
+
+    #[test]
+    fn held_login_releases_capacity_on_admission_and_refusal() {
+        let limits = crate::net::limits::NetLimits { max_preadmit_total: 1, ..Default::default() };
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), limits, ..Default::default()
+        }).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+        let mut held = MockClient::login(&mut server, addr);
+        let login = server.take_logins().pop().unwrap();
+        let mut waiting = TcpStream::connect(addr).unwrap();
+        assert_peer_closed(&mut server, &mut waiting);
+        held.send(&mut server, C2S_SYNC_MARKER, b"before");
+        assert!(held.nothing_pending());
+        assert!(server.admit_login(login.connection));
+        server.poll(Duration::ZERO).unwrap();
+        held.read_until(S2C_CLIENT_READY);
+        held.send(&mut server, C2S_SYNC_MARKER, b"after");
+        assert_eq!(held.read_until(S2C_SYNC_MARKER).last().unwrap().1, b"after");
+
+        let _refused = MockClient::login(&mut server, addr);
+        let refused = server.take_logins().pop().unwrap();
+        assert!(server.refuse_banned(refused.connection, None));
+        let _next = MockClient::login(&mut server, addr);
+        assert_eq!(server.take_logins().len(), 1);
+    }
+
+    #[test]
     fn accept_error_is_counted_and_server_keeps_serving() {
         let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
         let mut server = Server::bind(config).unwrap();
@@ -8463,7 +8607,6 @@ mod tests {
         let mut held = MockClient::login(&mut server, addr);
         let login = server.take_logins().pop().unwrap();
         assert_eq!(server.clients.len(), 1);
-        assert_eq!(server.clients[0].reader.max_payload(), Some(4096));
         held.stream
             .write_all(&[0x00, 0x08, 0x00, 0x16, 0x10, 0x01])
             .unwrap();
@@ -8475,9 +8618,11 @@ mod tests {
         let mut admitted = MockClient::login(&mut server, addr);
         let login = server.take_logins().pop().unwrap();
         assert!(server.admit_login(login.connection));
-        assert_eq!(server.clients[0].reader.max_payload(), None);
-        admitted.send(&mut server, C2S_KEEPALIVE, &vec![0u8; 5000]);
-        assert_eq!(server.clients.len(), 1, "admitted link accepts frames above pre-admission 4 KiB cap");
+        server.poll(Duration::ZERO).unwrap();
+        admitted.read_until(S2C_CLIENT_READY);
+        let after_admission = vec![42; 5000];
+        admitted.send(&mut server, C2S_SYNC_MARKER, &after_admission);
+        assert_eq!(admitted.read_until(S2C_SYNC_MARKER).last().unwrap().1, after_admission);
     }
 
     #[test]
