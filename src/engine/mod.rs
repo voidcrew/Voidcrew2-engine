@@ -2,6 +2,8 @@
 
 pub(crate) mod bridge;
 mod air;
+mod ai_sense;
+mod level_path;
 mod census;
 mod hull;
 mod hull_lighting;
@@ -24,6 +26,8 @@ use bridge::BridgeEntry;
 
 pub(crate) struct Engine {
     air: air::Air,
+    ai_sense: ai_sense::State,
+    level_path: level_path::State,
     pub(crate) bands: level::bridge::Sessions,
     pub(crate) jobs: jobs::JobSystem,
     pub(crate) planet: planet::Registry,
@@ -37,6 +41,8 @@ impl Engine {
     pub(crate) fn new(workers: usize) -> Self {
         Self {
             air: Default::default(),
+            ai_sense: Default::default(),
+            level_path: Default::default(),
             bands: Default::default(),
             jobs: jobs::JobSystem::new(workers),
             planet: planet::Registry::default(),
@@ -59,6 +65,14 @@ const SYSTEMS: &[System] = &[System {
     name: "air",
     version: 1,
     entries: air::entries,
+}, System {
+    name: "level_path",
+    version: 1,
+    entries: level_path::entries,
+}, System {
+    name: "level_sense",
+    version: 1,
+    entries: ai_sense::entries,
 }, System {
     name: "core",
     version: 1,
