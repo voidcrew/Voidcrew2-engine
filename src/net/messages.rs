@@ -79,6 +79,7 @@ pub const S2C_WINSET: u16 = 0x00a8;
 pub const S2C_WINGET: u16 = 0x00a9;
 /// `client.MeasureText()` query: `[text\0][style\0][width u16][id u32]`.
 pub const S2C_MEASURE_TEXT: u16 = 0x00fc;
+pub const S2C_SOUND_QUERY: u16 = 0x00fd;
 pub const S2C_SKIN_TEXT: u16 = 0x00af;
 pub const S2C_SKIN_RES: u16 = 0x00ef;
 pub const S2C_CLIENT_READY: u16 = 0x00cd;
@@ -132,6 +133,7 @@ pub const C2S_GROUP_REQUEST: u16 = 0x0019;
 pub const C2S_AREA_QUERY: u16 = 0x0085;
 /// Client's MeasureText answer: `[w u16][h u16][id u32]`.
 pub const C2S_MEASURE_TEXT: u16 = 0x00fc;
+pub const C2S_SOUND_QUERY: u16 = 0x00fd;
 /// Prompt sync marker, echoed back as s2c 0x0090.
 pub const C2S_SYNC_MARKER: u16 = 0x008f;
 pub const C2S_CONNECTION_TEST: u16 = 0x00bf;
@@ -1111,6 +1113,7 @@ pub fn parse_winget(body: &[u8]) -> Option<WingetRequest> {
 pub enum PromptAnswer {
     Text(String),
     Num(f32),
+    Sounds(Vec<PlayingSound>),
     Null,
     /// An in-list choice resolved to the index the VM registered in wire order.
     Index(usize),
@@ -1122,6 +1125,40 @@ pub enum PromptAnswer {
 pub struct PromptReply {
     pub id: u32,
     pub answer: PromptAnswer,
+}
+
+/// One playing channel reported by DreamSeeker. Resource numbers refer to
+/// the same client manifest used by an outgoing sound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayingSound {
+    pub channel: i16,
+    pub resource: u32,
+    pub repeat: u8,
+    pub offset: f32,
+    pub length: f32,
+    pub wait: f32,
+    pub status: u8,
+}
+
+pub fn parse_sound_query_reply(body: &[u8]) -> Option<PromptReply> {
+    let mut r = Reader::new(body);
+    let id = r.u32le()?;
+    let count = usize::from(r.u16le()?);
+    if r.remaining() != count * 21 { return None; }
+    let mut channels = Vec::with_capacity(count);
+    for _ in 0..count {
+        channels.push(PlayingSound {
+            channel: r.u16le()? as i16,
+            resource: r.u32le()?,
+            repeat: r.u8()?,
+            offset: f32::from_bits(r.u32le()?),
+            length: f32::from_bits(r.u32le()?),
+            wait: f32::from_bits(r.u32le()?),
+            status: r.u8()?,
+        });
+        r.u8()?; // reserved
+    }
+    Some(PromptReply { id, answer: PromptAnswer::Sounds(channels) })
 }
 
 /// c2s 0x00a9: `[value\0][reqid u32 LE]` with backslashes doubled in `value`.

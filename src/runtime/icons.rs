@@ -674,21 +674,26 @@ impl IconStore<'_> {
     pub(crate) fn cache_file_resource(&self, name: String, data: Vec<u8>) -> Val {
         let kind = crate::net::messages::file_name_type(&name);
         let key = (crate::net::resource::res_id(&data), kind);
+        self.cache_keyed_file(name, key, data)
+    }
+
+    pub(crate) fn cache_keyed_file(&self, name: String, key: (u32, u8),
+                                   data: impl AsRef<[u8]> + Into<Arc<[u8]>>) -> Val {
         if let Ok(resources) = self.resources()
             && let Some((id, _)) = resources.cache_entries().iter().enumerate()
-                .find(|(id, entry)| **entry == key && resources.get(*id as u32) == Some(data.as_slice()))
+                .find(|(id, entry)| **entry == key && resources.get(*id as u32) == Some(data.as_ref()))
         {
             return Val { tag: 0x0c, data: id as u32 };
         }
         if let Some((id, _)) = self.dynamic.borrow().iter().enumerate().find(|(_, (old_name, bytes))| {
-            crate::net::messages::file_name_type(old_name) == kind && **bytes == data[..]
+            crate::net::messages::file_name_type(old_name) == key.1 && bytes.as_ref() == data.as_ref()
         }) {
             return Val { tag: 0x0c, data: id as u32 | DYNAMIC_RESOURCE };
         }
         self.cache_resource(name, data)
     }
 
-    pub(crate) fn cache_resource(&self, name: String, data: Vec<u8>) -> Val {
+    pub(crate) fn cache_resource(&self, name: String, data: impl Into<Arc<[u8]>>) -> Val {
         let mut resources = self.dynamic.borrow_mut();
         let data_id = resources.len() as u32 | DYNAMIC_RESOURCE;
         resources.push((name, data.into()));

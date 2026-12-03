@@ -2239,6 +2239,7 @@ pub(crate) struct Cont {
 pub(crate) enum PromptValue {
     Text(String),
     Num(f32),
+    SoundList(Val),
     Null,
     ListIndex(usize),
 }
@@ -2288,6 +2289,7 @@ pub(crate) enum Outbound {
     /// `client.MeasureText(text, style, width)` (0x00fc): the client measures
     /// maptext and its answer resumes the parked proc through `Vm::resolve_prompt`.
     MeasureText { client: u32, text: String, style: String, width: u16, req: u32 },
+    SoundQuery { client: u32, req: u32 },
     /// A DM `/client` object was destroyed (setting the attached mob's key
     /// empty); the net loop closes the matching connection.
     Disconnect { client: u32 },

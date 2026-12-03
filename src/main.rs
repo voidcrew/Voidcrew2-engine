@@ -1923,6 +1923,9 @@ fn publish_outbound(
                     eprintln!("[out] measure req={req} width={width} style={} text={} target={client}",
                         preview(style), preview(text));
                 }
+                Outbound::SoundQuery { client, req } => {
+                    eprintln!("[out] sound query req={req} target={client}");
+                }
                 Outbound::Disconnect { client } => {
                     eprintln!("[out] disconnect target={client}");
                 }
@@ -1988,7 +1991,7 @@ fn publish_outbound(
             vm.resolve_winget(req, &value);
         }
         for reply in prompts {
-            vm.resolve_prompt(reply.id, prompt_value(reply.answer));
+            vm.resolve_prompt(reply.id, prompt_value(vm, server, reply.answer));
         }
         for action in vm.take_outbound() {
             // Recursive delivery: the common case is a resumed proc with no new
@@ -2007,10 +2010,13 @@ fn publish_outbound(
 }
 
 /// Translate a decoded wire answer into the VM's prompt result type.
-fn prompt_value(answer: net::messages::PromptAnswer) -> PromptValue {
+fn prompt_value(vm: &Vm<'_>, server: &mut net::server::Server, answer: net::messages::PromptAnswer) -> PromptValue {
     match answer {
         net::messages::PromptAnswer::Text(text) => PromptValue::Text(text),
         net::messages::PromptAnswer::Num(number) => PromptValue::Num(number),
+        net::messages::PromptAnswer::Sounds(channels) => {
+            PromptValue::SoundList(vm.playing_sounds(&channels, |ordinal| server.sound_query_file(vm, ordinal)))
+        }
         net::messages::PromptAnswer::Null => PromptValue::Null,
         net::messages::PromptAnswer::Index(index) => PromptValue::ListIndex(index),
         net::messages::PromptAnswer::Choice { .. } => PromptValue::Null,
@@ -2054,6 +2060,7 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         Outbound::MeasureText { client, text, style, width, req } => {
             server.send_measure_text_query(client, &text, &style, width, req);
         }
+        Outbound::SoundQuery { client, req } => server.send_sound_query(client, req),
         Outbound::InputPrompt { client, id, title, default, message, mask, filter, filter_kind, choices } => {
             let wire = choices.into_iter().map(|(text, kind, value, _)| (text, kind, value)).collect::<Vec<_>>();
             server.send_input_prompt(client, id, &title, &default, &message, mask, filter, filter_kind, &wire);
@@ -2082,6 +2089,7 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
                     eprintln!("[rustyond] cannot send missing cached sound resource {id:#x}");
                     return;
                 };
+                server.remember_sound_file(ordinal, *id);
                 *id = ordinal;
             }
             server.send_sound(&clients, &sound);

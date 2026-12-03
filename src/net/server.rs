@@ -2198,6 +2198,10 @@ pub struct Server {
     prompt_replies: Vec<PromptReply>,
     /// Parked prompts by id, with the choices the client may ask for.
     prompts: HashMap<u32, PromptRegistration>,
+    /// Sound query id -> the VM client asked for its playing channels.
+    sound_queries: HashMap<u32, u32>,
+    /// Manifest ordinal -> corresponding DM file handle, including runtime uploads.
+    sound_files: HashMap<u32, u32>,
     /// Resources stamped after boot (browse_rsc of files outside the .rsc).
     /// Their ordinals continue after `config.resources`.
     dynamic_resources: Vec<ResourceFile>,
@@ -3043,6 +3047,7 @@ impl Server {
             mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: HashMap::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
+            sound_queries: HashMap::new(), sound_files: HashMap::new(),
             changed_objects: Vec::new(),
             changed_image_children: Vec::new(),
             images: Default::default(),
@@ -4529,6 +4534,11 @@ impl Server {
         self.mouse_ext.retain(|m| m.connection != conn_id);
         if let Some(client) = client {
             self.stat_tabs.retain(|(owner, ..)| *owner != client);
+            self.sound_queries.retain(|&id, owner| {
+                if *owner != client { return true; }
+                self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+                false
+            });
             self.prompts.retain(|&id, prompt| {
                 if prompt.client != client { return true; }
                 self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
@@ -5593,6 +5603,24 @@ impl Server {
         self.resource_ordinals.get(&id).copied()
     }
 
+    pub fn remember_sound_file(&mut self, ordinal: u32, file: u32) {
+        self.sound_files.entry(ordinal).or_insert(file);
+    }
+
+    pub fn sound_query_file(&mut self, vm: &Vm<'_>, ordinal: u32) -> Val {
+        if ordinal == SOUND_NO_FILE { return Val::null(); }
+        if let Some(&id) = self.sound_files.get(&ordinal) {
+            return Val { tag: 0x0c, data: id };
+        }
+        // The skin can play a manifest sound independently of DM sound output.
+        let Some(file) = self.config.resources.iter().chain(&self.dynamic_resources).nth(ordinal as usize) else {
+            return Val::null();
+        };
+        let handle = vm.icon_store.cache_keyed_file(file.name.clone(), (file.id, file.kind), Arc::clone(&file.data));
+        self.sound_files.insert(ordinal, handle.data);
+        handle
+    }
+
     /// 0x00fe browse_rsc record: [ordinal u32][cache name cstring]. The client
     /// caches the file under `name` and pulls the bytes by ordinal. `targets`
     /// names the VM `/client` objects; empty means every active connection.
@@ -5769,6 +5797,16 @@ impl Server {
                 id: req,
                 answer: PromptAnswer::Text(String::new()),
             });
+        }
+    }
+
+    pub fn send_sound_query(&mut self, client: u32, req: u32) {
+        if let Some(link) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)
+            && matches!(c.phase, Phase::Active | Phase::StartingClient)) {
+            self.sound_queries.insert(req, client);
+            link.send(S2C_SOUND_QUERY, &req.to_le_bytes());
+        } else {
+            self.prompt_replies.push(PromptReply { id: req, answer: PromptAnswer::Null });
         }
     }
 
@@ -7389,6 +7427,15 @@ impl Server {
                     }
                 }
             }
+            C2S_SOUND_QUERY => {
+                if let Some(id) = le32(body)
+                    && self.clients[idx].vm_client.is_some_and(|owner| self.sound_queries.get(&id) == Some(&owner))
+                    && let Some(reply) = parse_sound_query_reply(body)
+                {
+                    self.sound_queries.remove(&id);
+                    self.prompt_replies.push(reply);
+                }
+            }
             C2S_MEASURE_TEXT => {
                 // [w u16][h u16][id u32]. DD resumes the parked proc with
                 // "<w>x<h>", or null for ffff/ffff, and ends the link for an id
@@ -8542,6 +8589,58 @@ mod tests {
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, addr) = listener.accept().unwrap();
         (Client::new(stream, addr, 1, true), peer)
+    }
+
+    #[test]
+    fn sound_query_matches_client_and_returns_playing_datums() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let first = server.test_add_active_link(Some(10));
+        server.test_add_active_link(Some(20));
+        server.send_sound_query(10, 51);
+        assert!(server.clients[1].out.is_empty());
+        let mut reader = FrameReader::new();
+        reader.feed(&server.clients[0].out.to_vec());
+        let query = reader.next().unwrap().unwrap();
+        assert_eq!(query.typ, S2C_SOUND_QUERY);
+        assert_eq!(decrypt_body(&query.payload, 0x1357_2468).unwrap(), 51u32.to_le_bytes());
+
+        let mut reply = Writer::new();
+        reply.u32le(51).u16le(1).u16le((-3i16) as u16).u32le(0).u8(2)
+            .f32le(0.25).f32le(11.5).f32le(2.5).u8(16).u8(7);
+        server.on_command(1, C2S_SOUND_QUERY, &reply.buf).unwrap();
+        server.on_command(0, C2S_SOUND_QUERY, &reply.buf[..reply.len() - 1]).unwrap();
+        assert!(server.take_prompt_replies().is_empty());
+        server.on_command(0, C2S_SOUND_QUERY, &reply.buf).unwrap();
+        server.on_command(0, C2S_SOUND_QUERY, &reply.buf).unwrap();
+        let replies = server.take_prompt_replies();
+        assert_eq!(replies.len(), 1);
+        let PromptAnswer::Sounds(channels) = &replies[0].answer else { panic!("expected playing sounds") };
+        crate::runtime::with_test_vm(|vm| {
+            let handle = vm.icon_store.cache_resource("tone.ogg".to_string(), vec![7, 8]);
+            server.remember_sound_file(0, handle.data);
+            let list = vm.playing_sounds(channels, |id| server.sound_query_file(vm, id));
+            assert_eq!(list.tag, 0x28);
+            let sounds = vm.lists().items(list.data);
+            assert_eq!(sounds.len(), 1);
+            let sound = sounds[0];
+            assert_eq!(vm.builtin_types.borrow()[&sound.data].path, "/sound");
+            assert_eq!(vm.field_by_name(sound, "file"), Some(handle));
+            for (name, value) in [("channel", -3.0), ("repeat", 2.0), ("offset", 0.25),
+                                  ("len", 11.5), ("wait", 2.5), ("status", 16.0)] {
+                assert_eq!(vm.field_by_name(sound, name), Some(Val::num(value)));
+            }
+            assert_eq!(server.sound_query_file(vm, SOUND_NO_FILE), Val::null());
+            assert_eq!(server.sound_query_file(vm, u32::MAX), Val::null());
+        });
+
+        server.send_sound_query(20, 52);
+        server.on_command(1, C2S_SOUND_QUERY, &Writer::new().u32le(52).u16le(0).finish()).unwrap();
+        assert_eq!(server.take_prompt_replies()[0].answer, PromptAnswer::Sounds(Vec::new()));
+        server.send_sound_query(10, 53);
+        server.purge_link_queues(first, Some(10));
+        let replies = server.take_prompt_replies();
+        assert_eq!((replies[0].id, &replies[0].answer), (53, &PromptAnswer::Null));
     }
 
     #[test]

@@ -30,6 +30,38 @@ fn wire_log() -> bool {
 }
 
 impl<'a> Vm<'a> {
+    /// The interpreter saves the caller's frame once the native call returns.
+    fn park_client_query(&self) -> u32 {
+        let req = self.winget_next.get().wrapping_add(1);
+        self.winget_next.set(req);
+        self.pending.borrow_mut().push(TaskState {
+            frames: Vec::new(),
+            wake: u64::MAX,
+            winget: None,
+            prompt: Some(PromptWait { id: req, choices: Vec::new() }),
+        });
+        self.exec.suspended.set(true);
+        req
+    }
+
+    pub(crate) fn playing_sounds(&self, channels: &[crate::net::messages::PlayingSound],
+                                 mut file_for: impl FnMut(u32) -> Val) -> Val {
+        let frame = self.standalone_frame(Val::null(), 0);
+        let mut sounds = Vec::with_capacity(channels.len());
+        for channel in channels {
+            let args = [
+                file_for(channel.resource), Val::num(f32::from(channel.repeat)),
+                Val::num(channel.wait), Val::num(f32::from(channel.channel)),
+            ];
+            let sound = self.builtin_datum_new("/sound", &args, &frame).expect("built-in sound");
+            self.set_field_by_name(sound, "offset", Val::num(channel.offset));
+            self.set_field_by_name(sound, "len", Val::num(channel.length));
+            self.set_field_by_name(sound, "status", Val::num(f32::from(channel.status)));
+            sounds.push(sound);
+        }
+        Val { tag: 0x28, data: self.lists().create(sounds, false) }
+    }
+
     /// Read a field by its DM name, including DMBs that intern the same name more
     /// than once. Returns the first populated binding.
     pub(crate) fn field_by_name(&self, object: Val, name: &str) -> Option<Val> {
@@ -236,6 +268,14 @@ impl<'a> Vm<'a> {
                 "Logout" => return Some(Ok(Val::null())),
                 // The built-in `client/Stat()` calls `statobj.Stat()`.
                 "Stat" => return Some(self.client_builtin_stat(src, f, depth)),
+                "SoundQuery" => {
+                    if !self.vm_clients.borrow().contains(&src.data) {
+                        return Some(Ok(Val::null()));
+                    }
+                    let req = self.park_client_query();
+                    self.outbound.borrow_mut().push(Outbound::SoundQuery { client: src.data, req });
+                    return Some(Ok(Val::null()));
+                }
                 "MeasureText" => {
                     // dd.exe measures maptext on the client and parks the calling
                     // proc until it answers 0x00fc. TG relies on that sleep: its
@@ -252,20 +292,10 @@ impl<'a> Vm<'a> {
                     let style = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
                     let width = argv.get(2).map_or(0.0, Val::as_f32)
                         .clamp(0.0, f32::from(u16::MAX)) as u16;
-                    let req = self.winget_next.get().wrapping_add(1);
-                    self.winget_next.set(req);
+                    let req = self.park_client_query();
                     self.outbound.borrow_mut().push(Outbound::MeasureText {
                         client: src.data, text, style, width, req,
                     });
-                    // The caller's frame is appended by the opcode's suspended
-                    // check; the client's `WxH` answer is pushed there on resume.
-                    self.pending.borrow_mut().push(TaskState {
-                        frames: Vec::new(),
-                        wake: u64::MAX,
-                        winget: None,
-                        prompt: Some(PromptWait { id: req, choices: Vec::new() }),
-                    });
-                    self.exec.suspended.set(true);
                     return Some(Ok(Val::null()));
                 }
                 _ => return None,

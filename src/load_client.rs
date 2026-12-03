@@ -426,6 +426,7 @@ impl Link {
                     | S2C_WINGET
                     | S2C_WINSET
                     | S2C_MEASURE_TEXT
+                    | S2C_SOUND_QUERY
                     | S2C_BROWSE
                     | S2C_OUTPUT
             )
@@ -494,6 +495,11 @@ impl Link {
                 let flag = r.u8().ok_or("short winget flag")?;
                 let value = self.winget_value(control, prop, flag);
                 self.send(S2C_WINGET, &winget_reply(&value, id))?;
+            }
+            S2C_SOUND_QUERY => {
+                let id = r.u32le().ok_or("short SoundQuery request")?;
+                // This receiver has no audio device or playing channels.
+                self.send(C2S_SOUND_QUERY, &Writer::new().u32le(id).u16le(0).finish())?;
             }
             S2C_MEASURE_TEXT => {
                 let id = body.last_chunk::<4>().ok_or("short MeasureText")?;
