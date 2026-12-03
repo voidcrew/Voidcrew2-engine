@@ -653,13 +653,14 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
             call,
         }
     }
-    &[
+    const ENTRIES: &[BridgeEntry] = &[
         entry("rd_recipe_check", 4, check),
         entry("rd_recipe_define", 4, define),
         entry("rd_recipe_submit", 2, submit),
         entry("rd_recipe_report", 1, report),
         entry("rd_recipe_sites", 2, sites),
-    ]
+    ];
+    ENTRIES
 }
 
 #[cfg(test)]

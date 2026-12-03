@@ -658,11 +658,9 @@ impl LevelOutput {
                     Err(_) => Plan::Typed(&plans.eager),
                 }
             }
-            "objects" if let Some(p) = &plans.recipe => Plan::Recipe(&p.objects),
-            "mobs" if let Some(p) = &plans.recipe => Plan::Recipe(&p.mobs),
+            "objects" => plans.recipe.as_ref().map_or(Plan::Typed(&plans.objects), |p| Plan::Recipe(&p.objects)),
+            "mobs" => plans.recipe.as_ref().map_or(Plan::Typed(&plans.mobs), |p| Plan::Recipe(&p.mobs)),
             "connectors" => Plan::Recipe(plans.recipe.as_ref().map_or(&[], |p| p.connectors.as_slice())),
-            "objects" => Plan::Typed(&plans.objects),
-            "mobs" => Plan::Typed(&plans.mobs),
             "spawners" => Plan::Typed(&plans.spawners),
             "megafauna" => Plan::Typed(&plans.megafauna),
             "anomalies" => Plan::Typed(&plans.anomalies),
