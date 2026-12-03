@@ -1,0 +1,308 @@
+//! Reviewed planned-interior lighting appearance. The turf contains a real
+//! interned underlay throughout, so both the map publisher and a later DM
+//! observation see the most recently displayed mask.
+use super::TileLight;
+use crate::engine::level::bridge::global;
+use crate::runtime::{Frame, MapMutation, Val, Vm, WORLD};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy)]
+pub(super) struct Template {
+    class: u32,
+    dark: Val,
+    dark_list: Val,
+    plane: Val,
+    underlays: u32,
+    state: u32,
+    color: u32,
+    plane_id: u32,
+    luminosity: u32,
+    area_lit: u32,
+}
+
+impl Template {
+    pub(super) fn read(vm: &Vm, frame: &Frame, z: i32) -> Option<Self> {
+        // Statically declared GLOB members live in the compiled globals table.
+        let name = "default_lighting_underlays_by_z";
+        let table = global(vm, "GLOB")
+            .and_then(|glob| vm.field_by_name(glob, name))
+            .filter(|v| v.tag == 0x28)
+            .or_else(|| global(vm, name).filter(|v| v.tag == 0x28))?;
+        Self::from_mask(
+            vm,
+            frame,
+            vm.lists().index_get(table.data, Val::num(z as f32)),
+        )
+    }
+
+    pub(super) fn from_mask(vm: &Vm, frame: &Frame, mask: Val) -> Option<Self> {
+        if mask.tag != 0x29 {
+            return None;
+        }
+        let class = vm.heap().class_of(mask.data)?;
+        if vm.class_paths.get(class as usize)?.as_str() != "/mutable_appearance" {
+            return None;
+        }
+        let base = vm.read_appearance(frame, mask);
+        // The game's mask template contains only scalar properties and an icon.
+        // A custom mutable transform, nested underlays, filters or color list
+        // can have independent observers. Keep construction in DM in that case.
+        if vm.appearances.borrow().entries[base.data as usize]
+            .entries()
+            .any(|(_, v)| matches!(v.tag, 0x28 | 0x29))
+            || vm.appearance_bits(base).dir_valid
+        {
+            return None;
+        }
+        let sid = |name: &str| vm.alloc_string(name.into());
+        let state = sid("icon_state");
+        let color = sid("color");
+        let plane_id = sid("plane");
+        if vm.appearance_field(base, color).truthy() {
+            return None;
+        }
+        let dark = vm.appearance_with_fields(frame, base, &[(state, text(vm, "lighting_dark"))]);
+        Some(Self {
+            class,
+            dark,
+            dark_list: vm.frozen_single_underlay(frame, dark),
+            plane: vm.appearance_field(base, plane_id),
+            underlays: vm.special_list_ids()[1],
+            state,
+            color,
+            plane_id,
+            luminosity: sid("luminosity"),
+            area_lit: sid("area_has_base_lighting"),
+        })
+    }
+}
+
+fn text(vm: &Vm, name: &str) -> Val {
+    Val {
+        tag: 6,
+        data: vm.alloc_string(name.into()),
+    }
+}
+
+fn set_luminosity(vm: &Vm, turf: u32, field: u32, visible: bool) -> bool {
+    let value = Val::num(u8::from(visible) as f32);
+    if vm.heap().get(turf, field) == Some(value) {
+        return false;
+    }
+    vm.heap().set(turf, field, value);
+    true
+}
+
+fn area_lit(vm: &Vm, turf: u32, field: u32) -> bool {
+    vm.heap()
+        .loc_of(turf)
+        .and_then(|area| vm.heap().get(area, field))
+        .is_some_and(|v| v.truthy())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Installed {
+    class: u32,
+    initial: Val,
+    current: Val,
+}
+
+impl Installed {
+    /// The caller owns the generation guard and notifies luminosity watchers
+    /// after releasing its lighting registry borrow.
+    pub(super) fn install(vm: &Vm, turf: u32, template: &Template) -> Option<(Self, bool)> {
+        let under = template.underlays;
+        // An existing list, even an empty one, may be a live DM alias. A
+        // nonempty prototype also needs the regular remove/append ordering.
+        if vm.heap().own(turf, under).is_some_and(|v| v.tag != 0)
+            || vm
+                .heap()
+                .get(turf, under)
+                .is_some_and(|v| v.tag != 0 && (v.tag != 0x28 || vm.lists().len(v.data) != 0))
+        {
+            return None;
+        }
+        vm.heap().set(turf, under, template.dark_list);
+        let changed = set_luminosity(
+            vm,
+            turf,
+            template.luminosity,
+            area_lit(vm, turf, template.area_lit),
+        );
+        vm.world.note_mutation(MapMutation::Visual(turf));
+        Some((
+            Self {
+                class: template.class,
+                initial: template.dark,
+                current: template.dark,
+            },
+            changed,
+        ))
+    }
+
+    pub(super) fn render(
+        &mut self,
+        vm: &Vm,
+        frame: &Frame,
+        turf: u32,
+        template: &Template,
+        light: &TileLight,
+    ) -> bool {
+        let next = if !light.lit && self.initial == template.dark {
+            template.dark
+        } else {
+            let (state, color) = if !light.lit {
+                (text(vm, "lighting_dark"), Val::null())
+            } else if transparent(&light.colors) {
+                (text(vm, "lighting_transparent"), Val::null())
+            } else {
+                let mut matrix = Vec::with_capacity(20);
+                for [r, g, b] in light.colors {
+                    matrix.extend([r, g, b, 0.0].map(Val::num));
+                }
+                matrix.extend([0., 0., 0., 1.].map(Val::num));
+                (
+                    Val::null(),
+                    Val {
+                        tag: 0x28,
+                        data: vm.lists().create(matrix, false),
+                    },
+                )
+            };
+            // rd_apply changes only these three fields of the original mask.
+            vm.appearance_with_fields(
+                frame,
+                self.initial,
+                &[
+                    (template.plane_id, template.plane),
+                    (template.state, state),
+                    (template.color, color),
+                ],
+            )
+        };
+        let new_mask = self.current != next;
+        if new_mask {
+            let list = if next == template.dark {
+                template.dark_list
+            } else {
+                vm.frozen_single_underlay(frame, next)
+            };
+            vm.heap().set(turf, template.underlays, list);
+            self.current = next;
+        }
+        let visible = light.lit || area_lit(vm, turf, template.area_lit);
+        let changed = set_luminosity(vm, turf, template.luminosity, visible);
+        if new_mask || changed {
+            vm.world.note_mutation(MapMutation::Visual(turf));
+        }
+        changed
+    }
+
+    /// Recreate the private mutable mask. It has the same immutable appearance
+    /// already installed on the turf and owns its mutable color matrix.
+    pub(super) fn materialize_mask(&self, vm: &Vm, turf: u32) -> Val {
+        let frame = vm.standalone_frame(WORLD, 0);
+        let mut defaults = HashMap::new();
+        vm.image_defaults(self.class, &mut defaults);
+        let mut fields: Vec<_> = defaults.into_iter().collect();
+        fields.push((
+            vm.type_field,
+            Val {
+                tag: 0x3f,
+                data: self.class,
+            },
+        ));
+        let object = vm.heap().alloc(self.class, &fields);
+        vm.world.dir_set.init_image_family(object, self.class);
+        let mask = Val::object(object);
+        vm.image_builtin_new(mask, &[self.current], &frame)
+            .expect("reviewed mutable appearance")
+            .expect("builtin appearance copy");
+        for field in ["icon_state", "color"] {
+            let field = vm.alloc_string(field.into());
+            vm.heap()
+                .set(object, field, vm.appearance_field(self.current, field));
+        }
+        vm.own_installed_underlay(&frame, turf, self.current);
+        mask
+    }
+
+    /// Explicit receiver removal before level release. Successful level release
+    /// already clears the turf's field edges as part of generation retirement.
+    pub(super) fn remove(&self, vm: &Vm, turf: u32) -> bool {
+        vm.heap().unset(turf, vm.special_list_ids()[1]);
+        let changed = set_luminosity(vm, turf, vm.alloc_string("luminosity".into()), true);
+        vm.world.note_mutation(MapMutation::Visual(turf));
+        changed
+    }
+}
+
+fn transparent(c: &[[f32; 3]; 4]) -> bool {
+    // Preserve DM's integer & and the evaluated order of its floating sum.
+    let red = c.iter().fold(-1, |bits, corner| bits & corner[0] as i32);
+    let gb = c
+        .iter()
+        .map(|rgb| rgb[1])
+        .chain(c.iter().map(|rgb| rgb[2]))
+        .sum::<f32>();
+    red != 0 && gb == 8.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::lighting::with_lighting_fixture;
+
+    #[test]
+    fn transfer_detaches_mutable_mask_and_underlay_aliases() {
+        with_lighting_fixture(0, |vm, _| {
+            let class = vm
+                .class_paths
+                .iter()
+                .position(|p| p == "/mutable_appearance")
+                .unwrap() as u32;
+            let plane = vm.alloc_string("plane".into());
+            let frame = vm.standalone_frame(WORLD, 0);
+            let default = vm.heap().alloc(class, &[(plane, Val::num(-102.))]);
+            let template = Template::from_mask(vm, &frame, Val::object(default)).unwrap();
+            let [a, b, aliased] = [1, 2, 3].map(|x| vm.turf_at(x, 1, 1).unwrap());
+            let under = template.underlays;
+            let empty = Val {
+                tag: 0x28,
+                data: vm.lists().create(vec![], false),
+            };
+            vm.heap().set(aliased, under, empty);
+            assert!(Installed::install(vm, aliased, &template).is_none());
+            assert_eq!(vm.heap().get(aliased, under), Some(empty));
+            let (mut first, _) = Installed::install(vm, a, &template).unwrap();
+            let (mut second, _) = Installed::install(vm, b, &template).unwrap();
+            assert_eq!(vm.heap().get(a, under), vm.heap().get(b, under));
+            let light = TileLight {
+                lit: true,
+                colors: [[1., 0.25, 0.5]; 4],
+            };
+            first.render(vm, &frame, a, &template, &light);
+            second.render(vm, &frame, b, &template, &light);
+            let shared = vm.heap().get(b, under).unwrap();
+            assert_eq!(vm.heap().get(a, under), Some(shared));
+            // The VM may collect temporary build lists between render and observation.
+            vm.collect_tick();
+            assert_eq!(vm.lists().items(shared.data), [second.current]);
+            let mask = first.materialize_mask(vm, a);
+            assert_eq!(vm.read_appearance(&frame, mask), second.current);
+            assert_eq!(vm.field_by_name(mask, "plane"), Some(Val::num(-102.)));
+            let own = vm.heap().get(a, under).unwrap();
+            assert_eq!(vm.overlay_list_owner(own.data), Some((a, true)));
+            assert_ne!(own, shared);
+            vm.lists().cut(own.data, 0..1);
+            let matrix = vm.field_by_name(mask, "color").unwrap();
+            vm.lists().set_at(matrix.data, 0, Val::num(0.));
+            assert_ne!(vm.read_appearance(&frame, mask), second.current);
+            assert_eq!(vm.lists().items(shared.data), [second.current]);
+            let frozen = vm.appearance_field(second.current, template.color);
+            assert_eq!(vm.lists().items(frozen.data)[0], Val::num(1.));
+            second.remove(vm, b);
+            assert!(vm.layered_appearances(Val::object(b)).1.is_empty());
+        });
+    }
+}

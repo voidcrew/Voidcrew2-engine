@@ -2852,17 +2852,19 @@ pub(super) mod multi_vm_tests {
             let string_raw = strings.iter().map(|s| s.as_bytes().to_vec()).collect();
             let class_paths: Vec<String> = [
                 "/datum", "/atom", "/atom/movable", "/obj", "/obj/probe", "/turf", "/area",
+                "/image", "/mutable_appearance",
             ]
             .into_iter()
             .map(String::from)
             .collect();
             let class_obj_names: Vec<String> = [
                 "datum", "atom", "movable", "obj", "probe", "turf", "area",
+                "image", "mutable_appearance",
             ]
             .into_iter()
             .map(String::from)
             .collect();
-            let class_parents = vec![0xFFFF, 0, 1, 2, 3, 1, 1];
+            let class_parents = vec![0xFFFF, 0, 1, 2, 3, 1, 1, 0, 7];
             let obj_probe_class = 4u32;
 
             // Proc 0: `/proc/run_probe`

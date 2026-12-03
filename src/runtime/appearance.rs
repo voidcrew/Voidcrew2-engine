@@ -520,6 +520,7 @@ impl<'a> Vm<'a> {
     }
 
     fn copy_appearance_vars(&self, f: &Frame, target: u32, source: Val, with_mutable_extras: bool) {
+        self.observe_lighting_turf(source);
         let ids = self.appearance_var_ids();
         let names = ids.base.iter().chain(if with_mutable_extras { &ids.extra[..] } else { &[] });
         let values: Vec<(u32, Val)> = names
@@ -711,6 +712,7 @@ impl<'a> Vm<'a> {
 
     /// `x.appearance` on an atom, image or mutable appearance: the interned appearance.
     pub(crate) fn read_appearance(&self, f: &Frame, owner: Val) -> Val {
+        self.observe_lighting_turf(owner);
         let ids = self.appearance_var_ids();
         let mut fields = std::mem::take(&mut self.appearances.borrow_mut().field_scratch);
         fields.extend(ids.base.iter().chain(&ids.extra)
@@ -837,11 +839,33 @@ impl<'a> Vm<'a> {
     /// Immutable copy for an installed mineral mask on a different world plane.
     pub(crate) fn appearance_on_plane(&self, frame: &Frame, app: Val, plane: Val) -> Val {
         let plane_id = self.appearance_var_ids().plane;
+        self.appearance_with_fields(frame, app, &[(plane_id, plane)])
+    }
+
+    /// Derive a new immutable look, preserving the source's appearance-word bits.
+    pub(crate) fn appearance_with_fields(&self, frame: &Frame, app: Val, changes: &[(u32, Val)]) -> Val {
         let mut fields: Vec<_> = self.appearances.borrow().entries[app.data as usize].entries()
-            .filter(|(id,_)| !matches!(*id, DIR_VALID_FLAG | PRESERVE_DIR_FLAG | VISIBLE_FLAG) && *id != plane_id)
+            .filter(|(id,_)| !matches!(*id, DIR_VALID_FLAG | PRESERVE_DIR_FLAG | VISIBLE_FLAG)
+                && !changes.iter().any(|(changed, _)| changed == id))
             .collect();
-        fields.push((plane_id, plane));
+        fields.extend_from_slice(changes);
         self.intern_appearance(frame, fields, self.appearance_bits(app))
+    }
+
+    /// A renderer can share the immutable backing list between unobserved atoms.
+    /// A DM underlays read uses ensure_overlay_list to hand out an owner-specific view.
+    pub(crate) fn frozen_single_underlay(&self, frame: &Frame, mask: Val) -> Val {
+        let under = self.appearance_var_ids().underlays;
+        let items = Val { tag: 0x28, data: self.lists().create(vec![mask], false) };
+        let look = self.intern_appearance(frame, vec![(under, items)], AppearanceBits::default());
+        *self.appearances.borrow().entries[look.data as usize].get(&under).unwrap()
+    }
+
+    /// Publish a real owner-specific overlay view before a lazy holder becomes
+    /// visible. Reflection and BYONDAPI field reads can return the raw list.
+    pub(crate) fn own_installed_underlay(&self, frame: &Frame, turf: u32, mask: Val) {
+        let list = self.new_overlay_list(frame, turf, true, vec![mask]);
+        self.heap().set(turf, self.special_list_ids()[1], Val { tag: 0x28, data: list });
     }
 
     /// A fresh `overlays` / `underlays` list for `owner` holding `items` converted.
