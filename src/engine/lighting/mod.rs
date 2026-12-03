@@ -201,12 +201,16 @@ pub(crate) struct Lighting {
     receivers: TileSet,
     dirty: TileSet,
     holders: holders::Holders,
+    dimensions: Coords,
+    last_publication_ms: f32,
 }
 
 impl Lighting {
     fn new(vm: &Vm) -> Self {
         Self {
             fields: Fields::new(vm),
+            dimensions: vm.world.grid.borrow().dimensions,
+            last_publication_ms: 0.,
             topology: Default::default(),
             sources: Default::default(),
             pending: Default::default(),
@@ -288,10 +292,11 @@ struct Publication {
 
 impl Lighting {
     fn compute(&self, world: &WorldRead, cx: &FrozenCx, ids: &[u32]) -> Publication {
+        let cache = source::Samples::new(world.dimensions());
         let effects: BTreeMap<_, _> = parallel_map(cx, ids.len(), |i| {
             let id = ids[i];
             let effect = self.sources.get(&id).map_or_else(Effect::default, |s| {
-                s.cast(id, world, &self.fields, &self.topology)
+                s.cast(id, world, &self.fields, &self.topology, &cache)
             });
             (id, effect)
         })
@@ -403,6 +408,9 @@ impl Vm<'_> {
     ) {
         let jobs = &self.engine.jobs;
         let registry = self.world.lighting.get();
+        if let Some(reg) = registry {
+            reg.borrow_mut().last_publication_ms = 0.;
+        }
         if connections.is_empty()
             && !jobs.has_pending_frozen()
             && registry.is_none_or(|r| r.borrow().pending.is_empty())
@@ -418,9 +426,11 @@ impl Vm<'_> {
             move |read, cx| {
                 lights.map(|lights| {
                     if !lights.pending.is_empty() {
+                        let start = std::time::Instant::now();
                         let ids: Vec<_> = lights.pending.iter().copied().collect();
                         let publication = lights.compute(read, cx, &ids);
                         lights.publish(publication);
+                        lights.last_publication_ms = start.elapsed().as_secs_f32() * 1000.;
                     }
                     &*lights
                 })

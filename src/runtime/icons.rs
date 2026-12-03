@@ -491,6 +491,16 @@ pub(crate) struct AppearanceIcons {
 }
 
 impl IconStore<'_> {
+    /// Encode one immutable top-down frame using the same resource representation
+    /// as assigning a decoded, unnamed icon to an appearance.
+    pub(crate) fn encode_frame(width: usize, height: usize, pixels: Vec<[u8; 4]>) -> (Vec<u8>, Vec<u8>) {
+        debug_assert_eq!(pixels.len(), width * height);
+        let mut frame = State::new(String::new());
+        frame.tiles.push(pixels);
+        let icon = Icon { width, height, states: vec![frame], ref_state: None };
+        (icon.file_bytes(), icon.ref_bytes())
+    }
+
     fn replace_pixels(&self, target: u32, source: u32, temporary_start: Option<usize>) {
         let mut icons = self.icons.borrow_mut();
         let Some(pixels) = icons.get(source as usize).cloned() else { return };

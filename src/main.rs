@@ -4366,9 +4366,7 @@ fn run() {
                         vm.set_stat_ready(server.stat_ready_clients());
                         vm.run_stat_cycles();
                         drop(world_work);
-                        if let Some(started) = vm_started && started.elapsed().as_millis() >= 100 {
-                            eprintln!("[serve-stage] tick={} vm_us={}", vm.now.get(), started.elapsed().as_micros());
-                        }
+                        let vm_time = vm_started.map(|started| started.elapsed());
                         if let Some(census) = &mut census { census.poll(&vm, Some(&server)); }
                         vm.log_memory("serve-tick");
                         let map_started = std::time::Instant::now();
@@ -4381,9 +4379,6 @@ fn run() {
                         sync_client_views(&vm, &mut server, &wire_resources);
                         let map_time = map_started.elapsed() + publish_outbound(&mut server, &vm, true);
                         map_busy += map_time;
-                        if serve_timing_enabled() && map_time.as_millis() >= 100 {
-                            eprintln!("[serve-stage] tick={} map_hud_us={}", vm.now.get(), map_time.as_micros());
-                        }
                         flush_verb_updates(&mut server, &vm);
                         // TG assigns world.name during MC initialization, well
                         // after the boot snapshot above. DD broadcasts 0x72 on
@@ -4397,6 +4392,8 @@ fn run() {
                         // when DM changed tick_lag during this pass.
                         vm.world.animation_clock_gap.set(animation_clock_gap);
                         if let Some(started) = vm_started && started.elapsed().as_millis() >= 100 {
+                            eprintln!("[serve-stage] tick={} vm_us={}", vm.now.get(), vm_time.unwrap().as_micros());
+                            eprintln!("[serve-stage] tick={} map_hud_us={}", vm.now.get(), map_time.as_micros());
                             eprintln!("[serve-stage] tick={} whole_tick_us={}", vm.now.get(), started.elapsed().as_micros());
                         }
                     }

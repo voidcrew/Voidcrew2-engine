@@ -3,6 +3,7 @@
 pub(crate) mod bridge;
 mod census;
 mod hull;
+mod aerial;
 pub(crate) mod jobs;
 pub(crate) mod lighting;
 pub(crate) mod level;
@@ -57,6 +58,10 @@ const SYSTEMS: &[System] = &[System {
     version: 1,
     entries: jobs::bridge_entries,
 }, System {
+    name: "aerial_image",
+    version: 1,
+    entries: aerial::entries,
+}, System {
     name: "hull_transfer",
     version: 1,
     entries: hull::entries,
@@ -86,7 +91,7 @@ const SYSTEMS: &[System] = &[System {
     entries: template::spawn::entries,
 }, System {
     name: "lighting",
-    version: 1,
+    version: 2,
     entries: lighting::bridge::entries,
 }];
 

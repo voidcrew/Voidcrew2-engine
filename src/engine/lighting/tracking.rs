@@ -10,15 +10,21 @@ impl Lighting {
         self.pending.extend(self.sources.keys());
     }
 
+    pub(super) fn invalidate_point(&mut self, p: Coords) {
+        if let Some(ids) = self.watchers.get(&page(p)) {
+            self.pending.extend(ids.iter().filter(|id| self.effects[id].watches(p)));
+        }
+    }
+
     fn invalidate_turf(&mut self, world: &WorldState, id: u32) {
         if let Some(p) = world.grid.borrow().positions.coords(id) {
-            self.invalidate(page(p));
+            self.invalidate_point(p);
         }
     }
 
     pub(crate) fn area_changed(&mut self, world: &WorldState, id: u32) {
         if let Some(p) = world.grid.borrow().positions.coords(id) {
-            self.invalidate(page(p));
+            self.invalidate_point(p);
             if self.receivers.has(p) {
                 self.dirty.set(p, true);
             }
@@ -27,6 +33,12 @@ impl Lighting {
 
     pub(crate) fn resize(&mut self, world: &WorldState) {
         let (w, h, d) = world.grid.borrow().dimensions;
+        let previous = std::mem::replace(&mut self.dimensions, (w, h, d));
+        // Stack and shaft destinations are validated against the live dimensions.
+        // An appended plane has no incoming link until registration invalidates it.
+        if previous.0 == w && previous.1 == h && previous.2 < d {
+            return;
+        }
         self.holders.resize((w, h, d));
         let inside = |(x, y, z): Coords| {
             (1..=w).contains(&x) && (1..=h).contains(&y) && (1..=d).contains(&z)
@@ -279,7 +291,18 @@ impl WorldState {
             return;
         }
         match kind {
-            0x0b => lights.invalidate_all(),
+            0x0b if f.luminosity.contains(&field) => {
+                if let Some(tiles) = &self.tiles {
+                    let lights = &mut *lights;
+                    for (&(_, _, z), ids) in &lights.watchers {
+                        if tiles.area_tile_count(id, z as u16) != 0 {
+                            lights.pending.extend(ids);
+                        }
+                    }
+                } else {
+                    lights.invalidate_all();
+                }
+            }
             0x0a => lights.invalidate_turf(self, id),
             0x08 | 0x09 => {
                 if let Some(loc) = self.heap().loc_of(id) {
@@ -296,6 +319,27 @@ mod tests {
     use super::*;
     use super::super::{test_light_call, with_lighting_fixture};
     use crate::runtime::Val;
+
+    #[test]
+    fn invalidate_only_sources_that_read_changed_cells_or_levels() {
+        with_lighting_fixture(1, |vm, proto| {
+            let p = |x, y, z| Val::object(vm.turf_at(x, y, z).unwrap());
+            let light = p(2, 2, 1);
+            test_light_call(vm, "rd_light_set", &[light, Val::num(2.), Val::num(1.), Val::null()]).unwrap();
+            vm.run_tick_window(&[], |_, _| {});
+            let registry = vm.world.lighting.get().unwrap();
+            let lum = vm.string_ids("luminosity")[0];
+            let empty_area = vm.heap().alloc(vm.world.default_area, &[]);
+            vm.world.light_field_changed(empty_area, 0x0b, lum);
+            vm.world.light_field_changed(p(13, 2, 1).data, 0x0a, lum);
+            test_light_call(vm, "rd_light_stack", &[2., 1., 1., 0.].map(Val::num)).unwrap();
+            assert!(registry.borrow().pending.is_empty());
+            vm.world.light_field_changed(p(3, 2, 1).data, 0x0a, lum);
+            assert!(registry.borrow_mut().pending.remove(&light.data));
+            vm.world.light_field_changed(proto.area, 0x0b, lum);
+            assert!(registry.borrow().pending.contains(&light.data));
+        });
+    }
 
     #[test]
     fn installing_terrain_keeps_incoming_links_until_the_slot_is_released() {

@@ -40,7 +40,17 @@ pub(super) struct Source {
 pub(super) struct Effect {
     pub pages: BTreeMap<PageKey, Vec<(u8, f32)>>,
     pub watched: BTreeSet<PageKey>,
+    origin_reach: Option<(Coords, i32)>,
+    shafts: TileSet,
     pub rgb: Rgb,
+}
+
+impl Effect {
+    pub(super) fn watches(&self, p: Coords) -> bool {
+        self.origin_reach.is_some_and(|((x, y, z), reach)| {
+            z == p.2 && (p.0 - x).abs().max((p.1 - y).abs()) <= reach
+        }) || self.shafts.has(p)
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -121,20 +131,18 @@ struct Sample {
     invisible: bool,
     area_lit: bool,
     lum: f32,
+    contents_lum: f32,
 }
 
 impl Sample {
-    fn read(read: &WorldRead, f: &Fields, p: Coords, source_lum: Option<f32>) -> Self {
+    const ABSENT: Self = Self {
+        blocked: true, skip_corners: true, invisible: true, area_lit: true,
+        lum: 0., contents_lum: f32::NEG_INFINITY,
+    };
+
+    fn read(read: &WorldRead, f: &Fields, p: Coords) -> Self {
         let Some(turf) = read.turf_at(p.0, p.1, p.2) else {
-            return Self {
-                blocked: true,
-                skip_corners: true,
-                invisible: true,
-                // No turf is returned here. Mark the absent position bright
-                // so map edges do not force a darkness flood in a lit area.
-                area_lit: true,
-                lum: 0.,
-            };
+            return Self::ABSENT;
         };
         let number = |id, ids: &[u32]| {
             ids.iter()
@@ -148,9 +156,9 @@ impl Sample {
         );
         let mut mask = if opaque { 15 } else { 0 };
         let mut blocked = opaque;
-        let mut lum = source_lum.unwrap_or_else(|| number(turf, &f.luminosity).unwrap_or_default());
+        let mut contents_lum = f32::NEG_INFINITY;
         for &id in read.contents(turf) {
-            lum = lum.max(number(id, &f.luminosity).unwrap_or_default());
+            contents_lum = contents_lum.max(number(id, &f.luminosity).unwrap_or_default());
             if number(id, &f.opacity).unwrap_or_default() != 0. {
                 blocked = true;
                 if mask != 15 {
@@ -171,8 +179,45 @@ impl Sample {
                 .and_then(|a| number(a, &f.luminosity))
                 .unwrap_or_default()
                 > 0.,
-            lum,
+            lum: number(turf, &f.luminosity).unwrap_or_default().max(contents_lum),
+            contents_lum,
         }
+    }
+}
+
+// Overlapping casts and both passes of the darkness flood read the same
+// frozen cells. No sampled state survives the world reservation.
+pub(super) struct Samples {
+    dimensions: Coords,
+    across: usize,
+    down: usize,
+    pages: Vec<OnceLock<Box<[OnceLock<Sample>; CELLS]>>>,
+}
+
+impl Samples {
+    pub(super) fn new(dimensions: Coords) -> Self {
+        let (w, h, d) = dimensions;
+        let across = w.max(0) as usize / SIDE as usize + 1;
+        let down = h.max(0) as usize / SIDE as usize + 1;
+        let count = across.saturating_mul(down).saturating_mul(d.max(0) as usize);
+        // Keep the optimization bounded even for a sparse, unusually large world.
+        let pages = (0..if count <= 65536 { count } else { 0 }).map(|_| OnceLock::new()).collect();
+        Self { dimensions, across, down, pages }
+    }
+
+    fn get(&self, read: &WorldRead, f: &Fields, p: Coords) -> Sample {
+        let (x, y, z) = p;
+        let (w, h, d) = self.dimensions;
+        if x < 1 || y < 1 || z < 1 || x > w || y > h || z > d {
+            return Sample::ABSENT;
+        }
+        if self.pages.is_empty() {
+            return Sample::read(read, f, p);
+        }
+        let (px, py, _) = page(p);
+        let index = ((z - 1) as usize * self.down + py as usize) * self.across + px as usize;
+        let cells = self.pages[index].get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        *cells[slot(p)].get_or_init(|| Sample::read(read, f, p))
     }
 }
 
@@ -229,7 +274,7 @@ impl Source {
         read.coordinates(turf)
     }
 
-    pub fn cast(&self, id: u32, read: &WorldRead, f: &Fields, topology: &Topology) -> Effect {
+    pub fn cast(&self, id: u32, read: &WorldRead, f: &Fields, topology: &Topology, cache: &Samples) -> Effect {
         let mut effect = Effect {
             rgb: self.rgb,
             ..Default::default()
@@ -249,12 +294,11 @@ impl Source {
         let samples: Vec<_> = (0..side * side)
             .map(|i| {
                 let (x, y) = (i % side - r, i / side - r);
-                Sample::read(
-                    read,
-                    f,
-                    (cx + x, cy + y, z),
-                    ((x, y) == (0, 0)).then_some(working.min(127.)),
-                )
+                let mut cell = cache.get(read, f, (cx + x, cy + y, z));
+                if (x, y) == (0, 0) {
+                    cell.lum = working.min(127.).max(cell.contents_lum);
+                }
+                cell
             })
             .collect();
         let reach = Cell::new(r);
@@ -264,7 +308,7 @@ impl Source {
                 return samples[index(x, y)];
             }
             reach.set(reach.get().max(dist));
-            Sample::read(read, f, (cx + x, cy + y, z), None)
+            cache.get(read, f, (cx + x, cy + y, z))
         };
         let los = Los::compute(r, |_, _| true, |x, y| sample(x, y).blocked);
         let lit = view_light(
@@ -274,6 +318,7 @@ impl Source {
             |x, y| sample(x, y).blocked,
         );
         let watch = reach.get();
+        effect.origin_reach = Some(((cx, cy, z), watch));
         for px in (cx - watch).max(1) / SIDE..=(cx + watch).min(w) / SIDE {
             for py in (cy - watch).max(1) / SIDE..=(cy + watch).min(h) / SIDE {
                 effect.watched.insert((px, py, z));
@@ -319,9 +364,10 @@ impl Source {
                             break;
                         };
                         effect.watched.insert(page(next));
+                        effect.shafts.set(next, true);
                         if !visited.insert(next)
                             || (up && !topology.links(next).transparent)
-                            || Sample::read(read, f, next, None).skip_corners
+                            || cache.get(read, f, next).skip_corners
                         {
                             break;
                         }
