@@ -823,8 +823,12 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let handle = job(cx, args[0])?;
     let name = api::arg_text(cx, args, 1)?;
     let max = uint(args[2], "max", 0, u32::MAX)? as usize;
-    if name == "lighting" {
+    if name == "lighting" || name == "lighting_unregistered" {
         let tiles = cx.vm.world.tiles.as_deref().ok_or("lighting requires tiles")?;
+        let holder = cx.vm.alloc_string("lighting_object".into());
+        let registry = (name == "lighting_unregistered")
+            .then(|| cx.vm.world.lighting.get().map(|r| r.borrow()))
+            .flatten();
         return cx.vm.engine.jobs.with_output(handle, |out: &Output| {
             let mut budget = max;
             let mut rows = Vec::new();
@@ -836,7 +840,8 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 let end = start.saturating_add(budget).min(c.lighting.len());
                 for &id in &c.lighting[start..end] {
                     if c.current(tiles, &level.level.data, id).is_some()
-                        && !cx.vm.heap().get(id, cx.vm.alloc_string("lighting_object".into())).is_some_and(|v| v.truthy()) {
+                        && !cx.vm.heap().get(id, holder).is_some_and(|v| v.truthy())
+                        && !registry.as_ref().is_some_and(|lights| lights.receiver_at(id)) {
                         rows.push(Val::object(id));
                     }
                 }

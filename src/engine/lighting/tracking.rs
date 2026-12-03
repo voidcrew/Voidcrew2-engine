@@ -1,6 +1,11 @@
 use super::*;
 
 impl Lighting {
+    pub(crate) fn receiver_at(&self, id: u32) -> bool {
+        let (x, y, z) = crate::engine::tiles::tile_xyz(id);
+        self.receivers.has((i32::from(x), i32::from(y), i32::from(z)))
+    }
+
     pub(super) fn invalidate_all(&mut self) {
         self.pending.extend(self.sources.keys());
     }
@@ -53,7 +58,7 @@ impl Lighting {
         self.invalidate_all();
     }
 
-    fn release(&mut self, r: Rect) {
+    fn replace_region(&mut self, r: Rect, retiring: bool) {
         self.holders.release(r);
         let (x0, y0, z) = (i32::from(r.x), i32::from(r.y), i32::from(r.z));
         let (x1, y1) = (x0 + i32::from(r.w), y0 + i32::from(r.h));
@@ -94,11 +99,14 @@ impl Lighting {
                 }
             }
         }
-        // Sever incoming reservation links even when the source is outside
-        // the released slot. Its footprint watched the destination page.
+        // A terrain install replaces the turf at a still-live coordinate.
+        // External shafts and shifted reservations continue to point there.
+        // A release gives the slot back and must sever incoming links too.
         self.topology.retain_links(|p, links| {
-            links.above = links.above.filter(|q| !inside(*q));
-            links.below = links.below.filter(|q| !inside(*q));
+            if retiring {
+                links.above = links.above.filter(|q| !inside(*q));
+                links.below = links.below.filter(|q| !inside(*q));
+            }
             !inside(p)
         });
         for key in affected {
@@ -171,12 +179,13 @@ impl WorldState {
             }
         }
     }
-    pub(crate) fn light_release(&self, r: Rect) {
+    pub(crate) fn light_replace_region(&self, r: Rect, retiring: bool) {
         if let Some(reg) = self.lighting.get() {
-            let mut lights = reg.borrow_mut();
-            lights.release(r);
+            reg.borrow_mut().replace_region(r, retiring);
         }
-        self.light_release_plane(r);
+        if retiring {
+            self.light_release_plane(r);
+        }
     }
     pub(crate) fn light_release_plane(&self, r: Rect) {
         if let Some(reg) = self.lighting.get() {
@@ -279,5 +288,43 @@ impl WorldState {
             }
             _ => (),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{test_light_call, with_lighting_fixture};
+    use crate::runtime::Val;
+
+    #[test]
+    fn installing_terrain_keeps_incoming_links_until_the_slot_is_released() {
+        with_lighting_fixture(0, |vm, _| {
+            let (w, h, _) = vm.world.grid.borrow().dimensions;
+            let plane = Rect { z: 1, x: 1, y: 1, w: w as u16, h: h as u16 };
+            let above = (3, 3, 2);
+            let below = (5, 6, 1); // A shifted reservation.
+            let turf = |(x, y, z)| Val::object(vm.turf_at(x, y, z).unwrap());
+            test_light_call(vm, "rd_light_stack", &[2., 1., 1., 0.].map(Val::num)).unwrap();
+            test_light_call(vm, "rd_light_links",
+                &[turf(above), Val::num(1.), turf(below), Val::null()]).unwrap();
+            test_light_call(vm, "rd_light_links",
+                &[turf(below), Val::num(1.), Val::null(), turf(above)]).unwrap();
+
+            vm.world.light_replace_region(plane, false);
+            let registry = vm.world.lighting.get().unwrap();
+            {
+                let lights = registry.borrow();
+                assert_eq!(lights.topology.levels.get(&2), Some(&(true, 1, 0)));
+                assert_eq!(lights.topology.tiles[&above].below, Some(below));
+                assert_eq!(lights.topology.incoming.get(&below), Some(&1));
+                assert!(!lights.topology.tiles.contains_key(&below));
+            }
+            vm.world.light_replace_region(plane, true);
+            let lights = registry.borrow();
+            assert_eq!(lights.topology.levels.get(&2), Some(&(true, 0, 0)));
+            assert_eq!(lights.topology.tiles[&above].below, None);
+            assert!(lights.topology.incoming.is_empty());
+        });
     }
 }

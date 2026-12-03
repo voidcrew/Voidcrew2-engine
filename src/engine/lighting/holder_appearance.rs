@@ -3,7 +3,7 @@
 //! observation see the most recently displayed mask.
 use super::TileLight;
 use crate::engine::level::bridge::global;
-use crate::runtime::{Frame, MapMutation, Val, Vm, WORLD};
+use crate::runtime::{Frame, MapMutation, Val, Var, Vm, WORLD};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
@@ -21,6 +21,28 @@ pub(super) struct Template {
 }
 
 impl Template {
+    pub(super) fn paint_holder(
+        &self, vm: &Vm, frame: &mut Frame, depth: usize, turf: u32, mask: Val, light: &TileLight,
+    ) -> Result<bool, String> {
+        if vm.heap().class_of(mask.data) != Some(self.class) {
+            return Ok(false);
+        }
+        let Some(list) = vm.heap().get(turf, self.underlays).filter(|v| v.tag == 0x28) else {
+            return Ok(false);
+        };
+        if vm.overlay_list_owner(list.data) != Some((turf, true)) {
+            return Ok(false);
+        }
+        let (state, color) = mask_fields(vm, light);
+        vm.overlay_list_method("Remove", list.data, &[mask], frame).unwrap()?;
+        frame.set_cache(mask);
+        for (field, value) in [(self.plane_id, self.plane), (self.state, state), (self.color, color)] {
+            vm.assign(frame, Var::Field(field), value, depth)?;
+        }
+        vm.overlay_list_method("Add", list.data, &[mask], frame).unwrap()?;
+        Ok(true)
+    }
+
     pub(super) fn level_mask(vm: &Vm, z: i32) -> Option<Val> {
         // Statically declared GLOB members live in the compiled globals table.
         let name = "default_lighting_underlays_by_z";
@@ -157,24 +179,7 @@ impl Installed {
         let next = if !light.lit && self.initial == template.dark {
             template.dark
         } else {
-            let (state, color) = if !light.lit {
-                (text(vm, "lighting_dark"), Val::null())
-            } else if transparent(&light.colors) {
-                (text(vm, "lighting_transparent"), Val::null())
-            } else {
-                let mut matrix = Vec::with_capacity(20);
-                for [r, g, b] in light.colors {
-                    matrix.extend([r, g, b, 0.0].map(Val::num));
-                }
-                matrix.extend([0., 0., 0., 1.].map(Val::num));
-                (
-                    Val::null(),
-                    Val {
-                        tag: 0x28,
-                        data: vm.lists().create(matrix, false),
-                    },
-                )
-            };
+            let (state, color) = mask_fields(vm, light);
             // rd_apply changes only these three fields of the original mask.
             vm.appearance_with_fields(
                 frame,
@@ -241,6 +246,21 @@ impl Installed {
         vm.world.note_mutation(MapMutation::Visual(turf));
         changed
     }
+}
+
+fn mask_fields(vm: &Vm, light: &TileLight) -> (Val, Val) {
+    if !light.lit {
+        return (text(vm, "lighting_dark"), Val::null());
+    }
+    if transparent(&light.colors) {
+        return (text(vm, "lighting_transparent"), Val::null());
+    }
+    let mut matrix = Vec::with_capacity(20);
+    for [r, g, b] in light.colors {
+        matrix.extend([r, g, b, 0.].map(Val::num));
+    }
+    matrix.extend([0., 0., 0., 1.].map(Val::num));
+    (Val::null(), Val { tag: 0x28, data: vm.lists().create(matrix, false) })
 }
 
 fn transparent(c: &[[f32; 3]; 4]) -> bool {
@@ -313,6 +333,16 @@ mod tests {
             assert_eq!(vm.lists().items(shared.data), [second.current]);
             let frozen = vm.appearance_field(second.current, template.color);
             assert_eq!(vm.lists().items(frozen.data)[0], Val::num(1.));
+            // A bounded transfer paints the living mask in place. Preserve the
+            // observed list and color aliases and any earlier underlay entries.
+            let mut paint = vm.standalone_frame(WORLD, 0);
+            vm.overlay_list_method("Add", own.data, &[template.dark, mask], &paint).unwrap().unwrap();
+            assert!(template.paint_holder(vm, &mut paint, 0, a, mask, &light).unwrap());
+            assert_eq!(vm.heap().get(a, under), Some(own));
+            assert_eq!(vm.lists().items(own.data), [template.dark, second.current]);
+            assert_eq!(vm.read_appearance(&frame, mask), second.current);
+            assert_eq!(vm.lists().items(matrix.data)[0], Val::num(0.));
+            assert_ne!(vm.field_by_name(mask, "color"), Some(matrix));
             second.remove(vm, b);
             assert!(vm.layered_appearances(Val::object(b)).1.is_empty());
         });

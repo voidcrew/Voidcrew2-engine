@@ -7,6 +7,7 @@ use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
 use crate::engine::tiles::{tile_id, tile_xyz};
 use crate::runtime::Val;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 struct Planned {
     birth: u32,
@@ -30,6 +31,8 @@ pub(super) struct Holders {
     unsupported_class: usize,
     unsupported_template: usize,
     callers: BTreeMap<usize, usize>,
+    plan_time: Duration,
+    caller_time: BTreeMap<usize, Duration>,
 }
 
 pub(crate) fn available(vm: &Vm) -> bool {
@@ -38,6 +41,10 @@ pub(crate) fn available(vm: &Vm) -> bool {
 }
 
 impl Holders {
+    pub(super) fn reviewed_class(&self) -> Option<u32> {
+        self.reviewed.and_then(|(class, valid)| valid.then_some(class))
+    }
+
     pub(super) fn is_planned(&self, id: u32) -> bool {
         self.planned.contains_key(&id)
     }
@@ -96,13 +103,16 @@ pub(crate) fn materialize_holder(vm: &Vm, id: u32) {
     }
     // These are heap operations only. Leaving the plan in place until both
     // allocations have succeeded keeps the renderer responsible on failure.
+    let start = Instant::now();
     let mutable = mask.materialize_mask(vm, id);
     vm.allocate_lighting_holder(class, id, mutable);
     let holders = &mut reg.borrow_mut().holders;
     holders.planned.remove(&id);
     holders.observed.insert(id, birth);
     holders.materialized += 1;
-    *holders.callers.entry(vm.exec.current_proc()).or_default() += 1;
+    let proc = vm.exec.current_proc();
+    *holders.callers.entry(proc).or_default() += 1;
+    *holders.caller_time.entry(proc).or_default() += start.elapsed();
 }
 
 /// Releases on older band APIs also honor a holder observed after the game's
@@ -129,6 +139,8 @@ pub(crate) fn release_obligations(vm: &Vm, rect: Rect) -> Vec<u32> {
 }
 
 pub(super) fn plan(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let start = Instant::now();
+    let acknowledge_dark = a.get(7).is_some_and(Val::truthy);
     let vm = cx.vm;
     let r = crate::engine::level::bridge::rect(cx, a)?;
     let class = api::arg_class(cx, a, 5)?;
@@ -209,12 +221,17 @@ pub(super) fn plan(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     }
     for p in newly_planned {
         lights.receivers.set(p, true);
-        lights.dirty.set(p, true);
+        // The freshly installed mask already displays darkness. New emitters
+        // still mark these corners dirty when their first generation lands.
+        if !acknowledge_dark || corners(p).iter().any(|&c| display(lights.raw(c)).1) {
+            lights.dirty.set(p, true);
+        }
     }
     drop(lights);
     for tile in &visibility {
         luminosity_changed(vm, tile.data);
     }
+    reg.borrow_mut().holders.plan_time += start.elapsed();
     Ok(BridgeOut::Value(api::make_assoc(
         cx,
         &[
@@ -314,17 +331,17 @@ pub(super) fn stats(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     let registry = bridge::registry(cx).borrow();
     let h = &registry.holders;
     let callers = api::make_list(cx, &[]);
+    let caller_ms = api::make_list(cx, &[]);
     for (&proc, &count) in &h.callers {
         let name = cx
             .vm
             .proc_paths
             .get(proc)
             .map_or("<runtime>", String::as_str);
-        cx.vm.lists().set(
-            callers.data,
-            api::make_text(cx, name),
-            Val::num(count as f32),
-        );
+        let key = api::make_text(cx, name);
+        cx.vm.lists().set(callers.data, key, Val::num(count as f32));
+        cx.vm.lists().set(caller_ms.data, key,
+            Val::num(h.caller_time[&proc].as_secs_f32() * 1000.));
     }
     Ok(BridgeOut::Value(api::make_assoc(
         cx,
@@ -341,6 +358,43 @@ pub(super) fn stats(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
                 Val::num(h.unsupported_template as f32),
             ),
             ("callers", callers),
+            ("caller_ms", caller_ms),
+            ("plan_ms", Val::num(h.plan_time.as_secs_f32() * 1000.)),
         ],
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{test_light_call, with_lighting_fixture};
+
+    #[test]
+    fn acknowledging_the_initial_dark_mask_keeps_preexisting_lit_rows() {
+        with_lighting_fixture(0, |vm, _| {
+            for name in ["lighting_object", "affected_turf", "current_underlay", "underlays"] {
+                vm.alloc_string(name.into());
+            }
+            let class = |path: &str| vm.class_paths.iter().position(|p| p == path).unwrap() as u32;
+            let holder = Val { tag: 0x20, data: class("/datum/lighting_object") };
+            let mask = Val::object(vm.heap().alloc(class("/mutable_appearance"), &[]));
+            let lamp = Val::object(vm.turf_at(1, 1, 1).unwrap());
+            test_light_call(vm, "rd_light_set", &[lamp, Val::num(3.), Val::num(1.), Val::null()]).unwrap();
+            vm.advance_tick();
+            let plan = |x, acknowledge| {
+                let mut args = [1., x, 1., 1., 1.].map(Val::num).to_vec();
+                args.extend([holder, mask, Val::num(acknowledge)]);
+                let result = test_light_call(vm, "rd_light_receiver_plan", &args).unwrap();
+                let accepted = Val { tag: 6, data: vm.alloc_string("accepted".into()) };
+                assert_eq!(vm.lists().index_get(result.data, accepted), Val::num(1.));
+            };
+            plan(1., 1.);
+            plan(18., 1.);
+            plan(20., 0.);
+            let lights = vm.world.lighting.get().unwrap().borrow();
+            assert!(lights.dirty.has((1, 1, 1)));
+            assert!(!lights.dirty.has((18, 1, 1)));
+            assert!(lights.dirty.has((20, 1, 1)));
+        });
+    }
 }

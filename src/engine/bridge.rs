@@ -329,11 +329,14 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         .map(|(name, version)| (name, make_num(f64::from(version))))
         .collect();
     versions.push(("tag_index", Val::num(1.)));
+    if versions.iter().any(|(name, _)| *name == "lighting") {
+        versions.push(("light_publish_rects", Val::num(1.)));
+    }
     if super::lighting::holders_available(cx.vm) {
         versions.push(("renderer_owned_holders", Val::num(1.)));
     }
     if versions.iter().any(|(name, _)| *name == "level") {
-        versions.extend([("level_image", Val::num(3.)), ("level_lighting", Val::num(1.)),
+        versions.extend([("level_image", Val::num(3.)), ("level_lighting", Val::num(2.)),
             ("level_air", Val::num(1.)), ("level_release_vertical", Val::num(1.)),
             ("level_commit_bands", Val::num(1.)), ("level_stack", Val::num(1.)),
             ("level_cleanup", Val::num(1.))]);
@@ -346,6 +349,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
 
 // Opt-in only in probe processes, including release builds.
 const TEST_ENTRIES: &[BridgeEntry] = &[
+    super::lighting::bridge::RECT_REFERENCE,
     super::level::bridge::FIXTURE,
     super::planet::bridge::WORKER_ROWS,
     super::planet::bridge::v2::PASSABILITY,

@@ -471,6 +471,196 @@ fn partial_border_stops_view_but_can_supply_its_own_corners() {
 }
 
 #[test]
+fn bordered_transfer_matches_the_full_generation_and_preserves_the_far_cursor() {
+    type Row = (Coords, Vec<Val>);
+    let mut reference = None;
+    for (scoped, workers) in [(false, 0), (true, 1), (true, 6)] {
+        fixture(workers, |vm, proto| {
+            let f = vm.standalone_frame(WORLD, 0);
+            let lights = |name: &str, args: &[Val]| call(vm, name, args).unwrap();
+            let drain = |limit| lights("rd_light_drain", &[N(limit)]);
+            let rows = |value: Val| -> Vec<Row> {
+                vm.lists()
+                    .items(value.data)
+                    .into_iter()
+                    .map(|v| {
+                        let values = vm.lists().items(v.data);
+                        (
+                            vm.world
+                                .grid
+                                .borrow()
+                                .positions
+                                .coords(values[0].data)
+                                .unwrap(),
+                            values[1..].to_vec(),
+                        )
+                    })
+                    .collect()
+            };
+            let register = |p, enabled| {
+                let (x, y, z) = p;
+                lights(
+                    "rd_light_region",
+                    &[
+                        N(z as f32),
+                        N(x as f32),
+                        N(y as f32),
+                        N(1.),
+                        N(1.),
+                        N(enabled),
+                    ],
+                );
+            };
+            let (from, to) = ((4, 4, 2), (12, 4, 1));
+            let far = (22, 8, 2);
+            let new_receiver = (14, 5, 1);
+            let removed = (11, 2, 1);
+            let linked = tile(vm, (14, 6, 2));
+            let holder = vm.heap().alloc(3, &[]);
+            let lamp = Val::object(vm.heap().alloc(3, &[]));
+            vm.heap()
+                .set(proto.area, vm.string_ids("luminosity")[0], N(1.));
+            set_loc(&f, holder, tile(vm, from));
+            set_loc(&f, lamp.data, Val::object(holder));
+            for z in [1., 2.] {
+                lights(
+                    "rd_light_region",
+                    &[N(z), N(1.), N(1.), N(W as f32), N(H as f32), N(1.)],
+                );
+            }
+            register(new_receiver, 0.);
+            lights("rd_light_set", &[lamp, N(5.), N(2.), text(vm, "red")]);
+            lights("rd_light_stack", &[N(2.), N(1.), N(1.), N(0.)]);
+            lights(
+                "rd_light_links",
+                &[linked, N(1.), tile(vm, (14, 6, 1)), Val::null()],
+            );
+            vm.advance_tick();
+            let _ = drain(1000.);
+
+            register((1, 1, 1), 0.);
+            register((20, 7, 2), 0.);
+            assert_eq!(rows(drain(1.))[0].0, (1, 1, 1)); // partial prior cursor
+            register(removed, 0.);
+            register(new_receiver, 1.);
+            set_loc(&f, holder, tile(vm, to));
+            lights(
+                "rd_light_set",
+                &[
+                    lamp,
+                    N(5.),
+                    N(2.),
+                    text(vm, "blue"),
+                    N(1.),
+                    N(8.),
+                    N(90.),
+                    N(-0.75),
+                    N(0.),
+                ],
+            );
+            lights("rd_light_set", &[linked, N(4.), N(1.), text(vm, "green")]);
+            lights(
+                "rd_light_set",
+                &[tile(vm, far), N(2.), N(1.), text(vm, "white")],
+            );
+            let rect = |a: [f32; 5]| list(vm, &a.map(N));
+            let bounds = [rect([2., 2., 2., 8., 5.]), rect([1., 11., 2., 15., 7.])];
+            let inside = |(x, y, z)| {
+                (z == 2 && (2..=8).contains(&x) && (2..=5).contains(&y))
+                    || (z == 1 && (11..=15).contains(&x) && (2..=7).contains(&y))
+            };
+            let cx = api::BridgeCx { vm, frame: &f, depth: 0, func: "rd_test_light_reference_rects" };
+            let api::BridgeOut::Value(snapshot) = publication::reference_rects(&cx, &bounds).unwrap() else {
+                panic!("full reference parked the caller")
+            };
+            let snapshot: BTreeMap<_, _> = rows(snapshot).into_iter().collect();
+            assert_eq!(snapshot.len(), 7 * 4 + 5 * 6);
+            let (local, outside) = if scoped {
+                let invalid = rect([1., 11., 2., 100., 7.]);
+                assert!(call(vm, "rd_light_publish_rects", &[bounds[0], invalid]).is_err());
+                let local = rows(lights("rd_light_publish_rects", &bounds));
+                assert!(local.iter().all(|(p, _)| inside(*p)));
+                assert_eq!(lights("rd_light_pending", &[]), N(1.)); // only the far source
+                assert!(rows(lights("rd_light_publish_rects", &bounds)).is_empty());
+                (local, None)
+            } else {
+                vm.run_tick_window(&[], |_, _| {});
+                let (local, outside) = rows(drain(1000.))
+                    .into_iter()
+                    .partition(|(p, _)| inside(*p));
+                (local, Some(outside))
+            };
+            assert!(local.iter().any(|(p, row)| *p == removed && row.is_empty()));
+            assert!(
+                local
+                    .iter()
+                    .any(|(p, row)| *p == new_receiver && row.len() == 13)
+            );
+            let mut reads = Vec::new();
+            for z in 1..=2 {
+                for y in 1..=H {
+                    for x in 1..=W {
+                        if inside((x, y, z)) {
+                            let p = tile(vm, (x, y, z));
+                            let c = lights("rd_light_colors", &[p]);
+                            let rgb = if c.tag == 0 {
+                                vec![]
+                            } else {
+                                vm.lists().items(c.data)
+                            };
+                            assert_eq!(&rgb, &snapshot[&(x,y,z)]);
+                            reads.push((rgb, lights("rd_light_lum", &[p])));
+                        }
+                    }
+                }
+            }
+            let outside = outside.unwrap_or_else(|| {
+                vm.run_tick_window(&[], |_, _| {});
+                rows(drain(1000.))
+            });
+            assert!(outside.iter().all(|(p, _)| !inside(*p)));
+            assert!(outside.iter().any(|(p, row)| *p == far && row[0] == N(1.)));
+            let result = (local, reads, outside);
+            assert_eq!(&result, reference.get_or_insert_with(|| result.clone()));
+        });
+    }
+}
+
+#[test]
+fn repeated_overlapping_fences_deliver_each_receiver_transition_once() {
+    fixture(2, |vm, _| {
+        let rect = |x, right| list(vm, &[N(1.), N(x), N(2.), N(right), N(2.)]);
+        let bounds = [rect(2., 5.), rect(4., 7.)];
+        let sub = |enabled| {
+            call(
+                vm,
+                "rd_light_region",
+                &[N(1.), N(2.), N(2.), N(6.), N(1.), N(enabled)],
+            )
+            .unwrap()
+        };
+        for (on, size) in [(1., 14), (0., 1), (1., 14)] {
+            sub(on);
+            let rows = vm
+                .lists()
+                .items(call(vm, "rd_light_publish_rects", &bounds).unwrap().data);
+            assert_eq!(rows.len(), 6);
+            let mut unique = BTreeSet::new();
+            for r in rows {
+                let row = vm.lists().items(r.data);
+                assert_eq!(row.len(), size);
+                assert!(unique.insert(row[0].data));
+            }
+            assert!(
+                vm.lists()
+                    .items(call(vm, "rd_light_publish_rects", &bounds).unwrap().data)
+                    .is_empty()
+            );
+        }
+    });
+}
+
+#[test]
 fn served_window_lends_published_light_even_when_job_admission_is_full() {
     use crate::engine::jobs::{
         JobStatus,

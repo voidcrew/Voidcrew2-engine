@@ -205,7 +205,7 @@ impl Source {
         value * self.power
     }
 
-    fn origin(read: &WorldRead, id: u32) -> Option<Coords> {
+    pub(super) fn origin(read: &WorldRead, id: u32) -> Option<Coords> {
         let kind = |id| {
             read.classes()
                 .tags
