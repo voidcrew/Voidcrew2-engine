@@ -175,6 +175,7 @@ pub(crate) struct WorldState {
     pub(crate) size_id: u32,
     pub(crate) vectors: PhaseCell<Vec<Vector>>,
     pub(crate) loc_id_spatial: u32,
+    pub(crate) density_id: u32,
     pub(crate) vars_id: u32,
     pub(crate) class_var_order: Vec<Vec<u32>>,
     /// Direct declaration table for each class. Static declarations point at live global slots.
@@ -845,11 +846,51 @@ fn cell_rank(dimensions: (i32, i32, i32), coords: (i32, i32, i32)) -> usize {
     (z as usize * h as usize + y as usize) * w as usize + x as usize
 }
 
+/// A movable entering a mapped area lands on its first usable turf in map order.
+/// A dense mover skips dense turfs and turfs occupied by another dense atom.
+/// An area without a usable turf is itself a valid off-map room.
+fn area_destination(f: &Frame, mover: u32, area: u32) -> Option<u32> {
+    let heap = f.heap();
+    let dense = |id| heap.get(id, f.world.density_id).is_some_and(|v| v.truthy());
+    let mover_dense = dense(mover);
+    let contents = f.world.contents.borrow();
+    let fits = |turf| !mover_dense || (!dense(turf)
+        && !contents.get(turf).iter().any(|&id| id != mover && dense(id)));
+
+    if let Some(tiles) = &f.world.tiles {
+        let first = tiles.first_in_area(area)?;
+        if fits(first) { return Some(first); }
+        let mut row = Vec::new();
+        for z in tile_xyz(first).2..=tiles.dims().2 {
+            tiles.area_tiles(area, z, &mut row);
+            if let Some(turf) = row.iter().copied().find(|&turf| fits(turf)) {
+                return Some(turf);
+            }
+        }
+        return None;
+    }
+
+    let grid = f.world.grid.borrow();
+    contents.get(area).iter().copied()
+        .filter_map(|turf| {
+            if heap.kind_of(turf) != 0x0a { return None; }
+            let (x, y, z) = grid.positions.coords(turf)?;
+            fits(turf).then_some(((z, y, x), turf))
+        })
+        .min_by_key(|&(position, _)| position)
+        .map(|(_, turf)| turf)
+}
+
 pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     #[cfg(feature = "vm-counters")]
     let _scope = crate::vm_counters::scopes::native("set_loc");
     let next_kind = if loc.tag == 0x29 { object_tag(f, loc.data) } else { 0 };
     let loc = if matches!(next_kind, 0x08..=0x0b) { loc } else { Val::null() };
+    let loc = if next_kind == 0x0b && matches!(object_tag(f, id), 0x08 | 0x09) {
+        area_destination(f, id, loc.data).map_or(loc, Val::object)
+    } else {
+        loc
+    };
     if loc.tag == 0x29 && loc.data == id { return; }
     if matches!(next_kind, 0x08 | 0x09) {
         let mut ancestor = Some(loc.data);
@@ -3233,6 +3274,7 @@ pub(super) mod multi_vm_tests {
                 size_id: id_of("size"),
                 vectors: Default::default(),
                 loc_id_spatial: id_of("loc"),
+                density_id: id_of("density"),
                 vars_id: id_of("vars"),
                 vars_proxies: Default::default(),
                 alist_ids: Default::default(),

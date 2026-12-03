@@ -4143,6 +4143,7 @@ fn run(door: Option<net::door::Settings>) {
         size_id,
         vectors: Default::default(),
         loc_id_spatial,
+        density_id,
         vars_id,
         vars_proxies: Default::default(),
         alist_ids: Default::default(),
