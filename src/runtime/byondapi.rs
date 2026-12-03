@@ -478,11 +478,6 @@ fn api_with_await_hint<R: Send + 'static>(
     await_hint: Option<u32>,
     op: impl FnOnce(&Vm, &Ctx) -> Result<R, ApiError> + Send + 'static,
 ) -> Option<R> {
-    let op = move |vm: &Vm, cx: &Ctx| {
-        // Even an ID-only native callback may publish a guessed string ID.
-        vm.world.dyn_strings.borrow().native_api_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        op(vm, cx)
-    };
     if on_vm_thread() {
         let Some(cx) = current() else {
             // Outside any call_ext() (a library callback, say): run now with a fresh
@@ -518,7 +513,11 @@ fn api_with_await_hint<R: Send + 'static>(
         // SAFETY: the context's VM outlives every context pushed for it.
         let vm = unsafe { &*cx.vm };
         // A panic must not cross the extern "C" boundary (that aborts the process).
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(vm, &cx)))
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Even an ID-only native callback may publish a guessed string ID.
+            vm.world.dyn_strings.borrow().native_api_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            op(vm, &cx)
+        }))
             .unwrap_or_else(|panic| Err(native_panic(vm, panic)));
         return match out {
             Ok(r) => Some(r),
@@ -542,7 +541,11 @@ fn api_with_await_hint<R: Send + 'static>(
     let (tx, rx) = mpsc::channel::<Result<R, String>>();
     let job: Job = Box::new(move |vm: &Vm| {
         let cx = current().expect("pump pushes a context");
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(vm, &cx)))
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Even an ID-only native callback may publish a guessed string ID.
+            vm.world.dyn_strings.borrow().native_api_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            op(vm, &cx)
+        }))
             .unwrap_or_else(|panic| Err(native_panic(vm, panic)));
         let out = match out {
             Ok(r) => Ok(r),
