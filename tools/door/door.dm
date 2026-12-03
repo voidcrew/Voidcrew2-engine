@@ -37,6 +37,20 @@ var/regex/hex_pass = regex(@"^[0-9a-f]{64}$")
 /client/New(topic_data)
     if(!private_destination || connection != "seeker" || !address || address == "::1" || findtext(address, "127.") == 1 || findtext(lowertext(address), "::ffff:127.") == 1 || !ckey || findtext(key, "Guest-") == 1)
         return null
+// Nobody at the door is shown to anybody else, and nothing about a player outlives the visit.
+// The default would name each mob after its key, put it on the one turf in everyone's view,
+// and keep it there after the player has gone.
+/mob
+    name = "visitor"
+
+/mob/Login()
+    name = "visitor"
+    loc = null
+
+/mob/Logout()
+    ..()
+    del(src)
+
     // Only this retry bit is recognized. It can stop a loop, never grant access.
     var/retried = topic_data == "retry=1" || topic_data == "?retry=1"
     . = ..(null)
