@@ -884,6 +884,16 @@ fn wire_eye_ref(world: &WireWorld, eye: u32, mob: u32) -> Option<EyeRef> {
         .map(|(reference, _)| EyeRef { tag, reference })
 }
 
+// Metadata only, independent of wire logging so this also works behind the stock door.
+fn ui_events() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("RUSTYOND_UI_EVENTS").as_deref() == Ok("1"))
+}
+
+fn ui_frame(typ: u16) -> bool {
+    skin_dependent(typ) || matches!(typ, S2C_RESOURCE | S2C_RESLIST | S2C_SKIN_TEXT | S2C_SKIN_RES)
+}
+
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
         Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), identity_members: Vec::new(), map: MapLink::new(addr, conn_id) }
@@ -1028,8 +1038,19 @@ impl MapLink {
             .saturating_add(self.pushed_transfer_bytes)
     }
 
+    fn ui_event(&self, event: &str, typ: u16, bytes: usize) {
+        if !ui_events() { return; }
+        let link = self.plan.as_ref().map_or(self, |p| &*p.original);
+        eprintln!("[ui] link={} event={event} kind={typ} bytes={bytes} queued={} written={} cap={} credits={} decl_refused={} pull_repeat={} expired={}",
+            self.conn_id, self.total_queued_bytes(), link.out.written, self.out_queue_cap,
+            self.res_decl_credits, link.drops.res_declare_refused, link.drops.res_pull_repeat, link.drops.transfer_expired);
+    }
+
     /// Log a limit hit at most once per minute on this link.
     pub(super) fn log_limit(&mut self, kind: &'static str, detail: impl FnOnce() -> String) {
+        if matches!(self.phase, Phase::StartingClient | Phase::Active) {
+            self.ui_event(kind, 0, 0);
+        }
         if let Some(suppressed) = self.limit_log.hit(Instant::now()) {
             let msg = detail();
             if suppressed > 0 {
@@ -1123,8 +1144,10 @@ impl MapLink {
             if !self.skin_sent && skin_dependent(typ) {
                 self.pending_ui_bytes += frame.len();
                 self.pending_ui.push(frame);
+                self.ui_event("held_skin", typ, plain.len());
             } else {
                 self.queue_frame(&frame);
+                if ui_frame(typ) { self.ui_event("queued", typ, plain.len()); }
             }
         }
     }
@@ -1135,6 +1158,7 @@ impl MapLink {
             return;
         }
         self.skin_sent = true;
+        self.ui_event("release_skin", S2C_SKIN_TEXT, self.pending_ui_bytes);
         self.pending_ui_bytes = 0;
         for frame in std::mem::take(&mut self.pending_ui) {
             self.queue_frame(&frame);
@@ -2034,6 +2058,9 @@ impl Client {
             }
         }
         if self.map.out.written > before {
+            if self.phase == Phase::Active {
+                self.ui_event("write", 0, (self.map.out.written - before) as usize);
+            }
             let now = Instant::now();
             for t in self.transfers.values_mut().filter(|t| t.write_end > before) {
                 t.last_activity = now;
@@ -4425,10 +4452,11 @@ impl Server {
     /// `/client` objects; an empty slice is a `world` broadcast.
     pub fn send_to_clients(&mut self, targets: &[u32], typ: u16, body: &[u8]) {
         for c in &mut self.clients {
-            if !self.lifecycle.admitted(c) {
-                continue;
-            }
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
+                if !self.lifecycle.admitted(c) {
+                    if c.phase == Phase::StartingClient && ui_frame(typ) { c.ui_event("drop_admission", typ, body.len()); }
+                    continue;
+                }
                 c.send(typ, body);
             }
         }
@@ -5446,10 +5474,11 @@ impl Server {
         let body = browse_rsc(&[(ordinal, name)]);
         self.catch_up_resource_lists(targets);
         for c in &mut self.clients {
-            if !self.lifecycle.admitted(c) {
-                continue;
-            }
-            if targets.is_empty() || c.vm_client.is_some_and(|client| targets.contains(&client)) {
+            if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
+                if !self.lifecycle.admitted(c) {
+                    if c.phase == Phase::StartingClient { c.ui_event("drop_admission", S2C_BROWSE_RSC, body.len()); }
+                    continue;
+                }
                 c.send(S2C_BROWSE_RSC, &body);
             }
         }
@@ -5548,6 +5577,8 @@ impl Server {
             if c.phase == Phase::Active && c.vm_client == Some(client) {
                 c.send(S2C_WINGET, &body);
                 delivered = true;
+            } else if c.vm_client == Some(client) {
+                c.ui_event("drop_admission", S2C_WINGET, body.len());
             }
         }
         if delivered {
@@ -6845,6 +6876,9 @@ impl Server {
 
     fn on_command(&mut self, idx: usize, typ: u16, body: &[u8]) -> Result<(), String> {
         self.note_input(self.clients[idx].conn_id, typ);
+        if matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET | C2S_TOPIC) {
+            self.clients[idx].ui_event("received", typ, body.len());
+        }
         match typ {
             C2S_RESDECLARE => {
                 if body.len() < 4 {
@@ -6967,6 +7001,14 @@ impl Server {
                     });
                     return Ok(());
                 };
+                if ui_events() {
+                    // Stock tgui uses a client Topic for window readiness. Match only
+                    // these two public markers and never emit the URL or its values.
+                    let mut fields = href.trim_start_matches('?').split([';', '&']);
+                    if fields.clone().any(|s| s == "type=ready") && fields.any(|s| s == "window_id=browseroutput") {
+                        self.clients[idx].ui_event("chat_ready", typ, body.len());
+                    }
+                }
                 let connection = self.clients[idx].conn_id;
                 self.topics.push(TopicInvocation { connection, href: href.clone() });
                 self.clients[idx].log(super::format_wire_topic_log(
