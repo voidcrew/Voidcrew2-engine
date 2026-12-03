@@ -587,12 +587,30 @@ impl<'a> Vm<'a> {
         self.byondapi_pump();
         self.engine.jobs.pump(self);
         let now = self.now.get();
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace = *TRACE.get_or_init(|| std::env::var_os("RUSTYOND_TRACE_DISPATCH").is_some());
         for _ in 0..50_000 {
             let next = {
                 self.pending.borrow_mut().pop_due(now)
             };
             let Some(task) = next else { break };
+            // Numeric labels only. Identify the continuation that owned the wall
+            // time without collecting a stack on every nested interpreter call.
+            let slice = trace.then(|| {
+                let mut callers = [usize::MAX; 8];
+                for (slot, frame) in callers.iter_mut().zip(&task.frames) {
+                    *slot = frame.proc;
+                }
+                (callers, std::time::Instant::now())
+            });
             self.resume_chain(task.frames);
+            if let Some((callers, started)) = slice {
+                let us = started.elapsed().as_micros();
+                if us >= 1000 {
+                    let stack: Vec<_> = callers.iter().filter_map(|&p| self.proc_paths.get(p)).collect();
+                    eprintln!("[dispatch] tick={now} us={us} stack={}", serde_json::json!(stack));
+                }
+            }
         }
     }
 

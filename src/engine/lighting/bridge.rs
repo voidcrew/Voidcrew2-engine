@@ -29,6 +29,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_light_drain", 1, 2, drain),
         entry("rd_light_publish_rects", 2, 2, publication::publish_rects),
         entry("rd_light_pending", 0, 0, pending),
+        entry("rd_light_publication_ms", 0, 0, publication_ms),
         entry("rd_light_receiver", 1, 1, receiver),
     ];
     ENTRIES
@@ -36,6 +37,11 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
 
 pub(crate) const RECT_REFERENCE: BridgeEntry =
     entry("rd_test_light_reference_rects", 2, 2, publication::reference_rects);
+
+fn publication_ms(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
+    let ms = cx.vm.world.lighting.get().map_or(0., |r| r.borrow().last_publication_ms);
+    Ok(BridgeOut::Value(Val::num(ms)))
+}
 
 pub(super) fn registry<'a>(cx: &'a BridgeCx) -> &'a RefCell<Lighting> {
     cx.vm
@@ -198,7 +204,13 @@ fn stack(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
             }
         }
         lights.topology.levels.insert(z, links);
-        lights.invalidate_all();
+        // Sources on other floors can have followed a shaft into this one.
+        let lights = &mut *lights;
+        for (&(_, _, watched_z), ids) in &lights.watchers {
+            if watched_z == z {
+                lights.pending.extend(ids);
+            }
+        }
     }
     ok()
 }
@@ -229,7 +241,7 @@ fn links(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
                 tiles.band_watch.checked_region(z, x, y, 1, 1);
             }
         }
-        lights.invalidate(page(p));
+        lights.invalidate_point(p);
     }
     ok()
 }
