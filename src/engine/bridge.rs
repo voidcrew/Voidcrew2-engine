@@ -350,6 +350,13 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
 
 // Opt-in only in probe processes, including release builds.
 const TEST_ENTRIES: &[BridgeEntry] = &[
+    BridgeEntry {
+        name: "rd_test_level_sample",
+        system: "core",
+        min_args: 1,
+        max_args: 1,
+        call: level_sample,
+    },
     super::lighting::bridge::RECT_REFERENCE,
     super::level::bridge::FIXTURE,
     super::planet::bridge::WORKER_ROWS,
@@ -369,6 +376,28 @@ const TEST_ENTRIES: &[BridgeEntry] = &[
         call: test_values,
     },
 ];
+
+// Sample inside the VM so driver pipe buffering and polling cannot move a boundary.
+fn level_sample(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    let ns = START.get_or_init(Instant::now).elapsed().as_nanos() as u64;
+    let phase = arg_text(cx, args, 0)?;
+    let (rss, private, _) = crate::runtime::progress::process_memory();
+    let ticks = super::metrics::take_tick_summary();
+    let tiles = cx.vm.world.tiles.as_ref().ok_or("sample requires a tile map")?;
+    let (w,h,d) = tiles.dims();
+    let bytes = (1..=d).map(|z| tiles.level_bytes(z)).sum::<usize>();
+    eprintln!("LEVEL-SAMPLE {}", serde_json::json!({
+        "phase": phase, "ns": ns, "rss": rss, "private": private, "dims": [w,h,d],
+        "level_reserved": bytes, "tick": cx.vm.now.get(), "tick_summary": ticks,
+    }));
+    if phase == "ready" {
+        cx.vm.boot_progress("probe_ready", true, None);
+    }
+    Ok(BridgeOut::Value(Val::null()))
+}
 
 fn test_values(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let number = arg_int(cx, args, 0)?;

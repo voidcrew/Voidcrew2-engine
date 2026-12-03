@@ -134,6 +134,12 @@ pub(crate) fn snapshot() -> Vec<(&'static str, f64)> {
         .collect()
 }
 
+/// Probe-only phase boundary. The caller runs in a dedicated headless world.
+pub(super) fn take_tick_summary() -> [f64; 4] {
+    let mut stages = HISTOGRAMS.lock().unwrap();
+    std::mem::replace(&mut stages[Stage::Tick as usize], Histogram::EMPTY).summary()
+}
+
 pub(crate) struct Timer(Stage, Instant);
 
 impl Timer {
