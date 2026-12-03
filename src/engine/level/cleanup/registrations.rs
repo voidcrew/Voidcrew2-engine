@@ -287,7 +287,7 @@ impl Index {
                 }
             } else if let Some((tile, f, flag)) = scan.old.targets.pop_first() {
                 if watch.checked() {
-                    watch.write(tile);
+                    watch.write_field(tile, Some(f), owner.map(Val::object));
                 }
                 let edges = self.by_tile.get_mut(&tile).unwrap();
                 edges.remove(&(owner, f, flag));
@@ -302,7 +302,7 @@ impl Index {
                             .or_default()
                             .insert((owner, f, flag));
                         if watch.checked() {
-                            watch.write(v.data);
+                            watch.write_field(v.data, Some(f), owner.map(Val::object));
                         }
                     }
                 } else if scan.seen.insert((v.data, f)) {
