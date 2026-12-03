@@ -1027,41 +1027,30 @@ impl<'a> Vm<'a> {
             if budget % 16384 == 0 && self.boot_progress.is_some() {
                 self.boot_progress("bytecode", false, Some(pc));
             }
-            // VM stacks on the loaded round spend most interpreter time in the word
-            // dispatcher and GetVar. Consume consecutive operand pushes here, keeping
-            // branch destinations, debug lines and the next boot checkpoint intact.
-            while pair && budget % 16384 != 16383 {
+            if pair && budget % 16384 != 16383 {
+                // Branches still land on original word offsets. Consume a marker only
+                // when it is actually reached, so a jump past it inherits the old line.
                 let prefix = words[pc];
-                match prefix {
-                    0x85 if pc + 1 < words.len() => {
+                let next = match prefix {
+                    0x85 if pc + 2 < words.len() => {
                         self.note_dbg_line(f, words[pc + 1]);
-                        pc += 2;
+                        Some(pc + 2)
                     }
-                    0x33 => {
-                        pending_cache_receiver = false;
-                        let here = pc;
-                        pc += 1;
-                        #[cfg(feature = "vm-counters")]
-                        crate::vm_counters::instruction(prefix);
-                        let value = if let Some((value, next)) = self.frame_operand(f, words, pc) {
-                            pc = next;
-                            self.live_operand(f, value)
-                        } else {
-                            self.getvar_operand(f, words, &mut pc, fields, here, DECODED.then(|| decoded[here]))?
-                        };
-                        stack.push(value);
-                    }
-                    0x50 if pc + 1 < words.len() => {
-                        pending_cache_receiver = false;
-                        stack.push(Val::num(words[pc + 1] as i32 as f32));
-                        pc += 2;
-                    }
-                    _ => break,
+                    0x33 => self.frame_operand(f, words, pc + 1)
+                        .filter(|&(_, next)| next < words.len())
+                        .map(|(value, next)| {
+                            pending_cache_receiver = false;
+                            stack.push(self.live_operand(f, value));
+                            next
+                        }),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    #[cfg(feature = "vm-counters")]
+                    crate::vm_counters::instruction(prefix);
+                    budget += 1;
+                    pc = next;
                 }
-                #[cfg(feature = "vm-counters")]
-                if prefix != 0x33 { crate::vm_counters::instruction(prefix); }
-                if pc >= words.len() { return Ok(Outcome::Done(f.dot)); }
-                budget += 1;
             }
             #[cfg(feature = "level-check")]
             if let Some(check) = check {
@@ -2129,7 +2118,23 @@ impl<'a> Vm<'a> {
                     stack.push(r);
                 }
                 0x33 => {
-                    stack.push(self.getvar_operand(f, words, &mut pc, fields, here, instruction)?);
+                    if let Some(site) = fields.and_then(|sites| sites.at(words, here)) {
+                        pc = site.next;
+                        stack.push(site.read(self, f)?);
+                        continue;
+                    }
+                    let v = match instruction {
+                        Some(Instruction { operands: Operands::Variable(slot), next, .. }) => {
+                            pc = next as usize;
+                            self.read_var(f, &slot.var())?
+                        }
+                        Some(Instruction { operands: Operands::Member(base, field), next, .. }) if f.world.region_profile.is_none() => {
+                            pc = next as usize;
+                            self.read_member(f, &base.var(), &Var::Field(field))?
+                        }
+                        _ => self.read_operand(f, words, &mut pc)?,
+                    };
+                    stack.push(v);
                 }
                 0x34 | 0x35 => {
                     last_aug_operand = Some(pc);
@@ -6939,27 +6944,6 @@ impl<'a> Vm<'a> {
             return (decode_var(words, pc), Some(self.live_operand(f, base)));
         }
         (decode_var(words, pc), None)
-    }
-
-    #[inline]
-    fn getvar_operand(&self, f: &Frame, words: &[u32], pc: &mut usize,
-        fields: Option<&super::field_sites::FieldSites>, here: usize, instruction: Option<Instruction>,
-    ) -> Result<Val, String> {
-        if let Some(site) = fields.and_then(|sites| sites.at(words, here)) {
-            *pc = site.next;
-            return site.read(self, f);
-        }
-        match instruction {
-            Some(Instruction { operands: Operands::Variable(slot), next, .. }) => {
-                *pc = next as usize;
-                self.read_var(f, &slot.var())
-            }
-            Some(Instruction { operands: Operands::Member(base, field), next, .. }) if f.world.region_profile.is_none() => {
-                *pc = next as usize;
-                self.read_member(f, &base.var(), &Var::Field(field))
-            }
-            _ => self.read_operand(f, words, pc),
-        }
     }
 
     fn read_operand(&self, f: &Frame, words: &[u32], pc: &mut usize) -> Result<Val, String> {
