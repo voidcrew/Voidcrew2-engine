@@ -899,6 +899,7 @@ fn alias_default(row: &[(u32, Val)], ids: &[u32], keep_null: bool) -> Option<Val
 fn field_any_ex<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, honor_null_own: bool) -> Option<Val> {
     let vm = source.vm();
     let ids = field_ids(vm, name);
+    if ids.is_empty() { return None; }
     let class_id = object_class_id(vm, id)?;
     if let Some(value) = source.named_own(id, &ids, !honor_null_own) {
         return Some(value);
@@ -943,6 +944,7 @@ fn field_any_live<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -
 /// when the live object did not actually initialise the var.
 fn dmb_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
     let ids = field_ids(vm, name);
+    if ids.is_empty() { return None; }
     let mut class_id = object_class_id(vm, id)?;
     for _ in 0..64 {
         if let Some(defaults) = vm.dmb_defaults.get(class_id as usize) {
@@ -1524,10 +1526,32 @@ pub fn pixel_offsets(vm: &Vm<'_>, id: u32) -> [i16; 4] {
         .map(|name| number_any(vm, id, name).map_or(0, clamp_i16))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PixelOffsets { Hud, Direct, Zero }
+
+impl PixelOffsets {
+    fn for_atom(role: AtomRole, kind: u8) -> Self {
+        match (role, kind) {
+            (AtomRole::AnimationStep, _) => Self::Direct,
+            (AtomRole::Map, 0x08 | 0x09) => Self::Zero,
+            _ => Self::Hud,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pixel_offsets_follow_record_role_and_atom_kind() {
+    assert_eq!(PixelOffsets::for_atom(AtomRole::Screen, 0x09), PixelOffsets::Hud);
+    assert_eq!(PixelOffsets::for_atom(AtomRole::Map, 0x0a), PixelOffsets::Hud);
+    assert_eq!(PixelOffsets::for_atom(AtomRole::Map, 0x08), PixelOffsets::Zero);
+    assert_eq!(PixelOffsets::for_atom(AtomRole::AnimationStep, 0x09), PixelOffsets::Direct);
+}
+
 /// Fill an appearance record's text fields, word and variable tail from the
 /// live atom. A var that is not set anywhere (own field or class default)
 /// keeps the record's template value, which is that var's built-in default.
-fn fill_live_record<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], id: u32, record: &mut AppearanceRecord) {
+fn fill_live_record<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], id: u32, record: &mut AppearanceRecord, offsets: PixelOffsets) {
     record.suffix = text_any(source, id, "suffix");
     let text = text_any(source, id, "text");
     if !text.is_empty() {
@@ -1556,8 +1580,16 @@ fn fill_live_record<'a>(source: &impl AppearanceSource<'a>, resources: &[Resourc
     if let Some(n) = number_any(source, id, "invisibility") {
         v.invisibility = clamp_i8(n) as u8;
     }
-    v.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"]
-        .map(|name| hud_number(source, id, name).map_or(0, clamp_i16));
+    // Map movables carry offsets in the inview record. Animation endpoints
+    // preserve an explicit zero, while HUD records use compiled defaults.
+    v.pixel = match offsets {
+        PixelOffsets::Zero => [0; 4],
+        mode => ["pixel_x", "pixel_y", "pixel_w", "pixel_z"].map(|name| {
+            let number = if mode == PixelOffsets::Direct { number_any(source, id, name) }
+                else { hud_number(source, id, name) };
+            number.map_or(0, clamp_i16)
+        }),
+    };
     if let Some(glide) = hud_number(source, id, "glide_size") {
         v.glide_size = glide.abs();
     }
@@ -1932,7 +1964,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         if let Some(id) = self.default_turf_instance
             && let Some(mut record) = AppearanceRecord::template(template(0x0a, DIR_SOUTH))
         {
-            fill_live_record(self.vm, self.resources, id, &mut record);
+            fill_live_record(self.vm, self.resources, id, &mut record, PixelOffsets::Hud);
             vars = record.vars;
         }
         self.put_visual(0, 0x0a, name, icon, icon_state, DIR_SOUTH, layer, &verbs, visible, &extra, aflags, Some(&vars), &Layered::default())
@@ -2834,23 +2866,7 @@ pub(super) fn atom_record_body<'a>(
         record.screen_loc = text_any_live(source, object_id, "screen_loc");
     }
     record.verbs = verb_ids(vm, field_any(source, object_id, "verbs")).into_iter().map(u32::from).collect();
-    fill_live_record(source, resources, object_id, &mut record);
-    // `hud_number` deliberately falls back to a nonzero DMB default when a live
-    // HUD var reads zero. An animation step's zero is a real endpoint value: DD
-    // derives it from the fields written by animate(), so read those fields
-    // directly and keep an explicit zero in the body.
-    if role == AtomRole::AnimationStep {
-        record.vars.pixel = ["pixel_x", "pixel_y", "pixel_w", "pixel_z"]
-            .map(|name| number_any(source, object_id, name).map_or(0, clamp_i16));
-    }
-    // A normal map movable's pixel offsets travel in its inview record (the
-    // fifth `0x0008`/`0x0007` array, `pixel_offsets`); the engine sends obj and
-    // mob map appearances with the offsets zeroed, or the client would add both.
-    // Animation steps use `AnimationStep` instead and keep them in the body;
-    // turfs and areas keep them in every appearance.
-    if role == AtomRole::Map && matches!(kind, 0x08 | 0x09) {
-        record.vars.pixel = [0; 4];
-    }
+    fill_live_record(source, resources, object_id, &mut record, PixelOffsets::for_atom(role, kind));
     let layered = layered_ids(source, resources, Val::object(object_id), sink);
     record.overlays = sort_layered(&layered.over, false);
     record.underlays = sort_layered(&layered.under, true);
@@ -3039,7 +3055,7 @@ pub(super) fn image_appearance_body<'a>(
     record.text = String::new();
     let overrides = field_any(source, object_id, "override").is_some_and(|v| v.truthy());
     record.word = 0x04 | if overrides { IMAGE_OVERRIDE_BIT } else { 0 };
-    fill_live_record(source, resources, object_id, &mut record);
+    fill_live_record(source, resources, object_id, &mut record, PixelOffsets::Hud);
     Some(live_record_body(vm, &record))
 }
 
