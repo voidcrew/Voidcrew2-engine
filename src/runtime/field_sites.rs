@@ -34,7 +34,7 @@ enum Access {
     Ordinary { default: Option<Val>, member: Option<Member>, writable: bool },
     Coordinate { axis: u8, tag: u8 },
     Contents(u8),
-    Location,
+    Location(u8),
     Type,
     Generic,
 }
@@ -154,7 +154,7 @@ impl FieldSite {
                 if id == key { return Access::Coordinate { axis: axis as u8, tag }; }
             }
             if id == vm.world.contents_id { return Access::Contents(tag); }
-            if id == vm.world.loc_id_spatial { return Access::Location; }
+            if id == vm.world.loc_id_spatial { return Access::Location(tag); }
             if id == vm.type_field { return Access::Type; }
         }
         if vm.strings.get(id as usize).is_some_and(|s| s == "lighting_object") || !vm.is_plain_field(class, id) {
@@ -185,7 +185,7 @@ impl FieldSite {
                 Val::num([x, y, z][axis as usize] as f32)
             }
             Access::Contents(tag) => atom_contents(f, receiver.data, tag),
-            Access::Location | Access::Type => match f.heap().get(receiver.data, self.field) {
+            Access::Location(_) | Access::Type => match f.heap().get(receiver.data, self.field) {
                 Some(value) if value.tag != 0 => value,
                 _ => return vm.read_var(f, &var),
             },
@@ -202,11 +202,20 @@ impl FieldSite {
         if !matches!(self.receiver, Receiver::Implicit) && matches!(receiver.tag, 0x00 | 0x06 | 0x2a) {
             return Err(format!("Cannot modify {}.{}.", vm.describe_arg(f, receiver), vm.string_of(self.field)));
         }
-        if let Some((class, Access::Ordinary { default, member, writable: true })) = self.access(vm, receiver) {
-            set_object_field(f, receiver.data, class, self.field, value, Some(FieldSlot { default, member, position: &self.position }));
-            return Ok(());
+        let Some((class, access)) = self.access(vm, receiver) else { return vm.assign(f, var, value, depth) };
+        match access {
+            Access::Ordinary { default, member, writable: true } => {
+                let slot = FieldSlot { default, member, position: &self.position };
+                set_object_field(f, receiver.data, class, self.field, value, Some(slot));
+            }
+            Access::Location(0x08 | 0x09) => super::state::set_loc(f, receiver.data, value),
+            Access::Contents(0x08..=0x0a) => return vm.replace_contents(f, receiver.data, value),
+            Access::Coordinate { tag: 0x08 | 0x09, .. } =>
+                set_object_field(f, receiver.data, class, self.field, value, None),
+            // Read-only atom variables and native receivers retain their error rules.
+            _ => return vm.assign(f, var, value, depth),
         }
-        vm.assign(f, var, value, depth)
+        Ok(())
     }
 }
 
@@ -251,6 +260,25 @@ mod tests {
             assert!(read.read(vm, &frame).unwrap_err().contains("undefined variable"));
             frame.src = Val::null();
             assert_eq!(write.write(vm, &mut frame, Val::null(), 0), Err("Cannot modify null.alpha.".into()));
+        });
+    }
+
+    #[test]
+    fn cached_location_and_contents_writes_use_the_live_contents_index() {
+        with_test_vm(|vm| {
+            let owner = Val::object(vm.heap().alloc(4, &[]));
+            let child = Val::object(vm.heap().alloc(4, &[]));
+            let mut frame = vm.standalone_frame(child, 0);
+            let loc = FieldSite::decode(&[AM_SET_CACHE, AM_SRC, vm.world.loc_id_spatial], 0).unwrap();
+            let contents = FieldSite::decode(&[AM_SET_CACHE, AM_SRC, vm.world.contents_id], 0).unwrap();
+            loc.write(vm, &mut frame, owner, 0).unwrap();
+            assert_eq!(loc.read(vm, &frame), Ok(owner));
+            frame.src = owner;
+            let view = contents.read(vm, &frame).unwrap();
+            assert_eq!(frame.lists().positional_items(view.data), [child]);
+            contents.write(vm, &mut frame, Val::null(), 0).unwrap();
+            assert!(vm.heap().loc_of(child.data).is_none());
+            assert_eq!(contents.write(vm, &mut frame, Val::num(1.0), 0), Err("cannot append to list".into()));
         });
     }
 

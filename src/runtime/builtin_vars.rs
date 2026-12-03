@@ -226,7 +226,7 @@ impl Vm<'_> {
 
     /// `A.contents = value`: everything in value moves into A, everything else in
     /// A moves to null.
-    fn replace_contents(&self, f: &Frame, owner: u32, value: Val) -> Result<(), String> {
+    pub(super) fn replace_contents(&self, f: &Frame, owner: u32, value: Val) -> Result<(), String> {
         let wanted: Vec<Val> = match value.tag {
             0x28 => f.list_items(value.data),
             0x00 => Vec::new(),
