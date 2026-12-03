@@ -1,0 +1,229 @@
+#define REPS 60000
+#define KEY "changed"
+
+/world
+    fps = 50
+    maxx = 20
+    maxy = 20
+    maxz = 1
+    sleep_offline = FALSE
+
+var/global/timer_lib
+var/global/finished_jobs
+var/global/schedule_us
+
+/proc/reset_clock()
+    call_ext(timer_lib, "time_reset")("plain_dm")
+
+/proc/elapsed_us()
+    return text2num(call_ext(timer_lib, "time_microseconds")("plain_dm"))
+
+/proc/record(label, checksum, us)
+    text2file("[label]\t[us]\t[checksum]", "rows.tsv")
+
+/area
+    luminosity = 1
+
+/datum/probe
+    var/value = 0
+    var/deleting = FALSE
+    var/list/_signal_procs
+    var/list/_listen_lookup
+
+/obj/marker
+    var/value = 0
+
+/datum/probe/proc/base(a)
+    return a + 1
+
+/datum/probe/child/base(a)
+    return ..() + 1
+
+/datum/probe/child/leaf/base(a)
+    return ..() + 1
+
+/proc/no_args()
+    return 1
+
+/proc/one_arg(a)
+    return a + 1
+
+/proc/four_args(a, b, c, d)
+    return (a + b) - (c - d)
+
+// Exercise the normal scalar registration and single/multiple-listener paths from TG.
+/datum/probe/proc/RegisterSignal(datum/probe/target, sig, handler)
+    if(deleting || target.deleting)
+        return
+    var/list/procs = (_signal_procs ||= list())
+    var/list/target_procs = (procs[target] ||= list())
+    var/list/lookup = (target._listen_lookup ||= list())
+    var/exists = target_procs[sig]
+    target_procs[sig] = handler
+    if(exists)
+        return
+    var/previous = lookup[sig]
+    if(isnull(previous))
+        lookup[sig] = src
+    else if(!islist(previous))
+        lookup[sig] = list(previous, src)
+    else
+        previous += src
+
+/datum/probe/proc/_SendSignal(sig, list/arguments)
+    var/target = _listen_lookup[sig]
+    if(!length(target))
+        var/datum/probe/listener = target
+        return 0 | call(listener, listener._signal_procs[src][sig])(arglist(arguments))
+    . = 0
+    var/list/queued = list()
+    for(var/i in 1 to length(target))
+        var/datum/probe/listener = target[i]
+        queued.Add(listener, listener._signal_procs[src][sig])
+    for(var/i in 1 to length(queued) step 2)
+        . |= call(queued[i], queued[i + 1])(arglist(arguments))
+
+/datum/probe/proc/receive(datum/probe/source, flags)
+    return flags | value
+
+/datum/probe/proc/Destroy()
+    deleting = TRUE
+    return value
+
+/proc/mark_for_deletion(datum/probe/item, list/pending)
+    if(!item.deleting)
+        item.Destroy()
+        pending += item
+
+/proc/measure(label)
+    var/datum/probe/child/leaf/subject = new
+    var/obj/marker/marker = new(locate(10, 10, 1))
+    var/turf/center = marker.loc
+    var/list/keys = list()
+    var/list/map = list()
+    for(var/i in 1 to 128)
+        var/key = "key-[i]"
+        keys += key
+        map[key] = i
+    var/last_key = keys[128]
+    var/datum/probe/listener = new
+    var/datum/probe/second = new
+    var/sum = 0
+    if(label == "signal_one" || label == "signal_two")
+        listener.RegisterSignal(subject, KEY, /datum/probe/proc/receive)
+        if(label == "signal_two")
+            second.value = 2
+            second.RegisterSignal(subject, KEY, /datum/probe/proc/receive)
+    reset_clock()
+    switch(label)
+        if("arithmetic")
+            for(var/i in 1 to REPS)
+                sum = (sum + 3*i) % 8191
+        if("call_0")
+            for(var/i in 1 to REPS)
+                sum += no_args()
+        if("call_1")
+            for(var/i in 1 to REPS)
+                sum += one_arg(i) & 7
+        if("call_4")
+            for(var/i in 1 to REPS)
+                sum += four_args(i, 2, 3, 1) & 7
+        if("parent_chain")
+            for(var/i in 1 to REPS)
+                sum += subject.base(i) & 7
+        if("datum_field")
+            for(var/i in 1 to REPS)
+                subject.value = i
+                sum += subject.value & 7
+        if("atom_field")
+            for(var/i in 1 to REPS)
+                marker.value = i
+                sum += marker.value & 7
+        if("list_append")
+            var/list/items = list()
+            for(var/i in 1 to REPS)
+                items += i
+            sum = items.len
+        if("list_index")
+            for(var/i in 1 to REPS)
+                sum += (keys[(i & 127) + 1] == last_key)
+        if("list_in")
+            for(var/i in 1 to REPS)
+                sum += (last_key in keys)
+        if("assoc_get_set")
+            for(var/i in 1 to REPS)
+                var/key = keys[(i & 127) + 1]
+                map[key] = i
+                sum += map[key] & 7
+        if("list_iteration")
+            for(var/i in 1 to 1000)
+                for(var/key in keys)
+                    sum += (key == last_key)
+        if("istype")
+            for(var/i in 1 to REPS)
+                sum += istype(subject, /datum/probe)
+        if("text")
+            for(var/i in 1 to 16000)
+                var/message = "Section [i & 127] [last_key]"
+                sum += findtext(lowertext(message), "key") + length(copytext(message, 2, 7))
+        if("range", "view")
+            for(var/i in 1 to 600)
+                if(label == "range")
+                    for(var/turf/t in range(7, center))
+                        sum += (t.z == 1)
+                else
+                    for(var/turf/t in view(7, center))
+                        sum += (t.z == 1)
+        if("locate")
+            for(var/i in 1 to REPS)
+                var/turf/t = locate(1 + (i & 15), 1, 1)
+                sum += t.x
+        if("create_delete")
+            var/list/pending = list()
+            for(var/batch in 1 to 100)
+                for(var/i in 1 to 64)
+                    var/datum/probe/item = new
+                    item.value = i
+                    mark_for_deletion(item, pending)
+                for(var/datum/probe/item in pending)
+                    sum += item.value
+                    del(item)
+                pending.Cut()
+        if("signal_register")
+            for(var/i in 1 to 5000)
+                listener._signal_procs = null
+                subject._listen_lookup = null
+                listener.RegisterSignal(subject, KEY, /datum/probe/proc/receive)
+                sum += (subject._listen_lookup[KEY] == listener)
+        if("signal_one", "signal_two")
+            for(var/i in 1 to 16000)
+                sum += (!subject._listen_lookup?[KEY] ? 0 : subject._SendSignal(KEY, list(subject, 1)))
+        if("schedule")
+            finished_jobs = 0
+            for(var/i in 1 to 3000)
+                spawn(0)
+                    sleep(0)
+                    if(++finished_jobs == 3000)
+                        schedule_us = elapsed_us()
+            while(finished_jobs < 3000)
+                sleep(world.tick_lag)
+            record(label, finished_jobs, schedule_us)
+            del(marker)
+            return
+    var/us = elapsed_us()
+    record(label, sum, us)
+    del(marker)
+
+/world/New()
+    ..()
+    timer_lib = file2text("timer-library.txt")
+    spawn(1)
+        var/list/cases = list("arithmetic", "call_0", "call_1", "call_4", "parent_chain", "datum_field", "atom_field", "list_append", "list_index", "list_in", "assoc_get_set", "list_iteration", "istype", "text", "range", "view", "locate", "create_delete", "signal_register", "signal_one", "signal_two", "schedule")
+        var/focus = fexists("focus.txt") ? file2text("focus.txt") : null
+        for(var/rep in 1 to (focus ? 16 : 1))
+            for(var/label in cases)
+                if(!focus || label == focus)
+                    measure(label)
+                    sleep(world.tick_lag)
+        text2file("done", "complete.txt")
+        shutdown()

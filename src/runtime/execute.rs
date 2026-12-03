@@ -4461,6 +4461,16 @@ impl<'a> Vm<'a> {
                         super::refcount::counted::candidate(&f.world.ref_counts, f.aug_rhs);
                         f.aug_rhs = b;
                     }
+                    // A numeric frame local has no overloaded operator or list mutation hook.
+                    // Keep the RHS above for PushEval, including its reference release.
+                    if matches!(op, 0x45..=0x47) && b.tag == 0x2a && !self.debug.assign
+                        && f.world.region_profile.is_none() && let Var::Local(index) = var
+                        && let Some(slot) = f.locals.get_mut(index) && slot.tag == 0x2a
+                    {
+                        let (x, y) = (slot.as_f32(), b.as_f32());
+                        *slot = Val::num(match op { 0x45 => x + y, 0x46 => x - y, _ => x * y });
+                        continue;
+                    }
                     let receiver = f.cache.get();
                     if op == 0x45 && matches!(var, Var::Field(id) if id == f.world.contents_id)
                         && receiver.tag == 0x29 && object_tag(f, receiver.data) == 0x0b
@@ -6508,6 +6518,13 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+        // Loop counters and scalar temporaries neither normalize a filter nor release a root.
+        if let Var::Local(index) = var && value.tag == 0x2a && f.world.region_profile.is_none()
+            && let Some(slot) = f.locals.get_mut(index) && !counted::tracked(*slot)
+        {
+            *slot = value;
+            return Ok(());
+        }
         let var = self.assignment_target(f, var)?;
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
             && f.world.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
