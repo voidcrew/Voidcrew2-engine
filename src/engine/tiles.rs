@@ -1361,6 +1361,18 @@ impl TileMap {
         }
         count
     }
+    /// Check a validated rectangle without constructing a DM list of every turf.
+    pub(crate) fn matches_pristine(&self, rect: Rect, proto: Proto) -> bool {
+        let levels = self.levels.borrow();
+        let level = &levels[usize::from(rect.z) - 1];
+        let flags = self.flags(proto.class);
+        rect.ids().all(|id| {
+            let cell = level.cell(id);
+            cell.flags == flags && cell.image == 0 && cell.look == 0
+                && level.classes.decode(id, cell.class) == proto.class
+                && level.areas.decode(id, cell.area) == proto.area
+        })
+    }
     /// Occupied turf locations in row-major order, scoped to a validated rectangle.
     pub(crate) fn occupied_tiles_in(&self, rect: Rect) -> Vec<u32> {
         let levels = self.levels.borrow();
@@ -1473,6 +1485,26 @@ mod tests {
         }
         assert_eq!(tile_id(1, 1, 1), TILE_BASE);
         assert_eq!(tile_id(1024, 1024, 2048), u32::MAX);
+    }
+    #[test]
+    fn cold_rectangle_checks_class_area_fields_and_occupancy_at_the_far_edge() {
+        let map = map();
+        let rect = Rect { z: 1, x: 15, y: 14, w: 6, h: 5 };
+        let proto = Proto { class: 1, area: 7 };
+        let inside = tile_id(20, 18, 1);
+        map.set_movables(tile_id(21, 18, 1), 1);
+        assert!(map.matches_pristine(rect, proto));
+        map.set_movables(inside, 1);
+        assert!(!map.matches_pristine(rect, proto));
+        map.set_movables(inside, 0);
+        map.set_own(inside, 11, Val::num(1.));
+        assert!(!map.matches_pristine(rect, proto));
+        map.install(inside, Proto { class: 2, area: 7 });
+        assert!(!map.matches_pristine(rect, proto));
+        map.install(inside, Proto { class: 1, area: 8 });
+        assert!(!map.matches_pristine(rect, proto));
+        map.install(inside, proto);
+        assert!(map.matches_pristine(rect, proto));
     }
     #[test]
     fn rectangle_releases_only_its_own_edges_and_compacts_the_plane() {
