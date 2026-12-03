@@ -1692,11 +1692,8 @@ impl Vm<'_> {
             return Ok(self.store_icon(zero));
         }
         let source = self.read_icon(new_icon)?;
-        let tile = source
-            .states
-            .first()
-            .and_then(|state| state.tiles.first())
-            .ok_or("bad icon operation")?;
+        let incoming = source.states.first().ok_or("bad icon operation")?;
+        let tile = incoming.tiles.first().ok_or("bad icon operation")?;
         let mut result = self.icon_pixels(base)?;
         if (result.width, result.height) != (source.width, source.height) {
             result = Rc::new(Self::scale_pixels(&result, source.width, source.height)?);
@@ -1708,6 +1705,14 @@ impl Vm<'_> {
             .position(|state| state.name == name && state.moving == moving)
         {
             Some(index) => index,
+            None if dir == 0 && arg(4).as_f32() == 0.0 && arg(6).as_f32() == 0.0 => {
+                // Inserting a complete state retains its animation and directional frames.
+                let mut state = incoming.clone();
+                state.name = name;
+                state.moving = moving;
+                icon.states.push(state);
+                return Ok(self.store_icon(result));
+            }
             None => {
                 let mut state = State::new(name);
                 state.moving = moving;
