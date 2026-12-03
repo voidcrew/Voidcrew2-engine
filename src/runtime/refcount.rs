@@ -2744,7 +2744,7 @@ impl<'a> Vm<'a> {
     /// Check before the next instruction can allocate a replacement or resolve
     /// its spelling. A callee can see operands retained by every enclosing
     /// opcode, including arguments already evaluated for a subsequent call.
-    pub(super) fn small_dispatch<'a>(&'a self, state: TextDispatch, f: &Frame, stack: &[Val]) -> Option<DispatchOperands<'a>> {
+    pub(super) fn small_dispatch(&self, state: TextDispatch, f: &Frame, stack: &[Val]) -> Option<DispatchOperands<'_>> {
         // Expose temporaries before settling, since Del itself can call DM.
         let operands = stack.iter().position(|&v| counted::tracked(v)).map(|first| {
             let roots = HostRoots::enter(&self.exec);
