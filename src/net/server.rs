@@ -102,6 +102,8 @@ fn wire_log_enabled() -> bool {
 }
 
 mod capture;
+mod ui_trace;
+pub use ui_trace::topic_result;
 mod intake;
 mod map_link;
 mod map_tick;
@@ -1042,6 +1044,15 @@ impl MapLink {
             .saturating_add(self.pushed_transfer_bytes)
     }
 
+    fn queued_write_end(&self) -> u64 {
+        if let Some(plan) = &self.plan {
+            let out = &plan.original.out;
+            out.written + out.len() as u64 + plan.reserved_frames as u64
+        } else {
+            self.out.written + self.out.len() as u64
+        }
+    }
+
     fn ui_event(&self, event: &str, typ: u16, bytes: usize) {
         if !ui_events() { return; }
         let link = self.plan.as_ref().map_or(self, |p| &*p.original);
@@ -1132,12 +1143,14 @@ impl MapLink {
             return;
         }
         if self.key.is_none() || self.out_overflow {
+            self.browser_event("dropped", typ, plain);
             if self.out_overflow && ui_frame(typ) { self.ui_event("drop_queue", typ, plain.len()); }
             return;
         }
         let len = Self::encrypted_frame_len(plain.len());
         let needed = self.total_queued_bytes().saturating_add(len);
         if needed > self.out_queue_cap {
+            self.browser_event("dropped", typ, plain);
             if self.hold_ui(typ) { self.pending_ui_dropped += 1; }
             if ui_frame(typ) { self.ui_event("drop_queue", typ, plain.len()); }
             self.note_out_overflow("frame", needed);
@@ -1161,9 +1174,11 @@ impl MapLink {
                 self.pending_ui_bytes += frame.len();
                 self.pending_ui.push(frame);
                 self.ui_event("held_ui", typ, plain.len());
+                self.browser_event("held", typ, plain);
             } else {
                 self.queue_frame(&frame);
                 if ui_frame(typ) { self.ui_event("queued", typ, plain.len()); }
+                self.browser_event("queued", typ, plain);
             }
         }
     }
@@ -1193,6 +1208,10 @@ impl MapLink {
             } else {
                 self.pending_ui_bytes -= frame.len();
                 self.queue_frame(&frame);
+                if ui_events() && let Ok(Some((kind, _, _))) = super::frame::peek_frame_header(&frame)
+                    && matches!(kind, S2C_BROWSE | S2C_BROWSE_RSC | S2C_OUTPUT) {
+                    eprintln!("[ui-release] link={} kind={kind} end={}", self.conn_id, self.queued_write_end());
+                }
             }
         }
     }
@@ -1991,15 +2010,6 @@ impl Client {
 
     fn offer_charge(offer: &[u8]) -> usize {
         offer.len() + std::mem::size_of::<(u32, Transfer, Vec<u8>)>()
-    }
-
-    fn queued_write_end(&self) -> u64 {
-        if let Some(plan) = &self.plan {
-            let out = &plan.original.out;
-            out.written + out.len() as u64 + plan.reserved_frames as u64
-        } else {
-            self.out.written + self.out.len() as u64
-        }
     }
 
     fn start_offer(&mut self, rid: u32, mut t: Transfer, offer: &[u8]) {
@@ -4543,6 +4553,7 @@ impl Server {
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
                 if !(self.lifecycle.admitted(c) ||
                     (c.phase == Phase::StartingClient && !targets.is_empty() && skin_dependent(typ))) {
+                    c.browser_event("refused", typ, body);
                     if c.phase == Phase::StartingClient && ui_frame(typ) { c.ui_event("drop_admission", typ, body.len()); }
                     continue;
                 }
@@ -5588,9 +5599,16 @@ impl Server {
     pub fn send_browse_rsc(&mut self, targets: &[u32], ordinal: u32, name: &str) {
         let body = browse_rsc(&[(ordinal, name)]);
         self.catch_up_resource_lists(targets);
+        let file = if ui_events() {
+            self.config.resources.iter().chain(&self.dynamic_resources).nth(ordinal as usize)
+        } else { None };
         for c in &mut self.clients {
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
+                if let Some(file) = file {
+                    eprintln!("[ui-asset] link={} ordinal={ordinal} size={}", c.conn_id, file.data.len());
+                }
                 if !(self.lifecycle.admitted(c) || (c.phase == Phase::StartingClient && !targets.is_empty())) {
+                    c.browser_event("refused", S2C_BROWSE_RSC, &body);
                     continue;
                 }
                 c.send(S2C_BROWSE_RSC, &body);
@@ -6221,6 +6239,9 @@ impl Server {
                 eprintln!("[net] certificate answer: {} application bytes; verifier unavailable", plain.len());
             }
             return Err(self.clients[idx].send_quit(QuitReason::CertificateFailed, 0));
+        }
+        if typ == C2S_TOPIC && (self.clients[idx].phase != Phase::Active || self.lifecycle.held.contains(&self.clients[idx].conn_id)) {
+            self.clients[idx].ui_event("topic_before_admission", typ, plain.len());
         }
         if self.clients[idx].phase == Phase::StartingClient {
             // IsBanned accepted this player. Only the resource loader and replies
@@ -7514,6 +7535,7 @@ impl Server {
                 .or_else(|| self.dynamic_resources.get(ord as usize - static_count));
             if let Some(r) = resource {
                 accepted.push(ord);
+                if ui_events() { ui_trace::resource(self.clients[idx].conn_id, accepted[0], ord, r); }
                 files.push(SharedBundleFile {
                     id: r.id,
                     name: r.name.clone(),
@@ -7545,6 +7567,7 @@ impl Server {
     fn answer_pull(&mut self, idx: usize, pull: &ResourcePull) {
         let c = &mut self.clients[idx];
         let now = Instant::now();
+        let link_id = c.conn_id;
         let (pkt, total, off, body_payload, complete, freed) = {
             let Some(t) = c.transfers.get_mut(&pull.rid) else {
                 c.ui_event("unknown_transfer", C2S_RESOURCE, 0);
@@ -7573,6 +7596,10 @@ impl Server {
             t.held_file_bytes -= freed;
             t.last_packet_len = slice.len();
             let complete = t.is_complete();
+            if ui_events() {
+                eprintln!("[ui-pull] link={} group={} packet={pkt} size={} complete={complete}",
+                    link_id, t.ordinals.first().map_or(-1, |&v| i64::from(v)), slice.len());
+            }
             (pkt, total, off, slice, complete, freed)
         };
         if complete {

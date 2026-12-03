@@ -1,0 +1,15 @@
+// Stock WebView2 must execute this page and return through the game Topic path.
+/world
+	name = "Browser ready test"
+	maxx = 1
+	maxy = 1
+	maxz = 1
+
+/client/New()
+	. = ..()
+	spawn(2)
+		src << browse({"<!doctype html><script>location.href='byond://?browser_ready=1';</script>"}, "window=browserready;file=browser-ready.html")
+
+/client/Topic(href, list/href_list)
+	if(href_list["browser_ready"] == "1")
+		text2file("ready", "browser-ready.ok")

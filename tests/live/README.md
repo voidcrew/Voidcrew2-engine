@@ -52,6 +52,12 @@ BYOND pager, whose browser process runs on the user's desktop; a hidden client
 that joins it gets no working browser controls, so every HTML pane (TG's Status
 tab, chat, lobby) stays blank or on "Loading..." and no page sends a Topic.
 
+An elevated test runner delegates client startup to the standard interactive Windows
+shell. The client and its private WebView2 profile use the same hidden desktop. To
+check browser execution, serve the compiled `browser_ready/browser_ready.dme`
+fixture on loopback and run `check_browser.ps1 -Port <port> -WorldDirectory <directory containing the running DMB>`.
+A fresh marker confirms that JavaScript on the page reached the game's Topic handler.
+
 ## Several clients, browser panes and captures
 
 ```bash
