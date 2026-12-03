@@ -15,6 +15,7 @@
     var/flags_1
 /turf
     var/air
+    var/list/atmos_adjacent_turfs
     var/baseturfs
     var/initial_gas_mix
 /datum/controller
@@ -128,7 +129,7 @@ var/global/list/shaft_cells = list()
     var/list/p = palette()
     var/list/lv = levels()
     var/list/caps = RD("rd_caps")()
-    if(caps["recipe"] != 1)
+    if(caps["recipe"] != 1 || !caps["recipe_ordered_air"])
         start_error = "recipe capability"
         return
     for(var/i in 1 to 5)
@@ -159,6 +160,7 @@ var/global/list/shaft_cells = list()
         start_error = "definition handle [id]"
         return
     RD("rd_var_bind")(list(list(/turf,"smoothing_junction","tile","u8"),list(/turf,"turf_flags","tile","u32"), \
+        list(/turf,"atmos_adjacent_turfs","tile","val"), \
         list(/turf/closed/mineral,"mineralType","tile","palette8"),list(/turf/closed/mineral,"mineralAmt","tile","u8"),list(/turf/closed/mineral,"turf_type","tile","palette8")))
     var/list/grid = new/list(W*H)
     for(var/i in 1 to W*H)
@@ -193,11 +195,20 @@ var/global/list/shaft_cells = list()
                 install_areas += new /area/ridge()
             else
                 problems += "unknown area key [key]"
-    var/handle = RD("rd_level_commit_begin")(job,depth,z,2,3,install_areas,/turf/base,base_area)
+    var/handle
+    if(depth == 2)
+        handle = RD("rd_level_commit_begin")(job,depth,z,2,3,install_areas,/turf/base,base_area,list("ordinary_air"=1))
+    else
+        handle = RD("rd_level_commit_begin")(job,depth,z,2,3,install_areas,/turf/base,base_area)
     bands(handle)
     var/list/receipt = RD("rd_level_finish")(handle)
     if(receipt["tiles"] != W*H)
         problems += "commit receipt"
+    if(depth == 2)
+        var/turf/candidate = locate(4,5,z)
+        var/list/rejected = RD("rd_level_finish_air")(job,depth,z,2,3,list(candidate))
+        if(!receipt["ordinary_air"] || length(receipt["air_boundary"]) || length(rejected) != 1 || rejected[1] != candidate)
+            problems += "ordinary air publication"
     var/cell = 0
     var/mismatches = 0
     while(cell < W*H)
@@ -206,6 +217,8 @@ var/global/list/shaft_cells = list()
             return list(cell,1)
         for(var/list/row in rows)
             var/turf/T = locate(2+cell%W,3+round(cell/W),z)
+            if(depth == 2 && length(T.atmos_adjacent_turfs))
+                problems += "native horizontal edge on ordinary air level"
             if(T.type != row[1] || T.loc != install_areas[row[2]+1] || T.smoothing_junction != row[10] || T.turf_flags != row[4])
                 mismatches++
             if(istype(T,/turf/closed/mineral/mycelial/abyss/amethyst))

@@ -102,6 +102,9 @@ impl Receipt {
                 ("area_tiles", areas),
             ],
         );
+        if stats.ordinary_air {
+            cx.vm.lists().set(list.data, api::make_text(cx, "ordinary_air"), Val::num(1.));
+        }
         if let Some(ms) = convert {
             cx.vm
                 .lists()

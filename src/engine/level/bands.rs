@@ -924,7 +924,16 @@ impl Install {
     pub fn masks(&self) -> Option<&[u8]> {
         self.layout.masks.as_deref()
     }
+    /// The authored producer queues each visited turf in placement order. Its
+    /// first reciprocal insertions determine the order of future SSair work.
+    pub(crate) fn defer_horizontal_air(&mut self) {
+        self.stats.ordinary_air = true;
+        self.any_air_rows = false;
+    }
     fn missing(&mut self, r: Rect, i: usize, tiles: &TileMap, skipped: &BTreeSet<usize>) {
+        if self.stats.ordinary_air {
+            return;
+        }
         for d in [1, 3] {
             if let Some(j) = neighbour(i, d, r.w as usize, self.layout.rows.len())
                 && !skipped.contains(&j)

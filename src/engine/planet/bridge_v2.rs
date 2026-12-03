@@ -519,6 +519,7 @@ use crate::engine::tiles::{TileMap, tile_id, tile_xyz};
 struct Installed {
     rect: InstalledRect,
     births: crate::engine::level::bands::Births,
+    ordinary_air: bool,
     plane: Option<crate::engine::level::stack::Plane>,
     areas: Vec<u32>,
     lighting: Vec<u32>,
@@ -847,17 +848,20 @@ pub(crate) fn prepare_level(cx: &BridgeCx, job: JobHandle, index: usize, z: u16,
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
         let selected = out.levels.get(index).ok_or("missing planet job level")?;
         let start = std::time::Instant::now();
-        let perimeter = options.map(|opts| {
-            let details = out.recipe.as_ref().ok_or("perimeter requires a recipe job")?;
-            details.perimeter(cx, index, &selected.level.data, opts)
-        }).transpose()?;
+        let (perimeter, ordinary_air) = options.map(|opts| {
+            let details = out.recipe.as_ref().ok_or("authored commit options require a recipe job")?;
+            details.commit_options(cx, index, &selected.level.data, opts)
+        }).transpose()?.unwrap_or((None, false));
         let (data, columns) = selected.prepared.resolve(cx, &selected.level, perimeter.as_ref())?;
         let convert_ms = start.elapsed().as_secs_f64()*1000.;
         let rect = InstalledRect { z,x,y,w:data.width,h:data.height };
-        let plan = Install::begin(
+        let mut plan = Install::begin(
             cx.vm, rect, data, areas, selected.prepared.layout.clone(), columns,
             perimeter.is_some_and(|p| p.image_multiz),
         )?;
+        if ordinary_air {
+            plan.defer_horizontal_air();
+        }
         Ok((rect,plan,convert_ms))
     })?
 }
@@ -867,6 +871,7 @@ pub(crate) fn publish_level(cx: &BridgeCx, job: JobHandle, index: usize, rect: I
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
         let selected = &out.levels[index];
         selected.installed.replace(Some(Installed {
+            ordinary_air: plan.stats.ordinary_air,
             rect,births,plane:plan.plane,areas:plan.areas,lighting:plan.stats.lighting,cursor:Cell::new(0),
         }));
         selected.publish_eager(plan.stats.eager);

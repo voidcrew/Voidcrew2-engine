@@ -250,7 +250,7 @@ pub(crate) fn finish_air(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let guard = level.installed.borrow();
         let c = guard.as_ref().ok_or("level has not been committed")?;
         let tiles = vm.world.tiles.as_deref().ok_or("air requires tiles")?;
-        if origin != (c.rect.z, c.rect.x, c.rect.y) {
+        if c.ordinary_air || origin != (c.rect.z, c.rect.x, c.rect.y) {
             return Ok(BridgeOut::Value(api::make_list(cx, &inputs)));
         }
         let Some(plane) = c.plane.filter(|p| Some(*p) == Plane::read(vm, c.rect.z)) else {

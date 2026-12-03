@@ -12,15 +12,26 @@ pub(crate) struct Perimeter<'a> {
 }
 
 impl Details {
-    pub(crate) fn perimeter(
+    pub(crate) fn commit_options(
         &self,
         cx: &BridgeCx,
         depth: usize,
         data: &LevelData,
         options: Val,
-    ) -> Result<Perimeter<'_>, String> {
-        let [ring, classes, multiz] =
-            planet::record(cx, options, ["ring", "classes", "image_multiz"])?;
+    ) -> Result<(Option<Perimeter<'_>>, bool), String> {
+        let (_, mut fields) = planet::record_with_options(
+            cx, options, [], &["ring", "classes", "image_multiz", "ordinary_air"],
+        )?;
+        let air_option = fields.remove("ordinary_air");
+        let ordinary_air = air_option
+            .map(|v| planet::uint(v, "ordinary_air", 0, 1))
+            .transpose()?.unwrap_or(0) != 0;
+        if fields.is_empty() && air_option.is_some() {
+            return Ok((None, ordinary_air));
+        }
+        let ring = fields.remove("ring").ok_or("missing perimeter ring")?;
+        let classes = fields.remove("classes").ok_or("missing perimeter classes")?;
+        let multiz = fields.remove("image_multiz").ok_or("missing image_multiz")?;
         let mut exterior = BTreeMap::new();
         for (key, value) in api::assoc_items(cx, classes)? {
             let id = planet::class(cx, key, 10, "perimeter turf")?;
@@ -44,12 +55,12 @@ impl Details {
                 Ok(Some(id))
             })
             .collect::<Result<_, _>>()?;
-        Ok(Perimeter {
+        Ok((Some(Perimeter {
             interior: &self.definition.levels[depth].classes,
             exterior,
             ring,
             image_multiz: planet::uint(multiz, "image_multiz", 0, 1)? != 0,
-        })
+        }), ordinary_air))
     }
 }
 
