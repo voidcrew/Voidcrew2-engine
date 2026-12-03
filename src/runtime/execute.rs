@@ -456,7 +456,9 @@ impl<'a> Vm<'a> {
         let trace = trace_path.map(|path| crate::profiler::trace_start(
             path, resumed, self.world.time.get(), self.capture_src(f, None),
         ));
-        let started = self.debug.profile.then(std::time::Instant::now);
+        let dm = &self.world.dm_profile;
+        let generation = dm.running.get().then(|| dm.generation.get());
+        let started = (self.debug.profile || generation.is_some()).then(std::time::Instant::now);
         if started.is_some() {
             PROF_CHILD_TIME.with(|s| s.borrow_mut().push(0.0));
         }
@@ -497,25 +499,30 @@ impl<'a> Vm<'a> {
                             }
                             child
                         });
-                        PROC_PROFILE.with(|profile| {
-                            let mut profile = profile.borrow_mut();
-                            let entry = profile.entry(profile_proc).or_insert((0, 0.0));
-                            entry.0 += 1;
-                            entry.1 += us;
-                        });
-                        PROC_SELF.with(|profile| {
-                            let mut profile = profile.borrow_mut();
-                            let entry = profile.entry(profile_proc).or_insert((0, 0.0));
-                            entry.0 += 1;
-                            entry.1 += (us - child_us).max(0.0);
-                        });
-                        if profile_root {
-                            ROOT_PROFILE.with(|profile| {
+                        if let Some(generation) = generation {
+                            dm.record(generation, profile_proc, resumed, us, child_us);
+                        }
+                        if self.debug.profile {
+                            PROC_PROFILE.with(|profile| {
                                 let mut profile = profile.borrow_mut();
                                 let entry = profile.entry(profile_proc).or_insert((0, 0.0));
                                 entry.0 += 1;
                                 entry.1 += us;
                             });
+                            PROC_SELF.with(|profile| {
+                                let mut profile = profile.borrow_mut();
+                                let entry = profile.entry(profile_proc).or_insert((0, 0.0));
+                                entry.0 += 1;
+                                entry.1 += (us - child_us).max(0.0);
+                            });
+                            if profile_root {
+                                ROOT_PROFILE.with(|profile| {
+                                    let mut profile = profile.borrow_mut();
+                                    let entry = profile.entry(profile_proc).or_insert((0, 0.0));
+                                    entry.0 += 1;
+                                    entry.1 += us;
+                                });
+                            }
                         }
                     }
                     if capture {
@@ -2031,7 +2038,7 @@ impl<'a> Vm<'a> {
                         } else if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
                             out = v?;
                             f.flag = false;
-                        } else if let Some(result) = self.world_builtin(name, f.src, f) {
+                        } else if let Some(result) = self.world_builtin(name, f.src, &argv, f) {
                             out = result?;
                             if self.exec.suspended.get() {
                                 self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);

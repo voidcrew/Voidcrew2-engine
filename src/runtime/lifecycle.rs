@@ -179,11 +179,12 @@ impl Vm<'_> {
 
     /// The built-in `/world` procs reached through `..()` or a call with no
     /// DM override, where rustyond implements them.
-    pub(crate) fn world_builtin(&self, name: &str, src: Val, f: &Frame) -> Option<Result<Val, String>> {
+    pub(crate) fn world_builtin(&self, name: &str, src: Val, args: &[Val], f: &Frame) -> Option<Result<Val, String>> {
         if src != WORLD {
             return None;
         }
         match name {
+            "Profile" => Some(Ok(self.world_profile(f, args))),
             // Default action: shut the world down.
             "Del" => {
                 self.request_shutdown();

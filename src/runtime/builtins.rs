@@ -1091,12 +1091,6 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        // `Profile()` drives the built-in profiler. Profiling is not required to
-        // run a world, and returning null is the documented "no data yet"
-        // answer, so a command that only starts or clears profiling is exact.
-        if cname == "Profile" {
-            return Some(Ok(Val::null()));
-        }
         // `/client` membership query. BYOND returns the days of membership left,
         // or 0 for a non-member. A guest server has no hub identity, so every
         // client is a non-member: 0 is the exact answer, not a stub.

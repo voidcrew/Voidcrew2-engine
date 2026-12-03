@@ -4166,6 +4166,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
     }
     let world_epoch = next_filter_epoch();
     let mut world = WorldState {
+        dm_profile: Default::default(),
         objects: Default::default(),
         dmlists: Default::default(),
         assoc: Default::default(),
@@ -4753,6 +4754,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                         sync_client_views(&vm, &mut server, &wire_resources);
                         let map_time = map_started.elapsed() + publish_outbound(&mut server, &vm, true);
                         map_busy += map_time;
+                        vm.world.dm_profile.record_sendmaps(map_time);
                         flush_verb_updates(&mut server, &vm);
                         // TG assigns world.name during MC initialization, well
                         // after the boot snapshot above. DD broadcasts 0x72 on

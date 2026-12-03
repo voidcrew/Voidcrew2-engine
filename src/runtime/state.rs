@@ -147,6 +147,7 @@ pub(crate) fn timer_backlogged(now: Instant, due: Instant) -> bool {
 }
 
 pub(crate) struct WorldState {
+    pub(crate) dm_profile: super::world_profile::WorldProfile,
     pub(crate) contents: PhaseCell<ContentsIndex>,
     pub(crate) globals: PhaseCell<Vec<Val>>,
     pub(crate) global_vars: GlobalVars,
@@ -3250,6 +3251,7 @@ pub(super) mod multi_vm_tests {
 
             let epoch = next_filter_epoch();
             let world = WorldOwner::new(WorldState {
+                dm_profile: Default::default(),
                 objects: Default::default(),
                 dmlists: Default::default(),
                 assoc: Default::default(),

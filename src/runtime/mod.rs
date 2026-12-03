@@ -54,6 +54,7 @@ mod task_queue;
 pub(crate) mod ticker;
 mod vis;
 mod walk;
+mod world_profile;
 
 pub(crate) use task_queue::TaskQueue;
 pub(crate) use state::*;
