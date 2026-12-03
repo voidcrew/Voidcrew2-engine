@@ -1989,6 +1989,7 @@ fn build_server_config(
     let dmb_path = std::path::Path::new(path);
     let mut config = net::server::ServerConfig::default();
     config.listen = addr;
+    config.require_hub_cert = args.iter().any(|arg| arg == "--require-hub-cert");
     if let Some(v) = option_value(args, "--version").and_then(parse_u32_arg) {
         config.version = v;
     }

@@ -159,6 +159,8 @@ struct LoginCredential {
     /// The credential's guest check word equals `CRC("Guest" + hex)`. DD
     /// refuses a guest key record without it (`0x0000` reason 6).
     guest_check: bool,
+    /// Recognized guest record with a distinct mode byte before its tail.
+    guest_record: bool,
     /// Account name decoded from a mode-0 member record. This is the key DD
     /// uses before hub certification; it is not authenticated.
     account_key: Option<String>,
@@ -196,7 +198,7 @@ fn tfm_decode(data: &mut [u8], key: &[u8]) {
 /// Decode the account name from a mode-0 login record without hub help. The
 /// clock-skew words are deliberately not enforced: they belong to DD's hub
 /// challenge path, and a display-only key must survive an offline server.
-fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
+fn decode_login_name(record: &[u8], domain_key: &[u8]) -> Option<String> {
     let mut plain = record.to_vec();
     tfm_decode(&mut plain, LOGIN_TFM_KEY);
     tfm_decode(&mut plain, domain_key);
@@ -223,11 +225,6 @@ fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
     let raw = std::str::from_utf8(&name[..end]).ok()?;
     // DD splits at `|` (the gender suffix) before storing ClientLink.key.
     let key = raw.split('|').next().unwrap_or("");
-    // A guest record also decrypts to a name; DD replaces it with
-    // `Guest-<computer id>`, which the caller already derives from the tail.
-    if key.eq_ignore_ascii_case("Guest") {
-        return None;
-    }
     if key.is_empty() || key.len() >= 0x1f
         || key.bytes().any(|b| matches!(b, b'<' | b'>' | b'"' | b'\\' | 0xff))
         || !key.bytes().any(|b| b.is_ascii_alphanumeric())
@@ -270,16 +267,16 @@ fn parse_login(body: &[u8], domain_key: &[u8]) -> LoginCredential {
         .is_some_and(|word| word == res_id(format!("Guest{hex}").as_bytes()));
     // Mode 0 carries a BYOND account record; 0xff is a Steam/guest record and
     // has no account name to display.
-    let account_key = match body.get(cursor) {
-        Some(0) if tail_len <= len => {
-            let record_end = len - tail_len;
-            (cursor + 1 <= record_end)
-                .then(|| decode_account_key(&body[cursor + 1..record_end], domain_key))
-                .flatten()
-        }
-        _ => None,
+    let record = len.checked_sub(tail_len).and_then(|end| body.get(cursor..end));
+    let (guest_record, account_key) = match record.and_then(|r| r.split_first()) {
+        Some((0xff, _)) => (true, None),
+        Some((0, data)) => match decode_login_name(data, domain_key) {
+            Some(name) if name.eq_ignore_ascii_case("Guest") => (true, None),
+            name => (false, name),
+        },
+        _ => (false, None),
     };
-    LoginCredential { topic, computer_id, guest_check, account_key }
+    LoginCredential { topic, computer_id, guest_check, guest_record, account_key }
 }
 
 #[derive(Clone, Debug)]
@@ -407,6 +404,8 @@ pub struct ClientLogin {
 #[derive(Clone)]
 pub struct ServerConfig {
     pub listen: SocketAddr,
+    /// Hold member identities outside the VM until a trusted verdict exists.
+    pub require_hub_cert: bool,
     /// Server protocol major version reported in the handshake reply.
     pub version: u32,
     /// FormatFlags word in the 0x003b config frame.
@@ -437,6 +436,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: "127.0.0.1:4000".parse().unwrap(),
+            require_hub_cert: false,
             version: 516,
             world_flags: 0x2100,
             skin: String::new(),
@@ -462,6 +462,10 @@ impl Default for ServerConfig {
 enum Phase {
     Handshake,
     AwaitingLogin,
+    /// No VM login or world traffic while the member lacks a verdict.
+    AwaitingCertificate { deadline: Instant },
+    /// The guest check passed. The existing VM ban gate still owns admission.
+    AwaitingAdmission,
     Active,
 }
 
@@ -490,6 +494,7 @@ impl std::ops::DerefMut for Client {
 }
 
 struct MapLink {
+    require_hub_cert: bool,
     capture: Option<capture::Capture>,
     plan: Option<MapPlan>,
     conn_id: u64,
@@ -678,6 +683,7 @@ impl Client {
 impl MapLink {
     fn new(addr: SocketAddr, conn_id: u64) -> Self {
         Self {
+            require_hub_cert: false,
             capture: None,
             plan: None,
             conn_id,
@@ -771,6 +777,11 @@ impl MapLink {
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
     /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
+        if matches!(self.phase, Phase::AwaitingCertificate { .. } | Phase::AwaitingAdmission)
+            && !matches!(typ, S2C_QUIT | lifecycle::S2C_HOST_TEXT | S2C_CONNECTION_TEST)
+        {
+            return;
+        }
         if self.plan.is_some() {
             let body = plain.to_vec();
             return self.publish(move |link| link.send(typ, &body));
@@ -778,7 +789,7 @@ impl MapLink {
         let Some(key) = self.key else { return };
         let body = encrypt_body(plain, key);
         if let Some(frame) = encode_frame(typ, &body) {
-            if wire_log_enabled() {
+            if wire_log_enabled() && !self.require_hub_cert {
                 eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
             }
             if !self.skin_sent && skin_dependent(typ) {
@@ -1450,7 +1461,7 @@ impl MapLink {
 
     fn send_raw_frame(&mut self, typ: u16, encrypted_body: Vec<u8>) {
         if let Some(frame) = encode_frame(typ, &encrypted_body) {
-            if wire_log_enabled() {
+            if wire_log_enabled() && !self.require_hub_cert {
                 eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
             }
             self.queue_frame(&frame);
@@ -2192,7 +2203,8 @@ impl Server {
         for (i, r) in config.resources.iter().enumerate() {
             resource_ordinals.entry(r.id).or_insert(i as u32);
         }
-        let capture_dir = capture::Capture::directory()?;
+        // Replay captures include the session key. Keep strict sessions out of them.
+        let capture_dir = if config.require_hub_cert { None } else { capture::Capture::directory()? };
         let capture_serial = capture_dir.is_some() && std::env::var_os("RUSTYOND_MAP_CAPTURE_SERIAL").is_some();
         Ok(Self {
             resource_ordinals,
@@ -2504,6 +2516,7 @@ impl Server {
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
             return false;
         };
+        if client.require_hub_cert && client.phase != Phase::Active { return false }
         client.vm_client = Some(object);
         true
     }
@@ -4552,6 +4565,7 @@ impl Server {
                     let conn_id = self.next_conn_id;
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
                     let mut c = Client::new(s, addr, conn_id);
+                    c.require_hub_cert = self.config.require_hub_cert;
                     if let Some(dir) = &self.capture_dir { c.capture = Some(capture::Capture::open(dir,conn_id)?); }
                     eprintln!("[net] connect {} id={conn_id}", c.addr);
                     self.clients.push(c);
@@ -4581,7 +4595,7 @@ impl Server {
                     }
                     Ok(n) => {
                         client.last_input_at = Instant::now();
-                        if wire_log_enabled() {
+                        if wire_log_enabled() && !client.require_hub_cert {
                             eprintln!("[net] <- {} {}", client.addr, hex_dump(&buf[..n]));
                         }
                         client.reader.feed(&buf[..n]);
@@ -4721,6 +4735,16 @@ impl Server {
             eprintln!("[net] disconnect {} ({:?})", c.addr, c.connected.elapsed());
         }
 
+        if self.config.require_hub_cert {
+            let expired: Vec<_> = self.clients.iter().filter_map(|c| match c.phase {
+                Phase::AwaitingCertificate { deadline } if now >= deadline => Some(c.conn_id),
+                _ => None,
+            }).collect();
+            for conn in expired {
+                self.refuse_certification(conn, QuitReason::CertificateFailed);
+            }
+        }
+
         if !self.pending_latency.is_empty() {
             for (_, entries) in self.pending_latency.drain() {
                 for (received, kind, trace) in entries {
@@ -4775,8 +4799,19 @@ impl Server {
             if typ != C2S_LOGIN {
                 return Err(format!("expected 0x1a login, got 0x{typ:04x}"));
             }
-            self.on_login(idx, &plain);
-            return Ok(());
+            return self.on_login(idx, &plain);
+        }
+        if matches!(self.clients[idx].phase, Phase::AwaitingCertificate { .. }) {
+            if typ == C2S_CERT_ANSWER {
+                eprintln!("[net] certificate answer: {} application bytes; verifier unavailable", plain.len());
+            }
+            return Err(self.clients[idx].send_quit(QuitReason::CertificateFailed, 0));
+        }
+        if self.clients[idx].phase == Phase::AwaitingAdmission {
+            return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
+        }
+        if self.config.require_hub_cert && typ == C2S_CERT_ANSWER {
+            return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
         }
 
         self.on_command(idx, typ, &plain)
@@ -4805,14 +4840,15 @@ impl Server {
         if hs.field2 >= 0x205 {
             return Err(self.clients[idx].send_quit(QuitReason::VersionTooNew, hs.field2));
         }
-        let base = session_key(&hs);
         let seq = if seq != 0 { seq } else { hs.first_seq().max(1) };
         self.establish_key(idx, &hs, seq);
-        let key = self.clients[idx].key.unwrap();
-        self.clients[idx].log(format!(
-            "handshake proto={} build={} seq={} base={:08x} key={:08x}",
-            hs.proto, hs.build(), seq, base, key
-        ));
+        let c = &self.clients[idx];
+        if c.require_hub_cert {
+            c.log(format!("handshake proto={} build={}", hs.proto, hs.build()));
+        } else {
+            c.log(format!("handshake proto={} build={} seq={} base={:08x} key={:08x}",
+                hs.proto, hs.build(), seq, session_key(&hs), c.key.unwrap()));
+        }
         Ok(())
     }
 
@@ -4839,11 +4875,34 @@ impl Server {
         c.phase = Phase::AwaitingLogin;
     }
 
-    fn on_login(&mut self, idx: usize, body: &[u8]) {
+    fn on_login(&mut self, idx: usize, body: &[u8]) -> Result<(), String> {
         let login = parse_login(body, &self.config.login_domain_key);
+        if self.config.require_hub_cert {
+            if login.account_key.is_some() {
+                let c = &mut self.clients[idx];
+                c.phase = Phase::AwaitingCertificate { deadline: Instant::now() + Duration::from_secs(5) };
+                // No hub verifier is available. Keep even loopback member claims
+                // out of the login queue and out of duplicate resolution.
+                self.lifecycle.held.insert(c.conn_id);
+                return Ok(());
+            }
+            if !login.guest_record || !login.guest_check {
+                return Err(self.clients[idx].send_quit(QuitReason::BadKey, 0));
+            }
+            let ckey = crate::runtime::ckey(&format!("Guest-{}", login.computer_id));
+            if self.clients.iter().any(|other| matches!(other.phase, Phase::Active | Phase::AwaitingAdmission)
+                && crate::runtime::ckey(&other.display_key) == ckey)
+            {
+                return Err(self.clients[idx].send_quit(QuitReason::DuplicateKey, 0));
+            }
+        }
         {
             let c = &mut self.clients[idx];
-            c.phase = Phase::Active;
+            c.phase = if self.config.require_hub_cert && self.lifecycle.gate {
+                Phase::AwaitingAdmission
+            } else {
+                Phase::Active
+            };
             c.computer_id = login.computer_id.to_string();
             // A mode-0 record gives us DD's locally decoded key. It is shown
             // as-is but never certified by the hub, so it is display-only.
@@ -4874,6 +4933,7 @@ impl Server {
         if !self.hold_login(idx) {
             self.send_init_burst(idx);
         }
+        Ok(())
     }
 
     /// First half of the stock login sequence: config, skin-by-resource,
@@ -6143,7 +6203,7 @@ mod tests {
         body[41] = 0x1a;
         let login = parse_login(&body, &[]);
         assert_eq!(login, LoginCredential {
-            topic: String::new(), computer_id: cid, guest_check: true, account_key: None,
+            topic: String::new(), computer_id: cid, guest_check: true, guest_record: false, account_key: None,
         });
 
         // The leading cstring is TopicData with one `?`/`#` dropped, never a key.
@@ -6168,6 +6228,57 @@ mod tests {
     }
 
     #[test]
+    fn strict_guests_need_a_valid_record_and_cannot_evict_an_incumbent() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), require_hub_cert: true,
+            ..ServerConfig::default()
+        }).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+        let mut guest = vec![0u8; 34];
+        guest[1] = 0xff;
+        guest[24..28].copy_from_slice(&super::super::resource::res_id(b"Guest").to_le_bytes());
+        guest[28] = 26;
+
+        for invalid in [0x21, 0] {
+            // Neither an unknown mode nor a malformed member is a guest,
+            // even with the correct guest check word.
+            let mut bad_mode = guest.clone();
+            bad_mode[1] = invalid;
+            let mut peer = MockClient::handshake(&mut server, addr);
+            peer.send(&mut server, C2S_LOGIN, &bad_mode);
+            assert_eq!(peer.read_until(S2C_QUIT), vec![(S2C_QUIT, vec![6, 0])]);
+        }
+        let mut bad_check = guest.clone();
+        bad_check[24] ^= 1;
+        let mut peer = MockClient::handshake(&mut server, addr);
+        peer.send(&mut server, C2S_LOGIN, &bad_check);
+        assert_eq!(peer.read_until(S2C_QUIT), vec![(S2C_QUIT, vec![6, 0])]);
+        assert!(server.take_logins().is_empty());
+
+        let mut incumbent = MockClient::handshake(&mut server, addr);
+        incumbent.send(&mut server, C2S_LOGIN, &guest);
+        let conn = server.take_logins().pop().unwrap().connection;
+        assert!(server.login_ready_for_vm(conn));
+        assert!(incumbent.nothing_pending());
+        for admitted in [false, true] {
+            if admitted {
+                assert!(server.resolve_duplicate_key(conn).keep_new);
+                assert!(server.admit_login(conn));
+                assert!(server.bind_vm_client(conn, 77));
+            }
+            server.set_tick(100);
+            let mut newer = MockClient::handshake(&mut server, addr);
+            newer.send(&mut server, C2S_LOGIN, &guest);
+            assert_eq!(newer.read_until(S2C_QUIT), vec![(S2C_QUIT, vec![3, 0])]);
+            assert_eq!(server.clients.len(), 1);
+            assert_eq!(server.clients[0].conn_id, conn);
+            assert!(server.take_closed_clients().is_empty());
+            assert!(server.take_logins().is_empty());
+        }
+    }
+
+    #[test]
     fn member_credential_decodes_the_account_key() {
         // Decrypted 0x001a body from the recorded signed-in client login
         // (logs/tg-movement.cap.txt, decrypted under K_login 0x1A7318CD).
@@ -6182,8 +6293,7 @@ mod tests {
         assert_eq!(parse_login(&broken, &[]).account_key, None);
     }
 
-    #[test]
-    fn member_credential_uses_the_world_domain_cipher() {
+    fn example_member_record() -> Vec<u8> {
         // Inverse of tfm_decode, for building a client-side record in the test.
         fn tfm_encode(data: &mut [u8], key: &[u8]) {
             if key.is_empty() {
@@ -6199,8 +6309,6 @@ mod tests {
                 key_idx = if key_idx + 1 < key.len() { key_idx + 1 } else { 0 };
             }
         }
-        assert_eq!(login_domain_key(b"abc"), b"ace");
-
         let name = b"Bob";
         let mut record = vec![0u8; name.len() + 1 + 7];
         record[0] = (name.len() + 1) as u8;
@@ -6214,10 +6322,57 @@ mod tests {
         body.extend_from_slice(&record);
         body.extend_from_slice(&[0; 6]); // six-byte tail with discriminator 0
 
+        body
+    }
+
+    #[test]
+    fn member_credential_uses_the_world_domain_cipher() {
+        assert_eq!(login_domain_key(b"abc"), b"ace");
+        let body = example_member_record();
         let key = login_domain_key(b"tg.example");
         assert_eq!(parse_login(&body, &key).account_key.as_deref(), Some("Bob"));
         assert_eq!(parse_login(&body, b"wrong").account_key, None);
         assert_eq!(parse_login(&body, &[]).account_key, None);
+    }
+
+    #[test]
+    fn strict_member_requires_a_trusted_verdict() {
+        let body = example_member_record();
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), require_hub_cert: true,
+            login_domain_key: login_domain_key(b"tg.example"), ..ServerConfig::default()
+        }).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+        let mut peer = MockClient::handshake(&mut server, addr);
+        peer.send(&mut server, C2S_LOGIN, &body);
+        let conn = server.clients[0].conn_id;
+        assert!(!server.login_ready_for_vm(conn));
+        assert!(server.take_logins().is_empty());
+        assert!(server.lifecycle.held.contains(&conn));
+        assert!(!server.resolve_duplicate_key(conn).keep_new);
+        assert!(!server.admit_login(conn));
+        assert!(!server.bind_vm_client(conn, 77));
+        assert!(peer.nothing_pending());
+        peer.send(&mut server, C2S_CERT_ANSWER, &[0; 5]);
+        assert_eq!(peer.read_until(S2C_QUIT), vec![(S2C_QUIT, vec![9, 0])]);
+        assert!(!server.refuse_certification(conn, QuitReason::ClockSkew));
+        assert!(server.lifecycle.held.is_empty());
+        assert!(server.take_logins().is_empty());
+
+        let mut clock_peer = MockClient::handshake(&mut server, addr);
+        clock_peer.send(&mut server, C2S_LOGIN, &body);
+        let conn = server.clients[0].conn_id;
+        assert!(server.refuse_certification(conn, QuitReason::ClockSkew));
+        assert_eq!(clock_peer.read_until(S2C_QUIT), vec![(S2C_QUIT, vec![7, 0])]);
+
+        let mut idle = MockClient::handshake(&mut server, addr);
+        idle.send(&mut server, C2S_LOGIN, &body);
+        server.clients[0].phase = Phase::AwaitingCertificate { deadline: Instant::now() };
+        server.poll(Duration::ZERO).unwrap();
+        assert_eq!(idle.read_until(S2C_QUIT), vec![(S2C_QUIT, vec![9, 0])]);
+        assert!(server.clients.is_empty());
+        assert!(server.lifecycle.held.is_empty());
     }
 
     #[test]
@@ -6713,6 +6868,12 @@ mod tests {
 
     impl MockClient {
         pub(super) fn login(server: &mut Server, addr: SocketAddr) -> Self {
+            let mut client = Self::handshake(server, addr);
+            client.send(server, C2S_LOGIN, b"guest");
+            client
+        }
+
+        fn handshake(server: &mut Server, addr: SocketAddr) -> Self {
             let mut stream = TcpStream::connect(addr).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let hs = Handshake {
@@ -6728,9 +6889,7 @@ mod tests {
             let reply = recv_handshake(server, &mut stream, &mut reader);
             let plain = decrypt_body(&reply.payload, base).unwrap();
             let key = login_key(base, &plain[11..]);
-            let mut client = Self { stream, reader, key, seq: 7 };
-            client.send(server, C2S_LOGIN, b"guest");
-            client
+            Self { stream, reader, key, seq: 7 }
         }
 
         fn send(&mut self, server: &mut Server, typ: u16, body: &[u8]) {
