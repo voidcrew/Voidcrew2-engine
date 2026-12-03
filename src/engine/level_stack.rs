@@ -143,9 +143,16 @@ pub(super) fn resolve_rows(
                     .field_by_name(area, "lighting_effects")
                     .filter(|v| v.tag == 0x28);
                 if let Some(effects) = effects {
-                    let effect = vm
-                        .lists()
-                        .index_get(effects.data, Val::num(f32::from(plane.offset) + 1.));
+                    // A single-depth area's wash is carried by the area at its
+                    // own plane. DM sets its turfs' luminosity but adds no turf
+                    // overlay for that one-element lighting_effects list.
+                    let area_owned = vm.lists().len(effects.data) == 1
+                        && vm.field_by_name(area, "base_lighting_plane_offset")
+                            == Some(Val::num(f32::from(plane.offset)))
+                        && vm.field_by_name(area, "area_has_base_lighting")
+                            .is_some_and(|v| v.truthy());
+                    let index = if area_owned { 1. } else { f32::from(plane.offset) + 1. };
+                    let effect = vm.lists().index_get(effects.data, Val::num(index));
                     let app = match effect.tag {
                         crate::runtime::APPEARANCE => effect,
                         0x29 => vm.read_appearance(&frame, effect),
@@ -154,7 +161,9 @@ pub(super) fn resolve_rows(
                     if vm.appearance_field(app, plane_field) != plane.shifted(vm, Val::num(10.))? {
                         return None;
                     }
-                    apps.push(app);
+                    if !area_owned {
+                        apps.push(app);
+                    }
                     fields.push((luminosity, Val::num(1.)));
                 } else if vm
                     .field_by_name(area, "area_has_base_lighting")

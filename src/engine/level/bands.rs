@@ -714,7 +714,7 @@ impl Operation {
                 }
                 let sub = self.span(i, end);
                 self.previous.extend(sub.previous_areas(tiles));
-                sub.scrub(vm, tiles);
+                sub.scrub(vm, tiles, self.install.is_none());
                 if let Some(install) = &mut self.install {
                     install.apply(
                         vm,
@@ -761,9 +761,9 @@ impl Operation {
             if let Some(p) = &mut self.install {
                 p.stats.previous_areas = self.previous.iter().copied().collect();
             }
-            if self.skipped.is_empty() && self.modified.is_empty() {
+            if self.install.is_none() && self.skipped.is_empty() && self.modified.is_empty() {
                 vm.world.light_release_plane(self.rect);
-                if self.install.is_none() && self.births.0.len() > 1 {
+                if self.births.0.len() > 1 {
                     tiles.compact_released_plane(
                         self.rect,
                         self.proto,
@@ -865,7 +865,7 @@ impl Operation {
             let _mute = Mute::new(&tiles.band_watch, self.watched);
             count = 0;
             for sub in surviving {
-                sub.scrub(vm, tiles);
+                sub.scrub(vm, tiles, true);
                 tiles.replace_band(sub, self.proto, None);
                 if vm.heap().tagged_class(self.proto.class) {
                     for id in sub.ids() {
