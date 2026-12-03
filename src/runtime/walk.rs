@@ -87,7 +87,7 @@ impl<'a> Vm<'a> {
             proc_index: usize::MAX,
             proc_ref: std::cell::RefCell::new(None),
             world: self.world.clone(),
-            args: Vec::new(),
+            args: frame_args(Vec::new()),
             args_list: std::cell::Cell::new(None),
             locals: Vec::new(),
             src,

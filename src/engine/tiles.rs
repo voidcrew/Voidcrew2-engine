@@ -635,8 +635,24 @@ impl TileMap {
         let levels = self.levels.borrow();
         let level = levels.get(self.level(id)?)?;
         let cell = level.cell(id);
+        self.own_in_cell(level, id, cell, level.classes.decode(id, cell.class), field)
+    }
+
+    /// Keep the class and cell from the eligibility check for the storage lookup.
+    pub(crate) fn field_if(&self, id: u32, field: u32, accept: impl FnOnce(u32) -> bool)
+        -> Option<(u32, Option<Val>)>
+    {
+        let levels = self.levels.borrow();
+        let level = levels.get(self.level(id)?)?;
+        let cell = level.cell(id);
+        let class = level.classes.decode(id, cell.class);
+        if class == DELETED_CLASS || !accept(class) { return None; }
+        Some((class, self.own_in_cell(level, id, cell, class, field)))
+    }
+
+    fn own_in_cell(&self, level: &Level, id: u32, cell: Cell, class: u32, field: u32) -> Option<Val> {
         let field = self.image_field(cell.image, field);
-        let member = self.bindings.member(level.classes.decode(id, cell.class), field);
+        let member = self.bindings.member(class, field);
         let stored_field = member.map_or(field, |m| m.field);
         member.and_then(|m| self.bindings.own(id, m))
             .or_else(|| level.fields.get(&id)?.get(&stored_field).copied())

@@ -283,7 +283,7 @@ pub(crate) struct Lists<'a> {
     /// `locate()` no longer finds it. A bitset keeps the read-time test to a bit.
     pub(crate) dead: &'a PhaseCell<Vec<u64>>,
     /// Lists whose vector is exactly their assoc keys (see `WorldState::assoc_only`).
-    pub(crate) assoc_only: &'a PhaseCell<HashSet<u32>>,
+    pub(crate) assoc_only: &'a PhaseCell<Vec<u64>>,
     pub(crate) filters: &'a super::filters::FilterState,
     pub(crate) objects: &'a PhaseCell<Vec<ObjSlot>>,
     pub(crate) class_tags: &'a [u8],
@@ -540,7 +540,7 @@ impl Lists<'_> {
         probe::list(id);
         RefCounts::guard_dirty(self.counts, false, id);
         self.filters.forget_list(id);
-        self.assoc_only.borrow_mut().remove(&id);
+        self.clear_assoc_only(id);
         let items = self.items.borrow_mut().take(id as usize);
         let assoc = self.assoc.borrow_mut().take(id as usize);
         let mut table = self.counts.borrow_mut();
@@ -570,6 +570,12 @@ impl Lists<'_> {
         dead[word] |= 1 << (id % 64);
     }
 
+    fn clear_assoc_only(&self, id: u32) {
+        if let Some(word) = self.assoc_only.borrow_mut().get_mut(id as usize / 64) {
+            *word &= !(1 << (id % 64));
+        }
+    }
+
     fn ensure(&self, id: u32) {
         self.assoc.borrow_mut().grow_empty(id as usize + 1);
     }
@@ -581,7 +587,7 @@ impl Lists<'_> {
         probe::list(id);
         RefCounts::guard_dirty(self.counts, false, id);
         if let Some(p) = self.region_profile { p.list(id, true, "list.dirty"); }
-        self.assoc_only.borrow_mut().remove(&id);
+        self.clear_assoc_only(id);
     }
 
     /// A new, empty `/list` (or `/alist`) with these items.
@@ -603,7 +609,10 @@ impl Lists<'_> {
         } else if assoc_only {
             // Empty, and every later join is either an assoc key or marks this
             // list dirty, so the insert path can skip the membership scan.
-            self.assoc_only.borrow_mut().insert(id);
+            let mut flags = self.assoc_only.borrow_mut();
+            let word = id as usize / 64;
+            if word >= flags.len() { flags.resize(word + 1, 0); }
+            flags[word] |= 1 << (id % 64);
         }
         // A freshly created list has zero references until a slot stores it.
         // Queue it so an unreferenced temporary is reclaimed at the next safe
@@ -644,8 +653,10 @@ impl Lists<'_> {
     pub(crate) fn get(&self, id: u32, key: Val) -> Option<Val> {
         vm_count!(list_assoc_get);
         if let Some(p) = self.region_profile { p.list(id, false, "list.get"); }
-        let akey = self.key(key);
-        self.assoc.borrow().get(id as usize)?.get(akey)
+        let rows = self.assoc.borrow();
+        let row = rows.get(id as usize)?;
+        if row.is_empty() { return None; }
+        row.get(self.key(key))
     }
 
     /// `L[key] = value` for a non-positional key. On a `/list` the key joins the vector
@@ -655,22 +666,19 @@ impl Lists<'_> {
         probe::list(id);
         RefCounts::guard_dirty(self.counts, false, id);
         if let Some(p) = self.region_profile { p.list(id, true, "list.set"); }
-        self.ensure(id);
         let akey = self.key(key);
         let (old_value, assoc_len) = {
             let mut rows = self.assoc.borrow_mut();
+            rows.grow_empty(id as usize + 1);
             let row = &mut rows[id as usize];
             let len = row.len();
             (row.set(akey, key, value), len)
         };
-        if !self.is_alist(id) && old_value.is_none() {
-            let pure = self.assoc_only.borrow().contains(&id);
+        if old_value.is_none() && !self.is_alist(id) {
+            let pure = self.assoc_only.borrow().get(id as usize / 64).is_some_and(|word| word & (1 << (id % 64)) != 0);
             let mut lists = self.items.borrow_mut();
             if let Some(items) = lists.get_mut(id as usize) {
-                if pure && items.len() == assoc_len {
-                    items.push(key);
-                    counted::track_add(self.counts, key);
-                } else if !items.iter().any(|item| val_eq(item, &key)) {
+                if (pure && items.len() == assoc_len) || !items.iter().any(|item| val_eq(item, &key)) {
                     items.push(key);
                     counted::track_add(self.counts, key);
                 }

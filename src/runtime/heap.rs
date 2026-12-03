@@ -216,6 +216,23 @@ impl Heap<'_> {
         }
     }
 
+    /// Only for declared ordinary fields. The caller excludes native pseudo-fields.
+    pub(crate) fn plain_field_if(&self, id: u32, field: u32, accept: impl FnOnce(u32) -> bool) -> Option<Val> {
+        let value = if is_tile(id) {
+            let tiles = self.tiles?;
+            if field == self.loc || field == tiles.type_field { return None; }
+            let (class, own) = tiles.field_if(id, field, accept)?;
+            own.or_else(|| self.bindings.member(class, field).and_then(|m| m.default))
+                .or_else(|| class_default_value(self.defaults, self.tags, class, field))
+        } else {
+            let arena = self.objects.borrow();
+            let slot = arena.get(id as usize)?;
+            if slot.class_id == DELETED_CLASS || !accept(slot.class_id) { return None; }
+            self.read_slot(id, slot, field, true)
+        };
+        Some(value.unwrap_or_else(Val::null))
+    }
+
     fn tag_ids(&self) -> &[u32] {
         let Some(world) = self.world else { return &[] };
         world.tag_ids.get_or_init(|| world.strings.iter().enumerate()

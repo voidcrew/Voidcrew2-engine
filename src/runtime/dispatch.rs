@@ -601,7 +601,7 @@ impl<'a> Vm<'a> {
             proc_index: idx,
             proc_ref: std::cell::RefCell::new(None),
             world: self.world.clone(),
-            args: argv,
+            args: frame_args(argv),
             args_list: Cell::new(None),
             locals: vec![Val::null(); nlocals],
             src,

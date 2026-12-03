@@ -28,12 +28,14 @@ mod measured {
         ($($field:ident),+ $(,)?) => {
             pub(crate) struct Work {
                 pub(crate) enabled: Cell<bool>,
+                by_opcode: [Cell<u64>; 0x200],
                 $(pub(crate) $field: Cell<u64>,)+
             }
 
             thread_local! {
                 pub(crate) static WORK: Work = const { Work {
                     enabled: Cell::new(false),
+                    by_opcode: [const { Cell::new(0) }; 0x200],
                     $($field: Cell::new(0),)+
                 }};
             }
@@ -56,6 +58,18 @@ mod measured {
         string_intern_misses, gc_tick_passes, gc_settle_queries,
     );
 
+    #[inline]
+    pub(crate) fn instruction(op: u32) {
+        WORK.with(|work| {
+            if work.enabled.get() {
+                work.opcodes.set(work.opcodes.get() + 1);
+                if let Some(bin) = work.by_opcode.get(op as usize) {
+                    bin.set(bin.get() + 1);
+                }
+            }
+        });
+    }
+
     pub(crate) fn initialize() {
         let enabled = std::env::var("RUSTYOND_VM_COUNTERS").as_deref() == Ok("1");
         WORK.with(|work| work.enabled.set(enabled));
@@ -70,6 +84,7 @@ mod measured {
             let mut data = serde_json::json!({ "counts": work.counts() });
             data["counts"]["rust_allocations"] = allocations.into();
             data["counts"]["rust_reallocations"] = reallocations.into();
+            data["by_opcode"] = work.by_opcode.iter().map(Cell::get).collect::<Vec<_>>().into();
             if let Some(cpu) = process_cpu_100ns() {
                 data["process_cpu_100ns"] = cpu.into();
             }

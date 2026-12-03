@@ -843,14 +843,11 @@ fn field_ids(vm: &Vm<'_>, name: &str) -> std::rc::Rc<[u32]> {
     if let Some(ids) = vm.wire_field_ids.borrow().get(name) {
         return ids.clone();
     }
-    let mut ids: Vec<u32> = vm.strings.iter().enumerate()
-        .filter(|(_, text)| text.as_str() == name)
-        .map(|(i, _)| i as u32)
-        .collect();
     let base = vm.strings.len() as u32;
+    let mut ids = vm.string_ids(name);
+    ids.retain(|&id| id < base);
     ids.extend(vm.world.dyn_strings.borrow().iter().enumerate()
-        .filter(|(_, text)| text.as_str() == name)
-        .map(|(i, _)| base + i as u32));
+        .filter_map(|(i, text)| (text == name).then_some(base + i as u32)));
     let ids: std::rc::Rc<[u32]> = ids.into();
     vm.wire_field_ids.borrow_mut().insert(name.to_owned(), ids.clone());
     ids
@@ -904,26 +901,35 @@ fn field_any_ex<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, hon
     if let Some(value) = source.named_own(id, &ids, !honor_null_own) {
         return Some(value);
     }
-    let mut class_id = class_id;
+    cached_default(vm, class_id, &ids, honor_null_own, false)
+}
+
+fn cached_default(vm: &Vm<'_>, class: u32, ids: &[u32], keep_null: bool, compiled_only: bool) -> Option<Val> {
+    let key = (class, *ids.first()?, keep_null, compiled_only);
+    if let Some(value) = vm.wire_defaults.borrow().get(&key) { return *value; }
+    let mut class_id = class;
+    let mut result = None;
     for _ in 0..64 {
-        if let Some(defaults) = vm.world.class_defaults.get(class_id as usize) {
-            if let Some(value) = alias_default(defaults, &ids, honor_null_own) {
-                return Some(value);
-            }
+        if !compiled_only && let Some(row) = vm.world.class_defaults.get(class_id as usize)
+            && let Some(value) = alias_default(row, ids, keep_null) {
+            result = Some(value);
+            break;
         }
         // Compile-time DMB defaults are a separate map: applying them to the
         // runtime broke TG initialization, but the wire still needs values such
         // as `screen_loc` that failed to materialize on the live instance.
         if let Some(defaults) = vm.dmb_defaults.get(class_id as usize) {
-            if let Some(value) = alias_default(defaults, &ids, honor_null_own) {
-                return Some(value);
+            if let Some(value) = alias_default(defaults, ids, keep_null) {
+                result = Some(value);
+                break;
             }
         }
         let Some(parent) = vm.world.class_parents.get(class_id as usize).copied()
             .filter(|&parent| parent != 0xFFFF) else { break };
         class_id = parent;
     }
-    None
+    vm.wire_defaults.borrow_mut().insert(key, result);
+    result
 }
 
 /// Own field or inherited class default. A null own field is ignored so a
@@ -945,18 +951,7 @@ fn field_any_live<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -
 fn dmb_any(vm: &Vm<'_>, id: u32, name: &str) -> Option<Val> {
     let ids = field_ids(vm, name);
     if ids.is_empty() { return None; }
-    let mut class_id = object_class_id(vm, id)?;
-    for _ in 0..64 {
-        if let Some(defaults) = vm.dmb_defaults.get(class_id as usize) {
-            if let Some(value) = alias_default(defaults, &ids, false) {
-                return Some(value);
-            }
-        }
-        let Some(parent) = vm.world.class_parents.get(class_id as usize).copied()
-            .filter(|&parent| parent != 0xFFFF) else { break };
-        class_id = parent;
-    }
-    None
+    cached_default(vm, object_class_id(vm, id)?, &ids, false, true)
 }
 
 /// A live zero can be an unmaterialised var rather than a deliberate wire value.
@@ -4777,6 +4772,25 @@ pub(crate) fn capture_world_for_tests() -> WireWorld {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cached_wire_defaults_use_the_live_override_and_each_null_policy() {
+        crate::runtime::with_test_vm(|vm| {
+            let alpha = vm.alloc_string("alpha".into());
+            let child = vm.heap().alloc(4, &[]);
+            let sibling = vm.heap().alloc(4, &[]);
+            assert_eq!(super::field_any(vm, child, "alpha"), Some(Val::num(255.0)));
+            let count = vm.wire_defaults.borrow().len();
+            assert_eq!(super::field_any(vm, sibling, "alpha"), Some(Val::num(255.0)));
+            assert_eq!(vm.wire_defaults.borrow().len(), count);
+            vm.heap().set(child, alpha, Val::null());
+            assert_eq!(super::field_any_live(vm, child, "alpha"), Some(Val::null()));
+            assert_eq!(super::field_any(vm, child, "alpha"), Some(Val::num(255.0)));
+            vm.heap().set(child, alpha, Val::num(2.0));
+            assert_eq!(super::field_any(vm, child, "alpha"), Some(Val::num(2.0)));
+            assert_eq!(super::dmb_any(vm, child, "alpha"), None);
+        });
+    }
+
     #[test]
     fn wire_defaults_preserve_alias_order_null_policy_and_raw_tags() {
         let raw = super::Val { tag: 0x3e, data: 9 };

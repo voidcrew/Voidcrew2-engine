@@ -38,7 +38,7 @@ use std::collections::HashMap;
 pub(crate) struct TraceFrame {
     pub(crate) proc: usize,
     pub(crate) src: Val,
-    pub(crate) args: Vec<Val>,
+    pub(crate) args: std::rc::Rc<Vec<Val>>,
     pub(crate) file: u32,
     pub(crate) line: u32,
 }
@@ -53,6 +53,26 @@ impl TraceFrame {
             line: f.dbg_line,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn trace_arguments_follow_call_entry_and_resume_boundaries() {
+    crate::runtime::with_test_vm(|vm| {
+        let mut f = vm.standalone_frame(Val::null(), 0);
+        f.args = frame_args(vec![Val::num(12.0)]);
+        let entry = TraceFrame::of(0, &f);
+        assert!(std::rc::Rc::ptr_eq(&entry.args, &f.args));
+        set_var(&mut f, Var::Arg(0), Val::num(13.0));
+        let mut resumed = f.parked();
+        let wake = TraceFrame::of(0, &resumed);
+        let list = resumed.argument_list();
+        resumed.lists().set_argument(list.data, 0, Val::num(14.0));
+        set_var(&mut resumed, Var::Arg(0), Val::num(15.0));
+        assert_eq!(entry.args[0], Val::num(12.0));
+        assert_eq!(wake.args[0], Val::num(13.0));
+        assert_eq!(resumed.argument(0), Val::num(15.0));
+    });
 }
 
 /// Where an in-flight error started.

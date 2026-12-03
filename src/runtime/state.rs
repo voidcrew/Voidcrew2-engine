@@ -246,7 +246,7 @@ pub(crate) struct WorldState {
     pub(crate) dead_lists: PhaseCell<Vec<u64>>,
     /// `/list`s whose vector is exactly their assoc keys in insertion order, so a
     /// new assoc key cannot already be an item and needs no linear membership scan.
-    pub(crate) assoc_only: PhaseCell<std::collections::HashSet<u32>>,
+    pub(crate) assoc_only: PhaseCell<Vec<u64>>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
     pub(crate) tag_ids: std::cell::OnceCell<Vec<u32>>,
@@ -625,13 +625,19 @@ pub(crate) struct Vector {
     pub(crate) z: f32,
 }
 
+/// Entry and resume trace records retain the argument buffer for that call slice.
+pub(crate) fn frame_args(args: Vec<Val>) -> Rc<Vec<Val>> {
+    thread_local! { static EMPTY: Rc<Vec<Val>> = Rc::default(); }
+    if args.is_empty() { EMPTY.with(Rc::clone) } else { Rc::new(args) }
+}
+
 #[derive(Clone)]
 pub(crate) struct Frame {
     pub(crate) detached_spawn: bool,
     pub(crate) proc_index: usize,
     pub(crate) proc_ref: RefCell<Option<Rc<super::proc_refs::ProcRef>>>,
     pub(crate) world: Rc<WorldOwner>,
-    pub(crate) args: Vec<Val>,
+    pub(crate) args: Rc<Vec<Val>>,
     pub(crate) args_list: Cell<Option<u32>>,
     pub(crate) locals: Vec<Val>,
     pub(crate) src: Val,
@@ -1206,7 +1212,7 @@ impl Frame {
 
     pub(crate) fn argument_list(&self) -> Val {
         let id = self.args_list.get().unwrap_or_else(|| {
-            let id = self.push_list(self.args.clone());
+            let id = self.push_list(self.args.as_ref().clone());
             self.args_list.set(Some(id));
             id
         });
@@ -1214,7 +1220,7 @@ impl Frame {
     }
 
     pub(crate) fn forwarded_args(&self) -> Vec<Val> {
-        self.args_list.get().map_or_else(|| self.args.clone(), |id| self.list_items(id))
+        self.args_list.get().map_or_else(|| self.args.as_ref().clone(), |id| self.list_items(id))
     }
 
     /// Every atom in the world in dd.exe's `for(x in world)` order: mobs, objs, areas,
@@ -1703,7 +1709,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             } else if n < f.args.len() {
                 let old = f.args[n];
                 counted::candidate(&f.world.ref_counts, old);
-                f.args[n] = val;
+                Rc::make_mut(&mut f.args)[n] = val;
             }
         }
         Var::Local(n) => {
@@ -2242,12 +2248,15 @@ pub(crate) struct Vm<'a> {
     pub(crate) type_descendants: RefCell<HashMap<u32, Rc<Vec<usize>>>>,
     pub(crate) proc_paths: &'a [String],
     pub(crate) native_sample_proc: Option<usize>,
+    pub(crate) predecode: super::predecode::Predecode,
     pub(crate) dmb_defaults: Rc<Vec<Vec<(u32, Val)>>>,
     pub(crate) pending: RefCell<super::task_queue::TaskQueue>,
     /// Cached name → interned-id sets for the wire's structural field reads. The
     /// DMB has ~386k strings and HUD generation asks for the same ~20 names for
     /// every screen atom, so rescanning the table per read dominates refreshes.
     pub(crate) wire_field_ids: RefCell<HashMap<String, Rc<[u32]>>>,
+    /// Immutable class-chain results keyed by class, first alias id and lookup policy.
+    pub(crate) wire_defaults: RefCell<HashMap<(u32, u32, bool, bool), Option<Val>>>,
     /// Client-bound output/browse/winset/winget messages waiting for the net loop.
     pub(crate) outbound: RefCell<Vec<Outbound>>,
     /// Per-client legacy stat panels (`stat()`/`statpanel()`, `client/Stat`).
@@ -3164,6 +3173,8 @@ pub(super) mod multi_vm_tests {
                 dmb_defaults: Rc::new(vec![Vec::new(); class_count]),
                 pending: RefCell::new(Default::default()),
                 wire_field_ids: RefCell::new(HashMap::new()),
+                predecode: Default::default(),
+                wire_defaults: RefCell::default(),
                 outbound: RefCell::new(Vec::new()),
                 stat: Default::default(),
                 verb_updates: RefCell::new(Vec::new()),
@@ -3299,7 +3310,10 @@ pub(super) mod multi_vm_tests {
         let proc = 3;
         let list = fixture.procs[proc].code;
         fixture.lists[list] = program(17.0);
-        let vm = fixture.vm();
+        let mut vm = fixture.vm();
+        vm.predecode.enable();
+        for _ in 0..16 { vm.predecode.instructions(&vm, proc, &fixture.lists[list]); }
+        assert!(vm.predecode.instructions(&vm, proc, &fixture.lists[list]).is_some());
         let _execution = vm.exec.bind_world(&vm.world);
         vm.call(proc, Vec::new(), 0, WORLD).unwrap();
         assert!(matches!(vm.pending.borrow().iter().next().unwrap().frames[0].code,

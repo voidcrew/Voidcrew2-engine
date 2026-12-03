@@ -23,6 +23,7 @@ mod lifecycle;
 mod lists;
 mod movement;
 mod native;
+mod predecode;
 mod proc_refs;
 mod pure;
 pub(crate) mod progress;

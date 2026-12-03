@@ -1,6 +1,7 @@
 //! Bytecode instruction execution.
 
 use super::icons::PIXELS;
+use super::predecode::{Instruction, Operands};
 use super::refcount::counted;
 use super::state::*;
 use std::cell::RefCell;
@@ -122,7 +123,7 @@ fn frame_reads_observe_realized_args_and_hide_dead_lists() {
         let mut f = vm.standalone_frame(Val::null(), 0);
         let list = f.push_list(vec![]);
         f.locals.push(Val { tag: 0x28, data: list });
-        f.args.push(Val::num(11.0));
+        Rc::make_mut(&mut f.args).push(Val::num(11.0));
         let args = f.argument_list();
         f.lists().set_at(args.data, 0, Val::num(19.0));
         assert_eq!(vm.read_var(&f, &Var::Arg(0)), Ok(Val::num(19.0)));
@@ -429,8 +430,12 @@ impl<'a> Vm<'a> {
         if started.is_some() {
             PROF_CHILD_TIME.with(|s| s.borrow_mut().push(0.0));
         }
+        let decoded = self.predecode.instructions(self, f.proc_index, words);
         loop {
-            let out = self.exec_body(words, f, depth, stack, pc, capture);
+            let out = match decoded {
+                Some(code) => self.exec_body::<true>(words, f, depth, stack, pc, capture, code),
+                None => self.exec_body::<false>(words, f, depth, stack, pc, capture, &[]),
+            };
             // Byondapi's extra return after an await is not an error: no origin, no catch.
             let extra = matches!(&out, Err(e) if super::byondapi::is_extra_return(e));
             if let Err(e) = &out
@@ -948,7 +953,8 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn exec_body(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, capture: bool) -> Result<Outcome, String> {
+    fn exec_body<const DECODED: bool>(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>,
+        mut pc: usize, capture: bool, decoded: &[Instruction]) -> Result<Outcome, String> {
         let mut budget: u64 = 0;
         // A chained call (`obj.method()`) is compiled as `SetVar cache`,
         // `PushCache`, arguments, `PopCache`, `Call static_proc[...]`. Remember the
@@ -968,8 +974,10 @@ impl<'a> Vm<'a> {
                 self.boot_progress("bytecode", false, Some(pc));
             }
             let here = pc;
-            let op = words[pc];
-            vm_count!(opcodes);
+            let instruction = DECODED.then(|| decoded[pc]);
+            let op = instruction.map_or_else(|| words[pc], |i| i.opcode);
+            #[cfg(feature = "vm-counters")]
+            crate::vm_counters::instruction(op);
             if !matches!(op, 0x084 | 0x085 | 0x143 | 0x029 | 0x02a) {
                 pending_cache_receiver = false;
             }
@@ -1995,10 +2003,15 @@ impl<'a> Vm<'a> {
                     stack.push(out);
                 }
                 0x30 => {
-                    let argc = *words.get(pc).unwrap_or(&0) as usize;
-                    pc += 1;
-                    let pid = *words.get(pc).unwrap_or(&0) as usize;
-                    pc += 1;
+                    let (argc, pid) = if let Some(Operands::GlobalCall { argc, proc }) = instruction.map(|i| i.operands) {
+                        pc += 2;
+                        (argc as usize, proc as usize)
+                    } else {
+                        let argc = *words.get(pc).unwrap_or(&0) as usize;
+                        let pid = *words.get(pc + 1).unwrap_or(&0) as usize;
+                        pc += 2;
+                        (argc, pid)
+                    };
                     let argv = pop_arguments(stack, argc);
                     let r = self.call_frame(pid, argv, depth + 1, Val::null(), f)?;
                     if self.exec.suspended.get() {
@@ -2008,12 +2021,25 @@ impl<'a> Vm<'a> {
                     stack.push(r);
                 }
                 0x33 => {
-                    let v = self.read_operand(f, words, &mut pc)?;
+                    let v = match instruction {
+                        Some(Instruction { operands: Operands::Variable(slot), next, .. }) => {
+                            pc = next as usize;
+                            self.read_var(f, &slot.var())?
+                        }
+                        Some(Instruction { operands: Operands::Member(base, field), next, .. }) if f.world.region_profile.is_none() => {
+                            pc = next as usize;
+                            self.read_member(f, &base.var(), &Var::Field(field))?
+                        }
+                        _ => self.read_operand(f, words, &mut pc)?,
+                    };
                     stack.push(v);
                 }
                 0x34 | 0x35 => {
                     last_aug_operand = Some(pc);
-                    let var = decode_var(words, &mut pc);
+                    let var = if let Some(Instruction { next, operands: Operands::Variable(slot), .. }) = instruction {
+                        pc = next as usize;
+                        slot.var()
+                    } else { decode_var(words, &mut pc) };
                     let v = stack.pop().unwrap_or(Val::null());
                     self.assign(f, var, v, depth)?;
                     if op == 0x35 {
@@ -2765,9 +2791,12 @@ impl<'a> Vm<'a> {
                     stack.push(self.steps_to(f, from, target, min));
                 }
                 0x50 => {
-                    let v = *words.get(pc).unwrap_or(&0) as i32;
+                    let value = match instruction.map(|i| i.operands) {
+                        Some(Operands::Constant(value)) => value,
+                        _ => Val::num(*words.get(pc).unwrap_or(&0) as i32 as f32),
+                    };
                     pc += 1;
-                    stack.push(Val::num(v as f32));
+                    stack.push(value);
                 }
                 0x51 => {
                     stack.pop();
@@ -2963,6 +2992,11 @@ impl<'a> Vm<'a> {
                     stack.push(Val { tag: 0x06, data: self.alloc_string(out) });
                 }
                 0x60 => {
+                    if let Some(Instruction { next, operands: Operands::Constant(value), .. }) = instruction {
+                        pc = next as usize;
+                        stack.push(value);
+                        continue;
+                    }
                     let mut v = decode_value_val(words, &mut pc);
                     if v.tag == 0x29 { v.tag = PROTOTYPE_TAG; }
                     if v.tag == 0x08 {
@@ -6655,6 +6689,22 @@ impl<'a> Vm<'a> {
     }
 
     fn read_operand(&self, f: &Frame, words: &[u32], pc: &mut usize) -> Result<Val, String> {
+        // These direct reads avoid the recursive operand decoder on cold procedures too.
+        if let Some(&token) = words.get(*pc) {
+            let slot = match token {
+                crate::bytecode::AM_LOCAL | crate::bytecode::AM_ARG => {
+                    let index = words.get(*pc + 1).copied().unwrap_or(0) as usize;
+                    *pc += 1;
+                    Some(if token == crate::bytecode::AM_LOCAL { Var::Local(index) } else { Var::Arg(index) })
+                }
+                id if !crate::bytecode::is_access_modifier(id) => Some(Var::Field(id & !0x1000_0000)),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                *pc += 1;
+                return self.read_var(f, &slot);
+            }
+        }
         // The usual receiver.member read consumes both operands immediately.
         // The region profiler also records the composite SetCache operand.
         if words.get(*pc) == Some(&crate::bytecode::AM_SET_CACHE) && self.world.region_profile.is_none() {
@@ -6703,28 +6753,27 @@ impl<'a> Vm<'a> {
         if let Var::Field(id) = *var && f.cache.get().tag == 0x29 {
             let receiver = f.cache.get();
             let heap = f.heap();
-            if let Some(class) = heap.class_of(receiver.data) {
-                // Named filter proxies resolve before parameter validation.
-                if self.is_filter_class(receiver.data, class) {
-                    let resolved = self.resolve_filter_ref(f, receiver);
-                    if resolved == receiver {
-                        return self.filter_read(f, receiver, id);
-                    }
-                    f.set_cache(resolved);
-                    let result = self.read_var(f, var);
-                    f.set_cache(receiver);
-                    return result;
-                }
-                if f.world.class_tags.get(class as usize) == Some(&0x20)
-                    && !self.class_is_client(class)
-                    && !self.is_image_family(class)
-                    && !self.is_savefile(receiver)
-                    && self.is_plain_field(class, id)
-                {
-                    let out = heap.get(receiver.data, id).unwrap_or(Val::null());
-                    self.check_gc_read(f, out);
-                    return Ok(if out.tag == 0x28 && f.lists().is_dead(out.data) { Val::null() } else { out });
-                }
+            let mut filter = false;
+            if let Some(out) = heap.plain_field_if(receiver.data, id, |class| {
+                filter = self.is_filter_class(receiver.data, class);
+                if filter { return false; }
+                let eligible = match f.world.class_tags.get(class as usize) {
+                    Some(0x20) => !self.class_is_client(class) && !self.is_image_family(class) && !self.is_savefile(receiver),
+                    Some(0x08..=0x0b) => f.world.region_profile.is_none(),
+                    _ => false,
+                };
+                eligible && self.is_plain_field(class, id)
+            }) {
+                self.check_gc_read(f, out);
+                return Ok(if out.tag == 0x28 && f.lists().is_dead(out.data) { Val::null() } else { out });
+            }
+            if filter {
+                let resolved = self.resolve_filter_ref(f, receiver);
+                if resolved == receiver { return self.filter_read(f, receiver, id); }
+                f.set_cache(resolved);
+                let result = self.read_var(f, var);
+                f.set_cache(receiver);
+                return result;
             }
         }
         if let Var::Field(id) = *var && f.cache.get().tag == super::proc_refs::PROC_REF {

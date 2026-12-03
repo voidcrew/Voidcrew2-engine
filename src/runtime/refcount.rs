@@ -706,7 +706,7 @@ fn for_each_frame_value_inner(f: &Frame, include_cache: bool, mut visit: impl Fn
     // values and `Frame::argument()` reads them from it. `f.args` is only the
     // snapshot the list was built from; counting both double-counts T5.
     if f.args_list.get().is_none() {
-        for &value in &f.args {
+        for &value in f.args.iter() {
             visit(value);
         }
     }
