@@ -228,9 +228,8 @@ impl FieldSite {
             }
             Access::Location(0x08 | 0x09) => super::state::set_loc(f, receiver.data, value),
             Access::Contents(0x08..=0x0a) => return vm.replace_contents(f, receiver.data, value),
-            Access::Coordinate { tag: 0x08 | 0x09, .. } =>
-                set_object_field(f, receiver.data, class, self.field, value, None),
-            // Read-only atom variables and native receivers retain their error rules.
+            // Movable coordinate writes relocate via builtin_write; read-only
+            // atom variables and native receivers retain their error rules.
             _ => return vm.assign(f, var, value, depth),
         }
         Ok(())

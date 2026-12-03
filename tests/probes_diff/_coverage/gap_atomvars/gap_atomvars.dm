@@ -10,14 +10,6 @@
 	name = "hero"
 	gender = MALE
 
-// @cov ref:/atom/var/x ref:/atom/var/y ref:/atom/var/z
-// @note writing movable.x / movable.y should relocate the movable
-/proc/t1()
-	var/obj/gap_av_item/o = new(locate(1, 1, 1))
-	o.x = 4
-	o.y = 3
-	return "[o.x],[o.y],[o.z]|[o.loc == locate(4, 3, 1)]"
-
 // @cov ref:/atom/var/contents
 // @note turf.contents.Add / alias / identity (live special list vs snapshot)
 /proc/t2()

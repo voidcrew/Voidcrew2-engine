@@ -256,6 +256,29 @@ impl Vm<'_> {
                 }
                 Ok(false)
             }
+            "x" | "y" | "z" if matches!(tag, 0x08 | 0x09) => {
+                // Writing x/y/z on a movable relocates it to locate(x, y, z).
+                // When the movable is not currently on a turf (nullspace or inside
+                // another atom), untouched axes default to 1; non-numeric or
+                // out-of-bounds coordinates move it to null.
+                let (mut x, mut y, mut z) = object_loc(f, owner.data)
+                    .and_then(|loc| f.world.grid.borrow().positions.coords(loc))
+                    .unwrap_or((1, 1, 1));
+                let coord = if value.tag == 0x2A {
+                    let n = value.as_f32();
+                    if n.is_finite() { n.trunc() as i32 } else { 0 }
+                } else {
+                    0
+                };
+                match name {
+                    "x" => x = coord,
+                    "y" => y = coord,
+                    _ => z = coord,
+                }
+                let dest = self.turf_at(x, y, z).map_or_else(Val::null, Val::object);
+                set_loc(f, owner.data, dest);
+                Ok(true)
+            }
             "contents" if tag == 0x0b => {
                 self.replace_area_contents(f, owner, value)?;
                 Ok(true)
