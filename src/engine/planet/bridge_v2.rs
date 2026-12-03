@@ -1038,9 +1038,6 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
         let level = &out.levels.get(depth).ok_or("missing worker depth")?.level;
         let d = &level.data;
-        if level.biome_keys.is_empty() {
-            return Err("authored terrain has no generated biome rows".into());
-        }
         let col = |name| &d.columns.iter().find(|c| c.name == name).unwrap().bytes;
         let (biome, flags, river, ore, amt, scan, floor, junction) = (
             d.columns.iter().find(|c|c.name=="generating_biome").map(|c| &c.bytes),
@@ -1066,7 +1063,9 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 &[
                     path(d.classes[usize::from(cell.class)]),
                     Val::num(f32::from(d.area_keys[usize::from(cell.area)])),
-                    biome.map_or_else(Val::null, |b| path(level.biome_keys[usize::from(b[i])])),
+                    biome.and_then(|b| b.get(i))
+                        .and_then(|&key| level.biome_keys.get(usize::from(key)).copied())
+                        .map_or_else(Val::null, path),
                     Val::num(
                         u32::from_le_bytes(flags[4 * i..4 * i + 4].try_into().unwrap()) as f32,
                     ),

@@ -225,7 +225,7 @@ var/global/list/shaft_cells = list()
             var/turf/T = locate(2+cell%W,3+round(cell/W),z)
             if(depth == 2 && length(T.atmos_adjacent_turfs))
                 problems += "native horizontal edge on ordinary air level"
-            if(T.type != row[1] || T.loc != install_areas[row[2]+1] || T.smoothing_junction != row[10] || T.turf_flags != row[4])
+            if(T.type != row[1] || !isnull(row[3]) || T.loc != install_areas[row[2]+1] || T.smoothing_junction != row[10] || T.turf_flags != row[4])
                 mismatches++
             if(istype(T,/turf/closed/mineral/mycelial/abyss/amethyst))
                 var/turf/closed/mineral/ore = T
