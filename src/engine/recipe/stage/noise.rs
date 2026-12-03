@@ -108,14 +108,14 @@ impl Stage for Noise {
         let warp = self
             .warp
             .map(|(period, amp)| {
-                Lattice::build(e.w, e.h, period, random::stream(seed, 0), cx).map(|lat| (lat, amp))
+                Lattice::build(e.w, e.h, period, random::stream(seed, 0), false, cx).map(|lat| (lat, amp))
             })
             .transpose()?;
         let mut octaves = vec![];
         for (i, o) in self.octaves.iter().enumerate() {
             let stream = random::stream(seed, 1 + i as u64);
             let lattice = if self.gradient {
-                Some(Lattice::build(e.w, e.h, o.period, stream, cx)?)
+                Some(Lattice::build(e.w, e.h, o.period, stream, false, cx)?)
             } else {
                 None
             };

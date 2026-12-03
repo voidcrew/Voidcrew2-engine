@@ -173,6 +173,10 @@ var/global/side
     if(!(held in dirty) || next.flags_1!=32) return "bad own override"
     held.flags_1=32
     if(RD("rd_area_turf_count")(A,1)!=1024 || length(RD("rd_area_turfs")(A,1))!=1024) return "bad area membership"
+    var/turf/outside=locate(1,1,1)
+    var/list/kept=RD("rd_area_keep_members")(list(held,outside,held,next),list(held))
+    if(kept.len!=3 || kept[1]!=outside || kept[2]!=held || kept[3]!=next) return "bad ordered departure"
+    if(RD("rd_area_count_type")(list(kept,list(held)),/turf/open)!=3) return "bad live open-area count"
     var/image_hash=RD("rd_world_hash")(1,3,4,32,32)
     blocker=new(held)
     try

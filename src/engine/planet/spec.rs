@@ -1,5 +1,7 @@
 pub(crate) type TypeId = u32;
 
+pub(super) const CLASSIC_SURFACE_AREA: usize = 255 * 255;
+
 #[derive(Clone)]
 pub(crate) struct CaParams {
     pub initial_closed_chance: u8,
@@ -193,6 +195,8 @@ pub(crate) struct PlanetSpecV2 {
     pub tile_classes: BTreeMap<TypeId, TileClass>,
     pub bands: [ZoneBand; 3],
     pub dock_strip_rows: u16,
+    /// Ship footprints in surface-local coordinates, prepared only on wide planets.
+    pub wide_docks: Vec<emit::Rect>,
     /// Resolved DM hierarchy for istype(existing_structure, picked_feature).
     pub structure_parents: BTreeMap<TypeId, Vec<TypeId>>,
     /// For each home area, optional accepted neighbour keys for smoothing.
@@ -217,6 +221,7 @@ impl PlanetSpecV2 {
             rivers: None,
             tile_classes: BTreeMap::new(),
             dock_strip_rows: 0,
+            wide_docks: Vec::new(),
             structure_parents: BTreeMap::new(),
             smooth_areas: [None, None],
             bands: std::array::from_fn(|i| ZoneBand {

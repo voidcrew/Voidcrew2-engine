@@ -61,6 +61,7 @@ dependencies = [
  "fancy-regex",
  "flate2",
  "hashbrown",
+ "libc",
  "md-5",
  "mimalloc",
  "png",

@@ -673,6 +673,59 @@ fn full_size_mixed_level_prints_timing_and_plan_counts() {
 }
 
 #[test]
+fn wide_plan_prepares_real_berths_and_distributes_rivers_and_ruins() {
+    let mut spec = recipe();
+    spec.wide_docks = vec![
+        Rect {
+            x: 4,
+            y: 4,
+            width: 56,
+            height: 40,
+        },
+        Rect {
+            x: 63,
+            y: 4,
+            width: 56,
+            height: 40,
+        },
+    ];
+    spec.ruins = ruins::test_pool(8, 5);
+    spec.ruins.entries[0].duplicates = true;
+    let result = generate(&spec, &params(43000, 510, 510, 1), &Runner::new(1)).unwrap();
+    let level = &result.levels[0];
+    let berth = |c: usize| {
+        spec.wide_docks.iter().any(|rect| {
+            (rect.x..rect.x + rect.width).contains(&((c % 510) as u16))
+                && (rect.y..rect.y + rect.height).contains(&((c / 510) as u16))
+        })
+    };
+    let mut river_quadrants = [false; 4];
+    for (c, cell) in level.data.cells.iter().enumerate() {
+        if berth(c) {
+            assert_eq!(cell.flags & 1, 0);
+            assert_eq!(
+                flags(level, c) & (NO_RUINS | NO_LAVA_GEN),
+                NO_RUINS | NO_LAVA_GEN
+            );
+            assert!(!river_at(level, c));
+        } else if river_at(level, c) {
+            river_quadrants[usize::from(c % 510 >= 255) + 2 * usize::from(c / 510 >= 255)] = true;
+        }
+    }
+    assert_eq!(river_quadrants, [true; 4]);
+    assert_eq!(level.plans.ruins.len(), 4);
+    for entries in [
+        &level.plans.objects,
+        &level.plans.mobs,
+        &level.plans.spawners,
+        &level.plans.anomalies,
+        &level.plans.megafauna,
+    ] {
+        assert!(entries.iter().all(|&(c, _)| !berth(c as usize)));
+    }
+}
+
+#[test]
 fn river_walk_and_spread_open_rock_and_preserve_protected_banks() {
     let mut s = recipe();
     s.tile_classes.insert(

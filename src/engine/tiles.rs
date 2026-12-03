@@ -320,6 +320,59 @@ impl Level {
             self.chunks.slot_mut(chunk).get_or_insert(Chunk::Uniform(self.uniform)).write(index, cell);
         }
     }
+
+    /// A newly exposed strip has no live owners. Shrink erased them before hiding
+    /// the coordinates. Fill aligned chunks at once and preserve neighbors at its edges.
+    fn expose_strip(&mut self, rect: Rect, proto: Proto, flags: u8) {
+        let count = u32::from(rect.w) * u32::from(rect.h);
+        if proto.area != NONE {
+            *self.area_counts.entry(proto.area).or_default() += count;
+        }
+        // Overflow indices carry a per-coordinate side entry, even for uniform terrain.
+        let needs_overflow = |palette: &Palette, value| {
+            !palette.overflow.is_empty()
+                || (palette.ids.len() >= usize::from(u16::MAX) && !palette.indices.contains_key(&value))
+        };
+        if needs_overflow(&self.classes, proto.class) || needs_overflow(&self.areas, proto.area) {
+            for id in rect.ids() {
+                let class = self.classes.encode(id, proto.class);
+                let area = self.areas.encode(id, proto.area);
+                self.write(id, Cell { class, area, flags, ..Cell::default() });
+            }
+            return;
+        }
+        let cell = Cell {
+            class: self.classes.encode(0, proto.class),
+            area: self.areas.encode(0, proto.area),
+            flags,
+            ..Cell::default()
+        };
+        let (left, bottom) = (rect.x - 1, rect.y - 1);
+        let (right, top) = (left + rect.w, bottom + rect.h); // exclusive
+        for cy in bottom / 16..top.div_ceil(16) {
+            for cx in left / 16..right.div_ceil(16) {
+                let key = cy * 64 + cx;
+                if cell == self.uniform && self.chunks.get(key).is_none() {
+                    continue;
+                }
+                let x0 = left.saturating_sub(cx * 16);
+                let y0 = bottom.saturating_sub(cy * 16);
+                let x1 = (right - cx * 16).min(16);
+                let y1 = (top - cy * 16).min(16);
+                let entry = self.chunks.slot_mut(key);
+                if (x0, y0, x1, y1) == (0, 0, 16, 16) {
+                    *entry = (cell != self.uniform).then_some(Chunk::Uniform(cell));
+                } else {
+                    let chunk = entry.get_or_insert(Chunk::Uniform(self.uniform));
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            chunk.write(usize::from(y * 16 + x), cell);
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn area(&self, id: u32) -> u32 {
         self.areas.decode(id, self.cell(id).area)
     }
@@ -503,6 +556,10 @@ impl TileMap {
     }
 
     pub(crate) fn resize_xy(&self, w: u16, h: u16) {
+        self.resize_xy_with_default(w, h, None);
+    }
+
+    pub(crate) fn resize_xy_with_default(&self, w: u16, h: u16, proto: Option<Proto>) {
         assert!(w <= 1024 && h <= 1024);
         self.band_watch.resize();
         let mut levels = self.levels.borrow_mut();
@@ -516,6 +573,17 @@ impl TileMap {
             });
             level.reserve_births(old_w + 1, 1, w, h.min(old_h), self);
             level.reserve_births(1, old_h + 1, w, h, self);
+            if let Some(proto) = proto {
+                let z = zi as u16 + 1;
+                let flags = self.flags(proto.class);
+                if w > old_w && h.min(old_h) > 0 {
+                    level.expose_strip(Rect { z, x: old_w + 1, y: 1, w: w - old_w, h: h.min(old_h) }, proto, flags);
+                }
+                if h > old_h && w > 0 {
+                    level.expose_strip(Rect { z, x: 1, y: old_h + 1, w, h: h - old_h }, proto, flags);
+                }
+                continue;
+            }
             // Outside the previous bounds an implicit cell still has the level prototype.
             // Account for those cells before the caller installs the new strip.
             for y in 1..=h {
@@ -1245,11 +1313,19 @@ impl TileMap {
         let Some(level) = z.checked_sub(1).and_then(|i| levels.get(i as usize)) else {
             return;
         };
-        if !level.area_counts.contains_key(&area) {
+        let Some(&count) = level.area_counts.get(&area) else {
+            return;
+        };
+        let (width, height) = (self.width.get(), self.height.get());
+        if count == u32::from(width) * u32::from(height) && count != 0 {
+            out.reserve(count as usize);
+            for y in 1..=height {
+                out.extend(tile_id(1, y, z)..=tile_id(width, y, z));
+            }
             return;
         }
-        for y in 1..=self.height.get() {
-            for x in 1..=self.width.get() {
+        for y in 1..=height {
+            for x in 1..=width {
                 let id = tile_id(x, y, z);
                 if level.area(id) == area {
                     out.push(id);
@@ -1371,6 +1447,22 @@ impl TileMap {
         }
         count
     }
+    /// Check a validated rectangle without constructing a DM list of every turf.
+    pub(crate) fn matches_pristine(&self, rect: Rect, proto: Proto) -> bool {
+        let levels = self.levels.borrow();
+        let level = &levels[usize::from(rect.z) - 1];
+        let flags = self.flags(proto.class);
+        let matches = |id, cell: Cell| {
+            cell.flags == flags && cell.image == 0 && cell.look == 0
+                && level.classes.decode(id, cell.class) == proto.class
+                && level.areas.decode(id, cell.area) == proto.area
+        };
+        // Every coordinate of a newly allocated plane reads its creation prototype.
+        if level.chunks.0.iter().all(Option::is_none) {
+            return matches(tile_id(rect.x, rect.y, rect.z), level.uniform);
+        }
+        rect.ids().all(|id| matches(id, level.cell(id)))
+    }
     /// Occupied turf locations in row-major order, scoped to a validated rectangle.
     pub(crate) fn occupied_tiles_in(&self, rect: Rect) -> Vec<u32> {
         let levels = self.levels.borrow();
@@ -1407,8 +1499,12 @@ impl TileMap {
         out.clear();
         let levels = self.levels.borrow();
         if let Some(level) = levels.get(usize::from(rect.z) - 1) {
-            out.extend(level.fields.keys().copied().filter(|&id| rect.contains(id)));
-            out.sort_unstable();
+            if usize::from(rect.w) * usize::from(rect.h) <= level.fields.capacity() {
+                out.extend(rect.ids().filter(|id| level.fields.contains_key(id)));
+            } else {
+                out.extend(level.fields.keys().copied().filter(|&id| rect.contains(id)));
+                out.sort_unstable();
+            }
         }
     }
     pub(crate) fn touched_in(&self, z: u16, x: u16, y: u16, w: u16, h: u16, out: &mut Vec<u32>) {
@@ -1483,6 +1579,34 @@ mod tests {
         }
         assert_eq!(tile_id(1, 1, 1), TILE_BASE);
         assert_eq!(tile_id(1024, 1024, 2048), u32::MAX);
+    }
+    #[test]
+    fn cold_rectangle_checks_class_area_fields_and_occupancy_at_the_far_edge() {
+        let map = map();
+        let rect = Rect { z: 1, x: 15, y: 14, w: 6, h: 5 };
+        let proto = Proto { class: 1, area: 7 };
+        let inside = tile_id(20, 18, 1);
+        assert!(map.matches_pristine(rect, proto));
+        assert!(!map.matches_pristine(rect, Proto { class: 1, area: 8 }));
+        let mut members = Vec::new();
+        map.area_tiles(7, 1, &mut members);
+        let all: Vec<_> = (1..=20).flat_map(|y| (1..=33).map(move |x| tile_id(x, y, 1))).collect();
+        assert_eq!(members, all);
+        map.set_movables(tile_id(21, 18, 1), 1);
+        assert!(map.matches_pristine(rect, proto));
+        map.set_movables(inside, 1);
+        assert!(!map.matches_pristine(rect, proto));
+        map.set_movables(inside, 0);
+        map.set_own(inside, 11, Val::num(1.));
+        assert!(!map.matches_pristine(rect, proto));
+        map.install(inside, Proto { class: 2, area: 7 });
+        assert!(!map.matches_pristine(rect, proto));
+        map.install(inside, Proto { class: 1, area: 8 });
+        assert!(!map.matches_pristine(rect, proto));
+        map.area_tiles(7, 1, &mut members);
+        assert_eq!(members, all.into_iter().filter(|&id| id != inside).collect::<Vec<_>>());
+        map.install(inside, proto);
+        assert!(map.matches_pristine(rect, proto));
     }
     #[test]
     fn rectangle_releases_only_its_own_edges_and_compacts_the_plane() {
@@ -1639,6 +1763,39 @@ mod tests {
         map.set_area(id, 7);
         map.compact_chunks();
         assert_eq!(map.levels.borrow()[1].chunks.len(), 0);
+    }
+
+    #[test]
+    fn live_xy_growth_fills_only_new_strips_across_different_level_defaults() {
+        let map = map();
+        let space = Proto { class: 1, area: 7 };
+        map.grow_z(3, EMPTY);
+        let kept = tile_id(33, 20, 3);
+        map.install(kept, Proto { class: 2, area: 11 });
+        let kept_stamp = map.created_seq(kept);
+        map.resize_xy_with_default(65, 37, Some(space));
+        assert_eq!(map.created_seq(kept), kept_stamp);
+        assert_eq!(map.area_of(kept), Some(11));
+        assert_eq!(map.area_tile_count(11, 3), 1);
+        assert_eq!(map.area_tile_count(7, 3), 65 * 37 - 33 * 20);
+        assert_eq!(map.area_tile_count(7, 2), 65 * 37);
+        assert_eq!(map.class_of(tile_id(32, 20, 3)), None);
+        assert_eq!(map.levels.borrow()[1].chunks.len(), 0);
+        let edge = tile_id(65, 35, 3);
+        let stamp = map.created_seq(edge);
+        assert!(stamp > kept_stamp);
+        for z in 1..=3 {
+            for y in 1..=37 {
+                map.erase(tile_id(65, y, z));
+            }
+        }
+        map.resize_xy(64, 37);
+        map.resize_xy_with_default(65, 37, Some(space));
+        assert!(map.created_seq(edge) > stamp);
+        assert_eq!(map.class_of(edge), Some(1));
+        assert_eq!(map.area_of(edge), Some(7));
+        assert_eq!(map.area_tile_count(7, 3), 65 * 37 - 33 * 20);
+        assert_eq!(map.class_of(kept), Some(2));
     }
     #[test]
     fn tile_fields_balance_edges_and_reset_on_replacement() {

@@ -34,13 +34,15 @@ pub(crate) mod security;
 mod regex;
 pub(crate) mod region_profile;
 mod round;
+pub(crate) mod round_profile;
 mod savefile;
 mod savefile_vm;
 mod scheduler;
+pub(crate) mod signal_dispatch;
 mod spatial;
 mod state;
 #[cfg(test)]
-pub(crate) use state::multi_vm_tests::with_test_vm;
+pub(crate) use state::multi_vm_tests::{with_test_vm, with_world_arg_test_vm};
 pub(crate) mod statpanel;
 pub(crate) mod strings;
 mod text;

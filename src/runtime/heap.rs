@@ -80,6 +80,11 @@ impl Frame {
 }
 
 impl Heap<'_> {
+    #[cfg(feature = "level-check")]
+    #[inline]
+    fn level_check(&self) -> Option<&crate::runtime::region_profile::Checker> {
+        self.world?.region_profile.as_ref()?.checker.as_ref()
+    }
     pub(crate) fn exists(&self, id: u32) -> bool {
         self.class_of(id).is_some()
     }
@@ -279,7 +284,9 @@ impl Heap<'_> {
 
     fn is_tag(&self, field: u32) -> bool {
         let ids = self.tag_ids();
-        ids.contains(&field) || (ids.is_empty() && self.dynamic_tag() == Some(field))
+        ids.contains(&field) || (ids.is_empty()
+            && self.world.is_some_and(|w| field as usize >= w.strings.len())
+            && self.dynamic_tag() == Some(field))
     }
 
     fn slot_tag(&self, id: u32, slot: &ObjSlot) -> Option<u32> {
@@ -418,6 +425,10 @@ impl Heap<'_> {
         } else {
             slot.fields.0.insert_hint(field, v, cached.map(|s| s.position))
         };
+        #[cfg(feature = "level-check")]
+        if let Some(check) = self.level_check() {
+            check.store(id, slot.class_id, field, v, old, self.loc);
+        }
         probe::field(id, slot.class_id, field);
         RefCounts::guard_dirty(self.counts, true, id);
         self.replace_edge(id, slot.class_id, field, old, Some(v));
@@ -526,6 +537,10 @@ impl Heap<'_> {
         self.cleanup_write(id, Some(field));
         probe::field(id, slot.class_id, field);
         RefCounts::guard_dirty(self.counts, true, id);
+        #[cfg(feature = "level-check")]
+        if let Some(check) = self.level_check() {
+            check.store(id, slot.class_id, field, Val::null(), Some(old), self.loc);
+        }
         self.replace_edge(id, slot.class_id, field, Some(old), None);
         if tag { self.change_tag(id, previous, self.slot_tag(id, slot)); }
         Some(old)
@@ -640,6 +655,8 @@ impl Heap<'_> {
     }
 
     pub(crate) fn clear(&self, id: u32) {
+        #[cfg(feature = "level-check")]
+        if let Some(check) = self.level_check() { check.changed(id, "object_fields_cleared"); }
         if is_tile(id) {
             if let Some(tiles) = self.tiles && let Some(class) = tiles.class_of(id) {
                 probe::lifecycle(id, class, "<clear>");
@@ -671,6 +688,11 @@ impl Heap<'_> {
             };
         }
         self.counts.borrow_mut().remember_class(id, class);
+        #[cfg(feature = "level-check")]
+        if let Some(check) = self.level_check() {
+            check.changed(id, "object_allocation_or_replacement");
+            for &(field, val) in fields { check.store(id, class, field, val, None, self.loc); }
+        }
         let mut own = Fields::default();
         probe::placement(id, class, fields);
         for &(field, value) in fields {
@@ -749,6 +771,8 @@ impl Heap<'_> {
         let _scope = crate::vm_counters::scopes::native("heap replace");
         if is_tile(id) {
             if let Some(tiles) = self.tiles {
+                #[cfg(feature = "level-check")]
+                if let Some(check) = self.level_check() { check.changed(id, "tile_replacement"); }
                 if let Some(old_class) = tiles.class_of(id) {
                     probe::lifecycle(id, old_class, "<clear>");
                 }
@@ -784,6 +808,8 @@ impl Heap<'_> {
     }
 
     pub(crate) fn tombstone(&self, id: u32) {
+        #[cfg(feature = "level-check")]
+        if let Some(check) = self.level_check() { check.changed(id, "object_retired"); }
         RefCounts::guard_dirty(self.counts, true, id);
         // Published client images were already notified by image_loc_deleted.
         // Clear the same weak field on all other images before retiring the id.

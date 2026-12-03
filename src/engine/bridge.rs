@@ -187,7 +187,12 @@ pub(crate) fn try_call(
         }
     }));
     let name = PANIC_FUNCTION.replace(previous).unwrap_or("<function>");
-    Some(result.unwrap_or_else(|_| Err(format!("rustdream: {name}: internal error"))))
+    Some(result.unwrap_or_else(|payload| {
+        if vm.serving_clients() {
+            std::panic::resume_unwind(payload);
+        }
+        Err(format!("rustdream: {name}: internal error"))
+    }))
 }
 
 fn argument(args: &[Val], i: usize, tag: u8, expected: &str) -> Result<Val, String> {
@@ -368,15 +373,20 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     if versions.iter().any(|(name, _)| *name == "lighting") {
         versions.push(("light_publish_rects", Val::num(1.)));
         versions.push(("light_ambient_neighbors", Val::num(3.)));
+        if cx.vm.world.tiles.is_some() {
+            versions.push(("legacy_terrain_holder_batches", Val::num(1.)));
+        }
     }
     if super::lighting::holders_available(cx.vm) {
         versions.push(("renderer_owned_holders", Val::num(1.)));
+        versions.push(("terrain_holder_batches", Val::num(1.)));
     }
     if versions.iter().any(|(name, _)| *name == "level") {
         versions.extend([("level_certify", Val::num(1.)), ("level_image", Val::num(3.)), ("level_lighting", Val::num(2.)),
-            ("level_air", Val::num(1.)), ("level_release_vertical", Val::num(1.)),
-            ("level_commit_bands", Val::num(1.)), ("level_stack", Val::num(1.)),
-            ("level_cleanup", Val::num(1.))]);
+            ("level_air", Val::num(1.)), ("region_all_type", Val::num(1.)), ("level_release_vertical", Val::num(1.)),
+            ("level_commit_bands", Val::num(2.)), ("level_stack", Val::num(1.)),
+            ("level_cleanup", Val::num(2.)), ("level_cleanup_seal", Val::num(2.)), ("level_pristine", Val::num(1.)),
+            ("stable_turf_refs", Val::num(1.)), ("level_area_lists", Val::num(1.))]);
     }
     if versions.iter().any(|(name, _)| *name == "ruin") {
         versions.push(("template_footprint", Val::num(1.)));
@@ -392,6 +402,13 @@ const TEST_ENTRIES: &[BridgeEntry] = &[
             let (name, us) = cx.vm.engine.bridge.longest_test_call.get();
             Ok(BridgeOut::Value(make_list(cx, &[make_text(cx, name), make_num(us as f64)])))
         },
+    },
+    BridgeEntry {
+        name: "rd_test_level_sample",
+        system: "core",
+        min_args: 1,
+        max_args: 1,
+        call: level_sample,
     },
     super::lighting::bridge::RECT_REFERENCE,
     super::level::bridge::FIXTURE,
@@ -412,6 +429,28 @@ const TEST_ENTRIES: &[BridgeEntry] = &[
         call: test_values,
     },
 ];
+
+// Sample inside the VM so driver pipe buffering and polling cannot move a boundary.
+fn level_sample(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    let ns = START.get_or_init(Instant::now).elapsed().as_nanos() as u64;
+    let phase = arg_text(cx, args, 0)?;
+    let (rss, private, _) = crate::runtime::progress::process_memory();
+    let (ticks, over_50_ms) = super::metrics::take_tick_summary();
+    let tiles = cx.vm.world.tiles.as_ref().ok_or("sample requires a tile map")?;
+    let (w,h,d) = tiles.dims();
+    let bytes = (1..=d).map(|z| tiles.level_bytes(z)).sum::<usize>();
+    eprintln!("LEVEL-SAMPLE {}", serde_json::json!({
+        "phase": phase, "ns": ns, "rss": rss, "private": private, "dims": [w,h,d],
+        "level_reserved": bytes, "tick": cx.vm.now.get(), "tick_summary": ticks, "tick_over_50_ms": over_50_ms,
+    }));
+    if phase == "ready" {
+        cx.vm.boot_progress("probe_ready", true, None);
+    }
+    Ok(BridgeOut::Value(Val::null()))
+}
 
 fn test_values(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let number = arg_int(cx, args, 0)?;

@@ -434,12 +434,19 @@ impl Vm<'_> {
     /// notes.
     fn lit_around(&self, f: &Frame, (cx, cy, z): (i32, i32, i32), r: i32) -> Vec<u8> {
         let field = self.string_ids("luminosity");
+        // Adjacent turfs usually share an area. No DM executes during this query.
+        let previous_area = std::cell::Cell::new(None);
         view_light(
             r,
             |x, y| {
                 self.turf_at(cx + x, cy + y, z)
                     .and_then(|turf| object_loc(f, turf))
-                    .is_some_and(|area| self.num_in(area, &field) > 0.0)
+                    .is_some_and(|area| {
+                        if let Some((last, lit)) = previous_area.get() && last == area { return lit; }
+                        let lit = self.num_in(area, &field) > 0.0;
+                        previous_area.set(Some((area, lit)));
+                        lit
+                    })
             },
             |x, y| {
                 let Some(turf) = self.turf_at(cx + x, cy + y, z) else { return 0.0 };
@@ -590,13 +597,15 @@ impl Vm<'_> {
         let see_all = sight.sees_all();
         let infra_luminosity = if sight.infrared { self.string_ids("infra_luminosity") } else { Vec::new() };
         let opacity = (visible && !see_all).then(|| self.opacity_around(f, (cx, cy, z), radius));
-        let los = opacity.as_ref().filter(|_| !sight.thru).map(|opacity| {
+        // In a clear rectangle every tile has both an outward and an orthogonal path.
+        let los = opacity.as_ref().filter(|o| !sight.thru && o.cells.contains(&true)).map(|opacity| {
             Los::compute(radius, |dx, dy| extent.contains(dx, dy), |dx, dy| opacity.opaque(cx + dx, cy + dy))
         });
         let lit = (visible && !see_all && sight.see_in_dark <= radius as f32)
             .then(|| self.lit_around(f, (cx, cy, z), radius));
         let side = 2 * radius + 1;
         let mut areas = HashSet::new();
+        let mut last_area = None;
         for r in 0..=radius {
             for x in (cx - r).max(1)..=(cx + r).min(w) {
                 let edge_column = (x - cx).abs() == r;
@@ -661,15 +670,24 @@ impl Vm<'_> {
                     if self.shows(turf, sight.see_invisible, &invisibility) {
                         out.push(Val::object(turf));
                     }
-                    if let Some(area) = object_loc(f, turf)
-                        && areas.insert(area)
-                    {
-                        out.push(Val::object(area));
+                    if let Some(area) = object_loc(f, turf) && Some(area) != last_area {
+                        last_area = Some(area);
+                        if areas.insert(area) { out.push(Val::object(area)); }
                     }
                     // A turf lists its objs before its mobs (dd.exe, probe `viewrules2`).
-                    let mut items: Vec<u32> = f.world.contents.borrow().get(turf).to_vec();
-                    items.sort_by_key(|&item| object_tag(f, item) == 0x08);
-                    out.extend(items.into_iter().filter(|&item| shown(item)).map(Val::object));
+                    let contents = f.world.contents.borrow();
+                    let items = contents.get(turf);
+                    if items.len() <= 1 {
+                        out.extend(items.iter().copied().filter(|&item| shown(item)).map(Val::object));
+                    } else {
+                        let mut mobs = smallvec::SmallVec::<[Val; 4]>::new();
+                        for &item in items {
+                            if !shown(item) { continue; }
+                            if object_tag(f, item) == 0x08 { mobs.push(Val::object(item)); }
+                            else { out.push(Val::object(item)); }
+                        }
+                        out.extend(mobs);
+                    }
                 }
             }
         }
