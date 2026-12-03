@@ -1,0 +1,12 @@
+/proc/t1()
+    var/icon/I = icon('tiny.png')
+    I.DrawBox("#12abcd", 1, 1, 2, 2)
+    fdel("dirty_export.png")
+    fcopy(I, "dirty_export.png")
+    var/hash = md5(file("dirty_export.png"))
+    fdel("dirty_export.png")
+    return hash
+
+/world/New()
+    text2file("T1=[t1()]", "oracle_dirtyicon.txt")
+    del(world)
