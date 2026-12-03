@@ -24,7 +24,10 @@ pub(crate) struct SendTimer {
 
 impl SendTimer {
     pub(crate) fn start(socket: bool) -> Option<Self> {
-        (ENABLED.get() && !IN_SEND.replace(true)).then(|| Self { start: Instant::now(), socket })
+        (ENABLED.get() && !IN_SEND.replace(true)).then(|| Self {
+            start: Instant::now(),
+            socket,
+        })
     }
 }
 
@@ -56,27 +59,51 @@ fn distribution(values: &mut [u64]) -> serde_json::Value {
 
 impl Window {
     pub(crate) fn from_env() -> Option<Self> {
-        if std::env::var_os("RUSTYOND_SERVE_SAMPLES").is_none() { return None; }
+        if std::env::var_os("RUSTYOND_SERVE_SAMPLES").is_none() {
+            return None;
+        }
         ENABLED.set(true);
-        Some(Self { start: Instant::now(), intervals: Vec::new(), work: Vec::new(),
-            sends: Vec::new(), socket_us: 0 })
+        Some(Self {
+            start: Instant::now(),
+            intervals: Vec::new(),
+            work: Vec::new(),
+            sends: Vec::new(),
+            socket_us: 0,
+        })
     }
 
-    pub(crate) fn tick(&mut self, interval: Duration, work: Duration, vm: &Vm<'_>,
-                       server: &Server, commands: &CommandQueue) {
+    pub(crate) fn tick(
+        &mut self,
+        interval: Duration,
+        work: Duration,
+        vm: &Vm<'_>,
+        server: &Server,
+        commands: &CommandQueue,
+    ) {
         self.intervals.push(interval.as_micros() as u64);
         self.work.push(work.as_micros() as u64);
-        self.sends.push(SEND.replace(Duration::ZERO).as_micros() as u64);
+        self.sends
+            .push(SEND.replace(Duration::ZERO).as_micros() as u64);
         self.socket_us += SOCKET.replace(Duration::ZERO).as_micros() as u64;
         let elapsed = self.start.elapsed();
-        if elapsed < Duration::from_secs(30) { return; }
+        if elapsed < Duration::from_secs(30) {
+            return;
+        }
         self.start = Instant::now();
         // The tile store represents its grid separately from arena turfs.
         let mut objects = [0_u64; 5];
         let arena = vm.world.objects.borrow();
         for slot in arena.iter() {
-            let Some(tag) = vm.world.class_tags.get(slot.class_id as usize) else { continue };
-            let index = match tag { 0x08 => 0, 0x09 => 1, 0x0a => 2, 0x0b => 3, _ => 4 };
+            let Some(tag) = vm.world.class_tags.get(slot.class_id as usize) else {
+                continue;
+            };
+            let index = match tag {
+                0x08 => 0,
+                0x09 => 1,
+                0x0a => 2,
+                0x0b => 3,
+                _ => 4,
+            };
             objects[index] += 1;
         }
         let virtual_cells = vm.world.tiles.as_ref().map_or(0, |tiles| {
@@ -84,7 +111,21 @@ impl Window {
             u64::from(w) * u64::from(h) * u64::from(d)
         });
         let (connections, queued_bytes) = server.send_queue_size();
-        let runtime_total: u64 = vm.error_sites.borrow().values().map(|s| s.count).sum();
+        let sites = vm.error_sites.borrow();
+        let runtime_total: u64 = sites.values().map(|s| s.count).sum();
+        let mut runtime_sites: Vec<_> = sites
+            .iter()
+            .map(|((msg, file, line), site)| (file, *line, &site.proc, msg, site.count))
+            .collect();
+        runtime_sites.sort_unstable();
+        let lists = vm.lists();
+        let dead_lists: u64 = lists
+            .dead
+            .borrow()
+            .iter()
+            .map(|bits| u64::from(bits.count_ones()))
+            .sum();
+        let (icons, pixels, resources) = vm.icon_store.retained_bytes();
         let n = self.intervals.len();
         let row = json!({
             "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
@@ -92,10 +133,11 @@ impl Window {
             "interval_us": distribution(&mut self.intervals), "loop_work_us": distribution(&mut self.work),
             "send_us": distribution(&mut self.sends), "socket_write_us": self.socket_us,
             "connections": connections, "queued_bytes": queued_bytes, "commands": commands.len(),
-            "pending_tasks": vm.pending.borrow().len(), "runtime_total": runtime_total,
+            "pending_tasks": vm.pending.borrow().len(), "runtime_total": runtime_total, "runtime_sites": runtime_sites,
             "objects": {"mobs": objects[0], "objs": objects[1], "arena_turfs": objects[2], "areas": objects[3],
                 "other_datums": objects[4], "arena_slots": arena.len(), "virtual_cells": virtual_cells,
-                "list_slots": vm.world.dmlists.borrow().len(), "dynamic_strings": vm.world.dyn_strings.borrow().len()},
+                "list_slots": lists.slot_count(), "dead_lists": dead_lists, "dynamic_strings": vm.world.dyn_strings.borrow().len(),
+                "icons": icons, "decoded_pixel_bytes": pixels, "dynamic_resource_bytes": resources},
             "intervals_sorted_us": self.intervals, "work_sorted_us": self.work, "sends_sorted_us": self.sends,
         });
         eprintln!("[serve-sample] {row}");

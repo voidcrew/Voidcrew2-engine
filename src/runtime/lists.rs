@@ -330,7 +330,7 @@ pub(super) struct ListMemory {
 impl Lists<'_> {
     /// IDs are append-only. A profiling slice can identify its new temporaries
     /// without keeping a reference to, or iterating, the list arena.
-    pub(super) fn slot_count(&self) -> usize {
+    pub(crate) fn slot_count(&self) -> usize {
         self.items.borrow().len()
     }
 
