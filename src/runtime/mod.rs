@@ -39,7 +39,7 @@ mod scheduler;
 mod spatial;
 mod state;
 #[cfg(test)]
-pub(crate) use state::multi_vm_tests::with_test_vm;
+pub(crate) use state::multi_vm_tests::{with_test_vm, with_world_arg_test_vm};
 pub(crate) mod statpanel;
 mod text;
 mod textref;

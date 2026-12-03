@@ -2868,6 +2868,65 @@ pub(super) mod multi_vm_tests {
         test(&mut fixture.vm());
     }
 
+    /// Minimal VM fixture extended with `"verbs"`, `/mob`, `/client`, one verb
+    /// taking `mob in world`, and one verb taking `mob in view()`.
+    pub(crate) fn with_world_arg_test_vm(test: impl FnOnce(&mut Vm<'_>, usize, usize)) {
+        let mut fixture = TestFixture::new(&ProbeConfig {
+            dmb_version: 516,
+            tag: "world arg fixture",
+            ..Default::default()
+        });
+        fixture.strings.push("verbs".into());
+        fixture.string_raw.push(b"verbs".to_vec());
+        // Class 10: /mob (parent = 2 /atom/movable), Class 11: /client (parent = 0 /datum)
+        fixture.class_paths.push("/mob".into());
+        fixture.class_obj_names.push("mob".into());
+        fixture.class_parents.push(2);
+        fixture.type_order.push(fixture.class_paths.len() - 1);
+        fixture.class_paths.push("/client".into());
+        fixture.class_obj_names.push("client".into());
+        fixture.class_parents.push(0);
+        fixture.type_order.push(fixture.class_paths.len() - 1);
+
+        let world_mob_args_idx = fixture.lists.len();
+        fixture.lists.push(vec![0x01, 0x7f10, 0, 0]);
+        let local_mob_args_idx = fixture.lists.len();
+        fixture.lists.push(vec![0x01, 0x7d01, 0, 0]);
+
+        let mk_verb = |args: usize| ProcInfo {
+            boot: Default::default(),
+            code: 4,
+            locals: 4,
+            args,
+            waitfor: true,
+            name: 0,
+            desc: 0,
+            verb_cat: 0,
+            head: 0,
+            src: 0,
+            flags: 0,
+            flags_ext: 0,
+            ext_byte: 0,
+        };
+        let world_verb_id = fixture.procs.len();
+        fixture.procs.push(mk_verb(world_mob_args_idx));
+        fixture.proc_paths.push("/client/verb/jump_mob".into());
+        fixture.proc_class.push(11);
+        fixture.proc_suffix.push("jump_mob".into());
+        fixture.proc_index.insert("/client/verb/jump_mob".into(), world_verb_id);
+        fixture.previous_proc.push(None);
+
+        let local_verb_id = fixture.procs.len();
+        fixture.procs.push(mk_verb(local_mob_args_idx));
+        fixture.proc_paths.push("/client/verb/inspect_local".into());
+        fixture.proc_class.push(11);
+        fixture.proc_suffix.push("inspect_local".into());
+        fixture.proc_index.insert("/client/verb/inspect_local".into(), local_verb_id);
+        fixture.previous_proc.push(None);
+
+        test(&mut fixture.vm(), world_verb_id, local_verb_id);
+    }
+
     #[derive(Default)]
     struct ProbeConfig {
         dmb_version: u32,

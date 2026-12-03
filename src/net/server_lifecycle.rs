@@ -272,11 +272,7 @@ impl Server {
         }
         let _ = c.flush();
         let _ = c.stream.shutdown(std::net::Shutdown::Both);
-        self.lifecycle.held.remove(&conn);
-        self.lifecycle.last_input.remove(&conn);
-        if report && let Some(object) = c.vm_client {
-            self.closed_clients.push(object);
-        }
+        self.cleanup_removed_client(&c, report);
         eprintln!("[net] ended link {} ({:?})", c.addr, c.connected.elapsed());
         Some(c.vm_client)
     }
@@ -374,9 +370,11 @@ impl Server {
 
     /// The world is shutting down: flush and close every link.
     pub fn close_all(&mut self) {
-        for mut c in self.clients.drain(..) {
+        let removed: Vec<Client> = self.clients.drain(..).collect();
+        for mut c in removed {
             let _ = c.flush();
             let _ = c.stream.shutdown(std::net::Shutdown::Both);
+            self.cleanup_removed_client(&c, false);
         }
         self.lifecycle = LinkGate::default();
     }

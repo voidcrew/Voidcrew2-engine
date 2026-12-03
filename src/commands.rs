@@ -84,6 +84,12 @@ impl CommandQueue {
         self.used.clear();
     }
 
+    /// Drop any queued commands and tick state for a disconnected link.
+    pub(crate) fn remove_connection(&mut self, conn: u64) {
+        self.queues.retain(|(c, _)| *c != conn);
+        self.used.remove(&conn);
+    }
+
     /// The commands that may run now, in order: each client's instant commands,
     /// then its next regular command if it has not used this tick's one.
     pub(crate) fn take_ready(&mut self) -> Vec<Command> {
@@ -193,5 +199,18 @@ mod tests {
         // Running one frees a slot.
         assert_eq!(q.take_ready().len(), 2);
         assert!(q.push(step(1, 4), false));
+    }
+
+    #[test]
+    fn remove_connection_clears_queued_commands_and_used_slot() {
+        let mut q = CommandQueue::default();
+        q.push(step(1, 1), false);
+        q.push(step(1, 2), false);
+        q.push(step(2, 4), false);
+        assert_eq!(q.take_ready().len(), 2);
+        q.remove_connection(1);
+        assert!(!q.used.contains(&1));
+        assert!(q.queues.iter().all(|(c, _)| *c != 1));
+        assert!(q.used.contains(&2));
     }
 }
