@@ -757,7 +757,7 @@ impl<'a> HostRoots<'a> {
         Self { slots: &exec.host_roots, start: exec.host_roots.borrow().len() }
     }
 
-    fn add(&self, v: Val) {
+    pub(crate) fn add(&self, v: Val) {
         if counted::tracked(v) { self.slots.borrow_mut().push(v); }
     }
 
