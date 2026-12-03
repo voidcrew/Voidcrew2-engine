@@ -1,6 +1,7 @@
 //! The synchronous physical part of Voidcrew's v1 shuttle contract. Every row
 //! finishes before a callback can observe the next row. The VM still owns
 //! ChangeTurf, gas mixtures, signals, custom movement and post-move hooks.
+mod timing;
 mod turf;
 
 use super::bridge::{BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
@@ -118,7 +119,9 @@ fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .unwrap_or_else(Val::null);
     let controller = vm.text_to_path("/datum/controller/global_vars");
     let class = vm.dispatch_classes(controller).or_else(|| vm.dispatch_classes(globals));
+    let timings = std::env::var_os("RUSTYOND_HULL_TIMING").map(|_| timing::Timings::default());
     let mut run = Transfer {
+        timings: timings.as_ref(),
         vm,
         caller: f,
         depth: cx.depth + 1,
@@ -142,19 +145,26 @@ fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let _scope = crate::vm_counters::scopes::native("native physical loop");
     for row in rows {
         if row.flags & TURF != 0 {
+            let _time = timings.as_ref().map(|t| t.start("phase/turf"));
             run.turf(&row)?;
         }
         if row.flags & AREA != 0 {
+            let _time = timings.as_ref().map(|t| t.start("phase/area"));
             run.area(&row)?;
         }
         if row.flags & CONTENTS != 0 {
+            let _time = timings.as_ref().map(|t| t.start("phase/contents"));
             run.occupants(&row)?;
         }
+    }
+    if let Some(timings) = timings {
+        timings.report(vm.now.get());
     }
     Ok(BridgeOut::Value(*moved))
 }
 
 struct Transfer<'v, 'a> {
+    timings: Option<&'v timing::Timings>,
     vm: &'v Vm<'a>,
     caller: &'v Frame,
     depth: usize,
@@ -224,6 +234,7 @@ impl Transfer<'_, '_> {
     }
 
     fn invoke(&self, idx: usize, obj: Val, name: &str, args: &[Val]) -> Result<Val, String> {
+        let _time = self.timings.map(|timings| timings.start(name));
         let result = self
             .vm
             .call_frame(idx, args.to_vec(), self.depth, obj, self.caller)?;
