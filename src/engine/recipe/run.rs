@@ -1,6 +1,7 @@
 use super::{
     doc::{Action, Recipe},
     expr::Cell,
+    input::Inputs,
     seam::{Env, Layers},
     stage::core::{Check, OnFail},
 };
@@ -107,6 +108,7 @@ fn attempt(
     r: &Recipe,
     l: &mut Layers,
     base: &Env,
+    inputs: &Inputs,
     cx: &dyn GenCx,
     report: &mut Report,
 ) -> Result<(), Stop> {
@@ -129,6 +131,7 @@ fn attempt(
         } else {
             match &step.action {
                 Action::Stage(s) => s.run(l, &e, cx).map_err(Stop::from),
+                Action::Input(input) => input.bind(l, &r.names, inputs).map_err(Stop::from),
                 Action::Check(c) => check(c, l, &e, cx, report),
             }
         };
@@ -160,11 +163,23 @@ fn attempt(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn generate(
     r: &Recipe,
     w: u16,
     h: u16,
     band: u8,
+    cx: &dyn GenCx,
+) -> Result<Output, Failure> {
+    generate_with_inputs(r, w, h, band, &Inputs::default(), cx)
+}
+
+pub(crate) fn generate_with_inputs(
+    r: &Recipe,
+    w: u16,
+    h: u16,
+    band: u8,
+    inputs: &Inputs,
     cx: &dyn GenCx,
 ) -> Result<Output, Failure> {
     let start = Instant::now();
@@ -178,11 +193,18 @@ pub(crate) fn generate(
             report,
         });
     }
+    if let Err(message) = inputs.check_keys(r) {
+        return Err(Failure { message, report });
+    }
     let bytes_per_cell = r.names.levels.len() * 2
         + r.names.field_count * 4
         + r.names.mask_count
         + r.names.tag_values.len();
-    if bytes_per_cell.saturating_mul(usize::from(w) * usize::from(h)) > 512 << 20 {
+    if bytes_per_cell
+        .saturating_mul(usize::from(w) * usize::from(h))
+        .saturating_add(inputs.bytes())
+        > 512 << 20
+    {
         return Err(Failure {
             message: "recipe layer allocation exceeds job memory limit".into(),
             report,
@@ -217,7 +239,7 @@ pub(crate) fn generate(
             });
         }
         let mut l = Layers::new(&r.names, w, h);
-        let result = attempt(r, &mut l, &e, cx, &mut report);
+        let result = attempt(r, &mut l, &e, inputs, cx, &mut report);
         report.counts(r, &l);
         match result {
             Ok(()) => {

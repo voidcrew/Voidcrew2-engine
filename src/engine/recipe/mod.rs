@@ -1,6 +1,7 @@
 //! Worker-side planet recipes. The VM bridge supplies a document and resolves game paths.
 pub(crate) mod doc;
 pub(crate) mod expr;
+pub(crate) mod input;
 pub(crate) mod layers;
 pub(crate) mod preview;
 pub(crate) mod run;

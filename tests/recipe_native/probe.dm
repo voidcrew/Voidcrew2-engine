@@ -24,6 +24,7 @@
 var/global/datum/controller/GLOB
 var/global/datum/controller/SSair
 var/global/images = 0
+var/global/ore_tiles = 0
 /turf/base
 /turf/moss
 /turf/moss/pale
@@ -33,8 +34,17 @@ var/global/images = 0
 /turf/fern
 /turf/channel
 /turf/lake
+    smoothing_junction = 7
 /turf/basalt
-/turf/basalt/black
+/obj/item/stack/ore/plasma
+/turf/closed/mineral
+    var/mineralType
+    var/mineralAmt
+    var/turf_type
+/turf/closed/mineral/mycelial/abyss/amethyst
+    mineralType = /obj/item/stack/ore/plasma
+    mineralAmt = 3
+    turf_type = /turf/basalt
 /turf/lichen
 /turf/open/openspace/spring
 /obj/flower
@@ -72,26 +82,35 @@ var/global/list/shaft_cells = list()
     stages += list(list("stage"="paint","level"="shelf","rules"=list(list("when"="x <= 5","set"="clay"))))
     stages += list(list("stage"="fauna","level"="shelf","where"="1","step"=list(1,1),"chance"=1,"cap"=2, \
         "tables"=list(list("kinds"=list("clay","fern","channel"),"default"="grazer","rows"=list()))))
+    doc["layers"]["sites"] += "anchors"
+    stages += list(list("stage"="input","level"="deep","grid"="kind","sites"=list("anchors")))
     return doc
 
 /proc/palette()
     return list("moss"=/turf/moss,"pale"=/turf/moss/pale,"dark"=/turf/moss/dark,"pool"=/turf/open/openspace/spring, \
         "sand"=/turf/sand,"clay"=/turf/open/misc/dirt/dry,"channel"=/turf/channel,"fern"=/turf/fern, \
-        "basalt"=/turf/basalt,"black"=/turf/basalt/black,"lichen"=/turf/lichen,"lake"=/turf/lake, \
+        "basalt"=/turf/basalt,"black"=/turf/closed/mineral/mycelial/abyss/amethyst,"lichen"=/turf/lichen,"lake"=/turf/lake, \
         "marsh_area"=/area/marsh,"ridge_area"=/area/ridge,"flower"=/obj/flower,"stair"=/obj/stair,"grazer"=/mob/grazer,"camp"=/datum/planet_prefab/camp)
 
 /proc/level_row(list/types,gas)
     var/list/classes = list()
     for(var/type in types)
         var/smooth = (type == /turf/moss || type == /turf/open/misc/dirt/dry)
-        classes[type] = list("gas"=gas,"dense"=0,"opaque"=0,"turf_flags"=16,"image"=0,"base_icon_state"="ground", \
+        var/list/row = list("gas"=gas,"dense"=0,"opaque"=0,"turf_flags"=16,"image"=0,"base_icon_state"="ground", \
             "smoothing_flags"=smooth,"can_smooth_with"=list(7),"smoothing_groups"=list(7),"icon_variants"=list())
+        if(ispath(type,/turf/closed/mineral))
+            var/turf/closed/mineral/rock = type
+            row["gas"] = null
+            row["dense"] = TRUE
+            row["mineral_floor"] = initial(rock.turf_type)
+            row["mineral_amount"] = initial(rock.mineralAmt)
+        classes[type] = row
     return list("baseturf"=/turf/base,"air"=gas,"classes"=classes)
 
 /proc/levels()
     return list("canopy"=level_row(list(/turf/moss,/turf/moss/pale,/turf/moss/dark,/turf/sand,/turf/open/openspace/spring),"O2=20"), \
         "shelf"=level_row(list(/turf/open/misc/dirt/dry,/turf/fern,/turf/channel),"N2=20"), \
-        "deep"=level_row(list(/turf/lake,/turf/lichen,/turf/basalt,/turf/basalt/black),"CO2=20"))
+        "deep"=level_row(list(/turf/lake,/turf/lichen,/turf/basalt,/turf/closed/mineral/mycelial/abyss/amethyst),"CO2=20"))
 
 /proc/await_recipe()
     set waitfor = FALSE
@@ -139,8 +158,14 @@ var/global/list/shaft_cells = list()
     if(!isnum(id) || id < 1 || id != RD("rd_recipe_define")(fixture(),palette(),levels(),null))
         start_error = "definition handle [id]"
         return
-    RD("rd_var_bind")(list(list(/turf,"smoothing_junction","tile","u8"),list(/turf,"turf_flags","tile","u32")))
-    job = RD("rd_recipe_submit")(id,list("width"=W,"height"=H,"seed"=41,"band"=0,"deadline"=null))
+    RD("rd_var_bind")(list(list(/turf,"smoothing_junction","tile","u8"),list(/turf,"turf_flags","tile","u32"), \
+        list(/turf/closed/mineral,"mineralType","tile","palette8"),list(/turf/closed/mineral,"mineralAmt","tile","u8"),list(/turf/closed/mineral,"turf_type","tile","palette8")))
+    var/list/grid = new/list(W*H)
+    for(var/i in 1 to W*H)
+        grid[i] = (i % 3)
+    var/list/inputs = list("deep"=list("kind"=grid,"sites"=list("anchors"=list(W*H,1))))
+    job = RD("rd_recipe_submit")(id,list("width"=W,"height"=H,"seed"=41,"band"=0,"deadline"=null,"inputs"=inputs))
+    grid.Cut() // The submitted job already owns an immutable snapshot.
     if(!isnum(job) || job < 1)
         start_error = "submission [job]"
         return
@@ -183,6 +208,15 @@ var/global/list/shaft_cells = list()
             var/turf/T = locate(2+cell%W,3+round(cell/W),z)
             if(T.type != row[1] || T.loc != install_areas[row[2]+1] || T.smoothing_junction != row[10] || T.turf_flags != row[4])
                 mismatches++
+            if(istype(T,/turf/closed/mineral/mycelial/abyss/amethyst))
+                var/turf/closed/mineral/ore = T
+                ore_tiles++
+                if(ore.mineralType != /obj/item/stack/ore/plasma || ore.mineralAmt != 3 || ore.turf_type != /turf/basalt)
+                    mismatches++
+            if(istype(T,/turf/open/openspace) && !isnull(T.smoothing_junction))
+                mismatches++
+            if(istype(T,/turf/lake) && T.smoothing_junction != 7)
+                mismatches++
             if(T.flags_1 & 32)
                 images++
                 if(T.icon_state != row[11] || T.icon_state != "ground-255")
@@ -206,6 +240,9 @@ var/global/list/shaft_cells = list()
         return "done:error job metadata"
     if(report["sites"]["spring"] != 1 || length(sites) != 1 || length(sites[1]) != 7 || sites[1][3] != 3 || !report["checks"][1][3])
         return "done:error recipe report/sites"
+    var/list/anchors = RD("rd_recipe_sites")(job,"anchors")
+    if(length(anchors) != 2 || anchors[1][1] != W-1 || anchors[1][2] != H-1 || anchors[1][3] != 3 || anchors[2][1] != 0 || anchors[2][2] != 0)
+        return "done:error input anchors"
     var/list/pads = RD("rd_recipe_sites")(job,"shelter")
     var/list/missing = RD("rd_recipe_sites")(job,"absent")
     if(report["counters"]["landmarks_missed"] != 1 || !islist(missing) || length(missing) || length(pads) != 1 || pads[1][1] != sites[1][1] || length(info["areas"][1]) != 3)
@@ -242,7 +279,7 @@ var/global/list/shaft_cells = list()
         counts[kind] = total
         if(total != info[kind])
             problems += "count for [kind]"
-    if(!images || counts["eager"] + images != cells || counts["objects"] != 2 || counts["connectors"] != 1 || counts["mobs"] != 2)
+    if(!ore_tiles || !images || counts["eager"] + images != cells || counts["objects"] != 2 || counts["connectors"] != 1 || counts["mobs"] != 2)
         problems += "missing rows"
     // The checked release leaves openspace for DM cleanup. Retire these eager shafts first.
     var/shafts = length(shaft_cells)
@@ -261,6 +298,6 @@ var/global/list/shaft_cells = list()
             problems += "release [z]"
     RD("rd_job_free")(job)
     var/list/timing = RD("rd_test_longest_call")()
-    var/list/result = list("cells"=cells,"mismatches"=mismatches,"rows"=counts,"shafts"=shafts,"images"=images,"hash"=report["hash"], \
+    var/list/result = list("cells"=cells,"mismatches"=mismatches,"rows"=counts,"shafts"=shafts,"images"=images,"ore_tiles"=ore_tiles,"hash"=report["hash"], \
         "stages"=length(report["stages"]),"areas"=info["areas"],"checks"=checked_docs,"problems"=problems,"longest_call"=timing)
     return "done:[json_encode(result)]"

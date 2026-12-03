@@ -1011,7 +1011,11 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     nullable(scan)
                         .map_or_else(Val::null, |j| api::make_text(cx, &level.scan_states[j])),
                     nullable(floor).map_or_else(Val::null, |j| path(level.mineral_floors[j])),
-                    Val::num(f32::from(junction[i])),
+                    if level.junction_classes.as_ref().is_some_and(|a| !a[usize::from(cell.class)]) {
+                        crate::engine::level::bridge::class_field(cx.vm, d.classes[usize::from(cell.class)], "smoothing_junction").unwrap_or_else(Val::null)
+                    } else {
+                        Val::num(f32::from(junction[i]))
+                    },
                     api::make_text(cx, &level.icon_states[usize::from(cell.look)]),
                 ],
             ));

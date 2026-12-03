@@ -47,7 +47,10 @@ impl Layout {
 }
 
 pub(crate) enum ColumnValues {
-    Direct(Arc<[Val]>),
+    Direct {
+        values: Arc<[Val]>,
+        classes: Option<Arc<[bool]>>,
+    },
     Indexed {
         indices: Arc<[u16]>,
         dictionary: Vec<Val>,
@@ -57,7 +60,7 @@ pub(crate) enum ColumnValues {
 impl ColumnValues {
     fn get(&self, i: usize, class: usize) -> Val {
         match self {
-            Self::Direct(v) => v[i],
+            Self::Direct { values, .. } => values[i],
             Self::Indexed {
                 indices,
                 dictionary,
@@ -156,7 +159,13 @@ impl Fixture {
             } else {
                 values(vm, col, kind, n)?.into()
             };
-            streams.push((col.name, ColumnValues::Direct(vals)));
+            streams.push((
+                col.name,
+                ColumnValues::Direct {
+                    values: vals,
+                    classes: None,
+                },
+            ));
         }
         Install::begin(
             vm,
@@ -314,7 +323,11 @@ impl Install {
             let fields: Vec<_> = data
                 .classes
                 .iter()
-                .map(|&class| {
+                .enumerate()
+                .map(|(i, &class)| {
+                    if matches!(&values, ColumnValues::Direct { classes: Some(enabled), .. } if !enabled[i]) {
+                        return None;
+                    }
                     ids.iter()
                         .find_map(|&f| tiles.bindings.member(class, f).filter(|m| m.column == id))
                 })
@@ -373,7 +386,7 @@ impl Install {
                     ..
                 } => dictionary.iter().chain(defaults).for_each(remember),
                 // The planet worker only makes immediate numbers in this variant.
-                ColumnValues::Direct(items)
+                ColumnValues::Direct { values: items, .. }
                     if !matches!(
                         tiles.bindings.kind(id),
                         ColKind::Bit | ColKind::U8 | ColKind::U16 | ColKind::U32 | ColKind::F32

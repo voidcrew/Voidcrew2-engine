@@ -8,6 +8,7 @@ use super::{
     random,
     recipe::{
         doc::{Node, Recipe},
+        input::Inputs,
         run,
         seam::{Site, Value},
     },
@@ -16,6 +17,7 @@ use crate::runtime::Val;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
     time::Instant,
 };
@@ -438,9 +440,17 @@ impl Definition {
         })
     }
 
-    fn generate(&self, w: u16, h: u16, band: u8, cx: &dyn GenCx) -> Result<JobOutput, String> {
+    fn generate(
+        &self,
+        w: u16,
+        h: u16,
+        band: u8,
+        inputs: &Inputs,
+        cx: &dyn GenCx,
+    ) -> Result<JobOutput, String> {
         let start = Instant::now();
-        let out = run::generate(&self.recipe, w, h, band, cx).map_err(|e| e.to_string())?;
+        let out = run::generate_with_inputs(&self.recipe, w, h, band, inputs, cx)
+            .map_err(|e| e.to_string())?;
         let names = &self.recipe.names;
         let seed = if out.report.attempt == 0 {
             cx.seed()
@@ -538,6 +548,28 @@ fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         })(),
     )
 }
+/// Snapshot positional arrays without looking up or dispatching an individual DM cell.
+fn snapshot_inputs(cx: &BridgeCx, root: Val) -> Result<Inputs, String> {
+    let lists = cx.frame.lists();
+    Inputs::decode(
+        root,
+        |v| named(cx, v),
+        |v, limit| {
+            if v.tag != 0x28 || !lists.is_live(v.data) || lists.has_associations(v.data) {
+                return Err("expected a positional list of integers".into());
+            }
+            if lists.len(v.data) > limit {
+                return Err("input snapshot exceeds 64 MiB".into());
+            }
+            lists
+                .items(v.data)
+                .into_iter()
+                .map(|v| planet::uint(v, "input value", 0, u32::MAX))
+                .collect()
+        },
+    )
+}
+
 fn submit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     value(
         cx,
@@ -550,8 +582,12 @@ fn submit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 .borrow()
                 .get(id)
                 .ok_or("unknown recipe handle")?;
-            let [seed, w, h, band, deadline] =
-                planet::record(cx, args[1], ["seed", "width", "height", "band", "deadline"])?;
+            let ([seed, w, h, band, deadline], options) = planet::record_with_options(
+                cx,
+                args[1],
+                ["seed", "width", "height", "band", "deadline"],
+                &["inputs"],
+            )?;
             let seed = u64::from(planet::uint(seed, "seed", 1, 0xffffff)?);
             let (min, max) = def.recipe.sizes;
             let w = planet::uint(w, "width", min.into(), max.into())? as u16;
@@ -569,9 +605,18 @@ fn submit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     (remaining / f64::from(cx.vm.world.tick_lag.get())).ceil() as u64
                 ))
             };
-            let input = [seed, u64::from(w), u64::from(h), u64::from(band)]
+            let inputs = match options.get("inputs") {
+                None | Some(Val { tag: 0, .. }) => Inputs::default(),
+                Some(&root) => snapshot_inputs(cx, root)?,
+            };
+            let mut input = [seed, u64::from(w), u64::from(h), u64::from(band)]
                 .into_iter()
                 .fold(def.fingerprint, random::stream);
+            if !inputs.is_empty() {
+                let mut digest = DefaultHasher::new();
+                inputs.hash(&mut digest);
+                input = random::stream(input, digest.finish());
+            }
             let n = &def.recipe.names;
             let bytes_hint = usize::from(w)
                 * usize::from(h)
@@ -581,8 +626,8 @@ fn submit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 seed,
                 deadline_tick,
                 latency_ticks: None,
-                bytes_hint,
-                run: Box::new(move |cx| def.generate(w, h, band, cx)),
+                bytes_hint: bytes_hint + inputs.bytes(),
+                run: Box::new(move |cx| def.generate(w, h, band, &inputs, cx)),
             };
             let handle = cx.vm.engine.jobs.submit_traced(now, spec, input, |a| {
                 a.downcast_ref::<Output>().map(|o| o.hash)

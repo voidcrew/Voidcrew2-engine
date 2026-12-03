@@ -45,7 +45,7 @@ pub(crate) fn record<const N: usize>(
 
 type Fields = BTreeMap<String, Val>;
 
-fn record_with_options<const N: usize>(
+pub(crate) fn record_with_options<const N: usize>(
     cx: &BridgeCx,
     value: Val,
     keys: [&str; N],

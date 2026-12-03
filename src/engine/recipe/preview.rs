@@ -2,7 +2,8 @@
 //! the resulting kind grid and colour table, independent of job execution.
 use super::{
     doc::{Node, Recipe},
-    run::{Failure, Output, generate},
+    input::Inputs,
+    run::{Failure, Output, generate_with_inputs},
     seam::{Kind, Level},
 };
 use crate::engine::jobs::{JobSpec, JobSystem, NoCx};
@@ -14,6 +15,7 @@ use std::{
     sync::{Arc, mpsc},
 };
 
+#[cfg(test)]
 pub(crate) fn on_workers(
     recipe: Arc<Recipe>,
     w: u16,
@@ -22,8 +24,27 @@ pub(crate) fn on_workers(
     seed: u64,
     workers: usize,
 ) -> Result<Result<Output, Failure>, String> {
+    with_inputs(recipe, w, h, band, seed, workers, Inputs::default())
+}
+
+pub(crate) fn with_inputs(
+    recipe: Arc<Recipe>,
+    w: u16,
+    h: u16,
+    band: u8,
+    seed: u64,
+    workers: usize,
+    inputs: Inputs,
+) -> Result<Result<Output, Failure>, String> {
     if workers == 0 {
-        return Ok(generate(&recipe, w, h, band, &NoCx(seed)));
+        return Ok(generate_with_inputs(
+            &recipe,
+            w,
+            h,
+            band,
+            &inputs,
+            &NoCx(seed),
+        ));
     }
     let jobs = JobSystem::new(workers);
     // Receive the owned pure result directly. VM-thread publication needs
@@ -38,7 +59,7 @@ pub(crate) fn on_workers(
             latency_ticks: None,
             bytes_hint: 0,
             run: Box::new(move |cx| {
-                let result = generate(&recipe, w, h, band, cx);
+                let result = generate_with_inputs(&recipe, w, h, band, &inputs, cx);
                 tx.send(result).map_err(|_| "preview receiver closed")?;
                 Ok(Box::new(()))
             }),
@@ -76,8 +97,7 @@ fn draw_level(
     writer.write_image_data(&rgb).map_err(|e| e.to_string())?;
     writer.finish().map_err(|e| e.to_string())
 }
-const USAGE: &str =
-    "recipe-preview RECIPE.json [--out DIR] [--size N] [--seed N] [--band 0|1|2] [--workers N]";
+const USAGE: &str = "recipe-preview RECIPE.json [--inputs FILE.json] [--out DIR] [--size N] [--seed N] [--band 0|1|2] [--workers N]";
 pub(crate) fn command(args: &[String]) -> Result<(), String> {
     if args.first().is_some_and(|s| s == "--help" || s == "-h") {
         println!("{USAGE}");
@@ -85,6 +105,7 @@ pub(crate) fn command(args: &[String]) -> Result<(), String> {
     }
     let input = args.first().ok_or(USAGE)?;
     let mut output = PathBuf::from("recipe-preview");
+    let mut inputs_file = None;
     let mut size = None;
     let mut seed = 1042u64;
     let mut band = 0u8;
@@ -95,6 +116,7 @@ pub(crate) fn command(args: &[String]) -> Result<(), String> {
             .next()
             .ok_or_else(|| format!("{flag} needs a value. {USAGE}"))?;
         match flag.as_str() {
+            "--inputs" => inputs_file = Some(val),
             "--out" => output = val.into(),
             "--size" => size = Some(val.parse::<u16>().map_err(|_| "invalid --size")?),
             "--seed" => seed = val.parse().map_err(|_| "invalid --seed")?,
@@ -112,7 +134,14 @@ pub(crate) fn command(args: &[String]) -> Result<(), String> {
     let recipe = Arc::new(Recipe::decode(&doc)?);
     let size = size.unwrap_or(123u16.clamp(recipe.sizes.0, recipe.sizes.1));
     fs::create_dir_all(&output).map_err(|e| e.to_string())?;
-    let result = on_workers(recipe.clone(), size, size, band, seed, workers)?;
+    let inputs = match inputs_file {
+        Some(path) => {
+            let node = Node::json(&fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)?;
+            Inputs::from_file_node(&node)?
+        }
+        None => Inputs::default(),
+    };
+    let result = with_inputs(recipe.clone(), size, size, band, seed, workers, inputs)?;
     let mut report = match &result {
         Ok(o) => o.report.json(),
         Err(e) => e.report.json(),
