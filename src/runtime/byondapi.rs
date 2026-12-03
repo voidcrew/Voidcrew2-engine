@@ -284,7 +284,7 @@ impl ByondApiState {
     // are opaque until dispatched, so a pending callback prevents collection.
     pub(crate) fn try_native_roots(&self, exec: &ExecCtx, mut visit: impl FnMut(Val)) -> Option<()> {
         if self.active.get() {
-            let queue = self.queue.try_borrow().ok()?.clone();
+            let queue = self.queue.try_borrow().ok()?;
             if !queue.try_is_empty()? {
                 return None;
             }
@@ -515,7 +515,7 @@ fn api_with_await_hint<R: Send + 'static>(
         // A panic must not cross the extern "C" boundary (that aborts the process).
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // Even an ID-only native callback may publish a guessed string ID.
-            vm.world.dyn_strings.borrow().native_api_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            vm.exec.private_native_arg.set(false);
             op(vm, &cx)
         }))
             .unwrap_or_else(|panic| Err(native_panic(vm, panic)));
@@ -543,7 +543,7 @@ fn api_with_await_hint<R: Send + 'static>(
         let cx = current().expect("pump pushes a context");
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // Even an ID-only native callback may publish a guessed string ID.
-            vm.world.dyn_strings.borrow().native_api_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            vm.exec.private_native_arg.set(false);
             op(vm, &cx)
         }))
             .unwrap_or_else(|panic| Err(native_panic(vm, panic)));

@@ -219,6 +219,7 @@ pub(crate) struct RefCounts {
 /// protected retries ends the campaign immediately.
 #[derive(Default)]
 struct UnloadCollection {
+    diagnostic: bool,
     initial: usize,
     slices: usize,
     popped: usize,
@@ -1654,7 +1655,9 @@ impl<'a> Vm<'a> {
     pub(crate) fn request_unload_collection(&self) {
         let mut counts = self.world.ref_counts.borrow_mut();
         let initial = counts.large.as_ref().map_or(0, |p| p.len);
-        counts.unload.get_or_insert_with(|| UnloadCollection { initial, ..Default::default() });
+        counts.unload.get_or_insert_with(|| UnloadCollection {
+            initial, diagnostic: std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_some(), ..Default::default()
+        });
     }
 
     fn finish_unload_collection(&self) {
@@ -1662,12 +1665,12 @@ impl<'a> Vm<'a> {
         let Some(unload) = counts.unload.take() else { return };
         let pending = counts.large.as_ref().map_or(0, |p| p.len);
         drop(counts);
-        let diagnostic = std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_some();
+        let diagnostic = unload.diagnostic;
         let before = diagnostic.then(super::progress::process_memory);
-        let start = std::time::Instant::now();
+        let start = diagnostic.then(std::time::Instant::now);
         let packing = crate::engine::bridge::allocator::finish_vm(self, diagnostic);
         self.engine.jobs.request_allocator_collection(diagnostic);
-        if let Some((_, private, _)) = before {
+        if let (Some((_, private, _)), Some(start)) = (before, start) {
             eprintln!("[unload-gc] {}", serde_json::json!({
                 "slices": unload.slices, "popped": unload.popped, "objects": unload.objects, "lists": unload.lists,
                 "root_retries": unload.retries, "pending_before": unload.initial, "pending_after": pending,
@@ -1697,7 +1700,9 @@ impl<'a> Vm<'a> {
             }
             return;
         }
-        let unloading = self.world.ref_counts.borrow().unload.is_some();
+        let diagnostic = self.world.ref_counts.borrow().unload.as_ref().map(|u| u.diagnostic);
+        let unloading = diagnostic.is_some();
+        let measure = diagnostic == Some(true);
         if self.world.ref_counts.borrow().large.as_ref().is_none_or(|p| p.len == 0) {
             if unloading && self.tick_roots().is_ok() { self.finish_unload_collection(); }
             return;
@@ -1754,7 +1759,7 @@ impl<'a> Vm<'a> {
                 exhausted = true;
                 break;
             };
-            popped += 1;
+            if measure { popped += 1; }
             if !self.stored_zero(v) { continue; }
             if roots.contains(&key(v)) {
                 retry.push(v);
@@ -1768,7 +1773,7 @@ impl<'a> Vm<'a> {
                     self.guard_release(&mut guard, &roots, v);
                     self.world.contents.borrow_mut().vis.expired.remove(&id);
                     self.lists().collect(id);
-                    retired_lists += 1;
+                    if measure { retired_lists += 1; }
                 } else {
                     let proxy = self.world.vars_proxies.borrow().get(&id).copied();
                     if let Some(VarProxy::Obj(owner)) = proxy
@@ -1785,7 +1790,7 @@ impl<'a> Vm<'a> {
                         counts.ambiguous_proxy_owners.remove(&owner);
                         drop(counts);
                         self.lists().collect(id);
-                        retired_lists += 1;
+                        if measure { retired_lists += 1; }
                     }
                 }
                 continue;
@@ -1811,7 +1816,7 @@ impl<'a> Vm<'a> {
                 guard = None;
                 if !self.heap().exists(id) {
                     self.world.ref_counts.borrow_mut().finalizing.remove(&id);
-                    retired_objects += 1;
+                    if measure { retired_objects += 1; }
                     continue;
                 }
                 if !self.stored_zero(v) || !self.datum_can_finalize(id, class) || roots.contains(&key(v))
@@ -1841,7 +1846,7 @@ impl<'a> Vm<'a> {
                 self.forget_datum(id, class);
                 self.heap().tombstone(id);
             }
-            retired_objects += 1;
+            if measure { retired_objects += 1; }
         }
         let mut counts = self.world.ref_counts.borrow_mut();
         let pending = counts.large.as_mut().unwrap();
@@ -1849,11 +1854,13 @@ impl<'a> Vm<'a> {
         for v in retry { pending.insert(v.tag, v.data); }
         if unloading && let Some(unload) = counts.unload.as_mut() {
             unload.slices += 1;
-            unload.popped += popped;
-            unload.lists += retired_lists;
-            unload.objects += retired_objects;
-            unload.retries += rooted;
-            unload.work_us += start.elapsed().as_micros();
+            if measure {
+                unload.popped += popped;
+                unload.lists += retired_lists;
+                unload.objects += retired_objects;
+                unload.retries += rooted;
+                unload.work_us += start.elapsed().as_micros();
+            }
             if exhausted || unload.slices >= 32 {
                 drop(counts);
                 self.finish_unload_collection();

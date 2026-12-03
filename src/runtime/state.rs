@@ -1645,7 +1645,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
 }
 
 pub(crate) fn intern_text(f: &Frame, text: String) -> u32 {
-    f.world.dyn_strings.borrow_mut().intern(&f.world.strings, text, f.proc_index, |_, _| true)
+    f.world.dyn_strings.borrow_mut().intern(&f.world.strings, text, || f.proc_index, |_, _| true)
 }
 
 /// The two values stored by BYOND's linked `mob.key`/`mob.ckey` vars. Both

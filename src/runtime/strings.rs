@@ -207,9 +207,9 @@ pub(crate) struct StringPool {
     ids: HashTable<u32>,
     hashes: RandomState,
     producers: Option<HashMap<usize, Producer>>,
-    pub(crate) native_api_epoch: std::sync::atomic::AtomicU64,
     pub(crate) last_join: Option<(usize, u32, usize, usize)>,
     pub(crate) last_insert_had_no_alias: bool,
+    measure_releases: bool,
     released_strings: u64,
     released_bytes: u64,
 }
@@ -220,7 +220,9 @@ struct Producer { count: u64, bytes: u64, computed: u64 }
 impl Default for StringPool {
     fn default() -> Self {
         Self { storage: Default::default(), ids: HashTable::new(), hashes: RandomState::new(),
-            native_api_epoch: Default::default(), last_join: None, last_insert_had_no_alias: false, released_strings: 0, released_bytes: 0,
+            last_join: None, last_insert_had_no_alias: false, released_strings: 0, released_bytes: 0,
+            measure_releases: ["RUSTYOND_MEM_REQUEST", "RUSTYOND_MEM_ALLOCATOR", "RUSTYOND_STRING_PRODUCERS"]
+                .iter().any(|name| std::env::var_os(name).is_some()),
             producers: std::env::var_os("RUSTYOND_STRING_PRODUCERS").map(|_| HashMap::new()) }
     }
 }
@@ -265,7 +267,7 @@ impl StringPool {
 
     /// Decoded static text with different raw bytes can have a dynamic twin.
     /// The first static ID wins until the caller explicitly requests the twin.
-    pub(crate) fn intern(&mut self, dmb: &[String], text: String, proc: usize, accepts: impl FnOnce(u32, &str) -> bool) -> u32 {
+    pub(crate) fn intern(&mut self, dmb: &[String], text: String, proc: impl FnOnce() -> usize, accepts: impl FnOnce(u32, &str) -> bool) -> u32 {
         self.load_dmb(dmb);
         let key = Key::new(&text);
         let hash = self.hashes.hash_one(key);
@@ -274,7 +276,7 @@ impl StringPool {
         let recipe = match key { Key::Computed(recipe) => Some(recipe), Key::Literal(_) => None };
         let id = u32::try_from(dmb.len() + self.storage.entries.len()).expect("string id overflow");
         if let Some(producers) = self.producers.as_mut() {
-            let row = producers.entry(proc).or_default();
+            let row = producers.entry(proc()).or_default();
             row.count += 1;
             row.bytes += text.len() as u64;
             row.computed += u64::from(recipe.is_some());
@@ -293,9 +295,8 @@ impl StringPool {
     /// The only issued owner was an expression consumed by a legacy native
     /// call. Any reentry into the public API cancels collection before this.
     /// Keep the spelling if the native result or a newer issued row uses it.
-    pub(crate) fn release_native_arg(&mut self, dmb: &[String], id: u32, len: usize, proc: usize, epoch: u64) {
-        if self.native_api_epoch.load(std::sync::atomic::Ordering::Relaxed) != epoch
-            || id as usize + 1 != dmb.len() + self.len() { return; }
+    pub(crate) fn release_native_arg(&mut self, dmb: &[String], id: u32, len: usize, proc: usize, private: bool) {
+        if !private || id as usize + 1 != dmb.len() + self.len() { return; }
         let hash = self.storage.hash(dmb, id, &self.hashes);
         let Ok(entry) = self.ids.find_entry(hash, |&v| v == id) else { return };
         entry.remove();
@@ -316,8 +317,10 @@ impl StringPool {
         if let Some(rows) = self.producers.as_mut() && let Some(row) = rows.get_mut(&proc) {
             row.count -= 1; row.bytes -= len as u64;
         }
-        self.released_strings += 1;
-        self.released_bytes += len as u64;
+        if self.measure_releases {
+            self.released_strings += 1;
+            self.released_bytes += len as u64;
+        }
     }
 
     pub(crate) fn memory(&self) -> Value {
@@ -367,36 +370,35 @@ mod tests {
             ("[0x000]", false), ("[0xA]", false), ("[0x123456789]", false), ("#AB0000", false),
             ("#ééé", false), ("-01", false), ("-+1", false), ("--1", false), ("", false),
         ] {
-            let id = pool.intern(&dmb, text.into(), 0, |_, _| true);
+            let id = pool.intern(&dmb, text.into(), || 0, |_, _| true);
             let index = id as usize - dmb.len();
             assert_eq!(pool.get(index).as_deref(), Some(text));
             assert_eq!(matches!(pool.storage.key(index), Some(Key::Computed(_))), computed);
             assert_eq!(pool.find(&dmb, text), Some(id));
-            assert_eq!(pool.intern(&dmb, text.into(), 1, |_, _| true), id);
+            assert_eq!(pool.intern(&dmb, text.into(), || 1, |_, _| true), id);
         }
-        assert_eq!(pool.intern(&dmb, "[0x1]".into(), 0, |_, _| true), 0);
-        let twin = pool.intern(&dmb, "[0x1]".into(), 0, |_, _| false);
+        assert_eq!(pool.intern(&dmb, "[0x1]".into(), || 0, |_, _| true), 0);
+        let twin = pool.intern(&dmb, "[0x1]".into(), || 0, |_, _| false);
         assert_eq!(pool.find(&dmb, "[0x1]"), Some(twin));
         assert_eq!(pool.get(twin as usize - dmb.len()).as_deref(), Some("[0x1]"));
     }
 
     #[test]
     fn released_external_operands_return_their_space_without_moving_other_ids() {
-        let mut pool = StringPool::default();
+        let mut pool = StringPool { measure_releases: true, ..StringPool::default() };
         let dmb = vec!["unchanged".to_owned()];
-        let live = pool.intern(&dmb, "held".into(), 7, |_, _| true);
+        let live = pool.intern(&dmb, "held".into(), || 7, |_, _| true);
         for text in ["another row".to_owned(), "large text".repeat(1024), "345".to_owned()] {
-            let id = pool.intern(&dmb, text.clone(), 7, |_, _| true);
+            let id = pool.intern(&dmb, text.clone(), || 7, |_, _| true);
             let headers = pool.len();
-            pool.release_native_arg(&dmb, id, text.len(), 7, 0);
+            pool.release_native_arg(&dmb, id, text.len(), 7, true);
             assert_eq!(pool.len(), headers - 1);
             assert_eq!(pool.find(&dmb, &text), None);
             assert_eq!(pool.find(&dmb, "held"), Some(live));
         }
         assert_eq!(pool.released_strings, 3);
-        let pinned = pool.intern(&dmb, "native lookup".into(), 7, |_, _| true);
-        pool.native_api_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        pool.release_native_arg(&dmb, pinned, "native lookup".len(), 7, 0);
+        let pinned = pool.intern(&dmb, "native lookup".into(), || 7, |_, _| true);
+        pool.release_native_arg(&dmb, pinned, "native lookup".len(), 7, false);
         assert_eq!(pool.find(&dmb, "native lookup"), Some(pinned));
     }
 
@@ -410,7 +412,7 @@ mod tests {
                 1 => format!("[0x{i:x}]"),
                 _ => format!("{} {i}", "é".repeat(LARGE / 2)),
             };
-            assert_eq!(pool.intern(&[], value.clone(), 0, |_, _| true) as usize, i);
+            assert_eq!(pool.intern(&[], value.clone(), || 0, |_, _| true) as usize, i);
             expected.push(value);
         }
         for (i, text) in expected.iter().enumerate() {

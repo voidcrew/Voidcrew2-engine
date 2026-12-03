@@ -755,9 +755,14 @@ impl<'a> Vm<'a> {
         }
         let decoded = self.predecode.instructions(self, f.proc_index, words);
         loop {
-            let out = match decoded {
-                Some(code) => self.exec_body::<true>(words, f, depth, stack, pc, capture, code),
-                None => self.exec_body::<false>(words, f, depth, stack, pc, capture, &[]),
+            // Once the world switches collectors it never goes back. Specializing
+            // here removes the caller-operand guard from its instruction loop.
+            let tick = self.exec.text_dispatch.get() == super::refcount::TextDispatch::TickCollector;
+            let out = match (decoded, tick) {
+                (Some(code), true) => self.exec_body::<true, true>(words, f, depth, stack, pc, capture, code),
+                (None, true) => self.exec_body::<false, true>(words, f, depth, stack, pc, capture, &[]),
+                (Some(code), false) => self.exec_body::<true, false>(words, f, depth, stack, pc, capture, code),
+                (None, false) => self.exec_body::<false, false>(words, f, depth, stack, pc, capture, &[]),
             };
             // Byondapi's extra return after an await is not an error: no origin, no catch.
             let extra = matches!(&out, Err(e) if super::byondapi::is_extra_return(e));
@@ -1280,7 +1285,7 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn exec_body<const DECODED: bool>(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>,
+    fn exec_body<const DECODED: bool, const TICK: bool>(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>,
         mut pc: usize, capture: bool, decoded: &[Instruction]) -> Result<Outcome, String> {
         let fields = self.plain_class_fields.sites.get(self, f.proc_index, words);
         let mut budget: u64 = 0;
@@ -1348,10 +1353,10 @@ impl<'a> Vm<'a> {
             let instruction = DECODED.then(|| decoded[pc]);
             let op = instruction.map_or_else(|| words[pc], |i| i.opcode);
             let text_dispatch = self.exec.text_dispatch.get();
-            if text_dispatch == super::refcount::TextDispatch::Pending {
+            if !TICK && text_dispatch == super::refcount::TextDispatch::Pending {
                 self.settle_text_dispatch(f, stack);
             }
-            let _operands = if text_dispatch != super::refcount::TextDispatch::TickCollector && !stack.is_empty() {
+            let _operands = if !TICK && text_dispatch != super::refcount::TextDispatch::TickCollector && !stack.is_empty() {
                 let operands = callback_operands(op, words.get(pc + 1), stack);
                 if operands.is_empty() { None } else { self.save_dispatch_operands(operands) }
             } else { None };
@@ -1828,11 +1833,13 @@ impl<'a> Vm<'a> {
                         && matches!(self.string_of(function.data).as_str(), "file_append" | "dmi_create_png" | "log_write")
                         && matches!(self.string_of(library.data).rsplit(['/', '\\']).next(),
                             Some("rust_g" | "rust_g.dll" | "rust_g64.dll" | "librust_g.so")));
-                    let epoch = temporary.map(|_| self.world.dyn_strings.borrow().native_api_epoch.load(std::sync::atomic::Ordering::Relaxed));
-                    let result = self.call_ext(f, depth, library, function, &args)?;
-                    if let (Some(t), Some(epoch), super::byondapi::ApiCall::Value(v)) = (temporary, epoch, &result)
+                    if temporary.is_some() { self.exec.private_native_arg.set(true); }
+                    let result = self.call_ext(f, depth, library, function, &args);
+                    let private = temporary.is_some() && self.exec.private_native_arg.replace(false);
+                    let result = result?;
+                    if let (Some(t), super::byondapi::ApiCall::Value(v)) = (temporary, &result)
                         && !(v.tag == 6 && v.data == t.id) {
-                        self.world.dyn_strings.borrow_mut().release_native_arg(self.strings, t.id, t.len, t.proc, epoch);
+                        self.world.dyn_strings.borrow_mut().release_native_arg(self.strings, t.id, t.len, t.proc, private);
                     }
                     match result {
                         super::byondapi::ApiCall::Value(v) => stack.push(v),

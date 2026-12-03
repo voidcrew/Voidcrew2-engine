@@ -102,6 +102,9 @@ impl CreationOrder {
 #[derive(Default)]
 pub(crate) struct ObjectArena {
     issued: usize,
+    // New IDs have consecutive handles. Index their last page by offset so
+    // allocating and deleting a short-lived row never touches the sparse map.
+    recent: Vec<Option<ObjSlot>>,
     rows: SparseIds,
     blocks: Vec<Vec<ObjSlot>>,
     spare_block: Vec<ObjSlot>,
@@ -112,20 +115,25 @@ pub(crate) struct ObjectArena {
 
 impl ObjectArena {
     pub(crate) fn len(&self) -> usize { self.issued }
-    pub(crate) fn capacity(&self) -> usize { self.blocks.len() * BLOCK + self.spare_block.capacity() }
+    pub(crate) fn capacity(&self) -> usize { self.blocks.len() * BLOCK + self.spare_block.capacity() + self.recent.capacity() }
     pub(crate) fn index_bytes(&self) -> usize {
         self.rows.bytes() + self.blocks.capacity() * size_of::<Vec<ObjSlot>>()
+            + self.recent.capacity() * (size_of::<Option<ObjSlot>>() - size_of::<ObjSlot>())
     }
     pub(crate) fn history_bytes(&self) -> usize { self.creation.bytes() }
 
     #[inline]
     pub(crate) fn get(&self, id: usize) -> Option<&ObjSlot> {
+        let offset = id.wrapping_sub(self.issued - self.recent.len());
+        if let Some(slot) = self.recent.get(offset) { return slot.as_ref(); }
         let row = self.rows.get(id)? as usize;
         Some(&self.blocks[row / BLOCK][row % BLOCK])
     }
 
     #[inline]
     pub(super) fn get_mut(&mut self, id: usize) -> Option<&mut ObjSlot> {
+        let offset = id.wrapping_sub(self.issued - self.recent.len());
+        if let Some(slot) = self.recent.get_mut(offset) { return slot.as_mut(); }
         let row = self.rows.get(id)? as usize;
         Some(&mut self.blocks[row / BLOCK][row % BLOCK])
     }
@@ -147,16 +155,23 @@ impl ObjectArena {
                     (page * PAGE + offset, &self.blocks[i / BLOCK][i % BLOCK])
                 })
             })
-        })
+        }).chain(self.recent.iter().enumerate().filter_map(|(i, slot)| {
+            slot.as_ref().map(|slot| (self.issued - self.recent.len() + i, slot))
+        }))
     }
 
     pub(super) fn push(&mut self, slot: ObjSlot) {
-        let id = self.issued;
-        self.issued += 1;
-        self.creation.last_assignment(id as u32, slot.created);
-        if slot.class_id != DELETED_CLASS {
-            self.insert_row(id, slot);
+        if self.recent.len() == PAGE {
+            let mut recent = std::mem::take(&mut self.recent);
+            let base = self.issued - PAGE;
+            for (i, survivor) in recent.drain(..).enumerate() {
+                if let Some(row) = survivor { self.insert_old_row(base + i, row); }
+            }
+            self.recent = recent;
         }
+        self.creation.last_assignment(self.issued as u32, slot.created);
+        self.issued += 1;
+        self.recent.push((slot.class_id != DELETED_CLASS).then_some(slot));
     }
 
     /// Visit physical storage directly. These field buffers contain no
@@ -165,8 +180,15 @@ impl ObjectArena {
         let mut moved = 0;
         let mut copied = 0;
         let mut saved = 0;
+        for slot in self.recent.iter_mut().flatten() {
+            if let Some((bytes, released)) = slot.fields.compact_capacity() {
+                moved += 1;
+                copied += bytes;
+                saved += released;
+            }
+        }
         let n = self.blocks.len();
-        if n == 0 { return (0, 0, 0); }
+        if n == 0 { return (moved, copied, saved); }
         let mut index = self.field_compaction_block.min(n - 1);
         for _ in 0..n.min(4096) {
             for slot in &mut self.blocks[index] {
@@ -204,7 +226,7 @@ impl ObjectArena {
 
     pub(super) fn detached_mut(&mut self, id: usize) -> Option<&mut ObjSlot> {
         if id >= self.issued { return None; }
-        if self.rows.get(id).is_none() {
+        if self.get(id).is_none() {
             let mut slot = ObjSlot { class_id: DELETED_CLASS,
                 created: self.creation.retired(id as u32), ..Default::default() };
             slot.fields.0.assign_owner(id as u32);
@@ -214,6 +236,12 @@ impl ObjectArena {
     }
 
     fn insert_row(&mut self, id: usize, slot: ObjSlot) {
+        let offset = id.wrapping_sub(self.issued - self.recent.len());
+        if let Some(entry) = self.recent.get_mut(offset) { *entry = Some(slot); }
+        else { self.insert_old_row(id, slot); }
+    }
+
+    fn insert_old_row(&mut self, id: usize, slot: ObjSlot) {
         debug_assert_eq!(slot.fields.0.owner(), id as u32);
         if self.stored % BLOCK == 0 {
             let mut block = std::mem::take(&mut self.spare_block);
@@ -226,12 +254,20 @@ impl ObjectArena {
     }
 
     pub(super) fn remove_row(&mut self, id: usize) {
+        let offset = id.wrapping_sub(self.issued - self.recent.len());
+        if let Some(entry) = self.recent.get_mut(offset) {
+            *entry = None;
+            return;
+        }
         let Some(row) = self.rows.take(id) else { return };
         let row = row as usize;
         let tail = self.blocks.last_mut().unwrap();
         let moved = tail.pop().unwrap();
         self.stored -= 1;
-        if tail.is_empty() { self.spare_block = self.blocks.pop().unwrap(); }
+        if tail.is_empty() {
+            let block = self.blocks.pop().unwrap();
+            self.spare_block = if self.blocks.len() > 1 { block } else { Vec::new() };
+        }
         if row != self.stored {
             self.rows.set(moved.fields.0.owner() as usize, row as u32);
             self.blocks[row / BLOCK][row % BLOCK] = moved;

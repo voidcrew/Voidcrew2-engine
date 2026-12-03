@@ -382,7 +382,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn alloc_string(&self, s: String) -> u32 {
-        self.world.dyn_strings.borrow_mut().intern(self.strings, s, self.exec.current_proc(),
+        self.world.dyn_strings.borrow_mut().intern(self.strings, s, || self.exec.current_proc(),
             |id, text| self.string_raw.get(id as usize).is_none_or(|raw| text_bytes_match(raw, text)))
     }
 

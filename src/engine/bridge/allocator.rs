@@ -71,15 +71,15 @@ fn page_summary() -> Value {
 
 pub(crate) fn finish_vm(vm: &crate::runtime::Vm<'_>, diagnostic: bool) -> Option<Value> {
     let before = diagnostic.then(page_summary);
-    let start = std::time::Instant::now();
+    let start = diagnostic.then(std::time::Instant::now);
     let (moved, copied, saved) = vm.heap().compact_field_buffers();
-    let field_ms = start.elapsed().as_secs_f64() * 1000.;
-    let start = std::time::Instant::now();
+    let field_ms = start.map(|t| t.elapsed().as_secs_f64() * 1000.);
+    let start = diagnostic.then(std::time::Instant::now);
     let [(list_pages, list_saved), (assoc_pages, assoc_saved)] = vm.lists().compact_indices();
-    let list_ms = start.elapsed().as_secs_f64() * 1000.;
-    let start = std::time::Instant::now();
+    let list_ms = start.map(|t| t.elapsed().as_secs_f64() * 1000.);
+    let start = diagnostic.then(std::time::Instant::now);
     let (icons, icon_input, icon_saved) = vm.icon_store.icons.borrow_mut().pack_retired();
-    let icon_ms = start.elapsed().as_secs_f64() * 1000.;
+    let icon_ms = start.map(|t| t.elapsed().as_secs_f64() * 1000.);
     collect_thread();
     before.map(|pages| json!({
         "repacked_field_buffers": moved, "field_bytes_copied": copied, "field_capacity_bytes_saved": saved,
