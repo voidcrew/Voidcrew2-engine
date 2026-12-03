@@ -1,6 +1,6 @@
 use super::{Row, Transfer};
 use crate::runtime::refcount::HostRoots;
-use crate::runtime::{Val, Var, val_eq};
+use crate::runtime::{Frame, Val, Var, val_eq};
 
 impl Transfer<'_, '_> {
     fn list(&self, values: Vec<Val>) -> Val {
@@ -43,20 +43,24 @@ impl Transfer<'_, '_> {
         #[cfg(feature = "vm-counters")]
         let _scope = crate::vm_counters::scopes::native("native CopyOnTop");
         let roots = HostRoots::enter(&self.vm.exec);
-        let stack = self.list(Vec::new());
-        roots.add(stack);
-        self.vm
-            .dm_add_inplace(self.caller, stack, self.read(row.to, "baseturfs"));
-        self.vm
-            .dm_add_inplace(self.caller, stack, self.read(row.to, "type"));
+        let base = self.read(row.to, "baseturfs");
+        let class = self.read(row.to, "type");
         let start = 2usize.max(1 + count - n as usize).min(count) - 1;
-        let top = Val {
-            tag: 0x28,
-            data: lists.copy(source.data, Some(start..count)),
+        let stack = if let Some(merged) = Self::disjoint_stack(self.caller, base, class, source, start) {
+            let stack = self.list(merged);
+            roots.add(stack);
+            stack
+        } else {
+            let stack = self.list(Vec::new());
+            roots.add(stack);
+            self.vm.dm_add_inplace(self.caller, stack, base);
+            self.vm.dm_add_inplace(self.caller, stack, class);
+            let top = Val { tag: 0x28, data: lists.copy(source.data, Some(start..count)) };
+            let excluded = self.vm.list_bitwise(self.caller, "&", stack, blacklist);
+            self.vm.dm_sub_inplace(self.caller, top, excluded);
+            self.vm.dm_add_inplace(self.caller, stack, top);
+            stack
         };
-        let excluded = self.vm.list_bitwise(self.caller, "&", stack, blacklist);
-        self.vm.dm_sub_inplace(self.caller, top, excluded);
-        self.vm.dm_add_inplace(self.caller, stack, top);
         let turf = self.copy_turf(row, flags)?;
         let shared = self.invoke(
             interner,
@@ -65,6 +69,33 @@ impl Transfer<'_, '_> {
             &[stack, turf],
         )?;
         self.write(turf, "baseturfs", shared)
+    }
+
+    /// Only items already in the destination prefix can be subtracted from
+    /// the copied hull stack. Disjoint positional path lists therefore need
+    /// just the final DM list, independent of the live blacklist's contents.
+    fn disjoint_stack(frame: &Frame, base: Val, class: Val, source: Val, start: usize) -> Option<Vec<Val>> {
+        if crate::engine::probe::observing() || frame.world.region_profile.is_some() {
+            return None;
+        }
+        let lists = frame.lists();
+        let plain = |v: Val| v.tag == 0x28 && v != crate::runtime::WORLD_CONTENTS
+            && lists.is_live(v.data) && !lists.is_alist(v.data) && !lists.has_associations(v.data)
+            && frame.world.contents.borrow().area_of_view(v.data).is_none()
+            && !frame.world.vars_proxies.borrow().contains_key(&v.data);
+        if class.tag != 0x0a || !plain(source) { return None; }
+        let mut prefix = if base.tag == 0x0a { vec![base] } else if plain(base) {
+            lists.items(base.data)
+        } else { return None; };
+        prefix.push(class);
+        lists.with_positions(source.data, |positions| {
+            let top = positions.get(start..)?;
+            if !prefix.iter().all(|v| v.tag == 0x0a)
+                || !top.iter().all(|v| v.tag == 0x0a && !prefix.contains(v))
+            { return None; }
+            prefix.extend_from_slice(top);
+            Some(prefix)
+        })
     }
 
     // Match the complete applicable parent chain before replacing its known
@@ -153,5 +184,26 @@ impl Transfer<'_, '_> {
             self.write(to, field, self.read(from, field))?;
         }
         Ok(to)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_disjoint_path_stacks_preserving_order_and_duplicate_layers() {
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(Val::null(), 0);
+            let path = |id| Val { tag: 0x0a, data: id };
+            let list = |v| Val { tag: 0x28, data: f.lists().create(v, false) };
+            let source = list(vec![path(1), path(2), path(2)]);
+            let ground = list(vec![path(1), path(1)]);
+            assert_eq!(Transfer::disjoint_stack(&f, ground, path(3), source, 1),
+                Some(vec![path(1), path(1), path(3), path(2), path(2)]));
+            assert!(Transfer::disjoint_stack(&f, ground, path(2), source, 1).is_none());
+            f.lists().set(ground.data, path(1), Val::num(1.));
+            assert!(Transfer::disjoint_stack(&f, ground, path(3), source, 1).is_none());
+        });
     }
 }

@@ -343,7 +343,7 @@ impl Lists<'_> {
         self.items.borrow().get(id as usize)?.iter().rposition(|v| val_eq(v, &value))
     }
 
-    pub(super) fn has_associations(&self, id: u32) -> bool {
+    pub(crate) fn has_associations(&self, id: u32) -> bool {
         self.assoc.borrow().get(id as usize).is_some_and(|a| !a.is_empty())
     }
 

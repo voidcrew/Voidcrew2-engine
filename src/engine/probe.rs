@@ -105,6 +105,10 @@ impl Capture {
 
 // The cold path consults the bound VM, to avoid attributing another VM's stores
 // on this thread to the subject. Never inspect a borrowed arena or list here.
+pub(crate) fn observing() -> bool {
+    ENABLED.get()
+}
+
 #[inline]
 fn observe(visit: impl FnOnce(&mut Capture, Site)) {
     if ENABLED.get() {
