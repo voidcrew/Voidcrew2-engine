@@ -216,12 +216,55 @@ impl Vm<'_> {
                 }
                 Ok(false)
             }
+            "contents" if tag == 0x0b => {
+                self.replace_area_contents(f, owner, value)?;
+                Ok(true)
+            }
             "contents" if matches!(tag, 0x08..=0x0A) => {
                 self.replace_contents(f, owner.data, value)?;
                 Ok(true)
             }
             _ => Ok(false),
         }
+    }
+
+    /// DD snapshots the source, detaches the previous turfs, then applies the
+    /// source in order. A bad item stops at that item after the prefix landed.
+    fn replace_area_contents(&self, f: &Frame, owner: Val, value: Val) -> Result<(), String> {
+        let incoming = match value.tag {
+            0x28 => f.list_keys(value.data),
+            0x29 => f.contained_atoms(value.data),
+            _ => Vec::new(),
+        };
+        let current = f.contained_atoms(owner.data);
+        for turf in current {
+            if object_tag(f, turf.data) == 0x0a {
+                set_loc(f, turf.data, Val::null());
+            }
+        }
+        self.append_area_members(f, owner, value, incoming)
+    }
+
+    /// A scalar += appends that atom itself. A full-field assignment instead
+    /// enumerates the right-hand atom's contents before reaching this helper.
+    pub(super) fn add_area_contents(&self, f: &Frame, owner: u32, value: Val) -> Result<(), String> {
+        if value.tag != 0x28 {
+            return self.append_area_members(f, Val::object(owner), value, std::iter::once(value));
+        }
+        self.append_area_members(f, Val::object(owner), value, f.list_keys(value.data))
+    }
+
+    fn append_area_members(&self, f: &Frame, owner: Val, value: Val, incoming: impl IntoIterator<Item = Val>) -> Result<(), String> {
+        let associative = value.tag == 0x28 && f.lists().has_associations(value.data);
+        for member in incoming {
+            if member.tag != 0x29 || !matches!(object_tag(f, member.data), 0x08..=0x0a)
+                || (associative && f.lists().get(value.data, member).is_some())
+            {
+                return Err("cannot append to list".into());
+            }
+            set_loc(f, member.data, owner);
+        }
+        Ok(())
     }
 
     /// `A.contents = value`: everything in value moves into A, everything else in

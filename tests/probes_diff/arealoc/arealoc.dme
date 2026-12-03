@@ -1,0 +1,89 @@
+/world
+    maxx = 3
+    maxy = 2
+    maxz = 1
+
+/area/lane
+/obj/pod
+
+/proc/location(atom/movable/item, area/selected)
+    return "[isturf(item.loc)]|[item.loc == selected]|[item.x],[item.y],[item.z]"
+
+/proc/area_cases()
+    var/turf/first = locate(1, 1, 1)
+    var/turf/second = locate(3, 2, 1)
+    var/area/original = first.loc
+    var/area/lane/lane = new
+    var/area/lane/empty = new
+    lane.contents += second
+    lane.contents += first
+
+    var/obj/pod/pod = new(second)
+    var/mob/passenger = new(pod)
+    var/list/results = list()
+    pod.loc = lane
+    results += "T1=[location(pod, lane)]"
+    results += "T2=[passenger.loc == pod]|[get_step(passenger, 0) == first]"
+    var/obj/pod/created = new(lane)
+    results += "T3=[location(created, lane)]"
+    var/obj/pod/moved = new(second)
+    var/success = moved.Move(lane)
+    results += "T4=[success]|[location(moved, lane)]"
+    pod.loc = empty
+    results += "T5=[location(pod, empty)]"
+    var/obj/pod/offmap = new(empty)
+    results += "T6=[location(offmap, empty)]"
+
+    original.contents += first
+    created.loc = lane
+    results += "T7=[location(created, lane)]"
+    lane.contents += first
+    moved.loc = locate(2, 1, 1)
+    success = moved.Move(lane)
+    results += "T8=[success]|[moved.dir]|[location(moved, lane)]"
+    first.density = TRUE
+    moved.loc = second
+    moved.density = TRUE
+    success = moved.Move(lane)
+    results += "T9=[success]|[location(moved, lane)]"
+    var/obj/blocker = new(second)
+    blocker.density = TRUE
+    moved.loc = lane
+    results += "T10=[location(moved, lane)]"
+    moved.density = FALSE
+    moved.loc = lane
+    results += "T11=[location(moved, lane)]"
+
+    return results
+
+/proc/area_row(index)
+    var/list/rows = area_cases()
+    return copytext(rows[index], findtext(rows[index], "=") + 1)
+
+/proc/t1()
+    return area_row(1)
+/proc/t2()
+    return area_row(2)
+/proc/t3()
+    return area_row(3)
+/proc/t4()
+    return area_row(4)
+/proc/t5()
+    return area_row(5)
+/proc/t6()
+    return area_row(6)
+/proc/t7()
+    return area_row(7)
+/proc/t8()
+    return area_row(8)
+/proc/t9()
+    return area_row(9)
+/proc/t10()
+    return area_row(10)
+/proc/t11()
+    return area_row(11)
+
+/world/New()
+    text2file(jointext(area_cases(), "\n"), "oracle_arealoc.txt")
+    del(world)
+

@@ -1,0 +1,33 @@
+/obj/effect_base
+    icon_state = "nothing"
+
+/obj/effect_base/inherited
+
+/obj/effect_base/cleared
+    icon_state = null
+
+/obj/effect_base/cleared/descendant
+
+/obj/effect_base/cleared/named
+    icon_state = "shown"
+
+/proc/t1()
+    var/obj/effect_base/base = new
+    var/obj/effect_base/inherited/inherited = new
+    return "[base.icon_state]|[inherited.icon_state]|[initial(inherited.icon_state)]"
+
+/proc/t2()
+    var/obj/effect_base/cleared/cleared = new
+    var/obj/effect_base/cleared/descendant/descendant = new
+    return "[isnull(cleared.icon_state)]|[isnull(initial(cleared.icon_state))]|[isnull(descendant.icon_state)]"
+
+/proc/t3()
+    var/obj/effect_base/cleared/named/named = new
+    var/obj/effect_base/cleared/cleared = new
+    if(!cleared.icon_state)
+        cleared.icon_state = "displayed"
+    return "[named.icon_state]|[cleared.icon_state]"
+
+/world/New()
+    text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]", "oracle_cleariconstate.txt")
+    shutdown()

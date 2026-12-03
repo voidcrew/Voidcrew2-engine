@@ -1,0 +1,175 @@
+/world
+    maxx = 4
+    maxy = 1
+    maxz = 1
+    area = /area/original
+/area/original
+/area/new_room
+/obj/parcel
+
+/proc/state(area/room, turf/a, turf/b, turf/c)
+    return "[a.loc == room][b.loc == room][c.loc == room]|[a in room.contents][b in room.contents][c in room.contents]"
+
+/proc/check_case(mode)
+    var/turf/a = locate(1,1,1)
+    var/turf/b = locate(2,1,1)
+    var/turf/c = locate(3,1,1)
+    var/turf/spare = locate(4,1,1)
+    var/area/home = spare.loc
+    home.contents.Add(a,b,c)
+    var/area/new_room/room = new
+    room.contents.Add(a)
+    if(mode >= 28)
+        room.contents.Add(b)
+    var/obj/parcel/item = new(b)
+    var/obj/parcel/old_item
+    if(mode >= 14)
+        old_item = new(a)
+    var/obj/parcel/child
+    if(mode == 21)
+        child = new(item)
+    var/list/saved = room.contents
+    var/error = ""
+    try
+        switch(mode)
+            if(1) room.contents = list(b,c)
+            if(2) room.contents = list()
+            if(3) room.contents = null
+            if(4) room.contents = list(b,item,c)
+            if(5) room.contents = list(b,73,c)
+            if(6) room.contents = list(b,b,c)
+            if(7) room.contents = room.contents
+            if(8) room.contents = b
+            if(9) room.contents = item
+            if(10) room.contents = 7
+            if(11) room.contents = home.contents
+            if(12) room.contents = list(b = 1, c = 2)
+            if(13) room.contents = list(b,null,c)
+            if(14) room.contents = list(b,c)
+            if(15) room.contents = list(item,c)
+            if(16) room.contents = list(c,item)
+            if(17) room.contents = list(b = c)
+            if(18) room.contents = list(b, "key" = c)
+            if(19) room.contents = list(list(b,c))
+            if(20) room.contents = room.contents
+            if(21) room.contents = item
+            if(22) room.contents = list(room,b)
+            if(23) room.contents = list(new /datum,b)
+            if(24) room.contents = alist("key" = c)
+            if(25) room.contents = list(b = null)
+            if(26) room.contents = list(c, b, old_item)
+            if(27) room.contents = room
+            if(28) room.contents = room.contents
+            if(29) room.contents = room
+            if(30) room.contents = list(c,b)
+            if(31) room.contents = list(c,b,item)
+            if(32) saved += c
+            if(33) saved += list(c,item)
+            if(34) saved += list(c,null)
+            if(35) saved -= c
+            if(36) saved -= b
+            if(37) room.contents -= b
+            if(38) room.contents += list(c,item)
+            if(39) saved -= old_item
+            if(40) saved.Remove(c)
+            if(41) saved.Add(c,item)
+            if(42) saved -= list(c,b)
+    catch(var/exception/e)
+        error = e.name
+    var/res = "[state(room,a,b,c)]|home=[a.loc == home][b.loc == home][c.loc == home]|saved=[a in saved][b in saved][c in saved]|alen=[saved.len]|a=[a.loc?.type]|item=[item.loc?.type],[item.x]|old=[old_item?.loc?.type],[old_item?.x]|child=[child?.loc?.type],[child?.x]|error=[error]"
+    home.contents.Add(a,b,c,spare)
+    del(item)
+    if(old_item) del(old_item)
+    if(child) del(child)
+    return res
+
+/proc/t1()
+    return check_case(1)
+/proc/t2()
+    return check_case(2)
+/proc/t3()
+    return check_case(3)
+/proc/t4()
+    return check_case(4)
+/proc/t5()
+    return check_case(5)
+/proc/t6()
+    return check_case(6)
+/proc/t7()
+    return check_case(7)
+/proc/t8()
+    return check_case(8)
+/proc/t9()
+    return check_case(9)
+/proc/t10()
+    return check_case(10)
+/proc/t11()
+    return check_case(11)
+/proc/t12()
+    return check_case(12)
+/proc/t13()
+    return check_case(13)
+/proc/t14()
+    return check_case(14)
+/proc/t15()
+    return check_case(15)
+/proc/t16()
+    return check_case(16)
+/proc/t17()
+    return check_case(17)
+/proc/t18()
+    return check_case(18)
+/proc/t19()
+    return check_case(19)
+/proc/t20()
+    return check_case(20)
+/proc/t21()
+    return check_case(21)
+/proc/t22()
+    return check_case(22)
+/proc/t23()
+    return check_case(23)
+/proc/t24()
+    return check_case(24)
+/proc/t25()
+    return check_case(25)
+/proc/t26()
+    return check_case(26)
+/proc/t27()
+    return check_case(27)
+/proc/t28()
+    return check_case(28)
+/proc/t29()
+    return check_case(29)
+/proc/t30()
+    return check_case(30)
+/proc/t31()
+    return check_case(31)
+/proc/t32()
+    return check_case(32)
+/proc/t33()
+    return check_case(33)
+/proc/t34()
+    return check_case(34)
+/proc/t35()
+    return check_case(35)
+/proc/t36()
+    return check_case(36)
+/proc/t37()
+    return check_case(37)
+/proc/t38()
+    return check_case(38)
+/proc/t39()
+    return check_case(39)
+/proc/t40()
+    return check_case(40)
+/proc/t41()
+    return check_case(41)
+/proc/t42()
+    return check_case(42)
+
+/world/New()
+    ..()
+    for(var/i in 1 to 42)
+        text2file("T[i]=[check_case(i)]", "oracle_areabatch.txt")
+    del(world)

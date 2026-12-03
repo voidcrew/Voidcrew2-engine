@@ -175,6 +175,7 @@ pub(crate) struct WorldState {
     pub(crate) size_id: u32,
     pub(crate) vectors: PhaseCell<Vec<Vector>>,
     pub(crate) loc_id_spatial: u32,
+    pub(crate) density_id: u32,
     pub(crate) vars_id: u32,
     pub(crate) class_var_order: Vec<Vec<u32>>,
     /// Direct declaration table for each class. Static declarations point at live global slots.
@@ -845,11 +846,51 @@ fn cell_rank(dimensions: (i32, i32, i32), coords: (i32, i32, i32)) -> usize {
     (z as usize * h as usize + y as usize) * w as usize + x as usize
 }
 
+/// A movable entering a mapped area lands on its first usable turf in map order.
+/// A dense mover skips dense turfs and turfs occupied by another dense atom.
+/// An area without a usable turf is itself a valid off-map room.
+fn area_destination(f: &Frame, mover: u32, area: u32) -> Option<u32> {
+    let heap = f.heap();
+    let dense = |id| heap.get(id, f.world.density_id).is_some_and(|v| v.truthy());
+    let mover_dense = dense(mover);
+    let contents = f.world.contents.borrow();
+    let fits = |turf| !mover_dense || (!dense(turf)
+        && !contents.get(turf).iter().any(|&id| id != mover && dense(id)));
+
+    if let Some(tiles) = &f.world.tiles {
+        let first = tiles.first_in_area(area)?;
+        if fits(first) { return Some(first); }
+        let mut row = Vec::new();
+        for z in tile_xyz(first).2..=tiles.dims().2 {
+            tiles.area_tiles(area, z, &mut row);
+            if let Some(turf) = row.iter().copied().find(|&turf| fits(turf)) {
+                return Some(turf);
+            }
+        }
+        return None;
+    }
+
+    let grid = f.world.grid.borrow();
+    contents.get(area).iter().copied()
+        .filter_map(|turf| {
+            if heap.kind_of(turf) != 0x0a { return None; }
+            let (x, y, z) = grid.positions.coords(turf)?;
+            fits(turf).then_some(((z, y, x), turf))
+        })
+        .min_by_key(|&(position, _)| position)
+        .map(|(_, turf)| turf)
+}
+
 pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     #[cfg(feature = "vm-counters")]
     let _scope = crate::vm_counters::scopes::native("set_loc");
     let next_kind = if loc.tag == 0x29 { object_tag(f, loc.data) } else { 0 };
     let loc = if matches!(next_kind, 0x08..=0x0b) { loc } else { Val::null() };
+    let loc = if next_kind == 0x0b && matches!(object_tag(f, id), 0x08 | 0x09) {
+        area_destination(f, id, loc.data).map_or(loc, Val::object)
+    } else {
+        loc
+    };
     if loc.tag == 0x29 && loc.data == id { return; }
     if matches!(next_kind, 0x08 | 0x09) {
         let mut ancestor = Some(loc.data);
@@ -1296,7 +1337,7 @@ impl Frame {
         }
         let contents = self.world.contents.borrow();
         if let Some(area) = contents.area_of_view(id) {
-            return contents.area_items(area).map(Val::object).collect();
+            return contents.area_items(self, area).map(Val::object).collect();
         }
         self.lists().positional_items(id)
     }
@@ -1323,7 +1364,7 @@ impl Frame {
     pub(crate) fn contained_atoms(&self, id: u32) -> Vec<Val> {
         let contents = self.world.contents.borrow();
         if object_tag(self, id) == 0x0b {
-            return contents.area_items(id).map(Val::object).collect();
+            return contents.area_items(self, id).map(Val::object).collect();
         }
         contents.get(id).iter().copied().map(Val::object).collect()
     }
@@ -1331,14 +1372,14 @@ impl Frame {
     pub(crate) fn area_contents_len(&self, list: u32) -> Option<usize> {
         let contents = self.world.contents.borrow();
         let area = contents.area_of_view(list)?;
-        Some(contents.area_items(area).count())
+        Some(contents.area_items(self, area).count())
     }
 
     pub(crate) fn area_contents_index(&self, list: u32, key: Val) -> Option<Val> {
         let contents = self.world.contents.borrow();
         let area = contents.area_of_view(list)?;
         let index = key.as_f32() as usize;
-        Some(index.checked_sub(1).and_then(|index| contents.area_items(area).nth(index))
+        Some(index.checked_sub(1).and_then(|index| contents.area_items(self, area).nth(index))
             .map_or_else(Val::null, Val::object))
     }
 
@@ -2053,9 +2094,12 @@ impl ContentsIndex {
         self.view_areas.get(&list).copied()
     }
 
-    pub(crate) fn area_items(&self, area: u32) -> impl Iterator<Item = u32> + '_ {
+    pub(crate) fn area_items<'a>(&'a self, f: &'a Frame, area: u32) -> impl Iterator<Item = u32> + 'a {
         let mapped = self.tiles.as_ref().map(|tiles| tiles.area_members(area));
-        self.get(area).iter().copied().chain(mapped.into_iter().flatten())
+        // A movable placed into an empty area can have that area as its loc,
+        // but area.contents enumerates only turfs and the atoms on those turfs.
+        let turfs = self.get(area).iter().copied().filter(|&id| object_tag(f, id) == 0x0a);
+        turfs.chain(mapped.into_iter().flatten())
             .flat_map(|turf| std::iter::once(turf).chain(self.get(turf).iter().copied()))
     }
 
@@ -3233,6 +3277,7 @@ pub(super) mod multi_vm_tests {
                 size_id: id_of("size"),
                 vectors: Default::default(),
                 loc_id_spatial: id_of("loc"),
+                density_id: id_of("density"),
                 vars_id: id_of("vars"),
                 vars_proxies: Default::default(),
                 alist_ids: Default::default(),
