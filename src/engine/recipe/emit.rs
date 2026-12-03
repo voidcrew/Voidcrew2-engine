@@ -50,6 +50,7 @@ impl Tile {
 }
 
 pub(super) struct Level {
+    pub junction_images: BTreeMap<TypeId, BTreeMap<String, u16>>,
     pub tiles: Vec<Tile>,
     pub classes: BTreeMap<TypeId, TileClass>,
     /// Named areas indexed by definition-local id minus one.
@@ -150,8 +151,13 @@ pub(super) fn level(
             variant: v.variant,
         })?;
         if usize::from(look) == states.len() {
-            states.push(smooth::icon_state(class, v));
+            let state = smooth::icon_state(class, v);
+            if let Some(images) = spec.junction_images.get(&id) {
+                looks.values[usize::from(look)].image = images.get(&state).copied().unwrap_or(0);
+            }
+            states.push(state);
         }
+        let image = looks.values[usize::from(look)].image;
         if image == 0
             || v.deferred
             || smooth::corner(class, v.junction)

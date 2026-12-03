@@ -236,6 +236,45 @@ fn validate_stage_paths(node: &Node, stage: &str, paths: &emit::Paths) -> Result
     Ok(())
 }
 
+/// Non-mineral images store the final icon_state directly. Resolve registered
+/// junction states through the same gas and certification checks as base variants.
+fn smooth_images(
+    cx: &BridgeCx,
+    id: u32,
+    row: &super::planet::spec::TileClass,
+) -> Result<BTreeMap<String, u16>, String> {
+    use super::level::bridge::{class_field, resolve_planet_images};
+    let Some(tiles) = cx.vm.world.tiles.as_deref() else {
+        return Ok(BTreeMap::new());
+    };
+    let field = cx.vm.alloc_string("icon_state".into());
+    let states: BTreeSet<_> = tiles
+        .class_images(id)
+        .into_iter()
+        .filter_map(|image| {
+            let v = tiles
+                .image_value(image, field)
+                .or_else(|| class_field(cx.vm, id, "icon_state"))?;
+            (v.tag == 6).then(|| cx.vm.string_of(v.data))
+        })
+        .collect();
+    if states.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut candidates = super::planet::spec::TileClass {
+        gas: row.gas.clone(),
+        icon_variants: states.into_iter().map(|state| (0, state)).collect(),
+        ..Default::default()
+    };
+    resolve_planet_images(cx.vm, id, &mut candidates)?;
+    Ok(candidates
+        .icon_variants
+        .into_iter()
+        .filter(|(image, _)| *image != 0)
+        .map(|(image, state)| (state, image))
+        .collect())
+}
+
 impl Definition {
     fn decode(cx: &BridgeCx, doc: &Node, args: &[Val], fingerprint: u64) -> Result<Self, String> {
         let mut paths = emit::Paths::new();
@@ -264,11 +303,12 @@ impl Definition {
                 })
                 .collect::<Result<_, _>>()?
         };
-        let recipe = Recipe::decode_with(
+        let mut recipe = Recipe::decode_with(
             doc,
             Some(&paths.keys().cloned().collect::<Vec<_>>()),
             &params,
         )?;
+        super::recipe::stage::populate::register_counters(doc, &mut recipe.names)?;
         let lookup = |symbol: u32, tag: u8, kind: &str| {
             let name = &recipe.names.palette[symbol as usize];
             paths
@@ -339,6 +379,14 @@ impl Definition {
                     })?,
                 );
             }
+            let mut junction_images = BTreeMap::new();
+            for (&id, class) in &classes {
+                if class.smoothing_flags & 3 != 0
+                    && !super::level::bridge::mineral(&cx.vm.class_paths[id as usize])
+                {
+                    junction_images.insert(id, smooth_images(cx, id, class)?);
+                }
+            }
             let mut tiles = vec![];
             let mut areas = vec![];
             for (i, tile) in recipe.palette[depth].iter().enumerate() {
@@ -374,6 +422,7 @@ impl Definition {
                 });
             }
             levels.push(emit::Level {
+                junction_images,
                 tiles,
                 areas,
                 classes,

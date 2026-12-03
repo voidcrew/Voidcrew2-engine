@@ -13,12 +13,23 @@
     var/smoothing_junction
     var/turf_flags
     var/flags_1
+/turf
+    var/air
+    var/baseturfs
+    var/initial_gas_mix
+/datum/controller
+    var/list/planetary_shared_turf_air = list()
+    var/list/planetary = list()
+/datum/gas_mixture/immutable/planetary/shared_turf
+var/global/datum/controller/GLOB
+var/global/datum/controller/SSair
+var/global/images = 0
 /turf/base
 /turf/moss
 /turf/moss/pale
 /turf/moss/dark
 /turf/sand
-/turf/clay
+/turf/open/misc/dirt/dry
 /turf/fern
 /turf/channel
 /turf/lake
@@ -28,6 +39,7 @@
 /turf/open/openspace/spring
 /obj/flower
 /obj/stair
+/mob/grazer
 /datum/planet_prefab/camp
 /area/default_level
 /area/marsh
@@ -57,25 +69,28 @@ var/global/list/shaft_cells = list()
     stages += list(list("stage"="place","connector"="spring_stair","at"="spring"))
     stages += list(list("stage"="landmarks","pads"=list(list("name"="shelter","level"="deep","at"="spring","reserve"=list(1,1),"prefab"="camp"), \
         list("name"="absent","level"="deep","at"="spring","require"="0","reserve"=list(1,1),"prefab"="camp"))))
+    stages += list(list("stage"="paint","level"="shelf","rules"=list(list("when"="x <= 5","set"="clay"))))
+    stages += list(list("stage"="fauna","level"="shelf","where"="1","step"=list(1,1),"chance"=1,"cap"=2, \
+        "tables"=list(list("kinds"=list("clay","fern","channel"),"default"="grazer","rows"=list()))))
     return doc
 
 /proc/palette()
     return list("moss"=/turf/moss,"pale"=/turf/moss/pale,"dark"=/turf/moss/dark,"pool"=/turf/open/openspace/spring, \
-        "sand"=/turf/sand,"clay"=/turf/clay,"channel"=/turf/channel,"fern"=/turf/fern, \
+        "sand"=/turf/sand,"clay"=/turf/open/misc/dirt/dry,"channel"=/turf/channel,"fern"=/turf/fern, \
         "basalt"=/turf/basalt,"black"=/turf/basalt/black,"lichen"=/turf/lichen,"lake"=/turf/lake, \
-        "marsh_area"=/area/marsh,"ridge_area"=/area/ridge,"flower"=/obj/flower,"stair"=/obj/stair,"camp"=/datum/planet_prefab/camp)
+        "marsh_area"=/area/marsh,"ridge_area"=/area/ridge,"flower"=/obj/flower,"stair"=/obj/stair,"grazer"=/mob/grazer,"camp"=/datum/planet_prefab/camp)
 
 /proc/level_row(list/types,gas)
     var/list/classes = list()
     for(var/type in types)
-        var/smooth = (type == /turf/moss || type == /turf/clay)
+        var/smooth = (type == /turf/moss || type == /turf/open/misc/dirt/dry)
         classes[type] = list("gas"=gas,"dense"=0,"opaque"=0,"turf_flags"=16,"image"=0,"base_icon_state"="ground", \
             "smoothing_flags"=smooth,"can_smooth_with"=list(7),"smoothing_groups"=list(7),"icon_variants"=list())
     return list("baseturf"=/turf/base,"air"=gas,"classes"=classes)
 
 /proc/levels()
     return list("canopy"=level_row(list(/turf/moss,/turf/moss/pale,/turf/moss/dark,/turf/sand,/turf/open/openspace/spring),"O2=20"), \
-        "shelf"=level_row(list(/turf/clay,/turf/fern,/turf/channel),"N2=20"), \
+        "shelf"=level_row(list(/turf/open/misc/dirt/dry,/turf/fern,/turf/channel),"N2=20"), \
         "deep"=level_row(list(/turf/lake,/turf/lichen,/turf/basalt,/turf/basalt/black),"CO2=20"))
 
 /proc/await_recipe()
@@ -83,6 +98,13 @@ var/global/list/shaft_cells = list()
     waited = RD("rd_job_wait")(job)
 
 /proc/recipe_start()
+    GLOB = new
+    SSair = new
+    var/datum/shared = new /datum/gas_mixture/immutable/planetary/shared_turf
+    GLOB.planetary_shared_turf_air["N2=20"] = shared
+    SSair.planetary["N2=20"] = new /datum/gas_mixture/immutable/planetary
+    RD("rd_image_define")(/turf/open/misc/dirt/dry,list("flags_1"=32,"baseturfs"=/turf/base, \
+        "initial_gas_mix"="N2=20","air"=shared,"icon_state"="ground-255"))
     var/list/doc = fixture()
     var/list/p = palette()
     var/list/lv = levels()
@@ -161,6 +183,10 @@ var/global/list/shaft_cells = list()
             var/turf/T = locate(2+cell%W,3+round(cell/W),z)
             if(T.type != row[1] || T.loc != install_areas[row[2]+1] || T.smoothing_junction != row[10] || T.turf_flags != row[4])
                 mismatches++
+            if(T.flags_1 & 32)
+                images++
+                if(T.icon_state != row[11] || T.icon_state != "ground-255")
+                    mismatches++
             if(istype(T,/turf/open/openspace))
                 shaft_cells += T
             cell++
@@ -182,7 +208,7 @@ var/global/list/shaft_cells = list()
         return "done:error recipe report/sites"
     var/list/pads = RD("rd_recipe_sites")(job,"shelter")
     var/list/missing = RD("rd_recipe_sites")(job,"absent")
-    if(!islist(missing) || length(missing) || length(pads) != 1 || pads[1][1] != sites[1][1] || length(info["areas"][1]) != 3)
+    if(report["counters"]["landmarks_missed"] != 1 || !islist(missing) || length(missing) || length(pads) != 1 || pads[1][1] != sites[1][1] || length(info["areas"][1]) != 3)
         return "done:error pad or area lookup"
     var/list/base_areas = list()
     var/cells = 0
@@ -216,7 +242,7 @@ var/global/list/shaft_cells = list()
         counts[kind] = total
         if(total != info[kind])
             problems += "count for [kind]"
-    if(counts["eager"] != cells || counts["objects"] != 2 || counts["connectors"] != 1)
+    if(!images || counts["eager"] + images != cells || counts["objects"] != 2 || counts["connectors"] != 1 || counts["mobs"] != 2)
         problems += "missing rows"
     // The checked release leaves openspace for DM cleanup. Retire these eager shafts first.
     var/shafts = length(shaft_cells)
@@ -235,6 +261,6 @@ var/global/list/shaft_cells = list()
             problems += "release [z]"
     RD("rd_job_free")(job)
     var/list/timing = RD("rd_test_longest_call")()
-    var/list/result = list("cells"=cells,"mismatches"=mismatches,"rows"=counts,"shafts"=shafts,"hash"=report["hash"], \
+    var/list/result = list("cells"=cells,"mismatches"=mismatches,"rows"=counts,"shafts"=shafts,"images"=images,"hash"=report["hash"], \
         "stages"=length(report["stages"]),"areas"=info["areas"],"checks"=checked_docs,"problems"=problems,"longest_call"=timing)
     return "done:[json_encode(result)]"

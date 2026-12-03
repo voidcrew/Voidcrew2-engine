@@ -53,6 +53,7 @@ fn fixture(w: u16, h: u16) -> (Names, Level, Layers) {
     (
         names,
         Level {
+            junction_images: BTreeMap::new(),
             tiles,
             classes,
             areas: vec!["hollow".into(), "rim".into()],
@@ -88,7 +89,9 @@ fn weighted_palette_and_three_areas_match_each_cell() {
 
 #[test]
 fn smoothing_uses_cardinals_and_their_shared_corner() {
-    let (names, spec, mut layers) = fixture(3, 3);
+    let (names, mut spec, mut layers) = fixture(3, 3);
+    spec.junction_images
+        .insert(12, BTreeMap::from([("wall-21".into(), 25)]));
     layers
         .kinds_mut(0)
         .copy_from_slice(&[0, 0, 0, 0, 1, 1, 0, 1, 1]);
@@ -96,6 +99,8 @@ fn smoothing_uses_cardinals_and_their_shared_corner() {
     let i = level.data.cells[4].look as usize;
     assert_eq!(level.data.looks[i].junction, 21);
     assert_eq!(level.icon_states[i], "wall-21");
+    assert_eq!(level.data.cells[4].image, 25);
+    assert_eq!(level.data.cells[8].image, 0);
 }
 
 #[test]

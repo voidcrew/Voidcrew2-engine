@@ -464,6 +464,26 @@ impl Plan<'_> {
         }
     }
 
+    fn row(&self, cx: &BridgeCx, index: usize, depth: usize, width: u16, recipe: bool) -> Val {
+        let (cell, path) = self.entry(index);
+        let w = u32::from(width);
+        let vars = match self {
+            Self::Recipe(rows) => crate::engine::recipe_bridge::vars(cx, &rows[index].vars),
+            _ => Val::null(),
+        };
+        let fields = [
+            Val::num((cell % w) as f32),
+            Val::num((cell / w) as f32),
+            Val::num((depth + 1) as f32),
+            path.map_or_else(Val::null, |data| Val {
+                tag: cx.frame.world.class_tags[data as usize],
+                data,
+            }),
+            vars,
+        ];
+        api::make_list(cx, if recipe { &fields } else { &fields[..4] })
+    }
+
     fn entry(&self, index: usize) -> (u32, Option<TypeId>) {
         match self {
             Self::Ruins(entries, w) => {
@@ -697,7 +717,7 @@ impl Output {
     }
 
     // Transitional materialization for DM runtimes without level commit. This cursor
-    // is independent of all nine placement plans and never changes the replay hash.
+    // is independent of the placement plans and never changes the replay hash.
     fn take_terrain(&self, cx: &BridgeCx, max: usize) -> BridgeResult {
         // The transitional reader covers the surface level only.
         let surface = &self.levels[0];
@@ -891,29 +911,18 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .ok_or_else(|| format!("unknown planet plan kind '{name}'"))?;
     cx.vm.engine.jobs.with_output(handle, |out: &Output| {
         let mut rows = Vec::new();
-        let make_row = |depth:usize, level:&LevelOutput, plan:&Plan, i:usize| {
-            let w = u32::from(level.level.data.width);
-            let (cell, path) = plan.entry(i);
-            let fields = [Val::num((cell % w) as f32), Val::num((cell / w) as f32),
-                Val::num((depth+1) as f32), path.map_or_else(Val::null, |data| Val {
-                    tag:cx.frame.world.class_tags[data as usize], data })];
-            if out.recipe.is_none() {return api::make_list(cx,&fields);}
-            let vars = match plan {
-                Plan::Recipe(entries) => crate::engine::recipe_bridge::vars(cx,&entries[i].vars),
-                _ => Val::null(),
-            };
-            api::make_list(cx,&[fields[0],fields[1],fields[2],fields[3],vars])
-        };
-        if name == "connectors" && out.recipe.is_none() {return Err("unknown planet plan kind 'connectors'".into());}
+        if name == "connectors" && out.recipe.is_none() {
+            return Err("unknown planet plan kind 'connectors'".into());
+        }
         if name == "objects" && let Some(recipe) = &out.recipe {
             let start = recipe.object_cursor.get();
             let end = start.saturating_add(max).min(recipe.object_order.len());
-            for &(depth,i) in &recipe.object_order[start..end] {
+            for &(depth, i) in &recipe.object_order[start..end] {
                 let level = &out.levels[depth];
-                rows.push(make_row(depth,level,&level.plan(kind),i));
+                rows.push(level.plan(kind).row(cx, i, depth, level.level.data.width, true));
             }
             recipe.object_cursor.set(end);
-            return Ok(BridgeOut::Value(api::make_list(cx,&rows)));
+            return Ok(BridgeOut::Value(api::make_list(cx, &rows)));
         }
         for (depth, level) in out.levels.iter().enumerate() {
             if rows.len() == max {
@@ -923,7 +932,9 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             let mut offsets = level.offsets.get();
             let start = offsets[kind];
             let end = start.saturating_add(max - rows.len()).min(plan.len());
-            for i in start..end { rows.push(make_row(depth,level,&plan,i)); }
+            for i in start..end {
+                rows.push(plan.row(cx, i, depth, level.level.data.width, out.recipe.is_some()));
+            }
             offsets[kind] = end;
             level.offsets.set(offsets);
         }
