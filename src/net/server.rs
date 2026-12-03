@@ -1164,14 +1164,17 @@ impl MapLink {
         }
     }
 
-    fn install_skin(&mut self, config: &ServerConfig) {
-        if !self.skin_sent {
-            if config.skin.is_empty() {
-                self.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
-            } else {
-                self.send(S2C_SKIN_TEXT, &skin_text(&config.skin, &config.hub, Some(skin_hub_flags(&config.hub))));
-            }
+    fn send_skin(&mut self, config: &ServerConfig) {
+        if self.skin_sent { return; }
+        if config.skin.is_empty() {
+            self.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
+        } else {
+            self.send(S2C_SKIN_TEXT, &skin_text(&config.skin, &config.hub, Some(skin_hub_flags(&config.hub))));
         }
+    }
+
+    fn install_skin(&mut self, config: &ServerConfig) {
+        self.send_skin(config);
         self.skin_installed();
     }
 
@@ -6141,7 +6144,7 @@ impl Server {
         if self.clients[idx].phase == Phase::StartingClient {
             // IsBanned accepted this player. Only the resource loader and replies
             // to this link's skin queries may run while client/New is parked.
-            if self.clients[idx].res_listed && matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET) {
+            if self.clients[idx].res_listed && matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET | C2S_KEEPALIVE | C2S_SYNC_MARKER) {
                 let resources = self.config.resources.len() + self.dynamic_resources.len();
                 self.clients[idx].check_admitted_size(typ, f.payload.len(), &self.config.client_limits, resources)?;
                 return self.receive_command(idx, typ, plain);
@@ -6474,7 +6477,36 @@ impl Server {
             let c = &mut self.clients[idx];
             if !c.pending_world {
                 c.pending_world = true;
-                c.install_skin(&self.config);
+                // DreamSeeker services its named controls after entering the
+                // world window. Give it a blank viewport until the game accepts
+                // this client. It must not see the live map, HUD or player yet.
+                if let Some(world) = &self.world {
+                    let view = world.viewport();
+                    c.send(0x00c8, &tile_size(world.tile_w, world.tile_h, world.map_format));
+                    c.send(0x003e, &world.bounds_body_with(false, view));
+                    c.send(0x008d, &self.config.client_script);
+                    c.send_skin(&self.config);
+                    c.send(0x0072, &world_info(&world.world_name));
+                    c.send(S2C_SELFREF, &WireWorld::self_ref_body(0));
+                    if let Some(body) = world.appearance_body(world.client_appid) {
+                        c.send(S2C_APPEARANCE, body);
+                    }
+                    c.send(S2C_CLIENTBIND, &world.clientbind_body());
+                    c.send(0x003e, &world.bounds_body_with(true, view));
+                    let (turfs, areas) = world.empty_view_grids(view);
+                    c.send(S2C_MAPGRID, &turfs);
+                    c.send(S2C_TURFGRID, &areas);
+                    c.send(S2C_INVIEW, &EMPTY_TABLE_BODY);
+                    let eye = world.eye_state();
+                    let delta = VisionDelta { bounds: true, ..VisionSent::fresh().delta(&eye) };
+                    c.send(S2C_WORLDSTATE, &world.worldstate_for_live_eye_mode(
+                        0, 0, 0, 2, true, view, &eye, SelfRec { reference: 0, key: 0 },
+                        &delta, 0xffff, SelfRecordMode::Empty, 0, 0,
+                    ));
+                } else {
+                    c.send_skin(&self.config);
+                }
+                c.skin_installed();
             }
             return;
         }
@@ -7929,8 +7961,10 @@ mod tests {
         }).unwrap();
         let addr = server.local_addr().unwrap();
         let mut peer = MockClient::handshake(&mut server, addr);
+        server.set_world(crate::net::wire::capture_world_for_tests());
         let conn = server.clients[0].conn_id;
         server.clients[0].phase = Phase::AwaitingAdmission;
+        server.clients[0].player_ready = true;
         server.lifecycle.held.insert(conn);
         assert!(server.begin_client_new(conn));
         assert!(server.bind_vm_client(conn, 17));
@@ -7950,7 +7984,12 @@ mod tests {
         peer.send(&mut server, C2S_PRODUCED, &[]);
         let initial = peer.read_until(S2C_WINGET);
         assert!(initial.iter().any(|(kind, _)| *kind == S2C_SKIN_TEXT));
-        assert!(!initial.iter().any(|(kind, _)| matches!(*kind, S2C_BROWSE | S2C_BROWSE_RSC | S2C_WORLDSTATE)));
+        let world = server.world.as_ref().unwrap();
+        let grids = world.empty_view_grids(world.viewport());
+        assert!(initial.contains(&(S2C_MAPGRID, grids.0)));
+        assert!(initial.contains(&(S2C_TURFGRID, grids.1)));
+        assert!(initial.iter().any(|(kind, body)| *kind == S2C_WORLDSTATE && body.ends_with(&[0; 11])));
+        assert!(!initial.iter().any(|(kind, _)| matches!(*kind, S2C_BROWSE | S2C_BROWSE_RSC | S2C_HUD | S2C_REFBIND)));
         assert!(!server.clients[0].sent_refresh);
         peer.send(&mut server, S2C_WINGET, &winget_reply("320x240", 23));
         assert_eq!(server.take_winget_replies(), [(23, "320x240".to_owned())]);
