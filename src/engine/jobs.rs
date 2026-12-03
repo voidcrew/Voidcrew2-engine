@@ -30,6 +30,8 @@ pub(crate) enum JobStatus {
 }
 
 pub(crate) trait GenCx: Sync {
+    /// Optional stage measurements for offline generation tools.
+    fn record_stage(&self, _stage: &'static str, _elapsed: Duration) {}
     fn cancelled(&self) -> bool;
     fn set_progress(&self, percent: u8);
     fn seed(&self) -> u64;

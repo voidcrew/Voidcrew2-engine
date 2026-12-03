@@ -20,6 +20,7 @@ mod lifecycle;
 mod format;
 mod net;
 mod opcodes;
+mod planet_preview;
 mod runtime;
 
 use std::cell::{Cell, RefCell};
@@ -2249,6 +2250,14 @@ fn headless_tick(vm: &Vm<'_>, report: &mut Option<metrics::Reporter>) {
 }
 
 fn main() {
+    let mut args = env::args().skip(1);
+    if args.next().as_deref() == Some("planet-preview") {
+        if let Err(error) = planet_preview::run(args) {
+            eprintln!("planet-preview: {error}");
+            std::process::exit(2);
+        }
+        return;
+    }
     // DM global initializers recurse much deeper than the default 8 MiB main
     // thread stack on a full tgstation world. The VM is non-Send, so instead
     // of moving it we run the entire program body on a large-stack worker.
@@ -2272,6 +2281,7 @@ fn run() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: {} <world.dmb> [--listen host:port] [--jobs N] [options]", args[0]);
+        eprintln!("       {} planet-preview --help", args[0]);
         return;
     }
     let path = &args[1];

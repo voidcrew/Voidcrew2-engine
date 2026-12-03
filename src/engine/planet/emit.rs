@@ -297,7 +297,9 @@ pub(crate) fn generate_with_ruins(
         false,
     )?;
     cx.set_progress(72);
+    let population_started = Instant::now();
     let mut plans = populate::plan(&grid, spec, params, cx)?;
+    cx.record_stage("population", population_started.elapsed());
     plans.ruins = placements;
     cx.set_progress(85);
     let level = encode(&grid, spec, params.seed, plans, cx)?;
@@ -330,9 +332,12 @@ pub(super) fn prepare_grid(
     stack: bool,
 ) -> Result<PreparedGrid, String> {
     let terrain = r#gen::generate(terrain, params, &TerrainProgress(cx))?;
+    cx.record_stage("terrain", std::time::Duration::from_micros(terrain.gen_micros));
+    let ore_started = Instant::now();
     let mut grid = Grid::new(terrain.levels.into_iter().next().unwrap(), spec);
     ore::place(&mut grid, &spec.ore, params, cx)?;
     grid.reserve(dock_rows, surface_reservations.unwrap_or_default())?;
+    cx.record_stage("ore_and_reservations", ore_started.elapsed());
     let (placements, ruin_plan_micros) = if surface_reservations.is_some() {
         let start = Instant::now();
         let original_flags = stack.then(|| grid.flags.clone());
@@ -347,9 +352,12 @@ pub(super) fn prepare_grid(
         (Vec::new(), 0)
     };
     cx.set_progress(60);
+    cx.record_stage("ruins", std::time::Duration::from_micros(ruin_plan_micros));
+    let rivers_started = Instant::now();
     if allow_rivers && let Some(r) = &spec.rivers {
         rivers::carve(&mut grid, spec, r, params.seed, cx)?;
     }
+    cx.record_stage("rivers", rivers_started.elapsed());
     Ok(PreparedGrid {
         grid,
         placements,
@@ -400,7 +408,10 @@ pub(super) fn encode(
     mut plans: Plans,
     cx: &dyn GenCx,
 ) -> Result<GeneratedLevel, String> {
+    let smoothing_started = Instant::now();
     let visuals = smooth::bake(grid, spec, seed, cx)?;
+    cx.record_stage("smoothing", smoothing_started.elapsed());
+    let encoding_started = Instant::now();
     let (mut classes, mut areas, mut looks) = (Palette::new(), Palette::new(), Palette::new());
     let (mut biomes, mut gas, mut minerals, mut scans, mut floors) = (
         Palette::new(),
@@ -492,6 +503,7 @@ pub(super) fn encode(
     .into_iter()
     .map(|(name, bytes)| ColumnData { name, bytes })
     .collect();
+    cx.record_stage("encoding", encoding_started.elapsed());
     Ok(GeneratedLevel {
         data: LevelData {
             width: grid.level.width,

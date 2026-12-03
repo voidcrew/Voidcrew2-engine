@@ -743,7 +743,7 @@ fn dmi_states(metadata: &str) -> Result<(usize, usize, Vec<State>), String> {
 }
 
 impl Icon {
-    fn decode(bytes: &[u8]) -> Result<Self, String> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
         let mut decoder = png::Decoder::new(Cursor::new(bytes));
         decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = decoder.read_info().map_err(|e| format!("icon PNG: {e}"))?;
@@ -813,6 +813,12 @@ impl Icon {
             states,
             ref_state: None,
         })
+    }
+
+    /// An unmodified south-facing frame for offline map previews, in PNG row order.
+    pub(crate) fn still_frame(&self, name: &str) -> Option<(usize, usize, &[[u8; 4]])> {
+        let state = self.states.iter().find(|s| !s.moving && s.name == name)?;
+        Some((self.width, self.height, state.tile(2, 1)?))
     }
 
     /// `icon(file, state, dir, frame, moving)`: the first state named `name` of
