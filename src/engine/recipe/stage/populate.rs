@@ -15,6 +15,20 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
+/// Document readers can register the report counter before decoding stage
+/// expressions or allocating an attempt's layers.
+pub(crate) fn register_counters(root: &Node, names: &mut Names) -> Result<(), String> {
+    if names.counter(landmarks::MISSED).is_err()
+        && root
+            .items("stages")?
+            .iter()
+            .any(|s| s.named("stage") == Ok("landmarks"))
+    {
+        names.counters.push(landmarks::MISSED.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn decode(
     kind: &str,
     body: &Node,
