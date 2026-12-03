@@ -81,6 +81,9 @@ impl PendingLogins {
 /// The login gate for one completed login: `world/IsBanned`, then the
 /// duplicate-key check.
 pub fn gate_login(vm: &Vm<'_>, server: &mut Server, login: &ClientLogin, pending: &mut PendingLogins) -> Gate {
+    if !server.login_ready_for_vm(login.connection) {
+        return Gate::Stop;
+    }
     let verdict = match vm.world_proc("IsBanned") {
         Some(proc) => {
             // (key, address, computer_id, type); usr is null.

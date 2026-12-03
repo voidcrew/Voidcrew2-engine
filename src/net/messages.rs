@@ -124,8 +124,13 @@ pub const MIN_CLIENT_VERSION: u32 = 490;
 #[repr(u16)]
 pub enum QuitReason {
     Unexpected = 2,
+    DuplicateKey = 3,
     VersionTooNew = 4,
     VersionTooOld = 5,
+    BadKey = 6,
+    /// Reserved for an established clock-skew verdict.
+    ClockSkew = 7,
+    CertificateFailed = 9,
 }
 
 /// Whether DD 516 has a handler for this c2s id on a logged-in link (its

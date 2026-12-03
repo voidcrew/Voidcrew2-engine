@@ -359,6 +359,22 @@ the initial value, and two Guest clients on dd.exe have not been compared. A
 guest body without a valid check word is logged (dd.exe refuses it with reason
 6) but kept.
 
+### Optional admission gate for uncertified keys
+
+Pass `--require-hub-cert` with `--listen` to require a trusted verdict before a member
+claim can reach DM, including on loopback. This first pass has no hub verifier.
+Member logins therefore end with certificate failure (quit 9) within five seconds
+of the login record being processed. An unsolicited certificate answer cannot
+admit a member. Reason 7 is available to a server-side clock-skew verdict. The
+native clock comparison, stock challenge and acknowledgment/re-key are still open.
+
+A recognized guest record with a valid guest check word can proceed under its
+engine-derived guest name and through the normal VM ban gate. A bad guest record
+ends with quit 6. A checked guest cannot evict an existing or already waiting
+guest of the same key (quit 3). Strict links skip raw socket logging and map replay
+capture, which would otherwise store handshake material. The default login behavior
+is the one described above.
+
 ## World lifecycle on the wire
 
 With the VM serving, a login waits for `world/IsBanned(key, address,
