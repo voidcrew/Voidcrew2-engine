@@ -3511,6 +3511,8 @@ pub(super) mod multi_vm_tests {
             let args = list(vec![Val::num(19.0)]);
             let source = Val::object(vm.heap().alloc(4, &[(lookup, listeners)]));
             let handler = Val::object(vm.heap().alloc(4, &[(handlers, procs)]));
+            let roots = super::super::refcount::HostRoots::enter(&vm.exec);
+            for retained in [args, source, handler] { roots.add(retained); }
             vm.lists().set(listeners.data, signal, handler);
             vm.lists().set(procs.data, source, by_signal);
             vm.lists().set(by_signal.data, signal, Val { tag: 0x26, data: 3 });
