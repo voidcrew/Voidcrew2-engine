@@ -39,7 +39,7 @@ class LevelReport(unittest.TestCase):
         path = Path("sample.tsv")
         with patch("builtins.open", mock_open(read_data=sample())):
             _, coverage, ranking = collect(path)
-            bounds = forecast(path, ranking, coverage.raw_ids)
+            bounds = forecast(path, ranking, coverage.raw_ids, {"BC": {1, 7}})
         ranked = [key[3] for key in ranking]
         self.assertEqual(ranked[:2], ["b", "queue"])
         self.assertEqual(ranked[-1], "c")
@@ -53,6 +53,7 @@ class LevelReport(unittest.TestCase):
             self.assertEqual(bound.saved_times_n[8], 8 * savings)
             self.assertAlmostEqual(bound.speedup(1000, 8), 1000 / (1000 - savings))
         self.assertEqual(bounds[0, "snapshot", "tick"].saved_times_n[8], 8 * 90)
+        self.assertEqual(bounds["BC", "snapshot", "fire"].saved_times_n[8], 8 * 40)
 
     def test_incomplete_trace_is_rejected(self):
         incomplete = sample().split("M\tend")[0]

@@ -174,7 +174,7 @@ class Bound:
         return total * n / (total * n - self.saved_times_n[n])
 
 
-def forecast(path, ranking, raw_ids):
+def forecast(path, ranking, raw_ids, packages=None):
     # Requiring all distinct writes to rank <= k gives the exact result of
     # deleting the same first k sites from every unit's set. Multiplicity is
     # relevant for overhead and counters, but never makes a second blocker.
@@ -185,10 +185,12 @@ def forecast(path, ranking, raw_ids):
         for u in batch:
             if not u.z:
                 continue
-            last_blocker = max((ranks[i] for i in u.writes), default=0)
-            for k in REPAIRS:
-                if k != "all" and last_blocker > k:
-                    continue
+            required = {ranks[i] for i in u.writes}
+            last_blocker = max(required, default=0)
+            scenarios = [k for k in REPAIRS if k == "all" or last_blocker <= k]
+            if packages:
+                scenarios.extend(name for name, sites in packages.items() if required <= sites)
+            for k in scenarios:
                 for reads in ("snapshot",) if u.reads else ("strict", "snapshot"):
                     groups[k, reads, "tick"]["-", 0][u.z] += u.ns
                     if u.phase:
@@ -232,7 +234,7 @@ def short(ss):
     return ss.removeprefix("/datum/controller/subsystem/") if ss != "-" else "(outside fire)"
 
 
-def summary(info, coverage, ranking, bounds):
+def summary(info, coverage, ranking, bounds, packages=None):
     busy = coverage.busy
     mapped = sum(ns for z, ns in coverage.levels.items() if z)
     yield "# Level profile measurements"
@@ -287,11 +289,16 @@ def summary(info, coverage, ranking, bounds):
            "recorded cost stays in the denominator. These estimates assume zero synchronization, "
            "snapshot, dispatch, replay and merge costs, plus advance knowledge of access sets.")
     yield ""
+    if packages:
+        for name, sites in packages.items():
+            yield f"The {name} package repairs source ranks {', '.join(map(str, sorted(sites)))}."
+        yield ""
+    scenarios = (*REPAIRS, *(packages or {}))
     for schedule in ("fire", "tick"):
         yield "### " + ("Subsystem fire windows" if schedule == "fire" else "One window per tick")
         yield ""
         rows = []
-        for k in REPAIRS:
+        for k in scenarios:
             for reads in ("strict", "snapshot"):
                 bound = bounds[k, reads, schedule]
                 rows.append([k, reads, percentage(bound.eligible, busy)]
@@ -304,7 +311,7 @@ def summary(info, coverage, ranking, bounds):
            "The last column admits every mapped unit inside a fire. It measures the opportunity "
            "for cross-level overlap even if all shared writes could be repaired.")
     yield ""
-    keys = (0, 5, 10, 20, "all")
+    keys = scenarios
     all_savings = bounds["all", "snapshot", "fire"].saved_by_subsystem_8
     yield from table(["Subsystem", *[f"{k} repaired (ms)" for k in keys]], [
         [short(ss), *[f"{bounds[k, 'snapshot', 'fire'].saved_by_subsystem_8[ss]/8e6:.3f}"
@@ -343,11 +350,23 @@ def main():
     parser.add_argument("--output", required=True, type=Path, help="Markdown summary")
     parser.add_argument("--sites", required=True, type=Path, help="full ranked source write-site CSV")
     parser.add_argument("--raw-sites", required=True, type=Path, help="full runtime site CSV")
+    parser.add_argument("--package", action="append", default=[], metavar="NAME=RANK,RANK",
+                        help="also model a source-reviewed set of repairs by source rank")
     args = parser.parse_args()
     info, coverage, ranking = collect(args.trace)
-    bounds = forecast(args.trace, ranking, coverage.raw_ids)
+    packages = {}
+    for item in args.package:
+        try:
+            name, ranks = item.split("=", 1)
+            selected = {int(s) for s in ranks.split(",")}
+            if not name or name in packages or name in map(str, REPAIRS) or not all(1 <= s <= len(ranking) for s in selected):
+                raise ValueError
+        except ValueError:
+            parser.error(f"invalid or duplicate package {item!r}")
+        packages[name] = selected
+    bounds = forecast(args.trace, ranking, coverage.raw_ids, packages)
     write_sites(args.sites, args.raw_sites, info, coverage, ranking)
-    args.output.write_text("\n".join(summary(info, coverage, ranking, bounds)) + "\n", encoding="utf-8")
+    args.output.write_text("\n".join(summary(info, coverage, ranking, bounds, packages)) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
