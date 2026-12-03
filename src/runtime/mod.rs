@@ -18,6 +18,7 @@ mod field_sites;
 mod filters;
 mod generator;
 mod icons;
+mod id_pages;
 mod initializers;
 mod json;
 mod lifecycle;

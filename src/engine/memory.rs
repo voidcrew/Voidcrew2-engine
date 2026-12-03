@@ -111,9 +111,9 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
     let mut zero_items = 0;
     let mut zero_assoc = 0;
     let mut zero_gc_entries = 0;
-    for (id, list) in lists.iter().enumerate() {
-        if counts.list(id as u32) != 0 || counts.is_pinned(id as u32)
-            || dead.get(id / 64).is_some_and(|bits| bits >> (id % 64) & 1 != 0) { continue; }
+    for id in dead.unset_below(lists.len()) {
+        if counts.list(id as u32) != 0 || counts.is_pinned(id as u32) { continue; }
+        let list = &lists[id];
         zero_lists += 1;
         if list.spilled() { zero_items += list.capacity() * size_of::<crate::runtime::Val>(); }
         zero_assoc += assoc.get(id).map_or(0, |a| a.heap_bytes());
@@ -144,13 +144,13 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
                     "arena_bytes": heap.arena_bytes(),
                     "live_field_bytes": objects.live_field_bytes, "dead_field_bytes": objects.dead_field_bytes,
                     "fields": objects.fields},
-        "lists": {"empty": lists.iter().filter(|v| v.is_empty()).count(),
-                  "items": lists.iter().map(|v| v.len()).sum::<usize>(), "header_bytes": lists.header_bytes(),
-                  "assoc_nonempty": assoc.iter().filter(|a| !a.is_empty()).count(),
-                  "assoc_heap_bytes": assoc.iter().map(|a| a.heap_bytes()).sum::<usize>(),
-                  "dead_bitmap_bytes": vec_bytes(&vm.world.dead_lists.borrow()),
-                  "assoc_only_count": vm.world.assoc_only.borrow().iter().map(|word| word.count_ones() as usize).sum::<usize>(),
-                  "assoc_only_bytes": vec_bytes(&vm.world.assoc_only.borrow())},
+        "lists": {"empty": lists.len() - lists.allocated().filter(|v| !v.is_empty()).count(),
+                  "items": lists.allocated().map(|v| v.len()).sum::<usize>(), "header_bytes": lists.header_bytes(),
+                  "assoc_nonempty": assoc.allocated().filter(|a| !a.is_empty()).count(),
+                  "assoc_heap_bytes": assoc.allocated().map(|a| a.heap_bytes()).sum::<usize>(),
+                  "dead_bitmap_bytes": dead.bytes(),
+                  "assoc_only_count": vm.world.assoc_only.borrow().len(),
+                  "assoc_only_bytes": vm.world.assoc_only.borrow().bytes()},
         "strings": {"static_count": vm.strings.len(),
                     "static_bytes": size_of_val(vm.strings) + vm.strings.iter().map(String::capacity).sum::<usize>(),
                     "dynamic_count": strings.len(), "dynamic_header_bytes": vec_bytes(&strings),

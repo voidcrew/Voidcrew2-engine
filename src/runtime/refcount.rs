@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 mod counters;
 mod edges;
 use counters::Counters;
+use super::id_pages::IdBits;
 use super::exec_ctx::ExecCtx;
 use super::state::*;
 
@@ -170,7 +171,7 @@ pub(crate) struct RefCounts {
     sample_holder: Option<u32>,
     edges: edges::Edges,
     // Stable IDs. Explicit DM deletion never sets these bits.
-    released: [Vec<u64>; 2],
+    released: [IdBits; 2],
     /// Additional bounded work for a DM refcount query within the current tick.
     query_checks_left: usize,
     /// Soft Del already started. A parked Del must finish before final disposal.
@@ -203,7 +204,7 @@ pub(crate) struct RefCounts {
 /// Queueing the same value a million times still occupies one bit.
 #[derive(Default)]
 struct Pending {
-    words: Vec<u64>,
+    words: [IdBits; 2],
     ready: [VecDeque<u32>; 2],
     len: usize,
 }
@@ -212,19 +213,15 @@ use crate::engine::tiles::is_tile;
 
 impl Pending {
     fn contains_list(&self, id: u32) -> bool {
-        self.words.get((id / 64 * 2) as usize).is_some_and(|word| word & (1 << (id % 64)) != 0)
+        self.words[0].contains(id)
     }
     fn insert(&mut self, tag: u8, id: u32) {
         if tag == 0x29 && is_tile(id) { return; }
-        let page = (id / 64) * 2 + u32::from(tag == 0x29);
-        if self.words.len() <= page as usize {
-            self.words.resize(page as usize + 1, 0);
-        }
-        let word = &mut self.words[page as usize];
-        let bit = 1u64 << (id % 64);
-        if *word & bit == 0 {
-            if *word == 0 { self.ready[(page % 2) as usize].push_back(page); }
-            *word |= bit;
+        let kind = usize::from(tag == 0x29);
+        let word = self.words[kind].word(id);
+        if word & (1 << (id % 64)) == 0 {
+            if word == 0 { self.ready[kind].push_back(id / 64); }
+            self.words[kind].insert(id);
             self.len += 1;
         }
     }
@@ -233,12 +230,12 @@ impl Pending {
         let mut kind = usize::from(objects_first);
         if self.ready[kind].is_empty() { kind ^= 1; }
         let page = *self.ready[kind].front()?;
-        let word = &mut self.words[page as usize];
-        let bit = word.trailing_zeros();
-        *word &= *word - 1;
-        if *word == 0 { self.ready[kind].pop_front(); }
+        let word = self.words[kind].word(page * 64);
+        let id = page * 64 + word.trailing_zeros();
+        self.words[kind].remove(id);
+        if word.is_power_of_two() { self.ready[kind].pop_front(); }
         self.len -= 1;
-        Some(Val { tag: 0x28 + (page % 2) as u8, data: (page / 2) * 64 + bit })
+        Some(Val { tag: 0x28 + kind as u8, data: id })
     }
 }
 
@@ -326,15 +323,11 @@ impl RefCounts {
     }
 
     fn mark_released(&mut self, v: Val) {
-        let bits = &mut self.released[usize::from(v.tag == 0x29)];
-        let page = v.data as usize / 64;
-        if page >= bits.len() { bits.resize(page + 1, 0); }
-        bits[page] |= 1 << (v.data % 64);
+        self.released[usize::from(v.tag == 0x29)].insert(v.data);
     }
 
     fn released(&self, v: Val) -> bool {
-        self.released[usize::from(v.tag == 0x29)]
-            .get(v.data as usize / 64).is_some_and(|w| w & (1 << (v.data % 64)) != 0)
+        self.released[usize::from(v.tag == 0x29)].contains(v.data)
     }
 
     fn frame_origin(&self) -> usize {
@@ -446,11 +439,13 @@ impl RefCounts {
         serde_json::json!({
             "object_slots": self.objects.len(), "list_slots": self.lists.len(),
             "counter_bytes": self.objects.storage_bytes() + self.lists.storage_bytes(),
+            "list_counter_bytes": self.lists.storage_bytes(), "object_counter_bytes": self.objects.storage_bytes(),
+            "release_bitmap_bytes": self.released.iter().map(IdBits::bytes).sum::<usize>(),
             "guard_edge_bytes": self.edges.storage_bytes(),
             "diagnostic_class_bytes": self.object_classes.bytes(),
             "queued": self.zero.len() + self.large.as_ref().map_or(0, |p| p.len), "deferred": self.deferred.len(),
             "queue_bytes": (self.zero.capacity() + self.deferred.capacity()) * size_of::<(u8, u32, usize)>()
-                + self.large.as_ref().map_or(0, |p| p.words.capacity() * 8
+                + self.large.as_ref().map_or(0, |p| p.words.iter().map(IdBits::bytes).sum::<usize>()
                     + p.ready.iter().map(|queue| queue.capacity() * 4).sum::<usize>()),
             "pinned_lists": self.pinned.len(), "keyed_mobs": self.keyed_mobs.len(),
             "proc_exit_threshold": exit_settle_threshold(),

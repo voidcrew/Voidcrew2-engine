@@ -248,10 +248,10 @@ pub(crate) struct WorldState {
     /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
     pub(crate) dir_set: super::appearance::DirSet,
     /// Lists killed with their owner (`runtime/lists.rs`).
-    pub(crate) dead_lists: PhaseCell<Vec<u64>>,
+    pub(crate) dead_lists: PhaseCell<super::id_pages::IdBits>,
     /// `/list`s whose vector is exactly their assoc keys in insertion order, so a
     /// new assoc key cannot already be an item and needs no linear membership scan.
-    pub(crate) assoc_only: PhaseCell<Vec<u64>>,
+    pub(crate) assoc_only: PhaseCell<super::id_pages::IdBits>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
     pub(crate) tag_ids: std::cell::OnceCell<Vec<u32>>,

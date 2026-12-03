@@ -1,0 +1,188 @@
+//! Direct lookup by stable VM handle. Empty pages release their backing and the
+//! directory for each vacant group, even when later groups remain in use.
+
+const GROUP: usize = 256;
+
+struct Group<T> {
+    entries: [Option<Box<T>>; GROUP],
+    used: usize,
+}
+
+pub(super) struct Pages<T> {
+    groups: Vec<Option<Box<Group<T>>>>,
+    spare_group: Option<Box<Group<T>>>,
+    spare_page: Option<Box<T>>,
+    groups_used: usize,
+    pages_used: usize,
+}
+
+impl<T> Default for Pages<T> {
+    fn default() -> Self {
+        Self { groups: Vec::new(), spare_group: None, spare_page: None, groups_used: 0, pages_used: 0 }
+    }
+}
+
+impl<T> Pages<T> {
+    #[inline]
+    pub(super) fn get(&self, page: usize) -> Option<&T> {
+        self.groups.get(page / GROUP)?.as_ref()?.entries[page % GROUP].as_deref()
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self, page: usize) -> Option<&mut T> {
+        self.groups.get_mut(page / GROUP)?.as_mut()?.entries[page % GROUP].as_deref_mut()
+    }
+
+    pub(super) fn entry(&mut self, page: usize, init: impl FnOnce() -> T) -> &mut T {
+        let index = page / GROUP;
+        if self.groups.len() <= index { self.groups.resize_with(index + 1, || None); }
+        let group = self.groups[index].get_or_insert_with(|| {
+            self.groups_used += 1;
+            self.spare_group.take().unwrap_or_else(|| Box::new(Group { entries: std::array::from_fn(|_| None), used: 0 }))
+        });
+        group.entries[page % GROUP].get_or_insert_with(|| {
+            group.used += 1;
+            self.pages_used += 1;
+            if let Some(mut spare) = self.spare_page.take() {
+                *spare = init();
+                spare
+            } else { Box::new(init()) }
+        })
+    }
+
+    pub(super) fn remove(&mut self, page: usize) {
+        let entry = &mut self.groups[page / GROUP];
+        let group = entry.as_mut().expect("removing absent page group");
+        self.spare_page = group.entries[page % GROUP].take();
+        debug_assert!(self.spare_page.is_some());
+        self.pages_used -= 1;
+        group.used -= 1;
+        if group.used == 0 {
+            self.spare_group = entry.take();
+            self.groups_used -= 1;
+        }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.groups.capacity() * size_of::<Option<Box<Group<T>>>>()
+            + (self.groups_used + usize::from(self.spare_group.is_some())) * size_of::<Group<T>>()
+            + (self.pages_used + usize::from(self.spare_page.is_some())) * size_of::<T>()
+    }
+}
+
+const WORDS: usize = 32;
+const BITS: usize = WORDS * 64;
+
+struct BitPage {
+    words: [u64; WORDS],
+    count: usize,
+}
+
+/// Explicit deletion, collector release and assoc-only flags are queried by
+/// old handles. Uniform pages use one bit per 2048 IDs. Mixed pages retain the
+/// individual bits until the last exception disappears.
+#[derive(Default)]
+pub(crate) struct IdBits {
+    full: Vec<u64>,
+    mixed: Pages<BitPage>,
+    count: usize,
+}
+
+impl IdBits {
+    pub(crate) fn len(&self) -> usize { self.count }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.full.capacity() * size_of::<u64>() + self.mixed.bytes()
+    }
+
+    fn full(&self, page: usize) -> bool {
+        self.full.get(page / 64).is_some_and(|v| v & (1 << (page % 64)) != 0)
+    }
+
+    #[inline]
+    pub(super) fn word(&self, id: u32) -> u64 {
+        let page = id as usize / BITS;
+        if let Some(mixed) = self.mixed.get(page) {
+            mixed.words[id as usize / 64 % WORDS]
+        } else if self.full(page) { u64::MAX } else { 0 }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, id: u32) -> bool {
+        self.word(id) & (1 << (id % 64)) != 0
+    }
+
+    /// Live IDs in a tombstone bitmap. Skip fully retired words without
+    /// touching list payloads or issuing a lookup per historical handle.
+    pub(crate) fn unset_below(&self, limit: usize) -> impl Iterator<Item = usize> + '_ {
+        (0..limit.div_ceil(64)).flat_map(move |word| {
+            let base = word * 64;
+            let mut available = !self.word(base as u32);
+            std::iter::from_fn(move || {
+                if available == 0 { return None; }
+                let id = base + available.trailing_zeros() as usize;
+                available &= available - 1;
+                (id < limit).then_some(id)
+            })
+        })
+    }
+
+    pub(super) fn insert(&mut self, id: u32) {
+        let page = id as usize / BITS;
+        if self.full(page) { return; }
+        let mixed = self.mixed.entry(page, || BitPage { words: [0; WORDS], count: 0 });
+        let word = &mut mixed.words[id as usize / 64 % WORDS];
+        let bit = 1 << (id % 64);
+        if *word & bit != 0 { return; }
+        *word |= bit;
+        self.count += 1;
+        mixed.count += 1;
+        if mixed.count == BITS {
+            self.mixed.remove(page);
+            if self.full.len() <= page / 64 { self.full.resize(page / 64 + 1, 0); }
+            self.full[page / 64] |= 1 << (page % 64);
+        }
+    }
+
+    pub(super) fn remove(&mut self, id: u32) {
+        let page = id as usize / BITS;
+        let mixed = if self.full(page) {
+            self.full[page / 64] &= !(1 << (page % 64));
+            self.mixed.entry(page, || BitPage { words: [u64::MAX; WORDS], count: BITS })
+        } else if let Some(mixed) = self.mixed.get_mut(page) {
+            mixed
+        } else { return; };
+        let word = &mut mixed.words[id as usize / 64 % WORDS];
+        let bit = 1 << (id % 64);
+        if *word & bit == 0 { return; }
+        *word &= !bit;
+        self.count -= 1;
+        mixed.count -= 1;
+        if mixed.count == 0 { self.mixed.remove(page); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_pages_drop_storage_and_preserve_neighboring_exceptions() {
+        let mut bits = IdBits::default();
+        let end = (BITS * GROUP + BITS) as u32;
+        bits.insert(end);
+        for id in 0..end { bits.insert(id); }
+        assert_eq!(bits.len(), end as usize + 1);
+        assert_eq!(bits.mixed.pages_used, 1);
+        assert_eq!(bits.mixed.groups_used, 1);
+        assert!(bits.bytes() < 8192);
+        for id in [0, 64, BITS as u32, end, end] { bits.remove(id); }
+        assert_eq!(bits.len(), end as usize - 3);
+        for id in [0, 64, BITS as u32, end] { assert!(!bits.contains(id)); }
+        for id in [1, 65, BITS as u32 + 1, end - 1] { assert!(bits.contains(id)); }
+        for id in 0..end { bits.remove(id); }
+        assert_eq!(bits.mixed.pages_used, 0);
+        assert_eq!(bits.mixed.groups_used, 0);
+        assert_eq!(bits.len(), 0);
+    }
+}

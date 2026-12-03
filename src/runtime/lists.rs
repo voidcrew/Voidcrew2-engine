@@ -24,6 +24,7 @@ pub(crate) use rows::ListRows;
 pub(crate) type Positions = smallvec::SmallVec<[Val; 2]>;
 
 use super::refcount::RefCounts;
+use super::id_pages::IdBits;
 use super::state::*;
 use super::refcount::counted;
 use crate::engine::probe;
@@ -289,9 +290,9 @@ pub(crate) struct Lists<'a> {
     /// Lists whose owner is gone (a deleted atom's vis lists), one bit per list id:
     /// a held reference to one reads as null, its procs fail as on null, and
     /// `locate()` no longer finds it. A bitset keeps the read-time test to a bit.
-    pub(crate) dead: &'a PhaseCell<Vec<u64>>,
+    pub(crate) dead: &'a PhaseCell<IdBits>,
     /// Lists whose vector is exactly their assoc keys (see `WorldState::assoc_only`).
-    pub(crate) assoc_only: &'a PhaseCell<Vec<u64>>,
+    pub(crate) assoc_only: &'a PhaseCell<IdBits>,
     pub(crate) filters: &'a super::filters::FilterState,
     pub(crate) objects: &'a PhaseCell<ObjectArena>,
     pub(crate) class_tags: &'a [u8],
@@ -472,12 +473,12 @@ impl Lists<'_> {
         let assoc = self.assoc.borrow();
         ListMemory {
             slots: slots.len(),
-            dead: (0..slots.len()).filter(|&id| self.is_dead(id as u32)).count(),
-            items: slots.iter().map(Positions::len).sum(),
+            dead: self.dead.borrow().len(),
+            items: slots.allocated().map(Positions::len).sum(),
             bytes: slots.header_bytes()
-                + slots.iter().filter(|v| v.spilled()).map(|v| v.capacity() * size_of::<Val>()).sum::<usize>(),
+                + slots.allocated().filter(|v| v.spilled()).map(|v| v.capacity() * size_of::<Val>()).sum::<usize>(),
             assoc_slots: assoc.len(),
-            assoc_entries: assoc.iter().map(Assoc::len).sum(),
+            assoc_entries: assoc.allocated().map(Assoc::len).sum(),
             assoc_header_bytes: assoc.header_bytes(),
         }
     }
@@ -588,7 +589,7 @@ impl Lists<'_> {
     }
 
     pub(crate) fn is_dead(&self, id: u32) -> bool {
-        self.dead.borrow().get(id as usize / 64).is_some_and(|word| word >> (id % 64) & 1 != 0)
+        self.dead.borrow().contains(id)
     }
 
     /// The owner of this list went away: empty it and mark it dead.
@@ -618,18 +619,11 @@ impl Lists<'_> {
     }
 
     fn mark_dead(&self, id: u32) {
-        let mut dead = self.dead.borrow_mut();
-        let word = id as usize / 64;
-        if dead.len() <= word {
-            dead.resize(word + 1, 0);
-        }
-        dead[word] |= 1 << (id % 64);
+        self.dead.borrow_mut().insert(id);
     }
 
     fn clear_assoc_only(&self, id: u32) {
-        if let Some(word) = self.assoc_only.borrow_mut().get_mut(id as usize / 64) {
-            *word &= !(1 << (id % 64));
-        }
+        self.assoc_only.borrow_mut().remove(id);
     }
 
     fn ensure(&self, id: u32) {
@@ -669,10 +663,7 @@ impl Lists<'_> {
         } else if assoc_only {
             // Empty, and every later join is either an assoc key or marks this
             // list dirty, so the insert path can skip the membership scan.
-            let mut flags = self.assoc_only.borrow_mut();
-            let word = id as usize / 64;
-            if word >= flags.len() { flags.resize(word + 1, 0); }
-            flags[word] |= 1 << (id % 64);
+            self.assoc_only.borrow_mut().insert(id);
         }
         // A freshly created list has zero references until a slot stores it.
         // Queue it so an unreferenced temporary is reclaimed at the next safe
@@ -736,7 +727,7 @@ impl Lists<'_> {
             (row.set(akey, key, value), len)
         };
         if old_value.is_none() && !self.is_alist(id) {
-            let pure = self.assoc_only.borrow().get(id as usize / 64).is_some_and(|word| word & (1 << (id % 64)) != 0);
+            let pure = self.assoc_only.borrow().contains(id);
             let mut lists = self.items.borrow_mut();
             if let Some(items) = lists.get_mut(id as usize) {
                 if (pure && items.len() == assoc_len) || !items.iter().any(|item| val_eq(item, &key)) {

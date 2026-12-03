@@ -176,12 +176,7 @@ impl Window {
             .collect();
         runtime_sites.sort_unstable();
         let lists = vm.lists();
-        let dead_lists: u64 = lists
-            .dead
-            .borrow()
-            .iter()
-            .map(|bits| u64::from(bits.count_ones()))
-            .sum();
+        let dead_lists = lists.dead.borrow().len();
         let (icons, pixels, resources) = vm.icon_store.retained_bytes();
         let fields = heap.memory_sample(vm.class_paths.len());
         let storage = json!({
