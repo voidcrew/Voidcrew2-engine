@@ -121,9 +121,10 @@ class Coverage:
             for ident, hits in unit.writes.items():
                 if ident not in self.repair_sites:
                     proc, file, line, owner, member, op, _ = definitions[ident]
-                    family = "list mutation" if op.startswith("list.") else op
                     # Missing line metadata cannot safely unify instructions.
-                    key = proc, file, line, member, family, ident if line == "0" else 0
+                    # A list compound assignment can emit both a field write
+                    # and list mutations for the same member on the same line.
+                    key = proc, file, line, member, ident if line == "0" else 0
                     self.repair_sites[ident] = key
                     self.raw_ids[key].add(ident)
                 distinct[self.repair_sites[ident]] += hits
@@ -208,6 +209,11 @@ def owners(info, ids):
     return sorted({info.sites[i][3] for i in ids})
 
 
+def ops(info, ids):
+    operations = {info.sites[i][5] for i in ids}
+    return ", ".join(sorted({"list mutation" if op.startswith("list.") else op for op in operations}))
+
+
 def write_sites(path, raw_path, info, coverage, ranking):
     metric_cols = ("blocked_ns", "mapped_blocked_ns", "sole_mapped_blocker_ns", "units", "hits")
     def metrics(row):
@@ -218,7 +224,7 @@ def write_sites(path, raw_path, info, coverage, ranking):
                          "targets", "receiver_types", "raw_site_ids"))
         for rank, key in enumerate(ranking, 1):
             ids = coverage.raw_ids[key]
-            writer.writerow((rank, *metrics(coverage.writes[key]), *key[:5], targets(info, ids),
+            writer.writerow((rank, *metrics(coverage.writes[key]), *key[:4], ops(info, ids), targets(info, ids),
                              ", ".join(owners(info, ids)), ",".join(map(str, sorted(ids)))))
     ranks = {ident: rank for rank, key in enumerate(ranking, 1) for ident in coverage.raw_ids[key]}
     with raw_path.open("w", newline="", encoding="utf-8") as stream:
@@ -323,14 +329,14 @@ def summary(info, coverage, ranking, bounds, packages=None):
     yield ("Each site receives the entire exclusive duration of each unit that hit it once or more, "
            "including units without a level. Rows can overlap. The sole mapped column counts mapped "
            "units whose only observed write blocker is that site. A repair site groups a DM proc, "
-           "source line, member and operation family across receiver subtypes and target levels. "
-           "Multiple list hooks at that location make one repair. Distinct operations on the same "
+           "source line and member across receiver subtypes and target levels. Field and list hooks "
+           "at that location make one repair. Distinct operations on the same "
            "line/member can be inseparable at this debug-line resolution. The raw-site CSV retains "
            "all individual operations, receiver classes and global/foreign labels.")
     yield ""
     rows = []
     for rank, key in enumerate(ranking[:20], 1):
-        proc, file, line, member, op, _ = key
+        proc, file, line, member, _ = key
         ids = coverage.raw_ids[key]
         receiver = owners(info, ids)
         field_name = receiver[0] if len(receiver) == 1 else f"{len(receiver)} receiver types"
@@ -339,7 +345,7 @@ def summary(info, coverage, ranking, bounds, packages=None):
         r = coverage.writes[key]
         rows.append([rank, f'{r["blocked"]/1e6:,.2f}', f'{r["mapped"]/1e6:,.2f}',
                      f'{r["sole_mapped"]/1e6:,.2f}', f'{r["units"]:,}', f'{r["hits"]:,}',
-                     targets(info, ids), f"{field_name} ({op})", proc, f"{file}:{line}"])
+                     targets(info, ids), f"{field_name} ({ops(info, ids)})", proc, f"{file}:{line}"])
     yield from table(["Rank", "Blocked ms", "Mapped ms", "Sole mapped ms",
                       "Units", "Hits", "Target", "Member", "Proc", "DM source"], rows)
 

@@ -10,7 +10,7 @@ from level_report import collect, forecast
 
 def sample():
     rows = [["REGION", 2], ["M", "begin", 1, 0]]
-    sites = [(10, "queue", "list.cut"), (10, "queue", "list.dirty"),
+    sites = [(10, "queue", "list.cut"), (10, "queue", "field"),
              (20, "b", "field"), (30, "c", "field")]
     sites.extend((number, str(number), "field") for number in (40, 50, 60, 70))
     for ident, (line, member, op) in enumerate(sites, 1):
@@ -21,7 +21,7 @@ def sample():
         rows.append(["U", 1, "test" if phase else "-", "Object", "run", level, 0, ns,
                      0, first, 0, first, global_read, pairs, phase])
 
-    unit(1, 60, "1:2,2:3")       # Two list hooks at one source statement.
+    unit(1, 60, "1:2,2:3")       # List mutation and field hook at one compound assignment.
     unit(2, 80, "3:1,4:1")       # Lower-ranked C blocks the unit after B is repaired.
     unit(3, 20, global_read=3)
     unit(4, 20)
