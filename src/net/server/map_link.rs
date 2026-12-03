@@ -168,16 +168,14 @@ impl MapLink {
         true
     }
 
-    pub(super) fn resync(
+    pub(super) fn set_desired_view(
         &mut self,
-        world: &WireWorld,
         target: ViewTarget,
         (x, y, z): (u16, u16, u16),
         viewport: Viewport,
         eye: Option<EyeState>,
-    ) -> bool {
+    ) {
         let dir = target.dir;
-        let prev_position = (self.player_x, self.player_y);
         self.player_x = x;
         self.player_y = y;
         self.player_z = z;
@@ -194,6 +192,20 @@ impl MapLink {
         view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
         view.dir = dir;
         view.set_viewport(viewport);
+    }
+
+    pub(super) fn resync(
+        &mut self,
+        world: &WireWorld,
+        target: ViewTarget,
+        (x, y, z): (u16, u16, u16),
+        viewport: Viewport,
+        eye: Option<EyeState>,
+    ) -> bool {
+        let dir = target.dir;
+        let prev_position = (self.player_x, self.player_y);
+        self.set_desired_view(target, (x,y,z), viewport, eye);
+        let view = self.view.as_ref().expect("resync installed the desired view");
         // Compare against what was *sent*, not against an older desired state:
         // binding a real mob over the lobby snapshot changes the target without
         // the previous comparison noticing.
@@ -345,10 +357,7 @@ impl MapLink {
         let ordered: std::collections::BTreeSet<_> = self.vis_required.iter().copied().collect();
         for id in ordered {
             if self.self_mob == Some(id)
-                || self
-                    .hud
-                    .as_ref()
-                    .is_some_and(|h| h.placements.iter().any(|p| p.object_id == id))
+                || self.hud_by_object.contains_key(&id)
             {
                 continue;
             }
@@ -706,10 +715,7 @@ impl MapLink {
         if !self.sent_refresh {
             return;
         }
-        let hud = self
-            .hud
-            .as_ref()
-            .and_then(|hud| hud.placements.iter().find(|p| p.object_id == object))
+        let hud = self.hud_by_object.get(&object)
             .map(|p| (p.kind, p.ref_id, p.ver));
         let target = hud
             .or_else(|| {
@@ -753,15 +759,13 @@ impl MapLink {
         let mut appid = 0xffffu32;
         let mut icon = 0xffffu32;
         let mut found = false;
-        if let Some(hud) = &self.hud {
-            if let Some(p) = hud.placements.iter().find(|p| p.object_id == object) {
-                target_kind = p.kind;
-                ref_id = p.ref_id;
-                aux = p.ver;
-                appid = p.appid;
-                icon = p.icon;
-                found = true;
-            }
+        if let Some(p) = self.hud_by_object.get(&object) {
+            target_kind = p.kind;
+            ref_id = p.ref_id;
+            aux = p.ver;
+            appid = p.appid;
+            icon = p.icon;
+            found = true;
         }
         if !found {
             if let Some(w) = world {
@@ -816,11 +820,7 @@ impl MapLink {
                     key: self.self_rec.key,
                 });
             }
-            if let Some(p) = self
-                .hud
-                .as_ref()
-                .and_then(|h| h.placements.iter().find(|p| p.object_id == object))
-            {
+            if let Some(p) = self.hud_by_object.get(&object) {
                 return Some(SoundAtomRef {
                     kind: p.kind,
                     ref_id: p.ref_id,

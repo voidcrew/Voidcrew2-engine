@@ -364,6 +364,7 @@ fn start_client(
     login: &net::server::ClientLogin,
     door_verified: bool,
 ) -> Option<u32> {
+    let _timer = serve_samples::WireStage::ClientLogin.time();
     // A world that never declares `/client` has no class for it; BYOND still
     // creates a built-in client, which this id stands for.
     let client_class = vm.class_paths.iter().position(|p| p == "/client")
@@ -607,6 +608,7 @@ fn dispatch_topics(
     topics: Vec<net::server::TopicInvocation>,
     server: &mut net::server::Server,
 ) {
+    let _timer = serve_samples::WireStage::TopicDispatch.time();
     let _stage = profiler::stage("topic execution");
     for topic in topics {
         let conn = topic.connection;
@@ -687,6 +689,7 @@ fn run_commands(
         return;
     }
     let started = serve_timing_enabled().then(std::time::Instant::now);
+    let _timer = serve_samples::WireStage::CommandDispatch.time();
     let count = ready.len();
     let execution = profiler::stage("command execution");
     let _pressure = serve_samples::Phase::Vm.enter();
@@ -927,9 +930,7 @@ fn refresh_client_huds(
     let _pressure = serve_samples::Phase::Hud.enter();
     let _wire = serve_samples::WireStage::Hud.time();
     let _send = serve_samples::SendTimer::start(false);
-    for (connection, client_id) in server.active_vm_clients() {
-        server.refresh_client_hud(vm, resources, connection, client_id);
-    }
+    server.refresh_client_huds(vm, resources);
     server.refresh_client_images(vm, resources);
     server.map_checkpoint("hud", vm);
 }
@@ -2137,6 +2138,7 @@ fn dispatch_stat_tabs(
     server: &mut net::server::Server,
     vm: &Vm<'_>,
 ) {
+    let _timer = serve_samples::WireStage::ClientStat.time();
     for (client, index, token, name) in server.take_stat_tabs() {
         let Some(conn) = server.connection_for_vm_client(client) else {
             continue;
@@ -4656,7 +4658,7 @@ fn run(door: Option<net::door::Settings>) {
                     }
                     let network_poll = profiler::stage("network poll (includes wait)");
                     server.set_command_room(&commands);
-                    let poll_result = server.poll(wait);
+                    let poll_result = server.poll_with_jobs(wait, Some(&vm.engine.jobs));
                     drop(network_poll);
                     if let Err(e) = poll_result {
                         eprintln!("[net] fatal server error; stopping serve loop: {e}");
@@ -4721,7 +4723,10 @@ fn run(door: Option<net::door::Settings>) {
                         // DD's per-tick client update runs the due `client/Stat`
                         // cycles, for links that are fully connected.
                         vm.set_stat_ready(server.stat_ready_clients());
-                        vm.run_stat_cycles();
+                        {
+                            let _timer = serve_samples::WireStage::ClientStat.time();
+                            vm.run_stat_cycles();
+                        }
                         drop(vm_phase);
                         drop(world_work);
                         let vm_time = vm_started.map(|started| started.elapsed());

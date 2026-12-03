@@ -3191,17 +3191,39 @@ fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
 /// snapshot. Everything is read in place with an Fx-style mix, so an
 /// unchanged HUD costs a walk over its fields.
 pub fn hud_fingerprint(vm: &Vm<'_>, client_id: u32) -> Option<u64> {
-    let screen = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28)?;
+    let screen = screen_list(vm, client_id)?;
     let ids = vm.appearance_var_ids();
-    let digest = Digest { vm, lists: vm.lists(), transform: ids.transform, filters: ids.lists[3] };
-    Some(digest.lists.with_positions(screen.data, |items| {
-        let mut h = 0;
-        for item in items.iter().filter(|item| item.tag == 0x29) {
-            h = mix(h, u64::from(item.data));
-            h = mix(h, digest.object(item.data, 2, true));
-        }
-        h
-    }))
+    Some(Digest { read: vm, transform: ids.transform, filters: ids.lists[3] }.screen(screen))
+}
+
+fn screen_list(vm: &Vm<'_>, client_id: u32) -> Option<u32> {
+    vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28).map(|v| v.data)
+}
+
+/// Resolve DM names before reservation. Each worker writes a distinct result
+/// slot, so publication can keep the original link and allocator order.
+pub(super) fn hud_fingerprints(
+    vm: &Vm<'_>, clients: &[(u64, u32)], workers: &crate::engine::jobs::LinkWorkers,
+) -> Vec<Option<u64>> {
+    let screens: Vec<_> = clients.iter().map(|&(_, id)| screen_list(vm, id)).collect();
+    let results: Vec<_> = screens.iter().map(|_| std::sync::OnceLock::new()).collect();
+    if screens.iter().any(Option::is_some) {
+        let ids = vm.appearance_var_ids();
+        let (transform, filters) = (ids.transform, ids.lists[3]);
+        let jobs = &vm.engine.jobs;
+        jobs.with_frozen_world(vm.world.shared(), |world, _| {
+            jobs.run_link_jobs(workers, screens.len(), |i| {
+                if let Some(screen) = screens[i] {
+                    let reader = FrozenHud { world, retry: std::cell::Cell::new(false) };
+                    let digest = Digest { read: &reader, transform, filters }.screen(screen);
+                    if !reader.retry.get() {
+                        results[i].set(digest).expect("one digest per link");
+                    }
+                }
+            });
+        });
+    }
+    results.into_iter().map(std::sync::OnceLock::into_inner).collect()
 }
 
 /// FxHash's step: rotate, xor, multiply.
@@ -3213,29 +3235,69 @@ fn val_word(v: Val) -> u64 {
     (u64::from(v.tag) << 32) | u64::from(v.data)
 }
 
-/// Fingerprint every physical field, including detached values outside the wire-name cache.
-fn digest_object(heap: crate::runtime::heap::Heap<'_>, object: u32, field_hash: impl Fn(u32, Val) -> u64) -> u64 {
-    let Some(class) = heap.allocated_class(object) else { return 0 };
-    let serial = heap.allocated_created_seq(object).expect("allocated slot");
-    let mut sum = mix(u64::from(class), u64::from(serial));
-    let mut fields = Vec::new();
-    heap.allocated_own_fields(object, &mut fields);
-    for (field, value) in fields {
-        sum = sum.wrapping_add(field_hash(field, value));
+trait HudRead {
+    fn positions<R>(&self, id: u32, f: impl FnOnce(&[Val]) -> R) -> R;
+    fn fields(&self, object: u32, visit: impl FnMut(u32, Val)) -> Option<(u32, u32)>;
+}
+
+impl HudRead for Vm<'_> {
+    fn positions<R>(&self, id: u32, f: impl FnOnce(&[Val]) -> R) -> R {
+        self.lists().with_positions(id, f)
     }
-    sum
+    fn fields(&self, object: u32, mut visit: impl FnMut(u32, Val)) -> Option<(u32, u32)> {
+        let heap = self.heap();
+        let class = heap.allocated_class(object)?;
+        let serial = heap.allocated_created_seq(object).expect("allocated slot");
+        let mut fields = Vec::new();
+        heap.allocated_own_fields(object, &mut fields);
+        for (field, value) in fields {
+            visit(field, value);
+        }
+        Some((class, serial))
+    }
+}
+
+struct FrozenHud<'w, 'r> {
+    world: &'w crate::engine::world_read::WorldRead<'r>,
+    retry: std::cell::Cell<bool>,
+}
+
+impl HudRead for FrozenHud<'_, '_> {
+    fn positions<R>(&self, id: u32, f: impl FnOnce(&[Val]) -> R) -> R {
+        match self.world.lists().positions(id) {
+            Some(items) => f(items),
+            // The live digest reads physical positions, even for a retired list.
+            None => { self.retry.set(true); f(&[]) }
+        }
+    }
+    fn fields(&self, object: u32, visit: impl FnMut(u32, Val)) -> Option<(u32, u32)> {
+        if crate::engine::tiles::is_tile(object) {
+            // The frozen tile projection omits erased coordinate creation stamps.
+            self.retry.set(true);
+            return None;
+        }
+        self.world.allocated_arena_fields(object, visit)
+    }
+}
+
+/// Fingerprint every physical field, including detached values outside the wire-name cache.
+fn digest_object(read: &impl HudRead, object: u32, field_hash: impl Fn(u32, Val) -> u64) -> u64 {
+    let mut fields = 0u64;
+    let header = read.fields(object, |field, v| fields = fields.wrapping_add(field_hash(field, v)));
+    header.map_or(0, |(class, serial)| mix(u64::from(class), u64::from(serial)).wrapping_add(fields))
 }
 
 #[cfg(test)]
 #[test]
 fn hud_digest_includes_the_serial_and_every_physical_tombstone_field() {
-    crate::runtime::heap::with_test_heap(|heap, _| {
+    crate::runtime::with_test_vm(|vm| {
+        let heap = vm.heap();
         let id = heap.alloc(0, &[]);
         let serial = heap.created_seq(id);
         heap.tombstone(id);
         let header = mix(u64::from(crate::runtime::DELETED_CLASS), u64::from(serial));
         let entry = |field, value| mix(u64::from(field), val_word(value));
-        let digest = || digest_object(heap, id, entry);
+        let digest = || digest_object(vm, id, entry);
         assert_eq!(digest(), header);
         // Two aliases carry different values. The third field has never been resolved by the wire.
         for (field, value) in [(41, 7.0), (42, 9.0), (1001, 12.0)] {
@@ -3246,23 +3308,83 @@ fn hud_digest_includes_the_serial_and_every_physical_tombstone_field() {
         assert_eq!(digest(), expected);
         heap.allocated_set(id, 1001, Val::null());
         assert_ne!(digest(), expected);
-        assert_eq!(digest_object(heap, heap.arena_len(), entry), 0);
+        assert_eq!(digest_object(vm, heap.arena_len(), entry), 0);
     });
 }
 
-struct Digest<'v, 'a> {
-    vm: &'v Vm<'a>,
-    lists: crate::runtime::Lists<'v>,
+struct Digest<'r, R> {
+    read: &'r R,
     transform: u32,
     filters: u32,
 }
 
-impl Digest<'_, '_> {
+#[cfg(test)]
+#[test]
+fn batched_hud_digest_matches_live_rows_and_retries_packed_coordinates() {
+    use crate::engine::{jobs::{JobSystem, LinkWorkers}, tiles::{Proto, TileMap, tile_id}};
+    use std::rc::Rc;
+    crate::runtime::with_test_vm(|vm| {
+        vm.engine.jobs = JobSystem::new(2);
+        let workers = LinkWorkers::default();
+        let area = vm.heap().alloc(vm.world.default_area, &[]);
+        let proto = Proto { class: vm.world.default_turf, area };
+        let map = Rc::new(TileMap::new(vm.type_field, vm.density_id, vm.opacity_id, vec![],
+            vm.world.ref_counts.clone(), vm.world.next_object_creation.clone()));
+        map.resize_xy(1, 1);
+        map.grow_z(1, proto);
+        Rc::get_mut(&mut vm.world).unwrap().tiles = Some(map.clone());
+        let tile = tile_id(1, 1, 1);
+
+        let ids = vm.appearance_var_ids();
+        let screen_id = vm.alloc_string("screen".into());
+        let scalar = vm.alloc_string("hud_fixture_value".into());
+        let list = |items| Val { tag: 0x28, data: vm.lists().create(items, false) };
+        let heap = vm.heap();
+        let tombstone = heap.alloc(0, &[]);
+        heap.tombstone(tombstone);
+        heap.allocated_set(tombstone, scalar, Val::num(9.0));
+        let matrix = heap.alloc(0, &[(scalar, Val::num(2.0))]);
+        let filters = list(vec![Val::object(tombstone)]);
+        let rows = list(vec![list(vec![Val::num(5.0)])]);
+        let atom = heap.alloc(0, &[(ids.transform, Val::object(matrix)), (ids.lists[3], filters), (scalar, rows)]);
+        let make_client = |items| heap.alloc(0, &[(screen_id, list(items))]);
+        let a = make_client(vec![Val::object(atom), Val::object(tombstone)]);
+        let b = make_client(vec![Val::object(tombstone), Val::object(atom)]);
+        let c = make_client(vec![Val::object(tile)]);
+        let clients = [(1, a), (2, b), (3, c)];
+        let check = || {
+            let digests = hud_fingerprints(vm, &clients, &workers);
+            assert_eq!(digests[0], hud_fingerprint(vm, a));
+            assert_eq!(digests[1], hud_fingerprint(vm, b));
+            assert_ne!(digests[0], digests[1], "screen list order");
+            assert!(digests[2].is_none());
+            [digests[0].unwrap(), hud_fingerprint(vm, c).unwrap()]
+        };
+        let before = check();
+        heap.allocated_set(tombstone, scalar, Val::num(11.0));
+        map.erase(tile);
+        let after = check();
+        assert_ne!(before[0], after[0], "nested physical tombstone field");
+        assert_ne!(before[1], after[1], "erased turf fallback retains its physical identity");
+    });
+}
+
+impl<R: HudRead> Digest<'_, R> {
+    fn screen(&self, id: u32) -> u64 {
+        self.read.positions(id, |items| {
+            let mut h = 0;
+            for item in items.iter().filter(|item| item.tag == 0x29) {
+                h = mix(h, u64::from(item.data));
+                h = mix(h, self.object(item.data, 2, true));
+            }
+            h
+        })
+    }
     /// An object's class, creation number and fields, order-independent (a
     /// field map need not iterate in a fixed order). `atom` marks a screen
     /// atom, whose `filters` and `transform` datums are followed.
     fn object(&self, object: u32, depth: u32, atom: bool) -> u64 {
-        digest_object(self.vm.heap(), object, |id, v| {
+        digest_object(self.read, object, |id, v| {
             let mut e = mix(u64::from(id), val_word(v));
             if depth > 0 {
                 match v.tag {
@@ -3278,7 +3400,7 @@ impl Digest<'_, '_> {
     /// A list's items in order; nested lists to `depth`, and datum items when
     /// `datums`.
     fn list(&self, list: u32, depth: u32, datums: bool) -> u64 {
-        self.lists.with_positions(list, |items| {
+        self.read.positions(list, |items| {
             let mut h = 0;
             for &item in items {
                 h = mix(h, val_word(item));

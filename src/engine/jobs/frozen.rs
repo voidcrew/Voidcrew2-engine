@@ -170,6 +170,7 @@ impl JobSystem {
         &self,
         world: &World,
         connections: &[u64],
+        workers: &LinkWorkers,
         system: impl FnOnce(&WorldRead<'_>, &FrozenCx<'_>) -> T,
         send: impl Fn(usize, &T) + Sync,
     ) {
@@ -193,10 +194,7 @@ impl JobSystem {
             let published = system(read, &FrozenCx { pool, seed: 0 });
             let batch = self.frozen.take();
             self.frozen_pending.set(false);
-            pool.par_for(Lane::Window, batch.len() + connections.len(), 1, &|i, _| {
-                if i >= batch.len() {
-                    return send(i - batch.len(), &published);
-                }
+            pool.par_for(Lane::Window, batch.len(), 1, &|i, _| {
                 let work = &batch[i];
                 let run = work.run.lock().unwrap().take().expect("unique frozen job");
                 work.signal.started.store(true, Ordering::Release);
@@ -214,6 +212,7 @@ impl JobSystem {
                     },
                 );
             });
+            self.run_link_jobs(workers, connections.len(), |i| send(i, &published));
         })
     }
 

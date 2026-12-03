@@ -3,18 +3,115 @@
 //! The original link, including its queued ciphertext, moves into one job.
 use super::*;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 type SendAction = Box<dyn FnOnce(&mut MapLink) + Send>;
+type Broadcast = Box<dyn Fn(&mut MapLink) + Send + Sync>;
+
+/// The game thread writes each broadcast once. Every link consumes the same
+/// immutable sequence, interleaved with its own private actions. Neither
+/// slots nor closure captures survive a successful join.
+#[derive(Default)]
+pub(super) struct MapJournal {
+    position: Option<Arc<AtomicUsize>>,
+    actions: Vec<Broadcast>,
+    cell_bindings: HashSet<u32>,
+}
+
+impl MapJournal {
+    pub(super) fn publish(&mut self, clients: &mut [Client], action: impl Fn(&mut MapLink) + Send + Sync + 'static) {
+        if let Some(position) = &self.position {
+            self.actions.push(Box::new(action));
+            position.store(self.actions.len(), Ordering::Relaxed);
+        } else if clients.iter().any(|c| c.plan.is_some()) {
+            // A caller may prepare individual links without opening a server tick.
+            let action = Arc::new(action);
+            for c in clients {
+                let action = Arc::clone(&action);
+                c.publish(move |link| action(link));
+            }
+        } else {
+            for c in clients { action(c); }
+        }
+    }
+
+    /// Capture only the store this action reads, at its publication position.
+    /// Serial callers consume the live store immediately.
+    pub(super) fn publish_version<T: Send + Sync + 'static>(
+        &mut self,
+        clients: &mut [Client],
+        live: &T,
+        snapshot: impl FnOnce(&T) -> T,
+        action: impl Fn(&mut MapLink, &T) + Send + Sync + 'static,
+    ) {
+        if self.position.is_some() || clients.iter().any(|c| c.plan.is_some()) {
+            let version = snapshot(live);
+            self.publish(clients, move |link| action(link, &version));
+        } else {
+            for c in clients { action(c, live); }
+        }
+    }
+
+    pub(super) fn cell(&mut self, clients: &mut [Client], looks: &Looks,
+        coords: (u16, u16, u16), cell: u32, appid: u32, area: u32, area_appid: Option<u32>) {
+        let (x, y, z) = coords;
+        if !clients.iter().any(|c| c.sent_refresh && c.may_cache_cell(x, y, z)) { return; }
+        if self.position.is_some() && area_appid.is_some() {
+            self.cell_bindings.insert(area);
+        }
+        self.publish_version(clients, looks, Clone::clone, move |c, looks| {
+            if c.sent_refresh && c.caches_cell(x, y, z) {
+                c.send_cell(looks, cell, appid, area, area_appid);
+            }
+        });
+    }
+
+    pub(super) fn area(&mut self, clients: &mut [Client], looks: &Looks, index: u32, appid: u32) {
+        if !clients.iter().any(|c| c.sent_refresh && (c.areas_bound.contains(&index)
+            || c.plan.as_ref().is_some_and(|p| p.original.areas_bound.contains(&index)
+                || p.pending_area_bindings || (p.position.is_none() && !p.actions.is_empty()))
+            || self.cell_bindings.contains(&index))) { return; }
+        self.publish_version(clients, looks, Clone::clone, move |c, looks| {
+            if !c.sent_refresh || !c.areas_bound.contains(&index) { return; }
+            c.ensure_look(looks, appid);
+            for body in WireWorld::cell_refresh_bodies(&[], &[(index, appid)]) {
+                c.send(S2C_CELL_REFRESH, &body);
+            }
+        });
+    }
+}
+
 pub(super) struct MapPlan {
     pub(super) original: Box<MapLink>,
     pub(super) reserved_frames: usize,
-    actions: Vec<SendAction>,
-    /// Only these held records can affect a later VM-side vis/image decision.
-    roots: Arc<[u32]>,
+    position: Option<Arc<AtomicUsize>>,
+    pending_area_bindings: bool,
+    // A resync can keep the old cache for an unchanged view or replace it for
+    // a real viewport change. Only the worker owns the authoritative view_sent.
+    possible_caches: Vec<(u16, u16, u16, u16, u16)>,
+    actions: Vec<(usize, SendAction)>,
+}
+
+impl MapPlan {
+    fn push(&mut self, action: SendAction) {
+        let at = self.position.as_ref().map_or(0, |p| p.load(Ordering::Relaxed));
+        self.actions.push((at, action));
+    }
+
+    fn apply(self, link: &mut MapLink, shared: &[Broadcast]) {
+        *link = *self.original;
+        let mut previous = 0;
+        for (at, action) in self.actions {
+            for broadcast in &shared[previous..at] { broadcast(link); }
+            action(link);
+            previous = at;
+        }
+        for broadcast in &shared[previous..] { broadcast(link); }
+    }
 }
 
 impl MapLink {
-    pub(super) fn begin_map(&mut self, roots: Arc<[u32]>) {
+    pub(super) fn begin_map(&mut self) {
         assert!(self.plan.is_none());
         let mut p = MapLink::new(self.addr, self.conn_id);
         p.require_hub_cert = self.require_hub_cert;
@@ -31,6 +128,7 @@ impl MapLink {
         p.limits_applied = self.limits_applied;
         p.hud = self.hud.clone();
         p.hud_by_ref = self.hud_by_ref.clone();
+        p.hud_by_object = self.hud_by_object.clone();
         p.hud_fingerprint = self.hud_fingerprint;
         p.player_x = self.player_x;
         p.player_y = self.player_y;
@@ -46,32 +144,50 @@ impl MapLink {
         p.identity_appid = self.identity_appid;
         p.identity_body = self.identity_body.clone();
         p.image_children = self.image_children.clone();
-        for id in roots.iter().chain(self.image_children.keys()) {
-            if let Some(&key) = self.held_by_object.get(id) {
-                p.held_by_object.insert(*id, key);
-                if let Some(&record) = self.held.get(&key) {
-                    p.held.insert(key, record);
-                }
-            }
-            if self.vis_required.contains(id) {
-                p.vis_required.insert(*id);
-            }
-        }
+        // Share previous record ownership so a newly dirty holder can query
+        // its generation before this tick's vis graph has been published.
+        p.held_by_object = self.held_by_object.clone();
+        p.held = self.held.clone();
+        p.vis_required = self.vis_required.clone();
         let original = Box::new(std::mem::replace(self, p));
         self.plan = Some(MapPlan {
             original,
             reserved_frames: 0,
-            roots,
+            position: None,
+            pending_area_bindings: false,
+            possible_caches: Vec::new(),
             actions: Vec::new(),
         });
     }
 
     pub(super) fn publish(&mut self, f: impl FnOnce(&mut MapLink) + Send + 'static) {
         if let Some(p) = &mut self.plan {
-            p.actions.push(Box::new(f));
+            p.push(Box::new(f));
         } else {
             f(self);
         }
+    }
+
+    pub(super) fn may_cache_cell(&self, x: u16, y: u16, z: u16) -> bool {
+        self.caches_cell(x, y, z) || self.plan.as_ref().is_some_and(|p|
+            p.possible_caches.iter().any(|&(ox, oy, cz, w, h)| {
+                cz == z && x.checked_sub(ox).is_some_and(|dx| dx < w)
+                    && y.checked_sub(oy).is_some_and(|dy| dy < h)
+            }))
+    }
+
+    pub(super) fn note_pending_cache(&mut self, world: &WireWorld, (x,y,z): (u16,u16,u16), view: Viewport) {
+        if let Some(p) = &mut self.plan {
+            let (ox,oy,w,h) = world.cache_rect(x,y,view);
+            for rect in self.cache.into_iter().chain(Some((ox,oy,z,w,h))) {
+                if !p.possible_caches.contains(&rect) { p.possible_caches.push(rect); }
+            }
+            p.pending_area_bindings = true;
+        }
+    }
+
+    pub(super) fn note_area_bindings(&mut self) {
+        if let Some(p) = &mut self.plan { p.pending_area_bindings = true; }
     }
 
     pub(super) fn publish_scene(
@@ -92,24 +208,25 @@ impl MapLink {
     ) {
         if let Some(plan) = &mut self.plan {
             let looks = looks.clone();
-            plan.actions.push(Box::new(move |link| f(link, &looks)));
+            plan.push(Box::new(move |link| f(link, &looks)));
         } else {
             f(self, looks);
         }
     }
 
     pub(super) fn publish_cell(&mut self, looks: &Looks, cell: u32, appid: u32, area: u32, area_appid: Option<u32>) {
-        self.publish_looks(looks, move |c, looks| {
-            c.ensure_look(looks, appid);
-            let binding = area_appid.filter(|_| c.areas_bound.insert(area))
-                .map(|area_appid| {
-                    c.ensure_look(looks, area_appid);
-                    (area, area_appid)
-                });
-            for body in WireWorld::cell_refresh_bodies(&[(cell, appid, area)], binding.as_slice()) {
-                c.send(S2C_CELL_REFRESH, &body);
-            }
+        self.publish_looks(looks, move |c, looks| c.send_cell(looks, cell, appid, area, area_appid));
+    }
+
+    pub(super) fn send_cell(&mut self, looks: &Looks, cell: u32, appid: u32, area: u32, area_appid: Option<u32>) {
+        self.ensure_look(looks, appid);
+        let binding = area_appid.filter(|_| self.areas_bound.insert(area)).map(|area_appid| {
+            self.ensure_look(looks, area_appid);
+            (area, area_appid)
         });
+        for body in WireWorld::cell_refresh_bodies(&[(cell, appid, area)], binding.as_slice()) {
+            self.send(S2C_CELL_REFRESH, &body);
+        }
     }
 
     pub(super) fn publish_eye_scene(
@@ -130,7 +247,7 @@ impl MapLink {
                     scene.refs.assign(table, id, r, k);
                 }
             }
-            p.actions.push(Box::new(move |link| f(link, &scene)));
+            p.push(Box::new(move |link| f(link, &scene)));
         } else {
             f(self, world);
         }
@@ -145,19 +262,25 @@ impl MapLink {
     /// Predict just the ownership predicates used by serial reachability.
     /// The full held map, generation keys and encoded deltas belong to the job.
     pub(super) fn project_objects(&mut self, world: &WireWorld, only: Option<&[u32]>) {
-        let Some(p) = &self.plan else { return };
-        let roots = Arc::clone(&p.roots);
+        if self.plan.is_none() { return; }
         let view = self.viewport_in(world);
         let (ox, oy, w, h) = world.cache_rect(self.player_x, self.player_y, view);
-        let tracked = roots
-            .iter()
-            .copied()
-            .chain(self.image_children.keys().copied())
-            .collect::<Vec<_>>();
-        for id in tracked {
-            if only.is_some_and(|ids| ids.binary_search(&id).is_err()) {
-                continue;
+        // Sparse deltas already name their candidates. For a full refresh or
+        // a large transfer, only previously held or locally mapped objects
+        // can enter or leave this link's ownership.
+        let mut local = Vec::new();
+        let candidates = match only {
+            Some(ids) if ids.len() <= self.held_by_object.len().max(16) => ids,
+            _ => {
+                local.extend(self.held_by_object.keys().copied());
+                local.extend(world.objects.in_rect(ox, oy, w, h, self.player_z).iter().map(|o| o.object_id));
+                local.sort_unstable();
+                local.dedup();
+                if let Some(ids) = only { local.retain(|id| ids.binary_search(id).is_ok()); }
+                &local
             }
+        };
+        for &id in candidates {
             if let Some(o) = world.objects.get(id).filter(|o| {
                 Some(id) != self.self_mob
                     && o.z == self.player_z
@@ -175,7 +298,11 @@ impl MapLink {
                 {
                     self.unhold(id);
                 }
-                self.hold(table, o);
+                if self.held_by_object.get(&id) != Some(&(table, o.reference))
+                    || self.held.get(&(table, o.reference)) != Some(&Held::of(o))
+                {
+                    self.hold(table, o);
+                }
             } else if !self.vis_required.contains(&id) && !self.image_children.contains_key(&id) {
                 self.unhold(id);
             }
@@ -190,6 +317,11 @@ impl MapLink {
         z: u16,
         view: Viewport,
     ) {
+        if self.plan.as_ref().is_some_and(|p| !p.possible_caches.is_empty()) {
+            // A prior resync may have selected a different centre, so the
+            // worker can move even if this projection still falls within slack.
+            self.note_pending_cache(world, (x,y,z), view);
+        }
         let Some((cx, cy, cz)) = self.cache_centre else {
             return;
         };
@@ -200,6 +332,7 @@ impl MapLink {
         if cz == z && self.cache.is_some_and(|c| (c.0, c.1, c.2) == (ox, oy, z)) {
             return;
         }
+        self.note_area_bindings();
         self.cache = Some((ox, oy, z, w, h));
         self.cache_centre = Some((x, y, z));
     }
@@ -219,20 +352,11 @@ impl Server {
         if self.clients.is_empty() {
             return;
         }
-        if self.world.is_some() {
-            self.prepared_vis_dirty.extend(vm.take_vis_dirty());
-        }
-        if self.world.is_some() && !self.vis_scanned {
-            self.prepared_vis_dirty.extend(vm.vis_holders());
-            self.vis_scanned = true;
-        }
-        let mut roots = self.prepared_vis_dirty.clone();
-        roots.extend(self.vis.holders.keys().copied());
-        roots.sort_unstable();
-        roots.dedup();
-        let roots: Arc<[u32]> = roots.into();
+        let position = Arc::new(AtomicUsize::new(0));
+        self.map_journal.position = Some(Arc::clone(&position));
         for c in &mut self.clients {
-            c.begin_map(roots.clone());
+            c.begin_map();
+            c.plan.as_mut().unwrap().position = Some(Arc::clone(&position));
         }
     }
 
@@ -247,19 +371,17 @@ impl Server {
             .iter_mut()
             .map(|c| Mutex::new(&mut c.map))
             .collect();
-        vm.run_tick_window(&ids, |i, _lights| {
+        let shared = &self.map_journal.actions;
+        vm.run_link_window(&self.link_workers, &ids, |i, _lights| {
             // Taking the plan inside the reservation leaves it intact if another
             // outstanding VM borrow refuses the freeze before a job starts.
             let mut slot = links[i].lock().unwrap();
             let link = &mut **slot;
             let plan = link.plan.take().expect("prepared link");
-            let original = *plan.original;
-            assert_eq!(ids[i], original.conn_id);
-            *link = original;
-            for action in plan.actions {
-                action(link);
-            }
+            assert_eq!(ids[i], plan.original.conn_id);
+            plan.apply(link, shared);
         });
+        self.map_journal = MapJournal::default();
         self.vis.changed.clear();
     }
 }
@@ -267,6 +389,126 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resync_then_move_preserves_explicit_eye_and_changed_viewport_for_cell_broadcast() {
+        fn run(serial: bool) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            crate::runtime::with_test_vm(|vm| {
+                vm.engine.jobs = crate::engine::jobs::JobSystem::new(2);
+                let mut server = Server::bind(ServerConfig {
+                    listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+                }).unwrap();
+                server.capture_serial = serial;
+                let mut world = crate::net::wire::capture_world_for_tests();
+                world.width = 160;
+                world.height = 120;
+                let cells = usize::from(world.width) * usize::from(world.height);
+                world.turf_ids = vec![vec![1;cells]].into();
+                world.turf_appids = vec![vec![2;cells]].into();
+                world.turf_area_index = vec![vec![0;cells]].into();
+                world.refs.assign(Table::Obj, 1, 7, 3);
+                world.set_appearance_body(1000, 1000u32.to_le_bytes().to_vec());
+                server.set_world(world);
+                let (mut c, _peer) = super::super::tests::loopback_client();
+                c.key = Some(123);
+                c.sent_refresh = true;
+                c.phase = Phase::Active;
+                c.self_mob = Some(900);
+                let conn = c.conn_id;
+                server.clients.push(c);
+                server.begin_map_tick(vm);
+                let target = ViewTarget { mob:900, eye:1, pos:Some((6,6,0)), dir:2,
+                    view:(41,25), eye_perspective:true, mob_mapped:true };
+                assert!(server.resync_view(vm, conn, target));
+                assert!(server.apply_moved_to(conn, 900, (88,55,0), 4));
+                let world = server.world.as_ref().unwrap();
+                let (ox,oy,width,_) = world.cache_rect(88,55,Viewport::from_view(41,25));
+                let x = ox + width - 1;
+                let cell = u32::from(oy) * u32::from(world.width) + u32::from(x);
+                server.map_journal.cell(&mut server.clients, &world.appearances, (x,oy,0), cell, 1000, 0, None);
+                server.finish_map_tick(vm);
+                assert!(server.clients[0].sent_appids.contains(&1000));
+                bytes = server.clients[0].out.to_vec();
+            });
+            bytes
+        }
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn many_links_write_the_serial_ciphertext_after_each_publication() {
+        fn run(serial: bool, workers: usize) -> Vec<Vec<u8>> {
+            let mut received = vec![Vec::new(); 12];
+            crate::runtime::with_test_vm(|vm| {
+                vm.engine.jobs = crate::engine::jobs::JobSystem::new(workers);
+                let mut server = Server::bind(ServerConfig {
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    ..Default::default()
+                }).unwrap();
+                server.capture_serial = serial;
+                server.set_world(crate::net::wire::capture_world_for_tests());
+                let mut peers = Vec::new();
+                for n in 0..received.len() {
+                    let (mut c, peer) = super::super::tests::loopback_client();
+                    c.stream.set_nonblocking(true).unwrap();
+                    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    c.phase = Phase::Active;
+                    c.conn_id = n as u64 + 1;
+                    c.key = Some(0x10203040 + n as u32);
+                    c.sent_refresh = true;
+                    c.skin_sent = true;
+                    c.cache = Some((0, 0, 0, 4 + n as u16, 1));
+                    c.send(S2C_OUTPUT, b"earlier bytes");
+                    peers.push(peer);
+                    server.clients.push(c);
+                }
+                let caller = std::thread::current().id();
+                for tick in 0..3u32 {
+                    server.begin_map_tick(vm);
+                    for version in 0..12u32 {
+                        server.world.as_mut().unwrap().set_appearance_body(100, [100u32.to_le_bytes(), (tick * 12 + version).to_le_bytes()].concat());
+                        server.invalidate_appid(100);
+                        for c in &mut server.clients {
+                            if c.conn_id % 2 == 0 {
+                                c.send(S2C_OUTPUT, &version.to_le_bytes());
+                                c.send(S2C_OUTPUT, &tick.to_le_bytes());
+                            }
+                        }
+                        let looks = &server.world.as_ref().unwrap().appearances;
+                        server.map_journal.cell(&mut server.clients, looks, (version as u16,0,0), version, 100, 1, Some(100));
+                        server.map_journal.area(&mut server.clients, looks, 1, 100);
+                    }
+                    if !serial {
+                        assert_eq!(server.map_journal.actions.len(), 36);
+                    }
+                    for c in &mut server.clients {
+                        c.publish(move |link| {
+                            assert_eq!(std::thread::current().id() != caller, !serial && workers != 0);
+                            link.send(S2C_OUTPUT, &link.conn_id.to_le_bytes());
+                        });
+                    }
+                    server.map_journal.publish(&mut server.clients, |link| link.send(S2C_OUTPUT, b"last broadcast"));
+                    server.finish_map_tick(vm);
+                    let sizes: Vec<_> = server.clients.iter().map(|c| c.out.len()).collect();
+                    server.poll_with_jobs(Duration::ZERO, Some(&vm.engine.jobs)).unwrap();
+                    assert_eq!(server.clients.len(), peers.len());
+                    for (n, &size) in sizes.iter().enumerate() {
+                        assert!(size > 0);
+                        assert!(server.clients[n].out.is_empty());
+                        let mut batch = vec![0; size];
+                        peers[n].read_exact(&mut batch).unwrap();
+                        received[n].extend(batch);
+                    }
+                }
+            });
+            received
+        }
+        let reference = run(true, 0);
+        for workers in [0, 1, 4] {
+            assert_eq!(run(false, workers), reference);
+        }
+    }
 
     #[test]
     fn queued_cell_refreshes_pin_appearance_versions_without_copying_z_planes() {
@@ -283,7 +525,7 @@ mod tests {
         let mut staged = MapLink::new(addr, 1);
         serial.key = Some(1234);
         staged.key = serial.key;
-        staged.begin_map(Arc::from([]));
+        staged.begin_map();
         // Recycle the same appearance during one map tick: the worker must
         // see the body that existed at each action, in serial wire order.
         for cell in 0..256u32 {
@@ -298,9 +540,8 @@ mod tests {
             }
         }
         let plan = staged.plan.take().unwrap();
-        let mut finished = *plan.original;
-        for action in plan.actions { action(&mut finished); }
+        plan.apply(&mut staged, &[]);
         assert!(!serial.out.is_empty());
-        assert_eq!(finished.out.to_vec(), serial.out.to_vec());
+        assert_eq!(staged.out.to_vec(), serial.out.to_vec());
     }
 }
