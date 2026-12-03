@@ -92,12 +92,11 @@ impl Window {
         self.start = Instant::now();
         // The tile store represents its grid separately from arena turfs.
         let mut objects = [0_u64; 5];
-        let arena = vm.world.objects.borrow();
-        for slot in arena.iter() {
-            let Some(tag) = vm.world.class_tags.get(slot.class_id as usize) else {
-                continue;
-            };
-            let index = match tag {
+        let heap = vm.heap();
+        let slots = heap.arena_len();
+        for id in 0..slots {
+            let index = match heap.kind_of(id) {
+                0 => continue,
                 0x08 => 0,
                 0x09 => 1,
                 0x0a => 2,
@@ -135,7 +134,7 @@ impl Window {
             "connections": connections, "queued_bytes": queued_bytes, "commands": commands.len(),
             "pending_tasks": vm.pending.borrow().len(), "runtime_total": runtime_total, "runtime_sites": runtime_sites,
             "objects": {"mobs": objects[0], "objs": objects[1], "arena_turfs": objects[2], "areas": objects[3],
-                "other_datums": objects[4], "arena_slots": arena.len(), "virtual_cells": virtual_cells,
+                "other_datums": objects[4], "arena_slots": slots, "virtual_cells": virtual_cells,
                 "list_slots": lists.slot_count(), "dead_lists": dead_lists, "dynamic_strings": vm.world.dyn_strings.borrow().len(),
                 "icons": icons, "decoded_pixel_bytes": pixels, "dynamic_resource_bytes": resources},
             "intervals_sorted_us": self.intervals, "work_sorted_us": self.work, "sends_sorted_us": self.sends,
