@@ -227,4 +227,3 @@ var/global/schedule_us
                     sleep(world.tick_lag)
         text2file("done", "complete.txt")
         shutdown()
-
