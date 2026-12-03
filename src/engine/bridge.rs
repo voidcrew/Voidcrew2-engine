@@ -11,6 +11,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Once;
 
+pub(crate) mod allocator;
+
 pub(crate) const API_LEVEL: u32 = 1;
 pub(crate) const LIBRARY: &str = "rustdream";
 pub(crate) const ENV_NAME: &str = "RUSTDREAM_API";
@@ -345,13 +347,14 @@ fn hello(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
 }
 
 /// Called by the game after a terrain unload has relinquished its footprint.
-fn allocator_purge(_: &BridgeCx, _: &[Val]) -> BridgeResult {
-    unsafe extern "C" { fn mi_collect(force: bool); }
+fn allocator_purge(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     let diagnostic = std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_some();
     let before = diagnostic.then(crate::runtime::progress::process_memory);
     let start = std::time::Instant::now();
-    // mimalloc's public collection API acts on the calling thread's heap.
-    unsafe { mi_collect(true) };
+    // A bridge call has live interpreter operands. Schedule reference reclamation
+    // for the scheduler's complete root inventory, then return the VM purge time.
+    cx.vm.request_unload_collection();
+    allocator::collect_thread();
     let ms = start.elapsed().as_secs_f64() * 1000.;
     if let Some((_, private, _)) = before {
         eprintln!("[allocator-purge] {}", serde_json::json!({

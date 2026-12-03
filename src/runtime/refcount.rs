@@ -170,6 +170,7 @@ pub(crate) struct RefCounts {
     /// Only a quiescent scheduler pass can consume this work.
     large: Option<Pending>,
     collected_tick: Option<u64>,
+    unload: Option<UnloadCollection>,
     last_deferred: Option<u64>,
     reported_limits: HashSet<&'static str>,
     deferred_ticks: usize,
@@ -208,6 +209,20 @@ pub(crate) struct RefCounts {
     pub(crate) band_lists: Option<(HashMap<u32, Vec<u32>>, std::rc::Rc<crate::engine::level::bands::Watch>)>,
     pub(crate) cleanup: Option<crate::engine::level::bridge::cleanup::Journal>,
     vars_memos: HashMap<u32, Val>,
+}
+
+/// Extra work at scheduler safe points after the game releases a planet.
+/// Ordinary ticks retain their existing budget. A full pass with only
+/// protected retries ends the campaign immediately.
+#[derive(Default)]
+struct UnloadCollection {
+    initial: usize,
+    slices: usize,
+    popped: usize,
+    objects: usize,
+    lists: usize,
+    retries: usize,
+    work_us: u128,
 }
 
 /// One bit per stable identity and at most one FIFO entry per nonempty word.
@@ -1580,6 +1595,32 @@ impl<'a> Vm<'a> {
         }
     }
 
+    pub(crate) fn request_unload_collection(&self) {
+        let mut counts = self.world.ref_counts.borrow_mut();
+        let initial = counts.large.as_ref().map_or(0, |p| p.len);
+        counts.unload.get_or_insert_with(|| UnloadCollection { initial, ..Default::default() });
+    }
+
+    fn finish_unload_collection(&self) {
+        let mut counts = self.world.ref_counts.borrow_mut();
+        let Some(unload) = counts.unload.take() else { return };
+        let pending = counts.large.as_ref().map_or(0, |p| p.len);
+        drop(counts);
+        let diagnostic = std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_some();
+        let before = diagnostic.then(super::progress::process_memory);
+        let start = std::time::Instant::now();
+        self.engine.jobs.request_allocator_collection(diagnostic);
+        crate::engine::bridge::allocator::collect_thread();
+        if let Some((_, private, _)) = before {
+            eprintln!("[unload-gc] {}", serde_json::json!({
+                "slices": unload.slices, "popped": unload.popped, "objects": unload.objects, "lists": unload.lists,
+                "root_retries": unload.retries, "pending_before": unload.initial, "pending_after": pending,
+                "gc_ms": unload.work_us as f64 / 1000., "purge_ms": start.elapsed().as_secs_f64() * 1000.,
+                "private_before": private, "private_after": super::progress::process_memory().1
+            }));
+        }
+    }
+
     pub(crate) fn collect_tick(&self) {
         let now = self.now.get();
         if now == 0 || self.world.ref_counts.borrow().collected_tick == Some(now) { return; }
@@ -1594,9 +1635,16 @@ impl<'a> Vm<'a> {
                 let frame = self.standalone_frame(WORLD, 0);
                 self.settle_zero_queue_on_exit(&frame, Val::null());
             }
+            if self.world.ref_counts.borrow().unload.is_some() && self.tick_roots().is_ok() {
+                self.finish_unload_collection();
+            }
             return;
         }
-        if self.world.ref_counts.borrow().large.as_ref().is_none_or(|p| p.len == 0) { return; }
+        let unloading = self.world.ref_counts.borrow().unload.is_some();
+        if self.world.ref_counts.borrow().large.as_ref().is_none_or(|p| p.len == 0) {
+            if unloading && self.tick_roots().is_ok() { self.finish_unload_collection(); }
+            return;
+        }
         let start = std::time::Instant::now();
         let mut roots = match self.tick_roots() {
             Ok(roots) => roots,
@@ -1624,6 +1672,11 @@ impl<'a> Vm<'a> {
         let mut guard = None;
         let mut retry = Vec::new();
         let mut frame = None;
+        let mut popped = 0;
+        let mut retired_objects = 0;
+        let mut retired_lists = 0;
+        let mut exhausted = false;
+        let slice_ms = if unloading { 20 } else { 7 };
         static TEST_BATCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let batch = *TEST_BATCH.get_or_init(|| std::env::var("RUSTYOND_TEST_GC_BATCH")
             .ok().map_or(131072, |n| n.parse::<usize>().expect("invalid test GC batch").max(1)));
@@ -1633,14 +1686,18 @@ impl<'a> Vm<'a> {
                 self.gc_limit("tick candidate limit");
                 break;
             }
-            if i != 0 && i % 128 == 0 && start.elapsed() >= std::time::Duration::from_millis(7) {
+            if i != 0 && i % 128 == 0 && start.elapsed() >= std::time::Duration::from_millis(slice_ms) {
                 self.world.ref_counts.borrow_mut().budget_stops += 1;
                 self.gc_limit("tick time budget");
                 break;
             }
             // Lists carry the outgoing references. Give them most of a slice
             // while allowing standalone datums to make progress every tick.
-            let Some(v) = self.world.ref_counts.borrow_mut().large.as_mut().and_then(|p| p.pop(i % 16 == 0)) else { break };
+            let Some(v) = self.world.ref_counts.borrow_mut().large.as_mut().and_then(|p| p.pop(i % 16 == 0)) else {
+                exhausted = true;
+                break;
+            };
+            popped += 1;
             if !self.stored_zero(v) { continue; }
             if roots.contains(&key(v)) {
                 retry.push(v);
@@ -1654,6 +1711,7 @@ impl<'a> Vm<'a> {
                     self.guard_release(&mut guard, &roots, v);
                     self.world.contents.borrow_mut().vis.expired.remove(&id);
                     self.lists().collect(id);
+                    retired_lists += 1;
                 } else {
                     let proxy = self.world.vars_proxies.borrow().get(&id).copied();
                     if let Some(VarProxy::Obj(owner)) = proxy
@@ -1670,6 +1728,7 @@ impl<'a> Vm<'a> {
                         counts.ambiguous_proxy_owners.remove(&owner);
                         drop(counts);
                         self.lists().collect(id);
+                        retired_lists += 1;
                     }
                 }
                 continue;
@@ -1695,6 +1754,7 @@ impl<'a> Vm<'a> {
                 guard = None;
                 if !self.heap().exists(id) {
                     self.world.ref_counts.borrow_mut().finalizing.remove(&id);
+                    retired_objects += 1;
                     continue;
                 }
                 if !self.stored_zero(v) || !self.datum_can_finalize(id, class) || roots.contains(&key(v))
@@ -1724,10 +1784,24 @@ impl<'a> Vm<'a> {
                 self.forget_object(id);
                 self.heap().tombstone(id);
             }
+            retired_objects += 1;
         }
         let mut counts = self.world.ref_counts.borrow_mut();
         let pending = counts.large.as_mut().unwrap();
+        let rooted = retry.len();
         for v in retry { pending.insert(v.tag, v.data); }
+        if unloading && let Some(unload) = counts.unload.as_mut() {
+            unload.slices += 1;
+            unload.popped += popped;
+            unload.lists += retired_lists;
+            unload.objects += retired_objects;
+            unload.retries += rooted;
+            unload.work_us += start.elapsed().as_micros();
+            if exhausted || unload.slices >= 32 {
+                drop(counts);
+                self.finish_unload_collection();
+            }
+        }
     }
     /// Values held by DMB class defaults. These are shared by every instance
     /// that has not shadowed the field, so a fresh object can still reach them

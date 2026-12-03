@@ -183,6 +183,9 @@ struct Queue {
     running: HashMap<&'static str, usize>,
     limits: HashMap<&'static str, Limits>,
     stop: bool,
+    purge_epoch: u64,
+    purged_workers: usize,
+    purge_started: Option<Instant>,
 }
 struct Pool {
     count: usize,
@@ -197,6 +200,7 @@ impl Pool {
 
     fn worker(&self) {
         let mut q = self.queue.lock().unwrap();
+        let mut purged_epoch = 0;
         loop {
             if q.stop {
                 break;
@@ -232,6 +236,21 @@ impl Pool {
                 work.signal.started.store(true, Ordering::Release);
                 drop(q);
                 self.run(work, true);
+            } else if purged_epoch != q.purge_epoch {
+                // Only collect at an idle boundary, never while a worker owns
+                // a live frozen window, work item, or result producer.
+                purged_epoch = q.purge_epoch;
+                drop(q);
+                bridge::allocator::collect_thread();
+                q = self.queue.lock().unwrap();
+                if q.purge_epoch == purged_epoch {
+                    q.purged_workers += 1;
+                    if q.purged_workers == self.count && let Some(start) = q.purge_started.take() {
+                        eprintln!("[allocator-workers] epoch={purged_epoch} workers={} elapsed_ms={:.2}",
+                            self.count, start.elapsed().as_secs_f64() * 1000.);
+                    }
+                }
+                continue;
             } else {
                 q = self.ready.wait(q).unwrap();
                 continue;
@@ -512,6 +531,15 @@ pub(crate) struct JobSystem {
     log: RefCell<Option<File>>,
 }
 impl JobSystem {
+    pub(crate) fn request_allocator_collection(&self, diagnostic: bool) {
+        if self.threads.is_empty() { return; }
+        let mut queue = self.pool.queue.lock().unwrap();
+        queue.purge_epoch = queue.purge_epoch.wrapping_add(1);
+        queue.purged_workers = 0;
+        queue.purge_started = diagnostic.then(Instant::now);
+        self.pool.ready.notify_all();
+    }
+
     pub(crate) fn new(workers: usize) -> Self {
         let latency = std::env::var("RUSTYOND_JOB_LATENCY").ok().map(|v| {
             v.parse()
