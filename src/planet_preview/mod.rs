@@ -131,6 +131,13 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         return Ok(());
     }
     let planet = options.planet.as_deref().unwrap();
+    let size = match options.size {
+        Some(size) => size,
+        None => first.planet(planet)?["size"]
+            .as_u64()
+            .filter(|size| (123..=255).contains(size))
+            .ok_or("exported planet size must be 123..255")? as u16,
+    };
     let mut catalogs = vec![first];
     if let Some(file) = &options.compare {
         catalogs.push(Catalog::open(file.clone())?);
@@ -138,12 +145,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let multiple = options.seeds.is_some() || options.compare.is_some();
     let mut sheets = BTreeMap::new();
     let mut paths = Vec::new();
-    let stem = format!(
-        "{planet}-{}-{}-{}",
-        options.seed,
-        options.band_name(),
-        options.size
-    );
+    let stem = format!("{planet}-{}-{}-{}", options.seed, options.band_name(), size);
     let count = options.seeds.unwrap_or(1);
     fs::create_dir_all(&options.out).map_err(|e| format!("{}: {e}", options.out.display()))?;
     for (i, catalog) in catalogs.iter().enumerate() {
@@ -151,13 +153,13 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         let looks = &catalog.data["appearances"];
         // Contact panels are reduced to 512 px. Avoid allocating huge intermediate maps.
         let scale = if multiple {
-            options.scale.min(512usize.div_ceil(options.size as usize))
+            options.scale.min(512usize.div_ceil(size as usize))
         } else {
             options.scale
         };
         let mut atlas = Atlas::new(&game, looks, scale)?;
         for seed in options.seed..options.seed + count as u64 {
-            let scene = preview::generate(spec, looks, seed, options.size, options.band)?;
+            let scene = preview::generate(spec, looks, seed, size, options.band)?;
             let label = if options.compare.is_some() {
                 if i == 0 {
                     "BEFORE".into()
@@ -209,7 +211,12 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 )?;
             }
             if let Some(path) = &options.truth {
-                let result = truth::compare(&read_json(path)?, &scene.levels[0], &options)?;
+                let result = truth::compare(
+                    &read_json(path)?,
+                    &scene.levels[0],
+                    &options,
+                    &spec["areas"],
+                )?;
                 let output = options.out.join(format!("{stem}-truth.json"));
                 write_json(&output, &result)?;
                 println!(

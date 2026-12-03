@@ -38,6 +38,7 @@ pub(super) fn level_stats(
         "coordinates":"zero-based from southwest; depth 1 is the surface",
         "turfs":turfs, "cave_tiles":cave, "cave_share":cave as f64 / level.cells.len() as f64,
         "river_tiles":river, "ore_walls":ores, "placements":objects,
+        "spawners":level.markers.iter().filter(|m| m.kind == "spawner").map(|m| json!({"type":m.path,"x":m.x,"y":m.y})).collect::<Vec<_>>(),
         "ruins":sites(&level.ruins), "docks":sites(&level.docks),
         "links_to_next_depth":level.links.iter().map(|s| json!({"x":s.x,"y":s.y,"type":s.path})).collect::<Vec<_>>(),
         "generation_ms":scene.stage_ms,

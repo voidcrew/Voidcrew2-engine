@@ -55,7 +55,12 @@ fn rect_mask(rows: &Value, w: usize, h: usize) -> Result<Vec<bool>, String> {
     Ok(mask)
 }
 
-pub(super) fn compare(record: &Value, level: &Level, options: &Options) -> Result<Value, String> {
+pub(super) fn compare(
+    record: &Value,
+    level: &Level,
+    options: &Options,
+    area_types: &Value,
+) -> Result<Value, String> {
     let planet = options.planet.as_deref().ok_or("missing planet")?;
     let (w, h) = (level.width as usize, level.height as usize);
     if record["planet"] != planet
@@ -75,6 +80,11 @@ pub(super) fn compare(record: &Value, level: &Level, options: &Options) -> Resul
     let early = indices(&grids["before_ruins"], cells)?;
     let middle = indices(&grids["before_population"], cells)?;
     let end = indices(&grids["final"], cells)?;
+    let areas = indices(&grids["areas"], cells)?;
+    let surface = area_types[0].as_str().ok_or("missing surface area type")?;
+    let cave = area_types[1].as_str().ok_or("missing cave area type")?;
+    let mut area_mismatches = 0usize;
+    let mut outside_area_mismatches = 0usize;
     let mut pre = 0;
     let mut pop = 0;
     let mut within = 0;
@@ -85,6 +95,11 @@ pub(super) fn compare(record: &Value, level: &Level, options: &Options) -> Resul
     let mut sample = Vec::new();
     for (i, cell) in level.cells.iter().enumerate() {
         let path = level.looks[cell.look].turf.as_str();
+        let area = if cell.cave { cave } else { surface };
+        if area != areas[i] {
+            area_mismatches += 1;
+            outside_area_mismatches += usize::from(!ruins[i]);
+        }
         pre += usize::from(path != early[i]);
         pop += usize::from(path != middle[i]);
         between_ruins += usize::from(early[i] != middle[i]);
@@ -109,6 +124,7 @@ pub(super) fn compare(record: &Value, level: &Level, options: &Options) -> Resul
         "coordinates":"zero-based from southwest","origin":record["origin"],
         "mismatches_before_ruins":pre,"mismatches_before_population":pop,
         "mismatches_final":within+outside,"inside_placed_ruins":within,"outside_placed_ruins":outside,
+        "final_area_mismatches":area_mismatches,"final_area_mismatches_outside_ruins":outside_area_mismatches,
         "world_changes_between_ruins_and_population_snapshots":between_ruins,
         "world_changes_after_before_population_snapshot":after_population,
         "world_ruins":record["ruins"],"world_docks":record["docks"],"examples":sample,
