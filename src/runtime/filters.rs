@@ -183,7 +183,7 @@ impl FilterState {
 /// changes its owner's appearance (the engine copies the filter, re-interns it
 /// and re-applies the owner's appearance), and bloom's `alpha` and `threshold`
 /// share one colour slot.
-pub(crate) fn after_var_write(f: &Frame, object: u32, field: u32, changed: bool) {
+pub(crate) fn after_var_write(f: &Frame, object: u32, class: u32, field: u32, changed: bool) {
     let state = &f.world.filters;
     // Called on every object var write: no filter exists yet, the value didn't
     // change, or the object isn't of the class filters use, before any hashing.
@@ -192,8 +192,7 @@ pub(crate) fn after_var_write(f: &Frame, object: u32, field: u32, changed: bool)
     if !changed || field == tag {
         return;
     }
-    let class = state.filter_class.get();
-    if f.heap().allocated_class(object) != class {
+    if state.filter_class.get() != Some(class) {
         return;
     }
     if let Some(owner) = state.owner_of(object) {

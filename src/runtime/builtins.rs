@@ -612,7 +612,7 @@ impl<'a> Vm<'a> {
     /// Flag the owner of a tracked `verbs` list after an actual mutation. TG's
     /// `add_verb` is a DMB proc that uses `verbs +=`, so this is what drives the
     /// runtime `0x0026` appearance refresh for admin verbs.
-    fn mark_verbs_list_dirty(&self, id: u32) {
+    pub(super) fn mark_verbs_list_dirty(&self, id: u32) {
         if let Some(&owner) = self.verb_list_owners.borrow().get(&id) {
             self.mark_verbs_dirty(owner);
         }
