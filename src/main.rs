@@ -4327,6 +4327,10 @@ fn run() {
                     lifecycle::answer_world_topics(&vm, &mut server, &mut pending_logins);
                     let work_started = std::time::Instant::now();
                     if last_tick.elapsed() >= tick_interval {
+                        let interval = last_tick.elapsed();
+                        if serve_timing_enabled() && interval > std::time::Duration::from_millis(100) {
+                            eprintln!("[serve-interval] tick={} world_time={} interval_us={}", vm.now.get(), vm.world.time.get(), interval.as_micros());
+                        }
                         let _tick = Timer::start(Stage::Tick);
                         // dd.exe's tick: sleeping and spawned procs, then the
                         // queued client commands, then `world/Tick`, then map
