@@ -19,7 +19,7 @@ use super::appearance::APPEARANCE;
 use super::state::*;
 
 /// Every var name some rule below (or `readonly_write_error`) applies to.
-fn is_rule_var(name: &str) -> bool {
+pub(super) fn is_rule_var(name: &str) -> bool {
     matches!(
         name,
         "contents" | "domain" | "cpu" | "turf" | "area" | "realtime" | "loop_checks" | "port"
