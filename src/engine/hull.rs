@@ -129,7 +129,12 @@ fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .unwrap_or_else(Val::null);
     let controller = vm.text_to_path("/datum/controller/global_vars");
     let class = vm.dispatch_classes(controller).or_else(|| vm.dispatch_classes(globals));
-    let timings = std::env::var_os("RUSTYOND_HULL_TIMING").map(|_| timing::Timings::default());
+    // A capture-only run can time the same course again without the per-call clocks.
+    let timings = match std::env::var("RUSTYOND_HULL_TIMING").as_deref() {
+        Ok("capture") if crate::profiler::active() => Some(timing::Timings::default()),
+        Ok("1") => Some(timing::Timings::default()),
+        _ => None,
+    };
     let mut run = Transfer {
         timings: timings.as_ref(),
         vm,
