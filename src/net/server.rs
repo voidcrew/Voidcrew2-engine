@@ -698,7 +698,7 @@ struct MapLink {
     /// UI frames the VM emits during client login. DreamSeeker has no skin yet
     /// at that point, so winsets would produce "Element ... not found" and the
     /// browse bodies would be dropped. They are replayed once 0x00af is sent.
-    pending_ui: Vec<(u16, Vec<u8>)>,
+    pending_ui: Vec<Vec<u8>>,
     pending_ui_bytes: usize,
     pending_ui_dropped: usize,
     skin_sent: bool,
@@ -1155,7 +1155,7 @@ impl MapLink {
             }
             if self.hold_ui(typ) {
                 self.pending_ui_bytes += frame.len();
-                self.pending_ui.push((typ, frame));
+                self.pending_ui.push(frame);
                 self.ui_event("held_ui", typ, plain.len());
             } else {
                 self.queue_frame(&frame);
@@ -1178,9 +1178,11 @@ impl MapLink {
     fn skin_installed(&mut self) {
         self.skin_sent = true;
         self.ui_event("release_skin", S2C_SKIN_TEXT, self.pending_ui_bytes);
-        for (typ, frame) in std::mem::take(&mut self.pending_ui) {
-            if self.hold_ui(typ) {
-                self.pending_ui.push((typ, frame));
+        for frame in std::mem::take(&mut self.pending_ui) {
+            if self.phase == Phase::StartingClient && !matches!(
+                super::frame::peek_frame_header(&frame), Ok(Some((S2C_WINSET | S2C_WINGET, _, _)))
+            ) {
+                self.pending_ui.push(frame);
             } else {
                 self.pending_ui_bytes -= frame.len();
                 self.queue_frame(&frame);
@@ -5595,6 +5597,13 @@ impl Server {
         self.catch_up_resource_lists(&[]);
     }
 
+    /// The first query from a door constructor starts resource negotiation.
+    /// That state belongs to the socket across ticks, outside a map worker plan.
+    pub(crate) fn needs_constructor_interface(&self, client: u32) -> bool {
+        self.config.door.is_some() && self.clients.iter().any(|c|
+            c.vm_client == Some(client) && c.phase == Phase::StartingClient && !c.res_listed)
+    }
+
     /// s2c 0x00a9 winget/winexists query; the client's answer resumes the parked
     /// VM task. `flag` is 0 for winget and 1 for winexists. Only the connection
     /// that owns the querying `/client` gets the question.
@@ -7926,9 +7935,17 @@ mod tests {
         assert!(server.begin_client_new(conn));
         assert!(server.bind_vm_client(conn, 17));
 
-        server.send_browse_rsc(&[17], 0, "fixture.css");
-        server.send_to_clients(&[17], S2C_BROWSE, b"document");
-        server.send_winget_query(17, "mapwindow", "size", 23, 0);
+        crate::runtime::with_test_vm(|vm| {
+            server.begin_map_tick(vm);
+            server.send_browse_rsc(&[17], 0, "fixture.css");
+            server.send_to_clients(&[17], S2C_BROWSE, b"document");
+            vm.outbound.borrow_mut().push(crate::Outbound::WinGet {
+                client: 17, control: "mapwindow".into(), prop: "size".into(), req: 23, flag: 0,
+            });
+            crate::publish_outbound(&mut server, vm, true);
+        });
+        assert!(server.clients[0].res_listed);
+        assert_eq!(server.clients[0].res_decl_credits, 1);
         assert!(server.take_winget_replies().is_empty());
         peer.send(&mut server, C2S_PRODUCED, &[]);
         let initial = peer.read_until(S2C_WINGET);
