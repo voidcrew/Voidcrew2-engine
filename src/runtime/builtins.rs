@@ -1289,12 +1289,7 @@ impl<'a> Vm<'a> {
                 "Join" | "Find" | "Copy" => {}
                 "Add" => {
                     for arg in argv {
-                        let members = if arg.tag == 0x28 { f.list_items(arg.data) } else { vec![*arg] };
-                        for turf in members {
-                            if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0a {
-                                set_loc(f, turf.data, Val::object(area));
-                            }
-                        }
+                        self.add_area_contents(f, area, *arg)?;
                     }
                     return Ok(Val::null());
                 }

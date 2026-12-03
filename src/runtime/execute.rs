@@ -4508,22 +4508,21 @@ impl<'a> Vm<'a> {
                         set_var(f, var, list);
                         continue;
                     }
-                    let receiver = f.cache.get();
-                    if op == 0x45 && matches!(var, Var::Field(id) if id == f.world.contents_id)
-                        && receiver.tag == 0x29 && object_tag(f, receiver.data) == 0x0b
-                    {
-                        let turfs = if b.tag == 0x28 {
-                            self.positional_items(b)
-                        } else { vec![b] };
-                        for turf in turfs {
-                            if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0a {
-                                set_loc(f, turf.data, receiver);
-                            }
-                        }
-                        continue;
-                    }
                     self.ensure_overlay_list(f, &var);
                     let a = get_var(f, &var);
+                    if matches!(op, 0x45 | 0x46) && a.tag == 0x28 {
+                        let area = f.world.contents.borrow().area_of_view(a.data);
+                        if let Some(area) = area {
+                            if op == 0x45 {
+                                self.add_area_contents(f, area, b)?;
+                            } else {
+                                self.dm_sub_inplace(f, a, b);
+                            }
+                            // The saved view and the direct field address the same area.
+                            // Storing the view back would replace and replay its contents.
+                            continue;
+                        }
+                    }
                     // `overlays += x` / `|=` / `-=` convert x to appearances (dd.exe).
                     if matches!(op, 0x45 | 0x46 | 0x4b) && a.tag == 0x28 {
                         let edit = if op == 0x46 {

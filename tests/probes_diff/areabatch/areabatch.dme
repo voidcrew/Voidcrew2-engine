@@ -63,6 +63,17 @@
             if(29) room.contents = room
             if(30) room.contents = list(c,b)
             if(31) room.contents = list(c,b,item)
+            if(32) saved += c
+            if(33) saved += list(c,item)
+            if(34) saved += list(c,null)
+            if(35) saved -= c
+            if(36) saved -= b
+            if(37) room.contents -= b
+            if(38) room.contents += list(c,item)
+            if(39) saved -= old_item
+            if(40) saved.Remove(c)
+            if(41) saved.Add(c,item)
+            if(42) saved -= list(c,b)
     catch(var/exception/e)
         error = e.name
     var/res = "[state(room,a,b,c)]|home=[a.loc == home][b.loc == home][c.loc == home]|saved=[a in saved][b in saved][c in saved]|alen=[saved.len]|a=[a.loc?.type]|item=[item.loc?.type],[item.x]|old=[old_item?.loc?.type],[old_item?.x]|child=[child?.loc?.type],[child?.x]|error=[error]"
@@ -134,9 +145,31 @@
     return check_case(30)
 /proc/t31()
     return check_case(31)
+/proc/t32()
+    return check_case(32)
+/proc/t33()
+    return check_case(33)
+/proc/t34()
+    return check_case(34)
+/proc/t35()
+    return check_case(35)
+/proc/t36()
+    return check_case(36)
+/proc/t37()
+    return check_case(37)
+/proc/t38()
+    return check_case(38)
+/proc/t39()
+    return check_case(39)
+/proc/t40()
+    return check_case(40)
+/proc/t41()
+    return check_case(41)
+/proc/t42()
+    return check_case(42)
 
 /world/New()
     ..()
-    for(var/i in 1 to 31)
+    for(var/i in 1 to 42)
         text2file("T[i]=[check_case(i)]", "oracle_areabatch.txt")
     del(world)

@@ -242,6 +242,19 @@ impl Vm<'_> {
                 set_loc(f, turf.data, Val::null());
             }
         }
+        self.append_area_members(f, owner, value, incoming)
+    }
+
+    /// A scalar += appends that atom itself. A full-field assignment instead
+    /// enumerates the right-hand atom's contents before reaching this helper.
+    pub(super) fn add_area_contents(&self, f: &Frame, owner: u32, value: Val) -> Result<(), String> {
+        if value.tag != 0x28 {
+            return self.append_area_members(f, Val::object(owner), value, std::iter::once(value));
+        }
+        self.append_area_members(f, Val::object(owner), value, f.list_keys(value.data))
+    }
+
+    fn append_area_members(&self, f: &Frame, owner: Val, value: Val, incoming: impl IntoIterator<Item = Val>) -> Result<(), String> {
         let associative = value.tag == 0x28 && f.lists().has_associations(value.data);
         for member in incoming {
             if member.tag != 0x29 || !matches!(object_tag(f, member.data), 0x08..=0x0a)
