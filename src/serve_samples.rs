@@ -125,6 +125,15 @@ impl Window {
             .map(|bits| u64::from(bits.count_ones()))
             .sum();
         let (icons, pixels, resources) = vm.icon_store.retained_bytes();
+        let fields = heap.memory_sample(vm.class_paths.len());
+        let storage = json!({
+            "arena_bytes": heap.arena_capacity() * size_of::<crate::runtime::ObjSlot>(),
+            "live_field_bytes": fields.live_field_bytes, "dead_field_bytes": fields.dead_field_bytes,
+            "list_header_bytes": lists.items.borrow().header_bytes(),
+            "assoc_header_bytes": lists.assoc.borrow().header_bytes(),
+            "refcounts": vm.world.ref_counts.borrow().memory_stats(),
+            "scene": server.scene_memory(),
+        });
         let n = self.intervals.len();
         let row = json!({
             "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
@@ -133,6 +142,7 @@ impl Window {
             "send_us": distribution(&mut self.sends), "socket_write_us": self.socket_us,
             "connections": connections, "queued_bytes": queued_bytes, "commands": commands.len(),
             "pending_tasks": vm.pending.borrow().len(), "runtime_total": runtime_total, "runtime_sites": runtime_sites,
+            "storage": storage,
             "objects": {"mobs": objects[0], "objs": objects[1], "arena_turfs": objects[2], "areas": objects[3],
                 "other_datums": objects[4], "arena_slots": slots, "virtual_cells": virtual_cells,
                 "list_slots": lists.slot_count(), "dead_lists": dead_lists, "dynamic_strings": vm.world.dyn_strings.borrow().len(),
