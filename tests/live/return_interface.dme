@@ -76,7 +76,9 @@ var/global/connection_count = 0
 			sleep(2)
 			src << output("RD_PICTURE command-1", "rdpicture")
 		if(stock_command && !fexists("return-drop.txt"))
-			sleep(60)
+			// Give the live client time to complete its own reconnect before
+			// exercising the separate closed-socket case.
+			sleep(200)
 			text2file("drop [visit]", "return-events.txt")
 			text2file("1", "return-drop.txt")
 			mob.key = null
