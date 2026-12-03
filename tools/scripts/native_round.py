@@ -30,9 +30,14 @@ def display(raw):
 def role(name, location):
     """Return the first recognizable owner, from the leaf towards its callers."""
     n = name.lower()
+    source = location.lower().replace("\\", "/").split(".rs:")[0].rsplit("/", 1)[-1]
     if "::sleep" in n and ("std::" in n or "thread" in n): return "Idle / timer wait"
     if "net::server" in n and re.search(r"server\.rs:5770:", location): return "Idle / timer wait"
     if "::refcount::" in n:
+        if "::ordinary_list" in n or "::list_has_mutation_protocol" in n:
+            return "List operations"
+        if "::guard_dirty" in n:
+            return "Reference counting"
         if any(x in n for x in ("collect_", "collector_del", "tick_roots", "transient_roots", "root_value",
                 "frame_inventory", "guard_", "guard::", "settle_", "views_hold", "run_released_finalizers",
                 "check_gc_candidate", "scan_query_roots", "released_finalizer", "root_source")):
@@ -42,22 +47,29 @@ def role(name, location):
                              "__rust_alloc", "__rust_dealloc", "alloc::alloc::", "alloc::raw_vec::")):
         return "Allocation / free"
     if any(x in n for x in ("hashbrown", "::hash::", "hasher", "siphash", "hashmap", "hashtable",
-                             "field_sites::", "field_slot", "class_method", "class_static_slot")):
+                             "field_sites::", "field_slot", "class_method", "class_static_slot",
+                             "heap::fields::", "object_field_from", "class_default_value", "is_plain_field")):
         return "Hashing / lookup"
-    if any(x in n for x in ("::vision::", "view_or_range", "enumerate_view", "visible_turfs")): return "View / range"
+    if source == "vision" or any(x in n for x in ("::vision::", "view_or_range", "enumerate_view",
+                                                   "visible_turfs", "::range_items", "::view_items")): return "View / range"
     if any(x in n for x in ("::pathfinder", "::level_path", "::pathing", "find_path", "astar")): return "Pathfinding"
     if any(x in n for x in ("::locate", "::loc_index", "::tile_at", "::turf_at")): return "Locate / spatial lookup"
     if any(x in n for x in ("::lists::", "::assoc::", "::list_", "::push_list", "::dmlist")): return "List operations"
     if any(x in n for x in ("runtime::text", "::string", "::str::", "intern_string", "::alloc_string", "::string_of")):
         return "String operations"
-    if any(x in n for x in ("::bridge::", "::byondapi::", "rust_g64.dll", "::call_ext", "call_native_library")):
+    if any(x in n for x in ("::bridge::", "::byondapi::", "rust_g64.dll", "::call_ext",
+                             "::runtime::native::call", "call_native_library")):
         return "Bridge / foreign calls"
     if any(x in n for x in ("::map_tick", "::wire::", "::scene", "::spatial::", "::appearance", "::grid::",
                              "::tiles::", "::movement", "::lighting", "::map::", "::icon", "::tile_")):
         return "Map / scene"
     if any(x in n for x in ("::builtins", "::native::", "::regex::", "::arith::", "::pure::")):
         return "Native built-ins (other)"
-    if any(x in n for x in ("::execute::", "::dispatch::", "::predecode::", "::exec_ctx::")):
+    if any(x in n for x in ("::file_bytes", "::file2text", "::fcopy", "::text2file")):
+        return "Native built-ins (other)"
+    if source in ("execute", "dispatch", "predecode") or any(x in n for x in (
+        "::execute::", "::dispatch::", "::predecode::", "::exec_ctx::", "::exec_body<", "::exec_slice",
+    )):
         return "Instruction dispatch and operands"
     if any(x in n for x in ("::scheduler::", "::task_queue::", "::ticker::")): return "Scheduler"
     return None
@@ -120,7 +132,8 @@ def reduce(trace, syms, game):
                 s.capped+=len(pcs)==64
                 frames=[row for i,pc in enumerate(pcs) for row in entries(int(pc,16)-int(i>0))]
                 names=[n for n,_,_ in frames]
-                engine=[n for n in names if "byond_dmb::" in n or "byond_dmb.." in n]
+                # A std generic instantiated with the VM closure is still a library function.
+                engine=[n for n in names if n.startswith("byond_dmb::")]
                 if not engine: s.no_engine+=1
                 roles=[r for _,r,_ in frames if r]
                 # Generic OS/stdlib leaves inherit their closest recognizable owner.
