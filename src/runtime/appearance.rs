@@ -331,6 +331,7 @@ pub(crate) struct VarIds {
     icon: u32,
     icon_state: u32,
     empty: u32,
+    pointers: [u32; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -448,6 +449,7 @@ impl<'a> Vm<'a> {
             plane: id("plane"),
             icon: id("icon"),
             icon_state: id("icon_state"),
+            pointers: ["mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer"].map(id),
             empty: id(""),
         });
         self.appearances.borrow_mut().ids = Some(ids.clone());
@@ -648,6 +650,8 @@ impl<'a> Vm<'a> {
         for (id, v) in &mut fields {
             if *id == ids.icon {
                 *v = self.appearance_icon(*v);
+            } else if v.tag == 0x29 && ids.pointers.contains(id) {
+                *v = self.normalize_pointer(f, *v);
             }
         }
         fields.sort_by_key(|(id, _)| *id);
@@ -821,6 +825,24 @@ impl<'a> Vm<'a> {
             self.overlay_vars.set(Some(ids));
             ids
         })
+    }
+
+    /// Per-pointer storage preserves a number, state name or resource. Other
+    /// appearance-bearing values are frozen at assignment, including mutable /icons.
+    pub(crate) fn normalize_pointer(&self, frame: &Frame, value: Val) -> Val {
+        match value.tag {
+            0 | 0x06 | APPEARANCE => value,
+            0x0c => self.appearance_icon(value),
+            0x29 if self.appearances.borrow().converting.contains(&value.data) => Val::null(),
+            0x2a if (0.0..=7.0).contains(&value.as_f32()) && value.as_f32().fract() == 0.0 => value,
+            _ => self.overlay_appearance(frame, value).1,
+        }
+    }
+
+    /// The cursor child uses the original direction of the assigned appearance.
+    pub(crate) fn pointer_appearance(&self, value: Val) -> Val {
+        if value.tag == APPEARANCE { return value; }
+        self.overlay_appearance(&self.standalone_frame(Val::null(), 0), value).1
     }
 
     /// The appearance an overlay entry `v` becomes, before and after dd.exe drops

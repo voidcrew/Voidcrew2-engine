@@ -2948,14 +2948,9 @@ pub(super) fn atom_record_body<'a>(
     record.dir = dir;
     record.layer = layer;
     record.word = word;
-    // TG sets `mouse_over_pointer` / `mouse_drag_pointer` / `mouse_drop_pointer`
-    // on objects and mobs. They are wire appearance slots, not ordinary vars:
-    // without the drag slot the stock client does not start a MouseDrag at all.
-    // Icon-valued pointers need a pointer appearance id and are left at the
-    // template default for now; numeric engine pointers are sent as-is.
-    for (index, name) in ["mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer"].iter().enumerate() {
-        if let Some(pointer) = number_any(source, object_id, name) {
-            record.pointers[index] = Pointer::Number(pointer.clamp(0.0, 255.0) as u8);
+    for (slot, name) in record.pointers.iter_mut().zip(POINTER_FIELDS) {
+        if let Some(value) = field_any_live(source, object_id, name) {
+            *slot = cursor_pointer(source, resources, value, sink);
         }
     }
     if role == AtomRole::Screen {
@@ -2981,6 +2976,48 @@ fn appearance_number(vm: &Vm<'_>, value: Val, name: &str) -> Option<f32> {
         .filter(|v| v.is_finite())
 }
 
+const POINTER_FIELDS: [&str; 3] = ["mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer"];
+
+fn cursor_pointer<'a>(
+    source: &impl AppearanceSource<'a>, resources: &[ResourceFile], value: Val, sink: &mut dyn OverlaySink,
+) -> Pointer {
+    if value.tag == 0 { return Pointer::Number(0); }
+    if value.tag == 0x2a {
+        let n = value.as_f32();
+        return Pointer::Number(if (0.0..=7.0).contains(&n) && n.fract() == 0.0 { n as u8 } else { 0 });
+    }
+    let app = source.vm().pointer_appearance(value);
+    if app.tag != APPEARANCE { return Pointer::Number(0); }
+    Pointer::Appearance(appearance_member(source, resources, app, sink).0)
+}
+
+fn appearance_member<'a>(
+    source: &impl AppearanceSource<'a>, resources: &[ResourceFile], entry: Val, sink: &mut dyn OverlaySink,
+) -> (u32, f32) {
+    let vm = source.vm();
+    if entry.tag != APPEARANCE {
+        return (0xffff, f32::NAN);
+    }
+    // A value is immutable: its appid and layer are looked up once.
+    if let Some(known) = sink.known(entry.data) {
+        return known;
+    }
+    let layer = Some(vm.appearance_field(entry, vm.appearance_var_ids().layer))
+        .filter(|v| v.tag == 0x2a)
+        .map(|v| v.as_f32())
+        .filter(|v| v.is_finite())
+        .unwrap_or(-1.0);
+    let missed = vm.icon_store.missed_ordinals();
+    let provisional = sink.provisional_reuses();
+    match appearance_value_body(source, resources, entry, sink) {
+        Some(body) => {
+            let keep = vm.icon_store.missed_ordinals() == missed && sink.provisional_reuses() == provisional;
+            (sink.intern(entry.data, body, layer, keep), layer)
+        }
+        None => (0xffff, f32::NAN),
+    }
+}
+
 /// The `(appid, layer)` lists for the overlays and underlays of `source` (an atom
 /// or an appearance value). Each entry's body is built (its own overlays first)
 /// and handed to `intern`, which returns the appid it goes out under. A null
@@ -2991,34 +3028,9 @@ fn layered_ids<'a>(
     value: Val,
     sink: &mut dyn OverlaySink,
 ) -> Layered {
-    let vm = source.vm();
     let (over, under) = source.layers(value);
-    let layer_id = vm.appearance_var_ids().layer;
-    let one = |entry: Val, sink: &mut dyn OverlaySink| -> (u32, f32) {
-        if entry.tag != APPEARANCE {
-            return (0xffff, f32::NAN);
-        }
-        // A value is immutable: its appid and layer are looked up once.
-        if let Some(known) = sink.known(entry.data) {
-            return known;
-        }
-        let layer = Some(vm.appearance_field(entry, layer_id))
-            .filter(|v| v.tag == 0x2a)
-            .map(|v| v.as_f32())
-            .filter(|v| v.is_finite())
-            .unwrap_or(-1.0);
-        let missed = vm.icon_store.missed_ordinals();
-        let provisional = sink.provisional_reuses();
-        match appearance_value_body(source, resources, entry, sink) {
-            Some(body) => {
-                let keep = vm.icon_store.missed_ordinals() == missed && sink.provisional_reuses() == provisional;
-                (sink.intern(entry.data, body, layer, keep), layer)
-            }
-            None => (0xffff, f32::NAN),
-        }
-    };
-    let over = over.into_iter().map(|e| one(e, &mut *sink)).collect();
-    let under = under.into_iter().map(|e| one(e, &mut *sink)).collect();
+    let over = over.into_iter().map(|e| appearance_member(source, resources, e, sink)).collect();
+    let under = under.into_iter().map(|e| appearance_member(source, resources, e, sink)).collect();
     Layered { over, under }
 }
 
@@ -3073,6 +3085,9 @@ fn appearance_value_body<'a>(
     // DD writes any negative (floating) layer as -1; the client resolves it.
     record.layer = num("layer").unwrap_or(-1.0);
     let flags = num("appearance_flags").map_or(0, |v| v as u32);
+    for (slot, field) in record.pointers.iter_mut().zip(POINTER_FIELDS) {
+        *slot = cursor_pointer(source, resources, appearance_var(vm, value, field), sink);
+    }
     record.word = appearance_word(flags, vm.appearance_bits(value));
     let v = &mut record.vars;
     v.invisibility = num("invisibility").map_or(0, |n| clamp_i8(n) as u8);
@@ -4091,7 +4106,7 @@ impl WireWorld {
     }
 
     pub(super) fn acquire_members(&mut self, parent: u32, body: &[u8]) -> Vec<u32> {
-        let mut children = super::appearance::owned_appids(body);
+        let mut children = super::appearance::referenced_appids(body);
         children.retain(|&child| child != parent && self.appids.dynamic(child));
         children.sort_unstable();
         children.dedup();
@@ -4110,13 +4125,13 @@ impl WireWorld {
                 || (self.appids.reserved(*id) && self.appearance_body(*id) != Some(body.as_slice()))
             { return false; }
             seen.insert(*id);
-            children.extend(super::appearance::owned_appids(body));
+            children.extend(super::appearance::referenced_appids(body));
         }
         children.extend(hud.placements.iter().map(|p| p.appid));
         while let Some(id) = children.pop() {
             if id == 0xffff || !seen.insert(id) { continue; }
             match (previous.appearance_body(id), self.appearance_body(id)) {
-                (Some(old), Some(new)) if old == new => children.extend(super::appearance::owned_appids(new)),
+                (Some(old), Some(new)) if old == new => children.extend(super::appearance::referenced_appids(new)),
                 (None, None) if previous.appids.reserved(id) && self.appids.reserved(id) => {},
                 _ => return false,
             }
@@ -4478,6 +4493,11 @@ impl WireWorld {
         // not land in the run the screen atoms take next.
         let mut live = LiveOverlays::new(self);
         for object in screen_objects(vm, client_id).unwrap_or_default() {
+            for field in POINTER_FIELDS {
+                if let Some(value) = field_any_live(vm, object, field) {
+                    cursor_pointer(vm, resources, value, &mut live);
+                }
+            }
             layered_ids(vm, resources, Val::object(object), &mut live);
         }
         let LiveOverlays { recycled, passing, .. } = live;
@@ -5179,6 +5199,30 @@ mod tests {
         assert_eq!(super::alias_default(&row, &[5, 7], false), None);
     }
     use super::*;
+
+    #[test]
+    fn cursor_resources_are_published_as_appearance_children() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut world = capture_world();
+            let mut sink = LiveOverlays::new(&mut world);
+            let resource = vm.icon_store.cache_resource("pointer.dmi".into(), vec![]);
+            vm.icon_store.set_client_ordinal(resource.data, 37);
+            let Pointer::Appearance(id) = cursor_pointer(vm, &[], resource, &mut sink) else {
+                panic!("expected a cursor appearance");
+            };
+            assert_eq!(cursor_pointer(vm, &[], resource, &mut sink), Pointer::Appearance(id));
+            let child = AppearanceRecord::decode(sink.world.appearance_body(id).unwrap(), false).unwrap();
+            assert_eq!((child.icon, child.word, child.dir), (37, 4, 2));
+            assert_eq!((child.layer, child.vars.plane), (-1.0, -32767));
+            assert_eq!(child.pointers, [Pointer::Number(0); 3]);
+            let mut parent = AppearanceRecord::template(world::APP_OBSTACLE).unwrap();
+            parent.pointers = [cursor_pointer(vm, &[], Val::num(2.), &mut sink),
+                Pointer::Appearance(id), cursor_pointer(vm, &[], Val::null(), &mut sink)];
+            let body = parent.encode([32, 32]);
+            assert_eq!(AppearanceRecord::decode(&body, false).unwrap().pointers, parent.pointers);
+            assert_eq!(super::super::appearance::referenced_appids(&body), [id]);
+        });
+    }
 
     /// A movement from one tile west, for the test-only builders that do not
     /// track `position_sent` themselves.

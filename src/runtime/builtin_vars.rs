@@ -28,6 +28,7 @@ pub(super) fn is_rule_var(name: &str) -> bool {
             | "movement_mode" | "tick_usage" | "map_cpu" | "type" | "verbs" | "address" | "gender"
             | "vars" | "script" | "inactivity" | "authenticate" | "parent_type" | "virtual_eye"
             | "computer_id" | "connection" | "loc" | "x" | "y" | "z" | "screen_loc" | "locs"
+            | "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer"
             | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "show_popup_menus"
     )
 }
@@ -218,6 +219,13 @@ impl Vm<'_> {
         }
         let tag = object_tag(f, owner.data);
         match name {
+            "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer" if matches!(tag, 0x08..=0x0b) => {
+                let normalized = self.normalize_pointer(f, value);
+                if normalized == value { return Ok(false); }
+                let mut frame = self.standalone_frame(owner, 0);
+                set_object_field(&mut frame, owner.data, class.unwrap(), id, normalized, None);
+                Ok(true)
+            }
             "gender" if matches!(tag, 0x08..=0x0B) => {
                 let text = (value.tag == 0x06).then(|| self.string_of(value.data));
                 if !matches!(text.as_deref(), Some("neuter" | "male" | "female" | "plural")) {
