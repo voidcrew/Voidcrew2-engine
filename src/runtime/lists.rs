@@ -808,14 +808,12 @@ impl Lists<'_> {
         if removed.is_empty() {
             return;
         }
-        let keys: Vec<(AKey, Val)> = removed.iter().map(|&v| (self.key(v), v)).collect();
-        if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
-            for (key, key_value) in keys {
-                if let Some(value) = assoc.get(key) {
-                    counted::track_remove(self.counts, key_value);
-                    counted::track_remove(self.counts, value);
-                }
-                assoc.remove(key);
+        let mut rows = self.assoc.borrow_mut();
+        let Some(assoc) = rows.get_mut(id as usize).filter(|a| !a.is_empty()) else { return };
+        for &key in removed {
+            if let Some(value) = assoc.remove(self.key(key)) {
+                counted::track_remove(self.counts, key);
+                counted::track_remove(self.counts, value);
             }
         }
     }
@@ -922,7 +920,7 @@ impl Lists<'_> {
             }
             return;
         }
-        let removed: Vec<Val> = {
+        let removed: Positions = {
             let mut lists = self.items.borrow_mut();
             let Some(items) = lists.get_mut(id as usize) else { return };
             let range = range.start.min(items.len())..range.end.min(items.len());
@@ -1077,16 +1075,25 @@ impl Lists<'_> {
             }
             self.assoc.borrow_mut()[nid as usize] = tree;
         } else {
-            let items: Vec<Val> = {
+            let items = {
                 let lists = self.items.borrow();
                 let all = lists.get(id as usize).map_or(&[][..], Positions::as_slice);
-                match &range {
-                    Some(r) => all[r.start.min(all.len())..r.end.min(all.len())].to_vec(),
-                    None => all.to_vec(),
-                }
+                let slice = match range {
+                    Some(r) => &all[r.start.min(all.len())..r.end.min(all.len())],
+                    None => all,
+                };
+                Positions::from_slice(slice)
             };
             let values = self.values_of(id);
-            self.append(nid, &items, &values);
+            if values.is_empty() {
+                vm_count!(list_append);
+                if let Some(p) = self.region_profile { p.list(nid, true, "list.append"); }
+                self.dirty(nid);
+                for &value in &items { counted::track_add(self.counts, value); }
+                self.items.borrow_mut()[nid as usize] = items;
+            } else {
+                self.append(nid, &items, &values);
+            }
         }
         nid
     }

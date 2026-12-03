@@ -7034,7 +7034,7 @@ impl<'a> Vm<'a> {
     fn read_var_inner(&self, f: &Frame, var: &Var) -> Result<Val, String> {
         // Frame operands have no field or receiver semantics. get_var also
         // records the operand for the region profiler and honors a realized args list.
-        if matches!(var, Var::Local(_) | Var::Arg(_) | Var::Src | Var::Usr | Var::Dot | Var::Cache | Var::CacheKey) {
+        if matches!(var, Var::Local(_) | Var::Arg(_) | Var::Src | Var::Usr | Var::Dot | Var::Cache | Var::CacheKey | Var::Args | Var::Global(_)) {
             let value = get_var(f, var);
             return Ok(self.live_operand(f, value));
         }
@@ -7370,7 +7370,7 @@ fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
     }
     if f.world.vars_proxies.borrow().contains_key(&lst.data)
         || f.lists().is_alist(lst.data)
-        || f.area_contents_index(lst.data, idx).is_some()
+        || f.world.contents.borrow().area_of_view(lst.data).is_some()
     {
         return Ok(());
     }
