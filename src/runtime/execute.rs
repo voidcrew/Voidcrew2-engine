@@ -3567,6 +3567,12 @@ impl<'a> Vm<'a> {
                 0x7b => {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
+                    // A ListGet replaces the augmented operand scratch, even for
+                    // a different list. The result belongs to the operand stack.
+                    if super::refcount::counted::tracked(f.aug_rhs) {
+                        super::refcount::counted::candidate(&f.world.ref_counts, f.aug_rhs);
+                        f.aug_rhs = Val::null();
+                    }
                     self.check_gc_read(f, lst);
                     let proxy = if lst.tag == 0x28 { f.world.vars_proxies.borrow().get(&lst.data).copied() } else { None };
                     if proxy == Some(VarProxy::Global) {
