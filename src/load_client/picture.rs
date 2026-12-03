@@ -1,6 +1,6 @@
 //! Observer for the map delivered to one benchmark link. All coordinates are
 //! zero-based internally; exported coordinates use DM's one-based convention.
-use crate::net::{appearance::AppearanceRecord, bytes::Reader, messages::*};
+use crate::net::{appearance::{AppearanceRecord, Pointer}, bytes::Reader, messages::*};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -63,12 +63,17 @@ impl PictureCapture {
         let mut row = self.state.snapshot(marker, defs);
         row["decode_errors"] = json!(self.errors);
         row["mouse_settings"] = json!(std::mem::take(&mut self.state.mouse_settings));
+        row["client_events"] = json!(std::mem::take(&mut self.state.client_events));
         if self.state.reconnect_commands != 0 {
             row["reconnect_commands"] = json!(std::mem::take(&mut self.state.reconnect_commands));
         }
         writeln!(self.output, "{row}")
             .and_then(|_| self.output.flush())
             .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn offered_file(&self, name: &str) -> Option<u32> {
+        self.state.last_offer.as_ref().filter(|(n, _)| n == name).map(|(_, id)| *id)
     }
 }
 
@@ -86,6 +91,9 @@ pub(super) struct Picture {
     // Only retain map mouse policy and its macro switches, in receive order.
     mouse_settings: Vec<Value>,
     reconnect_commands: u32,
+    client_events: Vec<Value>,
+    client_look: Option<u32>,
+    last_offer: Option<(String, u32)>,
     world: [u16; 2],
     window: [u16; 2],
     view: [u16; 2],
@@ -156,10 +164,65 @@ impl Picture {
                 | S2C_OBJ_GONE
                 | S2C_MOB_GONE
                 | S2C_HUD
+                | S2C_CLIENTBIND | S2C_FLICK_TARGET | S2C_FLICK_STATE
+                | S2C_CONTROL_FREAK | S2C_RESOURCE
         )
     }
 
     fn apply(&mut self, typ: u16, body: &[u8]) -> Option<()> {
+        let mut r = Reader::new(body);
+        let event = match typ {
+            S2C_CLIENTBIND => {
+                self.client_look = Some(r.u32le()?);
+                None
+            }
+            S2C_CONTROL_FREAK => Some(json!({"control_freak":r.u16le()?})),
+            S2C_FLICK_TARGET => Some(json!({"target_kind":r.u8()?, "target":r.u32le()?,
+                                           "key":r.u16le()?, "appearance":r.u32le()?})),
+            S2C_FLICK_STATE => {
+                let mode = r.u8()?;
+                let (state, replacement) = match mode {
+                    0 => (Some(r.cstr_lossy()?), None),
+                    1 => (None, Some(r.u32le()?)),
+                    2 => (Some(r.cstr_lossy()?), Some(r.u32le()?)),
+                    _ => return None,
+                };
+                let kind = r.u8()?;
+                let target = r.u32le()?;
+                let icon = match replacement { Some(icon) => icon, None => r.u32le()? };
+                let key = if r.is_empty() { 0 } else { r.u16le()? };
+                if !r.is_empty() { return None; }
+                Some(json!({"flick":mode, "state":state, "icon":icon, "kind":kind, "target":target, "key":key}))
+            }
+            S2C_RESOURCE => {
+                let id = r.u32le()?;
+                if r.u32le()? != u32::MAX { return Some(()); }
+                let packet = r.u32le()?;
+                let total = r.u32le()?;
+                if packet == 0 {
+                    if r.u8()? != 1 { return Some(()); }
+                    let size = r.u32le()?;
+                    let file_type = r.u8()?;
+                    let name = r.cstr_lossy()?;
+                    let action = r.cstr_lossy()?;
+                    if !matches!(action.as_str(), "##action=ftp" | "##action=run" | "##action=output_file") {
+                        return Some(());
+                    }
+                    self.last_offer = Some((name.clone(), id));
+                    Some(json!({"offer":name,"action":action,"size":size,"type":file_type,"id":id,"total":total}))
+                } else if self.last_offer.as_ref().is_some_and(|(_, rid)| *rid == id) {
+                    let offset = r.u32le()?;
+                    let data = r.take(r.remaining())?;
+                    Some(json!({"file_packet":packet,"id":id,"offset":offset,"bytes":data.len(),
+                                "crc32":crc32fast::hash(data)}))
+                } else { None }
+            }
+            _ => None,
+        };
+        if let Some(event) = event {
+            if self.client_events.len() < 256 { self.client_events.push(event); }
+            return Some(());
+        }
         let mut r = Reader::new(body);
         match typ {
             S2C_HANDSHAKE => self.wide_verbs = *body.get(10)? & 2 != 0,
@@ -482,6 +545,7 @@ impl Picture {
             }
         }
         let mut needed = BTreeSet::new();
+        needed.extend(self.client_look);
         let mut cells = Vec::new();
         let mut missing_cells = 0;
         let mut visible_atoms = BTreeSet::new();
@@ -567,8 +631,15 @@ impl Picture {
                 let complete = full.is_some();
                 let record = full.or_else(|| AppearanceRecord::decode_head(body, self.wide_verbs))?;
                 needed.extend(record.overlays.iter().chain(&record.underlays).copied());
+                let pointers = record.pointers.map(|p| match p {
+                    Pointer::Number(n) => json!({"number":n}),
+                    Pointer::Appearance(id) => {
+                        needed.insert(id);
+                        json!({"appearance":id})
+                    }
+                });
                 Some(json!({"id":id, "name":String::from_utf8_lossy(&record.name),
-                    "icon":record.icon, "icon_state":record.icon_state, "dir":record.dir,
+                    "icon":record.icon, "icon_state":record.icon_state, "dir":record.dir, "pointers":pointers,
                     "layer":record.layer, "plane":complete.then_some(record.vars.plane),
                     "rgba":complete.then_some(record.vars.color), "render_source":complete.then_some(&record.vars.render_source),
                     "render_target":complete.then_some(&record.vars.render_target),
@@ -590,7 +661,7 @@ impl Picture {
         json!({"marker":marker, "eye":eye, "self_ref":self.self_ref, "explicit_eye":self.explicit_eye,
             "view":self.view, "world":self.world,
             "missing_cells":missing_cells, "cells":cells, "screen":screen, "vis_records":vis_records,
-            "appearances":appearances})
+            "appearances":appearances, "client_appearance":self.client_look})
     }
 }
 
