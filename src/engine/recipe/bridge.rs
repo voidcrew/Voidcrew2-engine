@@ -24,12 +24,15 @@ pub(crate) struct Definition {
     recipe: Recipe,
     levels: Vec<emit::Level>,
     paths: emit::Paths,
+    pad_names: BTreeSet<String>,
+    stage_names: Arc<[String]>,
     fingerprint: u64,
 }
 
 pub(crate) struct Details {
     meta: Vec<emit::LevelMeta>,
     report: run::Report,
+    stage_names: Arc<[String]>,
     sites: BTreeMap<String, Vec<Site>>,
     pub object_order: Vec<(usize, usize)>,
     pub object_cursor: Cell<usize>,
@@ -279,8 +282,23 @@ impl Definition {
         for connector in recipe.names.connectors.values() {
             lookup(connector.object, 9, "object")?;
         }
+        let mut pad_names = BTreeSet::new();
+        let mut stage_names = Vec::new();
         for (i, stage) in doc.req("stages")?.list()?.iter().enumerate() {
             let kind = stage.named("stage")?;
+            stage_names.push(
+                stage
+                    .get("name")
+                    .map(Node::text)
+                    .transpose()?
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("stage {}", i + 1)),
+            );
+            if kind == "landmarks" {
+                for pad in stage.req("pads")?.list()? {
+                    pad_names.insert(pad.named("name")?.to_owned());
+                }
+            }
             if matches!(
                 kind,
                 "scatter" | "fauna" | "landmarks" | "decorate" | "place"
@@ -365,6 +383,8 @@ impl Definition {
             recipe,
             levels,
             paths,
+            pad_names,
+            stage_names: stage_names.into(),
             fingerprint,
         })
     }
@@ -408,6 +428,9 @@ impl Definition {
             .enumerate()
             .map(|(i, s)| (s.clone(), out.layers.sites(i).to_vec()))
             .collect();
+        for name in &self.pad_names {
+            sites.entry(name.clone()).or_default();
+        }
         for (id, site) in out.layers.pads() {
             sites
                 .entry(names.palette[*id as usize].clone())
@@ -417,6 +440,7 @@ impl Definition {
         let details = Details {
             meta,
             report: out.report,
+            stage_names: self.stage_names.clone(),
             sites,
             object_order: order.into_iter().map(|(_, d, i)| (d, i)).collect(),
             object_cursor: Cell::new(0),
@@ -571,7 +595,7 @@ fn report(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 api::make_list(
                     cx,
                     &[
-                        api::make_text(cx, &format!("stage {}", s.position)),
+                        api::make_text(cx, &d.stage_names[s.position - 1]),
                         api::make_text(cx, &s.kind),
                         api::make_num(s.ms),
                     ],
