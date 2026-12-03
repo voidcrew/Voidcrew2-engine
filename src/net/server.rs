@@ -16,6 +16,7 @@ use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::images::WireImage;
 use super::messages::*;
 use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bundle, BundleFile};
+use super::snapshot::Looks;
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
@@ -833,14 +834,18 @@ impl MapLink {
 
     /// Publish `appid`'s body to this connection unless it already has it.
     fn ensure_appid(&mut self, world: &WireWorld, appid: u32) {
+        self.ensure_look(&world.appearances, appid);
+    }
+
+    fn ensure_look(&mut self, looks: &Looks, appid: u32) {
         if appid == 0xffff || self.sent_appids.contains(&appid) {
             return;
         }
-        if let Some(body) = world.appearance_body(appid) {
+        if let Some(body) = looks.get(&appid) {
             // DD sends an appearance's overlays and underlays before it.
             for child in referenced_appids(body) {
                 if child != appid {
-                    self.ensure_appid(world, child);
+                    self.ensure_look(looks, child);
                 }
             }
             self.send(S2C_APPEARANCE, body);
@@ -3650,9 +3655,9 @@ impl Server {
             let Some(world) = self.world.as_ref() else { return };
             for c in &mut self.clients {
                 if !c.sent_refresh { continue; }
-                c.publish_scene(world, move |c, world| {
+                c.publish_looks(&world.appearances, move |c, looks| {
                     if !c.areas_bound.contains(&index) { return; }
-                    c.ensure_appid(world, appid);
+                    c.ensure_look(looks, appid);
                     for body in WireWorld::cell_refresh_bodies(&[], &[(index, appid)]) {
                         c.send(S2C_CELL_REFRESH, &body);
                     }
@@ -3708,20 +3713,7 @@ impl Server {
             if !c.sent_refresh || !c.caches_cell(x, y, z) {
                 continue;
             }
-            c.publish_scene(world, move |c, world| {
-                c.ensure_appid(world, appid);
-                let binding = area_appid.filter(|_| c.areas_bound.insert(area))
-                    .map(|area_appid| {
-                        c.ensure_appid(world, area_appid);
-                        (area, area_appid)
-                    });
-                let refresh = WireWorld::cell_refresh_bodies(
-                    &[(cell as u32, appid, area)], binding.as_slice(),
-                );
-                for body in &refresh {
-                    c.send(S2C_CELL_REFRESH, body);
-                }
-            });
+            c.publish_cell(&world.appearances, cell as u32, appid, area, area_appid);
         }
         if trace {
             eprintln!("[map] turf={object} appid={appid} cell={cell} previous={previous}");

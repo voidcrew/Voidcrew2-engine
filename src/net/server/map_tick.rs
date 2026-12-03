@@ -73,6 +73,36 @@ impl MapLink {
         self.publish_eye_scene(world, None, f);
     }
 
+    /// Only the appearance bodies (including overlay children) need to survive
+    /// until a queued cell/area refresh runs. Holding the grids here forces a
+    /// full z-plane copy on the next changed tile during shuttle transfers.
+    pub(super) fn publish_looks(
+        &mut self,
+        looks: &Looks,
+        f: impl FnOnce(&mut MapLink, &Looks) + Send + 'static,
+    ) {
+        if let Some(plan) = &mut self.plan {
+            let looks = looks.clone();
+            plan.actions.push(Box::new(move |link| f(link, &looks)));
+        } else {
+            f(self, looks);
+        }
+    }
+
+    pub(super) fn publish_cell(&mut self, looks: &Looks, cell: u32, appid: u32, area: u32, area_appid: Option<u32>) {
+        self.publish_looks(looks, move |c, looks| {
+            c.ensure_look(looks, appid);
+            let binding = area_appid.filter(|_| c.areas_bound.insert(area))
+                .map(|area_appid| {
+                    c.ensure_look(looks, area_appid);
+                    (area, area_appid)
+                });
+            for body in WireWorld::cell_refresh_bodies(&[(cell, appid, area)], binding.as_slice()) {
+                c.send(S2C_CELL_REFRESH, &body);
+            }
+        });
+    }
+
     pub(super) fn publish_eye_scene(
         &mut self,
         world: &WireWorld,
@@ -220,5 +250,46 @@ impl Server {
             }
         });
         self.vis.changed.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_cell_refreshes_pin_appearance_versions_without_copying_z_planes() {
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.width = 255;
+        world.height = 255;
+        world.depth = 1;
+        world.turf_appids = vec![vec![0; 255 * 255]].into();
+        world.turf_area_index = vec![vec![0; 255 * 255]].into();
+        let initial_app_plane = world.turf_appids[0].as_ptr();
+        let initial_area_plane = world.turf_area_index[0].as_ptr();
+        let addr = "127.0.0.1:29680".parse().unwrap();
+        let mut serial = MapLink::new(addr, 1);
+        let mut staged = MapLink::new(addr, 1);
+        serial.key = Some(1234);
+        staged.key = serial.key;
+        staged.begin_map(Arc::from([]));
+        // Recycle the same appearance during one map tick: the worker must
+        // see the body that existed at each action, in serial wire order.
+        for cell in 0..256u32 {
+            world.set_turf_appid(cell as usize, 100);
+            world.set_turf_area_index(cell as usize, 1);
+            assert_eq!(world.turf_appids[0].as_ptr(), initial_app_plane);
+            assert_eq!(world.turf_area_index[0].as_ptr(), initial_area_plane);
+            world.set_appearance_body(100, [100u32.to_le_bytes(), cell.to_le_bytes()].concat());
+            for link in [&mut serial, &mut staged] {
+                link.forget_appid(100);
+                link.publish_cell(&world.appearances, cell, 100, 1, None);
+            }
+        }
+        let plan = staged.plan.take().unwrap();
+        let mut finished = *plan.original;
+        for action in plan.actions { action(&mut finished); }
+        assert!(!serial.out.is_empty());
+        assert_eq!(finished.out, serial.out);
     }
 }
