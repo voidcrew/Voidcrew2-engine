@@ -26,9 +26,11 @@ pub(crate) struct MethodIndex<'a> {
 }
 
 impl<'a> MethodIndex<'a> {
-    fn new(paths: &[String], procs: &'a HashMap<String, usize>) -> Self {
+    fn new(vm: &Vm<'a>) -> Self {
+        let procs = vm.proc_index;
+        let paths = vm.class_paths;
         let mut methods = Vec::new();
-        let owners: HashMap<_, _> = index_class_methods(procs).into_iter().map(|(path, row)| {
+        let owners: HashMap<_, _> = index_class_methods(procs, vm.procs, vm.strings).into_iter().map(|(path, row)| {
             let index = methods.len();
             methods.push(row);
             (path, index)
@@ -60,7 +62,10 @@ impl<'a> MethodIndex<'a> {
     }
 
     fn lookup(&self, row: Option<usize>, name: &str) -> Option<usize> {
-        self.methods[row?].get(name).copied()
+        let methods = &self.methods[row?];
+        methods.get(name).or_else(|| {
+            if name.contains(' ') { methods.get(method_path(name).as_ref()) } else { None }
+        }).copied()
     }
 }
 
@@ -72,7 +77,11 @@ fn method_path(name: &str) -> Cow<'_, str> {
     }
 }
 
-fn index_class_methods(procs: &HashMap<String, usize>) -> HashMap<&str, HashMap<&str, usize>> {
+fn index_class_methods<'a>(
+    procs: &'a HashMap<String, usize>,
+    metadata: &[ProcInfo],
+    strings: &'a [String],
+) -> HashMap<&'a str, HashMap<&'a str, usize>> {
     let mut index: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
     for (path, &proc) in procs {
         let split = path.rfind("/operator").filter(|&at| {
@@ -85,8 +94,14 @@ fn index_class_methods(procs: &HashMap<String, usize>) -> HashMap<&str, HashMap<
         for owner in [Some(owner), owner.strip_suffix("/proc"), owner.strip_suffix("/verb")]
             .into_iter().flatten()
         {
-            index.entry(owner).or_default().entry(name)
-                .and_modify(|old| *old = (*old).max(proc)).or_insert(proc);
+            let row = index.entry(owner).or_default();
+            row.entry(name).and_modify(|old| *old = (*old).max(proc)).or_insert(proc);
+            // A dynamic call operand can contain the exact "set name" text.
+            if let Some(display) = metadata.get(proc).and_then(|p| strings.get(p.name as usize))
+                && !display.is_empty() && display != name
+            {
+                row.entry(display).and_modify(|old| *old = (*old).max(proc)).or_insert(proc);
+            }
         }
     }
     index
@@ -196,12 +211,12 @@ impl<'a> Vm<'a> {
 
     /// The proc or verb `name` (underscored) that `class` resolves, nearest class first.
     pub(crate) fn class_method(&self, class: usize, name: &str) -> Option<usize> {
-        let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
+        let methods = self.method_index.get_or_init(|| MethodIndex::new(self));
         self.class_chain(Some(class)).find_map(|c| methods.lookup(*methods.classes.get(c)?, name))
     }
 
     pub(super) fn dynamic_method(&self, name_id: u32, class: usize, name: &str) -> Option<usize> {
-        let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
+        let methods = self.method_index.get_or_init(|| MethodIndex::new(self));
         let slot = methods.dynamic_slot(name_id, class);
         if let Some((id, owner, resolved)) = slot.get() && id == name_id && owner == class {
             return resolved;
@@ -212,7 +227,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(super) fn static_method(&self, operand: usize, class: usize, name: &str) -> Option<usize> {
-        let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
+        let methods = self.method_index.get_or_init(|| MethodIndex::new(self));
         let Some(slot) = methods.static_calls.get(operand) else { return self.class_method(class, name) };
         if let Some(hit) = slot.get() && hit.class == class { return hit.method; }
         let resolved = self.class_method(class, name);
@@ -299,7 +314,7 @@ impl<'a> Vm<'a> {
         // declared it: TG ships a null TGS stub first and the real override
         // second, while other DMBs do the reverse. The method index already
         // keeps the highest (latest) proc id for duplicate names.
-        let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
+        let methods = self.method_index.get_or_init(|| MethodIndex::new(self));
         methods.lookup(methods.world, name)
     }
 
@@ -314,12 +329,12 @@ impl<'a> Vm<'a> {
             return matches!(name, "Join" | "Add" | "Remove" | "RemoveAll" | "Find" | "Copy" | "Cut" | "Insert" | "Swap" | "Splice");
         }
         if target == WORLD {
-            return self.world_proc(&method_path(name)).is_some();
+            return self.world_proc(name).is_some();
         }
         if target.tag != 0x29 {
             return false;
         }
-        self.dispatch_classes(target).is_some_and(|class| self.class_method(class, &method_path(name)).is_some())
+        self.dispatch_classes(target).is_some_and(|class| self.class_method(class, name).is_some())
     }
 
     pub(crate) fn parent_proc(&self, current: usize, name: &str) -> Option<usize> {
@@ -508,9 +523,9 @@ impl<'a> Vm<'a> {
                 };
                 if found.is_none() {
                     if target == WORLD {
-                        found = self.world_proc(&cname_path);
+                        found = self.world_proc(cname);
                     } else if let Some(class) = (target.tag == 0x29).then(|| self.dispatch_classes(target)).flatten() {
-                        found = self.dynamic_method(name_id, class, &cname_path);
+                        found = self.dynamic_method(name_id, class, cname);
                     }
                 }
                 if found.is_none() {
@@ -851,7 +866,7 @@ mod method_index_tests {
             ("/base/proc/operator/", 12), ("/base/proc/operator/=", 13),
             ("/operator/New", 14),
         ].into_iter().map(|(path, id)| (path.to_owned(), id)).collect();
-        let index = index_class_methods(&procs);
+        let index = index_class_methods(&procs, &[], &[]);
         for class in ["", "/base", "/base/proc", "/base/verb", "/base/child", "/operator", "/absent"] {
             for name in ["ping", "other", "deep", "global", "absent", "operator/", "operator/=", "New"] {
                 let expected = [format!("{class}/proc/{name}"),
