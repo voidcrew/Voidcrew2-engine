@@ -162,12 +162,18 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
         "resources": {"dynamic_count": vm.icon_store.dynamic.borrow().len(),
                       "archive": vm.icon_store.resources.get().and_then(|r| r.as_ref().ok()).map(|r| r.memory_stats())},
         "grid": {"cells": grid.turfs.len(), "bytes": vec_bytes(&grid.turfs),
+                 "coordinate_storage_bytes": vm.world.tiles.as_ref().map_or(0, |t| t.storage_bytes()),
+                 "bound_column_bytes": vm.world.bindings.column_bytes(),
                  "positions": grid.positions.len(), "position_bytes": map_bytes(&grid.positions),
                  "members": contents.entry_count(), "contents_bytes": contents.members_iter()
                     .map(|(_, ids)| size_of::<(u32,Vec<u32>)>() + vec_bytes(ids)).sum::<usize>()},
         "journal": {"events": journal.len(), "event_bytes": journal.capacity() * size_of::<MapMutation>(),
                     "keys": index.len(), "index_bytes": index.capacity() * size_of::<(MutationKey,usize)>()},
         "scene": server.and_then(Server::scene_memory),
+        "vm_tables": {"vector_bytes": vec_bytes(&vm.world.vectors.borrow()),
+                      "vars_proxy_bytes": map_bytes(&vm.world.vars_proxies.borrow()),
+                      "alist_index_bytes": vm.world.alist_ids.borrow().capacity() * size_of::<u32>(),
+                      "verb_list_owner_bytes": map_bytes(&vm.verb_list_owners.borrow())},
         "scheduler": {"tasks": pending.len(), "frames": pending.iter().map(|t| t.frames.len()).sum::<usize>(),
                       "bytes": pending.iter().map(|t| size_of::<TaskState>() + vec_bytes(&t.frames)
                         + t.frames.iter().map(continuation_bytes).sum::<usize>()

@@ -76,6 +76,22 @@ pub(crate) struct Bindings {
 }
 
 impl Bindings {
+    pub(crate) fn column_bytes(&self) -> usize {
+        use crate::engine::memory::{map_bytes, vec_bytes};
+        let columns = self.data.borrow();
+        vec_bytes(&columns) + columns.iter().map(|c| {
+            let blocks: usize = c.pages.values().filter_map(|page| page.payload.as_ref()).map(|p| match p {
+                Payload::Bits(b) => size_of_val(b.as_ref()),
+                Payload::Bytes(b) => size_of_val(b.as_ref()),
+                Payload::Shorts(b) => size_of_val(b.as_ref()),
+                Payload::Words(b) => size_of_val(b.as_ref()),
+                Payload::Values(b) => size_of_val(b.as_ref()),
+            }).sum();
+            map_bytes(&c.pages) + blocks + map_bytes(&c.palette.indices)
+                + vec_bytes(&c.palette.values) + vec_bytes(&c.palette.free)
+        }).sum::<usize>()
+    }
+
     pub(crate) fn generation(&self) -> u32 { self.generation.get() }
 
     pub(crate) fn active(&self) -> bool {
