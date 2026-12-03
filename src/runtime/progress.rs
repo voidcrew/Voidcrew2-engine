@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 pub(crate) struct BootProgress {
     started: Instant,
     next_sample: Cell<Instant>,
+    next_census: Cell<Instant>,
+    detailed: bool,
     max_rss: Option<u64>,
     deadline: Option<Duration>,
     pub(crate) skip_ship: bool,
@@ -23,19 +25,30 @@ impl BootProgress {
         let max_rss = number("--boot-max-rss-mib").map(|mib| mib.saturating_mul(1024 * 1024));
         let deadline = number("--boot-wall-limit").map(Duration::from_secs);
         let skip_ship = args.iter().any(|arg| arg == "--diagnose-skip-ship-loader");
-        (max_rss.is_some() || deadline.is_some() || skip_ship || args.iter().any(|arg| arg == "--boot-progress"))
-            .then(|| Self { started, next_sample: Cell::new(started), max_rss, deadline, skip_ship })
+        let detailed = args.iter().any(|arg| arg == "--boot-progress");
+        (max_rss.is_some() || deadline.is_some() || skip_ship || detailed)
+            .then(|| Self { started, next_sample: Cell::new(started), next_census: Cell::new(started),
+                detailed, max_rss, deadline, skip_ship })
     }
 
     pub(crate) fn report(&self, phase: &str, force: bool, counters: impl FnOnce() -> Value) {
-        if let Some(reason) = self.sample(phase, force, counters) {
+        if let Some(reason) = self.sample(phase, force, |_| counters()) {
             let _ = reason;
             std::process::exit(75);
         }
     }
 
+    fn take_census(&self, now: Instant, phase: &str, tripped: bool) -> bool {
+        let frequent = matches!(phase, "subsystem_init" | "tick" | "proc" | "bytecode");
+        if !self.detailed && !tripped && frequent && now < self.next_census.get() {
+            return false;
+        }
+        self.next_census.set(now + Duration::from_secs(15));
+        true
+    }
+
     /// Like `report`, but returns the guard that tripped instead of exiting.
-    pub(crate) fn sample(&self, phase: &str, force: bool, counters: impl FnOnce() -> Value) -> Option<&'static str> {
+    fn sample(&self, phase: &str, force: bool, counters: impl FnOnce(bool) -> Value) -> Option<&'static str> {
         let now = Instant::now();
         if !force && now < self.next_sample.get() {
             return None;
@@ -53,7 +66,7 @@ impl BootProgress {
         eprintln!("BOOT-PROGRESS {}", json!({
             "phase": phase, "wall_seconds": elapsed.as_secs_f64(), "rss_bytes": rss,
             "private_bytes": private, "page_faults": faults, "guard": reason,
-            "vm": counters(),
+            "vm": counters(self.take_census(now, phase, reason.is_some())),
         }));
         reason
     }
@@ -65,7 +78,11 @@ impl Vm<'_> {
         if self.master_completed.get().is_some() && !force {
             return;
         }
-        let tripped = progress.sample(phase, force, || {
+        let tripped = progress.sample(phase, force, |census| {
+            if !census {
+                return json!({ "tick": self.now.get(), "world_time": self.world.time.get(), "pc": pc,
+                    "proc": self.proc_paths.get(self.exec.cur_proc.get()), "proc_calls": self.proc_calls.get() });
+            }
             let heap = self.heap();
             let objects = heap.memory_sample(self.class_paths.len());
             let lists = self.world.dmlists.borrow();
@@ -238,4 +255,19 @@ pub(super) fn process_memory() -> (Option<u64>, Option<u64>, Option<u64>) {
         })
     });
     (rss.map(|kib| kib * 1024), None, None)
+}
+
+#[cfg(test)]
+#[test]
+fn guard_checks_keep_full_censuses_on_deadlines_and_milestones() {
+    let start = Instant::now();
+    let guard = BootProgress::from_args(&["--boot-wall-limit".into(), "60".into()], start).unwrap();
+    assert!(guard.take_census(start, "tick", false));
+    assert!(!guard.take_census(start, "subsystem_init", false));
+    assert!(guard.take_census(start + Duration::from_secs(15), "tick", false));
+    assert!(guard.take_census(start + Duration::from_secs(16), "proc", true));
+    assert!(guard.take_census(start + Duration::from_secs(17), "master_ready", false));
+    let explicit = BootProgress::from_args(&["--boot-progress".into()], start).unwrap();
+    assert!(explicit.take_census(start, "tick", false));
+    assert!(explicit.take_census(start, "subsystem_init", false));
 }
