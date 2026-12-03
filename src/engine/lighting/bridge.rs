@@ -19,18 +19,21 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_light_remove", 1, 1, remove),
         entry("rd_light_batch", 1, 1, batch),
         entry("rd_light_region", 6, 6, region),
+        entry("rd_light_receiver_plan", 6, 7, holders::plan),
+        entry("rd_light_dm_holder", 1, 1, holders::dm_holder),
+        entry("rd_light_holder_stats", 0, 0, holders::stats),
         entry("rd_light_stack", 4, 4, stack),
         entry("rd_light_links", 4, 4, links),
         entry("rd_light_lum", 1, 4, lum),
         entry("rd_light_colors", 1, 1, tile_colors),
-        entry("rd_light_drain", 1, 1, drain),
+        entry("rd_light_drain", 1, 2, drain),
         entry("rd_light_pending", 0, 0, pending),
         entry("rd_light_receiver", 1, 1, receiver),
     ];
     ENTRIES
 }
 
-fn registry<'a>(cx: &'a BridgeCx) -> &'a RefCell<Lighting> {
+pub(super) fn registry<'a>(cx: &'a BridgeCx) -> &'a RefCell<Lighting> {
     cx.vm
         .world
         .lighting
@@ -274,12 +277,24 @@ fn drain(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let limit = usize::try_from(api::arg_int(cx, a, 0)?).map_err(|_| "negative drain limit")?;
     let mut rows = Vec::new();
     if let Some(reg) = cx.vm.world.lighting.get() {
-        let mut lights = reg.borrow_mut();
-        for p in lights.dirty.take(limit) {
+        let owned = a.get(1).is_some_and(Val::truthy);
+        let mut templates = HashMap::new();
+        let dirty = reg.borrow_mut().dirty.take(limit);
+        for p in dirty {
             if let Some(turf) = cx.vm.turf_at(p.0, p.1, p.2) {
                 let mut row = Vec::with_capacity(14);
                 row.push(Val::object(turf));
-                if let Some(tile) = lights.tile(p) {
+                let tile = reg.borrow().tile(p);
+                if owned && reg.borrow().holders.is_planned(turf) {
+                    let template = templates.entry(p.2).or_insert_with(||
+                        holder_appearance::Template::read(cx.vm, cx.frame, p.2));
+                    if holders::render(cx, turf, tile.as_ref(), template.as_ref()) {
+                        row.push(Val::null());
+                        rows.push(api::make_list(cx, &row));
+                        continue;
+                    }
+                }
+                if let Some(tile) = tile {
                     append_colors(&mut row, tile);
                 }
                 rows.push(api::make_list(cx, &row));

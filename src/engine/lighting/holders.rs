@@ -1,0 +1,308 @@
+//! A plan is private to one live packed turf generation. The immutable mask is
+//! already published on the turf. No DM callback runs between checking the
+//! serial, allocating the two real datums and attaching the holder.
+use super::holder_appearance::{Installed, Template};
+use super::*;
+use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
+use crate::engine::tiles::{tile_id, tile_xyz};
+use crate::runtime::Val;
+
+struct Planned {
+    birth: u32,
+    class: u32,
+    mask: Installed,
+}
+
+#[derive(Default)]
+pub(super) struct Holders {
+    planned: BTreeMap<u32, Planned>,
+    // Gen stamps, never references. The turf's ordinary field owns the datum.
+    observed: BTreeMap<u32, u32>,
+    reviewed: Option<(u32, bool)>,
+    holder_fields: Vec<u32>,
+    accepted: usize,
+    materialized: usize,
+    dropped: usize,
+    replaced: usize,
+    disabled: usize,
+    unsupported_class: usize,
+    unsupported_template: usize,
+    callers: BTreeMap<usize, usize>,
+}
+
+pub(crate) fn available(vm: &Vm) -> bool {
+    vm.world.tiles.is_some()
+        && std::env::var("RUSTYOND_RENDERER_OWNED_HOLDERS").as_deref() != Ok("0")
+}
+
+impl Holders {
+    pub(super) fn is_planned(&self, id: u32) -> bool {
+        self.planned.contains_key(&id)
+    }
+    fn holder(&self, vm: &Vm, id: u32) -> Val {
+        self.holder_fields
+            .iter()
+            .find_map(|&field| vm.heap().get(id, field).filter(|v| v.tag != 0))
+            .unwrap_or_else(Val::null)
+    }
+
+    pub(super) fn forget_replaced(&mut self, turf: u32) -> bool {
+        self.observed.remove(&turf);
+        let removed = self.planned.remove(&turf).is_some();
+        self.replaced += usize::from(removed);
+        removed
+    }
+
+    pub(super) fn resize(&mut self, dims: Coords) {
+        let inside = |id| {
+            let (x, y, z) = tile_xyz(id);
+            i32::from(x) <= dims.0 && i32::from(y) <= dims.1 && i32::from(z) <= dims.2
+        };
+        let old = self.planned.len();
+        self.planned.retain(|&id, _| inside(id));
+        self.observed.retain(|&id, _| inside(id));
+        self.replaced += old - self.planned.len();
+    }
+
+    pub(super) fn release(&mut self, r: Rect) {
+        if self.planned.is_empty() && self.observed.is_empty() {
+            return;
+        }
+        for id in r.ids() {
+            self.dropped += usize::from(self.planned.remove(&id).is_some());
+            self.observed.remove(&id);
+        }
+    }
+}
+
+pub(crate) fn materialize_holder(vm: &Vm, id: u32) {
+    let Some(reg) = vm.world.lighting.get() else {
+        return;
+    };
+    let planned = reg
+        .borrow()
+        .holders
+        .planned
+        .get(&id)
+        .map(|p| (p.birth, p.class, p.mask));
+    let Some((birth, class, mask)) = planned else {
+        return;
+    };
+    if vm.heap().created_seq(id) != birth {
+        reg.borrow_mut().holders.forget_replaced(id);
+        return;
+    }
+    // These are heap operations only. Leaving the plan in place until both
+    // allocations have succeeded keeps the renderer responsible on failure.
+    let mutable = mask.materialize_mask(vm, id);
+    vm.allocate_lighting_holder(class, id, mutable);
+    let holders = &mut reg.borrow_mut().holders;
+    holders.planned.remove(&id);
+    holders.observed.insert(id, birth);
+    holders.materialized += 1;
+    *holders.callers.entry(vm.exec.current_proc()).or_default() += 1;
+}
+
+/// Releases on older band APIs also honor a holder observed after the game's
+/// last teardown check. A user write detaching the real datum releases the tile.
+pub(crate) fn release_obligations(vm: &Vm, rect: Rect) -> Vec<u32> {
+    let Some(reg) = vm.world.lighting.get() else {
+        return vec![];
+    };
+    let lights = reg.borrow();
+    let h = &lights.holders;
+    if h.observed.is_empty() {
+        return vec![];
+    }
+    let mut ids = Vec::new();
+    for y in rect.y..rect.y + rect.h {
+        let first = tile_id(rect.x, y, rect.z);
+        for (&id, &birth) in h.observed.range(first..=first + u32::from(rect.w - 1)) {
+            if birth == vm.heap().created_seq(id) && h.holder(vm, id).truthy() {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+pub(super) fn plan(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let vm = cx.vm;
+    let r = crate::engine::level::bridge::rect(cx, a)?;
+    let class = api::arg_class(cx, a, 5)?;
+    let reg = bridge::registry(cx);
+    let mut lights = reg.borrow_mut();
+    let h = &mut lights.holders;
+    if h.reviewed.is_none_or(|(c, _)| c != class) {
+        h.reviewed = Some((class, super::holder_schema::reviewed(vm, class)));
+        h.holder_fields = vm.string_ids("lighting_object");
+    }
+    let template = if available(vm) && h.reviewed == Some((class, true)) {
+        match a.get(6) {
+            Some(mask) => Template::from_mask(vm, cx.frame, *mask),
+            None => Template::read(vm, cx.frame, i32::from(r.z)),
+        }
+    } else {
+        None
+    };
+    if h.reviewed != Some((class, true)) {
+        h.unsupported_class += usize::from(r.w) * usize::from(r.h);
+    } else if template.is_none() {
+        h.unsupported_template += usize::from(r.w) * usize::from(r.h);
+    }
+    let mut rejected = Vec::new();
+    let mut visibility = Vec::new();
+    let mut accepted = 0;
+    let mut newly_planned = Vec::new();
+    for id in r.ids() {
+        let (x, y, z) = tile_xyz(id);
+        let p = (i32::from(x), i32::from(y), i32::from(z));
+        let birth = vm.heap().created_seq(id);
+        // A duplicate submission on the same generation is idempotent.
+        if template.is_some()
+            && lights
+                .holders
+                .planned
+                .get(&id)
+                .is_some_and(|old| old.birth == birth && old.class == class)
+        {
+            accepted += 1;
+            continue;
+        }
+        let eligible = template.is_some()
+            && birth != 0
+            && !lights.receivers.has(p)
+            && !lights.topology.tiles.contains_key(&p)
+            && !lights.holders.holder(vm, id).truthy()
+            && vm.world.ref_counts.borrow().vars_memo(id).is_none();
+        let installed = template
+            .as_ref()
+            .filter(|_| eligible)
+            .and_then(|t| Installed::install(vm, id, t));
+        if let Some((mask, changed)) = installed {
+            lights
+                .holders
+                .planned
+                .insert(id, Planned { birth, class, mask });
+            newly_planned.push(p);
+            if changed {
+                visibility.push(Val::object(id));
+            }
+            accepted += 1;
+        } else {
+            rejected.push(Val::object(id));
+        }
+    }
+    lights.holders.accepted += newly_planned.len();
+    if !newly_planned.is_empty() {
+        vm.world.has_planned_light_holders.set(true);
+    }
+    for p in newly_planned {
+        lights.receivers.set(p, true);
+        lights.dirty.set(p, true);
+    }
+    drop(lights);
+    for tile in &visibility {
+        luminosity_changed(vm, tile.data);
+    }
+    Ok(BridgeOut::Value(api::make_assoc(
+        cx,
+        &[
+            ("accepted", Val::num(accepted as f32)),
+            ("rejected", api::make_list(cx, &rejected)),
+            ("visibility_changed", api::make_list(cx, &visibility)),
+        ],
+    )))
+}
+
+fn luminosity_changed(vm: &Vm, id: u32) {
+    vm.world
+        .light_field_changed(id, 0x0a, vm.alloc_string("luminosity".into()));
+}
+
+pub(super) fn render(
+    cx: &BridgeCx,
+    id: u32,
+    tile: Option<&TileLight>,
+    template: Option<&Template>,
+) -> bool {
+    let vm = cx.vm;
+    let reg = vm.world.lighting.get().unwrap();
+    let mut lights = reg.borrow_mut();
+    let h = &mut lights.holders;
+    let Some(p) = h.planned.get_mut(&id) else {
+        return false;
+    };
+    if p.birth != vm.heap().created_seq(id) {
+        h.forget_replaced(id);
+        return false;
+    }
+    let changed = match (tile, template) {
+        (None, _) => {
+            let changed = p.mask.remove(vm, id);
+            h.planned.remove(&id);
+            h.disabled += 1;
+            changed
+        }
+        (Some(light), Some(t)) => p.mask.render(vm, cx.frame, id, t, light),
+        (Some(_), None) => {
+            // A game changed the per-z prototype to an unsupported appearance.
+            drop(lights);
+            materialize_holder(vm, id);
+            return false;
+        }
+    };
+    drop(lights);
+    if changed {
+        luminosity_changed(vm, id);
+    }
+    true
+}
+
+pub(super) fn dm_holder(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let id = api::arg_object(cx, a, 0)?;
+    if cx.vm.heap().kind_of(id) != 0x0a {
+        return Err("expected a turf".into());
+    }
+    // Ordinary holders can predate the first plan.
+    Ok(BridgeOut::Value(
+        cx.vm
+            .field_by_name(a[0], "lighting_object")
+            .unwrap_or_else(Val::null),
+    ))
+}
+
+pub(super) fn stats(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
+    let registry = bridge::registry(cx).borrow();
+    let h = &registry.holders;
+    let callers = api::make_list(cx, &[]);
+    for (&proc, &count) in &h.callers {
+        let name = cx
+            .vm
+            .proc_paths
+            .get(proc)
+            .map_or("<runtime>", String::as_str);
+        cx.vm.lists().set(
+            callers.data,
+            api::make_text(cx, name),
+            Val::num(count as f32),
+        );
+    }
+    Ok(BridgeOut::Value(api::make_assoc(
+        cx,
+        &[
+            ("accepted", Val::num(h.accepted as f32)),
+            ("anonymous", Val::num(h.planned.len() as f32)),
+            ("materialized", Val::num(h.materialized as f32)),
+            ("dropped", Val::num(h.dropped as f32)),
+            ("replaced", Val::num(h.replaced as f32)),
+            ("disabled", Val::num(h.disabled as f32)),
+            ("unsupported_class", Val::num(h.unsupported_class as f32)),
+            (
+                "unsupported_template",
+                Val::num(h.unsupported_template as f32),
+            ),
+            ("callers", callers),
+        ],
+    )))
+}

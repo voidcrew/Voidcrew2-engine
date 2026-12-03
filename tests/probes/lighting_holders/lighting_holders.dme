@@ -1,0 +1,137 @@
+#define RD(name) call_ext("rustdream", "byond:" + name)
+
+/world
+    maxx = 14
+    maxy = 3
+    maxz = 1
+    sleep_offline = FALSE
+
+/area/var/area_has_base_lighting = FALSE
+/turf/var/datum/lighting_object/lighting_object
+/turf/reused
+/datum/lighting_object
+    var/turf/affected_turf
+    var/mutable_appearance/current_underlay
+    var/needs_update = FALSE
+/datum/lighting_object/proc/source()
+    return affected_turf
+/datum/lighting_object/custom/New(turf/target)
+    target.lighting_object = src
+    affected_turf = target
+    new /turf/reused(target)
+    ..()
+/var/global/list/default_lighting_underlays_by_z
+
+/proc/check(ok, message)
+    if(!ok)
+        throw EXCEPTION(message)
+
+/proc/stats()
+    return RD("rd_light_holder_stats")()
+
+/proc/plan(x, width, kind = /datum/lighting_object)
+    return RD("rd_light_receiver_plan")(1,x,1,width,1,kind)
+
+/proc/reflect(turf/t, name)
+    return t.vars[name]
+
+/proc/dynamic_read(t, name)
+    return t:vars[name]
+
+/proc/raw_dynamic(t)
+    return t:lighting_object
+
+/proc/exercise()
+    var/mutable_appearance/base = new
+    base.plane = -31
+    base.layer = 0.25
+    base.icon_state = "transparent"
+    default_lighting_underlays_by_z = list(base)
+    var/list/caps = RD("rd_caps")()
+    check(caps["renderer_owned_holders"] == 1, "capability")
+    var/turf/a = locate(1,1,1)
+    var/turf/b = locate(2,1,1)
+    var/turf/c = locate(3,1,1)
+    var/turf/d = locate(4,1,1)
+    var/turf/e = locate(5,1,1)
+    var/turf/f = locate(6,1,1)
+    var/turf/g = locate(7,1,1)
+    var/turf/untouched = locate(8,1,1)
+    var/turf/prior = locate(9,1,1)
+    var/list/prior_view = prior.underlays
+    var/turf/reflected = locate(10,1,1)
+    var/list/old_vars = reflected.vars
+    var/turf/existing = locate(11,1,1)
+    existing.lighting_object = new
+    var/list/p = plan(1,11)
+    check(p["accepted"] == 8 && length(p["rejected"]) == 3, "admission [json_encode(p)]")
+    check(length(prior_view) == 0 && !old_vars["lighting_object"], "preexisting aliases")
+    check(plan(1,8)["accepted"] == 8 && stats()["accepted"] == 8, "idempotent plan")
+    check(!RD("rd_light_dm_holder")(a) && RD("rd_light_receiver")(a), "anonymous receiver")
+    var/list/batch = RD("rd_light_drain")(20,TRUE)
+    check(length(batch) == 8, "initial render")
+    for(var/list/row as anything in batch)
+        check(length(row) == 2 && isnull(row[2]), "private render")
+    check(stats()["materialized"] == 0, "renderer observed holder")
+    var/datum/lighting_object/first = reflect(a,"lighting_object")
+    check(first && first == a.lighting_object && first == raw_dynamic(a) && first == dynamic_read(a,"lighting_object"), "reflection first-read identity")
+    check(first.affected_turf == a && first.current_underlay.plane == -31 && first.current_underlay.icon_state == "lighting_dark" && !first.needs_update, "holder fields")
+    check(first.current_underlay.appearance == a.underlays[1], "current appearance")
+    check(b.lighting_object && b.lighting_object.source() == b, "truth then dispatch")
+    check(c.lighting_object.source() == c, "first dispatch")
+    var/reference = "\ref[d.lighting_object]"
+    check(locate(reference) == d.lighting_object, "first reference")
+    for(var/key in e.vars)
+        if(key == "lighting_object")
+            check(e.vars[key] == RD("rd_light_dm_holder")(e), "enumerated binding")
+            break
+    var/list/view = f.underlays
+    view.Cut()
+    check(!length(f.underlays) && f.lighting_object && length(a.underlays) == 1, "private mutable list")
+    first.current_underlay.icon_state = "changed"
+    check(b.lighting_object.current_underlay.icon_state == "lighting_dark", "private masks")
+    var/datum/lighting_object/replacement = new
+    g.lighting_object = replacement
+    check(g.lighting_object == replacement && stats()["materialized"] == 7, "explicit write ownership")
+    var/area/reset = a.loc
+    var/error_text
+    try
+        RD("rd_level_release")(1,1,1,8,1,/turf,reset)
+    catch(var/exception/error)
+        error_text = error.desc
+    check(error_text && a.lighting_object == first && stats()["anonymous"] == 1, "guard ordinary release")
+    var/handle = RD("rd_level_release_begin")(1,1,1,8,1,/turf,reset)
+    var/list/step = RD("rd_level_band")(handle,1)
+    check(length(step["conflicts"]) == 7, "materialized conflicts")
+    RD("rd_level_finish")(handle)
+    check(!untouched.lighting_object && !RD("rd_light_receiver")(untouched) && stats()["dropped"] == 1, "anonymous release")
+    var/datum/lighting_object/old = first
+    a.lighting_object = null
+    del(first)
+    check(!a.lighting_object && !old, "ordinary hard delete")
+    check(plan(8,1)["accepted"] == 1, "reused generation")
+    var/datum/lighting_object/fresh = untouched.lighting_object
+    check(fresh && fresh.affected_turf == untouched && fresh != b.lighting_object, "generation isolation")
+    var/turf/custom = locate(12,1,1)
+    check(plan(12,1,/datum/lighting_object/custom)["accepted"] == 0, "custom lifecycle refused")
+    new /datum/lighting_object/custom(custom)
+    check(custom.type == /turf/reused && !custom.lighting_object, "reentrant fallback replacement")
+    check(plan(12,1)["accepted"] == 1, "replacement can plan")
+    new /turf(custom)
+    check(!custom.lighting_object, "old identity cannot attach to replacement")
+    var/turf/retire = locate(13,1,1)
+    check(plan(13,1)["accepted"] == 1, "retire")
+    RD("rd_light_region")(1,13,1,1,1,FALSE)
+    RD("rd_light_drain")(20,TRUE)
+    check(!retire.lighting_object && retire.luminosity && stats()["anonymous"] == 0, "disabled receiver")
+    world.log << "LIGHTING_HOLDERS stats [json_encode(stats())]"
+
+/world/New()
+    ..()
+    spawn(0)
+        try
+            exercise()
+            world.log << "LIGHTING_HOLDERS PASS"
+        catch(var/exception/e)
+            world.log << "LIGHTING_HOLDERS FAIL [e.file]:[e.line] [e.desc]"
+        del(world)

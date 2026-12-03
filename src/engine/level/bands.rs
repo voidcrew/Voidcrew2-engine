@@ -675,6 +675,16 @@ impl Operation {
         let _mute = Mute::new(&tiles.band_watch, self.watched);
         let width = usize::from(self.rect.w);
         let last = (self.cursor + usize::from(max_rows) * width).min(self.total());
+        if self.install.is_none() && !self.checked {
+            for id in crate::engine::lighting::release_obligations(vm, self.span(self.cursor, last)) {
+                if !self.watched {
+                    return Err("lighting holder requires DM teardown before release".into());
+                }
+                if self.skipped.insert(self.rect.offset(id)) {
+                    conflicts.push(id);
+                }
+            }
+        }
         if self.checked {
             let sub = self.span(self.cursor, last);
             let index = vm.engine.bands.cleanup.borrow();

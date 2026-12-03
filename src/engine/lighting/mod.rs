@@ -10,11 +10,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 pub(crate) mod bridge;
+mod holder_appearance;
+mod holder_schema;
+mod holders;
+pub(crate) use holders::{materialize_holder, release_obligations};
+pub(crate) use holders::available as holders_available;
 mod source;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::{call as test_light_call, fixture as with_lighting_fixture};
+pub(crate) use tests::{call as test_light_call, fixture as with_lighting_fixture, test_receiver_looks};
 mod tracking;
 
 use source::{Effect, Fields, Source, Topology};
@@ -184,6 +189,7 @@ pub(crate) struct Lighting {
     pages: BTreeMap<PageKey, CornerPage>,
     receivers: TileSet,
     dirty: TileSet,
+    holders: holders::Holders,
 }
 
 impl Lighting {
@@ -198,6 +204,7 @@ impl Lighting {
             pages: Default::default(),
             receivers: Default::default(),
             dirty: Default::default(),
+            holders: Default::default(),
         }
     }
     fn set(&mut self, id: u32, src: Source) {

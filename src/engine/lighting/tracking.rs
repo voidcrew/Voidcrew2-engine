@@ -22,6 +22,7 @@ impl Lighting {
 
     pub(crate) fn resize(&mut self, world: &WorldState) {
         let (w, h, d) = world.grid.borrow().dimensions;
+        self.holders.resize((w, h, d));
         let inside = |(x, y, z): Coords| {
             (1..=w).contains(&x) && (1..=h).contains(&y) && (1..=d).contains(&z)
         };
@@ -53,6 +54,7 @@ impl Lighting {
     }
 
     fn release(&mut self, r: Rect) {
+        self.holders.release(r);
         let (x0, y0, z) = (i32::from(r.x), i32::from(r.y), i32::from(r.z));
         let (x1, y1) = (x0 + i32::from(r.w), y0 + i32::from(r.h));
         let inside = |(x, y, cz): Coords| cz == z && (x0..x1).contains(&x) && (y0..y1).contains(&y);
@@ -205,6 +207,10 @@ impl WorldState {
             lights.remove(id);
             lights.invalidate_turf(self, id);
             if let Some(p) = self.grid.borrow().positions.coords(id) {
+                if lights.holders.forget_replaced(id) {
+                    lights.receivers.set(p, false);
+                    lights.dirty.set(p, false);
+                }
                 lights.topology.set_links(p, None);
                 if lights.receivers.has(p) {
                     lights.dirty.set(p, true);

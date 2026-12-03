@@ -38,7 +38,7 @@ fn word(cx: &BridgeCx, args: &[Val], i: usize) -> Result<u16, String> {
         .try_into()
         .map_err(|_| format!("argument {} exceeds u16", i + 1))
 }
-fn rect(cx: &BridgeCx, a: &[Val]) -> Result<Rect, String> {
+pub(crate) fn rect(cx: &BridgeCx, a: &[Val]) -> Result<Rect, String> {
     let r = Rect {
         z: word(cx, a, 0)?,
         x: word(cx, a, 1)?,

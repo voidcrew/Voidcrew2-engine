@@ -329,6 +329,9 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         .map(|(name, version)| (name, make_num(f64::from(version))))
         .collect();
     versions.push(("tag_index", Val::num(1.)));
+    if super::lighting::holders_available(cx.vm) {
+        versions.push(("renderer_owned_holders", Val::num(1.)));
+    }
     if versions.iter().any(|(name, _)| *name == "level") {
         versions.extend([("level_image", Val::num(3.)), ("level_lighting", Val::num(1.)),
             ("level_air", Val::num(1.)), ("level_release_vertical", Val::num(1.)),
