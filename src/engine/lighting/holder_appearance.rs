@@ -24,23 +24,11 @@ impl Template {
     pub(super) fn paint_holder(
         &self, vm: &Vm, frame: &mut Frame, depth: usize, turf: u32, mask: Val, light: &TileLight,
     ) -> Result<bool, String> {
-        if vm.heap().class_of(mask.data) != Some(self.class) {
-            return Ok(false);
-        }
-        let Some(list) = vm.heap().get(turf, self.underlays).filter(|v| v.tag == 0x28) else {
-            return Ok(false);
+        let fields = PaintFields {
+            class: self.class, underlays: self.underlays, plane: self.plane_id,
+            state: self.state, color: self.color,
         };
-        if vm.overlay_list_owner(list.data) != Some((turf, true)) {
-            return Ok(false);
-        }
-        let (state, color) = mask_fields(vm, light);
-        vm.overlay_list_method("Remove", list.data, &[mask], frame).unwrap()?;
-        frame.set_cache(mask);
-        for (field, value) in [(self.plane_id, self.plane), (self.state, state), (self.color, color)] {
-            vm.assign(frame, Var::Field(field), value, depth)?;
-        }
-        vm.overlay_list_method("Add", list.data, &[mask], frame).unwrap()?;
-        Ok(true)
+        fields.paint(vm, frame, depth, turf, mask, self.plane, light)
     }
 
     pub(super) fn level_mask(vm: &Vm, z: i32) -> Option<Val> {
@@ -102,6 +90,57 @@ impl Template {
             luminosity: sid("luminosity"),
             area_lit: sid("area_has_base_lighting"),
         })
+    }
+}
+
+/// Both synchronous receiver refresh and end-of-move publication use the same
+/// field assignments on the same mutable mask and the same underlays list.
+#[derive(Clone, Copy)]
+pub(super) struct PaintFields {
+    class: u32,
+    underlays: u32,
+    plane: u32,
+    state: u32,
+    color: u32,
+}
+
+impl PaintFields {
+    pub(super) fn new(vm: &Vm) -> Self {
+        Self {
+            class: vm.text_to_path("/mutable_appearance").data,
+            underlays: vm.special_list_ids()[1],
+            plane: vm.alloc_string("plane".into()),
+            state: vm.alloc_string("icon_state".into()),
+            color: vm.alloc_string("color".into()),
+        }
+    }
+
+    pub(super) fn template_plane(&self, vm: &Vm, frame: &Frame, mask: Val) -> Option<Val> {
+        if mask.tag != 0x29 || vm.heap().class_of(mask.data)? != self.class { return None; }
+        frame.set_cache(mask);
+        vm.read_var(frame, &Var::Field(self.plane)).ok()
+    }
+
+    pub(super) fn paint(&self, vm: &Vm, frame: &mut Frame, depth: usize, turf: u32, mask: Val,
+        plane: Val, light: &TileLight,
+    ) -> Result<bool, String> {
+        if mask.tag != 0x29 || vm.heap().class_of(mask.data) != Some(self.class) {
+            return Ok(false);
+        }
+        let Some(list) = vm.heap().get(turf, self.underlays).filter(|v| v.tag == 0x28) else {
+            return Ok(false);
+        };
+        if vm.overlay_list_owner(list.data) != Some((turf, true)) {
+            return Ok(false);
+        }
+        let (state, color) = mask_fields(vm, light);
+        vm.overlay_list_method("Remove", list.data, &[mask], frame).unwrap()?;
+        frame.set_cache(mask);
+        for (field, value) in [(self.plane, plane), (self.state, state), (self.color, color)] {
+            vm.assign(frame, Var::Field(field), value, depth)?;
+        }
+        vm.overlay_list_method("Add", list.data, &[mask], frame).unwrap()?;
+        Ok(true)
     }
 }
 

@@ -10,22 +10,10 @@ pub(super) struct Fields {
     pub directional: Vec<u32>,
     pub flags: Vec<u32>,
     pub dir: Vec<u32>,
-    pub ambient: Vec<u32>,
-    pub static_lighting: Vec<u32>,
-    pub base_alpha: Vec<u32>,
-    pub light_on: Vec<u32>,
-    pub space: crate::runtime::Val,
-    pub enable_starlight: Option<usize>,
 }
 
 impl Fields {
     pub fn new(vm: &Vm) -> Self {
-        let space = vm.text_to_path("/turf/open/space");
-        let enable_starlight = vm.class_method(space.data as usize, "enable_starlight").filter(|&i| {
-            space.tag == 0x0a
-                && vm.proc_paths[i] == "/turf/open/space/proc/enable_starlight"
-                && vm.previous_proc[i].is_none()
-        });
         Self {
             opacity: vm.string_ids("opacity"),
             luminosity: vm.string_ids("luminosity"),
@@ -33,12 +21,6 @@ impl Fields {
             directional: vm.string_ids("directional_opacity"),
             flags: vm.string_ids("flags_1"),
             dir: vm.string_ids("dir"),
-            ambient: vm.string_ids("ambient_lighting"),
-            static_lighting: vm.string_ids("static_lighting"),
-            base_alpha: vm.string_ids("base_lighting_alpha"),
-            light_on: vm.string_ids("light_on"),
-            space,
-            enable_starlight,
         }
     }
 }

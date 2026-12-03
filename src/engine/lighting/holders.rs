@@ -22,6 +22,7 @@ pub(super) struct Holders {
     // Gen stamps, never references. The turf's ordinary field owns the datum.
     observed: BTreeMap<u32, u32>,
     reviewed: Option<(u32, bool)>,
+    pub(super) paint: OnceCell<super::holder_appearance::PaintFields>,
     holder_fields: Vec<u32>,
     accepted: usize,
     materialized: usize,
