@@ -39,10 +39,10 @@ def byond_bin():
     return Path(os.environ.get("BYOND_BIN", r"C:\Program Files (x86)\BYOND\bin"))
 
 
-def listening(port):
+def listening(port, address):
     with socket.socket() as s:
         s.settimeout(0.3)
-        return s.connect_ex(("127.0.0.1", port)) == 0
+        return s.connect_ex((address, port)) == 0
 
 
 def start(args):
@@ -54,16 +54,19 @@ def start(args):
         old = json.loads(pidfile.read_text())
         if alive(old["pid"]):
             raise SystemExit(f"port {args.port} already has our server (pid {old['pid']}); stop it first")
-    if listening(args.port):
+    address = args.bind_address or "127.0.0.1"
+    if listening(args.port, address):
         raise SystemExit(f"something else is already listening on {args.port}")
     dmb = Path(args.dmb).resolve()
     from build_tg import warn_if_stale
     warn_if_stale(dmb)
     if args.engine == "dd":
         cmd = [str(byond_bin() / "dd.exe"), dmb.name, str(args.port), "-trusted", "-invisible"]
+        if args.bind_address:
+            cmd.extend(["-ip", address, "-ports", str(args.port), "-nowebclient"])
     else:
         exe = Path(args.exe) if args.exe else REPO / "target" / args.build / "byond-dmb.exe"
-        cmd = [str(exe), dmb.name, "--auto", "--listen", f"127.0.0.1:{args.port}", "--ticks", *args.extra]
+        cmd = [str(exe), dmb.name, "--auto", "--listen", f"{address}:{args.port}", "--ticks", *args.extra]
     out = open(STATE / f"{args.port}.out", "w")
     err = open(STATE / f"{args.port}.err", "w")
     proc = popen(cmd, cwd=dmb.parent, stdout=out, stderr=err)
@@ -77,8 +80,8 @@ def start(args):
     while time.time() < deadline:
         if proc.poll() is not None:
             raise SystemExit(f"server exited with {proc.returncode}; see {STATE / f'{args.port}.err'}")
-        if listening(args.port):
-            print(f"{args.engine} listening on 127.0.0.1:{args.port} (pid {proc.pid}); logs {STATE}\\{args.port}.out/.err")
+        if listening(args.port, address):
+            print(f"{args.engine} listening on {address}:{args.port} (pid {proc.pid}); logs {STATE}\\{args.port}.out/.err")
             return
         time.sleep(0.3)
     raise SystemExit(f"pid {proc.pid} is running but not listening on {args.port} after {args.wait_sec} s")
@@ -146,6 +149,7 @@ def main():
     s.add_argument("--engine", choices=["dd", "ours"], required=True)
     s.add_argument("--dmb", required=True)
     s.add_argument("--port", type=int, required=True)
+    s.add_argument("--bind-address", help="bind the game socket to this local IPv4 address (DD game port only)")
     s.add_argument("--build", default="release")
     s.add_argument("--exe")
     s.add_argument("--max-sec", type=float, default=900)

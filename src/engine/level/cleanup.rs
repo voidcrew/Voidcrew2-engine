@@ -277,36 +277,59 @@ pub(super) fn sync(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     )))
 }
 
-/// Read-only final publication of a previously certified release. A fresh raw
-/// replacement has exactly the prototype columns and no instance fields. A
-/// later write, incoming registration, occupant, or light demands a new
-/// checked receipt. DM checks all leased rectangles in one turn.
+/// Final read-only publication after a checked release. The optional work limit
+/// lets a wide caller fall back to its watched bands on an expensive live face.
+/// 1 = clean, 0 = dirty, -1 = journal pending, -2 = time limit.
 pub(super) fn released(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
-    let r = rect(cx, args)?;
+    let start = Instant::now();
+    let limit = if args.len() > 7 {
+        let us = u64::try_from(api::arg_int(cx, args, 7)?).map_err(|_| "negative seal budget")?;
+        Some(std::time::Duration::from_micros(us))
+    } else {
+        None
+    };
+    let result = |n| Ok(BridgeOut::Value(Val::num(n)));
+    let rect = rect(cx, args)?;
     let vm = cx.vm;
     let proto = Proto { class: api::arg_class(cx, args, 5)?, area: area(cx, args[6])? };
     let mut index = vm.engine.bands.cleanup.borrow_mut();
     if !index.sync(vm)? {
-        return Ok(BridgeOut::Value(Val::num(-1.)));
+        return result(-1.);
     }
     let map = tiles(cx)?;
-    let mut clean = map.matches_pristine(r, proto)
-        && !vm.world.contents.borrow().vis.owners().any(|id| r.contains(id))
-        && !r.ids().any(|id| vm.world.dir_set.bits(id) != Default::default())
-        && !r.boundary_air(vm, map, Some(proto), |_, _, _, _| true)
-        && !vm.world.light_plane_registered(r);
-    if clean {
-        // Prototype defaults are shared. Once all cells exactly match the
-        // raw prototype, testing one cell covers their local obligations.
-        let mut local = Local { schema: index.schema(), defaults: Default::default(), fields: vec![] };
-        clean = local.flags(vm, map, r.id(0), proto.class) == 0
-            && !index.schema().init.iter().any(|&f| {
-                vm.heap().get(r.id(0), f).is_some_and(|v| v.as_f32() as u32 & 32 != 0)
-            });
-        index.visit(vm, r, |_, _, _, _| clean = false);
-        vm.world.light_cleanup_cells(r, true, |_, _, _| clean = false);
+    if vm.world.light_plane_registered(rect) {
+        return result(0.);
     }
-    Ok(BridgeOut::Value(Val::num(f32::from(clean))))
+    let mut local = Local { schema: index.schema(), defaults: Default::default(), fields: vec![] };
+    let contents = vm.world.contents.borrow();
+    let first = rect.id(0);
+    if local.flags(vm, map, first, proto.class) != 0 || index.schema().init.iter().any(|&f| {
+        vm.heap().get(first, f).is_some_and(|v| v.as_f32() as u32 & 32 != 0)
+    }) {
+        return result(0.);
+    }
+    let rows = if limit.is_some() { (1024 / rect.w).max(1) } else { rect.h };
+    let mut y = rect.y;
+    while y < rect.y + rect.h {
+        if limit.is_some_and(|limit| start.elapsed() >= limit) {
+            return result(-2.);
+        }
+        let strip = Rect { y, h: rows.min(rect.y + rect.h - y), ..rect };
+        if !map.matches_pristine(strip, proto) || strip.ids().any(|id| {
+            contents.vis.contents_list(id).is_some() || contents.vis.locs_list(id).is_some()
+                || vm.world.dir_set.bits(id) != Default::default()
+        }) || strip.boundary_air(vm, map, Some(proto), |_, _, _, _| true) {
+            return result(0.);
+        }
+        let mut dirty = false;
+        index.visit(vm, strip, |_, _, _, _| dirty = true);
+        vm.world.light_cleanup_cells(strip, true, |_, _, _| dirty = true);
+        if dirty {
+            return result(0.);
+        }
+        y += strip.h;
+    }
+    result(1.)
 }
 
 #[derive(Default)]

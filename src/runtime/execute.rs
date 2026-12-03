@@ -991,8 +991,15 @@ impl<'a> Vm<'a> {
         mut pc: usize, capture: bool, decoded: &[Instruction]) -> Result<Outcome, String> {
         let fields = self.plain_class_fields.sites.get(self, f.proc_index, words);
         let mut budget: u64 = 0;
+        #[cfg(feature = "opcode-sampling")]
+        let sampler = self.round_profile.as_ref().map(|p| &p.sampler);
+        #[cfg(feature = "opcode-sampling")]
+        let sample_proc = self.exec.cur_proc.get().min(self.proc_paths.len());
+        #[cfg(feature = "opcode-sampling")]
+        let _sample_frame = sampler.map(|s| s.frame(sample_proc));
         // Per-op observers and boot checkpoints need the original dispatch boundary.
-        let pair = !capture && !self.debug.profile && !self.debug.profile_ops && !self.debug.mi
+        let pair = !(cfg!(feature = "opcode-sampling") && self.round_profile.is_some())
+            && !capture && !self.debug.profile && !self.debug.profile_ops && !self.debug.mi
             && f.world.region_profile.is_none();
         #[cfg(feature = "level-check")]
         let check = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()).filter(|c| c.active());
@@ -1054,6 +1061,8 @@ impl<'a> Vm<'a> {
             let op = instruction.map_or_else(|| words[pc], |i| i.opcode);
             #[cfg(feature = "vm-counters")]
             crate::vm_counters::instruction(op);
+            #[cfg(feature = "opcode-sampling")]
+            if let Some(s) = sampler { s.opcode(sample_proc, op); }
             if !matches!(op, 0x084 | 0x085 | 0x143 | 0x029 | 0x02a) {
                 pending_cache_receiver = false;
             }
@@ -2030,10 +2039,10 @@ impl<'a> Vm<'a> {
                     let argv = if op == 0x2d {
                         let argc = *words.get(pc).ok_or("missing parent argument count")? as usize;
                         pc += 1;
-                        let start = stack.len().checked_sub(argc).ok_or("missing parent arguments")?;
-                        stack.split_off(start)
+                        if argc > stack.len() { return Err("missing parent arguments".into()); }
+                        pop_frame_args(stack, argc)
                     } else if arglist.is_some() {
-                        Vec::new()
+                        CallArgs::from_slice(&[])
                     } else {
                         f.forwarded_args()
                     };
@@ -2043,10 +2052,10 @@ impl<'a> Vm<'a> {
                     let parent_proc = self.parent_proc(cur, name);
                     if let Some(pidx) = parent_proc {
                         let argv = match arglist {
-                            Some(list) => self.bind_arglist(pidx, list, f)?,
+                            Some(list) => self.bind_arglist(pidx, list, f)?.into(),
                             None => argv,
                         };
-                        out = self.call_frame(pidx, argv, depth + 1, f.src, f)?;
+                        out = self.call_frame_args(pidx, argv, depth + 1, f.src, f)?;
                         if self.exec.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
                             return Ok(Outcome::Yielded);
@@ -2055,7 +2064,7 @@ impl<'a> Vm<'a> {
                     } else {
                         // No DM parent: `..()` runs BYOND's built-in proc of the same name.
                         let argv = match arglist {
-                            Some(list) => self.positional_items(list),
+                            Some(list) => self.positional_items(list).into(),
                             None => argv,
                         };
                         if name == "Del" && self.world.ref_counts.borrow_mut().native_del(f.src) {
@@ -4475,6 +4484,19 @@ impl<'a> Vm<'a> {
                     {
                         let (x, y) = (slot.as_f32(), b.as_f32());
                         *slot = Val::num(match op { 0x45 => x + y, 0x46 => x - y, _ => x * y });
+                        continue;
+                    }
+                    // For a local ordinary list, scalar append cannot replace its identity.
+                    // Keep the local-store release and savefile directory notification.
+                    if op == 0x45 && matches!(b.tag, 0x00 | 0x06 | 0x2a)
+                        && !self.debug.assign && f.world.region_profile.is_none()
+                        && let Var::Local(index) = var && let Some(&list) = f.locals.get(index)
+                        && list.tag == 0x28 && self.ordinary_list(list.data)
+                        && !f.lists().is_alist(list.data) && !self.list_has_mutation_protocol(list.data)
+                    {
+                        f.lists().append(list.data, &[b], &[]);
+                        self.mark_verbs_list_dirty(list.data);
+                        set_var(f, var, list);
                         continue;
                     }
                     let receiver = f.cache.get();
@@ -7018,7 +7040,7 @@ impl<'a> Vm<'a> {
     fn read_var_inner(&self, f: &Frame, var: &Var) -> Result<Val, String> {
         // Frame operands have no field or receiver semantics. get_var also
         // records the operand for the region profiler and honors a realized args list.
-        if matches!(var, Var::Local(_) | Var::Arg(_) | Var::Src | Var::Usr | Var::Dot | Var::Cache | Var::CacheKey) {
+        if matches!(var, Var::Local(_) | Var::Arg(_) | Var::Src | Var::Usr | Var::Dot | Var::Cache | Var::CacheKey | Var::Args | Var::Global(_)) {
             let value = get_var(f, var);
             return Ok(self.live_operand(f, value));
         }
@@ -7354,7 +7376,7 @@ fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
     }
     if f.world.vars_proxies.borrow().contains_key(&lst.data)
         || f.lists().is_alist(lst.data)
-        || f.area_contents_index(lst.data, idx).is_some()
+        || f.world.contents.borrow().area_of_view(lst.data).is_some()
     {
         return Ok(());
     }

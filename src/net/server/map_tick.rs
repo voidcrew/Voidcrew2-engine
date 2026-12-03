@@ -17,6 +17,7 @@ impl MapLink {
     pub(super) fn begin_map(&mut self, roots: Arc<[u32]>) {
         assert!(self.plan.is_none());
         let mut p = MapLink::new(self.addr, self.conn_id);
+        p.require_hub_cert = self.require_hub_cert;
         p.phase = self.phase;
         p.key = self.key;
         p.sent_refresh = self.sent_refresh;

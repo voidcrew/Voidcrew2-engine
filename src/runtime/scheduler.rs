@@ -353,6 +353,13 @@ impl<'a> Vm<'a> {
             && self.master_completed.get().is_none()
         {
             self.master_completed.set(Some(self.now.get()));
+            if std::env::var_os("RUSTYOND_BOOT_INIT_TOTAL").is_some() {
+                if let Some(ms) = self.subsystem_init_total_ms() {
+                    eprintln!("[boot] subsystem_init_total_ms={ms:.2}");
+                } else {
+                    eprintln!("[boot] subsystem_init_total_ms=unavailable");
+                }
+            }
         }
     }
 

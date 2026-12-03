@@ -176,6 +176,9 @@ pub fn handle_isbanned_error(
 /// The login gate for one completed login: `world/IsBanned`, then the
 /// duplicate-key check.
 pub fn gate_login(vm: &Vm<'_>, server: &mut Server, login: &ClientLogin, pending: &mut PendingLogins) -> Gate {
+    if !server.login_ready_for_vm(login.connection) {
+        return Gate::Stop;
+    }
     let verdict = match vm.world_proc("IsBanned") {
         Some(proc) => {
             // (key, address, computer_id, type); usr is null.
@@ -239,7 +242,7 @@ fn finish_gate(vm: &Vm<'_>, server: &mut Server, login: &ClientLogin, verdict: B
     if !duplicate.ended_clients.is_empty() {
         vm.drain();
     }
-    duplicate.keep_new && server.admit_login(login.connection)
+    duplicate.keep_new && server.begin_client_new(login.connection)
 }
 
 /// Once `client/New` has returned, a client with no mob carrying its key is
@@ -250,6 +253,7 @@ fn finish_gate(vm: &Vm<'_>, server: &mut Server, login: &ClientLogin, verdict: B
 pub fn refuse_unbound_client(vm: &Vm<'_>, server: &mut Server, login: &ClientLogin, client_id: u32) -> bool {
     let mob = vm.field_by_name(Val::object(client_id), "mob").unwrap_or(Val::null());
     if mob.tag == 0x29 && vm.truthy(&mob) {
+        server.finish_client_new(login.connection);
         return false;
     }
     server.log_peer_event(login.addr, "no_mob", || format!("[net] connection={} has no mob after client/New: ended", login.connection));
