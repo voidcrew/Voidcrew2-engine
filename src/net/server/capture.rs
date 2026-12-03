@@ -15,7 +15,7 @@ pub(super) struct Capture {
 
 impl Capture {
     pub(super) fn directory() -> io::Result<Option<PathBuf>> {
-        let Some(dir) = std::env::var_os("RUSTYOND_MAP_CAPTURE") else {
+        let Some(dir) = std::env::var_os("RUSTYOND_MAP_CAPTURE").filter(|dir| !dir.is_empty()) else {
             return Ok(None);
         };
         let dir = PathBuf::from(dir);
@@ -31,11 +31,17 @@ impl Capture {
                 .open(dir.join(format!("link-{id}.{ext}")))
                 .map(BufWriter::new)
         };
-        Ok(Self {
-            bytes: open("s2c")?,
-            index: open("jsonl")?,
-            offset: 0,
-        })
+        let bytes = open("s2c")?;
+        match open("jsonl") {
+            Ok(index) => Ok(Self { bytes, index, offset: 0 }),
+            Err(error) => {
+                // create_new succeeded for our data file only. Preserve the
+                // index (which may be a pre-existing operator capture).
+                drop(bytes);
+                let _ = std::fs::remove_file(dir.join(format!("link-{id}.s2c")));
+                Err(error)
+            }
+        }
     }
 
     fn frame(&mut self, frame: &[u8]) -> io::Result<()> {
@@ -57,6 +63,14 @@ impl Capture {
 
 impl MapLink {
     pub(super) fn queue_frame(&mut self, frame: &[u8]) {
+        if self.out_overflow {
+            return;
+        }
+        let needed = self.total_queued_bytes().saturating_add(frame.len());
+        if needed > self.out_queue_cap {
+            self.note_out_overflow("frame", needed);
+            return;
+        }
         self.out.extend_from_slice(frame);
         if let Some(capture) = &mut self.capture
             && let Err(error) = capture.frame(frame)

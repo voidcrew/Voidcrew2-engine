@@ -69,6 +69,9 @@
     ..()
     spawn(0)
         try
+            if(world.GetConfig("env", "RUSTYOND_BRIDGE_TEST") == "1")
+                exercise_area_views()
+                exercise_instance_pages()
             exercise()
             exercise_native()
             world.log << "LEVEL_CLEANUP PASS"
@@ -76,9 +79,52 @@
             world.log << "LEVEL_CLEANUP FAIL [e.file]:[e.line] [e.desc]"
         del(world)
 
+/proc/exercise_area_views()
+    var/turf/first = locate(1,1,1)
+    var/area/original = first.loc
+    var/area/alternate = new /area
+    var/job = RD("rd_test_level")(9,5,/turf,0,/turf/changed,2)
+    while(RD("rd_job_poll")(job) < 2)
+        sleep(world.tick_lag)
+    for(var/edited in 0 to 1)
+        var/h = RD("rd_level_commit_begin")(job,1,1,1,1,list(original,alternate),/turf,original,/turf/changed)
+        var/list/step
+        do
+            step = RD("rd_level_band")(h,1)
+        while(!step["done"])
+        if(edited)
+            first.extra = 22
+        var/list/r = RD("rd_level_finish")(h)
+        if(edited)
+            require(!r["area_lists"], "changed final band requires live membership")
+        else
+            var/list/views = r["area_lists"]
+            require(length(views[original]) == 23 && length(views[alternate]) == 22, "banded area lists")
+            require(r["area_type_counts"][original] == 0 && r["area_type_counts"][alternate] == 22, "banded type counts")
+            require(views[original][1] == first && views[alternate][22] == locate(8,5,1), "row-major members")
+        RD("rd_level_release")(1,1,1,9,5,/turf,original)
+    RD("rd_job_free")(job)
+
+/proc/exercise_instance_pages()
+    var/obj/box = new(locate(1,1,1))
+    var/obj/stored = new(box)
+    var/datum/component/test/part = new
+    var/list/page = RD("rd_instance_census_page")(0, 9, 0, RD("rd_instance_census_extent")(), null)
+    var/list/movable_counts = page[3]
+    require(movable_counts["1"] && movable_counts["0"], "mapped and contained movable census")
+    page = RD("rd_instance_census_page")(0, 9, 0, RD("rd_instance_census_extent")(), /datum)
+    var/list/types = page[2]
+    require(types[/datum/component/test] == 1 && types[/obj] == 2, "datum census includes matching live arena instances")
+    page = RD("rd_instance_census_page")(1, 9, 32, 13, null)
+    types = page[2]
+    require(types[/turf] == 13 && page[1] == 13, "last coordinate page counts mapped turfs")
+    del(stored)
+    del(box)
+    del(part)
+
 /proc/exercise()
     var/list/caps = RD("rd_caps")()
-    require(caps["level_cleanup"] == 1, "capability")
+    require(caps["level_cleanup"] >= 2, "sliced certificate capability")
     var/turf/a = locate(1,1,1)
     var/turf/b = locate(2,2,1)
     var/turf/c = locate(3,3,1)
@@ -188,3 +234,15 @@
     band(handle, 4)
     cert = finish(handle)
     require(cert["clean"], "native resources released")
+    handle = begin_release(owned.loc)
+    band(handle, 4)
+    sync_index()
+    var/list/partial = RD("rd_level_finish")(handle, 1)
+    require(partial["verifying"] && !partial["ready"], "census paused after one row")
+    // A remote registration and an edit on an already verified row must both
+    // invalidate publication. The subsequent unsliced finish resumes this handle.
+    group.turf_list = list(owned)
+    passive.flags_1 = 32
+    cert = finish(handle)
+    require(!cert["clean"] && cert["checked"] == 32, "late changes rejected")
+    require((owned in cert["written_behind"]) && (passive in cert["written_behind"]) && cert["registration_count"] == 1, "late local and foreign changes observed")

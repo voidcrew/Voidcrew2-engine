@@ -148,3 +148,84 @@ impl DerefMut for LevelGrid {
         &mut self.0
     }
 }
+
+/// Area-index -> appearance-id bindings, keeping insertion order for wire
+/// serialization while providing O(1) map lookups (`c2s 0x0085` area queries
+/// and map flushes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AreaAppids {
+    entries: Vec<(u32, u32)>,
+    by_area: HashMap<u32, u32>,
+}
+
+impl AreaAppids {
+    pub fn get(&self, area: u32) -> Option<u32> {
+        self.by_area.get(&area).copied()
+    }
+
+    pub fn contains(&self, area: u32) -> bool {
+        self.by_area.contains_key(&area)
+    }
+
+    pub fn push(&mut self, entry: (u32, u32)) {
+        if let Some(slot) = self.by_area.get_mut(&entry.0) {
+            *slot = entry.1;
+            if let Some(existing) = self.entries.iter_mut().find(|(a, _)| *a == entry.0) {
+                existing.1 = entry.1;
+            }
+        } else {
+            self.by_area.insert(entry.0, entry.1);
+            self.entries.push(entry);
+        }
+    }
+
+    pub fn insert_front(&mut self, area: u32, appid: u32) {
+        if self.by_area.contains_key(&area) {
+            self.set(area, appid);
+        } else {
+            self.by_area.insert(area, appid);
+            self.entries.insert(0, (area, appid));
+        }
+    }
+
+    pub fn set(&mut self, area: u32, appid: u32) {
+        if let Some(slot) = self.by_area.get_mut(&area) {
+            *slot = appid;
+            for binding in &mut self.entries {
+                if binding.0 == area {
+                    binding.1 = appid;
+                }
+            }
+        } else {
+            self.push((area, appid));
+        }
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        crate::engine::memory::vec_bytes(&self.entries)
+            + crate::engine::memory::map_bytes(&self.by_area)
+    }
+}
+
+impl From<Vec<(u32, u32)>> for AreaAppids {
+    fn from(entries: Vec<(u32, u32)>) -> Self {
+        let mut by_area = HashMap::with_capacity(entries.len());
+        for &(area, appid) in &entries {
+            by_area.entry(area).or_insert(appid);
+        }
+        Self { entries, by_area }
+    }
+}
+
+impl From<Vec<(u32, u32)>> for Shared<AreaAppids> {
+    fn from(entries: Vec<(u32, u32)>) -> Self {
+        Self::from(AreaAppids::from(entries))
+    }
+}
+
+impl Deref for AreaAppids {
+    type Target = [(u32, u32)];
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}

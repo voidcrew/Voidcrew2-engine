@@ -7,6 +7,15 @@
     sleep_offline = FALSE
 
 /area/var/area_has_base_lighting = FALSE
+/area/var/static_lighting = TRUE
+/turf/var/flags_1 = 32
+/turf/var/lighting_corner_NE
+/turf/proc/rd_wants_light_receiver()
+    return TRUE
+/turf/proc/skips_lighting_object()
+    return FALSE
+/turf/proc/rd_dirty_overlay_cell()
+    return
 /turf/var/datum/lighting_object/lighting_object
 /turf/reused
 /turf/proc/read_my_holder()
@@ -142,6 +151,20 @@
     RD("rd_light_receiver_plan")(1,13,1,1,1,/datum/lighting_object,base)
     write.write_my_holder(replacement)
     check(write.lighting_object == replacement && stats()["anonymous"] == 0, "implicit source assignment")
+    var/turf/legacy = locate(2,2,1)
+    var/turf/corner = locate(3,2,1)
+    var/turf/border = locate(1,2,1)
+    var/list/areas = list()
+    areas[legacy.loc] = 3
+    corner.lighting_corner_NE = replacement
+    var/list/declined = RD("rd_light_terrain_batch")(1,1,1,14,3,/datum/lighting_object,base,list(legacy,border),areas,1.85,FALSE)
+    check(isnull(declined) && !legacy.lighting_object, "batch fallback before publishing first tile")
+    var/list/mixed = RD("rd_light_terrain_batch")(1,1,1,14,3,/datum/lighting_object,base,list(legacy,corner),areas,1.85,FALSE)
+    check(islist(mixed) && length(mixed["rejected"]) == 1 && mixed["rejected"][1] == corner, "legacy corner fallback")
+    check(legacy.lighting_object && legacy.lighting_object.affected_turf == legacy && !RD("rd_light_receiver")(legacy), "legacy holder outside native registry")
+    check(legacy.lighting_object.current_underlay.appearance == legacy.underlays[1], "legacy mask identity")
+    check(RD("rd_region_all_type")(1,2,2,2,1,/turf), "same-class live region")
+    check(!RD("rd_region_all_type")(1,2,2,2,1,/turf/reused), "mixed neighborhood declines")
     world.log << "LIGHTING_HOLDERS stats [json_encode(stats())]"
 
 /world/New()

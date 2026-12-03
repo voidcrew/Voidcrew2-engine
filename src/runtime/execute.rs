@@ -433,6 +433,10 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn exec_slice(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, resumed: bool) -> Result<Outcome, String> {
         let _region = self.world.region_profile.as_ref().and_then(|p| p.enter(self, f, self.exec.cur_proc.get()));
+        #[cfg(feature = "level-check")]
+        if resumed && let Some(check) = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()) {
+            check.resume_or_error("resumed_continuation");
+        }
         self.exec.open_tries.set(self.exec.open_tries.get() + f.tries.len());
         let profile_proc = self.exec.cur_proc.get();
         let native_start = (self.native_sample_proc == Some(profile_proc)).then(|| {
@@ -467,6 +471,10 @@ impl<'a> Vm<'a> {
             if let Err(e) = &out
                 && !extra
             {
+                #[cfg(feature = "level-check")]
+                if let Some(check) = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()) {
+                    check.resume_or_error("runtime_error");
+                }
                 if capture {
                     crate::profiler::error();
                 }
@@ -986,6 +994,10 @@ impl<'a> Vm<'a> {
         // Per-op observers and boot checkpoints need the original dispatch boundary.
         let pair = !capture && !self.debug.profile && !self.debug.profile_ops && !self.debug.mi
             && f.world.region_profile.is_none();
+        #[cfg(feature = "level-check")]
+        let check = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()).filter(|c| c.active());
+        let fuse_signals = pair && !cfg!(feature = "vm-counters") && self.native_sample_proc != Some(f.proc_index);
+        let signal_dispatch = self.signal_dispatch.as_ref().filter(|s| fuse_signals && s.matches(self, f, words));
         // A chained call (`obj.method()`) is compiled as `SetVar cache`,
         // `PushCache`, arguments, `PopCache`, `Call static_proc[...]`. Remember the
         // PopCache so the call uses the restored cache as its receiver instead of
@@ -995,6 +1007,11 @@ impl<'a> Vm<'a> {
         // (0x13f) decodes and reads it again when the assignment is used as a value
         // (`y = max(x += 5, 0)`), as dd.exe re-evaluates the previous instruction's operand.
         let mut last_aug_operand: Option<usize> = None;
+        if fuse_signals && pc == 0 && let (Some(plan), Some(fields)) = (&self.signal_registration, fields)
+            && let Some(next) = plan.enter(self, f, words, fields, &mut last_aug_operand)?
+        {
+            pc = next;
+        }
         while pc < words.len() {
             budget += 1;
             if capture && budget % 128 == 0 {
@@ -1027,6 +1044,10 @@ impl<'a> Vm<'a> {
                     budget += 1;
                     pc = next;
                 }
+            }
+            #[cfg(feature = "level-check")]
+            if let Some(check) = check {
+                check.opcode(f, words, pc, stack);
             }
             let here = pc;
             let instruction = DECODED.then(|| decoded[pc]);
@@ -3474,6 +3495,14 @@ impl<'a> Vm<'a> {
                         out = self.mark_inline_from_list(f, lst, out);
                     }
                     self.check_gc_read(f, out);
+                    if here == 0x0b && let Some(dispatch) = signal_dispatch
+                        && dispatch.singleton(self, f, words, out, stack)
+                    {
+                        // Preserve the previous assignment operand for PushEval.
+                        last_aug_operand = Some(0x1f);
+                        pc = 0x28;
+                        continue;
+                    }
                     stack.push(out);
                 }
                 0x7c => {
@@ -4431,6 +4460,16 @@ impl<'a> Vm<'a> {
                     if f.aug_rhs != b {
                         super::refcount::counted::candidate(&f.world.ref_counts, f.aug_rhs);
                         f.aug_rhs = b;
+                    }
+                    // A numeric frame local has no overloaded operator or list mutation hook.
+                    // Keep the RHS above for PushEval, including its reference release.
+                    if matches!(op, 0x45..=0x47) && b.tag == 0x2a && !self.debug.assign
+                        && f.world.region_profile.is_none() && let Var::Local(index) = var
+                        && let Some(slot) = f.locals.get_mut(index) && slot.tag == 0x2a
+                    {
+                        let (x, y) = (slot.as_f32(), b.as_f32());
+                        *slot = Val::num(match op { 0x45 => x + y, 0x46 => x - y, _ => x * y });
+                        continue;
                     }
                     let receiver = f.cache.get();
                     if op == 0x45 && matches!(var, Var::Field(id) if id == f.world.contents_id)
@@ -6479,6 +6518,13 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+        // Loop counters and scalar temporaries neither normalize a filter nor release a root.
+        if let Var::Local(index) = var && value.tag == 0x2a && f.world.region_profile.is_none()
+            && let Some(slot) = f.locals.get_mut(index) && !counted::tracked(*slot)
+        {
+            *slot = value;
+            return Ok(());
+        }
         let var = self.assignment_target(f, var)?;
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
             && f.world.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)

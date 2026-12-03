@@ -11,8 +11,8 @@ pub(super) enum Field {
     Height,
 }
 
-pub(super) use crate::engine::random::{draw, stream};
 use crate::engine::random::mix;
+pub(super) use crate::engine::random::{draw, stream};
 
 pub(super) fn coordinate(x: i32, y: i32) -> u64 {
     (u64::from(y as u32) << 32) | u64::from(x as u32)
@@ -55,6 +55,7 @@ impl Lattice {
         height: u16,
         zoom: f32,
         seed: u64,
+        wide: bool,
         cx: &dyn GenCx,
     ) -> Result<Self, String> {
         // The first point is at (-2,-2). Leave a usable right/top neighbour
@@ -71,7 +72,27 @@ impl Lattice {
         for y in 0..height {
             check_cancelled(cx)?;
             for x in 0..width {
-                points.push(seeds.map(|s| perlin(s, scaled(x as i32), scaled(y as i32))));
+                let (x, y) = (scaled(x as i32), scaled(y as i32));
+                points.push(seeds.map(|s| {
+                    let base = perlin(s, x, y);
+                    if !wide {
+                        return base;
+                    }
+                    // A threshold of 0.5 cuts a single diagonal-gradient field
+                    // along exact lattice edges and diagonals. Break those ties
+                    // with two independent, differently oriented finer octaves.
+                    let middle = perlin(
+                        stream(s, 1),
+                        1.6 * x - 1.2 * y + 11.3,
+                        1.2 * x + 1.6 * y + 5.1,
+                    );
+                    let fine = perlin(
+                        stream(s, 2),
+                        3.2 * x + 2.4 * y + 2.7,
+                        3.2 * y - 2.4 * x + 17.9,
+                    );
+                    (base + 0.48 * (middle - 0.5) + 0.22 * (fine - 0.5)).clamp(0.0, 1.0)
+                }));
             }
         }
         Ok(Self { width, points })

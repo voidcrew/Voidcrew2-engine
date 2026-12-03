@@ -64,6 +64,7 @@ struct AirCheck<'a, 'vm> {
     planes: Vec<Option<Val>>,
     gas: HashMap<(u32, u32), bool>,
     endpoints: HashMap<u32, Option<Val>>,
+    adjacency_signal: Val,
 }
 
 impl<'a, 'vm> AirCheck<'a, 'vm> {
@@ -119,6 +120,10 @@ impl<'a, 'vm> AirCheck<'a, 'vm> {
             gas_strings: &level.level.gas_strings,
             gas: HashMap::new(),
             endpoints: HashMap::new(),
+            adjacency_signal: Val {
+                tag: 6,
+                data: vm.alloc_string("turf_calculated_adjacent_atmos".into()),
+            },
         })
     }
 
@@ -147,7 +152,15 @@ impl<'a, 'vm> AirCheck<'a, 'vm> {
             || field("requires_activation").is_some_and(|v| v.truthy())
             || !field("planetary_atmos")?.truthy()
             || !matches!(field("can_atmos_pass")?.as_f32(), 1. | -1.)
-            || field("_listen_lookup").is_some_and(|v| v.truthy())
+            || field("_listen_lookup").is_some_and(|v| {
+                v.truthy()
+                    && (v.tag != 0x28
+                        || self
+                            .vm
+                            .lists()
+                            .get(v.data, self.adjacency_signal)
+                            .is_some_and(|listeners| listeners.truthy()))
+            })
             || field("atmos_supeconductivity").is_some_and(|v| v.truthy())
         {
             return None;

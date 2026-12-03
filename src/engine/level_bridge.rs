@@ -15,18 +15,23 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
     const CALLS: &[BridgeEntry] = &[
         entry("rd_level_commit", 6, commit),
         entry("rd_level_release", 7, release_rect),
-        BridgeEntry { max_args: 8, ..entry("rd_level_commit_begin", 6, commit_begin) },
+        BridgeEntry { max_args: 9, ..entry("rd_level_commit_begin", 6, commit_begin) },
         entry("rd_level_release_begin", 7, release_begin),
         entry("rd_level_release_checked_begin", 7, session::checked_begin),
         entry("rd_cleanup_sync", 0, cleanup::sync),
         BridgeEntry { max_args: 3, ..entry("rd_level_band", 2, band) },
-        entry("rd_level_finish", 1, finish),
+        BridgeEntry { max_args: 2, ..entry("rd_level_finish", 1, finish) },
         BridgeEntry { max_args: 3, ..entry("rd_level_cancel", 1, cancel) },
+        entry("rd_region_pristine", 7, pristine),
+        entry("rd_preserve_turf_refs", 2, preserve_turf_refs),
         entry("rd_region_contents", 5, contents),
+        entry("rd_region_all_type", 6, region_all_type),
         BridgeEntry { max_args: 6, ..entry("rd_region_obligations", 5, cleanup::query) },
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
         entry("rd_area_turfs", 2, area_members),
         entry("rd_area_turf_count", 2, area_count),
+        entry("rd_area_keep_members", 2, area_keep_members),
+        entry("rd_area_count_type", 2, area_count_type),
         entry("rd_class_certify", 2, certify::certify),
         entry("rd_image_define", 2, define),
         entry("rd_world_hash", 5, hash),
@@ -50,6 +55,15 @@ pub(crate) fn rect(cx: &BridgeCx, a: &[Val]) -> Result<Rect, String> {
     r.check(cx.vm)?;
     Ok(r)
 }
+fn preserve_turf_refs(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let w = word(cx, a, 0)?;
+    let h = word(cx, a, 1)?;
+    if !(1..=1024).contains(&w) || !(1..=1024).contains(&h) {
+        return Err("expected tile extent in 1..=1024".into());
+    }
+    let enabled = cx.vm.preserve_turf_refs(w, h);
+    Ok(BridgeOut::Value(Val::num(if enabled { 1. } else { 0. })))
+}
 fn area(cx: &BridgeCx, v: Val) -> Result<u32, String> {
     if v.tag == 0x29 && cx.vm.heap().kind_of(v.data) == 0x0b {
         Ok(v.data)
@@ -64,6 +78,14 @@ fn tiles<'v>(cx: &'v BridgeCx) -> Result<&'v TileMap, String> {
         .as_deref()
         .ok_or_else(|| "level operations require RUSTYOND_TILES=all".into())
 }
+
+/// Same live class test as a DM loop over block(). No turf list allocation.
+fn region_all_type(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let bounds = rect(cx, args)?;
+    api::arg_class(cx, args, 5)?;
+    let all = bounds.ids().all(|id| cx.vm.istype_value(cx.frame, Val::object(id), args[5]));
+    Ok(BridgeOut::Value(Val::num(u8::from(all) as f32)))
+}
 fn ids(cx: &BridgeCx, ids: Vec<u32>) -> BridgeResult {
     Ok(BridgeOut::Value(object_list(cx, ids)))
 }
@@ -76,6 +98,13 @@ fn hash(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         cx,
         &format!("{:016x}", world_hash(cx.vm, r.z, r.x, r.y, r.w, r.h)),
     )))
+}
+fn pristine(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let r = rect(cx, a)?;
+    let proto = Proto { class: api::arg_class(cx, a, 5)?, area: area(cx, a[6])? };
+    let matches = tiles(cx)?.matches_pristine(r, proto)
+        && !cx.vm.world.contents.borrow().vis.owners().any(|id| r.contains(id));
+    Ok(BridgeOut::Value(Val::num(f32::from(matches))))
 }
 fn contents(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let r = rect(cx, a)?;
@@ -105,6 +134,48 @@ fn area_members(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
 }
 fn area_count(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let count = tiles(cx)?.area_tile_count(area(cx, a[0])?, word(cx, a, 1)?);
+    Ok(BridgeOut::Value(Val::num(count as f32)))
+}
+/// Match the DM area rebuild: consume the first occurrence of each pending
+/// departure, retaining the position of every later re-entry.
+fn area_keep_members(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let mut members = api::list_items(cx, a[0])?;
+    let cuts = api::list_items(cx, a[1])?;
+    if !cuts.iter().all(|value| value.tag == 0x29 && is_tile(value.data)) {
+        return Ok(BridgeOut::Value(Val::null()));
+    }
+    let mut remaining = std::collections::HashMap::<u32, usize>::new();
+    for value in cuts {
+        *remaining.entry(value.data).or_default() += 1;
+    }
+    members.retain(|value| {
+        if value.tag == 0x29 && let Some(count) = remaining.get_mut(&value.data) && *count != 0 {
+            *count -= 1;
+            return false;
+        }
+        true
+    });
+    Ok(BridgeOut::Value(Val { tag: 0x28, data: cx.frame.lists().create(members, false) }))
+}
+
+/// Count the actual DM area list, including repeated entries, using the live
+/// turf classes. A later stamp can change class even when area membership stays put.
+fn area_count_type(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    api::arg_class(cx, a, 1)?;
+    let map = tiles(cx)?;
+    let mut by_class = std::collections::HashMap::new();
+    let mut count: u32 = 0;
+    for row in api::list_items(cx, a[0])? {
+        for value in api::list_items(cx, row)? {
+            let matches = if value.tag == 0x29 && is_tile(value.data) {
+                let Some(class) = map.class_of(value.data) else { continue };
+                *by_class.entry(class).or_insert_with(|| cx.vm.istype_value(cx.frame, value, a[1]))
+            } else {
+                cx.vm.istype_value(cx.frame, value, a[1])
+            };
+            count += u32::from(matches);
+        }
+    }
     Ok(BridgeOut::Value(Val::num(count as f32)))
 }
 #[path = "level/session.rs"]

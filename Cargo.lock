@@ -60,6 +60,7 @@ dependencies = [
  "crc32fast",
  "fancy-regex",
  "flate2",
+ "libc",
  "md-5",
  "mimalloc",
  "png",
