@@ -159,6 +159,18 @@ fn level_stream(vm: &Vm, proto: Proto, serial: bool) -> Capture {
     }
     server.finish_map_tick(vm);
     for c in &server.clients {
+        let mut frames = FrameReader::new();
+        frames.feed(&c.out);
+        let mut cells = Vec::new();
+        while let Some(frame) = frames.next().unwrap() {
+            assert!(!matches!(frame.typ, S2C_MAPGRID | S2C_TURFGRID));
+            if frame.typ == S2C_CELL_REFRESH {
+                let body = decrypt_body(&frame.payload,c.key.unwrap()).unwrap();
+                assert_eq!(u16::from_le_bytes(body[..2].try_into().unwrap()),1);
+                cells.push(u32::from_le_bytes(body[2..6].try_into().unwrap()));
+            }
+        }
+        assert_eq!(cells,[2*u32::from(w)+6;2]); // Same cell replaced twice on purpose.
         let records = decoded_appearances(c);
         let parents: Vec<_> = records
             .iter()
