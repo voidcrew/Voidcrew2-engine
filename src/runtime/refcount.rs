@@ -1184,7 +1184,8 @@ impl<'a> Vm<'a> {
                     || (v.tag == 0x28 && (counts.is_pinned(v.data) || self.world.contents.borrow().vis.view(v.data).is_some()))
                     || (v.tag == 0x29 && (counts.keyed_mobs.contains(&v.data) || counts.soft_dels.contains(&v.data)))
             };
-            if v.tag == 0x29 && matches!(self.heap().kind_of(v.data), 0x08 | 0x09) {
+            if v.tag == 0x29 && (matches!(self.heap().kind_of(v.data), 0x08 | 0x09)
+                || (self.uses_tick_collector() && self.is_image_view_owner(v.data))) {
                 self.check_movable_view_aliases(v, batch, roots);
             }
             if !possible && (v.tag != 0x29 || !self.has_gc_tag(v.data)) {
@@ -1371,7 +1372,10 @@ impl<'a> Vm<'a> {
         if self.has_gc_tag(id) { return false; }
         match self.heap().kind_of(id) {
             _ if self.world.dir_set.is_mutable_class(class) => self.heap().loc_of(id).is_none(),
-            0x20 => (ordinary || matrix) && !self.is_image_family(class) && !self.class_is_client(class),
+            // Image.loc is a weak, one-way attachment. Client images lists hold
+            // the image itself; applying it to overlays holds its copied look.
+            _ if self.world.dir_set.is_image_class(class) => true,
+            0x20 => (ordinary || matrix) && !self.class_is_client(class),
             0x08 | 0x09 => self.nullspace_leaf(id),
             _ => false,
         }
@@ -1407,6 +1411,10 @@ impl<'a> Vm<'a> {
             .any(|(list, is_under)| external(list, if is_under { under } else { over }))
     }
 
+    fn is_image_view_owner(&self, id: u32) -> bool {
+        self.heap().class_of(id).is_some_and(|class| self.world.dir_set.is_image_class(class))
+    }
+
     /// Called at quiescence only after ruling out both stored and transient
     /// holders. A replaced field or retired owner no longer needs its native
     /// registration. A DM alias keeps the protocol until that alias goes away.
@@ -1437,7 +1445,7 @@ impl<'a> Vm<'a> {
     /// implementation detail. That one edge, by itself, never escapes the pair.
     fn vars_view_holds(&self, id: u32, roots: &HashSet<u64>) -> bool {
         if (matches!(self.heap().kind_of(id), 0x08 | 0x09)
-            || self.heap().class_of(id).is_some_and(|class| self.world.dir_set.is_mutable_class(class)))
+            || self.is_image_view_owner(id))
             && self.movable_views_hold(id, roots) {
             return true;
         }
@@ -1523,7 +1531,7 @@ impl<'a> Vm<'a> {
             if !self.stored_zero(v) || !self.datum_can_finalize(id, class)
                 // A caller may have evaluated a derived view on its Rust
                 // operand stack. Inspect movable owners only at quiescence.
-                || matches!(self.heap().kind_of(id), 0x08 | 0x09)
+                || matches!(self.heap().kind_of(id), 0x08 | 0x09) || self.world.dir_set.is_image_class(class)
                 || self.world.ref_counts.borrow().finalizing.contains(&id)
                 || self.world.ref_counts.borrow().proxy_owners.contains(&id) { continue; }
             let Some(proc) = self.class_method(class as usize, "Del") else { continue };
@@ -1779,7 +1787,7 @@ impl<'a> Vm<'a> {
                     guard = None;
                 }
             } else {
-                if self.world.dir_set.is_mutable_class(class) {
+                if self.world.dir_set.is_image_class(class) {
                     self.retire_private_movable_views(id);
                 }
                 self.forget_object(id);

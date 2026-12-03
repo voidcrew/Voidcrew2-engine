@@ -835,6 +835,9 @@ impl Heap<'_> {
         if let Some(slot) = arena.get_mut(id as usize).filter(|s| s.class_id != DELETED_CLASS) {
             self.clear_slot(id, slot);
             probe::lifecycle(id, slot.class_id, "<deleted>");
+            if self.appearance.is_image_class(slot.class_id) {
+                self.appearance.set_bits(id, Default::default());
+            }
             self.release_text_reference(id, slot.class_id);
             arena.remove_row(id as usize);
             self.counts.borrow_mut().forget_class(id);

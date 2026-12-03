@@ -180,6 +180,32 @@ fn tile_field_owns_a_datum_until_class_replacement() {
     });
 }
 
+#[test]
+fn image_is_held_by_its_aliased_view_and_queued_client_update() {
+    with_large_tiles(|vm, _, _| {
+        let tile = tile_id(1, 1, 1);
+        let class = vm.world.dir_set.image_class().unwrap();
+        let loc = vm.alloc_string("loc".into());
+        let id = vm.heap().alloc(class, &[(loc, Val::object(tile)), (vm.type_field, Val { tag: 0x3f, data: class })]);
+        let frame = vm.standalone_frame(WORLD, 0);
+        vm.own_installed_underlay(&frame, id, Val::null());
+        let view = vm.heap().own(id, vm.special_list_ids()[1]).unwrap();
+        vm.heap().set(tile, vm.name_id, view);
+        tick(vm);
+        assert!(vm.heap().exists(id));
+        vm.record_image_update(id, Fields::default(), 0);
+        vm.heap().unset(tile, vm.name_id);
+        tick(vm);
+        assert!(vm.heap().exists(id));
+        drop(vm.take_plain_image_events());
+        tick(vm);
+        assert!(!vm.heap().exists(id));
+        assert!(!vm.lists().is_live(view.data));
+        assert!(vm.heap().exists(tile));
+        assert!(vm.world.dir_set.take_attached_images(tile).is_none());
+    });
+}
+
 fn column_lifetime(kind: &str, packed: bool) {
     with_large_tiles(|vm, tiles, proto| {
         let tile = tile_id(WIDTH, HEIGHT, 1);

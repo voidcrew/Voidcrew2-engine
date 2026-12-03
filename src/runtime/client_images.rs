@@ -45,16 +45,17 @@ pub(crate) enum ImageEvent {
 }
 
 impl ImageEvent {
-    /// Field values in a queued look. They are native-owned snapshots, not DM
-    /// slots, so they keep a value alive until the net layer sends the frame.
+    /// The wire flush uses the target handle and captured look together.
+    /// Both remain native roots until the queue is handed to that flush.
     pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
         match self {
-            ImageEvent::Add { fields, .. } | ImageEvent::Update { fields, .. } => {
+            ImageEvent::Add { image, fields, .. } | ImageEvent::Update { image, fields, .. } => {
+                visit(Val::object(*image));
                 for (_, value) in fields.entries() {
                     visit(value);
                 }
             }
-            ImageEvent::Remove { .. } => {}
+            ImageEvent::Remove { image, .. } => visit(Val::object(*image)),
         }
     }
 }
@@ -154,6 +155,7 @@ impl<'a> Vm<'a> {
         let mut deferred = Vec::new();
         for event in events {
             if keep(&event) {
+                event.for_each_value(|v| counted::candidate(&self.world.ref_counts, v));
                 kept.push(event);
             } else {
                 deferred.push(event);
