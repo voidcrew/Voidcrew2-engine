@@ -23,15 +23,18 @@ fn with_tiles(test: impl FnOnce(&mut Vm<'_>, &TileMap, Proto)) {
         let area = vm.heap().alloc(vm.world.default_area, &[]);
         let proto = Proto { class, area };
         let air = vm.alloc_string("atmos_adjacent_turfs".to_owned());
+        let listener = vm.alloc_string("_listen_lookup".into());
         let world = Rc::get_mut(&mut vm.world).unwrap();
-        let tiles = Rc::new(TileMap::new(
+        let mut map = TileMap::new(
             vm.type_field,
             vm.density_id,
             vm.opacity_id,
             vec![],
             world.ref_counts.clone(),
             world.next_object_creation.clone(),
-        ));
+        );
+        map.listener_fields.push(listener);
+        let tiles=Rc::new(map);
         tiles.resize_xy(WIDTH, HEIGHT);
         tiles.grow_z(1, proto);
         world.bindings = tiles.bindings.clone();

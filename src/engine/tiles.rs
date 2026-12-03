@@ -204,6 +204,7 @@ struct Level {
     area_counts: HashMap<u32, u32>,
     first: HashMap<u32, u32>,
     fields: HashMap<u32, Fields>,
+    listeners: std::collections::BTreeSet<(u32,u32)>,
     creation: HashMap<u32, u32>,
     births: Vec<BirthRange>,
     // Only tiles reparented after creation need an insertion-order override.
@@ -263,6 +264,7 @@ impl Level {
             area_counts,
             first: HashMap::new(),
             fields: HashMap::new(),
+            listeners: Default::default(),
             arrivals: HashMap::new(),
             movable_counts: HashMap::new(),
             chunk_movables: HashMap::new(),
@@ -387,6 +389,7 @@ impl ImageRow {
 
 pub(crate) struct TileMap {
     pub(crate) bindings: Rc<Bindings>,
+    pub(crate) listener_fields: Vec<u32>,
     pub(crate) band_watch: Rc<crate::engine::level::bands::Watch>,
     images: PhaseCell<Vec<ImageRow>>,
     has_installed_looks: Counter<bool>,
@@ -421,6 +424,7 @@ impl TileMap {
             has_installed_looks: Counter::new(false),
             borrowed: Default::default(),
             bindings: Rc::default(),
+            listener_fields: Vec::new(),
             width: Counter::new(0),
             height: Counter::new(0),
             levels: PhaseCell::default(),
@@ -545,6 +549,9 @@ impl TileMap {
         let Some(level) = levels.get_mut(zi) else {
             return;
         };
+        if !level.listeners.is_empty() {
+            for &f in &self.listener_fields {level.listeners.remove(&(id,f));}
+        }
         self.counts.borrow_mut().clear_vars_memo(id);
         let old = level.cell(id);
         if old.flags & F_OWN != 0 {
@@ -703,6 +710,9 @@ impl TileMap {
 
     fn note_write(&self, level: &mut Level, id: u32, field: u32, v: Val) {
         self.band_watch.write(id);
+        if self.listener_fields.contains(&field) {
+            if v.tag == 0x28 {level.listeners.insert((id,field));} else {level.listeners.remove(&(id,field));}
+        }
         let flag = self.field_flag(field);
         let mut cell = level.cell(id);
         cell.flags = (cell.flags & !flag) | F_OWN | if v.truthy() { flag } else { 0 };
@@ -718,6 +728,7 @@ impl TileMap {
         let field = m.map_or(field, |m| m.field);
         let old = m.and_then(|m| self.bindings.take(id, m))
             .or_else(|| level.fields.get_mut(&id)?.remove_detached(field))?;
+        if self.listener_fields.contains(&field) {level.listeners.remove(&(id,field));}
         self.replace_reference(id, Some(old), None);
         let mut cell = level.cell(id);
         if level.fields.get(&id).is_some_and(|f| f.len() == 0) {
@@ -956,6 +967,10 @@ impl TileMap {
                 if map.capacity() > n {
                     for id in rect.ids() { map.remove(&id); }
                 } else { map.retain(|&id,_| !rect.contains(id)); }
+            }
+            if !level.listeners.is_empty() {
+                let removed=Self::listeners(level,rect).collect::<Vec<_>>();
+                for key in removed {level.listeners.remove(&key);}
             }
             clear_keys(&mut level.creation,rect,n);
             clear_keys(&mut level.arrivals,rect,n);
@@ -1265,6 +1280,25 @@ impl TileMap {
         }
         let mut ids: Vec<_> = occupied.keys().copied().filter(|&id| rect.contains(id)).collect();
         ids.sort_unstable();
+        ids
+    }
+    fn listeners(level: &Level, rect: Rect) -> impl Iterator<Item=(u32,u32)> + '_ {
+        (rect.y..rect.y+rect.h).flat_map(move |y| {
+            let first = tile_id(rect.x,y,rect.z);
+            let last = first+u32::from(rect.w-1);
+            level.listeners.range((first,0)..=(last,u32::MAX)).copied()
+        })
+    }
+    pub(crate) fn listener_owners(&self, rect: Rect, fields: &[u32]) -> Vec<u32> {
+        if fields.iter().all(|f| self.listener_fields.contains(f)) {
+            let levels = self.levels.borrow();
+            let mut ids = Self::listeners(&levels[usize::from(rect.z-1)],rect).map(|p| p.0).collect::<Vec<_>>();
+            ids.dedup();
+            return ids;
+        }
+        // Small embedders can introduce a dynamic field after creating their map.
+        let mut ids = Vec::new();
+        self.touched_in(rect.z,rect.x,rect.y,rect.w,rect.h,&mut ids);
         ids
     }
     /// Exclude engine columns (including the materialized air adjacency list).

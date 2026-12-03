@@ -558,19 +558,7 @@ impl Operation {
         let mut watched = HashMap::<u32, Vec<u32>>::new();
         let fields = vm.string_ids("_listen_lookup");
         if !fields.is_empty() {
-            let mut owners = vec![];
-            if tiles.bindings.column("_listen_lookup").is_some() {
-                tiles.touched_in(
-                    self.rect.z,
-                    self.rect.x,
-                    self.rect.y,
-                    self.rect.w,
-                    self.rect.h,
-                    &mut owners,
-                );
-            } else {
-                tiles.unbound_fields_in(self.rect, &mut owners);
-            }
+            let owners = tiles.listener_owners(self.rect, &fields);
             for id in owners {
                 let mut pending: Vec<_> = fields
                     .iter()
