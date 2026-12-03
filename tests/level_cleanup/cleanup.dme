@@ -69,12 +69,40 @@
     ..()
     spawn(0)
         try
+            if(world.GetConfig("env", "RUSTYOND_BRIDGE_TEST") == "1")
+                exercise_area_views()
             exercise()
             exercise_native()
             world.log << "LEVEL_CLEANUP PASS"
         catch(var/exception/e)
             world.log << "LEVEL_CLEANUP FAIL [e.file]:[e.line] [e.desc]"
         del(world)
+
+/proc/exercise_area_views()
+    var/turf/first = locate(1,1,1)
+    var/area/original = first.loc
+    var/area/alternate = new /area
+    var/job = RD("rd_test_level")(9,5,/turf,0,/turf/changed,2)
+    while(RD("rd_job_poll")(job) < 2)
+        sleep(world.tick_lag)
+    for(var/edited in 0 to 1)
+        var/h = RD("rd_level_commit_begin")(job,1,1,1,1,list(original,alternate),/turf,original,/turf/changed)
+        var/list/step
+        do
+            step = RD("rd_level_band")(h,1)
+        while(!step["done"])
+        if(edited)
+            first.extra = 22
+        var/list/r = RD("rd_level_finish")(h)
+        if(edited)
+            require(!r["area_lists"], "changed final band requires live membership")
+        else
+            var/list/views = r["area_lists"]
+            require(length(views[original]) == 23 && length(views[alternate]) == 22, "banded area lists")
+            require(r["area_type_counts"][original] == 0 && r["area_type_counts"][alternate] == 22, "banded type counts")
+            require(views[original][1] == first && views[alternate][22] == locate(8,5,1), "row-major members")
+        RD("rd_level_release")(1,1,1,9,5,/turf,original)
+    RD("rd_job_free")(job)
 
 /proc/exercise()
     var/list/caps = RD("rd_caps")()

@@ -15,7 +15,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
     const CALLS: &[BridgeEntry] = &[
         entry("rd_level_commit", 6, commit),
         entry("rd_level_release", 7, release_rect),
-        BridgeEntry { max_args: 8, ..entry("rd_level_commit_begin", 6, commit_begin) },
+        BridgeEntry { max_args: 9, ..entry("rd_level_commit_begin", 6, commit_begin) },
         entry("rd_level_release_begin", 7, release_begin),
         entry("rd_level_release_checked_begin", 7, session::checked_begin),
         entry("rd_cleanup_sync", 0, cleanup::sync),
