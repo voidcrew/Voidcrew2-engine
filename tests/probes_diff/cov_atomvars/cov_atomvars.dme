@@ -1,0 +1,4 @@
+#define PROBE "cov_atomvars"
+#include "cov_atomvars.dm"
+#include "cov_atomvars.dmm"
+#include "../_shared/oracle.dm"

@@ -1,0 +1,3 @@
+#define PROBE "gap_regexvars"
+#include "gap_regexvars.dm"
+#include "../../_shared/oracle.dm"

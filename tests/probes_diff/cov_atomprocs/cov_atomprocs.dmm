@@ -1,0 +1,10 @@
+"a" = (/turf/cov_ap_floor,/area/cov_ap_a)
+"b" = (/turf/cov_ap_floor,/area/cov_ap_b)
+"w" = (/turf/cov_ap_wall,/area/cov_ap_a)
+(1,1,1) = {"
+aaabb
+aaabb
+aawbb
+aaaaa
+aaaaa
+"}

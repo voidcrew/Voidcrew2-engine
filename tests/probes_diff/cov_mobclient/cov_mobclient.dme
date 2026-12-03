@@ -1,0 +1,3 @@
+#define PROBE "cov_mobclient"
+#include "cov_mobclient.dm"
+#include "../_shared/oracle.dm"

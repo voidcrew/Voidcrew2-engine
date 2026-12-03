@@ -1,0 +1,3 @@
+#define PROBE "cov_operators"
+#include "cov_operators.dm"
+#include "../_shared/oracle.dm"

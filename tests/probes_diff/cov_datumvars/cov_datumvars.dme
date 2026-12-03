@@ -1,0 +1,3 @@
+#define PROBE "cov_datumvars"
+#include "cov_datumvars.dm"
+#include "../_shared/oracle.dm"

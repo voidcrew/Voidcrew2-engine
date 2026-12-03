@@ -1,0 +1,3 @@
+#define PROBE "gap_mobclient"
+#include "gap_mobclient.dm"
+#include "../../_shared/oracle.dm"

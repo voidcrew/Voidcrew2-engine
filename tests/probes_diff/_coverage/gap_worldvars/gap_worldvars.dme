@@ -1,0 +1,3 @@
+#define PROBE "gap_worldvars"
+#include "gap_worldvars.dm"
+#include "gap_worldvars.dmm"

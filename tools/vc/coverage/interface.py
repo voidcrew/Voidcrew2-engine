@@ -103,7 +103,8 @@ def scan(catalog, clean, code, path, js=False, test="", diagnostics=None, contro
     def at(pos):
         return bisect_right(newlines,pos)+1
     def note(row,num):
-        hits[num].add(row.id)
+        if row is not None:
+            hits[num].add(row.id)
     for m in events.finditer(code):
         api = m[1].lower()
         before = code[code.rfind("\n",0,m.start())+1:m.start()].rstrip()
@@ -122,7 +123,7 @@ def scan(catalog, clean, code, path, js=False, test="", diagnostics=None, contro
         if api == "command":
             cmd = re.match(r"""\s*["'`]([.\w][\w.-]*)""",args[0]) if args else None
             if cmd:
-                note(command_row(catalog,cmd[1],origin),num)
+                note(command_row(catalog,cmd[1],origin,create=not test),num)
             elif diagnostics is not None:
                 diagnostics.append(origin+" (computed Byond.command target)")
         # Retain the complete expression identity even when an argument is assembled elsewhere.
@@ -179,7 +180,7 @@ def scan(catalog, clean, code, path, js=False, test="", diagnostics=None, contro
                         if prop_name.startswith("on-") or prop_name=="command":
                             callback = re.match(r"""["']([.\w][\w.-]*)""",binding[2])
                             if callback:
-                                note(command_row(catalog,callback[1],origin),num)
+                                note(command_row(catalog,callback[1],origin,create=not test),num)
             if js:
                 props.update(re.findall(r"""(?:[{,]\s*)(?:['"](?:[\w-]+\.)*([\w-]+)['"]|([\w-]+))\s*:""",prop))
                 if len(args)==3 and re.fullmatch(r"""['"][\w-]+['"]""",prop):
@@ -196,13 +197,13 @@ def scan(catalog, clean, code, path, js=False, test="", diagnostics=None, contro
         # Only command assignments in a DM/browser literal, including byond://winset links.
         if code[m.start():m.start()+7].strip():
             continue
-        note(command_row(catalog,m[1],("game/" if not test else "")+f"{path}:{at(m.start())}"),at(m.start()))
+        note(command_row(catalog,m[1],("game/" if not test else "")+f"{path}:{at(m.start())}",create=not test),at(m.start()))
     if js:
         for m in re.finditer(r"""\bkey(?:Up|Down)Verb:\s*['"]([\w.-]+)""",clean):
-            note(command_row(catalog,m[1],f"game/{path}:{at(m.start())}"),at(m.start()))
+            note(command_row(catalog,m[1],f"game/{path}:{at(m.start())}",create=not test),at(m.start()))
     for m in re.finditer(r"""\bon-(?:close|show|hide|focus|blur|size|change|status|tab)\s*=\s*(?:\\?["'])?([.\w][\w.-]*)""", clean,re.I):
         if not code[m.start():m.start()+3].strip():
-            note(command_row(catalog,m[1],("game/" if not test else "")+f"{path}:{at(m.start())}"),at(m.start()))
+            note(command_row(catalog,m[1],("game/" if not test else "")+f"{path}:{at(m.start())}",create=not test),at(m.start()))
     for num,keys in sorted(hits.items()):
         for key in keys:
             if test:

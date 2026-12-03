@@ -1,0 +1,4 @@
+#define PROBE "cov_movablevars"
+#include "cov_movablevars.dm"
+#include "cov_movablevars.dmm"
+#include "../_shared/oracle.dm"
