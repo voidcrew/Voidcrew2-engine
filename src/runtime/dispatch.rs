@@ -396,8 +396,10 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn find_new_proc(&self, class_id: u32) -> Option<usize> {
-        self.class_paths.get(class_id as usize)?;
-        *self.constructors.borrow_mut().entry(class_id).or_insert_with(|| self.resolve_new_proc(class_id))
+        let constructors = self.constructors.get_or_init(|| {
+            (0..self.class_paths.len()).map(|_| std::cell::OnceCell::new()).collect()
+        });
+        *constructors.get(class_id as usize)?.get_or_init(|| self.resolve_new_proc(class_id))
     }
 
     fn resolve_new_proc(&self, class_id: u32) -> Option<usize> {

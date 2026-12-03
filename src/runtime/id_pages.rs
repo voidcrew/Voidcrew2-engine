@@ -143,7 +143,7 @@ impl IdBits {
 
     #[inline]
     pub(crate) fn contains(&self, id: u32) -> bool {
-        self.word(id) & (1 << (id % 64)) != 0
+        self.count != 0 && self.word(id) & (1 << (id % 64)) != 0
     }
 
     /// Live IDs in a tombstone bitmap. Skip fully retired words without

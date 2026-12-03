@@ -4,6 +4,9 @@ use std::collections::HashMap;
 use super::super::id_pages::Pages;
 
 const PAGE: usize = 256;
+// Most boot objects and many small-world references use low IDs. Cap the
+// dense prefix so a long-running world's historical tail stays sparse.
+const DIRECT: usize = 128 * 1024;
 
 struct Page {
     counts: [u8; PAGE],
@@ -12,6 +15,7 @@ struct Page {
 
 #[derive(Default)]
 pub(super) struct Counters {
+    direct: Vec<u8>,
     pages: Pages<Page>,
     // The highest touched reference participates in the collector mode switch.
     len: usize,
@@ -29,7 +33,9 @@ impl Counters {
 
     #[inline]
     fn byte(&self, id: u32) -> u8 {
-        self.pages.get(id as usize / PAGE).map_or(0, |p| p.counts[id as usize % PAGE])
+        let id = id as usize;
+        if id < DIRECT { return self.direct.get(id).copied().unwrap_or(0); }
+        self.pages.get(id / PAGE).map_or(0, |p| p.counts[id % PAGE])
     }
 
     pub(super) fn get(&self, id: u32) -> u32 {
@@ -42,9 +48,15 @@ impl Counters {
     pub(super) fn increment(&mut self, id: u32) -> u32 {
         let slot = id as usize;
         self.len = self.len.max(slot + 1);
-        let page = self.pages.entry(slot / PAGE, || Page { counts: [0; PAGE], occupied: 0 });
-        let n = &mut page.counts[slot % PAGE];
-        if *n == 0 { page.occupied += 1; }
+        let n = if slot < DIRECT {
+            if slot >= self.direct.len() { self.direct.resize(slot + 1, 0); }
+            &mut self.direct[slot]
+        } else {
+            let page = self.pages.entry(slot / PAGE, || Page { counts: [0; PAGE], occupied: 0 });
+            let n = &mut page.counts[slot % PAGE];
+            if *n == 0 { page.occupied += 1; }
+            n
+        };
         if *n < u8::MAX {
             *n += 1;
             return (*n).into();
@@ -55,9 +67,14 @@ impl Counters {
     }
 
     pub(super) fn decrement(&mut self, id: u32) -> Option<u32> {
-        let index = id as usize / PAGE;
-        let page = self.pages.get_mut(index)?;
-        let n = &mut page.counts[id as usize % PAGE];
+        let slot = id as usize;
+        let index = slot / PAGE;
+        let (n, occupancy) = if slot < DIRECT {
+            (self.direct.get_mut(slot)?, None)
+        } else {
+            let page = self.pages.get_mut(index)?;
+            (&mut page.counts[slot % PAGE], Some(&mut page.occupied))
+        };
         if *n == u8::MAX && let Some(wide) = self.overflow.get_mut(&id) {
             *wide -= 1;
             let value = *wide;
@@ -68,15 +85,15 @@ impl Counters {
         }
         *n = n.checked_sub(1)?;
         let value = u32::from(*n);
-        if value == 0 {
-            page.occupied -= 1;
-            if page.occupied == 0 { self.pages.remove(index); }
+        if value == 0 && let Some(occupied) = occupancy {
+            *occupied -= 1;
+            if *occupied == 0 { self.pages.remove(index); }
         }
         Some(value)
     }
 
     pub(super) fn storage_bytes(&self) -> usize {
-        self.pages.bytes() + self.overflow.capacity() * size_of::<(u32, u32)>()
+        self.direct.capacity() + self.pages.bytes() + self.overflow.capacity() * size_of::<(u32, u32)>()
     }
 }
 

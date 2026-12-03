@@ -98,6 +98,12 @@ fn exit_settle_threshold() -> usize {
     })
 }
 
+fn settle_guard_enabled() -> bool {
+    static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GUARD.get_or_init(|| ["RUSTYOND_REFCOUNT_GUARD", "RUSTYOND_REFCOUNT_GUARD_LOG", "RUSTYOND_REFCOUNT_GUARD_STATS"]
+        .iter().any(|name| std::env::var_os(name).is_some()))
+}
+
 fn settle_stats() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("RUSTYOND_REFCOUNT_SETTLE_STATS").is_some())
@@ -544,11 +550,15 @@ impl RefCounts {
         })
     }
 
-    fn defer(&mut self, entries: Vec<(u8, u32, usize)>) {
-        for entry in entries {
+    fn defer(&mut self, entries: impl IntoIterator<Item = (u8, u32, usize)>) {
+        for entry in entries { self.defer_one(entry); }
+    }
+
+    fn defer_one(&mut self, entry: (u8, u32, usize)) {
+        if self.deferred.last().is_none_or(|last| last.2 != entry.2) {
             self.deferred_frames.insert(entry.2);
-            self.deferred.push(entry);
         }
+        self.deferred.push(entry);
     }
 
     /// Move values parked for `frame` back into the active queue as that frame
@@ -739,7 +749,8 @@ fn with_frames<T>(exec: &ExecCtx, visit: impl FnOnce(&[&Frame]) -> T) -> T {
     }
     // SAFETY: each pointer is registered by an ActiveFrame guard whose
     // shared frame borrow outlives this call. No reference is retained here.
-    let mut frames: Vec<&Frame> = active.iter().map(|&frame| unsafe { &*frame }).collect();
+    let mut frames: smallvec::SmallVec<[&Frame; 8]> =
+        active.iter().map(|&frame| unsafe { &*frame }).collect();
     // A resumed chain registers its current frame and the frames it is
     // returning into; a caller may also register itself around a nested
     // call. Visit each live frame once so `refcount()` does not double-count.
@@ -2254,6 +2265,16 @@ impl<'a> Vm<'a> {
         if let Some(value) = self.exec.move_obstacle.get() {
             visit(value);
         }
+        self.for_each_borrowed_native_root(visit)
+    }
+
+    // Frame and continuation roots are always enumerable. When every candidate
+    // is already protected we need only the stores that can request a retry.
+    fn native_roots_available(&self) -> bool {
+        self.exec.host_roots.try_borrow().is_ok() && self.for_each_borrowed_native_root(|_| {}).is_some()
+    }
+
+    fn for_each_borrowed_native_root(&self, mut visit: impl FnMut(Val)) -> Option<()> {
         self.engine.bands.roots(&mut visit)?;
         self.regex_store.try_for_each_value(&mut visit)?;
         // Interned appearance values and animation snapshots are already in the
@@ -2453,8 +2474,8 @@ impl<'a> Vm<'a> {
         // Collect zero-count, reclaimable entries first. Root membership is
         // checked later against one set, so a large candidate batch does not
         // rescan every frame and native owner for each entry.
-        let mut candidates = Vec::new();
-        let mut deferred = Vec::new();
+        let mut candidates = smallvec::SmallVec::<[(u8, u32, usize); 8]>::new();
+        let mut deferred = smallvec::SmallVec::<[(u8, u32, usize); 8]>::new();
         let mut budget = 0usize;
         let drain_start = stats.then(std::time::Instant::now);
         loop {
@@ -2543,14 +2564,10 @@ impl<'a> Vm<'a> {
         // Most parent returns only release src, which this exit explicitly protects.
         // Keep the retry path when a native owner cannot be borrowed, and keep the
         // complete inventory for diagnostics and any batch that might run Del.
-        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let guard_enabled = *GUARD.get_or_init(|| {
-            ["RUSTYOND_REFCOUNT_GUARD", "RUSTYOND_REFCOUNT_GUARD_LOG", "RUSTYOND_REFCOUNT_GUARD_STATS"]
-                .iter().any(|name| std::env::var_os(name).is_some())
-        });
+        let guard_enabled = settle_guard_enabled();
         if !frame_roots && !count_target && !guard_enabled && collector_mode() != CollectorMode::Guard
             && candidates.iter().all(|&(tag, data, _)| extra_roots.contains(&Val { tag, data }))
-            && self.for_each_native_root_value(f, false, |_| {}).is_some()
+            && self.native_roots_available()
         {
             *direct = 0;
             *outer = 0;
@@ -2919,6 +2936,31 @@ impl<'a> Vm<'a> {
         self.settle_refcounts(f, stack, Val::null(), &mut direct, &mut outer, true, &[], false, Some(batch));
     }
 
+    /// A parent still owns operands from its suspended frame. A returning proc
+    /// also protects src and the value it passes back. If these account for
+    /// every queued candidate, parking the parents needs no candidate sets.
+    fn settle_protected_exit(&self, f: &Frame, returned: Val) -> bool {
+        if collector_mode() != CollectorMode::On || settle_guard_enabled() || settle_stats() { return false; }
+        let active = self.exec.active.borrow();
+        let frame = f as *const Frame as usize;
+        let caller = |origin: usize| origin != frame && active.iter().any(|&p| p as usize == origin);
+        {
+            let counts = self.world.ref_counts.borrow();
+            if counts.zero.len() > 16 || !counts.zero.iter().all(|&(tag, data, origin)| {
+                let value = Val { tag, data };
+                value == returned || value == f.src || caller(origin)
+            }) { return false; }
+        }
+        // When a native owner is inaccessible the regular collector schedules
+        // retries, even for explicit roots. Preserve that edge case.
+        if !self.native_roots_available() { return false; }
+        let mut counts = self.world.ref_counts.borrow_mut();
+        while let Some(entry @ (tag, data, origin)) = counts.zero.pop() {
+            if caller(origin) && counts.stored_zero(Val { tag, data }) { counts.defer_one(entry); }
+        }
+        true
+    }
+
     /// Drain zero-count candidates as a proc returns. The ending frame's slots
     /// are no longer roots; only the value handed back to the caller is.
     pub(crate) fn settle_zero_queue_on_exit(&self, f: &Frame, returned: Val) {
@@ -2934,7 +2976,7 @@ impl<'a> Vm<'a> {
             && self.world.ref_counts.borrow().zero.len() < threshold) {
             return;
         }
-        if !self.world.ref_counts.borrow().has_zero() {
+        if !self.world.ref_counts.borrow().has_zero() || self.settle_protected_exit(f, returned) {
             return;
         }
         let mut direct = 0;
