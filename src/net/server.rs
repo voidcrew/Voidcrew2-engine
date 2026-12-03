@@ -3574,28 +3574,15 @@ impl Server {
         self.pending_image_frames.extend(pending_frames);
     }
 
-    /// Send buffered image frames up through `order`. A frame with the same
-    /// order as an animate() call goes first: DM changed the look before it
-    /// recorded that call's step.
-    fn flush_image_frames_through(&mut self, order: u64) {
-        let mut pending = std::mem::take(&mut self.pending_image_frames);
-        let mut due = Vec::new();
-        let mut later = Vec::new();
-        for frame in pending.drain(..) {
-            if frame.order <= order { due.push(frame) } else { later.push(frame) }
-        }
-        self.pending_image_frames = later;
-        due.sort_by_key(|frame| frame.order);
-        for frame in due {
-            self.send_image_frame(frame);
-        }
-    }
-
-    /// Send every image frame still buffered, after the ordered animation frames.
-    fn flush_image_frames(&mut self) {
+    /// The stable VM order preserves link order among frames from a single write.
+    fn ordered_image_frames(&mut self) -> std::vec::IntoIter<PendingImageFrame> {
         let mut pending = std::mem::take(&mut self.pending_image_frames);
         pending.sort_by_key(|frame| frame.order);
-        for frame in pending {
+        pending.into_iter()
+    }
+
+    fn flush_image_frames(&mut self) {
+        for frame in self.ordered_image_frames() {
             self.send_image_frame(frame);
         }
     }
@@ -3708,10 +3695,14 @@ impl Server {
         animate: &[crate::runtime::ImageEvent],
     ) -> HashSet<u64> {
         use crate::runtime::ImageEvent;
+        let mut dirty = HashSet::new();
+        if plain.is_empty() && animate.is_empty() {
+            return dirty;
+        }
         let conn_of: HashMap<u32, u64> = self.clients.iter()
             .filter_map(|c| c.vm_client.map(|client| (client, c.conn_id)))
             .collect();
-        let mut dirty = HashSet::new();
+        let mut updated = HashSet::new();
         for event in plain.iter().chain(animate.iter()) {
             match event {
                 ImageEvent::Add { client, .. } | ImageEvent::Remove { client, .. } => {
@@ -3720,11 +3711,14 @@ impl Server {
                     }
                 }
                 ImageEvent::Update { image, .. } => {
-                    for (conn, held) in &self.images.held {
-                        if held.images.iter().any(|wire| wire.object == *image) {
-                            dirty.insert(*conn);
-                        }
-                    }
+                    updated.insert(*image);
+                }
+            }
+        }
+        if !updated.is_empty() {
+            for (&conn, held) in &self.images.held {
+                if held.images.iter().any(|wire| updated.contains(&wire.object)) {
+                    dirty.insert(conn);
                 }
             }
         }
@@ -5062,19 +5056,24 @@ impl Server {
             self.animations.put(object, steps);
         }
         outgoing.sort_by_key(|&(order, _, _)| order);
+        let mut images = self.ordered_image_frames().peekable();
         for (order, object, frame) in outgoing {
             // DD interleaves each call's look change with that call's frame:
             // the alpha 0 reset for a fade-out follows the stay step, not
             // every modify ahead of every frame. Sending whole batches by type
             // makes the client apply alpha 0 before the fade-in step it was
             // meant to start from.
-            self.flush_image_frames_through(order);
+            while let Some(image) = images.next_if(|image| image.order <= order) {
+                self.send_image_frame(image);
+            }
             self.send_image_modifies_for_calls(
                 std::slice::from_ref(&frame), image_updates, &mut updated_calls,
             );
             self.send_animation_to_clients(object, frame, send_time);
         }
-        self.flush_image_frames();
+        for image in images {
+            self.send_image_frame(image);
+        }
         let Some(world) = self.world.as_ref() else {
             for c in &mut self.clients { c.publish(|link| link.anim_pending.clear()); }
             return;
