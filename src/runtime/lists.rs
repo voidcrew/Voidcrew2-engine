@@ -293,7 +293,7 @@ pub(crate) struct Lists<'a> {
     /// Lists whose vector is exactly their assoc keys (see `WorldState::assoc_only`).
     pub(crate) assoc_only: &'a PhaseCell<Vec<u64>>,
     pub(crate) filters: &'a super::filters::FilterState,
-    pub(crate) objects: &'a PhaseCell<Vec<ObjSlot>>,
+    pub(crate) objects: &'a PhaseCell<ObjectArena>,
     pub(crate) class_tags: &'a [u8],
 }
 

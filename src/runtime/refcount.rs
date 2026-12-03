@@ -137,10 +137,9 @@ fn watch_log(id: u32, action: &str, count: u32) {
 pub(crate) struct RefCounts {
     /// Execution context that owns the origins of this world's zero transitions.
     exec: std::rc::Weak<ExecCtx>,
-    // Keep the original type available when a decrement happens inside a mutable
-    // arena borrow or after its object has already been tombstoned.
+    // Underflow reporting may run inside a mutable arena borrow.
     class_paths: std::rc::Rc<Vec<String>>,
-    object_classes: Vec<u32>,
+    object_classes: super::heap::SparseIds,
     alists: std::rc::Weak<crate::engine::phase::PhaseCell<HashSet<u32>>>,
     objects: Counters,
     lists: Counters,
@@ -276,10 +275,12 @@ impl RefCounts {
     }
 
     pub(crate) fn remember_class(&mut self, id: u32, class: u32) {
-        if self.object_classes.len() <= id as usize {
-            self.object_classes.resize(id as usize + 1, DELETED_CLASS);
-        }
-        self.object_classes[id as usize] = class;
+        if class == DELETED_CLASS { self.forget_class(id); }
+        else { self.object_classes.set(id as usize, class); }
+    }
+
+    pub(crate) fn forget_class(&mut self, id: u32) {
+        self.object_classes.take(id as usize);
     }
 
     fn underflow_class(&self, value: Val) -> &str {
@@ -288,7 +289,7 @@ impl RefCounts {
                 "/alist"
             } else { "/list" };
         }
-        match self.object_classes.get(value.data as usize).copied() {
+        match self.object_classes.get(value.data as usize) {
             Some(BUILTIN_CLIENT_CLASS) => "/client",
             Some(id) if id != DELETED_CLASS => self.class_paths.get(id as usize).map_or("<unknown class>", String::as_str),
             _ => "<unallocated object>",
@@ -446,7 +447,7 @@ impl RefCounts {
             "object_slots": self.objects.len(), "list_slots": self.lists.len(),
             "counter_bytes": self.objects.storage_bytes() + self.lists.storage_bytes(),
             "guard_edge_bytes": self.edges.storage_bytes(),
-            "diagnostic_class_bytes": self.object_classes.capacity() * size_of::<u32>(),
+            "diagnostic_class_bytes": self.object_classes.bytes(),
             "queued": self.zero.len() + self.large.as_ref().map_or(0, |p| p.len), "deferred": self.deferred.len(),
             "queue_bytes": (self.zero.capacity() + self.deferred.capacity()) * size_of::<(u8, u32, usize)>()
                 + self.large.as_ref().map_or(0, |p| p.words.capacity() * 8

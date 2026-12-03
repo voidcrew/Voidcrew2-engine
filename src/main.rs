@@ -281,7 +281,7 @@ impl BootStorage {
             for (&loc, members) in index.members_iter() {
                 if tiles::is_tile(loc) {
                     let count = members.iter().filter(|&&id| {
-                        matches!(world.class_tags.get(slots[id as usize].class_id as usize), Some(0x08 | 0x09))
+                        matches!(world.class_tags.get(slots.get(id as usize).expect("indexed boot atom").class_id as usize), Some(0x08 | 0x09))
                     }).count();
                     tiles.set_movables(loc, count as u32);
                 }

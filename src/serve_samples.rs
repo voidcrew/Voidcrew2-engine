@@ -185,7 +185,8 @@ impl Window {
         let (icons, pixels, resources) = vm.icon_store.retained_bytes();
         let fields = heap.memory_sample(vm.class_paths.len());
         let storage = json!({
-            "arena_bytes": heap.arena_capacity() * size_of::<crate::runtime::ObjSlot>(),
+            "arena_bytes": heap.arena_bytes(), "arena_index_bytes": heap.arena_index_bytes(),
+            "arena_history_bytes": heap.arena_history_bytes(),
             "live_field_bytes": fields.live_field_bytes, "dead_field_bytes": fields.dead_field_bytes,
             "list_header_bytes": lists.items.borrow().header_bytes(),
             "assoc_header_bytes": lists.assoc.borrow().header_bytes(),

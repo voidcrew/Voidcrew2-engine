@@ -5,7 +5,7 @@ use super::phase::{FrozenCell, FrozenToken, World};
 use super::vars::{ColumnId, FrozenBindings};
 use crate::engine::tiles::{FrozenTiles, TileInfo, is_tile, tile_id, tile_xyz};
 use crate::runtime::{
-    BUILTIN_CLIENT_CLASS, CLIENT_BUILTIN_VARS_TAG, Coords, DELETED_CLASS, FrozenLists, ObjSlot,
+    BUILTIN_CLIENT_CLASS, CLIENT_BUILTIN_VARS_TAG, Coords, DELETED_CLASS, FrozenLists, ObjectArena,
     Val, VarProxy, Vector, VisIndex, VisSide, WorldState, class_default_value,
 };
 use std::collections::HashMap;
@@ -49,7 +49,7 @@ impl ClassTables<'_> {
 
 pub(crate) struct WorldRead<'a> {
     token: &'a FrozenToken,
-    objects: FrozenCell<'a, Vec<ObjSlot>>,
+    objects: FrozenCell<'a, ObjectArena>,
     lists: FrozenLists<'a>,
     globals: FrozenCell<'a, Vec<Val>>,
     vectors: &'a [Vector],
@@ -240,8 +240,7 @@ impl WorldRead<'_> {
         self.token.check();
         self.objects
             .read(self.token)
-            .iter()
-            .enumerate()
+            .entries()
             .filter(|(_, s)| s.class_id != DELETED_CLASS)
             .map(|(id, s)| (id as u32, s.class_id))
     }
@@ -314,7 +313,7 @@ impl WorldRead<'_> {
                 tiles.fields(id, self.loc, visit);
             }
         } else {
-            for (f, v) in self.objects.read(self.token)[id as usize]
+            for (f, v) in self.objects.read(self.token).get(id as usize).expect("live arena slot")
                 .stored_fields()
                 .entries()
             {

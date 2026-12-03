@@ -689,7 +689,7 @@ impl<'a> Vm<'a> {
             "label": label, "tick": self.now.get(), "rss_bytes": rss, "private_bytes": private,
             "object_slots": objects, "live_objects": live_objects, "dead_objects": objects - live_objects,
             "virtual_turfs": virtual_turfs,
-            "object_table_bytes": heap.arena_capacity() * size_of::<ObjSlot>(),
+            "object_table_bytes": heap.arena_bytes(),
             "list_slots": lists, "dead_lists": list_memory.dead, "list_storage_bytes": list_memory.bytes,
             "assoc_entries": list_memory.assoc_entries,
             "assoc_header_bytes": list_memory.assoc_header_bytes,

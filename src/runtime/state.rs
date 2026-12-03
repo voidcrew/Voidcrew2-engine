@@ -16,7 +16,7 @@ use crate::engine::tiles::{TileMap, is_tile, tile_xyz};
 
 #[path = "heap.rs"]
 pub(crate) mod heap;
-pub(crate) use heap::{ObjectFields as Fields, ObjSlot};
+pub(crate) use heap::{ObjectArena, ObjectFields as Fields, ObjSlot};
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct Val {
@@ -150,7 +150,7 @@ pub(crate) struct WorldState {
     pub(crate) contents: PhaseCell<ContentsIndex>,
     pub(crate) globals: PhaseCell<Vec<Val>>,
     pub(crate) global_vars: GlobalVars,
-    pub(crate) objects: PhaseCell<Vec<ObjSlot>>,
+    pub(crate) objects: PhaseCell<ObjectArena>,
     pub(crate) dmlists: PhaseCell<ListRows<super::lists::Positions>>,
     pub(crate) assoc: PhaseCell<ListRows<Assoc>>,
     pub(crate) class_defaults: Vec<Vec<(u32, Val)>>,

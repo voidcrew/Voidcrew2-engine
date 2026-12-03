@@ -140,6 +140,8 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
         "zero_stored_counts": {"live_objects": zero_objects, "live_unpinned_lists": zero_lists,
             "list_item_bytes": zero_items, "assoc_heap_bytes": zero_assoc, "gc_shape_lists": zero_gc_entries},
         "objects": {"slot_bytes": size_of::<crate::runtime::ObjSlot>(), "capacity": heap.arena_capacity(),
+                    "index_bytes": heap.arena_index_bytes(), "history_bytes": heap.arena_history_bytes(),
+                    "arena_bytes": heap.arena_bytes(),
                     "live_field_bytes": objects.live_field_bytes, "dead_field_bytes": objects.dead_field_bytes,
                     "fields": objects.fields},
         "lists": {"empty": lists.iter().filter(|v| v.is_empty()).count(),
