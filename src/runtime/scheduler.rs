@@ -704,7 +704,7 @@ impl<'a> Vm<'a> {
         let cache = self.icon_store.decoded.borrow();
         let (cache_entries, cache_bytes, cache_limit, weak_entries) = cache.memory_stats();
         let (rss, private, _) = super::progress::process_memory();
-        let stores = crate::engine::memory::stores(self, server);
+        let stores = crate::engine::memory::stores(self, server, request.is_some());
         #[cfg(all(windows, feature = "heap-sites"))]
         let stores = {
             let mut stores = stores;

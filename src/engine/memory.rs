@@ -98,7 +98,7 @@ fn continuation_bytes(frame: &Cont) -> usize {
         + f.iters.iter().chain(&f.saved_iters).map(|it| vec_bytes(&it.items)).sum::<usize>()
 }
 
-pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
+pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> Value {
     let heap = vm.heap();
     let objects = heap.memory_sample(vm.class_paths.len());
     let lists = vm.world.dmlists.borrow();
@@ -123,14 +123,17 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
         }
     }
     let mut zero_objects = 0usize;
-    let mut class_counts = vec![[0u32; 4]; vm.class_paths.len() + 1];
-    let id_of = |name: &str| vm.class_paths.iter().position(|p| p == name).map(|n| n as u32);
+    let mut class_counts = if requested { vec![[0u32; 4]; vm.class_paths.len() + 1] } else { Vec::new() };
+    let id_of = |name: &str| if requested {
+        vm.class_paths.iter().position(|p| p == name).map(|n| n as u32)
+    } else { None };
     let holder_class = id_of("/datum/lighting_object");
     let lighting_subsystem = id_of("/datum/controller/subsystem/lighting");
-    let affected_turf = vm.string_ids("affected_turf");
-    let lighting_object = vm.string_ids("lighting_object");
-    let underlay = vm.string_ids("current_underlay");
-    let queue = vm.string_ids("objects_queue");
+    let names = |name| if requested { vm.string_ids(name) } else { Vec::new() };
+    let affected_turf = names("affected_turf");
+    let lighting_object = names("lighting_object");
+    let underlay = names("current_underlay");
+    let queue = names("objects_queue");
     // Use raw fields here. Ordinary DM reads of turf.lighting_object can
     // materialize a renderer-owned holder and change the census itself.
     let field = |id, names: &[u32]| names.iter().find_map(|&name| heap.own(id, name).filter(|v| v.tag != 0));
@@ -140,6 +143,9 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
     // Coordinate turfs are rooted by the grid and have no arena reference counter.
     for id in 0..heap.arena_len() {
         let Some(class) = heap.class_of(id) else { continue };
+        let zero = counts.object(id) == 0;
+        zero_objects += usize::from(zero);
+        if !requested { continue; }
         let row = &mut class_counts[(class as usize).min(vm.class_paths.len())];
         row[0] += 1;
         if Some(class) == holder_class {
@@ -150,16 +156,15 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
             h[1] += u32::from(turf.is_some_and(|v| field(v.data, &lighting_object) == Some(Val::object(id))));
             h[2] += u32::from(field(id, &underlay).filter(|v| v.tag == 0x29)
                 .and_then(|v| heap.class_of(v.data)).is_some_and(|c| vm.world.dir_set.is_mutable_class(c)));
-            h[3] += u32::from(counts.object(id) == 0);
-            h[4] += u32::from(counts.object(id) == 0 && counts.tick_pending_object(id));
+            h[3] += u32::from(zero);
+            h[4] += u32::from(zero && counts.tick_pending_object(id));
         } else if Some(class) == lighting_subsystem
             && let Some(q) = field(id, &queue).filter(|v| v.tag == 0x28)
             && let Some(items) = lists.get(q.data as usize) {
             queued_holders.extend(items.iter().filter(|v| v.tag == 0x29 && heap.class_of(v.data) == holder_class)
                 .map(|v| v.data));
         }
-        if counts.object(id) == 0 {
-            zero_objects += 1;
+        if zero {
             row[1] += 1;
             row[2] += u32::from(counts.tick_pending_object(id));
             row[3] += u32::from(heap.loc_of(id).is_some());
@@ -201,10 +206,10 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
         "strings": string_stats,
         "text_refs": vm.world.lent_ids.memory_stats(),
         "appearances": vm.appearances.borrow().memory_stats(),
-        "object_lifetimes": {"columns": ["live", "zero_stored", "queued_zero", "zero_with_loc"], "by_class": by_class},
-        "overlay_lifetimes": vm.appearances.borrow().overlay_census(vm),
-        "lighting_holder_lifetimes": {"columns": ["live", "reciprocal_turf", "live_mutable_underlay", "zero_stored", "queued_zero"],
-            "by_affected_z": holder_z, "unlocated_z": 0, "distinct_in_objects_queue": queued_holders.len()},
+        "object_lifetimes": requested.then(|| json!({"columns": ["live", "zero_stored", "queued_zero", "zero_with_loc"], "by_class": by_class})),
+        "overlay_lifetimes": requested.then(|| vm.appearances.borrow().overlay_census(vm)),
+        "lighting_holder_lifetimes": requested.then(|| json!({"columns": ["live", "reciprocal_turf", "live_mutable_underlay", "zero_stored", "queued_zero"],
+            "by_affected_z": holder_z, "unlocated_z": 0, "distinct_in_objects_queue": queued_holders.len()})),
         "resources": {"dynamic_count": vm.icon_store.dynamic.borrow().len(),
                       "archive": vm.icon_store.resources.get().and_then(|r| r.as_ref().ok()).map(|r| r.memory_stats())},
         "grid": {"cells": grid.turfs.len(), "bytes": vec_bytes(&grid.turfs),
