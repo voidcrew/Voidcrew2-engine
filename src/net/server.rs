@@ -663,6 +663,11 @@ struct Client {
     intake: intake::Intake,
     transfers: HashMap<u32, Transfer>,
     waiting_offers: VecDeque<(u32, Transfer, Vec<u8>)>,
+    // External HUD bodies are held outside WireWorld::appearances. A HUD
+    // update carries only changed bodies, so retain the edges for its other
+    // surviving placements. The game thread owns these across map windows.
+    hud_members: HashMap<u32, Vec<u32>>,
+    identity_members: Vec<u32>,
     map: MapLink,
 }
 
@@ -881,7 +886,36 @@ fn wire_eye_ref(world: &WireWorld, eye: u32, mob: u32) -> Option<EyeRef> {
 
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), identity_members: Vec::new(), map: MapLink::new(addr, conn_id) }
+    }
+
+    fn retain_hud_members(&mut self, world: &mut WireWorld, hud: &WireHud, replace: bool) {
+        let mut old = std::mem::take(&mut self.hud_members);
+        if !replace {
+            for p in &hud.placements {
+                if let Some(children) = old.remove(&p.appid) {
+                    self.hud_members.insert(p.appid, children);
+                }
+            }
+        }
+        for (id, body) in &hud.appearances {
+            let children = world.acquire_members(*id, body);
+            if let Some(previous) = self.hud_members.remove(id) {
+                for child in previous { world.release_after_publication(child); }
+            }
+            if !children.is_empty() { self.hud_members.insert(*id, children); }
+        }
+        for child in old.into_values().flatten() { world.release_after_publication(child); }
+    }
+
+    fn retain_identity_members(&mut self, world: &mut WireWorld, id: u32, body: &[u8]) {
+        // An interned own-mob body already owns its children. A caller may
+        // also supply a private identity body at an existing permanent ID.
+        let children = if world.appearance_body(id) == Some(body) { Vec::new() }
+            else { world.acquire_members(id, body) };
+        for old in std::mem::replace(&mut self.identity_members, children) {
+            world.release_after_publication(old);
+        }
     }
 }
 
@@ -2829,7 +2863,9 @@ impl Server {
             + w.area_appids.memory_bytes() + map_bytes(&w.area_index) + map_bytes(&w.visual_appids)
             + map_bytes(&w.layered_appids) + map_bytes(&w.layered_missed) + w.objects.memory_bytes()
             + w.appearances.values().map(|v| vec_bytes(v) + size_of::<(u32, Vec<u8>)>()).sum::<usize>()
-            + w.appids.memory_bytes() + w.refs.memory_bytes();
+            + w.appids.memory_bytes() + w.refs.memory_bytes() + w.overlay_owner_bytes()
+            + self.clients.iter().map(|c| map_bytes(&c.hud_members) + c.hud_members.values().map(vec_bytes).sum::<usize>()
+                + vec_bytes(&c.identity_members)).sum::<usize>();
         Some(serde_json::json!({"cells": w.total_cells(), "objects": w.objects.len(),
             "appearances": w.appearances.len(), "bytes": bytes,
             "images": self.images.census(), "animations": self.animations.census(),
@@ -2843,6 +2879,18 @@ impl Server {
 
     pub(crate) fn send_queue_size(&self) -> (usize, usize) {
         (self.clients.len(), self.clients.iter().map(|c| c.out.len() + c.pending_ui_bytes).sum())
+    }
+
+    pub(crate) fn finish_overlay_publication(&mut self) {
+        // Only the outer send pass owns this boundary. An early map join
+        // before a prompt reply can still have image/animation input to build.
+        if self.pending_image_frames.is_empty() && self.changed_objects.is_empty()
+            && self.deleted_objects.is_empty() && self.changed_image_children.is_empty()
+            && self.clients.iter().all(|c| c.plan.is_none())
+            && let Some(world) = &mut self.world
+        {
+            world.finish_overlay_publication();
+        }
     }
 
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
@@ -3093,12 +3141,16 @@ impl Server {
 
     /// Install the initial VM-derived wire scene. Live updates patch this scene
     /// in place; a full snapshot should only be installed once at boot.
-    pub fn set_world(&mut self, world: WireWorld) {
+    pub fn set_world(&mut self, mut world: WireWorld) {
         self.pending_tiles = Default::default();
         self.image_child_looks = Default::default();
         // Cached animation ids belong to the old scene's allocator.
         self.animations = Default::default();
         for client in &mut self.clients {
+            // These acquisitions were made in the previous allocator.
+            client.hud_members.clear();
+            client.identity_members.clear();
+            if let Some(hud) = client.hud.clone() { client.retain_hud_members(&mut world, &hud, true); }
             if client.phase == Phase::Handshake {
                 client.player_x = world.player.x;
                 client.player_y = world.player.y;
@@ -3341,13 +3393,15 @@ impl Server {
             return false;
         };
         self.bind_self_mob(idx, mob);
-        let c = &mut self.clients[idx].map;
+        let c = &mut self.clients[idx];
         if c.identity_mob == Some(mob)
             && c.identity_appid == Some(appid)
             && c.identity_body.as_deref() == Some(body)
         {
             return false;
         }
+        if let Some(world) = &mut self.world { c.retain_identity_members(world, appid, body); }
+        let c = &mut c.map;
         if c.plan.is_some() {
             c.identity_mob = Some(mob);
             c.identity_appid = Some(appid);
@@ -3877,6 +3931,7 @@ impl Server {
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
             return false;
         };
+        if let Some(world) = &mut self.world { client.retain_hud_members(world, &hud, true); }
         if client.plan.is_some() { client.set_hud(Arc::new(hud.clone())); }
         client.publish(move |link| {
             link.anim_pending.extend(hud.placements.iter().map(|p| p.object_id));
@@ -3926,6 +3981,7 @@ impl Server {
         };
         self.reserve_hud_appids(&hud);
         let c = &mut self.clients[idx];
+        if let Some(world) = &mut self.world { c.retain_hud_members(world, &hud, false); }
         if c.plan.is_some() { c.set_hud(Arc::new(hud.clone())); }
         match self.world.as_ref() {
             Some(world) => c.publish_scene(world, move |link, world| { link.update_hud(Some(world), hud); }),
@@ -4215,6 +4271,11 @@ impl Server {
         }
         if let Some(world) = self.world.as_mut() && let Some(id) = c.identity_appid {
             world.release_appearance(id);
+        }
+        if let Some(world) = &mut self.world {
+            for child in c.hud_members.drain().flat_map(|(_, children)| children).chain(c.identity_members.drain(..)) {
+                world.release_after_publication(child);
+            }
         }
         self.lifecycle.held.remove(&c.conn_id);
         self.lifecycle.last_input.remove(&c.conn_id);
@@ -5421,7 +5482,7 @@ impl Server {
         // exactly such atoms: they exist only as `client.images` children, so
         // no VM visual mutation names them on their own.
         let stale: HashSet<u32> = self.world.as_ref()
-            .map(|world| world.layered_missed.values().copied().collect())
+            .map(WireWorld::missed_overlay_ids)
             .unwrap_or_default();
         let mut republish = Vec::new();
         if !stale.is_empty() {
@@ -6628,6 +6689,7 @@ impl Server {
             return;
         };
         let c = &mut self.clients[idx];
+        if let Some(world) = &mut self.world { c.retain_identity_members(world, appid, &body); }
         if c.plan.is_some() {
             c.identity_mob = Some(mob);
             c.identity_appid = Some(appid);
@@ -8978,6 +9040,197 @@ mod tests {
         record.overlays = overlays;
         record.underlays = underlays;
         record.encode([32, 32])
+    }
+
+    #[test]
+    fn unique_overlays_recycle_after_the_last_nested_parent_and_publication() {
+        use crate::net::wire::OverlaySink;
+        let mut world = crate::net::wire::capture_world_for_tests();
+        let mut high = 0;
+        for generation in 1..=512 {
+            let mut sink = LiveOverlays::new(&mut world);
+            let leaf = sink.intern(2 * generation, layered_body(0, &generation.to_string(), vec![], vec![]), 1., true);
+            let member = sink.intern(2 * generation + 1, layered_body(0, "nested", vec![leaf,leaf], vec![leaf]), 1., true);
+            let (left,_,_) = world.intern_appearance(layered_body(0,"left",vec![member],vec![]));
+            let (right,_,_) = world.intern_appearance(layered_body(0,"right",vec![],vec![member]));
+            world.finish_overlay_publication();
+            world.release_appearance(left);
+            world.finish_overlay_publication();
+            assert!(world.appearance_body(leaf).is_some());
+            assert!(world.appearance_body(member).is_some());
+            world.release_appearance(right);
+            assert!(world.appearance_body(member).is_some(), "earlier frames still need its binding");
+            world.finish_overlay_publication();
+            assert!(world.layered_appids.is_empty());
+            assert!(world.appearance_body(member).is_none() && world.appearance_body(leaf).is_none());
+            if generation == 1 { high = world.next_appid(); }
+            assert_eq!(world.next_appid(), high);
+        }
+    }
+
+    #[test]
+    fn delayed_ordinal_replaces_a_nested_member_without_rebinding_the_old_endpoint() {
+        use crate::net::wire::OverlaySink;
+        let mut world = crate::net::wire::capture_world_for_tests();
+        let mut sink = LiveOverlays::new(&mut world);
+        let stale = sink.intern(40, layered_body(0, "missing", vec![], vec![]), 1., false);
+        let initial = sink.provisional_reuses();
+        assert_eq!(sink.known(40), Some((stale, 1.)));
+        let complete = sink.provisional_reuses() == initial;
+        assert!(!complete);
+        let old = sink.intern(41, layered_body(0, "outer", vec![stale], vec![]), 1., complete);
+        let (endpoint,_,_) = world.intern_appearance(layered_body(0,"fade",vec![old],vec![]));
+        world.finish_overlay_publication();
+        assert_eq!(world.layered_missed.get(&41), Some(&old));
+        let mut sink = LiveOverlays::new(&mut world);
+        let resolved = sink.intern(40, layered_body(0, "declared", vec![], vec![]), 1., true);
+        let new = sink.intern(41, layered_body(0, "outer", vec![resolved], vec![]), 1., true);
+        let (current,_,_) = world.intern_appearance(layered_body(0, "current", vec![new], vec![]));
+        world.finish_overlay_publication();
+        assert_ne!(stale, resolved);
+        assert_ne!(old, new);
+        assert_eq!(referenced_appids(world.appearance_body(endpoint).unwrap()), [old]);
+        assert_eq!(referenced_appids(world.appearance_body(old).unwrap()), [stale]);
+        assert_eq!(world.appearance_body(stale).unwrap(), layered_body(stale, "missing", vec![],vec![]));
+        world.release_appearance(endpoint);
+        world.finish_overlay_publication();
+        assert!(world.appearance_body(stale).is_none());
+        assert_eq!(world.layered_appids.get(&40), Some(&(resolved, 1.)));
+        assert_eq!(world.layered_appids.get(&41), Some(&(new, 1.)));
+        world.release_appearance(current);
+        world.finish_overlay_publication();
+        assert!(world.layered_appids.is_empty() && world.missed_overlay_ids().is_empty());
+    }
+
+    #[test]
+    fn hud_members_survive_an_unchanged_delta_and_other_links_until_disconnect() {
+        use crate::net::wire::{OverlaySink, WireHudPlacement};
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let mut peers = Vec::new();
+        for conn in [1,2] {
+            let (mut c, peer) = loopback_client();
+            c.stream.set_nonblocking(true).unwrap();
+            c.conn_id = conn;
+            c.vm_client = Some(conn as u32 + 100);
+            peers.push(peer);
+            server.clients.push(c);
+        }
+        let world = server.world.as_mut().unwrap();
+        let leaf = LiveOverlays::new(world).intern(50, layered_body(0,"badge",vec![],vec![]), 0., true);
+        let hud_id = world.alloc_appid();
+        let placement = WireHudPlacement {object_id:700, ref_id:1, key:1, ver:1, appid:hud_id, kind:2, icon:0xffff};
+        let full = WireHud {
+            appearances:vec![(hud_id, layered_body(hud_id,"screen",vec![leaf],vec![]))],
+            placements:vec![placement.clone()],
+        };
+        assert!(server.set_client_hud(1, full.clone()));
+        assert!(server.set_client_hud(2, full));
+        server.finish_overlay_publication();
+        assert!(server.update_client_hud(2, WireHud { appearances:vec![], placements:vec![placement] }));
+        assert!(server.update_client_hud(1, WireHud::default()));
+        server.finish_overlay_publication();
+        assert!(server.world.as_ref().unwrap().appearance_body(leaf).is_some());
+        assert!(server.disconnect_vm_client(102));
+        server.finish_overlay_publication();
+        assert!(server.world.as_ref().unwrap().appearance_body(leaf).is_none());
+    }
+
+    #[test]
+    fn queued_nested_member_versions_reach_the_wire_before_reuse() {
+        use crate::net::wire::OverlaySink;
+        fn run(serial: bool) -> Vec<u8> {
+            let mut out = Vec::new();
+            crate::runtime::with_test_vm(|vm| {
+                vm.engine.jobs = crate::engine::jobs::JobSystem::new(2);
+                let mut server = Server::bind(ServerConfig {
+                    listen:"127.0.0.1:0".parse().unwrap(), ..Default::default()
+                }).unwrap();
+                server.capture_serial = serial;
+                server.set_world(crate::net::wire::capture_world_for_tests());
+                let (mut c, _peer) = loopback_client();
+                c.sent_refresh = true;
+                c.key = Some(321);
+                c.phase = Phase::Active;
+                c.cache = Some((0,0,0,8,8));
+                server.clients.push(c);
+                for pass in 0..3 {
+                    server.begin_map_tick(vm);
+                    let world = server.world.as_mut().unwrap();
+                    let mut sink = LiveOverlays::new(world);
+                    let child = sink.intern(60 + pass, layered_body(0,&pass.to_string(),vec![],vec![]),1.,true);
+                    let fresh = std::mem::take(&mut sink.recycled);
+                    let (parent,_,reused) = world.intern_appearance(layered_body(0,"cell",vec![child],vec![]));
+                    for id in fresh { server.invalidate_appid(id); }
+                    if reused { server.invalidate_appid(parent); }
+                    let world = server.world.as_mut().unwrap();
+                    server.map_journal.cell(&mut server.clients,&world.appearances,(0,0,0),0,parent,0,None);
+                    world.release_appearance(parent);
+                    if !serial {
+                        let busy = vm.world.globals.borrow();
+                        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.finish_map_tick(vm))).is_err());
+                        drop(busy);
+                        server.finish_overlay_publication();
+                        assert!(server.world.as_ref().unwrap().appearance_body(child).is_some());
+                    }
+                    server.finish_map_tick(vm);
+                    server.finish_overlay_publication();
+                    assert!(server.world.as_ref().unwrap().appearance_body(child).is_none());
+                    let queue = server.clients[0].out.to_vec();
+                    let mut frames = FrameReader::new();
+                    frames.feed(&queue[out.len()..]);
+                    let mut ids = Vec::new();
+                    while let Some(frame) = frames.next().unwrap() {
+                        if frame.typ == S2C_APPEARANCE {
+                            let plain = decrypt_body(&frame.payload,321).unwrap();
+                            ids.push(le32(&plain).unwrap());
+                        }
+                    }
+                    assert_eq!(ids, [child,parent]);
+                    out = queue;
+                }
+            });
+            out
+        }
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn appearance_pointer_and_overlay_duplicates_own_the_target_until_publication() {
+        use crate::net::appearance::Pointer;
+        let mut world = crate::net::wire::capture_world_for_tests();
+        let (pointer,_,_) = world.intern_appearance(layered_body(0,"pointer",vec![],vec![]));
+        let mut record = AppearanceRecord::template(world::APP_OBSTACLE).unwrap();
+        record.pointers[0] = Pointer::Appearance(pointer);
+        record.pointers[2] = Pointer::Appearance(pointer);
+        let raw = record.encode([32,32]);
+        let (parent,_,_) = world.intern_appearance(raw);
+        world.release_appearance(pointer);
+        world.finish_overlay_publication();
+        assert!(world.appearance_body(pointer).is_some());
+        world.release_appearance(parent);
+        world.finish_overlay_publication();
+        assert!(world.appearance_body(pointer).is_none());
+    }
+
+    #[test]
+    fn dormant_value_hints_stay_bounded_when_permanent_wire_body_is_shared() {
+        use crate::net::wire::OverlaySink;
+        let mut world = crate::net::wire::capture_world_for_tests();
+        let boot = world.alloc_appid();
+        let body = layered_body(boot, "boot", vec![], vec![]);
+        world.appids.remember(boot, body[4..].to_vec());
+        world.set_appearance_body(boot, body);
+        for value in 100..612 {
+            let mut sink = LiveOverlays::new(&mut world);
+            assert_eq!(sink.intern(value, layered_body(0,"boot",vec![],vec![]), 1., true), boot);
+            assert_eq!(sink.known(value), Some((boot,1.)), "also available to this HUD build");
+            world.finish_overlay_publication();
+        }
+        assert!(world.layered_appids.len() <= 8);
+        assert!(world.appearance_body(boot).is_some());
     }
 
     #[test]

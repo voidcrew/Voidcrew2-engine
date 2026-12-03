@@ -204,9 +204,24 @@ pub struct WireWorld {
     /// kept here, so the value is rebuilt once the ordinal arrives.
     pub layered_appids: HashMap<u32, (u32, f32)>,
     /// The appid an overlay value's last body went out under while it missed
-    /// a run-time icon ordinal; it is released and forgotten when the value is
-    /// interned again.
+    /// a run-time icon ordinal. Both value indices are weak hints.
     pub layered_missed: HashMap<u32, u32>,
+    overlays: OverlayOwners,
+}
+
+#[derive(Clone, Debug, Default)]
+struct OverlayOwners {
+    // Binding -> VM lookup keys; forgotten before an ID can be reused.
+    aliases: HashMap<u32, Vec<u32>>,
+    // Additional descriptors of a shared body can miss different resources.
+    // Keep a single repair marker for probes that didn't get a lookup key.
+    unindexed_missed: HashSet<u32>,
+    // One edge per distinct dynamic member, independent of how many atoms
+    // currently share this exact encoded parent.
+    members: HashMap<u32, Vec<u32>>,
+    // A raw parent body can be held between building it and interning or
+    // publishing it. One owner per ID spans that entire publication.
+    building: HashSet<u32>,
 }
 
 /// Pending rectangle rows, keyed by stable one-based tile coordinates. A scene
@@ -706,11 +721,15 @@ struct Builder<'a, 'b> {
     /// Miss-built bodies reused within this one snapshot build, so the same
     /// value does not intern twice before the resource list catches up.
     layered_passing: HashMap<u32, (u32, f32)>,
+    provisional_reuses: u64,
 }
 
 impl OverlaySink for Builder<'_, '_> {
-    fn known(&self, value: u32) -> Option<(u32, f32)> {
+    fn provisional_reuses(&self) -> u64 { self.provisional_reuses }
+
+    fn known(&mut self, value: u32) -> Option<(u32, f32)> {
         if let Some(known) = self.layered_passing.get(&value) {
+            self.provisional_reuses += 1;
             return Some(*known);
         }
         if self.layered_missed.contains_key(&value) {
@@ -737,46 +756,54 @@ impl OverlaySink for Builder<'_, '_> {
 /// value is immutable, so its body is built and interned once and later records
 /// find it by the value's id.
 pub trait OverlaySink {
+    /// Reusing an incomplete child during a build is also a miss for the
+    /// parent, even though the VM did not perform another ordinal lookup.
+    fn provisional_reuses(&self) -> u64 { 0 }
+
     /// The appid appearance value `value` already went out under, with its layer.
-    fn known(&self, value: u32) -> Option<(u32, f32)>;
+    fn known(&mut self, value: u32) -> Option<(u32, f32)>;
     /// Intern `body` (built with id 0) for appearance value `value`; returns its
     /// appid. `keep` is false for a body that names a run-time icon without
     /// an ordinal yet: it goes out, but the value is built again next time.
     fn intern(&mut self, value: u32, body: Vec<u8>, layer: f32, keep: bool) -> u32;
 }
 
-/// The live scene's `OverlaySink`. Each appearance value holds one user of its
-/// appid for as long as the VM keeps the value (rustyond never frees appearance
-/// values), so overlay ids are bounded by the VM's distinct appearances rather
-/// than growing per atom or per rebuild.
+/// Published parent bodies own their nested members. VM value lookups survive
+/// only while their numeric binding does. The VM descriptor can build it again.
 pub struct LiveOverlays<'w> {
     pub world: &'w mut WireWorld,
     /// Ids interning recycled from another body: clients must take them again.
     pub recycled: Vec<u32>,
-    /// Values interned with `keep` false: known for this sink's lifetime only,
-    /// so one build does not make the same body twice.
-    pub passing: HashMap<u32, (u32, f32)>,
+    /// Temporary lookup also used by the read-only second HUD pass. The
+    /// boolean says whether every nested icon had an ordinal.
+    passing: HashMap<u32, (u32, f32, bool)>,
+    provisional_reuses: u64,
 }
 
 impl<'w> LiveOverlays<'w> {
     pub fn new(world: &'w mut WireWorld) -> Self {
-        Self { world, recycled: Vec::new(), passing: HashMap::new() }
+        Self { world, recycled: Vec::new(), passing: HashMap::new(), provisional_reuses: 0 }
     }
 }
 
 impl OverlaySink for LiveOverlays<'_> {
-    fn known(&self, value: u32) -> Option<(u32, f32)> {
+    fn provisional_reuses(&self) -> u64 { self.provisional_reuses }
+
+    fn known(&mut self, value: u32) -> Option<(u32, f32)> {
         // A body built earlier this pass is current even when its icon still has
         // no ordinal. A body cached before that, however, must be rebuilt as soon
         // as `declare_vm_resources` gives its icon one; `layered_missed` records
         // exactly those values.
-        if let Some(known) = self.passing.get(&value) {
-            return Some(*known);
+        if let Some(&(id,layer,complete)) = self.passing.get(&value) {
+            if !complete { self.provisional_reuses += 1; }
+            return Some((id,layer));
         }
         if self.world.layered_missed.contains_key(&value) {
             return None;
         }
-        self.world.layered_appids.get(&value).copied()
+        let known = self.world.layered_appids.get(&value).copied()?;
+        self.world.pin_overlay(known.0);
+        Some(known)
     }
 
     fn intern(&mut self, value: u32, body: Vec<u8>, layer: f32, keep: bool) -> u32 {
@@ -784,27 +811,26 @@ impl OverlaySink for LiveOverlays<'_> {
         if recycled {
             self.recycled.push(appid);
         }
-        let mut stale = Vec::new();
+        // Transfer the acquisition from intern_appearance to the build phase,
+        // or drop the duplicate if another sink already owns it for this pass.
+        self.world.release_after_publication(appid);
+        self.world.forget_overlay_value(value);
+        let aliases = self.world.overlays.aliases.entry(appid).or_default();
+        // Many VM values with different non-wire fields can all map to one
+        // permanent boot body. A full bucket rebuilds further values and
+        // finds the same ID. The HUD's two-pass builder still needs a lookup
+        // for this build.
+        if aliases.len() >= 8 {
+            self.passing.insert(value, (appid, layer, keep));
+            if !keep { self.world.overlays.unindexed_missed.insert(appid); }
+            return appid;
+        }
+        aliases.push(value);
         if keep {
-            if let Some(old) = self.world.layered_missed.remove(&value) {
-                stale.push(old);
-            }
             self.world.layered_appids.insert(value, (appid, layer));
         } else {
-            self.passing.insert(value, (appid, layer));
-            if let Some(old) = self.world.layered_missed.insert(value, appid) {
-                stale.push(old);
-            }
-            // Do not publish a body that names an undeclared icon as the value's
-            // permanent look. Only this pass's `passing` map may reuse it.
-            if let Some((old, _)) = self.world.layered_appids.remove(&value)
-                && !stale.contains(&old)
-            {
-                stale.push(old);
-            }
-        }
-        for old in stale {
-            self.world.release_appearance(old);
+            self.passing.insert(value, (appid, layer, false));
+            self.world.layered_missed.insert(value, appid);
         }
         appid
     }
@@ -2504,6 +2530,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         layered_values: HashMap::new(),
         layered_missed: HashMap::new(),
         layered_passing: HashMap::new(),
+        provisional_reuses: 0,
     };
     builder.default_turf_instance = turfs.iter().enumerate()
         .find(|&(index, &id)| turf_default[index] && id != 0 && id != u32::MAX
@@ -2693,6 +2720,15 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     }
 
     let plane = width as usize * height as usize;
+    let layered_missed: HashMap<_,_> = builder.layered_missed.into_iter()
+        .map(|(value, (id,_))| (value,id)).collect();
+    let mut overlays = OverlayOwners::default();
+    for (&value, &(id,_)) in &builder.layered_values {
+        overlays.aliases.entry(id).or_default().push(value);
+    }
+    for (&value, &id) in &layered_missed {
+        overlays.aliases.entry(id).or_default().push(value);
+    }
     WireWorld {
         width,
         height,
@@ -2731,9 +2767,8 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         see_invisible: if player.object_id != 0 { live_vision(vm, player.object_id).see_invisible } else { 0 },
         eye_flags: player_flags,
         layered_appids: builder.layered_values,
-        layered_missed: builder.layered_missed.into_iter()
-            .map(|(value, (appid, _))| (value, appid))
-            .collect(),
+        layered_missed,
+        overlays,
     }
 }
 
@@ -2949,9 +2984,10 @@ fn layered_ids<'a>(
             .filter(|v| v.is_finite())
             .unwrap_or(-1.0);
         let missed = vm.icon_store.missed_ordinals();
+        let provisional = sink.provisional_reuses();
         match appearance_value_body(source, resources, entry, sink) {
             Some(body) => {
-                let keep = vm.icon_store.missed_ordinals() == missed;
+                let keep = vm.icon_store.missed_ordinals() == missed && sink.provisional_reuses() == provisional;
                 (sink.intern(entry.data, body, layer, keep), layer)
             }
             None => (0xffff, f32::NAN),
@@ -3158,6 +3194,7 @@ pub fn hud_from_vm_with(
         layered_values: HashMap::new(),
         layered_missed: HashMap::new(),
         layered_passing: HashMap::new(),
+        provisional_reuses: 0,
     };
     let Some(objects) = screen_objects(vm, client_id) else {
         return WireHud::default();
@@ -3419,11 +3456,11 @@ impl<R: HudRead> Digest<'_, R> {
 /// The HUD builder takes a contiguous run of ids from the shared allocator, so
 /// its overlay members are interned (with `LiveOverlays`) before that run is
 /// chosen, and the build itself must not allocate.
-struct InternedOverlays<'a>(&'a HashMap<u32, (u32, f32)>, &'a HashMap<u32, (u32, f32)>);
+struct InternedOverlays<'a>(&'a HashMap<u32, (u32, f32)>, &'a HashMap<u32, (u32, f32, bool)>);
 
 impl OverlaySink for InternedOverlays<'_> {
-    fn known(&self, value: u32) -> Option<(u32, f32)> {
-        self.0.get(&value).or_else(|| self.1.get(&value)).copied()
+    fn known(&mut self, value: u32) -> Option<(u32, f32)> {
+        self.0.get(&value).copied().or_else(|| self.1.get(&value).map(|&(id, layer, _)| (id, layer)))
     }
 
     fn intern(&mut self, _value: u32, _body: Vec<u8>, _layer: f32, _keep: bool) -> u32 {
@@ -3525,6 +3562,7 @@ impl WireWorld {
             eye_flags: self.eye_flags,
             layered_appids: Default::default(),
             layered_missed: Default::default(),
+            overlays: Default::default(),
         }
     }
 
@@ -4000,7 +4038,75 @@ impl WireWorld {
 
     /// Replace or add an appearance body without changing its id.
     pub fn set_appearance_body(&mut self, appid: u32, body: Vec<u8>) {
+        if let Some(previous) = self.appearances.get(&appid) && previous.as_slice() != body.as_slice() {
+            self.forget_overlay_id(appid);
+            self.appids.replace_remembered(appid, &body);
+        }
+        let children = self.acquire_members(appid, &body);
+        let old = if children.is_empty() {
+            self.overlays.members.remove(&appid)
+        } else {
+            self.overlays.members.insert(appid, children)
+        };
         self.appearances.insert(appid, body.into());
+        for child in old.into_iter().flatten() { self.release_after_publication(child); }
+    }
+
+    pub(super) fn acquire_members(&mut self, parent: u32, body: &[u8]) -> Vec<u32> {
+        let mut children = super::appearance::owned_appids(body);
+        children.retain(|&child| child != parent && self.appids.dynamic(child));
+        children.sort_unstable();
+        children.dedup();
+        for &child in &children { self.appids.acquire(child); }
+        children
+    }
+
+    fn forget_overlay_value(&mut self, value: u32) {
+        let old = self.layered_appids.remove(&value).map(|(id,_)| id)
+            .or_else(|| self.layered_missed.remove(&value));
+        if let Some(old) = old && let Some(keys) = self.overlays.aliases.get_mut(&old) {
+            keys.retain(|&v| v != value);
+            if keys.is_empty() { self.overlays.aliases.remove(&old); }
+        }
+    }
+
+    fn forget_overlay_id(&mut self, id: u32) {
+        self.overlays.unindexed_missed.remove(&id);
+        if let Some(keys) = self.overlays.aliases.remove(&id) {
+            for value in keys {
+                self.layered_appids.remove(&value);
+                self.layered_missed.remove(&value);
+            }
+        }
+    }
+
+    pub(super) fn missed_overlay_ids(&self) -> HashSet<u32> {
+        self.layered_missed.values().copied().chain(self.overlays.unindexed_missed.iter().copied()).collect()
+    }
+
+    fn pin_overlay(&mut self, id: u32) {
+        if self.appids.dynamic(id) && self.overlays.building.insert(id) { self.appids.acquire(id); }
+    }
+
+    /// Transfer an existing owner to the publication. Coalesce duplicate
+    /// temporary owners while the in-progress/provisional frames need the ID.
+    pub(super) fn release_after_publication(&mut self, id: u32) {
+        if self.appids.dynamic(id) && !self.overlays.building.insert(id) {
+            self.release_appearance(id);
+        }
+    }
+
+    pub(super) fn finish_overlay_publication(&mut self) {
+        let mut building = std::mem::take(&mut self.overlays.building);
+        for id in building.drain() { self.release_body(id, true); }
+        self.overlays.building = building;
+    }
+
+    pub(super) fn overlay_owner_bytes(&self) -> usize {
+        use crate::engine::memory::{map_bytes, vec_bytes};
+        map_bytes(&self.overlays.aliases) + self.overlays.aliases.values().map(vec_bytes).sum::<usize>()
+            + map_bytes(&self.overlays.members) + self.overlays.members.values().map(vec_bytes).sum::<usize>()
+            + (self.overlays.building.capacity() + self.overlays.unindexed_missed.capacity()) * size_of::<u32>()
     }
 
     /// Intern a body built with id 0: reuse an id that already carries the
@@ -4021,15 +4127,25 @@ impl WireWorld {
             body[..4].copy_from_slice(&id.to_le_bytes());
             self.appids.remember(id, body[4..].to_vec());
         }
-        self.appearances.insert(id, body.clone().into());
+        self.set_appearance_body(id, body.clone());
         (id, body, recycled)
     }
 
     /// One atom stopped using `appid`. A dynamic id with no users left is
     /// dropped and may be recycled.
     pub fn release_appearance(&mut self, appid: u32) {
-        if self.appids.release(appid) {
-            self.appearances.remove(&appid);
+        self.release_body(appid, false);
+    }
+
+    fn release_body(&mut self, appid: u32, published: bool) {
+        if !self.appids.release(appid) { return; }
+        self.appearances.remove(&appid);
+        self.forget_overlay_id(appid);
+        if let Some(children) = self.overlays.members.remove(&appid) {
+            for child in children {
+                if published { self.release_body(child, true); }
+                else { self.release_after_publication(child); }
+            }
         }
     }
 
@@ -5364,6 +5480,7 @@ mod tests {
             eye_flags: 0x86,
             layered_appids: HashMap::new(),
             layered_missed: HashMap::new(),
+            overlays: Default::default(),
         }
     }
 
@@ -6157,10 +6274,14 @@ mod tests {
         assert!(!sink.world.layered_appids.contains_key(&10), "but not kept");
         assert_ne!(a, b);
         assert!(sink.recycled.is_empty());
-        // Ids held by the cache survive an atom releasing them once each.
+        // An atom that actually holds the shared member keeps both weak hints.
+        let (held, _, _) = world.intern_appearance(body("a"));
+        assert_eq!(held, a);
+        world.finish_overlay_publication();
+        assert_eq!(world.layered_appids.len(), 2);
         world.release_appearance(a);
-        assert!(world.appearance_body(a).is_some());
-        assert_eq!(world.layered_appids.len(), 3);
+        assert!(world.appearance_body(a).is_none());
+        assert!(world.layered_appids.is_empty());
     }
 
     #[test]

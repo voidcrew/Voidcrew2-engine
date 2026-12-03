@@ -2030,6 +2030,7 @@ fn publish_outbound(
     server.flush_images_then_animations(vm);
     server.map_checkpoint("outbound", vm);
     join(server);
+    server.finish_overlay_publication();
     window_time
 }
 

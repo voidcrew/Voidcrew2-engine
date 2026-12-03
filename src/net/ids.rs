@@ -306,12 +306,23 @@ impl AppidAllocator {
         self.intern.insert(body, id);
     }
 
+    pub(super) fn replace_remembered(&mut self, id: u32, body: &[u8]) {
+        if let Some(old) = self.interned_body.remove(&id) {
+            if self.intern.get(&old) == Some(&id) { self.intern.remove(&old); }
+            if let Some(key) = body.get(4..) { self.remember(id, key.to_vec()); }
+        }
+    }
+
     /// One more atom uses `id`. Ids outside the dynamic pool are permanent and
     /// ignore this.
     pub fn acquire(&mut self, id: u32) {
         if let Some(n) = self.users.get_mut(&id) {
             *n = n.saturating_add(1);
         }
+    }
+
+    pub(super) fn dynamic(&self, id: u32) -> bool {
+        self.users.contains_key(&id)
     }
 
     /// One atom stopped using `id`. Returns true when the id was freed.
