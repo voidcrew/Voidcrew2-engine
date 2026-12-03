@@ -2743,13 +2743,17 @@ impl Server {
         }
         // Replay captures include the session key. Keep strict sessions out of them.
         let door_passes = config.door.as_ref().map(super::door::start).transpose()?;
-        let capture_dir = if config.strict_login() { None } else { match capture::Capture::directory() {
-            Ok(dir) => dir,
-            Err(error) => {
-                eprintln!("[map-capture] disabled: {error}");
-                None
+        let capture_dir = if config.strict_login() {
+            None
+        } else {
+            match capture::Capture::directory() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    eprintln!("[map-capture] disabled: {error}");
+                    None
+                }
             }
-        } };
+        };
         let capture_serial = capture_dir.is_some() && std::env::var_os("RUSTYOND_MAP_CAPTURE_SERIAL").is_some();
         let topic_trust = super::limits::effective_topic_trust(
             config.listen.ip(),
@@ -5533,6 +5537,7 @@ impl Server {
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
                     let mut c = Client::new(s, addr, conn_id);
                     c.require_hub_cert = self.config.strict_login();
+                    c.map.connected = now;
                     c.reader
                         .set_max_payload(Some(self.limits.config().max_preadmit_frame_bytes));
                     if let Some(dir) = &self.capture_dir {
@@ -5592,8 +5597,17 @@ impl Server {
 
         let mut closed = Vec::new();
         let mut panicked = Vec::new();
+        let now = self.now_instant();
         for i in 0..self.clients.len() {
             let link = &mut self.clients[i];
+            if self.door_passes.is_some() && (
+                link.door_check_deadline.is_some_and(|limit| now >= limit)
+                || (matches!(link.phase, Phase::Handshake | Phase::AwaitingLogin)
+                    && now.duration_since(link.connected) >= DOOR_LOGIN_LIMIT)
+            ) {
+                closed.push(i);
+                continue;
+            }
             link.intake.begin_poll();
             if !link.limits_applied { link.apply_limits(&self.config.client_limits); }
             if link.out_overflow {
@@ -5669,15 +5683,11 @@ impl Server {
             let now = self.now_instant();
             for (i, client) in self.clients.iter_mut().enumerate() {
                 match client.phase {
-                    Phase::AwaitingAdmission | Phase::StartingClient
-                        if client.door_check_deadline.is_some_and(|limit| now >= limit) => closed.push(i),
                     Phase::DoorHold { ready } if now >= ready && !closed.contains(&i) => {
                         client.phase = Phase::AwaitingAdmission;
                         self.logins.push(client.login_event());
                     }
                     Phase::Redirecting { deadline } if now >= deadline => closed.push(i),
-                    Phase::Handshake | Phase::AwaitingLogin
-                        if now.duration_since(client.connected) >= DOOR_LOGIN_LIMIT => closed.push(i),
                     _ => {}
                 }
             }
@@ -6691,6 +6701,11 @@ impl Server {
             C2S_AREA_QUERY => self.answer_area_query(idx, body),
             C2S_PRODUCED => {
                 // Stock DD waits for this before continuing world init.
+                let c = &self.clients[idx];
+                if self.config.door.is_some() && super::door::events_enabled()
+                    && !c.sent_refresh && !c.pending_world {
+                    eprintln!("[door] client finished initial preload; requested resources={}", c.declared_ordinals.len());
+                }
                 self.send_world_burst(idx);
             }
             0x000d => {
