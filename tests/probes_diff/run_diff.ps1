@@ -90,6 +90,10 @@ $driverLimited = @{
     'controlflow' = @('tr1', 'tr3')
 }
 $seqSpecs = @{
+    'staticreceiver' = @{
+        't9' = @('t9', 'read_resumed')
+        't10' = @('t10', 'read_spawned')
+    }
     'corevalues' = @{
         't22' = @('core_caller_start', 'core_caller_tick', 't22')
     }

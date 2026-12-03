@@ -3655,6 +3655,41 @@ pub(super) mod multi_vm_tests {
     }
 
     #[test]
+    fn static_statement_call_reuses_the_receiver_of_the_preceding_field_read() {
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "lying_angle", ..Default::default() });
+        let angle = fixture.id_of("lying_angle");
+        let class = 10; // /mob
+        for (idx, name) in ["set_pull_offsets", "set_lying_angle"].iter().enumerate() {
+            fixture.proc_index.remove(&fixture.proc_paths[idx]);
+            fixture.proc_paths[idx] = format!("/mob/proc/{name}");
+            fixture.proc_index.insert(fixture.proc_paths[idx].clone(), idx);
+            fixture.proc_class[idx] = class;
+            fixture.proc_suffix[idx] = name.to_string();
+        }
+        // The WEST arm of set_pull_offsets, with relocated IDs and jump label.
+        fixture.lists[0] = vec![
+            0x33, AM_SET_CACHE, AM_ARG, 0, angle, // other.lying_angle
+            0x50, 90, 0x37, 0x51, 0x11, 20,       // if equal to 90
+            0x85, 506, 0x50, 270,                 // argument, no receiver reload
+            0x2a, AM_STATIC_PROC, 1, 1, 0x51, 0,
+        ];
+        fixture.lists[1] = vec![0x33, AM_ARG, 0, 0x34, AM_SET_CACHE, AM_SRC, angle, 0];
+        // Same operand at frame entry, before any receiver was loaded.
+        fixture.lists[2] = vec![0x29, AM_STATIC_PROC, 1, 0, 0x12];
+        let vm = fixture.vm();
+        let _bound = vm.exec.bind_world(&vm.world);
+        let holder = Val::object(vm.heap().alloc(class, &[(angle, Val::num(0.0))]));
+        let victim = Val::object(vm.heap().alloc(class, &[(angle, Val::num(90.0))]));
+        let roots = super::super::refcount::HostRoots::enter(&vm.exec);
+        roots.add(holder);
+        roots.add(victim);
+        vm.call(0, vec![victim], 0, holder).unwrap();
+        assert_eq!(vm.heap().get(holder.data, angle), Some(Val::num(0.0)));
+        assert_eq!(vm.heap().get(victim.data, angle), Some(Val::num(270.0)));
+        assert_eq!(vm.call(2, vec![], 0, holder), Err("Cannot execute null.set_lying_angle().".into()));
+    }
+
+    #[test]
     fn dynamic_callback_keeps_its_bound_argument_across_sleep_and_buffer_reuse() {
         let mut fixture = TestFixture::new(&ProbeConfig { tag: "callback.dm", ..Default::default() });
         let handler = fixture.id_of("callback.dm");
