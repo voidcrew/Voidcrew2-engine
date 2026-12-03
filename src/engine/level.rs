@@ -118,44 +118,65 @@ impl Rect {
         self.ids().filter_map(|id| tiles.area_of(id))
             .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
     }
-    /// An outside turf survives a replacement and keeps its mutable adjacency
-    /// list. Remove its old inside endpoint before control returns to DM.
-    fn unlink_boundary_air(self, vm: &Vm, tiles: &TileMap) {
+    /// An outside turf can acquire a one-sided air edge after the inside
+    /// receipt. Inspect the surviving endpoint on each of the six faces.
+    /// Returning true from the visitor stops the search.
+    fn boundary_air(self, vm: &Vm, tiles: &TileMap, reset: Option<Proto>,
+        mut visit: impl FnMut(u32, u32, Val, Val) -> bool) -> bool {
         let fields = vm.string_ids("atmos_adjacent_turfs");
-        if fields.is_empty() { return }
+        if fields.is_empty() { return false }
         let (width, height, depth) = tiles.dims();
-        let unlink = |inside: u32, x, y, z| {
-            if x == 0 || y == 0 || z == 0 || x > width || y > height || z > depth { return }
+        let mut check = |inside: u32, x, y, z| {
+            if x == 0 || y == 0 || z == 0 || x > width || y > height || z > depth { return false }
             let outside = tile_id(x,y,z);
             let lists = vm.lists();
             for &field in &fields {
                 let Some(list) = vm.heap().get(outside, field).filter(|v| v.tag == 0x28) else { continue };
                 let target = Val::object(inside);
-                if !lists.contains(list.data, target) { continue; }
-                let items = lists.items(list.data);
-                for (i, _) in items.iter().enumerate().rev().filter(|(_, v)| **v == target) {
-                    lists.cut(list.data,i..i+1);
-                }
-                if lists.len(list.data) == 0 {
-                    vm.heap().set(outside, field, Val::null());
+                if lists.contains(list.data, target) && visit(outside, field, list, target) {
+                    return true;
                 }
             }
+            false
         };
         let right = self.x + self.w - 1;
         let top = self.y + self.h - 1;
         for x in self.x..=right {
-            unlink(tile_id(x,self.y,self.z), x,self.y-1,self.z);
-            unlink(tile_id(x,top,self.z), x,top+1,self.z);
+            if check(tile_id(x,self.y,self.z), x,self.y-1,self.z)
+                || check(tile_id(x,top,self.z), x,top+1,self.z) { return true; }
         }
         for y in self.y..=top {
-            unlink(tile_id(self.x,y,self.z), self.x-1,y,self.z);
-            unlink(tile_id(right,y,self.z), right+1,y,self.z);
+            if check(tile_id(self.x,y,self.z), self.x-1,y,self.z)
+                || check(tile_id(right,y,self.z), right+1,y,self.z) { return true; }
         }
-        for id in self.ids() {
-            let (x,y,z) = tile_xyz(id);
-            unlink(id,x,y,z-1);
-            unlink(id,x,y,z+1);
+        // At publication the neighboring leased level is normally reset too.
+        // Raw prototype equality rules out every per-tile list on that face.
+        let empty_proto = reset.filter(|_| fields.iter().all(|&f|
+            vm.heap().get(self.id(0), f).is_none_or(|v| v.tag != 0x28 || vm.lists().len(v.data) == 0)));
+        for z in [self.z - 1, self.z + 1] {
+            if z == 0 || z > depth
+                || empty_proto.is_some_and(|p| tiles.matches_pristine(Rect { z, ..self }, p)) {
+                continue;
+            }
+            for id in self.ids() {
+                let (x,y,_) = tile_xyz(id);
+                if check(id,x,y,z) { return true; }
+            }
         }
+        false
+    }
+    fn unlink_boundary_air(self, vm: &Vm, tiles: &TileMap) {
+        self.boundary_air(vm, tiles, None, |outside, field, list, target| {
+            let lists = vm.lists();
+            let items = lists.items(list.data);
+            for (i, _) in items.iter().enumerate().rev().filter(|(_, v)| **v == target) {
+                lists.cut(list.data,i..i+1);
+            }
+            if lists.len(list.data) == 0 {
+                vm.heap().set(outside, field, Val::null());
+            }
+            false
+        });
     }
     fn scrub(self, vm: &Vm, tiles: &TileMap, retiring: bool) {
         vm.heap().remove_rect_tags(self);
