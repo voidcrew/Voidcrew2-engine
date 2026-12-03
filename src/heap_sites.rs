@@ -26,9 +26,9 @@ struct ModuleInfo { base: *mut c_void, size: u32, entry: *mut c_void }
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetEnvironmentVariableW(name: *const u16, buffer: *mut u16, size: u32) -> u32;
-    fn GetCurrentProcess() -> *mut c_void;
+    fn GetCurrentProcess() -> isize;
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
-    fn K32GetModuleInformation(process: *mut c_void, module: *mut c_void, info: *mut ModuleInfo, size: u32) -> i32;
+    fn K32GetModuleInformation(process: isize, module: *mut c_void, info: *mut ModuleInfo, size: u32) -> i32;
 }
 #[link(name = "ntdll")]
 unsafe extern "system" {
