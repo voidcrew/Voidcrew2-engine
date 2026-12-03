@@ -353,7 +353,7 @@ fn start_client(
         ("connection", text("seeker")),
         ("address", text(&login.addr.ip().to_string())),
         ("computer_id", text(&login.computer_id)),
-        ("byond_version", Val::num(516.0)),
+        ("byond_version", Val::num(login.version as f32)),
         ("byond_build", Val::num(login.build as f32)),
     ] {
         vm.set_field_by_name(client, name, value);

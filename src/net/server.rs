@@ -414,6 +414,7 @@ pub struct ClientLogin {
     /// `client.key`: the account key, or `Guest-<computer id>` for a guest.
     pub key: String,
     pub addr: SocketAddr,
+    pub version: u32,
     pub build: u32,
     /// `client.computer_id`, decimal, from the login credential.
     pub computer_id: String,
@@ -831,6 +832,7 @@ struct MapLink {
     /// The key DS uses as the mob's display name in `0x0026`.
     display_key: String,
     computer_id: String,
+    client_version: u32,
     build: u32,
     vm_client: Option<u32>,
     /// The vis_contents record this connection was last sent, per holder.
@@ -1014,6 +1016,7 @@ impl MapLink {
             client_rate: 0,
             display_key: String::new(),
             computer_id: String::new(),
+            client_version: 0,
             build: 0,
             vm_client: None,
             vis_sent: HashMap::new(),
@@ -1926,7 +1929,7 @@ impl Client {
     fn login_event(&self) -> ClientLogin {
         ClientLogin {
             connection: self.conn_id, key: self.display_key.clone(), addr: self.addr,
-            build: self.build, computer_id: self.computer_id.clone(), topic: self.login_topic.clone(),
+            version: self.client_version, build: self.build, computer_id: self.computer_id.clone(), topic: self.login_topic.clone(),
         }
     }
 
@@ -6333,6 +6336,7 @@ impl Server {
     /// Send the encrypted 0x0001 reply and install K_login for both directions.
     fn establish_key(&mut self, idx: usize, hs: &Handshake, seq: u16) {
         let base = session_key(hs);
+        self.clients[idx].client_version = hs.proto;
         self.clients[idx].build = hs.build();
         // Pick a K_login we control and encode the nonce so Fugue derives exactly it.
         let key = base.wrapping_add(0x1357_9bdf);
@@ -9675,6 +9679,15 @@ mod tests {
             out
         }
         assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn dm_client_version_and_build_belong_to_the_peer() {
+        let (mut c, _peer) = loopback_client();
+        c.client_version = 515;
+        c.build = 1647;
+        let login = c.login_event();
+        assert_eq!((login.version, login.build), (515, 1647));
     }
 
     #[test]
