@@ -85,6 +85,9 @@ fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
 pub(crate) struct Icon {
     // fcopy of an untouched icon returns the source PNG, including ancillary chunks.
     original: Option<IconSource>,
+    // Width()/Height() stay zero for a newly constructed /icon, even after
+    // Insert supplies an atlas used by GetPixel, Blend and file export.
+    reports_zero_size: bool,
     width: usize,
     height: usize,
     states: Vec<State>,
@@ -149,6 +152,10 @@ impl State {
 }
 
 impl Icon {
+    fn empty() -> Self {
+        Self { width: 0, height: 0, states: Vec::new(), reports_zero_size: true, original: None, ref_state: None }
+    }
+
     fn edit(icon: &mut Rc<Self>) -> &mut Self {
         let icon = Rc::make_mut(icon);
         icon.original = None;
@@ -511,7 +518,7 @@ impl IconStore<'_> {
         debug_assert_eq!(pixels.len(), width * height);
         let mut frame = State::new(String::new());
         frame.tiles.push(pixels);
-        let icon = Icon { width, height, states: vec![frame], original: None, ref_state: None };
+        let icon = Icon { width, height, reports_zero_size: false, states: vec![frame], original: None, ref_state: None };
         (icon.file_bytes(), icon.ref_bytes())
     }
 
@@ -824,6 +831,7 @@ impl Icon {
         Ok(Self {
             width,
             height,
+            reports_zero_size: false,
             states,
             original: None,
             ref_state: None,
@@ -872,6 +880,7 @@ impl Icon {
         Ok(Self {
             width: self.width,
             height: self.height,
+            reports_zero_size: self.reports_zero_size,
             states,
             original: None,
             ref_state: Some(name.to_owned()),
@@ -1188,7 +1197,7 @@ impl Vm<'_> {
                     return self.icon_ref_bytes(inner);
                 }
                 self.zero_sized_icon(value).then(|| {
-                    let icon = Icon { width: 0, height: 0, states: Vec::new(), original: None, ref_state: None };
+                    let icon = Icon::empty();
                     icon.ref_bytes()
                 })
             }
@@ -1196,10 +1205,8 @@ impl Vm<'_> {
         }
     }
 
-    /// `new /icon()` is an object with no decoded pixel value. DD keeps it as a
-    /// zero-sized icon: reads report 0 and every transform is a no-op that leaves
-    /// the object unchanged. Treating it as an errored pixel value makes TG's
-    /// `getFlatIcon()` return null and produces the `null.Scale()` cascade.
+    /// Whether this icon has an empty pixel atlas. This changes after Insert,
+    /// even for an icon that still reports zero from Width() and Height().
     pub(crate) fn zero_sized_icon(&self, value: Val) -> bool {
         if value.tag == PIXELS {
             return self.icon_store.icons.borrow()
@@ -1393,7 +1400,7 @@ impl Vm<'_> {
                 return self.icon_pixels(inner);
             }
             if self.zero_sized_icon(value) {
-                return Ok(Rc::new(Icon { width: 0, height: 0, states: Vec::new(), original: None, ref_state: None }));
+                return Ok(Rc::new(Icon::empty()));
             }
         }
         Err(format!(
@@ -1449,7 +1456,7 @@ impl Vm<'_> {
     /// `PIXELS` internally; returning an object here makes Width/Scale read a
     /// null receiver.
     pub(crate) fn new_empty_icon(&self) -> Val {
-        self.store_icon(Rc::new(Icon { width: 0, height: 0, states: Vec::new(), original: None, ref_state: None }))
+        self.store_icon(Rc::new(Icon::empty()))
     }
 
     /// Method-call form of the icon built-ins. Some DM call sites use the
@@ -1476,6 +1483,7 @@ impl Vm<'_> {
         let result = match name {
             "Width" => return Some(self.icon_size(target, Val::num(1.0))),
             "Height" => return Some(self.icon_size(target, Val::num(2.0))),
+            "GetPixel" => return Some(self.icon_pixel(&args)),
             "IconStates" => {
                 return Some(self.icon_states(target).map(|states| Val {
                     tag: 0x28,
@@ -1650,8 +1658,7 @@ impl Vm<'_> {
         let dir = arg(3).as_f32() as i32;
         let frame = (arg(4).as_f32() as usize).max(1);
         let moving = self.truthy(&arg(5));
-        // A zero-sized source has no pixels to copy. A completely empty source
-        // is a no-op, which TG relies on after getFlatIcon()'s `no_anim` cleanup.
+        // An empty source atlas has no pixels to copy.
         // A zero-sized source that still has state metadata records the requested
         // name on the destination without changing its pixels.
         if self.zero_sized_icon(new_icon) {
@@ -1666,30 +1673,6 @@ impl Vm<'_> {
                 icon.states.push(state);
             }
             return Ok(self.store_icon(pixels));
-        }
-        // Inserting pixels into a zero-sized destination is also a no-op for
-        // the pixels, but dd.exe still records the requested state name. That
-        // is what `icon_states(cleaned)` sees in TG's flattened icons.
-        if self.zero_sized_icon(base) {
-            let mut zero = self.icon_pixels(base)?;
-            let icon = Icon::edit(&mut zero);
-            if !icon.states.iter().any(|state| state.name == name && state.moving == moving) {
-                // Invalid direction values are "unspecified", like 0.
-                let direction = if dir == 0 {
-                    0
-                } else {
-                    DIRECTIONS
-                        .iter()
-                        .position(|&value| value == dir)
-                        .unwrap_or(0)
-                };
-                let mut state = State::new(name);
-                state.moving = moving;
-                state.directions = if direction >= 4 { 8 } else if direction > 0 { 4 } else { 1 };
-                state.frames = frame;
-                icon.states.push(state);
-            }
-            return Ok(self.store_icon(zero));
         }
         let source = self.read_icon(new_icon)?;
         let incoming = source.states.first().ok_or("bad icon operation")?;
@@ -2127,7 +2110,9 @@ impl Vm<'_> {
 
     pub(crate) fn icon_size(&self, icon: Val, axis: Val) -> Result<Val, String> {
         let icon = self.icon_pixels(icon)?;
-        let size = if axis.as_f32() == 1.0 {
+        let size = if icon.reports_zero_size {
+            0
+        } else if axis.as_f32() == 1.0 {
             icon.width
         } else {
             icon.height
@@ -2236,6 +2221,7 @@ fn transform_tiles(
     Ok(Icon {
         width,
         height,
+        reports_zero_size: icon.reports_zero_size,
         states,
         original: None,
         ref_state: None,
@@ -2288,7 +2274,7 @@ mod dmi_export_tests {
         walk.tiles = (0..8).map(|i| tile(i, w, h, 40)).collect();
         let mut idle = State::new("idle".into());
         idle.tiles = vec![tile(99, w, h, 40)];
-        let icon = Icon { width: w, height: h, states: vec![walk, idle], original: None, ref_state: None };
+        let icon = Icon { width: w, height: h, reports_zero_size: false, states: vec![walk, idle], original: None, ref_state: None };
         let back = round_trip(&icon);
         assert_eq!(back.states.len(), 2);
         assert_eq!(back.states[0].name, "walk");
@@ -2305,7 +2291,7 @@ mod dmi_export_tests {
         let (w, h) = (32, 32);
         let mut state = State::new(String::new());
         state.tiles = vec![tile(1, w, h, 1000)];
-        let icon = Icon { width: w, height: h, states: vec![state], original: None, ref_state: None };
+        let icon = Icon { width: w, height: h, reports_zero_size: false, states: vec![state], original: None, ref_state: None };
         let back = round_trip(&icon);
         assert_eq!(back.states[0].tiles, icon.states[0].tiles);
     }
@@ -2315,7 +2301,7 @@ mod dmi_export_tests {
         let (w, h) = (4, 4);
         let mut state = State::new(String::new());
         state.tiles = vec![tile(1, w, h, 2)];
-        let icon = Icon { width: w, height: h, states: vec![state], original: None, ref_state: None };
+        let icon = Icon { width: w, height: h, reports_zero_size: false, states: vec![state], original: None, ref_state: None };
         let bytes = icon.dmi_png().unwrap();
         let idat = bytes.windows(4).position(|c| c == b"IDAT").unwrap();
         assert_eq!(&bytes[idat + 4..idat + 6], &[0x08, 0x99]);
@@ -2338,7 +2324,7 @@ mod client_ordinal_tests {
     fn pixels(colour: Pixel) -> Rc<Icon> {
         let mut state = State::new(String::new());
         state.tiles.push(vec![colour; 16]);
-        Rc::new(Icon { width: 4, height: 4, states: vec![state], original: None, ref_state: None })
+        Rc::new(Icon { width: 4, height: 4, reports_zero_size: false, states: vec![state], original: None, ref_state: None })
     }
 
     #[test]

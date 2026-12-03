@@ -1,6 +1,5 @@
-// Insert into a freshly constructed /icon() stays zero-sized but records the
-// state name; a truly empty zero-sized source is a no-op. TG's getFlatIcon()
-// relies on both.
+// Insert into a fresh /icon() keeps Width()/Height() at zero. Named states
+// still have pixels, which TG's getFlatIcon() blends into its portrait.
 
 /proc/t1()
 	var/icon/source = icon('sq.png')
@@ -162,7 +161,7 @@
     I.Insert(icon('sq.png'), "x", 1, 17, 0)
     return "[I.Width()]x[I.Height()]|[state_names(I)]"
 
-// A zero-sized source that already has recorded state metadata is still a no-op.
+// Inserting a source with recorded states carries the requested state name.
 /proc/t28()
     var/icon/z = fresh_zero()
     z.Insert(icon('sq.png'), "carried", 1, 1, 0)
@@ -202,3 +201,39 @@
 /proc/t34()
     var/icon/I = icon('variants.dmi')
     return "m0=[jointext(I.IconStates(), ",")]|m1=[jointext(I.IconStates(1), ",")]"
+
+/proc/solid_tile(w, h, paint)
+    var/icon/tile = icon('sq.png')
+    tile.Scale(w,h)
+    tile.DrawBox(paint,1,1,w,h)
+    return tile
+
+/proc/portrait_layer()
+    var/icon/layer = new /icon()
+    layer.Insert(solid_tile(2,3,"#11dd33"), "", SOUTH, 1, 0)
+    return layer
+
+/proc/t35()
+    var/icon/layer = portrait_layer()
+    var/icon/poster = solid_tile(4,4,"#b9c0c7")
+    poster.Blend(layer,ICON_OVERLAY)
+    return "[layer.Width()]x[layer.Height()]|[layer.GetPixel(2,3)]|[poster.GetPixel(2,3)]|[poster.GetPixel(4,4)]"
+
+/proc/t36()
+    var/icon/layer = portrait_layer()
+    var/icon/selected = icon(layer,"",SOUTH,1,0)
+    var/icon/reloaded = icon(fcopy_rsc(layer))
+    return "[selected.Width()]x[selected.Height()]|[selected.GetPixel(2,3)]|[reloaded.GetPixel(2,3)]"
+
+/proc/t37()
+    var/icon/layer = portrait_layer()
+    layer.Scale(4,4)
+    layer.DrawBox("#dd3322",1,1,1,1)
+    return "[layer.Width()]x[layer.Height()]|[layer.GetPixel(1,1)]|[layer.GetPixel(4,4)]"
+
+/proc/t38()
+    var/icon/layer = portrait_layer()
+    layer.Insert(solid_tile(4,4,"#6688cc"),"large",SOUTH,1)
+    var/icon/poster = solid_tile(5,5,"#b9c0c7")
+    poster.Insert(layer,"copied",SOUTH,1)
+    return "[layer.Width()]x[layer.Height()]|[layer.GetPixel(4,4)]|[layer.GetPixel(4,4,"large")]|[poster.Width()]x[poster.Height()]|[poster.GetPixel(4,4,"copied")]"
