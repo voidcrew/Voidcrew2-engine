@@ -284,6 +284,7 @@ fn object_rank(class_tag: Option<u8>) -> u8 {
 pub(crate) struct Lists<'a> {
     counts: &'a RefCell<super::refcount::RefCounts>,
     pub(crate) region_profile: Option<&'a super::region_profile::RegionProfile>,
+    text_refs: &'a super::textref::LentIds,
     pub(crate) items: &'a PhaseCell<ListRows<Positions>>,
     pub(crate) assoc: &'a PhaseCell<ListRows<Assoc>>,
     pub(crate) alists: &'a PhaseCell<HashSet<u32>>,
@@ -408,6 +409,7 @@ impl Lists<'_> {
             self.assoc.borrow_mut().grow_empty(slots.len());
             id
         };
+        self.bind_text_reference(id, false);
         counted::candidate(self.counts, Val { tag: 0x28, data: id });
         id
     }
@@ -607,7 +609,15 @@ impl Lists<'_> {
         if let Some(assoc) = assoc {
             for (key, value) in assoc.iter() { table.remove(key); table.remove(value); }
         }
+        table.forget_text_target(Val { tag: 0x28, data: id });
         self.mark_dead(id);
+    }
+
+    /// Only a collector proof of no aliases can retire the dictionary type
+    /// entry. An explicitly deleted list may still be present in a raw slot.
+    pub(super) fn collect(&self, id: u32) {
+        self.kill(id);
+        self.alists.borrow_mut().remove(&id);
     }
 
     /// A native vis view ceases to exist with its owner even if DM holds a
@@ -615,10 +625,12 @@ impl Lists<'_> {
     /// collector can independently check and free its empty backing storage.
     pub(super) fn expire_empty_view(&self, id: u32) {
         debug_assert_eq!(self.len(id), 0);
+        self.counts.borrow_mut().forget_text_target(Val { tag: 0x28, data: id });
         self.mark_dead(id);
     }
 
     fn mark_dead(&self, id: u32) {
+        self.text_refs.release_reference(if self.is_alist(id) { 0x55 } else { 0x0f }, id);
         self.dead.borrow_mut().insert(id);
     }
 
@@ -665,11 +677,18 @@ impl Lists<'_> {
             // list dirty, so the insert path can skip the membership scan.
             self.assoc_only.borrow_mut().insert(id);
         }
+        self.bind_text_reference(id, alist);
         // A freshly created list has zero references until a slot stores it.
         // Queue it so an unreferenced temporary is reclaimed at the next safe
         // point instead of retaining its items forever.
         counted::candidate(self.counts, Val { tag: 0x28, data: id });
         id
+    }
+
+    fn bind_text_reference(&self, id: u32, alist: bool) {
+        if self.text_refs.new_reference(if alist { 0x55 } else { 0x0f }, id) {
+            self.counts.borrow_mut().observe_text_target(Val { tag: 0x28, data: id });
+        }
     }
 
     /// A list owned by an engine store rather than a DM slot.
@@ -1101,6 +1120,7 @@ impl WorldState {
         Lists {
             counts: &self.ref_counts,
             region_profile: self.region_profile.as_deref(),
+            text_refs: &self.lent_ids,
             items: &self.dmlists,
             assoc: &self.assoc,
             alists: &self.alist_ids,

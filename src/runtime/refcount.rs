@@ -1485,7 +1485,7 @@ impl<'a> Vm<'a> {
             let v = Val { tag: 0x28, data: id };
             if !roots.contains(&key(v)) && self.stored_zero(v) && self.ordinary_list(id) {
                 self.guard_release(&mut guard, &roots, v);
-                self.lists().kill(id);
+                self.lists().collect(id);
             }
         }
     }
@@ -1563,7 +1563,7 @@ impl<'a> Vm<'a> {
                 {
                     self.guard_release(&mut guard, &roots, v);
                     self.world.contents.borrow_mut().vis.expired.remove(&id);
-                    self.lists().kill(id);
+                    self.lists().collect(id);
                 } else {
                     let proxy = self.world.vars_proxies.borrow().get(&id).copied();
                     if let Some(VarProxy::Obj(owner)) = proxy
@@ -1579,7 +1579,7 @@ impl<'a> Vm<'a> {
                         counts.proxy_owners.remove(&owner);
                         counts.ambiguous_proxy_owners.remove(&owner);
                         drop(counts);
-                        self.lists().kill(id);
+                        self.lists().collect(id);
                     }
                 }
                 continue;
@@ -2451,7 +2451,7 @@ impl<'a> Vm<'a> {
                     self.world.vars_proxies.borrow_mut().remove(&id);
                 }
                 self.world.contents.borrow_mut().vis.expired.remove(&id);
-                self.lists().kill(id);
+                self.lists().collect(id);
                 if stats {
                     SETTLE_KILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
