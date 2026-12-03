@@ -122,11 +122,23 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
             zero_gc_entries += 1;
         }
     }
-    let mut zero_objects = 0;
+    let mut zero_objects = 0usize;
+    let mut class_counts = vec![[0u32; 4]; vm.class_paths.len() + 1];
     // Coordinate turfs are rooted by the grid and have no arena reference counter.
     for id in 0..heap.arena_len() {
-        zero_objects += usize::from(heap.class_of(id).is_some() && counts.object(id) == 0);
+        let Some(class) = heap.class_of(id) else { continue };
+        let row = &mut class_counts[(class as usize).min(vm.class_paths.len())];
+        row[0] += 1;
+        if counts.object(id) == 0 {
+            zero_objects += 1;
+            row[1] += 1;
+            row[2] += u32::from(counts.tick_pending_object(id));
+            row[3] += u32::from(heap.loc_of(id).is_some());
+        }
     }
+    let by_class: std::collections::BTreeMap<_, _> = class_counts.into_iter().enumerate()
+        .filter(|(_, row)| row[0] != 0)
+        .map(|(class, row)| (vm.class_paths.get(class).map_or("<native>", String::as_str), row)).collect();
     let strings = vm.world.dyn_strings.borrow();
     let string_cache = vm.string_cache.borrow();
     let mut string_stats = strings.memory();
@@ -161,6 +173,8 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
         "strings": string_stats,
         "text_refs": vm.world.lent_ids.memory_stats(),
         "appearances": vm.appearances.borrow().memory_stats(),
+        "object_lifetimes": {"columns": ["live", "zero_stored", "queued_zero", "zero_with_loc"], "by_class": by_class},
+        "overlay_lifetimes": vm.appearances.borrow().overlay_census(vm),
         "resources": {"dynamic_count": vm.icon_store.dynamic.borrow().len(),
                       "archive": vm.icon_store.resources.get().and_then(|r| r.as_ref().ok()).map(|r| r.memory_stats())},
         "grid": {"cells": grid.turfs.len(), "bytes": vec_bytes(&grid.turfs),

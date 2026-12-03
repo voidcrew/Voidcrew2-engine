@@ -401,6 +401,30 @@ impl AppearanceStore {
         serde_json::json!({"entries": self.entries.len(), "overlay_lists": self.special.len(), "bytes": bytes})
     }
 
+    /// Requested census only. A registered view can be current, replaced or
+    /// associated with a retired owner. Break out external stored references.
+    pub(crate) fn overlay_census(&self, vm: &Vm<'_>) -> serde_json::Value {
+        let mut classes = std::collections::BTreeMap::<&str, [usize; 4]>::new();
+        if let Some(ids) = &self.ids {
+            let heap = vm.heap();
+            let counts = vm.world.ref_counts.borrow();
+            for (&id, view) in &self.special {
+                let class = heap.class_of(view.owner);
+                let name = class.and_then(|c| vm.class_paths.get(c as usize)).map_or(
+                    if class.is_some() { "<native>" } else { "<deleted>" }, String::as_str);
+                let field = if view.under { ids.underlays } else { ids.overlays };
+                let current = heap.own(view.owner, field) == Some(Val { tag: 0x28, data: id });
+                let row = classes.entry(name).or_default();
+                row[0] += 1;
+                row[1] += usize::from(current);
+                row[2] += usize::from(counts.list(id) > u32::from(current));
+                row[3] += usize::from(!current && counts.list(id) == 0);
+            }
+        }
+        serde_json::json!({"columns": ["registered", "current", "external_stored", "superseded_zero"],
+            "by_owner_class": classes})
+    }
+
     /// Values owned by interned appearances. DD appearance records hold counted
     /// `Value`s; these are native roots/counters for the refcount table.
     pub(crate) fn for_each_value(&self, visit: impl FnMut(Val)) {

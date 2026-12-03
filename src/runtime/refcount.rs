@@ -407,6 +407,10 @@ impl RefCounts {
         }
     }
 
+    pub(crate) fn tick_pending_object(&self, id: u32) -> bool {
+        self.large.as_ref().is_some_and(|pending| pending.words[1].contains(id))
+    }
+
     pub(crate) fn object(&self, id: u32) -> u32 {
         self.objects.get(id)
     }
