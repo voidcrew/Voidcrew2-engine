@@ -629,6 +629,7 @@ fn dispatch_topics(
                     vm.client_builtin("Topic", client, &args, &frame, 0).unwrap_or(Ok(Val::null()))
                 }
             };
+            net::server::topic_result(conn, &topic.href, result.is_ok());
             if let Err(error) = result {
                 eprintln!("[topic] /client/Topic error: {}", net::sanitize_single_line(&error));
             }
