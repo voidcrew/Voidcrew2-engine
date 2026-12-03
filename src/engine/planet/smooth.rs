@@ -40,6 +40,16 @@ impl Surface<'_> {
 
 fn junction(grid: &Surface, smooth_areas: &[Option<Vec<u8>>], c: usize) -> Option<u8> {
     let class = grid.class(c);
+    let home = usize::from(grid.level.area[c]);
+    junction_for(class, |dir| {
+        grid.step(c, dir)
+            .filter(|&n| smooth_areas.get(home).and_then(Option::as_ref)
+                .is_none_or(|areas| areas.contains(&grid.level.area[n])))
+            .map(|n| grid.class(n))
+    })
+}
+
+pub(crate) fn junction_for<'a>(class: &TileClass, neighbor_at: impl Fn((i32, i32)) -> Option<&'a TileClass>) -> Option<u8> {
     let flags = class.smoothing_flags;
     if flags & (BITMASK | CARDINALS_ONLY) == 0 {
         return Some(0);
@@ -47,18 +57,10 @@ fn junction(grid: &Surface, smooth_areas: &[Option<Vec<u8>>], c: usize) -> Optio
     if flags & (OBJ | BORDER_OBJECT | PROC_FILTER) != 0 {
         return None;
     }
-    let home = usize::from(grid.level.area[c]);
     let matches = |dir| -> Option<bool> {
-        let n = grid.step(c, dir).filter(|&n| {
-            smooth_areas
-                .get(home)
-                .and_then(Option::as_ref)
-                .is_none_or(|areas| areas.contains(&grid.level.area[n]))
-        });
-        let Some(n) = n else {
+        let Some(neighbor) = neighbor_at(dir) else {
             return Some(flags & BORDER != 0);
         };
-        let neighbor = grid.class(n);
         let matched = class
             .can_smooth_with
             .iter()

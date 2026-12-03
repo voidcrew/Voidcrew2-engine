@@ -552,12 +552,66 @@ struct LevelOutput {
     terrain_offset: Cell<usize>,
 }
 
+/// Import frozen type selections from an authored DM planner. Area identifiers
+/// index the palette provided at commit. No VM values cross the worker boundary.
+pub(super) fn from_grid(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let ([w, h, paths, area_keys, class_rows], options) = record_with_options(
+        cx, args[0], ["width", "height", "padded", "areas", "classes"], &["image_multiz"],
+    )?;
+    let image_multiz = options
+        .get("image_multiz")
+        .map_or(Ok(0), |&v| uint(v, "image_multiz", 0, 1))? != 0;
+    let width = uint(w, "width", 1, 1024)? as u16;
+    let height = uint(h, "height", 1, 1024)? as u16;
+    let stride = usize::from(width) + 2;
+    let n = usize::from(width) * usize::from(height);
+    let mut classes = BTreeMap::new();
+    for (key, value) in api::assoc_items(cx, class_rows)? {
+        let id = class(cx, key, 10, "turf")?;
+        classes.insert(id, tile_class(cx, id, value)?);
+    }
+    let paths = api::list_items(cx, paths)?;
+    let area_keys = api::list_items(cx, area_keys)?;
+    if area_keys.len() != n || paths.len() != stride * (usize::from(height) + 2) {
+        return Err("authored terrain dimensions do not match".into());
+    }
+    let mut padded = Vec::with_capacity(paths.len());
+    for (i, v) in paths.into_iter().enumerate() {
+        let edge = i < stride || i >= stride * (usize::from(height) + 1) || i % stride == 0 || i % stride == stride - 1;
+        if edge && v.tag == 0 {
+            padded.push(None);
+        } else {
+            let id = class(cx, v, 10, "turf")?;
+            if !classes.contains_key(&id) {
+                return Err("authored grid references an undeclared turf".into());
+            }
+            padded.push(Some(id));
+        }
+    }
+    let areas = area_keys.into_iter().map(|a| byte(a, "area key")).collect::<Result<Vec<_>, _>>()?;
+    let grid = emit::authored::AuthoredGrid { width, height, padded, areas, classes, image_multiz };
+    let job = JobSpec {
+        system: "planet", seed: 0, deadline_tick: None, latency_ticks: None, bytes_hint: n * 112,
+        run: Box::new(move |worker| package(grid.encode(worker)?, BTreeSet::new(), worker)),
+    };
+    let handle = cx.vm.engine.jobs.submit(cx.vm.now.get(), job);
+    Ok(BridgeOut::Value(Val::num(handle.map_or(0, |h| h.0) as f32)))
+}
+
 pub(super) fn generate(
     spec: &PlanetSpecV2,
     p: &GenParams,
     cx: &dyn GenCx,
 ) -> Result<JobOutput, String> {
     let result = emit::generate(spec, p, cx)?;
+    let special_ore = spec.ore.walls.values()
+        .flat_map(|profiles| &profiles[usize::from(p.band)].choices)
+        .filter_map(|&(pick, _)| match pick { OrePick::SpecialTurf(id) => Some(id), _ => None })
+        .collect();
+    package(result, special_ore, cx)
+}
+
+fn package(result: emit::PlanetResultV2, special_ore: BTreeSet<TypeId>, cx: &dyn GenCx) -> Result<JobOutput, String> {
     let mut turfs = BTreeMap::new();
     let mut ore = BTreeMap::new();
     let mut caves = 0;
@@ -577,29 +631,20 @@ pub(super) fn generate(
                 .iter()
                 .find(|c| c.name == name)
                 .map(|c| &c.bytes)
-                .ok_or_else(|| format!("missing stage-2 output column {name}"))
+                .map(Vec::as_slice)
+                .unwrap_or_default()
         };
-        for pair in column("mineralType")?.chunks_exact(2) {
+        for pair in column("mineralType").chunks_exact(2) {
             let index = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
             if index != 0 {
                 *ore.entry(level.mineral_types[index - 1]).or_default() += 1;
             }
         }
-        river += column("planet_river")?
+        river += column("planet_river")
             .iter()
             .map(|byte| byte.count_ones() as usize)
             .sum::<usize>();
     }
-    let special_ore = spec
-        .ore
-        .walls
-        .values()
-        .flat_map(|profiles| &profiles[usize::from(p.band)].choices)
-        .filter_map(|&(pick, _)| match pick {
-            OrePick::SpecialTurf(id) => Some(id),
-            _ => None,
-        })
-        .collect();
     Ok(Box::new(Output {
         recipe: None,
         levels: result
@@ -850,7 +895,10 @@ pub(crate) fn prepare_level(cx: &BridgeCx, job: JobHandle, index: usize, z: u16,
         let (data, columns) = selected.prepared.resolve(cx,&selected.level)?;
         let convert_ms = start.elapsed().as_secs_f64()*1000.;
         let rect = InstalledRect { z,x,y,w:data.width,h:data.height };
-        let plan = Install::begin(cx.vm,rect,data,areas,selected.prepared.layout.clone(),columns)?;
+        let plan = Install::begin(
+            cx.vm, rect, data, areas, selected.prepared.layout.clone(), columns,
+            selected.level.image_multiz,
+        )?;
         Ok((rect,plan,convert_ms))
     })?
 }
@@ -863,6 +911,23 @@ pub(crate) fn publish_level(cx: &BridgeCx, job: JobHandle, index: usize, rect: I
             rect,births,plane:plan.plane,areas:plan.areas,lighting:plan.stats.lighting,cursor:Cell::new(0),
         }));
         selected.publish_eager(plan.stats.eager);
+    })
+}
+
+/// Turf references keep their coordinates across ChangeTurf, including same-type replacements.
+pub(super) fn image_current(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let handle = job(cx, args[0])?;
+    let depth = (uint(args[1], "depth", 1, u16::MAX.into())? - 1) as usize;
+    let turf = args[2];
+    let tiles = cx.vm.world.tiles.as_deref().ok_or("image lookup requires tiles")?;
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        let current = turf.tag == 0x29 && out.levels.get(depth).is_some_and(|level| {
+            level.installed.borrow().as_ref().is_some_and(|c| {
+                c.current(tiles, &level.level.data, turf.data).is_some()
+                    && tiles.installed_image(turf.data) != 0
+            })
+        });
+        BridgeOut::Value(Val::num(if current { 1. } else { 0. }))
     })
 }
 
@@ -976,6 +1041,9 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
         let level = &out.levels.get(depth).ok_or("missing worker depth")?.level;
         let d = &level.data;
+        if level.biome_keys.is_empty() {
+            return Err("authored terrain has no generated biome rows".into());
+        }
         let col = |name| &d.columns.iter().find(|c| c.name == name).unwrap().bytes;
         let (biome, flags, river, ore, amt, scan, floor, junction) = (
             d.columns.iter().find(|c|c.name=="generating_biome").map(|c| &c.bytes),

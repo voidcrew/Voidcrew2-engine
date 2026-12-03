@@ -22,6 +22,7 @@ struct Receipt {
     air: Val,
     lighting: Val,
     sources: Val,
+    image_multiz: Val,
     eager: Val,
     masks: Val,
 }
@@ -32,6 +33,7 @@ impl Receipt {
             air: empty(),
             lighting: empty(),
             sources: empty(),
+            image_multiz: empty(),
             eager: empty(),
             masks: empty(),
         }
@@ -47,6 +49,7 @@ impl Receipt {
             (self.air, &p.stats.air_boundary),
             (self.lighting, &p.stats.lighting),
             (self.sources, &p.stats.sources),
+            (self.image_multiz, &p.stats.image_multiz),
         ] {
             append(
                 dst,
@@ -90,6 +93,7 @@ impl Receipt {
                 ("lighting_tiles", self.lighting),
                 ("source_tiles", self.sources),
                 ("eager_tiles", self.eager),
+                ("image_multiz", self.image_multiz),
                 (
                     "previous_areas",
                     object_list(cx, stats.previous_areas.clone()),
@@ -124,7 +128,7 @@ impl Sessions {
         if let Some((_, s)) = &*self.current.try_borrow().ok()? {
             s.op.visit_roots(visit);
             if let Some(r) = &s.receipt {
-                for v in [r.air, r.lighting, r.sources, r.eager, r.masks] {
+                for v in [r.air, r.lighting, r.sources, r.image_multiz, r.eager, r.masks] {
                     visit(v);
                 }
             }

@@ -85,6 +85,7 @@ pub(crate) struct Install {
     pub(crate) areas: Vec<u32>,
     pub(crate) plane: Option<stack::Plane>,
     fallback: Vec<u16>,
+    multiz_classes: Vec<bool>,
     listener_fields: Vec<u32>,
     air: Vec<Option<Val>>,
     v3: Vec<bool>,
@@ -174,6 +175,7 @@ impl Fixture {
             areas,
             self.layout.clone(),
             streams,
+            false,
         )
     }
 }
@@ -185,6 +187,7 @@ impl Install {
         area_keys: &[(u8, u32)],
         layout: Layout,
         streams: Vec<(&'static str, ColumnValues)>,
+        image_multiz: bool,
     ) -> Result<Self, String> {
         let tiles = r.empty(vm)?;
         if data.classes.is_empty()
@@ -412,12 +415,18 @@ impl Install {
             .classes
             .iter()
             .any(|&class| vm.heap().tagged_class(class));
+        let multiz_classes = data
+            .classes
+            .iter()
+            .map(|&class| image_multiz && tiles.certified.is_smoothed(&vm.class_paths[class as usize]))
+            .collect();
         Ok(Self {
             data,
             layout,
             areas,
             plane,
             fallback,
+            multiz_classes,
             listener_fields: vm.string_ids("_listen_lookup"),
             air,
             v3,
@@ -438,7 +447,7 @@ impl Install {
         })
     }
 
-    fn cell(&self, vm: &Vm, tiles: &TileMap, rect: Rect, i: usize) -> Cell {
+    fn cell(&mut self, vm: &Vm, tiles: &TileMap, rect: Rect, i: usize) -> Cell {
         let k = self.layout.rows[i] as usize;
         let mut c = self.data.cells[k];
         if c.image != 0
@@ -446,8 +455,12 @@ impl Install {
                 p.stacked() && p.live_above_or_below(vm, tiles, rect.id(i), &self.listener_fields)
             })
         {
-            c.image = 0;
-            c.look = self.fallback[k];
+            if self.multiz_classes[usize::from(c.class)] {
+                self.stats.image_multiz.push(rect.id(i));
+            } else {
+                c.image = 0;
+                c.look = self.fallback[k];
+            }
         }
         c
     }

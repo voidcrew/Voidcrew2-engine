@@ -80,7 +80,7 @@ impl Plane {
     }
 
     // A live registration can observe multiz_turf_new, and an existing shaft
-    // can own transparency state. Preserve the full initializer at these sites.
+    // can own transparency state. These sites need the ordinary DM notifications.
     pub fn live_above_or_below(self, vm: &Vm, tiles: &TileMap, id: u32, listener_fields: &[u32]) -> bool {
         let (x, y, _) = tile_xyz(id);
         [self.above, self.below].into_iter().flatten().any(|z| {
@@ -197,7 +197,7 @@ pub(super) fn resolve_rows(
                     let key = apps.iter().map(|v| v.data).collect();
                     let value = *lists.entry(key).or_insert_with(|| {
                         tiles
-                            .cached_overlay_list(overlays, |v| vm.lists().items(v.data) == apps)
+                            .cached_image_value(overlays, |v| vm.lists().items(v.data) == apps)
                             .unwrap_or_else(|| Val {
                                 tag: 0x28,
                                 data: vm.lists().create(apps, false),

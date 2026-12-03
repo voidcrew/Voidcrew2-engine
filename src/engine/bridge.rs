@@ -348,6 +348,10 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     }
     if versions.iter().any(|(name, _)| *name == "level") {
         versions.push(("level_vertical", Val::num(1.)));
+        versions.push(("level_smoothed", Val::num(2.)));
+        if versions.iter().any(|(name, _)| *name == "recipe") {
+            versions.push(("recipe_perimeter", Val::num(1.)));
+        }
         versions.extend([("level_certify", Val::num(1.)), ("level_image", Val::num(3.)), ("level_lighting", Val::num(2.)),
             ("level_air", Val::num(1.)), ("level_release_vertical", Val::num(1.)),
             ("level_commit_bands", Val::num(1.)), ("level_stack", Val::num(1.)),
