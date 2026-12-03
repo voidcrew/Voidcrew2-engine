@@ -22,6 +22,7 @@ pub(crate) struct WorldSettings {
     pub(crate) tick_millis: u32,
     /// String id of the compiled `/client/script`, if any.
     pub(crate) client_script: Option<u32>,
+    pub(crate) control_freak: u16,
     /// `world.view` as `(width, height)` in tiles.
     pub(crate) view_size: (i32, i32),
     pub(crate) tile_w: u16,
@@ -60,9 +61,7 @@ pub(crate) fn read_world_settings(data: &[u8], h: &Header, at: usize, map_w: u16
     }
     r.u8();
     r.u8();
-    if large || ver > 0x19E {
-        r.u16();
-    }
+    let control_freak = if large || ver >= 415 { r.u16() } else { 0 };
     r.u8();
     let mut client_script = None;
     if large || ver > 0xE5 {
@@ -147,6 +146,7 @@ pub(crate) fn read_world_settings(data: &[u8], h: &Header, at: usize, map_w: u16
         name,
         tick_millis,
         client_script,
+        control_freak,
         view_size,
         tile_w,
         tile_h,
@@ -366,6 +366,7 @@ pub(crate) struct Layout {
     pub(crate) tick_millis: u32,
     /// String id of the `/client/script` text stored in the world-defaults tail.
     pub(crate) client_script: Option<u32>,
+    pub(crate) control_freak: u16,
     /// Raw `world.icon_size` components from the world-defaults tail.
     pub(crate) tile_w: u16,
     pub(crate) tile_h: u16,
@@ -628,6 +629,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         global_initializer: world.global_initializer,
         tick_millis: world.tick_millis,
         client_script: world.client_script,
+        control_freak: world.control_freak,
         tile_w: world.tile_w,
         tile_h: world.tile_h,
         map_format: world.map_format,
@@ -799,6 +801,7 @@ pub(crate) fn compute_layout_from_offsets(
         global_initializer: world.global_initializer,
         tick_millis: world.tick_millis,
         client_script: world.client_script,
+        control_freak: world.control_freak,
         tile_w: world.tile_w,
         tile_h: world.tile_h,
         map_format: world.map_format,
@@ -991,7 +994,7 @@ mod tests {
         if lhs >= 0x203 {
             b.u16(516).u16(0);
         }
-        b.u8(0).u8(1).u16(1).u8(0).id(script).u16(0).u16(view);
+        b.u8(0).u8(1).u16(0x1234).u8(0).id(script).u16(0).u16(view);
         b
     }
 
@@ -1010,6 +1013,7 @@ mod tests {
         );
         assert_eq!(w.tick_millis, 50);
         assert_eq!(w.client_script, Some(87808));
+        assert_eq!(w.control_freak, 0x1234);
         assert_eq!(w.view_size, (15, 15));
         assert_eq!((w.tile_w, w.tile_h, w.map_format), (32, 32, 2));
         assert_eq!(w.end, end);
@@ -1025,6 +1029,7 @@ mod tests {
         let end = b.0.len();
         let w = read_world_settings(&b.0, &h, 0, 30, 30);
         assert_eq!(w.client_script, Some(437));
+        assert_eq!(w.control_freak, 0x1234);
         assert_eq!(w.view_size, (19, 13));
         assert_eq!((w.tile_w, w.tile_h, w.map_format), (48, 24, 2));
         assert_eq!(w.end, end);

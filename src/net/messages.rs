@@ -36,6 +36,7 @@ pub const S2C_MOB_GONE: u16 = 0x006e;
 pub const S2C_OBJ_GONE: u16 = 0x006f;
 pub const S2C_RESLIST: u16 = 0x000e;
 pub const S2C_CONFIG: u16 = 0x003b;
+pub const S2C_CONTROL_FREAK: u16 = 0x00e2;
 pub const S2C_APPEARANCE: u16 = 0x0026;
 /// Plain `target << text` output: [value\n\0], with no skin control.
 pub const S2C_TEXT_OUTPUT: u16 = 0x0027;
@@ -383,27 +384,18 @@ pub fn world_info(name: &str) -> Vec<u8> {
     w.into_vec()
 }
 
-/// Stock DD sends a zero skin/hub flag word when the world has no hub and 1
-/// when it does. The same rule applies to both 0x00ef and 0x00af.
-pub fn skin_hub_flags(hub: &str) -> u16 {
-    if hub.is_empty() { 0 } else { 1 }
-}
-
 /// 0x00ef: the world skin by resource id. 0xffffffff means no .dmf skin.
-/// Layout: [resid u32][hub cstring][flags u16].
-pub fn skin_resource(res_id: u32, hub: &str, flags: u16) -> Vec<u8> {
+/// Layout: [resid u32][hub cstring][control_freak u16].
+pub fn skin_resource(res_id: u32, hub: &str, control_freak: u16) -> Vec<u8> {
     let mut w = Writer::with_capacity(8 + hub.len());
-    w.u32le(res_id).cstr_wire(hub).u16le(flags);
+    w.u32le(res_id).cstr_wire(hub).u16le(control_freak);
     w.finish()
 }
 
-/// 0x00af: [skin cstring][hub cstring]? [flags u16]?.
-pub fn skin_text(dmf: &str, hub: &str, flags: Option<u16>) -> Vec<u8> {
+/// 0x00af: [skin cstring][hub cstring][control_freak u16].
+pub fn skin_text(dmf: &str, hub: &str, control_freak: u16) -> Vec<u8> {
     let mut w = Writer::new();
-    w.cstr_wire(dmf).cstr_wire(hub);
-    if let Some(f) = flags {
-        w.u16le(f);
-    }
+    w.cstr_wire(dmf).cstr_wire(hub).u16le(control_freak);
     w.finish()
 }
 
@@ -1635,18 +1627,15 @@ mod tests {
     }
 
     #[test]
-    fn skin_frames_carry_hub_flags() {
-        // keymove: skin but no hub, stock ends both skin frames with flags 0.
-        assert_eq!(skin_hub_flags(""), 0);
-        assert_eq!(skin_resource(0xb5b7_a680, "", skin_hub_flags("")),
+    fn skin_frames_carry_control_freak_independently_of_hub() {
+        assert_eq!(skin_resource(0xb5b7_a680, "", 0),
                    vec![0x80, 0xa6, 0xb7, 0xb5, 0, 0, 0]);
-        assert_eq!(skin_text("abc", "", Some(skin_hub_flags(""))), b"abc\0\0\0\0");
+        assert_eq!(skin_text("abc", "", 0), b"abc\0\0\0\0");
 
-        // TG: hub present, stock ends both skin frames with flags 1.
-        assert_eq!(skin_hub_flags("Exadv1.spacestation13"), 1);
+        assert_eq!(skin_text("", "", 0x1234), &[0, 0, 0x34, 0x12]);
         assert_eq!(skin_resource(0x5d600bed, "Exadv1.spacestation13", 1),
                    [&[0xed, 0x0b, 0x60, 0x5d][..], b"Exadv1.spacestation13\0", &[1, 0][..]].concat());
-        assert_eq!(skin_text("abc", "hub", Some(1)), b"abc\0hub\0\x01\x00");
+        assert_eq!(skin_text("abc", "hub", 1), b"abc\0hub\0\x01\x00");
     }
 
     #[test]

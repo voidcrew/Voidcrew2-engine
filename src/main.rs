@@ -342,6 +342,9 @@ fn start_client(
     };
     let client = Val::object(client_id);
     vm.init_client_builtin_fields(client);
+    if client_class == runtime::BUILTIN_CLIENT_CLASS {
+        vm.set_field_by_name(client, "control_freak", Val::num(f32::from(vm.world.control_freak)));
+    }
     vm.set_field_by_name(client, "show_popup_menus", Val::num(u8::from(server.default_show_popup_menus()) as f32));
     let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
     for (name, value) in [
@@ -1913,6 +1916,9 @@ fn publish_outbound(
                 Outbound::WinSet { clients, control, params } => {
                     eprintln!("[out] winset ctl={control:?} targets={clients:?} params={}", preview(params));
                 }
+                Outbound::ControlFreak { client, value } => {
+                    eprintln!("[out] control_freak={value} target={client}");
+                }
                 Outbound::PopupMenus { client, enabled } => {
                     eprintln!("[out] popup menus enabled={enabled} target={client}");
                 }
@@ -2097,6 +2103,7 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         Outbound::Frame { clients, typ, body } => {
             server.send_to_clients(&clients, typ, &body);
         }
+        Outbound::ControlFreak { client, value } => server.set_control_freak(client, value),
         Outbound::PopupMenus { client, enabled } => server.set_popup_menus(client, enabled),
         Outbound::FileSend { clients, res_id, file_type, name, params, data } => {
             server.send_file(&clients, res_id, file_type, &name, &params, data);
@@ -3166,6 +3173,8 @@ fn run(door: Option<net::door::Settings>) {
     // Built-in atom vars whose defaults come from the engine rather than the DMB.
     let neutral_gender = Val { tag: 0x06, data: id_of("neuter") };
     // The class flags word's gender field (bits 6-7).
+    let control_freak = layout.as_ref().map_or(0, |l| l.control_freak);
+    let control_freak_id = id_of("control_freak");
     let genders = ["neuter", "male", "female", "plural"].map(|g| Val { tag: 0x06, data: id_of(g) });
     // Ids of the built-in vars read from a class entry's own fields.
     let entry_text_ids = ["text", "desc", "suffix", "maptext"].map(|n| id_of(n));
@@ -3452,6 +3461,11 @@ fn run(door: Option<net::door::Settings>) {
                     // The class entry's own dir; SOUTH (2) is the default.
                     let dir = match l.class_list[i].dir { 0 => 2, d => d };
                     map.insert(dir_id, Val::num(f32::from(dir)));
+                }
+            }
+            if class_paths.get(i).is_some_and(|path| path == "/client" || path.starts_with("/client/")) {
+                if control_freak_id != 0xffff {
+                    map.insert(control_freak_id, Val::num(f32::from(control_freak)));
                 }
             }
             if verbs_id != 0xFFFF && !map.contains_key(&verbs_id) {
@@ -4168,6 +4182,7 @@ fn run(door: Option<net::door::Settings>) {
         globals,
         global_vars,
         class_defaults: defaults,
+        control_freak,
         class_list_defaults: list_defaults,
         class_tags,
         class_var_order,
@@ -4543,6 +4558,7 @@ fn run(door: Option<net::door::Settings>) {
                 if !script.is_empty() {
                     script.extend_from_slice(b"\0\n\0");
                 }
+                config.control_freak = vm.world.control_freak;
                 config.client_script = script;
                 eprintln!(
                     "[net] generated login: skin={} bytes, script id={:?}, script={} bytes, verb frames={}",

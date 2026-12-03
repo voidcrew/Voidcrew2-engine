@@ -432,6 +432,7 @@ pub struct ServerConfig {
     pub version: u32,
     /// FormatFlags word in the 0x003b config frame.
     pub world_flags: u32,
+    pub control_freak: u16,
     pub skin: String,
     pub hub: String,
     /// The world's resource availability list. Ordinals are indices in this vec.
@@ -466,6 +467,7 @@ impl Default for ServerConfig {
             require_hub_cert: false,
             version: 516,
             world_flags: 0x2100,
+            control_freak: 0,
             skin: String::new(),
             hub: String::new(),
             resources: Vec::new(),
@@ -674,6 +676,7 @@ struct Client {
     hud_members: HashMap<u32, Vec<u32>>,
     identity_members: Vec<u32>,
     show_popup_menus: bool,
+    control_freak: u16,
     map: MapLink,
 }
 
@@ -905,8 +908,21 @@ fn ui_frame(typ: u16) -> bool {
 }
 
 impl Client {
-    fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64, show_popup_menus: bool) -> Self {
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), identity_members: Vec::new(), show_popup_menus, map: MapLink::new(addr, conn_id) }
+    fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64, config: &ServerConfig) -> Self {
+        let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
+        let control_freak = config.control_freak;
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), identity_members: Vec::new(), show_popup_menus, control_freak, map: MapLink::new(addr, conn_id) }
+    }
+
+    fn send_skin(&mut self, config: &ServerConfig) {
+        if self.skin_sent { return; }
+        let body = skin_text(&config.skin, &config.hub, self.control_freak);
+        self.map.send(S2C_SKIN_TEXT, &body);
+    }
+
+    fn install_skin(&mut self, config: &ServerConfig) {
+        self.send_skin(config);
+        self.skin_installed();
     }
 
     fn retain_hud_members(&mut self, world: &mut WireWorld, hud: &WireHud, replace: bool) {
@@ -1188,20 +1204,6 @@ impl MapLink {
                 self.browser_event("queued", typ, plain);
             }
         }
-    }
-
-    fn send_skin(&mut self, config: &ServerConfig) {
-        if self.skin_sent { return; }
-        if config.skin.is_empty() {
-            self.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
-        } else {
-            self.send(S2C_SKIN_TEXT, &skin_text(&config.skin, &config.hub, Some(skin_hub_flags(&config.hub))));
-        }
-    }
-
-    fn install_skin(&mut self, config: &ServerConfig) {
-        self.send_skin(config);
-        self.skin_installed();
     }
 
     fn skin_installed(&mut self) {
@@ -5976,7 +5978,7 @@ impl Server {
                     let _ = s.set_nodelay(true);
                     let conn_id = self.next_conn_id;
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
-                    let mut c = Client::new(s, addr, conn_id, self.default_show_popup_menus());
+                    let mut c = Client::new(s, addr, conn_id, &self.config);
                     c.require_hub_cert = self.config.strict_login();
                     c.map.connected = now;
                     c.reader
@@ -6537,8 +6539,8 @@ impl Server {
                 .and_then(le32)
                 .is_some_and(|flags| flags & 0x0800_0000 != 0);
             c.send(S2C_CONFIG, &config_body);
-            let hub_flags = skin_hub_flags(&self.config.hub);
-            c.send(S2C_SKIN_RES, &skin_resource(self.config.skin_id, &self.config.hub, hub_flags));
+            let skin = skin_resource(self.config.skin_id, &self.config.hub, c.control_freak);
+            c.send(S2C_SKIN_RES, &skin);
         }
         let res_entries: Vec<(u32, u8)> = self.config.resources.iter().chain(&self.dynamic_resources)
             .map(|r| (r.id, r.kind)).collect();
@@ -6586,6 +6588,12 @@ impl Server {
         set_link_local(&mut body, c.addr.ip().is_loopback());
         set_config_flag(&mut body, NO_POPUP_MENUS, !c.show_popup_menus);
         body
+    }
+
+    pub fn set_control_freak(&mut self, client: u32, value: u16) {
+        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
+        c.control_freak = value;
+        c.send(S2C_CONTROL_FREAK, &value.to_le_bytes());
     }
 
     pub fn set_popup_menus(&mut self, client: u32, enabled: bool) {
@@ -8588,7 +8596,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, addr) = listener.accept().unwrap();
-        (Client::new(stream, addr, 1, true), peer)
+        (Client::new(stream, addr, 1, &ServerConfig::default()), peer)
     }
 
     #[test]
@@ -9469,6 +9477,35 @@ mod tests {
         assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
         assert!(a.nothing_pending());
         assert!(!b.read_until(S2C_SYNC_MARKER).iter().any(|(typ, _)| *typ == S2C_CONFIG));
+    }
+
+    #[test]
+    fn both_skin_frames_carry_the_current_control_word() {
+        for (skin, change) in [("", None), ("fixture skin", Some(0x103u16))] {
+            let config = ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                control_freak: 0x202,
+                skin: skin.into(),
+                resources: vec![ResourceFile::new("fixture.txt", vec![1])],
+                ..ServerConfig::default()
+            };
+            let mut server = Server::bind(config).unwrap();
+            let addr = server.local_addr().unwrap();
+            let mut client = MockClient::login(&mut server, addr);
+            let initial = client.read_until(S2C_CLIENT_READY);
+            assert!(initial.contains(&(S2C_SKIN_RES, skin_resource(u32::MAX, "", 0x202))));
+            if let Some(value) = change {
+                let conn = server.clients[0].conn_id;
+                assert!(server.bind_vm_client(conn, 19));
+                server.set_control_freak(19, value);
+            }
+            client.send(&mut server, C2S_PRODUCED, &[]);
+            let world = client.read_until(S2C_SKIN_TEXT);
+            if let Some(value) = change {
+                assert!(world.contains(&(S2C_CONTROL_FREAK, value.to_le_bytes().to_vec())));
+            }
+            assert_eq!(world.last().unwrap().1, skin_text(skin, "", change.unwrap_or(0x202)));
+        }
     }
 
     #[test]
