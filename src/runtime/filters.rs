@@ -992,6 +992,56 @@ impl Vm<'_> {
         }
     }
 
+    pub(super) fn copy_appearance_filters(&self, f: &Frame, owner: u32, value: Val) -> Val {
+        if let Some(old) = f.heap().own(owner, self.filters_id()).filter(|v| v.tag == 0x28) {
+            self.world.filters.detach(&f.list_items(old.data));
+        }
+        if value.tag != 0x28 {
+            return Val::null();
+        }
+        // An appearance already has its final slot ordering, including any duplicate
+        // names. Give each slot a filter attached to the destination, preserving its tag.
+        let items = f.list_items(value.data).into_iter().filter(|v| self.is_filter(*v)).map(|filter| {
+            let copy = self.copy_filter_value(f, filter);
+            self.world.filters.owners.borrow_mut().insert(copy.data, owner);
+            copy
+        }).collect();
+        self.owned_filter_list(f, owner, items)
+    }
+
+    /// An interned appearance captures filter parameters at the time of the read.
+    pub(super) fn append_filter_appearance_key(&self, f: &Frame, filter: Val, key: &mut Vec<(u32, u8, u32)>) {
+        let mut params = Vec::new();
+        f.heap().own_fields(filter.data, &mut params);
+        params.sort_unstable_by_key(|p| p.0);
+        key.push((u32::MAX, filter.tag, params.len() as u32));
+        for (id, v) in params {
+            if v.tag == 0x28 {
+                let values = f.list_items(v.data);
+                key.push((id, v.tag, values.len() as u32));
+                key.extend(values.iter().map(|x| (u32::MAX, x.tag, x.data)));
+            } else if v.tag == 0x29 && let Some(matrix) = self.matrix_components(f, v) {
+                key.push((id, v.tag, 6));
+                key.extend(matrix.iter().map(|x| (u32::MAX, 0x2a, x.to_bits())));
+            } else {
+                key.push((id, v.tag, v.data));
+            }
+        }
+    }
+
+    pub(super) fn copy_filter_value(&self, f: &Frame, filter: Val) -> Val {
+        let mut params = Vec::new();
+        f.heap().own_fields(filter.data, &mut params);
+        self.filter_object(f, params)
+    }
+
+    fn owned_filter_list(&self, f: &Frame, owner: u32, items: Vec<Val>) -> Val {
+        let list = Val { tag: 0x28, data: f.push_list(items) };
+        self.note_filter_list(list, owner);
+        self.rebuild_filter_names(f, list);
+        list
+    }
+
     /// `A.filters = x`: a fresh list of copies (empty for null). The caller's
     /// var write journals the change.
     pub(crate) fn filters_list_for(&self, f: &Frame, owner: u32, value: Val) -> Val {
@@ -999,10 +1049,7 @@ impl Vm<'_> {
             self.world.filters.detach(&f.list_items(old.data));
         }
         let joined = self.join_filters(f, owner, Vec::new(), value, true);
-        let list = Val { tag: 0x28, data: f.push_list(joined) };
-        self.note_filter_list(list, owner);
-        self.rebuild_filter_names(f, list);
-        list
+        self.owned_filter_list(f, owner, joined)
     }
 
     /// How a filter prints: "" on its own, `name.filters[i]` once in a list.

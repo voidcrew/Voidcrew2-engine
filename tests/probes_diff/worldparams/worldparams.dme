@@ -1,0 +1,15 @@
+var/boot_focus = world.params["test_only"]
+
+/proc/t1()
+	return boot_focus
+
+/proc/t2()
+	return "[world.params["log-directory"]]|[world.params["label"]]|[world.params.len]"
+
+/proc/t3()
+	var/list/choices = world.params["choice"]
+	return choices?.Join(",")
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]", "oracle_worldparams.txt")
+	del(world)

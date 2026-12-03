@@ -59,6 +59,7 @@ lease. Processes run hidden, and interruption terminates the verifier's process 
 | `--quiet` / `--verbose` | Less / more output |
 | `--exec N` (`--args a,b,...`), `--exec-seq i,j,...` | Run proc index N (or several in order) directly, then exit; for map-less probe DMBs. These run trusted unless `-safe` is given |
 | `-trusted`, `-safe`, `-ultrasafe` | dd.exe's security levels (what `shell()` may do). Default safe, except under `--exec`/`--exec-seq` |
+| `-params TEXT` | Populate `world.params` with URL-encoded launch parameters before global initialization. |
 | `--boot` | Run the global initializer and `/world/New` |
 | `--serve N` | Run the scheduler for N ticks after boot |
 | `--until-mc N` | Keep serving until the Master controller finishes initializing, or tick N |

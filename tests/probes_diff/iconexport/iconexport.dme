@@ -1,0 +1,34 @@
+/proc/export_file(resource, suffix)
+	return export_hash(icon(file(resource)), suffix)
+
+/proc/export_hash(icon/I, suffix)
+	var/dest = "export_[suffix].png"
+	fdel(dest)
+	fcopy(I, dest)
+	var/hash = md5(file(dest))
+	fdel(dest)
+	return hash
+
+/proc/t1()
+	return export_file("a.png", "a") == export_file("b.png", "b")
+
+/proc/t2()
+	return export_file("a.png", "a") == md5(file("a.png"))
+
+/proc/t3()
+	return export_file("a.png", "a")
+
+/proc/t4()
+	var/icon/I = icon('a.png')
+	var/icon/J = icon(I)
+	J.DrawBox("#12abcd", 1, 1, 2, 2)
+	return "[export_hash(I, "original") == md5('a.png')]|[export_hash(J, "changed") != md5('a.png')]"
+
+/proc/t5()
+	var/icon/I = icon(file("a.png"))
+	I.Scale(4, 4)
+	return export_hash(I, "scaled") != md5(file("a.png"))
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]", "oracle_iconexport.txt")
+	del(world)

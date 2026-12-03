@@ -1,0 +1,100 @@
+// Voidcrew's reference finder owns its victim through a local, location,
+// allocation list, one object field and two different list entries.
+/atom/movable/subject
+/atom/movable/holder
+    var/atom/movable/subject/test
+    var/list/test_list = list()
+    var/list/test_assoc_list = list()
+
+/datum/arena
+    var/list/allocated = list()
+
+/datum/arena/proc/allocate(path, ...)
+    var/list/arguments = args.Copy(2)
+    if(!arguments.len)
+        arguments = list(locate(1,1,1))
+    var/instance = new path(arglist(arguments))
+    allocated += instance
+    return instance
+
+/datum/arena/proc/baseline()
+    var/atom/movable/subject/victim = allocate(/atom/movable/subject)
+    var/atom/movable/holder/testbed = allocate(/atom/movable/holder)
+    testbed.test = victim
+    testbed.test_list += victim
+    testbed.test_assoc_list["baseline"] = victim
+    var/held = refcount(victim)
+    return held
+
+/datum/arena/proc/exotic()
+    var/atom/movable/subject/victim = allocate(/atom/movable/subject)
+    var/atom/movable/holder/testbed = allocate(/atom/movable/holder)
+    testbed.overlays += victim
+    testbed.vis_contents += victim
+    testbed.test_assoc_list[victim] = TRUE
+    var/held = refcount(victim)
+    return held
+
+/proc/t1()
+    var/datum/arena/A = new
+    return A.baseline()
+
+/proc/t2()
+    var/datum/arena/A = new
+    return A.exotic()
+
+// Separate the indexed write from the object, location and arena roots.
+/proc/t3()
+    var/datum/victim = new
+    var/list/owners = list()
+    var/list/other = list()
+    owners += victim
+    var/before = refcount(victim)
+    other["key"] = 1
+    return "[before]|[refcount(victim)]"
+
+/proc/t4()
+    var/datum/key = new
+    var/datum/value = new
+    var/list/owners = list()
+    var/list/other = list()
+    owners += key
+    other[key] = value
+    return "[refcount(key)]|[refcount(value)]|[refcount(other)]"
+
+/proc/t5()
+    var/datum/victim = new
+    var/list/owners = list()
+    var/list/other = list(0)
+    owners += victim
+    other[1] = 1
+    return refcount(victim)
+
+/proc/t6()
+    var/datum/victim = new
+    var/list/owners = list()
+    var/list/other = list("key" = 5)
+    owners += victim
+    var/value = other["key"]
+    return "[value]|[refcount(victim)]"
+
+/proc/t7()
+    var/datum/victim = new
+    var/list/owners = list()
+    var/list/other = list()
+    owners += victim
+    var/caught = 0
+    try
+        other[2] = 1
+    catch
+        caught = 1
+    return "[caught]|[refcount(victim)]"
+
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+
+/world/New()
+    text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]", "oracle_refowners.txt")
+    del(world)

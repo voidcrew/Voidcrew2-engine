@@ -696,7 +696,7 @@ pub(crate) struct Frame {
     pub(crate) src: Val,
     pub(crate) usr: Val,
     pub(crate) dot: Val,
-    /// The running slice retains its last augmented operand until replacement or yield.
+    /// The running slice retains its augmented operand until replacement, indexed access or yield.
     pub(crate) aug_rhs: Val,
     pub(crate) cache: Cell<Val>,
     pub(crate) cache_key: Cell<Val>,
@@ -2706,6 +2706,15 @@ pub(crate) fn format_val(v: &Val, strings: &[String]) -> String {
 }
 
 impl Frame {
+    /// Indexed reads and writes release the scratch reference from an augmented
+    /// assignment, including when the indexed access raises an error.
+    pub(crate) fn set_aug_operand(&mut self, value: Val) {
+        if self.aug_rhs != value {
+            counted::candidate(&self.world.ref_counts, self.aug_rhs);
+            self.aug_rhs = value;
+        }
+    }
+
     /// The compiler cache is a live temporary until it is overwritten. Queue
     /// the value it held so a zero-count candidate can be checked at the next
     /// safe point once the cache stops pointing at it.

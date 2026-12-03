@@ -1,0 +1,35 @@
+/proc/check_icon(icon/value)
+    return "[istype(value)]|[istype(value, /icon)]|[isicon(value)]|[istype(value, /datum)]"
+
+/proc/t1()
+    var/icon/value = new()
+    return check_icon(value)
+
+/proc/t2()
+    return check_icon(icon('grid.png'))
+
+/proc/t3()
+    return check_icon('grid.png')
+
+/proc/t4()
+    var/icon/example = new()
+    var/icon/other = new()
+    return "[istype(example, other)]|[istype(null, /icon)]|[istype(/icon, /icon)]"
+
+/proc/t5()
+    return check_icon(new /datum)
+
+/proc/t6()
+    var/icon/blank = new()
+    var/icon/sourced = icon('grid.png')
+    return "[istype(sourced, blank)]|[istype(blank, sourced)]|[istype(blank, /atom)]|[istype(blank, /image)]|[istype(blank, /savefile)]"
+
+/proc/t7()
+    var/savefile/saved = new()
+    var/datum/ordinary = new()
+    var/icon/sourced = icon('grid.png')
+    return "[istype(saved, /savefile)]|[istype(ordinary, /savefile)]|[istype(sourced, /savefile)]|[istype(saved, /icon)]"
+
+/world/New()
+    text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]", "oracle_icontype.txt")
+    del(world)

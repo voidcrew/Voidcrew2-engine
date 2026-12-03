@@ -50,5 +50,15 @@
 	L.MapColors("#00000040","#00000040","#00000040","#20406000","#10203000")
 	return "[I.GetPixel(1,1)]|[I.GetPixel(2,1)]|[J.GetPixel(1,1)]|[J.GetPixel(2,1)]|[K.GetPixel(1,1)]|[K.GetPixel(2,1)]|[L.GetPixel(1,1)]|[L.GetPixel(2,1)]"
 
+/proc/insert_selected_animation()
+	var/icon/source = icon('variants.dmi', "walk")
+	var/icon/dest = icon('grid.png')
+	dest.Insert(source, "export")
+	var/list/samples = list()
+	for(var/dir in list(SOUTH, NORTH, EAST, WEST))
+		for(var/frame in 1 to 2)
+			samples += (dest.GetPixel(1, 1, "export", dir, frame) == source.GetPixel(1, 1, "", dir, frame))
+	return jointext(samples, ",")
+
 /world/New()
-	text2file("insert_state=[insert_state()]\ninsert_frame=[insert_frame()]\nmap_colours=[map_colours()]\ninsert_all=[insert_all()]\nmap_matrix=[map_matrix()]\ninsert_resource_frame=[insert_resource_frame()]\nmap_colour_offsets=[map_colour_offsets()]\n","oracle_iconedit.txt")
+	text2file("insert_state=[insert_state()]\ninsert_frame=[insert_frame()]\nmap_colours=[map_colours()]\ninsert_all=[insert_all()]\nmap_matrix=[map_matrix()]\ninsert_resource_frame=[insert_resource_frame()]\nmap_colour_offsets=[map_colour_offsets()]\ninsert_selected_animation=[insert_selected_animation()]\n","oracle_iconedit.txt")

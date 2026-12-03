@@ -1,0 +1,43 @@
+/proc/make_source()
+    var/obj/O = new
+    O.filters += filter(type="outline", size=1, color="#112233")
+    return O
+
+/proc/t1()
+    var/obj/O = make_source()
+    var/image/I = image(loc=O)
+    I.appearance = O.appearance
+    I.filters = null
+    var/F = O.filters[1]
+    animate(F, color="#445566", time=1)
+    return F:color
+
+/proc/t2()
+    var/obj/O = make_source()
+    var/image/I = image(O.appearance)
+    var/F = I.filters[1]
+    F:color = "#445566"
+    var/old = O.filters[1]
+    return "[old:color]|[F:color]"
+
+/proc/t3()
+    var/obj/O = make_source()
+    var/image/I = image(loc=O)
+    I.appearance = O.appearance
+    var/obj/blank = new
+    I.appearance = blank.appearance
+    return "[length(I.filters)]|[length(O.filters)]"
+
+/proc/t4()
+    var/obj/O = make_source()
+    var/snapshot = O.appearance
+    var/old = O.filters[1]
+    old:color = "#445566"
+    var/image/I = image(loc=O)
+    I.appearance = snapshot
+    var/F = I.filters[1]
+    return "[old:color]|[F:color]"
+
+/world/New()
+    text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]", "oracle_appearancefilter.txt")
+    del(world)

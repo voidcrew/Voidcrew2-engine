@@ -1,0 +1,15 @@
+/proc/t1()
+    var/obj/old = new
+    var/last_ref = ref(old)
+    del(old)
+    var/list/kept = list()
+    for(var/i in 1 to 128)
+        var/obj/replacement = new
+        kept += replacement
+        if(ref(replacement) == last_ref)
+            return locate(last_ref) == replacement
+    return 0
+
+/world/New()
+    text2file("T1=[t1()]", "oracle_refreuse.txt")
+    del(world)
