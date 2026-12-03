@@ -213,7 +213,8 @@ pub struct WireWorld {
 /// only resolves the bits covered by an actual viewport.
 #[derive(Default)]
 pub(super) struct PendingTiles {
-    rows: HashMap<(u16, u16, u16), u64>,
+    // (pending cells, cells needing a live look even if a prototype is cached)
+    rows: HashMap<(u16, u16, u16), (u64, u64)>,
     pub looks: HashMap<crate::engine::level::LookKey, u32>,
 }
 impl PendingTiles {
@@ -222,21 +223,63 @@ impl PendingTiles {
             for chunk in (x - 1) / 64..=(x + w - 2) / 64 {
                 let start = (x - 1).saturating_sub(chunk * 64);
                 let end = (x + w - 2 - chunk * 64).min(63);
-                *self.rows.entry((z, row, chunk)).or_default() |=
+                self.rows.entry((z, row, chunk)).or_default().0 |=
                     (u64::MAX << start) & (u64::MAX >> (63 - end));
             }
         }
     }
     pub fn any(&self) -> bool { !self.rows.is_empty() }
-    pub fn take(&mut self, z: u16, x: u16, y: u16) -> bool {
-        let key = (z, y, (x - 1) / 64);
-        let Some(bits) = self.rows.get_mut(&key) else { return false };
-        let mask = 1u64 << ((x - 1) % 64);
-        let had = *bits & mask != 0;
-        *bits &= !mask;
-        if *bits == 0 { self.rows.remove(&key); }
-        had
+    pub fn mark_visual(&mut self, z: u16, x: u16, y: u16) {
+        let row = self.rows.entry((z, y, (x - 1) / 64)).or_default();
+        let bit = 1u64 << ((x - 1) % 64);
+        row.0 |= bit;
+        row.1 |= bit;
     }
+
+    /// Drain only the set bits in a zero-based wire viewport, in row order.
+    pub fn drain_view(&mut self, z: u16, x: u16, y: u16, w: u16, h: u16) -> Vec<(u32, bool)> {
+        let mut cells = Vec::new();
+        if w == 0 || h == 0 { return cells; }
+        let right = x + w - 1;
+        for cy in y..y + h {
+            for chunk in x / 64..=right / 64 {
+                let key = (z + 1, cy + 1, chunk);
+                let Some(row) = self.rows.get_mut(&key) else { continue };
+                let start = x.saturating_sub(chunk * 64);
+                let end = (right - chunk * 64).min(63);
+                let mut bits = row.0 & (u64::MAX << start) & (u64::MAX >> (63 - end));
+                let exact = row.1;
+                row.0 &= !bits;
+                row.1 &= !bits;
+                if row.0 == 0 { self.rows.remove(&key); }
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as u16;
+                    bits &= bits - 1;
+                    let turf = crate::engine::tiles::tile_id(chunk * 64 + bit + 1, cy + 1, z + 1);
+                    cells.push((turf, exact & (1u64 << bit) != 0));
+                }
+            }
+        }
+        cells
+    }
+    #[cfg(test)]
+    fn take(&mut self, z: u16, x: u16, y: u16) -> bool {
+        !self.drain_view(z-1, x-1, y-1, 1, 1).is_empty()
+    }
+}
+
+#[test]
+fn deferred_visuals_overlap_a_replacement_and_cross_a_view_edge() {
+    let mut pending = PendingTiles::default();
+    pending.mark(2, 63, 5, 4, 1);
+    pending.mark_visual(2, 64, 5);
+    pending.mark_visual(2, 64, 5);
+    let cells = pending.drain_view(1, 63, 4, 2, 1);
+    assert_eq!(cells, vec![(crate::engine::tiles::tile_id(64, 5, 2), true),
+                           (crate::engine::tiles::tile_id(65, 5, 2), false)]);
+    assert!(pending.take(2, 63, 5));
+    assert!(pending.take(2, 66, 5));
+    assert!(!pending.any());
 }
 
 #[test]
@@ -3823,6 +3866,8 @@ impl WireWorld {
     /// same appearance, or allocate a recyclable one. Returns `(id, body,
     /// recycled)`; `recycled` means the id was bound to another body before.
     pub fn intern_appearance(&mut self, mut body: Vec<u8>) -> (u32, Vec<u8>, bool) {
+        #[cfg(feature = "vm-counters")]
+        let _scope = crate::vm_counters::scopes::native("wire intern");
         if body.len() >= 4 {
             if let Some(id) = self.appids.lookup(&body[4..]) {
                 self.appids.acquire(id);

@@ -2037,6 +2037,8 @@ fn map_body(
     recycled: &mut Vec<u32>,
 ) -> Option<Vec<u8>> {
     let missed = vm.icon_store.missed_ordinals();
+    #[cfg(feature = "vm-counters")]
+    let _scope = crate::vm_counters::scopes::native("wire map body");
     let body = map_body_snapshot(vm, resources, world, object, appid, recycled);
     if vm.icon_store.missed_ordinals() != missed {
         vm.world.note_mutation(MapMutation::Visual(object));
@@ -3374,6 +3376,19 @@ impl Server {
         if self.capture_dir.is_some() {
             self.scene_event("mutation",serde_json::json!({"tick":vm.now.get(), "entry":format!("{mutation:?}")}));
         }
+        // Packed turfs have stable coordinate handles. Build an off-screen
+        // turf's current body when a view first covers it. Live edits can
+        // change overlays independently of the installed prototype look.
+        if let MapMutation::Visual(id) = mutation
+            && crate::engine::tiles::is_tile(id)
+            && vm.world.tiles.is_some()
+        {
+            let (x, y, z) = crate::engine::tiles::tile_xyz(id);
+            if !self.clients.iter().any(|c| c.caches_cell(x - 1, y - 1, z - 1)) {
+                self.pending_tiles.mark_visual(z, x, y);
+                return;
+            }
+        }
         match &mutation {
             MapMutation::Visual(id) | MapMutation::Created(id) | MapMutation::Deleted(id)
                 | MapMutation::Moved { id, .. } => { self.vis_dirty.insert(*id); }
@@ -3441,38 +3456,42 @@ impl Server {
         let Some(tiles) = vm.world.tiles.as_deref() else { return };
         let (ox, oy, w, h) = world.cache_rect(x, y, view);
         let mut fresh = Vec::new();
-        for cy in oy..oy.saturating_add(h).min(world.height) {
-            for cx in ox..ox.saturating_add(w).min(world.width) {
-                if !self.pending_tiles.take(z + 1, cx + 1, cy + 1) { continue; }
-                let turf = crate::engine::tiles::tile_id(cx + 1, cy + 1, z + 1);
-                let Some(cell) = vm_turf_cell(vm, world, turf) else { continue };
-                let area = tiles.area_of(turf)
-                    .and_then(|a| ensure_live_area(vm, &self.config.resources, world, a, &mut fresh))
-                    .unwrap_or(0xffff);
-                let key = tiles.look(turf);
-                let appid = if let Some(id) = key.and_then(|k| self.pending_tiles.looks.get(&k).copied()) {
+        let mut retry = Vec::new();
+        let (w, h) = (w.min(world.width.saturating_sub(ox)), h.min(world.height.saturating_sub(oy)));
+        for (turf, exact) in self.pending_tiles.drain_view(z, ox, oy, w, h) {
+            let missed = vm.icon_store.missed_ordinals();
+            let Some(cell) = vm_turf_cell(vm, world, turf) else { continue };
+            let area = tiles.area_of(turf)
+                .and_then(|a| ensure_live_area(vm, &self.config.resources, world, a, &mut fresh))
+                .unwrap_or(0xffff);
+            let key = if exact { None } else { tiles.look(turf) };
+            let appid = if let Some(id) = key.and_then(|k| self.pending_tiles.looks.get(&k).copied()) {
+                world.appids.acquire(id);
+                id
+            } else {
+                let Some(body) = map_body(vm, &self.config.resources, world, turf, 0, &mut fresh) else { continue };
+                let (id, _, reused) = world.intern_appearance(body);
+                if reused { fresh.push(id); }
+                if let Some(key) = key {
                     world.appids.acquire(id);
-                    id
-                } else {
-                    let Some(body) = map_body(vm, &self.config.resources, world, turf, 0, &mut fresh) else { continue };
-                    let (id, _, reused) = world.intern_appearance(body);
-                    if reused { fresh.push(id); }
-                    if let Some(key) = key {
-                        world.appids.acquire(id);
-                        self.pending_tiles.looks.insert(key, id);
-                    }
-                    id
-                };
-                if let Some(previous) = world.turf_appid_at_cell(cell) {
-                    world.release_appearance(previous);
+                    self.pending_tiles.looks.insert(key, id);
                 }
-                world.set_turf_appid(cell, appid);
-                world.set_visual_appid(turf, appid);
-                world.set_turf_id(cell, turf);
-                world.set_turf_area_index(cell, area);
+                id
+            };
+            if let Some(previous) = world.turf_appid_at_cell(cell) {
+                world.release_appearance(previous);
             }
+            world.set_turf_appid(cell, appid);
+            world.set_visual_appid(turf, appid);
+            world.set_turf_id(cell, turf);
+            world.set_turf_area_index(cell, area);
+            if vm.icon_store.missed_ordinals() != missed { retry.push(turf); }
         }
         for id in fresh { self.invalidate_appid(id); }
+        if !retry.is_empty() {
+            self.declare_vm_resources(vm);
+            for turf in retry { self.apply_visual_mutation(vm, turf); }
+        }
     }
 
     /// Send the movable changes collected since the last flush to every
@@ -3861,6 +3880,11 @@ impl Server {
         self.place_movable(vm, id);
         // The input path already sent this connection the movement frames.
         if self.key_moved_mobs.remove(&id) {
+            return;
+        }
+        // Only a connection following its own mob needs the step/teleport
+        // frames below. All other map records were updated by place_movable.
+        if !self.clients.iter().any(|c| c.sent_refresh && c.self_mob == Some(id)) {
             return;
         }
         // A one-tile move of a client's own mob is player movement, even when it
