@@ -18,9 +18,13 @@ impl Frame {
     }
 }
 
-/// Parse one frame from the front of `d`.
-/// `Ok(None)` means more bytes are needed; an error means the stream is unusable.
-pub fn parse_frame(d: &[u8]) -> Result<Option<(Frame, usize)>, String> {
+/// Inspect the frame header at the front of `d` without allocating or waiting
+/// for the payload.
+/// - `Ok(None)`: not enough bytes yet to read the full header (4, or 10 for
+///   extended frames).
+/// - `Ok(Some((typ, hdr_len, payload_len)))`: complete header parsed.
+/// - `Err(_)`: invalid header (e.g. extended length above `K_MAX_EXT_PAYLOAD`).
+pub fn peek_frame_header(d: &[u8]) -> Result<Option<(u16, usize, usize)>, String> {
     if d.len() < 4 {
         return Ok(None);
     }
@@ -38,6 +42,13 @@ pub fn parse_frame(d: &[u8]) -> Result<Option<(Frame, usize)>, String> {
         }
         hdr = 10;
     }
+    hdr.checked_add(len).ok_or_else(|| "frame too large".to_string())?;
+    Ok(Some((typ, hdr, len)))
+}
+
+/// Parse one complete frame after its header.
+pub fn parse_frame(d: &[u8]) -> Result<Option<(Frame, usize)>, String> {
+    let Some((typ, hdr, len)) = peek_frame_header(d)? else { return Ok(None) };
     let end = hdr.checked_add(len).ok_or_else(|| "frame too large".to_string())?;
     if d.len() < end {
         return Ok(None);
@@ -139,6 +150,11 @@ impl C2sFrameReader {
     pub fn feed(&mut self, chunk: &[u8]) {
         self.inner.feed(chunk);
     }
+    pub fn header(&self) -> Result<Option<(u16, usize, usize)>, String> {
+        let prefix = if self.mode == C2sMode::Sequenced { 2 } else { 0 };
+        peek_frame_header(self.inner.buf.get(self.inner.pos + prefix..).unwrap_or_default())
+    }
+
     /// Returns `(seq, frame)`; `seq` is 0 for the unsequenced first handshake.
     /// `frame.payload` is still ciphered (under K_login after the handshake).
     pub fn next(&mut self) -> Result<Option<(u16, Frame)>, String> {

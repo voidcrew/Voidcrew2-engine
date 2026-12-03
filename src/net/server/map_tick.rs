@@ -7,6 +7,7 @@ use std::sync::Mutex;
 type SendAction = Box<dyn FnOnce(&mut MapLink) + Send>;
 pub(super) struct MapPlan {
     pub(super) original: Box<MapLink>,
+    pub(super) reserved_frames: usize,
     actions: Vec<SendAction>,
     /// Only these held records can affect a later VM-side vis/image decision.
     roots: Arc<[u32]>,
@@ -58,6 +59,7 @@ impl MapLink {
         let original = Box::new(std::mem::replace(self, p));
         self.plan = Some(MapPlan {
             original,
+            reserved_frames: 0,
             roots,
             actions: Vec::new(),
         });

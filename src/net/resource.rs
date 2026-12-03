@@ -83,34 +83,9 @@ pub fn decode_resource(wire: &[u8], id: u32) -> Vec<u8> {
     out
 }
 
-const GZIP_CRC_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-/// Streaming step for standard gzip CRC-32 (poly 0xEDB88320).
-fn gzip_crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        crc = (crc >> 8) ^ GZIP_CRC_TABLE[((crc as u8) ^ b) as usize];
-    }
-    crc
-}
-
-/// Standard gzip CRC-32 (poly 0xEDB88320), required by Fugue's gunzip.
 #[cfg(test)]
 fn gzip_crc32(data: &[u8]) -> u32 {
-    !gzip_crc32_update(0xffff_ffffu32, data)
+    crc32fast::hash(data)
 }
 
 const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff];
@@ -183,6 +158,7 @@ pub struct SharedBundleFile {
     pub id: u32,
     pub name: String,
     pub data: Arc<[u8]>,
+    pub data_crc: u32,
 }
 
 /// Write the 23 + `name.len()` byte header preceding a file's data inside a
@@ -220,12 +196,12 @@ impl BundleStream {
     pub fn new(files: Vec<SharedBundleFile>) -> Self {
         let mut plain_offsets = Vec::with_capacity(files.len() + 1);
         let mut plain_len = 0usize;
-        let mut crc = 0xffff_ffffu32;
+        let mut crc = crc32fast::Hasher::new();
         plain_offsets.push(0);
         for f in &files {
             let hdr = bundle_record_header(f.id, &f.name, f.data.len());
-            crc = gzip_crc32_update(crc, &hdr);
-            crc = gzip_crc32_update(crc, &f.data);
+            crc.update(&hdr);
+            crc.combine(&crc32fast::Hasher::new_with_initial_len(f.data_crc, f.data.len() as u64));
             plain_len += hdr.len() + f.data.len();
             plain_offsets.push(plain_len);
         }
@@ -240,7 +216,7 @@ impl BundleStream {
             plain_offsets,
             plain_len,
             compressed_len,
-            crc32: !crc,
+            crc32: crc.finalize(),
         }
     }
 
@@ -628,6 +604,7 @@ mod tests {
                     id: *id,
                     name: (*name).into(),
                     data: Arc::clone(arc),
+                    data_crc: crc32fast::hash(arc),
                 })
                 .collect();
 

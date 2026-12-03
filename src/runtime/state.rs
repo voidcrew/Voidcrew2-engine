@@ -2878,11 +2878,7 @@ pub(super) mod multi_vm_tests {
         });
         fixture.strings.push("verbs".into());
         fixture.string_raw.push(b"verbs".to_vec());
-        // Class 10: /mob (parent = 2 /atom/movable), Class 11: /client (parent = 0 /datum)
-        fixture.class_paths.push("/mob".into());
-        fixture.class_obj_names.push("mob".into());
-        fixture.class_parents.push(2);
-        fixture.type_order.push(fixture.class_paths.len() - 1);
+        let client_class = fixture.class_paths.len() as u32;
         fixture.class_paths.push("/client".into());
         fixture.class_obj_names.push("client".into());
         fixture.class_parents.push(0);
@@ -2911,7 +2907,7 @@ pub(super) mod multi_vm_tests {
         let world_verb_id = fixture.procs.len();
         fixture.procs.push(mk_verb(world_mob_args_idx));
         fixture.proc_paths.push("/client/verb/jump_mob".into());
-        fixture.proc_class.push(11);
+        fixture.proc_class.push(client_class);
         fixture.proc_suffix.push("jump_mob".into());
         fixture.proc_index.insert("/client/verb/jump_mob".into(), world_verb_id);
         fixture.previous_proc.push(None);
@@ -2919,9 +2915,16 @@ pub(super) mod multi_vm_tests {
         let local_verb_id = fixture.procs.len();
         fixture.procs.push(mk_verb(local_mob_args_idx));
         fixture.proc_paths.push("/client/verb/inspect_local".into());
-        fixture.proc_class.push(11);
+        fixture.proc_class.push(client_class);
         fixture.proc_suffix.push("inspect_local".into());
         fixture.proc_index.insert("/client/verb/inspect_local".into(), local_verb_id);
+        fixture.previous_proc.push(None);
+
+        let item_class = fixture.class_paths.iter().position(|p| p == "/obj/probe").unwrap() as u32;
+        fixture.procs.push(mk_verb(world_mob_args_idx));
+        fixture.proc_paths.push("/obj/probe/verb/locate_mob".into());
+        fixture.proc_class.push(item_class);
+        fixture.proc_suffix.push("locate_mob".into());
         fixture.previous_proc.push(None);
 
         test(&mut fixture.vm(), world_verb_id, local_verb_id);

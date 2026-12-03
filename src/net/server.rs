@@ -101,6 +101,7 @@ fn wire_log_enabled() -> bool {
 }
 
 mod capture;
+mod intake;
 mod map_link;
 mod map_tick;
 use map_tick::MapPlan;
@@ -301,12 +302,13 @@ pub struct ResourceFile {
     pub kind: u8,
     /// Shared: a run-time icon's bytes are the icon store's own.
     pub data: Arc<[u8]>,
+    pub data_crc: u32,
 }
 
 impl ResourceFile {
     pub fn new(name: &str, data: impl Into<Arc<[u8]>>) -> Self {
         let data = data.into();
-        Self { id: super::resource::res_id(&data), name: name.into(), kind: 0, data }
+        Self { id: super::resource::res_id(&data), name: name.into(), kind: 0, data_crc: crc32fast::hash(&data), data }
     }
 }
 
@@ -342,6 +344,7 @@ pub struct VerbListInvocation {
 /// rather than carrying a `.0x` ref. DD builds both from every atom in world.
 #[derive(Clone, Debug)]
 pub struct WorldArgInvocation {
+    pub resolving: bool,
     pub connection: u64,
     pub type_mask: u32,
     pub text: String,
@@ -484,11 +487,12 @@ enum Phase {
 #[derive(Default)]
 pub(super) struct OutQueue {
     buf: VecDeque<u8>,
+    written: u64,
 }
 
 impl OutQueue {
     pub(super) fn new() -> Self {
-        Self { buf: VecDeque::new() }
+        Self::default()
     }
 
     pub(super) fn len(&self) -> usize {
@@ -510,6 +514,7 @@ impl OutQueue {
 
     pub(super) fn consume(&mut self, n: usize) {
         self.buf.drain(..n);
+        self.written += n as u64;
         if self.buf.is_empty() && self.buf.capacity() > 64 * 1024 {
             self.buf.shrink_to(0);
         }
@@ -517,6 +522,7 @@ impl OutQueue {
 
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
+        self.written += self.buf.len() as u64;
         self.buf.clear();
     }
 
@@ -531,21 +537,21 @@ impl OutQueue {
 }
 
 enum TransferPayload {
-    SharedBytes(Arc<[u8]>),
+    File { packets: Vec<Option<Arc<[u8]>>>, len: usize },
     Bundle(BundleStream),
 }
 
 impl TransferPayload {
     fn len(&self) -> usize {
         match self {
-            Self::SharedBytes(bytes) => bytes.len(),
+            Self::File { len, .. } => *len,
             Self::Bundle(bundle) => bundle.compressed_len(),
         }
     }
 
-    fn slice(&self, start: usize, end: usize) -> Vec<u8> {
+    fn take_packet(&mut self, index: usize, start: usize, end: usize) -> Vec<u8> {
         match self {
-            Self::SharedBytes(bytes) => bytes[start..end].to_vec(),
+            Self::File { packets, .. } => packets[index].take().expect("first pull of packet").to_vec(),
             Self::Bundle(bundle) => bundle.read_range(start, end),
         }
     }
@@ -559,7 +565,11 @@ struct Transfer {
     chunk: usize,
     /// True for pushed files (`send_file`), whose byte size counts against the
     /// link's outgoing queue cap until pulled or expired.
-    counts_against_queue: bool,
+    held_file_bytes: usize,
+    /// Absolute output position of the end of the offered/requested packet.
+    write_end: u64,
+    last_packet_len: usize,
+    ordinals: Vec<u32>,
     /// Bit `(pkt - 1)` is set once data packet `pkt` (`1..total`) was sent.
     sent_packets: Vec<u64>,
     sent_count: u32,
@@ -579,9 +589,12 @@ impl Transfer {
         let words = data_packets.div_ceil(64);
         Self {
             total,
+            held_file_bytes: if counts_against_queue { payload.len() } else { 0 },
             payload,
             chunk,
-            counts_against_queue,
+            write_end: 0,
+            last_packet_len: 0,
+            ordinals: Vec::new(),
             sent_packets: vec![0u64; words],
             sent_count: 0,
             last_activity: now,
@@ -617,7 +630,9 @@ impl Transfer {
 struct Client {
     stream: TcpStream,
     reader: C2sFrameReader,
+    intake: intake::Intake,
     transfers: HashMap<u32, Transfer>,
+    waiting_offers: VecDeque<(u32, Transfer, Vec<u8>)>,
     map: MapLink,
 }
 
@@ -667,22 +682,12 @@ struct MapLink {
     res_decl_credits: u32,
     /// Resource ordinals already declared by this link (never re-served).
     declared_ordinals: HashSet<u32>,
-    /// Valid verb ids already answered to `C2S_VERB_REQUEST` on this link.
-    verb_defs_requested: HashSet<u16>,
     /// Rate limiter for `C2S_APPEARANCE_REQUEST` / `C2S_APPEARANCE_REQUEST_ONE`.
     appearance_resend_bucket: TokenBucket,
-    /// Rate limiter for per-link limit log lines (at most 1 per minute per kind).
+    /// Rate limiter for per-link limit log lines (at most 1 per minute).
     limit_log: LimitLog,
     /// Counts of dropped/refused requests on this link.
     drops: ClientDropCounters,
-    /// Per-tick intake counters, reset on `Server::new_tick()`.
-    tick_topics: u32,
-    tick_mouse: u32,
-    tick_list_requests: u32,
-    tick_world_arg_expands: u32,
-    tick_world_arg_resolves: u32,
-    tick_stat_tabs: u32,
-    tick_commands: u32,
     sent_refresh: bool,
     /// The world's initial `0x0037` has gone out. This can precede the world
     /// burst: a sleeping `/client/New` may set `client.fps` before its mob is
@@ -844,7 +849,7 @@ fn wire_eye_ref(world: &WireWorld, eye: u32, mob: u32) -> Option<EyeRef> {
 
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
-        Self { stream, reader: C2sFrameReader::new(), transfers: HashMap::new(), map: MapLink::new(addr, conn_id) }
+        Self { stream, reader: C2sFrameReader::new(), intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), map: MapLink::new(addr, conn_id) }
     }
 }
 
@@ -872,20 +877,12 @@ impl MapLink {
             res_listed: false,
             res_decl_credits: 0,
             declared_ordinals: HashSet::new(),
-            verb_defs_requested: HashSet::new(),
             appearance_resend_bucket: TokenBucket::new(
                 defaults.appearance_resends_per_sec,
                 defaults.appearance_resend_burst,
             ),
             limit_log: LimitLog::default(),
             drops: ClientDropCounters::default(),
-            tick_topics: 0,
-            tick_mouse: 0,
-            tick_list_requests: 0,
-            tick_world_arg_expands: 0,
-            tick_world_arg_resolves: 0,
-            tick_stat_tabs: 0,
-            tick_commands: 0,
             sent_refresh: false,
             timing_sent: false,
             vm_bound: false,
@@ -958,15 +955,14 @@ impl MapLink {
     /// Everything currently waiting in memory for this link: socket send
     /// queue, pre-skin UI buffer, and unpulled pushed files.
     pub(super) fn total_queued_bytes(&self) -> usize {
-        self.out
-            .len()
-            .saturating_add(self.pending_ui_bytes)
+        if let Some(plan) = &self.plan { return plan.original.total_queued_bytes().saturating_add(plan.reserved_frames); }
+        self.out.len().saturating_add(self.pending_ui_bytes)
             .saturating_add(self.pushed_transfer_bytes)
     }
 
-    /// Log a limit hit at most once per minute per limit kind on this link.
+    /// Log a limit hit at most once per minute on this link.
     pub(super) fn log_limit(&mut self, kind: &'static str, detail: impl FnOnce() -> String) {
-        if let Some(suppressed) = self.limit_log.hit(kind, Instant::now()) {
+        if let Some(suppressed) = self.limit_log.hit(Instant::now()) {
             let msg = detail();
             if suppressed > 0 {
                 eprintln!("[net] {} limit({kind}): {msg} (+{suppressed} suppressed)", self.addr);
@@ -978,6 +974,7 @@ impl MapLink {
 
     pub(super) fn note_out_overflow(&mut self, source: &'static str, needed: usize) {
         self.out_overflow = true;
+        if let Some(plan) = &mut self.plan { plan.original.out_overflow = true; }
         let cap = self.out_queue_cap;
         self.log_limit("out_queue_cap", || {
             format!("outgoing queue cap {cap} exceeded ({needed} bytes via {source}); ending link")
@@ -1000,16 +997,6 @@ impl MapLink {
         self.hud_by_ref = Arc::new(by_ref);
     }
 
-    pub(super) fn reset_tick_budgets(&mut self) {
-        self.tick_topics = 0;
-        self.tick_mouse = 0;
-        self.tick_list_requests = 0;
-        self.tick_world_arg_expands = 0;
-        self.tick_world_arg_resolves = 0;
-        self.tick_stat_tabs = 0;
-        self.tick_commands = 0;
-    }
-
     /// Queue DD's `0x0000` quit message: `[reason u16]`, plus the version word
     /// for reasons 4 and 5. The caller then ends the link (DD deallocates it
     /// right after sending), so the frame is flushed and the socket closed.
@@ -1027,10 +1014,24 @@ impl MapLink {
         format!("quit reason {}", reason as u16)
     }
 
+    fn encrypted_frame_len(plain: usize) -> usize {
+        let encrypted = plain.saturating_add(1);
+        encrypted.saturating_add(if encrypted > 65535 { 10 } else { 4 })
+    }
+
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
     /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
-        if self.plan.is_some() {
+        if self.key.is_none() || self.out_overflow { return; }
+        let len = Self::encrypted_frame_len(plain.len());
+        let needed = self.total_queued_bytes().saturating_add(len);
+        if needed > self.out_queue_cap {
+            if !self.skin_sent && skin_dependent(typ) { self.pending_ui_dropped += 1; }
+            self.note_out_overflow("frame", needed);
+            return;
+        }
+        if let Some(plan) = &mut self.plan {
+            plan.reserved_frames += len;
             let body = plain.to_vec();
             return self.publish(move |link| link.send(typ, &body));
         }
@@ -1041,15 +1042,6 @@ impl MapLink {
                 eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
             }
             if !self.skin_sent && skin_dependent(typ) {
-                if self.out_overflow {
-                    return;
-                }
-                let needed = self.total_queued_bytes().saturating_add(frame.len());
-                if needed > self.out_queue_cap {
-                    self.pending_ui_dropped += 1;
-                    self.note_out_overflow("pending_ui", needed);
-                    return;
-                }
                 self.pending_ui_bytes += frame.len();
                 self.pending_ui.push(frame);
             } else {
@@ -1716,65 +1708,62 @@ impl MapLink {
 }
 
 impl Client {
-    /// Insert a resource/file transfer, enforcing the active-transfer limit and
-    /// counting pushed-file bytes against the link's outgoing queue cap.
-    fn insert_transfer(
-        &mut self,
-        rid: u32,
-        transfer: Transfer,
-        max_active_transfers: usize,
-    ) -> bool {
-        if self.map.out_overflow {
-            return false;
+    /// A full transfer table (or another live transfer using the same wire
+    /// ID) delays the offer. Its payload and queue node remain charged.
+    fn offer_transfer(&mut self, rid: u32, t: Transfer, offer: Vec<u8>, slots: usize) {
+        if self.out_overflow { return; }
+        let queued = !self.waiting_offers.is_empty() || self.transfers.len() >= slots
+            || self.transfers.contains_key(&rid);
+        let overhead = if queued { Self::offer_charge(&offer) } else { 0 };
+        let charge = t.held_file_bytes.saturating_add(overhead);
+        let needed = self.total_queued_bytes().saturating_add(charge);
+        if needed > self.out_queue_cap {
+            self.note_out_overflow("transfer", needed);
+            return;
         }
-        let existing = self.transfers.get(&rid);
-        let replacing = existing.is_some();
-        if !replacing && self.transfers.len() >= max_active_transfers {
-            self.map.drops.res_declare_refused += 1;
-            self.map.log_limit("active_transfers", || {
-                format!("active transfer limit {max_active_transfers} reached")
-            });
-            return false;
-        }
-        let removed_pushed = existing
-            .filter(|t| t.counts_against_queue)
-            .map_or(0, |t| t.payload.len());
-        let added_pushed = if transfer.counts_against_queue {
-            transfer.payload.len()
+        let next = self.pushed_transfer_bytes + charge;
+        self.set_pushed_transfer_bytes(next);
+        if queued {
+            self.waiting_offers.push_back((rid, t, offer));
         } else {
-            0
-        };
-        if added_pushed > 0 {
-            let new_total = self
-                .map
-                .total_queued_bytes()
-                .saturating_sub(removed_pushed)
-                .saturating_add(added_pushed);
-            if new_total > self.map.out_queue_cap {
-                self.map.note_out_overflow("pushed_file", new_total);
-                return false;
-            }
+            self.start_offer(rid, t, &offer);
         }
-        let next_pushed = self
-            .map
-            .pushed_transfer_bytes
-            .saturating_sub(removed_pushed)
-            .saturating_add(added_pushed);
-        self.transfers.insert(rid, transfer);
-        self.map.set_pushed_transfer_bytes(next_pushed);
-        true
     }
 
-    fn remove_transfer(&mut self, rid: u32) -> Option<Transfer> {
-        let removed = self.transfers.remove(&rid)?;
-        if removed.counts_against_queue {
-            let next = self
-                .map
-                .pushed_transfer_bytes
-                .saturating_sub(removed.payload.len());
-            self.map.set_pushed_transfer_bytes(next);
+    fn offer_charge(offer: &[u8]) -> usize {
+        offer.len() + std::mem::size_of::<(u32, Transfer, Vec<u8>)>()
+    }
+
+    fn start_offer(&mut self, rid: u32, mut t: Transfer, offer: &[u8]) {
+        self.send(S2C_RESOURCE, offer);
+        t.last_activity = Instant::now();
+        t.write_end = self.out.written + self.out.len() as u64;
+        self.transfers.insert(rid, t);
+    }
+
+    fn resume_offers(&mut self, slots: usize) {
+        while self.transfers.len() < slots && !self.out_overflow {
+            let Some((rid, _, _)) = self.waiting_offers.front() else { break };
+            if self.transfers.contains_key(rid) { break; }
+            let (rid, transfer, offer) = self.waiting_offers.pop_front().unwrap();
+            let next = self.pushed_transfer_bytes - Self::offer_charge(&offer);
+            self.set_pushed_transfer_bytes(next);
+            self.start_offer(rid, transfer, &offer);
         }
-        Some(removed)
+    }
+
+    fn pull_waits_for_output(&self, body: &[u8]) -> bool {
+        if self.out.is_empty() { return false; }
+        let Some(pull) = parse_resource_pull(body) else { return false };
+        let Some(t) = self.transfers.get(&pull.rid) else { return false };
+        if pull.next_pkt == 0 || pull.next_pkt >= t.total { return false; }
+        let bit = (pull.next_pkt - 1) as usize;
+        if t.sent_packets[bit / 64] & (1 << (bit % 64)) != 0 { return false; }
+        let len = t.chunk.min(t.payload.len() - bit * t.chunk);
+        let freed = if t.held_file_bytes > 0 { len } else { 0 };
+        let plain = len + 20;
+        let wire = MapLink::encrypted_frame_len(plain);
+        self.total_queued_bytes().saturating_sub(freed).saturating_add(wire) > self.out_queue_cap
     }
 
     fn expire_transfers(&mut self, now: Instant, timeout: Duration) -> usize {
@@ -1783,11 +1772,18 @@ impl Client {
         }
         let mut expired = 0usize;
         let mut freed_pushed = 0usize;
+        let map = &mut self.map;
         self.transfers.retain(|_, t| {
-            if now.duration_since(t.last_activity) >= timeout {
+            // TCP may accept the last packet into its kernel buffer well
+            // before the peer receives it. Budget transit at 4 KiB/s in
+            // addition to the idle timeout. Initial idle offers still use 60s.
+            let transit = Duration::from_secs(t.last_packet_len.div_ceil(4096) as u64);
+            if now.saturating_duration_since(t.last_activity) >= timeout.saturating_add(transit) {
                 expired += 1;
-                if t.counts_against_queue {
-                    freed_pushed = freed_pushed.saturating_add(t.payload.len());
+                freed_pushed += t.held_file_bytes;
+                if !t.ordinals.is_empty() {
+                    for ord in &t.ordinals { map.declared_ordinals.remove(ord); }
+                    map.res_decl_credits = map.res_decl_credits.saturating_add(1);
                 }
                 false
             } else {
@@ -1809,6 +1805,7 @@ impl Client {
 
     /// Flush as much of the output buffer as the socket accepts.
     fn flush(&mut self) -> io::Result<()> {
+        let before = self.map.out.written;
         while !self.map.out.is_empty() {
             let front = self.map.out.front_slice();
             match self.stream.write(front) {
@@ -1819,6 +1816,12 @@ impl Client {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
+            }
+        }
+        if self.map.out.written > before {
+            let now = Instant::now();
+            for t in self.transfers.values_mut().filter(|t| t.write_end > before) {
+                t.last_activity = now;
             }
         }
         Ok(())
@@ -1848,8 +1851,7 @@ pub struct Server {
     verb_resolves: Vec<VerbListInvocation>,
     /// `in world` expansions (c2s 0x007c) and plain-name resolves (c2s
     /// 0x002d), both built from the VM's world atoms on a tick.
-    world_arg_expands: Vec<WorldArgInvocation>,
-    world_arg_resolves: Vec<WorldArgInvocation>,
+    world_args: Vec<WorldArgInvocation>,
     /// Decoded arrow-key steps waiting for the VM's real `Move()` chain.
     moves: Vec<MoveIntent>,
     /// Arrival order of `moves` and `verbs` (true: the next verb), so the
@@ -2550,7 +2552,7 @@ impl Server {
             capture_dir, capture_serial, prepared_vis_dirty: Vec::new(),
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
             verbs: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
-            world_arg_expands: Vec::new(), world_arg_resolves: Vec::new(),
+            world_args: Vec::new(),
             moves: Vec::new(), command_order: Vec::new(), mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
@@ -2774,14 +2776,9 @@ impl Server {
         std::mem::take(&mut self.verb_resolves)
     }
 
-    /// `in world` expansion requests (c2s 0x007c) since the previous poll.
-    pub fn take_world_arg_expands(&mut self) -> Vec<WorldArgInvocation> {
-        std::mem::take(&mut self.world_arg_expands)
-    }
-
-    /// Plain-name `in world` resolves (c2s 0x002d) since the previous poll.
-    pub fn take_world_arg_resolves(&mut self) -> Vec<WorldArgInvocation> {
-        std::mem::take(&mut self.world_arg_resolves)
+    /// Expansions and resolutions in the order the client sent them.
+    pub fn take_world_args(&mut self) -> Vec<WorldArgInvocation> {
+        std::mem::take(&mut self.world_args)
     }
 
     /// Mouse commands decoded since the previous poll, for the main thread.
@@ -3618,6 +3615,26 @@ impl Server {
     }
 
     /// The VM `/client` object owned by a connection, for verb routing.
+    /// Sources advertised to this connection beyond its own mob and inventory.
+    pub(crate) fn any_map_verb_source(&self, connection: u64, vm: &Vm<'_>, mut check: impl FnMut(u32) -> bool) -> bool {
+        let Some(c) = self.clients.iter().find(|c| c.conn_id == connection) else { return false };
+        if c.held_by_object.keys().copied().chain(c.hud_by_ref.values().map(|p| p.object_id)).any(&mut check) {
+            return true;
+        }
+        let Some((ox, oy, z, w, h)) = c.cache else { return false };
+        let mut areas = HashSet::new();
+        for y in i32::from(oy)..i32::from(oy) + i32::from(h) {
+            for x in i32::from(ox)..i32::from(ox) + i32::from(w) {
+                if let Some(turf) = vm.turf_at(x + 1, y + 1, i32::from(z) + 1) {
+                    if check(turf) { return true; }
+                    if let Some(area) = vm.field_by_name(Val::object(turf), "loc").filter(|v| v.tag == 0x29)
+                        && areas.insert(area.data) && check(area.data) { return true; }
+                }
+            }
+        }
+        false
+    }
+
     pub fn vm_client_for(&self, connection: u64) -> Option<u32> {
         self.clients.iter().find(|c| c.conn_id == connection)?.vm_client
     }
@@ -3662,7 +3679,7 @@ impl Server {
     /// Reset per-tick per-link intake budgets on every active link.
     pub fn new_tick(&mut self) {
         for c in &mut self.clients {
-            c.reset_tick_budgets();
+            c.intake.new_tick();
         }
     }
 
@@ -3715,12 +3732,18 @@ impl Server {
             self.closed_clients.push(object);
         }
         if let Some(vm_client) = c.vm_client {
-            self.prompts.retain(|_, reg| reg.client != vm_client);
+            self.prompts.retain(|&id, reg| {
+                if reg.client != vm_client { return true; }
+                self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+                false
+            });
+            self.stat_tabs.retain(|&(client, ..)| client != vm_client);
         }
         self.lifecycle.last_input.remove(&c.conn_id);
         self.lifecycle.held.remove(&c.conn_id);
         self.images.held.remove(&c.conn_id);
         self.pending_latency.remove(&c.conn_id);
+        self.pending_image_frames.retain(|frame| frame.conn != c.conn_id);
     }
 
     /// Close the connection owned by one VM `/client` (a DM-side kick such as
@@ -4700,7 +4723,9 @@ impl Server {
     pub fn send_file(&mut self, targets: &[u32], res_id: u32, file_type: u8, name: &str, params: &str, data: Vec<u8>) {
         let offer = file_offer(res_id, data.len(), file_type, name, params);
         let total = file_packet_count(data.len());
-        let shared: Arc<[u8]> = data.into();
+        let len = data.len();
+        let packets: Vec<_> = data.chunks(FILE_PACKET).map(|chunk| Some(Arc::<[u8]>::from(chunk))).collect();
+        drop(data);
         let now = Instant::now();
         let limits = self.config.limits.clone();
         for c in &mut self.clients {
@@ -4716,16 +4741,15 @@ impl Server {
             if total > 1 {
                 let transfer = Transfer::new(
                     total,
-                    TransferPayload::SharedBytes(Arc::clone(&shared)),
+                    TransferPayload::File { packets: packets.clone(), len },
                     FILE_PACKET,
                     true,
                     now,
                 );
-                if !c.insert_transfer(res_id, transfer, limits.max_active_transfers) {
-                    continue;
-                }
+                c.offer_transfer(res_id, transfer, offer.clone(), limits.max_active_transfers);
+            } else {
+                c.send(S2C_RESOURCE, &offer);
             }
-            c.send(S2C_RESOURCE, &offer);
         }
     }
 
@@ -4828,8 +4852,7 @@ impl Server {
                     c.send(S2C_RESLIST, &res_list(chunk));
                 }
                 c.res_sent = total;
-                let max_credits = self.config.limits.max_active_transfers.max(1) as u32;
-                c.res_decl_credits = c.res_decl_credits.saturating_add(1).min(max_credits);
+                c.res_decl_credits = c.res_decl_credits.saturating_add(missing.len().div_ceil(1000) as u32);
                 let next_credits = c.res_decl_credits;
                 if c.plan.is_some() {
                     c.publish(move |link| {
@@ -4906,6 +4929,8 @@ impl Server {
         if delivered {
             self.winget_sent.retain(|&(id, _)| id != req);
             self.winget_sent.push((req, Instant::now()));
+        } else {
+            self.winget_replies.push((req, String::new()));
         }
     }
 
@@ -4952,6 +4977,10 @@ impl Server {
         filter_kind: u8,
         choices: &[(String, u8, u32)],
     ) {
+        if !self.clients.iter().any(|c| c.phase == Phase::Active && c.vm_client == Some(client)) {
+            self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+            return;
+        }
         let body = input_prompt(title, default, message, mask, filter, filter_kind, id);
         self.prompts.insert(id, PromptRegistration {
             client,
@@ -4966,6 +4995,10 @@ impl Server {
 
     /// s2c 0x0092 `alert()` request, with stock's three button slots.
     pub fn send_alert_request(&mut self, client: u32, id: u32, message: &str, title: &str, buttons: &[String]) {
+        if !self.clients.iter().any(|c| c.phase == Phase::Active && c.vm_client == Some(client)) {
+            self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+            return;
+        }
         let body = alert_request(id, message, title, buttons);
         self.prompts.insert(id, PromptRegistration {
             client,
@@ -5020,7 +5053,7 @@ impl Server {
         // 1. Read bytes into each client's frame reader. EOF only means no more
         //    bytes will arrive; frames already buffered must still be handled.
         for (i, client) in self.clients.iter_mut().enumerate() {
-            if closed.contains(&i) {
+            if closed.contains(&i) || client.intake.blocked() {
                 continue;
             }
             let mut buf = [0u8; 65536];
@@ -5039,6 +5072,8 @@ impl Server {
                         }
                         client.reader.feed(&buf[..n]);
                         had_work = true;
+                        // Process this bounded read before admitting more input.
+                        break;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -5053,44 +5088,26 @@ impl Server {
             }
         }
 
-        // 2. Drain complete frames. Collect them first so the mutable borrow of
-        //    `self.clients` ends before `handle_frame` mutably borrows `self`.
-        let mut frames: Vec<Vec<(u16, Frame)>> = vec![Vec::new(); self.clients.len()];
-        for (i, client) in self.clients.iter_mut().enumerate() {
-            loop {
-                match client.reader.next() {
-                    Ok(Some(item)) => frames[i].push(item),
-                    Ok(None) => break,
-                    Err(e) => {
-                        client.log(format!("!! framing error: {e}"));
-                        drop_frames.push(i);
-                        if !closed.contains(&i) {
-                            closed.push(i);
-                        }
-                        break;
+        // Decode in order, stopping at the first frame that must wait.
+        // Another link can continue while this link is backpressured.
+        for i in 0..self.clients.len() {
+            if drop_frames.contains(&i) { continue; }
+            let result = (|| -> Result<(), String> {
+                self.service_pending(i)?;
+                while !self.clients[i].intake.blocked() && !self.clients[i].out_overflow {
+                    if self.clients[i].phase == Phase::Active
+                        && let Some((typ, _, len)) = self.clients[i].reader.header()? {
+                        self.check_admitted_size(i, typ, len)?;
                     }
+                    let Some((seq, frame)) = self.clients[i].reader.next()? else { break };
+                    had_work = true;
+                    self.handle_frame(i, seq, frame)?;
                 }
-            }
-        }
-        for (i, fs) in frames.into_iter().enumerate() {
-            if drop_frames.contains(&i) {
-                continue;
-            }
-            for (seq, f) in fs {
-                let err = self.handle_frame(i, seq, f);
-                if let Err(e) = err {
-                    self.clients[i].log(format!("!! handle error: {e}"));
-                    if !closed.contains(&i) {
-                        closed.push(i);
-                    }
-                    break;
-                }
-                if self.clients[i].out_overflow {
-                    if !closed.contains(&i) {
-                        closed.push(i);
-                    }
-                    break;
-                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                self.clients[i].log(format!("!! input error: {e}"));
+                closed.push(i);
             }
         }
 
@@ -5102,6 +5119,7 @@ impl Server {
         let transfer_timeout = self.config.limits.transfer_timeout;
         for client in &mut self.clients {
             client.expire_transfers(now, transfer_timeout);
+            client.resume_offers(limits.max_active_transfers);
         }
         let mut expired = Vec::new();
         self.winget_sent.retain(|&(req, sent)| {
@@ -5200,8 +5218,19 @@ impl Server {
         Ok(())
     }
 
+    fn check_admitted_size(&mut self, idx: usize, typ: u16, len: usize) -> Result<(), String> {
+        let total_resources = self.config.resources.len() + self.dynamic_resources.len();
+        let max_plain = self.config.limits.max_frame_bytes(typ, total_resources);
+        if len <= max_plain.saturating_add(1) { return Ok(()); }
+        let c = &mut self.clients[idx];
+        c.drops.frame_oversize += 1;
+        c.log_limit("frame_size", || format!("refused oversize frame type=0x{typ:04x} len={len} max={max_plain}"));
+        Err(c.send_quit(QuitReason::Unexpected, 0))
+    }
+
     fn handle_frame(&mut self, idx: usize, seq: u16, f: Frame) -> Result<(), String> {
         let typ = f.typ;
+        if self.clients[idx].phase == Phase::Active { self.check_admitted_size(idx, typ, f.payload.len())?; }
         if self.clients[idx].capture.is_some() && self.clients[idx].phase == Phase::Active {
             self.clients[idx].record("input",&serde_json::json!({"seq":seq,"type":typ,"payload":hex_dump(&f.payload)}));
         }
@@ -5220,22 +5249,6 @@ impl Server {
             }
             self.on_handshake(idx, seq, &f.payload)?;
             return Ok(());
-        }
-
-        // Enforce per-message-type frame caps on admitted links before
-        // decrypting or parsing the body. Pre-admission caps belong to WP-103.
-        if self.clients[idx].phase == Phase::Active {
-            let total_resources = self.config.resources.len() + self.dynamic_resources.len();
-            let max_plain = self.config.limits.max_frame_bytes(typ, total_resources);
-            if f.payload.len() > max_plain.saturating_add(1) {
-                let len = f.payload.len();
-                let c = &mut self.clients[idx];
-                c.drops.frame_oversize += 1;
-                c.log_limit("frame_size", || {
-                    format!("refused oversize frame type=0x{typ:04x} len={len} max={max_plain}")
-                });
-                return Err(c.send_quit(QuitReason::Unexpected, 0));
-            }
         }
 
         // All other bodies are encrypted with K_login.
@@ -5258,7 +5271,7 @@ impl Server {
             return Ok(());
         }
 
-        self.on_command(idx, typ, &plain)
+        self.receive_command(idx, typ, plain)
     }
 
     /// c2s `0x00bf`, a hub/host connection test, valid on a link in any
@@ -5384,8 +5397,7 @@ impl Server {
         if !res_entries.is_empty() {
             self.clients[idx].res_decl_credits = self.clients[idx]
                 .res_decl_credits
-                .saturating_add(1)
-                .min(self.config.limits.max_active_transfers.max(1) as u32);
+                .saturating_add(res_entries.len().div_ceil(1000) as u32);
             let c = &mut self.clients[idx];
             // Split large lists so each frame stays well below the extended-escape threshold.
             for chunk in res_entries.chunks(1000) {
@@ -5928,18 +5940,10 @@ impl Server {
                 format!("truncated appearance request from {raw_count} to {max_ids} ids")
             });
         }
-        let now = Instant::now();
         let mut seen = HashSet::new();
         for appid in body.chunks_exact(4).take(max_ids).filter_map(le32) {
             if !seen.insert(appid) {
                 continue;
-            }
-            if !c.appearance_resend_bucket.take(now) {
-                c.drops.appearance_rate_limited += 1;
-                c.log_limit("appearance_resend_rate", || {
-                    "appearance resend rate limit reached; dropping excess requests".to_owned()
-                });
-                break;
             }
             if c.identity_appid == Some(appid) {
                 if let Some(identity) = c.identity_body.clone() {
@@ -6006,6 +6010,7 @@ impl Server {
                 let mut answered_count = 0usize;
                 let config = Arc::clone(&self.config);
                 let c = &mut self.clients[idx];
+                let mut seen = HashSet::new();
                 for id in body
                     .chunks_exact(4)
                     .take(max_ids)
@@ -6013,15 +6018,8 @@ impl Server {
                     .filter_map(|id| u16::try_from(id).ok())
                 {
                     requested_count += 1;
-                    if c.verb_defs_requested.contains(&id) {
-                        c.drops.verb_req_repeat += 1;
-                        c.log_limit("verb_req_repeat", || {
-                            "refused repeated verb definition request".to_owned()
-                        });
-                        continue;
-                    }
+                    if !seen.insert(id) { continue; }
                     if let Some(frame) = config.verb_definitions.get(&id) {
-                        c.verb_defs_requested.insert(id);
                         c.send(0x0011, frame);
                         answered_count += 1;
                         if c.out_overflow {
@@ -6087,15 +6085,6 @@ impl Server {
             }
             C2S_TOPIC => {
                 let max_topic = self.config.limits.max_topic_bytes;
-                let max_per_tick = self.config.limits.topics_per_tick;
-                if self.clients[idx].tick_topics >= max_per_tick {
-                    let c = &mut self.clients[idx];
-                    c.drops.topic_dropped += 1;
-                    c.log_limit("topic_rate", || {
-                        format!("dropped topic over per-tick budget ({max_per_tick})")
-                    });
-                    return Ok(());
-                }
                 let Some(href) = parse_topic_href(body, max_topic) else {
                     let c = &mut self.clients[idx];
                     c.drops.topic_oversize += 1;
@@ -6104,7 +6093,6 @@ impl Server {
                     });
                     return Ok(());
                 };
-                self.clients[idx].tick_topics += 1;
                 let connection = self.clients[idx].conn_id;
                 self.topics.push(TopicInvocation { connection, href: href.clone() });
                 self.clients[idx].log(format!("topic {href:?}"));
@@ -6140,17 +6128,7 @@ impl Server {
             }
             C2S_INPUT_EXPAND => {
                 // [00][id u32][u32 0]: stock asks an in-list prompt for its choices.
-                let max_lists = self.config.limits.list_requests_per_tick;
-                if self.clients[idx].tick_list_requests >= max_lists {
-                    let c = &mut self.clients[idx];
-                    c.drops.list_dropped += 1;
-                    c.log_limit("list_rate", || {
-                        format!("dropped list request over per-tick budget ({max_lists})")
-                    });
-                    return Ok(());
-                }
                 if let Some(id) = parse_input_expand(body) {
-                    self.clients[idx].tick_list_requests += 1;
                     let owner = self.clients[idx].vm_client;
                     let body = self.prompts.get(&id)
                         .filter(|p| owner.is_some_and(|client| client == p.client))
@@ -6166,46 +6144,17 @@ impl Server {
                 // ref from the popup row and waits for a ResolveReply before
                 // it sends the verb frame. dd.exe's reply is [kind][cell][0].
                 let max_text = self.config.limits.max_text_arg_bytes;
-                let max_lists = self.config.limits.list_requests_per_tick;
-                let max_world = self.config.limits.world_args_per_tick;
-                if self.clients[idx].tick_list_requests >= max_lists
-                    && self.clients[idx].tick_world_arg_resolves >= max_world
-                {
-                    let c = &mut self.clients[idx];
-                    c.drops.world_arg_dropped += 1;
-                    c.log_limit("world_arg_rate", || {
-                        "dropped atom-arg resolve over per-tick budget".to_owned()
-                    });
-                    return Ok(());
-                }
                 if let Some((mask, text)) = parse_atom_arg_resolve_bounded(body, max_text) {
                     if let Some((kind, value)) = atom_arg_ref_from_text(&text) {
-                        if self.clients[idx].tick_list_requests >= max_lists {
-                            let c = &mut self.clients[idx];
-                            c.drops.list_dropped += 1;
-                            c.log_limit("list_rate", || {
-                                format!("dropped list request over per-tick budget ({max_lists})")
-                            });
-                            return Ok(());
-                        }
-                        self.clients[idx].tick_list_requests += 1;
                         let reply = input_resolved(kind, value);
                         self.clients[idx].log(format!("atom arg resolve {text:?} -> {kind}:{value}"));
                         self.clients[idx].send(S2C_INPUT_RESOLVED, &reply);
                     } else {
-                        if self.clients[idx].tick_world_arg_resolves >= max_world {
-                            let c = &mut self.clients[idx];
-                            c.drops.world_arg_dropped += 1;
-                            c.log_limit("world_arg_rate", || {
-                                format!("dropped world-arg resolve over per-tick budget ({max_world})")
-                            });
-                            return Ok(());
-                        }
-                        self.clients[idx].tick_world_arg_resolves += 1;
                         // The world-atom popup DD builds for 0x007c sends a
                         // plain name, without a `.0x` suffix. Find that atom
                         // among the world atoms on the next VM tick.
-                        self.world_arg_resolves.push(WorldArgInvocation {
+                        self.world_args.push(WorldArgInvocation {
+                            resolving: true,
                             connection: self.clients[idx].conn_id,
                             type_mask: mask,
                             text,
@@ -6216,22 +6165,13 @@ impl Server {
             C2S_WORLD_ARG_EXPAND => {
                 // DD builds the `in world` popup from every atom in world,
                 // filtered by this mask and the typed text.
-                let max_world = self.config.limits.world_args_per_tick;
-                if self.clients[idx].tick_world_arg_expands >= max_world {
-                    let c = &mut self.clients[idx];
-                    c.drops.world_arg_dropped += 1;
-                    c.log_limit("world_arg_rate", || {
-                        format!("dropped world-arg expand over per-tick budget ({max_world})")
-                    });
-                    return Ok(());
-                }
                 let max_text = self.config.limits.max_text_arg_bytes;
                 if let Some((type_mask, text)) = parse_world_arg_expand_bounded(body, max_text) {
-                    self.clients[idx].tick_world_arg_expands += 1;
                     self.clients[idx].log(format!(
                         "world arg expand mask={type_mask:#x} text={text:?}"
                     ));
-                    self.world_arg_expands.push(WorldArgInvocation {
+                    self.world_args.push(WorldArgInvocation {
+                        resolving: false,
                         connection: self.clients[idx].conn_id,
                         type_mask,
                         text,
@@ -6240,18 +6180,8 @@ impl Server {
             }
             C2S_INPUT_RESOLVE => {
                 // [choice\0][id u32][u32 0]: answer with the registered DMValue.
-                let max_lists = self.config.limits.list_requests_per_tick;
-                if self.clients[idx].tick_list_requests >= max_lists {
-                    let c = &mut self.clients[idx];
-                    c.drops.list_dropped += 1;
-                    c.log_limit("list_rate", || {
-                        format!("dropped list request over per-tick budget ({max_lists})")
-                    });
-                    return Ok(());
-                }
                 let max_text = self.config.limits.max_text_arg_bytes;
                 if let Some(req) = parse_input_resolve_bounded(body, max_text) {
-                    self.clients[idx].tick_list_requests += 1;
                     // DreamSeeker sends the choice already escaped by listPickText:
                     // DM-escaped, spaces as '-', one trailing space. Compare that
                     // directly with the same transformation of each shown choice.
@@ -6322,34 +6252,6 @@ impl Server {
             C2S_POLL_MOBS => self.answer_poll(idx, Table::Mob, body),
             C2S_POLL_OBJS => self.answer_poll(idx, Table::Obj, body),
             C2S_INPUT => {
-                let Some(&sub) = body.first() else {
-                    return Ok(());
-                };
-                match sub {
-                    3..=8 => {
-                        let max_mouse = self.config.limits.mouse_per_tick;
-                        if self.clients[idx].tick_mouse >= max_mouse {
-                            let c = &mut self.clients[idx];
-                            c.drops.mouse_dropped += 1;
-                            c.log_limit("mouse_rate", || {
-                                format!("dropped mouse input over per-tick budget ({max_mouse})")
-                            });
-                            return Ok(());
-                        }
-                    }
-                    0 | 2 => {
-                        let max_cmds = self.config.limits.commands_per_tick;
-                        if self.clients[idx].tick_commands >= max_cmds {
-                            let c = &mut self.clients[idx];
-                            c.drops.command_dropped += 1;
-                            c.log_limit("command_rate", || {
-                                format!("dropped input command over per-tick budget ({max_cmds})")
-                            });
-                            return Ok(());
-                        }
-                    }
-                    _ => return Ok(()),
-                }
                 let str_limits = ParseStringLimits {
                     max_control: self.config.limits.max_control_bytes,
                     max_params: self.config.limits.max_params_bytes,
@@ -6386,11 +6288,9 @@ impl Server {
                     let refs = self.client_ref_map(idx, &wanted);
                     match cmd {
                         InputCommand::Move { dir } => {
-                            self.clients[idx].tick_commands += 1;
                             self.move_player(idx, dir);
                         }
                         InputCommand::Mouse(command) => {
-                            self.clients[idx].tick_mouse += 1;
                             self.mouse.push(MouseInvocation {
                                 connection: self.clients[idx].conn_id,
                                 self_ref: self.clients[idx].self_rec.reference,
@@ -6399,7 +6299,6 @@ impl Server {
                             });
                         }
                         InputCommand::MouseExt(command) => {
-                            self.clients[idx].tick_mouse += 1;
                             self.mouse_ext.push(MouseExtInvocation {
                                 connection: self.clients[idx].conn_id,
                                 self_ref: self.clients[idx].self_rec.reference,
@@ -6408,7 +6307,6 @@ impl Server {
                             });
                         }
                         InputCommand::Verb { id, src_kind, src_ref, args } => {
-                            self.clients[idx].tick_commands += 1;
                             let self_ref = self.clients[idx].self_rec.reference;
                             self.clients[idx].log(format!(
                                 "verb id={id} src_kind={src_kind} src_ref={src_ref} self={}",
@@ -6433,18 +6331,8 @@ impl Server {
                 }
             }
             C2S_VERB_EXPAND | C2S_LIST_RESOLVE => {
-                let max_lists = self.config.limits.list_requests_per_tick;
-                if self.clients[idx].tick_list_requests >= max_lists {
-                    let c = &mut self.clients[idx];
-                    c.drops.list_dropped += 1;
-                    c.log_limit("list_rate", || {
-                        format!("dropped list request over per-tick budget ({max_lists})")
-                    });
-                    return Ok(());
-                }
                 let max_text = self.config.limits.max_text_arg_bytes;
                 if let Some(request) = parse_verb_list_request_bounded(body, max_text) {
-                    self.clients[idx].tick_list_requests += 1;
                     let mut wanted: Vec<(u8, u32)> = Vec::new();
                     if Table::for_input_kind(request.src_kind).is_some() {
                         wanted.push((request.src_kind, request.src_ref));
@@ -6478,20 +6366,10 @@ impl Server {
             C2S_CERT_ANSWER => { /* guest server: ignore hub certificates */ }
             C2S_STAT_TAB => {
                 // [u16 index][u8 token][name\0]: the player picked a stat tab.
-                let max_tabs = self.config.limits.stat_tabs_per_tick;
-                if self.clients[idx].tick_stat_tabs >= max_tabs {
-                    let c = &mut self.clients[idx];
-                    c.drops.stat_tab_dropped += 1;
-                    c.log_limit("stat_tab_rate", || {
-                        format!("dropped stat tab select over per-tick budget ({max_tabs})")
-                    });
-                    return Ok(());
-                }
                 let max_control = self.config.limits.max_control_bytes;
                 if let (Some(client), Some((index, token, name))) =
                     (self.clients[idx].vm_client, parse_stat_tab_bounded(body, max_control))
                 {
-                    self.clients[idx].tick_stat_tabs += 1;
                     if wire_log_enabled() {
                         self.clients[idx].log(format!("stat tab index={index} token={token} name={name:?}"));
                     }
@@ -6541,6 +6419,7 @@ impl Server {
             });
         }
         let mut files: Vec<SharedBundleFile> = Vec::new();
+        let mut accepted = Vec::new();
         for &ord in ords.iter().take(total_resources) {
             if (ord as usize) >= announced {
                 continue;
@@ -6554,10 +6433,12 @@ impl Server {
                 .get(ord as usize)
                 .or_else(|| self.dynamic_resources.get(ord as usize - static_count));
             if let Some(r) = resource {
+                accepted.push(ord);
                 files.push(SharedBundleFile {
                     id: r.id,
                     name: r.name.clone(),
                     data: Arc::clone(&r.data),
+                    data_crc: r.data_crc,
                 });
             }
         }
@@ -6569,27 +6450,22 @@ impl Server {
         let plain_size = bundle.plain_len();
         let compressed_size = bundle.compressed_len();
         let total = 1 + compressed_size.div_ceil(RES_CHUNK) as u32;
-        let transfer = Transfer::new(
+        let mut transfer = Transfer::new(
             total,
             TransferPayload::Bundle(bundle),
             RES_CHUNK,
             false,
             Instant::now(),
         );
+        transfer.ordinals = accepted;
         let c = &mut self.clients[idx];
-        if !c.insert_transfer(rid, transfer, max_active_transfers) {
-            return;
-        }
-        c.send(
-            S2C_RESOURCE,
-            &make_bundle_offer(rid, total, plain_size as u32, compressed_size as u32),
-        );
+        c.offer_transfer(rid, transfer, make_bundle_offer(rid, total, plain_size as u32, compressed_size as u32), max_active_transfers);
     }
 
     fn answer_pull(&mut self, idx: usize, pull: &ResourcePull) {
         let c = &mut self.clients[idx];
         let now = Instant::now();
-        let (pkt, total, off, body_payload, complete) = {
+        let (pkt, total, off, body_payload, complete, freed) = {
             let Some(t) = c.transfers.get_mut(&pull.rid) else { return };
             let total = t.total;
             let payload_len = t.payload.len();
@@ -6609,15 +6485,30 @@ impl Server {
                 });
                 return;
             }
-            let slice = t.payload.slice(off, end);
+            let slice = t.payload.take_packet((pkt - 1) as usize, off, end);
+            let freed = t.held_file_bytes.min(slice.len());
+            t.held_file_bytes -= freed;
+            t.last_packet_len = slice.len();
             let complete = t.is_complete();
-            (pkt, total, off, slice, complete)
+            (pkt, total, off, slice, complete, freed)
         };
         if complete {
-            c.remove_transfer(pull.rid);
+            c.transfers.remove(&pull.rid);
+        }
+        if freed > 0 {
+            let next = c.pushed_transfer_bytes - freed;
+            c.set_pushed_transfer_bytes(next);
+        }
+        // A stock client can drain offers serially. Genuine pull progress
+        // also keeps its other, as-yet-unstarted offers available.
+        for t in c.transfers.values_mut().filter(|t| t.sent_count == 0) {
+            t.last_activity = now;
+            t.last_packet_len = body_payload.len();
         }
         let body = make_data(pull.rid, pkt, total, off as u32, &body_payload);
         c.send(S2C_RESOURCE, &body);
+        let write_end = c.out.written + c.out.len() as u64;
+        if let Some(t) = c.transfers.get_mut(&pull.rid) { t.write_end = write_end; }
     }
 
     // ---- broadcast helpers -------------------------------------------------
@@ -8553,28 +8444,32 @@ mod tests {
         body.extend_from_slice(b"Assistant");
         client.send(&mut server, C2S_WORLD_ARG_EXPAND, &body);
         server.poll(Duration::from_millis(50)).unwrap();
-        let expands = server.take_world_arg_expands();
+        let expands = server.take_world_args();
         assert_eq!(expands.len(), 1);
+        assert!(!expands[0].resolving);
         assert_eq!(expands[0].connection, connection);
         assert_eq!(expands[0].type_mask, 1);
         assert_eq!(expands[0].text, "Assistant");
-        assert!(server.take_world_arg_resolves().is_empty());
+        assert!(server.take_world_args().is_empty());
 
         body.push(0);
         client.send(&mut server, C2S_ATOM_ARG_RESOLVE, &body);
-        server.poll(Duration::from_millis(50)).unwrap();
-        let resolves = server.take_world_arg_resolves();
+        assert!(server.take_world_args().is_empty());
+        server.new_tick();
+        server.poll(Duration::ZERO).unwrap();
+        let resolves = server.take_world_args();
         assert_eq!(resolves.len(), 1);
+        assert!(resolves[0].resolving);
         assert_eq!(resolves[0].connection, connection);
         assert_eq!(resolves[0].type_mask, 1);
         assert_eq!(resolves[0].text, "Assistant");
-        assert!(server.take_world_arg_expands().is_empty());
+        assert!(server.take_world_args().is_empty());
 
         // A `.0x` ref still takes DD's immediate reply path.
         let mut ref_body = 0x0001u32.to_le_bytes().to_vec();
         ref_body.extend_from_slice(b"Assistant.0x3000123\0");
         client.send(&mut server, C2S_ATOM_ARG_RESOLVE, &ref_body);
-        assert!(server.take_world_arg_resolves().is_empty());
+        assert!(server.take_world_args().is_empty());
         server.poll(Duration::from_millis(50)).unwrap();
         let frames = client.read_until(S2C_INPUT_RESOLVED);
         assert_eq!(frames.last().unwrap().1, input_resolved(2, 0x123));
@@ -8881,7 +8776,7 @@ mod tests {
                     stream.owned_metadata_bytes()
                 );
             }
-            TransferPayload::SharedBytes(_) => panic!("expected zero-copy BundleStream"),
+            TransferPayload::File { .. } => panic!("expected zero-copy BundleStream"),
         }
 
         // Pull packet 1 and confirm byte parity with build_bundle of the 4 unique files.
@@ -8922,6 +8817,106 @@ mod tests {
             TransferPayload::Bundle(stream) => assert_eq!(stream.file_count(), 1),
             _ => panic!("expected bundle"),
         }
+    }
+
+    #[test]
+    fn slow_first_join_drains_large_bundle_and_waiting_offers() {
+        let mut resource = ResourceFile::new("resource.dmi", vec![42; 1024 * 1024]);
+        let mut resources = Vec::new();
+        for id in 1..=200 {
+            resource.id = id;
+            resources.push(resource.clone());
+        }
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            resources,
+            limits: ClientLimits { max_active_transfers: 1, ..Default::default() },
+            ..Default::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let (mut c, _peer) = loopback_client();
+        c.phase = Phase::Active;
+        c.skin_sent = true;
+        c.key = Some(13);
+        c.vm_client = Some(7);
+        c.res_decl_credits = 2;
+        c.res_sent = 200;
+        server.clients.push(c);
+        server.answer_declaration(0, &(0..199).collect::<Vec<_>>());
+        server.answer_declaration(0, &[199]);
+        assert_eq!(server.clients[0].waiting_offers.len(), 1);
+        let (total, bundle_len) = {
+            let t = &server.clients[0].transfers[&1];
+            (t.total, t.payload.len())
+        };
+        // The next legal pull cannot fit yet. It survives the partial write.
+        let c = &mut server.clients[0];
+        c.out.clear();
+        let cap = c.out_queue_cap;
+        c.out.extend_from_slice(&vec![0; cap - 1024]);
+        server.receive_command(0, C2S_RESOURCE, make_pull(1, 1)).unwrap();
+        assert!(server.clients[0].intake.blocked());
+        server.clients[0].out.consume(512);
+        server.service_pending(0).unwrap();
+        assert!(server.clients[0].intake.blocked());
+        server.clients[0].out.clear();
+        server.service_pending(0).unwrap();
+        assert!(!server.clients[0].intake.blocked());
+        let mut payload_bytes = 0;
+        for pkt in 1..total {
+            if pkt > 1 {
+                server.receive_command(0, C2S_RESOURCE, make_pull(1, pkt)).unwrap();
+            }
+            let c = &mut server.clients[0];
+            assert!(!c.out_overflow && c.total_queued_bytes() <= cap);
+            let len = decode_queued_frames(&c.out.to_vec(), 13)[0].1.len() - 20;
+            payload_bytes += len;
+            c.out.clear();
+            if pkt == 1 {
+                let later = Instant::now() + Duration::from_secs(95);
+                assert_eq!(c.expire_transfers(later, Duration::from_secs(60)), 0);
+            }
+        }
+        assert_eq!(payload_bytes, bundle_len);
+        let c = &mut server.clients[0];
+        c.resume_offers(1);
+        assert!(c.waiting_offers.is_empty() && c.transfers.contains_key(&200));
+        let later = Instant::now() + Duration::from_secs(61);
+        assert_eq!(c.expire_transfers(later, Duration::from_secs(60)), 1);
+        server.answer_declaration(0, &[199]);
+        assert!(server.clients[0].transfers.contains_key(&200));
+    }
+
+    #[test]
+    fn pushed_packets_release_their_charge_and_same_id_offers_wait() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            limits: ClientLimits { max_out_queue_bytes: FILE_PACKET * 2 + 2048, ..Default::default() },
+            ..Default::default()
+        }).unwrap();
+        let (mut c, _peer) = loopback_client();
+        c.phase = Phase::Active;
+        c.skin_sent = true;
+        c.vm_client = Some(7);
+        c.key = Some(42);
+        server.clients.push(c);
+        server.send_file(&[7], 12, 0, "a", "", vec![3; 2 * FILE_PACKET]);
+        server.send_file(&[7], 12, 0, "b", "", vec![4; 8]);
+        assert_eq!(server.clients[0].waiting_offers.len(), 1);
+        for pkt in [2, 1] {
+            server.clients[0].out.clear();
+            server.receive_command(0, C2S_RESOURCE, make_pull(12, pkt)).unwrap();
+            assert!(!server.clients[0].out_overflow);
+            let data = decode_queued_frames(&server.clients[0].out.to_vec(), 42);
+            assert_eq!(data[0].1[20..], vec![3; FILE_PACKET]);
+        }
+        let c = &mut server.clients[0];
+        c.resume_offers(64);
+        assert_eq!(c.pushed_transfer_bytes, 8);
+        c.out.clear();
+        server.receive_command(0, C2S_RESOURCE, make_pull(12, 1)).unwrap();
+        assert_eq!(server.clients[0].pushed_transfer_bytes, 0);
+        assert_eq!(decode_queued_frames(&server.clients[0].out.to_vec(), 42)[0].1[20..], [4; 8]);
     }
 
     #[test]
@@ -9041,27 +9036,25 @@ mod tests {
         assert!(!server.clients[0].out.is_empty());
         assert!(server.clients[0].transfers.is_empty());
 
-        // Part B: C2S_VERB_REQUEST answered at most once per id per link.
+        // One definition per ID in a batch. A later cache miss can fetch it again.
         server.clients[0].out.clear();
         let verb_spam: Vec<u8> = std::iter::repeat_n(1u32, 500)
             .flat_map(|id| id.to_le_bytes())
             .collect();
-        server.on_command(0, C2S_VERB_REQUEST, &verb_spam).unwrap();
+        server.receive_command(0, C2S_VERB_REQUEST, verb_spam).unwrap();
         let verb_frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
         assert_eq!(verb_frames.len(), 1);
         assert_eq!(verb_frames[0].0, 0x0011);
-        assert_eq!(server.clients[0].drops.verb_req_repeat, 499);
         server.clients[0].out.clear();
-        server.on_command(0, C2S_VERB_REQUEST, &1u32.to_le_bytes()).unwrap();
-        assert!(server.clients[0].out.is_empty());
-        assert_eq!(server.clients[0].drops.verb_req_repeat, 500);
+        server.receive_command(0, C2S_VERB_REQUEST, 1u32.to_le_bytes().to_vec()).unwrap();
+        assert_eq!(decode_queued_frames(&server.clients[0].out.to_vec(), key), verb_frames);
 
         // Part C: C2S_APPEARANCE_REQUEST deduplicates within a frame and enforces token bucket.
         server.clients[0].out.clear();
         let dup_app: Vec<u8> = std::iter::repeat_n(100u32, 100)
             .flat_map(|id| id.to_le_bytes())
             .collect();
-        server.on_command(0, C2S_APPEARANCE_REQUEST, &dup_app).unwrap();
+        server.receive_command(0, C2S_APPEARANCE_REQUEST, dup_app).unwrap();
         let app_frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
         assert_eq!(app_frames.len(), 1, "100 duplicate appids must send once");
 
@@ -9069,10 +9062,14 @@ mod tests {
         let flood_apps: Vec<u8> = (101u32..121)
             .flat_map(|id| id.to_le_bytes())
             .collect();
-        server.on_command(0, C2S_APPEARANCE_REQUEST, &flood_apps).unwrap();
+        server.receive_command(0, C2S_APPEARANCE_REQUEST, flood_apps).unwrap();
         let flood_frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
         assert_eq!(flood_frames.len(), 3, "burst 4 minus 1 used leaves 3 replies");
-        assert!(server.clients[0].drops.appearance_rate_limited >= 1);
+        assert!(server.clients[0].intake.blocked());
+        server.clients[0].appearance_resend_bucket = TokenBucket::new(10, 20);
+        server.service_pending(0).unwrap();
+        assert!(!server.clients[0].intake.blocked());
+        assert_eq!(decode_queued_frames(&server.clients[0].out.to_vec(), key).len(), 20);
     }
 
     #[test]
@@ -9156,85 +9153,110 @@ mod tests {
     }
 
     #[test]
-    fn finding10_topic_size_and_per_tick_budgets_drop_excess() {
-        let config = ServerConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            ..ServerConfig::default()
-        };
-        let mut server = Server::bind(config).unwrap();
-        let (mut c, _peer) = loopback_client();
-        c.phase = Phase::Active;
-        c.key = Some(0x9999_1111);
-        c.skin_sent = true;
-        c.vm_client = Some(7);
-        c.apply_limits(&server.config.limits);
-        server.clients.push(c);
-
-        // 64 KiB + 1 Topic href is rejected before queuing.
-        let mut big_topic = vec![b'a'; 64 * 1024 + 1];
-        big_topic.push(0);
-        server.on_command(0, C2S_TOPIC, &big_topic).unwrap();
-        assert_eq!(server.clients[0].drops.topic_oversize, 1);
-        assert!(server.take_topics().is_empty());
-
-        // Topic per-tick budget: 32 accepted, 68 dropped.
-        for _ in 0..100 {
-            server.on_command(0, C2S_TOPIC, b"src=1;a=1\0").unwrap();
+    fn eighty_loopback_players_have_independent_default_budgets() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let _peers: Vec<_> = (0..80).map(|_| MockClient::login(&mut server, addr)).collect();
+        for link in &mut server.clients {
+            let frame = encode_c2s(1, C2S_TOPIC, b"n=1", link.key.unwrap()).unwrap();
+            link.reader.feed(&frame.repeat(33));
         }
-        assert_eq!(server.take_topics().len(), 32);
-        assert_eq!(server.clients[0].drops.topic_dropped, 68);
-
-        // Mouse per-tick budget: 64 accepted, 86 dropped.
-        let mut click = vec![0x03, 0x00, 0xff, 0xff, 0x03, 0x0d, 0x00, 0x18, 0x00, 0x03];
-        click.extend_from_slice(&[0x00, 0x03, 0x0d, 0x00, 0x18, 0x00]);
-        click.extend_from_slice(b"\x02main.map\0\x02left=1\0");
-        for _ in 0..150 {
-            server.on_command(0, C2S_INPUT, &click).unwrap();
-        }
-        assert_eq!(server.take_mouse().len(), 64);
-        assert_eq!(server.clients[0].drops.mouse_dropped, 86);
-
-        // Verb-list per-tick budget: 16 accepted, 34 dropped.
-        let mut vlist = 0x0au16.to_le_bytes().to_vec();
-        vlist.extend_from_slice(&0x100u32.to_le_bytes());
-        vlist.push(0x02);
-        vlist.extend_from_slice(&1u32.to_le_bytes());
-        vlist.push(0);
-        vlist.extend_from_slice(b"Area\0");
-        for _ in 0..50 {
-            server.on_command(0, C2S_VERB_EXPAND, &vlist).unwrap();
-        }
-        assert_eq!(server.take_verb_expands().len(), 16);
-        assert_eq!(server.clients[0].drops.list_dropped, 34);
-
-        // Stat tab per-tick budget: 4 accepted, 16 dropped.
-        let tab = [1, 0, 7, b'v', b'e', b'r', b'b', b's', 0];
-        for _ in 0..20 {
-            server.on_command(0, C2S_STAT_TAB, &tab).unwrap();
-        }
-        assert_eq!(server.take_stat_tabs().len(), 4);
-        assert_eq!(server.clients[0].drops.stat_tab_dropped, 16);
-
-        // Move/verb command intake budget: 64 accepted, 36 dropped.
-        let step = [0x00, 0x00, 0x02];
-        for _ in 0..100 {
-            server.on_command(0, C2S_INPUT, &step).unwrap();
-        }
-        assert_eq!(server.take_commands().len(), 64);
-        assert_eq!(server.clients[0].drops.command_dropped, 36);
-
-        // Next tick resets every budget.
+        server.poll(Duration::ZERO).unwrap();
+        let mut counts = HashMap::new();
+        for t in server.take_topics() { *counts.entry(t.connection).or_insert(0) += 1; }
+        assert_eq!(counts.len(), 80);
+        assert!(counts.values().all(|&n| n == 32));
         server.new_tick();
-        server.on_command(0, C2S_TOPIC, b"src=1\0").unwrap();
-        server.on_command(0, C2S_INPUT, &click).unwrap();
-        server.on_command(0, C2S_VERB_EXPAND, &vlist).unwrap();
-        server.on_command(0, C2S_STAT_TAB, &tab).unwrap();
-        server.on_command(0, C2S_INPUT, &step).unwrap();
-        assert_eq!(server.take_topics().len(), 1);
-        assert_eq!(server.take_mouse().len(), 1);
-        assert_eq!(server.take_verb_expands().len(), 1);
-        assert_eq!(server.take_stat_tabs().len(), 1);
-        assert_eq!(server.take_commands().len(), 1);
+        server.poll(Duration::ZERO).unwrap();
+        let resumed: HashSet<_> = server.take_topics().into_iter().map(|t| t.connection).collect();
+        assert_eq!(resumed, counts.into_keys().collect());
+    }
+
+    #[test]
+    fn admitted_header_and_exact_size_topic_use_wire_lengths() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let _peer = MockClient::login(&mut server, addr);
+        let link = &mut server.clients[0];
+        let key = link.key.unwrap();
+        let mut href = vec![b'x'; 65536];
+        href.push(0);
+        link.reader.feed(&encode_c2s(1, C2S_TOPIC, &href, key).unwrap());
+        server.poll(Duration::ZERO).unwrap();
+        assert_eq!(server.take_topics()[0].href.len(), 65536);
+        // Sequence + extended header, with no body delivered.
+        let mut header = vec![0, 2, 0, 0xa0, 0, 6];
+        header.extend(C2S_TOPIC.to_be_bytes());
+        header.extend(65539u32.to_be_bytes());
+        server.clients[0].reader.feed(&header);
+        server.poll(Duration::ZERO).unwrap();
+        assert!(server.clients.is_empty());
+    }
+
+    #[test]
+    fn map_plan_reserves_ui_before_cloning_or_pushing_files() {
+        let (mut client, _peer) = loopback_client();
+        client.key = Some(321);
+        client.out_queue_cap = 4096;
+        client.out.extend_from_slice(&[1; 2000]);
+        client.begin_map(Arc::from([]));
+        client.send(S2C_OUTPUT, &[2; 1500]);
+        assert_eq!(client.total_queued_bytes(), 3505);
+        client.send(S2C_OUTPUT, &[3; 700]);
+        assert!(client.out_overflow && client.plan.as_ref().unwrap().original.out_overflow);
+        assert_eq!(client.plan.as_ref().unwrap().reserved_frames, 1505);
+    }
+
+    #[test]
+    fn lag_burst_preserves_actions_and_other_links_keep_running() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let _first = MockClient::login(&mut server, addr);
+        let _second = MockClient::login(&mut server, addr);
+        server.clients[0].vm_client = Some(7);
+        server.clients[1].vm_client = Some(8);
+        let key = server.clients[0].key.unwrap();
+        let mut wire = Vec::new();
+        let mut push = |typ, body: &[u8]| wire.extend(encode_c2s(1, typ, body, key).unwrap());
+        let mut click = vec![3, 0, 0xff, 0xff, 3, 13, 0, 24, 0, 3, 0, 3, 13, 0, 24, 0];
+        click.extend_from_slice(b"\x02main.map\0\x02left=1\0");
+        let mut vlist = 10u16.to_le_bytes().to_vec();
+        vlist.extend_from_slice(&[0, 1, 0, 0, 2, 1, 0, 0, 0, 0, b'A', 0]);
+        for i in 0..100 { push(C2S_TOPIC, format!("n={i}\0").as_bytes()); }
+        for _ in 0..150 { push(C2S_INPUT, &click); }
+        for _ in 0..50 { push(C2S_VERB_EXPAND, &vlist); }
+        for _ in 0..20 { push(C2S_STAT_TAB, &[1, 0, 7, b'A', 0]); }
+        for _ in 0..100 { push(C2S_INPUT, &[0, 0, 2]); }
+        server.clients[0].reader.feed(&wire);
+        let peer_key = server.clients[1].key.unwrap();
+        server.clients[1].reader.feed(&encode_c2s(1, C2S_TOPIC, b"peer", peer_key).unwrap());
+        let mut topics = Vec::new();
+        let mut totals = [0; 4];
+        for tick in 0..20 {
+            if tick > 0 { server.new_tick(); }
+            server.poll(Duration::ZERO).unwrap();
+            let mut batch = server.take_topics();
+            if tick == 0 {
+                assert_eq!(batch.len(), 33);
+                assert_eq!(batch.pop().unwrap().href, "peer");
+            }
+            assert!(batch.len() <= 32);
+            topics.extend(batch.into_iter().map(|t| t.href));
+            let counts = [server.take_mouse().len(), server.take_verb_expands().len(),
+                server.take_stat_tabs().len(), server.take_commands().len()];
+            for ((total, n), budget) in totals.iter_mut().zip(counts).zip([64, 16, 4, 64]) {
+                assert!(n <= budget);
+                *total += n;
+            }
+        }
+        assert_eq!(topics, (0..100).map(|i| format!("n={i}")).collect::<Vec<_>>());
+        assert_eq!(totals, [150, 50, 20, 100]);
+        assert!(!server.clients[0].intake.blocked());
     }
 
     #[test]
@@ -9272,6 +9294,7 @@ mod tests {
         server.disconnect_vm_client(42);
         assert!(server.clients.is_empty());
         assert!(server.prompts.is_empty());
+        assert!(server.take_prompt_replies().iter().any(|r| r.id == 1 && matches!(r.answer, PromptAnswer::Null)));
         assert!(server.images.held.is_empty());
         assert!(server.lifecycle.last_input.is_empty());
         assert!(server.lifecycle.held.is_empty());
@@ -9325,7 +9348,7 @@ mod tests {
         // 64 KiB + 1 plaintext Topic frame is rejected before decrypt_body / on_command.
         let oversize = Frame {
             typ: C2S_TOPIC,
-            payload: encrypt_body(&vec![b't'; 64 * 1024 + 1], key),
+            payload: encrypt_body(&vec![b't'; 64 * 1024 + 2], key),
         };
         let err = server.handle_frame(0, 1, oversize).unwrap_err();
         assert_eq!(err, "quit reason 2");
@@ -9336,7 +9359,7 @@ mod tests {
 
         // Manifest-scaled C2S_RESDECLARE cap: 20,000 resources -> 80,000-byte cap.
         let big_resources: Vec<ResourceFile> = (0u32..20_000)
-            .map(|i| ResourceFile { id: i + 1, kind: 3, name: String::new(), data: Arc::from([]) })
+            .map(|i| ResourceFile { id: i + 1, kind: 3, name: String::new(), data: Arc::from([]), data_crc: 0 })
             .collect();
         let mut server_big = Server::bind(ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),

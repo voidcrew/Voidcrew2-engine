@@ -5,7 +5,6 @@
 //! Limit hits are counted per link and logged at most once per link per minute
 //! ([`LIMIT_LOG_INTERVAL`]).
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::messages::*;
@@ -109,6 +108,12 @@ impl ClientLimits {
     /// its per-phase/per-type hook can call this method directly.
     pub fn max_frame_bytes(&self, typ: u16, total_resources: usize) -> usize {
         match typ {
+            // String budgets count field bytes. Leave room for the surrounding
+            // protocol fields, including the terminating NUL and typed arguments.
+            C2S_TOPIC => self.max_c2s_frame_bytes.saturating_add(1),
+            C2S_INPUT | C2S_VERB_EXPAND | C2S_LIST_RESOLVE => self.max_c2s_frame_bytes.saturating_add(1024),
+            C2S_STAT_TAB | C2S_WORLD_ARG_EXPAND | C2S_ATOM_ARG_RESOLVE | C2S_INPUT_RESOLVE
+            | S2C_INPUT_PROMPT | S2C_ALERT => self.max_c2s_frame_bytes.saturating_add(16),
             C2S_RESDECLARE => {
                 let manifest_bytes = total_resources.saturating_mul(4);
                 manifest_bytes
@@ -210,6 +215,12 @@ impl ClientLimits {
         parse_u32(args, "--world-args-per-tick", &mut self.world_args_per_tick)?;
         parse_u32(args, "--stat-tabs-per-tick", &mut self.stat_tabs_per_tick)?;
         parse_u32(args, "--commands-per-tick", &mut self.commands_per_tick)?;
+        if self.max_ids_per_message == 0 || self.max_active_transfers == 0
+            || [self.topics_per_tick, self.mouse_per_tick, self.list_requests_per_tick,
+                self.world_args_per_tick, self.stat_tabs_per_tick, self.commands_per_tick,
+                self.appearance_resend_burst, self.appearance_resends_per_sec].contains(&0) {
+            return Err("intake budgets and transfer slots must be positive".into());
+        }
         Ok(())
     }
 }
@@ -220,48 +231,27 @@ pub struct ClientDropCounters {
     pub res_declare_refused: u64,
     pub res_pull_repeat: u64,
     pub transfer_expired: u64,
-    pub verb_req_repeat: u64,
-    pub appearance_rate_limited: u64,
     pub ids_truncated: u64,
-    pub topic_dropped: u64,
     pub topic_oversize: u64,
-    pub mouse_dropped: u64,
-    pub list_dropped: u64,
     pub world_arg_dropped: u64,
-    pub stat_tab_dropped: u64,
-    pub command_dropped: u64,
     pub frame_oversize: u64,
 }
 
-/// Per-link rate limiter for limit-hit log lines (at most once per minute per
-/// limit kind on a given link).
+/// Limit messages share one clock per link, even when the cause changes.
 #[derive(Clone, Debug, Default)]
 pub struct LimitLog {
-    entries: HashMap<&'static str, (Instant, u64)>,
+    last: Option<Instant>,
+    suppressed: u64,
 }
 
 impl LimitLog {
-    /// Record one hit of `kind` at `now`. Returns `Some(suppressed)` when a
-    /// log line may be emitted (first hit or >= 60 s since the last line), or
-    /// `None` when the hit was only counted.
-    pub fn hit(&mut self, kind: &'static str, now: Instant) -> Option<u64> {
-        match self.entries.get_mut(kind) {
-            Some((last, suppressed)) => {
-                if now.duration_since(*last) >= LIMIT_LOG_INTERVAL {
-                    let prev = *suppressed;
-                    *last = now;
-                    *suppressed = 0;
-                    Some(prev)
-                } else {
-                    *suppressed = suppressed.saturating_add(1);
-                    None
-                }
-            }
-            None => {
-                self.entries.insert(kind, (now, 0));
-                Some(0)
-            }
+    pub fn hit(&mut self, now: Instant) -> Option<u64> {
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) < LIMIT_LOG_INTERVAL) {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
         }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
     }
 }
 
@@ -288,19 +278,20 @@ impl TokenBucket {
         }
     }
 
-    pub fn take(&mut self, now: Instant) -> bool {
+    pub fn take_up_to(&mut self, now: Instant, wanted: usize) -> usize {
         let dt = now.saturating_duration_since(self.last).as_secs_f64();
         if dt > 0.0 {
             self.tokens = (self.tokens + dt * self.rate_per_sec).min(self.burst);
             self.last = now;
         }
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+        let granted = wanted.min(self.tokens as usize);
+        self.tokens -= granted as f64;
+        granted
     }
+
+    #[cfg(test)]
+    fn take(&mut self, now: Instant) -> bool { self.take_up_to(now, 1) == 1 }
+
 }
 
 #[cfg(test)]
@@ -311,14 +302,13 @@ mod tests {
     fn limit_log_emits_at_most_once_per_minute() {
         let mut log = LimitLog::default();
         let t0 = Instant::now();
-        assert_eq!(log.hit("topic", t0), Some(0));
+        assert_eq!(log.hit(t0), Some(0));
         for s in 1..60 {
-            assert_eq!(log.hit("topic", t0 + Duration::from_secs(s)), None);
+            assert_eq!(log.hit(t0 + Duration::from_secs(s)), None);
         }
-        // A different limit kind on the same link gets its own 60 s slot.
-        assert_eq!(log.hit("mouse", t0 + Duration::from_secs(5)), Some(0));
-        assert_eq!(log.hit("topic", t0 + Duration::from_secs(60)), Some(59));
-        assert_eq!(log.hit("topic", t0 + Duration::from_secs(61)), None);
+        assert_eq!(log.hit(t0 + Duration::from_secs(59)), None);
+        assert_eq!(log.hit(t0 + Duration::from_secs(60)), Some(60));
+        assert_eq!(log.hit(t0 + Duration::from_secs(61)), None);
     }
 
     #[test]
@@ -336,7 +326,7 @@ mod tests {
     #[test]
     fn max_frame_bytes_scales_resdeclare_and_caps_small_controls() {
         let limits = ClientLimits::default();
-        assert_eq!(limits.max_frame_bytes(C2S_TOPIC, 100), 64 * 1024);
+        assert_eq!(limits.max_frame_bytes(C2S_TOPIC, 100), 64 * 1024 + 1);
         assert_eq!(limits.max_frame_bytes(C2S_RESOURCE, 100), 64);
         assert_eq!(limits.max_frame_bytes(C2S_RESDECLARE, 5303), 64 * 1024);
         assert_eq!(limits.max_frame_bytes(C2S_RESDECLARE, 20_000), 80_000);

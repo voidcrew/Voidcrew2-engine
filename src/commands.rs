@@ -79,6 +79,11 @@ impl CommandQueue {
         true
     }
 
+    pub(crate) fn remaining(&self, conn: u64) -> usize {
+        self.queues.iter().find(|(c, _)| *c == conn)
+            .map_or(MAX_BACKLOG, |(_, q)| MAX_BACKLOG.saturating_sub(q.len()))
+    }
+
     /// A new tick: every client gets one regular command again.
     pub(crate) fn new_tick(&mut self) {
         self.used.clear();
