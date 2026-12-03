@@ -45,7 +45,7 @@ type Lookup = Result<&'static BridgeEntry, Rc<str>>;
 pub(crate) struct Bridge {
     enabled: bool,
     test_functions: bool,
-    pub(crate) light_trace: Option<Box<crate::runtime::LightTrace>>,
+    pub(crate) light_trace: Option<Rc<crate::runtime::LightTrace>>,
     longest_test_call: Cell<(&'static str, u64)>,
     last_library: Cell<Option<(u32, bool)>>,
     functions: RefCell<HashMap<u32, Lookup>>,
@@ -58,7 +58,7 @@ impl Bridge {
             std::env::var("RUSTYOND_BRIDGE_TEST").as_deref() == Ok("1"),
         );
         if bridge.enabled && bridge.test_functions {
-            bridge.light_trace = crate::runtime::LightTrace::from_env().map(Box::new);
+            bridge.light_trace = crate::runtime::LightTrace::from_env().map(Rc::new);
         }
         bridge
     }
@@ -425,6 +425,15 @@ const TEST_ENTRIES: &[BridgeEntry] = &[
         min_args: 1,
         max_args: 1,
         call: level_sample,
+    },
+    BridgeEntry {
+        name: "rd_test_trace_marker", system: "core", min_args: 1, max_args: 1,
+        call: |cx, args| {
+            if let Some(trace) = &cx.vm.engine.bridge.light_trace {
+                trace.marker(cx.vm, &arg_text(cx, args, 0)?);
+            }
+            Ok(BridgeOut::Value(Val::null()))
+        },
     },
     super::lighting::bridge::RECT_REFERENCE,
     super::level::bridge::FIXTURE,

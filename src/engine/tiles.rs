@@ -841,7 +841,7 @@ impl TileMap {
     }
 
     fn note_write(&self, level: &mut Level, id: u32, field: u32, v: Val) {
-        self.band_watch.write(id);
+        self.band_watch.write_field(id, Some(field), Some(v));
         if let Some(journal) = &self.counts.borrow().cleanup { journal.tile_field(id, field); }
         if self.listener_fields.contains(&field) {
             if v.tag == 0x28 {level.listeners.insert((id,field));} else {level.listeners.remove(&(id,field));}
@@ -855,7 +855,7 @@ impl TileMap {
         }
     }
     pub(crate) fn unset(&self, id: u32, field: u32) -> Option<Val> {
-        self.band_watch.write(id);
+        self.band_watch.write_field(id, Some(field), None);
         if let Some(journal) = &self.counts.borrow().cleanup { journal.tile_field(id, field); }
         let zi = self.level(id)?;
         let mut levels = self.levels.borrow_mut();

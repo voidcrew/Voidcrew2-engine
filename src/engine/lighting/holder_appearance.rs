@@ -243,6 +243,10 @@ impl Installed {
         let visible = light.lit || area_lit(vm, turf, template.area_lit);
         let changed = set_luminosity(vm, turf, template.luminosity, visible);
         if new_mask || changed {
+            if let Some(trace) = &vm.engine.bridge.light_trace {
+                let changes = u8::from(new_mask) | (u8::from(changed) << 1);
+                trace.write(turf, "private_mask_repaint", None, Some(Val::num(f32::from(changes))), false);
+            }
             vm.world.note_mutation(MapMutation::Visual(turf));
         }
         changed
