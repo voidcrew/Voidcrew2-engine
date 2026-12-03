@@ -1,0 +1,149 @@
+#define DEBUG
+
+/datum/receiver
+    var/id
+    var/datum/receiver/link
+
+/datum/receiver/New(label)
+    id = label
+
+/datum/receiver/proc/whose_receiver(arg)
+    return "[id]|[arg]"
+
+/datum/receiver/proc/implicit_call(datum/receiver/other)
+    if(other.id)
+        return whose_receiver(1)
+
+/datum/receiver/proc/self_call(datum/receiver/other)
+    if(other.id)
+        return src.whose_receiver(2)
+
+/datum/receiver/proc/peer_call(datum/receiver/other)
+    if(other.id)
+        return other.whose_receiver(3)
+
+/datum/receiver/child/proc/parent_target(datum/receiver/other)
+    return other.whose_receiver(4)
+
+/datum/receiver/proc/child_target(datum/receiver/child/other)
+    return other.whose_receiver(5)
+
+/datum/receiver/proc/overridden()
+    return id
+
+/datum/receiver/child/overridden()
+    if(link.id)
+        return "..|[..()]"
+
+/datum/receiver/proc/chained(datum/receiver/other)
+    return other.link.whose_receiver(7)
+
+/datum/receiver/proc/intervening(datum/receiver/other, datum/receiver/argument)
+    return other.link.whose_receiver(argument.id)
+
+/datum/receiver/proc/resumed(datum/receiver/other)
+    if(other.id)
+        sleep(1)
+        return other.whose_receiver(9)
+
+var/global/spawn_value
+var/global/resume_value
+
+/datum/receiver/proc/spawned(datum/receiver/other)
+    spawn(1)
+        if(other.id)
+            spawn_value = other.whose_receiver(10)
+
+/proc/receiver_global(n)
+    return "[isnull(src)]|[n]"
+
+/datum/receiver/proc/global_call(datum/receiver/other)
+    return receiver_global(other.id)
+
+/datum/receiver/verb/identify_receiver()
+    return id
+
+/datum/receiver/proc/verb_calls(datum/receiver/other)
+    if(other.id)
+        var/peer = other.identify_receiver()
+        return "[peer]|[identify_receiver()]"
+
+/proc/t1()
+    var/datum/receiver/a = new("self")
+    return a.implicit_call(new /datum/receiver("peer"))
+
+/proc/t2()
+    var/datum/receiver/a = new("self")
+    return a.self_call(new /datum/receiver("peer"))
+
+/proc/t3()
+    var/datum/receiver/a = new("self")
+    return a.peer_call(new /datum/receiver("peer"))
+
+/proc/t4()
+    var/datum/receiver/child/a = new("child")
+    return a.parent_target(new /datum/receiver("parent"))
+
+/proc/t5()
+    var/datum/receiver/a = new("parent")
+    return a.child_target(new /datum/receiver/child("child"))
+
+/proc/t6()
+    var/datum/receiver/child/a = new("child")
+    a.link = new("peer")
+    return a.overridden()
+
+/proc/t7()
+    var/datum/receiver/a = new("self")
+    var/datum/receiver/b = new("peer")
+    b.link = new("end")
+    return a.chained(b)
+
+/proc/t8()
+    var/datum/receiver/a = new("self")
+    var/datum/receiver/b = new("peer")
+    b.link = new("end")
+    return a.intervening(b, new /datum/receiver("arg"))
+
+/proc/t9()
+    var/datum/receiver/a = new("self")
+    resume_value = a.resumed(new /datum/receiver("peer"))
+    return resume_value
+
+/proc/read_resumed()
+    return resume_value
+
+/proc/t10()
+    var/datum/receiver/a = new("self")
+    a.spawned(new /datum/receiver("peer"))
+    sleep(3)
+    return spawn_value
+
+/proc/read_spawned()
+    return spawn_value
+
+/proc/t11()
+    var/datum/receiver/a = new("self")
+    return a.global_call(new /datum/receiver("peer"))
+
+/proc/t12()
+    var/datum/receiver/a = new("self")
+    return a.verb_calls(new /datum/receiver("peer"))
+
+/datum/receiver/proc/end_of_chain()
+    return link
+
+/datum/receiver/proc/computed(datum/receiver/other, datum/receiver/argument)
+    return other.end_of_chain():whose_receiver(argument.id)
+
+/proc/t13()
+    var/datum/receiver/a = new("self")
+    var/datum/receiver/b = new("peer")
+    b.link = new("end")
+    return a.computed(b, new /datum/receiver("arg"))
+
+/world/New()
+    for(var/i in 1 to 13)
+        var/result = call(text2path("/proc/t[i]"))()
+        text2file("T[i]=[result]", "oracle_staticreceiver.txt")
+    shutdown()

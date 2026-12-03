@@ -1005,11 +1005,6 @@ impl<'a> Vm<'a> {
         let check = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()).filter(|c| c.active());
         let fuse_signals = pair && !cfg!(feature = "vm-counters") && self.native_sample_proc != Some(f.proc_index);
         let signal_dispatch = self.signal_dispatch.as_ref().filter(|s| fuse_signals && s.matches(self, f, words));
-        // A chained call (`obj.method()`) is compiled as `SetVar cache`,
-        // `PushCache`, arguments, `PopCache`, `Call static_proc[...]`. Remember the
-        // PopCache so the call uses the restored cache as its receiver instead of
-        // falling back to `src` when the proc's owner matches the caller's owner.
-        let mut pending_cache_receiver = false;
         // Where the last compound assignment's variable operand starts: `PushEval`
         // (0x13f) decodes and reads it again when the assignment is used as a value
         // (`y = max(x += 5, 0)`), as dd.exe re-evaluates the previous instruction's operand.
@@ -1039,7 +1034,6 @@ impl<'a> Vm<'a> {
                     0x33 => self.frame_operand(f, words, pc + 1)
                         .filter(|&(_, next)| next < words.len())
                         .map(|(value, next)| {
-                            pending_cache_receiver = false;
                             stack.push(self.live_operand(f, value));
                             next
                         }),
@@ -1063,9 +1057,6 @@ impl<'a> Vm<'a> {
             crate::vm_counters::instruction(op);
             #[cfg(feature = "opcode-sampling")]
             if let Some(s) = sampler { s.opcode(sample_proc, op); }
-            if !matches!(op, 0x084 | 0x085 | 0x143 | 0x029 | 0x02a) {
-                pending_cache_receiver = false;
-            }
             let target_proc = if self.debug.profile {
                 let cur = self.exec.cur_proc.get();
                 self.proc_paths.get(cur).and_then(|p| match p.as_str() {
@@ -1727,7 +1718,6 @@ impl<'a> Vm<'a> {
                         let v = stack.remove(0);
                         f.set_cache(v);
                     }
-                    pending_cache_receiver = true;
                 }
                 // Legacy tan (pre-516 DMBs): the argument is in degrees.
                 0x144 => {
@@ -1994,14 +1984,10 @@ impl<'a> Vm<'a> {
                     } else {
                         pop_frame_args(stack, argc)
                     };
-                    let receiver = if let Some(value) = method_receiver {
+                    if let Some(value) = method_receiver {
                         f.set_cache(value);
-                        Some(value)
-                    } else {
-                        pending_cache_receiver.then(|| f.cache.get())
-                    };
-                    pending_cache_receiver = false;
-                    let r = self.invoke(var, argv, f, depth, arglist, receiver)?;
+                    }
+                    let r = self.invoke(var, argv, f, depth, arglist, None)?;
                     if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
