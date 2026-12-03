@@ -58,11 +58,14 @@ impl Registry {
         // Even a refused first claim ends the implicit legacy allowlist.
         let mut registry = self.0.borrow_mut();
         let classes = registry.get_or_insert_with(BTreeMap::new);
-        let claim = claim?;
+        let claim = claim.inspect_err(|_| {
+            classes.remove(path);
+        })?;
         if let Some(old) = classes.get(path) {
             return if old == &claim {
                 Ok(())
             } else {
+                classes.remove(path);
                 Err("conflicting declaration for certified class".into())
             };
         }
@@ -309,7 +312,9 @@ fn parse(cx: &BridgeCx, class: u32, row: Val) -> Result<Declaration, String> {
 }
 
 pub(super) fn certify(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
-    let class = api::arg_class(cx, args, 0)?;
+    let Ok(class) = api::arg_class(cx, args, 0) else {
+        return Ok(BridgeOut::Value(api::make_text(cx, "expected a turf path")));
+    };
     if args[0].tag != 0x0a {
         return Ok(BridgeOut::Value(api::make_text(cx, "expected a turf path")));
     }
@@ -361,6 +366,13 @@ mod tests {
         assert!(!registry.reviewed_state(new, "c"));
         assert!(!registry.emitting(new, "a"));
         assert!(registry.emitting(new, "b"));
+        assert!(
+            registry
+                .record(new, Err("new probe found a listener".into()))
+                .is_err()
+        );
+        assert!(!registry.reviewed(new));
+        assert!(!registry.emitting(new, "b"));
         assert!(Registry::default().reviewed(legacy));
     }
     #[test]

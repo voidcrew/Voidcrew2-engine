@@ -593,7 +593,19 @@ mod image_tests {
     fn reviewed_classes_and_rolled_source_states_are_exact() {
         let registry = certify::Registry::default();
         let legacy: std::collections::BTreeSet<_> = REVIEWED.iter().chain(BANKS).chain(WALLS).copied().collect();
-        assert_eq!(legacy.len(), 20);
+        let expected = [
+            "/turf/open/misc/asteroid/basalt", "/turf/open/misc/asteroid/basalt/lava_land_surface",
+            "/turf/open/misc/asteroid/snow/icemoon/breathable",
+            "/turf/closed/mineral/random/volcanic/voidcrew", "/turf/closed/mineral/random/high_chance/volcanic/voidcrew",
+            "/turf/closed/mineral/random/snow", "/turf/open/floor/plating/mossy_stone",
+            "/turf/open/floor/plating/rubble", "/turf/open/floor/plating/tunnel",
+            "/turf/open/misc/asteroid/planetary_basalt/lava_land_surface", "/turf/open/misc/asteroid/snow/breathable",
+            "/turf/open/misc/asteroid/sand/beach", "/turf/open/misc/asteroid/sand/beach/dense",
+            "/turf/open/misc/dirt/dry", "/turf/open/misc/dirt/jungle", "/turf/open/misc/dirt/jungle/dark",
+            "/turf/open/misc/dirt/jungle/wasteland", "/turf/open/misc/dirt/snow", "/turf/open/misc/dust",
+            "/turf/open/misc/wasteland",
+        ];
+        assert_eq!(legacy, expected.into_iter().collect());
         for path in legacy {
             assert!(registry.reviewed(path));
             assert!(!registry.reviewed(&format!("{path}/child")));
