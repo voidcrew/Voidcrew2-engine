@@ -1,6 +1,8 @@
 //! Native systems owned by one VM.
 
 pub(crate) mod bridge;
+pub(crate) mod ai_plan;
+mod ai_ready;
 mod census;
 mod hull;
 mod aerial;
@@ -21,6 +23,8 @@ pub(crate) mod world_read;
 use bridge::BridgeEntry;
 
 pub(crate) struct Engine {
+    pub(crate) ai_plan: ai_plan::Plans,
+    ai_ready: ai_ready::State,
     pub(crate) bands: level::bridge::Sessions,
     pub(crate) jobs: jobs::JobSystem,
     pub(crate) planet: planet::Registry,
@@ -33,6 +37,8 @@ pub(crate) struct Engine {
 impl Engine {
     pub(crate) fn new(workers: usize) -> Self {
         Self {
+            ai_plan: Default::default(),
+            ai_ready: Default::default(),
             bands: Default::default(),
             jobs: jobs::JobSystem::new(workers),
             planet: planet::Registry::default(),
@@ -59,6 +65,10 @@ const SYSTEMS: &[System] = &[System {
     name: "job",
     version: 1,
     entries: jobs::bridge_entries,
+}, System {
+    name: "level_ai",
+    version: 1,
+    entries: ai_ready::entries,
 }, System {
     name: "aerial_image",
     version: 1,
