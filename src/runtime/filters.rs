@@ -514,7 +514,7 @@ impl Vm<'_> {
     fn filter_object(&self, f: &Frame, mut params: Vec<(u32, Val)>) -> Val {
         let class_id = self.builtin_class(FILTER_PATH, &mut params);
         self.world.filters.filter_class.set(Some(class_id));
-        let id = f.heap().alloc(class_id, &params);
+        let id = f.heap().alloc_with_text_kind(class_id, &params, 0x53);
         self.register_builtin(id, FILTER_PATH);
         Val::object(id)
     }

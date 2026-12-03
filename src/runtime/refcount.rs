@@ -152,6 +152,10 @@ pub(crate) struct RefCounts {
     /// them. They are reclaimed at a safe point, after the current expression
     /// and stack can no longer revive them.
     zero: Vec<(u8, u32, usize)>,
+    /// In small worlds a published reference can observe a release within the
+    /// calling proc. Retain just the live handles whose spelling has escaped.
+    text_targets: HashSet<u64>,
+    text_target_pending: bool,
     /// Zero-count values owned by a frame that is still on the call stack. They
     /// stay parked until that frame exits, instead of being re-popped and
     /// rescanned by every nested `refcount()` query.
@@ -280,6 +284,14 @@ impl RefCounts {
         self.object_classes.take(id as usize);
     }
 
+    pub(crate) fn observe_text_target(&mut self, value: Val) {
+        if self.large.is_none() { self.text_targets.insert(key(value)); }
+    }
+
+    pub(crate) fn forget_text_target(&mut self, value: Val) {
+        if !self.text_targets.is_empty() { self.text_targets.remove(&key(value)); }
+    }
+
     fn underflow_class(&self, value: Val) -> &str {
         if value.tag == 0x28 {
             return if self.alists.upgrade().is_some_and(|a| a.try_borrow().is_ok_and(|ids| ids.contains(&value.data))) {
@@ -384,6 +396,9 @@ impl RefCounts {
             pending.insert(tag, id);
         } else {
             self.zero.push((tag, id, origin));
+            if !self.text_targets.is_empty() && self.text_targets.contains(&key(Val { tag, data: id })) {
+                self.text_target_pending = true;
+            }
         }
         self.candidate_seq += 1;
     }
@@ -432,6 +447,8 @@ impl RefCounts {
             }
         }
         self.large = Some(pending);
+        self.text_targets = HashSet::new();
+        self.text_target_pending = false;
         self.query_checks_left = 256;
     }
 
@@ -2627,6 +2644,17 @@ impl<'a> Vm<'a> {
             &[],
             false,
         );
+    }
+
+    /// A constructor can claim a dead target's published number. A lookup
+    /// can revive its owner. Settle before either consumes its operands so
+    /// the collector sees the complete evaluation stack in both cases.
+    pub(crate) fn settle_text_targets(&self, f: &Frame, stack: &[Val]) {
+        let pending = self.world.ref_counts.borrow().text_target_pending;
+        if pending {
+            self.world.ref_counts.borrow_mut().text_target_pending = false;
+            self.settle_zero_queue_in_frame(f, stack);
+        }
     }
 
     /// Drain zero-count candidates as a proc returns. The ending frame's slots

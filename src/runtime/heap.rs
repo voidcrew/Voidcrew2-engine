@@ -700,12 +700,45 @@ impl Heap<'_> {
     }
 
     pub(crate) fn alloc(&self, class: u32, fields: &[(u32, Val)]) -> u32 {
+        self.alloc_with_text_kind(class, fields, self.instance_text_kind(class))
+    }
+
+    /// The class table gives the text namespace for every arena object except
+    /// builtin filters, which carry an ordinary datum class and a separate tag.
+    pub(crate) fn instance_text_kind(&self, class: u32) -> u8 {
+        match self.tags.get(class as usize) {
+            Some(0x0a) => 0x01,
+            Some(0x09) => 0x02,
+            Some(0x08) => 0x03,
+            Some(0x0b) => 0x04,
+            _ if class == DELETED_CLASS => 0,
+            _ if class == super::BUILTIN_CLIENT_CLASS || self.appearance.is_client_class(class) => 0x05,
+            _ if self.appearance.is_image_class(class) => 0x0d,
+            _ => 0x21,
+        }
+    }
+
+    fn assign_text_reference(&self, id: u32, kind: u8) {
+        if kind == 0x21 && self.world.is_some_and(|world| world.lent_ids.new_reference(kind, id)) {
+            self.counts.borrow_mut().observe_text_target(Val::object(id));
+        }
+    }
+
+    fn release_text_reference(&self, id: u32, class: u32) {
+        if let Some(world) = self.world && self.instance_text_kind(class) == 0x21 {
+            world.lent_ids.release_reference(0x21, id);
+        }
+        self.counts.borrow_mut().forget_text_target(Val::object(id));
+    }
+
+    pub(crate) fn alloc_with_text_kind(&self, class: u32, fields: &[(u32, Val)], kind: u8) -> u32 {
         vm_count!(object_allocations);
         let mut arena = self.objects.borrow_mut();
         let id = arena.len() as u32;
         assert!(!is_tile(id), "object arena exhausted its id range");
         arena.push(self.new_slot(id, class, fields));
         if class != DELETED_CLASS {
+            self.assign_text_reference(id, kind);
             counted::candidate(self.counts, Val::object(id));
         }
         id
@@ -739,10 +772,14 @@ impl Heap<'_> {
         RefCounts::guard_dirty(self.counts, true, id);
         let mut arena = self.objects.borrow_mut();
         if id as usize >= arena.len() { return; }
+        let old_kind = arena.get(id as usize).map_or(0, |slot| self.instance_text_kind(slot.class_id));
+        let new_kind = self.instance_text_kind(class);
         if let Some(slot) = arena.get_mut(id as usize).filter(|s| s.class_id != DELETED_CLASS) {
+            if old_kind != new_kind { self.release_text_reference(id, slot.class_id); }
             self.clear_slot(id, slot);
         }
         arena.assign(id as usize, self.new_slot(id, class, fields));
+        if old_kind != new_kind { self.assign_text_reference(id, new_kind); }
         self.cleanup_write(id, None);
     }
 
@@ -768,6 +805,7 @@ impl Heap<'_> {
         if let Some(slot) = arena.get_mut(id as usize).filter(|s| s.class_id != DELETED_CLASS) {
             self.clear_slot(id, slot);
             probe::lifecycle(id, slot.class_id, "<deleted>");
+            self.release_text_reference(id, slot.class_id);
             arena.remove_row(id as usize);
             self.counts.borrow_mut().forget_class(id);
         }
