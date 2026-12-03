@@ -120,6 +120,29 @@ fn pop_frame_args(stack: &mut Vec<Val>, count: usize) -> CallArgs {
     pop_arguments(stack, count).into()
 }
 
+/// Only operands that can stay in native temporaries through a nested DM call
+/// need a shadow root. Unknown instructions keep the complete stack.
+#[inline]
+fn callback_operands<'s>(op: u32, operand: Option<&u32>, stack: &'s [Val]) -> &'s [Val] {
+    use crate::bytecode::{AM_ARG, AM_CACHE, AM_CACHE_KEY, AM_DOT, AM_GLOBAL, AM_LOCAL, AM_SRC, AM_USR};
+    match op {
+        // Stack, branch, iterator cursor, literal, and primitive type operations.
+        0x00 | 0x0d..=0x17 | 0x19 | 0x1a | 0x21 | 0x23 | 0x36 | 0x4f..=0x51
+        | 0x53..=0x55 | 0x60 | 0x84 | 0x85 | 0x9c | 0x9e..=0xa0 | 0x142 | 0x143 | 0x15b | 0x15c => &[],
+        // Plain frame/global slots cannot call a user-defined field accessor.
+        0x33..=0x35 if matches!(operand, Some(&(AM_ARG | AM_CACHE | AM_CACHE_KEY | AM_DOT
+            | AM_GLOBAL | AM_LOCAL | AM_SRC | AM_USR))) => &[],
+        0x37..=0x42 | 0x6a if matches!(stack, [.., a, b] if a.tag == 0x2a && b.tag == 0x2a) => &[],
+        // CallGlob transfers its argument suffix into the callee's rooted
+        // frame. Earlier operands still belong to the suspended caller.
+        0x30 => &stack[..stack.len().saturating_sub(operand.copied().unwrap_or(0) as usize)],
+        // An explicitly deleted object is src in its Del callback. After that
+        // callback its direct references are cleared before the following settle.
+        0x0c if stack.last().is_some_and(|v| v.tag == 0x29) => &stack[..stack.len() - 1],
+        _ => stack,
+    }
+}
+
 /// Map pixels per tile edge (world.icon_size 32).
 const PIXELS_PER_TILE: i32 = 32;
 
@@ -1166,12 +1189,16 @@ impl<'a> Vm<'a> {
                 check.opcode(f, words, pc, stack);
             }
             let here = pc;
-            let text_dispatch = self.exec.text_dispatch.get();
-            let _operands = if text_dispatch == super::refcount::TextDispatch::TickCollector { None } else {
-                self.small_dispatch(text_dispatch, f, stack)
-            };
             let instruction = DECODED.then(|| decoded[pc]);
             let op = instruction.map_or_else(|| words[pc], |i| i.opcode);
+            let text_dispatch = self.exec.text_dispatch.get();
+            if text_dispatch == super::refcount::TextDispatch::Pending {
+                self.settle_text_dispatch(f, stack);
+            }
+            let _operands = if text_dispatch != super::refcount::TextDispatch::TickCollector && !stack.is_empty() {
+                let operands = callback_operands(op, words.get(pc + 1), stack);
+                if operands.is_empty() { None } else { self.save_dispatch_operands(operands) }
+            } else { None };
             #[cfg(feature = "vm-counters")]
             crate::vm_counters::instruction(op);
             #[cfg(feature = "opcode-sampling")]

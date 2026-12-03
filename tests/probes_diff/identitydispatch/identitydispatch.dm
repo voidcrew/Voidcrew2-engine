@@ -8,12 +8,24 @@
 /proc/check_saved_operand(datum/saved, was_empty, address)
 	return "[!isnull(saved)]|[was_empty]|[saved == locate(address)]"
 
+/proc/publish_and_clear(list/holder)
+	var/address = ref(holder[1])
+	holder.Cut()
+	return !isnull(locate(address))
+
+/proc/check_first_publication(datum/saved, held)
+	return !isnull(saved) && held
+
 /proc/t1()
+	// The first numeric address in this world is published inside the
+	// callback, after its caller has already saved the first argument.
+	var/list/holder = list(new/datum)
+	var/held = check_first_publication(holder[1], publish_and_clear(holder))
 	var/matrix/old = matrix()
 	var/address = ref(old)
 	old = null
 	var/matrix/replacement = matrix()
-	return "[locate(address) == replacement]"
+	return "[held]|[locate(address) == replacement]"
 
 /proc/t2()
 	var/list/source = list(17)

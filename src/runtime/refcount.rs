@@ -2741,31 +2741,29 @@ impl<'a> Vm<'a> {
         );
     }
 
-    /// Check before the next instruction can allocate a replacement or resolve
-    /// its spelling. A callee can see operands retained by every enclosing
-    /// opcode, including arguments already evaluated for a subsequent call.
-    pub(super) fn small_dispatch(&self, state: TextDispatch, f: &Frame, stack: &[Val]) -> Option<DispatchOperands<'_>> {
-        // Expose temporaries before settling, since Del itself can call DM.
-        let operands = stack.iter().position(|&v| counted::tracked(v)).map(|first| {
-            let roots = HostRoots::enter(&self.exec);
-            roots.slots.borrow_mut().extend(stack[first..].iter().copied().filter(|&v| counted::tracked(v)));
-            DispatchOperands { roots, vm: &self.exec, counts: &self.world.ref_counts, epoch: self.exec.text_settles.get() }
-        });
-        if state == TextDispatch::Pending {
-            self.exec.text_dispatch.set(TextDispatch::Ready);
-            let batch = std::mem::take(&mut self.world.ref_counts.borrow_mut().text_zero);
-            if !batch.is_empty() {
-                self.exec.text_settles.set(self.exec.text_settles.get().wrapping_add(1));
-                // At an arbitrary bytecode boundary the compiler may already
-                // have moved the receiver out of the stack for the next call.
-                // set_cache queues it again when that temporary is overwritten.
-                let receiver = HostRoots::enter(&self.exec);
-                receiver.add(f.cache.get());
-                let (mut direct, mut outer) = (0, 0);
-                self.settle_refcounts(f, stack, Val::null(), &mut direct, &mut outer, true, &[], false, Some(batch));
-            }
-        }
-        operands
+    pub(super) fn save_dispatch_operands(&self, stack: &[Val]) -> Option<DispatchOperands<'_>> {
+        let first = stack.iter().position(|&v| counted::tracked(v))?;
+        let roots = HostRoots::enter(&self.exec);
+        roots.slots.borrow_mut().extend(stack[first..].iter().copied().filter(|&v| counted::tracked(v)));
+        Some(DispatchOperands { roots, vm: &self.exec, counts: &self.world.ref_counts, epoch: self.exec.text_settles.get() })
+    }
+
+    /// Check before the next instruction can allocate or resolve a spelling.
+    /// Even a numeric instruction can follow a release; Del can call DM while
+    /// settling, so this rare path exposes the entire current stack.
+    #[cold]
+    pub(super) fn settle_text_dispatch(&self, f: &Frame, stack: &[Val]) {
+        self.exec.text_dispatch.set(TextDispatch::Ready);
+        let batch = std::mem::take(&mut self.world.ref_counts.borrow_mut().text_zero);
+        if batch.is_empty() { return; }
+        let _operands = self.save_dispatch_operands(stack);
+        self.exec.text_settles.set(self.exec.text_settles.get().wrapping_add(1));
+        // The compiler can already have moved a receiver out of the stack.
+        // set_cache queues it again when this temporary is overwritten.
+        let receiver = HostRoots::enter(&self.exec);
+        receiver.add(f.cache.get());
+        let (mut direct, mut outer) = (0, 0);
+        self.settle_refcounts(f, stack, Val::null(), &mut direct, &mut outer, true, &[], false, Some(batch));
     }
 
     /// Drain zero-count candidates as a proc returns. The ending frame's slots
