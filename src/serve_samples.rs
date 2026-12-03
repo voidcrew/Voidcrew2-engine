@@ -1,7 +1,7 @@
 //! Optional 30-second windows for connected-world benchmarks.
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
@@ -14,8 +14,106 @@ thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static IN_SEND: Cell<bool> = const { Cell::new(false) };
     static SEND: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static SEND_CPU_NS: Cell<u64> = const { Cell::new(0) };
     static SOCKET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static WIRE_STAGES: Cell<[Duration; WireStage::COUNT]> =
+        const { Cell::new([Duration::ZERO; WireStage::COUNT]) };
     static PRESSURE_ENABLED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn sampling() -> bool { ENABLED.get() }
+
+// Kernel + user time of the calling thread. Wall time while waiting for
+// workers or a socket does not accrue here.
+#[cfg(windows)]
+fn thread_cpu_ns() -> Option<u64> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn GetThreadTimes(thread: *mut c_void, created: *mut u64, exited: *mut u64,
+                          kernel: *mut u64, user: *mut u64) -> i32;
+    }
+    let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+    // SAFETY: a FILETIME is two adjacent 32-bit words (little endian on
+    // Windows). Each output points to an aligned eight-byte destination.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    (ok != 0).then(|| (kernel + user) * 100)
+}
+
+#[cfg(unix)]
+fn thread_cpu_ns() -> Option<u64> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: time is valid writable storage for the duration of the call.
+    let ok = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    (ok == 0).then(|| time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn thread_cpu_ns() -> Option<u64> { None }
+
+static WORKER_CPU_NS: AtomicU64 = AtomicU64::new(0);
+static WORKER_TASKS: AtomicU64 = AtomicU64::new(0);
+static CPU_CLOCK_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+fn elapsed_cpu_ns(start: Option<u64>) -> u64 {
+    match start.zip(thread_cpu_ns()) {
+        Some((before, after)) => after.saturating_sub(before),
+        None => { CPU_CLOCK_ERRORS.fetch_add(1, Ordering::Relaxed); 0 }
+    }
+}
+
+pub(crate) struct WorkerCpu(Option<u64>);
+
+impl WorkerCpu {
+    pub(crate) fn start(enabled: bool) -> Option<Self> {
+        enabled.then(|| Self(thread_cpu_ns()))
+    }
+}
+
+impl Drop for WorkerCpu {
+    fn drop(&mut self) {
+        WORKER_CPU_NS.fetch_add(elapsed_cpu_ns(self.0), Ordering::Relaxed);
+        WORKER_TASKS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Inclusive wall times on the game thread. A map-worker interval includes
+/// the join, and the three cache timers can be nested inside HUD/outbound.
+#[derive(Clone, Copy)]
+pub(crate) enum WireStage {
+    StaleImageLooks, UnheldImages, RetiredAnimations, Hud, Views, Mutations,
+    Visibility, Images, Animations, Prepare, Workers, Verbs, Outbound,
+    CommandDispatch, TopicDispatch, ClientStat, ClientLogin,
+}
+
+impl WireStage {
+    const COUNT: usize = Self::ClientLogin as usize + 1;
+
+    pub(crate) fn time(self) -> Option<WireStageTimer> {
+        ENABLED.get().then(|| WireStageTimer(self, Instant::now()))
+    }
+
+    fn take() -> serde_json::Value {
+        let names = ["stale_image_looks", "unheld_images", "retired_animations",
+            "hud", "views", "mutations", "visibility", "images", "animations",
+            "map_prepare", "map_workers", "verbs", "outbound",
+            "dm_command_dispatch", "dm_topic_dispatch", "dm_client_stat", "dm_client_login"];
+        let times = WIRE_STAGES.replace([Duration::ZERO; Self::COUNT]);
+        names.into_iter().zip(times).map(|(name, time)| {
+            (name.to_owned(), json!(time.as_micros() as u64))
+        }).collect::<serde_json::Map<_, _>>().into()
+    }
+}
+
+pub(crate) struct WireStageTimer(WireStage, Instant);
+
+impl Drop for WireStageTimer {
+    fn drop(&mut self) {
+        let mut times = WIRE_STAGES.get();
+        times[self.0 as usize] += self.1.elapsed();
+        WIRE_STAGES.set(times);
+    }
 }
 
 /// Record the stage active *during* a short RSS spike, including a pass that
@@ -75,6 +173,7 @@ impl Drop for PressureTrace {
 /// their join. Poll sleeps and input dispatch are outside these stages.
 pub(crate) struct SendTimer {
     start: Instant,
+    cpu: Option<u64>,
     socket: bool,
 }
 
@@ -82,6 +181,7 @@ impl SendTimer {
     pub(crate) fn start(socket: bool) -> Option<Self> {
         (ENABLED.get() && !IN_SEND.replace(true)).then(|| Self {
             start: Instant::now(),
+            cpu: thread_cpu_ns(),
             socket,
         })
     }
@@ -90,6 +190,7 @@ impl SendTimer {
 impl Drop for SendTimer {
     fn drop(&mut self) {
         let duration = self.start.elapsed();
+        SEND_CPU_NS.set(SEND_CPU_NS.get() + elapsed_cpu_ns(self.cpu));
         SEND.set(SEND.get() + duration);
         if self.socket {
             SOCKET.set(SOCKET.get() + duration);
@@ -183,6 +284,7 @@ impl Window {
             .map(|bits| u64::from(bits.count_ones()))
             .sum();
         let (icons, pixels, resources) = vm.icon_store.retained_bytes();
+        let (decoded_entries, decoded_bytes, decoded_limit, _) = vm.icon_store.decoded.borrow().memory_stats();
         let fields = heap.memory_sample(vm.class_paths.len());
         let storage = json!({
             "arena_bytes": heap.arena_capacity() * size_of::<crate::runtime::ObjSlot>(),
@@ -190,7 +292,7 @@ impl Window {
             "list_header_bytes": lists.items.borrow().header_bytes(),
             "assoc_header_bytes": lists.assoc.borrow().header_bytes(),
             "refcounts": vm.world.ref_counts.borrow().memory_stats(),
-            "scene": server.scene_memory(),
+            "scene": server.scene_memory(vm),
         });
         let n = self.intervals.len();
         let row = json!({
@@ -198,13 +300,20 @@ impl Window {
             "window_s": elapsed.as_secs_f64(), "tick": vm.now.get(), "ticks": n,
             "interval_us": distribution(&mut self.intervals), "loop_work_us": distribution(&mut self.work),
             "send_us": distribution(&mut self.sends), "socket_write_us": self.socket_us,
+            "game_send_cpu_us": SEND_CPU_NS.replace(0) / 1000,
+            "worker_cpu_us": WORKER_CPU_NS.swap(0, Ordering::Relaxed) / 1000,
+            "worker_send_tasks": WORKER_TASKS.swap(0, Ordering::Relaxed),
+            "send_cpu_clock_errors": CPU_CLOCK_ERRORS.swap(0, Ordering::Relaxed),
             "connections": connections, "queued_bytes": queued_bytes, "commands": commands.len(),
             "pending_tasks": vm.pending.borrow().len(), "runtime_total": runtime_total, "runtime_sites": runtime_sites,
-            "storage": storage,
+            "storage": storage, "wire_stage_us": WireStage::take(),
+            "pixel_activity": vm.icon_store.pixel_activity(),
             "objects": {"mobs": objects[0], "objs": objects[1], "arena_turfs": objects[2], "areas": objects[3],
                 "other_datums": objects[4], "arena_slots": slots, "virtual_cells": virtual_cells,
                 "list_slots": lists.slot_count(), "dead_lists": dead_lists, "dynamic_strings": vm.world.dyn_strings.borrow().len(),
-                "icons": icons, "decoded_pixel_bytes": pixels, "dynamic_resource_bytes": resources},
+                "icons": icons, "decoded_pixel_bytes": pixels, "dynamic_resource_bytes": resources,
+                "decoded_cache_entries": decoded_entries, "decoded_cache_bytes": decoded_bytes,
+                "decoded_cache_limit": decoded_limit},
             "intervals_sorted_us": self.intervals, "work_sorted_us": self.work, "sends_sorted_us": self.sends,
         });
         eprintln!("[serve-sample] {row}");

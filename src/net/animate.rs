@@ -28,6 +28,8 @@
 
 use super::bytes::Writer;
 use super::snapshot::PagedMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 pub const S2C_ANIMATE: u16 = 0x00f0;
@@ -154,10 +156,57 @@ pub struct CachedAnimStep {
 #[derive(Default)]
 pub struct AnimCache {
     objects: PagedMap<u32, Arc<Vec<CachedAnimStep>>>,
-    retired: Vec<CachedAnimStep>,
+    retired: BinaryHeap<Reverse<RetiredEndpoints>>,
 }
 
+/// Only the two references and their expiry survive retirement. A long loop at
+/// the front of the old list forced every later pruning pass to revisit it.
+struct RetiredEndpoints {
+    expires: f64,
+    from: u32,
+    to: u32,
+}
+
+impl Ord for RetiredEndpoints {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.expires.total_cmp(&other.expires)
+            .then_with(|| (self.from, self.to).cmp(&(other.from, other.to)))
+    }
+}
+
+impl PartialOrd for RetiredEndpoints {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+impl PartialEq for RetiredEndpoints {
+    fn eq(&self, other: &Self) -> bool { self.cmp(other) == Ordering::Equal }
+}
+impl Eq for RetiredEndpoints {}
+
 impl AnimCache {
+    pub(super) fn census(&self, vm: &crate::runtime::Vm<'_>) -> serde_json::Value {
+        let now = vm.world.time.get();
+        let mut image_steps = 0;
+        let mut indefinite = 0;
+        let mut overdue = 0;
+        let mut long_future = 0;
+        let mut invalid = 0;
+        for (&object, steps) in self.objects.entries() {
+            if vm.is_image_object(object) { image_steps += steps.len(); }
+            for step in steps.iter() {
+                let end = step.retain_until;
+                if !end.is_finite() { invalid += 1; }
+                else if end < 0.0 { indefinite += 1; }
+                else if end < now - 3.5 { overdue += 1; }
+                else if end > now + 600.0 { long_future += 1; }
+            }
+        }
+        serde_json::json!({"objects": self.objects.len(),
+            "active_steps": self.objects.values().map(|s| s.len()).sum::<usize>(),
+            "image_steps": image_steps, "indefinite_steps": indefinite, "overdue_steps": overdue,
+            "end_over_60s_ahead_steps": long_future, "nonfinite_end_steps": invalid,
+            "retired_steps": self.retired.len()})
+    }
+
     pub(super) fn snapshot(&self) -> PagedMap<u32, Arc<Vec<CachedAnimStep>>> { self.objects.clone() }
 
     pub fn take(&mut self, object: u32) -> Vec<CachedAnimStep> {
@@ -174,22 +223,23 @@ impl AnimCache {
 
     /// Keep steps dropped from an object's list alive for as long as their
     /// animation can still run on a client.
-    pub fn retire(&mut self, steps: impl IntoIterator<Item = CachedAnimStep>) {
-        self.retired.extend(steps);
+    pub fn retire(&mut self, steps: impl IntoIterator<Item = CachedAnimStep>, now: f64) {
+        self.retired.extend(steps.into_iter().map(|step| {
+            // A negative end denotes an active infinite loop. Once replaced,
+            // stopped or deleted, that loop finishes at the retirement boundary.
+            let end = if step.retain_until >= 0.0 { step.retain_until } else { now };
+            Reverse(RetiredEndpoints { expires: end + 3.5, from: step.step.from, to: step.step.to })
+        }));
     }
 
     /// Release looks whose animations have finished. `world` is passed by the
     /// caller so the allocator can recycle their ids only now.
     pub fn prune(&mut self, world: &mut super::wire::WireWorld, now: f64) {
-        self.retired.retain(|step| {
-            if step.retain_until >= 0.0 && step.retain_until + 3.5 < now {
-                world.release_appearance(step.step.from);
-                world.release_appearance(step.step.to);
-                false
-            } else {
-                true
-            }
-        });
+        while self.retired.peek().is_some_and(|next| next.0.expires < now) {
+            let Reverse(step) = self.retired.pop().unwrap();
+            world.release_appearance(step.from);
+            world.release_appearance(step.to);
+        }
     }
 }
 
@@ -230,17 +280,41 @@ mod tests {
             continued: false,
             step: wire_step,
             retain_until: 50.0,
-        }]);
-        let allocation = cache.retired.as_ptr();
+        }], 10.0);
+        let allocation = cache.retired.as_slice().as_ptr();
         let capacity = cache.retired.capacity();
         for _ in 0..1_024 {
             cache.prune(&mut world, 50.0);
-            assert_eq!(cache.retired.as_ptr(), allocation);
+            assert_eq!(cache.retired.as_slice().as_ptr(), allocation);
             assert_eq!(cache.retired.capacity(), capacity);
         }
         assert!(world.appearances.contains_key(&from), "a live fade still names its old look");
         assert!(world.appearances.contains_key(&to));
         cache.prune(&mut world, 60.0);
+        assert!(!world.appearances.contains_key(&from));
+        assert!(!world.appearances.contains_key(&to));
+    }
+
+    #[test]
+    fn stopped_infinite_animation_releases_both_endpoints_after_grace() {
+        let mut world = super::super::wire::capture_world_for_tests();
+        let (from, _, _) = world.intern_appearance(vec![0, 0, 0, 0, 0x99]);
+        let (to, _, _) = world.intern_appearance(vec![0, 0, 0, 0, 0x98]);
+        let mut wire = step(0);
+        wire.from = from;
+        wire.to = to;
+        wire.loops = -1;
+        let mut cache = AnimCache::default();
+        cache.put(7, vec![CachedAnimStep {
+            uid: 1, call_id: 1, continued: false, step: wire, retain_until: -1.0,
+        }]);
+        cache.prune(&mut world, 1_000.0);
+        assert!(world.appearances.contains_key(&to));
+        let stopped = cache.take(7);
+        cache.retire(stopped, 1_000.0);
+        cache.prune(&mut world, 1_003.5);
+        assert!(world.appearances.contains_key(&from));
+        cache.prune(&mut world, 1_004.0);
         assert!(!world.appearances.contains_key(&from));
         assert!(!world.appearances.contains_key(&to));
     }

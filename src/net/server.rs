@@ -105,7 +105,7 @@ mod capture;
 mod intake;
 mod map_link;
 mod map_tick;
-use map_tick::MapPlan;
+use map_tick::{MapJournal, MapPlan};
 
 #[path = "server_lifecycle.rs"]
 mod lifecycle;
@@ -663,6 +663,11 @@ struct Client {
     intake: intake::Intake,
     transfers: HashMap<u32, Transfer>,
     waiting_offers: VecDeque<(u32, Transfer, Vec<u8>)>,
+    // External HUD bodies are held outside WireWorld::appearances. A HUD
+    // update carries only changed bodies, so retain the edges for its other
+    // surviving placements. The game thread owns these across map windows.
+    hud_members: HashMap<u32, Vec<u32>>,
+    identity_members: Vec<u32>,
     map: MapLink,
 }
 
@@ -730,6 +735,7 @@ struct MapLink {
     /// O(1) lookup index over `hud.placements` by `(Table, ref_id)`, keeping
     /// the first matching entry to match linear-scan semantics.
     hud_by_ref: Arc<HashMap<(Table, u32), super::wire::WireHudPlacement>>,
+    hud_by_object: Arc<HashMap<u32, super::wire::WireHudPlacement>>,
     /// Whether the first HUD batch (op 2) has been sent; later ones use op 3.
     hud_sent: bool,
     /// `hud_fingerprint` of the screen the stored `hud` was built from; `None`
@@ -752,8 +758,8 @@ struct MapLink {
     /// Map records this connection holds, by table and ref, with what it was
     /// last told about each. Deltas compare against this; it is also the set of
     /// atoms the client may name in input.
-    held: HashMap<(Table, u32), Held>,
-    held_by_object: HashMap<u32, (Table, u32)>,
+    held: super::snapshot::Shared<HashMap<(Table, u32), Held>>,
+    held_by_object: super::snapshot::Shared<HashMap<u32, (Table, u32)>>,
     /// Atom records published because an image named them. DD's image rescan
     /// retracts these when no image names them any more, including after an
     /// image's `vis_contents` is modified rather than the image removed.
@@ -880,7 +886,36 @@ fn wire_eye_ref(world: &WireWorld, eye: u32, mob: u32) -> Option<EyeRef> {
 
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), identity_members: Vec::new(), map: MapLink::new(addr, conn_id) }
+    }
+
+    fn retain_hud_members(&mut self, world: &mut WireWorld, hud: &WireHud, replace: bool) {
+        let mut old = std::mem::take(&mut self.hud_members);
+        if !replace {
+            for p in &hud.placements {
+                if let Some(children) = old.remove(&p.appid) {
+                    self.hud_members.insert(p.appid, children);
+                }
+            }
+        }
+        for (id, body) in &hud.appearances {
+            let children = world.acquire_members(*id, body);
+            if let Some(previous) = self.hud_members.remove(id) {
+                for child in previous { world.release_after_publication(child); }
+            }
+            if !children.is_empty() { self.hud_members.insert(*id, children); }
+        }
+        for child in old.into_values().flatten() { world.release_after_publication(child); }
+    }
+
+    fn retain_identity_members(&mut self, world: &mut WireWorld, id: u32, body: &[u8]) {
+        if self.identity_appid == Some(id) && self.identity_body.as_deref() == Some(body) { return; }
+        // The link also owns a private copy. A low-level identity publisher
+        // may retire its matching scene body after queuing it on this link.
+        let children = world.acquire_members(id, body);
+        for old in std::mem::replace(&mut self.identity_members, children) {
+            world.release_after_publication(old);
+        }
     }
 }
 
@@ -920,6 +955,7 @@ impl MapLink {
             vm_bound: false,
             hud: None,
             hud_by_ref: Arc::new(HashMap::new()),
+            hud_by_object: Arc::new(HashMap::new()),
             hud_sent: false,
             hud_fingerprint: None,
             keepalive: 0,
@@ -932,8 +968,8 @@ impl MapLink {
             player_dir: world::DIR_SOUTH,
             view_sent: None,
             view: None,
-            held: HashMap::new(),
-            held_by_object: HashMap::new(),
+            held: Default::default(),
+            held_by_object: Default::default(),
             image_children: HashMap::new(),
             vis_required: HashSet::new(),
             cache: None,
@@ -1022,11 +1058,14 @@ impl MapLink {
 
     pub(super) fn set_hud(&mut self, hud: Arc<WireHud>) {
         let mut by_ref = HashMap::with_capacity(hud.placements.len());
+        let mut by_object = HashMap::with_capacity(hud.placements.len());
         for &p in &hud.placements {
             by_ref.entry((Table::for_wire_kind(p.kind), p.ref_id)).or_insert(p);
+            by_object.entry(p.object_id).or_insert(p);
         }
         self.hud = Some(hud);
         self.hud_by_ref = Arc::new(by_ref);
+        self.hud_by_object = Arc::new(by_object);
     }
 
     /// Queue DD's `0x0000` quit message: `[reason u16]`, plus the version word
@@ -1362,7 +1401,8 @@ impl MapLink {
     }
 
     fn unhold(&mut self, object: u32) -> Option<(Table, u32, u16)> {
-        let (table, reference) = self.held_by_object.remove(&object)?;
+        let &(table, reference) = self.held_by_object.get(&object)?;
+        self.held_by_object.remove(&object);
         self.image_children.remove(&object);
         self.vis_touched.insert(object);
         self.vis_sent.remove(&object);
@@ -1558,7 +1598,7 @@ impl MapLink {
         if self.self_mob == Some(object) {
             return Some((Table::Mob, self.self_rec.reference));
         }
-        if let Some(p) = self.hud.as_ref().and_then(|h| h.placements.iter().find(|p| p.object_id == object)) {
+        if let Some(p) = self.hud_by_object.get(&object) {
             return Some((Table::for_wire_kind(p.kind), p.ref_id));
         }
         self.held_by_object.get(&object).copied()
@@ -1566,7 +1606,7 @@ impl MapLink {
 
     fn vis_root(&self, world: &WireWorld, object: u32) -> bool {
         if self.self_mob == Some(object)
-            || self.hud.as_ref().is_some_and(|h| h.placements.iter().any(|p| p.object_id == object))
+            || self.hud_by_object.contains_key(&object)
         {
             return true;
         }
@@ -1574,15 +1614,39 @@ impl MapLink {
             && self.held_by_object.contains_key(&object)
     }
 
+    /// A held off-map child may receive vis records but cannot root a graph.
+    /// HUD and self root it regardless of map position.
+    fn visible_holders(&self, state: &VisState, root_world: Option<&WireWorld>) -> Vec<u32> {
+        let mut ids = Vec::new();
+        if let Some((ox, oy, z, w, h)) = self.cache
+            && !state.turfs.is_empty() && w > 0 && h > 0
+        {
+            let last_x = ox.saturating_add(w - 1);
+            for y in oy..=oy.saturating_add(h - 1) {
+                ids.extend(state.turfs.range((z, y, ox, 0)..=(z, y, last_x, u32::MAX))
+                    .map(|&(_, _, _, id)| id));
+            }
+        }
+        if state.by_movable.is_empty() { return ids; }
+        let mut movable = |object: u32| {
+            if let Some(holders) = state.by_movable.get(&object) {
+                ids.extend_from_slice(holders);
+            }
+        };
+        if let Some(object) = self.self_mob { movable(object); }
+        for &object in self.hud_by_object.keys() { movable(object); }
+        for &object in self.held_by_object.keys() {
+            if let Some(holders) = state.by_movable.get(&object)
+                && root_world.is_none_or(|w| w.objects.get(object).is_some_and(|o| self.caches_cell(o.x, o.y, o.z)))
+            {
+                ids.extend_from_slice(holders);
+            }
+        }
+        ids
+    }
+
     fn reachable_vis(&self, world: &WireWorld, state: &VisState) -> HashSet<u32> {
-        let mut pending: Vec<u32> = state.holders.iter().filter_map(|(&id, holder)| {
-            let visible = match holder.place {
-                VisPlace::Turf(x, y, z) => self.caches_cell(x, y, z),
-                VisPlace::Movable(object) => self.vis_root(world, object),
-                _ => false,
-            };
-            visible.then_some(id)
-        }).collect();
+        let mut pending = self.visible_holders(state, Some(world));
         let mut visited = HashSet::new();
         let mut required = HashSet::new();
         while let Some(id) = pending.pop() {
@@ -1615,7 +1679,7 @@ impl MapLink {
         let full = std::mem::take(&mut self.vis_full) || cache_moved;
         let touched = std::mem::take(&mut self.vis_touched);
         let ids: BTreeSet<u32> = if full {
-            state.holders.keys().chain(self.vis_sent.keys()).copied().collect()
+            self.visible_holders(state, None).into_iter().chain(self.vis_sent.keys().copied()).collect()
         } else {
             let mut ids: BTreeSet<u32> = state.changed.iter().copied().collect();
             for &object in &touched {
@@ -1927,7 +1991,16 @@ impl Client {
     }
 
     fn flush_socket(&mut self, logs: &mut super::log_limit::AddrConnLimiter) -> Result<(), LinkEnd> {
-        match super::catch_link_panic(|| self.flush()) {
+        let result = super::catch_link_panic(|| self.flush());
+        self.finish_write(result, logs)
+    }
+
+    fn finish_write(
+        &self,
+        result: std::thread::Result<io::Result<()>>,
+        logs: &mut super::log_limit::AddrConnLimiter,
+    ) -> Result<(), LinkEnd> {
+        match result {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
                 self.log(format!("!! write error: {error}"));
@@ -1988,7 +2061,8 @@ pub struct Server {
     door_passes: Option<super::door::SharedPasses>,
     capture_dir: Option<std::path::PathBuf>,
     capture_serial: bool,
-    prepared_vis_dirty: Vec<u32>,
+    link_workers: crate::engine::jobs::LinkWorkers,
+    map_journal: MapJournal,
     listener: TcpListener,
     config: Arc<ServerConfig>,
     clients: Vec<Client>,
@@ -2063,6 +2137,7 @@ pub struct Server {
     images: super::images::ImageCache,
     /// Image frames recorded before the animation pass and sent at their VM order.
     pending_image_frames: Vec<PendingImageFrame>,
+    image_child_looks: ImageChildLooks,
     /// Every vis_contents holder the VM has, as the wire sees it (`flush_vis_contents`).
     vis: super::snapshot::Shared<VisState>,
     vis_scanned: bool,
@@ -2114,6 +2189,9 @@ struct VisHolder {
 struct VisState {
     /// Holders with something in their vis_contents, in id order.
     holders: std::collections::BTreeMap<u32, VisHolder>,
+    /// Ordered (z, y, x, holder) supports one bounded lookup per visible row.
+    turfs: std::collections::BTreeSet<(u16, u16, u16, u32)>,
+    by_movable: HashMap<u32, Vec<u32>>,
     /// Movable item -> the holders that name it.
     by_item: HashMap<u32, Vec<u32>>,
     /// Holders that changed (emptied and deleted ones included) in this flush.
@@ -2124,7 +2202,19 @@ impl VisState {
     /// Record `holder`'s new contents; `None` (or an empty list) drops it.
     fn set(&mut self, id: u32, holder: Option<VisHolder>) {
         let holder = holder.filter(|h| !h.items.is_empty());
+        self.changed.push(id);
+        if self.holders.get(&id) == holder.as_ref() { return; }
         if let Some(old) = self.holders.remove(&id) {
+            match old.place {
+                VisPlace::Turf(x, y, z) => { self.turfs.remove(&(z, y, x, id)); }
+                VisPlace::Movable(object) => {
+                    if let Some(holders) = self.by_movable.get_mut(&object) {
+                        holders.retain(|&h| h != id);
+                        if holders.is_empty() { self.by_movable.remove(&object); }
+                    }
+                }
+                VisPlace::Other => {}
+            }
             for entry in old.items {
                 if let VisEntry::Movable(item) = entry
                     && let Some(list) = self.by_item.get_mut(&item)
@@ -2137,6 +2227,11 @@ impl VisState {
             }
         }
         if let Some(holder) = holder {
+            match holder.place {
+                VisPlace::Turf(x, y, z) => { self.turfs.insert((z, y, x, id)); }
+                VisPlace::Movable(object) => self.by_movable.entry(object).or_default().push(id),
+                VisPlace::Other => {}
+            }
             for entry in &holder.items {
                 if let VisEntry::Movable(item) = *entry {
                     let list = self.by_item.entry(item).or_default();
@@ -2147,7 +2242,6 @@ impl VisState {
             }
             self.holders.insert(id, holder);
         }
-        self.changed.push(id);
     }
 }
 
@@ -2214,6 +2308,46 @@ fn image_child_records(
         .collect()
 }
 
+/// Every published image child owns one scene look, independently of map
+/// objects, area bindings and cell looks. A pending frame can still name the
+/// old look after a child changes or is deleted.
+#[derive(Default)]
+struct ImageChildLooks {
+    current: HashMap<u32, u32>,
+    retired: Vec<u32>,
+}
+
+impl ImageChildLooks {
+    fn replace(&mut self, object: u32, appid: u32, world: &mut WireWorld) -> bool {
+        match self.current.insert(object, appid) {
+            Some(old) if old == appid => {
+                world.release_appearance(appid); // redundant acquisition for the same owner
+                false
+            }
+            Some(old) => { self.retired.push(old); true }
+            None => true,
+        }
+    }
+
+    fn remove(&mut self, object: u32) {
+        if let Some(id) = self.current.remove(&object) { self.retired.push(id); }
+    }
+
+    /// All queued image frames have either encoded their bytes or captured a
+    /// Looks snapshot. A retracted/deleted child no longer needs its own user.
+    fn finish(&mut self, world: &mut WireWorld, desired: &HashMap<u64, HashMap<u32, (Table, u32)>>) {
+        if !self.current.is_empty() {
+            let held: HashSet<u32> = desired.values().flat_map(|children| children.keys().copied()).collect();
+            self.current.retain(|object, appid| {
+                if held.contains(object) { return true; }
+                self.retired.push(*appid);
+                false
+            });
+        }
+        for appid in self.retired.drain(..) { world.release_appearance(appid); }
+    }
+}
+
 /// The atom records for those children, sent just after the image frame that
 /// names them. The holder itself is not an atom record, so these are not
 /// reachable through the ordinary vis pass.
@@ -2221,6 +2355,7 @@ fn image_vis_records(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
     world: &mut WireWorld,
+    looks: &mut ImageChildLooks,
     children: &[(u32, Table, u32)],
     recycled: &mut Vec<u32>,
 ) -> Vec<WireObject> {
@@ -2235,13 +2370,7 @@ fn image_vis_records(
         if reused {
             recycled.push(appid);
         }
-        // Keep one global user for the child's current look, and let a later
-        // visual mutation find the id it replaces. Interning acquires a user on
-        // every publish, including when the body is unchanged, so release the
-        // previous one here.
-        if let Some(old) = world.visual_appids.insert(object, appid) {
-            world.release_appearance(old);
-        }
+        looks.replace(object, appid, world);
         let (reference, key) = world.refs.ensure(table, object);
         let (x, y, z) = vm_movable_wire_coords(vm, object).unwrap_or((0xffff, 0xffff, 0xffff));
         out.push(WireObject {
@@ -2465,8 +2594,7 @@ fn put_stat_value(c: &mut MapLink, world: Option<&WireWorld>, w: &mut Writer, v:
                     (if table == Table::Mob { 3 } else { 2 }, reference, h.key, h.appid)
                 })
             } else {
-                c.hud.as_ref()
-                    .and_then(|hud| hud.placements.iter().find(|p| p.object_id == *object))
+                c.hud_by_object.get(object)
                     .map(|p| (*kind, p.ref_id, p.ver, p.appid))
             };
             match mapped {
@@ -2724,24 +2852,45 @@ fn link_local_frame(phase: Phase, typ: u16) -> bool {
 }
 
 impl Server {
-    pub(crate) fn scene_memory(&self) -> Option<serde_json::Value> {
+    pub(crate) fn scene_memory(&self, vm: &Vm<'_>) -> Option<serde_json::Value> {
         use crate::engine::memory::{map_bytes, vec_bytes};
         let w = self.world.as_ref()?;
         let level_bytes = |levels: &super::snapshot::LevelGrid| {
             vec_bytes(levels) + levels.iter().map(|v| vec_bytes(v)).sum::<usize>()
         };
         let bytes = level_bytes(&w.turf_ids) + level_bytes(&w.turf_appids) + level_bytes(&w.turf_area_index)
+            + map_bytes(&self.image_child_looks.current) + vec_bytes(&self.image_child_looks.retired)
             + w.area_appids.memory_bytes() + map_bytes(&w.area_index) + map_bytes(&w.visual_appids)
             + map_bytes(&w.layered_appids) + map_bytes(&w.layered_missed) + w.objects.memory_bytes()
             + w.appearances.values().map(|v| vec_bytes(v) + size_of::<(u32, Vec<u8>)>()).sum::<usize>()
-            + w.appids.memory_bytes() + w.refs.memory_bytes();
+            + w.appids.memory_bytes() + w.refs.memory_bytes() + w.overlay_owner_bytes()
+            + self.clients.iter().map(|c| map_bytes(&c.hud_members) + c.hud_members.values().map(vec_bytes).sum::<usize>()
+                + vec_bytes(&c.identity_members)).sum::<usize>();
         Some(serde_json::json!({"cells": w.total_cells(), "objects": w.objects.len(),
             "appearances": w.appearances.len(), "bytes": bytes,
+            "images": self.images.census(), "animations": self.animations.census(vm),
+            "allocator": w.appids.census(),
+            "overlay_looks": w.layered_appids.len(), "incomplete_overlay_looks": w.layered_missed.len(),
+            "visual_appids": w.visual_appids.len(), "vis_objects": self.vis_objects.len(),
+            "image_child_looks": self.image_child_looks.current.len(),
+            "pending_child_look_releases": self.image_child_looks.retired.len(),
             "manifest_count": self.config.resources.len(), "manifest_bytes": self.config.resources.iter().map(|r| r.data.len()).sum::<usize>()}))
     }
 
     pub(crate) fn send_queue_size(&self) -> (usize, usize) {
         (self.clients.len(), self.clients.iter().map(|c| c.out.len() + c.pending_ui_bytes).sum())
+    }
+
+    pub(crate) fn finish_overlay_publication(&mut self) {
+        // Only the outer send pass owns this boundary. An early map join
+        // before a prompt reply can still have image/animation input to build.
+        if self.pending_image_frames.is_empty() && self.changed_objects.is_empty()
+            && self.deleted_objects.is_empty() && self.changed_image_children.is_empty()
+            && self.clients.iter().all(|c| c.plan.is_none())
+            && let Some(world) = &mut self.world
+        {
+            world.finish_overlay_publication();
+        }
     }
 
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
@@ -2764,7 +2913,7 @@ impl Server {
                 }
             }
         };
-        let capture_serial = capture_dir.is_some() && std::env::var_os("RUSTYOND_MAP_CAPTURE_SERIAL").is_some();
+        let capture_serial = std::env::var_os("RUSTYOND_MAP_CAPTURE_SERIAL").is_some();
         let topic_trust = super::limits::effective_topic_trust(
             config.listen.ip(),
             config.limits.topic_trust.as_deref(),
@@ -2773,7 +2922,8 @@ impl Server {
         let limits = super::limits::LimitTracker::new(config.limits.clone());
         Ok(Self {
             resource_ordinals,
-            door_passes, capture_dir, capture_serial, prepared_vis_dirty: Vec::new(),
+            map_journal: MapJournal::default(),
+            door_passes, capture_dir, capture_serial, link_workers: Default::default(),
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
             commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
@@ -2784,6 +2934,7 @@ impl Server {
             changed_image_children: Vec::new(),
             images: Default::default(),
             pending_image_frames: Vec::new(),
+            image_child_looks: ImageChildLooks::default(),
             deleted_objects: Vec::new(),
             key_moved_mobs: HashSet::new(),
             closed_clients: Vec::new(),
@@ -2903,9 +3054,9 @@ impl Server {
     /// as `0x00d8` (`super::vis`). Call after `flush_object_deltas`, so the item records
     /// are already on the wire.
     pub fn flush_vis_contents(&mut self, vm: &Vm<'_>) {
+        let _wire = crate::serve_samples::WireStage::Visibility.time();
         let Some(world) = self.world.as_ref() else { return };
-        let mut changed = std::mem::take(&mut self.prepared_vis_dirty);
-        changed.extend(vm.take_vis_dirty());
+        let mut changed = vm.take_vis_dirty();
         if !self.vis_scanned {
             self.vis_scanned = true;
             changed.extend(vm.vis_holders());
@@ -2914,9 +3065,22 @@ impl Server {
         for holder in changed {
             self.vis.set(holder, Some(vis_holder(vm, world, holder)));
         }
-        let requirements: Vec<_> = self.clients.iter().map(|c| {
-            if c.sent_refresh { c.reachable_vis(world, &self.vis) } else { HashSet::new() }
-        }).collect();
+        let state = &*self.vis;
+        let requirements: Vec<_> = if state.holders.is_empty() {
+            (0..self.clients.len()).map(|_| HashSet::new()).collect()
+        } else if self.capture_serial || self.clients.len() <= 1 {
+            self.clients.iter().map(|c| {
+                if c.sent_refresh { c.reachable_vis(world, state) } else { HashSet::new() }
+            }).collect()
+        } else {
+            let links: Vec<_> = self.clients.iter_mut()
+                .map(|c| std::sync::Mutex::new((&mut c.map, HashSet::new()))).collect();
+            vm.engine.jobs.run_link_jobs(&self.link_workers, links.len(), |i| {
+                let mut slot = links[i].lock().unwrap();
+                if slot.0.sent_refresh { slot.1 = slot.0.reachable_vis(world, state); }
+            });
+            links.into_iter().map(|slot| slot.into_inner().unwrap().1).collect()
+        };
         let needed: std::collections::BTreeSet<u32> = requirements.iter()
             .flat_map(|ids| ids.iter().copied()).collect();
         let dirty = std::mem::take(&mut self.vis_dirty);
@@ -2977,11 +3141,38 @@ impl Server {
 
     /// Install the initial VM-derived wire scene. Live updates patch this scene
     /// in place; a full snapshot should only be installed once at boot.
-    pub fn set_world(&mut self, world: WireWorld) {
+    pub fn set_world(&mut self, mut world: WireWorld) {
         self.pending_tiles = Default::default();
+        self.image_child_looks = Default::default();
         // Cached animation ids belong to the old scene's allocator.
         self.animations = Default::default();
-        for client in &mut self.clients {
+        // Make every compatibility check against the fresh allocation table
+        // before the first surviving HUD reserves any of its external IDs.
+        let compatible: Vec<_> = self.clients.iter().map(|c|
+            self.world.as_ref().zip(c.hud.as_deref())
+                .is_none_or(|(old,hud)| world.can_keep_hud(old,hud))).collect();
+        for (client, keep_hud) in self.clients.iter_mut().zip(compatible) {
+            // These acquisitions were made in the previous allocator.
+            client.hud_members.clear();
+            client.identity_members.clear();
+            if let Some(hud) = client.hud.clone() {
+                if !keep_hud {
+                    // Retract obsolete placements before a new map frame can
+                    // bind their numeric child IDs to another appearance.
+                    if client.plan.is_some() {
+                        client.set_hud(Arc::new(WireHud::default()));
+                        client.hud_fingerprint = None;
+                    }
+                    client.publish(|link| {
+                        link.update_hud(None, WireHud::default());
+                        link.hud_fingerprint = None;
+                    });
+                } else {
+                    world.reserve_appids(hud.appearances.iter().map(|(id,_)| *id)
+                        .chain(hud.placements.iter().map(|p| p.appid)));
+                    client.retain_hud_members(&mut world, &hud, true);
+                }
+            }
             if client.phase == Phase::Handshake {
                 client.player_x = world.player.x;
                 client.player_y = world.player.y;
@@ -3224,13 +3415,15 @@ impl Server {
             return false;
         };
         self.bind_self_mob(idx, mob);
-        let c = &mut self.clients[idx].map;
+        let c = &mut self.clients[idx];
         if c.identity_mob == Some(mob)
             && c.identity_appid == Some(appid)
             && c.identity_body.as_deref() == Some(body)
         {
             return false;
         }
+        if let Some(world) = &mut self.world { c.retain_identity_members(world, appid, body); }
+        let c = &mut c.map;
         if c.plan.is_some() {
             c.identity_mob = Some(mob);
             c.identity_appid = Some(appid);
@@ -3352,6 +3545,30 @@ impl Server {
         connection: u64,
         client_id: u32,
     ) -> bool {
+        self.refresh_hud_with_fingerprint(vm, resources, connection, client_id, None)
+    }
+
+    pub(crate) fn refresh_client_huds(&mut self, vm: &Vm<'_>, resources: &[ResourceFile]) {
+        let clients = self.active_vm_clients();
+        // During admission or outside a regular map pass use the live reader.
+        // HUD traces time each individual digest and retain that measurement.
+        let parallel = clients.len() > 1 && !self.capture_serial && self.world.is_some()
+            && self.clients.iter().any(|c| c.plan.is_some()) && !crate::net::trace("hud");
+        let mut fingerprints = parallel.then(|| super::wire::hud_fingerprints(vm, &clients, &self.link_workers))
+            .unwrap_or_default().into_iter();
+        for (conn, client) in clients {
+            self.refresh_hud_with_fingerprint(vm, resources, conn, client, fingerprints.next().flatten());
+        }
+    }
+
+    fn refresh_hud_with_fingerprint(
+        &mut self,
+        vm: &Vm<'_>,
+        resources: &[ResourceFile],
+        connection: u64,
+        client_id: u32,
+        prepared: Option<u64>,
+    ) -> bool {
         let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
             return false;
         };
@@ -3359,7 +3576,7 @@ impl Server {
         // Rebuilding walks every screen atom and its overlays; skip it while
         // nothing the snapshot is built from changed.
         let timing = crate::net::trace("hud").then(Instant::now);
-        let fingerprint = super::wire::hud_fingerprint(vm, client_id);
+        let fingerprint = prepared.or_else(|| super::wire::hud_fingerprint(vm, client_id));
         let fingerprinted = timing.map(|t| t.elapsed());
         if self.clients[idx].hud.is_some() && fingerprint.is_some()
             && self.clients[idx].hud_fingerprint == fingerprint
@@ -3414,11 +3631,10 @@ impl Server {
         let live: HashSet<u64> = ready.iter().map(|&(_, conn, _)| conn).collect();
         let client_index: HashMap<u64, usize> = ready.iter()
             .map(|&(idx, conn, _)| (conn, idx)).collect();
-        let before = self.images.held.len();
-        self.images.held.retain(|conn, _| live.contains(conn));
-        let purged = self.images.held.len() != before;
-        if let Some(world) = self.world.as_mut() {
-            self.images.release_stale_add_appearances(world);
+        let stale: Vec<_> = self.images.held.keys().filter(|&conn| !live.contains(conn)).copied().collect();
+        let purged = !stale.is_empty();
+        for conn in stale {
+            self.images.forget_connection(conn);
         }
         let fresh: Vec<(u64, u32)> = ready.iter()
             .filter(|(_, conn, _)| !self.images.held.contains_key(conn))
@@ -3467,17 +3683,12 @@ impl Server {
         let mut records: HashMap<(u32, usize), Option<super::images::WireImage>> = HashMap::new();
         let cache = &mut self.images;
         let frames = replay(&mut held, &order, &events, |object, look| {
-            let key = match look {
-                Record::Add(fields) | Record::Update(fields) =>
-                    (object, std::rc::Rc::as_ptr(fields) as usize),
+            let fields = match look {
+                Record::Add(fields) | Record::Update(fields) => fields,
             };
+            let key = (object, std::rc::Rc::as_ptr(fields) as usize);
             records.entry(key)
-                .or_insert_with(|| match look {
-                    Record::Add(fields) =>
-                        cache.record_add(vm, resources, world, object, fields, &mut recycled),
-                    Record::Update(fields) =>
-                        cache.record_update(vm, resources, world, object, fields, &mut recycled),
-                })
+                .or_insert_with(|| cache.record_snapshot(vm, resources, world, object, fields, &mut recycled))
                 .clone()
         });
         // Stock DD publishes an image's `vis_contents` children after the image
@@ -3489,10 +3700,13 @@ impl Server {
         let desired = desired_image_children(vm, world, &held);
         let mut retracted_links = HashSet::new();
         let pending_frames: Vec<_> = frames.into_iter().map(|(order, conn, frame)| {
+            if let Out::Create { image, .. } = &frame {
+                vm.watch_wire_image(image.object);
+            }
             let children = match &frame {
                 Out::Create { image, .. } | Out::Modify(image) => {
                     let records = image_child_entries(vm, world, std::slice::from_ref(image));
-                    image_vis_records(vm, resources, world, &records, &mut recycled)
+                    image_vis_records(vm, resources, world, &mut self.image_child_looks, &records, &mut recycled)
                 }
                 Out::Delete(_) => Vec::new(),
             };
@@ -3520,7 +3734,6 @@ impl Server {
             PendingImageFrame { order, conn, frame, children, retracted }
         }).collect();
         self.images.held = held;
-        self.images.release_unheld(world, |object| vm.is_image_object(object));
         for &(_, conn, client) in &ready {
             if touched.contains(&conn) {
                 self.images.check_in_step(conn, &client_image_objects(vm, client));
@@ -3535,28 +3748,15 @@ impl Server {
         self.pending_image_frames.extend(pending_frames);
     }
 
-    /// Send buffered image frames up through `order`. A frame with the same
-    /// order as an animate() call goes first: DM changed the look before it
-    /// recorded that call's step.
-    fn flush_image_frames_through(&mut self, order: u64) {
-        let mut pending = std::mem::take(&mut self.pending_image_frames);
-        let mut due = Vec::new();
-        let mut later = Vec::new();
-        for frame in pending.drain(..) {
-            if frame.order <= order { due.push(frame) } else { later.push(frame) }
-        }
-        self.pending_image_frames = later;
-        due.sort_by_key(|frame| frame.order);
-        for frame in due {
-            self.send_image_frame(frame);
-        }
-    }
-
-    /// Send every image frame still buffered, after the ordered animation frames.
-    fn flush_image_frames(&mut self) {
+    /// The stable VM order preserves link order among frames from a single write.
+    fn ordered_image_frames(&mut self) -> std::vec::IntoIter<PendingImageFrame> {
         let mut pending = std::mem::take(&mut self.pending_image_frames);
         pending.sort_by_key(|frame| frame.order);
-        for frame in pending {
+        pending.into_iter()
+    }
+
+    fn flush_image_frames(&mut self) {
+        for frame in self.ordered_image_frames() {
             self.send_image_frame(frame);
         }
     }
@@ -3591,13 +3791,17 @@ impl Server {
         desired: &HashMap<u64, HashMap<u32, (Table, u32)>>,
     ) {
         let Some(world) = self.world.as_ref() else { return };
-        for link in &mut self.clients {
-            let wanted = desired.get(&link.conn_id);
-            if link.plan.is_some() {
-                let wanted = wanted.cloned();
-                link.publish_scene(world,move |link,world| link.reconcile_children(world,wanted.as_ref()));
-            } else { link.reconcile_children(world,wanted); }
+        if self.clients.iter().all(|c| c.plan.is_none()) {
+            for link in &mut self.clients {
+                let wanted = desired.get(&link.conn_id);
+                link.reconcile_children(world, wanted);
+            }
+            return;
         }
+        let desired = desired.clone();
+        self.map_journal.publish_version(&mut self.clients, world, WireWorld::send_snapshot, move |link, scene| {
+            link.reconcile_children(scene, desired.get(&link.conn_id));
+        });
     }
 
     fn send_image_frame(&mut self, pending: PendingImageFrame) {
@@ -3624,6 +3828,7 @@ impl Server {
 
     pub fn flush_between_tick_image_animations(&mut self, vm: &Vm<'_>) {
         if vm.has_dirty_image_animations() {
+            let _send = crate::serve_samples::SendTimer::start(false);
             self.declare_vm_resources(vm);
             self.flush_images_and_selected_animations(vm, true);
         }
@@ -3631,6 +3836,7 @@ impl Server {
 
     fn flush_images_and_selected_animations(&mut self, vm: &Vm<'_>, images_only: bool) {
         let _pressure = crate::serve_samples::Phase::Images.enter();
+        let _wire = crate::serve_samples::WireStage::Images.time();
         let config = Arc::clone(&self.config);
         let plain = vm.take_plain_image_events();
         let animate_images = vm.take_animate_image_events();
@@ -3639,9 +3845,14 @@ impl Server {
         let update_frames = self.record_animate_image_updates(vm, &config.resources, animate_images);
         let animations = if images_only { vm.take_image_animations() } else { vm.take_animations() };
         let animation_phase = crate::serve_samples::Phase::Animations.enter();
+        let animation_timer = crate::serve_samples::WireStage::Animations.time();
         self.send_animations(vm, animations, &update_frames);
+        drop(animation_timer);
         drop(animation_phase);
         self.flush_image_frames();
+        if let Some(world) = self.world.as_mut() {
+            self.images.finish_publication(world, vm.take_deleted_wire_images(), |object| vm.released_wire_image(object));
+        }
         let desired = self.world.as_ref()
             .map(|world| desired_image_children(vm, world, &self.images.held))
             .unwrap_or_default();
@@ -3649,6 +3860,7 @@ impl Server {
         // Image frames have now named their children, so a stale overlay that
         // was republished earlier in this pass can finally carry its new look.
         self.flush_image_child_deltas();
+        if let Some(world) = &mut self.world { self.image_child_looks.finish(world, &desired); }
         self.send_map_table_refresh(dirty);
     }
 
@@ -3662,10 +3874,14 @@ impl Server {
         animate: &[crate::runtime::ImageEvent],
     ) -> HashSet<u64> {
         use crate::runtime::ImageEvent;
+        let mut dirty = HashSet::new();
+        if plain.is_empty() && animate.is_empty() {
+            return dirty;
+        }
         let conn_of: HashMap<u32, u64> = self.clients.iter()
             .filter_map(|c| c.vm_client.map(|client| (client, c.conn_id)))
             .collect();
-        let mut dirty = HashSet::new();
+        let mut updated = HashSet::new();
         for event in plain.iter().chain(animate.iter()) {
             match event {
                 ImageEvent::Add { client, .. } | ImageEvent::Remove { client, .. } => {
@@ -3674,11 +3890,14 @@ impl Server {
                     }
                 }
                 ImageEvent::Update { image, .. } => {
-                    for (conn, held) in &self.images.held {
-                        if held.images.iter().any(|wire| wire.object == *image) {
-                            dirty.insert(*conn);
-                        }
-                    }
+                    updated.insert(*image);
+                }
+            }
+        }
+        if !updated.is_empty() {
+            for (&conn, held) in &self.images.held {
+                if held.images.iter().any(|wire| updated.contains(&wire.object)) {
+                    dirty.insert(conn);
                 }
             }
         }
@@ -3715,12 +3934,12 @@ impl Server {
         let mut recycled = Vec::new();
         for event in events {
             let ImageEvent::Update { image, fields, call_id, .. } = event else { continue };
-            let Some(record) = self.images.record_update(
+            let Some(record) = self.images.record_snapshot(
                 vm, resources, world, image, &fields, &mut recycled,
             ) else { continue };
             for (conn, held) in self.images.held.iter_mut() {
-                let Some(slot) = held.images.iter_mut().find(|i| i.object == image) else { continue };
-                *slot = record.clone();
+                let Some(at) = held.images.iter().position(|i| i.object == image) else { continue };
+                held.replace(at, record.clone());
                 frames.entry(call_id).or_insert_with(Vec::new).push((*conn, record.clone()));
             }
         }
@@ -3737,6 +3956,7 @@ impl Server {
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
             return false;
         };
+        if let Some(world) = &mut self.world { client.retain_hud_members(world, &hud, true); }
         if client.plan.is_some() { client.set_hud(Arc::new(hud.clone())); }
         client.publish(move |link| {
             link.anim_pending.extend(hud.placements.iter().map(|p| p.object_id));
@@ -3786,6 +4006,7 @@ impl Server {
         };
         self.reserve_hud_appids(&hud);
         let c = &mut self.clients[idx];
+        if let Some(world) = &mut self.world { c.retain_hud_members(world, &hud, false); }
         if c.plan.is_some() { c.set_hud(Arc::new(hud.clone())); }
         match self.world.as_ref() {
             Some(world) => c.publish_scene(world, move |link, world| { link.update_hud(Some(world), hud); }),
@@ -3842,6 +4063,12 @@ impl Server {
                 "view":target.view,"eye_perspective":target.eye_perspective,"mob_mapped":target.mob_mapped,
                 "vision":format!("{eye:?}")
             })));
+        }
+        if c.plan.is_some() {
+            // A move or a second resync can be published before this one runs.
+            // Capture its eye binding and geometry from the same desired view.
+            c.set_desired_view(target, (x,y,z), viewport, eye);
+            c.note_pending_cache(world, (x,y,z), viewport);
         }
         c.publish_eye_scene(world, Some(target.eye), move |link, world| { link.resync(world, target, (x,y,z), viewport, eye); });
         true
@@ -4070,10 +4297,15 @@ impl Server {
         if let Some(world) = self.world.as_mut() && let Some(id) = c.identity_appid {
             world.release_appearance(id);
         }
+        if let Some(world) = &mut self.world {
+            for child in c.hud_members.drain().flat_map(|(_, children)| children).chain(c.identity_members.drain(..)) {
+                world.release_after_publication(child);
+            }
+        }
         self.lifecycle.held.remove(&c.conn_id);
         self.lifecycle.last_input.remove(&c.conn_id);
         self.lifecycle.topic_pending.remove(&c.conn_id);
-        self.images.held.remove(&c.conn_id);
+        self.images.forget_connection(c.conn_id);
         self.pending_image_frames.retain(|frame| frame.conn != c.conn_id);
         self.purge_link_queues(c.conn_id, c.vm_client);
         if end == LinkEnd::Failed && self.lifecycle.gate {
@@ -4222,7 +4454,7 @@ impl Server {
     /// An appid is about to carry a different body: every connection must
     /// receive it again before a frame names it.
     fn invalidate_appid(&mut self, appid: u32) {
-        for c in &mut self.clients { c.forget_appid(appid); }
+        self.map_journal.publish(&mut self.clients, move |link| { link.sent_appids.remove(&appid); });
     }
 
     /// Apply one VM journal entry to the long-lived wire scene. Movable changes
@@ -4249,7 +4481,7 @@ impl Server {
             && vm.world.tiles.is_some()
         {
             let (x, y, z) = crate::engine::tiles::tile_xyz(id);
-            if !self.clients.iter().any(|c| c.caches_cell(x - 1, y - 1, z - 1)) {
+            if !self.clients.iter().any(|c| c.may_cache_cell(x - 1, y - 1, z - 1)) {
                 self.pending_tiles.mark_visual(z, x, y);
                 return;
             }
@@ -4287,6 +4519,7 @@ impl Server {
                         let right = cx.saturating_add(cw).min(x - 1 + w).min(world.width);
                         let bottom = cy.max(y - 1);
                         let top = cy.saturating_add(ch).min(y - 1 + h).min(world.height);
+                        self.clients[i].note_area_bindings();
                         self.clients[i].publish_scene(world, move |c, world| {
                             let mut cells = Vec::new();
                             let mut bindings = Vec::new();
@@ -4405,13 +4638,12 @@ impl Server {
         };
         // Take the list so the client loop can borrow `self` mutably. A visual
         // mutation arriving during this send is queued for the next pass.
-        let objects: Arc<[(u32,u32)]> = self.changed_image_children.drain(..) .filter_map(|id| Some((id,*world.visual_appids.get(&id)?))).collect();
-        for c in &mut self.clients {
-            if !c.sent_refresh {
-                continue;
-            }
-            let objects = objects.clone();
-            c.publish_scene(world, move |link,w| link.sync_image_children(w,&objects));
+        let objects: Vec<(u32,u32)> = self.changed_image_children.drain(..)
+            .filter_map(|id| Some((id, *self.image_child_looks.current.get(&id)?))).collect();
+        if !objects.is_empty() && self.clients.iter().any(|c| c.sent_refresh) {
+            self.map_journal.publish_version(&mut self.clients, world, WireWorld::send_snapshot, move |link, scene| {
+                if link.sent_refresh { link.sync_image_children(scene, &objects); }
+            });
         }
     }
 
@@ -4504,16 +4736,7 @@ impl Server {
                 self.invalidate_appid(appid);
             }
             let Some(world) = self.world.as_ref() else { return };
-            for c in &mut self.clients {
-                if !c.sent_refresh { continue; }
-                c.publish_looks(&world.appearances, move |c, looks| {
-                    if !c.areas_bound.contains(&index) { return; }
-                    c.ensure_look(looks, appid);
-                    for body in WireWorld::cell_refresh_bodies(&[], &[(index, appid)]) {
-                        c.send(S2C_CELL_REFRESH, &body);
-                    }
-                });
-            }
+            self.map_journal.area(&mut self.clients, &world.appearances, index, appid);
             return;
         }
         let Some(cell) = cell else { return };
@@ -4558,14 +4781,7 @@ impl Server {
             self.invalidate_appid(appid);
         }
         let Some(world) = self.world.as_ref() else { return };
-        for c in &mut self.clients {
-            // A client whose cache does not cover the cell picks the new appid
-            // up from the live grid on its next map refresh.
-            if !c.sent_refresh || !c.caches_cell(x, y, z) {
-                continue;
-            }
-            c.publish_cell(&world.appearances, cell as u32, appid, area, area_appid);
-        }
+        self.map_journal.cell(&mut self.clients, &world.appearances, (x,y,z), cell as u32, appid, area, area_appid);
         if trace {
             eprintln!("[map] turf={object} appid={appid} cell={cell} previous={previous}");
         }
@@ -4616,8 +4832,7 @@ impl Server {
         let Some(kind @ (0x08 | 0x09)) = live_object_kind(vm, object) else { return };
         let is_image_child = self.clients.iter()
             .any(|c| c.image_children.contains_key(&object));
-        let was_image_child = self.world.as_ref()
-            .is_some_and(|world| world.visual_appids.contains_key(&object));
+        let was_image_child = self.image_child_looks.current.contains_key(&object);
         if !is_image_child && !was_image_child {
             return;
         }
@@ -4630,15 +4845,7 @@ impl Server {
             self.invalidate_appid(id);
         }
         let Some(world) = self.world.as_mut() else { return };
-        let previous = world.visual_appids.insert(object, appid);
-        if let Some(old) = previous {
-            // Balance the user interning just acquired, then stop if the body
-            // resolved to the id the child already had.
-            world.release_appearance(old);
-            if old == appid {
-                return;
-            }
-        }
+        if !self.image_child_looks.replace(object, appid, world) { return; }
         if recycled {
             self.invalidate_appid(appid);
         }
@@ -4714,6 +4921,7 @@ impl Server {
         }
         world.refs.release(object);
         world.visual_appids.remove(&object);
+        self.image_child_looks.remove(object);
         self.deleted_objects.push(object);
     }
 
@@ -4842,8 +5050,7 @@ impl Server {
         for update in updates {
             let Some(world) = self.world.as_mut() else { return };
             let object = update.object;
-            let on_hud = self.clients.iter().any(|c| c.hud.as_ref()
-                .is_some_and(|hud| hud.placements.iter().any(|p| p.object_id == object)));
+            let on_hud = self.clients.iter().any(|c| c.hud_by_object.contains_key(&object));
             let movable = matches!(live_object_kind(vm, object), Some(0x08 | 0x09));
             let image = vm.is_image_object(object);
             let animatable = movable || image;
@@ -4936,6 +5143,7 @@ impl Server {
         // them in the order their animate() calls ran.
         let mut outgoing: Vec<(u64, u32, AnimFrame)> = Vec::new();
         if let Some(world) = self.world.as_mut() {
+            let _wire = crate::serve_samples::WireStage::RetiredAnimations.time();
             self.animations.prune(world, now);
         }
         for input in inputs {
@@ -4986,7 +5194,7 @@ impl Server {
                     added.push(cached);
                 }
             }
-            self.animations.retire(old.into_values());
+            self.animations.retire(old.into_values(), now);
             for id in recycled {
                 self.invalidate_appid(id);
             }
@@ -5022,49 +5230,53 @@ impl Server {
             self.animations.put(object, steps);
         }
         outgoing.sort_by_key(|&(order, _, _)| order);
+        let mut images = self.ordered_image_frames().peekable();
         for (order, object, frame) in outgoing {
             // DD interleaves each call's look change with that call's frame:
             // the alpha 0 reset for a fade-out follows the stay step, not
             // every modify ahead of every frame. Sending whole batches by type
             // makes the client apply alpha 0 before the fade-in step it was
             // meant to start from.
-            self.flush_image_frames_through(order);
+            while let Some(image) = images.next_if(|image| image.order <= order) {
+                self.send_image_frame(image);
+            }
             self.send_image_modifies_for_calls(
                 std::slice::from_ref(&frame), image_updates, &mut updated_calls,
             );
             self.send_animation_to_clients(object, frame, send_time);
         }
-        self.flush_image_frames();
+        for image in images {
+            self.send_image_frame(image);
+        }
         let Some(world) = self.world.as_ref() else {
-            for c in &mut self.clients { c.publish(|link| link.anim_pending.clear()); }
+            self.map_journal.publish(&mut self.clients, |link| link.anim_pending.clear());
             return;
         };
         let chains = self.animations.snapshot();
         if chains.len() == 0 {
-            for c in &mut self.clients { c.publish(|link| {
+            self.map_journal.publish(&mut self.clients, |link| {
                 link.anim_pending.clear();
                 link.anim_delivered.clear();
-            }); }
+            });
             return;
         }
-        for c in &mut self.clients {
-            let images = self.images.held.get(&c.conn_id).map(|h| &h.images[..]).unwrap_or(&[]);
-            let targets: HashMap<_,_> = images.iter().map(|i| (i.object,i.image_id)).collect();
-            let chains = chains.clone();
-            c.publish_looks(&world.appearances, move |link,looks| {
-                for object in std::mem::take(&mut link.anim_pending) {
-                    if link.anim_delivered.contains(&object) { continue; }
-                    if let Some(steps) = chains.get(&object) {
-                        let frame = AnimFrame {
-                            call_id:steps[0].call_id, continued:false,
-                            steps:steps.iter().map(|s| s.step.clone()).collect(),
-                        };
-                        link.animation(looks,object,&frame,send_time,targets.get(&object).copied());
-                    }
+        let targets: HashMap<_,HashMap<_,_>> = self.images.held.iter().map(|(&conn, held)| {
+            (conn, held.images.iter().map(|i| (i.object, i.image_id)).collect())
+        }).collect();
+        self.map_journal.publish_version(&mut self.clients, &world.appearances, Clone::clone, move |link, looks| {
+            for object in std::mem::take(&mut link.anim_pending) {
+                if link.anim_delivered.contains(&object) { continue; }
+                if let Some(steps) = chains.get(&object) {
+                    let frame = AnimFrame {
+                        call_id:steps[0].call_id, continued:false,
+                        steps:steps.iter().map(|s| s.step.clone()).collect(),
+                    };
+                    let image = targets.get(&link.conn_id).and_then(|t| t.get(&object)).copied();
+                    link.animation(looks,object,&frame,send_time,image);
                 }
-                link.anim_delivered.clear();
-            });
-        }
+            }
+            link.anim_delivered.clear();
+        });
     }
 
     /// Send the image modify frames recorded for these animation calls, just
@@ -5101,14 +5313,15 @@ impl Server {
     /// client's `0x0033`, and a zero version (byond-re `ServerSendAnimateMsg`).
     fn send_animation_to_clients(&mut self, object:u32, frame:AnimFrame, send_time:f64) {
         let Some(world) = self.world.as_ref() else { return };
-        let frame = Arc::new(frame);
-        for c in &mut self.clients {
-            if !c.sent_refresh { continue; }
-            let image = self.images.held.get(&c.conn_id)
-                .and_then(|h| h.images.iter().find(|i| i.object == object)).map(|i| i.image_id);
-            let frame=frame.clone();
-            c.publish_looks(&world.appearances,move |link,looks| link.animation(looks,object,&frame,send_time,image));
-        }
+        if !self.clients.iter().any(|c| c.sent_refresh) { return; }
+        let images: HashMap<_,_> = self.images.held.iter().filter_map(|(&conn, held)| {
+            held.images.iter().find(|i| i.object == object).map(|i| (conn, i.image_id))
+        }).collect();
+        self.map_journal.publish_version(&mut self.clients, &world.appearances, Clone::clone, move |link, looks| {
+            if link.sent_refresh {
+                link.animation(looks, object, &frame, send_time, images.get(&link.conn_id).copied());
+            }
+        });
     }
 
     /// s2c 0x006d to each target. A sound that follows an atom names it by
@@ -5283,6 +5496,8 @@ impl Server {
     /// DMI (kind 3); the engine sends a short DDMI operation string instead when
     /// it can (IconMath::SaveIcon), which rustyond does not build yet.
     pub fn declare_vm_resources(&mut self, vm: &Vm<'_>) {
+        let pending = vm.icon_store.take_client_pending();
+        if pending.is_empty() { return; }
         // A body built before one of these icons had an ordinal names no icon,
         // so its value was left in `layered_missed` for a later rebuild. Find
         // every published atom whose current body still names one of those
@@ -5292,22 +5507,18 @@ impl Server {
         // exactly such atoms: they exist only as `client.images` children, so
         // no VM visual mutation names them on their own.
         let stale: HashSet<u32> = self.world.as_ref()
-            .map(|world| world.layered_missed.values().copied().collect())
+            .map(WireWorld::missed_overlay_ids)
             .unwrap_or_default();
         let mut republish = Vec::new();
         if !stale.is_empty() {
             if let Some(world) = self.world.as_ref() {
-                for (&object, &appid) in &world.visual_appids {
+                for (&object, &appid) in world.visual_appids.iter().chain(&self.image_child_looks.current) {
                     let Some(body) = world.appearance_body(appid) else { continue };
                     if referenced_appids(body).iter().any(|id| stale.contains(id)) {
                         republish.push(object);
                     }
                 }
             }
-        }
-        let pending = vm.icon_store.take_client_pending();
-        if pending.is_empty() {
-            return;
         }
         for (id, data) in pending {
             // The bytes stay shared with the icon store's cache entry.
@@ -5481,6 +5692,10 @@ impl Server {
     /// Returns `Err` only when the listening socket itself has suffered a fatal
     /// error; per-connection and transient accept errors are logged and counted.
     pub fn poll(&mut self, timeout: Duration) -> io::Result<()> {
+        self.poll_with_jobs(timeout, None)
+    }
+
+    pub(crate) fn poll_with_jobs(&mut self, timeout: Duration, jobs: Option<&crate::engine::jobs::JobSystem>) -> io::Result<()> {
         const MAX_ACCEPTS_PER_POLL: usize = 256;
         const MAX_TRANSIENT_ACCEPT_ERRORS_PER_POLL: usize = 8;
 
@@ -5697,6 +5912,7 @@ impl Server {
         // 3. Keepalives and writes. A client that reached EOF may still have
         //    queued replies (for example the handshake answer); flush those too.
         let has_world = self.world.is_some();
+        let mut writes = Vec::new();
         for (i, client) in self.clients.iter_mut().enumerate() {
             if panicked.contains(&i) {
                 continue;
@@ -5727,10 +5943,33 @@ impl Server {
                 }
                 continue;
             }
-            if let Err(end) = client.flush_socket(&mut self.conn_log) {
-                if end == LinkEnd::Failed { panicked.push(i); }
-                closed.push(i);
+            if !client.out.is_empty() {
+                writes.push(std::sync::Mutex::new((i, client, None)));
             }
+        }
+
+        if !writes.is_empty() {
+            // Keep the staging flush boundary: queued bytes still count against
+            // the cap until this poll, including data queued before a peer EOF.
+            let _send = crate::serve_samples::SendTimer::start(true);
+            let flush = |index: usize| {
+                let mut slot = writes[index].lock().unwrap();
+                slot.2 = Some(super::catch_link_panic(|| slot.1.flush()));
+            };
+            if let Some(jobs) = jobs.filter(|_| !self.capture_serial) {
+                jobs.run_link_jobs(&self.link_workers, writes.len(), flush);
+            } else {
+                for index in 0..writes.len() { flush(index); }
+            }
+            for slot in writes {
+                let (i, client, result) = slot.into_inner().unwrap();
+                if let Err(end) = client.finish_write(result.expect("link write completed"), &mut self.conn_log) {
+                    if end == LinkEnd::Failed { panicked.push(i); }
+                    closed.push(i);
+                }
+            }
+        }
+        for (i, client) in self.clients.iter().enumerate() {
             if let TopicIo::Writing(start) = client.topic_io
                 && (client.out.is_empty() || flush_time.duration_since(start) >= Duration::from_secs(10))
             {
@@ -6475,6 +6714,7 @@ impl Server {
             return;
         };
         let c = &mut self.clients[idx];
+        if let Some(world) = &mut self.world { c.retain_identity_members(world, appid, &body); }
         if c.plan.is_some() {
             c.identity_mob = Some(mob);
             c.identity_appid = Some(appid);
@@ -8102,6 +8342,61 @@ mod tests {
         VisHolder { place: VisPlace::Movable(holder), items: items.iter().map(|&i| VisEntry::Movable(i)).collect() }
     }
 
+    #[test]
+    fn indexed_vis_roots_match_holder_scan_across_moves_and_cycles() {
+        let mut world = crate::net::wire::capture_world_for_tests();
+        let mut c = MapLink::new("127.0.0.1:29680".parse().unwrap(), 1);
+        let mob = 905;
+        c.self_mob = Some(mob);
+        let screen = super::super::wire::WireHudPlacement {
+            object_id: 902, ref_id: 12, key: 1, ver: 1, appid: 3, kind: 2, icon: 0xffff,
+        };
+        c.set_hud(Arc::new(WireHud {
+            placements: vec![screen, super::super::wire::WireHudPlacement { ref_id: 22, ..screen }],
+            ..Default::default()
+        }));
+        assert_eq!(c.known_vis_ref(902), Some((Table::Obj, 12)));
+        for id in [901, 903] {
+            let object = WireObject { x: if id == 901 { 1 } else { 20 }, ..vis_obj(id, id, 1) };
+            c.hold(Table::Obj, &object);
+            world.objects.insert(object);
+        }
+        let mut state = VisState::default();
+        for id in [901, 902, 903, mob] {
+            state.set(id, Some(vis_movable_holder(id, &[904, id + 20])));
+        }
+        state.set(904, Some(vis_movable_holder(904, &[904, 901])));
+        let turf = |x, z| VisHolder { place: VisPlace::Turf(x, 1, z), items: vec![VisEntry::Movable(931)] };
+        state.set(940, Some(turf(0, 0)));
+        state.set(941, Some(turf(7, 1)));
+        let scan = |c: &MapLink, state: &VisState, roots: bool| -> HashSet<u32> {
+            state.holders.iter().filter_map(|(&id, h)| match h.place {
+                VisPlace::Turf(x, y, z) if c.caches_cell(x, y, z) => Some(id),
+                VisPlace::Movable(object) if if roots { c.vis_root(&world, object) }
+                    else { c.known_vis_ref(object).is_some() } => Some(id),
+                _ => None,
+            }).collect()
+        };
+        for cache in [None, Some((0, 0, 0, 10, 10)), Some((4, 0, 1, 10, 10)), Some((16, 0, 0, 10, 10))] {
+            c.cache = cache;
+            for root_world in [Some(&world), None] {
+                assert_eq!(c.visible_holders(&state, root_world).into_iter().collect::<HashSet<_>>(),
+                    scan(&c, &state, root_world.is_some()));
+            }
+            state.set(940, Some(turf(8, 1)));
+            state.set(941, None);
+        }
+        c.cache = Some((0, 0, 0, 10, 10));
+        state.set(901, None);
+        c.begin_map();
+        state.set(901, Some(vis_movable_holder(901, &[904, 977])));
+        assert_eq!(c.reachable_vis(&world, &state), HashSet::from([901, 904, 922, 925, 977]));
+        // An off-map held atom remains nameable for its own vis record. It does
+        // not independently root its children.
+        assert!(c.visible_holders(&state, None).contains(&903));
+        assert!(!c.reachable_vis(&world, &state).contains(&923));
+    }
+
     fn vis_items_of(record: &super::super::vis::VisRecord) -> Vec<u32> {
         use super::super::vis::VisRecord;
         match record {
@@ -8734,7 +9029,7 @@ mod tests {
             c.sent_refresh = true;
             c.phase = Phase::Active;
             c.key = Some(7);
-            c.begin_map(Arc::from([]));
+            c.begin_map();
             server.clients.push(c);
             for n in 0..32 {
                 let object = id * 1000 + n;
@@ -8770,6 +9065,245 @@ mod tests {
         record.overlays = overlays;
         record.underlays = underlays;
         record.encode([32, 32])
+    }
+
+    #[test]
+    fn unique_overlays_recycle_after_the_last_nested_parent_and_publication() {
+        use crate::net::wire::OverlaySink;
+        let mut world = crate::net::wire::capture_world_for_tests();
+        let mut high = 0;
+        for generation in 1..=512 {
+            let mut sink = LiveOverlays::new(&mut world);
+            let leaf = sink.intern(2 * generation, layered_body(0, &generation.to_string(), vec![], vec![]), 1., true);
+            let member = sink.intern(2 * generation + 1, layered_body(0, "nested", vec![leaf,leaf], vec![leaf]), 1., true);
+            let (left,_,_) = world.intern_appearance(layered_body(0,"left",vec![member],vec![]));
+            let (right,_,_) = world.intern_appearance(layered_body(0,"right",vec![],vec![member]));
+            world.finish_overlay_publication();
+            world.release_appearance(left);
+            world.finish_overlay_publication();
+            assert!(world.appearance_body(leaf).is_some());
+            assert!(world.appearance_body(member).is_some());
+            world.release_appearance(right);
+            assert!(world.appearance_body(member).is_some(), "earlier frames still need its binding");
+            world.finish_overlay_publication();
+            assert!(world.layered_appids.is_empty());
+            assert!(world.appearance_body(member).is_none() && world.appearance_body(leaf).is_none());
+            if generation == 1 { high = world.next_appid(); }
+            assert_eq!(world.next_appid(), high);
+        }
+    }
+
+    #[test]
+    fn delayed_ordinal_replaces_a_nested_member_without_rebinding_the_old_endpoint() {
+        use crate::net::wire::OverlaySink;
+        let mut world = crate::net::wire::capture_world_for_tests();
+        let mut sink = LiveOverlays::new(&mut world);
+        let stale = sink.intern(40, layered_body(0, "missing", vec![], vec![]), 1., false);
+        let initial = sink.provisional_reuses();
+        assert_eq!(sink.known(40), Some((stale, 1.)));
+        let complete = sink.provisional_reuses() == initial;
+        assert!(!complete);
+        let old = sink.intern(41, layered_body(0, "outer", vec![stale], vec![]), 1., complete);
+        let (endpoint,_,_) = world.intern_appearance(layered_body(0,"fade",vec![old],vec![]));
+        world.finish_overlay_publication();
+        assert_eq!(world.layered_missed.get(&41), Some(&old));
+        let mut sink = LiveOverlays::new(&mut world);
+        let resolved = sink.intern(40, layered_body(0, "declared", vec![], vec![]), 1., true);
+        let new = sink.intern(41, layered_body(0, "outer", vec![resolved], vec![]), 1., true);
+        let (current,_,_) = world.intern_appearance(layered_body(0, "current", vec![new], vec![]));
+        world.finish_overlay_publication();
+        assert_ne!(stale, resolved);
+        assert_ne!(old, new);
+        assert_eq!(referenced_appids(world.appearance_body(endpoint).unwrap()), [old]);
+        assert_eq!(referenced_appids(world.appearance_body(old).unwrap()), [stale]);
+        assert_eq!(world.appearance_body(stale).unwrap(), layered_body(stale, "missing", vec![],vec![]));
+        world.release_appearance(endpoint);
+        world.finish_overlay_publication();
+        assert!(world.appearance_body(stale).is_none());
+        assert_eq!(world.layered_appids.get(&40), Some(&(resolved, 1.)));
+        assert_eq!(world.layered_appids.get(&41), Some(&(new, 1.)));
+        world.release_appearance(current);
+        world.finish_overlay_publication();
+        assert!(world.layered_appids.is_empty() && world.missed_overlay_ids().is_empty());
+    }
+
+    #[test]
+    fn hud_members_survive_an_unchanged_delta_and_other_links_until_disconnect() {
+        use crate::net::wire::{OverlaySink, WireHudPlacement};
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let mut peers = Vec::new();
+        for conn in [1,2] {
+            let (mut c, peer) = loopback_client();
+            c.stream.set_nonblocking(true).unwrap();
+            c.conn_id = conn;
+            c.vm_client = Some(conn as u32 + 100);
+            peers.push(peer);
+            server.clients.push(c);
+        }
+        let world = server.world.as_mut().unwrap();
+        let leaf = LiveOverlays::new(world).intern(50, layered_body(0,"badge",vec![],vec![]), 0., true);
+        let hud_id = world.alloc_appid();
+        let placement = WireHudPlacement {object_id:700, ref_id:1, key:1, ver:1, appid:hud_id, kind:2, icon:0xffff};
+        let full = WireHud {
+            appearances:vec![(hud_id, layered_body(hud_id,"screen",vec![leaf],vec![]))],
+            placements:vec![placement.clone()],
+        };
+        assert!(server.set_client_hud(1, full.clone()));
+        assert!(server.set_client_hud(2, full));
+        server.finish_overlay_publication();
+        assert!(server.update_client_hud(2, WireHud { appearances:vec![], placements:vec![placement] }));
+        assert!(server.update_client_hud(1, WireHud::default()));
+        server.finish_overlay_publication();
+        assert!(server.world.as_ref().unwrap().appearance_body(leaf).is_some());
+        assert!(server.disconnect_vm_client(102));
+        server.finish_overlay_publication();
+        assert!(server.world.as_ref().unwrap().appearance_body(leaf).is_none());
+    }
+
+    #[test]
+    fn queued_nested_member_versions_reach_the_wire_before_reuse() {
+        use crate::net::wire::OverlaySink;
+        fn run(serial: bool) -> Vec<u8> {
+            let mut out = Vec::new();
+            crate::runtime::with_test_vm(|vm| {
+                vm.engine.jobs = crate::engine::jobs::JobSystem::new(2);
+                let mut server = Server::bind(ServerConfig {
+                    listen:"127.0.0.1:0".parse().unwrap(), ..Default::default()
+                }).unwrap();
+                server.capture_serial = serial;
+                server.set_world(crate::net::wire::capture_world_for_tests());
+                let (mut c, _peer) = loopback_client();
+                c.sent_refresh = true;
+                c.key = Some(321);
+                c.phase = Phase::Active;
+                c.cache = Some((0,0,0,8,8));
+                server.clients.push(c);
+                for pass in 0..3 {
+                    server.begin_map_tick(vm);
+                    let world = server.world.as_mut().unwrap();
+                    let mut sink = LiveOverlays::new(world);
+                    let child = sink.intern(60 + pass, layered_body(0,&pass.to_string(),vec![],vec![]),1.,true);
+                    let fresh = std::mem::take(&mut sink.recycled);
+                    let (parent,_,reused) = world.intern_appearance(layered_body(0,"cell",vec![child],vec![]));
+                    for id in fresh { server.invalidate_appid(id); }
+                    if reused { server.invalidate_appid(parent); }
+                    let world = server.world.as_mut().unwrap();
+                    server.map_journal.cell(&mut server.clients,&world.appearances,(0,0,0),0,parent,0,None);
+                    world.release_appearance(parent);
+                    if !serial {
+                        let busy = vm.world.globals.borrow();
+                        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.finish_map_tick(vm))).is_err());
+                        drop(busy);
+                        server.finish_overlay_publication();
+                        assert!(server.world.as_ref().unwrap().appearance_body(child).is_some());
+                    }
+                    server.finish_map_tick(vm);
+                    server.finish_overlay_publication();
+                    assert!(server.world.as_ref().unwrap().appearance_body(child).is_none());
+                    let queue = server.clients[0].out.to_vec();
+                    let mut frames = FrameReader::new();
+                    frames.feed(&queue[out.len()..]);
+                    let mut ids = Vec::new();
+                    while let Some(frame) = frames.next().unwrap() {
+                        if frame.typ == S2C_APPEARANCE {
+                            let plain = decrypt_body(&frame.payload,321).unwrap();
+                            ids.push(le32(&plain).unwrap());
+                        }
+                    }
+                    assert_eq!(ids, [child,parent]);
+                    out = queue;
+                }
+            });
+            out
+        }
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn repeated_appearance_pointers_own_the_target_until_publication() {
+        use crate::net::appearance::Pointer;
+        let mut world = crate::net::wire::capture_world_for_tests();
+        let (pointer,_,_) = world.intern_appearance(layered_body(0,"pointer",vec![],vec![]));
+        let mut record = AppearanceRecord::template(world::APP_OBSTACLE).unwrap();
+        record.pointers[0] = Pointer::Appearance(pointer);
+        record.pointers[2] = Pointer::Appearance(pointer);
+        let raw = record.encode([32,32]);
+        let (parent,_,_) = world.intern_appearance(raw);
+        world.release_appearance(pointer);
+        world.finish_overlay_publication();
+        assert!(world.appearance_body(pointer).is_some());
+        world.release_appearance(parent);
+        world.finish_overlay_publication();
+        assert!(world.appearance_body(pointer).is_none());
+    }
+
+    #[test]
+    fn private_identity_child_survives_the_matching_scene_body() {
+        let mut server = Server::bind(ServerConfig { listen:"127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let (c, _peer) = loopback_client();
+        let conn = c.conn_id;
+        server.clients.push(c);
+        let world = server.world.as_mut().unwrap();
+        let (child,_,_) = world.intern_appearance(layered_body(0,"appearance",vec![],vec![]));
+        let (id,body,_) = world.intern_appearance(layered_body(0,"identity",vec![child],vec![]));
+        let boot_id = world.player.appid;
+        assert!(server.set_player_identity(conn, 900, id, &body));
+        let world = server.world.as_mut().unwrap();
+        world.release_appearance(child);
+        world.release_appearance(id);
+        server.finish_overlay_publication();
+        assert!(server.world.as_ref().unwrap().appearance_body(child).is_some());
+        assert!(server.set_player_identity(conn, 900, boot_id, &layered_body(boot_id,"new",vec![],vec![])));
+        server.finish_overlay_publication();
+        assert!(server.world.as_ref().unwrap().appearance_body(child).is_none());
+    }
+
+    #[test]
+    fn replacing_the_scene_retracts_a_hud_before_its_child_id_can_alias() {
+        use crate::net::wire::{OverlaySink, WireHudPlacement};
+        let mut server = Server::bind(ServerConfig { listen:"127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+        let (mut c, _peer) = loopback_client();
+        c.key = Some(123);
+        c.phase = Phase::Active;
+        let conn = c.conn_id;
+        server.clients.push(c);
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let world = server.world.as_mut().unwrap();
+        let child = LiveOverlays::new(world).intern(42,layered_body(0,"old",vec![],vec![]),1.,true);
+        let hud = world.alloc_appid();
+        server.set_client_hud(conn, WireHud {
+            placements:vec![WireHudPlacement {object_id:11,ref_id:22,key:1,ver:1,appid:hud,kind:2,icon:0xffff}],
+            appearances:vec![(hud,layered_body(hud,"hud",vec![child],vec![]))],
+        });
+        server.finish_overlay_publication();
+        let mut replacement = crate::net::wire::capture_world_for_tests();
+        let (rebound,_,_) = replacement.intern_appearance(layered_body(0,"different",vec![],vec![]));
+        assert_eq!(rebound, child);
+        server.set_world(replacement);
+        assert!(server.clients[0].hud.as_ref().unwrap().placements.is_empty());
+        assert!(server.clients[0].hud_members.is_empty());
+    }
+
+    #[test]
+    fn dormant_value_hints_stay_bounded_when_permanent_wire_body_is_shared() {
+        use crate::net::wire::OverlaySink;
+        let mut world = crate::net::wire::capture_world_for_tests();
+        let boot = world.alloc_appid();
+        let body = layered_body(boot, "boot", vec![], vec![]);
+        world.appids.remember(boot, body[4..].to_vec());
+        world.set_appearance_body(boot, body);
+        for value in 100..612 {
+            let mut sink = LiveOverlays::new(&mut world);
+            assert_eq!(sink.intern(value, layered_body(0,"boot",vec![],vec![]), 1., true), boot);
+            assert_eq!(sink.known(value), Some((boot,1.)), "also available to this HUD build");
+            world.finish_overlay_publication();
+        }
+        assert!(world.layered_appids.len() <= 8);
+        assert!(world.appearance_body(boot).is_some());
     }
 
     #[test]
@@ -8917,6 +9451,42 @@ mod tests {
         assert_eq!(&body[1..5], &far_ref.to_le_bytes());
         assert_eq!(body[11], 1, "a replay is fresh");
         assert_eq!(f32::from_le_bytes(body[7..11].try_into().unwrap()), -2.0);
+    }
+
+    #[test]
+    fn unheld_animation_update_preserves_allocation_order_and_offers_its_identity_for_collection() {
+        use crate::runtime::{ImageEvent, Val};
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+            }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let class = vm.class_paths.iter().position(|path| path == "/image").unwrap() as u32;
+            let create = || vm.heap().alloc(class, &[(vm.type_field, Val { tag: 0x3f, data: class })]);
+            let hidden = create();
+            let visible = create();
+            let fields = std::rc::Rc::new(vm.fields_of(hidden));
+            let update = || ImageEvent::Update { image: hidden, fields: fields.clone(), call_id: 1, order: 1 };
+            server.images.held.entry(5).or_default();
+            assert!(server.record_animate_image_updates(vm, &[], vec![update(), update()]).is_empty());
+            assert_eq!(server.images.census()["ids"], 1);
+            assert_eq!(server.images.census()["looks"], 1);
+            let world = server.world.as_mut().unwrap();
+            let mut released = Vec::new();
+            server.images.finish_publication(world, vec![], |id| released.push(id));
+            assert_eq!(released, [hidden]);
+            assert_eq!(server.images.census()["looks"], 0);
+            assert_eq!(server.images.census()["ids"], 1);
+            let fields2 = std::rc::Rc::new(vm.fields_of(visible));
+            let second = server.images.record_snapshot(vm, &[], world, visible, &fields2, &mut vec![]).unwrap();
+            assert_eq!(second.image_id, 1);
+            let first = server.images.record_snapshot(vm, &[], world, hidden, &fields, &mut vec![]).unwrap();
+            assert_eq!(first.image_id, 0, "a surviving image keeps the number assigned before its first create");
+            server.images.held.get_mut(&5).unwrap().images.push(first);
+            let updates = server.record_animate_image_updates(vm, &[], vec![update()]);
+            assert_eq!(updates[&1][0].0, 5);
+            assert_eq!(updates[&1][0].1.image_id, 0);
+        });
     }
 
     #[test]
@@ -9090,6 +9660,38 @@ mod tests {
             .collect();
         assert_eq!(types, vec![S2C_ANIMATE, S2C_IMAGE_CREATE],
             "an older fade must reach the client before a newer image: {types:?}");
+    }
+
+    #[test]
+    fn deleted_and_retracted_image_children_release_only_their_own_looks() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let world = server.world.as_mut().unwrap();
+        let body = vec![0, 0, 0, 0, 0xd1];
+        let (look, encoded, _) = world.intern_appearance(body.clone());
+        world.objects.insert(WireObject { appid: look, ..vis_obj(940, 180, 2) });
+        // An image child can be mapped at the same time or use the same
+        // body as a different map record. Each membership holds its own user.
+        for id in [940, 941] {
+            let (child_look, _, _) = world.intern_appearance(body.clone());
+            assert_eq!(child_look, look);
+            server.image_child_looks.replace(id, child_look, world);
+        }
+        let desired = HashMap::from([(1, HashMap::from([(940, (Table::Obj, 180))]))]);
+        server.image_child_looks.finish(world, &desired);
+        assert!(!server.image_child_looks.current.contains_key(&941));
+
+        server.apply_deleted_mutation(940);
+        let world = server.world.as_mut().unwrap();
+        assert_eq!(world.appearance_body(look), Some(encoded.as_slice()), "pending frame must still see the old child");
+        let queued = world.appearances.clone();
+        server.image_child_looks.finish(world, &HashMap::new());
+        assert!(world.appearance_body(look).is_none());
+        let (new_look, _, recycled) = world.intern_appearance(vec![0, 0, 0, 0, 0xd2]);
+        assert_eq!((new_look, recycled), (look, true));
+        assert_eq!(queued.get(&look).unwrap().as_slice(), encoded.as_slice());
     }
 
     #[test]
@@ -10238,7 +10840,7 @@ mod tests {
         client.key = Some(321);
         client.out_queue_cap = 4096;
         client.out.extend_from_slice(&[1; 2000]);
-        client.begin_map(Arc::from([]));
+        client.begin_map();
         client.send(S2C_OUTPUT, &[2; 1500]);
         assert_eq!(client.total_queued_bytes(), 3505);
         client.send(S2C_OUTPUT, &[3; 700]);

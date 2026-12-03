@@ -1095,7 +1095,8 @@ impl<'a> Vm<'a> {
                     || (v.tag == 0x28 && (counts.is_pinned(v.data) || self.world.contents.borrow().vis.view(v.data).is_some()))
                     || (v.tag == 0x29 && (counts.keyed_mobs.contains(&v.data) || counts.soft_dels.contains(&v.data)))
             };
-            if v.tag == 0x29 && matches!(self.heap().kind_of(v.data), 0x08 | 0x09) {
+            if v.tag == 0x29 && (matches!(self.heap().kind_of(v.data), 0x08 | 0x09)
+                || self.heap().class_of(v.data).is_some_and(|class| self.world.dir_set.image_class() == Some(class))) {
                 self.check_movable_view_aliases(v, batch, roots);
             }
             if !possible && (v.tag != 0x29 || !self.has_gc_tag(v.data)) {
@@ -1282,6 +1283,19 @@ impl<'a> Vm<'a> {
         if self.has_gc_tag(id) { return false; }
         match self.heap().kind_of(id) {
             _ if self.world.dir_set.is_mutable_class(class) => self.heap().loc_of(id).is_none(),
+            0x20 if self.world.dir_set.image_class() == Some(class) => {
+                // This class has weak spatial attachments. Only release images
+                // the publisher has finished with. A re-add retains its old id.
+                // Filter proxies can retain a raw owner even after replacement.
+                // Leave images with materialized or inherited filters and any
+                // user-defined Del on their existing lifecycle.
+                if !self.wire_image_released(id) || self.class_method(class as usize, "Del").is_some() {
+                    return false;
+                }
+                let filters = self.special_list_ids()[3];
+                self.heap().own(id, filters).is_none()
+                    && self.heap().get(id, filters).is_none_or(|v| v.tag == 0)
+            }
             0x20 => (ordinary || matrix) && !self.is_image_family(class) && !self.class_is_client(class),
             0x08 | 0x09 => self.nullspace_leaf(id),
             _ => false,
@@ -1348,7 +1362,9 @@ impl<'a> Vm<'a> {
     /// implementation detail. That one edge, by itself, never escapes the pair.
     fn vars_view_holds(&self, id: u32, roots: &HashSet<u64>) -> bool {
         if (matches!(self.heap().kind_of(id), 0x08 | 0x09)
-            || self.heap().class_of(id).is_some_and(|class| self.world.dir_set.is_mutable_class(class)))
+            || self.heap().class_of(id).is_some_and(|class| {
+                self.world.dir_set.is_mutable_class(class) || self.world.dir_set.image_class() == Some(class)
+            }))
             && self.movable_views_hold(id, roots) {
             return true;
         }
@@ -1644,7 +1660,7 @@ impl<'a> Vm<'a> {
                     guard = None;
                 }
             } else {
-                if self.world.dir_set.is_mutable_class(class) {
+                if self.world.dir_set.is_mutable_class(class) || self.world.dir_set.image_class() == Some(class) {
                     self.retire_private_movable_views(id);
                 }
                 self.forget_object(id);

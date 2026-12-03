@@ -370,42 +370,74 @@ fn read_pointer(r: &mut Reader<'_>) -> Option<Pointer> {
     })
 }
 
+/// Borrowed wire fields up to the variable tail. Walking member IDs for a
+/// publication does not need to allocate a copy of the atom's name or maptext.
+struct AppearanceHead<'a> {
+    id: u32,
+    name: &'a [u8],
+    suffix: &'a [u8],
+    icon: u32,
+    icon_state: &'a [u8],
+    text: &'a [u8],
+    maptext: &'a [u8],
+    maptext_size: [u16; 2],
+    maptext_offset: [i16; 2],
+    dir: u8,
+    word: u32,
+    pointers: [Pointer; 3],
+    icon_ref: u32,
+    verbs: &'a [u8],
+    overlays: &'a [u8],
+    underlays: &'a [u8],
+    layer: f32,
+    screen_loc: &'a [u8],
+}
+
+impl<'a> AppearanceHead<'a> {
+    fn read(r: &mut Reader<'a>, wide_verbs: bool) -> Option<Self> {
+        fn array<'b>(r: &mut Reader<'b>, width: usize) -> Option<&'b [u8]> {
+            let count = usize::from(r.u16le()?);
+            r.take(count * width)
+        }
+        Some(Self {
+            id: r.u32le()?, name: r.cstr()?, suffix: r.cstr()?,
+            icon: r.u32le()?, icon_state: r.cstr()?, text: r.cstr()?, maptext: r.cstr()?,
+            maptext_size: [r.u16le()?, r.u16le()?],
+            maptext_offset: [r.u16le()? as i16, r.u16le()? as i16],
+            dir: r.u8()?, word: r.u32le()?,
+            pointers: [read_pointer(r)?, read_pointer(r)?, read_pointer(r)?],
+            icon_ref: r.u32le()?, verbs: array(r, if wide_verbs { 4 } else { 2 })?,
+            overlays: array(r, 4)?, underlays: array(r, 4)?,
+            layer: f32::from_bits(r.u32le()?), screen_loc: r.cstr()?,
+        })
+    }
+
+    fn members(&self) -> impl Iterator<Item = u32> + '_ {
+        wire_ids(self.overlays).chain(wire_ids(self.underlays))
+    }
+}
+
+fn wire_ids(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    bytes.chunks_exact(4).map(|id| u32::from_le_bytes([id[0], id[1], id[2], id[3]]))
+}
+
 impl AppearanceRecord {
-    /// Decode the fixed part of a record, stopping just before the variable tail.
-    /// The tail can contain fields this build cannot read; callers that only need
-    /// the icon or the overlay lists must still be able to parse the record.
     fn decode_prefix(body: &[u8], wide_verbs: bool) -> Option<(Self, usize)> {
         let mut r = Reader::new(body);
-        let id = r.u32le()?;
-        let name = r.cstr()?.to_vec();
-        let suffix = r.cstr_lossy()?;
-        let icon = r.u32le()?;
-        let icon_state = r.cstr_lossy()?;
-        let text = r.cstr_lossy()?;
-        let maptext = r.cstr_lossy()?;
-        let maptext_size = [r.u16le()?, r.u16le()?];
-        let maptext_offset = [r.u16le()? as i16, r.u16le()? as i16];
-        let dir = r.u8()?;
-        let word = r.u32le()?;
-        let pointers = [read_pointer(&mut r)?, read_pointer(&mut r)?, read_pointer(&mut r)?];
-        let icon_ref = r.u32le()?;
-        let verb_count = r.u16le()?;
-        let mut verbs = Vec::with_capacity(verb_count as usize);
-        for _ in 0..verb_count {
-            verbs.push(if wide_verbs { r.u32le()? } else { u32::from(r.u16le()?) });
-        }
-        let ids = |r: &mut Reader<'_>| -> Option<Vec<u32>> {
-            let n = r.u16le()?;
-            (0..n).map(|_| r.u32le()).collect()
+        let h = AppearanceHead::read(&mut r, wide_verbs)?;
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let verbs = if wide_verbs {
+            wire_ids(h.verbs).collect()
+        } else {
+            h.verbs.chunks_exact(2).map(|id| u32::from(u16::from_le_bytes([id[0], id[1]]))).collect()
         };
-        let overlays = ids(&mut r)?;
-        let underlays = ids(&mut r)?;
-        let layer = f32::from_bits(r.u32le()?);
-        let screen_loc = r.cstr_lossy()?;
-        Some((AppearanceRecord {
-            id, name, suffix, icon, icon_state, text, maptext, maptext_size, maptext_offset, dir,
-            word, pointers, icon_ref, verbs, wide_verbs: Some(wide_verbs), overlays, underlays,
-            layer, screen_loc, vars: AppearanceVars::default(),
+        Some((Self {
+            id: h.id, name: h.name.to_vec(), suffix: text(h.suffix), icon: h.icon,
+            icon_state: text(h.icon_state), text: text(h.text), maptext: text(h.maptext),
+            maptext_size: h.maptext_size, maptext_offset: h.maptext_offset, dir: h.dir,
+            word: h.word, pointers: h.pointers, icon_ref: h.icon_ref, verbs, wide_verbs: Some(wide_verbs),
+            overlays: wire_ids(h.overlays).collect(), underlays: wire_ids(h.underlays).collect(),
+            layer: h.layer, screen_loc: text(h.screen_loc), vars: AppearanceVars::default(),
         }, r.p))
     }
 
@@ -533,9 +565,20 @@ pub fn sort_layered(items: &[(u32, f32)], reversed: bool) -> Vec<u32> {
 /// The appearance ids a built `0x0026` body names in its overlay and underlay
 /// lists. A client must have every one before the record itself.
 pub fn referenced_appids(body: &[u8]) -> Vec<u32> {
-    AppearanceRecord::decode_head(body, wide_verb_ids())
-        .map(|r| r.overlays.into_iter().chain(r.underlays).collect())
-        .unwrap_or_default()
+    AppearanceHead::read(&mut Reader::new(body), wide_verb_ids())
+        .map(|head| head.members().collect()).unwrap_or_default()
+}
+
+/// Numeric appearance pointers also keep their targets alive. The overlay
+/// publication order remains the order of the two member lists on the wire.
+pub(super) fn owned_appids(body: &[u8]) -> Vec<u32> {
+    let Some(head) = AppearanceHead::read(&mut Reader::new(body), wide_verb_ids()) else {
+        return Vec::new();
+    };
+    head.pointers.iter().filter_map(|pointer| match pointer {
+        Pointer::Appearance(id) => Some(*id),
+        Pointer::Number(_) => None,
+    }).chain(head.members()).collect()
 }
 
 /// Build one 0x0026 body from a captured stock template plus head fields.

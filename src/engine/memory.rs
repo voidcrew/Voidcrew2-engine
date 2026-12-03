@@ -164,7 +164,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
                     .map(|(_, ids)| size_of::<(u32,Vec<u32>)>() + vec_bytes(ids)).sum::<usize>()},
         "journal": {"events": journal.len(), "event_bytes": journal.capacity() * size_of::<MapMutation>(),
                     "keys": index.len(), "index_bytes": index.capacity() * size_of::<(MutationKey,usize)>()},
-        "scene": server.and_then(Server::scene_memory),
+        "scene": server.and_then(|server| server.scene_memory(vm)),
         "scheduler": {"tasks": pending.len(), "frames": pending.iter().map(|t| t.frames.len()).sum::<usize>(),
                       "bytes": pending.iter().map(|t| size_of::<TaskState>() + vec_bytes(&t.frames)
                         + t.frames.iter().map(continuation_bytes).sum::<usize>()

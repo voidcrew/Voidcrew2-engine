@@ -83,6 +83,9 @@ impl<K: PageKey, V: Clone> PagedMap<K, V> {
     pub fn values(&self) -> impl Iterator<Item = &V> {
         self.pages.values().flat_map(|page| page.values())
     }
+    pub fn entries(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.pages.values().flat_map(|page| page.iter())
+    }
     pub fn len(&self) -> usize {
         self.len
     }
