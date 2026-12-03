@@ -357,28 +357,26 @@ impl Vm<'_> {
         }).collect()
     }
 
-    /// Forget deleted objects and sequences that have run out; the emptied objects are
-    /// marked so the net loop can release the appearances it kept for them.
+    /// The wire cache also needs partial expiry on objects that still have other
+    /// animations. A pruning-only update retires old endpoints without sending
+    /// a new animation call to clients.
     fn prune_animations(&self, r: &mut Registry, now: f64) {
         let heap = self.heap();
-        let mut gone = Vec::new();
-        for (&id, anim) in r.objects.iter_mut() {
+        let dirty = &mut r.dirty;
+        r.objects.retain(|&id, anim| {
             let alive = heap.exists(id) && heap.created_seq(id) == anim.created;
-            if alive {
-                remove_sequences(&self.world.ref_counts, &mut anim.steps, |head| head.end >= 0.0 && head.end < now - 3.5);
+            let expired = if alive {
+                remove_sequences(&self.world.ref_counts, &mut anim.steps, |head| head.end >= 0.0 && head.end < now - 3.5)
+            } else {
+                clear_steps(&self.world.ref_counts, &mut anim.steps);
+                true
+            };
+            let keep = !anim.steps.is_empty();
+            if expired || !keep {
+                dirty.entry(id).or_insert(false);
             }
-            if !alive || anim.steps.is_empty() {
-                gone.push(id);
-            }
-        }
-        for id in gone {
-            if let Some(anim) = r.objects.remove(&id) {
-                for step in &anim.steps {
-                    release_step(&self.world.ref_counts, step);
-                }
-            }
-            r.mark(id, false);
-        }
+            keep
+        });
     }
 
     fn creation_of(&self, object: u32) -> u32 {
@@ -867,34 +865,30 @@ fn sequence_heads(steps: &mut [AnimStep]) -> impl Iterator<Item = &mut AnimStep>
     steps.iter_mut().enumerate().filter(|(i, s)| *i == 0 || s.is_head()).map(|(_, s)| s)
 }
 
-/// Split a step list into sequences: (start, end) index ranges.
-fn sequences(steps: &[AnimStep]) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    for (i, step) in steps.iter().enumerate() {
-        if i == 0 || step.is_head() {
-            out.push((i, i + 1));
-        } else if let Some(last) = out.last_mut() {
-            last.1 = i + 1;
+/// Remove complete sequences in place. An unchanged chain keeps its allocation
+/// and string/snapshot payloads. The first step always begins a sequence.
+fn remove_sequences(
+    counts: &RefCell<super::refcount::RefCounts>,
+    steps: &mut Vec<AnimStep>,
+    mut doomed: impl FnMut(&AnimStep) -> bool,
+) -> bool {
+    let old_len = steps.len();
+    let mut first = true;
+    let mut remove = false;
+    steps.retain(|step| {
+        if first || step.is_head() {
+            remove = doomed(step);
+            first = false;
         }
-    }
-    out
-}
-
-fn remove_sequences(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>, mut doomed: impl FnMut(&AnimStep) -> bool) {
-    let mut keep = Vec::with_capacity(steps.len());
-    for (start, end) in sequences(steps) {
-        if !doomed(&steps[start]) {
-            keep.extend_from_slice(&steps[start..end]);
-        } else {
-            for step in &steps[start..end] {
-                release_step(counts, step);
-            }
+        if remove {
+            release_step(counts, step);
         }
-    }
-    *steps = keep;
+        !remove
+    });
     if let Some(first) = steps.first_mut() {
         first.flags &= !SEQ_HEAD;
     }
+    steps.len() != old_len
 }
 
 /// Stop a sequence looping: it ends at its next loop boundary after `at`.
@@ -1042,6 +1036,45 @@ mod tests {
             call_id: 1,
             continued: false,
         }
+    }
+
+    #[test]
+    fn partial_expiry_retires_wire_endpoints_without_resending_the_remaining_loop() {
+        crate::runtime::with_test_vm(|vm| {
+            let id = vm.heap().alloc(0, &[]);
+            let created = vm.heap().created_seq(id);
+            let make_step = |uid, flags, end| {
+                let mut value = step(flags, 0, 0.0, end);
+                value.uid = uid;
+                value
+            };
+            let steps = vec![
+                make_step(1, 0, 8.0),
+                make_step(2, 0, 8.0),
+                make_step(3, ANIMATION_PARALLEL, -1.0),
+            ];
+            let allocation = steps.as_ptr();
+            {
+                let mut r = vm.world.animations.inner.borrow_mut();
+                r.objects.insert(id, ObjAnim { created, steps });
+                r.flushes = 255;
+            }
+            vm.world.time.set(11.5);
+            assert!(vm.take_animations().is_empty(), "strict grace boundary");
+            {
+                let mut r = vm.world.animations.inner.borrow_mut();
+                assert_eq!(r.objects[&id].steps.as_ptr(), allocation);
+                r.flushes = 255;
+            }
+            vm.world.time.set(12.0);
+            let updates = vm.take_animations();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].object, id);
+            assert!(!updates[0].by_call);
+            assert_eq!(updates[0].steps.len(), 1);
+            assert_eq!(updates[0].steps[0].uid, 3);
+            assert!(vm.take_animations().is_empty());
+        });
     }
 
     #[test]
