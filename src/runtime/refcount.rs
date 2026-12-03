@@ -1472,6 +1472,7 @@ impl<'a> Vm<'a> {
         {
             let mut counts = self.world.ref_counts.borrow_mut();
             counts.tick_passes += 1;
+            vm_count!(gc_tick_passes);
             counts.collected_tick = Some(now);
             counts.query_checks_left = 256;
             counts.deferred_ticks = 0;
@@ -2113,6 +2114,7 @@ impl<'a> Vm<'a> {
         extra_roots: &[Val],
         count_target: bool,
     ) {
+        vm_count!(gc_settle_queries);
         let stats = settle_stats();
         let query = if stats {
             SETTLE_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1

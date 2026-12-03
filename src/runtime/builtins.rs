@@ -386,6 +386,7 @@ impl<'a> Vm<'a> {
         let base = self.strings.len() as u32;
         let mut d = self.world.dyn_strings.borrow_mut();
         d.push(s.clone());
+        vm_count!(string_intern_misses);
         let id = base + (d.len() as u32 - 1);
         drop(d);
         map.insert(s, id);
@@ -1378,6 +1379,7 @@ impl<'a> Vm<'a> {
                 Ok(Val::num(removed as f32))
             }
             "Find" => {
+                vm_count!(list_find);
                 // Find(Elem, Start=1, End=0) searches [Start, End); End 0 is len+1, and an
                 // End below 0 or past len+1 is out of bounds. A negative Start finds
                 // nothing (dd.exe). An alist answers 1 or 0 for the key, ignoring both.

@@ -969,6 +969,7 @@ impl<'a> Vm<'a> {
             }
             let here = pc;
             let op = words[pc];
+            vm_count!(opcodes);
             if !matches!(op, 0x084 | 0x085 | 0x143 | 0x029 | 0x02a) {
                 pending_cache_receiver = false;
             }
@@ -1836,6 +1837,7 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let delay = stack.pop().unwrap_or_else(Val::null).as_f32();
                     let mut spawned = f.clone();
+                    vm_count!(spawned_frames);
                     spawned.detached_spawn = true;
                     spawned.aug_rhs = Val::null();
                     // A spawned body starts its own loop budget, as a new frame does.
@@ -6678,6 +6680,8 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn read_var(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        #[cfg(feature = "vm-counters")]
+        if matches!(var, Var::Field(_)) { vm_count!(field_reads); }
         if matches!(var, Var::Field(_) | Var::CacheIndex) { self.check_gc_read(f, f.cache.get()); }
         let value = self.read_var_inner(f, var)?;
         if let Some(p) = &self.world.region_profile { p.var(f, var, value, false); }

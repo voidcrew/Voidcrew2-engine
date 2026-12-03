@@ -1,5 +1,7 @@
 //! Command-line entry point and orchestration for the BYOND DMB runtime.
 
+#[macro_use]
+mod vm_counters;
 mod engine {
     #[path = "mod.rs"]
     mod systems;
@@ -33,6 +35,11 @@ use metrics::{Stage, Timer};
 use runtime::animate::clear_last_target;
 use runtime::*;
 
+#[cfg(feature = "vm-counters")]
+#[global_allocator]
+static GLOBAL: vm_counters::allocator::Allocator = vm_counters::allocator::Allocator;
+
+#[cfg(not(feature = "vm-counters"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -2254,6 +2261,8 @@ fn main() {
 }
 
 fn run() {
+    #[cfg(feature = "vm-counters")]
+    vm_counters::initialize();
     let started = std::time::Instant::now();
     let mut tick_report = metrics::Reporter::from_env();
     let mut census = engine::memory::Census::from_env();

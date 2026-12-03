@@ -81,6 +81,7 @@ impl<'a> Vm<'a> {
     /// the VM's shared maps (`step_dir`, `call_hook`, movement). Not pushed on
     /// the trace stack: it is not a DM call.
     pub(crate) fn standalone_frame(&self, src: Val, _depth: usize) -> Frame {
+        vm_count!(standalone_frames);
         Frame {
             detached_spawn: false,
             proc_index: usize::MAX,

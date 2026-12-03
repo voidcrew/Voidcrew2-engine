@@ -912,6 +912,13 @@ fn job_call(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     };
     Ok(BridgeOut::Value(value))
 }
+#[cfg(feature = "vm-counters")]
+fn vm_counters(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
+    // Returning JSON text keeps cumulative u64 values exact across DM's f32 ABI.
+    let value = crate::vm_counters::snapshot()
+        .map_or_else(Val::null, |json| bridge::make_text(cx, &json));
+    Ok(BridgeOut::Value(value))
+}
 fn stats(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     let pairs: Vec<_> = cx
         .vm
@@ -974,6 +981,8 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
         entry("rd_job_cancel", 1, job_call),
         entry("rd_job_free", 1, job_call),
         entry("rd_stats", 0, stats),
+        #[cfg(feature = "vm-counters")]
+        entry("rd_vm_counters", 0, vm_counters),
         entry("rd_test_job", 2, test_job),
     ];
     if std::env::var("RUSTYOND_BRIDGE_TEST").as_deref() == Ok("1") {

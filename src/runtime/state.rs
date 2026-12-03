@@ -1189,6 +1189,7 @@ impl Frame {
     /// assignment scratch belongs to the active slice and is released on yield.
     pub(crate) fn parked(&self) -> Self {
         let mut saved = self.clone();
+        vm_count!(parked_frames);
         saved.aug_rhs = Val::null();
         saved
     }

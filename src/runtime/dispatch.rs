@@ -569,6 +569,7 @@ impl<'a> Vm<'a> {
         let waitfor = wait_override.unwrap_or(!api_call && self.procs.get(idx).is_none_or(|proc| proc.waitfor));
         self.exec.suspended.set(false);
         self.proc_calls.set(self.proc_calls.get() + 1);
+        vm_count!(proc_calls);
         if self.boot_progress.is_some() {
             if let Some(value) = self.diagnose_skip_ship(idx) {
                 return Ok(value);
@@ -594,6 +595,7 @@ impl<'a> Vm<'a> {
         let nargs = self.lists.get(p.args).map_or(0, |v| v.len() / 4);
         let mut argv = args;
         argv.resize(argv.len().max(nargs), Val::null());
+        vm_count!(proc_frames);
         let mut f = Frame {
             detached_spawn: false,
             proc_index: idx,

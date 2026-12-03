@@ -341,6 +341,7 @@ impl Lists<'_> {
 
     /// Insert positional items while retaining every existing key and its value.
     pub(super) fn insert_items(&self, id: u32, mut at: usize, items: &[Val]) -> usize {
+        vm_count!(list_insert);
         RefCounts::guard_dirty(self.counts, false, id);
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
             at = at.min(list.len());
@@ -353,6 +354,7 @@ impl Lists<'_> {
     }
 
     pub(super) fn swap_items(&self, id: u32, a: usize, b: usize) -> Result<(), String> {
+        vm_count!(list_swap);
         self.dirty(id);
         let mut slots = self.items.borrow_mut();
         let list = &mut slots[id as usize];
@@ -364,6 +366,7 @@ impl Lists<'_> {
     }
 
     pub(super) fn remove_all(&self, id: u32, items: &[Val], matches: impl Fn(&Val) -> bool) -> usize {
+        vm_count!(list_remove);
         let (kept, removed): (Vec<Val>, Vec<Val>) = items.iter().partition(|v| !matches(v));
         self.dirty(id);
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
@@ -379,6 +382,7 @@ impl Lists<'_> {
     /// Built-in client lists start with positional items and an empty association
     /// table. Even empty client lists start outside the assoc-only fast path.
     pub(super) fn create_client_list(&self, items: Vec<Val>) -> u32 {
+        vm_count!(list_allocations);
         let id = {
             let mut slots = self.items.borrow_mut();
             let id = slots.len() as u32;
@@ -582,6 +586,7 @@ impl Lists<'_> {
 
     /// A new, empty `/list` (or `/alist`) with these items.
     pub(crate) fn create(&self, items: Vec<Val>, alist: bool) -> u32 {
+        vm_count!(list_allocations);
         let assoc_only = !alist && items.is_empty();
         let id = {
             let mut lists = self.items.borrow_mut();
@@ -616,6 +621,7 @@ impl Lists<'_> {
 
     /// The items `for (x in L)` visits: the vector, or an alist's keys in tree order.
     pub(crate) fn items(&self, id: u32) -> Vec<Val> {
+        vm_count!(list_enumerate);
         if let Some(p) = self.region_profile { p.list(id, false, "list.items"); }
         if self.is_alist(id) {
             return self.assoc.borrow().get(id as usize)
@@ -626,6 +632,7 @@ impl Lists<'_> {
     }
 
     pub(crate) fn len(&self, id: u32) -> usize {
+        vm_count!(list_length);
         if let Some(p) = self.region_profile { p.list(id, false, "list.len"); }
         if self.is_alist(id) {
             return self.assoc.borrow().get(id as usize).map_or(0, Assoc::len);
@@ -635,6 +642,7 @@ impl Lists<'_> {
 
     /// `L[key]` for a non-positional key.
     pub(crate) fn get(&self, id: u32, key: Val) -> Option<Val> {
+        vm_count!(list_assoc_get);
         if let Some(p) = self.region_profile { p.list(id, false, "list.get"); }
         let akey = self.key(key);
         self.assoc.borrow().get(id as usize)?.get(akey)
@@ -643,6 +651,7 @@ impl Lists<'_> {
     /// `L[key] = value` for a non-positional key. On a `/list` the key joins the vector
     /// when no copy of it is there.
     pub(crate) fn set(&self, id: u32, key: Val, value: Val) {
+        vm_count!(list_assoc_set);
         probe::list(id);
         RefCounts::guard_dirty(self.counts, false, id);
         if let Some(p) = self.region_profile { p.list(id, true, "list.set"); }
@@ -676,6 +685,7 @@ impl Lists<'_> {
     /// `L[key]`: a number indexes a `/list`'s vector (one-based); anything else, and
     /// every key of an alist, looks up the tree. Bounds are the caller's to check.
     pub(crate) fn index_get(&self, id: u32, key: Val) -> Val {
+        vm_count!(list_index_get);
         if let Some(p) = self.region_profile { p.list(id, false, "list.index_get"); }
         if key.tag == 0x2A && !self.is_alist(id) {
             let index = key.as_f32() as i64;
@@ -689,6 +699,7 @@ impl Lists<'_> {
     /// `L[key] = value`, the write side of `index_get`. A positional write past the end
     /// grows the vector (callers that must raise dd.exe's bounds error check first).
     pub(crate) fn index_set(&self, id: u32, key: Val, value: Val) {
+        vm_count!(list_index_set);
         if let Some(p) = self.region_profile { p.list(id, true, "list.index_set"); }
         if let Some(p) = self.region_profile { p.list_child(id, value); }
         if key.tag == 0x2A && !self.is_alist(id) {
@@ -710,6 +721,7 @@ impl Lists<'_> {
 
     /// Whether `x in L` holds: a vector item, or an alist key.
     pub(crate) fn contains(&self, id: u32, x: Val) -> bool {
+        vm_count!(list_membership);
         if let Some(p) = self.region_profile { p.list(id, false, "list.contains"); }
         if self.is_alist(id) {
             let akey = self.key(x);
@@ -738,6 +750,7 @@ impl Lists<'_> {
 
     /// Remove an alist key with its value.
     pub(crate) fn remove_key(&self, id: u32, key: Val) -> bool {
+        vm_count!(list_remove);
         self.dirty(id);
         let akey = self.key(key);
         let mut assoc = self.assoc.borrow_mut();
@@ -824,6 +837,7 @@ impl Lists<'_> {
 
     /// Remove the vector items in `range` (zero-based) and their values.
     pub(crate) fn cut(&self, id: u32, range: std::ops::Range<usize>) {
+        vm_count!(list_cut);
         if let Some(p) = self.region_profile { p.list(id, true, "list.cut"); }
         self.dirty(id);
         if self.assoc.borrow().get(id as usize).is_none_or(Assoc::is_empty) {
@@ -923,6 +937,7 @@ impl Lists<'_> {
 
     /// Append items to a `/list`, giving each the value it had in `values`.
     pub(crate) fn append(&self, id: u32, items: &[Val], values: &[(Val, Val)]) {
+        vm_count!(list_append);
         if let Some(p) = self.region_profile { p.list(id, true, "list.append"); }
         self.dirty(id);
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
@@ -972,6 +987,7 @@ impl Lists<'_> {
     /// A copy of the items in `range` (zero-based) with their values. Copying a whole
     /// alist keeps it an alist.
     pub(crate) fn copy(&self, id: u32, range: Option<std::ops::Range<usize>>) -> u32 {
+        vm_count!(list_copy);
         if let Some(p) = self.region_profile { p.list(id, false, "list.copy"); }
         let alist = self.is_alist(id);
         let nid = self.create(Vec::new(), alist);

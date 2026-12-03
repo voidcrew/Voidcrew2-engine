@@ -606,6 +606,7 @@ impl Heap<'_> {
     }
 
     pub(crate) fn alloc(&self, class: u32, fields: &[(u32, Val)]) -> u32 {
+        vm_count!(object_allocations);
         let mut arena = self.objects.borrow_mut();
         let id = arena.len() as u32;
         assert!(!is_tile(id), "object arena exhausted its id range");
