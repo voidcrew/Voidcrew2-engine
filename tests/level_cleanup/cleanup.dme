@@ -14,13 +14,19 @@
     var/list/attachment_cache
 /datum/component/test
     var/datum/parent
+/datum/excited_group
+    var/list/turf_list
+/var/global/list/starlight
 /mob/living
 /mob/dead/observer
 /turf
     var/datum/lighting_object
     var/flags_1 = 0
     var/extra
+    var/datum/lighting_corner_NE
+    var/datum/light
 /turf/changed
+/turf/openspace
 
 /proc/require(value, message)
     if(!value)
@@ -64,6 +70,7 @@
     spawn(0)
         try
             exercise()
+            exercise_native()
             world.log << "LEVEL_CLEANUP PASS"
         catch(var/exception/e)
             world.log << "LEVEL_CLEANUP FAIL [e.file]:[e.line] [e.desc]"
@@ -132,3 +139,52 @@
     cert = finish(handle)
     require(cert["clean"] && !cert["registration_count"] && !cert["exception_count"], "clean retry")
     require(body.loc == box && ghost.loc == sibling && box.loc == sibling, "sibling preserved")
+
+/proc/exercise_native()
+    var/turf/owned = locate(1,1,1)
+    var/turf/shaft = locate(2,1,1)
+    var/turf/dest = locate(3,1,1)
+    var/turf/passive = locate(4,1,1)
+    var/turf/active = locate(5,1,1)
+    var/turf/star = locate(6,1,1)
+    var/turf/open = locate(7,1,1)
+    new /turf/openspace(open)
+    var/datum/source = new
+    owned.lighting_corner_NE = source
+    owned.light = source
+    var/datum/excited_group/group = new
+    group.turf_list = list(active)
+    starlight = list(star)
+    RD("rd_light_set")(owned, 2, 1, "#ffffff")
+    RD("rd_light_links")(shaft, TRUE, null, dest)
+    RD("rd_light_region")(1, 4, 1, 1, 1, TRUE)
+    var/list/q = query()
+    var/list/flags = list()
+    for(var/list/row in q["rows"])
+        flags[row[1]] = row[2]
+    require(flags[owned] == (2|4|256), "native emitter and DM corner/source")
+    require(flags[shaft] == 32 && flags[dest] == 32 && flags[open] == 32, "shaft endpoints and openspace")
+    require(flags[active] == 64 && flags[star] == 128, "active air and global starlight")
+    require(!flags[passive], "anonymous native receiver")
+    owned.lighting_corner_NE = null
+    owned.light = null
+    RD("rd_light_remove")(owned)
+    group.turf_list = null
+    starlight = null
+    new /turf(open)
+    var/handle = begin_release(owned.loc)
+    band(handle, 4)
+    RD("rd_light_region")(1, 4, 1, 1, 1, TRUE)
+    owned.flags_1 = 32
+    var/list/cert = finish(handle)
+    require(!cert["clean"] && (passive in cert["written_behind"]), "native receiver written after final band")
+    flags = list()
+    for(var/list/row in cert["exceptions"])
+        flags[row[1]] = row[2]
+    require((flags[passive] & 65536) && (flags[owned] & 16384), "receiver and initialized certificate")
+    RD("rd_light_region")(1, 4, 1, 1, 1, FALSE)
+    owned.flags_1 = 0
+    handle = begin_release(owned.loc)
+    band(handle, 4)
+    cert = finish(handle)
+    require(cert["clean"], "native resources released")
