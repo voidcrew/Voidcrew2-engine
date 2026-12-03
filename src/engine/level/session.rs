@@ -206,7 +206,7 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
 
     let reset = match &a[6..] {
         [] => None,
-        [_, v] => Some(Proto {
+        [_, v] | [_, v, _] => Some(Proto {
             class: api::arg_class(cx, a, 6)?,
             area: area(cx, *v)?,
         }),
@@ -218,6 +218,9 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
             .jobs
             .with_output(job, |levels: &Vec<bands::Fixture>| {
                 let d = levels.get(index).ok_or("missing job level")?;
+                if a.len() > 8 {
+                    return Err("perimeter requires a recipe job".into());
+                }
                 let (w, h) = d.dims();
                 let r = Rect { z, x, y, w, h };
                 Ok::<_, String>((r, d.resolve(cx.vm, r, &areas)?, None))
@@ -225,7 +228,7 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
         data?
     } else {
         let (r, i, ms) =
-            crate::engine::planet::bridge::v2::prepare_level(cx, job, index, z, x, y, &areas)?;
+            crate::engine::planet::bridge::v2::prepare_level(cx, job, index, z, x, y, &areas, a.get(8).copied())?;
         (r, i, Some(ms))
     };
     let mut op = bands::Operation::commit(cx.vm, r, install, reset)?;

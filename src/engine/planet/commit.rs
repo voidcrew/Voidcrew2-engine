@@ -7,6 +7,7 @@ use crate::engine::level::{
     bands::{ColumnValues, Layout},
     bridge::table,
 };
+use crate::engine::recipe_bridge::perimeter::Perimeter;
 use crate::engine::vars::ColKind;
 use crate::runtime::Val;
 use std::collections::{BTreeMap, HashMap};
@@ -48,7 +49,10 @@ impl Prepared {
             let pending = eager.next_if(|e| e.0 as usize == i).is_some();
             let candidate = pending && src.image_candidates[i];
             let edge = i < width || i + width >= n || i % width == 0 || i % width == width - 1;
-            let key = (c.class, c.area, c.look, c.flags, pending, candidate, edge);
+            // Before a recipe owns a footprint, two identical edge looks may
+            // still acquire different junctions from its eventual neighbors.
+            let rim_cell = (edge && src.plans.recipe.is_some() && c.image != 0).then_some(i);
+            let key = (c.class, c.area, c.look, c.flags, pending, candidate, edge, rim_cell);
             let index = *seen.entry(key).or_insert_with(|| {
                 representatives.push((i, pending, candidate, edge));
                 (representatives.len() - 1) as u32
@@ -153,6 +157,7 @@ impl Prepared {
         &self,
         cx: &BridgeCx,
         src: &GeneratedLevel,
+        perimeter: Option<&Perimeter>,
     ) -> Result<(LevelData, Vec<(&'static str, ColumnValues)>), String> {
         let d = &src.data;
         let tiles = cx
@@ -257,34 +262,40 @@ impl Prepared {
             let path = &cx.vm.class_paths[look.class as usize];
             let wall = crate::engine::level::bridge::mineral(path);
             let smoothed = tiles.certified.is_smoothed(path);
+            let edge_look = if smoothed && edge {
+                perimeter.and_then(|p| p.look(d, i))
+            } else {
+                None
+            };
+            let junction = edge_look.as_ref().map_or(look.junction, |(n, _)| *n);
             let worker_state = wall || smoothed;
             let image = if look.image == 0
                 || (pending && !(candidate && tiles.image_version(look.image) >= 3))
-                || (worker_state && edge && !(smoothed && src.has_smoothing_halo))
+                || (smoothed && perimeter.is_none())
+                || (edge && worker_state && edge_look.is_none())
             {
                 0
             } else if !worker_state {
                 look.image
-            } else if let Some(&id) = variants.get(&c.look) {
+            } else if let Some(&id) = variants.get(&(c.look, junction)) {
                 id
             } else {
                 let field = cx.vm.alloc_string("icon_state".into());
-                let state = api::make_text(cx, &src.icon_states[usize::from(c.look)]);
+                let state = edge_look.as_ref().map_or(src.icon_states[usize::from(c.look)].as_str(), |(_, s)| s);
+                let state = api::make_text(cx, state);
                 let mut fields = vec![(field, state)];
-                // Authored grids do not seed eager turfs' junction fields.
-                // Their older mineral rows must retain the baked value too.
-                if smoothed || src.has_smoothing_halo {
-                    let junction = cx.vm.alloc_string("smoothing_junction".into());
-                    fields.push((junction, Val::num(f32::from(look.junction))));
+                if smoothed {
+                    let field = cx.vm.alloc_string("smoothing_junction".into());
+                    fields.push((field, Val::num(f32::from(junction))));
                 }
                 let id = tiles.specialize_image(look.image, &fields)?;
-                variants.insert(c.look, id);
+                variants.insert((c.look, junction), id);
                 id
             };
             let key = LookKey {
                 class: look.class,
                 image,
-                junction: look.junction,
+                junction,
                 variant: image,
             };
             let index = if let Some(&index) = indices.get(&key) {

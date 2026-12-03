@@ -1,6 +1,8 @@
 //! VM boundary for recipe definitions. Jobs own the decoded types and have no VM references.
 #[path = "emit.rs"]
 pub(crate) mod emit;
+#[path = "perimeter.rs"]
+pub(crate) mod perimeter;
 use super::{
     bridge::{self as api, BridgeCx, BridgeEntry, BridgeOut, BridgeResult},
     jobs::{GenCx, JobOutput, JobSpec},
@@ -32,6 +34,7 @@ pub(crate) struct Definition {
 }
 
 pub(crate) struct Details {
+    definition: Arc<Definition>,
     meta: Vec<emit::LevelMeta>,
     report: run::Report,
     stage_names: Arc<[String]>,
@@ -382,8 +385,13 @@ impl Definition {
                 );
             }
             let mut junction_images = BTreeMap::new();
+            let mut smoothed_classes = BTreeSet::new();
             for (&id, class) in &classes {
-                if class.smoothing_flags & 3 != 0
+                if cx.vm.world.tiles.as_deref().is_some_and(|tiles|
+                    tiles.certified.is_smoothed(&cx.vm.class_paths[id as usize]))
+                {
+                    smoothed_classes.insert(id);
+                } else if class.smoothing_flags & 3 != 0
                     && !super::level::bridge::mineral(&cx.vm.class_paths[id as usize])
                 {
                     junction_images.insert(id, smooth_images(cx, id, class)?);
@@ -424,6 +432,7 @@ impl Definition {
                 });
             }
             levels.push(emit::Level {
+                smoothed_classes,
                 junction_images,
                 tiles,
                 areas,
@@ -441,7 +450,7 @@ impl Definition {
     }
 
     fn generate(
-        &self,
+        self: &Arc<Self>,
         w: u16,
         h: u16,
         band: u8,
@@ -497,6 +506,7 @@ impl Definition {
                 .push(*site);
         }
         let details = Details {
+            definition: self.clone(),
             meta,
             report: out.report,
             stage_names: self.stage_names.clone(),

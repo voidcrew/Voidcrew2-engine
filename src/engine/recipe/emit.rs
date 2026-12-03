@@ -12,7 +12,7 @@ use crate::engine::{
         seam::{Layers, Placed, Value},
     },
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Row {
@@ -50,6 +50,7 @@ impl Tile {
 }
 
 pub(super) struct Level {
+    pub smoothed_classes: BTreeSet<TypeId>,
     pub junction_images: BTreeMap<TypeId, BTreeMap<String, u16>>,
     pub tiles: Vec<Tile>,
     pub classes: BTreeMap<TypeId, TileClass>,
@@ -200,7 +201,9 @@ pub(super) fn level(
     let junction_classes = classes
         .values
         .iter()
-        .map(|id| spec.classes[id].smoothing_flags & 3 != 0)
+        // A certified image owns its junction. An eager fallback must still
+        // have the class default so its first DM smoothing pass runs normally.
+        .map(|id| spec.classes[id].smoothing_flags & 3 != 0 && !spec.smoothed_classes.contains(id))
         .collect();
     let data = LevelData {
         width,

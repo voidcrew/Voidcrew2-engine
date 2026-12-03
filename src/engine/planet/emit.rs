@@ -7,9 +7,6 @@ use std::collections::btree_map::Entry;
 use std::ops::Range;
 use std::time::Instant;
 
-#[path = "authored.rs"]
-pub(crate) mod authored;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Cell {
     pub class: u16,
@@ -63,10 +60,6 @@ pub(crate) struct Plans {
 #[derive(Debug, PartialEq)]
 pub(crate) struct GeneratedLevel {
     pub data: LevelData,
-    /// The worker resolved the actual world neighbours outside this footprint.
-    pub has_smoothing_halo: bool,
-    /// The consumer will replay vertical Initialize notifications for smoothed images.
-    pub image_multiz: bool,
     pub plans: Plans,
     /// Legacy eager sites whose only reason was cave lighting or a landing.
     pub image_candidates: Vec<bool>,
@@ -520,8 +513,6 @@ pub(super) fn encode(
     .collect();
     cx.record_stage("encoding", encoding_started.elapsed());
     Ok(GeneratedLevel {
-        has_smoothing_halo: false,
-        image_multiz: false,
         data: LevelData {
             width: grid.level.width,
             height: grid.level.height,
