@@ -116,6 +116,23 @@ fn verb_list(heap: heap::Heap<'_>, object: u32, field: u32, create: impl FnOnce(
 
 #[cfg(test)]
 #[test]
+fn frame_reads_observe_realized_args_and_hide_dead_lists() {
+    crate::runtime::with_test_vm(|vm| {
+        let mut f = vm.standalone_frame(Val::null(), 0);
+        let list = f.push_list(vec![]);
+        f.locals.push(Val { tag: 0x28, data: list });
+        f.args.push(Val::num(11.0));
+        let args = f.argument_list();
+        f.lists().set_at(args.data, 0, Val::num(19.0));
+        assert_eq!(vm.read_var(&f, &Var::Arg(0)), Ok(Val::num(19.0)));
+        assert_eq!(vm.read_var(&f, &Var::Local(0)), Ok(Val { tag: 0x28, data: list }));
+        f.lists().kill(list);
+        assert_eq!(vm.read_var(&f, &Var::Local(0)), Ok(Val::null()));
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn addtext_renders_mixed_stack_values_in_order() {
     crate::runtime::with_test_vm(|vm| {
         let mut f = vm.standalone_frame(Val::null(), 0);
@@ -6671,6 +6688,13 @@ impl<'a> Vm<'a> {
     }
 
     fn read_var_inner(&self, f: &Frame, var: &Var) -> Result<Val, String> {
+        // Frame operands have no field or receiver semantics. get_var also
+        // records the operand for the region profiler and honors a realized args list.
+        if matches!(var, Var::Local(_) | Var::Arg(_) | Var::Src | Var::Usr | Var::Dot | Var::Cache | Var::CacheKey) {
+            let value = get_var(f, var);
+            self.check_gc_read(f, value);
+            return Ok(if value.tag == 0x28 && f.lists().is_dead(value.data) { Val::null() } else { value });
+        }
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
             && f.world.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
         {
