@@ -120,8 +120,7 @@ def link(loc,meta):
     return f"[{path}:{line}](<{target.as_uri()}#L{line}>)"
 
 
-def write(cat,meta):
-    out = meta["out"]
+def write(cat,meta,out):
     for row in cat.values():
         if row.count is None and (row.category.endswith((" var"," proc")) or row.category in {"global proc","statement","client command","skin parameter","skin control type","skin/tgui verb","mouse parameter"}):
             row.count = 0
@@ -171,7 +170,7 @@ def write(cat,meta):
     for name,g in list(sorted(groups.items()))+[("All rows",total)]:
         report.append("| "+name+" | "+" | ".join(str(g[k]) for k in ["rows","implemented","partial","name only","absent","unresolved","tested","used"])+" |")
     report += ["","## Regenerate from the engine checkout","", "```powershell",
-               f'py -3.11 -B tools/vc/coverage/generate.py --game "{meta["game"]}" --ref "{meta["ref"]}"'+(f' --dmb "{meta["dmb"]}"' if meta["dmb"] else "")+f' --fixture-cache "{meta["cache"]}" --out "{out}"',
+               f'py -3.11 -B tools/vc/coverage/generate.py --game "{meta["game"]}" --ref "{meta["ref"]}"'+(f' --dmb "{meta["dmb"]}"' if meta["dmb"] else "")+f' --fixture-cache "{meta["cache"]}" --out "{meta["out"]}"',
                "```","","## Method and decisions","",
                f'- Used the unique wp179.md one directory above the supplied path. Read {meta["anchors"]} installed reference anchors, {meta["dm_files"]} transitively included DM/DME files, interface/skin.dmf and {meta["browser_files"]} tracked tgui source files. Reference anchors remain in the installed help file. Source paths start at the engine unless prefixed with game/.',
                "- Stable ids use reference anchors, numeric instruction or direction/message pairs, skin ids or the digest of a normalized argument expression. DM and browser call forms retain computed arguments for inspection. Rows describe distinct interfaces at different levels, so category totals are not a percentage of BYOND parity.",

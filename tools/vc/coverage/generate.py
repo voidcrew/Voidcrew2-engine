@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 
 from catalog import Catalog, ROOT, dmref, load_reference, ref_id
 from dm import DMIndex, include_tree, read, views
@@ -80,7 +81,7 @@ def run_dm(cat,index,game,metadata):
     for key,location in verbs.items():
         if "command:"+key in cat:
             row = cat["command:"+key]
-            engine.assign(row,"implemented",[engine.locate(MAIN,r'Command::Verb\(verb\) => dispatch_verbs'),location],
+            engine.assign(row,"implemented",[engine.locate(engine.MAIN,r'Command::Verb\(verb\) => dispatch_verbs'),location],
                           "The game defines this verb and the server dispatches incoming verb invocations. Rendering and keyboard bindings are separate behaviours.")
     metadata["verb_count"] = len(verbs)
     metadata["diagnostics"] = diagnostics
@@ -293,7 +294,27 @@ def main():
     meta["packs"],meta["skipped_packs"] = fixture_code.index_fixtures(cat,meta["cache"])
     surface.enrich(cat,game)
     observations(cat)
-    reports.write(cat,meta)
+    # Publish only after the complete set passes validation. Restore the old set
+    # if a reader on Windows has one of the later destinations open for writing.
+    with TemporaryDirectory(prefix=".coverage-",dir=out) as tmp:
+        stage=Path(tmp)
+        reports.write(cat,meta,stage)
+        previous={}
+        replaced=[]
+        try:
+            for name in ("matrix.tsv","gaps.md","report.md"):
+                dest=out/name
+                if dest.exists():
+                    previous[dest]=dest.read_bytes()
+                (stage/name).replace(dest)
+                replaced.append(dest)
+        except OSError:
+            for dest in reversed(replaced):
+                if dest in previous:
+                    dest.write_bytes(previous[dest])
+                else:
+                    dest.unlink()
+            raise
     print(f"Wrote {len(cat)} rows to {out}",flush=True)
 
 
