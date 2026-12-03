@@ -2273,6 +2273,13 @@ fn main() {
 }
 
 fn run() {
+    if std::env::args().nth(1).as_deref() == Some("recipe-preview") {
+        if let Err(error) = engine::recipe::preview::command(&std::env::args().skip(2).collect::<Vec<_>>()) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(feature = "vm-counters")]
     vm_counters::initialize();
     let started = std::time::Instant::now();

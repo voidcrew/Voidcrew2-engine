@@ -6,6 +6,7 @@ use crate::runtime::{MapMutation, Val, Vm, class_default_value};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 pub(crate) mod bands;
+pub(crate) mod certify;
 #[path = "level_bridge.rs"]
 pub(crate) mod bridge;
 #[path = "level_stack.rs"]

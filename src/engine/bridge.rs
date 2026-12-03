@@ -43,6 +43,7 @@ type Lookup = Result<&'static BridgeEntry, Rc<str>>;
 pub(crate) struct Bridge {
     enabled: bool,
     test_functions: bool,
+    longest_test_call: Cell<(&'static str, u64)>,
     last_library: Cell<Option<(u32, bool)>>,
     functions: RefCell<HashMap<u32, Lookup>>,
 }
@@ -59,6 +60,7 @@ impl Bridge {
         Self {
             enabled,
             test_functions,
+            longest_test_call: Cell::new(("", 0)),
             last_library: Cell::new(None),
             functions: RefCell::new(HashMap::new()),
         }
@@ -170,7 +172,15 @@ pub(crate) fn try_call(
             depth,
             func: entry.name,
         };
-        match (entry.call)(&cx, args) {
+        let start = bridge.test_functions.then(std::time::Instant::now);
+        let result = (entry.call)(&cx, args);
+        if let Some(start) = start {
+            let us = start.elapsed().as_micros() as u64;
+            if us > bridge.longest_test_call.get().1 {
+                bridge.longest_test_call.set((entry.name, us));
+            }
+        }
+        match result {
             Ok(BridgeOut::Value(value)) => Ok(ApiCall::Value(value)),
             Ok(BridgeOut::Wait(handle)) => Ok(ApiCall::Wait(handle)),
             Err(reason) => Err(format!("rustdream: {}: {reason}", cx.func)),
@@ -337,7 +347,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         versions.push(("renderer_owned_holders", Val::num(1.)));
     }
     if versions.iter().any(|(name, _)| *name == "level") {
-        versions.extend([("level_image", Val::num(3.)), ("level_lighting", Val::num(2.)),
+        versions.extend([("level_certify", Val::num(1.)), ("level_image", Val::num(3.)), ("level_lighting", Val::num(2.)),
             ("level_air", Val::num(1.)), ("level_release_vertical", Val::num(1.)),
             ("level_commit_bands", Val::num(1.)), ("level_stack", Val::num(1.)),
             ("level_cleanup", Val::num(1.)), ("level_pristine", Val::num(1.))]);
@@ -356,6 +366,13 @@ const TEST_ENTRIES: &[BridgeEntry] = &[
         min_args: 1,
         max_args: 1,
         call: level_sample,
+    },
+    BridgeEntry {
+        name: "rd_test_longest_call", system: "core", min_args: 0, max_args: 0,
+        call: |cx, _| {
+            let (name, us) = cx.vm.engine.bridge.longest_test_call.get();
+            Ok(BridgeOut::Value(make_list(cx, &[make_text(cx, name), make_num(us as f64)])))
+        },
     },
     super::lighting::bridge::RECT_REFERENCE,
     super::level::bridge::FIXTURE,
