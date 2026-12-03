@@ -262,7 +262,9 @@ impl Prepared {
                 let field = cx.vm.alloc_string("icon_state".into());
                 let state = api::make_text(cx, &src.icon_states[usize::from(c.look)]);
                 let mut fields = vec![(field, state)];
-                if smoothed {
+                // Authored grids do not seed eager turfs' junction fields.
+                // Their older mineral rows must retain the baked value too.
+                if smoothed || src.has_smoothing_halo {
                     let junction = cx.vm.alloc_string("smoothing_junction".into());
                     fields.push((junction, Val::num(f32::from(look.junction))));
                 }
