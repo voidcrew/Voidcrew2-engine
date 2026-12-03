@@ -3279,6 +3279,9 @@ fn run(door: Option<net::door::Settings>) {
                 }
                 if c.icon_state != 0xFFFF {
                     map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
+                } else {
+                    // The class record contains the resolved state. The sentinel clears an inherited name.
+                    map.remove(&icon_state_id);
                 }
                 if c.layer.is_finite() {
                     map.insert(layer_id, Val::num(c.layer));
@@ -3568,6 +3571,9 @@ fn run(door: Option<net::door::Settings>) {
                     }
                     if c.icon_state != 0xFFFF {
                         map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
+                    } else {
+                        // The class record contains the resolved state. The sentinel clears an inherited name.
+                        map.remove(&icon_state_id);
                     }
                     if c.layer.is_finite() {
                         map.insert(layer_id, Val::num(c.layer));
