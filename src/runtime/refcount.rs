@@ -2002,44 +2002,35 @@ impl<'a> Vm<'a> {
         let mut direct = 0;
         let mut outer = 0;
         let mut root_hits = std::collections::HashSet::new();
+        let singleton = candidates.filter(|set| set.len() == 1).and_then(|set| set.iter().next().copied());
+        let is_candidate = |v: Val| match singleton {
+            Some(only) => key(v) == only,
+            None => matches!(v.tag, 0x28 | 0x29) && candidates.is_some_and(|set| set.contains(&key(v))),
+        };
         let direct_start = stats.then(std::time::Instant::now);
+        let mut note = |value: Val| {
+            if count_target && key(value) == wanted {
+                direct += 1;
+            }
+            if is_candidate(value) {
+                root_hits.insert(key(value));
+            }
+        };
         if frame_roots {
-            for_each_direct_value(f, stack, |value| {
-                if count_target && key(value) == wanted {
-                    direct += 1;
-                }
-            });
-            // The compiler cache is a transient borrow: `refcount()` counts it,
-            // but it must not keep a dropped value alive for collapse checks.
-            for_each_direct_value_inner(f, stack, false, |value| {
-                let k = key(value);
-                if candidates.is_some_and(|set| set.contains(&k)) {
-                    root_hits.insert(k);
-                }
-            });
+            for_each_direct_value_inner(f, stack, false, &mut note);
+            // The compiler cache counts toward a query, but cannot defer collapse.
+            if count_target && key(f.cache.get()) == wanted {
+                direct += 1;
+            }
         } else {
-            // A finished frame's locals/args are being released, so they must
-            // not defer their own candidates. Values handed back to the caller
-            // and every still-live caller frame do own references.
-            let mut note = |value: Val| {
-                let k = key(value);
-                if count_target && k == wanted {
-                    direct += 1;
-                }
-                if candidates.is_some_and(|set| set.contains(&k)) {
-                    root_hits.insert(k);
-                }
-            };
             for &value in extra_roots {
                 note(value);
             }
             with_frames(&self.exec, |frames| {
                 for frame in frames {
-                    if std::ptr::eq(*frame, f) {
-                        continue;
+                    if !std::ptr::eq(*frame, f) {
+                        for_each_frame_value_inner(frame, false, &mut note);
                     }
-                    // The caller's compiler cache is a transient borrow.
-                    for_each_frame_value_inner(frame, false, &mut note);
                 }
             });
         }
@@ -2051,7 +2042,7 @@ impl<'a> Vm<'a> {
             if count_target && key(value) == wanted {
                 outer += 1;
             }
-            if candidates.is_some_and(|set| set.contains(&key(value))) {
+            if is_candidate(value) {
                 root_hits.insert(key(value));
             }
         });
@@ -2065,7 +2056,7 @@ impl<'a> Vm<'a> {
         if let Some(set) = candidates {
             let native_start = stats.then(std::time::Instant::now);
             let complete = self.for_each_native_root_value(f, frame_roots, |value| {
-                if set.contains(&key(value)) {
+                if is_candidate(value) {
                     root_hits.insert(key(value));
                 }
             });
@@ -2618,6 +2609,22 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_scan_counts_cache_without_rooting_it() {
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(Val::null(), 0);
+            let cached = Val::object(vm.heap().alloc(4, &[]));
+            let stacked = Val { tag: 0x28, data: f.push_list(vec![]) };
+            f.set_cache(cached);
+            for set in [HashSet::from([key(cached)]), HashSet::from([key(cached), key(stacked)])] {
+                let (direct, _, hits) = vm.scan_query_roots(&f, &[stacked], cached, Some(&set), true, &[], true);
+                assert_eq!(direct, 1);
+                assert!(!hits.contains(&key(cached)));
+                assert_eq!(hits.contains(&key(stacked)), set.contains(&key(stacked)));
+            }
+        });
+    }
 
     #[test]
     fn zero_transitions_belong_to_the_table_even_under_a_nested_vm_binding() {
