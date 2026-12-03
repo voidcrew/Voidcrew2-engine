@@ -31,9 +31,9 @@
 	return "[held]|[items]|[isnull(locate(address))]"
 
 /proc/t4()
-	var/obj/anchor = new
 	var/mutable_appearance/M = new
-	M.loc = anchor
+	M.overlays += "mutable layer"
+	var/list/view = M.overlays
 	var/address = ref(M)
 	M = null
-	return "[isnull(locate(address))]|[!isnull(anchor)]"
+	return "[isnull(locate(address))]|[view.len]"
