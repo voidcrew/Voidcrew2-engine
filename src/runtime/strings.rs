@@ -79,10 +79,10 @@ impl<'a> Key<'a> {
 
 /// An equality-only view used when scanning for structural field names. A
 /// generated spelling should never allocate a temporary string for this scan.
-pub(crate) struct Spelling<'a>(Key<'a>);
+pub(crate) struct Spelling<'a>(&'a Storage, usize);
 
 impl PartialEq<&str> for Spelling<'_> {
-    fn eq(&self, other: &&str) -> bool { self.0 == Key::new(other) }
+    fn eq(&self, other: &&str) -> bool { self.0.matches_dynamic(self.1, Key::new(other), other) }
 }
 
 #[derive(Clone, Copy)]
@@ -136,7 +136,7 @@ struct Storage {
     // Each page holds at most 256 * 4096 bytes, so end offsets fit in u32.
     pages: Vec<String>,
     ends: Vec<u32>,
-    large: Vec<Box<str>>,
+    large: super::string_archive::Archive,
     computed_count: usize,
     literal_bytes: usize,
 }
@@ -145,7 +145,7 @@ impl Storage {
     fn key(&self, index: usize) -> Option<Key<'_>> {
         match *self.entries.get(index)? {
             Entry::Computed(recipe) => Some(Key::Computed(recipe)),
-            Entry::Large(i) => Some(Key::Literal(&self.large[i as usize])),
+            Entry::Large(_) => None, // independently archived
             Entry::Small(i) => {
                 let i = i as usize;
                 let start = if i % PAGE_ROWS == 0 { 0 } else { self.ends[i - 1] };
@@ -155,28 +155,37 @@ impl Storage {
         }
     }
 
-    fn key_for_id<'a>(&'a self, dmb: &'a [String], id: u32) -> Key<'a> {
-        if let Some(text) = dmb.get(id as usize) { return Key::new(text); }
-        self.key(id as usize - dmb.len()).expect("issued string id")
+    fn hash(&self, dmb: &[String], id: u32, hashes: &RandomState) -> u64 {
+        if let Some(text) = dmb.get(id as usize) { return hashes.hash_one(Key::new(text)); }
+        let index = id as usize - dmb.len();
+        match self.entries[index] {
+            Entry::Large(i) => self.large.hash(i),
+            _ => hashes.hash_one(self.key(index).expect("issued string id")),
+        }
+    }
+
+    fn matches_dynamic(&self, index: usize, key: Key<'_>, text: &str) -> bool {
+        match self.entries.get(index) {
+            Some(Entry::Large(i)) => self.large.matches(*i, text),
+            _ => self.key(index) == Some(key),
+        }
     }
 
     #[inline]
     fn matches(&self, dmb: &[String], id: u32, key: Key<'_>, text: &str) -> bool {
         match dmb.get(id as usize) {
             Some(existing) => existing == text,
-            None => self.key(id as usize - dmb.len()) == Some(key),
+            None => self.matches_dynamic(id as usize - dmb.len(), key, text),
         }
     }
 
-    fn push(&mut self, text: String, recipe: Option<Recipe>) {
+    fn push(&mut self, text: String, recipe: Option<Recipe>, hash: u64) {
         let entry = if let Some(recipe) = recipe {
             self.computed_count += 1;
             Entry::Computed(recipe)
         } else if text.len() > LARGE {
             self.literal_bytes += text.len();
-            let index = self.large.len() as u32;
-            self.large.push(text.into_boxed_str());
-            Entry::Large(index)
+            Entry::Large(self.large.push(text, hash))
         } else {
             self.literal_bytes += text.len();
             let index = self.ends.len();
@@ -216,9 +225,11 @@ impl StringPool {
     pub(crate) fn index_bytes(&self) -> usize { self.ids.allocation_size() }
     pub(crate) fn literal_bytes(&self) -> usize { self.storage.literal_bytes }
     pub(crate) fn nonempty(&self, index: usize) -> bool {
-        !matches!(self.storage.key(index), None | Some(Key::Literal("")))
+        matches!(self.storage.entries.get(index), Some(Entry::Large(_)))
+            || !matches!(self.storage.key(index), None | Some(Key::Literal("")))
     }
     pub(crate) fn get(&self, index: usize) -> Option<Cow<'_, str>> {
+        if let Entry::Large(i) = *self.storage.entries.get(index)? { return Some(self.storage.large.get(i)); }
         Some(match self.storage.key(index)? {
             Key::Literal(text) => Cow::Borrowed(text),
             Key::Computed(recipe) => Cow::Owned(recipe.render()),
@@ -226,7 +237,7 @@ impl StringPool {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = Spelling<'_>> {
-        (0..self.len()).map(|id| Spelling(self.storage.key(id).unwrap()))
+        (0..self.len()).map(|id| Spelling(&self.storage, id))
     }
 
     pub(crate) fn find(&self, dmb: &[String], text: &str) -> Option<u32> {
@@ -262,11 +273,11 @@ impl StringPool {
             row.bytes += text.len() as u64;
             row.computed += u64::from(recipe.is_some());
         }
-        self.storage.push(text, recipe);
+        self.storage.push(text, recipe, hash);
         if let Some(old) = existing {
             *old = id;
         } else {
-            self.ids.insert_unique(hash, id, |&old| self.hashes.hash_one(self.storage.key_for_id(dmb, old)));
+            self.ids.insert_unique(hash, id, |&old| self.storage.hash(dmb, old, &self.hashes));
         }
         vm_count!(string_intern_misses);
         id
@@ -274,10 +285,12 @@ impl StringPool {
 
     pub(crate) fn memory(&self) -> Value {
         let s = &self.storage;
+        let (large_headers, large_buffers, archived, compressed) = s.large.memory();
         json!({"dynamic_count": self.len(), "computed_count": s.computed_count, "literal_bytes": s.literal_bytes,
             "dynamic_header_bytes": s.entries.capacity() * size_of::<Entry>() + s.ends.capacity() * size_of::<u32>()
-                + s.pages.capacity() * size_of::<String>() + s.large.capacity() * size_of::<Box<str>>(),
-            "dynamic_buffer_bytes": s.pages.iter().map(String::capacity).sum::<usize>() + s.large.iter().map(|s| s.len()).sum::<usize>(),
+                + s.pages.capacity() * size_of::<String>() + large_headers,
+            "dynamic_buffer_bytes": s.pages.iter().map(String::capacity).sum::<usize>() + large_buffers,
+            "archived_input_bytes": archived, "archived_bytes": compressed,
             "intern_count": self.index_len(), "intern_table_bytes": self.index_bytes()})
     }
 
