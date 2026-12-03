@@ -339,18 +339,20 @@ impl Vm<'_> {
             }
             if new_w > old_w || new_h > old_h {
                 let tagged = self.heap().tagged_class(turf_class);
-                tiles.resize_xy(new_w as u16, new_h as u16);
-                for z in 1..=old_d {
-                    for y in 1..=new_h {
-                        for x in 1..=new_w {
-                            if x <= old_w && y <= old_h {
-                                continue;
-                            }
-                            let tile = tile_id(x as u16, y as u16, z as u16);
-                            tiles.install(tile, Proto { class: turf_class, area });
-                            if tagged { self.heap().add_tile_tag(tile); }
-                            if !skip_turf_init {
-                                added.push(tile);
+                let default = Proto { class: turf_class, area };
+                tiles.resize_xy_with_default(new_w as u16, new_h as u16, Some(default));
+                if tagged || !skip_turf_init {
+                    for z in 1..=old_d {
+                        for y in 1..=new_h {
+                            let first_x = if y > old_h { 1 } else { old_w + 1 };
+                            for x in first_x..=new_w {
+                                let tile = tile_id(x as u16, y as u16, z as u16);
+                                if tagged {
+                                    heap.add_tile_tag(tile);
+                                }
+                                if !skip_turf_init {
+                                    added.push(tile);
+                                }
                             }
                         }
                     }
