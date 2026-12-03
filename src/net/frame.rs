@@ -18,9 +18,13 @@ impl Frame {
     }
 }
 
-/// Parse one frame from the front of `d`.
-/// `Ok(None)` means more bytes are needed; an error means the stream is unusable.
-pub fn parse_frame(d: &[u8]) -> Result<Option<(Frame, usize)>, String> {
+/// Inspect the frame header at the front of `d` without allocating or waiting
+/// for the payload.
+/// - `Ok(None)`: not enough bytes yet to read the full header (4, or 10 for
+///   extended frames).
+/// - `Ok(Some((typ, hdr_len, payload_len)))`: complete header parsed.
+/// - `Err(_)`: invalid header (e.g. extended length above `K_MAX_EXT_PAYLOAD`).
+pub fn peek_frame_header(d: &[u8]) -> Result<Option<(u16, usize, usize)>, String> {
     if d.len() < 4 {
         return Ok(None);
     }
@@ -38,11 +42,37 @@ pub fn parse_frame(d: &[u8]) -> Result<Option<(Frame, usize)>, String> {
         }
         hdr = 10;
     }
-    let end = hdr.checked_add(len).ok_or_else(|| "frame too large".to_string())?;
+    hdr.checked_add(len).ok_or_else(|| "frame too large".to_string())?;
+    Ok(Some((typ, hdr, len)))
+}
+
+/// Parse one frame from the front of `d`, rejecting any header announcing a
+/// payload larger than `max_payload` before waiting for the body.
+/// `Ok(None)` means more bytes are needed; an error means the stream is unusable.
+pub fn parse_frame_with_limit(
+    d: &[u8],
+    max_payload: Option<usize>,
+) -> Result<Option<(Frame, usize)>, String> {
+    let Some((typ, hdr, len)) = peek_frame_header(d)? else {
+        return Ok(None);
+    };
+    if let Some(limit) = max_payload
+        && len > limit
+    {
+        return Err(format!("frame payload {len} exceeds limit {limit}"));
+    }
+    let end = hdr + len;
     if d.len() < end {
         return Ok(None);
     }
     Ok(Some((Frame::new(typ, d[hdr..end].to_vec()), end)))
+}
+
+/// Parse one frame from the front of `d` with only the wire protocol maximum.
+/// `Ok(None)` means more bytes are needed; an error means the stream is unusable.
+#[allow(dead_code)]
+pub fn parse_frame(d: &[u8]) -> Result<Option<(Frame, usize)>, String> {
+    parse_frame_with_limit(d, None)
 }
 
 /// Encode one frame (short form, or the 0x00a0 escape above 0xffff bytes).
@@ -78,11 +108,20 @@ pub struct FrameReader {
     pub buf: Vec<u8>,
     pub pos: usize,
     pub error: Option<String>,
+    /// Optional cap on a frame's declared payload length. Checked against the
+    /// header before buffering or waiting for the body.
+    pub max_payload: Option<usize>,
 }
 
 impl FrameReader {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub fn set_max_payload(&mut self, max_payload: Option<usize>) {
+        self.max_payload = max_payload;
+    }
+    pub fn max_payload(&self) -> Option<usize> {
+        self.max_payload
     }
     pub fn feed(&mut self, chunk: &[u8]) {
         // Compact consumed bytes when the unread tail is small relative to the buffer.
@@ -99,7 +138,7 @@ impl FrameReader {
         if self.error.is_some() {
             return Err(self.error.clone().unwrap_or_default());
         }
-        match parse_frame(&self.buf[self.pos..]) {
+        match parse_frame_with_limit(&self.buf[self.pos..], self.max_payload) {
             Ok(Some((f, used))) => {
                 self.pos += used;
                 Ok(Some(f))
@@ -136,26 +175,58 @@ impl C2sFrameReader {
     pub fn set_mode(&mut self, mode: C2sMode) {
         self.mode = mode;
     }
+    pub fn set_max_payload(&mut self, max_payload: Option<usize>) {
+        self.inner.set_max_payload(max_payload);
+    }
+    pub fn max_payload(&self) -> Option<usize> {
+        self.inner.max_payload()
+    }
     pub fn feed(&mut self, chunk: &[u8]) {
         self.inner.feed(chunk);
     }
+    /// Size of the next socket read for a limited link. Stop at the prefix and
+    /// header, then at the declared end. Dispatching that frame may change both
+    /// the prefix and the payload limit for the next frame on the same stream.
+    pub fn limited_read_size(&self, limit: usize) -> Result<usize, String> {
+        let unread = &self.inner.buf[self.inner.pos..];
+        let prefix = if self.mode == C2sMode::Sequenced { 2 } else { 0 };
+        if unread.len() < prefix + 4 {
+            return Ok(prefix + 4 - unread.len());
+        }
+        let header = &unread[prefix..];
+        let Some((_, hdr, len)) = peek_frame_header(header)? else {
+            return Ok(10 - header.len());
+        };
+        if len > limit {
+            return Err(format!("frame payload {len} exceeds limit {limit}"));
+        }
+        Ok((hdr + len).saturating_sub(header.len()))
+    }
+
     /// Returns `(seq, frame)`; `seq` is 0 for the unsequenced first handshake.
     /// `frame.payload` is still ciphered (under K_login after the handshake).
     pub fn next(&mut self) -> Result<Option<(u16, Frame)>, String> {
         if self.mode == C2sMode::Initial {
             return Ok(self.inner.next()?.map(|f| (0u16, f)));
         }
+        if self.inner.error.is_some() {
+            return Err(self.inner.error.clone().unwrap_or_default());
+        }
         if self.inner.buffered() < 2 {
             return Ok(None);
         }
         let start = self.inner.pos;
         let seq = be16(&self.inner.buf[start..start + 2]).unwrap();
-        match parse_frame(&self.inner.buf[start + 2..])? {
-            Some((f, used)) => {
+        match parse_frame_with_limit(&self.inner.buf[start + 2..], self.inner.max_payload) {
+            Ok(Some((f, used))) => {
                 self.inner.pos = start + 2 + used;
                 Ok(Some((seq, f)))
             }
-            None => Ok(None),
+            Ok(None) => Ok(None),
+            Err(e) => {
+                self.inner.error = Some(e.clone());
+                Err(e)
+            }
         }
     }
 }
@@ -225,6 +296,26 @@ mod tests {
                 assert_eq!(super::super::cipher::decrypt_body(&f.payload, 0).unwrap(), plain);
                 break;
             }
+        }
+    }
+
+    #[test]
+    fn limited_socket_reads_stop_at_header_and_frame_boundaries() {
+        let limit = 4096;
+        for (mode, prefix) in [(C2sMode::Initial, 0), (C2sMode::Sequenced, 2)] {
+            let mut r = C2sFrameReader::new();
+            r.set_mode(mode);
+            r.set_max_payload(Some(limit));
+            assert_eq!(r.limited_read_size(limit).unwrap(), prefix + 4);
+            r.feed(&[0; 2][..prefix]);
+            r.feed(&[0, 0xa0, 0, 6]);
+            assert_eq!(r.limited_read_size(limit).unwrap(), 6);
+            r.feed(&[0, 1, 0, 0, 0x10, 0]);
+            assert_eq!(r.limited_read_size(limit).unwrap(), limit);
+            r.feed(&vec![0; limit]);
+            assert_eq!(r.limited_read_size(limit).unwrap(), 0);
+            assert_eq!(r.next().unwrap().unwrap().1.payload.len(), limit);
+            assert_eq!(r.limited_read_size(limit).unwrap(), prefix + 4);
         }
     }
 }
