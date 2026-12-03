@@ -1,4 +1,3 @@
-use super::spec::CLASSIC_SURFACE_AREA;
 use super::{GenCx, check_cancelled};
 
 pub(super) const DRIFT: i32 = 2;
@@ -56,12 +55,12 @@ impl Lattice {
         height: u16,
         zoom: f32,
         seed: u64,
+        wide: bool,
         cx: &dyn GenCx,
     ) -> Result<Self, String> {
         // The first point is at (-2,-2). Leave a usable right/top neighbour
         // even for the last tile with maximum positive jitter.
         let extent = |n| ((i32::from(n) - 1 + 2 * DRIFT) / STRIDE + 2) as usize;
-        let wide = usize::from(width) * usize::from(height) > CLASSIC_SURFACE_AREA;
         let width = extent(width);
         let height = extent(height);
         let scaled = |i| f64::from(i * STRIDE - DRIFT) / f64::from(zoom);
