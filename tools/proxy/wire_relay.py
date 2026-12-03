@@ -11,6 +11,7 @@ anything (a port probe) writes no log and takes no number.
 """
 
 import argparse
+import ipaddress
 import os
 import socket
 import struct
@@ -23,6 +24,17 @@ args.add_argument("log_path")
 args.add_argument("--metadata-only", action="store_true")
 args.add_argument("--address", default="127.0.0.1", help="local IPv4 address of both relay and server")
 options = args.parse_args()
+try:
+    address = ipaddress.IPv4Address(options.address)
+except ipaddress.AddressValueError as exc:
+    args.error(str(exc))
+if not address.is_loopback:
+    private_networks = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    if not any(address in ipaddress.IPv4Network(net) for net in private_networks):
+        args.error("--address must be loopback or a private LAN address")
+    if not options.metadata_only:
+        args.error("LAN observation requires --metadata-only")
+
 listen_port = options.listen_port
 target_port = options.target_port
 log_path = options.log_path
@@ -136,7 +148,10 @@ if os.path.dirname(log_path):
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
 
 relay = socket.socket()
-relay.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+if os.name == "nt":
+    relay.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+else:
+    relay.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 relay.bind((options.address, listen_port))
 relay.listen(8)
 print(f"relay listening {options.address}:{listen_port} -> {options.address}:{target_port}", flush=True)
