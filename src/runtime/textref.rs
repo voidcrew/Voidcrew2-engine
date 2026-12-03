@@ -32,6 +32,8 @@ pub(crate) struct LentIds {
     by_slot: RefCell<HashMap<u32, u32>>,
     // Per-type text slots used once an internal object or list id outgrows 24 bits.
     overflow: OnceCell<RefCell<HashMap<u8, TextSlots>>>,
+    // Opt-in tiled worlds keep already published DM turf references across XY growth.
+    turf_layout: OnceCell<RefCell<TurfTextLayout>>,
 }
 
 impl LentIds {
@@ -39,6 +41,62 @@ impl LentIds {
         drop(self.by_slot.borrow_mut());
         drop(self.by_icon.borrow_mut());
         if let Some(overflow) = self.overflow.get() { drop(overflow.borrow_mut()); }
+        if let Some(layout) = self.turf_layout.get() { drop(layout.borrow_mut()); }
+    }
+}
+
+type Extent = [u32; 3];
+
+struct TurfSlab {
+    origin: Extent,
+    size: Extent,
+    first: u32,
+}
+
+/// Append disjoint boxes to the DM reference space. The initial box preserves
+/// every legacy flat ID. Slots keep their coordinates even across shrink/regrow.
+/// Wire IDs still use the current grid stride.
+#[derive(Default)]
+struct TurfTextLayout {
+    high: Extent,
+    next: u32,
+    slabs: Vec<TurfSlab>,
+}
+
+impl TurfTextLayout {
+    fn extend(&mut self, extent: Extent) {
+        for axis in 0..3 {
+            if extent[axis] <= self.high[axis] { continue; }
+            let mut origin = [0; 3];
+            origin[axis] = self.high[axis];
+            self.high[axis] = extent[axis];
+            let mut size = self.high;
+            size[axis] -= origin[axis];
+            let count = size.iter().product::<u32>();
+            if count > 0 {
+                self.slabs.push(TurfSlab { origin, size, first: self.next });
+                self.next += count;
+            }
+        }
+    }
+
+    fn slot(&self, coord: Extent) -> Option<u32> {
+        self.slabs.iter().find_map(|slab| {
+            if !(0..3).all(|i| (slab.origin[i]..slab.origin[i] + slab.size[i]).contains(&coord[i])) {
+                return None;
+            }
+            let [x, y, z] = std::array::from_fn(|i| coord[i] - slab.origin[i]);
+            let slot = slab.first + (z * slab.size[1] + y) * slab.size[0] + x;
+            (slot <= MAX_TEXT_SLOT).then_some(slot)
+        })
+    }
+
+    fn coord(&self, slot: u32) -> Option<Extent> {
+        if slot >= self.next { return None; }
+        let slab = &self.slabs[self.slabs.partition_point(|s| s.first <= slot) - 1];
+        let n = slot - slab.first;
+        let [w, h, _] = slab.size;
+        Some([slab.origin[0] + n % w, slab.origin[1] + n / w % h, slab.origin[2] + n / w / h])
     }
 }
 
@@ -112,6 +170,15 @@ pub(crate) fn parse_text_ref(text: &str) -> Option<(u8, u32, &str)> {
 }
 
 impl Vm<'_> {
+    pub(crate) fn preserve_turf_refs(&self, width: u16, height: u16) -> bool {
+        let Some(tiles) = &self.world.tiles else { return false };
+        let (w, h, d) = tiles.dims();
+        let layout = self.world.lent_ids.turf_layout.get_or_init(Default::default);
+        let mut layout = layout.borrow_mut();
+        layout.extend([w.into(), h.into(), d.into()]);
+        layout.extend([width.into(), height.into(), d.into()]);
+        true
+    }
     /// The engine type id of an object instance: turf 0x01, obj 0x02, mob 0x03,
     /// area 0x04, client 0x05, image family 0x0d, anything else a /datum (0x21).
     pub(crate) fn instance_type_id(&self, id: u32) -> u8 {
@@ -147,8 +214,15 @@ impl Vm<'_> {
         if v.tag == 0x29 && crate::engine::tiles::is_tile(v.data) {
             let grid = self.world.grid.borrow();
             if let Some((x,y,z)) = grid.positions.coords(v.data) {
-                let (w,h,_) = grid.dimensions;
-                let cell = ((z-1) as u32 * h as u32 + (y-1) as u32) * w as u32 + (x-1) as u32;
+                let (w,h,d) = grid.dimensions;
+                let cell = if let Some(layout) = self.world.lent_ids.turf_layout.get() {
+                    let mut layout = layout.borrow_mut();
+                    layout.extend([w as u32, h as u32, d as u32]);
+                    let Some(slot) = layout.slot([(x-1) as u32, (y-1) as u32, (z-1) as u32]) else { return "[0x0]".into() };
+                    slot
+                } else {
+                    ((z-1) as u32 * h as u32 + (y-1) as u32) * w as u32 + (x-1) as u32
+                };
                 return format!("[0x{:x}]", (1 << 24) | cell);
             }
         }
@@ -229,6 +303,14 @@ impl Vm<'_> {
             }
             super::appearance::APPEARANCE => self.appearances.borrow().entries.get(id as usize).is_some(),
             0x01 if self.world.tiles.is_some() => {
+                if let Some(layout) = self.world.lent_ids.turf_layout.get() {
+                    let (w, h, d) = self.world.grid.borrow().dimensions;
+                    let mut layout = layout.borrow_mut();
+                    layout.extend([w.max(0) as u32, h.max(0) as u32, d.max(0) as u32]);
+                    return layout.coord(id)
+                        .and_then(|[x,y,z]| self.turf_at(x as i32 + 1, y as i32 + 1, z as i32 + 1))
+                        .map_or_else(Val::null, Val::object);
+                }
                 return self.turf_by_cell(id).map_or_else(Val::null, Val::object);
             }
             0x01..=0x05 | 0x0d | 0x21 | 0x53 => {
@@ -273,6 +355,24 @@ impl Vm<'_> {
 #[cfg(test)]
 mod tests {
     use super::{parse_text_ref, TextSlots};
+
+    #[test]
+    fn tiled_text_refs_preserve_existing_levels_and_later_strips() {
+        let mut layout = super::TurfTextLayout::default();
+        layout.extend([3, 4, 2]);
+        layout.extend([6, 8, 2]);
+        assert_eq!(layout.coord(17), Some([2, 1, 1]));
+        let east = layout.slot([5, 3, 1]).unwrap();
+        let north = layout.slot([2, 7, 0]).unwrap();
+        layout.extend([3, 4, 1]);
+        layout.extend([6, 8, 3]);
+        assert_eq!(layout.coord(east), Some([5, 3, 1]));
+        assert_eq!(layout.coord(north), Some([2, 7, 0]));
+        for slot in 0..144 {
+            assert_eq!(layout.slot(layout.coord(slot).unwrap()), Some(slot));
+        }
+        assert_eq!(layout.coord(144), None);
+    }
 
     #[test]
     fn weak_slots_preserve_live_ids_and_reuse_only_dead_identities() {

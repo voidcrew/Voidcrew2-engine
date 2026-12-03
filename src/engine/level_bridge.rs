@@ -23,6 +23,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { max_args: 2, ..entry("rd_level_finish", 1, finish) },
         BridgeEntry { max_args: 3, ..entry("rd_level_cancel", 1, cancel) },
         entry("rd_region_pristine", 7, pristine),
+        entry("rd_preserve_turf_refs", 2, preserve_turf_refs),
         entry("rd_region_contents", 5, contents),
         BridgeEntry { max_args: 6, ..entry("rd_region_obligations", 5, cleanup::query) },
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
@@ -50,6 +51,15 @@ pub(crate) fn rect(cx: &BridgeCx, a: &[Val]) -> Result<Rect, String> {
     };
     r.check(cx.vm)?;
     Ok(r)
+}
+fn preserve_turf_refs(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let w = word(cx, a, 0)?;
+    let h = word(cx, a, 1)?;
+    if !(1..=1024).contains(&w) || !(1..=1024).contains(&h) {
+        return Err("expected tile extent in 1..=1024".into());
+    }
+    let enabled = cx.vm.preserve_turf_refs(w, h);
+    Ok(BridgeOut::Value(Val::num(if enabled { 1. } else { 0. })))
 }
 fn area(cx: &BridgeCx, v: Val) -> Result<u32, String> {
     if v.tag == 0x29 && cx.vm.heap().kind_of(v.data) == 0x0b {
