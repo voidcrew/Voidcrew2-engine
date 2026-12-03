@@ -353,6 +353,8 @@ impl<'a> Vm<'a> {
             && self.master_completed.get().is_none()
         {
             self.master_completed.set(Some(self.now.get()));
+            #[cfg(native_sampling)]
+            super::native_samples::init(false);
             if std::env::var_os("RUSTYOND_BOOT_INIT_TOTAL").is_some() {
                 if let Some(ms) = self.subsystem_init_total_ms() {
                     eprintln!("[boot] subsystem_init_total_ms={ms:.2}");
@@ -372,6 +374,8 @@ impl<'a> Vm<'a> {
     pub(crate) fn advance_clock(&self) {
         self.now.set(self.now.get() + 1);
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
+        #[cfg(native_sampling)]
+        super::native_samples::tick(self.world.time.get());
         if let Some(p) = &self.world.region_profile { p.tick(self.now.get(), self.world.time.get()); }
         self.world.animation_clock_gap.set(0.0);
         let started = std::time::Instant::now();

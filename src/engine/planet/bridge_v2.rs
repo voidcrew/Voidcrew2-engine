@@ -908,6 +908,26 @@ pub(super) fn image_current(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     })
 }
 
+/// Publish the constructor's downward gas boundary after ordinary eager
+/// initialization reaches this coordinate in the recipe's authored order.
+pub(super) fn eager_vertical(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let handle = job(cx, args[0])?;
+    let depth = (uint(args[1], "depth", 1, u16::MAX.into())? - 1) as usize;
+    let turf = args[2];
+    let tiles = cx.vm.world.tiles.as_deref().ok_or("eager vertical publication requires tiles")?;
+    let current = cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        turf.tag == 0x29 && out.recipe.is_some() && out.levels.get(depth).is_some_and(|level| {
+            level.installed.borrow().as_ref().is_some_and(|c| {
+                c.ordinary_air && c.current(tiles, &level.level.data, turf.data).is_some()
+                    && tiles.installed_image(turf.data) == 0
+            })
+        })
+    })?;
+    let replayed = current && cx.vm.field_by_name(turf, "flags_1").is_some_and(|v| v.as_f32() as u32 & 32 != 0)
+        && crate::engine::level::vertical::eager_down(cx.vm, tiles, turf.data);
+    Ok(BridgeOut::Value(Val::num(if replayed { 1. } else { 0. })))
+}
+
 pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let handle = job(cx, args[0])?;
     let name = api::arg_text(cx, args, 1)?;
@@ -1018,9 +1038,6 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
         let level = &out.levels.get(depth).ok_or("missing worker depth")?.level;
         let d = &level.data;
-        if level.biome_keys.is_empty() {
-            return Err("authored terrain has no generated biome rows".into());
-        }
         let col = |name| &d.columns.iter().find(|c| c.name == name).unwrap().bytes;
         let (biome, flags, river, ore, amt, scan, floor, junction) = (
             d.columns.iter().find(|c|c.name=="generating_biome").map(|c| &c.bytes),
@@ -1046,7 +1063,9 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 &[
                     path(d.classes[usize::from(cell.class)]),
                     Val::num(f32::from(d.area_keys[usize::from(cell.area)])),
-                    biome.map_or_else(Val::null, |b| path(level.biome_keys[usize::from(b[i])])),
+                    biome.and_then(|b| b.get(i))
+                        .and_then(|&key| level.biome_keys.get(usize::from(key)).copied())
+                        .map_or_else(Val::null, path),
                     Val::num(
                         u32::from_le_bytes(flags[4 * i..4 * i + 4].try_into().unwrap()) as f32,
                     ),

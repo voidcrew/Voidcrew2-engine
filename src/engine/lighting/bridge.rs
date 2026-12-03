@@ -22,6 +22,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_light_receiver_plan", 6, 8, holders::plan),
         entry("rd_light_terrain_batch", 11, 11, holders::terrain_batch),
         entry("rd_light_dm_holder", 1, 1, holders::dm_holder),
+        entry("rd_light_retire_plan", 2, 2, holders::retire_plan),
         entry("rd_light_holder_stats", 0, 0, holders::stats),
         entry("rd_light_stack", 4, 4, stack),
         entry("rd_light_links", 4, 4, links),
@@ -183,6 +184,10 @@ fn region(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     registry(cx)
         .borrow_mut()
         .region((x, y, z), x + (w - 1), y + (h - 1), a[5].truthy());
+    if let Some(trace) = &cx.vm.engine.bridge.light_trace {
+        let rect = crate::engine::level::Rect { z: z as u16, x: x as u16, y: y as u16, w: w as u16, h: h as u16 };
+        trace.region(cx.vm, rect, if a[5].truthy() { "receiver_enable" } else { "receiver_disable" });
+    }
     ok()
 }
 fn stack(cx: &BridgeCx, a: &[Val]) -> BridgeResult {

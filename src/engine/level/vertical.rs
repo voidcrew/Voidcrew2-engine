@@ -249,6 +249,17 @@ pub(crate) fn retire_air(vm: &Vm, tiles: &TileMap, id: u32) {
     }
 }
 
+/// Ordered recipe replay builds its stack bottom-up. At this point only the
+/// current shaft's lower boundary is eligible on the ordinary constructor path.
+pub(crate) fn eager_down(vm: &Vm, tiles: &TileMap, id: u32) -> bool {
+    let (x, y, z) = tile_xyz(id);
+    if z <= 1 || declared(tiles, id) != Some(Vertical::Open) {
+        return false;
+    }
+    update_pair(vm, tiles, id, tile_id(x, y, z - 1));
+    true
+}
+
 /// Both boundaries may have changed. Only an upper aperture owns a downward edge.
 pub(crate) fn replaced(vm: &Vm, tiles: &TileMap, id: u32) {
     if !is_tile(id) || !tiles.vertical.active() {

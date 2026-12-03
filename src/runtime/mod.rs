@@ -22,9 +22,13 @@ mod id_pages;
 mod initializers;
 mod json;
 mod lifecycle;
+mod light_trace;
+pub(crate) use light_trace::LightTrace;
 mod lists;
 mod movement;
 mod native;
+#[cfg(native_sampling)]
+pub(crate) mod native_samples;
 mod predecode;
 mod proc_refs;
 mod pure;

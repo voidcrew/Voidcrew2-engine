@@ -82,7 +82,8 @@ impl TileCensus {
             return;
         }
         self.dims = dims;
-        if (w <= 255 && h <= 255) || w < old_w || h < old_h || d < old_d {
+        let small_plane_resized = w <= 255 && h <= 255 && (w != old_w || h != old_h);
+        if small_plane_resized || w < old_w || h < old_h || d < old_d {
             self.pending.clear();
             self.offset = 0;
             (old_w, old_h, old_d) = (0, 0, 0);
@@ -114,34 +115,6 @@ impl TileCensus {
             self.offset = 0;
         }
         Some(id)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn growth_preserves_an_incomplete_wide_census() {
-        let mut census = TileCensus::default();
-        census.resize((255, 2, 1));
-        let mut seen = BTreeSet::from([census.next().unwrap()]);
-        census.resize((256, 3, 2));
-        seen.insert(census.next().unwrap());
-        census.resize((260, 4, 3));
-        while let Some(id) = census.next() {
-            assert!(seen.insert(id), "visited a retained coordinate twice");
-        }
-        for z in 1..=3 {
-            for y in 1..=4 {
-                for x in 1..=260 {
-                    assert!(seen.contains(&tile_id(x, y, z)));
-                }
-            }
-        }
-        assert_eq!(seen.len(), 260 * 4 * 3);
-        census.resize((256, 3, 1));
-        assert_eq!(std::iter::from_fn(|| census.next()).count(), 256 * 3);
     }
 }
 
@@ -205,10 +178,14 @@ impl Index {
                 return Ok(false);
             }
             if let Some(mut scan) = self.scan.take() {
-                if !self.step(vm, &mut scan) {
+                let (done, touched_edges) = self.step(vm, &mut scan);
+                if !done {
                     self.scan = Some(scan);
                 } else if !scan.refs.targets.is_empty() || !scan.refs.lists.is_empty() {
                     self.by_owner.insert(scan.owner, scan.refs);
+                }
+                if touched_edges && start.elapsed() >= Duration::from_millis(2) {
+                    return Ok(false);
                 }
                 continue;
             }
@@ -295,11 +272,13 @@ impl Index {
     // Readers are admitted only when the current scan and mutation journal
     // are both drained. Removing old edges and publishing new ones can thus
     // be sliced even for singleton elements with thousands of targets.
-    fn step(&mut self, vm: &Vm, scan: &mut Scan) -> bool {
+    // (finished, touched edges or a physical page). Empty owners can share
+    // the outer clock check, while large list/edge scans check every batch.
+    fn step(&mut self, vm: &Vm, scan: &mut Scan) -> (bool, bool) {
         let owner = scan.owner;
         let mut journal = self.journal.changes.borrow_mut();
         let watch = &vm.world.tiles.as_ref().unwrap().band_watch;
-        for _ in 0..128 {
+        for edge in 0..32 {
             if let Some(list) = scan.old.lists.pop_first() {
                 let owners = journal.lists.get_mut(&list).unwrap();
                 owners.remove(&owner);
@@ -339,12 +318,12 @@ impl Index {
                     scan.pages.push((list, f, flag, cursor));
                 }
                 // Charge a physical list page as a full unit of work.
-                return false;
+                return (false, true);
             } else {
-                return true;
+                return (true, edge != 0);
             }
         }
-        false
+        (false, true)
     }
 
     pub(in super::super) fn visit(
@@ -368,5 +347,77 @@ impl Index {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn growth_preserves_an_incomplete_wide_census() {
+        let mut census = TileCensus::default();
+        census.resize((255, 2, 1));
+        let mut seen = BTreeSet::from([census.next().unwrap()]);
+        census.resize((256, 3, 2));
+        seen.insert(census.next().unwrap());
+        census.resize((260, 4, 3));
+        while let Some(id) = census.next() {
+            assert!(seen.insert(id), "visited a retained coordinate twice");
+        }
+        for z in 1..=3 {
+            for y in 1..=4 {
+                for x in 1..=260 {
+                    assert!(seen.contains(&tile_id(x, y, z)));
+                }
+            }
+        }
+        assert_eq!(seen.len(), 260 * 4 * 3);
+        census.resize((256, 3, 1));
+        assert_eq!(std::iter::from_fn(|| census.next()).count(), 256 * 3);
+    }
+
+    #[test]
+    fn appended_planes_keep_partial_sweep_and_queued_old_owner_edits() {
+        let mut index = Index::default();
+        index.cells.resize((10, 12, 3));
+        for _ in 0..205 {
+            index.cells.next().unwrap();
+        }
+        let owner = Some(tile_id(5, 4, 1));
+        index.journal.changes.borrow_mut().pending.insert(owner);
+        index.cells.resize((10, 12, 6));
+        assert!(index.journal.changes.borrow().pending.contains(&owner));
+        assert_eq!(std::iter::from_fn(|| index.cells.next()).count(), 720 - 205);
+        index.cells.resize((10, 12, 7));
+        assert_eq!(std::iter::from_fn(|| index.cells.next()).count(), 120);
+        index.cells.resize((10, 12, 6));
+        assert_eq!(index.cells.next(), Some(tile_id(1, 1, 1)));
+        index.cells.resize((12, 10, 6));
+        assert_eq!(index.cells.next(), Some(tile_id(1, 1, 1)));
+    }
+
+    #[test]
+    fn long_registration_list_yields_then_applies_aliased_write_across_z_growth() {
+        crate::engine::lighting::with_lighting_fixture(1, |vm, proto| {
+            let tiles = vm.world.tiles.as_ref().unwrap();
+            let owner = tile_id(1, 1, 1);
+            let field = vm.alloc_string("_listen_lookup".into());
+            let old = Val::object(tile_id(2, 2, 2));
+            let list = vm.lists().create(vec![old; 256], false);
+            vm.heap().set(owner, field, Val { tag: 0x28, data: list });
+            let mut index = Index::default();
+            while !index.sync(vm).unwrap() {}
+            assert!(index.by_tile.contains_key(&old.data));
+            tiles.grow_z(3, proto);
+            let new = Val::object(tile_id(2, 2, 3));
+            vm.lists().cut(list, 0..256);
+            vm.lists().append(list, &[new], &[]);
+            while !index.sync(vm).unwrap() {}
+            assert_eq!(index.cells.dims, tiles.dims());
+            assert!(index.cells.pending.is_empty());
+            assert!(!index.by_tile.contains_key(&old.data));
+            assert!(index.by_tile[&new.data].contains(&(Some(owner), field, LISTENER)));
+        });
     }
 }

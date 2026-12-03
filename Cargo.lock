@@ -57,6 +57,7 @@ dependencies = [
 name = "byond-dmb"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "crc32fast",
  "fancy-regex",
  "flate2",

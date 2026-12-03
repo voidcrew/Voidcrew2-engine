@@ -442,6 +442,7 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
         entry("rd_planet_define", 1, define),
         entry("rd_planet_submit", 2, submit),
         entry("rd_planet_image_current", 3, v2::image_current),
+        entry("rd_planet_eager_vertical", 3, v2::eager_vertical),
         entry("rd_planet_info", 1, info),
         entry("rd_planet_apply", 7, super::apply::apply),
         entry("rd_planet_dump", 1, dump),
