@@ -113,6 +113,23 @@ impl BootProgress {
 }
 
 impl Vm<'_> {
+    /// The same unrounded blackbox tally used by the game's benchmark harness.
+    /// Read it once at MC completion so a stock game image needs no benchmark DM.
+    pub(crate) fn subsystem_init_total_ms(&self) -> Option<f64> {
+        let subsystem = crate::engine::level::bridge::global(self, "SSblackbox")?;
+        let entry = |list: Val, name: &str| {
+            if list.tag != 0x28 { return None }
+            self.string_ids(name).iter().find_map(|&id| self.lists().get(list.data, Val { tag: 0x06, data: id }))
+        };
+        let feedback = self.field_by_name(subsystem, "feedback_list")?;
+        let tally = entry(feedback, "subsystem_initialize")?;
+        let data = entry(self.field_by_name(tally, "json")?, "data")?;
+        if data.tag != 0x28 { return None }
+        let entries = self.lists().values_of(data.data);
+        if entries.is_empty() || entries.iter().any(|(_, value)| value.tag != 0x2a) { return None }
+        Some(entries.iter().map(|(_, value)| f64::from(value.as_f32())).sum())
+    }
+
     pub(crate) fn boot_progress(&self, phase: &str, force: bool, pc: Option<usize>) {
         let Some(progress) = self.boot_progress else { return };
         let live_world = self.master_completed.get().is_some();

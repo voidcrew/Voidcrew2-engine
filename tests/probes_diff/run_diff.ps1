@@ -320,7 +320,10 @@ function Invoke-Oracle([string]$dir, [string]$name) {
     $se = Join-Path $dir 'dd_stderr.txt'
     foreach ($p in @($so, $se)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }
     $ddArgs = @($name + '.dmb')
-    if ($OraclePort) { $ddArgs += $OraclePort }
+    if ($OraclePort) {
+        # Fixed-port validation is local and must not open auxiliary listeners.
+        $ddArgs += @($OraclePort, '-ip', '127.0.0.1', '-ports', $OraclePort, '-nowebclient')
+    }
     $ddArgs += @('-trusted', '-invisible')
     $p = Start-Process -FilePath $ddExe -ArgumentList $ddArgs -WorkingDirectory $dir `
         -NoNewWindow -RedirectStandardOutput $so -RedirectStandardError $se -PassThru

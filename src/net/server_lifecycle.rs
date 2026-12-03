@@ -287,6 +287,14 @@ fn topic_exempt(peer: IpAddr, trusted: &HashSet<IpAddr>) -> bool {
 }
 
 impl Server {
+    pub(crate) fn open_door(&self) {
+        if let Some(store) = &self.door_passes {
+            if let Ok(mut passes) = store.lock() {
+                passes.ready = true;
+            }
+        }
+    }
+
     /// Hold each login's config/skin/resource frames until the VM has run
     /// `world/IsBanned` and admitted it. The no-VM server leaves this off.
     pub fn set_login_gate(&mut self, on: bool) {
@@ -343,10 +351,41 @@ impl Server {
         self.clients.iter().position(|c| c.conn_id == conn)
     }
 
+    /// A disconnected or unverified strict login must never run world/IsBanned.
+    pub fn login_ready_for_vm(&self, conn: u64) -> bool {
+        !self.config.strict_login() || self.index_of(conn)
+            .is_some_and(|idx| self.clients[idx].phase == Phase::AwaitingAdmission)
+    }
+
+    /// Keep a door connection in the pending budget while client/New runs.
+    pub fn begin_client_new(&mut self, conn: u64) -> bool {
+        if self.config.door.is_none() {
+            return self.admit_login(conn);
+        }
+        let Some(idx) = self.index_of(conn) else { return false };
+        if self.clients[idx].phase != Phase::AwaitingAdmission { return false }
+        self.clients[idx].phase = Phase::StartingClient;
+        true
+    }
+
+    pub fn finish_client_new(&mut self, conn: u64) {
+        if self.config.door.is_some()
+            && self.index_of(conn).is_some_and(|idx| self.clients[idx].phase == Phase::StartingClient)
+            && self.admit_login(conn)
+        {
+            self.send_initial_timing(conn);
+        }
+    }
+
     /// The login passed the ban and duplicate-key checks: send the config,
     /// skin and resource frames. False when the link is gone.
     pub fn admit_login(&mut self, conn: u64) -> bool {
         let Some(idx) = self.index_of(conn) else { return false };
+        if self.config.strict_login() {
+            if !matches!(self.clients[idx].phase, Phase::AwaitingAdmission | Phase::StartingClient) { return false }
+            self.clients[idx].phase = Phase::Active;
+            self.clients[idx].door_check_deadline = None;
+        }
         if self.lifecycle.held.remove(&conn) {
             self.send_init_burst(idx);
         }
@@ -399,6 +438,17 @@ impl Server {
         self.end_link(conn, &frames, false).is_some()
     }
 
+    /// Applies a negative verdict from the server side. Client input cannot
+    /// select the clock-skew reason. Late results for closed links are ignored.
+    pub fn refuse_certification(&mut self, conn: u64, reason: QuitReason) -> bool {
+        if !matches!(reason, QuitReason::ClockSkew | QuitReason::CertificateFailed)
+            || !self.index_of(conn).is_some_and(|idx| matches!(self.clients[idx].phase, Phase::AwaitingCertificate { .. }))
+        {
+            return false;
+        }
+        self.end_with_reason(conn, reason as u16, false)
+    }
+
     /// End a link with a bare `0x0000 [reason]`. `report` passes its VM client
     /// to `take_closed_clients`.
     pub fn end_with_reason(&mut self, conn: u64, reason: u16, report: bool) -> bool {
@@ -411,9 +461,16 @@ impl Server {
     /// tick is not later ends (a tie ends the newcomer). The ended link gets
     /// `0x0000` reason 3. An ended older link's VM client is returned for the
     /// caller to delete before it runs the new `client/New`.
+    ///
+    /// Behind the stock door every login carries a fresh stock sign-in, so the
+    /// newcomer always replaces the older link. With `--require-hub-cert` the
+    /// newcomer is an unverified guest and the incumbent always stays.
     pub fn resolve_duplicate_key(&mut self, conn: u64) -> DuplicateKey {
         let mut outcome = DuplicateKey::default();
         let Some(idx) = self.index_of(conn) else { return outcome };
+        if self.config.strict_login() && self.clients[idx].phase != Phase::AwaitingAdmission {
+            return outcome;
+        }
         let addr = self.clients[idx].addr;
         let ckey = crate::runtime::ckey(&self.clients[idx].display_key);
         if ckey.is_empty() {
@@ -421,11 +478,27 @@ impl Server {
             return outcome;
         }
         let others: Vec<u64> = self.clients.iter()
-            .filter(|c| c.conn_id != conn && c.phase == Phase::Active
+            .filter(|c| c.conn_id != conn && matches!(c.phase, Phase::Active | Phase::StartingClient)
                 && crate::runtime::ckey(&c.display_key) == ckey)
             .map(|c| c.conn_id)
             .collect();
         for other in others {
+            if self.config.require_hub_cert {
+                // A checked guest is still uncertified. Never evict its incumbent.
+                self.end_with_reason(conn, quit::DUPLICATE_KEY, true);
+                return outcome;
+            }
+            if self.config.door.is_some() {
+                // Both links hold a pass from the stock door, and this one is the more
+                // recent stock sign-in for the key. As on DreamDaemon it replaces the older
+                // link. Keeping the incumbent would lock a player out behind their own dead
+                // connection, and would protect whoever had won a race for an earlier pass.
+                let ended = self.end_link(other, &[(S2C_QUIT, quit::DUPLICATE_KEY.to_le_bytes().to_vec())], false);
+                if let Some(Some(client)) = ended {
+                    outcome.ended_clients.push(client);
+                }
+                continue;
+            }
             let mine = self.lifecycle.last_input.get(&conn).copied().unwrap_or(0);
             let theirs = self.lifecycle.last_input.get(&other).copied().unwrap_or(0);
             if mine <= theirs {
@@ -470,6 +543,9 @@ impl Server {
                     self.log_reject(addr, reason);
                     reason.to_owned()
                 })?;
+        // `Keys` is whatever names the sender wrote, on a link that never logs in. Nothing
+        // here can check them, so a world that gates its logins is not handed them.
+        let keys = if self.config.strict_login() { None } else { keys };
         let c = &self.clients[idx];
         let ip = peer.to_string();
         let peer_addr = if port == 0 { ip } else { format!("{ip}:{port}") };
@@ -928,6 +1004,38 @@ mod tests {
             assert_eq!(peer.read(&mut eof).unwrap(), 0);
         }
         assert!(!server.lifecycle.flood.is_banned("127.0.0.1".parse().unwrap(), server.monotonic_secs()));
+    }
+
+    #[test]
+    fn a_gated_world_is_not_handed_the_key_names_a_topic_sender_claims() {
+        for (door, expected) in [(false, Some(vec!["Claimed Fixture".to_owned()])), (true, None)] {
+            let config = ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                door: door.then(crate::net::door::fixture_settings),
+                ..ServerConfig::default()
+            };
+            let mut server = Server::bind(config).unwrap();
+            let addr = server.local_addr().unwrap();
+            let mut peer = TcpStream::connect(addr).unwrap();
+            // Flag 2: the sender lists the keys it says it speaks for.
+            let mut body = vec![2u8];
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(b"?status\0");
+            body.extend_from_slice(&1u16.to_le_bytes());
+            body.extend_from_slice(b"Claimed Fixture\0");
+            peer.write_all(&encode_frame(WORLD_TOPIC, &body).unwrap()).unwrap();
+            let mut topics = Vec::new();
+            for _ in 0..50 {
+                server.poll(Duration::from_millis(5)).unwrap();
+                topics = server.take_world_topics();
+                if !topics.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(topics.len(), 1, "door={door}");
+            assert_eq!(topics[0].query, "status");
+            assert_eq!(topics[0].keys, expected, "door={door}");
+        }
     }
 
     #[test]
