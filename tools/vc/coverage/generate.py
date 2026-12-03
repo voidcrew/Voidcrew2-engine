@@ -1,9 +1,12 @@
 """Generate a source-evidenced BYOND coverage matrix without starting a compiler, server or client."""
 import argparse
+import csv
 import hashlib
+import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from catalog import Catalog, ROOT, dmref, load_reference, ref_id
@@ -60,7 +63,7 @@ def run_dm(cat,index,game,metadata):
                 end = re.search(r"(?m)^/\w",code[match.end():])
                 end = match.end()+end.start() if end else len(code)
                 display = re.search(r'(?m)^\s*set name\s*=\s*"([^"\n]+)"',clean[match.end():end])
-                name = display[1] if display else match[1].replace("_","-")
+                name = display[1].replace(" ","-") if display else match[1].replace("_","-")
                 verbs.setdefault(name.lower(),f"game/{path}:{code.count(chr(10),0,start)+1}")
         index.scan(code,path,track_decls=decls,clean=clean)
         if interface.CALL.search(code) or "command=" in clean:
@@ -173,7 +176,7 @@ def tests(cat,index,symbols):
         paths = git(ROOT,"ls-files","-z",root).split("\0")
         packs = {}
         for path in paths:
-            if path.endswith((".dm",".dme")) and "/_shared/" not in path:
+            if path.endswith((".dm",".dme")) and "/_shared/" not in path and "/_coverage/" not in path:
                 pack = path if Path(path).parent.as_posix()==root else Path(path).parent.as_posix()
                 packs.setdefault(pack,[]).append(path)
         # Probe type declarations belong to the fixture, independently of game fields.
@@ -269,6 +272,53 @@ def observations(cat):
             row.observer_ref=engine.locate(engine.LOAD,r'stats.rx.frame\(')
 
 
+def apply_fixture_results(cat, results_path, metadata):
+    data = json.loads(results_path.read_text(encoding="utf-8"))
+    metadata["fixture_results"] = {
+        "path": str(results_path),
+        "engine_name": data.get("engine_name", ""),
+        "engine_sha256": data.get("engine_sha256", ""),
+        "byond_version": data.get("byond_version", ""),
+        "totals": data.get("totals", {}),
+        "probes": len(data.get("probes", [])),
+        "rows_covered": len(data.get("by_row", {})),
+    }
+    for row_id, entry in data.get("by_row", {}).items():
+        row = cat.get(row_id)
+        if not row:
+            continue
+        for item in entry.get("pass", []):
+            row.tested_pass += 1
+            row.test(item["file"], int(item["line"]), "diff PASS", f"{item['probe']}.{item['check']}")
+        fail_notes = []
+        for item in entry.get("fail", []):
+            row.tested_fail += 1
+            kind = f"diff {item['status']}"
+            row.test(item["file"], int(item["line"]), kind, f"{item['probe']}.{item['check']}")
+            detail = f"{item['probe']}.{item['check']}"
+            if item.get("note"):
+                detail += f" ({item['note']})"
+            elif item.get("diag"):
+                detail += f" ({item['diag'][:90]})"
+            fail_notes.append(detail)
+        if fail_notes:
+            if row.status in ("", "implemented"):
+                row.status = "partial"
+                if not row.engine:
+                    first = entry["fail"][0]
+                    row.engine = f"{first['file']}:{first['line']}"
+            summary = "; ".join(fail_notes[:3])
+            row.reason = (row.reason + " " if row.reason else "") + f"Differential FAIL vs stock DD: {summary}."
+        elif entry.get("pass"):
+            checks = ", ".join(f"{i['probe']}.{i['check']}" for i in entry["pass"][:4])
+            row.reason = (row.reason + " " if row.reason else "") + f"Differential PASS vs stock DD: {checks}."
+
+
+def load_baseline(path):
+    with path.open(encoding="utf-8", newline="") as f:
+        return {r["id"]: r for r in csv.DictReader(f, delimiter="\t")}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--game",required=True,type=Path)
@@ -276,11 +326,36 @@ def main():
     ap.add_argument("--ref",default=dmref.DEFAULT,type=Path)
     ap.add_argument("--dmb",type=Path,help="Existing 516 wide-id game binary for instruction counts")
     ap.add_argument("--fixture-cache",type=Path,default=ROOT/"tests/probes_diff",help="Optional existing probes_diff tree containing source-matched compiled fixtures")
+    ap.add_argument("--fixture-results",type=Path,default=None,help="JSON output from run_fixtures.py with per-row PASS/FAIL verdicts")
+    ap.add_argument("--run-fixtures",action="store_true",help="Run bulk differential fixtures via run_fixtures.py before generating reports")
+    ap.add_argument("--engine",type=Path,default=None,help="Path to byond-dmb.exe (required with --run-fixtures)")
+    ap.add_argument("--port-base",type=int,default=29920,help="Base loopback port for dd.exe when --run-fixtures is set")
+    ap.add_argument("--work-dir",type=Path,default=None,help="Optional scratch parent dir for --run-fixtures")
+    ap.add_argument("--baseline",type=Path,default=None,help="Optional prior matrix.tsv (e.g. wp179/matrix.tsv) for before/after and new-gaps comparison")
     args = ap.parse_args()
     game,out = args.game.resolve(),args.out.resolve()
     out.mkdir(parents=True,exist_ok=True)
+    results_path = args.fixture_results.resolve() if args.fixture_results else None
+    if args.run_fixtures:
+        if not args.engine:
+            ap.error("--run-fixtures requires --engine")
+        results_path = out / "fixture_results.json"
+        cmd = [
+            sys.executable, "-B", str(Path(__file__).resolve().parent / "run_fixtures.py"),
+            "--engine", str(args.engine.resolve()),
+            "--out", str(results_path),
+            "--port-base", str(args.port_base),
+        ]
+        if args.work_dir:
+            cmd += ["--work-dir", str(args.work_dir.resolve())]
+        subprocess.check_call(cmd)
     meta = {"engine_head":git(ROOT,"rev-parse","HEAD"),"game_head":git(game,"rev-parse","HEAD"),"game_status":git(game,"status","--short","--branch"),
-            "engine_status":git(ROOT,"status","--short","--branch"),"game":game,"out":out,"ref":args.ref.resolve(),"dmb":args.dmb.resolve() if args.dmb else None,"cache":args.fixture_cache.resolve()}
+            "engine_status":git(ROOT,"status","--short","--branch"),"game":game,"out":out,"ref":args.ref.resolve(),
+            "dmb":args.dmb.resolve() if args.dmb else None,"cache":args.fixture_cache.resolve(),
+            "engine_bin":args.engine.resolve() if args.engine else None,
+            "baseline_path":args.baseline.resolve() if args.baseline else None,
+            "baseline":load_baseline(args.baseline.resolve()) if args.baseline else None,
+            "results_path":results_path}
     cat = Catalog()
     meta["anchors"] = load_reference(cat,args.ref)
     ops = engine.opcodes(cat)
@@ -293,6 +368,8 @@ def main():
     tests(cat,index,symbols)
     meta["packs"],meta["skipped_packs"] = fixture_code.index_fixtures(cat,meta["cache"])
     surface.enrich(cat,game)
+    if results_path and results_path.is_file():
+        apply_fixture_results(cat,results_path,meta)
     observations(cat)
     # Publish only after the complete set passes validation. Restore the old set
     # if a reader on Windows has one of the later destinations open for writing.

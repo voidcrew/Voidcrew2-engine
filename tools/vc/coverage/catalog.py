@@ -35,6 +35,9 @@ class Row:
     file_lines: dict = field(default_factory=dict,repr=False)
     access_examples: dict = field(default_factory=dict)
     tests: dict = field(default_factory=dict)
+    tested_pass: int = 0
+    tested_fail: int = 0
+    client_check: str = ""
     visibility: int = 1
 
     def use(self, path, line, modes):
@@ -63,6 +66,15 @@ class Row:
 
     def test(self, path, line, kind, unit=""):
         self.tests.setdefault((kind, path, unit), f"{kind} {path}:{line}" + (f" ({unit})" if unit else ""))
+
+    def verdict(self):
+        if self.tested_pass and self.tested_fail:
+            return "mixed"
+        if self.tested_fail:
+            return "fail"
+        if self.tested_pass:
+            return "pass"
+        return ""
 
 
 class Catalog(dict):
@@ -137,12 +149,14 @@ def load_reference(catalog, path):
     return len(entries)
 
 
-def command_row(catalog, name, origin):
+def command_row(catalog, name, origin, create=True):
     name = name.lower()
     key = ref_id("/{skin}/commands/%2e" + name[1:]) if name.startswith(".") else ""
     if key in catalog:
         return catalog[key]
     category = "client command" if name.startswith(".") else "skin/tgui verb"
+    if not create:
+        return catalog.get("command:" + name)
     return catalog.add("command:" + name, category, name, origin, True)
 
 

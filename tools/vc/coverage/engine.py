@@ -99,6 +99,22 @@ def opcodes(cat):
         if name in ("Flick","ShutdownArgs","OutputFtp","OutputRun","JsonDecode","JsonDecodeFlags"):
             row.status = "partial"
             row.reason = {"Flick":"Icon-value flick is diagnosed and dropped.","ShutdownArgs":"Remote child shutdown is unsupported.","OutputFtp":"Some file-like datum kinds are dropped.","OutputRun":"Some file-like datum kinds are dropped."}.get(name,"Permissive syntax and recursion policy remain incomplete (docs/PARITY-GAPS.md).")
+        if name in ("Browse","BrowseOpt") and not in_function(EXEC,"browse_body",r"0x0c"):
+            row.status = "partial"
+            row.engine = " | ".join(dict.fromkeys([row.engine,locate(EXEC,r"fn browse_body\(")]))
+            row.reason = "browse_body() reads bytes only for runtime file() (0x27), sending compile-time 'file' resources (0x0c) as path text."
+        if name == "WinOutput" and locate(EXEC,r"text: self\.wire_text\(text\)"):
+            row.status = "partial"
+            row.engine = " | ".join(dict.fromkeys([row.engine,locate(EXEC,r"text: self\.wire_text\(text\)")]))
+            row.reason = "WinOutput renders compile-time 'file' resources (0x0c) as path text instead of HTML bytes and does not emit 0x00b4 for output(null, ctl)."
+        if name == "WinSet" and not in_function(EXEC,"winset_params",r"url_encode"):
+            row.status = "partial"
+            row.engine = " | ".join(dict.fromkeys([row.engine,locate(EXEC,r"fn winset_params\(")]))
+            row.reason = "List-argument winset joins entries without URL-encoding values (breaking e.g. '+devtools') and omits '=' on null values."
+        if name in ("WinClone","WinShow") and not in_function(SERVER,"skin_dependent",r"S2C_WINCLONE|S2C_WINSHOW"):
+            row.status = "partial"
+            row.engine = " | ".join(dict.fromkeys([row.engine,locate(SERVER,r"fn skin_dependent\(")]))
+            row.reason = "S2C_WINCLONE/S2C_WINSHOW are omitted from skin_dependent(), dropping or reordering calls before S2C_SKIN_TEXT."
     for row in list(cat.values()):
         if row.category in ("global proc","statement"):
             name = row.label.rsplit("/",1)[-1].lower()
@@ -158,7 +174,7 @@ def network(cat):
         if not (path in (MAIN,EXEC) or path.startswith("src/net/")):
             continue
         for i,s in source:
-            for m in re.finditer(r"(?:\.send\(|\.send_to_clients\([^,]+,\s*|typ:\s*(?:super::super::net::messages::)?)(S2C_\w+|0x[0-9a-f]+)\s*[,)]",s):
+            for m in re.finditer(r"(?:\.send\(|\.send_to_clients\([^,]+,\s*|typ:\s*)(?:[\w:]+::)?(S2C_\w+|0x[0-9a-f]+)\s*[,)]",s):
                 row = symbols.get(m[1]) if not m[1].startswith("0x") else add("s2c",int(m[1],16),f"{path}:{i}")
                 if row and not row.status:
                     assign(row,"implemented",[f"{path}:{i}"],"Production server emits this message. Per-game packet counts require a trace.")
@@ -229,13 +245,29 @@ def reviewed(cat):
         extras = [(p,n) for p,ss in production_sources() for n,s in ss if '"'+leaf+'"' in s and not (p==MAIN and start<=n<=start+20)]
         if not extras:
             assign(cat[ref_id("/client/var/"+leaf)],"name only",[evidence],"Present in client.vars enumeration; no production reader or wire publisher of this field was located.")
-    for leaf in ("GetAPI","SetAPI","CheckPassport","RenderIcon","SoundQuery","SendPage","Import","AllowUpload"):
+    for leaf in ("dir","color"):
+        path = MAIN
+        start = int(locate(path,"const CLIENT:").split(":")[-1])-1
+        evidence = locate(path,'"' + leaf + '"',start,start+20)
+        net_reads = [(p,n) for p,ss in production_sources() if p.startswith("src/net/") for n,s in ss if '"'+leaf+'"' in s and "client" in s.lower()]
+        if evidence and not net_reads:
+            extra_ref = locate(SERVER,r'client\.color and filters are not covered') if leaf=="color" else ""
+            refs = [evidence] + ([extra_ref] if extra_ref else [])
+            reason = "Stored as a plain client field with no wire publication (send_animations explicitly skips client.color)." if leaf=="color" else "Stored as a plain client field with no initialization, validation, or wire/movement consumer."
+            assign(cat[ref_id("/client/var/"+leaf)],"name only",refs,reason)
+    for leaf in ("GetAPI","SetAPI","CheckPassport","RenderIcon","SoundQuery","SendPage","Import","AllowUpload","Export"):
         path = "src/runtime/dispatch.rs"
         start = int(locate(path,r'\("/client", &\[').split(":")[-1])-1
         evidence = locate(path,'"'+leaf+'"',start,start+10)
         others = [(p,n) for p,ss in production_sources() for n,s in ss if '"'+leaf+'"' in s and p!=path]
         if not others:
             assign(cat[ref_id("/client/proc/"+leaf)],"name only",[evidence,locate(path,"unimplemented built-in proc")],"Known client method with no native default handler identified.")
+    # client.show_popup_menus wired in 7743b68 via NO_POPUP_MENUS bit in S2C_CONFIG.
+    setrow("/client/var/show_popup_menus","implemented","src/runtime/builtin_vars.rs",r'name == "show_popup_menus"',
+           "Live writes toggle NO_POPUP_MENUS in S2C_CONFIG and initial state comes from the DMB world flags.",
+           [(SERVER,r"fn set_popup_menus\("),(MESSAGES,r"const NO_POPUP_MENUS")])
+    setrow("/client/proc/IsByondMember","partial","src/runtime/builtins.rs",r'cname == "IsByondMember"',
+           "Hardcoded 0.0 stub ignoring login membership data, missing from client_builtin for ..(), and accepts non-client receivers.")
     for key,path,pat,extra in [
         ("screen",SERVER,r"pub\(crate\) fn refresh_client_huds",("src/net/server/map_link.rs","fn update_hud")),
         ("images",MAIN,"server.refresh_client_images",("src/runtime/client.rs","self.register_client_images")),
@@ -250,10 +282,14 @@ def reviewed(cat):
         wire = locate(MAIN,r"server\..*"+code if not code.startswith("send_") else r"server\."+code)
         if row.engine and wire:
             row.engine += " | "+wire
-            row.reason = "VM call reaches the client transport. Specific skin, reply and window behaviours are separate rows."
+            if row.status == "implemented":
+                row.reason = "VM call reaches the client transport. Specific skin, reply and window behaviours are separate rows."
     for leaf,dest in {"link":"S2C_LINK","winshow":"S2C_WINSHOW","winclone":"S2C_WINCLONE"}.items():
         row = cat[ref_id("/proc/"+leaf)]
-        assign(row,"implemented",[locate(EXEC,"typ: .*"+dest),locate(MAIN,r"server.send_to_clients\(&clients, typ,")],"VM constructs and sends the addressed client message.")
+        status = "partial" if leaf in ("winshow","winclone") and not in_function(SERVER,"skin_dependent",r"S2C_WINCLONE|S2C_WINSHOW") else "implemented"
+        extra_ref = [locate(SERVER,r"fn skin_dependent\(")] if status == "partial" else []
+        reason = "VM builds the frame, but S2C_WINCLONE/S2C_WINSHOW are omitted from skin_dependent() (dropped/reordered before S2C_SKIN_TEXT)." if status == "partial" else "VM constructs and sends the addressed client message."
+        assign(row,status,[locate(EXEC,"typ: .*"+dest),locate(MAIN,r"server.send_to_clients\(&clients, typ,")]+extra_ref,reason)
     for leaf in MOUSE:
         path = "src/runtime/client.rs"
         row = cat[ref_id("/client/proc/"+leaf)]
