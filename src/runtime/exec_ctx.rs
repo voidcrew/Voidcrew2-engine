@@ -7,6 +7,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 pub(crate) struct ExecCtx {
+    #[cfg(feature = "vm-counters")]
+    pub(crate) scopes: crate::vm_counters::scopes::Scopes,
     pub(super) cur_proc: Cell<usize>,
     pub(super) call_stack: RefCell<Vec<usize>>,
     /// A callee slept. Save the enclosing continuation and unwind.
@@ -59,6 +61,8 @@ impl ExecCtx {
 
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(feature = "vm-counters")]
+            scopes: Default::default(),
             cur_proc: Cell::new(usize::MAX),
             call_stack: Default::default(),
             suspended: Default::default(),

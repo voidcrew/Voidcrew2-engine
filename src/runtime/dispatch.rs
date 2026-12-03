@@ -580,7 +580,7 @@ impl<'a> Vm<'a> {
         }
         // A Byondapi proc call (runtime/byondapi.rs) is waitfor=0.
         #[cfg(feature = "vm-counters")]
-        let _scope = crate::vm_counters::scopes::proc(self.proc_paths.get(idx).map_or("", String::as_str), self.now.get());
+        let _scope = crate::vm_counters::scopes::proc(&self.exec, self.proc_paths.get(idx).map_or("", String::as_str), self.now.get());
         let api_call = super::byondapi::take_nowait();
         let waitfor = wait_override.unwrap_or(!api_call && self.procs.get(idx).is_none_or(|proc| proc.waitfor));
         self.exec.suspended.set(false);

@@ -1,9 +1,11 @@
 //! The synchronous physical part of Voidcrew's v1 shuttle contract. Every row
 //! finishes before a callback can observe the next row. The VM still owns
 //! ChangeTurf, gas mixtures, signals, custom movement and post-move hooks.
-use super::bridge::{self, BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
-use crate::runtime::{Frame, Val, Var, VarProxy, Vm, atom_coords, object_loc, set_loc, vars_value};
+mod turf;
+
+use super::bridge::{BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
 use crate::runtime::refcount::HostRoots;
+use crate::runtime::{Frame, Val, Var, Vm, atom_coords, object_loc, set_loc};
 
 const TURF: u8 = 1;
 const AREA: u8 = 2;
@@ -11,58 +13,139 @@ const CONTENTS: u8 = 4;
 const ON_MOVE: &str = "onShuttleMove";
 
 pub(super) fn entries() -> &'static [BridgeEntry] {
-    &[BridgeEntry { name: "rd_hull_transfer", system: "hull_transfer", min_args: 8, max_args: 8, call: transfer }]
+    &[BridgeEntry {
+        name: "rd_hull_transfer",
+        system: "hull_transfer",
+        min_args: 8,
+        max_args: 8,
+        call: transfer,
+    }]
 }
 
-struct Row { from: Val, to: Val, flags: u8 }
+struct Row {
+    from: Val,
+    to: Val,
+    flags: u8,
+}
 
 fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
-    let [sources, destinations, moved, ship, force, direction, dock, fallback] = args else { unreachable!() };
+    let [
+        sources,
+        destinations,
+        moved,
+        ship,
+        force,
+        direction,
+        dock,
+        fallback,
+    ] = args
+    else {
+        unreachable!()
+    };
     let f = cx.frame;
     let lists = f.lists();
-    let ordinary = |v: Val| v.tag == 0x28 && lists.is_live(v.data) && !lists.is_alist(v.data)
-        && v != crate::runtime::WORLD_CONTENTS && f.world.contents.borrow().area_of_view(v.data).is_none()
-        && !f.world.vars_proxies.borrow().contains_key(&v.data);
+    let ordinary = |v: Val| {
+        v.tag == 0x28
+            && lists.is_live(v.data)
+            && !lists.is_alist(v.data)
+            && v != crate::runtime::WORLD_CONTENTS
+            && f.world.contents.borrow().area_of_view(v.data).is_none()
+            && !f.world.vars_proxies.borrow().contains_key(&v.data)
+    };
     if ![*sources, *destinations, *moved].into_iter().all(ordinary)
-        || moved == sources || moved == destinations || lists.len(moved.data) != 0 {
+        || moved == sources
+        || moved == destinations
+        || lists.len(moved.data) != 0
+    {
         return Err("expected two ordered lists and a distinct empty moved_atoms list".into());
     }
-    let kind = |v: Val| if v.tag == 0x29 { f.heap().kind_of(v.data) } else { 0 };
+    let kind = |v: Val| {
+        if v.tag == 0x29 {
+            f.heap().kind_of(v.data)
+        } else {
+            0
+        }
+    };
     if kind(*ship) != 0x09 || kind(*fallback) != 0x0b {
         return Err("expected the mobile port and a live fallback area".into());
     }
     let from = f.list_keys(sources.data);
     let to = f.list_keys(destinations.data);
-    if from.len() != to.len() { return Err("different coordinate list lengths".into()); }
+    if from.len() != to.len() {
+        return Err("different coordinate list lengths".into());
+    }
     let mut rows = Vec::with_capacity(from.len());
     for (from, to) in from.into_iter().zip(to) {
-        if kind(from) != 0x0a || kind(to) != 0x0a { return Err("expected live turf endpoints".into()); }
+        if kind(from) != 0x0a || kind(to) != 0x0a {
+            return Err("expected live turf endpoints".into());
+        }
         let flags = lists.get(sources.data, from).unwrap_or_else(Val::null);
         let n = flags.as_f32();
         if flags.tag != 0x2a || n.fract() != 0. || !(0.0..=7.0).contains(&n) {
             return Err("expected per-source MOVE_TURF, MOVE_AREA and MOVE_CONTENTS bits".into());
         }
-        rows.push(Row { from, to, flags: n as u8 });
+        rows.push(Row {
+            from,
+            to,
+            flags: n as u8,
+        });
     }
 
     let roots = HostRoots::enter(&cx.vm.exec);
-    for &arg in args { roots.add(arg); }
+    for &arg in args {
+        roots.add(arg);
+    }
     let mut frame = cx.vm.standalone_frame(*ship, cx.depth);
     frame.usr = f.usr;
     let vm = cx.vm;
-    let glob_id = vm.alloc_string("GLOB".into());
+    // Public global.vars can omit engine-facing globals. Use the compiled
+    // global slot, as the game's GLOB operand does.
+    let globals = vm
+        .var_names
+        .iter()
+        .enumerate()
+        .find_map(|(slot, &id)| {
+            if vm.strings.get(id as usize)?.as_str() != "GLOB" {
+                return None;
+            }
+            vm.world
+                .globals
+                .borrow()
+                .get(slot)
+                .copied()
+                .filter(|v| v.tag == 0x29)
+        })
+        .unwrap_or_else(Val::null);
     let mut run = Transfer {
-        vm, caller: f, depth: cx.depth + 1, frame, ship: *ship, initial_force: *force,
-        direction: *direction, dock: *dock, fallback: *fallback, moved: *moved,
-        open: vm.text_to_path("/turf/open"), skip: vm.text_to_path("/turf/baseturf_skipover/shuttle"),
-        globals: vars_value(f, VarProxy::Global, glob_id),
+        vm,
+        caller: f,
+        depth: cx.depth + 1,
+        frame,
+        ship: *ship,
+        initial_force: *force,
+        direction: *direction,
+        dock: *dock,
+        fallback: *fallback,
+        moved: *moved,
+        open: vm.text_to_path("/turf/open"),
+        skip: vm.text_to_path("/turf/baseturf_skipover/shuttle"),
+        globals,
+        floor: vm.text_to_path("/turf/open/floor"),
+        wall: vm.text_to_path("/turf/closed/wall"),
+        wet_floor: vm.text_to_path("/datum/component/wet_floor"),
     };
     #[cfg(feature = "vm-counters")]
     let _scope = crate::vm_counters::scopes::native("native physical loop");
     for row in rows {
-        if row.flags & TURF != 0 { run.turf(&row)?; }
-        if row.flags & AREA != 0 { run.area(&row)?; }
-        if row.flags & CONTENTS != 0 { run.occupants(&row)?; }
+        if row.flags & TURF != 0 {
+            run.turf(&row)?;
+        }
+        if row.flags & AREA != 0 {
+            run.area(&row)?;
+        }
+        if row.flags & CONTENTS != 0 {
+            run.occupants(&row)?;
+        }
     }
     Ok(BridgeOut::Value(*moved))
 }
@@ -81,21 +164,29 @@ struct Transfer<'v, 'a> {
     open: Val,
     skip: Val,
     globals: Val,
+    floor: Val,
+    wall: Val,
+    wet_floor: Val,
 }
 
 impl Transfer<'_, '_> {
     fn read(&self, object: Val, field: &str) -> Val {
-        self.vm.field_by_name(object, field).unwrap_or_else(Val::null)
+        self.vm
+            .field_by_name(object, field)
+            .unwrap_or_else(Val::null)
     }
 
     fn force(&self) -> Val {
-        self.vm.field_by_name(self.ship, "movement_force").unwrap_or(self.initial_force)
+        self.vm
+            .field_by_name(self.ship, "movement_force")
+            .unwrap_or(self.initial_force)
     }
 
     fn write(&mut self, object: Val, field: &str, value: Val) -> Result<(), String> {
         self.frame.set_cache(object);
         let id = self.vm.alloc_string(field.to_owned());
-        self.vm.assign_var(&mut self.frame, Var::Field(id), value, self.depth)
+        self.vm
+            .assign_var(&mut self.frame, Var::Field(id), value, self.depth)
     }
 
     fn loc(&self, v: Val) -> Val {
@@ -107,13 +198,22 @@ impl Transfer<'_, '_> {
     }
 
     fn is_base(&self, obj: Val, name: &str, path: &str) -> bool {
-        self.method(obj, name).is_some_and(|idx|
-            self.vm.proc_paths[idx] == path && self.vm.previous_proc[idx].is_none())
+        self.method(obj, name).is_some_and(|idx| {
+            self.vm.proc_paths[idx] == path && self.vm.previous_proc[idx].is_none()
+        })
     }
 
     fn call(&self, obj: Val, name: &str, args: &[Val]) -> Result<Val, String> {
-        let idx = self.method(obj, name).ok_or_else(|| format!("missing hull callback {name}"))?;
-        let result = self.vm.call_frame(idx, args.to_vec(), self.depth, obj, self.caller)?;
+        let idx = self
+            .method(obj, name)
+            .ok_or_else(|| format!("missing hull callback {name}"))?;
+        self.invoke(idx, obj, name, args)
+    }
+
+    fn invoke(&self, idx: usize, obj: Val, name: &str, args: &[Val]) -> Result<Val, String> {
+        let result = self
+            .vm
+            .call_frame(idx, args.to_vec(), self.depth, obj, self.caller)?;
         if self.vm.exec.suspended.replace(false) {
             return Err(format!("{name} yielded during synchronous hull transfer"));
         }
@@ -123,12 +223,23 @@ impl Transfer<'_, '_> {
     fn signal(&self, target: Val, name: &str, args: &[Val]) -> Result<(), String> {
         let listeners = self.read(target, "_listen_lookup");
         if listeners.tag == 0x28 {
-            let signal = Val { tag: 6, data: self.vm.alloc_string(name.into()) };
-            if self.caller.lists().get(listeners.data, signal).is_some_and(|v| self.vm.truthy(&v)) {
+            let signal = Val {
+                tag: 6,
+                data: self.vm.alloc_string(name.into()),
+            };
+            if self
+                .caller
+                .lists()
+                .get(listeners.data, signal)
+                .is_some_and(|v| self.vm.truthy(&v))
+            {
                 let mut values = Vec::with_capacity(args.len() + 1);
                 values.push(target);
                 values.extend_from_slice(args);
-                let list = Val { tag: 0x28, data: self.caller.lists().create(values, false) };
+                let list = Val {
+                    tag: 0x28,
+                    data: self.caller.lists().create(values, false),
+                };
                 self.call(target, "_SendSignal", &[signal, list])?;
             }
         }
@@ -139,21 +250,47 @@ impl Transfer<'_, '_> {
         #[cfg(feature = "vm-counters")]
         let _scope = crate::vm_counters::scopes::native("turf onShuttleMove");
         if !self.is_base(r.from, ON_MOVE, "/turf/proc/onShuttleMove") || self.skip.tag != 0x0a {
-            self.call(r.from, ON_MOVE, &[r.to, self.force(), self.direction, Val::num((r.flags & AREA) as f32)])?;
+            self.call(
+                r.from,
+                ON_MOVE,
+                &[
+                    r.to,
+                    self.force(),
+                    self.direction,
+                    Val::num((r.flags & AREA) as f32),
+                ],
+            )?;
             return Ok(());
         }
-        if r.to == r.from { return Ok(()); }
+        if r.to == r.from {
+            return Ok(());
+        }
         let depth = self.call(r.from, "depth_to_find_baseturf", &[self.skip])?;
-        if !self.vm.truthy(&depth) { return Err("shuttle turf lacks its baseturf skipover".into()); }
+        if !self.vm.truthy(&depth) {
+            return Err("shuttle turf lacks its baseturf skipover".into());
+        }
         let yes = Val::num(1.);
         let no = Val::num(0.);
         let flags = Val::num(if r.flags & AREA != 0 { 256. } else { 0. });
-        self.call(r.to, "CopyOnTop", &[r.from, yes, depth, yes, flags])?;
+        self.copy_on_top(r, depth, flags)?;
         self.write(r.to, "blocks_air", yes)?;
         self.call(r.to, "air_update_turf", &[yes, no])?;
         self.write(r.from, "blocks_air", yes)?;
         self.call(r.from, "air_update_turf", &[yes, yes])?;
-        if self.vm.istype_value(self.caller, r.to, self.open) { self.call(r.to, "copy_air_with_tile", &[r.from])?; }
+        if self.vm.istype_value(self.caller, r.to, self.open) {
+            if self.is_base(
+                r.to,
+                "copy_air_with_tile",
+                "/turf/open/proc/copy_air_with_tile",
+            ) {
+                if self.vm.istype_value(self.caller, r.from, self.open) {
+                    let mix = self.call(r.to, "materialize_planet_air", &[])?;
+                    self.call(mix, "copy_from", &[self.read(r.from, "air")])?;
+                }
+            } else {
+                self.call(r.to, "copy_air_with_tile", &[r.from])?;
+            }
+        }
         self.signal(r.from, "turf_on_shuttle_move", &[r.to])
     }
 
@@ -161,7 +298,9 @@ impl Transfer<'_, '_> {
         let z = atom_coords(self.caller, turf.data).map(|(_, _, z)| Val::num(z as f32));
         let bucket = |area: Val, field| {
             let levels = self.read(area, field);
-            if levels.tag != 0x28 { return None; }
+            if levels.tag != 0x28 {
+                return None;
+            }
             Some(self.caller.lists().index_get(levels.data, z?))
         };
         // Cold z buckets need the game's LISTASSERTLEN initialization. All
@@ -169,8 +308,11 @@ impl Transfer<'_, '_> {
         let ready = |area, field| bucket(area, field).filter(|v| v.tag == 0x28);
         let pair = ready(old, "turfs_to_uncontain_by_zlevel").zip(ready(new, "turfs_by_zlevel"));
         if let Some((leaving, arriving)) = pair
-            && self.is_base(turf, "change_area", "/turf/proc/change_area") {
-            if old == new { return Ok(()); }
+            && self.is_base(turf, "change_area", "/turf/proc/change_area")
+        {
+            if old == new {
+                return Ok(());
+            }
             self.caller.lists().append(leaving.data, &[turf], &[]);
             self.caller.lists().append(arriving.data, &[turf], &[]);
             set_loc(self.caller, turf.data, new);
@@ -193,9 +335,15 @@ impl Transfer<'_, '_> {
             self.call(area, ON_MOVE, &[r.from, r.to, self.ship, self.fallback])?;
             return Ok(());
         }
-        if r.from == r.to { return Ok(()); }
-        let under = self.caller.lists().get(lookup.data, r.from)
-            .filter(|v| self.vm.truthy(v)).unwrap_or(self.fallback);
+        if r.from == r.to {
+            return Ok(());
+        }
+        let under = self
+            .caller
+            .lists()
+            .get(lookup.data, r.from)
+            .filter(|v| self.vm.truthy(v))
+            .unwrap_or(self.fallback);
         let roots = HostRoots::enter(&self.vm.exec);
         roots.add(area);
         roots.add(under);
@@ -204,10 +352,16 @@ impl Transfer<'_, '_> {
         self.vm.dm_sub_inplace(self.caller, lookup, r.from);
         let old_dest = self.loc(r.to);
         roots.add(old_dest);
-        self.write(area, "parallax_movedir", self.read(old_dest, "parallax_movedir"))?;
+        self.write(
+            area,
+            "parallax_movedir",
+            self.read(old_dest, "parallax_movedir"),
+        )?;
         self.change_area(r.to, old_dest, area)?;
         let lookup = self.read(self.ship, "underlying_areas_by_turf");
-        if lookup.tag != 0x28 { return Err("underlying area list disappeared during callback".into()); }
+        if lookup.tag != 0x28 {
+            return Err("underlying area list disappeared during callback".into());
+        }
         self.caller.lists().set(lookup.data, r.to, old_dest);
         Ok(())
     }
@@ -215,21 +369,42 @@ impl Transfer<'_, '_> {
     fn occupants(&mut self, r: &Row) -> Result<(), String> {
         let atoms = self.caller.contained_atoms(r.from.data);
         let roots = HostRoots::enter(&self.vm.exec);
-        for &atom in &atoms { roots.add(atom); }
+        for &atom in &atoms {
+            roots.add(atom);
+        }
         for atom in atoms {
-            if self.loc(atom) != r.from { continue; }
+            if self.loc(atom) != r.from {
+                continue;
+            }
             #[cfg(feature = "vm-counters")]
             let _scope = crate::vm_counters::scopes::native("movable onShuttleMove");
             if !self.is_base(atom, ON_MOVE, "/atom/movable/proc/onShuttleMove") {
-                self.call(atom, ON_MOVE, &[r.to, r.from, self.force(), self.direction, self.dock, self.ship])?;
+                self.call(
+                    atom,
+                    ON_MOVE,
+                    &[
+                        r.to,
+                        r.from,
+                        self.force(),
+                        self.direction,
+                        self.dock,
+                        self.ship,
+                    ],
+                )?;
             } else if r.from != r.to {
                 let holds = self.read(self.globals, "rd_ruin_holds_by_z");
-                if holds.tag == 0x28 && self.caller.lists().len(holds.data) == 0
+                if holds.tag == 0x28
+                    && self.caller.lists().len(holds.data) == 0
                     && !self.vm.truthy(&self.read(atom, "active_movement"))
-                    && self.is_base(atom, "abstract_move", "/atom/movable/proc/abstract_move") {
+                    && self.is_base(atom, "abstract_move", "/atom/movable/proc/abstract_move")
+                {
                     let dir = Val::num(self.vm.dir_between(self.caller, r.from, r.to));
                     set_loc(self.caller, atom.data, r.to);
-                    self.call(atom, "Moved", &[r.from, dir, Val::num(1.), Val::null(), Val::num(0.)])?;
+                    self.call(
+                        atom,
+                        "Moved",
+                        &[r.from, dir, Val::num(1.), Val::null(), Val::num(0.)],
+                    )?;
                 } else {
                     self.call(atom, "abstract_move", &[r.to])?;
                 }
@@ -239,5 +414,51 @@ impl Transfer<'_, '_> {
             self.caller.lists().set(self.moved.data, atom, r.from);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::lighting::{test_light_call, with_lighting_fixture};
+    use crate::engine::tiles::tile_id;
+    use crate::runtime::{Val, WORLD, object_loc};
+
+    #[test]
+    fn validates_the_last_row_before_moving_the_first_occupant() {
+        with_lighting_fixture(0, |vm, proto| {
+            let make = |values| Val {
+                tag: 0x28,
+                data: vm.lists().create(values, false),
+            };
+            let a = Val::object(tile_id(1, 1, 1));
+            let b = Val::object(tile_id(2, 1, 1));
+            let sources = make(vec![a, b]);
+            vm.lists().set(sources.data, a, Val::num(4.));
+            vm.lists().set(sources.data, b, Val::num(8.));
+            let destinations = make(vec![b, a]);
+            let moved = make(vec![]);
+            let ship = Val::object(vm.heap().alloc(3, &[]));
+            let f = vm.standalone_frame(WORLD, 0);
+            crate::runtime::set_loc(&f, ship.data, a);
+            let args = [
+                sources,
+                destinations,
+                moved,
+                ship,
+                Val::null(),
+                Val::num(2.),
+                Val::null(),
+                Val::object(proto.area),
+            ];
+            let call = || test_light_call(vm, "rd_hull_transfer", &args);
+            assert!(call().unwrap_err().contains("per-source"));
+            assert_eq!(object_loc(&f, ship.data), Some(a.data));
+            assert_eq!(vm.lists().len(moved.data), 0);
+            for turf in [a, b] {
+                vm.lists().set(sources.data, turf, Val::num(0.));
+            }
+            assert_eq!(call().unwrap(), moved);
+            assert_eq!(object_loc(&f, ship.data), Some(a.data));
+        });
     }
 }
