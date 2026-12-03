@@ -1303,11 +1303,19 @@ impl TileMap {
         let Some(level) = z.checked_sub(1).and_then(|i| levels.get(i as usize)) else {
             return;
         };
-        if !level.area_counts.contains_key(&area) {
+        let Some(&count) = level.area_counts.get(&area) else {
+            return;
+        };
+        let (width, height) = (self.width.get(), self.height.get());
+        if count == u32::from(width) * u32::from(height) && count != 0 {
+            out.reserve(count as usize);
+            for y in 1..=height {
+                out.extend(tile_id(1, y, z)..=tile_id(width, y, z));
+            }
             return;
         }
-        for y in 1..=self.height.get() {
-            for x in 1..=self.width.get() {
+        for y in 1..=height {
+            for x in 1..=width {
                 let id = tile_id(x, y, z);
                 if level.area(id) == area {
                     out.push(id);
@@ -1434,12 +1442,16 @@ impl TileMap {
         let levels = self.levels.borrow();
         let level = &levels[usize::from(rect.z) - 1];
         let flags = self.flags(proto.class);
-        rect.ids().all(|id| {
-            let cell = level.cell(id);
+        let matches = |id, cell: Cell| {
             cell.flags == flags && cell.image == 0 && cell.look == 0
                 && level.classes.decode(id, cell.class) == proto.class
                 && level.areas.decode(id, cell.area) == proto.area
-        })
+        };
+        // Every coordinate of a newly allocated plane reads its creation prototype.
+        if level.chunks.0.iter().all(Option::is_none) {
+            return matches(tile_id(rect.x, rect.y, rect.z), level.uniform);
+        }
+        rect.ids().all(|id| matches(id, level.cell(id)))
     }
     /// Occupied turf locations in row-major order, scoped to a validated rectangle.
     pub(crate) fn occupied_tiles_in(&self, rect: Rect) -> Vec<u32> {
@@ -1564,6 +1576,12 @@ mod tests {
         let rect = Rect { z: 1, x: 15, y: 14, w: 6, h: 5 };
         let proto = Proto { class: 1, area: 7 };
         let inside = tile_id(20, 18, 1);
+        assert!(map.matches_pristine(rect, proto));
+        assert!(!map.matches_pristine(rect, Proto { class: 1, area: 8 }));
+        let mut members = Vec::new();
+        map.area_tiles(7, 1, &mut members);
+        let all: Vec<_> = (1..=20).flat_map(|y| (1..=33).map(move |x| tile_id(x, y, 1))).collect();
+        assert_eq!(members, all);
         map.set_movables(tile_id(21, 18, 1), 1);
         assert!(map.matches_pristine(rect, proto));
         map.set_movables(inside, 1);
@@ -1575,6 +1593,8 @@ mod tests {
         assert!(!map.matches_pristine(rect, proto));
         map.install(inside, Proto { class: 1, area: 8 });
         assert!(!map.matches_pristine(rect, proto));
+        map.area_tiles(7, 1, &mut members);
+        assert_eq!(members, all.into_iter().filter(|&id| id != inside).collect::<Vec<_>>());
         map.install(inside, proto);
         assert!(map.matches_pristine(rect, proto));
     }
