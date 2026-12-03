@@ -559,7 +559,8 @@ impl Link {
         if !stats.ready && now.duration_since(self.started) >= Duration::from_secs(180) {
             return Err("did not receive player binding within 180s".into());
         }
-        if self.logged_in && now >= self.next_health {
+        // Admission can discard gameplay frames sent before the player binding.
+        if stats.ready && now >= self.next_health {
             self.send(C2S_KEEPALIVE, &[])?;
             if let Some((_, sent)) = self.marker {
                 if now.duration_since(sent) > Duration::from_secs(120) {
