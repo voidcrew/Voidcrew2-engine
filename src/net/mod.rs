@@ -84,7 +84,7 @@ pub fn wire_log_secrets() -> bool {
 
 /// Whether `RUSTYOND_WIRE_LOG` is configured in the environment.
 pub fn wire_log_configured() -> bool {
-    std::env::var_os("RUSTYOND_WIRE_LOG").is_some_and(|v| !v.is_empty())
+    std::env::var_os("RUSTYOND_WIRE_LOG").is_some()
 }
 
 /// Whether `RUSTYOND_MAP_CAPTURE` is configured in the environment.
@@ -191,11 +191,8 @@ pub fn trace(category: &str) -> bool {
     let enabled = ENABLED.get_or_init(|| {
         let Some(value) = std::env::var_os("RUSTYOND_WIRE_LOG") else { return Vec::new() };
         let value = value.to_string_lossy().to_ascii_lowercase();
-        if value.trim().is_empty() {
-            return Vec::new();
-        }
         let mut list = Vec::new();
-        for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        for token in value.split(',').map(str::trim) {
             match token {
                 "net" | "ui" | "map" | "hud" | "hud_detail" => list.push(token.to_string()),
                 "all" => list.extend(["net", "ui", "map"].map(String::from)),

@@ -167,7 +167,7 @@ pub fn handle_isbanned_error(
             false
         }
         IsBannedErrorPolicy::Allow => {
-            eprintln!("world/IsBanned error: {}", crate::net::sanitize_single_line(error));
+            server.log_peer_event(login.addr, "ban_check_error", || format!("world/IsBanned error: {error}"));
             finish_gate(vm, server, login, BanVerdict::Allow)
         }
     }

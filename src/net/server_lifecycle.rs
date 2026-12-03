@@ -231,13 +231,13 @@ impl Server {
             return false;
         }
         let c = &self.clients[idx];
-        if self.lifecycle.flood.is_banned(c.addr.ip()) {
-            eprintln!(
-                "[rustyond] {} logged in from an IP banned for this session by the topic limiter; dd.exe refuses it as a host ban, rustyond does not yet",
-                c.addr
-            );
+        let (addr, conn) = (c.addr, c.conn_id);
+        if self.lifecycle.flood.is_banned(addr.ip()) {
+            self.log_peer_event(addr, "topic_ban_login", || format!(
+                "[rustyond] {addr} logged in from an IP banned for this session by the topic limiter; dd.exe refuses it as a host ban, rustyond does not yet"
+            ));
         }
-        self.lifecycle.held.insert(c.conn_id);
+        self.lifecycle.held.insert(conn);
         true
     }
 

@@ -1567,8 +1567,8 @@ pub struct Server {
     pending_tiles: super::wire::PendingTiles,
     /// Dispatched commands whose response flush has not happened yet.
     pending_latency: HashMap<u64, Vec<(Instant, &'static str, Option<crate::input_trace::CommandTrace>)>>,
-    /// Per-link rate limiter for default per-message diagnostics (at most 1 line/link/minute).
     last_log_flush: Option<Instant>,
+    /// Per-link rate limiter for default per-message diagnostics.
     diag_log: super::log_limit::LinkDiagLimiter,
     /// Per-address flood collapser for connect/disconnect lines.
     conn_log: super::log_limit::AddrConnLimiter,
@@ -4753,7 +4753,9 @@ impl Server {
                 }
                 Err(payload) => {
                     let msg = super::panic_payload_text(&*payload);
-                    eprintln!("[net] panic handling read from {addr} (conn={conn_id}): {msg}; ending link");
+                    for line in self.conn_log.event(addr, "read_panic", Instant::now(), || format!(
+                        "[net] panic handling read from {addr} (conn={conn_id}): {msg}; ending link"
+                    )) { eprintln!("{line}"); }
                     drop_frames.push(i);
                     if !panicked.contains(&i) {
                         panicked.push(i);
@@ -4802,7 +4804,9 @@ impl Server {
                 }
                 Err(payload) => {
                     let msg = super::panic_payload_text(&*payload);
-                    eprintln!("[net] panic decoding frame from {addr} (conn={conn_id}): {msg}; ending link");
+                    for line in self.conn_log.event(addr, "decode_panic", Instant::now(), || format!(
+                        "[net] panic decoding frame from {addr} (conn={conn_id}): {msg}; ending link"
+                    )) { eprintln!("{line}"); }
                     drop_frames.push(i);
                     if !panicked.contains(&i) {
                         panicked.push(i);
@@ -4846,9 +4850,9 @@ impl Server {
                                 "shared frame handler 0x{typ:04x} for {addr} (conn={conn_id}): {msg}"
                             )));
                         }
-                        eprintln!(
+                        for line in self.conn_log.event(addr, "frame_panic", Instant::now(), || format!(
                             "[net] panic handling c2s type=0x{typ:04x} from {addr} (conn={conn_id}): {msg}; ending link"
-                        );
+                        )) { eprintln!("{line}"); }
                         if !panicked.contains(&i) {
                             panicked.push(i);
                         }
@@ -8335,7 +8339,7 @@ mod tests {
         // Poll must succeed (no panic escapes, server keeps running).
         for _ in 0..20 {
             server.poll(Duration::from_millis(5)).unwrap();
-            if server.clients.len() == 1 {
+            if server.clients.len() == 1 && server.topics.iter().any(|t| t.connection == conn_b) {
                 break;
             }
         }
@@ -8390,6 +8394,7 @@ mod tests {
             server.poll(Duration::ZERO).unwrap();
             assert_eq!(server.clients.len(), 2);
             crate::runtime::with_test_vm(|vm| {
+                let _bound = vm.exec.bind_world(&vm.world);
                 server.dispatch_shared(1, "login bind", |_| {
                     // The fixture stores its new object into global[0]. Hold
                     // a reader so the actual VM write unwinds after allocation.
@@ -8402,7 +8407,7 @@ mod tests {
         let peers = [TcpStream::connect(addr).unwrap(), TcpStream::connect(addr).unwrap()];
         ready_tx.send(()).unwrap();
         let fatal = super::super::panic_payload_text(&*worker.join().unwrap_err());
-        assert!(fatal.contains("shared game state during login bind"), "{fatal}");
+        assert!(fatal.contains("shared game state during login bind") && fatal.contains("borrowed"), "{fatal}");
         for mut peer in peers {
             peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             match peer.read(&mut [0]) {

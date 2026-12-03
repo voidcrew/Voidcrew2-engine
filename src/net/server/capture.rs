@@ -31,11 +31,17 @@ impl Capture {
                 .open(dir.join(format!("link-{id}.{ext}")))
                 .map(BufWriter::new)
         };
-        Ok(Self {
-            bytes: open("s2c")?,
-            index: open("jsonl")?,
-            offset: 0,
-        })
+        let bytes = open("s2c")?;
+        match open("jsonl") {
+            Ok(index) => Ok(Self { bytes, index, offset: 0 }),
+            Err(error) => {
+                // create_new succeeded for our data file only. Preserve the
+                // index (which may be a pre-existing operator capture).
+                drop(bytes);
+                let _ = std::fs::remove_file(dir.join(format!("link-{id}.s2c")));
+                Err(error)
+            }
+        }
     }
 
     fn frame(&mut self, frame: &[u8]) -> io::Result<()> {
