@@ -1,0 +1,58 @@
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+
+/proc/t1()
+    var/turf/T = locate(1,1,1)
+    var/area/A = T.loc
+    var/mutable_appearance/mask = new
+    mask.icon_state = "mask"
+    var/mutable_appearance/same = new
+    same.icon_state = "mask"
+    A.overlays += list(mask)
+    var/list/ordinary = A.overlays.Copy()
+    var/mutable_appearance/different = new
+    different.icon_state = "outside"
+    var/before = "[mask in A.overlays]|[same in A.overlays]|[different in A.overlays]|[mask in ordinary]|[A.overlays[1] in ordinary]"
+    mask.icon_state = "different"
+    return "[before]|[mask in A.overlays]|[A.overlays.Find(same)]"
+
+/proc/t2()
+    var/obj/O = new
+    var/image/I = image(icon_state="layer")
+    O.underlays += I
+    O.overlays += "layer"
+    return "[I in O.underlays]|[I.appearance in O.underlays]|["layer" in O.overlays]|[O.overlays[1] in O.overlays]"
+
+/proc/t3()
+    var/obj/O = new
+    var/mutable_appearance/M = new
+    var/image/I = image(icon_state="img")
+    var/obj/source = new
+    source.icon_state = "atom"
+    M.icon_state = "mask"
+    O.overlays += list(M, I, source)
+    O.underlays += list(M, I, source)
+    return "[M in O.overlays]|[M in O.underlays]|[I in O.overlays]|[I in O.underlays]|[source in O.overlays]|[source in O.underlays]"
+
+/proc/t4()
+    var/obj/O = new
+    var/mutable_appearance/M = new
+    M.icon_state = "turned"
+    M.dir = EAST
+    O.overlays += M
+    O.underlays += M
+    var/with_dir = "[M in O.overlays]|[M in O.underlays]|[M.appearance in O.overlays]|[M.appearance in O.underlays]"
+    M.dir = WEST
+    return "[with_dir]|[M in O.overlays]|[M in O.underlays]"
+
+/world/New()
+    ..()
+    var/list/results = list()
+    results += "T1=[t1()]"
+    results += "T2=[t2()]"
+    results += "T3=[t3()]"
+    results += "T4=[t4()]"
+    text2file(jointext(results, "\n"), "oracle_overlaymembership.txt")
+    del(world)

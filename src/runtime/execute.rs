@@ -4006,6 +4006,16 @@ impl<'a> Vm<'a> {
                             let needle = stack.pop().unwrap_or(Val::null());
                             let cont = stack.pop().unwrap_or(Val::null());
                             if cont.tag == 0x28 {
+                                // An overlays or underlays list tests a mutable appearance by its
+                                // current snapshot. Find() and ordinary lists use the original value.
+                                let needle = if needle.tag == 0x29
+                                    && f.heap().class_of(needle.data).is_some_and(|class| self.world.dir_set.is_mutable_class(class))
+                                    && self.overlay_list_owner(cont.data).is_some()
+                                {
+                                    self.read_appearance(f, needle)
+                                } else {
+                                    needle
+                                };
                                 found = f.with_list_positions(cont.data, |items| {
                                     if self.debug.isin {
                                         eprintln!(
