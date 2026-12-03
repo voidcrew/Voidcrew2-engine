@@ -1,4 +1,5 @@
 //! Headless, warm-cache players for a loopback RustDream benchmark.
+mod picture;
 use crate::net::{
     bytes::{Reader, Writer, le32},
     cipher::decrypt_body,
@@ -8,6 +9,7 @@ use crate::net::{
     resource::res_id,
     world::{DIR_EAST, DIR_NORTH, DIR_SOUTH, DIR_WEST},
 };
+use picture::{Picture, PictureCapture};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -22,6 +24,8 @@ const HELP: &str = "byond-dmb load-client --connect 127.0.0.1:PORT --clients N -
   --ramp SECONDS       first-to-last login interval (default 2/s, maximum 3/s)
   --duration SECONDS   hold after last login attempt (default 60, maximum 43200)
   --stop-file PATH     finish early when this local file appears
+  --picture PATH       save the first player's wire picture as JSON Lines at each
+                       output(\"RD_PICTURE <marker>\", \"rdpicture\") from the game
 N is 1..80. Each player makes one guest connection. Output is JSON Lines on stdout.
 Scripts repeat. One command per line. # begins a comment on its own line:
   walk north|south|east|west     turn north|south|east|west
@@ -288,6 +292,7 @@ struct Link {
     // One representative client compares consecutive definitions of the same
     // id, without copying the world's entire appearance cache for each link.
     appearance_bodies: Option<BTreeMap<u32, Vec<u8>>>,
+    picture: Option<PictureCapture>,
 }
 
 impl Link {
@@ -326,6 +331,7 @@ impl Link {
             position: [None, None],
             map_width: 500,
             appearance_bodies: (id == 1).then(BTreeMap::new),
+            picture: None,
         })
     }
 
@@ -377,24 +383,30 @@ impl Link {
         }
         // Payload is opaque for counted map, sound and interface messages.
         // Decrypt only the handful that drive link and window state.
-        if !matches!(
-            typ,
-            S2C_HANDSHAKE
-                | S2C_CLIENT_READY
-                | S2C_SELFREF
-                | S2C_WORLDSTATE
-                | S2C_SYNC_MARKER
-                | C2S_SYNC_MARKER
-                | S2C_WINGET
-                | S2C_WINSET
-                | S2C_MEASURE_TEXT
-                | S2C_BROWSE
-                | S2C_OUTPUT
-        ) {
+        let picture_frame = self.picture.is_some() && Picture::handles(typ);
+        if !picture_frame
+            && !matches!(
+                typ,
+                S2C_HANDSHAKE
+                    | S2C_CLIENT_READY
+                    | S2C_SELFREF
+                    | S2C_WORLDSTATE
+                    | S2C_SYNC_MARKER
+                    | C2S_SYNC_MARKER
+                    | S2C_WINGET
+                    | S2C_WINSET
+                    | S2C_MEASURE_TEXT
+                    | S2C_BROWSE
+                    | S2C_OUTPUT
+            )
+        {
             return Ok(());
         }
         let body = decrypt_body(&frame.payload, self.key)
             .map_err(|_| format!("checksum for 0x{typ:04x}"))?;
+        if picture_frame && let Some(picture) = &mut self.picture {
+            picture.apply(typ, &body);
+        }
         let mut r = Reader::new(&body);
         match typ {
             S2C_HANDSHAKE if !self.logged_in => {
@@ -492,11 +504,21 @@ impl Link {
             }
             S2C_OUTPUT => {
                 let value = r.cstr().unwrap_or_default();
+                let control = r.cstr().unwrap_or_default();
+                if control == b"rdpicture"
+                    && let Some(picture) = &mut self.picture
+                    && let Some(marker) = value.strip_prefix(b"RD_PICTURE ")
+                {
+                    picture.save(
+                        String::from_utf8_lossy(marker).trim_end(),
+                        self.appearance_bodies.as_ref().unwrap(),
+                    )?;
+                }
                 // Suspended windows receive an encoded JSON ping when reopened.
                 if value.len() < 256 {
                     let lower = String::from_utf8_lossy(value).to_ascii_lowercase();
                     if lower.contains("%22type%22%3a%22ping%22") {
-                        let control = String::from_utf8_lossy(r.cstr().unwrap_or_default());
+                        let control = String::from_utf8_lossy(control);
                         if let Some(id) = control.strip_suffix(":update") {
                             self.window_event(id.trim_end_matches(".browser"), "ping/reply")?;
                         }
@@ -690,6 +712,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut duration = Duration::from_secs(60);
     let mut script = None;
     let mut stop_file = None;
+    let mut picture_path = None;
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!("{HELP}");
@@ -707,6 +730,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--duration" => duration = seconds(&value, 43200.0)?,
             "--script" => script = Some(PathBuf::from(value)),
             "--stop-file" => stop_file = Some(PathBuf::from(value)),
+            "--picture" => picture_path = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option {arg}")),
         }
     }
@@ -735,6 +759,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         return Err("duration must be positive".into());
     }
     let start = Instant::now();
+    let mut picture = picture_path.map(PictureCapture::create).transpose()?;
     emit(
         json!({"event":"start","connect":addr.to_string(),"requested":count,"login_gap_s":gap.as_secs_f64(),
         "duration_s":duration.as_secs_f64(),"cache":"warm","script":path.display().to_string()}),
@@ -755,7 +780,12 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             let label = format!("rdload{id:03}");
             let (guest, login) = guest_login(&label);
             let (link, reason) = match Link::connect(addr, id, login, now) {
-                Ok(link) => (Some(link), None),
+                Ok(mut link) => {
+                    if id == 1 {
+                        link.picture = picture.take();
+                    }
+                    (Some(link), None)
+                }
                 Err(e) => (None, Some(format!("connect: {e}"))),
             };
             if let Some(e) = &reason {
