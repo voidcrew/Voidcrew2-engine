@@ -67,6 +67,8 @@ pub(super) struct Picture {
     window: [u16; 2],
     view: [u16; 2],
     eye: [Option<u16>; 2],
+    self_ref: Option<u32>,
+    explicit_eye: Option<bool>,
     z: Option<u16>,
     footprint: HashSet<Coord>,
     // Includes remote turfs supplied for a vis_contents link.
@@ -116,6 +118,7 @@ impl Picture {
         matches!(
             typ,
             S2C_HANDSHAKE
+                | S2C_SELFREF
                 | BOUNDS
                 | S2C_MAPGRID
                 | S2C_MAPGRID_DELTA
@@ -135,6 +138,7 @@ impl Picture {
         let mut r = Reader::new(body);
         match typ {
             S2C_HANDSHAKE => self.wide_verbs = *body.get(10)? & 2 != 0,
+            S2C_SELFREF => self.self_ref = Some(r.u32le()?),
             BOUNDS => {
                 self.world = [r.u16le()?, r.u16le()?];
                 self.window = [r.u16le()?, r.u16le()?];
@@ -256,7 +260,9 @@ impl Picture {
                 }
             }
             if flags & 6 != 0 {
-                if r.u8()? == 0 {
+                let explicit = r.u8()? == 0;
+                self.explicit_eye = Some(explicit);
+                if explicit {
                     r.take(5)?;
                 }
                 r.take(21)?;
@@ -529,7 +535,8 @@ impl Picture {
                 .unwrap_or(Value::Null);
         }
         let eye = [self.eye[0], self.eye[1], self.z].map(|axis| axis.map(|n| u32::from(n) + 1));
-        json!({"marker":marker, "eye":eye, "view":self.view, "world":self.world,
+        json!({"marker":marker, "eye":eye, "self_ref":self.self_ref, "explicit_eye":self.explicit_eye,
+            "view":self.view, "world":self.world,
             "missing_cells":missing_cells, "cells":cells, "screen":screen, "vis_records":vis_records,
             "appearances":appearances})
     }
@@ -561,6 +568,7 @@ mod tests {
         let mut picture = Picture::default();
         for (kind, body) in [
             (BOUNDS, world::INIT_BOUNDS_2),
+            (S2C_SELFREF, world::INIT_SELF_REF),
             (S2C_MAPGRID, world::MAP_GRID),
             (S2C_INVIEW, world::INVIEW_OBSTACLE),
             (S2C_WORLDSTATE, world::WORLDSTATE_INIT),
@@ -569,6 +577,8 @@ mod tests {
         }
         let result = picture.snapshot("stock", &stock_definitions());
         assert_eq!(result["eye"], json!([5, 6, 1]));
+        assert_eq!(result["self_ref"], 0);
+        assert_eq!(result["explicit_eye"], false);
         assert_eq!(result["missing_cells"], 0);
         let cells = result["cells"].as_array().unwrap();
         assert_eq!(cells.len(), 13 * 13);

@@ -1203,14 +1203,17 @@ impl MapLink {
         if eye == mob {
             return fallback;
         }
-        let Some(appid) = world.and_then(|world| world.objects.get(eye)).map(|o| o.appid) else {
+        let Some(world) = world else { return fallback };
+        let appid = if let Some((x, y, z)) = self.view.as_ref().and_then(|view| view.eye_state.turf_eye) {
+            world.turf_appid(x, y, z)
+        } else if let Some(object) = world.objects.get(eye) {
+            object.appid
+        } else {
             return fallback;
         };
         // A map appearance normally goes out with the viewport's object frames,
         // but an eye atom outside the cache still needs its body before `0x0007`.
-        if let Some(world) = world {
-            self.ensure_appid(world, appid);
-        }
+        self.ensure_appid(world, appid);
         appid
     }
 
@@ -2505,6 +2508,13 @@ fn vm_turf_wire_coords(vm: &Vm<'_>, turf: u32) -> Option<(u16, u16, u16)> {
         return None;
     }
     Some(((x - 1) as u16, (y - 1) as u16, (z - 1) as u16))
+}
+
+fn explicit_turf_eye(vm: &Vm<'_>, mob: u32, eye: u32) -> Option<(u16, u16, u16)> {
+    if eye == mob || super::wire::live_object_kind(vm, eye) != Some(0x0a) {
+        return None;
+    }
+    vm_turf_wire_coords(vm, eye)
 }
 
 /// Flat wire cell of a VM turf.
@@ -4098,6 +4108,7 @@ impl Server {
         let eye = eye_state_for_vm(vm, target.mob, world.view_mode).map(|mut eye| {
             if let Some(client) = c.vm_client { eye.pixel = super::wire::pixel_offsets(vm, client); }
             eye.eye_ref = wire_eye_ref(world, target.eye, target.mob);
+            eye.turf_eye = explicit_turf_eye(vm, target.mob, target.eye);
             eye
         });
         if self.capture_dir.is_some() {
@@ -4138,6 +4149,7 @@ impl Server {
         let eye = self.world.as_ref()
             .and_then(|world| eye_state_for_vm(vm, target.mob, world.view_mode))
             .map(|mut eye| {
+                eye.turf_eye = explicit_turf_eye(vm, target.mob, target.eye);
                 if let Some(client) = client {
                     eye.pixel = super::wire::pixel_offsets(vm, client);
                 }
@@ -6641,10 +6653,15 @@ impl Server {
         c.vision_sent = VisionSent::fresh();
         let delta = VisionDelta { bounds: true, ..c.take_vision(&eye, None) };
         let (record, mode) = c.take_self_record(Some(snapshot), mob, eye_atom);
+        let self_appid = if eye.turf_eye.is_some() {
+            c.self_appearance_appid(Some(snapshot), mob, dir)
+        } else {
+            identity_appid
+        };
         c.send(
             S2C_WORLDSTATE,
             &snapshot.worldstate_for_live_eye_mode(
-                x, y, z, dir, true, viewport, &eye, record, &delta, identity_appid,
+                x, y, z, dir, true, viewport, &eye, record, &delta, self_appid,
                 mode, mob, eye_atom,
             ),
         );
@@ -6761,6 +6778,7 @@ impl Server {
             .filter(|value| value.tag == 0x29)
             .map_or(mob, |value| value.data);
         let eye = eye_state_for_vm(vm, eye_atom, view_mode).map(|mut eye| {
+            eye.turf_eye = explicit_turf_eye(vm, mob, eye_atom);
             if let Some(client) = client_id {
                 eye.pixel = super::wire::pixel_offsets(vm, client);
             }
@@ -7692,6 +7710,22 @@ mod tests {
         server.clients[0].view.as_mut().unwrap().eye = 1;
         let eye = server.clients[0].self_appearance_appid(server.world.as_ref(), 900, 2);
         assert_eq!(eye, 3, "eye perspective names the eye atom's appearance");
+
+        // A fixed turf eye is absent from the movable table. Its self-record
+        // appearance still follows the eye as it does for a remote movable.
+        let c = &mut server.clients[0];
+        let self_ref = c.self_rec.reference;
+        let view = c.view.as_mut().unwrap();
+        view.eye = 123;
+        view.eye_state.turf_eye = Some((5, 5, 0));
+        let eye = c.self_appearance_appid(server.world.as_ref(), 900, 2);
+        assert_eq!(eye, 2, "the chart cell supplies the look when the player is elsewhere");
+        let (record, mode) = c.take_self_record(server.world.as_ref(), 900, 123);
+        assert_eq!((record.reference, mode), (self_ref, SelfRecordMode::Full));
+        let view = c.view.as_mut().unwrap();
+        view.eye = 900;
+        view.eye_state.turf_eye = None;
+        assert_eq!(c.self_appearance_appid(server.world.as_ref(), 900, 2), 4242);
     }
 
     #[test]

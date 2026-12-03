@@ -343,6 +343,9 @@ pub struct EyeState {
     /// object id is only a fallback for an eye with no map record. Vision
     /// diffs ignore it.
     pub eye_ref: Option<EyeRef>,
+    /// A turf eye has a map cell rather than a movable record. Preserve its
+    /// coordinates for the map publisher when it chooses the self-record look.
+    pub turf_eye: Option<(u16, u16, u16)>,
 }
 
 impl PartialEq for EyeState {
@@ -1217,6 +1220,7 @@ pub fn eye_state_for_vm(vm: &Vm<'_>, id: u32, view_mode: u8) -> Option<EyeState>
         // The caller fills the bound client's offset and explicit-eye wire ref.
         pixel: [0; 4],
         eye_ref: None,
+        turf_eye: None,
     })
 }
 
@@ -4755,6 +4759,7 @@ impl WireWorld {
             glide_size: self.glide_size,
             pixel: [0; 4],
             eye_ref: None,
+            turf_eye: None,
         }
     }
 
