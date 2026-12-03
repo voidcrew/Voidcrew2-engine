@@ -123,6 +123,8 @@ impl Drop for Predecode {
 }
 
 impl Predecode {
+    pub(super) fn enabled(&self) -> bool { self.enabled }
+
     #[cfg(test)]
     pub(super) fn enable(&mut self) { self.enabled = true; }
 

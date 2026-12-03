@@ -651,6 +651,35 @@ impl<'a> Vm<'a> {
         self.call_as_program(idx, args.into(), depth, src, usr, wait_override, None)
     }
 
+    /// These entire procedures have no stores, nested calls, debug markers or
+    /// suspension points. A scalar result needs no released-reference check.
+    /// Observers that inspect a live frame continue through the interpreter.
+    fn scalar_leaf_return(&self, idx: usize, code: &[u32], args: &[Val], src: Val, usr: Val) -> Option<Val> {
+        use crate::bytecode::AM_ARG;
+        let result = match code {
+            [0x00] => Val::null(),
+            [0x50, value, 0x12, 0x00] => Val::num(*value as i32 as f32),
+            [0x33, AM_ARG, slot, 0x12, 0x00] => {
+                let value = args.get(*slot as usize).copied().unwrap_or_else(Val::null);
+                if !matches!(value.tag, 0x00 | 0x06 | 0x2a) { return None; }
+                value
+            }
+            _ => return None,
+        };
+        if self.debug.profile || self.debug.profile_ops || self.debug.mi
+            || self.boot_audit.is_some() || self.world.region_profile.is_some()
+            || self.native_sample_proc == Some(idx) || self.predecode.enabled()
+            || self.exec.extra_return.get() || crate::profiler::active()
+        { return None; }
+        if !self.world.ref_counts.borrow_mut().release_leaf_roots(args, src, usr) { return None; }
+        #[cfg(feature = "vm-counters")]
+        {
+            crate::vm_counters::instruction(code[0]);
+            if code[0] != 0x00 { crate::vm_counters::instruction(0x12); }
+        }
+        Some(result)
+    }
+
     pub(crate) fn call_as_program(&self, idx: usize, args: CallArgs, depth: usize, src: Val, usr: Val, wait_override: Option<bool>, program: Option<&[u32]>) -> Result<Val, String> {
         if depth > DD_RECURSION_LIMIT {
             // dd.exe's safety check, which `world.loop_checks = 0` turns off. Past that
@@ -684,10 +713,15 @@ impl<'a> Vm<'a> {
             self.audit_call(pp, src, &args);
             self.audit_subsystem_init(idx, src, &args, None);
         }
+        let code = program.unwrap_or(self.lists.get(p.code).ok_or_else(|| format!("bad code list {}", p.code))?);
+        if code.len() <= 5 && p.boot == super::progress::BootProc::Other
+            && let Some(result) = self.scalar_leaf_return(idx, code, &args, src, usr)
+        {
+            return Ok(result);
+        }
         let prev_proc = self.exec.cur_proc.get();
         self.exec.cur_proc.set(idx);
         if p.boot == super::progress::BootProc::Genesis { self.genesis_seen.set(true); }
-        let code = program.unwrap_or(self.lists.get(p.code).ok_or_else(|| format!("bad code list {}", p.code))?);
         let nlocals = self.lists.get(p.locals).map(|v| v.len()).unwrap_or(0);
         let nargs = self.lists.get(p.args).map_or(0, |v| v.len() / 4);
         let mut buffers = self.exec.call_buffers.borrow_mut().pop().unwrap_or_default();
@@ -739,24 +773,7 @@ impl<'a> Vm<'a> {
         self.exec.call_stack.borrow_mut().pop();
         self.exec.trace.borrow_mut().pop();
         self.exec.cur_proc.set(prev_proc);
-        // The frame is about to go away. A suspended copy, if any, is still a
-        // native root, so these candidates are deferred until that copy ends.
-        super::refcount::release_frame_roots(&f);
-        if let Some(value) = returned {
-            // Dropping a frame's locals can make containers zero. Settle them
-            // here with the returned value protected as the caller's new root.
-            // Frames that produced no zero transition skip the root scan; a
-            // nested call's transition is settled when that call exits.
-            // Parked candidates belong to this frame and must be promoted even
-            // when it produced no new zero transition itself.
-            self.world
-                .ref_counts
-                .borrow_mut()
-                .promote_deferred(&f as *const Frame as usize);
-            if self.world.ref_counts.borrow().candidate_seq() > zero_seq_at_entry {
-                self.settle_zero_queue_on_exit(&f, value);
-            }
-        }
+        self.release_call_frame(&f, returned, zero_seq_at_entry);
         let result = match out {
             Ok(Outcome::Done(v)) => {
                 if p.boot.reports_ship() { self.report_boot_ship(idx, &f, Some(v)); }

@@ -3947,14 +3947,14 @@ impl<'a> Vm<'a> {
                 0xb5 => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let argv = pop_arguments(stack, argc);
+                    let argv = pop_frame_args(stack, argc);
                     let name = stack.pop().unwrap_or(Val::null());
                     let recv = stack.pop().unwrap_or(Val::null());
                     let mut out = Val::null();
                     let mut found = None;
                     if name.tag == 0x06 && !self.string_text(name.data).starts_with('/') {
                         // call(object, "name")(): a virtual call by name on the receiver.
-                        out = self.invoke(Var::DynamicProc(name.data), argv.into(), f, depth, None, Some(recv))?;
+                        out = self.invoke(Var::DynamicProc(name.data), argv, f, depth, None, Some(recv))?;
                         if self.exec.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                             return Ok(Outcome::Yielded);
@@ -3979,7 +3979,7 @@ impl<'a> Vm<'a> {
                         found = Some(name.data as usize);
                     }
                     if let Some(i) = found {
-                        out = self.call_frame(i, argv, depth + 1, recv, f)?;
+                        out = self.call_frame_args(i, argv, depth + 1, recv, f)?;
                         if self.exec.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                             return Ok(Outcome::Yielded);
