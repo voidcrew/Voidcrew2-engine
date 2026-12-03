@@ -3909,13 +3909,19 @@ impl Server {
         let mut recycled = Vec::new();
         for event in events {
             let ImageEvent::Update { image, fields, call_id, .. } = event else { continue };
+            // A modify is addressed only to current holders. Delay identity,
+            // location refs and look allocation until there is a recipient.
+            let recipients: Vec<_> = self.images.held.iter().filter_map(|(&conn, held)| {
+                let at = held.images.iter().position(|i| i.object == image)?;
+                Some((conn, at))
+            }).collect();
+            if recipients.is_empty() { continue; }
             let Some(record) = self.images.record_snapshot(
                 vm, resources, world, image, &fields, &mut recycled,
             ) else { continue };
-            for (conn, held) in self.images.held.iter_mut() {
-                let Some(at) = held.images.iter().position(|i| i.object == image) else { continue };
-                held.replace(at, record.clone());
-                frames.entry(call_id).or_insert_with(Vec::new).push((*conn, record.clone()));
+            for (conn, at) in recipients {
+                self.images.held.get_mut(&conn).unwrap().replace(at, record.clone());
+                frames.entry(call_id).or_insert_with(Vec::new).push((conn, record.clone()));
             }
         }
         for appid in recycled {
@@ -9378,6 +9384,31 @@ mod tests {
         assert_eq!(&body[1..5], &far_ref.to_le_bytes());
         assert_eq!(body[11], 1, "a replay is fresh");
         assert_eq!(f32::from_le_bytes(body[7..11].try_into().unwrap()), -2.0);
+    }
+
+    #[test]
+    fn unheld_animation_update_does_not_reserve_an_image_identity() {
+        use crate::runtime::{ImageEvent, Val};
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+            }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let class = vm.class_paths.iter().position(|path| path == "/image").unwrap() as u32;
+            let object = vm.heap().alloc(class, &[(vm.type_field, Val { tag: 0x3f, data: class })]);
+            let fields = std::rc::Rc::new(vm.fields_of(object));
+            let update = || ImageEvent::Update { image: object, fields: fields.clone(), call_id: 1, order: 1 };
+            server.images.held.entry(5).or_default();
+            assert!(server.record_animate_image_updates(vm, &[], vec![update()]).is_empty());
+            assert_eq!(server.images.census()["ids"], 0);
+            let world = server.world.as_mut().unwrap();
+            let first = server.images.record_snapshot(vm, &[], world, object, &fields, &mut vec![]).unwrap();
+            assert_eq!(first.image_id, 0);
+            server.images.held.get_mut(&5).unwrap().images.push(first);
+            let updates = server.record_animate_image_updates(vm, &[], vec![update()]);
+            assert_eq!(updates[&1][0].0, 5);
+            assert_eq!(updates[&1][0].1.image_id, 0);
+        });
     }
 
     #[test]
