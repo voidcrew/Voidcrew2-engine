@@ -75,6 +75,7 @@ const LIMITS_NS: [u64; 257] = {
 struct Histogram {
     buckets: [u64; LIMITS_NS.len() + 1],
     count: u64,
+    over_50_ms: u64,
     max: Duration,
 }
 
@@ -82,6 +83,7 @@ impl Histogram {
     const EMPTY: Self = Self {
         buckets: [0; LIMITS_NS.len() + 1],
         count: 0,
+        over_50_ms: 0,
         max: Duration::ZERO,
     };
 
@@ -90,6 +92,7 @@ impl Histogram {
         let index = LIMITS_NS.partition_point(|&limit| u128::from(limit) < ns);
         self.buckets[index] += 1;
         self.count += 1;
+        self.over_50_ms += u64::from(d > Duration::from_millis(50));
         self.max = self.max.max(d);
     }
 
@@ -135,9 +138,10 @@ pub(crate) fn snapshot() -> Vec<(&'static str, f64)> {
 }
 
 /// Probe-only phase boundary. The caller runs in a dedicated headless world.
-pub(super) fn take_tick_summary() -> [f64; 4] {
+pub(super) fn take_tick_summary() -> ([f64; 4], u64) {
     let mut stages = HISTOGRAMS.lock().unwrap();
-    std::mem::replace(&mut stages[Stage::Tick as usize], Histogram::EMPTY).summary()
+    let ticks = std::mem::replace(&mut stages[Stage::Tick as usize], Histogram::EMPTY);
+    (ticks.summary(), ticks.over_50_ms)
 }
 
 pub(crate) struct Timer(Stage, Instant);
@@ -245,6 +249,10 @@ mod tests {
         assert_eq!((h.buckets[9], h.buckets[10]), (1, 1));
         assert_eq!(h.percentile(50), Duration::from_nanos(1125));
         assert_eq!(h.percentile(99), Duration::from_nanos(2001));
+
+        h.add(Duration::from_millis(50));
+        h.add(Duration::from_nanos(50_000_001));
+        assert_eq!(h.over_50_ms, 1);
 
         let mut tail = Histogram::EMPTY;
         for _ in 0..99 {
