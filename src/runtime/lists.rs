@@ -698,6 +698,7 @@ impl Lists<'_> {
     }
 
     /// `L[key]` for a non-positional key.
+    #[inline]
     pub(crate) fn get(&self, id: u32, key: Val) -> Option<Val> {
         vm_count!(list_assoc_get);
         if let Some(p) = self.region_profile { p.list(id, false, "list.get"); }
@@ -740,6 +741,7 @@ impl Lists<'_> {
 
     /// `L[key]`: a number indexes a `/list`'s vector (one-based); anything else, and
     /// every key of an alist, looks up the tree. Bounds are the caller's to check.
+    #[inline]
     pub(crate) fn index_get(&self, id: u32, key: Val) -> Val {
         vm_count!(list_index_get);
         if let Some(p) = self.region_profile { p.list(id, false, "list.index_get"); }

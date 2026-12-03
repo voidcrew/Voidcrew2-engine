@@ -2108,6 +2108,7 @@ mod verb_frame_tests {
 
     fn key_down_info() -> ProcInfo {
         ProcInfo {
+            boot: Default::default(),
             code: 0,
             locals: 0,
             // List index, not an argument count. Four words == one argument.
@@ -2646,6 +2647,7 @@ fn run() {
         let args_ = pr.id(h.large);
         let words = lists.get(code as usize).map(|v| v.as_slice()).unwrap_or(&[]);
         let rp = strings.get(path_id as usize).cloned().unwrap_or_default();
+        let boot_hook = runtime::progress::BootProc::from_path(&rp);
         let rn = strings.get(name as usize).cloned().unwrap_or_default();
         if !quiet {
             println!(
@@ -2668,6 +2670,7 @@ fn run() {
         }
         proc_paths.push(strings.get(path_id as usize).cloned().unwrap_or_default());
         proc_infos.push(ProcInfo {
+            boot: boot_hook,
             code: code as usize,
             locals: locals as usize,
             args: args_ as usize,

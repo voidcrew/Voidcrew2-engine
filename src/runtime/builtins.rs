@@ -1768,17 +1768,8 @@ impl<'a> Vm<'a> {
         made(result)
     }
 
-    /// The `/matrix` procs the compiler emits as ordinary method calls. Every proc
-    /// except `Interpolate` changes `src` in place and returns it.
-    pub(crate) fn matrix_builtin(
-        &self,
-        f: &Frame,
-        src: Val,
-        name: &str,
-        argv: &[Val],
-    ) -> Option<Result<Val, String>> {
-        let m = self.matrix_components(f, src)?;
-        let op = match name {
+    pub(super) fn matrix_method(name: &str) -> Option<u32> {
+        Some(match name {
             "Multiply" => 1,
             "Add" => 2,
             "Subtract" => 3,
@@ -1788,7 +1779,20 @@ impl<'a> Vm<'a> {
             "Translate" => 7,
             "Interpolate" => 8,
             _ => return None,
-        };
+        })
+    }
+
+    /// The `/matrix` procs the compiler emits as ordinary method calls. Every proc
+    /// except `Interpolate` changes `src` in place and returns it.
+    pub(crate) fn matrix_builtin(
+        &self,
+        f: &Frame,
+        src: Val,
+        name: &str,
+        argv: &[Val],
+    ) -> Option<Result<Val, String>> {
+        let op = Self::matrix_method(name)?;
+        let m = self.matrix_components(f, src)?;
         // A trailing null is an omitted argument (Scale(2) is Scale(2, null)).
         let mut args: Vec<Val> = argv.to_vec();
         while args.last().is_some_and(|v| v.tag == 0x00) {

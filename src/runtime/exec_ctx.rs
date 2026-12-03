@@ -9,6 +9,8 @@ use std::rc::{Rc, Weak};
 pub(crate) struct ExecCtx {
     #[cfg(feature = "vm-counters")]
     pub(crate) scopes: crate::vm_counters::scopes::Scopes,
+    /// Empty locals and operand stacks from completed calls, reused by nested invocations.
+    pub(super) call_buffers: RefCell<Vec<super::state::CallBuffers>>,
     pub(super) cur_proc: Cell<usize>,
     pub(super) call_stack: RefCell<Vec<usize>>,
     /// A callee slept. Save the enclosing continuation and unwind.
@@ -63,6 +65,7 @@ impl ExecCtx {
         Self {
             #[cfg(feature = "vm-counters")]
             scopes: Default::default(),
+            call_buffers: Default::default(),
             cur_proc: Cell::new(usize::MAX),
             call_stack: Default::default(),
             suspended: Default::default(),

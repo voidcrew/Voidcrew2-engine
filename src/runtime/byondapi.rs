@@ -400,11 +400,6 @@ pub(crate) fn wait_for_await_progress(world: &WorldState, limit: std::time::Dura
     }
 }
 
-/// Consumed by `call_as`: whether this proc call is a Byondapi (waitfor=0) call.
-pub(crate) fn take_nowait() -> bool {
-    ExecCtx::current().nowait.replace(false)
-}
-
 /// `byond:` or `byond,await:` (each optionally with `@`, stdcall on 32-bit BYOND).
 /// Returns the export name and whether it is the await format.
 pub(crate) fn parse_function(function: &str) -> Option<(&str, bool)> {
@@ -747,11 +742,11 @@ impl<'a> Vm<'a> {
 
     fn api_call_proc(&self, cx: &Ctx, src: Val, name: &str, args: Vec<Val>) -> Val {
         let src = self.live(src);
-        let args = args.into_iter().map(|v| self.live(v)).collect();
+        let args: Vec<_> = args.into_iter().map(|v| self.live(v)).collect();
         let f = self.standalone(cx);
         let id = self.alloc_string(name.to_owned());
         self.exec.nowait.set(true);
-        let out = self.invoke(Var::DynamicProc(id), args, &f, cx.depth + 1, None, Some(src));
+        let out = self.invoke(Var::DynamicProc(id), args.into(), &f, cx.depth + 1, None, Some(src));
         self.api_call_result(cx, out)
     }
 

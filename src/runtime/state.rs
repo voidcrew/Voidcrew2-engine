@@ -629,7 +629,55 @@ pub(crate) struct Vector {
     pub(crate) z: f32,
 }
 
-/// Entry and resume trace records retain the argument buffer for that call slice.
+/// Temporary call operands. Most DM calls fit without allocating an argument vector.
+pub(crate) enum CallArgs {
+    Inline { len: u8, values: [Val; 4] },
+    Owned(Vec<Val>),
+}
+
+impl std::ops::Deref for CallArgs {
+    type Target = [Val];
+    fn deref(&self) -> &[Val] {
+        match self {
+            Self::Inline { len, values } => &values[..usize::from(*len)],
+            Self::Owned(values) => values,
+        }
+    }
+}
+
+impl From<Vec<Val>> for CallArgs {
+    fn from(values: Vec<Val>) -> Self { Self::Owned(values) }
+}
+
+impl CallArgs {
+    pub(crate) fn from_slice(args: &[Val]) -> Self {
+        if args.len() > 4 { return Self::Owned(args.to_vec()); }
+        let mut values = [Val::null(); 4];
+        values[..args.len()].copy_from_slice(args);
+        Self::Inline { len: args.len() as u8, values }
+    }
+}
+
+/// Only empty, uniquely owned argument buffers go back in the execution context.
+#[derive(Default)]
+pub(super) struct CallBuffers {
+    pub(super) args: Rc<Vec<Val>>,
+    pub(super) locals: Vec<Val>,
+    pub(super) stack: Vec<Val>,
+}
+
+impl CallBuffers {
+    pub(super) fn prepare(&mut self, args: CallArgs, nargs: usize, nlocals: usize) {
+        let dest = Rc::get_mut(&mut self.args).expect("pooled args have no other owners");
+        match args {
+            CallArgs::Owned(values) if values.capacity() >= nargs && !values.is_empty() => *dest = values,
+            values => dest.extend_from_slice(&values),
+        }
+        dest.resize(dest.len().max(nargs), Val::null());
+        self.locals.resize(nlocals, Val::null());
+    }
+}
+
 pub(crate) fn frame_args(args: Vec<Val>) -> Rc<Vec<Val>> {
     thread_local! { static EMPTY: Rc<Vec<Val>> = Rc::default(); }
     if args.is_empty() { EMPTY.with(Rc::clone) } else { Rc::new(args) }
@@ -1707,7 +1755,6 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
     match v {
         Var::SetCache(lhs, rhs) => {
             let target = get_var(f, &lhs);
-            counted::candidate(&f.world.ref_counts, f.cache.get());
             f.set_cache(target);
             set_var(f, *rhs, val);
         }
@@ -1741,10 +1788,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
             f.usr = val;
             if let Some(reference) = f.proc_ref.borrow().as_ref() { reference.usr.set(val); }
         }
-        Var::Cache => {
-            counted::candidate(&f.world.ref_counts, f.cache.get());
-            f.set_cache(val);
-        }
+        Var::Cache => f.set_cache(val),
         Var::CacheKey => {
             counted::candidate(&f.world.ref_counts, f.cache_key.get());
             f.cache_key.set(val);
@@ -1998,6 +2042,7 @@ impl ContentsIndex {
 }
 
 pub(crate) struct ProcInfo {
+    pub(crate) boot: super::progress::BootProc,
     pub(crate) code: usize,
     pub(crate) locals: usize,
     pub(crate) args: usize,
@@ -2966,6 +3011,7 @@ pub(super) mod multi_vm_tests {
                 vec![0, 0, 0],
             ];
             let mk_proc = |code: usize, locals_list: usize| ProcInfo {
+                boot: Default::default(),
                 code,
                 locals: locals_list,
                 args: 4,
@@ -3279,6 +3325,10 @@ pub(super) mod multi_vm_tests {
         // The same static call site sees alternating overridden and inherited methods.
         for (class, expected) in [(4, Some(2)), (5, Some(1)), (0, None), (4, Some(2))] {
             assert_eq!(vm.static_method(1, class, "ping"), expected);
+            assert_eq!(vm.dynamic_method(10, class, "ping"), expected);
+            // A different interned name maps to the same bounded cache slot.
+            assert_eq!(vm.dynamic_method(1034, class, "missing"), None);
+            assert_eq!(vm.dynamic_method(10, class, "ping"), expected);
         }
         assert_eq!(vm.world_proc("ping"), Some(3));
     }
@@ -3363,6 +3413,37 @@ pub(super) mod multi_vm_tests {
     }
 
     #[test]
+    fn dynamic_callback_keeps_its_bound_argument_across_sleep_and_buffer_reuse() {
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "callback.dm", ..Default::default() });
+        let handler = fixture.id_of("callback.dm");
+        let field = fixture.id_of("alpha");
+        fixture.proc_index.insert("/obj/proc/callback.dm".into(), 1);
+        // call(receiver, name)(arglist(list)) and save its return.
+        fixture.lists[0] = vec![0x33, AM_ARG, 0, 0x33, AM_ARG, 1, 0x33, AM_ARG, 2, 0xcc,
+            0x35, AM_GLOBAL, 1, 0x12];
+        fixture.lists[1] = vec![0x50, 1, 0x24, 0x33, AM_ARG, 0, 0x34, AM_GLOBAL, 2,
+            0x84, handler, 0x85, 27, 0x33, AM_SET_CACHE, AM_ARG, 1, field, 0x12];
+        let vm = fixture.vm();
+        let _bound = vm.exec.bind_world(&vm.world);
+        let receiver = Val::object(vm.heap().alloc(4, &[]));
+        let frame = vm.standalone_frame(receiver, 0);
+        let args = Val { tag: 0x28, data: frame.push_list(vec![Val::num(41.0), Val::null()]) };
+        let name = Val { tag: 0x06, data: handler };
+        vm.call(0, vec![receiver, name, args], 0, receiver).unwrap();
+        assert!(vm.exec.suspended.get());
+        // The pending callee has its own argument snapshot. A later write to the
+        // original list and a synchronous call may not change that snapshot.
+        frame.lists().set_argument(args.data, 0, Val::num(99.0));
+        vm.call_as_program(2, CallArgs::from_slice(&[Val::num(77.0)]), 0, WORLD, WORLD,
+            None, Some(&[0x33, AM_ARG, 0, 0x12])).unwrap();
+        vm.now.set(1);
+        vm.drain();
+        assert_eq!(vm.world.globals.borrow()[2], Val::num(41.0));
+        let sites = vm.error_sites.borrow();
+        assert!(sites.contains_key(&("Cannot read null.alpha".into(), "callback.dm".into(), 27)));
+    }
+
+    #[test]
     fn member_cache_checks_class_and_target_on_every_access() {
         let fixture = TestFixture::new(&ProbeConfig::default());
         let vm = fixture.vm();
@@ -3414,7 +3495,7 @@ pub(super) mod multi_vm_tests {
         vm.drain();
         assert_eq!(vm.world.globals.borrow()[3], Val::num(17.0));
 
-        vm.call_as_program(proc, Vec::new(), 0, WORLD, WORLD, None, Some(&program(31.0))).unwrap();
+        vm.call_as_program(proc, CallArgs::from_slice(&[]), 0, WORLD, WORLD, None, Some(&program(31.0))).unwrap();
         assert!(matches!(vm.pending.borrow().iter().next().unwrap().frames[0].code,
             CodeRef::Owned(_)));
         vm.now.set(2);

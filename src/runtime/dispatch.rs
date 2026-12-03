@@ -5,12 +5,23 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 
+#[derive(Clone, Copy)]
+struct StaticCall {
+    class: usize,
+    method: Option<usize>,
+    matrix_builtin: bool,
+}
+
+type DynamicCall = Cell<Option<(u32, usize, Option<usize>)>>;
+
 pub(crate) struct MethodIndex<'a> {
     methods: Vec<HashMap<&'a str, usize>>,
     classes: Vec<Option<usize>>,
     /// A call operand names the same method for the lifetime of this DMB.
     /// Keep the last receiver class for each compiled operand.
-    static_calls: Vec<Cell<Option<(usize, Option<usize>)>>>,
+    static_calls: Vec<Cell<Option<StaticCall>>>,
+    /// Interned name and live receiver class determine virtual dispatch.
+    dynamic_calls: Box<[DynamicCall]>,
     world: Option<usize>,
 }
 
@@ -25,7 +36,27 @@ impl<'a> MethodIndex<'a> {
         let classes = paths.iter().map(|path| owners.get(path.as_str()).copied()).collect();
         let count = procs.values().max().map_or(0, |last| last + 1);
         Self { methods, classes, world: owners.get("/world").copied(),
+            dynamic_calls: vec![Cell::new(None); 1024].into_boxed_slice(),
             static_calls: vec![Cell::new(None); count] }
+    }
+
+    fn dynamic_slot(&self, name: u32, class: usize) -> &DynamicCall {
+        &self.dynamic_calls[(name as usize ^ class.wrapping_mul(31)) % self.dynamic_calls.len()]
+    }
+
+    fn cached_call(&self, var: &Var, class: usize, cache: Val) -> Option<usize> {
+        match *var {
+            Var::StaticProc(id) if cache.tag != 0x28 => {
+                let hit = self.static_calls.get(id as usize)?.get()?;
+                // Native matrices can share a fallback class with ordinary datums.
+                (hit.class == class && !hit.matrix_builtin).then_some(hit.method.unwrap_or(id as usize))
+            }
+            Var::DynamicProc(id) | Var::Field(id) => {
+                let (name, owner, resolved) = self.dynamic_slot(id, class).get()?;
+                (name == id && owner == class).then_some(resolved).flatten()
+            }
+            _ => None,
+        }
     }
 
     fn lookup(&self, row: Option<usize>, name: &str) -> Option<usize> {
@@ -169,12 +200,23 @@ impl<'a> Vm<'a> {
         self.class_chain(Some(class)).find_map(|c| methods.lookup(*methods.classes.get(c)?, name))
     }
 
+    pub(super) fn dynamic_method(&self, name_id: u32, class: usize, name: &str) -> Option<usize> {
+        let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
+        let slot = methods.dynamic_slot(name_id, class);
+        if let Some((id, owner, resolved)) = slot.get() && id == name_id && owner == class {
+            return resolved;
+        }
+        let resolved = self.class_method(class, name);
+        slot.set(Some((name_id, class, resolved)));
+        resolved
+    }
+
     pub(super) fn static_method(&self, operand: usize, class: usize, name: &str) -> Option<usize> {
         let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
         let Some(slot) = methods.static_calls.get(operand) else { return self.class_method(class, name) };
-        if let Some((previous, resolved)) = slot.get() && previous == class { return resolved; }
+        if let Some(hit) = slot.get() && hit.class == class { return hit.method; }
         let resolved = self.class_method(class, name);
-        slot.set(Some((class, resolved)));
+        slot.set(Some(StaticCall { class, method: resolved, matrix_builtin: Self::matrix_method(name).is_some() }));
         resolved
     }
 
@@ -329,8 +371,8 @@ impl<'a> Vm<'a> {
         None
     }
 
-    pub(crate) fn invoke(&self, mut var: Var, argv: Vec<Val>, f: &Frame, depth: usize, arglist: Option<Val>, receiver: Option<Val>) -> Result<Val, String> {
-        let _caller = super::refcount::ActiveFrame::enter(f);
+    pub(crate) fn invoke(&self, mut var: Var, argv: CallArgs, f: &Frame, depth: usize, arglist: Option<Val>, receiver: Option<Val>) -> Result<Val, String> {
+        let _caller = super::refcount::ActiveFrame::enter(&self.exec, f);
         if self.debug.mi {
             if let Some(pp) = self.proc_paths.get(self.exec.cur_proc.get()) {
                 if pp.ends_with("/proc/init_subsystem") {
@@ -382,6 +424,13 @@ impl<'a> Vm<'a> {
             explicit = true;
         }
         self.check_gc_read(f, target);
+        if target.tag == 0x29 && !self.debug.dynamic
+            && let Some(methods) = self.method_index.get()
+            && let Some(class) = self.dispatch_classes(target)
+            && let Some(proc) = methods.cached_call(&var, class, f.cache.get())
+        {
+            return self.invoke_resolved(proc, target, argv, arglist, f, depth);
+        }
         let method = match &var {
             Var::StaticProc(id) => self.proc_paths.get(*id as usize).and_then(|p| p.rsplit('/').next()).map(Cow::Borrowed),
             Var::DynamicProc(id) | Var::Field(id) => Some(self.string_text(*id)),
@@ -391,13 +440,22 @@ impl<'a> Vm<'a> {
             let name = method.unwrap_or_default();
             return Err(format!("Cannot execute {}.{name}().", self.describe_arg(f, target)));
         }
+        // Native fallbacks consume only the positional sequence. DM methods bind
+        // named arguments after virtual dispatch selects the actual declaration.
+        let positions = std::cell::OnceCell::new();
+        let native_args = || -> &[Val] {
+            match arglist {
+                Some(list) => positions.get_or_init(|| self.positional_items(list)),
+                None => &argv,
+            }
+        };
         let resolved = match var {
             Var::StaticProc(id) => {
                 // stddef.dm defines /matrix/proc/Scale and friends as thin wrappers
                 // over BYOND internals. Handle them before the DMB body so the
                 // matrix procs keep their documented in-place semantics.
                 if let Some(name) = &method
-                    && let Some(result) = self.matrix_builtin(f, target, name, &argv)
+                    && let Some(result) = self.matrix_builtin(f, target, name, native_args())
                 {
                     return result;
                 }
@@ -409,7 +467,7 @@ impl<'a> Vm<'a> {
                     if cached.tag == 0x28 {
                         let owner = self.proc_class.get(resolved).map(|&c| c as usize);
                         let owned_by_source = self.class_chain(self.dispatch_classes(target)).any(|class| Some(class) == owner);
-                        if !owned_by_source && let Some(result) = self.builtin_call(name, cached, &argv, f) {
+                        if !owned_by_source && let Some(result) = self.builtin_call(name, cached, native_args(), f) {
                             return result;
                         }
                     }
@@ -452,15 +510,15 @@ impl<'a> Vm<'a> {
                     if target == WORLD {
                         found = self.world_proc(&cname_path);
                     } else if let Some(class) = (target.tag == 0x29).then(|| self.dispatch_classes(target)).flatten() {
-                        found = self.class_method(class, &cname_path);
+                        found = self.dynamic_method(name_id, class, &cname_path);
                     }
                 }
                 if found.is_none() {
-                    if let Some(res) = self.atom_builtin(&cname_path, target, &argv, f, depth) {
+                    if let Some(res) = self.atom_builtin(&cname_path, target, native_args(), f, depth) {
                         return res;
                     }
                     // native/builtin methods (list.Join, list.Copy, ...) take priority
-                    if let Some(res) = self.builtin_call(cname, target, &argv, f) {
+                    if let Some(res) = self.builtin_call(cname, target, native_args(), f) {
                         return res;
                     }
                     // global proc referenced by bare name
@@ -470,20 +528,25 @@ impl<'a> Vm<'a> {
                     }
                 }
                 let Some(index) = found else {
-                    if let Some(result) = self.builtin_call(cname, target, &argv, f) {
+                    if let Some(result) = self.builtin_call(cname, target, native_args(), f) {
                         return result;
                     }
-                    return self.unresolved_call(f, target, &cname_path, &argv, depth);
+                    return self.unresolved_call(f, target, &cname_path, native_args(), depth);
                 };
                 index
             }
-            _ => return self.unresolved_call(f, target, "", &argv, depth),
+            _ => return self.unresolved_call(f, target, "", native_args(), depth),
         };
+        self.invoke_resolved(resolved, target, argv, arglist, f, depth)
+    }
+
+    fn invoke_resolved(&self, resolved: usize, target: Val, argv: CallArgs, arglist: Option<Val>, f: &Frame, depth: usize) -> Result<Val, String> {
         let args = match arglist {
-            Some(list) => self.bind_arglist(resolved, list, f)?,
+            Some(list) => self.bind_frame_args(resolved, list, f)?,
             None => argv,
         };
-        let result = self.call_frame(resolved, args, depth + 1, target, f)?;
+        // invoke already holds the caller guard and checked this receiver.
+        let result = self.call_as_program(resolved, args, depth + 1, target, f.usr, None, None)?;
         Ok(if self.exec.suspended.get() { Val::null() } else { result })
     }
 
@@ -557,7 +620,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn call_frame_nowait(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val, f: &Frame) -> Result<Val, String> {
-        let _caller = super::refcount::ActiveFrame::enter(f);
+        let _caller = super::refcount::ActiveFrame::enter(&self.exec, f);
         self.call_as_waitfor(idx, args, depth, src, f.usr, Some(false))
     }
 
@@ -571,9 +634,13 @@ impl<'a> Vm<'a> {
         src: Val,
         f: &Frame,
     ) -> Result<Val, String> {
+        self.call_frame_args(idx, args.into(), depth, src, f)
+    }
+
+    pub(super) fn call_frame_args(&self, idx: usize, args: CallArgs, depth: usize, src: Val, f: &Frame) -> Result<Val, String> {
         self.check_gc_read(f, src);
-        let _caller = super::refcount::ActiveFrame::enter(f);
-        self.call_as(idx, args, depth, src, f.usr)
+        let _caller = super::refcount::ActiveFrame::enter(&self.exec, f);
+        self.call_as_program(idx, args, depth, src, f.usr, None, None)
     }
 
     pub(crate) fn call_as(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val, usr: Val) -> Result<Val, String> {
@@ -581,10 +648,39 @@ impl<'a> Vm<'a> {
     }
 
     fn call_as_waitfor(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val, usr: Val, wait_override: Option<bool>) -> Result<Val, String> {
-        self.call_as_program(idx, args, depth, src, usr, wait_override, None)
+        self.call_as_program(idx, args.into(), depth, src, usr, wait_override, None)
     }
 
-    pub(crate) fn call_as_program(&self, idx: usize, args: Vec<Val>, depth: usize, src: Val, usr: Val, wait_override: Option<bool>, program: Option<&[u32]>) -> Result<Val, String> {
+    /// These entire procedures have no stores, nested calls, debug markers or
+    /// suspension points. A scalar result needs no released-reference check.
+    /// Observers that inspect a live frame continue through the interpreter.
+    fn scalar_leaf_return(&self, idx: usize, code: &[u32], args: &[Val], src: Val, usr: Val) -> Option<Val> {
+        use crate::bytecode::AM_ARG;
+        let result = match code {
+            [0x00] => Val::null(),
+            [0x50, value, 0x12, 0x00] => Val::num(*value as i32 as f32),
+            [0x33, AM_ARG, slot, 0x12, 0x00] => {
+                let value = args.get(*slot as usize).copied().unwrap_or_else(Val::null);
+                if !matches!(value.tag, 0x00 | 0x06 | 0x2a) { return None; }
+                value
+            }
+            _ => return None,
+        };
+        if self.debug.profile || self.debug.profile_ops || self.debug.mi
+            || self.boot_audit.is_some() || self.world.region_profile.is_some()
+            || self.native_sample_proc == Some(idx) || self.predecode.enabled()
+            || self.exec.extra_return.get() || crate::profiler::active()
+        { return None; }
+        if !self.world.ref_counts.borrow_mut().release_leaf_roots(args, src, usr) { return None; }
+        #[cfg(feature = "vm-counters")]
+        {
+            crate::vm_counters::instruction(code[0]);
+            if code[0] != 0x00 { crate::vm_counters::instruction(0x12); }
+        }
+        Some(result)
+    }
+
+    pub(crate) fn call_as_program(&self, idx: usize, args: CallArgs, depth: usize, src: Val, usr: Val, wait_override: Option<bool>, program: Option<&[u32]>) -> Result<Val, String> {
         if depth > DD_RECURSION_LIMIT {
             // dd.exe's safety check, which `world.loop_checks = 0` turns off. Past that
             // rustyond still stops at its own (stack-bound) limit.
@@ -599,45 +695,47 @@ impl<'a> Vm<'a> {
         // A Byondapi proc call (runtime/byondapi.rs) is waitfor=0.
         #[cfg(feature = "vm-counters")]
         let _scope = crate::vm_counters::scopes::proc(&self.exec, self.proc_paths.get(idx).map_or("", String::as_str), self.now.get());
-        let api_call = super::byondapi::take_nowait();
-        let waitfor = wait_override.unwrap_or(!api_call && self.procs.get(idx).is_none_or(|proc| proc.waitfor));
+        let api_call = self.exec.nowait.replace(false);
+        let p = self.procs.get(idx).ok_or_else(|| format!("bad proc {idx}"))?;
+        let waitfor = wait_override.unwrap_or(!api_call && p.waitfor);
         self.exec.suspended.set(false);
         self.proc_calls.set(self.proc_calls.get() + 1);
         vm_count!(proc_calls);
         if self.boot_progress.is_some() {
-            if let Some(value) = self.diagnose_skip_ship(idx) {
+            if p.boot == super::progress::BootProc::ShipLoader && let Some(value) = self.diagnose_skip_ship(p.boot) {
                 return Ok(value);
             }
             if self.proc_calls.get() % 8192 == 0 {
                 self.boot_progress("proc", false, None);
             }
         }
-        if let Some(pp) = self.proc_paths.get(idx) {
+        if self.boot_audit.is_some() && let Some(pp) = self.proc_paths.get(idx) {
             self.audit_call(pp, src, &args);
             self.audit_subsystem_init(idx, src, &args, None);
         }
+        let code = program.unwrap_or(self.lists.get(p.code).ok_or_else(|| format!("bad code list {}", p.code))?);
+        if code.len() <= 5 && p.boot == super::progress::BootProc::Other
+            && let Some(result) = self.scalar_leaf_return(idx, code, &args, src, usr)
+        {
+            return Ok(result);
+        }
         let prev_proc = self.exec.cur_proc.get();
         self.exec.cur_proc.set(idx);
-        let p = self.procs.get(idx).ok_or_else(|| format!("bad proc {idx}"))?;
-        if let Some(path) = self.proc_paths.get(idx) {
-            if path == "/world/proc/Genesis" || path == "/world/Genesis" {
-                self.genesis_seen.set(true);
-            }
-        }
-        let code = program.unwrap_or(self.lists.get(p.code).ok_or_else(|| format!("bad code list {}", p.code))?);
+        if p.boot == super::progress::BootProc::Genesis { self.genesis_seen.set(true); }
         let nlocals = self.lists.get(p.locals).map(|v| v.len()).unwrap_or(0);
         let nargs = self.lists.get(p.args).map_or(0, |v| v.len() / 4);
-        let mut argv = args;
-        argv.resize(argv.len().max(nargs), Val::null());
+        let mut buffers = self.exec.call_buffers.borrow_mut().pop().unwrap_or_default();
+        buffers.prepare(args, nargs, nlocals);
+        let CallBuffers { args, locals, mut stack } = buffers;
         vm_count!(proc_frames);
         let mut f = Frame {
             detached_spawn: false,
             proc_index: idx,
             proc_ref: std::cell::RefCell::new(None),
             world: self.world.clone(),
-            args: frame_args(argv),
+            args,
             args_list: Cell::new(None),
-            locals: vec![Val::null(); nlocals],
+            locals,
             src,
             usr,
             dot: Val::null(),
@@ -651,25 +749,22 @@ impl<'a> Vm<'a> {
             dbg_file: super::errors::NO_FILE,
             dbg_line: 0,
             loop_slice: LoopSlice::new(
-                self.procs.get(idx).is_some_and(ProcInfo::is_background),
+                p.is_background(),
                 self.world.ticker.loop_budget,
             ),
         };
         self.exec.call_stack.borrow_mut().push(idx);
         self.exec.trace.borrow_mut().push(super::errors::TraceFrame::of(idx, &f));
-        if self.boot_progress.is_some() && self.proc_paths.get(idx).is_some_and(|path| {
-            path == "/datum/controller/master/proc/init_subsystem"
-        }) {
+        if p.boot == super::progress::BootProc::InitSubsystem && self.boot_progress.is_some() {
             self.boot_progress("subsystem_init", true, None);
         }
-        self.report_boot_ship(idx, &f, None);
-        self.audit_reagent_lookup(idx, &f);
+        if p.boot.reports_ship() { self.report_boot_ship(idx, &f, None); }
+        if self.boot_audit.is_some() { self.audit_reagent_lookup(idx, &f); }
         // Zero transitions produced by this frame are tagged with it, so a
         // nested safe point cannot reclaim a value still on this frame's
         // operand stack. Nested calls install their own frame and restore ours.
-        let _current_frame = super::refcount::CurrentFrame::enter(&f);
+        let _current_frame = super::refcount::CurrentFrame::enter(&self.exec, &f);
         let zero_seq_at_entry = self.world.ref_counts.borrow().candidate_seq();
-        let mut stack: Vec<Val> = Vec::new();
         let out = self.exec(code, &mut f, depth, &mut stack, 0);
         let returned = match &out {
             Ok(Outcome::Done(value)) => Some(*value),
@@ -678,38 +773,23 @@ impl<'a> Vm<'a> {
         self.exec.call_stack.borrow_mut().pop();
         self.exec.trace.borrow_mut().pop();
         self.exec.cur_proc.set(prev_proc);
-        // The frame is about to go away. A suspended copy, if any, is still a
-        // native root, so these candidates are deferred until that copy ends.
-        super::refcount::release_frame_roots(&f);
-        if let Some(value) = returned {
-            // Dropping a frame's locals can make containers zero. Settle them
-            // here with the returned value protected as the caller's new root.
-            // Frames that produced no zero transition skip the root scan; a
-            // nested call's transition is settled when that call exits.
-            // Parked candidates belong to this frame and must be promoted even
-            // when it produced no new zero transition itself.
-            self.world
-                .ref_counts
-                .borrow_mut()
-                .promote_deferred(&f as *const Frame as usize);
-            if self.world.ref_counts.borrow().candidate_seq() > zero_seq_at_entry {
-                self.settle_zero_queue_on_exit(&f, value);
-            }
-        }
+        self.release_call_frame(&f, returned, zero_seq_at_entry);
         let result = match out {
             Ok(Outcome::Done(v)) => {
-                self.report_boot_ship(idx, &f, Some(v));
-                if !f.detached_spawn {
-                    self.audit_subsystem_init(idx, f.src, &f.args, Some(true));
+                if p.boot.reports_ship() { self.report_boot_ship(idx, &f, Some(v)); }
+                if self.boot_audit.is_some() {
+                    if !f.detached_spawn {
+                        self.audit_subsystem_init(idx, f.src, &f.args, Some(true));
+                    }
+                    self.audit_initializer_outcome(idx, "returned");
                 }
-                self.audit_initializer_outcome(idx, "returned");
                 // `Master.Initialize()` may be spawned with `set waitfor = 0`: the
                 // frame is detached from its caller, but its own completion still
                 // means the MC is ready. Completion tracking is independent of
                 // whether the caller waits for this proc.
-                self.record_completion(idx);
+                if p.boot == super::progress::BootProc::MasterInit { self.record_completion(idx); }
                 // The first return after a Byondapi await also ends the caller.
-                if super::byondapi::take_extra_return() {
+                if self.exec.extra_return.replace(false) {
                     return Err(super::byondapi::EXTRA_RETURN_MARK.into());
                 }
                 Ok(v)
@@ -733,6 +813,19 @@ impl<'a> Vm<'a> {
                 }
             }
         };
+        // Parked frames and their stacks already have independent snapshots.
+        // Limit idle capacity after unusually large or deeply recursive calls.
+        if stack.capacity() <= 256 && f.locals.capacity() <= 256 && f.args.capacity() <= 256
+            && let Some(args) = std::rc::Rc::get_mut(&mut f.args)
+        {
+            let mut buffers = self.exec.call_buffers.borrow_mut();
+            if buffers.len() < 64 {
+                args.clear();
+                stack.clear();
+                f.locals.clear();
+                buffers.push(CallBuffers { args: f.args, locals: f.locals, stack });
+            }
+        }
         result
     }
 

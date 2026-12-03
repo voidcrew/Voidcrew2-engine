@@ -332,11 +332,13 @@ impl RefCounts {
     }
 
     fn released(&self, v: Val) -> bool {
-        counted::tracked(v) && self.released[usize::from(v.tag == 0x29)]
+        self.released[usize::from(v.tag == 0x29)]
             .get(v.data as usize / 64).is_some_and(|w| w & (1 << (v.data % 64)) != 0)
     }
 
     fn frame_origin(&self) -> usize {
+        // The tick collector queues stable IDs and never consults a frame address.
+        if self.large.is_some() { return 0; }
         self.exec.upgrade().map_or(0, |exec| exec.current_frame.get())
     }
 
@@ -390,6 +392,27 @@ impl RefCounts {
             self.zero.push((tag, id, origin));
         }
         self.candidate_seq += 1;
+    }
+
+    #[inline]
+    fn candidate(&mut self, value: Val) {
+        if !counted::tracked(value) { return; }
+        if self.stored_zero(value) { self.queue(value.tag, value.data, self.frame_origin()); }
+    }
+
+    #[inline]
+    fn stored_zero(&self, value: Val) -> bool {
+        if value.tag == 0x29 { self.objects.is_zero(value.data) } else { self.lists.is_zero(value.data) }
+    }
+
+    /// A scalar-returning leaf has no local writes or safe points. Once in tick
+    /// mode, releasing its incoming roots only marks stable IDs for a later pass.
+    pub(super) fn release_leaf_roots(&mut self, args: &[Val], src: Val, usr: Val) -> bool {
+        if self.large.is_none() { return false; }
+        for &value in args { self.candidate(value); }
+        self.candidate(src);
+        self.candidate(usr);
+        true
     }
 
     pub(crate) fn candidate_seq(&self) -> u64 {
@@ -506,17 +529,16 @@ fn frame_is_active(exec: &ExecCtx, frame: usize) -> bool {
     exec.active.borrow().iter().any(|&ptr| ptr as usize == frame)
 }
 
-pub(crate) struct CurrentFrame {
-    exec: std::rc::Rc<ExecCtx>,
+pub(crate) struct CurrentFrame<'a> {
+    exec: &'a ExecCtx,
     previous: usize,
     previous_first_list: u32,
     previous_first_object: u32,
     releases_at_entry: usize,
 }
 
-impl CurrentFrame {
-    pub(crate) fn enter(f: &Frame) -> Self {
-        let exec = ExecCtx::current();
+impl<'a> CurrentFrame<'a> {
+    pub(crate) fn enter(exec: &'a ExecCtx, f: &Frame) -> Self {
         let previous = exec.current_frame.replace(f as *const Frame as usize);
         let first_list = f.world.dmlists.try_borrow().map_or(u32::MAX, |s| s.len() as u32);
         let first_object = f.heap().allocation_bound().unwrap_or(u32::MAX);
@@ -527,7 +549,7 @@ impl CurrentFrame {
     }
 }
 
-impl Drop for CurrentFrame {
+impl Drop for CurrentFrame<'_> {
     fn drop(&mut self) {
         self.exec.current_frame.set(self.previous);
         self.exec.first_frame_list.set(self.previous_first_list);
@@ -568,12 +590,7 @@ pub(crate) mod counted {
     #[inline]
     pub(crate) fn candidate(table: &RefCell<RefCounts>, value: Val) {
         if !tracked(value) { return; }
-        let mut counts = table.borrow_mut();
-        let count = if value.tag == 0x29 { counts.object(value.data) } else { counts.list(value.data) };
-        if count == 0 {
-            let origin = counts.frame_origin();
-            counts.queue(value.tag, value.data, origin);
-        }
+        table.borrow_mut().candidate(value);
     }
 }
 
@@ -658,13 +675,12 @@ pub(crate) fn with_call_frames<T>(visit: impl FnOnce(&[&Frame]) -> T) -> T {
 /// borrowed shared for the guard's whole lifetime, so reading it from a nested
 /// `refcount()` is sound.
 pub(crate) struct ActiveFrame<'a> {
-    exec: std::rc::Rc<ExecCtx>,
+    exec: &'a ExecCtx,
     _frame: std::marker::PhantomData<&'a Frame>,
 }
 
 impl<'a> ActiveFrame<'a> {
-    pub(crate) fn enter(frame: &'a Frame) -> Self {
-        let exec = ExecCtx::current();
+    pub(crate) fn enter(exec: &'a ExecCtx, frame: &'a Frame) -> Self {
         exec.active.borrow_mut().push(frame as *const Frame);
         ActiveFrame { exec, _frame: std::marker::PhantomData }
     }
@@ -687,7 +703,7 @@ pub(crate) fn dropped_local(f: &Frame, old: Val) {
     counted::candidate(&f.world.ref_counts, old);
     if old.tag != 0x29 || is_tile(old.data) { return; }
     let counts = f.world.ref_counts.borrow();
-    if counts.large.is_none() || counts.object(old.data) != 0 { return; }
+    if counts.large.is_none() || !counts.objects.is_zero(old.data) { return; }
     let Some(exec) = counts.exec.upgrade() else { return };
     let frame = f as *const Frame as usize;
     if exec.current_frame.get() == frame && old.data >= exec.first_frame_object.get() {
@@ -742,9 +758,33 @@ fn for_each_frame_native_value(f: &Frame, mut visit: impl FnMut(Val)) {
 /// Queue every root a finished frame held. A resumed copy in `pending` is still
 /// in the native root set, so releasing the original is safe.
 pub(crate) fn release_frame_roots(f: &Frame) {
-    let release = |v| counted::candidate(&f.world.ref_counts, v);
-    for_each_frame_value(f, release);
-    for_each_frame_native_value(f, release);
+    queue_frame_roots(f, &mut f.world.ref_counts.borrow_mut());
+}
+
+fn queue_frame_roots(f: &Frame, counts: &mut RefCounts) {
+    for_each_frame_value(f, |v| counts.candidate(v));
+    for_each_frame_native_value(f, |v| counts.candidate(v));
+}
+
+impl Vm<'_> {
+    /// Queue ordinary and suspended frame roots under one borrow. Tick-mode
+    /// candidates are already pending. Only an explicit local release can run
+    /// a finalizer here. Drop the table borrow before calling any user code.
+    pub(super) fn release_call_frame(&self, f: &Frame, returned: Option<Val>, entry_seq: u64) {
+        let mut counts = self.world.ref_counts.borrow_mut();
+        queue_frame_roots(f, &mut counts);
+        let Some(value) = returned else { return };
+        if counts.large.is_some() {
+            let changed = counts.candidate_seq > entry_seq;
+            drop(counts);
+            if changed { self.run_released_finalizers(f, value); }
+        } else {
+            counts.promote_deferred(f as *const Frame as usize);
+            let changed = counts.candidate_seq > entry_seq;
+            drop(counts);
+            if changed { self.settle_zero_queue_on_exit(f, value); }
+        }
+    }
 }
 
 /// Roots held by native code across a reentrant call. Nesting and early returns
@@ -999,10 +1039,16 @@ impl<'a> Vm<'a> {
         true
     }
 
+    #[inline]
     pub(crate) fn check_gc_read(&self, f: &Frame, v: Val) {
         if counted::tracked(v) && self.world.ref_counts.borrow().released(v) {
-            self.diagnose(f, format!("read of collector-released value tag={:#x} id={}", v.tag, v.data));
+            self.report_released_read(f, v);
         }
+    }
+
+    #[cold]
+    fn report_released_read(&self, f: &Frame, v: Val) {
+        self.diagnose(f, format!("read of collector-released value tag={:#x} id={}", v.tag, v.data));
     }
 
     // A negative mark stays valid while the collector only removes edges.
@@ -1118,7 +1164,7 @@ impl<'a> Vm<'a> {
 
     fn stored_zero(&self, v: Val) -> bool {
         let counts = self.world.ref_counts.borrow();
-        if v.tag == 0x28 { counts.list(v.data) == 0 } else { counts.object(v.data) == 0 }
+        counts.stored_zero(v)
     }
 
     /// Look at the effective value immediately before release. This covers
@@ -1429,7 +1475,7 @@ impl<'a> Vm<'a> {
             let pending = counts.large.as_ref().unwrap();
             let lists = self.world.dmlists.borrow();
             for id in (first..end).rev() {
-                if pending.contains_list(id) && counts.list(id) == 0
+                if pending.contains_list(id) && counts.lists.is_zero(id)
                     && lists.get(id as usize).is_some_and(|items| items.contains(&target))
                 { ids.push(id); }
                 if ids.len() >= counts.query_checks_left { break; }
@@ -2654,6 +2700,37 @@ mod tests {
         counted::track_remove(&table, edge);
         counted::candidate(&table, edge);
         assert_eq!(table.borrow().zero, [(0x29, 4, 7), (0x29, 4, 7)]);
+    }
+
+    #[test]
+    fn scalar_leaf_returns_preserve_incoming_roots_and_missing_arguments() {
+        crate::runtime::with_test_vm(|vm| {
+            use crate::bytecode::AM_ARG;
+            let _bound = vm.exec.bind_world(&vm.world);
+            let frame = vm.standalone_frame(Val::null(), 0);
+            let list = Val { tag: 0x28, data: frame.push_list(vec![Val::num(9.0)]) };
+            let src = Val::object(vm.heap().alloc(4, &[]));
+            let usr = Val::object(vm.heap().alloc(4, &[]));
+            {
+                let mut counts = vm.world.ref_counts.borrow_mut();
+                counts.enter_large_world();
+                while counts.large.as_mut().unwrap().pop(false).is_some() {}
+            }
+            let before = vm.world.ref_counts.borrow().candidate_seq();
+            let run = |code: &[u32]| vm.call_as_program(0, CallArgs::from_slice(&[list, Val::num(41.0)]),
+                0, src, usr, None, Some(code)).unwrap();
+            assert_eq!(run(&[0x33, AM_ARG, 1, 0x12, 0]), Val::num(41.0));
+            let mut counts = vm.world.ref_counts.borrow_mut();
+            assert_eq!(counts.candidate_seq(), before + 3);
+            let pending = counts.large.as_mut().unwrap();
+            let roots: HashSet<_> = std::iter::from_fn(|| pending.pop(false)).map(key).collect();
+            assert_eq!(roots, HashSet::from([key(list), key(src), key(usr)]));
+            drop(counts);
+            assert_eq!(run(&[0x33, AM_ARG, 7, 0x12, 0]), Val::null());
+            assert_eq!(run(&[0x50, u32::MAX, 0x12, 0]), Val::num(-1.0));
+            assert_eq!(run(&[0x00]), Val::null());
+            assert_eq!(run(&[0x33, AM_ARG, 0, 0x12, 0]), list);
+        });
     }
 
     #[test]
