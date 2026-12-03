@@ -150,6 +150,10 @@ pub(crate) struct RefCounts {
     // Underflow reporting may run inside a mutable arena borrow.
     class_paths: std::rc::Rc<Vec<String>>,
     object_classes: super::heap::SparseIds,
+    // Frequently read boot classes have a bounded dense prefix. It replaces
+    // the sparse entries for those IDs; the remaining historical tail can shrink.
+    low_classes: Vec<u32>,
+    pub(super) class_index_ready: bool,
     alists: std::rc::Weak<crate::engine::phase::PhaseCell<HashSet<u32>>>,
     objects: Counters,
     lists: Counters,
@@ -307,12 +311,26 @@ impl RefCounts {
     }
 
     pub(crate) fn remember_class(&mut self, id: u32, class: u32) {
-        if class == DELETED_CLASS { self.forget_class(id); }
-        else { self.object_classes.set(id as usize, class); }
+        const DIRECT_CLASSES: usize = 1 << 20;
+        if class == DELETED_CLASS { self.forget_class(id); return; }
+        let index = id as usize;
+        if index < DIRECT_CLASSES {
+            if self.low_classes.len() <= index { self.low_classes.resize(index + 1, DELETED_CLASS); }
+            self.low_classes[index] = class;
+        } else { self.object_classes.set(index, class); }
     }
 
     pub(crate) fn forget_class(&mut self, id: u32) {
-        self.object_classes.take(id as usize);
+        if let Some(class) = self.low_classes.get_mut(id as usize) { *class = DELETED_CLASS; }
+        else { self.object_classes.take(id as usize); }
+    }
+
+    #[inline]
+    pub(super) fn indexed_class(&self, id: u32) -> Option<u32> {
+        match self.low_classes.get(id as usize) {
+            Some(&class) => (class != DELETED_CLASS).then_some(class),
+            None => self.object_classes.get(id as usize),
+        }
     }
 
     pub(crate) fn observe_text_target(&mut self, value: Val) {
@@ -358,7 +376,7 @@ impl RefCounts {
                 "/alist"
             } else { "/list" };
         }
-        match self.object_classes.get(value.data as usize) {
+        match self.indexed_class(value.data) {
             Some(BUILTIN_CLIENT_CLASS) => "/client",
             Some(id) if id != DELETED_CLASS => self.class_paths.get(id as usize).map_or("<unknown class>", String::as_str),
             _ => "<unallocated object>",
@@ -533,7 +551,7 @@ impl RefCounts {
             "list_counter_bytes": self.lists.storage_bytes(), "object_counter_bytes": self.objects.storage_bytes(),
             "release_bitmap_bytes": self.released.iter().map(IdBits::bytes).sum::<usize>(),
             "guard_edge_bytes": self.edges.storage_bytes(),
-            "diagnostic_class_bytes": self.object_classes.bytes(),
+            "diagnostic_class_bytes": self.object_classes.bytes() + self.low_classes.capacity() * size_of::<u32>(),
             "queued": self.zero.len() + self.large.as_ref().map_or(0, |p| p.len), "deferred": self.deferred.len(),
             "queue_bytes": (self.zero.capacity() + self.deferred.capacity()) * size_of::<(u8, u32, usize)>()
                 + self.deferred_frames.capacity() * size_of::<usize>()
@@ -712,6 +730,7 @@ impl Vm<'_> {
         self.exec.set_world(&self.world);
         let heap = self.heap();
         heap.claim_boot_fields();
+        self.world.ref_counts.borrow_mut().class_index_ready = true;
         let add = |v| counted::track_add(&self.world.ref_counts, v);
         for &value in self.world.globals.borrow().iter() { add(value); }
         // DMB defaults (and `var/static` writes resolved through them) are live

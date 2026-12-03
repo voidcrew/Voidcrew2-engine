@@ -1,5 +1,34 @@
 //! The forward mapping from a stable list ID to its movable physical row.
 use crate::runtime::id_pages::Directory;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Readers can share a frozen list table across worker threads. Each entry
+// publishes the stable ID and physical row together; only live rows are cached.
+struct RecentRows([AtomicU64; 64]);
+
+impl Default for RecentRows {
+    fn default() -> Self { Self(std::array::from_fn(|_| AtomicU64::new(u64::MAX))) }
+}
+
+impl RecentRows {
+    #[inline]
+    fn get(&self, id: usize) -> Option<u32> {
+        let pair = self.0[id % self.0.len()].load(Ordering::Relaxed);
+        (pair != u64::MAX && pair >> 32 == id as u64).then_some(pair as u32)
+    }
+
+    #[inline]
+    fn remember(&self, id: usize, row: u32) {
+        if let Ok(id32) = u32::try_from(id) {
+            self.0[id % self.0.len()].store(u64::from(id32) << 32 | u64::from(row), Ordering::Relaxed);
+        }
+    }
+
+    fn forget(&mut self, id: usize) {
+        let index = id % self.0.len();
+        *self.0[index].get_mut() = u64::MAX;
+    }
+}
 
 pub(super) const PAGE: usize = 128;
 pub(super) const EMPTY: u32 = u32::MAX;
@@ -95,6 +124,7 @@ impl Page {
 #[derive(Default)]
 pub(super) struct RowIndex {
     pages: Directory<Page>,
+    recent: RecentRows,
     spare_dense: Option<Box<Dense>>,
     short_pages: usize,
     scan_page: usize,
@@ -103,20 +133,27 @@ pub(super) struct RowIndex {
 impl RowIndex {
     #[inline]
     pub(super) fn get(&self, id: usize) -> u32 {
+        if let Some(row) = self.recent.get(id) { return row; }
         let offset = id % PAGE;
-        match self.pages.get(id / PAGE) {
+        let row = match self.pages.get(id / PAGE) {
             Some(Page::Dense(p)) => p.rows[offset],
             Some(Page::Short(p)) => p.position(offset).map_or(EMPTY, |i| p.rows[i]),
             None => EMPTY,
-        }
+        };
+        if row != EMPTY { self.recent.remember(id, row); }
+        row
     }
 
     pub(super) fn insert_if_absent(&mut self, id: usize, row: u32) -> u32 {
+        if let Some(existing) = self.recent.get(id) { return existing; }
         let p = self.pages.entry(id / PAGE, || Page::Dense(self.spare_dense.take().unwrap_or_default()));
-        p.insert_if_absent(id % PAGE, row, &mut self.short_pages)
+        let stored = p.insert_if_absent(id % PAGE, row, &mut self.short_pages);
+        self.recent.remember(id, stored);
+        stored
     }
 
     pub(super) fn move_row(&mut self, id: usize, row: u32) {
+        self.recent.remember(id, row);
         let offset = id % PAGE;
         match self.pages.get_mut(id / PAGE).expect("moved row has no index page") {
             Page::Dense(p) => p.rows[offset] = row,
@@ -130,6 +167,7 @@ impl RowIndex {
     pub(super) fn take(&mut self, id: usize) -> Option<u32> {
         let page = id / PAGE;
         let (row, empty) = self.pages.get_mut(page)?.take(id % PAGE)?;
+        self.recent.forget(id);
         if empty {
             match self.pages.remove(page) {
                 Page::Dense(p) => self.spare_dense = Some(p),
@@ -165,6 +203,6 @@ impl RowIndex {
 
     pub(super) fn bytes(&self) -> usize {
         let dense = self.pages.pages_used - self.short_pages + usize::from(self.spare_dense.is_some());
-        self.pages.bytes() + dense * size_of::<Dense>() + self.short_pages * size_of::<Short>()
+        size_of::<RecentRows>() + self.pages.bytes() + dense * size_of::<Dense>() + self.short_pages * size_of::<Short>()
     }
 }
