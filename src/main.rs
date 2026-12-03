@@ -3221,6 +3221,7 @@ fn run(door: Option<net::door::Settings>) {
             }
             chain.reverse();
             let mut map: HashMap<u32, Val> = HashMap::new();
+            let mut state_from_record = false;
             let mut list_fields: HashMap<u32, u32> = HashMap::new();
             for &ci in &chain {
                 let c = &l.class_list[ci];
@@ -3287,9 +3288,13 @@ fn run(door: Option<net::door::Settings>) {
                 }
                 if c.icon_state != 0xFFFF {
                     map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
-                } else {
-                    // The class record contains the resolved state. The sentinel clears an inherited name.
+                    state_from_record = true;
+                } else if state_from_record {
+                    // An ancestor's class record named a state and this record carries the sentinel:
+                    // the class cleared it (`icon_state = null`). A `/datum` var that merely shares the
+                    // name never sets a record state, so its value in the var tables is left alone.
                     map.remove(&icon_state_id);
+                    state_from_record = false;
                 }
                 if c.layer.is_finite() {
                     map.insert(layer_id, Val::num(c.layer));
@@ -3570,6 +3575,7 @@ fn run(door: Option<net::door::Settings>) {
                 }
                 chain.reverse();
                 let mut map: HashMap<u32, Val> = HashMap::new();
+                let mut state_from_record = false;
                 for ci in chain {
                     let c = &l.class_list[ci];
                     parse_table(c.builtin_overrides, true, &mut map);
@@ -3579,9 +3585,13 @@ fn run(door: Option<net::door::Settings>) {
                     }
                     if c.icon_state != 0xFFFF {
                         map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
-                    } else {
-                        // The class record contains the resolved state. The sentinel clears an inherited name.
+                        state_from_record = true;
+                    } else if state_from_record {
+                        // An ancestor's class record named a state and this record carries the sentinel:
+                        // the class cleared it (`icon_state = null`). A `/datum` var that merely shares the
+                        // name never sets a record state, so its value in the var tables is left alone.
                         map.remove(&icon_state_id);
+                        state_from_record = false;
                     }
                     if c.layer.is_finite() {
                         map.insert(layer_id, Val::num(c.layer));
