@@ -5654,34 +5654,53 @@ impl<'a> Vm<'a> {
         Val::null()
     }
 
+    // Newly constructed empty icons use pixel-store handles; sourced icons can
+    // live on the object heap. Both have the same DM class for type checks.
+    fn typecheck_class(&self, f: &Frame, value: Val) -> Option<u32> {
+        match value.tag {
+            PIXELS => self.class_by_path("/icon").map(|id| id as u32),
+            0x29 => f.heap().allocated_class(value.data),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {
-        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
+        if !matches!(value.tag, 0x29 | PIXELS) || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
             return false;
         }
+        // A built-in path number (notably /savefile = 0) is not an index
+        // into the DMB class table. Other built-in paths carry a string id.
+        let builtin_path = (expected.tag == 0x24).then(|| {
+            builtin_type_path(expected.data)
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| self.string_text(expected.data))
+        });
         // A built-in datum (`/sound`, `/savefile`, ...) has no class id; its
         // identity is the type path recorded at construction.
-        if let Some(builtin) = self.builtin_types.borrow().get(&value.data) {
+        if value.tag == 0x29 && let Some(builtin) = self.builtin_types.borrow().get(&value.data) {
             if builtin.path == super::filters::FILTER_PATH {
                 return false;
             }
-            let text;
-            let wanted = if expected.tag == 0x24 {
-                text = self.string_text(expected.data);
-                Some(text.as_ref())
-            } else {
+            let wanted = builtin_path.as_deref().or_else(|| {
                 self.class_paths.get(expected.data as usize).map(String::as_str)
-            };
+            });
             return wanted.is_some_and(|w| builtin.path == w || w == "/datum"
                 || builtin.path.strip_prefix(w).is_some_and(|suffix| suffix.starts_with('/')));
         }
-        let Some(mut class) = f.heap().allocated_class(value.data) else { return false };
+        let Some(mut class) = self.typecheck_class(f, value) else { return false };
         // Tag 0x3B with data 0 is the built-in `/client` type path. It carries no
         // class id, unlike 0x08..=0x0B/0x20/0x3F type paths.
         if expected.tag == 0x3b && expected.data == 0 {
             return self.class_is_client(class);
         }
+        let expected_class = if let Some(path) = builtin_path {
+            let Some(index) = self.class_by_path(&path) else { return false };
+            index as u32
+        } else {
+            expected.data
+        };
         for _ in 0..64 {
-            if class == expected.data {
+            if class == expected_class {
                 return true;
             }
             let Some(&parent) = self.world.class_parents.get(class as usize) else { break };
@@ -6256,7 +6275,7 @@ impl<'a> Vm<'a> {
     /// /image values in dd.exe). None for any other Type.
     pub(crate) fn istype_instance_or_appearance(&self, f: &Frame, v: Val, ty: Val) -> Option<bool> {
         let class = match ty.tag {
-            0x29 => f.heap().allocated_class(ty.data),
+            0x29 | PIXELS => self.typecheck_class(f, ty),
             super::appearance::APPEARANCE => self.world.dir_set.image_class(),
             _ => return None,
         };
