@@ -180,6 +180,7 @@ impl Vm<'_> {
     }
 
     fn vis_mark(&self, holder: u32) {
+        if let Some(tiles) = &self.world.tiles { tiles.band_watch.write(holder); }
         self.world.contents.borrow_mut().vis.dirty.insert(holder);
     }
 
@@ -189,12 +190,14 @@ impl Vm<'_> {
             // Images have no vis_locs var; nothing reads the back side.
             return;
         }
+        if let Some(tiles) = &self.world.tiles { tiles.band_watch.write(item); }
         let list = self.vis_list(item, VisSide::Locs);
         self.lists().insert_vis_holder(list, Val::object(holder));
     }
 
     fn vis_unlink_back(&self, item: u32, holder: u32) {
         let Some(list) = self.world.contents.borrow().vis.locs.get(&item).copied() else { return };
+        if let Some(tiles) = &self.world.tiles { tiles.band_watch.write(item); }
         self.lists().remove_vis_item(list, Val::object(holder));
     }
 

@@ -128,6 +128,12 @@ impl WorldState {
         if let Some(reg) = self.lighting.get() {
             let mut lights = reg.borrow_mut();
             lights.release(r);
+        }
+        self.light_release_plane(r);
+    }
+    pub(crate) fn light_release_plane(&self, r: Rect) {
+        if let Some(reg) = self.lighting.get() {
+            let mut lights = reg.borrow_mut();
             let (w, h, _) = self.grid.borrow().dimensions;
             if (r.x, r.y, i32::from(r.w), i32::from(r.h)) == (1, 1, w, h) {
                 let z = i32::from(r.z);

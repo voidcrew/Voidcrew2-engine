@@ -3306,7 +3306,9 @@ fn run() {
                 .is_some_and(|v| v.truthy()) { mask } else { 0 };
             flag(density_id, tiles::F_DENSE) | flag(opacity_id, tiles::F_OPAQUE)
         }).collect();
-        Rc::new(TileMap::new(type_field, density_id, opacity_id, flags, ref_counts.clone(), next_object_creation.clone()))
+        let mut tiles = TileMap::new(type_field, density_id, opacity_id, flags, ref_counts.clone(), next_object_creation.clone());
+        tiles.listener_fields = strings.iter().enumerate().filter_map(|(i,s)| (s == "_listen_lookup").then_some(i as u32)).collect();
+        Rc::new(tiles)
     });
     let mut mapped_areas = Vec::new();
     // Every map-loaded atom needs its generated class initializers run before DM

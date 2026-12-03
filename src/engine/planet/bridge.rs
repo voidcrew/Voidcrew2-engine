@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 #[path = "bridge_v2.rs"]
 pub(crate) mod v2;
-pub(crate) use v2::{WORKER_ROWS, commit_level};
+pub(crate) use v2::WORKER_ROWS;
 
 #[derive(Default)]
 pub(crate) struct Registry(RefCell<Vec<(Recipe, u64)>>);
@@ -309,7 +309,7 @@ fn submit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         latency_ticks: None,
         bytes_hint: usize::from(p.width)
             .saturating_mul(usize::from(p.height))
-            .saturating_mul(if full { 64 } else { 7 })
+            .saturating_mul(if full { 112 } else { 7 })
             .saturating_mul(usize::from(p.levels)),
         run: Box::new(move |cx| {
             let definition = match recipe {

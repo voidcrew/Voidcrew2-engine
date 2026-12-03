@@ -195,6 +195,7 @@ pub(crate) struct RefCounts {
     /// Object vars views carry an uncounted raw owner ID.
     pub(crate) proxy_owners: HashSet<u32>,
     ambiguous_proxy_owners: HashSet<u32>,
+    pub(crate) band_lists: Option<(HashMap<u32, Vec<u32>>, std::rc::Rc<crate::engine::level::bands::Watch>)>,
     vars_memos: HashMap<u32, Val>,
 }
 
@@ -303,6 +304,13 @@ impl RefCounts {
     }
 
     pub(crate) fn guard_dirty(table: &RefCell<Self>, object: bool, id: u32) {
+        if !object {
+            let counts = table.borrow();
+            if let Some((lists,watch)) = &counts.band_lists && watch.active()
+                && let Some(owners) = lists.get(&id) {
+                for &owner in owners { watch.write(owner); }
+            }
+        }
         if collector_mode() == CollectorMode::Guard { table.borrow_mut().edges.dirty(object, id); }
     }
 
@@ -1163,6 +1171,7 @@ impl<'a> Vm<'a> {
         self.stat.try_borrow().map_err(|_| "stat")?.for_each_value(&mut visit);
         self.client_images.try_borrow().map_err(|_| "client_images")?.for_each_value(&mut visit);
         self.lifecycle.try_hook_roots(&mut visit).ok_or("lifecycle hooks")?;
+        self.engine.bands.roots(&mut visit).ok_or("level operation")?;
         self.regex_store.try_for_each_value(&mut visit).ok_or("regex cursors")?;
         self.world.byondapi.try_native_roots(&self.exec, &mut visit).ok_or("Byondapi jobs or references")?;
         self.world.animations.try_owner_roots(&mut visit).ok_or("animations")?;
@@ -1973,6 +1982,7 @@ impl<'a> Vm<'a> {
         if let Some(value) = self.exec.move_obstacle.get() {
             visit(value);
         }
+        self.engine.bands.roots(&mut visit)?;
         self.regex_store.try_for_each_value(&mut visit)?;
         // Interned appearance values and animation snapshots are already in the
         // maintained table: appearance interning calls `track_add`, and an

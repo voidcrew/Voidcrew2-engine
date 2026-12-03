@@ -340,9 +340,9 @@ impl Lists<'_> {
     }
 
     /// Insert positional items while retaining every existing key and its value.
-    pub(super) fn insert_items(&self, id: u32, mut at: usize, items: &[Val]) -> usize {
+    pub(crate) fn insert_items(&self, id: u32, mut at: usize, items: &[Val]) -> usize {
         vm_count!(list_insert);
-        RefCounts::guard_dirty(self.counts, false, id);
+        self.dirty(id);
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
             at = at.min(list.len());
             list.splice(at..at, items.iter().copied());

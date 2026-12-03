@@ -204,6 +204,7 @@ struct Level {
     area_counts: HashMap<u32, u32>,
     first: HashMap<u32, u32>,
     fields: HashMap<u32, Fields>,
+    listeners: std::collections::BTreeSet<(u32,u32)>,
     creation: HashMap<u32, u32>,
     births: Vec<BirthRange>,
     // Only tiles reparented after creation need an insertion-order override.
@@ -216,6 +217,9 @@ impl Level {
     // Reserved payload bytes in level-owned buffers. Hash table control bytes and
     // allocator headers are deliberately excluded from the release receipt.
     fn payload_bytes(&self) -> usize {
+        self.reserved_bytes() + self.fields.values().map(Fields::dense_bytes).sum::<usize>()
+    }
+    fn reserved_bytes(&self) -> usize {
         fn map_bytes<K, V>(map: &HashMap<K, V>) -> usize {
             map.capacity() * size_of::<(K, V)>()
         }
@@ -229,7 +233,6 @@ impl Level {
             + map_bytes(&self.area_counts)
             + map_bytes(&self.first)
             + map_bytes(&self.fields)
-            + self.fields.values().map(Fields::dense_bytes).sum::<usize>()
             + map_bytes(&self.creation)
             + self.births.capacity() * size_of::<BirthRange>()
             + map_bytes(&self.arrivals)
@@ -261,6 +264,7 @@ impl Level {
             area_counts,
             first: HashMap::new(),
             fields: HashMap::new(),
+            listeners: Default::default(),
             arrivals: HashMap::new(),
             movable_counts: HashMap::new(),
             chunk_movables: HashMap::new(),
@@ -277,6 +281,16 @@ impl Level {
         map.next_creation.set(first.saturating_add(count));
         let arrival = map.sequence.get();
         map.sequence.set(arrival + u64::from(count));
+        // Sequential row bands with no intervening allocation describe exactly
+        // one birth range. Never merge across a gap in either ordering.
+        if let Some(prev) = self.births.last_mut()
+            && prev.left == x && prev.right == right && prev.stride == stride && prev.top + 1 == y {
+            let old_count = u32::from(prev.top - prev.bottom + 1) * u32::from(stride);
+            if prev.first.checked_add(old_count) == Some(first) && prev.arrival + u64::from(old_count) == arrival {
+                prev.top = top;
+                return;
+            }
+        }
         self.births.push(BirthRange {
             left: x,
             bottom: y,
@@ -375,6 +389,8 @@ impl ImageRow {
 
 pub(crate) struct TileMap {
     pub(crate) bindings: Rc<Bindings>,
+    pub(crate) listener_fields: Vec<u32>,
+    pub(crate) band_watch: Rc<crate::engine::level::bands::Watch>,
     images: PhaseCell<Vec<ImageRow>>,
     has_installed_looks: Counter<bool>,
     borrowed: std::cell::OnceCell<Box<[CoordLevel]>>,
@@ -403,10 +419,12 @@ impl TileMap {
         next_creation: Rc<Counter<u32>>,
     ) -> Self {
         Self {
+            band_watch: Default::default(),
             images: PhaseCell::default(),
             has_installed_looks: Counter::new(false),
             borrowed: Default::default(),
             bindings: Rc::default(),
+            listener_fields: Vec::new(),
             width: Counter::new(0),
             height: Counter::new(0),
             levels: PhaseCell::default(),
@@ -468,11 +486,13 @@ impl TileMap {
     }
     // Callers unlink removed cells (and their counted edges and movables) first.
     pub(crate) fn truncate_z(&self, depth: u16) {
+        self.band_watch.resize();
         self.levels.borrow_mut().truncate(depth as usize);
     }
 
     pub(crate) fn resize_xy(&self, w: u16, h: u16) {
         assert!(w <= 1024 && h <= 1024);
+        self.band_watch.resize();
         let mut levels = self.levels.borrow_mut();
         let (old_w, old_h) = (self.width.replace(w), self.height.replace(h));
         for (zi, level) in levels.iter_mut().enumerate() {
@@ -523,11 +543,15 @@ impl TileMap {
     }
 
     pub(crate) fn reset_class(&self, id: u32, class: u32) {
+        self.band_watch.write(id);
         let Some(zi) = self.level(id) else { return };
         let mut levels = self.levels.borrow_mut();
         let Some(level) = levels.get_mut(zi) else {
             return;
         };
+        if !level.listeners.is_empty() {
+            for &f in &self.listener_fields {level.listeners.remove(&(id,f));}
+        }
         self.counts.borrow_mut().clear_vars_memo(id);
         let old = level.cell(id);
         if old.flags & F_OWN != 0 {
@@ -595,6 +619,7 @@ impl TileMap {
         (stamp != 0).then_some(stamp)
     }
     pub(crate) fn set_area(&self, id: u32, area: u32) {
+        self.band_watch.write(id);
         let Some(zi) = self.level(id) else { return };
         let mut levels = self.levels.borrow_mut();
         if let Some(level) = levels.get_mut(zi) {
@@ -684,12 +709,17 @@ impl TileMap {
     }
 
     fn note_write(&self, level: &mut Level, id: u32, field: u32, v: Val) {
+        self.band_watch.write(id);
+        if self.listener_fields.contains(&field) {
+            if v.tag == 0x28 {level.listeners.insert((id,field));} else {level.listeners.remove(&(id,field));}
+        }
         let flag = self.field_flag(field);
         let mut cell = level.cell(id);
         cell.flags = (cell.flags & !flag) | F_OWN | if v.truthy() { flag } else { 0 };
         level.write(id, cell);
     }
     pub(crate) fn unset(&self, id: u32, field: u32) -> Option<Val> {
+        self.band_watch.write(id);
         let zi = self.level(id)?;
         let mut levels = self.levels.borrow_mut();
         let level = levels.get_mut(zi)?;
@@ -698,6 +728,7 @@ impl TileMap {
         let field = m.map_or(field, |m| m.field);
         let old = m.and_then(|m| self.bindings.take(id, m))
             .or_else(|| level.fields.get_mut(&id)?.remove_detached(field))?;
+        if self.listener_fields.contains(&field) {level.listeners.remove(&(id,field));}
         self.replace_reference(id, Some(old), None);
         let mut cell = level.cell(id);
         if level.fields.get(&id).is_some_and(|f| f.len() == 0) {
@@ -880,13 +911,24 @@ impl TileMap {
         proto: Proto,
         block: Option<(&[Cell], &[u32], &[u32], &[LookKey])>,
     ) -> usize {
+        self.replace_impl(rect,proto,block,true)
+    }
+
+    pub(crate) fn replace_band(&self, rect: Rect, proto: Proto,
+        block: Option<(&[Cell], &[u32], &[u32], &[LookKey])>) -> usize {
+        self.replace_impl(rect,proto,block,false)
+    }
+
+    fn replace_impl(&self, rect: Rect, proto: Proto,
+        block: Option<(&[Cell], &[u32], &[u32], &[LookKey])>, measure: bool) -> usize {
+        if self.band_watch.active() { for id in rect.ids() { self.band_watch.write(id); } }
         let (w, h, _) = self.dims();
         let whole = (rect.x, rect.y, rect.w, rect.h) == (1, 1, w, h);
         let mut levels = self.levels.borrow_mut();
         let level = &mut levels[usize::from(rect.z - 1)];
         // Only release reports freed space. An install should not scan all of the
         // old level's buffers to compute a value its caller will discard.
-        let before = block.is_none().then(|| level.payload_bytes());
+        let before = (measure && block.is_none()).then(|| level.payload_bytes());
         self.counts.borrow_mut().clear_tile_vars_memos(rect);
         if level
             .classes
@@ -901,20 +943,37 @@ impl TileMap {
                 });
             }
         }
-        level.fields.retain(|&id, fields| {
-            if !rect.contains(id) {
-                return true;
+        let n = usize::from(rect.w) * usize::from(rect.h);
+        let mut dense_bytes = 0;
+        let mut unlink_fields = |id, fields: &Fields| {
+            dense_bytes += fields.dense_bytes();
+            for (_,v) in fields.entries() { self.replace_reference(id,Some(v),None); }
+        };
+        if level.fields.capacity() > n {
+            for id in rect.ids() {
+                if let Some(fields) = level.fields.remove(&id) { unlink_fields(id,&fields); }
             }
-            for (_, v) in fields.entries() {
-                self.replace_reference(id, Some(v), None);
-            }
-            false
-        });
+        } else {
+            level.fields.retain(|&id,fields| {
+                if !rect.contains(id) { return true; }
+                unlink_fields(id,fields);
+                false
+            });
+        }
         if whole {
             *level = Level::new(proto, u32::from(w) * u32::from(h), self.flags(proto.class));
         } else {
-            level.creation.retain(|&id, _| !rect.contains(id));
-            level.arrivals.retain(|&id, _| !rect.contains(id));
+            fn clear_keys<V>(map: &mut HashMap<u32,V>, rect: Rect, n: usize) {
+                if map.capacity() > n {
+                    for id in rect.ids() { map.remove(&id); }
+                } else { map.retain(|&id,_| !rect.contains(id)); }
+            }
+            if !level.listeners.is_empty() {
+                let removed=Self::listeners(level,rect).collect::<Vec<_>>();
+                for key in removed {level.listeners.remove(&key);}
+            }
+            clear_keys(&mut level.creation,rect,n);
+            clear_keys(&mut level.arrivals,rect,n);
             level.births.retain(|r| {
                 !(r.left >= rect.x
                     && r.bottom >= rect.y
@@ -1047,7 +1106,24 @@ impl TileMap {
                 usize::from((rect.x + rect.w - 2) / 16), usize::from((rect.y + rect.h - 2) / 16),
                 level.uniform);
         }
-        before.map_or(0, |n| n.saturating_sub(level.payload_bytes()))
+        before.map_or(dense_bytes, |n| n.saturating_sub(level.payload_bytes()))
+    }
+    // Every coordinate was released and the watch saw no intervening edit.
+    // Keep the new birth ranges, including gaps from unrelated VM allocations.
+    pub(crate) fn compact_released_plane(&self, rect: Rect, proto: Proto, first: u32) {
+        let (w,h,_) = self.dims();
+        if (rect.x,rect.y,rect.w,rect.h) != (1,1,w,h) { return }
+        let mut levels = self.levels.borrow_mut();
+        let l = &mut levels[usize::from(rect.z-1)];
+        let births = std::mem::take(&mut l.births);
+        *l = Level::new(proto,u32::from(w)*u32::from(h),self.flags(proto.class));
+        l.births.extend(births.into_iter().filter(|r| r.first >= first));
+    }
+    pub(crate) fn level_bytes(&self, z: u16) -> usize {
+        self.levels.borrow()[usize::from(z-1)].reserved_bytes()
+    }
+    pub(crate) fn installed_image(&self, id: u32) -> u16 {
+        self.levels.borrow()[usize::from(tile_xyz(id).2-1)].cell(id).image
     }
     pub(crate) fn has_own(&self, id: u32) -> bool {
         self.level(id)
@@ -1148,6 +1224,7 @@ impl TileMap {
         );
     }
     pub(crate) fn set_movables(&self, id: u32, n: u32) {
+        self.band_watch.write(id);
         let Some(zi) = self.level(id) else { return };
         let mut levels = self.levels.borrow_mut();
         let Some(level) = levels.get_mut(zi) else {
@@ -1205,6 +1282,25 @@ impl TileMap {
         ids.sort_unstable();
         ids
     }
+    fn listeners(level: &Level, rect: Rect) -> impl Iterator<Item=(u32,u32)> + '_ {
+        (rect.y..rect.y+rect.h).flat_map(move |y| {
+            let first = tile_id(rect.x,y,rect.z);
+            let last = first+u32::from(rect.w-1);
+            level.listeners.range((first,0)..=(last,u32::MAX)).copied()
+        })
+    }
+    pub(crate) fn listener_owners(&self, rect: Rect, fields: &[u32]) -> Vec<u32> {
+        if fields.iter().all(|f| self.listener_fields.contains(f)) {
+            let levels = self.levels.borrow();
+            let mut ids = Self::listeners(&levels[usize::from(rect.z-1)],rect).map(|p| p.0).collect::<Vec<_>>();
+            ids.dedup();
+            return ids;
+        }
+        // Small embedders can introduce a dynamic field after creating their map.
+        let mut ids = Vec::new();
+        self.touched_in(rect.z,rect.x,rect.y,rect.w,rect.h,&mut ids);
+        ids
+    }
     /// Exclude engine columns (including the materialized air adjacency list).
     /// Game lighting, signals, components and active-atmos flags live in fields.
     pub(crate) fn unbound_fields_in(&self, rect: Rect, out: &mut Vec<u32>) {
@@ -1219,7 +1315,7 @@ impl TileMap {
         out.clear();
         let levels = self.levels.borrow();
         if let Some(level) = z.checked_sub(1).and_then(|i| levels.get(i as usize)) {
-            if self.bindings.active() {
+            if self.bindings.active() || level.fields.len() > usize::from(w)*usize::from(h) {
                 // F_OWN covers both representations. Visit each coordinate once
                 // even when all planet columns are populated.
                 let right = x.saturating_add(w).min(self.width.get() + 1);

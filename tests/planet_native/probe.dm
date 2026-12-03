@@ -68,8 +68,39 @@
 /proc/native_finish()
     if(!waited) return "pending"
     var/list/caps = RD("rd_caps")()
-    if(caps["level"] < 3 || !caps["level_stack"] || !caps["level_air"]) return "done: caps"
-    var/list/r = RD("rd_level_commit")(job,1,1,2,3,list(surface,cave))
+    if(caps["level"] < 3 || !caps["level_stack"] || !caps["level_air"] || !caps["level_commit_bands"]) return "done: caps"
+    var/turf/base_tile = locate(2,3,1)
+    var/base_class = base_tile.type
+    var/area/base_area = base_tile.loc
+    var/list/reference = RD("rd_level_commit")(job,1,1,2,3,list(surface,cave))
+    var/digest = RD("rd_world_hash")(1,2,3,23,17)
+    var/reset = RD("rd_level_release_begin")(1,2,3,23,17,base_class,base_area)
+    var/list/progress
+    do
+        progress = RD("rd_level_band")(reset,4)
+    while(!progress["done"])
+    var/list/released = RD("rd_level_finish")(reset)
+    if(released["tiles"] != 391) return "done: partial release"
+    var/handle = RD("rd_level_commit_begin")(job,1,1,2,3,list(surface,cave),base_class,base_area)
+    do
+        progress = RD("rd_level_band")(handle,2,2000)
+        if(length(progress["conflicts"])) return "done: spurious conflicts"
+        var/datum/gap = new // Creation serials can advance independently of band progress.
+        del(gap)
+    while(!progress["done"])
+    var/list/r = RD("rd_level_finish")(handle)
+    if(RD("rd_world_hash")(1,2,3,23,17) != digest) return "done: banded world differs"
+    for(var/key in reference)
+        if(key == "ms" || key == "convert_ms") continue
+        if(!islist(reference[key]))
+            if(reference[key] != r[key]) return "done: receipt [key]"
+            continue
+        var/list/expected = reference[key]
+        var/list/actual = r[key]
+        if(length(expected) != length(actual)) return "done: receipt [key] count"
+        for(var/i in 1 to length(expected))
+            if(expected[i] != actual[i]) return "done: receipt [key] order"
+            if(key == "area_tiles" && expected[expected[i]] != actual[actual[i]]) return "done: area count"
     var/list/lighting = r["lighting_tiles"]
     var/list/eager = r["eager_tiles"]
     if(length(eager) != r["eager"] || length(eager) + length(lighting) != 391) return "done: counts [r["eager"]] [length(lighting)]"

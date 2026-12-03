@@ -19,6 +19,7 @@ pub(crate) mod world_read;
 use bridge::BridgeEntry;
 
 pub(crate) struct Engine {
+    pub(crate) bands: level::bridge::Sessions,
     pub(crate) jobs: jobs::JobSystem,
     pub(crate) planet: planet::Registry,
     pub(crate) templates: template::spawn::Registry,
@@ -29,6 +30,7 @@ pub(crate) struct Engine {
 impl Engine {
     pub(crate) fn new(workers: usize) -> Self {
         Self {
+            bands: Default::default(),
             jobs: jobs::JobSystem::new(workers),
             planet: planet::Registry::default(),
             templates: Default::default(),
