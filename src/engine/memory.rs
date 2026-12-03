@@ -131,6 +131,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
     let string_cache = vm.string_cache.borrow();
     let mut string_stats = strings.memory();
     string_stats["static_count"] = json!(vm.strings.len());
+    string_stats["static_alias_index_bytes"] = json!(vm.static_string_ids.get().map_or(0, |index| index.bytes()));
     string_stats["static_bytes"] = json!(size_of_val(vm.strings) + vm.strings.iter().map(String::capacity).sum::<usize>());
     string_stats["cached_count"] = json!(usize::from(string_cache.is_some()));
     string_stats["cached_bytes"] = json!(string_cache.as_ref().map_or(0, |(_, text)|

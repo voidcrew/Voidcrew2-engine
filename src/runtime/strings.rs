@@ -95,6 +95,41 @@ enum Entry {
 const PAGE_ROWS: usize = 256;
 const LARGE: usize = 4096;
 
+/// All DMB aliases for each spelling, in DMB order. A unique name borrows the
+/// ID in its table bucket. Only names with a second occurrence need a list.
+pub(crate) struct StaticNames {
+    ids: HashTable<u32>,
+    duplicates: HashMap<u32, Vec<u32>>,
+    hashes: RandomState,
+}
+
+impl StaticNames {
+    pub(crate) fn new(dmb: &[String]) -> Self {
+        let mut names = Self { ids: HashTable::with_capacity(dmb.len()), duplicates: HashMap::new(),
+            hashes: RandomState::new() };
+        for (i, text) in dmb.iter().enumerate() {
+            let hash = names.hashes.hash_one(text);
+            if let Some(&first) = names.ids.find(hash, |&id| dmb[id as usize] == *text) {
+                names.duplicates.entry(first).or_insert_with(|| vec![first]).push(i as u32);
+            } else {
+                names.ids.insert_unique(hash, i as u32, |&id| names.hashes.hash_one(&dmb[id as usize]));
+            }
+        }
+        names
+    }
+
+    pub(crate) fn get(&self, dmb: &[String], text: &str) -> &[u32] {
+        let Some(id) = self.ids.find(self.hashes.hash_one(text), |&id| dmb[id as usize] == text)
+            else { return &[] };
+        self.duplicates.get(id).map_or_else(|| std::slice::from_ref(id), Vec::as_slice)
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.ids.allocation_size() + self.duplicates.capacity() * size_of::<(u32, Vec<u32>)>()
+            + self.duplicates.values().map(|ids| ids.capacity() * size_of::<u32>()).sum::<usize>()
+    }
+}
+
 #[derive(Default)]
 struct Storage {
     entries: Vec<Entry>,
@@ -259,6 +294,17 @@ impl StringPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_name_lookup_preserves_every_duplicate_in_dmb_order() {
+        let dmb: Vec<_> = ["loc", "", "loc", "name", "loc", ""].into_iter().map(str::to_owned).collect();
+        let names = StaticNames::new(&dmb);
+        assert_eq!(names.get(&dmb, "loc"), [0,2,4]);
+        assert_eq!(names.get(&dmb, ""), [1,5]);
+        assert_eq!(names.get(&dmb, "name"), [3]);
+        assert!(names.get(&dmb, "unknown").is_empty());
+        assert_eq!(names.duplicates.len(), 2);
+    }
 
     #[test]
     fn generated_text_preserves_byte_spelling_id_and_static_precedence() {

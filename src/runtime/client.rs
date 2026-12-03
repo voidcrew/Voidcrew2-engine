@@ -7,7 +7,6 @@
 //! preferences, tgui and persistent-client bookkeeping.
 
 use super::state::*;
-use std::collections::HashMap;
 
 #[inline]
 pub(super) fn cached_tag_value(
@@ -853,14 +852,8 @@ impl<'a> Vm<'a> {
     }
 
     fn static_field_ids(&self, name: &str) -> &[u32] {
-        let index = self.static_string_ids.get_or_init(|| {
-            let mut index: HashMap<String, Vec<u32>> = HashMap::new();
-            for (i, text) in self.strings.iter().enumerate() {
-                index.entry(text.clone()).or_default().push(i as u32);
-            }
-            index
-        });
-        index.get(name).map(Vec::as_slice).unwrap_or_default()
+        self.static_string_ids.get_or_init(|| super::strings::StaticNames::new(self.strings))
+            .get(self.strings, name)
     }
 
     fn dynamic_field_id(&self, name: &str) -> Option<u32> {
@@ -896,6 +889,7 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tag_default_tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn cached_defaults_preserve_alias_order_nulls_and_live_writes() {
