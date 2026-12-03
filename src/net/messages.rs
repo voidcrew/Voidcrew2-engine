@@ -420,7 +420,6 @@ pub fn measure_text_query(text: &str, style: &str, width: u16, id: u32) -> Vec<u
 }
 
 /// Reply to a c2s 0x00a9: [value\0][reqid u32 LE], backslashes doubled.
-#[cfg(test)]
 pub fn winget_reply(value: &str, reqid: u32) -> Vec<u8> {
     let mut w = Writer::new();
     // DD writes the string id with PutStr; backslashes are doubled by the

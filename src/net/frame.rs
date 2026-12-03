@@ -61,7 +61,6 @@ pub fn encode_frame(typ: u16, payload: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// c2s: seq(2 BE) ++ encodeFrame(type, encryptBody(plainBody, key)).
-#[cfg(test)]
 pub fn encode_c2s(seq: u16, typ: u16, plain: &[u8], key: u32) -> Option<Vec<u8>> {
     use super::cipher::encrypt_body;
     let body = encrypt_body(plain, key);

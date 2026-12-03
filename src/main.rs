@@ -13,6 +13,7 @@ mod bytecode;
 mod commands;
 mod serve_samples;
 mod latency;
+mod load_client;
 use engine::metrics;
 use engine::tiles::{self, Proto, TileMap};
 mod input_trace;
@@ -2257,7 +2258,15 @@ fn headless_tick(vm: &Vm<'_>, report: &mut Option<metrics::Reporter>) {
 
 fn main() {
     let mut args = env::args().skip(1);
-    if args.next().as_deref() == Some("planet-preview") {
+    let command = args.next();
+    if command.as_deref() == Some("load-client") {
+        if let Err(error) = load_client::run(args) {
+            eprintln!("load-client: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if command.as_deref() == Some("planet-preview") {
         if let Err(error) = planet_preview::run(args) {
             eprintln!("planet-preview: {error}");
             std::process::exit(2);
@@ -2295,6 +2304,7 @@ fn run() {
     if args.len() < 2 {
         eprintln!("usage: {} <world.dmb> [--listen host:port] [--jobs N] [options]", args[0]);
         eprintln!("       {} planet-preview --help", args[0]);
+        eprintln!("       {} load-client --help", args[0]);
         return;
     }
     let path = &args[1];

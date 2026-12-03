@@ -1,0 +1,9 @@
+# Loop a short walking circuit. Idle durations are seconds.
+walk east
+idle 0.6
+walk north
+idle 0.6
+walk west
+idle 0.6
+walk south
+idle 0.6

@@ -37,9 +37,7 @@ impl Handshake {
         self.extra1 as u16
     }
 
-    /// The stock client's extended form (extra2 = 0, tail = 0x4000), for tests
-    /// that play the client.
-    #[cfg(test)]
+    /// The stock client's extended form (extra2 = 0, tail = 0x4000).
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.u32le(self.proto).u32le(self.field2).u32le(self.field3);
@@ -67,7 +65,6 @@ pub fn make_reply_plain(major: u32, field2: u32, flags: [u8; 3], nonce: &[u8]) -
 
 /// K_login = base + delta(nonce), where delta is the nonce word after the first
 /// terminator word. No terminator, or one in the last word, gives K_login = base.
-#[cfg(test)]
 pub fn login_key(base: u32, nonce: &[u8]) -> u32 {
     let n = nonce.len() / 4;
     let mut i = 0usize;
