@@ -6201,13 +6201,9 @@ impl Server {
         }
         let seq = if seq != 0 { seq } else { hs.first_seq().max(1) };
         self.establish_key(idx, &hs, seq);
-        let c = &self.clients[idx];
-        if c.require_hub_cert {
-            c.log(format!("handshake proto={} build={}", hs.proto, hs.build()));
-        } else {
-            c.log(format!("handshake proto={} build={} seq={} base={:08x} key={:08x}",
-                hs.proto, hs.build(), seq, session_key(&hs), c.key.unwrap()));
-        }
+        self.clients[idx].log(format!(
+            "handshake proto={} build={} seq={}", hs.proto, hs.build(), seq
+        ));
         Ok(())
     }
 
