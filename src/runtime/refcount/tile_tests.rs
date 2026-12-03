@@ -302,7 +302,7 @@ fn published_image_waits_for_list_aliases_wire_release_and_queued_targets() {
         let image = vm.new_image(&f, &[], Val::null()).unwrap();
         let tile = tile_id(1, 1, 1);
         vm.heap().set(image.data, vm.world.loc_id_spatial, Val::object(tile));
-        let list = vm.lists().create_pinned(vec![]);
+        let list = vm.lists().create_pinned(vec![], false);
         vm.register_client_images(100, list);
         vm.client_images_add(&f, list, image).unwrap();
         vm.watch_wire_image(image.data);
