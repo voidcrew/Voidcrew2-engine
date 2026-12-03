@@ -205,10 +205,7 @@ impl<'a, 'vm> AirCheck<'a, 'vm> {
             let upper_class = self.tiles.class_of(upper)?;
             let path = self.vm.class_paths[upper_class as usize].as_str();
             let edge = match self.tiles.vertical.get(upper_class) {
-                Some(Vertical::Open) => {
-                    let list = self.vm.field_by_name(Val::object(id), "atmos_adjacent_turfs");
-                    list.is_some_and(|v| v.tag == 0x28 && self.vm.lists().contains(v.data, Val::object(other)))
-                }
+                Some(Vertical::Open) => (portals.get(&(id, other)) == Some(&gas)).then_some(true)?,
                 Some(_) => false,
                 None => vertical_edge(path, gas, portals.get(&(id, other)).copied())?,
             };
@@ -244,6 +241,9 @@ pub(crate) fn finish_air(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         word(args[4], "y")?,
     );
     let inputs = api::list_items(cx, args[5])?;
+    if inputs.iter().any(|v| v.tag != 0x29) {
+        return Err("expected a list of turfs".into());
+    }
     let vm = cx.vm;
     vm.engine.jobs.with_output(job, |out: &Output| {
         let level = out.levels.get(depth).ok_or("missing level")?;
@@ -258,7 +258,7 @@ pub(crate) fn finish_air(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         };
         if plane.stacked() && tiles.vertical.active() {
             for value in &inputs {
-                if value.tag == 0x29 && c.current(tiles, &level.level.data, value.data).is_some() {
+                if c.current(tiles, &level.level.data, value.data).is_some() {
                     vertical::replaced(vm, tiles, value.data);
                 }
             }
@@ -288,6 +288,19 @@ pub(crate) fn finish_air(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 continue;
             }
             let mut check = AirCheck::new(vm, tiles, placement, other)?;
+            // A declared shaft need not occur in the worker's legacy sparse
+            // landing list. Validate its opposite endpoint in the live placement.
+            for value in &inputs {
+                if c.offset(value.data).is_none() { continue; }
+                let (x, y, _) = tile_xyz(value.data);
+                let other_id = tile_id(x, y, nz);
+                let upper = if nz > c.rect.z { other_id } else { value.data };
+                if tiles.class_of(upper).and_then(|class| tiles.vertical.get(class)) == Some(Vertical::Open)
+                    && let Some(gas) = check.endpoint(other_id)
+                {
+                    portals.insert((value.data, other_id), gas);
+                }
+            }
             let links = &out.levels[depth.min(other_depth)].level.plans.links;
             for &(i, _) in links {
                 let x = c.rect.x + (i % u32::from(c.rect.w)) as u16;
@@ -302,9 +315,6 @@ pub(crate) fn finish_air(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let mut rejected = Vec::new();
         let mut edges: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for value in inputs {
-            if value.tag != 0x29 {
-                return Err("expected a list of turfs".into());
-            }
             let id = value.data;
             let Some(neighbours) = check.neighbours(id, &portals) else {
                 rejected.push(value);
