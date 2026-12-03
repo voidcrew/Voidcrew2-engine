@@ -1171,8 +1171,12 @@ impl MapLink {
             } else {
                 self.send(S2C_SKIN_TEXT, &skin_text(&config.skin, &config.hub, Some(skin_hub_flags(&config.hub))));
             }
-            self.skin_sent = true;
         }
+        self.skin_installed();
+    }
+
+    fn skin_installed(&mut self) {
+        self.skin_sent = true;
         self.ui_event("release_skin", S2C_SKIN_TEXT, self.pending_ui_bytes);
         for (typ, frame) in std::mem::take(&mut self.pending_ui) {
             if self.hold_ui(typ) {
