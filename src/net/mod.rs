@@ -20,6 +20,7 @@ pub mod frame;
 pub mod handshake;
 pub mod ids;
 pub mod images;
+pub mod limits;
 pub mod messages;
 pub mod resource;
 pub mod server;

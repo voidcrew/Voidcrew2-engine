@@ -1978,6 +1978,7 @@ fn build_server_config(
     listen: &str,
     default_verb_category: ClientVerbCategory,
     login_domain_key: Vec<u8>,
+    limits: net::limits::NetLimits,
 ) -> Option<net::server::ServerConfig> {
     let addr = match parse_listen_addr(listen) {
         Some(a) => a,
@@ -2025,6 +2026,7 @@ fn build_server_config(
     config.resources = resources;
     config.motd = option_values(args, "--motd").into_iter().map(str::to_string).collect();
     config.login_domain_key = login_domain_key;
+    config.limits = limits;
     Some(config)
 }
 
@@ -2291,6 +2293,13 @@ fn run() {
         .map(|s| s.parse::<usize>().expect("job worker count must be a nonnegative integer"))
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1)));
     let listen = option_value(&args, "--listen").map(str::to_string);
+    let net_limits = match net::limits::NetLimits::from_args(&args) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[net] {e}");
+            std::process::exit(2);
+        }
+    };
     let progress = progress::BootProgress::from_args(&args, started);
     let mut lists_off: usize = args
         .iter()
@@ -4195,7 +4204,7 @@ fn run() {
                     .map(|domain| net::server::login_domain_key(domain))
                     .unwrap_or_default();
                 let Some(mut config) = build_server_config(
-                    path, &dmb_map, &args, listen, default_verb_category, login_domain_key,
+                    path, &dmb_map, &args, listen, default_verb_category, login_domain_key, net_limits,
                 ) else { return };
                 // DD fixes the proc id width once, when the DMB loads; the
                 // handshake, 0x0011, 0x0026 and c2s verbs all follow it.
@@ -4327,7 +4336,7 @@ fn run() {
                     let poll_result = server.poll(wait);
                     drop(network_poll);
                     if let Err(e) = poll_result {
-                        eprintln!("[net] server error: {e}");
+                        eprintln!("[net] fatal server error; stopping serve loop: {e}");
                         break;
                     }
                     if vm.shutdown_pending() {

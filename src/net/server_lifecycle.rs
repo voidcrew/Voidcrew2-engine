@@ -10,6 +10,7 @@
 //! until the VM calls `admit_login`. docs/audit/lifecycle.md lists the
 //! byond-re sources.
 
+use super::super::limits::{normalize_ip, NetLimits};
 use super::*;
 use std::collections::VecDeque;
 use std::net::IpAddr;
@@ -61,50 +62,137 @@ pub struct DuplicateKey {
     pub ended_clients: Vec<u32>,
 }
 
-/// DreamDaemon's per-IP limiter for world Topic messages. Each accepted
-/// message from a non-exempt IP is recorded with its time in whole seconds;
-/// records more than 10 s old are forgotten. A message that would make 100
-/// recent messages within 5 s of the oldest, or 200 within the 10 s window,
-/// bans the IP for the rest of the session and is dropped; reaching exactly
-/// 20 within 5 s only logs a warning.
-#[derive(Default)]
+/// Per-IP limiter for world Topic (`0x0083`) messages. Each accepted message
+/// from a non-trusted IP is recorded under that IP with its monotonic time in
+/// whole seconds; records older than `window_secs` (10 s) expire, bans expire
+/// after `ban_secs` (300 s), and both per-address maps enforce `max_entries`
+/// so address rotation cannot grow memory without bound.
+///
+/// Defaults mirror DreamDaemon's thresholds: warning at 20 within 5 s, ban at
+/// 100 within 5 s of the oldest record in the window or 200 within 10 s.
 pub struct TopicFlood {
-    hits: VecDeque<(IpAddr, u64)>,
-    banned: HashSet<IpAddr>,
+    warn_limit: usize,
+    burst_limit: usize,
+    burst_secs: u64,
+    window_limit: usize,
+    window_secs: u64,
+    ban_secs: u64,
+    max_entries: usize,
+    hits: HashMap<IpAddr, VecDeque<u64>>,
+    banned: HashMap<IpAddr, u64>,
+    next_sweep: u64,
+}
+
+impl Default for TopicFlood {
+    fn default() -> Self {
+        Self::from_limits(&NetLimits::default())
+    }
 }
 
 impl TopicFlood {
-    /// Record one message from `ip` at `now` (seconds). Returns false when the
-    /// message is dropped (the IP is banned for the session).
+    pub fn from_limits(limits: &NetLimits) -> Self {
+        Self {
+            warn_limit: limits.topic_warn_limit,
+            burst_limit: limits.topic_burst_limit,
+            burst_secs: limits.topic_burst_secs,
+            window_limit: limits.topic_window_limit,
+            window_secs: limits.topic_window_secs,
+            ban_secs: limits.topic_ban_secs,
+            max_entries: limits.max_tracked_ips.max(1),
+            hits: HashMap::new(),
+            banned: HashMap::new(),
+            next_sweep: 0,
+        }
+    }
+
+    fn sweep(&mut self, now: u64) {
+        let win = self.window_secs;
+        self.hits.retain(|_, q| {
+            while q.front().is_some_and(|&t| now.saturating_sub(t) > win) {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        self.banned.retain(|_, &mut until| now < until);
+    }
+
+    /// Record one message from `ip` at `now` (monotonic seconds). Returns false
+    /// when the message is dropped (the IP is banned).
     pub fn admit(&mut self, ip: IpAddr, now: u64) -> bool {
-        if self.banned.contains(&ip) {
-            return false;
+        let ip = normalize_ip(ip);
+        if now >= self.next_sweep {
+            self.sweep(now);
+            self.next_sweep = now.saturating_add(self.window_secs.max(1));
         }
-        self.hits.retain(|&(_, t)| now.saturating_sub(t) <= 10);
-        let mut count = 1usize;
-        let mut oldest = None;
-        for &(hit, t) in &self.hits {
-            if hit == ip {
-                count += 1;
-                oldest.get_or_insert(t);
+        if let Some(&until) = self.banned.get(&ip) {
+            if now < until {
+                return false;
+            }
+            self.banned.remove(&ip);
+        }
+        if !self.hits.contains_key(&ip) && self.hits.len() >= self.max_entries {
+            self.sweep(now);
+            if self.hits.len() >= self.max_entries
+                && let Some(&oldest_ip) = self
+                    .hits
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(0))
+                    .map(|(k, _)| k)
+            {
+                self.hits.remove(&oldest_ip);
             }
         }
-        let burst = oldest.is_some_and(|t| now.saturating_sub(t) < 5);
-        if count == 20 {
-            if burst {
-                eprintln!("Possible denial of service attempt from {ip}");
+        let win = self.window_secs;
+        let entry = self.hits.entry(ip).or_default();
+        while entry.front().is_some_and(|&t| now.saturating_sub(t) > win) {
+            entry.pop_front();
+        }
+        let count = entry.len() + 1;
+        let oldest = entry.front().copied();
+        let burst = oldest.is_some_and(|t| now.saturating_sub(t) < self.burst_secs);
+        if count == self.warn_limit && burst {
+            eprintln!("Possible denial of service attempt from {ip}");
+        } else if (count >= self.burst_limit && burst) || count >= self.window_limit {
+            eprintln!("Banned IP address {ip} for {}s", self.ban_secs);
+            self.hits.remove(&ip);
+            if !self.banned.contains_key(&ip) && self.banned.len() >= self.max_entries {
+                self.banned.retain(|_, &mut until| now < until);
+                if self.banned.len() >= self.max_entries
+                    && let Some(&soonest_ip) =
+                        self.banned.iter().min_by_key(|&(_, &until)| until).map(|(k, _)| k)
+                {
+                    self.banned.remove(&soonest_ip);
+                }
             }
-        } else if (count >= 100 && burst) || count >= 200 {
-            eprintln!("Banned IP address {ip} for this session");
-            self.banned.insert(ip);
+            self.banned.insert(ip, now.saturating_add(self.ban_secs));
             return false;
         }
-        self.hits.push_back((ip, now));
+        entry.push_back(now);
         true
     }
 
-    pub fn is_banned(&self, ip: IpAddr) -> bool {
-        self.banned.contains(&ip)
+    #[allow(dead_code)]
+    pub fn is_banned(&self, ip: IpAddr, now: u64) -> bool {
+        self.banned
+            .get(&normalize_ip(ip))
+            .is_some_and(|&until| now < until)
+    }
+
+    pub fn is_banned_mut(&mut self, ip: IpAddr, now: u64) -> bool {
+        let ip = normalize_ip(ip);
+        match self.banned.get(&ip).copied() {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.banned.remove(&ip);
+                false
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn map_lens(&self) -> (usize, usize) {
+        (self.hits.len(), self.banned.len())
     }
 }
 
@@ -116,12 +204,33 @@ pub struct LinkGate {
     /// Connections whose login waits for `admit_login`/`refuse_login`.
     pub(super) held: HashSet<u64>,
     pub(super) world_topics: Vec<WorldTopic>,
+    /// Connections currently waiting for a single `world/Topic` reply.
+    pub(super) topic_pending: HashSet<u64>,
     pub(super) flood: TopicFlood,
+    /// Addresses exempt from the world Topic flood limiter (`--topic-trust`).
+    pub(super) topic_trust: HashSet<IpAddr>,
     /// The engine's tick counter, as the VM reports it (`set_tick`).
     pub(super) tick: u64,
     /// Per connection: the tick it connected, then the tick of its latest
     /// in-game input. On a duplicate key the link with the older value ends.
     pub(super) last_input: HashMap<u64, u64>,
+}
+
+impl LinkGate {
+    pub(super) fn new(flood: TopicFlood, topic_trust: HashSet<IpAddr>) -> Self {
+        Self {
+            flood,
+            topic_trust,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn clear_links(&mut self) {
+        self.held.clear();
+        self.world_topics.clear();
+        self.topic_pending.clear();
+        self.last_input.clear();
+    }
 }
 
 /// c2s ids that count as the player's input for duplicate-key resolution
@@ -148,19 +257,39 @@ pub fn world_topic_reply_body(reply: &TopicReply) -> Vec<u8> {
     }
 }
 
-/// Parse a `0x0083` body: `[u8 flags]`, flag 1 adds two u32s, `[u32 port]`,
-/// `[cstring query]`, flag 2 adds `[u16 n]` key strings. Bytes after that
-/// (an encrypted key) are not read. `Keys` is None unless flag 2 named at
-/// least one key.
-pub fn parse_world_topic(body: &[u8]) -> Option<(u32, String, Option<Vec<String>>)> {
+/// Parse a `0x0083` body with a query length cap (`max_query_bytes`, checked
+/// after stripping an optional leading `?`/`#` before allocating).
+/// Layout: `[u8 flags]`, flag 1 adds two u32s, `[u32 port]`, `[cstring query]`,
+/// flag 2 adds `[u16 n]` key strings. Bytes after that (an encrypted key) are
+/// not read. `Keys` is None unless flag 2 named at least one key.
+pub fn parse_world_topic_checked(
+    body: &[u8],
+    max_query_bytes: usize,
+) -> Result<(u32, String, Option<Vec<String>>), &'static str> {
     let mut pos = 0usize;
-    let flags = *body.first()?;
+    let flags = *body.first().ok_or("malformed world topic")?;
     pos += 1;
     if flags & 1 != 0 {
         pos += 8;
     }
-    let port = le32(body.get(pos..pos + 4)?)?;
+    let port = body
+        .get(pos..pos + 4)
+        .and_then(le32)
+        .ok_or("malformed world topic")?;
     pos += 4;
+    let rest = body.get(pos..).ok_or("malformed world topic")?;
+    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    let raw_query = &rest[..end];
+    let effective = raw_query
+        .strip_prefix(b"?")
+        .or_else(|| raw_query.strip_prefix(b"#"))
+        .unwrap_or(raw_query);
+    if effective.len() > max_query_bytes {
+        return Err("world topic query exceeds limit");
+    }
+    let query: String = raw_query.iter().map(|&b| b as char).collect();
+    pos += (end + 1).min(rest.len());
+
     let cstr = |pos: &mut usize| -> Option<String> {
         let rest = body.get(*pos..)?;
         let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
@@ -168,10 +297,11 @@ pub fn parse_world_topic(body: &[u8]) -> Option<(u32, String, Option<Vec<String>
         *pos += (end + 1).min(rest.len());
         Some(text)
     };
-    let query = cstr(&mut pos)?;
     let mut keys = None;
     if flags & 2 != 0 {
-        let n = body.get(pos..pos + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+        let n = body
+            .get(pos..pos + 2)
+            .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
         pos += 2;
         if n != 0 {
             let mut list = Vec::new();
@@ -179,28 +309,24 @@ pub fn parse_world_topic(body: &[u8]) -> Option<(u32, String, Option<Vec<String>
                 if pos >= body.len() {
                     break;
                 }
-                list.push(cstr(&mut pos)?);
+                list.push(cstr(&mut pos).ok_or("malformed world topic")?);
             }
             keys = Some(list);
         }
     }
-    Some((port, query, keys))
+    Ok((port, query, keys))
 }
 
-/// The limiter does not count messages from loopback or from the world's own
-/// address.
-fn topic_exempt(peer: IpAddr, own: Option<IpAddr>) -> bool {
-    let v4 = match peer {
-        IpAddr::V4(v4) => Some(v4),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
-    };
-    v4.is_some_and(|v4| v4 == std::net::Ipv4Addr::LOCALHOST) || own == Some(peer)
+/// Parse a `0x0083` body with the default query length cap (2 KiB).
+#[allow(dead_code)]
+pub fn parse_world_topic(body: &[u8]) -> Option<(u32, String, Option<Vec<String>>)> {
+    parse_world_topic_checked(body, super::super::limits::DEFAULT_MAX_TOPIC_QUERY_BYTES).ok()
 }
 
-fn unix_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+/// Only addresses configured in `trusted` (`--topic-trust`, defaulting to
+/// `127.0.0.1` only when listening on loopback) skip the Topic flood limiter.
+fn topic_exempt(peer: IpAddr, trusted: &HashSet<IpAddr>) -> bool {
+    trusted.contains(&normalize_ip(peer))
 }
 
 impl Server {
@@ -231,14 +357,29 @@ impl Server {
             return false;
         }
         let c = &self.clients[idx];
-        if self.lifecycle.flood.is_banned(c.addr.ip()) {
-            eprintln!(
-                "[rustyond] {} logged in from an IP banned for this session by the topic limiter; dd.exe refuses it as a host ban, rustyond does not yet",
-                c.addr
-            );
-        }
         self.lifecycle.held.insert(c.conn_id);
         true
+    }
+
+    /// Refuse a login from an IP currently banned by the world Topic flood
+    /// limiter. Sends `0x00b6` + `0x0000` reason 10 (host ban, matching
+    /// DreamDaemon) and returns `Err` so `handle_frame` ends the link before
+    /// `on_login` or `world/IsBanned` runs.
+    pub(super) fn refuse_if_topic_banned(&mut self, idx: usize) -> Result<(), String> {
+        let peer = self.clients[idx].addr.ip();
+        let now_secs = self.monotonic_secs();
+        if !self.lifecycle.flood.is_banned_mut(peer, now_secs) {
+            return Ok(());
+        }
+        self.limits.record_topic_ban_login_refusal();
+        let addr = self.clients[idx].addr;
+        self.log_reject(addr, "login refused (topic flood ban)");
+        let c = &mut self.clients[idx];
+        let mut msg = b"Banned by host: Flood limit exceeded\n".to_vec();
+        msg.push(0);
+        c.send(S2C_HOST_TEXT, &msg);
+        c.send(S2C_QUIT, &quit::BANNED.to_le_bytes());
+        Err(format!("login from {peer} refused (topic limiter ban)"))
     }
 
     fn index_of(&self, conn: u64) -> Option<usize> {
@@ -274,6 +415,7 @@ impl Server {
         let _ = c.stream.shutdown(std::net::Shutdown::Both);
         self.lifecycle.held.remove(&conn);
         self.lifecycle.last_input.remove(&conn);
+        self.lifecycle.topic_pending.remove(&conn);
         if report && let Some(object) = c.vm_client {
             self.closed_clients.push(object);
         }
@@ -337,24 +479,49 @@ impl Server {
         outcome
     }
 
-    /// c2s `0x0083` on a link that has not handshaken: queue the query for
-    /// `world/Topic`. A message the flood limiter drops closes the link.
+    /// c2s `0x0083` on a link that has not handshaken: queue at most one query
+    /// for `world/Topic`. A message the flood limiter or query cap drops closes
+    /// the link immediately.
     pub(super) fn on_world_topic(&mut self, idx: usize, body: &[u8]) -> Result<(), String> {
-        let c = &self.clients[idx];
-        let peer = c.addr.ip();
-        let own = c.stream.local_addr().ok().map(|a| a.ip());
-        if self.lifecycle.flood.is_banned(peer)
-            || (!topic_exempt(peer, own) && !self.lifecycle.flood.admit(peer, unix_seconds()))
-        {
-            return Err(format!("world topic from {peer} dropped (banned for this session)"));
+        let (conn_id, addr) = {
+            let c = &self.clients[idx];
+            (c.conn_id, c.addr)
+        };
+        if self.lifecycle.topic_pending.contains(&conn_id) {
+            return Err("world topic link already has a pending query".into());
         }
-        let (port, query, keys) = parse_world_topic(body).ok_or("malformed world topic")?;
+        let peer = addr.ip();
+        let now_secs = self.monotonic_secs();
+        if self.lifecycle.flood.is_banned_mut(peer, now_secs)
+            || (!topic_exempt(peer, &self.lifecycle.topic_trust)
+                && !self.lifecycle.flood.admit(peer, now_secs))
+        {
+            self.log_reject(addr, "world topic dropped (flood banned)");
+            return Err(format!("world topic from {peer} dropped (banned)"));
+        }
+        let max_query = self.limits.config().max_topic_query_bytes;
+        let (port, query, keys) =
+            parse_world_topic_checked(body, max_query).map_err(|reason| {
+                if reason == "world topic query exceeds limit" {
+                    self.log_reject(addr, reason);
+                }
+                reason.to_owned()
+            })?;
         let c = &self.clients[idx];
         let ip = peer.to_string();
-        let addr = if port == 0 { ip } else { format!("{ip}:{port}") };
-        let query = query.strip_prefix(['?', '#']).map(str::to_owned).unwrap_or(query);
-        c.log(format!("world topic {query:?} from {addr}"));
-        self.lifecycle.world_topics.push(WorldTopic { connection: c.conn_id, query, addr, keys });
+        let peer_addr = if port == 0 { ip } else { format!("{ip}:{port}") };
+        let query = query
+            .strip_prefix(['?', '#'])
+            .map(str::to_owned)
+            .unwrap_or(query);
+        c.log(format!("world topic {query:?} from {peer_addr}"));
+        self.lifecycle.topic_pending.insert(conn_id);
+        self.lifecycle.world_topics.push(WorldTopic {
+            connection: conn_id,
+            query,
+            addr: peer_addr,
+            keys,
+        });
         Ok(())
     }
 
@@ -363,13 +530,16 @@ impl Server {
         std::mem::take(&mut self.lifecycle.world_topics)
     }
 
-    /// Send `world/Topic`'s result back on its link.
+    /// Send `world/Topic`'s result back on its link and close the link.
     pub fn reply_world_topic(&mut self, conn: u64, reply: &TopicReply) -> bool {
-        let Some(idx) = self.index_of(conn) else { return false };
-        let c = &mut self.clients[idx];
-        c.send_raw_frame(WORLD_TOPIC, world_topic_reply_body(reply));
-        let _ = c.flush();
-        true
+        self.end_link(conn, &[(WORLD_TOPIC, world_topic_reply_body(reply))], false)
+            .is_some()
+    }
+
+    /// Close a world Topic link that finished with no wire reply (e.g. `null`,
+    /// runtime error, or no `/world/Topic` proc).
+    pub fn close_world_topic(&mut self, conn: u64) -> bool {
+        self.end_link(conn, &[], false).is_some()
     }
 
     /// The world is shutting down: flush and close every link.
@@ -378,7 +548,7 @@ impl Server {
             let _ = c.flush();
             let _ = c.stream.shutdown(std::net::Shutdown::Both);
         }
-        self.lifecycle = LinkGate::default();
+        self.lifecycle.clear_links();
     }
 }
 
@@ -421,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn topic_flood_warns_at_twenty_and_bans_at_a_hundred_in_five_seconds() {
+    fn topic_flood_warns_at_twenty_and_bans_at_a_hundred_in_five_seconds_with_expiry() {
         let ip: IpAddr = "10.0.0.5".parse().unwrap();
         let other: IpAddr = "10.0.0.6".parse().unwrap();
         let mut flood = TopicFlood::default();
@@ -430,11 +600,15 @@ mod tests {
         }
         // Another IP is counted on its own.
         assert!(flood.admit(other, 1000));
-        // The hundredth within 5 s bans the IP; later messages are dropped.
+        // The hundredth within 5 s bans the IP for 300 s; messages during the ban are dropped.
         assert!(!flood.admit(ip, 1004));
-        assert!(flood.is_banned(ip));
-        assert!(!flood.admit(ip, 2000));
-        assert!(!flood.is_banned(other));
+        assert!(flood.is_banned(ip, 1004));
+        assert!(flood.is_banned(ip, 1303));
+        assert!(!flood.admit(ip, 1303));
+        assert!(!flood.is_banned(other, 1004));
+        // Once the 300 s ban expires, the address is admitted again.
+        assert!(!flood.is_banned(ip, 1304));
+        assert!(flood.admit(ip, 1304));
     }
 
     #[test]
@@ -465,16 +639,71 @@ mod tests {
     }
 
     #[test]
-    fn loopback_and_own_address_are_exempt_from_the_limiter() {
-        let own: IpAddr = "192.168.1.2".parse().unwrap();
-        assert!(topic_exempt("127.0.0.1".parse().unwrap(), Some(own)));
-        assert!(topic_exempt("::ffff:127.0.0.1".parse().unwrap(), None));
-        assert!(topic_exempt(own, Some(own)));
-        assert!(!topic_exempt("192.168.1.3".parse().unwrap(), Some(own)));
+    fn topic_flood_map_expires_old_ips_and_enforces_size_cap() {
+        let limits = NetLimits {
+            topic_burst_limit: 2,
+            topic_window_limit: 4,
+            topic_ban_secs: 60,
+            max_tracked_ips: 4,
+            ..NetLimits::default()
+        };
+        let mut flood = TopicFlood::from_limits(&limits);
+        // Distinct IPs never grow the hit map past max_tracked_ips (4).
+        for n in 1..=20u8 {
+            let addr = IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 0, n));
+            assert!(flood.admit(addr, 100));
+        }
+        let (hits_len, banned_len) = flood.map_lens();
+        assert!(hits_len <= 4, "hits map exceeded cap: {hits_len}");
+        assert_eq!(banned_len, 0);
+
+        // Banning many distinct IPs never grows the ban map past max_tracked_ips (4).
+        for n in 1..=10u8 {
+            let addr = IpAddr::V4(std::net::Ipv4Addr::new(10, 2, 0, n));
+            assert!(flood.admit(addr, 200));
+            assert!(!flood.admit(addr, 200));
+        }
+        let (_, banned_len) = flood.map_lens();
+        assert!(banned_len <= 4, "banned map exceeded cap: {banned_len}");
+
+        // Sweeping after expiry clears both old hits and expired bans.
+        let fresh = IpAddr::V4(std::net::Ipv4Addr::new(10, 3, 0, 1));
+        assert!(flood.admit(fresh, 500));
+        let (hits_len, banned_len) = flood.map_lens();
+        assert_eq!(hits_len, 1);
+        assert_eq!(banned_len, 0);
     }
 
     #[test]
-    fn world_topic_query_is_queued_and_answered_unencrypted() {
+    fn topic_trust_replaces_built_in_loopback_exemption() {
+        let lo_trust = crate::net::limits::effective_topic_trust(
+            "127.0.0.1".parse().unwrap(),
+            None,
+        );
+        assert!(topic_exempt("127.0.0.1".parse().unwrap(), &lo_trust));
+        assert!(topic_exempt("::ffff:127.0.0.1".parse().unwrap(), &lo_trust));
+        assert!(!topic_exempt("192.168.1.2".parse().unwrap(), &lo_trust));
+
+        // Non-loopback listener has no default exemption, even for loopback or own IP.
+        let pub_trust = crate::net::limits::effective_topic_trust(
+            "0.0.0.0".parse().unwrap(),
+            None,
+        );
+        assert!(!topic_exempt("127.0.0.1".parse().unwrap(), &pub_trust));
+        assert!(!topic_exempt("192.168.1.2".parse().unwrap(), &pub_trust));
+
+        // Explicit --topic-trust overrides for any listener.
+        let explicit = crate::net::limits::effective_topic_trust(
+            "0.0.0.0".parse().unwrap(),
+            Some(&["127.0.0.1".parse().unwrap(), "192.168.1.2".parse().unwrap()]),
+        );
+        assert!(topic_exempt("127.0.0.1".parse().unwrap(), &explicit));
+        assert!(topic_exempt("192.168.1.2".parse().unwrap(), &explicit));
+        assert!(!topic_exempt("192.168.1.3".parse().unwrap(), &explicit));
+    }
+
+    #[test]
+    fn world_topic_query_is_queued_answered_and_link_closed() {
         let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
         let mut server = Server::bind(config).unwrap();
         let addr = server.local_addr().unwrap();
@@ -496,9 +725,173 @@ mod tests {
         assert_eq!(topics[0].query, "players");
         assert_eq!(topics[0].addr, "127.0.0.1:5000");
         assert!(server.reply_world_topic(topics[0].connection, &TopicReply::Num(3.0)));
+        assert!(server.clients.is_empty(), "world topic link must close after reply");
         let mut buf = [0u8; 9];
         peer.read_exact(&mut buf).unwrap();
         assert_eq!(buf, [0x00, 0x83, 0x00, 0x05, 0x2a, 0, 0, 0x40, 0x40]);
+        let mut eof = [0u8; 1];
+        assert_eq!(peer.read(&mut eof).unwrap(), 0, "peer must observe EOF after reply");
+    }
+
+    #[test]
+    fn world_topic_rejects_query_over_two_kib_and_pipelined_second_query() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        // Exact 2048-byte query (plus leading '?') is accepted.
+        let mut ok_body = vec![0u8, 0, 0, 0, 0, b'?'];
+        ok_body.extend(vec![b'a'; 2048]);
+        ok_body.push(0);
+        let mut p1 = TcpStream::connect(addr).unwrap();
+        p1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        p1.write_all(&encode_frame(WORLD_TOPIC, &ok_body).unwrap()).unwrap();
+        let mut topics = Vec::new();
+        for _ in 0..50 {
+            server.poll(Duration::from_millis(5)).unwrap();
+            topics = server.take_world_topics();
+            if !topics.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].query.len(), 2048);
+        assert!(server.close_world_topic(topics[0].connection));
+        assert!(server.clients.is_empty());
+        let mut b = [0u8; 1];
+        assert_eq!(p1.read(&mut b).unwrap(), 0);
+
+        // 2049-byte query (still under the 4 KiB frame cap) is rejected and closes the link.
+        let mut big_body = vec![0u8, 0, 0, 0, 0, b'?'];
+        big_body.extend(vec![b'b'; 2049]);
+        big_body.push(0);
+        let mut p2 = TcpStream::connect(addr).unwrap();
+        p2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        p2.write_all(&encode_frame(WORLD_TOPIC, &big_body).unwrap()).unwrap();
+        for _ in 0..50 {
+            server.poll(Duration::from_millis(5)).unwrap();
+            if server.clients.is_empty() && p2.read(&mut b).ok() == Some(0) {
+                break;
+            }
+        }
+        assert!(server.take_world_topics().is_empty());
+        assert!(server.clients.is_empty());
+
+        // Pipelining two world topics on one TCP link queues at most one and closes the link.
+        let mut small = vec![0u8, 0, 0, 0, 0];
+        small.extend_from_slice(b"?ping\0");
+        let frame = encode_frame(WORLD_TOPIC, &small).unwrap();
+        let mut p3 = TcpStream::connect(addr).unwrap();
+        p3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut two = frame.clone();
+        two.extend_from_slice(&frame);
+        p3.write_all(&two).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..50 {
+            server.poll(Duration::from_millis(5)).unwrap();
+            got.extend(server.take_world_topics());
+            if !got.is_empty() && server.clients.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(got.len(), 1);
+        assert!(server.clients.is_empty());
+    }
+
+    #[test]
+    fn topic_banned_address_is_refused_at_login_until_ban_expires() {
+        let mut limits = NetLimits::default();
+        limits.topic_trust = Some(Vec::new()); // untrusted, like a public listener
+        limits.topic_burst_limit = 3;
+        limits.topic_window_limit = 5;
+        limits.topic_ban_secs = 300;
+        limits.max_connects_per_ip = 20;
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            limits,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+
+        // Send 3 topics; the 3rd triggers the flood ban.
+        let mut body = vec![0u8, 0, 0, 0, 0];
+        body.extend_from_slice(b"?ping\0");
+        let frame = encode_frame(WORLD_TOPIC, &body).unwrap();
+        for i in 0..3 {
+            let mut peer = TcpStream::connect(addr).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            peer.write_all(&frame).unwrap();
+            for _ in 0..50 {
+                server.poll(Duration::from_millis(5)).unwrap();
+                let topics = server.take_world_topics();
+                if !topics.is_empty() {
+                    server.reply_world_topic(topics[0].connection, &TopicReply::Num(1.0));
+                    break;
+                }
+                if i == 2 && server.clients.is_empty() {
+                    let mut b = [0u8; 1];
+                    if peer.read(&mut b).ok() == Some(0) {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(server.lifecycle.flood.is_banned("127.0.0.1".parse().unwrap(), server.monotonic_secs()));
+
+        // A login from this banned address is refused before on_login / IsBanned.
+        let mut banned_client = super::super::tests::MockClient::login(&mut server, addr);
+        assert!(
+            server.take_logins().is_empty(),
+            "a topic-banned login must not reach on_login or world/IsBanned"
+        );
+        let frames = banned_client.read_until(S2C_QUIT);
+        assert_eq!(frames[0].0, S2C_HOST_TEXT);
+        assert_eq!(frames[1], (S2C_QUIT, quit::BANNED.to_le_bytes().to_vec()));
+        assert_eq!(server.limit_stats().rejected_topic_ban_login, 1);
+        assert!(server.clients.is_empty());
+
+        // Once the ban expires, the same address can log in again.
+        server.advance_clock(Duration::from_secs(300));
+        let _ok_client = super::super::tests::MockClient::login(&mut server, addr);
+        assert_eq!(server.take_logins().len(), 1);
+    }
+
+    #[test]
+    fn loopback_topic_tooling_works_with_defaults() {
+        // Default ServerConfig listens on loopback -> 127.0.0.1 is trusted for Topic flood.
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        assert!(server.lifecycle.topic_trust.contains(&"127.0.0.1".parse().unwrap()));
+
+        for (query, expected) in [("?ping", "ping"), ("?status", "status"), ("?playing", "playing")] {
+            let mut body = vec![0u8, 0, 0, 0, 0];
+            body.extend_from_slice(query.as_bytes());
+            body.push(0);
+            let mut peer = TcpStream::connect(addr).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            peer.write_all(&encode_frame(WORLD_TOPIC, &body).unwrap()).unwrap();
+            let mut topics = Vec::new();
+            for _ in 0..50 {
+                server.poll(Duration::from_millis(5)).unwrap();
+                topics = server.take_world_topics();
+                if !topics.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(topics.len(), 1);
+            assert_eq!(topics[0].query, expected);
+            assert!(server.reply_world_topic(topics[0].connection, &TopicReply::Text("ok".into())));
+            let mut buf = [0u8; 8];
+            peer.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf[..4], &[0x00, 0x83, 0x00, 0x04]);
+            assert_eq!(&buf[4..], b"\x06ok\0");
+            let mut eof = [0u8; 1];
+            assert_eq!(peer.read(&mut eof).unwrap(), 0);
+        }
+        assert!(!server.lifecycle.flood.is_banned("127.0.0.1".parse().unwrap(), server.monotonic_secs()));
     }
 
     #[test]

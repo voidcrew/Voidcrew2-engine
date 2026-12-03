@@ -431,6 +431,8 @@ pub struct ServerConfig {
     pub motd: Vec<String>,
     /// Transformed `world.domain` bytes used as the second login-record cipher.
     pub login_domain_key: Vec<u8>,
+    /// Unauthenticated/pre-admission network limits and `--topic-trust`.
+    pub limits: super::limits::NetLimits,
 }
 
 impl Default for ServerConfig {
@@ -454,6 +456,7 @@ impl Default for ServerConfig {
             verb_definitions: HashMap::new(),
             motd: Vec::new(),
             login_domain_key: Vec::new(),
+            limits: super::limits::NetLimits::default(),
         }
     }
 }
@@ -1549,6 +1552,14 @@ pub struct Server {
     closed_clients: Vec<u32>,
     /// Login gate, input ticks and world Topic queue (`server_lifecycle.rs`).
     lifecycle: lifecycle::LinkGate,
+    /// Pre-admission connection, rate, connection-test and proof-failure limits.
+    limits: super::limits::LimitTracker,
+    /// Monotonic origin for `monotonic_secs()` (immune to wall-clock jumps).
+    started: Instant,
+    #[cfg(test)]
+    clock_offset: Duration,
+    #[cfg(test)]
+    injected_accept_errors: std::collections::VecDeque<io::Error>,
     /// The animate() step lists clients were last sent, with their appearance ids.
     animations: super::animate::AnimCache,
     /// `client.images` ids, appearances and what each connection holds.
@@ -2194,6 +2205,12 @@ impl Server {
         }
         let capture_dir = capture::Capture::directory()?;
         let capture_serial = capture_dir.is_some() && std::env::var_os("RUSTYOND_MAP_CAPTURE_SERIAL").is_some();
+        let topic_trust = super::limits::effective_topic_trust(
+            config.listen.ip(),
+            config.limits.topic_trust.as_deref(),
+        );
+        let flood = lifecycle::TopicFlood::from_limits(&config.limits);
+        let limits = super::limits::LimitTracker::new(config.limits.clone());
         Ok(Self {
             resource_ordinals,
             capture_dir, capture_serial, prepared_vis_dirty: Vec::new(),
@@ -2210,7 +2227,13 @@ impl Server {
             deleted_objects: Vec::new(),
             key_moved_mobs: HashSet::new(),
             closed_clients: Vec::new(),
-            lifecycle: lifecycle::LinkGate::default(),
+            lifecycle: lifecycle::LinkGate::new(flood, topic_trust),
+            limits,
+            started: Instant::now(),
+            #[cfg(test)]
+            clock_offset: Duration::ZERO,
+            #[cfg(test)]
+            injected_accept_errors: std::collections::VecDeque::new(),
             vis: Default::default(),
             vis_scanned: false,
             vis_objects: HashMap::new(),
@@ -2219,6 +2242,98 @@ impl Server {
             animations: Default::default(),
             pending_latency: HashMap::new(),
         })
+    }
+
+    pub(super) fn now_instant(&self) -> Instant {
+        #[cfg(test)]
+        {
+            Instant::now() + self.clock_offset
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+
+    pub(super) fn monotonic_secs(&self) -> u64 {
+        self.now_instant().saturating_duration_since(self.started).as_secs()
+    }
+
+    pub(super) fn log_reject(&mut self, addr: SocketAddr, reason: &str) {
+        let now = self.now_instant();
+        if let Some(suppressed) = self.limits.should_log_reject(addr.ip(), now) {
+            if suppressed > 0 {
+                eprintln!("[net] rejected {addr}: {reason} (+{suppressed} suppressed)");
+            } else {
+                eprintln!("[net] rejected {addr}: {reason}");
+            }
+        }
+    }
+
+    fn is_link_admitted(&self, c: &Client) -> bool {
+        c.phase == Phase::Active && !self.lifecycle.held.contains(&c.conn_id)
+    }
+
+    fn accept_next(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+        #[cfg(test)]
+        if let Some(err) = self.injected_accept_errors.pop_front() {
+            return Err(err);
+        }
+        self.listener.accept()
+    }
+
+    /// Counters for connection/rate/test/ban rejections and accept errors.
+    #[allow(dead_code)]
+    pub fn limit_stats(&self) -> &super::limits::LimitStats {
+        self.limits.stats()
+    }
+
+    /// Number of accept errors observed since this server started.
+    #[allow(dead_code)]
+    pub fn accept_errors(&self) -> u64 {
+        self.limits.stats().accept_errors
+    }
+
+    /// Check whether `ip` is currently banned after repeated identity proof
+    /// failures (WP-100 hook: call before querying the identity source).
+    #[allow(dead_code)]
+    pub fn is_proof_banned(&mut self, ip: std::net::IpAddr) -> bool {
+        let now = self.now_instant();
+        let banned = self.limits.is_proof_banned(ip, now);
+        if banned {
+            self.limits.record_proof_ban_refusal();
+        }
+        banned
+    }
+
+    /// Record one identity proof failure for `ip` (WP-100 hook). Returns `true`
+    /// when `ip` is now banned for `proof_ban_secs` (default 5 min after 10
+    /// failures in 1 min).
+    #[allow(dead_code)]
+    pub fn record_proof_failure(&mut self, ip: std::net::IpAddr) -> bool {
+        let now = self.now_instant();
+        let banned = self.limits.record_proof_failure(ip, now);
+        if banned
+            && let Some(suppressed) = self.limits.should_log_reject(ip, now)
+        {
+            let secs = self.limits.config().proof_ban_secs;
+            if suppressed > 0 {
+                eprintln!("[net] {ip} banned for {secs}s after repeated proof failures (+{suppressed} suppressed)");
+            } else {
+                eprintln!("[net] {ip} banned for {secs}s after repeated proof failures");
+            }
+        }
+        banned
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_clock(&mut self, delta: Duration) {
+        self.clock_offset += delta;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_accept_error(&mut self, err: io::Error) {
+        self.injected_accept_errors.push_back(err);
     }
 
     /// Bring every connection's view of vis_contents in line with the VM: the holders
@@ -4542,17 +4657,68 @@ impl Server {
     }
 
     /// One pass: accept new clients, read and handle frames, send keepalives, flush.
+    /// Returns `Err` only when the listening socket itself has suffered a fatal
+    /// error; per-connection and transient accept errors are logged and counted.
     pub fn poll(&mut self, timeout: Duration) -> io::Result<()> {
+        const MAX_ACCEPTS_PER_POLL: usize = 256;
+        const MAX_TRANSIENT_ACCEPT_ERRORS_PER_POLL: usize = 8;
+
         let mut had_work = false;
-        loop {
-            match self.listener.accept() {
+        let mut transient_accept_errors = 0usize;
+        for _ in 0..MAX_ACCEPTS_PER_POLL {
+            match self.accept_next() {
                 Ok((s, addr)) => {
-                    s.set_nonblocking(true)?;
+                    let now = self.now_instant();
+                    let ip_norm = super::limits::normalize_ip(addr.ip());
+                    let total_links = self.clients.len();
+                    let mut preadmit_total = 0usize;
+                    let mut preadmit_for_ip = 0usize;
+                    for existing in &self.clients {
+                        if !self.is_link_admitted(existing) {
+                            preadmit_total += 1;
+                            if super::limits::normalize_ip(existing.addr.ip()) == ip_norm {
+                                preadmit_for_ip += 1;
+                            }
+                        }
+                    }
+                    if let Err(reason) = self.limits.check_accept(
+                        addr.ip(),
+                        total_links,
+                        preadmit_total,
+                        preadmit_for_ip,
+                        now,
+                    ) {
+                        self.log_reject(addr, &reason.to_string());
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                        drop(s);
+                        had_work = true;
+                        continue;
+                    }
+                    if let Err(e) = s.set_nonblocking(true) {
+                        if let Some(suppressed) = self.limits.record_accept_error(now) {
+                            let count = self.limits.stats().accept_errors;
+                            if suppressed > 0 {
+                                eprintln!("[net] accept socket setup error for {addr} (count={count}, +{suppressed} suppressed): {e}");
+                            } else {
+                                eprintln!("[net] accept socket setup error for {addr} (count={count}): {e}");
+                            }
+                        }
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                        drop(s);
+                        continue;
+                    }
                     let _ = s.set_nodelay(true);
                     let conn_id = self.next_conn_id;
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
                     let mut c = Client::new(s, addr, conn_id);
-                    if let Some(dir) = &self.capture_dir { c.capture = Some(capture::Capture::open(dir,conn_id)?); }
+                    c.reader
+                        .set_max_payload(Some(self.limits.config().max_preadmit_frame_bytes));
+                    if let Some(dir) = &self.capture_dir {
+                        match capture::Capture::open(dir, conn_id) {
+                            Ok(cap) => c.capture = Some(cap),
+                            Err(e) => eprintln!("[map-capture] link {conn_id} failed to open: {e}"),
+                        }
+                    }
                     eprintln!("[net] connect {} id={conn_id}", c.addr);
                     self.clients.push(c);
                     self.note_connect(conn_id);
@@ -4560,7 +4726,37 @@ impl Server {
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) if super::limits::is_fatal_accept_error(&e) => {
+                    let now = self.now_instant();
+                    let _ = self.limits.record_accept_error(now);
+                    let count = self.limits.stats().accept_errors;
+                    eprintln!(
+                        "[net] fatal listening socket error on {} (accept_errors={count}): {e}; stopping server",
+                        self.config.listen
+                    );
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("listening socket failed on {}: {e}", self.config.listen),
+                    ));
+                }
+                Err(e) => {
+                    let now = self.now_instant();
+                    if let Some(suppressed) = self.limits.record_accept_error(now) {
+                        let count = self.limits.stats().accept_errors;
+                        if suppressed > 0 {
+                            eprintln!("[net] accept error (count={count}, +{suppressed} suppressed): {e}");
+                        } else {
+                            eprintln!("[net] accept error (count={count}): {e}");
+                        }
+                    }
+                    if super::limits::is_per_connection_accept_error(&e)
+                        && transient_accept_errors < MAX_TRANSIENT_ACCEPT_ERRORS_PER_POLL
+                    {
+                        transient_accept_errors += 1;
+                        continue;
+                    }
+                    break;
+                }
             }
         }
 
@@ -4571,8 +4767,19 @@ impl Server {
         //    bytes will arrive; frames already buffered must still be handled.
         for (i, client) in self.clients.iter_mut().enumerate() {
             let mut buf = [0u8; 65536];
+            let preadmit_buf_cap = client.reader.max_payload().map(|limit| limit.saturating_add(12));
             loop {
-                match client.stream.read(&mut buf) {
+                let max_read = match preadmit_buf_cap {
+                    Some(cap) => {
+                        let buffered = client.reader.buffered();
+                        if buffered >= cap {
+                            break;
+                        }
+                        (cap - buffered).min(buf.len())
+                    }
+                    None => buf.len(),
+                };
+                match client.stream.read(&mut buf[..max_read]) {
                     Ok(0) => {
                         if !closed.contains(&i) {
                             closed.push(i);
@@ -4584,7 +4791,15 @@ impl Server {
                         if wire_log_enabled() {
                             eprintln!("[net] <- {} {}", client.addr, hex_dump(&buf[..n]));
                         }
-                        client.reader.feed(&buf[..n]);
+                        if let Err(e) = client.reader.feed_checked(&buf[..n]) {
+                            client.log(format!("!! framing error: {e}"));
+                            drop_frames.push(i);
+                            if !closed.contains(&i) {
+                                closed.push(i);
+                            }
+                            had_work = true;
+                            break;
+                        }
                         had_work = true;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -4604,6 +4819,9 @@ impl Server {
         //    `self.clients` ends before `handle_frame` mutably borrows `self`.
         let mut frames: Vec<Vec<(u16, Frame)>> = vec![Vec::new(); self.clients.len()];
         for (i, client) in self.clients.iter_mut().enumerate() {
+            if drop_frames.contains(&i) {
+                continue;
+            }
             loop {
                 match client.reader.next() {
                     Ok(Some(item)) => frames[i].push(item),
@@ -4718,6 +4936,7 @@ impl Server {
             }
             self.lifecycle.last_input.remove(&c.conn_id);
             self.lifecycle.held.remove(&c.conn_id);
+            self.lifecycle.topic_pending.remove(&c.conn_id);
             eprintln!("[net] disconnect {} ({:?})", c.addr, c.connected.elapsed());
         }
 
@@ -4746,6 +4965,9 @@ impl Server {
         // The first handshake is unsequenced and unencrypted. C2sFrameReader
         // strips the 2-byte sequence from every later frame.
         if self.clients[idx].phase == Phase::Handshake {
+            if self.lifecycle.topic_pending.contains(&self.clients[idx].conn_id) {
+                return Err("unexpected frame on world topic link".into());
+            }
             if typ == C2S_CONNECTION_TEST {
                 return Err(self.answer_connection_test(idx));
             }
@@ -4775,6 +4997,7 @@ impl Server {
             if typ != C2S_LOGIN {
                 return Err(format!("expected 0x1a login, got 0x{typ:04x}"));
             }
+            self.refuse_if_topic_banned(idx)?;
             self.on_login(idx, &plain);
             return Ok(());
         }
@@ -4783,8 +5006,15 @@ impl Server {
     }
 
     /// c2s `0x00bf`, a hub/host connection test, valid on a link in any
-    /// state: DD answers `0x00bf [1]` and ends the link.
+    /// state: DD answers `0x00bf [1]` and ends the link. Throttled to 5 per
+    /// address per minute by default.
     fn answer_connection_test(&mut self, idx: usize) -> String {
+        let addr = self.clients[idx].addr;
+        let now = self.now_instant();
+        if !self.limits.admit_connection_test(addr.ip(), now) {
+            self.log_reject(addr, "connection test rate limit exceeded");
+            return "connection test rate limit exceeded".to_owned();
+        }
         let c = &mut self.clients[idx];
         if c.key.is_some() {
             c.send(S2C_CONNECTION_TEST, &[1]);
@@ -4880,6 +5110,10 @@ impl Server {
     /// resource list, then the empty 0x00cd "continue" frame. Stock DreamDaemon
     /// sends these before it expects the client's 0x003c resource declaration.
     fn send_init_burst(&mut self, idx: usize) {
+        // The link is now admitted: switch from the pre-admission frame cap to
+        // the admitted cap (None by default; WP-111 hooks in here).
+        let admitted_limit = self.limits.config().max_admitted_frame_bytes;
+        self.clients[idx].reader.set_max_payload(admitted_limit);
         {
             let c = &mut self.clients[idx];
             // The skin resource id is handshake metadata: the desktop client
@@ -8041,5 +8275,290 @@ mod tests {
         server.notify_world_resize((60, 60), 1);
         assert!(server.clients[0].view_sent.is_none());
         assert!(!server.clients[0].out.is_empty());
+    }
+
+    fn assert_peer_closed(server: &mut Server, peer: &mut TcpStream) {
+        peer.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut buf = [0u8; 16];
+        loop {
+            server.poll(Duration::from_millis(2)).unwrap();
+            match peer.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => panic!("expected closed link with no reply, got {n} bytes: {:02x?}", &buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    return;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    assert!(Instant::now() < deadline, "peer was not closed before deadline");
+                }
+                Err(e) => panic!("unexpected read error: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn accept_limits_enforce_total_preadmit_per_ip_and_connect_rate() {
+        // 1. Pre-admission per-IP cap (default 4) and connect rate (default 10 / 10 s).
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let mut held_peers: Vec<TcpStream> = Vec::new();
+        for _ in 0..4 {
+            held_peers.push(TcpStream::connect(addr).unwrap());
+            server.poll(Duration::from_millis(2)).unwrap();
+        }
+        assert_eq!(server.clients.len(), 4);
+
+        // 5th pre-admission connection from the same address is closed at once.
+        let mut fifth = TcpStream::connect(addr).unwrap();
+        assert_peer_closed(&mut server, &mut fifth);
+        assert_eq!(server.clients.len(), 4);
+        assert_eq!(server.limit_stats().rejected_preadmit_per_ip, 1);
+
+        // Close those 4, then make 6 more connections (total 10 in 10 s).
+        drop(held_peers);
+        for _ in 0..20 {
+            server.poll(Duration::from_millis(2)).unwrap();
+            if server.clients.is_empty() {
+                break;
+            }
+        }
+        assert!(server.clients.is_empty());
+        for _ in 0..6 {
+            let p = TcpStream::connect(addr).unwrap();
+            server.poll(Duration::from_millis(2)).unwrap();
+            drop(p);
+            for _ in 0..20 {
+                server.poll(Duration::from_millis(2)).unwrap();
+                if server.clients.is_empty() {
+                    break;
+                }
+            }
+        }
+        // 11th connection within 10 s hits the per-IP connect rate limit.
+        let mut eleventh = TcpStream::connect(addr).unwrap();
+        assert_peer_closed(&mut server, &mut eleventh);
+        assert_eq!(server.limit_stats().rejected_connect_rate, 1);
+
+        // Advancing 10 s lets the address connect again.
+        server.advance_clock(Duration::from_secs(10));
+        let _ok = TcpStream::connect(addr).unwrap();
+        server.poll(Duration::from_millis(2)).unwrap();
+        assert_eq!(server.clients.len(), 1);
+
+        // 2. Total link cap (configured small for test) counts admitted + pre-admit links,
+        //    and pre-admit total cap frees a slot once a link is admitted.
+        let mut limits = super::super::limits::NetLimits::default();
+        limits.max_connections = 3;
+        limits.max_preadmit_total = 2;
+        limits.max_preadmit_per_ip = 4;
+        limits.max_connects_per_ip = 20;
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), limits, ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let _a = MockClient::login(&mut server, addr); // admitted (1 total, 0 pre-admit)
+        let _p1 = TcpStream::connect(addr).unwrap();
+        let _p2 = TcpStream::connect(addr).unwrap();
+        server.poll(Duration::from_millis(2)).unwrap();
+        assert_eq!(server.clients.len(), 3);
+
+        // 4th link hits total cap (3).
+        let mut over_total = TcpStream::connect(addr).unwrap();
+        assert_peer_closed(&mut server, &mut over_total);
+        assert_eq!(server.limit_stats().rejected_total_links, 1);
+
+        // Drop admitted link: now 2 total, 2 pre-admit -> hits pre-admit total cap (2).
+        drop(_a);
+        for _ in 0..20 {
+            server.poll(Duration::from_millis(2)).unwrap();
+            if server.clients.len() == 2 {
+                break;
+            }
+        }
+        let mut over_preadmit = TcpStream::connect(addr).unwrap();
+        assert_peer_closed(&mut server, &mut over_preadmit);
+        assert_eq!(server.limit_stats().rejected_preadmit_total, 1);
+    }
+
+    #[test]
+    fn accept_error_is_counted_and_server_keeps_serving() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let _existing = MockClient::login(&mut server, addr);
+        assert_eq!(server.clients.len(), 1);
+
+        // Inject transient per-connection and resource accept errors.
+        server.inject_accept_error(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "peer reset before accept",
+        ));
+        server.inject_accept_error(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "connection aborted in backlog",
+        ));
+        #[cfg(windows)]
+        let resource_err = io::Error::from_raw_os_error(10024); // WSAEMFILE
+        #[cfg(not(windows))]
+        let resource_err = io::Error::new(io::ErrorKind::Other, "too many open files");
+        server.inject_accept_error(resource_err);
+
+        // Poll handles all three transient errors without stopping the server.
+        server.poll(Duration::ZERO).unwrap();
+        assert_eq!(server.accept_errors(), 3);
+
+        // A new real TCP client still connects and logs in while the existing one stays alive.
+        let _second = MockClient::login(&mut server, addr);
+        assert_eq!(server.clients.len(), 2);
+
+        // A fatal listening-socket error stops the server with a clear message.
+        #[cfg(windows)]
+        let fatal_err = io::Error::from_raw_os_error(10038); // WSAENOTSOCK
+        #[cfg(not(windows))]
+        let fatal_err = io::Error::new(io::ErrorKind::InvalidInput, "not a listening socket");
+        server.inject_accept_error(fatal_err);
+        let err = server.poll(Duration::ZERO).unwrap_err();
+        assert!(
+            err.to_string().contains("listening socket failed"),
+            "unexpected fatal message: {err}"
+        );
+        assert_eq!(server.accept_errors(), 4);
+    }
+
+    #[test]
+    fn preadmit_oversized_frame_header_ends_link_without_buffering() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+
+        // 1. Pre-handshake short header announcing 4097 bytes (no body sent at all).
+        let mut p1 = TcpStream::connect(addr).unwrap();
+        p1.write_all(&[0x00, 0x01, 0x10, 0x01]).unwrap();
+        assert_peer_closed(&mut server, &mut p1);
+        assert!(server.clients.is_empty());
+
+        // 2. Pre-handshake extended header announcing 16 MiB (0xffffff).
+        let mut p2 = TcpStream::connect(addr).unwrap();
+        p2.write_all(&[0x00, 0xa0, 0x00, 0x06, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff])
+            .unwrap();
+        assert_peer_closed(&mut server, &mut p2);
+        assert!(server.clients.is_empty());
+
+        // 3. Held login (post-handshake, still not admitted): 4 KiB cap still applies.
+        let mut held = MockClient::login(&mut server, addr);
+        let login = server.take_logins().pop().unwrap();
+        assert_eq!(server.clients.len(), 1);
+        assert_eq!(server.clients[0].reader.max_payload(), Some(4096));
+        held.stream
+            .write_all(&[0x00, 0x08, 0x00, 0x16, 0x10, 0x01])
+            .unwrap();
+        assert_peer_closed(&mut server, &mut held.stream);
+        assert!(server.clients.is_empty());
+        assert!(!server.admit_login(login.connection));
+
+        // 4. After admission, the pre-admission cap is replaced by max_admitted_frame_bytes (None by default).
+        let mut admitted = MockClient::login(&mut server, addr);
+        let login = server.take_logins().pop().unwrap();
+        assert!(server.admit_login(login.connection));
+        assert_eq!(server.clients[0].reader.max_payload(), None);
+        admitted.send(&mut server, C2S_KEEPALIVE, &vec![0u8; 5000]);
+        assert_eq!(server.clients.len(), 1, "admitted link accepts frames above pre-admission 4 KiB cap");
+    }
+
+    #[test]
+    fn connection_test_answers_five_per_minute_then_drops() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let req = encode_frame(C2S_CONNECTION_TEST, &[]).unwrap();
+
+        // First 5 connection tests each get s2c 0x00bf [1] and close.
+        for i in 0..5 {
+            let mut peer = TcpStream::connect(addr).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            peer.write_all(&req).unwrap();
+            let mut reply = [0u8; 5];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            peer.set_nonblocking(true).unwrap();
+            let mut got = 0usize;
+            while got < reply.len() {
+                server.poll(Duration::from_millis(2)).unwrap();
+                match peer.read(&mut reply[got..]) {
+                    Ok(0) => panic!("connection test #{i} closed before reply"),
+                    Ok(n) => got += n,
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                        assert!(Instant::now() < deadline, "connection test #{i} timed out");
+                    }
+                    Err(e) => panic!("read failed: {e}"),
+                }
+            }
+            assert_eq!(reply, [0x00, 0xbf, 0x00, 0x01, 0x01]);
+            assert_peer_closed(&mut server, &mut peer);
+            assert!(server.clients.is_empty());
+        }
+
+        // 6th within the same minute is dropped with no reply.
+        let mut sixth = TcpStream::connect(addr).unwrap();
+        sixth.write_all(&req).unwrap();
+        assert_peer_closed(&mut server, &mut sixth);
+        assert_eq!(server.limit_stats().rejected_conn_test_rate, 1);
+
+        // After 60 s the rate window expires and connection test answers again.
+        server.advance_clock(Duration::from_secs(60));
+        let mut again = TcpStream::connect(addr).unwrap();
+        again.write_all(&req).unwrap();
+        again.set_nonblocking(true).unwrap();
+        let mut reply = [0u8; 5];
+        let mut got = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while got < reply.len() {
+            server.poll(Duration::from_millis(2)).unwrap();
+            match again.read(&mut reply[got..]) {
+                Ok(0) => panic!("post-window connection test closed before reply"),
+                Ok(n) => got += n,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                    assert!(Instant::now() < deadline);
+                }
+                Err(e) => panic!("read failed: {e}"),
+            }
+        }
+        assert_eq!(reply, [0x00, 0xbf, 0x00, 0x01, 0x01]);
+    }
+
+    #[test]
+    fn proof_failure_counter_bans_and_expires_through_server_api() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let peer: std::net::IpAddr = "203.0.113.42".parse().unwrap();
+
+        for _ in 0..9 {
+            assert!(!server.record_proof_failure(peer));
+            assert!(!server.is_proof_banned(peer));
+        }
+        assert!(server.record_proof_failure(peer));
+        assert!(server.is_proof_banned(peer));
+        assert_eq!(server.limit_stats().rejected_proof_ban, 1);
+
+        server.advance_clock(Duration::from_secs(299));
+        assert!(server.is_proof_banned(peer));
+        assert_eq!(server.limit_stats().rejected_proof_ban, 2);
+
+        server.advance_clock(Duration::from_secs(1));
+        assert!(!server.is_proof_banned(peer));
     }
 }
