@@ -71,6 +71,27 @@ fn shell_command(text: &str) -> Option<std::process::Command> {
     }
 }
 
+/// Pop a call's positional operands in source order. The permissive bytecodes
+/// that use this helper supply null for missing leading stack positions.
+fn pop_arguments(stack: &mut Vec<Val>, count: usize) -> Vec<Val> {
+    if let Some(start) = stack.len().checked_sub(count) {
+        return stack.split_off(start);
+    }
+    let mut args = vec![Val::null(); count - stack.len()];
+    args.append(stack);
+    args
+}
+
+#[cfg(test)]
+#[test]
+fn positional_arguments_keep_order_and_left_pad_missing_operands() {
+    let mut stack = vec![Val::num(1.0), Val::num(2.0), Val::num(3.0)];
+    assert_eq!(pop_arguments(&mut stack, 0), []);
+    assert_eq!(pop_arguments(&mut stack, 2), [Val::num(2.0), Val::num(3.0)]);
+    assert_eq!(pop_arguments(&mut stack, 2), [Val::null(), Val::num(1.0)]);
+    assert!(stack.is_empty());
+}
+
 /// Map pixels per tile edge (world.icon_size 32).
 const PIXELS_PER_TILE: i32 = 32;
 
@@ -1718,11 +1739,7 @@ impl<'a> Vm<'a> {
                 0x1a => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut items: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        items.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    items.reverse();
+                    let items = pop_arguments(stack, argc);
                     let id = f.push_list(items);
                     stack.push(Val { tag: 0x28, data: id });
                 }
@@ -1860,11 +1877,7 @@ impl<'a> Vm<'a> {
                 0x2b => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut argv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argv.reverse();
+                    let argv = pop_arguments(stack, argc);
                     let pv = stack.pop().unwrap_or(Val::null());
                     let mut found = None;
                     if pv.tag == 0x26 {
@@ -1959,11 +1972,7 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let pid = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut argv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argv.reverse();
+                    let argv = pop_arguments(stack, argc);
                     let r = self.call_frame(pid, argv, depth + 1, Val::null(), f)?;
                     if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
@@ -3701,11 +3710,7 @@ impl<'a> Vm<'a> {
                 0xa7 => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut argsv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argsv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argsv.reverse();
+                    let argsv = pop_arguments(stack, argc);
                     let mut items: Vec<Val> = Vec::new();
                     for a in &argsv {
                         if a.tag == 0x06 {
@@ -3849,11 +3854,7 @@ impl<'a> Vm<'a> {
                 0xb5 => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut argv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argv.reverse();
+                    let argv = pop_arguments(stack, argc);
                     let name = stack.pop().unwrap_or(Val::null());
                     let recv = stack.pop().unwrap_or(Val::null());
                     let mut out = Val::null();
@@ -4576,11 +4577,7 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut argv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argv.reverse();
+                    let argv = pop_arguments(stack, argc);
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
                     let out = self.format_in(f, &pat, &argv, depth)?;
                     let id = self.alloc_string(out);
@@ -4644,11 +4641,7 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let mut argv: Vec<Val> = Vec::with_capacity(argc);
-                    for _ in 0..argc {
-                        argv.push(stack.pop().unwrap_or(Val::null()));
-                    }
-                    argv.reverse();
+                    let argv = pop_arguments(stack, argc);
                     let target = stack.pop().unwrap_or(Val::null());
                     let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
                     let out = self.format_in(f, &pat, &argv, depth)?;
