@@ -7477,6 +7477,13 @@ impl Server {
             _ if dd_handles_c2s(typ) => {
                 // DD has a handler for this id that rustyond does not implement
                 // yet; keep the link.
+                // Observe only the kind of an ordinary, admitted game request.
+                // A stock client's local commands can otherwise appear inert.
+                if ui_events() && self.lifecycle.admitted(&self.clients[idx])
+                    && (dd_handles_game_c2s(typ) || typ == S2C_QUIT)
+                {
+                    self.clients[idx].ui_event("unhandled_game", typ, body.len());
+                }
                 if wire_log_enabled() {
                     self.clients[idx].log(format!("unhandled c2s type=0x{typ:04x} len={}", body.len()));
                 }
