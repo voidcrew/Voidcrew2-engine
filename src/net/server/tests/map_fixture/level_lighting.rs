@@ -315,6 +315,70 @@ fn teleport_publishes_lazy_destination_on_the_first_grid() {
 }
 
 #[test]
+fn shaft_publishes_the_remote_turf_before_the_holder_link() {
+    use crate::net::vis::{self, VisItem, VIS_TURF};
+    for serial in [true, false] {
+        with_lighting_fixture(1, |vm, proto| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            }).unwrap();
+            server.capture_serial = serial;
+            let mut scene = crate::net::wire::capture_world_for_tests();
+            let (w, h, d) = vm.world.tiles.as_ref().unwrap().dims();
+            scene.resize_grid(w, h, d);
+            scene.appids.reserve_boot(0..16);
+            let (mut client, _peer) = loopback_client();
+            client.key = Some(8213);
+            client.phase = Phase::Active;
+            client.sent_refresh = true;
+            client.send_full_cache(&scene, 6, 2, 1, scene.viewport());
+            client.out.clear();
+            server.set_world(scene);
+            server.clients.push(client);
+            vm.world.journal_enabled.set(true);
+            replace_stack_cell(vm, &mut server, proto, 1);
+            let lower_cell = 2 * u32::from(w) + 6;
+            let upper = tile_id(7, 3, 2);
+            server.vis.set(upper, Some(VisHolder {
+                place: VisPlace::Turf(6, 2, 1),
+                items: vec![VisEntry::Turf { cell: lower_cell, x: 6, y: 2, z: 0 }],
+            }));
+            server.begin_map_tick(vm);
+            server.flush_vis_contents(vm);
+            server.finish_map_tick(vm);
+            let link = &server.clients[0];
+            let ore = decoded_appearances(link).into_iter().find(|r| r.icon_state == "ore")
+                .expect("remote lower turf appearance");
+            let mut frames = FrameReader::new();
+            frames.feed(&link.out.to_vec());
+            let mut lower_seen = false;
+            let mut holder_seen = false;
+            let holder = vis::turf_record(6, 2, 1, server.world.as_ref().unwrap().turf_appid(6, 2, 1),
+                vec![VisItem { kind: VIS_TURF, value: lower_cell }]);
+            while let Some(frame) = frames.next().unwrap() {
+                let body = decrypt_body(&frame.payload, link.key.unwrap()).unwrap();
+                if frame.typ == S2C_CELL_REFRESH && body[..2] == 1u16.to_le_bytes() {
+                    assert_eq!(&body[2..6], &lower_cell.to_le_bytes());
+                    assert_eq!(&body[6..10], &ore.id.to_le_bytes());
+                    lower_seen = true;
+                } else if frame.typ == S2C_VIS_REFRESH {
+                    assert!(lower_seen);
+                    assert_eq!(body, vis::cell_refresh_bodies(std::slice::from_ref(&holder))[0]);
+                    holder_seen = true;
+                }
+            }
+            assert!(holder_seen);
+            server.clients[0].out.clear();
+            server.begin_map_tick(vm);
+            server.flush_vis_contents(vm);
+            server.finish_map_tick(vm);
+            assert!(server.clients[0].out.is_empty(), "unchanged shaft resent records");
+        });
+    }
+}
+
+#[test]
 fn anonymous_receiver_sends_dark_colored_and_transparent_underlays() {
     with_lighting_fixture(1, |vm, _| {
         let mut server = Server::bind(ServerConfig {

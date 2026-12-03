@@ -346,12 +346,40 @@ impl MapLink {
         state: &VisState,
         records: &HashMap<u32, WireObject>,
         recycled: &[u32],
-        required: HashSet<u32>,
+        required: VisRequirements,
     ) {
         for id in recycled {
             self.sent_appids.remove(id);
         }
-        let old = std::mem::replace(&mut self.vis_required, required);
+        // A turf reference in 0xd8 is an index, not an appearance. Publish
+        // each newly projected cell (or changed cell) before any holder
+        // names it. The ordinary map grid still owns its appearance.
+        self.vis_full |= self.vis_remote.len() != required.turfs.len();
+        self.vis_remote.retain(|coords, _| required.turfs.contains(coords));
+        let mut cells = Vec::new();
+        let mut areas = Vec::new();
+        for (x, y, z) in required.turfs {
+            let cell = (u32::from(z) * u32::from(world.height) + u32::from(y))
+                * u32::from(world.width) + u32::from(x);
+            let appid = world.turf_appid(x, y, z);
+            let area = world.turf_area_index_at_cell(cell as usize).unwrap_or(0xffff);
+            let previous = self.vis_remote.insert((x, y, z), (appid, area));
+            self.vis_full |= previous.is_none();
+            // Recycled numeric IDs need their new body even when the ID did not change.
+            self.ensure_appid(world, appid);
+            if previous == Some((appid, area)) && self.cache == self.vis_cache_seen { continue; }
+            if let Some(area_appid) = world.area_appids.get(area)
+                && self.areas_bound.insert(area)
+            {
+                self.ensure_appid(world, area_appid);
+                areas.push((area, area_appid));
+            }
+            cells.push((cell, appid, area));
+        }
+        for body in WireWorld::cell_refresh_bodies(&cells, &areas) {
+            self.send(S2C_CELL_REFRESH, &body);
+        }
+        let old = std::mem::replace(&mut self.vis_required, required.movables);
         self.vis_full |= old != self.vis_required;
         let mut updates = Vec::new();
         let ordered: std::collections::BTreeSet<_> = self.vis_required.iter().copied().collect();
