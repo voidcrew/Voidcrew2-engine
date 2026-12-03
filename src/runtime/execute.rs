@@ -6380,7 +6380,7 @@ impl<'a> Vm<'a> {
             }
         }
         if let Var::Field(id) = var {
-            self.observe_lighting_field(f.cache.get(), id);
+            self.observe_lighting_field(f, id);
         }
         Ok(var)
     }
@@ -6726,15 +6726,23 @@ impl<'a> Vm<'a> {
 
     /// Called only where DM can observe the receiver's object or appearance identity.
     /// The map serializer, lighting renderer and cleanup index keep using raw heap reads.
-    fn observe_lighting_field(&self, owner: Val, field: u32) {
-        if !self.world.has_planned_light_holders.get() || owner.tag != 0x29 || !crate::engine::tiles::is_tile(owner.data) {
+    fn observe_lighting_field(&self, f: &Frame, field: u32) {
+        if !self.world.has_planned_light_holders.get() {
             return;
         }
+        let receiver = f.cache.get();
+        // These receivers have their own native fields or class defaults. Other
+        // bare operands use field_target, including cache-less writes to src.
+        if receiver == WORLD || matches!(receiver.tag, 0x08..=0x0b | 0x20 | VEC_TAG | super::appearance::APPEARANCE | super::proc_refs::PROC_REF) {
+            return;
+        }
+        let Some(owner) = field_target(f) else { return };
+        if !crate::engine::tiles::is_tile(owner as u32) { return; }
         let observed = |name: &str| matches!(name, "lighting_object" | "underlays" | "appearance" | "vars");
         let observes_holder = self.strings.get(field as usize)
             .map_or_else(|| observed(&self.string_of(field)), |name| observed(name));
         if observes_holder {
-            crate::engine::lighting::materialize_holder(self, owner.data);
+            crate::engine::lighting::materialize_holder(self, owner as u32);
         }
     }
 
@@ -6790,9 +6798,14 @@ impl<'a> Vm<'a> {
         if matches!(var, Var::Caller | Var::Callee) {
             return Ok(self.active_proc_ref(f, matches!(var, Var::Caller)));
         }
+        if let Var::Field(id) = *var {
+            if f.cache.get().tag == 0 {
+                return Err(format!("Cannot read null.{}", self.string_of(id)));
+            }
+            self.observe_lighting_field(f, id);
+        }
         if let Var::Field(id) = *var && f.cache.get().tag == 0x29 {
             let receiver = f.cache.get();
-            self.observe_lighting_field(receiver, id);
             let heap = f.heap();
             let mut filter = false;
             if let Some(out) = heap.plain_field_if(receiver.data, id, |class| {
@@ -6822,13 +6835,6 @@ impl<'a> Vm<'a> {
         }
         if let Var::IsSaved(inner) = var {
             return self.is_saved_var(f, inner);
-        }
-        if let Var::Field(id) = *var {
-            let receiver = f.cache.get();
-            if receiver.tag == 0 {
-                return Err(format!("Cannot read null.{}", self.string_of(id)));
-            }
-
         }
         if is_typepath_list_default(f.cache.get()) {
             match var {

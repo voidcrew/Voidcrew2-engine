@@ -564,3 +564,59 @@ pub(crate) fn test_receiver_looks(vm: &Vm, turf: u32, mut checkpoint: impl FnMut
         checkpoint();
     }
 }
+
+#[test]
+fn bare_field_writes_and_read_modify_write_observe_the_implicit_src() {
+    fixture(0, |vm, _| {
+        for name in ["lighting_object", "affected_turf", "current_underlay", "underlays"] {
+            text(vm, name);
+        }
+        let class = |path: &str| vm.class_paths.iter().position(|p| p == path).unwrap() as u32;
+        let holder_class = class("/datum/lighting_object");
+        let mask = Val::object(vm.heap().alloc(class("/mutable_appearance"), &[]));
+        let result = call(vm, "rd_light_receiver_plan", &[
+            N(1.), N(1.), N(1.), N(3.), N(1.), Val { tag: 0x20, data: holder_class }, mask,
+        ]).unwrap();
+        assert_eq!(vm.lists().index_get(result.data, text(vm, "accepted")), N(3.));
+        let field = text(vm, "lighting_object").data;
+        let stats = || {
+            let values = call(vm, "rd_light_holder_stats", &[]).unwrap();
+            vm.lists().index_get(values.data, text(vm, "materialized"))
+        };
+
+        // A nested null receiver is an error, even in a turf's method.
+        let first = tile(vm, (1, 1, 1));
+        let mut frame = vm.standalone_frame(first, 0);
+        let member = Var::SetCache(Box::new(Var::Null), Box::new(Var::Field(field)));
+        assert!(vm.read_var(&frame, &member).is_err());
+        assert!(vm.assign_var(&mut frame, member, Val::null(), 0).is_err());
+        assert_eq!(stats(), N(0.));
+
+        // Bare assignments use the frame's src when no receiver is cached.
+        let replacement = Val::object(vm.heap().alloc(holder_class, &[]));
+        vm.assign_var(&mut frame, Var::Field(field), replacement, 0).unwrap();
+        assert_eq!(stats(), N(1.));
+        assert_eq!(vm.heap().get(first.data, field), Some(replacement));
+
+        // Postincrement reads the old datum with get_var before assigning.
+        let second = tile(vm, (2, 1, 1));
+        let mut frame = vm.standalone_frame(second, 0);
+        let Ok(crate::runtime::Outcome::Done(old)) =
+            vm.exec(&[0x63, field, 0x12], &mut frame, 0, &mut Vec::new(), 0)
+        else { panic!("postincrement") };
+        assert_eq!(old.tag, 0x29);
+        assert_eq!(vm.field_by_name(old, "affected_turf"), Some(second));
+        assert_eq!(stats(), N(2.));
+
+        // A cached list has no ordinary datum fields. The raw lookup falls back
+        // to src here, just as a source-qualified field read subsequently does.
+        let third = tile(vm, (3, 1, 1));
+        let frame = vm.standalone_frame(third, 0);
+        frame.set_cache(list(vm, &[]));
+        let read = vm.read_var(&frame, &Var::Field(field)).unwrap();
+        frame.set_cache(third);
+        assert_eq!(vm.read_var(&frame, &Var::Field(field)).unwrap(), read);
+        assert_eq!(vm.field_by_name(read, "affected_turf"), Some(third));
+        assert_eq!(stats(), N(3.));
+    });
+}
