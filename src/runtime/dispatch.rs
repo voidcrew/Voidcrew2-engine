@@ -749,6 +749,10 @@ impl<'a> Vm<'a> {
         let prev_proc = self.exec.cur_proc.get();
         self.exec.cur_proc.set(idx);
         if p.boot == super::progress::BootProc::Genesis { self.genesis_seen.set(true); }
+        #[cfg(native_sampling)]
+        if p.boot == super::progress::BootProc::MasterInit && self.master_completed.get().is_none() {
+            super::native_samples::init(true);
+        }
         let nlocals = self.lists.get(p.locals).map(|v| v.len()).unwrap_or(0);
         let nargs = self.lists.get(p.args).map_or(0, |v| v.len() / 4);
         let mut buffers = self.exec.call_buffers.borrow_mut().pop().unwrap_or_default();
