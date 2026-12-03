@@ -11,8 +11,17 @@ impl Lighting {
     }
 
     pub(super) fn invalidate_point(&mut self, p: Coords) {
-        if let Some(ids) = self.watchers.get(&page(p)) {
-            self.pending.extend(ids.iter().filter(|id| self.effects[id].watches(p)));
+        if let Some(ids) = self.watchers.get_mut(&page(p)) {
+            // Once queued, all subsequent writes are covered by the next cast.
+            // Publication re-arms this source on the pages it actually read.
+            ids.retain(|id| {
+                if self.effects[id].watches(p) {
+                    self.pending.insert(*id);
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
 
@@ -99,11 +108,7 @@ impl Lighting {
             self.pending.remove(&id);
             if let Some(effect) = self.effects.remove(&id) {
                 for key in effect.watched {
-                    let ids = self.watchers.get_mut(&key).unwrap();
-                    ids.remove(&id);
-                    if ids.is_empty() {
-                        self.watchers.remove(&key);
-                    }
+                    self.unwatch(key, id);
                 }
                 for key in effect.pages.into_keys() {
                     self.pages.get_mut(&key).unwrap().sources.remove(&id);
@@ -335,7 +340,10 @@ mod tests {
             test_light_call(vm, "rd_light_stack", &[2., 1., 1., 0.].map(Val::num)).unwrap();
             assert!(registry.borrow().pending.is_empty());
             vm.world.light_field_changed(p(3, 2, 1).data, 0x0a, lum);
-            assert!(registry.borrow_mut().pending.remove(&light.data));
+            assert!(registry.borrow().pending.contains(&light.data));
+            assert!(!registry.borrow().watchers[&page((3, 2, 1))].contains(&light.data));
+            vm.run_tick_window(&[], |_, _| {});
+            assert!(registry.borrow().watchers[&page((3, 2, 1))].contains(&light.data));
             vm.world.light_field_changed(proto.area, 0x0b, lum);
             assert!(registry.borrow().pending.contains(&light.data));
         });

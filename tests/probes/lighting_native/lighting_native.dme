@@ -9,6 +9,12 @@
 
 /turf/var/dynamic_lumcount = 0
 /turf/var/datum/lighting_object/lighting_object
+/turf/var/light_on = FALSE
+/turf/open/space/proc/enable_starlight(known_boundary)
+    if(!light_on)
+        light_on = TRUE
+/turf/open/space/shaft/enable_starlight(known_boundary)
+    return ..()
 /datum/lighting_object
     var/turf/affected_turf
     var/mutable_appearance/current_underlay
@@ -66,4 +72,15 @@
     sleep(1)
     if(RD("rd_light_lum")(finish))
         return fail_light("stale source contribution")
+    var/turf/edge = locate(2, 3, 1)
+    var/turf/open/space/sky = new /turf/open/space(edge)
+    if(!RD("rd_light_boundary_work")(start, 1, 0))
+        return fail_light("dark neighboring sky needs an update")
+    sky.enable_starlight(TRUE)
+    if(RD("rd_light_boundary_work")(start, 1, 0))
+        return fail_light("lit ordinary sky already has starlight")
+    sky = new /turf/open/space/shaft(edge)
+    sky.enable_starlight(TRUE)
+    if(!RD("rd_light_boundary_work")(start, 1, 0))
+        return fail_light("lit sky with a custom callback still needs its update")
     world.log << "NATIVE LIGHT PASS"

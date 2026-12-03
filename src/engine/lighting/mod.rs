@@ -195,7 +195,8 @@ pub(crate) struct Lighting {
     sources: BTreeMap<u32, Source>,
     pending: BTreeSet<u32>,
     effects: HashMap<u32, Effect>,
-    // Membership includes opaque and currently unlit tiles which could open.
+    // Sources watching these pages, excluding ones already queued by a point
+    // change there. Effects retain their complete footprint until publication.
     watchers: HashMap<PageKey, BTreeSet<u32>>,
     pages: BTreeMap<PageKey, CornerPage>,
     receivers: TileSet,
@@ -234,8 +235,16 @@ impl Lighting {
         }
     }
     fn invalidate(&mut self, key: PageKey) {
-        if let Some(ids) = self.watchers.get(&key) {
+        if let Some(ids) = self.watchers.remove(&key) {
             self.pending.extend(ids);
+        }
+    }
+    fn unwatch(&mut self, key: PageKey, id: u32) {
+        if let Some(ids) = self.watchers.get_mut(&key) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.watchers.remove(&key);
+            }
         }
     }
     fn region(&mut self, origin: Coords, right: i32, top: i32, enabled: bool) {
@@ -371,11 +380,7 @@ impl Lighting {
         for (id, effect) in publication.effects {
             if let Some(old) = self.effects.remove(&id) {
                 for key in old.watched {
-                    let ids = self.watchers.get_mut(&key).unwrap();
-                    ids.remove(&id);
-                    if ids.is_empty() {
-                        self.watchers.remove(&key);
-                    }
+                    self.unwatch(key, id);
                 }
             }
             if self.sources.contains_key(&id) {

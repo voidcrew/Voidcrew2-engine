@@ -1,6 +1,8 @@
 //! The synchronous physical part of Voidcrew's v1 shuttle contract. Every row
 //! finishes before a callback can observe the next row. The VM still owns
 //! ChangeTurf, gas mixtures, signals, custom movement and post-move hooks.
+mod air;
+mod timing;
 mod turf;
 
 use super::bridge::{BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
@@ -13,13 +15,22 @@ const CONTENTS: u8 = 4;
 const ON_MOVE: &str = "onShuttleMove";
 
 pub(super) fn entries() -> &'static [BridgeEntry] {
-    &[BridgeEntry {
-        name: "rd_hull_transfer",
-        system: "hull_transfer",
-        min_args: 8,
-        max_args: 8,
-        call: transfer,
-    }]
+    &[
+        BridgeEntry {
+            name: "rd_hull_transfer",
+            system: "hull_transfer",
+            min_args: 8,
+            max_args: 8,
+            call: transfer,
+        },
+        BridgeEntry {
+            name: "rd_hull_prune_air",
+            system: "hull_transfer",
+            min_args: 3,
+            max_args: 3,
+            call: air::prune,
+        },
+    ]
 }
 
 struct Row {
@@ -118,7 +129,14 @@ fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .unwrap_or_else(Val::null);
     let controller = vm.text_to_path("/datum/controller/global_vars");
     let class = vm.dispatch_classes(controller).or_else(|| vm.dispatch_classes(globals));
+    // A capture-only run can time the same course again without the per-call clocks.
+    let timings = match std::env::var("RUSTYOND_HULL_TIMING").as_deref() {
+        Ok("capture") if crate::profiler::active() => Some(timing::Timings::default()),
+        Ok("1") => Some(timing::Timings::default()),
+        _ => None,
+    };
     let mut run = Transfer {
+        timings: timings.as_ref(),
         vm,
         caller: f,
         depth: cx.depth + 1,
@@ -142,19 +160,26 @@ fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let _scope = crate::vm_counters::scopes::native("native physical loop");
     for row in rows {
         if row.flags & TURF != 0 {
+            let _time = timings.as_ref().map(|t| t.start("phase/turf"));
             run.turf(&row)?;
         }
         if row.flags & AREA != 0 {
+            let _time = timings.as_ref().map(|t| t.start("phase/area"));
             run.area(&row)?;
         }
         if row.flags & CONTENTS != 0 {
+            let _time = timings.as_ref().map(|t| t.start("phase/contents"));
             run.occupants(&row)?;
         }
+    }
+    if let Some(timings) = timings {
+        timings.report(vm.now.get());
     }
     Ok(BridgeOut::Value(*moved))
 }
 
 struct Transfer<'v, 'a> {
+    timings: Option<&'v timing::Timings>,
     vm: &'v Vm<'a>,
     caller: &'v Frame,
     depth: usize,
@@ -224,6 +249,7 @@ impl Transfer<'_, '_> {
     }
 
     fn invoke(&self, idx: usize, obj: Val, name: &str, args: &[Val]) -> Result<Val, String> {
+        let _time = self.timings.map(|timings| timings.start(name));
         let result = self
             .vm
             .call_frame(idx, args.to_vec(), self.depth, obj, self.caller)?;
@@ -283,13 +309,12 @@ impl Transfer<'_, '_> {
             return Err("shuttle turf lacks its baseturf skipover".into());
         }
         let yes = Val::num(1.);
-        let no = Val::num(0.);
         let flags = Val::num(if r.flags & AREA != 0 { 256. } else { 0. });
         self.copy_on_top(r, depth, flags)?;
         self.write(r.to, "blocks_air", yes)?;
-        self.call(r.to, "air_update_turf", &[yes, no])?;
+        self.update_blocked_air(r.to, Val::num(0.))?;
         self.write(r.from, "blocks_air", yes)?;
-        self.call(r.from, "air_update_turf", &[yes, yes])?;
+        self.update_blocked_air(r.from, yes)?;
         if self.vm.istype_value(self.caller, r.to, self.open) {
             if self.is_base(
                 r.to,
