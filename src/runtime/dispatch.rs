@@ -697,6 +697,7 @@ impl<'a> Vm<'a> {
         let _scope = crate::vm_counters::scopes::proc(&self.exec, self.proc_paths.get(idx).map_or("", String::as_str), self.now.get());
         let api_call = self.exec.nowait.replace(false);
         let p = self.procs.get(idx).ok_or_else(|| format!("bad proc {idx}"))?;
+        let _profile = self.round_profile.as_ref().map(|p| p.enter(self, idx, &args, false));
         let waitfor = wait_override.unwrap_or(!api_call && p.waitfor);
         self.exec.suspended.set(false);
         self.proc_calls.set(self.proc_calls.get() + 1);
