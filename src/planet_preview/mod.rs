@@ -135,8 +135,8 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         Some(size) => size,
         None => first.planet(planet)?["size"]
             .as_u64()
-            .filter(|size| (123..=255).contains(size))
-            .ok_or("exported planet size must be 123..255")? as u16,
+            .filter(|size| (123..=510).contains(size))
+            .ok_or("exported planet size must be 123..510")? as u16,
     };
     let mut catalogs = vec![first];
     if let Some(file) = &options.compare {

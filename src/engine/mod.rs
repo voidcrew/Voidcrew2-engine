@@ -2,8 +2,8 @@
 
 pub(crate) mod bridge;
 mod air;
-pub(crate) mod ai_plan;
-mod ai_ready;
+mod ai_sense;
+mod level_path;
 mod census;
 mod hull;
 mod hull_lighting;
@@ -18,6 +18,9 @@ pub(crate) mod phase;
 pub(crate) mod planet;
 pub(crate) mod probe;
 pub(crate) mod random;
+pub(crate) mod recipe;
+#[path = "recipe/bridge.rs"]
+pub(crate) mod recipe_bridge;
 pub(crate) mod template;
 pub(crate) mod vars;
 pub(crate) mod world_read;
@@ -26,11 +29,12 @@ use bridge::BridgeEntry;
 
 pub(crate) struct Engine {
     air: air::Air,
-    pub(crate) ai_plan: ai_plan::Plans,
-    ai_ready: ai_ready::State,
+    ai_sense: ai_sense::State,
+    level_path: level_path::State,
     pub(crate) bands: level::bridge::Sessions,
     pub(crate) jobs: jobs::JobSystem,
     pub(crate) planet: planet::Registry,
+    pub(crate) recipes: std::cell::RefCell<recipe::Registry<recipe_bridge::Definition>>,
     pub(crate) templates: template::spawn::Registry,
     pub(crate) bridge: bridge::Bridge,
     pub(crate) light_neighbors: std::cell::OnceCell<lighting::NeighborFields>,
@@ -41,11 +45,12 @@ impl Engine {
     pub(crate) fn new(workers: usize) -> Self {
         Self {
             air: Default::default(),
-            ai_plan: Default::default(),
-            ai_ready: Default::default(),
+            ai_sense: Default::default(),
+            level_path: Default::default(),
             bands: Default::default(),
             jobs: jobs::JobSystem::new(workers),
             planet: planet::Registry::default(),
+            recipes: Default::default(),
             templates: Default::default(),
             bridge: bridge::Bridge::from_env(),
             light_neighbors: Default::default(),
@@ -66,6 +71,14 @@ const SYSTEMS: &[System] = &[System {
     version: 1,
     entries: air::entries,
 }, System {
+    name: "level_path",
+    version: 1,
+    entries: level_path::entries,
+}, System {
+    name: "level_sense",
+    version: 1,
+    entries: ai_sense::entries,
+}, System {
     name: "core",
     version: 1,
     entries: bridge::bridge_entries,
@@ -73,10 +86,6 @@ const SYSTEMS: &[System] = &[System {
     name: "job",
     version: 1,
     entries: jobs::bridge_entries,
-}, System {
-    name: "level_ai",
-    version: 1,
-    entries: ai_ready::entries,
 }, System {
     name: "aerial_image",
     version: 1,
@@ -93,6 +102,10 @@ const SYSTEMS: &[System] = &[System {
     name: "census",
     version: 1,
     entries: census::entries,
+}, System {
+    name: "recipe",
+    version: 1,
+    entries: recipe_bridge::entries,
 }, System {
     name: "planet",
     version: 2,

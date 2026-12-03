@@ -205,7 +205,7 @@ fn groups(cx: &BridgeCx, value: Val) -> Result<Vec<i32>, String> {
         .collect()
 }
 
-fn tile_class(cx: &BridgeCx, id: TypeId, value: Val) -> Result<TileClass, String> {
+pub(crate) fn tile_class(cx: &BridgeCx, id: TypeId, value: Val) -> Result<TileClass, String> {
     let mut tile = TileClass {
         ancestors: ancestry(cx, id),
         ..TileClass::default()
@@ -257,6 +257,9 @@ fn tile_class(cx: &BridgeCx, id: TypeId, value: Val) -> Result<TileClass, String
             }
             _ => (), // explicitly null, nullable property
         }
+    }
+    if tile.icon_variants.len() > usize::from(u16::MAX) {
+        return Err("too many icon variants for u16".into());
     }
     crate::engine::level::bridge::resolve_planet_images(cx.vm, id, &mut tile)?;
     Ok(tile)
@@ -427,7 +430,7 @@ pub(super) fn fingerprint(cx: &BridgeCx, value: Val) -> Result<u64, String> {
     visit(cx, value, &mut HashMap::new(), 0)
 }
 
-const PLAN_KINDS: [&str; 9] = [
+const PLAN_KINDS: [&str; 10] = [
     "eager",
     "objects",
     "mobs",
@@ -437,9 +440,11 @@ const PLAN_KINDS: [&str; 9] = [
     "bleed",
     "links",
     "ruins",
+    "connectors",
 ];
 
 enum Plan<'a> {
+    Recipe(&'a [crate::engine::recipe_bridge::emit::Row]),
     Ruins(&'a [super::super::ruins::Placement], u32),
     Typed(&'a [(u32, TypeId)]),
     Committed(std::cell::Ref<'a, Vec<(u32, TypeId)>>),
@@ -453,9 +458,30 @@ impl Plan<'_> {
             Self::Ruins(entries, _) => entries.len(),
             Self::Typed(entries) => entries.len(),
             Self::Committed(entries) => entries.len(),
+            Self::Recipe(rows) => rows.len(),
             Self::Cells(entries) => entries.len(),
             Self::Links(entries) => entries.len(),
         }
+    }
+
+    fn row(&self, cx: &BridgeCx, index: usize, depth: usize, width: u16, recipe: bool) -> Val {
+        let (cell, path) = self.entry(index);
+        let w = u32::from(width);
+        let vars = match self {
+            Self::Recipe(rows) => crate::engine::recipe_bridge::vars(cx, &rows[index].vars),
+            _ => Val::null(),
+        };
+        let fields = [
+            Val::num((cell % w) as f32),
+            Val::num((cell / w) as f32),
+            Val::num((depth + 1) as f32),
+            path.map_or_else(Val::null, |data| Val {
+                tag: cx.frame.world.class_tags[data as usize],
+                data,
+            }),
+            vars,
+        ];
+        api::make_list(cx, if recipe { &fields } else { &fields[..4] })
     }
 
     fn entry(&self, index: usize) -> (u32, Option<TypeId>) {
@@ -466,16 +492,18 @@ impl Plan<'_> {
             }
             Self::Typed(entries) => (entries[index].0, Some(entries[index].1)),
             Self::Committed(entries) => (entries[index].0, Some(entries[index].1)),
+            Self::Recipe(rows) => (rows[index].cell, Some(rows[index].path)),
             Self::Cells(entries) => (entries[index], None),
             Self::Links(entries) => entries[index],
         }
     }
 }
 
-pub(super) struct Output {
+pub(crate) struct Output {
+    pub(crate) recipe: Option<crate::engine::recipe_bridge::Details>,
     levels: Vec<LevelOutput>,
-    pub(super) hash: u64,
-    gen_micros: u64,
+    pub(crate) hash: u64,
+    pub(crate) gen_micros: u64,
     ruin_plan_micros: u64,
     turfs: BTreeMap<TypeId, usize>,
     ore: BTreeMap<TypeId, usize>,
@@ -573,17 +601,11 @@ pub(super) fn generate(
         })
         .collect();
     Ok(Box::new(Output {
+        recipe: None,
         levels: result
             .levels
             .into_iter()
-            .map(|level| Ok(LevelOutput {
-                prepared: super::super::commit::Prepared::new(&level)?,
-                level,
-                committed_eager: RefCell::default(),
-                installed: RefCell::default(),
-                offsets: Cell::default(),
-                terrain_offset: Cell::new(0),
-            }))
+            .map(LevelOutput::new)
             .collect::<Result<_,String>>()?,
         hash: result.hash,
         gen_micros: result.gen_micros,
@@ -623,6 +645,14 @@ pub(crate) fn placement(
 }
 
 impl LevelOutput {
+    fn new(level: emit::GeneratedLevel) -> Result<Self, String> {
+        Ok(Self {
+            prepared: super::super::commit::Prepared::new(&level)?,
+            level, committed_eager: RefCell::default(), installed: RefCell::default(),
+            offsets: Cell::default(), terrain_offset: Cell::new(0),
+        })
+    }
+
     fn publish_eager(&self, installed: Vec<(u32, TypeId)>) {
         let mut published = self.committed_eager.borrow_mut();
         let previous = published.as_deref().unwrap_or(&self.level.plans.eager);
@@ -648,8 +678,9 @@ impl LevelOutput {
                     Err(_) => Plan::Typed(&plans.eager),
                 }
             }
-            "objects" => Plan::Typed(&plans.objects),
-            "mobs" => Plan::Typed(&plans.mobs),
+            "objects" => plans.recipe.as_ref().map_or(Plan::Typed(&plans.objects), |p| Plan::Recipe(&p.objects)),
+            "mobs" => plans.recipe.as_ref().map_or(Plan::Typed(&plans.mobs), |p| Plan::Recipe(&p.mobs)),
+            "connectors" => Plan::Recipe(plans.recipe.as_ref().map_or(&[], |p| p.connectors.as_slice())),
             "spawners" => Plan::Typed(&plans.spawners),
             "megafauna" => Plan::Typed(&plans.megafauna),
             "anomalies" => Plan::Typed(&plans.anomalies),
@@ -668,12 +699,25 @@ fn palette<'a, T: Ord + 'a>(items: impl Iterator<Item = &'a T>) -> Vec<&'a T> {
 }
 
 impl Output {
+    pub(crate) fn from_recipe(levels: Vec<emit::GeneratedLevel>, hash: u64, gen_micros: u64,
+        recipe: crate::engine::recipe_bridge::Details) -> Result<Self,String> {
+        let mut turfs = BTreeMap::new();
+        for level in &levels {
+            for cell in &level.data.cells {
+                *turfs.entry(level.data.classes[usize::from(cell.class)]).or_default() += 1;
+            }
+        }
+        Ok(Self { levels: levels.into_iter().map(LevelOutput::new).collect::<Result<_,_>>()?,
+            recipe:Some(recipe), hash, gen_micros, ruin_plan_micros:0, turfs, ore:BTreeMap::new(),
+            special_ore:BTreeSet::new(), river:0,caves:0, stamped:RefCell::default() })
+    }
+
     fn count(&self, kind: usize) -> usize {
         self.levels.iter().map(|l| l.plan(kind).len()).sum()
     }
 
     // Transitional materialization for DM runtimes without level commit. This cursor
-    // is independent of all nine placement plans and never changes the replay hash.
+    // is independent of the placement plans and never changes the replay hash.
     fn take_terrain(&self, cx: &BridgeCx, max: usize) -> BridgeResult {
         // The transitional reader covers the surface level only.
         let surface = &self.levels[0];
@@ -686,7 +730,7 @@ impl Output {
                 .map(|c| c.bytes.as_slice())
                 .ok_or_else(|| format!("missing planet column {name}"))
         };
-        let biome = column("generating_biome")?;
+        let biome = if self.recipe.is_some() { None } else { Some(column("generating_biome")?) };
         let river = column("planet_river")?;
         let ore = column("mineralType")?;
         let amount = column("mineralAmt")?;
@@ -714,10 +758,8 @@ impl Output {
                     Val::num((i / w) as f32),
                     Val::num(1.),
                     path(data.classes[usize::from(cell.class)]),
-                    path(level.biome_keys[usize::from(biome[i])]),
-                    Val::num(f32::from(
-                        data.area_keys[usize::from(cell.area)] == AREA_CAVE,
-                    )),
+                    biome.map_or_else(Val::null, |b| path(level.biome_keys[usize::from(b[i])])),
+                    Val::num(f32::from(data.area_keys[usize::from(cell.area)])),
                     Val::num(f32::from(river[i / 8] & (1 << (i % 8)) != 0)),
                     optional(ore, i, &level.mineral_types),
                     Val::num(f32::from(amount[i])),
@@ -765,7 +807,11 @@ impl Output {
             ("gen_ms", api::make_num(self.gen_micros as f64 / 1000.)),
             ("ruin_plan_ms", api::make_num(self.ruin_plan_micros as f64 / 1000.)),
         ];
+        if let Some(recipe) = &self.recipe {
+            fields.push(("areas", recipe.areas(cx)));
+        }
         for (i, name) in PLAN_KINDS.iter().enumerate() {
+            if *name == "connectors" && self.recipe.is_none() {continue;}
             fields.push((name, Val::num(self.count(i) as f32)));
         }
         BridgeOut::Value(api::make_assoc(cx, &fields))
@@ -787,6 +833,7 @@ impl Output {
             rows.push(format!("ore\t{}\t{count}", cx.vm.class_paths[id as usize]));
         }
         for (i, name) in PLAN_KINDS.iter().enumerate() {
+            if *name == "connectors" && self.recipe.is_none() {continue;}
             rows.push(format!("plan\t{name}\t{}", self.count(i)));
         }
         rows.sort_unstable();
@@ -864,6 +911,19 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .ok_or_else(|| format!("unknown planet plan kind '{name}'"))?;
     cx.vm.engine.jobs.with_output(handle, |out: &Output| {
         let mut rows = Vec::new();
+        if name == "connectors" && out.recipe.is_none() {
+            return Err("unknown planet plan kind 'connectors'".into());
+        }
+        if name == "objects" && let Some(recipe) = &out.recipe {
+            let start = recipe.object_cursor.get();
+            let end = start.saturating_add(max).min(recipe.object_order.len());
+            for &(depth, i) in &recipe.object_order[start..end] {
+                let level = &out.levels[depth];
+                rows.push(level.plan(kind).row(cx, i, depth, level.level.data.width, true));
+            }
+            recipe.object_cursor.set(end);
+            return Ok(BridgeOut::Value(api::make_list(cx, &rows)));
+        }
         for (depth, level) in out.levels.iter().enumerate() {
             if rows.len() == max {
                 break;
@@ -872,33 +932,21 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             let mut offsets = level.offsets.get();
             let start = offsets[kind];
             let end = start.saturating_add(max - rows.len()).min(plan.len());
-            let w = u32::from(level.level.data.width);
             for i in start..end {
-                let (cell, path) = plan.entry(i);
-                rows.push(api::make_list(
-                    cx,
-                    &[
-                        Val::num((cell % w) as f32),
-                        Val::num((cell / w) as f32),
-                        Val::num((depth + 1) as f32),
-                        path.map_or_else(Val::null, |data| Val {
-                            tag: cx.frame.world.class_tags[data as usize],
-                            data,
-                        }),
-                    ],
-                ));
+                rows.push(plan.row(cx, i, depth, level.level.data.width, out.recipe.is_some()));
             }
             offsets[kind] = end;
             level.offsets.set(offsets);
         }
-        let result = api::make_list(cx, &rows);
-        BridgeOut::Value(result)
-    })
+        Ok(BridgeOut::Value(api::make_list(cx, &rows)))
+    })?
 }
 
 /// Probe-only independent readback of the immutable, pre-install worker rows.
 /// The DM probe compares actual turf vars/areas and classes at every coordinate.
-pub(crate) const WORKER_ROWS: BridgeEntry = entry("rd_test_planet_rows", 3, worker_rows);
+pub(crate) const WORKER_ROWS: BridgeEntry = BridgeEntry {
+    max_args:4, ..entry("rd_test_planet_rows", 3, worker_rows)
+};
 /// Compact readback for independently flooding every encoded depth in a probe.
 pub(crate) const PASSABILITY: BridgeEntry = entry("rd_test_planet_passability", 2, |cx, args| {
     let handle = job(cx, args[0])?;
@@ -924,12 +972,13 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let job = job(cx, args[0])?;
     let start = uint(args[1], "offset", 0, u32::MAX)? as usize;
     let count = uint(args[2], "count", 0, 512)? as usize;
+    let depth = args.get(3).map_or(Ok(1), |&v| uint(v,"depth",1,256))? as usize - 1;
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
-        let level = &out.levels[0].level;
+        let level = &out.levels.get(depth).ok_or("missing worker depth")?.level;
         let d = &level.data;
         let col = |name| &d.columns.iter().find(|c| c.name == name).unwrap().bytes;
         let (biome, flags, river, ore, amt, scan, floor, junction) = (
-            col("generating_biome"),
+            d.columns.iter().find(|c|c.name=="generating_biome").map(|c| &c.bytes),
             col("turf_flags"),
             col("planet_river"),
             col("mineralType"),
@@ -952,7 +1001,7 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 &[
                     path(d.classes[usize::from(cell.class)]),
                     Val::num(f32::from(d.area_keys[usize::from(cell.area)])),
-                    path(level.biome_keys[usize::from(biome[i])]),
+                    biome.map_or_else(Val::null, |b| path(level.biome_keys[usize::from(b[i])])),
                     Val::num(
                         u32::from_le_bytes(flags[4 * i..4 * i + 4].try_into().unwrap()) as f32,
                     ),
@@ -967,6 +1016,6 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 ],
             ));
         }
-        BridgeOut::Value(api::make_list(cx, &rows))
-    })
+        Ok(BridgeOut::Value(api::make_list(cx, &rows)))
+    })?
 }

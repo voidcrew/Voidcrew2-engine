@@ -430,7 +430,12 @@ impl<'a> Vm<'a> {
         // order as the scheduler returns through them (also on catch and yield).
         let mut region_parents = self.world.region_profile.as_ref().map(|p| {
             super::region_profile::ResumeScopes((1..frames.len()).rev()
-                .map(|i| (i, p.enter(self, &frames[i].f, frames[i].proc))).collect())
+                .map(|i| {
+                    let scope = p.enter(self, &frames[i].f, frames[i].proc);
+                    #[cfg(feature = "level-check")]
+                    if let Some(check) = &p.checker { check.resume_or_error("resumed_continuation"); }
+                    (i, scope)
+                }).collect())
         });
         while k < frames.len() {
             if let Some(parents) = &mut region_parents {

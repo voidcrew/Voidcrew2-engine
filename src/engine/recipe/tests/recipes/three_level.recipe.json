@@ -1,0 +1,47 @@
+{
+  "recipe": 1,
+  "name": "three_level",
+  "sizes": {"min": 8, "max": 255},
+  "levels": ["canopy", "shelf", "deep"],
+  "kinds": {"canopy": ["moss", "pool", "sand"], "shelf": ["clay", "channel", "fern"], "deep": ["basalt", "lake", "lichen"]},
+  "params": {"waterline": [0.48, 0.51, 0.54]},
+  "sets": {"water": ["canopy.pool", "shelf.channel", "deep.lake"]},
+  "layers": {"fields": ["height", "rain", "soil", "seep", "cracks"], "masks": ["wet", "porous"], "sites": ["spring"]},
+  "stages": [
+    {"stage": "noise", "out": "height", "type": "value", "stream": 1, "octaves": [{"period": 24, "weight": 0.7}, {"period": 8, "weight": 0.3}], "warp": {"period": 30, "amp": 6}},
+    {"stage": "noise", "out": "rain", "type": "gradient", "stream": 2, "octaves": [{"period": 18, "weight": 1}]},
+    {"stage": "noise", "out": "soil", "type": "value", "stream": 3, "octaves": [{"period": 12, "weight": 1}]},
+    {"stage": "noise", "out": "seep", "type": "gradient", "stream": 4, "octaves": [{"period": 25, "weight": 1}]},
+    {"stage": "noise", "out": "cracks", "type": "value", "stream": 5, "octaves": [{"period": 9, "weight": 1}]},
+    {"stage": "fields", "set": [
+      ["elevation", "height * 0.8 + rain * 0.2"],
+      ["wet", "elevation < waterline and edge > 1"],
+      ["porous", "soil * 0.6 + seep * 0.4 > 0.53"]
+    ]},
+    {"stage": "smooth", "masks": ["wet", "porous"], "passes": 2, "on": 3, "off": 1},
+    {"stage": "paint", "level": "canopy", "rules": [
+      {"when": "wet and deep.kind == basalt", "set": "pool"},
+      {"when": "wet[1,0] or wet[0,-1] or rain < 0.24", "set": "sand"}, {"set": "moss"}
+    ]},
+    {"stage": "paint", "level": "shelf", "rules": [
+      {"when": "canopy.kind in water or seep > 0.79", "set": "channel"},
+      {"when": "porous", "set": "fern"}, {"set": "clay"}
+    ]},
+    {"stage": "paint", "level": "deep", "rules": [
+      {"when": "shelf.kind in water and cracks > 0.28", "set": "lake"},
+      {"when": "shelf.kind == fern or cracks < 0.20", "set": "lichen"}, {"set": "basalt"}
+    ]},
+    {"stage": "point", "level": "deep", "out": "spring", "count": 1, "x": [3, "w - 2"], "y": [3, "h - 2"]},
+    {"stage": "check", "name": "spring placed", "count": "spring", "min": 1, "max": 1, "on_fail": "fail"}
+  ],
+  "palette": {
+    "canopy": {"moss": {"turf": "moss"}, "pool": {"turf": "pool"}, "sand": {"turf": "sand"}},
+    "shelf": {"clay": {"turf": "clay"}, "channel": {"turf": "channel"}, "fern": {"turf": "fern"}},
+    "deep": {"basalt": {"turf": "basalt"}, "lake": {"turf": "lake"}, "lichen": {"turf": "lichen"}}
+  },
+  "preview": {
+    "canopy": {"moss": "#558348", "pool": "#3889a5", "sand": "#dfca80"},
+    "shelf": {"clay": "#ac7459", "channel": "#316e85", "fern": "#8cb864"},
+    "deep": {"basalt": "#393747", "lake": "#405e9b", "lichen": "#b193c3"}
+  }
+}

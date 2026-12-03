@@ -72,7 +72,7 @@ mod populate;
 #[path = "rivers.rs"]
 mod rivers;
 #[path = "smooth.rs"]
-mod smooth;
+pub(crate) mod smooth;
 
 pub(crate) type Weighted<T> = Vec<(T, u32)>;
 pub(crate) const NO_LAVA_GEN: u32 = 1 << 3;
