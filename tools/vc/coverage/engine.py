@@ -27,6 +27,17 @@ def locate(path, pattern, start=0, end=None):
     return ""
 
 
+def in_function(path,name,pattern):
+    """Resolve a behaviour witness only inside the specified Rust function."""
+    start = locate(path,rf"\bfn {name}\b")
+    if not start:
+        return ""
+    i = int(start.rsplit(":",1)[1])-1
+    indent = re.match(r"\s*",lines(path)[i])[0]
+    end = next((j for j in range(i+1,len(lines(path))) if lines(path)[j]==indent+"}"),len(lines(path)))
+    return locate(path,pattern,i,end)
+
+
 def assign(row,status,evidence,reason):
     if evidence and all(evidence):
         row.status = status
@@ -82,7 +93,7 @@ def opcodes(cat):
         else:
             assign(row,"absent",[fallback],"Decoded instruction reaches the VM's unimplemented-opcode error.")
         if name.lower().startswith("walk"):
-            assign(row,"partial",[arms.get(num),locate(EXEC,r"if is_walk \{\s*$",2805 if False else int(arms[num].rsplit(":",1)[1])+10)],"Walk arguments are accepted; the branch exits before scheduling movement.")
+            assign(row,"partial",[arms.get(num),locate(EXEC,r"if is_walk \{\s*$",int(arms[num].rsplit(":",1)[1])+10)],"Walk arguments are accepted; the branch exits before scheduling movement.")
         if name in ("WaitforBegin","WaitforEnd"):
             assign(row,"name only",[arms.get(num)],"Empty legacy wait-counter arm.")
         if name in ("Flick","ShutdownArgs","OutputFtp","OutputRun","JsonDecode","JsonDecodeFlags"):
@@ -133,14 +144,21 @@ def network(cat):
         if direction:
             for val in re.findall(r"0x[\da-f]+",s):
                 add(direction,int(val,16),f"{path}:{i}")
+    for i,s in enumerate(lines(MESSAGES),1):
+        if 'fn dd_handles_c2s(' in s:
+            start = i
+            break
+    for i,s in enumerate(lines(MESSAGES)[start:],start+1):
+        if s=="}":
+            break
+        for val in re.findall(r"0x[\da-f]+",s.partition("//")[0]):
+            add("c2s",int(val,16),f"{MESSAGES}:{i}")
     # Current literal send sites catch ids introduced since the historical inventory.
-    for path in [MAIN,EXEC,SERVER]+[p.relative_to(ROOT).as_posix() for p in sorted((ROOT/"src/net/server").glob("*.rs"))]:
-        for i,s in enumerate(lines(path),1):
-            if s.lstrip().startswith("//"):
-                continue
+    for path,source in production_sources():
+        if not (path in (MAIN,EXEC) or path.startswith("src/net/")):
+            continue
+        for i,s in source:
             for m in re.finditer(r"(?:\.send\(|\.send_to_clients\([^,]+,\s*|typ:\s*(?:super::super::net::messages::)?)(S2C_\w+|0x[0-9a-f]+)\s*[,)]",s):
-                if i>0 and path==SERVER and i>int(locate(SERVER,r"^mod tests \{").rsplit(":",1)[-1] or 999999):
-                    continue
                 row = symbols.get(m[1]) if not m[1].startswith("0x") else add("s2c",int(m[1],16),f"{path}:{i}")
                 if row and not row.status:
                     assign(row,"implemented",[f"{path}:{i}"],"Production server emits this message. Per-game packet counts require a trace.")
@@ -161,10 +179,17 @@ def reviewed(cat):
     def setrow(key,status,path,pat,reason,extra=()):
         row = cat[ref_id(key)]
         assign(row,status,[locate(path,pat)]+[locate(p,s) for p,s in extra],reason)
+    start = int(locate(MAIN, "const CLIENT:").rsplit(":",1)[1])
+    for n,s in enumerate(lines(MAIN)[start:],start+1):
+        if "];" in s:
+            break
+        for name in re.findall(r'"(\w+)"',s):
+            if name not in {"tag","type","parent_type","vars"} and ref_id("/client/var/"+name) not in cat:
+                cat.add("field:/client/var/"+name,"client var","/client/var/"+name,f"{MAIN}:{n}",True)
     for proc,pat,reason in [
         ("Profile",'if cname == "Profile"',"Profiler calls return null."),
-        ("GetConfig",'if matches!\(cname, "GetConfig"', "Configuration lives in the process and edits do not persist."),
-        ("SetConfig",'if matches!\(cname, "GetConfig"', "Configuration lives in the process and edits do not persist.")]:
+        ("GetConfig",r'if matches!\(cname, "GetConfig"', "Configuration lives in the process and edits do not persist."),
+        ("SetConfig",r'if matches!\(cname, "GetConfig"', "Configuration lives in the process and edits do not persist.")]:
         setrow("/world/proc/"+proc,"name only" if proc=="Profile" else "partial","src/runtime/builtins.rs",pat,reason)
     for proc,status,reason in [("Reboot","absent","Default reload and reconnect action only emits a diagnostic."),("IsBanned","partial","Configured ban entries are not evaluated."),("Del","partial","Shutdown does not wait for a sleeping world/Del.")]:
         setrow("/world/proc/"+proc,status,"src/runtime/lifecycle.rs",f'"{proc}" =>',reason)
@@ -183,10 +208,19 @@ def reviewed(cat):
         if row.category == "world var":
             assign(row,"implemented",[locate("src/runtime/state.rs",rf'id if id == self\.(?:ticker\.)?{leaf}_id =>')],"Computed world-field read.")
         if row.category in ("atom var","atom/movable var") and row.client == "yes":
-            ref = locate(WIRE,rf'(?:number_any|field_any|text_any_live|field_ids|num|text)\([^;]*"{leaf}"')
+            # Search the live atom record, never a filter or another receiver's
+            # identically named property (e.g. a filter has its own "icon").
+            ref = (in_function(WIRE,"fill_live_record",rf'"{leaf}"') or
+                   in_function(WIRE,"atom_record_body",rf'"{leaf}"') or
+                   in_function(WIRE,"live_word",rf'"{leaf}"'))
+            hooks = {"transform":"v.transform = transform_any","color":"let rgba = color_any",
+                     "alpha":"let rgba = color_any","filters":"v.filters =","overlays":"record.overlays =",
+                     "underlays":"record.underlays ="}
+            if not ref and leaf in hooks:
+                ref = in_function(WIRE,"fill_live_record",re.escape(hooks[leaf])) or in_function(WIRE,"atom_record_body",re.escape(hooks[leaf]))
             assign(row,"implemented",[ref,locate(SERVER,r'\.send\(S2C_APPEARANCE,')],"Live atom value feeds appearance publication; separate visual interactions need their own checks.")
         if row.category == "sound var":
-            assign(row,"implemented",[locate(EXEC,rf'\b(?:num|var)\("{leaf}"'),locate(MAIN,"S2C_SOUND,")],"Sound playback reads the field and sends the sound frame.")
+            assign(row,"implemented",[in_function(EXEC,"sound_fields",rf'\b(?:num|var)\("{leaf}"'),locate(MAIN,r"server.send_sound\(")],"Sound playback reads the field and sends the sound frame.")
     for leaf in ("show_popup_menus","show_map","mouse_pointer_icon","control_freak","command_text","lazy_eye","edge_limit","preload_rsc"):
         path = MAIN
         start = int(locate(path,"const CLIENT:").split(":")[-1])-1
@@ -203,11 +237,11 @@ def reviewed(cat):
         if not others:
             assign(cat[ref_id("/client/proc/"+leaf)],"name only",[evidence,locate(path,"unimplemented built-in proc")],"Known client method with no native default handler identified.")
     for key,path,pat,extra in [
-        ("screen",SERVER,"pub\(crate\) fn refresh_client_huds",("src/net/server/map_link.rs","fn update_hud")),
+        ("screen",SERVER,r"pub\(crate\) fn refresh_client_huds",("src/net/server/map_link.rs","fn update_hud")),
         ("images",MAIN,"server.refresh_client_images",("src/runtime/client.rs","self.register_client_images")),
-        ("eye",WIRE,'field_by_name\(.*"eye"',(SERVER,r'\.send\(S2C_WORLDSTATE,')),
-        ("fps","src/runtime/builtin_vars.rs","client_timing_body\(name,",(SERVER,r'\.send\(0x0037,')),
-        ("tick_lag","src/runtime/builtin_vars.rs","client_timing_body\(name,",(SERVER,r'\.send\(0x0037,'))]:
+        ("eye",WIRE,r'field_by_name\(.*"eye"',(SERVER,r'\.send\(S2C_WORLDSTATE,')),
+        ("fps","src/runtime/builtin_vars.rs",r"client_timing_body\(name,",(SERVER,r'\.send\(0x0037,')),
+        ("tick_lag","src/runtime/builtin_vars.rs",r"client_timing_body\(name,",(SERVER,r'\.send\(0x0037,'))]:
         setrow("/client/var/"+key,"implemented",path,pat,"Client state is consumed by the live publication path.",[extra])
     # Record the narrower fixture separately from the owner's game-level observation.
     cat[ref_id("/client/var/screen")].reason += " The picture fixture checks a badge during eye changes; the owner reports disappearing game HUD buttons."

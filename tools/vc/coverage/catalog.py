@@ -25,30 +25,40 @@ class Row:
     engine: str = ""
     reason: str = ""
     count: int | None = None
+    binary_sites: int | None = None
     reads: int = 0
     writes: int = 0
     defaults: int = 0
     files: int = 0
     examples: list = field(default_factory=list)
     last_file: str = ""
+    file_lines: dict = field(default_factory=dict,repr=False)
+    access_examples: dict = field(default_factory=dict)
     tests: dict = field(default_factory=dict)
-    impact: str = ""
     visibility: int = 1
 
     def use(self, path, line, modes):
-        self.count = (self.count or 0) + 1
-        self.reads += "r" in modes
-        self.writes += "w" in modes
-        self.defaults += "d" in modes
+        first_file = path != self.last_file
+        if first_file:
+            self.file_lines.clear()
+        previous = self.file_lines.get(line)
+        self.file_lines[line] = modes if previous is None else previous | modes
+        fresh = modes if previous is None else modes - previous
+        self.count = (self.count or 0) + (previous is None)
+        self.reads += "r" in fresh
+        self.writes += "w" in fresh
+        self.defaults += "d" in fresh
         loc = f"game/{path}:{line}"
-        if path != self.last_file:
+        for mode in fresh & {"r","w","d"}:
+            self.access_examples.setdefault(mode,loc)
+        if first_file:
             self.files += 1
             self.last_file = path
             if len(self.examples) < 2:
                 self.examples.append(loc)
             elif self.files == 2:
                 self.examples[1] = loc
-        elif len(self.examples) == 1:
+        elif len(self.examples) == 1 and loc != self.examples[0]:
             self.examples.append(loc)
 
     def test(self, path, line, kind, unit=""):
@@ -117,6 +127,13 @@ def load_reference(catalog, path):
     # Most dot commands have a definition-list entry but no individual anchor.
     for command in re.findall(r"(?im)^\s*(\.[\w-]+)(?: [^\n]*)?$", dmref.text(entries["/{skin}/commands"])):
         command_row(catalog, command, "ref#/{skin}/commands")
+    for match in re.finditer(r"built-in verbs like <tt>(\.[\w-]+)</tt>", entries["/{skin}/control/input"]):
+        command_row(catalog, match[1], "ref#/{skin}/control/input")
+    for keys in re.findall(r"<li(?: [^>]*)?>([a-z-]+(?:, [a-z-]+)*):", entries["/DM/mouse"]):
+        for key in keys.split(", "):
+            catalog.add("mouse-key:"+key,"mouse parameter",key,"ref#/DM/mouse",True)
+    for axis in ("x","y","z"):
+        catalog.add("field:/sound/var/"+axis,"sound var","/sound/var/"+axis,"ref#/sound/var/xyz",True)
     return len(entries)
 
 

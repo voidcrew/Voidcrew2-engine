@@ -2,7 +2,6 @@
 
 from collections import defaultdict
 from functools import lru_cache
-from pathlib import Path
 import re
 from urllib.parse import unquote
 
@@ -161,7 +160,6 @@ class DMIndex:
         self.click_keys = {}
         self.directives = {}
         self.words = {}
-        self.seen_files = 0
         for key, row in catalog.items():
             p = row.label.lower().split("/")
             leaf = p[-1]
@@ -171,16 +169,17 @@ class DMIndex:
                 self.members["/".join(p[1:-2])][leaf] = key
             if row.category == "operator":
                 symbol = unquote(key[len("ref:/operator/"):])
-                if symbol in ("<<",">>","/") or ("/" not in symbol and symbol != "path"):
+                if symbol in ("<<",">>","/","/=") or ("/" not in symbol and symbol != "path"):
                     self.operators[symbol] = key
             if key.startswith("ref:/dm/preprocessor/") and len(p)==4:
                 self.directives[leaf] = key
             if key.startswith("ref:/proc/var/") and leaf in ("usr","src","args","callee","global"):
                 self.words[leaf] = key
+        self.compiler_symbols = {name:key for name,key in self.directives.items() if name.startswith("__") or name in {"dm_version","dm_build"}}
         # Server-side wrappers are also contract entry points in some games.
         self.global_procs["send_link"] = catalog.add("game-api:send_link","client output helper","send_link","contract:send_link",True).id
 
-    def collect_fields(self, text, path):
+    def collect_fields(self, text, path, game=True):
         # Harvest declarations even from files whose corresponding procs live elsewhere.
         for num, line, owner, proc, header in contexts(text):
             if proc or not owner:
@@ -190,13 +189,14 @@ class DMIndex:
                 continue
             name, ty = declaration(m[1])
             self.fields[owner][name] = ty
-            if owner == "client" and name not in self.members[owner]:
+            if game and owner == "client" and name not in self.members[owner]:
                 row = self.cat.add("game:/client/var/" + name, "game-defined client var", "/client/var/"+name, f"game/{path}:{num}")
                 row.reason = "Game-declared DM storage; no dedicated native feature is required."
                 self.members[owner][name] = row.id
 
-    def scan(self, code, path, test="", track_decls=None):
+    def scan(self, code, path, test="", track_decls=None,clean=""):
         locals_ = {}
+        literal_lines = clean.split("\n")
         for num, line, owner, proc, header in contexts(code):
             if not line.strip():
                 continue
@@ -207,9 +207,24 @@ class DMIndex:
                 if key:
                     hits[key].add(mode)
             member,field = self.member,self.field
+            if "set " in line:
+                setting = re.match(r"\s*set\s+(\w+)\s*(?:=|in\b)",line,re.I)
+                if setting:
+                    name = setting[1].lower()
+                    for prefix in ("ref:/verb/set/","ref:/proc/set/"):
+                        if prefix+name in self.cat:
+                            hit(prefix+name)
+            if "var/" in line:
+                for modifier in re.findall(r"\bvar/(const|tmp|global|final)(?:/|\s)",line):
+                    hit("ref:/var/"+modifier)
             directive = re.match(r"\s*#\s*(\w+)",line)
             if directive:
                 hit(self.directives.get(directive[1].lower()))
+                for symbol in re.findall(WORD,line.lower()):
+                    hit(self.compiler_symbols.get(symbol))
+                pragma = re.match(r"\s*#pragma\s+(\w+)",line)
+                if pragma and "ref:/dm/preprocessor/pragma/"+pragma[1] in self.cat:
+                    hit("ref:/dm/preprocessor/pragma/"+pragma[1])
             # Macro bodies are source uses, but the function-like macro's name is a declaration.
             if directive and directive[1] != "define":
                 self.record(hits,path,num,test)
@@ -220,6 +235,18 @@ class DMIndex:
                     hit(key,"override")
                 if track_decls is not None:
                     track_decls.setdefault((owner+"/"+proc).lower(), f"game/{path}:{num}")
+            if "vars" in line and num<=len(literal_lines):
+                for access in re.finditer(r'\b(?:(\w+)(?:\?\.|\.))?vars\s*\[\s*"(\w+)"\s*\]\s*(\+\+|--|[+*/%|&^-]?=(?!=))?',literal_lines[num-1],re.I):
+                    if not line[access.start():access.start()+4].strip():
+                        continue
+                    receiver,key,op=access.groups()
+                    ty={"world":"world","client":"client","usr":"mob","src":owner,None:owner}.get(receiver,locals_.get(receiver,field(owner,receiver)))
+                    target=member(ty,key.lower())
+                    if target and self.cat[target].category.endswith(" var"):
+                        if op!="=":
+                            hit(target,"r")
+                        if op:
+                            hit(target,"w")
             if header and proc or "var/" in line.lower() or " as " in line:
                 for m in TYPED.finditer(line):
                     if header and m.start() < line.find("("):
@@ -242,11 +269,25 @@ class DMIndex:
                 prev = toks[i-1] if i else ""
                 nxt = toks[i+1] if i+1 < len(toks) else ""
                 if t in (".","?.",":","?:"):
-                    if t in (".","?."):
+                    if t in (".","?.","?:"):
                         hit(self.operators.get(t))
                     continue
-                if t in self.operators and t not in ("/",":",".","in","()","[]","?[]") and not (header and t == "="):
+                if t in self.operators and t not in ("/",":",".","()","[]","?[]") and not (header and t == "="):
                     hit(self.operators[t])
+                if t=="[" and prev=="?":
+                    hit(self.operators.get("?[]"))
+                elif t=="[" and prev and (prev[-1].isalnum() or prev in ("]",")","_")):
+                    hit(self.operators.get("[]"))
+                if t=="/" and re.search(r"\s/\s",line):
+                    hit(self.operators.get("/"))
+                if t=="<<" and nxt in ("ftp","run","sound","browse","browse_rsc","output","link","image"):
+                    hit("ref:/operator/%3c%3c/output")
+                if t in ("<<",">>") and receiver=="savefile":
+                    hit("ref:/savefile/operator/"+("%3c%3c" if t=="<<" else "%3e%3e"))
+                if t in self.compiler_symbols:
+                    hit(self.compiler_symbols[t])
+                if t=="null":
+                    hit("ref:/dm/null")
                 if not t[0].isalpha() and t[0]!="_":
                     receiver = ""
                     continue
@@ -286,7 +327,7 @@ class DMIndex:
                                 hit(key,"w")
                     elif not cat.endswith(" proc") or nxt == "(" or t in STATEMENTS:
                         hit(key)
-                if prev == "[" and nxt == "]" and t in self.click_keys:
+                if t in self.click_keys and ((prev == "[" and nxt == "]") or (prev=="," and nxt==")" and "lazyaccess" in toks[:i])):
                     hit(self.click_keys[t])
             self.record(hits,path,num,test)
 

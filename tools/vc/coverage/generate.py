@@ -4,13 +4,14 @@ import hashlib
 from pathlib import Path
 import re
 import subprocess
-import sys
 
 from catalog import Catalog, ROOT, dmref, load_reference, ref_id
 from dm import DMIndex, include_tree, read, views
 import engine
 import interface
 import reports
+import fixture_code
+import surface
 
 
 def git(root,*args):
@@ -30,6 +31,7 @@ def run_dm(cat,index,game,metadata):
     metadata["dm_files"] = len(paths)
     metadata["browser_files"] = len(browser)
     clickpath = "code/__DEFINES/_click.dm"
+    controls = interface.skin(cat,read(game/"interface/skin.dmf"),"interface/skin.dmf")
     for num,s in enumerate(read(game/clickpath).splitlines(),1):
         m = re.match(r'^#define (\w+) "([\w-]+)"',s)
         if m:
@@ -44,73 +46,153 @@ def run_dm(cat,index,game,metadata):
     index.prepare()
     decls = {}
     diagnostics = []
+    lengths = {}
+    verbs = {}
     for i,path in enumerate(paths):
         if i % 1500 == 0:
             print(f"Game source {i}/{len(paths)}",flush=True)
         clean,code = views(read(game/path))
-        index.scan(code,path,track_decls=decls)
+        lengths[path] = 1+code.count("\n")
+        if "/verb/" in code or "set name" in code:
+            for match in re.finditer(r"(?m)^/[\w/]+/verb/(\w+)\s*\(",code):
+                start = match.start()
+                end = re.search(r"(?m)^/\w",code[match.end():])
+                end = match.end()+end.start() if end else len(code)
+                display = re.search(r'(?m)^\s*set name\s*=\s*"([^"\n]+)"',clean[match.end():end])
+                name = display[1] if display else match[1].replace("_","-")
+                verbs.setdefault(name.lower(),f"game/{path}:{code.count(chr(10),0,start)+1}")
+        index.scan(code,path,track_decls=decls,clean=clean)
         if interface.CALL.search(code) or "command=" in clean:
-            interface.scan(cat,clean,code,path,diagnostics=diagnostics)
+            interface.scan(cat,clean,code,path,diagnostics=diagnostics,controls=controls)
         # Literal keys in mouse parameter maps, including keys outside the define list.
-        for m in re.finditer(r'(?i)\b(?:modifiers|click_params|mouse_params|params2list\([^\n)]*\))\s*\[\s*"([\w-]+)"\s*\]',clean):
+        for m in re.finditer(r'(?i)\b(?:modifiers|click_params|mouse_params|params2list\([^\n)]*\))\s*\[\s*"([\w-]+)"\s*\](?!\s*=(?!=))',clean):
             if not code[m.start():m.start()+4].strip():
                 continue
             n = clean.count("\n",0,m.start())+1
             row = cat.add("mouse-key:"+m[1].lower(),"mouse parameter",m[1].lower(),f"game/{path}:{n}",True)
             row.use(path,n,{"use"})
-    interface.skin(cat,read(game/"interface/skin.dmf"),"interface/skin.dmf")
     print(f"Reading {len(browser)} browser source files",flush=True)
     for path in browser:
         s = read(game/path)
         if "Byond." in s or "command=" in s or "keyDownVerb" in s:
             clean,code = interface.js_views(s)
-            interface.scan(cat,clean,code,path,js=True,diagnostics=diagnostics)
+            interface.scan(cat,clean,code,path,js=True,diagnostics=diagnostics,controls=controls)
+    for key,location in verbs.items():
+        if "command:"+key in cat:
+            row = cat["command:"+key]
+            engine.assign(row,"implemented",[engine.locate(MAIN,r'Command::Verb\(verb\) => dispatch_verbs'),location],
+                          "The game defines this verb and the server dispatches incoming verb invocations. Rendering and keyboard bindings are separate behaviours.")
+    metadata["verb_count"] = len(verbs)
     metadata["diagnostics"] = diagnostics
-    return decls
+    return decls,lengths
 
 
-def bytecode(rows,dmb,decls,metadata):
+class InstructionWords:
+    """Expose the offset of the instruction just yielded by dmb_opcodes.walk.
+
+    The shared walker reads the opcode and yields before reading any operand.
+    Tracking that one access lets us join its result to DbgFile/DbgLine without
+    maintaining a second table of instruction lengths.
+    """
+    def __init__(self,words):
+        self.words = words
+        self.offset = 0
+
+    def __getitem__(self,index):
+        self.offset = index
+        return self.words[index]
+
+    def __len__(self):
+        return len(self.words)
+
+
+def bytecode(rows,dmb,decls,lengths,metadata):
     print("Counting instructions in the supplied game binary",flush=True)
-    ids = ",".join("0x"+r.id.split(":")[1] for r in rows.values())
-    result = subprocess.run([sys.executable,"-B",str(ROOT/"tools/scripts/dmb_opcodes.py"),str(dmb),"--only",ids],capture_output=True,text=True,errors="replace",check=True)
-    lines = result.stdout.splitlines()
-    metadata["dmb_summary"] = lines[0]
-    with dmb.open("rb") as stream:
-        metadata["dmb_hash"] = hashlib.file_digest(stream,"sha256").hexdigest()
-    row = None
-    unresolved = []
-    for s in lines[1:]:
-        m = re.match(r"0x([\da-f]+) (\w+) count=(\d+)",s)
-        if m:
-            row = rows[m[2].lower()]
-            row.count = int(m[3])
-            unresolved = []
-        elif row and len(row.examples)<2:
-            proc = s.strip()
-            name = re.sub(r"/(?:proc|verb)/","/",proc.lower()).strip("/")
-            loc = decls.get(name) or decls.get("/"+name)
-            if loc and loc not in row.examples:
-                row.examples.append(loc)
-            elif proc not in unresolved:
-                unresolved.append(proc)
-        if row and row.count and not row.examples and unresolved:
-            row.origin = row.origin.split(" | DMB ")[0]+" | DMB "+unresolved[0]
+    data = dmb.read_bytes()
+    metadata["dmb_hash"] = hashlib.sha256(data).hexdigest()
+    table = fixture_code.load_opcodes()
+    by_number = {int(r.id.split(":")[1],16):r for r in rows.values()}
+    files = {op:set() for op in by_number}
+    unmatched = {}
+    for row in rows.values():
+        row.binary_sites = 0
+    procs = incomplete = 0
+    for proc,words,strings in fixture_code.proc_words(data):
+        procs += 1
+        name = re.sub(r"/(?:proc|verb)/","/",proc.lower()).strip("/")
+        loc = decls.get(name) or decls.get("/"+name)
+        path,line = "",0
+        if loc:
+            path,n = loc.removeprefix("game/").rsplit(":",1)
+            line = int(n)
+        tracked = InstructionWords(words)
+        try:
+            for op,known in fixture_code.walk(tracked,table):
+                if not known:
+                    incomplete += 1
+                    break
+                offset = tracked.offset
+                if words[offset]!=op:
+                    raise ValueError("Opcode walker no longer exposes an instruction boundary")
+                if op==0x84:
+                    path = strings[words[offset+1]].replace("\\","/")
+                    line = words[offset+3] if words[offset+2:offset+3]==(0x85,) else 1
+                elif op==0x85:
+                    line = words[offset+1]
+                row = by_number[op]
+                row.binary_sites += 1
+                if 0<line<=lengths.get(path,0):
+                    row.count = (row.count or 0)+1
+                    new_file = path not in files[op]
+                    files[op].add(path)
+                    if len(row.examples)<2 or new_file and len(files[op])==2:
+                        loc = f"game/{path}:{line}"
+                        if loc not in row.examples:
+                            if len(row.examples)==2:
+                                row.examples[1] = loc
+                            else:
+                                row.examples.append(loc)
+                elif op not in unmatched:
+                    unmatched[op] = proc
+        except (IndexError,KeyError):
+            incomplete += 1
+    for op,row in by_number.items():
+        row.files=len(files[op])
+        if row.binary_sites==0 and not incomplete:
+            row.count=0
+        elif not row.examples and op in unmatched:
+            row.origin += " | DMB "+unmatched[op]
+            row.reason += " Compiled body has no resolved game source line."
+    metadata["dmb_summary"] = f"{procs:,} proc bodies walked, {incomplete} incomplete"
 
 
 def tests(cat,index,symbols):
     print("Indexing differential and live fixtures and Rust unit-test bodies",flush=True)
     for root,kind in [("tests/probes_diff","diff"),("tests/live","live")]:
         paths = git(ROOT,"ls-files","-z",root).split("\0")
+        packs = {}
         for path in paths:
-            if not path.endswith((".dm",".dme")) or "/_shared/" in path:
-                continue
-            clean,code = views(read(ROOT/path))
-            index.scan(code,path,kind)
-            interface.scan(cat,clean,code,path,test=kind)
+            if path.endswith((".dm",".dme")) and "/_shared/" not in path:
+                pack = path if Path(path).parent.as_posix()==root else Path(path).parent.as_posix()
+                packs.setdefault(pack,[]).append(path)
+        # Probe type declarations belong to the fixture, independently of game fields.
+        builtin = Catalog((k,r) for k,r in cat.items() if r.category!="game-defined client var")
+        for files in packs.values():
+            fixture = DMIndex(builtin)
+            sources = []
+            for path in files:
+                clean,code = views(read(ROOT/path))
+                fixture.collect_fields(code,path,game=False)
+                sources.append((path,clean,code))
+            fixture.prepare()
+            for path,clean,code in sources:
+                fixture.scan(code,path,kind,clean=clean)
+                interface.scan(cat,clean,code,path,test=kind)
+            fixture.member.cache_clear()
+            fixture.field.cache_clear()
     unit_map = {
         "sound_play":["/proc/sound"],"winset":["/proc/winset"],"winget_query":["/proc/winget"],
         "browse_rsc":["/proc/browse_rsc"],"winclone":["/proc/winclone"],"winshow":["/proc/winshow"],
-        "client_timing_body":["/client/var/fps","/client/var/tick_lag"],
         "world_config_carries_show_verb_panel":["/client/var/show_verb_panel"],
         "world_config_carries_default_verb_category":["/client/var/default_verb_category"],
         "output_text":["/operator/%3c%3c/output"],"measure_text_query":["/client/proc/MeasureText"],
@@ -132,24 +214,36 @@ def tests(cat,index,symbols):
             for sym in re.findall(r"\b[SC]2[SC]_\w+\b",s):
                 if sym in symbols:
                     symbols[sym].test(rel,num,"unit",current[1])
+            if "assert" in s and "params" in s:
+                for key in re.findall(r'(?:[";])([\w-]+)=',s):
+                    if "mouse-key:"+key in cat:
+                        cat["mouse-key:"+key].test(rel,num,"unit",current[1])
             for fn in re.findall(r"\b(\w+)\(",s):
                 for key in unit_map.get(fn,()):
                     if ref_id(key) in cat:
-                        cat[ref_id(key)].test(rel,num,"unit",current[1])
+                        cat[ref_id(key)].test(rel,num,"unit (wire payload)",current[1])
+            timing = re.search(r'client_timing_body\("(fps|tick_lag)"',s)
+            if timing:
+                cat[ref_id("/client/var/"+timing[1])].test(rel,num,"unit",current[1])
             if s==current[0]+"}":
                 current = None
 
 
 def observations(cat):
     head = {
+        "interaction:level-hud":(engine.PICTURE,r"fn hud\("),
+        "wire:s2c/003e":(engine.PICTURE,r"BOUNDS =>"),"wire:c2s/0001":(engine.LOAD,r'encode_frame\(C2S_HANDSHAKE,'),
+        "wire:c2s/0002":(engine.LOAD,r'\.queue\(C2S_INPUT,'),
         "ref:/client/var/screen":(engine.PICTURE,r"fn hud\("),"ref:/client/var/eye":(engine.PICTURE,'\"explicit_eye\"'),
         "ref:/atom/movable/var/screen_loc":(engine.PICTURE,'\"screen_loc\"'),
         "ref:/proc/winget":(engine.LOAD,"fn winget_value"),"ref:/proc/winexists":(engine.LOAD,"fn winget_value"),
-        "ref:/proc/winset":(engine.LOAD,'strip_prefix\("splitter="'),"ref:/proc/browse":(engine.LOAD,'self.window_event\('),
+        "ref:/proc/winset":(engine.LOAD,r'strip_prefix\("splitter="'),"ref:/proc/browse":(engine.LOAD,r'self.window_event\('),
         "ref:/proc/output":(engine.LOAD,'control == b"rdpicture"'),
-        "ref:/{skin}/param/splitter":(engine.LOAD,'strip_prefix\("splitter="'),
-        "ref:/client/proc/topic":(engine.LOAD,"fn topic\("),
+        "ref:/{skin}/param/splitter":(engine.LOAD,r'strip_prefix\("splitter="'),
+        "ref:/client/proc/topic":(engine.LOAD,r"fn topic\("),
     }
+    for key in ("left","button","icon-x","icon-y"):
+        head["mouse-key:"+key]=(engine.LOAD,r'\.cstr\("left=1;button=left;icon-x=16;icon-y=16"')
     for leaf in ("name","icon","icon_state","dir","invisibility","overlays"):
         head["ref:/atom/var/"+leaf] = (engine.PICTURE,'"'+leaf+'"')
     for row in cat.values():
@@ -169,6 +263,9 @@ def observations(cat):
                 row.observer_ref = evidence
         if row.client == "yes" and not row.observer_ref:
             row.observer_ref = engine.locate(engine.LOAD,"let picture_frame =") + " | " + engine.locate(engine.PICTURE,"fn handles")
+        if row.category=="network s2c" and not row.observer.startswith("headless"):
+            row.observer="headless frame id/length only; DreamSeeker for effect"
+            row.observer_ref=engine.locate(engine.LOAD,r'stats.rx.frame\(')
 
 
 def main():
@@ -177,21 +274,24 @@ def main():
     ap.add_argument("--out",required=True,type=Path)
     ap.add_argument("--ref",default=dmref.DEFAULT,type=Path)
     ap.add_argument("--dmb",type=Path,help="Existing 516 wide-id game binary for instruction counts")
+    ap.add_argument("--fixture-cache",type=Path,default=ROOT/"tests/probes_diff",help="Optional existing probes_diff tree containing source-matched compiled fixtures")
     args = ap.parse_args()
     game,out = args.game.resolve(),args.out.resolve()
     out.mkdir(parents=True,exist_ok=True)
     meta = {"engine_head":git(ROOT,"rev-parse","HEAD"),"game_head":git(game,"rev-parse","HEAD"),"game_status":git(game,"status","--short","--branch"),
-            "engine_status":git(ROOT,"status","--short","--branch"),"game":game,"out":out,"ref":args.ref.resolve(),"dmb":args.dmb.resolve() if args.dmb else None}
+            "engine_status":git(ROOT,"status","--short","--branch"),"game":game,"out":out,"ref":args.ref.resolve(),"dmb":args.dmb.resolve() if args.dmb else None,"cache":args.fixture_cache.resolve()}
     cat = Catalog()
     meta["anchors"] = load_reference(cat,args.ref)
     ops = engine.opcodes(cat)
     symbols = engine.network(cat)
     engine.reviewed(cat)
     index = DMIndex(cat)
-    decls = run_dm(cat,index,game,meta)
+    decls,lengths = run_dm(cat,index,game,meta)
     if args.dmb:
-        bytecode(ops,args.dmb,decls,meta)
+        bytecode(ops,args.dmb,decls,lengths,meta)
     tests(cat,index,symbols)
+    meta["packs"],meta["skipped_packs"] = fixture_code.index_fixtures(cat,meta["cache"])
+    surface.enrich(cat,game)
     observations(cat)
     reports.write(cat,meta)
     print(f"Wrote {len(cat)} rows to {out}",flush=True)
