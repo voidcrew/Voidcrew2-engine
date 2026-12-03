@@ -34,7 +34,7 @@ struct Bin { pages: usize, slots: usize, used: usize, sparse: usize }
 /// Per-owner enumeration of page areas, with no individual block walk.
 /// The visitor uses only a fixed stack array and never allocates on the heap
 /// it is enumerating. Page capacity excludes unprovisioned regions.
-fn page_summary() -> Value {
+fn page_bins() -> [Bin; usize::BITS as usize] {
     unsafe extern "C" fn area(_: *const c_void, a: *const Area, _: *mut c_void, _: usize, arg: *mut c_void) -> bool {
         let a = unsafe { &*a };
         let bins = unsafe { &mut *arg.cast::<[Bin; usize::BITS as usize]>() };
@@ -49,9 +49,18 @@ fn page_summary() -> Value {
         true
     }
     let mut bins = [Bin::default(); usize::BITS as usize];
-    // Only the calling VM thread can mutate its own page queues. Other
+    // Only the calling thread can mutate its own page queues. Other
     // threads can return remote blocks, which remain pending until collection.
     unsafe { mi_theap_visit_blocks(mi_theap_get_default(), false, area, std::ptr::from_mut(&mut bins).cast()) };
+    bins
+}
+
+pub(crate) fn page_slot_capacity() -> usize {
+    page_bins().iter().map(|b| b.slots).sum()
+}
+
+fn page_summary() -> Value {
+    let bins = page_bins();
     let rows: Vec<_> = bins.iter().enumerate().filter(|(_, b)| b.pages != 0).map(|(i, b)| json!({
         "max_block_bytes": 1usize << i, "pages": b.pages, "slot_capacity_bytes": b.slots,
         "used_block_bytes": b.used, "vacant_slot_bytes": b.slots.saturating_sub(b.used),

@@ -1617,8 +1617,8 @@ impl<'a> Vm<'a> {
         let diagnostic = std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_some();
         let before = diagnostic.then(super::progress::process_memory);
         let start = std::time::Instant::now();
-        self.engine.jobs.request_allocator_collection(diagnostic);
         let packing = crate::engine::bridge::allocator::finish_vm(self, diagnostic);
+        self.engine.jobs.request_allocator_collection(diagnostic);
         if let Some((_, private, _)) = before {
             eprintln!("[unload-gc] {}", serde_json::json!({
                 "slices": unload.slices, "popped": unload.popped, "objects": unload.objects, "lists": unload.lists,

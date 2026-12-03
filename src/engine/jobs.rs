@@ -186,6 +186,9 @@ struct Queue {
     purge_epoch: u64,
     purged_workers: usize,
     purge_started: Option<Instant>,
+    purge_slots_before: usize,
+    purge_slots_after: usize,
+    purge_private_before: Option<u64>,
 }
 struct Pool {
     count: usize,
@@ -240,14 +243,30 @@ impl Pool {
                 // Only collect at an idle boundary, never while a worker owns
                 // a live frozen window, work item, or result producer.
                 purged_epoch = q.purge_epoch;
+                let diagnostic = q.purge_started.is_some();
                 drop(q);
+                let slots_before = diagnostic.then(bridge::allocator::page_slot_capacity);
                 bridge::allocator::collect_thread();
+                let slots_after = diagnostic.then(bridge::allocator::page_slot_capacity);
                 q = self.queue.lock().unwrap();
                 if q.purge_epoch == purged_epoch {
                     q.purged_workers += 1;
+                    if let (Some(before), Some(after)) = (slots_before, slots_after) {
+                        q.purge_slots_before += before;
+                        q.purge_slots_after += after;
+                    }
                     if q.purged_workers == self.count && let Some(start) = q.purge_started.take() {
-                        eprintln!("[allocator-workers] epoch={purged_epoch} workers={} elapsed_ms={:.2}",
-                            self.count, start.elapsed().as_secs_f64() * 1000.);
+                        let private_before = q.purge_private_before;
+                        let slots_before = q.purge_slots_before;
+                        let slots_after = q.purge_slots_after;
+                        drop(q);
+                        eprintln!("[allocator-workers] {}", serde_json::json!({
+                            "epoch": purged_epoch, "workers": self.count,
+                            "elapsed_ms": start.elapsed().as_secs_f64() * 1000.,
+                            "private_before": private_before, "private_after": crate::runtime::progress::process_memory().1,
+                            "slot_capacity_before": slots_before, "slot_capacity_after": slots_after,
+                        }));
+                        q = self.queue.lock().unwrap();
                     }
                 }
                 continue;
@@ -536,6 +555,9 @@ impl JobSystem {
         let mut queue = self.pool.queue.lock().unwrap();
         queue.purge_epoch = queue.purge_epoch.wrapping_add(1);
         queue.purged_workers = 0;
+        queue.purge_slots_before = 0;
+        queue.purge_slots_after = 0;
+        queue.purge_private_before = diagnostic.then(crate::runtime::progress::process_memory).and_then(|m| m.1);
         queue.purge_started = diagnostic.then(Instant::now);
         self.pool.ready.notify_all();
     }
