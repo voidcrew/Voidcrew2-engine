@@ -3241,6 +3241,25 @@ pub(super) mod multi_vm_tests {
     }
 
     #[test]
+    fn class_static_slots_follow_the_nearest_declaration() {
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "shared", ..Default::default() });
+        let field = fixture.id_of("shared");
+        fixture.var_names = vec![field; 3];
+        let first = fixture.lists.len() as u32;
+        fixture.lists.extend([vec![0, 1], vec![1, 1], vec![2, 0]]);
+        let mut vm = fixture.vm();
+        // /atom and /obj declare separate statics of the same name. /obj/probe
+        // declares an instance member. /turf inherits the /atom static.
+        Rc::get_mut(&mut vm.world).unwrap().class_var_lists =
+            vec![0xffff, first, 0xffff, first + 1, first + 2, 0xffff, 0xffff];
+        assert_eq!(vm.class_static_slot(5, "shared"), Some(0));
+        assert_eq!(vm.class_static_slot(3, "shared"), Some(1));
+        assert_eq!(vm.class_static_slot(4, "shared"), None);
+        assert_eq!(vm.class_static_slot(0, "shared"), None);
+        assert_eq!(vm.class_static_slot(3, "missing"), None);
+    }
+
+    #[test]
     fn class_id_dispatch_preserves_inheritance_and_world_namespace() {
         let mut fixture = TestFixture::new(&ProbeConfig { tag: "methods", ..Default::default() });
         fixture.proc_index.extend([

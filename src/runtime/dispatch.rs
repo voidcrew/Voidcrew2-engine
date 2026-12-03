@@ -145,6 +145,24 @@ impl<'a> Vm<'a> {
         }).take(64)
     }
 
+    /// Look up a class-static member's live global slot in the loaded DMB.
+    /// An ordinary declaration on a nearer class shadows its parent's static.
+    pub(crate) fn class_static_slot(&self, class: usize, name: &str) -> Option<usize> {
+        for owner in self.class_chain(Some(class)) {
+            let table = *self.world.class_var_lists.get(owner)?;
+            if table == 0xffff { continue }
+            let declarations = self.lists.get(table as usize)?;
+            for pair in declarations.chunks_exact(2) {
+                let slot = pair[0] as usize;
+                let field = self.var_names.get(slot).and_then(|&id| self.strings.get(id as usize));
+                if field.is_some_and(|s| s == name) {
+                    return (pair[1] == 1).then_some(slot);
+                }
+            }
+        }
+        None
+    }
+
     /// The proc or verb `name` (underscored) that `class` resolves, nearest class first.
     pub(crate) fn class_method(&self, class: usize, name: &str) -> Option<usize> {
         let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));

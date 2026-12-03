@@ -6257,6 +6257,15 @@ impl<'a> Vm<'a> {
         found.unwrap_or_else(Val::null)
     }
 
+    pub(crate) fn named_arg_slot(&self, pid: usize, name: &str) -> Option<usize> {
+        let params = self.lists.get(self.procs.get(pid)?.args)?;
+        params.chunks_exact(4).position(|arg| {
+            self.var_names.get(arg[2] as usize)
+                .and_then(|&id| self.strings.get(id as usize))
+                .is_some_and(|param| param == name)
+        })
+    }
+
     pub(crate) fn bind_arglist(&self, pid: usize, lst: Val, f: &Frame) -> Result<Vec<Val>, String> {
         let mut argv: Vec<Val> = Vec::new();
         if lst.tag == 0x28 {
@@ -6280,11 +6289,7 @@ impl<'a> Vm<'a> {
                 let slot = match tag {
                     0x06 => {
                         let name = self.string_of(data);
-                        let slot = params.and_then(|p| p.chunks_exact(4).position(|arg| {
-                            self.var_names.get(arg[2] as usize)
-                                .and_then(|&id| self.strings.get(id as usize))
-                                .is_some_and(|param| param == &name)
-                        }));
+                        let slot = self.named_arg_slot(pid, &name);
                         if slot.is_none() && params.is_some() {
                             return Err(format!("bad arg name '{name}'"));
                         }
