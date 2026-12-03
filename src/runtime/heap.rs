@@ -134,6 +134,10 @@ impl Heap<'_> {
         self.objects.borrow().capacity()
     }
 
+    pub(crate) fn compact_field_buffers(&self) -> (usize, usize, usize) {
+        self.objects.borrow_mut().compact_field_buffers()
+    }
+
     pub(crate) fn arena_index_bytes(&self) -> usize { self.objects.borrow().index_bytes() }
     pub(crate) fn arena_history_bytes(&self) -> usize { self.objects.borrow().history_bytes() }
     pub(crate) fn arena_bytes(&self) -> usize {
@@ -1159,6 +1163,28 @@ impl ObjSlot {
 pub(crate) struct ObjectFields(Fields);
 
 impl ObjectFields {
+    /// Repack only buffers with substantial unused capacity at a quiet point.
+    /// Copying the raw values preserves ownership counts, explicit null fields
+    /// and the key order used by compiled field-access hints.
+    fn compact_capacity(&mut self) -> Option<(usize, usize)> {
+        let Fields::Dense { owner, entries } = &mut self.0 else { return None };
+        let len = entries.len();
+        let cap = entries.capacity();
+        let stride = size_of::<(u32, Val)>();
+        if len <= INLINE_FIELDS {
+            let owner = *owner;
+            let mut fields = Fields::from_entries(std::mem::take(entries));
+            fields.assign_owner(owner);
+            self.0 = fields;
+            return Some((len * stride, cap * stride));
+        }
+        if cap - len < 4 || cap - len < cap / 4 { return None; }
+        // A shrink-in-place may keep mimalloc's original size class. Moving
+        // to a right-sized block lets its old page retire after the unload.
+        *entries = entries.to_vec();
+        Some((len * stride, cap.saturating_sub(entries.capacity()) * stride))
+    }
+
     pub(crate) fn extract_bound(&mut self, bindings: &Bindings, class: u32, out: &mut Vec<(u32, Val)>) {
         out.clear();
         out.extend(self.entries().filter(|&(f, _)| bindings.find(class, f).is_some()));
@@ -1278,6 +1304,27 @@ pub(crate) fn with_binding_test_heap(bindings: &Bindings, test: impl FnOnce(Heap
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+
+    #[test]
+    fn quiet_compaction_preserves_field_values_owner_and_cached_positions() {
+        let mut entries = Vec::with_capacity(48);
+        entries.extend((0..9).map(|i| (i, if i == 3 { Val::null() } else { Val::object(i + 50) })));
+        let expected = entries.clone();
+        let mut fields = ObjectFields(Fields::Dense { owner: 17, entries });
+        let hint = Cell::new(usize::MAX);
+        assert_eq!(fields.get_at_site(3, &hint), Some(Val::null()));
+        assert!(fields.compact_capacity().unwrap().1 > 0);
+        assert_eq!(fields.entries().collect::<Vec<_>>(), expected);
+        assert_eq!(fields.0.owner(), 17);
+        assert_eq!(fields.get_at_site(3, &hint), Some(Val::null()));
+        for i in 4..9 { fields.0.remove(i); }
+        assert!(fields.compact_capacity().unwrap().1 > 0);
+        assert_eq!(fields.dense_bytes(), 0);
+        assert_eq!(fields.0.owner(), 17);
+        assert_eq!(fields.get_at_site(3, &hint), Some(Val::null()));
+        assert_eq!(fields.compact_capacity(), None);
+    }
+
     #[test]
     fn allocated_tile_fields_and_creation_follow_replacement_and_removal() {
         use crate::engine::tiles::{Proto, tile_id};

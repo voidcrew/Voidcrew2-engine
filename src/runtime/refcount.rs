@@ -1610,12 +1610,13 @@ impl<'a> Vm<'a> {
         let before = diagnostic.then(super::progress::process_memory);
         let start = std::time::Instant::now();
         self.engine.jobs.request_allocator_collection(diagnostic);
-        crate::engine::bridge::allocator::collect_thread();
+        let packing = crate::engine::bridge::allocator::finish_vm(self, diagnostic);
         if let Some((_, private, _)) = before {
             eprintln!("[unload-gc] {}", serde_json::json!({
                 "slices": unload.slices, "popped": unload.popped, "objects": unload.objects, "lists": unload.lists,
                 "root_retries": unload.retries, "pending_before": unload.initial, "pending_after": pending,
                 "gc_ms": unload.work_us as f64 / 1000., "purge_ms": start.elapsed().as_secs_f64() * 1000.,
+                "packing": packing,
                 "private_before": private, "private_after": super::progress::process_memory().1
             }));
         }

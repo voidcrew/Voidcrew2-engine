@@ -106,6 +106,7 @@ pub(crate) struct ObjectArena {
     blocks: Vec<Vec<ObjSlot>>,
     spare_block: Vec<ObjSlot>,
     stored: usize,
+    field_compaction_block: usize,
     creation: CreationOrder,
 }
 
@@ -156,6 +157,31 @@ impl ObjectArena {
         if slot.class_id != DELETED_CLASS {
             self.insert_row(id, slot);
         }
+    }
+
+    /// Visit physical storage directly. These field buffers contain no
+    /// pointers into other rows, so their relocation preserves every VM ID.
+    pub(super) fn compact_field_buffers(&mut self) -> (usize, usize, usize) {
+        let mut moved = 0;
+        let mut copied = 0;
+        let mut saved = 0;
+        let n = self.blocks.len();
+        if n == 0 { return (0, 0, 0); }
+        let mut index = self.field_compaction_block.min(n - 1);
+        for _ in 0..n.min(4096) {
+            for slot in &mut self.blocks[index] {
+                if let Some((bytes, released)) = slot.fields.compact_capacity() {
+                    moved += 1;
+                    copied += bytes;
+                    saved += released;
+                }
+            }
+            index += 1;
+            if index == n { index = 0; }
+            if copied >= 32 << 20 { break; }
+        }
+        self.field_compaction_block = index;
+        (moved, copied, saved)
     }
 
     pub(super) fn assign(&mut self, id: usize, slot: ObjSlot) {
