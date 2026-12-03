@@ -1517,6 +1517,13 @@ impl Client {
 /// ServerResizeClientMap 101caec0, 101e3f60).
 const CACHE_SLACK: u16 = 4;
 
+/// Behind the stock door, how long a link may stay connected without having sent its login.
+/// A stock client sends it within a round trip or two of connecting; a link that does not
+/// is only holding a place (and, once connection limits are merged, a pre-admission slot).
+/// A world Topic link also waits in this state, so a `world/Topic` that sleeps longer than
+/// this loses its reply in door mode.
+const DOOR_LOGIN_LIMIT: Duration = Duration::from_secs(15);
+
 pub struct Server {
     door_passes: Option<super::door::SharedPasses>,
     capture_dir: Option<std::path::PathBuf>,
@@ -4724,6 +4731,8 @@ impl Server {
                         self.logins.push(client.login_event());
                     }
                     Phase::Redirecting { deadline } if now >= deadline => closed.push(i),
+                    Phase::Handshake | Phase::AwaitingLogin
+                        if now.duration_since(client.connected) >= DOOR_LOGIN_LIMIT => closed.push(i),
                     _ => {}
                 }
             }
@@ -6425,6 +6434,36 @@ mod tests {
         assert_eq!(server.clients.len(), 1);
         assert_eq!(server.clients[0].conn_id, second.connection);
         assert_eq!(server.clients[0].display_key, "door fixture");
+    }
+
+    #[test]
+    fn a_link_that_never_logs_in_is_dropped_behind_the_door_only() {
+        for door in [false, true] {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                door: door.then(super::super::door::fixture_settings),
+                ..ServerConfig::default()
+            }).unwrap();
+            let addr = server.listener.local_addr().unwrap();
+            // One link that never sends its version message, one that stops after it.
+            let _silent = TcpStream::connect(addr).unwrap();
+            let _stalled = MockClient::handshake(&mut server, addr);
+            server.poll(Duration::ZERO).unwrap();
+            let phases: Vec<Phase> = server.clients.iter().map(|c| c.phase).collect();
+            assert!(
+                phases.len() == 2 && phases.contains(&Phase::Handshake) && phases.contains(&Phase::AwaitingLogin),
+                "{phases:?}"
+            );
+            // Inside the limit both stay.
+            server.poll(Duration::ZERO).unwrap();
+            assert_eq!(server.clients.len(), 2);
+            for client in &mut server.clients {
+                client.map.connected -= DOOR_LOGIN_LIMIT;
+            }
+            server.poll(Duration::ZERO).unwrap();
+            // A launch without the door keeps its old behaviour.
+            assert_eq!(server.clients.len(), if door { 0 } else { 2 });
+        }
     }
 
     #[test]
