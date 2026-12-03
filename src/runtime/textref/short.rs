@@ -31,6 +31,17 @@ impl ShortSlots {
             .or_else(|| (handle <= MAX_TEXT_SLOT && self.handle(handle) == Some(handle)).then_some(handle))
     }
 
+    /// An internal value can survive temporary exhaustion of the public
+    /// 24-bit space. Let a later format acquire a number if one has since died.
+    pub(super) fn expose_handle(&mut self, handle: u32) -> Option<u32> {
+        let slot = self.spelling(handle).or_else(|| {
+            self.bind(handle);
+            self.spelling(handle)
+        })?;
+        self.expose(slot);
+        Some(slot)
+    }
+
     pub(super) fn expose(&mut self, slot: u32) {
         self.exposed.insert(slot);
     }
@@ -104,6 +115,19 @@ mod tests {
         assert!(!slots.bind(MAX_TEXT_SLOT + 3)); // unused hole in the low namespace
         assert_eq!(slots.handle(4), Some(MAX_TEXT_SLOT + 3));
         assert_eq!(slots.stats().0, 5);
+    }
+
+    #[test]
+    fn a_live_value_without_a_short_slot_can_claim_one_after_exhaustion() {
+        let mut slots = ShortSlots::default();
+        slots.bind(0);
+        slots.next = MAX_TEXT_SLOT + 1; // The fresh-slot scan has reached its limit.
+        let late = MAX_TEXT_SLOT + 2;
+        slots.bind(late);
+        assert_eq!(slots.spelling(late), None);
+        slots.release(0);
+        assert_eq!(slots.expose_handle(late), Some(0));
+        assert_eq!(slots.handle(0), Some(late));
     }
 
     #[test]

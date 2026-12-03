@@ -277,8 +277,7 @@ impl Vm<'_> {
             if matches!(v.tag, 0x28 | 0x29) { self.world.ref_counts.borrow_mut().observe_text_target(v); }
             if let Some(rows) = lent.short(kind) {
                 let mut rows = rows.borrow_mut();
-                let Some(slot) = rows.spelling(id) else { return "[0x0]".into() };
-                rows.expose(slot);
+                let Some(slot) = rows.expose_handle(id) else { return "[0x0]".into() };
                 slot
             } else if id <= MAX_TEXT_SLOT {
                 if table.get().is_some_and(|s| s.borrow().handle(id) != id) { return "[0x0]".into(); }

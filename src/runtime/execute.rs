@@ -1057,6 +1057,10 @@ impl<'a> Vm<'a> {
                 check.opcode(f, words, pc, stack);
             }
             let here = pc;
+            let text_dispatch = self.exec.text_dispatch.get();
+            let _operands = if text_dispatch == super::refcount::TextDispatch::TickCollector { None } else {
+                self.small_dispatch(text_dispatch, f, stack)
+            };
             let instruction = DECODED.then(|| decoded[pc]);
             let op = instruction.map_or_else(|| words[pc], |i| i.opcode);
             #[cfg(feature = "vm-counters")]
@@ -1099,7 +1103,6 @@ impl<'a> Vm<'a> {
             match op {
                 0x00 => return Ok(Outcome::Done(f.dot)),
                 0x01 | 0xcf => {
-                    self.settle_text_targets(f, stack);
                     let arglist = (op == 0xcf).then(|| stack.pop().unwrap_or_else(Val::null));
                     let mut named: Vec<(String, Val)> = Vec::new();
                     let mut nargs = if let Some(list) = arglist.filter(|v| v.tag == 0x28) {
@@ -1868,7 +1871,6 @@ impl<'a> Vm<'a> {
                     stack.push(Val { tag: 0x28, data: id });
                 }
                 0x1a => {
-                    self.settle_text_targets(f, stack);
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     let items = if let Some(start) = stack.len().checked_sub(argc) {
@@ -2311,7 +2313,6 @@ impl<'a> Vm<'a> {
                     pc = dest;
                 }
                 0x97 => {
-                    self.settle_text_targets(f, stack);
                     let container = stack.pop().unwrap_or_else(Val::null);
                     let kind = stack.pop().unwrap_or_else(Val::null);
                     let found = self.locate_type(f, kind, container);
@@ -3089,7 +3090,6 @@ impl<'a> Vm<'a> {
                     }
                 }
                 0x5b => {
-                    self.settle_text_targets(f, stack);
                     let tp = stack.pop().unwrap_or(Val::null());
                     let found = if tp.tag == 0x06 {
                         self.locate_text(&self.string_of(tp.data))
@@ -4113,7 +4113,6 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(f32::from(found)));
                 }
                 0xc8 => {
-                    self.settle_text_targets(f, stack);
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     let mut vals: Vec<Val> = Vec::with_capacity(argc * 2);
@@ -5103,7 +5102,6 @@ impl<'a> Vm<'a> {
                     stack.push(Val { tag: 0x06, data: id });
                 }
                 0x17c => {
-                    self.settle_text_targets(f, stack);
                     let pairs = *words.get(pc).ok_or("missing NewAlist pair count")? as usize;
                     pc += 1;
                     let mut entries: Vec<(Val, Val)> = Vec::with_capacity(pairs);

@@ -1,0 +1,3 @@
+#define PROBE "identitydispatch"
+#include "identitydispatch.dm"
+#include "../_shared/oracle.dm"

@@ -50,6 +50,9 @@ static QUERY_NATIVE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CollectorMode { Off, On, Guard }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextDispatch { Ready, Pending, TickCollector }
+
 #[cfg(test)]
 mod tile_tests;
 
@@ -155,7 +158,8 @@ pub(crate) struct RefCounts {
     /// In small worlds a published reference can observe a release within the
     /// calling proc. Retain just the live handles whose spelling has escaped.
     text_targets: HashSet<u64>,
-    text_target_pending: bool,
+    text_addresses_used: bool,
+    text_zero: Vec<(u8, u32, usize)>,
     /// Zero-count values owned by a frame that is still on the call stack. They
     /// stay parked until that frame exits, instead of being re-popped and
     /// rescanned by every nested `refcount()` query.
@@ -287,7 +291,28 @@ impl RefCounts {
     }
 
     pub(crate) fn observe_text_target(&mut self, value: Val) {
-        if self.large.is_none() { self.text_targets.insert(key(value)); }
+        if self.large.is_none() {
+            self.text_addresses_used = true;
+            self.text_targets.insert(key(value));
+        }
+    }
+
+    /// After an address escapes, DM can derive a neighbour's unformatted
+    /// address with integer arithmetic. A real owner release can expose that
+    /// neighbour's death even if ref() was never called on the handle itself.
+    fn queue_owner_release(&mut self, value: Val) {
+        let origin = self.frame_origin();
+        self.queue(value.tag, value.data, origin);
+        if self.text_addresses_used && !self.text_targets.contains(&key(value)) {
+            self.schedule_text_check(value.tag, value.data, origin);
+        }
+    }
+
+    fn schedule_text_check(&mut self, tag: u8, id: u32, origin: usize) {
+        if let Some(exec) = self.exec.upgrade() {
+            self.text_zero.push((tag, id, origin));
+            exec.text_dispatch.set(TextDispatch::Pending);
+        }
     }
 
     pub(crate) fn forget_text_target(&mut self, value: Val) {
@@ -377,7 +402,9 @@ impl RefCounts {
             return;
         };
         if object { watch_log(value.data, "remove", count); }
-        if count == 0 { self.queue(value.tag, value.data, self.frame_origin()); }
+        if count == 0 {
+            self.queue_owner_release(value);
+        }
     }
 
     pub(crate) fn object(&self, id: u32) -> u32 {
@@ -399,7 +426,7 @@ impl RefCounts {
         } else {
             self.zero.push((tag, id, origin));
             if !self.text_targets.is_empty() && self.text_targets.contains(&key(Val { tag, data: id })) {
-                self.text_target_pending = true;
+                self.schedule_text_check(tag, id, origin);
             }
         }
         self.candidate_seq += 1;
@@ -451,7 +478,11 @@ impl RefCounts {
         }
         self.large = Some(pending);
         self.text_targets = HashSet::new();
-        self.text_target_pending = false;
+        self.text_addresses_used = false;
+        self.text_zero = Vec::new();
+        if let Some(exec) = self.exec.upgrade() {
+            exec.text_dispatch.set(TextDispatch::TickCollector);
+        }
         self.query_checks_left = 256;
     }
 
@@ -725,7 +756,13 @@ fn key(v: Val) -> u64 {
 /// local before the rest of the frame is dropped. Retain that ordering for
 /// fresh datums. The general pending bitmap still owns every transition.
 pub(crate) fn dropped_local(f: &Frame, old: Val) {
-    counted::candidate(&f.world.ref_counts, old);
+    if !counted::tracked(old) { return; }
+    {
+        let mut counts = f.world.ref_counts.borrow_mut();
+        if counts.stored_zero(old) {
+            counts.queue_owner_release(old);
+        }
+    }
     if old.tag != 0x29 || is_tile(old.data) { return; }
     let counts = f.world.ref_counts.borrow();
     if counts.large.is_none() || !counts.objects.is_zero(old.data) { return; }
@@ -817,6 +854,26 @@ impl Vm<'_> {
 pub(crate) struct HostRoots<'a> {
     slots: &'a RefCell<Vec<Val>>,
     start: usize,
+}
+
+/// Evaluation operands which a native opcode may pop into Rust temporaries
+/// before it calls back into DM. Small-world releases can settle in that call.
+pub(super) struct DispatchOperands<'a> {
+    roots: HostRoots<'a>,
+    vm: &'a ExecCtx,
+    counts: &'a RefCell<RefCounts>,
+    epoch: u64,
+}
+
+impl Drop for DispatchOperands<'_> {
+    fn drop(&mut self) {
+        if self.vm.text_settles.get() != self.epoch {
+            let mut counts = self.counts.borrow_mut();
+            for &v in &self.roots.slots.borrow()[self.roots.start..] {
+                if counts.stored_zero(v) { counts.queue_owner_release(v); }
+            }
+        }
+    }
 }
 
 impl<'a> HostRoots<'a> {
@@ -2200,6 +2257,7 @@ impl<'a> Vm<'a> {
         frame_roots: bool,
         extra_roots: &[Val],
         count_target: bool,
+        mut text_batch: Option<Vec<(u8, u32, usize)>>,
     ) {
         vm_count!(gc_settle_queries);
         let stats = settle_stats();
@@ -2258,7 +2316,10 @@ impl<'a> Vm<'a> {
         let mut budget = 0usize;
         let drain_start = stats.then(std::time::Instant::now);
         loop {
-            let next = self.world.ref_counts.borrow_mut().pop_zero();
+            let next = match &mut text_batch {
+                Some(batch) => batch.pop(),
+                None => self.world.ref_counts.borrow_mut().pop_zero(),
+            };
             let Some((tag, id, origin)) = next else { break };
             budget += 1;
             if stats {
@@ -2289,7 +2350,7 @@ impl<'a> Vm<'a> {
             // holds a guard; treating it as an invisible suspended frame made
             // every candidate it produced get parked and re-popped thousands of
             // times during a TG boot.
-            if origin != f as *const Frame as usize && frame_is_active(&self.exec, origin) {
+            if text_batch.is_none() && origin != f as *const Frame as usize && frame_is_active(&self.exec, origin) {
                 // A caller's operand stack is not visible here and may own the
                 // value, so park the check until that frame exits.
                 if stats {
@@ -2583,7 +2644,7 @@ impl<'a> Vm<'a> {
         }
         let mut local = 0u32;
         let mut outer = 0u32;
-        self.settle_refcounts(f, stack, target, &mut local, &mut outer, true, &[], true);
+        self.settle_refcounts(f, stack, target, &mut local, &mut outer, true, &[], true, None);
 
         let heap = {
             let counts = self.world.ref_counts.borrow();
@@ -2676,18 +2737,35 @@ impl<'a> Vm<'a> {
             true,
             &[],
             false,
+            None,
         );
     }
 
-    /// A constructor can claim a dead target's published number. A lookup
-    /// can revive its owner. Settle before either consumes its operands so
-    /// the collector sees the complete evaluation stack in both cases.
-    pub(crate) fn settle_text_targets(&self, f: &Frame, stack: &[Val]) {
-        let pending = self.world.ref_counts.borrow().text_target_pending;
-        if pending {
-            self.world.ref_counts.borrow_mut().text_target_pending = false;
-            self.settle_zero_queue_in_frame(f, stack);
+    /// Check before the next instruction can allocate a replacement or resolve
+    /// its spelling. A callee can see operands retained by every enclosing
+    /// opcode, including arguments already evaluated for a subsequent call.
+    pub(super) fn small_dispatch<'a>(&'a self, state: TextDispatch, f: &Frame, stack: &[Val]) -> Option<DispatchOperands<'a>> {
+        // Expose temporaries before settling, since Del itself can call DM.
+        let operands = stack.iter().position(|&v| counted::tracked(v)).map(|first| {
+            let roots = HostRoots::enter(&self.exec);
+            roots.slots.borrow_mut().extend(stack[first..].iter().copied().filter(|&v| counted::tracked(v)));
+            DispatchOperands { roots, vm: &self.exec, counts: &self.world.ref_counts, epoch: self.exec.text_settles.get() }
+        });
+        if state == TextDispatch::Pending {
+            self.exec.text_dispatch.set(TextDispatch::Ready);
+            let batch = std::mem::take(&mut self.world.ref_counts.borrow_mut().text_zero);
+            if !batch.is_empty() {
+                self.exec.text_settles.set(self.exec.text_settles.get().wrapping_add(1));
+                // At an arbitrary bytecode boundary the compiler may already
+                // have moved the receiver out of the stack for the next call.
+                // set_cache queues it again when that temporary is overwritten.
+                let receiver = HostRoots::enter(&self.exec);
+                receiver.add(f.cache.get());
+                let (mut direct, mut outer) = (0, 0);
+                self.settle_refcounts(f, stack, Val::null(), &mut direct, &mut outer, true, &[], false, Some(batch));
+            }
         }
+        operands
     }
 
     /// Drain zero-count candidates as a proc returns. The ending frame's slots
@@ -2719,6 +2797,7 @@ impl<'a> Vm<'a> {
             false,
             &[returned, f.src],
             false,
+            None,
         );
     }
 }
