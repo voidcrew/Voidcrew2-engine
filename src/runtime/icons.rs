@@ -476,6 +476,9 @@ pub(crate) struct IconStore<'a> {
 /// the server declares each to the clients before an appearance names it.
 #[derive(Default)]
 pub(crate) struct AppearanceIcons {
+    /// Repeated appearance updates often use the same immutable pixel allocation.
+    /// A weak reference releases its pixels and cannot alias a recycled address.
+    last_pixels: Option<(Weak<Icon>, Val)>,
     /// Cache entries made for appearances, by the CRC of their bytes.
     by_crc: HashMap<u32, Vec<u32>>,
     /// Dynamic cache entries an appearance uses that no client list has yet.
@@ -576,6 +579,17 @@ impl IconStore<'_> {
             tag: 0x0c,
             data: data_id,
         }
+    }
+
+    fn pixel_resource(&self, pixels: &Rc<Icon>) -> Val {
+        if let Some((previous, value)) = &self.appearance.borrow().last_pixels
+            && previous.as_ptr() == Rc::as_ptr(pixels)
+        {
+            return *value;
+        }
+        let value = self.appearance_resource(pixels.file_bytes(), pixels.ref_bytes());
+        self.appearance.borrow_mut().last_pixels = Some((Rc::downgrade(pixels), value));
+        value
     }
 
     /// The cache entry for an icon's DMI bytes, made once per distinct icon
@@ -758,9 +772,13 @@ impl Icon {
                 let mut pixels = Vec::with_capacity(width * height);
                 for row in y..y + height {
                     let start = row * info.line_size + x * channels;
-                    for pixel in output[start..start + width * channels].chunks_exact(channels) {
+                    let row = &output[start..start + width * channels];
+                    if channels == 4 {
+                        pixels.extend_from_slice(row.as_chunks::<4>().0);
+                        continue;
+                    }
+                    for pixel in row.chunks_exact(channels) {
                         pixels.push(match pixel {
-                            [r, g, b, a] => [*r, *g, *b, *a],
                             [r, g, b] => [*r, *g, *b, 255],
                             [gray, a] => [*gray, *gray, *gray, *a],
                             [gray] => [*gray, *gray, *gray, 255],
@@ -1958,10 +1976,8 @@ impl Vm<'_> {
     /// cache file used this way is queued for the clients.
     pub(crate) fn appearance_icon(&self, value: Val) -> Val {
         let value = if value.tag == PIXELS || (value.tag == 0x29 && self.is_icon(value)) {
-            match (self.icon_file_bytes(value), self.icon_ref_bytes(value)) {
-                (Some(bytes), Some(reference)) => self.icon_store.appearance_resource(bytes, reference),
-                _ => return value,
-            }
+            let Ok(pixels) = self.icon_pixels(value) else { return value };
+            self.icon_store.pixel_resource(&pixels)
         } else {
             value
         };
@@ -2270,6 +2286,18 @@ mod client_ordinal_tests {
         let mut state = State::new(String::new());
         state.tiles.push(vec![colour; 16]);
         Rc::new(Icon { width: 4, height: 4, states: vec![state], ref_state: None })
+    }
+
+    #[test]
+    fn appearance_reuses_pixels_until_mutated() {
+        let store = store();
+        let mut image = pixels([1, 2, 3, 255]);
+        let first = store.pixel_resource(&image);
+        assert_eq!(store.pixel_resource(&image), first);
+        Rc::make_mut(&mut image).states[0].tiles[0][0] = [9; 4];
+        assert_ne!(store.pixel_resource(&image), first);
+        assert_eq!(store.pixel_resource(&pixels([1, 2, 3, 255])), first);
+        assert_eq!(store.dynamic.borrow().len(), 2);
     }
 
     #[test]
