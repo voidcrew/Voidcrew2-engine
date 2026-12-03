@@ -7,13 +7,7 @@ use crate::engine::vars::{FieldSlot, Member};
 use std::cell::{Cell, OnceCell};
 
 #[derive(Default)]
-pub(super) struct Procedures {
-    procedures: OnceCell<Vec<OnceCell<Box<FieldSites>>>>,
-    plans: OnceCell<Box<[Cell<Option<SharedPlan>>]>>,
-}
-
-#[derive(Clone, Copy)]
-struct SharedPlan { key: u64, field: u32, access: Access }
+pub(super) struct Procedures(OnceCell<Vec<OnceCell<Box<FieldSites>>>>);
 
 /// Sparse PC index. A page costs one bitmap and one base offset.
 pub(super) struct FieldSites {
@@ -50,7 +44,7 @@ impl Procedures {
         if vm.world.region_profile.is_some() { return None; }
         let original = vm.lists.get(vm.procs.get(index)?.code)?;
         if !std::ptr::eq(original.as_slice(), words) { return None; }
-        let rows = self.procedures.get_or_init(|| (0..vm.procs.len()).map(|_| OnceCell::new()).collect());
+        let rows = self.0.get_or_init(|| (0..vm.procs.len()).map(|_| OnceCell::new()).collect());
         let sites = rows[index].get_or_init(|| Box::new(FieldSites::new(words)));
         (!sites.sites.is_empty()).then_some(sites)
     }
@@ -139,19 +133,7 @@ impl FieldSite {
         let access = match self.plan.get() {
             Some((last, access)) if last == key => access,
             _ => {
-                // Polymorphic bytecode sites and different procedures share
-                // immutable class/field plans while the binding generation matches.
-                let plans = vm.plain_class_fields.sites.plans.get_or_init(|| vec![Cell::new(None); 2048].into_boxed_slice());
-                let index = (class.wrapping_mul(31) ^ self.field) as usize % plans.len();
-                let slot = &plans[index];
-                let access = match slot.get() {
-                    Some(hit) if hit.key == key && hit.field == self.field => hit.access,
-                    _ => {
-                        let access = self.resolve(vm, class);
-                        slot.set(Some(SharedPlan { key, field: self.field, access }));
-                        access
-                    }
-                };
+                let access = self.resolve(vm, class);
                 self.plan.set(Some((key, access)));
                 self.position.set(0);
                 access

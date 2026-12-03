@@ -2747,8 +2747,8 @@ impl Frame {
     /// the value it held so a zero-count candidate can be checked at the next
     /// safe point once the cache stops pointing at it.
     pub(crate) fn set_cache(&self, value: Val) {
-        counted::candidate(&self.world.ref_counts, self.cache.get());
-        self.cache.set(value);
+        let old = self.cache.replace(value);
+        if old != value { counted::candidate(&self.world.ref_counts, old); }
     }
 
     pub(crate) fn push_list(&self, items: Vec<Val>) -> u32 {

@@ -540,9 +540,10 @@ impl Lists<'_> {
     /// Publish the loader's positional data before reference counting begins.
     /// Each list starts with an empty association table and no side-table flags.
     pub(crate) fn install_boot_positions(&self, positions: Vec<Vec<Val>>) {
-        let mut associations = ListRows::default();
+        let large = self.class_tags.len() >= 4096;
+        let mut associations = ListRows::with_boot_prefix(large);
         associations.grow_empty(positions.len());
-        let mut lists = ListRows::default();
+        let mut lists = ListRows::with_boot_prefix(large);
         for (id, items) in positions.into_iter().enumerate() {
             self.bind_text_reference(id as u32, false);
             lists.push(items.into());

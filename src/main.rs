@@ -263,6 +263,7 @@ impl BootStorage {
     fn install(self, world: &mut WorldState, type_field: u32) {
         world.lists().install_boot_positions(self.lists);
         let heap = world.heap();
+        if world.class_tags.len() >= 4096 { heap.set_boot_prefix(); }
         let alloc = |class, fields: &[(u32, Val)]| {
             // Boot fields are counted, but boot objects never had a creation zero-check.
             let id = heap.alloc(DELETED_CLASS, &[]);

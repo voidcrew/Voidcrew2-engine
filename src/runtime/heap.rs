@@ -92,7 +92,6 @@ impl Heap<'_> {
     #[inline]
     pub(crate) fn class_of(&self, id: u32) -> Option<u32> {
         if is_tile(id) { return self.tiles?.class_of(id); }
-        if let Ok(counts) = self.counts.try_borrow() && counts.class_index_ready { return counts.indexed_class(id); }
         self.objects.borrow().get(id as usize).map(|s| s.class_id).filter(|&class| class != DELETED_CLASS)
     }
 
@@ -129,6 +128,10 @@ impl Heap<'_> {
             return (stamp != 0).then_some(stamp).or_else(|| tiles.erased_stamp(id));
         }
         self.objects.borrow().serial(id)
+    }
+
+    pub(crate) fn set_boot_prefix(&self) {
+        self.objects.borrow_mut().set_direct_limit(1 << 18);
     }
 
     pub(crate) fn arena_capacity(&self) -> usize {
@@ -1341,6 +1344,21 @@ mod storage_tests {
     use super::*;
 
     #[test]
+    fn bounded_boot_rows_survive_deletion_and_tail_compaction() {
+        with_test_heap(|heap, _| {
+            heap.objects.borrow_mut().set_direct_limit(4);
+            let ids: Vec<_> = (0..260).map(|i| heap.alloc(0, &[(3, Val::num(i as f32))])).collect();
+            for &id in &[ids[2], ids[5], ids[258]] { heap.objects.borrow_mut().remove_row(id as usize); }
+            for i in [1, 3, 4, 6, 131, 257, 259] {
+                assert_eq!(heap.own(ids[i], 3), Some(Val::num(i as f32)));
+            }
+            let arena = heap.objects.borrow();
+            let survivors: Vec<_> = arena.entries().map(|(i, _)| i).collect();
+            assert_eq!(survivors, (0..260).filter(|i| ![2, 5, 258].contains(i)).collect::<Vec<_>>());
+        });
+    }
+
+    #[test]
     fn quiet_compaction_preserves_field_values_owner_and_cached_positions() {
         let mut entries = Vec::with_capacity(48);
         entries.extend((0..9).map(|i| (i, if i == 3 { Val::null() } else { Val::object(i + 50) })));
@@ -1466,22 +1484,6 @@ mod storage_tests {
             assert!(heap.arena_capacity() >= 1);
             heap.replace(id, 0, &[]);
             assert_eq!(heap.allocated_created_seq(id), Some(18));
-        });
-    }
-
-    #[test]
-    fn indexed_classes_follow_replacement_and_allow_nested_counter_borrows() {
-        with_test_heap(|heap, counts| {
-            let id = heap.alloc(0, &[]);
-            counts.borrow_mut().class_index_ready = true;
-            heap.replace(id, 1, &[]);
-            assert_eq!(heap.class_of(id), Some(1));
-            {
-                let _borrow = counts.borrow_mut();
-                assert_eq!(heap.class_of(id), Some(1));
-            }
-            heap.tombstone(id);
-            assert_eq!(heap.class_of(id), None);
         });
     }
 

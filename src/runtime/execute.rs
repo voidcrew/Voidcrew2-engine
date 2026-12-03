@@ -11,7 +11,7 @@ use std::rc::Rc;
 /// Compiled field declarations and defaults are immutable for the life of a VM.
 #[derive(Default)]
 pub(crate) struct PlainFieldCache {
-    pub(super) sites: super::field_sites::Procedures,
+    sites: super::field_sites::Procedures,
     rows: std::cell::OnceCell<Vec<std::cell::OnceCell<std::collections::HashSet<u32>>>>,
     recent: std::cell::OnceCell<Box<[std::cell::Cell<Option<FieldDefault>>]>>,
 }

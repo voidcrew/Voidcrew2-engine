@@ -25,12 +25,18 @@ impl<T> Default for Block<T> {
 pub(crate) struct ListRows<T> {
     len: usize,
     index: RowIndex,
+    direct_limit: usize,
+    direct: Vec<Option<T>>,
     blocks: Vec<Block<T>>,
     row_count: usize,
     empty: T,
 }
 
 impl<T: Default> ListRows<T> {
+    pub(super) fn with_boot_prefix(large: bool) -> Self {
+        Self { direct_limit: if large { 1 << 20 } else { 0 }, ..Default::default() }
+    }
+
     pub(crate) fn len(&self) -> usize { self.len }
 
     pub(crate) fn grow_empty(&mut self, len: usize) {
@@ -39,6 +45,9 @@ impl<T: Default> ListRows<T> {
 
     pub(crate) fn get(&self, id: usize) -> Option<&T> {
         if id >= self.len { return None; }
+        if id < self.direct_limit {
+            return Some(self.direct.get(id).and_then(Option::as_ref).unwrap_or(&self.empty));
+        }
         let slot = self.index.get(id);
         Some(if slot == EMPTY {
             &self.empty
@@ -50,6 +59,10 @@ impl<T: Default> ListRows<T> {
 
     pub(crate) fn get_mut(&mut self, id: usize) -> Option<&mut T> {
         if id >= self.len { return None; }
+        if id < self.direct_limit {
+            if id >= self.direct.len() { self.direct.resize_with(id + 1, || None); }
+            return Some(self.direct[id].get_or_insert_with(T::default));
+        }
         let new = u32::try_from(self.row_count).expect("physical list row overflow");
         let row = self.index.insert_if_absent(id, new) as usize;
         if row == self.row_count {
@@ -64,6 +77,7 @@ impl<T: Default> ListRows<T> {
     }
 
     pub(crate) fn take(&mut self, id: usize) -> Option<T> {
+        if id < self.direct_limit { return self.direct.get_mut(id)?.take(); }
         let row = self.index.take(id)? as usize;
         self.row_count -= 1;
         let last = self.row_count;
@@ -91,11 +105,11 @@ impl<T: Default> ListRows<T> {
     /// Dense physical rows, in an implementation-defined order. Use only for
     /// commutative census totals. Unmaterialized rows are logically empty.
     pub(crate) fn allocated(&self) -> impl Iterator<Item = &T> {
-        self.blocks.iter().flat_map(|b| b.values.iter())
+        self.direct.iter().flatten().chain(self.blocks.iter().flat_map(|b| b.values.iter()))
     }
 
     pub(crate) fn header_bytes(&self) -> usize {
-        self.index.bytes() + self.blocks.capacity() * size_of::<Block<T>>()
+        self.direct.capacity() * size_of::<Option<T>>() + self.index.bytes() + self.blocks.capacity() * size_of::<Block<T>>()
             + self.blocks.len() * ROWS_PER_BLOCK * (size_of::<T>() + size_of::<u32>())
     }
 
@@ -125,6 +139,19 @@ impl<T: Default> IndexMut<usize> for ListRows<T> {
 mod tests {
     use super::*;
     use index::PAGE;
+    #[test]
+    fn direct_prefix_and_movable_tail_keep_one_logical_namespace() {
+        let mut table = ListRows::<u32> { direct_limit: 4, ..Default::default() };
+        table.grow_empty(12);
+        for id in [0, 3, 4, 7, 11] { table[id] = id as u32 + 1; }
+        assert_eq!(table.take(4), Some(5));
+        assert_eq!(table.take(3), Some(4));
+        assert_eq!(table.take(3), None);
+        table[3] = 37;
+        assert_eq!((table[0], table[3], table[4], table[7], table[11]), (1, 37, 0, 8, 12));
+        assert_eq!(table.allocated().count(), 4);
+    }
+
     #[test]
     fn growth_across_blocks_preserves_existing_and_recycled_rows() {
         let mut table = ListRows::<Vec<u32>>::default();
