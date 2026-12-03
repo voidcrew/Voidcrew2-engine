@@ -223,7 +223,7 @@ pub(crate) fn obligations(
     Ok(flags)
 }
 
-pub(in crate::engine::level) fn trace_obligation(vm: &Vm, index: &Index, id: u32, flags: u32, newly_skipped: bool) {
+pub(in super::super) fn trace_obligation(vm: &Vm, index: &Index, id: u32, flags: u32, newly_skipped: bool) {
     let map = vm.world.tiles.as_ref().unwrap();
     let mut fields = Vec::new();
     map.stored_fields(id, &mut fields);
