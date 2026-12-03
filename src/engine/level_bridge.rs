@@ -30,6 +30,8 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
         entry("rd_area_turfs", 2, area_members),
         entry("rd_area_turf_count", 2, area_count),
+        entry("rd_area_keep_members", 2, area_keep_members),
+        entry("rd_area_count_type", 2, area_count_type),
         entry("rd_class_certify", 2, certify::certify),
         entry("rd_image_define", 2, define),
         entry("rd_world_hash", 5, hash),
@@ -132,6 +134,48 @@ fn area_members(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
 }
 fn area_count(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let count = tiles(cx)?.area_tile_count(area(cx, a[0])?, word(cx, a, 1)?);
+    Ok(BridgeOut::Value(Val::num(count as f32)))
+}
+/// Match the DM area rebuild: consume the first occurrence of each pending
+/// departure, retaining the position of every later re-entry.
+fn area_keep_members(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let mut members = api::list_items(cx, a[0])?;
+    let cuts = api::list_items(cx, a[1])?;
+    if !cuts.iter().all(|value| value.tag == 0x29 && is_tile(value.data)) {
+        return Ok(BridgeOut::Value(Val::null()));
+    }
+    let mut remaining = std::collections::HashMap::<u32, usize>::new();
+    for value in cuts {
+        *remaining.entry(value.data).or_default() += 1;
+    }
+    members.retain(|value| {
+        if value.tag == 0x29 && let Some(count) = remaining.get_mut(&value.data) && *count != 0 {
+            *count -= 1;
+            return false;
+        }
+        true
+    });
+    Ok(BridgeOut::Value(Val { tag: 0x28, data: cx.frame.lists().create(members, false) }))
+}
+
+/// Count the actual DM area list, including repeated entries, using the live
+/// turf classes. A later stamp can change class even when area membership stays put.
+fn area_count_type(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    api::arg_class(cx, a, 1)?;
+    let map = tiles(cx)?;
+    let mut by_class = std::collections::HashMap::new();
+    let mut count: u32 = 0;
+    for row in api::list_items(cx, a[0])? {
+        for value in api::list_items(cx, row)? {
+            let matches = if value.tag == 0x29 && is_tile(value.data) {
+                let Some(class) = map.class_of(value.data) else { continue };
+                *by_class.entry(class).or_insert_with(|| cx.vm.istype_value(cx.frame, value, a[1]))
+            } else {
+                cx.vm.istype_value(cx.frame, value, a[1])
+            };
+            count += u32::from(matches);
+        }
+    }
     Ok(BridgeOut::Value(Val::num(count as f32)))
 }
 #[path = "level/session.rs"]
