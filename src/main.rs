@@ -2510,6 +2510,8 @@ fn main() {
 }
 
 fn run(door: Option<net::door::Settings>) {
+    #[cfg(native_sampling)]
+    let _samples = runtime::native_samples::Session::from_env();
     if std::env::args().nth(1).as_deref() == Some("recipe-preview") {
         if let Err(error) = engine::recipe::preview::command(&std::env::args().skip(2).collect::<Vec<_>>()) {
             eprintln!("{error}");

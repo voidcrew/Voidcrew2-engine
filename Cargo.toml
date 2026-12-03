@@ -7,6 +7,7 @@ edition = "2024"
 checked-phase = []
 vm-counters = []
 opcode-sampling = []
+native-sampling = []
 level-check = []
 
 [dependencies]
@@ -27,6 +28,9 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[build-dependencies]
+cc = "1"
 
 # A recoverable wire failure must unwind to its link boundary in production.
 [profile.release]
