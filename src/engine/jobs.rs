@@ -505,6 +505,7 @@ pub(crate) struct JobSystem {
     table: RefCell<Table>,
     frozen: RefCell<Vec<frozen::FrozenWork>>,
     frozen_pending: Cell<bool>,
+    level_job: Cell<Option<JobHandle>>,
     latency: Option<u32>,
     log: RefCell<Option<File>>,
 }
@@ -527,6 +528,7 @@ impl JobSystem {
             table: RefCell::default(),
             frozen: RefCell::default(),
             frozen_pending: Cell::new(false),
+            level_job: Cell::new(None),
             latency,
             log: RefCell::new(log),
         };
@@ -679,7 +681,22 @@ impl JobSystem {
         self.cancel_work(j);
         Ok(true)
     }
+    pub(crate) fn hold_level(&self, h: JobHandle) {
+        self.table.borrow_mut().get_mut(h).expect("admitted level job").expires = None;
+        self.level_job.set(Some(h));
+    }
+    pub(crate) fn unhold_level(&self, h: JobHandle, now: u64) {
+        self.level_job.set(None);
+        let mut table = self.table.borrow_mut();
+        if let Ok(job) = table.get_mut(h) {
+            let end = now.saturating_add(job.hold.max(1));
+            job.expires = Some(end);
+            self.pool.schedule(end);
+        }
+    }
     pub(crate) fn free(&self, h: JobHandle) -> Result<(), String> {
+        if self.level_job.get()==Some(h) {return Err("job owns an active level band operation".into());}
+
         let mut t = self.table.borrow_mut();
         let j = t.get_mut(h)?;
         if j.pending() {

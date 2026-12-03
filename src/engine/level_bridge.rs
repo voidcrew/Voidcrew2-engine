@@ -15,6 +15,11 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
     const CALLS: &[BridgeEntry] = &[
         entry("rd_level_commit", 6, commit),
         entry("rd_level_release", 7, release_rect),
+        BridgeEntry { max_args: 8, ..entry("rd_level_commit_begin", 6, commit_begin) },
+        entry("rd_level_release_begin", 7, release_begin),
+        BridgeEntry { max_args: 3, ..entry("rd_level_band", 2, band) },
+        entry("rd_level_finish", 1, finish),
+        BridgeEntry { max_args: 3, ..entry("rd_level_cancel", 1, cancel) },
         entry("rd_region_contents", 5, contents),
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
         entry("rd_area_turfs", 2, area_members),
@@ -98,99 +103,10 @@ fn area_count(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let count = tiles(cx)?.area_tile_count(area(cx, a[0])?, word(cx, a, 1)?);
     Ok(BridgeOut::Value(Val::num(count as f32)))
 }
-fn release_rect(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
-    let r = rect(cx, a)?;
-    let stats = release(
-        cx.vm,
-        r.z,
-        r.x,
-        r.y,
-        r.w,
-        r.h,
-        Proto {
-            class: api::arg_class(cx, a, 5)?,
-            area: area(cx, a[6])?,
-        },
-    )?;
-    Ok(BridgeOut::Value(api::make_assoc(
-        cx,
-        &[
-            ("tiles", Val::num(stats.tiles as f32)),
-            ("freed_bytes", Val::num(stats.freed_bytes as f32)),
-            ("previous_areas", object_list(cx, stats.previous_areas)),
-            ("ms", api::make_num(stats.ms)),
-        ],
-    )))
-}
-
-pub(crate) fn receipt(cx: &BridgeCx, r: Rect, stats: InstallStats) -> BridgeOut {
-    let areas = api::make_list(cx, &[]);
-    for (id, n) in stats.area_tiles {
-        cx.vm
-            .lists()
-            .set(areas.data, Val::object(id), Val::num(n as f32));
-    }
-    let eager = stats
-        .eager
-        .iter()
-        .map(|&(i, _)| {
-            Val::object(tile_id(
-                r.x + (i % u32::from(r.w)) as u16,
-                r.y + (i / u32::from(r.w)) as u16,
-                r.z,
-            ))
-        })
-        .collect::<Vec<_>>();
-    BridgeOut::Value(api::make_assoc(
-        cx,
-        &[
-            ("tiles", Val::num(stats.tiles as f32)),
-            ("objects", Val::num(stats.objects as f32)),
-            ("eager", Val::num(eager.len() as f32)),
-            ("air_boundary", object_list(cx, stats.air_boundary)),
-            ("lighting_tiles", object_list(cx, stats.lighting)),
-            ("source_tiles", object_list(cx, stats.sources)),
-            ("eager_tiles", api::make_list(cx, &eager)),
-            ("previous_areas", object_list(cx, stats.previous_areas)),
-            ("ms", api::make_num(stats.ms)),
-            ("area_tiles", areas),
-        ],
-    ))
-}
-fn commit(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
-    let job = JobHandle(u32::try_from(api::arg_int(cx, a, 0)?).map_err(|_| "invalid job")?);
-    let index = usize::from(
-        word(cx, a, 1)?
-            .checked_sub(1)
-            .ok_or("levels start at one")?,
-    );
-    let (z, x, y) = (word(cx, a, 2)?, word(cx, a, 3)?, word(cx, a, 4)?);
-    let areas = api::list_items(cx, a[5])?
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| Ok((u8::try_from(i).map_err(|_| "too many areas")?, area(cx, v)?)))
-        .collect::<Result<Vec<_>, String>>()?;
-    // The level fixture is the only other producer. Keep its existing receipt.
-    let Ok(data) = cx
-        .vm
-        .engine
-        .jobs
-        .with_output(job, |levels: &Vec<LevelData>| levels.get(index).cloned())
-    else {
-        return crate::engine::planet::bridge::commit_level(cx, job, index, z, x, y, &areas);
-    };
-    let data = data.ok_or("missing job level")?;
-    let r = Rect {
-        z,
-        x,
-        y,
-        w: data.width,
-        h: data.height,
-    };
-    let stats = install(cx.vm, z, x, y, data, &areas)?;
-    cx.vm.engine.jobs.record_commit(cx.vm.now.get(), job)?;
-    Ok(receipt(cx, r, stats))
-}
+#[path = "level/session.rs"]
+mod session;
+pub(crate) use session::Sessions;
+use session::{band,cancel,commit,commit_begin,finish,release_begin,release_rect};
 
 const BANKS: &[&str] = &[
     "/turf/open/misc/asteroid/basalt",
@@ -636,7 +552,7 @@ fn fixture(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
             } else {
                 vec![]
             };
-            Ok(Box::new(vec![LevelData {
+            Ok(Box::new(vec![bands::Fixture::prepare(LevelData {
                 width: w,
                 height: h,
                 classes: vec![class, other],
@@ -644,7 +560,7 @@ fn fixture(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
                 looks,
                 cells,
                 columns,
-            }]))
+            })?]))
         }),
     };
     let h = cx

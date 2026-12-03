@@ -81,14 +81,13 @@ impl Plane {
 
     // A live registration can observe multiz_turf_new, and an existing shaft
     // can own transparency state. Preserve the full initializer at these sites.
-    pub fn live_above_or_below(self, vm: &Vm, tiles: &TileMap, id: u32) -> bool {
+    pub fn live_above_or_below(self, vm: &Vm, tiles: &TileMap, id: u32, listener_fields: &[u32]) -> bool {
         let (x, y, _) = tile_xyz(id);
         [self.above, self.below].into_iter().flatten().any(|z| {
             let other = tile_id(x, y, z);
             tiles.class_of(other).is_some_and(|class| {
                 vm.class_paths[class as usize].starts_with("/turf/open/openspace")
-            }) || vm
-                .field_by_name(Val::object(other), "_listen_lookup")
+            }) || listener_fields.iter().find_map(|&field| vm.heap().allocated_get(other,field))
                 .is_some_and(|v| v.truthy())
         })
     }

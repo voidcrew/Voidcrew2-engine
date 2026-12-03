@@ -490,7 +490,7 @@ use crate::engine::tiles::{TileMap, tile_id, tile_xyz};
 
 struct Installed {
     rect: InstalledRect,
-    first: u32,
+    births: crate::engine::level::bands::Births,
     plane: Option<crate::engine::level::stack::Plane>,
     areas: Vec<u32>,
     lighting: Vec<u32>,
@@ -506,7 +506,7 @@ impl Installed {
     fn current(&self, tiles: &TileMap, data: &emit::LevelData, id: u32) -> Option<usize> {
         let i = self.offset(id)?;
         let cell = &data.cells[i];
-        let serial = self.first.checked_add(i as u32)?;
+        let serial = self.births.serial(i)?;
         (serial != u32::MAX && serial == tiles.created_seq(id)
             && tiles.class_of(id) == Some(data.classes[usize::from(cell.class)])
             && tiles.area_of(id) == Some(self.areas[usize::from(cell.area)])).then_some(i)
@@ -515,6 +515,7 @@ impl Installed {
 
 struct LevelOutput {
     installed: RefCell<Option<Installed>>,
+    prepared: super::super::commit::Prepared,
     level: emit::GeneratedLevel,
     // Installing into a lit or stacked area can add eager cells. Retain the
     // original worker plan separately for conversion, retries and the replay hash.
@@ -575,14 +576,15 @@ pub(super) fn generate(
         levels: result
             .levels
             .into_iter()
-            .map(|level| LevelOutput {
+            .map(|level| Ok(LevelOutput {
+                prepared: super::super::commit::Prepared::new(&level)?,
                 level,
                 committed_eager: RefCell::default(),
                 installed: RefCell::default(),
                 offsets: Cell::default(),
                 terrain_offset: Cell::new(0),
-            })
-            .collect(),
+            }))
+            .collect::<Result<_,String>>()?,
         hash: result.hash,
         gen_micros: result.gen_micros,
         ruin_plan_micros: result.ruin_plan_micros,
@@ -621,15 +623,12 @@ pub(crate) fn placement(
 }
 
 impl LevelOutput {
-    fn publish_eager(&self, installed: &[(u32, TypeId)]) {
+    fn publish_eager(&self, installed: Vec<(u32, TypeId)>) {
         let mut published = self.committed_eager.borrow_mut();
         let previous = published.as_deref().unwrap_or(&self.level.plans.eager);
-        if previous == installed {
-            return;
-        }
         let consumed = &previous[..self.offsets.get()[0]];
         if consumed.is_empty() {
-            *published = Some(installed.to_vec());
+            *published = Some(installed);
             return;
         }
         // Keep rows already seen by DM. A lit area can add fallback cells on
@@ -795,52 +794,29 @@ impl Output {
     }
 }
 
-pub(crate) fn commit_level(
-    cx: &BridgeCx,
-    job: JobHandle,
-    index: usize,
-    z: u16,
-    x: u16,
-    y: u16,
-    areas: &[(u8, u32)],
-) -> BridgeResult {
-    use crate::engine::level::{self, Rect};
+pub(crate) fn prepare_level(cx: &BridgeCx, job: JobHandle, index: usize, z: u16, x: u16, y: u16,
+    areas: &[(u8,u32)]) -> Result<(InstalledRect,crate::engine::level::bands::Install,f64),String> {
+    use crate::engine::level::bands::Install;
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
         let selected = out.levels.get(index).ok_or("missing planet job level")?;
         let start = std::time::Instant::now();
-        let data = super::super::commit::convert(cx, &selected.level)?;
-        let convert_ms = start.elapsed().as_secs_f64() * 1000.;
-        let rect = Rect {
-            z,
-            x,
-            y,
-            w: data.width,
-            h: data.height,
-        };
-        let masks = selected.level.data.columns.iter().find(|c| c.name == "atmos_adjacent_turfs")
-            .ok_or("missing worker cardinal masks")?;
-        let stats = level::install_masked(cx.vm, z, x, y, data, areas, Some(&masks.bytes))?;
-        let tiles = cx.vm.world.tiles.as_deref().unwrap();
-        selected.installed.replace(Some(Installed {
-            rect, first: tiles.created_seq(tile_id(x,y,z)), plane: level::stack::Plane::read(cx.vm,z),
-            areas: selected.level.data.area_keys.iter().map(|key| areas.iter().find(|p| p.0 == *key).unwrap().1).collect(),
-            lighting: stats.lighting.clone(), cursor: Cell::new(0),
-        }));
-        // A failed install changes neither the exposed plan nor any cursor.
-        selected.publish_eager(&stats.eager);
-        cx.vm.engine.jobs.record_commit(cx.vm.now.get(), job)?;
-        let eager_masks: Vec<_> = stats.eager.iter().map(|&(i,_)| Val::num(f32::from(masks.bytes[i as usize]))).collect();
-        let receipt = level::bridge::receipt(cx, rect, stats);
-        if let BridgeOut::Value(list) = receipt {
-            cx.vm.lists().set(list.data, api::make_text(cx,"eager_masks"), api::make_list(cx,&eager_masks));
-            cx.vm.lists().set(
-                list.data,
-                api::make_text(cx, "convert_ms"),
-                api::make_num(convert_ms),
-            );
-        }
-        Ok(receipt)
+        let (data, columns) = selected.prepared.resolve(cx,&selected.level)?;
+        let convert_ms = start.elapsed().as_secs_f64()*1000.;
+        let rect = InstalledRect { z,x,y,w:data.width,h:data.height };
+        let plan = Install::begin(cx.vm,rect,data,areas,selected.prepared.layout.clone(),columns)?;
+        Ok((rect,plan,convert_ms))
     })?
+}
+
+pub(crate) fn publish_level(cx: &BridgeCx, job: JobHandle, index: usize, rect: InstalledRect,
+    plan: crate::engine::level::bands::Install, births: crate::engine::level::bands::Births) -> Result<(),String> {
+    cx.vm.engine.jobs.with_output(job, |out: &Output| {
+        let selected = &out.levels[index];
+        selected.installed.replace(Some(Installed {
+            rect,births,plane:plan.plane,areas:plan.areas,lighting:plan.stats.lighting,cursor:Cell::new(0),
+        }));
+        selected.publish_eager(plan.stats.eager);
+    })
 }
 
 pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {

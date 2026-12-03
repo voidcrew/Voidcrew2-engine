@@ -332,7 +332,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     if versions.iter().any(|(name, _)| *name == "level") {
         versions.extend([("level_image", Val::num(3.)), ("level_lighting", Val::num(1.)),
             ("level_air", Val::num(1.)), ("level_release_vertical", Val::num(1.)),
-            ("level_stack", Val::num(1.))]);
+            ("level_commit_bands", Val::num(1.)), ("level_stack", Val::num(1.))]);
     }
     if versions.iter().any(|(name, _)| *name == "ruin") {
         versions.push(("template_footprint", Val::num(1.)));

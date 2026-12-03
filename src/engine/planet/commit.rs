@@ -1,192 +1,301 @@
-//! Resolve the worker's dictionaries against the current VM before the atomic install.
+//! The immutable per-cell work is done alongside generation. Begin resolves one
+//! representative of each distinct row against the live VM and its area palette.
 use super::spec::emit::GeneratedLevel;
 use crate::engine::bridge::{self as api, BridgeCx};
-use crate::engine::level::{Cell, ColumnData, LevelData, LookKey, bridge::table};
+use crate::engine::level::{
+    Cell, LevelData, LookKey,
+    bands::{ColumnValues, Layout},
+    bridge::table,
+};
 use crate::engine::vars::ColKind;
 use crate::runtime::Val;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-fn palette_bytes(
-    indices: impl ExactSizeIterator<Item = u16>,
-    kind: ColKind,
-    dictionary: &[Val],
-) -> Result<Vec<u8>, String> {
-    let put = |buf: &mut Vec<u8>, v: Val| {
-        buf.push(v.tag);
-        buf.extend_from_slice(&v.data.to_le_bytes());
-    };
-    let mut out = Vec::with_capacity(indices.len() + dictionary.len() * 5);
-    for i in indices {
-        match kind {
-            ColKind::Palette8 => {
-                out.push(u8::try_from(i).map_err(|_| "planet dictionary exceeds palette8")?)
-            }
-            ColKind::Palette16 => out.extend_from_slice(&i.to_le_bytes()),
-            ColKind::Val => put(&mut out, dictionary[usize::from(i)]),
-            _ => return Err(format!("expected a palette or val binding, got {kind:?}")),
-        }
-    }
-    if kind != ColKind::Val {
-        for &v in dictionary {
-            put(&mut out, v);
-        }
-    }
-    Ok(out)
+pub(super) struct Prepared {
+    pub layout: Layout,
+    representatives: Vec<(usize, bool, bool, bool)>,
+    columns: Vec<(&'static str, Packed)>,
+    mineral_defaults_used: Vec<bool>,
 }
 
-fn columns(cx: &BridgeCx, src: &GeneratedLevel) -> Result<Vec<ColumnData>, String> {
-    let tiles = cx
-        .vm
-        .world
-        .tiles
-        .as_deref()
-        .ok_or("planet commit requires tiles")?;
-    let mut columns = vec![];
-    for col in &src.data.columns {
-        let Some(id) = tiles.bindings.column(col.name) else {
-            continue;
-        };
-        let kind = tiles.bindings.kind(id);
-        let bytes = match col.name {
-            "generating_biome" => {
-                let dictionary = src
-                    .biome_keys
-                    .iter()
-                    .map(|&data| {
-                        let path = Val { tag: 0x20, data };
-                        table(cx.vm, "SSmapping", "biomes", path)
-                            .filter(|v| {
-                                v.tag == 0x29 && cx.vm.heap().class_of(v.data) == Some(data)
-                            })
-                            .ok_or_else(|| {
-                                format!("missing live biome {}", cx.vm.class_paths[data as usize])
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                palette_bytes(col.bytes.iter().copied().map(u16::from), kind, &dictionary)?
+enum Packed {
+    Numbers(Arc<[Val]>, ColKind),
+    Indices(Arc<[u16]>, u16),
+}
+
+impl Prepared {
+    pub(super) fn new(src: &GeneratedLevel) -> Result<Self, String> {
+        let d = &src.data;
+        let n = d.cells.len();
+        let width = usize::from(d.width);
+        if width == 0
+            || n == 0
+            || n != width * usize::from(d.height)
+            || src.image_candidates.len() != n
+        {
+            return Err("invalid planet dimensions".into());
+        }
+        let mut eager = src.plans.eager.iter().peekable();
+        let mut seen = HashMap::new();
+        let mut representatives = Vec::new();
+        let mut indices = Vec::with_capacity(n);
+        for (i, c) in d.cells.iter().enumerate() {
+            let pending = eager.next_if(|e| e.0 as usize == i).is_some();
+            let candidate = pending && src.image_candidates[i];
+            let edge = i < width || i + width >= n || i % width == 0 || i % width == width - 1;
+            let key = (c.class, c.area, c.look, c.flags, pending, candidate, edge);
+            let index = *seen.entry(key).or_insert_with(|| {
+                representatives.push((i, pending, candidate, edge));
+                (representatives.len() - 1) as u32
+            });
+            indices.push(index);
+        }
+        if eager.peek().is_some() || src.icon_states.len() != d.looks.len() {
+            return Err("invalid planet look or eager plan".into());
+        }
+        for &(i, _, _, _) in &representatives {
+            let c = d.cells[i];
+            let look = d
+                .looks
+                .get(usize::from(c.look))
+                .ok_or("invalid planet look index")?;
+            if d.classes.get(usize::from(c.class)) != Some(&look.class)
+                || c.image != look.image
+                || usize::from(c.area) >= d.area_keys.len()
+                || c.flags & !3 != 0
+            {
+                return Err("inconsistent planet cell".into());
             }
-            "mineralType" | "turf_type" | "scan_state" => {
-                // The worker reserves zero for a missing roll. Paths and text are
-                // engine independent on the worker, and become DM values here.
-                let mut dictionary = vec![Val::null()];
-                match col.name {
-                    "mineralType" => dictionary.extend(
-                        src.mineral_types
-                            .iter()
-                            .map(|&data| Val { tag: 0x09, data }),
-                    ),
-                    "turf_type" => dictionary.extend(
-                        src.mineral_floors
-                            .iter()
-                            .map(|&data| Val { tag: 0x0a, data }),
-                    ),
-                    _ => dictionary.extend(src.scan_states.iter().map(|s| api::make_text(cx, s))),
+        }
+        let mut columns = Vec::new();
+        let mut masks = None;
+        let mut mineral_defaults_used = vec![false; d.classes.len()];
+        for c in &d.columns {
+            let b = &c.bytes;
+            let col = match c.name {
+                "atmos_adjacent_turfs" if b.len() == n => {
+                    masks = Some(b.clone());
+                    continue;
                 }
-                // Special veins encode their ore in the final turf class instead
-                // of rolling a mineral. A null ordinary roll must preserve it.
-                let mut defaults = vec![0; src.data.classes.len()];
-                if col.name == "mineralType" {
-                    for (i, &class) in src.data.classes.iter().enumerate() {
-                        if let Some(v) =
-                            crate::engine::level::bridge::class_field(cx.vm, class, col.name)
-                                .filter(|v| v.tag == 0x09)
-                        {
-                            let index = dictionary
-                                .iter()
-                                .position(|&item| item == v)
-                                .unwrap_or_else(|| {
-                                    dictionary.push(v);
-                                    dictionary.len() - 1
-                                });
-                            defaults[i] = u16::try_from(index)
-                                .map_err(|_| "planet ore dictionary exceeds u16")?;
+                "air" => continue,
+                "turf_flags" if b.len() == n * 4 => Packed::Numbers(
+                    b.chunks_exact(4)
+                        .map(|s| Val::num(u32::from_le_bytes(s.try_into().unwrap()) as f32))
+                        .collect(),
+                    ColKind::U32,
+                ),
+                "planet_river" if b.len() == n.div_ceil(8) => Packed::Numbers(
+                    (0..n)
+                        .map(|i| Val::num(((b[i / 8] >> (i % 8)) & 1) as f32))
+                        .collect(),
+                    ColKind::Bit,
+                ),
+                "mineralAmt" | "smoothing_junction" if b.len() == n => {
+                    Packed::Numbers(b.iter().map(|&v| Val::num(v as f32)).collect(), ColKind::U8)
+                }
+                "generating_biome" | "mineralType" | "turf_type" | "scan_state" => {
+                    let (limit, indices): (_, Arc<[u16]>) = match c.name {
+                        "generating_biome" if b.len() == n => (
+                            src.biome_keys.len(),
+                            b.iter().map(|&v| u16::from(v)).collect(),
+                        ),
+                        _ if b.len() == n * 2 => {
+                            let len = match c.name {
+                                "mineralType" => src.mineral_types.len(),
+                                "turf_type" => src.mineral_floors.len(),
+                                "scan_state" => src.scan_states.len(),
+                                _ => return Err("invalid biome indices".into()),
+                            };
+                            (
+                                len + 1,
+                                b.chunks_exact(2)
+                                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                                    .collect(),
+                            )
+                        }
+                        _ => return Err(format!("invalid {} column", c.name)),
+                    };
+                    let max = indices.iter().copied().max().unwrap_or(0);
+                    if usize::from(max) >= limit {
+                        return Err(format!("invalid {} dictionary index", c.name));
+                    }
+                    if c.name == "mineralType" {
+                        for (cell, &index) in d.cells.iter().zip(indices.iter()) {
+                            if index == 0 {
+                                mineral_defaults_used[usize::from(cell.class)] = true;
+                            }
                         }
                     }
+                    Packed::Indices(indices, max)
                 }
-                let indices = col
-                    .bytes
-                    .chunks_exact(2)
-                    .zip(&src.data.cells)
-                    .map(|(b, cell)| {
-                        let index = u16::from_le_bytes([b[0], b[1]]);
-                        if index == 0 {
-                            defaults[usize::from(cell.class)]
-                        } else {
-                            index
-                        }
-                    });
-                palette_bytes(indices, kind, &dictionary)?
-            }
-            "turf_flags" if kind == ColKind::U32 => col.bytes.clone(),
-            "planet_river" if kind == ColKind::Bit => col.bytes.clone(),
-            "mineralAmt" | "smoothing_junction" if kind == ColKind::U8 => col.bytes.clone(),
-            "air" | "atmos_adjacent_turfs" => continue, // Shared air comes from the image. Adjacency is a DM list.
-            _ => return Err(format!("incompatible {kind:?} binding for {}", col.name)),
-        };
-        columns.push(ColumnData {
-            name: col.name,
-            bytes,
-        });
+                _ => return Err(format!("unexpected planet column {}", c.name)),
+            };
+            columns.push((c.name, col));
+        }
+        Ok(Self {
+            layout: Layout::new(
+                indices,
+                width,
+                Some(masks.ok_or("missing worker cardinal masks")?),
+            ),
+            representatives,
+            columns,
+            mineral_defaults_used,
+        })
     }
-    Ok(columns)
-}
 
-pub(super) fn convert(cx: &BridgeCx, src: &GeneratedLevel) -> Result<LevelData, String> {
-    let d = &src.data;
-    let mut looks = Vec::new();
-    let mut indices = BTreeMap::new();
-    let mut cells = Vec::with_capacity(d.cells.len());
-    let tiles = cx.vm.world.tiles.as_deref().ok_or("planet commit requires tiles")?;
-    let mut variants = BTreeMap::new();
-    let mut eager = src.plans.eager.iter().peekable();
-    for (i, c) in d.cells.iter().enumerate() {
-        let look = d.looks[usize::from(c.look)];
-        let deferred = eager.next_if(|e| e.0 as usize == i).is_some()
-            && !(src.image_candidates[i] && tiles.image_version(look.image) >= 3);
-        let wall = crate::engine::level::bridge::mineral(&cx.vm.class_paths[look.class as usize]);
-        let width = usize::from(d.width);
-        let edge = i < width || i + width >= d.cells.len() || i % width == 0 || i % width == width - 1;
-        // A neighbouring tenant can change a perimeter wall?s smoothing junction.
-        let image = if deferred || look.image == 0 || (wall && edge) { 0 } else if wall {
-            if let Some(&id) = variants.get(&c.look) { id } else {
+    pub(super) fn resolve(
+        &self,
+        cx: &BridgeCx,
+        src: &GeneratedLevel,
+    ) -> Result<(LevelData, Vec<(&'static str, ColumnValues)>), String> {
+        let d = &src.data;
+        let tiles = cx
+            .vm
+            .world
+            .tiles
+            .as_deref()
+            .ok_or("planet commit requires tiles")?;
+        let mut columns = Vec::new();
+        for (name, col) in &self.columns {
+            let Some(id) = tiles.bindings.column(name) else {
+                continue;
+            };
+            let kind = tiles.bindings.kind(id);
+            let values = match col {
+                Packed::Numbers(nums, wanted) if kind == *wanted => {
+                    ColumnValues::Direct(nums.clone())
+                }
+                Packed::Indices(indices, max)
+                    if matches!(kind, ColKind::Palette8 | ColKind::Palette16 | ColKind::Val) =>
+                {
+                    let mut dict = vec![Val::null()];
+                    let mut defaults = vec![Val::null(); d.classes.len()];
+                    match *name {
+                        "generating_biome" => {
+                            dict.clear();
+                            for &data in &src.biome_keys {
+                                dict.push(
+                                    table(cx.vm, "SSmapping", "biomes", Val { tag: 0x20, data })
+                                        .filter(|v| {
+                                            v.tag == 0x29
+                                                && cx.vm.heap().class_of(v.data) == Some(data)
+                                        })
+                                        .ok_or_else(|| {
+                                            format!(
+                                                "missing live biome {}",
+                                                cx.vm.class_paths[data as usize]
+                                            )
+                                        })?,
+                                );
+                            }
+                            defaults.fill(dict[0]);
+                        }
+                        "mineralType" => {
+                            dict.extend(src.mineral_types.iter().map(|&data| Val { tag: 9, data }));
+                            for (i, &c) in d.classes.iter().enumerate() {
+                                if let Some(v) =
+                                    crate::engine::level::bridge::class_field(cx.vm, c, name)
+                                        .filter(|v| v.tag == 9)
+                                {
+                                    let index = dict
+                                        .iter()
+                                        .position(|&item| item == v)
+                                        .unwrap_or_else(|| {
+                                            dict.push(v);
+                                            dict.len() - 1
+                                        });
+                                    u16::try_from(index)
+                                        .map_err(|_| "planet ore dictionary exceeds u16")?;
+                                    if kind == ColKind::Palette8
+                                        && index > 255
+                                        && self.mineral_defaults_used[i]
+                                    {
+                                        return Err("planet dictionary exceeds palette8".into());
+                                    }
+                                    defaults[i] = v;
+                                }
+                            }
+                        }
+                        "turf_type" => dict
+                            .extend(src.mineral_floors.iter().map(|&data| Val { tag: 10, data })),
+                        "scan_state" => {
+                            dict.extend(src.scan_states.iter().map(|s| api::make_text(cx, s)))
+                        }
+                        _ => unreachable!(),
+                    }
+                    if kind == ColKind::Palette8 && *max > 255 {
+                        return Err("planet dictionary exceeds palette8".into());
+                    }
+                    ColumnValues::Indexed {
+                        indices: indices.clone(),
+                        dictionary: dict,
+                        defaults,
+                    }
+                }
+                _ => return Err(format!("incompatible {kind:?} binding for {name}")),
+            };
+            columns.push((*name, values));
+        }
+        let mut looks = Vec::new();
+        let mut indices = BTreeMap::new();
+        let mut variants = BTreeMap::new();
+        let mut cells = Vec::with_capacity(self.representatives.len());
+        for &(i, pending, candidate, edge) in &self.representatives {
+            let c = d.cells[i];
+            let look = d.looks[usize::from(c.look)];
+            let wall =
+                crate::engine::level::bridge::mineral(&cx.vm.class_paths[look.class as usize]);
+            let image = if look.image == 0
+                || (pending && !(candidate && tiles.image_version(look.image) >= 3))
+                || (wall && edge)
+            {
+                0
+            } else if !wall {
+                look.image
+            } else if let Some(&id) = variants.get(&c.look) {
+                id
+            } else {
                 let field = cx.vm.alloc_string("icon_state".into());
                 let state = api::make_text(cx, &src.icon_states[usize::from(c.look)]);
-                let image = tiles.specialize_image(look.image, &[(field, state)])?;
-                variants.insert(c.look, image);
-                image
-            }
-        } else { look.image };
-        // Repeated weighted tickets and deferred cells can share their actual
-        // look. A deferred cell never inherits a nonzero image via its palette.
-        let key = LookKey {
-            class: look.class,
-            image,
-            junction: look.junction,
-            variant: image,
-        };
-        let index = match indices.entry(key) {
-            std::collections::btree_map::Entry::Occupied(e) => *e.get(),
-            std::collections::btree_map::Entry::Vacant(e) => {
+                let id = tiles.specialize_image(look.image, &[(field, state)])?;
+                variants.insert(c.look, id);
+                id
+            };
+            let key = LookKey {
+                class: look.class,
+                image,
+                junction: look.junction,
+                variant: image,
+            };
+            let index = if let Some(&index) = indices.get(&key) {
+                index
+            } else {
                 let index = u16::try_from(looks.len()).map_err(|_| "too many planet looks")?;
                 looks.push(key);
-                *e.insert(index)
-            }
-        };
-        cells.push(Cell {
-            class: c.class,
-            area: c.area,
-            image,
-            look: index,
-            flags: c.flags,
-        });
+                indices.insert(key, index);
+                index
+            };
+            cells.push(Cell {
+                class: c.class,
+                area: c.area,
+                image,
+                look: index,
+                flags: c.flags,
+            });
+        }
+        Ok((
+            LevelData {
+                width: d.width,
+                height: d.height,
+                classes: d.classes.clone(),
+                area_keys: d.area_keys.clone(),
+                looks,
+                cells,
+                columns: vec![],
+            },
+            columns,
+        ))
     }
-    Ok(LevelData {
-        width: d.width,
-        height: d.height,
-        classes: d.classes.clone(),
-        area_keys: d.area_keys.clone(),
-        looks,
-        cells,
-        columns: columns(cx, src)?,
-    })
 }

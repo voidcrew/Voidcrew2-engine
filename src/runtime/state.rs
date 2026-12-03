@@ -383,6 +383,7 @@ impl WorldState {
             lights.borrow_mut().resize(self);
         }
         if let MapMutation::Visual(id) = mutation && is_tile(id) && let Some(tiles) = &self.tiles {
+            tiles.band_watch.write(id);
             tiles.invalidate_look(id);
         }
         // Only the serve loop drains the journal. A headless boot or round has no
