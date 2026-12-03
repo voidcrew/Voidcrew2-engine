@@ -1,0 +1,63 @@
+// Small connected map fixture for check_picture.py. Each marker is output once
+// the preceding mutation has had three publication ticks. The client is idle.
+/world
+	name = "Headless picture test"
+	maxx = 36
+	maxy = 19
+	maxz = 2
+	view = 2
+	fps = 10
+	mob = /mob/picture_player
+	turf = /turf/lower
+
+/turf/lower
+	name = "picture lower floor"
+	icon = 'runtimeicon_mask.dmi'
+
+/turf/upper
+	name = "picture upper grid"
+	icon = 'runtimeicon_mask.dmi'
+
+/turf/upper/hole
+	name = "picture opening"
+
+/turf/lower/witness
+	name = "picture lower witness"
+
+/obj/eye_marker
+	name = "picture camera"
+	icon = 'runtimeicon_mask.dmi'
+
+/obj/badge
+	name = "picture badge"
+	icon = 'runtimeicon_mask.dmi'
+	screen_loc = "1,1"
+
+/world/New()
+	..()
+	for(var/x in 1 to maxx)
+		for(var/y in 1 to maxy)
+			new /turf/upper(locate(x, y, 2))
+	var/turf/lower/witness/below = new(locate(28, 8, 1))
+	var/turf/upper/hole/hole = new(locate(28, 8, 2))
+	hole.vis_contents += below
+
+/mob/picture_player/Login()
+	..()
+	loc = locate(7, 8, 1)
+	var/client/player = client
+	var/obj/badge/badge = new
+	badge.overlays += image(icon = 'runtimeicon_mask.dmi')
+	player.screen += badge
+	spawn(5)
+		player << output("RD_PICTURE login", "rdpicture")
+		var/obj/eye_marker/camera = new(locate(27, 8, 2))
+		player.perspective = EYE_PERSPECTIVE
+		player.eye = camera
+		sleep(3)
+		player << output("RD_PICTURE overmap-eye", "rdpicture")
+		loc = locate(27, 8, 1)
+		player.eye = src
+		player.perspective = MOB_PERSPECTIVE
+		sleep(3)
+		player << output("RD_PICTURE lower", "rdpicture")
