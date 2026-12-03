@@ -521,7 +521,9 @@ impl Heap<'_> {
     /// remainder when the coordinate takes its new class. No DM runs between
     /// the two operations. Scalar overrides can go with the bulk class reset.
     pub(crate) fn retire_turf_area(&self, id: u32, area: Val) {
-        if is_tile(id) && !probe::observing() && self.counts.borrow().cleanup.is_none()
+        static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let legacy = LEGACY.get_or_init(|| std::env::var("RUSTYOND_LEGACY_TURF_RESET").as_deref() == Ok("1"));
+        if is_tile(id) && !*legacy && !probe::observing() && self.counts.borrow().cleanup.is_none()
             && self.tiles.is_some_and(|tiles| tiles.retire_before_area(id, self.loc))
         {
             counted::track_remove(self.counts, area);
