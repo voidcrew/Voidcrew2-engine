@@ -1,6 +1,7 @@
 //! Procedure invocation and call dispatch.
 
 use super::state::*;
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 
@@ -24,6 +25,14 @@ impl<'a> MethodIndex<'a> {
 
     fn lookup(&self, row: Option<usize>, name: &str) -> Option<usize> {
         self.methods[row?].get(name).copied()
+    }
+}
+
+fn method_path(name: &str) -> Cow<'_, str> {
+    if name.as_bytes().contains(&b' ') {
+        Cow::Owned(name.replace(' ', "_"))
+    } else {
+        Cow::Borrowed(name)
     }
 }
 
@@ -231,12 +240,12 @@ impl<'a> Vm<'a> {
             return matches!(name, "Join" | "Add" | "Remove" | "RemoveAll" | "Find" | "Copy" | "Cut" | "Insert" | "Swap" | "Splice");
         }
         if target == WORLD {
-            return self.world_proc(&name.replace(' ', "_")).is_some();
+            return self.world_proc(&method_path(name)).is_some();
         }
         if target.tag != 0x29 {
             return false;
         }
-        self.dispatch_classes(target).is_some_and(|class| self.class_method(class, &name.replace(' ', "_")).is_some())
+        self.dispatch_classes(target).is_some_and(|class| self.class_method(class, &method_path(name)).is_some())
     }
 
     pub(crate) fn find_new_proc(&self, class_id: u32) -> Option<usize> {
@@ -314,18 +323,15 @@ impl<'a> Vm<'a> {
         }
         self.check_gc_read(f, target);
         let method = match &var {
-            Var::StaticProc(id) => self.proc_paths.get(*id as usize).and_then(|p| p.rsplit('/').next()).map(str::to_owned),
-            Var::DynamicProc(id) | Var::Field(id) => Some(self.string_of(*id)),
+            Var::StaticProc(id) => self.proc_paths.get(*id as usize).and_then(|p| p.rsplit('/').next()).map(Cow::Borrowed),
+            Var::DynamicProc(id) | Var::Field(id) => Some(self.string_text(*id)),
             _ => None,
         };
         if explicit && matches!(target.tag, 0x00 | 0x06 | 0x2A) {
             let name = method.unwrap_or_default();
             return Err(format!("Cannot execute {}.{name}().", self.describe_arg(f, target)));
         }
-        let mut r = Val::null();
-        let mut dispatched = false;
-        let mut dyn_name: Option<String> = None;
-        match var {
+        let resolved = match var {
             Var::StaticProc(id) => {
                 // stddef.dm defines /matrix/proc/Scale and friends as thin wrappers
                 // over BYOND internals. Handle them before the DMB body so the
@@ -354,19 +360,14 @@ impl<'a> Vm<'a> {
                         resolved = i;
                     }
                 }
-                let args = match arglist { Some(list) => self.bind_arglist(resolved, list, f)?, None => argv.clone() };
-                r = self.call_frame(resolved, args, depth + 1, target, f)?;
-                if self.exec.suspended.get() {
-                    return Ok(Val::null());
-                }
-                dispatched = true;
+                resolved
             }
             Var::DynamicProc(name_id) | Var::Field(name_id) => {
-                let cname = self.string_of(name_id);
+                let cname = method.as_deref().unwrap_or_default();
                 // A list method called on a bare typepath is a runtime error even
                 // when the receiver came through a `list/...` parameter. dd.exe
                 // never wraps the typepath, and there is no /list/proc to dispatch.
-                if matches!(cname.as_str(), "Join" | "Add" | "Remove" | "RemoveAll" | "Find"
+                if matches!(cname, "Join" | "Add" | "Remove" | "RemoveAll" | "Find"
                     | "Copy" | "Cut" | "Insert" | "Swap" | "Splice")
                     && matches!(target.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3E)
                 {
@@ -377,34 +378,29 @@ impl<'a> Vm<'a> {
                     ));
                 }
                 // dmb stores the display name (spaces) while proc paths use underscores.
-                let cname_path = cname.replace(' ', "_");
-                dyn_name = Some(cname.clone());
+                let cname_path = method_path(cname);
                 if self.debug.dynamic && self.sleep_seen.get() < 20 {
                     self.sleep_seen.set(self.sleep_seen.get() + 1);
                     eprintln!("[dyn] id={} name={:?} target_tag=0x{:x}", name_id, cname, target.tag);
                 }
-                if cname.starts_with('/') {
-                    if let Some(i) = self.proc_index.get(&cname) {
-                        let args = match arglist { Some(list) => self.bind_arglist(*i, list, f)?, None => argv.clone() };
-                        r = self.call_frame(*i, args, depth + 1, target, f)?;
-                        if self.exec.suspended.get() {
-                            return Ok(Val::null());
-                        }
-                        dispatched = true;
+                let mut found = if cname.starts_with('/') {
+                    self.proc_index.get(cname).copied()
+                } else {
+                    None
+                };
+                if found.is_none() {
+                    if target == WORLD {
+                        found = self.world_proc(&cname_path);
+                    } else if let Some(class) = (target.tag == 0x29).then(|| self.dispatch_classes(target)).flatten() {
+                        found = self.class_method(class, &cname_path);
                     }
                 }
-                let mut found = (target == WORLD).then(|| self.world_proc(&cname_path)).flatten();
-                if target.tag == 0x29
-                    && let Some(class) = self.dispatch_classes(target)
-                {
-                    found = found.or_else(|| self.class_method(class, &cname_path));
-                }
-                if found.is_none() && !dispatched {
+                if found.is_none() {
                     if let Some(res) = self.atom_builtin(&cname_path, target, &argv, f, depth) {
                         return res;
                     }
                     // native/builtin methods (list.Join, list.Copy, ...) take priority
-                    if let Some(res) = self.builtin_call(&cname, target, &argv, f) {
+                    if let Some(res) = self.builtin_call(cname, target, &argv, f) {
                         return res;
                     }
                     // global proc referenced by bare name
@@ -413,26 +409,22 @@ impl<'a> Vm<'a> {
                         found = Some(*i);
                     }
                 }
-                if let Some(i) = found.filter(|_| !dispatched) {
-                    let args = match arglist { Some(list) => self.bind_arglist(i, list, f)?, None => argv.clone() };
-                    r = self.call_frame(i, args, depth + 1, target, f)?;
-                    if self.exec.suspended.get() {
-                        return Ok(Val::null());
+                let Some(index) = found else {
+                    if let Some(result) = self.builtin_call(cname, target, &argv, f) {
+                        return result;
                     }
-                    dispatched = true;
-                }
+                    return self.unresolved_call(f, target, &cname_path, &argv, depth);
+                };
+                index
             }
-            _ => {}
-        }
-        if !dispatched {
-            if let Some(n) = &dyn_name {
-                if let Some(res) = self.builtin_call(n, target, &argv, f) {
-                    return res;
-                }
-            }
-            return self.unresolved_call(f, target, &method.unwrap_or_default().replace(' ', "_"), &argv, depth);
-        }
-        Ok(r)
+            _ => return self.unresolved_call(f, target, "", &argv, depth),
+        };
+        let args = match arglist {
+            Some(list) => self.bind_arglist(resolved, list, f)?,
+            None => argv,
+        };
+        let result = self.call_frame(resolved, args, depth + 1, target, f)?;
+        Ok(if self.exec.suspended.get() { Val::null() } else { result })
     }
 
     /// `replacetext()` and its Ex/_char forms on plain text. Start and End are 1-based
@@ -685,6 +677,12 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod method_index_tests {
     use super::*;
+
+    #[test]
+    fn method_path_borrows_compiled_names_and_normalizes_display_names() {
+        assert!(matches!(method_path("Initialize"), Cow::Borrowed("Initialize")));
+        assert_eq!(method_path("Set  Name"), "Set__Name");
+    }
 
     #[test]
     fn index_matches_exact_path_lookup_and_namespace_precedence() {

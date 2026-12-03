@@ -318,6 +318,15 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
+    /// Static DMB text may be borrowed across calls into DM. Dynamic text
+    /// needs an owned snapshot so the intern table can grow in the callee.
+    pub(crate) fn string_text(&self, id: u32) -> std::borrow::Cow<'_, str> {
+        self.strings.get(id as usize).map_or_else(
+            || std::borrow::Cow::Owned(self.string_of(id)),
+            |text| std::borrow::Cow::Borrowed(text.as_str()),
+        )
+    }
+
     pub(crate) fn string_of(&self, id: u32) -> String {
         if let Some(s) = self.strings.get(id as usize) {
             return s.clone();
