@@ -1,7 +1,7 @@
 //! Optional, tick-boundary memory census. A completed JSON request identifies a sample.
 use std::path::PathBuf;
 use serde_json::{Value, json};
-use crate::runtime::{CodeRef, Cont, Fields, MapMutation, MutationKey, TaskState, Vm};
+use crate::runtime::{CodeRef, Cont, Fields, MapMutation, MutationKey, TaskState, Val, Vm};
 use crate::net::server::Server;
 
 pub(crate) fn vec_bytes<T>(values: &Vec<T>) -> usize {
@@ -124,11 +124,40 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
     }
     let mut zero_objects = 0usize;
     let mut class_counts = vec![[0u32; 4]; vm.class_paths.len() + 1];
+    let id_of = |name: &str| vm.class_paths.iter().position(|p| p == name).map(|n| n as u32);
+    let holder_class = id_of("/datum/lighting_object");
+    let lighting_subsystem = id_of("/datum/controller/subsystem/lighting");
+    let affected_turf = vm.string_ids("affected_turf");
+    let lighting_object = vm.string_ids("lighting_object");
+    let underlay = vm.string_ids("current_underlay");
+    let queue = vm.string_ids("objects_queue");
+    // Use raw fields here. Ordinary DM reads of turf.lighting_object can
+    // materialize a renderer-owned holder and change the census itself.
+    let field = |id, names: &[u32]| names.iter().find_map(|&name| heap.own(id, name).filter(|v| v.tag != 0));
+    let mut holder_z = std::collections::BTreeMap::<i32, [u32; 5]>::new();
+    let mut queued_holders = std::collections::HashSet::new();
+    let grid = vm.world.grid.borrow();
     // Coordinate turfs are rooted by the grid and have no arena reference counter.
     for id in 0..heap.arena_len() {
         let Some(class) = heap.class_of(id) else { continue };
         let row = &mut class_counts[(class as usize).min(vm.class_paths.len())];
         row[0] += 1;
+        if Some(class) == holder_class {
+            let turf = field(id, &affected_turf).filter(|v| v.tag == 0x29 && heap.kind_of(v.data) == 0x0a);
+            let z = turf.and_then(|v| grid.positions.coords(v.data)).map_or(0, |p| p.2);
+            let h = holder_z.entry(z).or_default();
+            h[0] += 1;
+            h[1] += u32::from(turf.is_some_and(|v| field(v.data, &lighting_object) == Some(Val::object(id))));
+            h[2] += u32::from(field(id, &underlay).filter(|v| v.tag == 0x29)
+                .and_then(|v| heap.class_of(v.data)).is_some_and(|c| vm.world.dir_set.is_mutable_class(c)));
+            h[3] += u32::from(counts.object(id) == 0);
+            h[4] += u32::from(counts.object(id) == 0 && counts.tick_pending_object(id));
+        } else if Some(class) == lighting_subsystem
+            && let Some(q) = field(id, &queue).filter(|v| v.tag == 0x28)
+            && let Some(items) = lists.get(q.data as usize) {
+            queued_holders.extend(items.iter().filter(|v| v.tag == 0x29 && heap.class_of(v.data) == holder_class)
+                .map(|v| v.data));
+        }
         if counts.object(id) == 0 {
             zero_objects += 1;
             row[1] += 1;
@@ -150,7 +179,6 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
         text.capacity() + size_of::<String>() + 2 * size_of::<usize>()));
     string_stats["producers"] = json!(strings.producers(vm.proc_paths));
     let pending = vm.pending.borrow();
-    let grid = vm.world.grid.borrow();
     let journal = vm.world.mutations.borrow();
     let index = vm.world.mutation_index.borrow();
     let contents = vm.world.contents.borrow();
@@ -175,6 +203,8 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
         "appearances": vm.appearances.borrow().memory_stats(),
         "object_lifetimes": {"columns": ["live", "zero_stored", "queued_zero", "zero_with_loc"], "by_class": by_class},
         "overlay_lifetimes": vm.appearances.borrow().overlay_census(vm),
+        "lighting_holder_lifetimes": {"columns": ["live", "reciprocal_turf", "live_mutable_underlay", "zero_stored", "queued_zero"],
+            "by_affected_z": holder_z, "unlocated_z": 0, "distinct_in_objects_queue": queued_holders.len()},
         "resources": {"dynamic_count": vm.icon_store.dynamic.borrow().len(),
                       "archive": vm.icon_store.resources.get().and_then(|r| r.as_ref().ok()).map(|r| r.memory_stats())},
         "grid": {"cells": grid.turfs.len(), "bytes": vec_bytes(&grid.turfs),
