@@ -112,9 +112,13 @@ var/global/worker_count
     if(mode == "simple" || image_mode)
         check(last.air == shared_air && last.baseturfs == last.type, "setup fields")
 
-/proc/commit_one(job, n, x, y)
+/proc/commit_one(job, n, x, y, first = FALSE)
     var/list/r = RD("rd_level_commit")(job,1,1,x,y,areas)
-    check(r["tiles"] == n*n && !r["eager"], "chunk commit receipt eager=[r["eager"]]")
+    check(r["tiles"] == n*n && r["eager"] == length(r["eager_tiles"]), "chunk commit receipt")
+    var/turf/corner = locate(x+n-1,y+n-1,1)
+    check(corner.type == FLOOR && (corner.loc in areas), "installed chunk corner")
+    if(first)
+        world.log << "PROBE eager=[r["eager"]]"
     return r["ms"]
 
 /proc/release_one(n, x, y)
@@ -135,7 +139,7 @@ var/global/worker_count
     world.log << "PROBE gen_ms=[info["gen_ms"]]"
     SAMPLE("single_generated")
     sleep(world.tick_lag)
-    var/c = commit_one(job,n,x,y)
+    var/c = commit_one(job,n,x,y,TRUE)
     sleep(world.tick_lag)
     SAMPLE("single_installed")
     var/r = release_one(n,x,y)
