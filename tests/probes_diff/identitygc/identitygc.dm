@@ -72,7 +72,7 @@
 	var/n = text2num(copytext(s, -7, -1), 16)
 	return "[copytext(s, 1, -7)][num2text(n + 1, 6, 16)]\]"
 
-/proc/t7()
+/proc/unexposed_datum(explicit)
 	var/list/keep = new/list(256)
 	for(var/i in 1 to 256)
 		keep[i] = new/datum
@@ -80,11 +80,14 @@
 	var/datum/middle = new
 	var/datum/last = new
 	var/address = next_spelling(first)
-	del middle
+	if(explicit)
+		del middle
+	else
+		middle = null
 	var/datum/replacement = new
 	return "[locate(address) == replacement]|[locate(ref(last)) == last]"
 
-/proc/t8()
+/proc/unexposed_list(explicit)
 	var/list/keep = new/list(256)
 	for(var/i in 1 to 256)
 		keep[i] = list(i)
@@ -92,9 +95,18 @@
 	var/list/middle = list(2)
 	var/list/last = list(3)
 	var/address = next_spelling(first)
-	del middle
+	if(explicit)
+		del middle
+	else
+		middle = null
 	var/list/replacement = list(4)
 	return "[locate(address) == replacement]|[locate(ref(last)) == last]"
+
+/proc/t7()
+	return unexposed_datum(1)
+
+/proc/t8()
+	return unexposed_list(1)
 
 /proc/t9()
 	var/list/keep = new/list(256)
@@ -116,3 +128,9 @@
 	for(var/address in spellings)
 		order += replacements.Find(locate(address))
 	return jointext(order, ",")
+
+/proc/t10()
+	return unexposed_datum(0)
+
+/proc/t11()
+	return unexposed_list(0)
