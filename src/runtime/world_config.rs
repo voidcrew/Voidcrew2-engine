@@ -22,10 +22,10 @@ fn record(line: &str) -> Option<(&str, &str)> {
     Some((key, value.trim_start()))
 }
 
-fn write(path: &Path, key: &str, value: Option<&str>) -> io::Result<()> {
+fn write(path: &Path, key: &str, value: Option<&str>) -> io::Result<bool> {
     let dir = path.parent().unwrap();
     if value.is_none() && !dir.exists() {
-        return Ok(());
+        return Ok(false);
     }
     fs::create_dir_all(dir)?;
     // A stable lock file serializes read-modify-replace across game processes.
@@ -38,8 +38,10 @@ fn write(path: &Path, key: &str, value: Option<&str>) -> io::Result<()> {
     let old = read(path)?;
     let mut next = String::new();
     let mut inserted = false;
+    let mut found = false;
     for line in old.split_inclusive('\n') {
         if record(line).is_some_and(|(name, _)| name.eq_ignore_ascii_case(key)) {
+            found = true;
             if !inserted && let Some(value) = value {
                 next.push_str(&format!("{key} {value}\n"));
                 inserted = true;
@@ -62,7 +64,7 @@ fn write(path: &Path, key: &str, value: Option<&str>) -> io::Result<()> {
         drop(file);
         fs::rename(temp, path)?;
     }
-    Ok(())
+    Ok(found)
 }
 
 impl Vm<'_> {
@@ -93,7 +95,9 @@ impl Vm<'_> {
         let mut entries = BTreeMap::new();
         for scope in ["SYSTEM", "USER", "HOME", "APP"] {
             // APP admin records are individually readable. DD omits them from the name list.
-            if enumerate && set == "admin" && scope == "APP" { continue; }
+            if enumerate && set == "admin" && scope == "APP" {
+                continue;
+            }
             for (key, value) in read(&self.config_file(set, scope))?
                 .lines()
                 .filter_map(record)
@@ -102,6 +106,55 @@ impl Vm<'_> {
             }
         }
         Ok(entries)
+    }
+
+    /// Host calls and native parent calls use the same stored ban and verdict.
+    pub(crate) fn config_ban(
+        &self,
+        key: &str,
+        address: &str,
+        computer_id: &str,
+    ) -> Result<Val, String> {
+        let requested = super::ckey(key);
+        let entries = self
+            .config_entries("ban", false)
+            .map_err(|e| format!("world.IsBanned: {e}"))?;
+        for (name, data) in entries {
+            let network_key = name.parse::<std::net::IpAddr>().ok();
+            let direct = match network_key {
+                Some(ip) => address.parse::<std::net::IpAddr>().ok() == Some(ip),
+                None => !requested.is_empty() && super::ckey(&name) == requested,
+            };
+            let mut sticky = false;
+            let mut match_alias = false;
+            let mut exempt = false;
+            for field in data.split(['&', ';']) {
+                let Some((field, value)) = field.split_once('=') else {
+                    continue;
+                };
+                let value = super::params_decode(value);
+                for item in value.split(',').filter(|s| !s.is_empty()) {
+                    match field {
+                        "type" => sticky |= item.eq_ignore_ascii_case("sticky"),
+                        "keys" => {
+                            match_alias |= !requested.is_empty() && super::ckey(item) == requested
+                        }
+                        "IP" => match_alias |= item == address,
+                        "computer_id" => match_alias |= item == computer_id,
+                        "whitelist" => exempt |= super::ckey(item) == requested,
+                        _ => {}
+                    }
+                }
+            }
+            if (direct || (sticky && match_alias)) && !exempt {
+                return Ok(self.params2list(&data));
+            }
+        }
+        let removed = self.lifecycle.removed_bans.borrow();
+        if removed.contains(&requested) || removed.contains(address) {
+            return Ok(self.params2list(""));
+        }
+        Ok(Val::null())
     }
 
     pub(super) fn disk_config(
@@ -148,7 +201,22 @@ impl Vm<'_> {
             {
                 return Err("bad config parameter".into());
             }
-            write(&self.config_file(set, &scope), &name, value.as_deref()).map_err(wrap)?;
+            let existed =
+                write(&self.config_file(set, &scope), &name, value.as_deref()).map_err(wrap)?;
+            if set == "ban" {
+                let key = name
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|_| super::ckey(&name));
+                // DD lists no record after deletion, but IsBanned still returns
+                // an empty list for that key until the world is loaded again.
+                let mut removed = self.lifecycle.removed_bans.borrow_mut();
+                if value.is_some() {
+                    removed.remove(&key);
+                } else if existed {
+                    removed.insert(key);
+                }
+            }
             return Ok(Val::null());
         }
         let entries = self.config_entries(set, name.is_empty()).map_err(wrap)?;

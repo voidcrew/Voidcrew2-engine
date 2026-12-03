@@ -19,6 +19,7 @@ use std::cell::{Cell, RefCell};
 pub(crate) struct WorldLifecycle {
     pub(crate) walks: RefCell<std::collections::BTreeMap<u32, super::walk::Walk>>,
     pub(crate) port: std::cell::OnceCell<crate::net::hosted_port::HostedPort>,
+    pub(crate) removed_bans: RefCell<std::collections::HashSet<String>>,
     shutdown: Cell<bool>,
     reboot: Cell<bool>,
     /// `world/Del` already ran for this shutdown.
@@ -250,18 +251,10 @@ impl Vm<'_> {
                 self.exec.suspended.set(true);
                 Some(Ok(Val::null()))
             }
-            // Default action: look the key up in the host's "ban" config set and
-            // return its parameters as a list, else null (DM reference). With no
-            // ban entries (a fresh host, and every rustyond run that has not
-            // called SetConfig("ban", ...)) the answer is null, as on dd.exe.
             "IsBanned" => {
-                if self.config_sets.borrow().get("ban").is_some_and(|set| !set.is_empty()) {
-                    self.diagnose(
-                        f,
-                        "world/IsBanned's default does not evaluate \"ban\" config entries; it returns null".to_owned(),
-                    );
-                }
-                Some(Ok(Val::null()))
+                let arg = |i| args.get(i).filter(|v: &&Val| v.tag == 6)
+                    .map(|v| self.string_of(v.data)).unwrap_or_default();
+                Some(self.config_ban(&arg(0), &arg(1), &arg(2)))
             }
             _ => None,
         }

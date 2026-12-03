@@ -218,9 +218,14 @@ pub fn gate_login(vm: &Vm<'_>, server: &mut Server, login: &ClientLogin, pending
                 }
             }
         }
-        // The built-in default reads the host's "ban" config file, which
-        // rustyond does not have: nothing is banned.
-        None => BanVerdict::Allow,
+        None => match vm.config_ban(&login.key, &login.addr.ip().to_string(), &login.computer_id) {
+            Ok(result) => vm.ban_verdict(result),
+            Err(error) => return if handle_isbanned_error(vm, server, login, &error, pending.isbanned_error_policy) {
+                Gate::Admit
+            } else {
+                Gate::Stop
+            },
+        },
     };
     if finish_gate(vm, server, login, verdict) { Gate::Admit } else { Gate::Stop }
 }
