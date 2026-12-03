@@ -8086,7 +8086,7 @@ mod tests {
         }
         assert_eq!(server.take_winget_replies(), [2, 3, 1].map(|req| (req, "MAIN".into())));
         let topics = server.take_topics().into_iter().map(|topic| (topic.connection, topic.href)).collect::<Vec<_>>();
-        assert_eq!(topics, [2, 3, 1].map(|req| (link, format!("?tgui=1&type=ready&window_id=tgui-window-{req}"))));
+        assert_eq!(topics, [2, 3, 1].map(|req| (link, format!("tgui=1&type=ready&window_id=tgui-window-{req}"))));
     }
 
     #[test]
