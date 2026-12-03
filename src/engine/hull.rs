@@ -22,6 +22,27 @@ pub(super) fn entries() -> &'static [BridgeEntry] {
     }]
 }
 
+/// Resolve a member from the declaration on the nearest class. A class-static
+/// field's slot is the first word of its DMB declaration pair. A same-named
+/// instance declaration shadows its parent and must use the ordinary field.
+fn static_slot(vm: &Vm, mut class: usize, name: &str) -> Option<usize> {
+    for _ in 0..64 {
+        let table = *vm.world.class_var_lists.get(class)?;
+        if table != 0xffff && let Some(words) = vm.lists.get(table as usize) {
+            for pair in words.chunks_exact(2) {
+                let slot = pair[0] as usize;
+                if vm.var_names.get(slot).and_then(|&id| vm.strings.get(id as usize))
+                    .is_some_and(|s| s == name)
+                {
+                    return (pair[1] == 1).then_some(slot);
+                }
+            }
+        }
+        class = *vm.world.class_parents.get(class)? as usize;
+    }
+    None
+}
+
 struct Row {
     from: Val,
     to: Val,
@@ -116,6 +137,10 @@ fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 .filter(|v| v.tag == 0x29)
         })
         .unwrap_or_else(Val::null);
+    let class = vm.dispatch_classes(globals).or_else(|| {
+        let class = vm.text_to_path("/datum/controller/global_vars");
+        (class.tag == 0x20).then_some(class.data as usize)
+    });
     let mut run = Transfer {
         vm,
         caller: f,
@@ -130,6 +155,8 @@ fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         open: vm.text_to_path("/turf/open"),
         skip: vm.text_to_path("/turf/baseturf_skipover/shuttle"),
         globals,
+        blacklist_slot: class.and_then(|c| static_slot(vm, c, "blacklisted_automated_baseturfs")),
+        ruin_holds_slot: class.and_then(|c| static_slot(vm, c, "rd_ruin_holds_by_z")),
         floor: vm.text_to_path("/turf/open/floor"),
         wall: vm.text_to_path("/turf/closed/wall"),
         wet_floor: vm.text_to_path("/datum/component/wet_floor"),
@@ -164,6 +191,8 @@ struct Transfer<'v, 'a> {
     open: Val,
     skip: Val,
     globals: Val,
+    blacklist_slot: Option<usize>,
+    ruin_holds_slot: Option<usize>,
     floor: Val,
     wall: Val,
     wet_floor: Val,
@@ -174,6 +203,13 @@ impl Transfer<'_, '_> {
         self.vm
             .field_by_name(object, field)
             .unwrap_or_else(Val::null)
+    }
+
+    fn controller_member(&self, slot: Option<usize>, field: &str) -> Val {
+        match slot {
+            Some(slot) => self.vm.world.globals.borrow().get(slot).copied().unwrap_or_else(Val::null),
+            None => self.read(self.globals, field),
+        }
     }
 
     fn force(&self) -> Val {
@@ -392,12 +428,14 @@ impl Transfer<'_, '_> {
                     ],
                 )?;
             } else if r.from != r.to {
-                let holds = self.read(self.globals, "rd_ruin_holds_by_z");
+                let holds = self.controller_member(self.ruin_holds_slot, "rd_ruin_holds_by_z");
                 if holds.tag == 0x28
                     && self.caller.lists().len(holds.data) == 0
                     && !self.vm.truthy(&self.read(atom, "active_movement"))
                     && self.is_base(atom, "abstract_move", "/atom/movable/proc/abstract_move")
                 {
+                    #[cfg(feature = "vm-counters")]
+                    let _scope = crate::vm_counters::scopes::native("native abstract_move");
                     let dir = Val::num(self.vm.dir_between(self.caller, r.from, r.to));
                     set_loc(self.caller, atom.data, r.to);
                     self.call(

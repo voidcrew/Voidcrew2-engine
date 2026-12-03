@@ -176,6 +176,8 @@ pub(crate) struct WorldState {
     pub(crate) loc_id_spatial: u32,
     pub(crate) vars_id: u32,
     pub(crate) class_var_order: Vec<Vec<u32>>,
+    /// Direct declaration table for each class. Static declarations point at live global slots.
+    pub(crate) class_var_lists: Vec<u32>,
     pub(crate) builtin_var_ids: HashMap<u8, Vec<u32>>,
     pub(crate) world_var_ids: Vec<u32>,
     pub(crate) vars_proxies: PhaseCell<HashMap<u32, VarProxy>>,
@@ -3054,6 +3056,7 @@ pub(super) mod multi_vm_tests {
                 class_parents: self.class_parents.clone(),
                 class_tags,
                 class_var_order,
+                class_var_lists: Vec::new(),
                 builtin_var_ids: Default::default(),
                 world_var_ids: Vec::new(),
                 strings: Rc::new(self.strings.clone()),

@@ -3840,6 +3840,7 @@ fn run() {
         class_list_defaults: list_defaults,
         class_tags,
         class_var_order,
+        class_var_lists: layout.as_ref().map(|l| l.class_list.iter().map(|c| c.var_list).collect()).unwrap_or_default(),
         builtin_var_ids,
         world_var_ids,
         strings: strings.clone(),

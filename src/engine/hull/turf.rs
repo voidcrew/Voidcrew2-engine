@@ -15,7 +15,7 @@ impl Transfer<'_, '_> {
     pub(super) fn copy_on_top(&mut self, row: &Row, depth: Val, flags: Val) -> Result<(), String> {
         let yes = Val::num(1.);
         let source = self.read(row.from, "baseturfs");
-        let blacklist = self.read(self.globals, "blacklisted_automated_baseturfs");
+        let blacklist = self.controller_member(self.blacklist_slot, "blacklisted_automated_baseturfs");
         let interner = self
             .vm
             .proc_index
