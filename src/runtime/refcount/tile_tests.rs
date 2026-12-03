@@ -54,6 +54,23 @@ fn with_tiles(test: impl FnOnce(&mut Vm<'_>, &TileMap, Proto)) {
     });
 }
 
+#[test]
+fn memory_census_counts_grid_turfs_separately_from_arena_slots() {
+    with_tiles(|vm, _, _| {
+        let heap = vm.heap();
+        let slots = heap.arena_len();
+        let live = (0..slots).filter(|&id| heap.class_of(id).is_some()).count();
+        let turfs = usize::from(WIDTH) * usize::from(HEIGHT);
+        assert!(turfs > slots as usize);
+        let detail = vm.memory_sample("tile-census-test", None, None);
+        assert_eq!(detail["object_slots"], slots);
+        assert_eq!(detail["live_objects"], live);
+        assert_eq!(detail["dead_objects"], slots as usize - live);
+        assert_eq!(detail["virtual_turfs"], turfs);
+        assert!(detail["stores"]["zero_stored_counts"]["live_objects"].as_u64().unwrap() <= live as u64);
+    });
+}
+
 fn with_large_tiles(test: impl FnOnce(&Vm<'_>, &TileMap, Proto)) {
     with_tiles(|vm, tiles, proto| {
         vm.world.ref_counts.borrow_mut().enter_large_world();

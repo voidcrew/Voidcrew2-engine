@@ -126,6 +126,12 @@ impl std::ops::Index<&u32> for Looks {
 /// can detach a single level while every other level stays shared.
 #[derive(Clone, Debug, Default)]
 pub struct LevelGrid(Shared<Vec<Shared<Vec<u32>>>>);
+#[cfg(test)]
+impl LevelGrid {
+    pub(super) fn holders(&self) -> usize {
+        Arc::strong_count(&self.0.0)
+    }
+}
 impl From<Vec<Vec<u32>>> for LevelGrid {
     fn from(levels: Vec<Vec<u32>>) -> Self {
         Self(

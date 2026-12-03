@@ -123,7 +123,10 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
         }
     }
     let mut zero_objects = 0;
-    heap.for_each(&mut |id, _| zero_objects += usize::from(counts.object(id) == 0));
+    // Coordinate turfs are rooted by the grid and have no arena reference counter.
+    for id in 0..heap.arena_len() {
+        zero_objects += usize::from(heap.class_of(id).is_some() && counts.object(id) == 0);
+    }
     let strings = vm.world.dyn_strings.borrow();
     let intern = vm.world.intern.borrow();
     let string_cache = vm.string_cache.borrow();

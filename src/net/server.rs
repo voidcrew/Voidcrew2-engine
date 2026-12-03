@@ -17,6 +17,7 @@ use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::images::WireImage;
 use super::messages::*;
 use super::resource::{make_bundle_offer, make_data, BundleStream, SharedBundleFile};
+use super::snapshot::Looks;
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
@@ -1122,14 +1123,18 @@ impl MapLink {
 
     /// Publish `appid`'s body to this connection unless it already has it.
     fn ensure_appid(&mut self, world: &WireWorld, appid: u32) {
+        self.ensure_look(&world.appearances, appid);
+    }
+
+    fn ensure_look(&mut self, looks: &Looks, appid: u32) {
         if appid == 0xffff || self.sent_appids.contains(&appid) {
             return;
         }
-        if let Some(body) = world.appearance_body(appid) {
+        if let Some(body) = looks.get(&appid) {
             // DD sends an appearance's overlays and underlays before it.
             for child in referenced_appids(body) {
                 if child != appid {
-                    self.ensure_appid(world, child);
+                    self.ensure_look(looks, child);
                 }
             }
             self.send(S2C_APPEARANCE, body);
@@ -1941,6 +1946,7 @@ impl Client {
 
     /// Flush as much of the output buffer as the socket accepts.
     fn flush(&mut self) -> io::Result<()> {
+        let _send = if self.map.out.is_empty() { None } else { crate::serve_samples::SendTimer::start(true) };
         let before = self.map.out.written;
         while !self.map.out.is_empty() {
             let front = self.map.out.front_slice();
@@ -2732,6 +2738,10 @@ impl Server {
         Some(serde_json::json!({"cells": w.total_cells(), "objects": w.objects.len(),
             "appearances": w.appearances.len(), "bytes": bytes,
             "manifest_count": self.config.resources.len(), "manifest_bytes": self.config.resources.iter().map(|r| r.data.len()).sum::<usize>()}))
+    }
+
+    pub(crate) fn send_queue_size(&self) -> (usize, usize) {
+        (self.clients.len(), self.clients.iter().map(|c| c.out.len() + c.pending_ui_bytes).sum())
     }
 
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
@@ -3593,14 +3603,14 @@ impl Server {
     fn send_image_frame(&mut self, pending: PendingImageFrame) {
         let Some(world) = self.world.as_ref() else { return };
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == pending.conn) else { return };
-        client.publish_scene(world, move |link, world| {
+        client.publish_looks(&world.appearances, move |link, looks| {
             if link.capture.is_some() {
                 link.record("image-input", &serde_json::json!({
                     "order": pending.order, "frame": format!("{:?}", pending.frame),
                     "children": format!("{:?}", pending.children),
                 }));
             }
-            link.image_frame(world, pending);
+            link.image_frame(looks, pending);
         });
     }
 
@@ -3620,6 +3630,7 @@ impl Server {
     }
 
     fn flush_images_and_selected_animations(&mut self, vm: &Vm<'_>, images_only: bool) {
+        let _pressure = crate::serve_samples::Phase::Images.enter();
         let config = Arc::clone(&self.config);
         let plain = vm.take_plain_image_events();
         let animate_images = vm.take_animate_image_events();
@@ -3627,7 +3638,9 @@ impl Server {
         self.refresh_client_images_events(vm, &config.resources, plain);
         let update_frames = self.record_animate_image_updates(vm, &config.resources, animate_images);
         let animations = if images_only { vm.take_image_animations() } else { vm.take_animations() };
+        let animation_phase = crate::serve_samples::Phase::Animations.enter();
         self.send_animations(vm, animations, &update_frames);
+        drop(animation_phase);
         self.flush_image_frames();
         let desired = self.world.as_ref()
             .map(|world| desired_image_children(vm, world, &self.images.held))
@@ -4493,9 +4506,9 @@ impl Server {
             let Some(world) = self.world.as_ref() else { return };
             for c in &mut self.clients {
                 if !c.sent_refresh { continue; }
-                c.publish_scene(world, move |c, world| {
+                c.publish_looks(&world.appearances, move |c, looks| {
                     if !c.areas_bound.contains(&index) { return; }
-                    c.ensure_appid(world, appid);
+                    c.ensure_look(looks, appid);
                     for body in WireWorld::cell_refresh_bodies(&[], &[(index, appid)]) {
                         c.send(S2C_CELL_REFRESH, &body);
                     }
@@ -4551,20 +4564,7 @@ impl Server {
             if !c.sent_refresh || !c.caches_cell(x, y, z) {
                 continue;
             }
-            c.publish_scene(world, move |c, world| {
-                c.ensure_appid(world, appid);
-                let binding = area_appid.filter(|_| c.areas_bound.insert(area))
-                    .map(|area_appid| {
-                        c.ensure_appid(world, area_appid);
-                        (area, area_appid)
-                    });
-                let refresh = WireWorld::cell_refresh_bodies(
-                    &[(cell as u32, appid, area)], binding.as_slice(),
-                );
-                for body in &refresh {
-                    c.send(S2C_CELL_REFRESH, body);
-                }
-            });
+            c.publish_cell(&world.appearances, cell as u32, appid, area, area_appid);
         }
         if trace {
             eprintln!("[map] turf={object} appid={appid} cell={cell} previous={previous}");
@@ -5051,7 +5051,7 @@ impl Server {
             let images = self.images.held.get(&c.conn_id).map(|h| &h.images[..]).unwrap_or(&[]);
             let targets: HashMap<_,_> = images.iter().map(|i| (i.object,i.image_id)).collect();
             let chains = chains.clone();
-            c.publish_scene(world,move |link,w| {
+            c.publish_looks(&world.appearances, move |link,looks| {
                 for object in std::mem::take(&mut link.anim_pending) {
                     if link.anim_delivered.contains(&object) { continue; }
                     if let Some(steps) = chains.get(&object) {
@@ -5059,7 +5059,7 @@ impl Server {
                             call_id:steps[0].call_id, continued:false,
                             steps:steps.iter().map(|s| s.step.clone()).collect(),
                         };
-                        link.animation(w,object,&frame,send_time,targets.get(&object).copied());
+                        link.animation(looks,object,&frame,send_time,targets.get(&object).copied());
                     }
                 }
                 link.anim_delivered.clear();
@@ -5087,8 +5087,8 @@ impl Server {
                 let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == conn) else { continue };
                 let appid = image.appid;
                 let body = image.body();
-                client.publish_scene(world,move |link,w| {
-                    link.ensure_appid(w,appid);
+                client.publish_looks(&world.appearances,move |link,looks| {
+                    link.ensure_look(looks,appid);
                     link.send(S2C_IMAGE_MODIFY,&body);
                 });
             }
@@ -5107,7 +5107,7 @@ impl Server {
             let image = self.images.held.get(&c.conn_id)
                 .and_then(|h| h.images.iter().find(|i| i.object == object)).map(|i| i.image_id);
             let frame=frame.clone();
-            c.publish_scene(world,move |link,w| link.animation(w,object,&frame,send_time,image));
+            c.publish_looks(&world.appearances,move |link,looks| link.animation(looks,object,&frame,send_time,image));
         }
     }
 
@@ -8715,6 +8715,44 @@ mod tests {
         let mut input = anim_input_calls(object, steps);
         input.immediate = true;
         input
+    }
+
+    #[test]
+    fn private_image_animation_fanout_shares_looks_and_never_pins_the_scene() {
+        use super::super::images::{Out, WireImage};
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default()
+        }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let mut inputs = Vec::new();
+        let mut updates = HashMap::new();
+        // Every image belongs to just one link, but an animation dispatch
+        // still checks authoritative map, HUD and image ownership on each.
+        for id in 1..=8u32 {
+            let (mut c, _peer) = loopback_client();
+            c.conn_id = id.into();
+            c.sent_refresh = true;
+            c.phase = Phase::Active;
+            c.key = Some(7);
+            c.begin_map(Arc::from([]));
+            server.clients.push(c);
+            for n in 0..32 {
+                let object = id * 1000 + n;
+                let call = u64::from(object);
+                let image = WireImage {object, image_id:n+1, appid:0xffff, loc_kind:0, loc_id:0, vis:vec![]};
+                server.images.held.entry(id.into()).or_default().images.push(image.clone());
+                server.pending_image_frames.push(PendingImageFrame {
+                    conn:id.into(), order:call, frame:Out::Modify(image.clone()), children:vec![], retracted:None
+                });
+                updates.insert(call, vec![(id.into(),image)]);
+                inputs.push(image_anim_input_calls(object,&[(call,call,false,b"A",b"B")]));
+            }
+        }
+        let before = server.world.as_ref().unwrap().turf_appids.holders();
+        server.send_animation_frames_with(inputs, 10.0, 10.0, &updates);
+        // Previously 8*256 broadcasts + two modify frames per call + the
+        // per-link replay each held a separate full WireWorld descriptor.
+        assert_eq!(server.world.as_ref().unwrap().turf_appids.holders(), before);
     }
 
     fn appearances(frames: &[(u16, Vec<u8>)]) -> Vec<(u32, Vec<u8>)> {

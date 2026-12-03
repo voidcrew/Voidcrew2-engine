@@ -53,6 +53,10 @@ pub(crate) struct CommandQueue {
 }
 
 impl CommandQueue {
+    pub(crate) fn len(&self) -> usize {
+        self.queues.iter().map(|(_, queue)| queue.len()).sum()
+    }
+
     pub(crate) fn enable_timing(&mut self, enabled: bool) { self.timing = enabled; }
 
     /// Queue a command; `instant` marks a `set instant` verb. Returns false

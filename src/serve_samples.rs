@@ -1,0 +1,216 @@
+//! Optional 30-second windows for connected-world benchmarks.
+use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::json;
+
+use crate::commands::CommandQueue;
+use crate::net::server::Server;
+use crate::runtime::Vm;
+
+thread_local! {
+    static ENABLED: Cell<bool> = const { Cell::new(false) };
+    static IN_SEND: Cell<bool> = const { Cell::new(false) };
+    static SEND: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static SOCKET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static PRESSURE_ENABLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Record the stage active *during* a short RSS spike, including a pass that
+/// the external supervisor stops before the next completed tick.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Phase { Vm = 1, Hud, Mutations, Views, Images, Animations, MapWorkers }
+static ACTIVE_PHASE: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) struct PhaseGuard(u8);
+impl Phase {
+    pub(crate) fn enter(self) -> Option<PhaseGuard> {
+        PRESSURE_ENABLED.get().then(|| PhaseGuard(ACTIVE_PHASE.swap(self as u8, Ordering::Relaxed)))
+    }
+}
+impl Drop for PhaseGuard {
+    fn drop(&mut self) { ACTIVE_PHASE.store(self.0, Ordering::Relaxed); }
+}
+
+struct PressureTrace(Arc<AtomicBool>);
+impl PressureTrace {
+    fn from_env() -> Option<Self> {
+        if std::env::var_os("RUSTYOND_SERVE_PRESSURE").is_none() { return None; }
+        let running = Arc::new(AtomicBool::new(true));
+        let monitor = Arc::clone(&running);
+        std::thread::Builder::new().name("serve-rss".into()).spawn(move || {
+            const MIB: u64 = 1024 * 1024;
+            let mut last_bytes = 0u64;
+            while monitor.load(Ordering::Relaxed) {
+                let phase = ACTIVE_PHASE.load(Ordering::Relaxed);
+                if let (Some(rss), private, _) = crate::runtime::progress::process_memory() {
+                    if rss < 3072 * MIB {
+                        last_bytes = 0;
+                    } else if rss.abs_diff(last_bytes) >= 128 * MIB {
+                        let stage = ["other","vm","hud","map_mutations","views","images","animations","map_workers"][usize::from(phase)];
+                        let row = json!({"unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+                                         "phase":stage,"rss_bytes":rss,"private_bytes":private});
+                        eprintln!("[serve-pressure] {row}");
+                        last_bytes = rss;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }).ok()?;
+        PRESSURE_ENABLED.set(true);
+        Some(Self(running))
+    }
+}
+impl Drop for PressureTrace {
+    fn drop(&mut self) {
+        PRESSURE_ENABLED.set(false);
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Charge the outermost stage on the VM thread. Map workers count through
+/// their join. Poll sleeps and input dispatch are outside these stages.
+pub(crate) struct SendTimer {
+    start: Instant,
+    socket: bool,
+}
+
+impl SendTimer {
+    pub(crate) fn start(socket: bool) -> Option<Self> {
+        (ENABLED.get() && !IN_SEND.replace(true)).then(|| Self {
+            start: Instant::now(),
+            socket,
+        })
+    }
+}
+
+impl Drop for SendTimer {
+    fn drop(&mut self) {
+        let duration = self.start.elapsed();
+        SEND.set(SEND.get() + duration);
+        if self.socket {
+            SOCKET.set(SOCKET.get() + duration);
+        }
+        IN_SEND.set(false);
+    }
+}
+
+pub(crate) struct Window {
+    _pressure: Option<PressureTrace>,
+    start: Instant,
+    intervals: Vec<u64>,
+    work: Vec<u64>,
+    sends: Vec<u64>,
+    socket_us: u64,
+}
+
+fn distribution(values: &mut [u64]) -> serde_json::Value {
+    values.sort_unstable();
+    let rank = |percent: usize| values[(values.len() * percent).div_ceil(100) - 1];
+    json!({"p50": rank(50), "p95": rank(95), "p99": rank(99),
+        "max": values.last(), "total": values.iter().sum::<u64>()})
+}
+
+impl Window {
+    pub(crate) fn from_env() -> Option<Self> {
+        if std::env::var_os("RUSTYOND_SERVE_SAMPLES").is_none() {
+            return None;
+        }
+        ENABLED.set(true);
+        Some(Self {
+            _pressure: PressureTrace::from_env(),
+            start: Instant::now(),
+            intervals: Vec::new(),
+            work: Vec::new(),
+            sends: Vec::new(),
+            socket_us: 0,
+        })
+    }
+
+    pub(crate) fn tick(
+        &mut self,
+        interval: Duration,
+        work: Duration,
+        vm: &Vm<'_>,
+        server: &Server,
+        commands: &CommandQueue,
+    ) {
+        self.intervals.push(interval.as_micros() as u64);
+        self.work.push(work.as_micros() as u64);
+        self.sends
+            .push(SEND.replace(Duration::ZERO).as_micros() as u64);
+        self.socket_us += SOCKET.replace(Duration::ZERO).as_micros() as u64;
+        let elapsed = self.start.elapsed();
+        if elapsed < Duration::from_secs(30) {
+            return;
+        }
+        self.start = Instant::now();
+        // The tile store represents its grid separately from arena turfs.
+        let mut objects = [0_u64; 5];
+        let heap = vm.heap();
+        let slots = heap.arena_len();
+        for id in 0..slots {
+            let index = match heap.kind_of(id) {
+                0 => continue,
+                0x08 => 0,
+                0x09 => 1,
+                0x0a => 2,
+                0x0b => 3,
+                _ => 4,
+            };
+            objects[index] += 1;
+        }
+        let virtual_cells = vm.world.tiles.as_ref().map_or(0, |tiles| {
+            let (w, h, d) = tiles.dims();
+            u64::from(w) * u64::from(h) * u64::from(d)
+        });
+        let (connections, queued_bytes) = server.send_queue_size();
+        let sites = vm.error_sites.borrow();
+        let runtime_total: u64 = sites.values().map(|s| s.count).sum();
+        let mut runtime_sites: Vec<_> = sites
+            .iter()
+            .map(|((msg, file, line), site)| (file, *line, &site.proc, msg, site.count))
+            .collect();
+        runtime_sites.sort_unstable();
+        let lists = vm.lists();
+        let dead_lists: u64 = lists
+            .dead
+            .borrow()
+            .iter()
+            .map(|bits| u64::from(bits.count_ones()))
+            .sum();
+        let (icons, pixels, resources) = vm.icon_store.retained_bytes();
+        let fields = heap.memory_sample(vm.class_paths.len());
+        let storage = json!({
+            "arena_bytes": heap.arena_capacity() * size_of::<crate::runtime::ObjSlot>(),
+            "live_field_bytes": fields.live_field_bytes, "dead_field_bytes": fields.dead_field_bytes,
+            "list_header_bytes": lists.items.borrow().header_bytes(),
+            "assoc_header_bytes": lists.assoc.borrow().header_bytes(),
+            "refcounts": vm.world.ref_counts.borrow().memory_stats(),
+            "scene": server.scene_memory(),
+        });
+        let n = self.intervals.len();
+        let row = json!({
+            "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+            "window_s": elapsed.as_secs_f64(), "tick": vm.now.get(), "ticks": n,
+            "interval_us": distribution(&mut self.intervals), "loop_work_us": distribution(&mut self.work),
+            "send_us": distribution(&mut self.sends), "socket_write_us": self.socket_us,
+            "connections": connections, "queued_bytes": queued_bytes, "commands": commands.len(),
+            "pending_tasks": vm.pending.borrow().len(), "runtime_total": runtime_total, "runtime_sites": runtime_sites,
+            "storage": storage,
+            "objects": {"mobs": objects[0], "objs": objects[1], "arena_turfs": objects[2], "areas": objects[3],
+                "other_datums": objects[4], "arena_slots": slots, "virtual_cells": virtual_cells,
+                "list_slots": lists.slot_count(), "dead_lists": dead_lists, "dynamic_strings": vm.world.dyn_strings.borrow().len(),
+                "icons": icons, "decoded_pixel_bytes": pixels, "dynamic_resource_bytes": resources},
+            "intervals_sorted_us": self.intervals, "work_sorted_us": self.work, "sends_sorted_us": self.sends,
+        });
+        eprintln!("[serve-sample] {row}");
+        self.intervals.clear();
+        self.work.clear();
+        self.sends.clear();
+        self.socket_us = 0;
+    }
+}
