@@ -292,7 +292,7 @@ impl Window {
             "list_header_bytes": lists.items.borrow().header_bytes(),
             "assoc_header_bytes": lists.assoc.borrow().header_bytes(),
             "refcounts": vm.world.ref_counts.borrow().memory_stats(),
-            "scene": server.scene_memory(),
+            "scene": server.scene_memory(vm),
         });
         let n = self.intervals.len();
         let row = json!({

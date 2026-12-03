@@ -2852,7 +2852,7 @@ fn link_local_frame(phase: Phase, typ: u16) -> bool {
 }
 
 impl Server {
-    pub(crate) fn scene_memory(&self) -> Option<serde_json::Value> {
+    pub(crate) fn scene_memory(&self, vm: &Vm<'_>) -> Option<serde_json::Value> {
         use crate::engine::memory::{map_bytes, vec_bytes};
         let w = self.world.as_ref()?;
         let level_bytes = |levels: &super::snapshot::LevelGrid| {
@@ -2868,7 +2868,7 @@ impl Server {
                 + vec_bytes(&c.identity_members)).sum::<usize>();
         Some(serde_json::json!({"cells": w.total_cells(), "objects": w.objects.len(),
             "appearances": w.appearances.len(), "bytes": bytes,
-            "images": self.images.census(), "animations": self.animations.census(),
+            "images": self.images.census(), "animations": self.animations.census(vm),
             "allocator": w.appids.census(),
             "overlay_looks": w.layered_appids.len(), "incomplete_overlay_looks": w.layered_missed.len(),
             "visual_appids": w.visual_appids.len(), "vis_objects": self.vis_objects.len(),

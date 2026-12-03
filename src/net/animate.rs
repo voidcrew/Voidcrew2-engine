@@ -183,9 +183,27 @@ impl PartialEq for RetiredEndpoints {
 impl Eq for RetiredEndpoints {}
 
 impl AnimCache {
-    pub(super) fn census(&self) -> serde_json::Value {
+    pub(super) fn census(&self, vm: &crate::runtime::Vm<'_>) -> serde_json::Value {
+        let now = vm.world.time.get();
+        let mut image_steps = 0;
+        let mut indefinite = 0;
+        let mut overdue = 0;
+        let mut long_future = 0;
+        let mut invalid = 0;
+        for (&object, steps) in self.objects.entries() {
+            if vm.is_image_object(object) { image_steps += steps.len(); }
+            for step in steps.iter() {
+                let end = step.retain_until;
+                if !end.is_finite() { invalid += 1; }
+                else if end < 0.0 { indefinite += 1; }
+                else if end < now - 3.5 { overdue += 1; }
+                else if end > now + 600.0 { long_future += 1; }
+            }
+        }
         serde_json::json!({"objects": self.objects.len(),
             "active_steps": self.objects.values().map(|s| s.len()).sum::<usize>(),
+            "image_steps": image_steps, "indefinite_steps": indefinite, "overdue_steps": overdue,
+            "end_over_60s_ahead_steps": long_future, "nonfinite_end_steps": invalid,
             "retired_steps": self.retired.len()})
     }
 

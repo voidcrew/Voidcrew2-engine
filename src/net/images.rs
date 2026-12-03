@@ -255,6 +255,8 @@ impl ImageCache {
         let looks: HashSet<_> = self.held.values().flat_map(|h| h.images.iter().map(|i| i.appid))
             .chain(self.pending_looks.iter().copied()).collect();
         serde_json::json!({"ids": self.ids.len(), "looks": looks.len(),
+            "ids_without_links": self.ids.values().filter(|i| i.holders == 0).count(),
+            "free_ids": self.free_ids.len(),
             "held": self.held.values().map(|h| h.images.len()).sum::<usize>()})
     }
 
