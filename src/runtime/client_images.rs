@@ -132,6 +132,10 @@ impl<'a> Vm<'a> {
         }
     }
 
+    pub(super) fn wire_image_released(&self, image: u32) -> bool {
+        self.client_images.borrow().wire_images.get(&image) == Some(&WireImageState::Released)
+    }
+
     pub(super) fn wire_image_held(&self, image: u32) -> bool {
         self.client_images.borrow().wire_images.get(&image) == Some(&WireImageState::PublishingOrHeld)
     }

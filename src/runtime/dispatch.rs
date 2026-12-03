@@ -234,7 +234,7 @@ impl<'a> Vm<'a> {
     /// Deletions often retire a batch of one class. Cache inherited Del as well
     /// as the native-only case, using this DMB's immutable method index.
     pub(crate) fn destructor(&self, class: usize) -> Option<usize> {
-        let index = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
+        let index = self.method_index.get_or_init(|| MethodIndex::new(self));
         if let Some((owner, proc)) = index.last_destructor.get() && owner == class {
             return proc;
         }
