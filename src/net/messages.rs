@@ -227,6 +227,20 @@ pub fn flick_target(kind: u8, ref_id: u32, aux: u16, appid: u32) -> Vec<u8> {
     w.finish()
 }
 
+/// A whole icon is a VM cache id until delivery resolves its resource ordinal.
+#[derive(Clone, Debug)]
+pub enum FlickIcon {
+    State(String),
+    Resource(u32),
+}
+
+pub fn flick_resource(ordinal: u32, kind: u8, ref_id: u32, generation: u16) -> Vec<u8> {
+    let mut w = Writer::with_capacity(12);
+    w.u8(1).u32le(ordinal).u8(kind).u32le(ref_id);
+    if generation != 0 { w.u16le(generation); }
+    w.finish()
+}
+
 /// 0x006c: the icon state a `flick()` temporarily substitutes. The tail names
 /// the same atom record as the preceding `0x00c7`, plus the icon resource
 /// ordinal already bound to that appearance.
@@ -1622,6 +1636,13 @@ mod tests {
             flick_state("f_oz1", 2, 0, 0, 1),
             vec![0x00, 0x66, 0x5f, 0x6f, 0x7a, 0x31, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
         );
+    }
+
+    #[test]
+    fn whole_icon_flick_names_the_replacement_resource_and_held_atom() {
+        assert_eq!(flick_resource(0x1234, 2, 0x456, 7),
+                   [1, 0x34, 0x12, 0, 0, 2, 0x56, 4, 0, 0, 7, 0]);
+        assert_eq!(flick_resource(0, 1, 17, 0), [1, 0, 0, 0, 0, 1, 17, 0, 0, 0]);
     }
 
     #[test]

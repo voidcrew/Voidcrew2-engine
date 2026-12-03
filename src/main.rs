@@ -1953,11 +1953,8 @@ fn publish_outbound(
                         preview(name), preview(params), data.len()
                     );
                 }
-                Outbound::Flick { clients, object, kind, state } => {
-                    eprintln!(
-                        "[out] flick kind={kind} object={object} state={} targets={clients:?}",
-                        preview(state)
-                    );
+                Outbound::Flick { clients, object, kind, .. } => {
+                    eprintln!("[out] flick kind={kind} object={object} targets={clients:?}");
                 }
                 Outbound::StatPanel { client, frame } => {
                     eprintln!(
@@ -2099,8 +2096,12 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         Outbound::Disconnect { client } => {
             server.disconnect_vm_client(client);
         }
-        Outbound::Flick { clients, object, kind, state } => {
-            server.send_flick(&clients, object, kind, &state);
+        Outbound::Flick { clients, object, kind, mut effect } => {
+            if let net::messages::FlickIcon::Resource(id) = &mut effect {
+                let Some(ordinal) = server.icon_resource_ordinal(vm, *id) else { return };
+                *id = ordinal;
+            }
+            server.send_flick(&clients, object, kind, &effect);
         }
         Outbound::StatPanel { client, frame } => {
             if !server.send_stat_frame(client, &frame) {

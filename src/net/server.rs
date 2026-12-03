@@ -5165,7 +5165,7 @@ impl Server {
     /// resolve through this client's live HUD snapshot; map atoms through the
     /// records this client holds. Both frames must name the same record
     /// ref/key and appearance id, or DreamSeeker ignores the flick.
-    pub fn send_flick(&mut self, targets: &[u32], object: u32, kind: u8, state: &str) {
+    pub fn send_flick(&mut self, targets: &[u32], object: u32, kind: u8, effect: &FlickIcon) {
         let world = self.world.as_ref();
         for c in &mut self.clients {
             if !c.sent_refresh {
@@ -5176,9 +5176,9 @@ impl Server {
             }
             if c.plan.is_some() {
                 let scene=world.map(WireWorld::send_snapshot);
-                let state=state.to_owned();
-                c.publish(move |link| link.flick(scene.as_ref(),object,kind,&state));
-            } else { c.flick(world,object,kind,state); }
+                let effect = effect.clone();
+                c.publish(move |link| link.flick(scene.as_ref(), object, kind, &effect));
+            } else { c.flick(world, object, kind, effect); }
         }
     }
 
@@ -5652,6 +5652,17 @@ impl Server {
                     });
                 }
             }
+        }
+    }
+
+    pub fn icon_resource_ordinal(&mut self, vm: &Vm<'_>, id: u32) -> Option<u32> {
+        if id & 0x8000_0000 != 0 {
+            // A resumed DM proc may queue a new icon after the regular declaration pass.
+            self.declare_vm_resources(vm);
+            vm.icon_store.client_ordinal(id)
+        } else {
+            let (crc, _) = vm.icon_store.resources().ok()?.cache_key(id)?;
+            self.resource_ordinal(crc)
         }
     }
 

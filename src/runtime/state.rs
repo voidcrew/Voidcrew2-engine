@@ -2314,7 +2314,7 @@ pub(crate) enum Outbound {
     /// `flick(icon, object)` (0x05c): temporarily play `state` on `object`.
     /// `kind` is the wire atom kind of `object`; `clients` uses the same
     /// broadcast/`/client` conventions as the other outbound actions.
-    Flick { clients: Vec<u32>, object: u32, kind: u8, state: String },
+    Flick { clients: Vec<u32>, object: u32, kind: u8, effect: crate::net::messages::FlickIcon },
     /// The `0x006a` frame at the end of a client's stat cycle.
     StatPanel { client: u32, frame: super::statpanel::StatFrame },
     /// An already-encoded client frame (`link()` 0x0079, `winclone` 0x00b1,
