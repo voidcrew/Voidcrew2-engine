@@ -254,6 +254,7 @@ fn capture_keeps_scalar_calls_sleep_resumes_and_list_signals_separate() {
 
     let path = std::env::temp_dir().join(format!("round-profile-{}.ndjson", std::process::id()));
     super::with_test_vm(|vm| {
+        let _bound = vm.exec.bind_world(&vm.world);
         let mut profile = RoundProfile::open(&path, vm.proc_paths).unwrap();
         profile.roles = vec![Role::Begin, Role::Register, Role::End, Role::Other];
         vm.round_profile = Some(Box::new(profile));
