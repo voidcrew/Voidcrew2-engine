@@ -3350,18 +3350,19 @@ impl<'a> Vm<'a> {
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     self.check_gc_read(f, lst);
-                    if lst.tag == 0x28 && f.world.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
+                    let proxy = if lst.tag == 0x28 { f.world.vars_proxies.borrow().get(&lst.data).copied() } else { None };
+                    if proxy == Some(VarProxy::Global) {
                         let value = self.global_var_read(f, idx)?;
                         self.check_gc_read(f, value);
                         stack.push(value);
                         continue;
                     }
-                    if let Some(result) = self.call_operator(f, lst, "[]", idx, depth)? {
+                    if lst.tag == 0x29 && let Some(result) = self.call_operator(f, lst, "[]", idx, depth)? {
                         self.check_gc_read(f, result);
                         stack.push(result);
                         continue;
                     }
-                    list_index_in_bounds(f, lst, idx)?;
+                    if idx.tag == 0x2a { list_index_in_bounds(f, lst, idx)?; }
                     // A list var read off a typepath (`P.ammo_type[1]`) is not a list.
                     if matches!(lst.tag, 0x00 | 0x2A) || is_typepath_list_default(lst) {
                         return Err("cannot read from list".into());
@@ -3378,14 +3379,10 @@ impl<'a> Vm<'a> {
                             stack.push(value);
                             continue;
                         }
-                        let proxy_opt = f.world.vars_proxies.borrow().get(&lst.data).copied();
-                        if idx.tag == 0x06
-                            && idx.data == self.transform_id
-                            && matches!(proxy_opt, Some(VarProxy::Obj(_)))
-                        {
-                            vars_transform_owner = proxy_opt;
+                        if idx.tag == 0x06 && idx.data == self.transform_id {
+                            vars_transform_owner = proxy;
                         }
-                        if let Some(proxy) = proxy_opt {
+                        if let Some(proxy) = proxy {
                             if idx.tag == 0x06 {
                                 if let VarProxy::Obj(owner) = proxy {
                                     let cache = f.cache.replace(Val::object(owner));

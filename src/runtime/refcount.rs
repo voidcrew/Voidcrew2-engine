@@ -397,8 +397,12 @@ impl RefCounts {
     #[inline]
     fn candidate(&mut self, value: Val) {
         if !counted::tracked(value) { return; }
-        let count = if value.tag == 0x29 { self.object(value.data) } else { self.list(value.data) };
-        if count == 0 { self.queue(value.tag, value.data, self.frame_origin()); }
+        if self.stored_zero(value) { self.queue(value.tag, value.data, self.frame_origin()); }
+    }
+
+    #[inline]
+    fn stored_zero(&self, value: Val) -> bool {
+        if value.tag == 0x29 { self.objects.is_zero(value.data) } else { self.lists.is_zero(value.data) }
     }
 
     pub(crate) fn candidate_seq(&self) -> u64 {
@@ -689,7 +693,7 @@ pub(crate) fn dropped_local(f: &Frame, old: Val) {
     counted::candidate(&f.world.ref_counts, old);
     if old.tag != 0x29 || is_tile(old.data) { return; }
     let counts = f.world.ref_counts.borrow();
-    if counts.large.is_none() || counts.object(old.data) != 0 { return; }
+    if counts.large.is_none() || !counts.objects.is_zero(old.data) { return; }
     let Some(exec) = counts.exec.upgrade() else { return };
     let frame = f as *const Frame as usize;
     if exec.current_frame.get() == frame && old.data >= exec.first_frame_object.get() {
@@ -1126,7 +1130,7 @@ impl<'a> Vm<'a> {
 
     fn stored_zero(&self, v: Val) -> bool {
         let counts = self.world.ref_counts.borrow();
-        if v.tag == 0x28 { counts.list(v.data) == 0 } else { counts.object(v.data) == 0 }
+        counts.stored_zero(v)
     }
 
     /// Look at the effective value immediately before release. This covers
@@ -1437,7 +1441,7 @@ impl<'a> Vm<'a> {
             let pending = counts.large.as_ref().unwrap();
             let lists = self.world.dmlists.borrow();
             for id in (first..end).rev() {
-                if pending.contains_list(id) && counts.list(id) == 0
+                if pending.contains_list(id) && counts.lists.is_zero(id)
                     && lists.get(id as usize).is_some_and(|items| items.contains(&target))
                 { ids.push(id); }
                 if ids.len() >= counts.query_checks_left { break; }

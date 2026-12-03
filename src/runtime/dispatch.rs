@@ -5,14 +5,23 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 
+#[derive(Clone, Copy)]
+struct StaticCall {
+    class: usize,
+    method: Option<usize>,
+    matrix_builtin: bool,
+}
+
+type DynamicCall = Cell<Option<(u32, usize, Option<usize>)>>;
+
 pub(crate) struct MethodIndex<'a> {
     methods: Vec<HashMap<&'a str, usize>>,
     classes: Vec<Option<usize>>,
     /// A call operand names the same method for the lifetime of this DMB.
     /// Keep the last receiver class for each compiled operand.
-    static_calls: Vec<Cell<Option<(usize, Option<usize>)>>>,
+    static_calls: Vec<Cell<Option<StaticCall>>>,
     /// Interned name and live receiver class determine virtual dispatch.
-    dynamic_calls: Box<[Cell<Option<(u32, usize, Option<usize>)>>]>,
+    dynamic_calls: Box<[DynamicCall]>,
     world: Option<usize>,
 }
 
@@ -29,6 +38,25 @@ impl<'a> MethodIndex<'a> {
         Self { methods, classes, world: owners.get("/world").copied(),
             dynamic_calls: vec![Cell::new(None); 1024].into_boxed_slice(),
             static_calls: vec![Cell::new(None); count] }
+    }
+
+    fn dynamic_slot(&self, name: u32, class: usize) -> &DynamicCall {
+        &self.dynamic_calls[(name as usize ^ class.wrapping_mul(31)) % self.dynamic_calls.len()]
+    }
+
+    fn cached_call(&self, var: &Var, class: usize, cache: Val) -> Option<usize> {
+        match *var {
+            Var::StaticProc(id) if cache.tag != 0x28 => {
+                let hit = self.static_calls.get(id as usize)?.get()?;
+                // Native matrices can share a fallback class with ordinary datums.
+                (hit.class == class && !hit.matrix_builtin).then_some(hit.method.unwrap_or(id as usize))
+            }
+            Var::DynamicProc(id) | Var::Field(id) => {
+                let (name, owner, resolved) = self.dynamic_slot(id, class).get()?;
+                (name == id && owner == class).then_some(resolved).flatten()
+            }
+            _ => None,
+        }
     }
 
     fn lookup(&self, row: Option<usize>, name: &str) -> Option<usize> {
@@ -174,7 +202,7 @@ impl<'a> Vm<'a> {
 
     pub(super) fn dynamic_method(&self, name_id: u32, class: usize, name: &str) -> Option<usize> {
         let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
-        let slot = &methods.dynamic_calls[(name_id as usize ^ class.wrapping_mul(31)) % methods.dynamic_calls.len()];
+        let slot = methods.dynamic_slot(name_id, class);
         if let Some((id, owner, resolved)) = slot.get() && id == name_id && owner == class {
             return resolved;
         }
@@ -186,9 +214,9 @@ impl<'a> Vm<'a> {
     pub(super) fn static_method(&self, operand: usize, class: usize, name: &str) -> Option<usize> {
         let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
         let Some(slot) = methods.static_calls.get(operand) else { return self.class_method(class, name) };
-        if let Some((previous, resolved)) = slot.get() && previous == class { return resolved; }
+        if let Some(hit) = slot.get() && hit.class == class { return hit.method; }
         let resolved = self.class_method(class, name);
-        slot.set(Some((class, resolved)));
+        slot.set(Some(StaticCall { class, method: resolved, matrix_builtin: Self::matrix_method(name).is_some() }));
         resolved
     }
 
@@ -396,6 +424,13 @@ impl<'a> Vm<'a> {
             explicit = true;
         }
         self.check_gc_read(f, target);
+        if target.tag == 0x29 && !self.debug.dynamic
+            && let Some(methods) = self.method_index.get()
+            && let Some(class) = self.dispatch_classes(target)
+            && let Some(proc) = methods.cached_call(&var, class, f.cache.get())
+        {
+            return self.invoke_resolved(proc, target, argv, arglist, f, depth);
+        }
         let method = match &var {
             Var::StaticProc(id) => self.proc_paths.get(*id as usize).and_then(|p| p.rsplit('/').next()).map(Cow::Borrowed),
             Var::DynamicProc(id) | Var::Field(id) => Some(self.string_text(*id)),
@@ -502,6 +537,10 @@ impl<'a> Vm<'a> {
             }
             _ => return self.unresolved_call(f, target, "", native_args(), depth),
         };
+        self.invoke_resolved(resolved, target, argv, arglist, f, depth)
+    }
+
+    fn invoke_resolved(&self, resolved: usize, target: Val, argv: CallArgs, arglist: Option<Val>, f: &Frame, depth: usize) -> Result<Val, String> {
         let args = match arglist {
             Some(list) => self.bind_frame_args(resolved, list, f)?,
             None => argv,

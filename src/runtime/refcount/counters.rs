@@ -11,6 +11,12 @@ pub(super) struct Counters {
 impl Counters {
     pub(super) fn len(&self) -> usize { self.inline.len() }
 
+    /// A saturated inline byte is always nonzero, irrespective of the overflow count.
+    #[inline]
+    pub(super) fn is_zero(&self, id: u32) -> bool {
+        self.inline.get(id as usize).copied().unwrap_or(0) == 0
+    }
+
     pub(super) fn get(&self, id: u32) -> u32 {
         match self.inline.get(id as usize).copied().unwrap_or(0) {
             u8::MAX => self.overflow.get(&id).copied().unwrap_or(u8::MAX.into()),
@@ -62,11 +68,13 @@ mod tests {
         for n in 1..=513 {
             assert_eq!(counts.increment(301), n);
             assert_eq!(counts.get(301), n);
+            assert_eq!(counts.is_zero(301), n == 0);
         }
         assert_eq!(counts.get(300), 0);
         for n in (0..513).rev() {
             assert_eq!(counts.decrement(301), Some(n));
             assert_eq!(counts.get(301), n);
+            assert_eq!(counts.is_zero(301), n == 0);
         }
         assert_eq!(counts.decrement(301), None);
         assert!(counts.overflow.is_empty());
