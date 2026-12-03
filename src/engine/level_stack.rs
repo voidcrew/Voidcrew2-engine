@@ -175,7 +175,7 @@ pub(super) fn resolve_rows(
                     let key = apps.iter().map(|v| v.data).collect();
                     let value = *lists.entry(key).or_insert_with(|| {
                         tiles
-                            .cached_overlay_list(overlays, |v| vm.lists().items(v.data) == apps)
+                            .cached_image_value(overlays, |v| vm.lists().items(v.data) == apps)
                             .unwrap_or_else(|| Val {
                                 tag: 0x28,
                                 data: vm.lists().create(apps, false),

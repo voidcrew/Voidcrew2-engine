@@ -237,6 +237,9 @@ pub(crate) fn resolve_planet_images(
     }
     let mut by_state = BTreeMap::<String, Vec<u16>>::new();
     if let Some(tiles) = vm.world.tiles.as_deref() {
+        if let Some(appearance) = tiles.certified.smoothed(path) {
+            appearance.validate_recipe(tile)?;
+        }
         for image in tiles.class_images(class) {
             let effective = |name| {
                 vm.string_ids(name)
@@ -342,6 +345,36 @@ pub(super) fn image_field(key: &str) -> bool {
         | "baseturfs" | "name" | "icon_state" | "smoothing_groups" | "canSmoothWith")
 }
 
+fn define_rock_overlay(cx: &BridgeCx, class: u32, row: &mut BTreeMap<String, Val>) -> Result<(), String> {
+    let vm = cx.vm;
+    let overlay = row.remove("wall_overlay").ok_or("missing static wall_overlay")?;
+    let app = if overlay.tag == 0x29 && class_path(vm, overlay) == Some("/mutable_appearance") {
+        vm.read_appearance(cx.frame, overlay)
+    } else { overlay };
+    if app.tag != crate::runtime::APPEARANCE { return Err("expected wall appearance".into()) }
+    // Appearance entries omit engine defaults. Reject overlays with their own
+    // filters, children, colour, transparency, offsets or transforms.
+    let allowed = ["icon","icon_state","layer","plane","appearance_flags"].map(|name| vm.alloc_string(name.into()));
+    if !vm.appearances.borrow().entries.get(app.data as usize).is_some_and(|entry|
+        entry.entries().all(|(id,_)| id >= u32::MAX-3 || allowed.contains(&id))) {
+        return Err("wall_overlay must be a static rock mask".into());
+    }
+    let field = |name: &str| vm.appearance_field(app, vm.alloc_string(name.into()));
+    let icon = field("icon");
+    let state = field("icon_state");
+    if icon.tag != 0x0c || vm.icon_store.resource_name(icon.data).is_none_or(|p| p.replace('\\', "/") != "icons/turf/mining.dmi")
+        || state.tag != 0x06 || vm.string_of(state.data) != "rock"
+        || field("layer") != Val::num(-1.) || field("appearance_flags") != Val::num(8.) || field("plane") != Val::num(-5.) {
+        return Err("expected mining.dmi rock with RESET_TRANSFORM on WALL_PLANE".into());
+    }
+    let overlays = vm.special_list_ids()[0];
+    let cached = tiles(cx)?.class_images(class).into_iter()
+        .filter_map(|i| tiles(cx).ok()?.image_value(i, overlays))
+        .find(|v| vm.lists().items(v.data) == [app]);
+    row.insert("overlays".into(), cached.unwrap_or_else(|| api::make_list(cx, &[app])));
+    Ok(())
+}
+
 fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let vm = cx.vm;
     let class = api::arg_class(cx, a, 0)?;
@@ -351,6 +384,7 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     if !registry.reviewed(path) {
         return Err("class is not a reviewed direct turf".into());
     }
+    let smoothed = registry.smoothed(path);
     let mut row = BTreeMap::new();
     for (k, v) in api::assoc_items(cx, a[1])? {
         if k.tag != 0x06 {
@@ -360,7 +394,8 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         if name == "vis_contents" && v.tag == 0x28 && vm.lists().len(v.data) == 0 {
             continue;
         }
-        if !image_field(&name) && !matches!(name.as_str(), "version" | "wall_overlay") {
+        let appearance_field = smoothed.is_some() && matches!(name.as_str(), "icon" | "transform" | "no_rock_mask");
+        if !image_field(&name) && !appearance_field && !matches!(name.as_str(), "version" | "wall_overlay") {
             return Err(format!("unsupported image var {name}"));
         }
         row.insert(name, v);
@@ -397,7 +432,9 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         None => 3,
         _ => return Err("unsupported image version".into()),
     };
-    if version >= 3 {
+    if let Some(appearance) = smoothed.as_ref() {
+        appearance.check_image(cx, class, &mut row)?;
+    } else if version >= 3 {
         let initial = class_field(vm,class,"flags_1").filter(|v| v.tag == 0x2a).map_or(0, |v| v.as_f32() as u32);
         let required = initial | 32 | if wall { 1 << 13 } else { 0 };
         if row["flags_1"] != Val::num(required as f32) { return Err("image flags differ from reviewed initializer".into()) }
@@ -408,31 +445,9 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
             || row["flags_1"].as_f32() as u32 & (1 << 13) == 0 {
             return Err("mineral image requires opaque initialized HTML wall flags and no shared air".into());
         }
-        let overlay = row.remove("wall_overlay").ok_or("missing static wall_overlay")?;
-        let app = if overlay.tag == 0x29 && class_path(vm, overlay) == Some("/mutable_appearance") {
-            vm.read_appearance(cx.frame, overlay)
-        } else { overlay };
-        if app.tag != crate::runtime::APPEARANCE { return Err("expected wall appearance".into()) }
-        // Appearance entries omit engine defaults. Reject overlays with their own
-        // filters, children, colour, transparency, offsets or transforms.
-        let allowed = ["icon","icon_state","layer","plane","appearance_flags"].map(|name| vm.alloc_string(name.into()));
-        if !vm.appearances.borrow().entries.get(app.data as usize).is_some_and(|entry|
-            entry.entries().all(|(id,_)| id >= u32::MAX-3 || allowed.contains(&id))) {
-            return Err("wall_overlay must be a static rock mask".into());
+        if !smoothed.as_ref().is_some_and(|appearance| appearance.no_rock_mask) {
+            define_rock_overlay(cx, class, &mut row)?;
         }
-        let field = |name: &str| vm.appearance_field(app, vm.alloc_string(name.into()));
-        let icon = field("icon");
-        let state = field("icon_state");
-        if icon.tag != 0x0c || vm.icon_store.resource_name(icon.data).is_none_or(|p| p.replace('\\', "/") != "icons/turf/mining.dmi")
-            || state.tag != 0x06 || vm.string_of(state.data) != "rock"
-            || field("layer") != Val::num(-1.) || field("appearance_flags") != Val::num(8.) || field("plane") != Val::num(-5.) {
-            return Err("expected mining.dmi rock with RESET_TRANSFORM on WALL_PLANE".into());
-        }
-        let overlays = vm.special_list_ids()[0];
-        let cached = tiles(cx)?.class_images(class).into_iter()
-            .filter_map(|i| tiles(cx).ok()?.image_value(i, overlays))
-            .find(|v| vm.lists().items(v.data) == [app]);
-        row.insert("overlays".into(), cached.unwrap_or_else(|| api::make_list(cx, &[app])));
     } else {
         if row.contains_key("wall_overlay") || row.contains_key("directional_opacity")
             || row.get("planetary_atmos").is_some_and(|v| *v != Val::num(1.)) {

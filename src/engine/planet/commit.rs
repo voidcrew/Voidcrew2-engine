@@ -245,21 +245,28 @@ impl Prepared {
         for &(i, pending, candidate, edge) in &self.representatives {
             let c = d.cells[i];
             let look = d.looks[usize::from(c.look)];
-            let wall =
-                crate::engine::level::bridge::mineral(&cx.vm.class_paths[look.class as usize]);
+            let path = &cx.vm.class_paths[look.class as usize];
+            let wall = crate::engine::level::bridge::mineral(path);
+            let smoothed = tiles.certified.is_smoothed(path);
+            let worker_state = wall || smoothed;
             let image = if look.image == 0
                 || (pending && !(candidate && tiles.image_version(look.image) >= 3))
-                || (wall && edge)
+                || (worker_state && edge && !(smoothed && src.has_smoothing_halo))
             {
                 0
-            } else if !wall {
+            } else if !worker_state {
                 look.image
             } else if let Some(&id) = variants.get(&c.look) {
                 id
             } else {
                 let field = cx.vm.alloc_string("icon_state".into());
                 let state = api::make_text(cx, &src.icon_states[usize::from(c.look)]);
-                let id = tiles.specialize_image(look.image, &[(field, state)])?;
+                let mut fields = vec![(field, state)];
+                if smoothed {
+                    let junction = cx.vm.alloc_string("smoothing_junction".into());
+                    fields.push((junction, Val::num(f32::from(look.junction))));
+                }
+                let id = tiles.specialize_image(look.image, &fields)?;
                 variants.insert(c.look, id);
                 id
             };

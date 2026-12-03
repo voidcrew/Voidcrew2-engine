@@ -890,7 +890,7 @@ impl TileMap {
         self.intern_image(ImageRow { class, values, aliases, version, derived: false })
     }
 
-    pub(crate) fn cached_overlay_list(&self, field: u32, matches: impl Fn(Val) -> bool) -> Option<Val> {
+    pub(crate) fn cached_image_value(&self, field: u32, matches: impl Fn(Val) -> bool) -> Option<Val> {
         self.images.borrow().iter().filter_map(|row| row.value(field)).find(|&v| matches(v))
     }
 
