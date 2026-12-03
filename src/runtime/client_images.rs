@@ -45,9 +45,16 @@ pub(crate) enum ImageEvent {
 }
 
 impl ImageEvent {
-    /// Field values in a queued look. They are native-owned snapshots, not DM
+    fn image(&self) -> u32 {
+        match *self {
+            Self::Add { image, .. } | Self::Remove { image, .. } | Self::Update { image, .. } => image,
+        }
+    }
+
+    /// The target and field values in a queued look. They are native-owned snapshots, not DM
     /// slots, so they keep a value alive until the net layer sends the frame.
     pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
+        visit(Val::object(self.image()));
         match self {
             ImageEvent::Add { fields, .. } | ImageEvent::Update { fields, .. } => {
                 for (_, value) in fields.entries() {
@@ -57,6 +64,12 @@ impl ImageEvent {
             ImageEvent::Remove { .. } => {}
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WireImageState {
+    PublishingOrHeld,
+    Released,
 }
 
 /// The clients' `images` lists and the changes waiting for the net layer.
@@ -69,7 +82,7 @@ pub(crate) struct ClientImages {
     loc_var: Option<u32>,
     /// Only images for which the server has assigned a wire id participate.
     /// These are notifications keyed by identity, never VM reference roots.
-    wire_images: HashSet<u32>,
+    wire_images: HashMap<u32, WireImageState>,
     deleted_wire_images: Vec<u32>,
 }
 
@@ -105,12 +118,27 @@ pub(crate) struct ImageWrite {
 
 impl<'a> Vm<'a> {
     pub(crate) fn watch_wire_image(&self, image: u32) {
-        self.client_images.borrow_mut().wire_images.insert(image);
+        self.client_images.borrow_mut().wire_images.insert(image, WireImageState::PublishingOrHeld);
+    }
+
+    /// Last-link removal has finished publication. A new create can revoke
+    /// this state before the next quiescent collection.
+    pub(crate) fn released_wire_image(&self, image: u32) {
+        if let Some(state) = self.client_images.borrow_mut().wire_images.get_mut(&image)
+            && *state != WireImageState::Released
+        {
+            *state = WireImageState::Released;
+            counted::candidate(&self.world.ref_counts, Val::object(image));
+        }
+    }
+
+    pub(super) fn wire_image_released(&self, image: u32) -> bool {
+        self.client_images.borrow().wire_images.get(&image) == Some(&WireImageState::Released)
     }
 
     pub(super) fn forget_wire_image(&self, object: u32) {
         let mut images = self.client_images.borrow_mut();
-        if images.wire_images.remove(&object) {
+        if images.wire_images.remove(&object).is_some() {
             images.deleted_wire_images.push(object);
         }
     }
@@ -173,6 +201,7 @@ impl<'a> Vm<'a> {
         let mut deferred = Vec::new();
         for event in events {
             if keep(&event) {
+                counted::candidate(&self.world.ref_counts, Val::object(event.image()));
                 kept.push(event);
             } else {
                 deferred.push(event);

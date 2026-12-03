@@ -527,6 +527,9 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        if self.heap().class_of(id).is_some_and(|class| self.world.dir_set.image_class() == Some(class)) {
+            self.world.dir_set.set_bits(id, Default::default());
+        }
         self.forget_wire_image(id);
         self.world.light_deleted(id);
         self.world.ref_counts.borrow_mut().forget_finalizer(id);

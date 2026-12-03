@@ -383,9 +383,9 @@ impl ImageCache {
     /// The ordered image frames have captured their Looks and animation steps
     /// own both endpoints. Only the latest look on each link remains pinned.
     /// VM deletion and last-link removal can arrive in either order.
-    pub(super) fn finish_publication(&mut self, world: &mut WireWorld, mut deleted: Vec<u32>) {
+    pub(super) fn finish_publication(&mut self, world: &mut WireWorld, mut candidates: Vec<u32>, mut released: impl FnMut(u32)) {
         let _wire = crate::serve_samples::WireStage::UnheldImages.time();
-        for object in &deleted {
+        for object in &candidates {
             if let Some(identity) = self.ids.get_mut(object) {
                 identity.deleted = true;
             }
@@ -401,8 +401,8 @@ impl ImageCache {
             if let Some(appid) = change.old {
                 world.release_appearance(appid);
                 identity.holders -= 1;
-                if identity.deleted && identity.holders == 0 {
-                    deleted.push(change.object);
+                if identity.holders == 0 {
+                    candidates.push(change.object);
                 }
             }
         }
@@ -411,12 +411,16 @@ impl ImageCache {
         }
         // Multiple deletions in a publication use the existing deterministic
         // object order before putting their ids on the free stack.
-        deleted.sort_unstable();
-        deleted.dedup();
-        for object in deleted {
-            if self.ids.get(&object).is_some_and(|id| id.holders == 0)
-                && let Some(id) = self.ids.remove(&object) {
+        candidates.sort_unstable();
+        candidates.dedup();
+        for object in candidates {
+            let Some(identity) = self.ids.get(&object) else { continue };
+            if identity.holders != 0 { continue; }
+            if identity.deleted {
+                let id = self.ids.remove(&object).unwrap();
                 self.free_ids.push(id.wire_id);
+            } else {
+                released(object);
             }
         }
     }
@@ -503,7 +507,7 @@ mod tests {
         for conn in [1, 2] {
             cache.held.entry(conn).or_default().add(img(7, image_id, first, 0));
         }
-        cache.finish_publication(&mut world, vec![]);
+        cache.finish_publication(&mut world, vec![], |_| {});
 
         let mut history = Vec::new();
         for i in 2..100 {
@@ -514,16 +518,22 @@ mod tests {
         assert!(history.iter().all(|id| world.appearances.contains_key(id)));
         // The staged sender already captured the bodies for each ordered action.
         let queued_looks = world.appearances.clone();
-        cache.finish_publication(&mut world, vec![]);
+        cache.finish_publication(&mut world, vec![], |_| {});
         let last = history.pop().unwrap();
         assert!(history.iter().all(|id| !world.appearances.contains_key(id)));
         assert!(history.iter().all(|id| queued_looks.contains_key(id)));
         assert!(world.appearances.contains_key(&first), "second link still holds the first look");
         assert!(world.appearances.contains_key(&last));
         cache.forget_connection(2);
-        cache.finish_publication(&mut world, vec![]);
+        let mut released = Vec::new();
+        cache.finish_publication(&mut world, vec![], |object| released.push(object));
+        assert!(released.is_empty(), "link 1 still holds the image");
         assert!(!world.appearances.contains_key(&first));
         assert!(world.appearances.contains_key(&last));
+        cache.forget_connection(1);
+        cache.finish_publication(&mut world, vec![], |object| released.push(object));
+        assert_eq!(released, [7]);
+        assert_eq!(cache.image_id(7), image_id);
     }
 
     #[test]
@@ -535,12 +545,12 @@ mod tests {
         let link = cache.held.entry(1).or_default();
         link.add(img(7, id, appid, 0));
         link.remove(0);
-        cache.finish_publication(&mut world, vec![]);
+        cache.finish_publication(&mut world, vec![], |_| {});
 
         assert_eq!(cache.image_id(7), id);
         assert_eq!(cache.image_id(8), id + 1);
         assert!(!world.appearances.contains_key(&appid));
-        cache.finish_publication(&mut world, vec![7]);
+        cache.finish_publication(&mut world, vec![7], |_| {});
         assert!(!cache.ids.contains_key(&7));
         assert_eq!(cache.image_id(9), id);
     }
@@ -552,11 +562,11 @@ mod tests {
         let id = cache.image_id(7);
         let appid = cache.intern(vec![0, 0, 0, 0, 0x11], &mut world, &mut Vec::new());
         cache.held.entry(1).or_default().add(img(7, id, appid, 0));
-        cache.finish_publication(&mut world, vec![7]);
+        cache.finish_publication(&mut world, vec![7], |_| {});
         assert_eq!(cache.image_id(8), id + 1);
         assert!(world.appearances.contains_key(&appid));
         cache.forget_connection(1);
-        cache.finish_publication(&mut world, vec![]);
+        cache.finish_publication(&mut world, vec![], |_| {});
         assert_eq!(cache.image_id(9), id);
         assert!(!world.appearances.contains_key(&appid));
     }

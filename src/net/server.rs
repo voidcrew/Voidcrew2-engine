@@ -3678,6 +3678,9 @@ impl Server {
         let desired = desired_image_children(vm, world, &held);
         let mut retracted_links = HashSet::new();
         let pending_frames: Vec<_> = frames.into_iter().map(|(order, conn, frame)| {
+            if let Out::Create { image, .. } = &frame {
+                vm.watch_wire_image(image.object);
+            }
             let children = match &frame {
                 Out::Create { image, .. } | Out::Modify(image) => {
                     let records = image_child_entries(vm, world, std::slice::from_ref(image));
@@ -3826,7 +3829,7 @@ impl Server {
         drop(animation_phase);
         self.flush_image_frames();
         if let Some(world) = self.world.as_mut() {
-            self.images.finish_publication(world, vm.take_deleted_wire_images());
+            self.images.finish_publication(world, vm.take_deleted_wire_images(), |object| vm.released_wire_image(object));
         }
         let desired = self.world.as_ref()
             .map(|world| desired_image_children(vm, world, &self.images.held))
