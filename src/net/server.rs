@@ -492,6 +492,7 @@ impl ServerConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    AwaitingRebootAck,
     Handshake,
     AwaitingLogin,
     /// No VM login or world traffic while the member lacks a verdict.
@@ -2155,6 +2156,18 @@ const CACHE_SLACK: u16 = 4;
 const DOOR_LOGIN_LIMIT: Duration = Duration::from_secs(15);
 const DOOR_GAME_CHECK_LIMIT: Duration = Duration::from_secs(30);
 
+/// Transport and host policy survive a round. All per-world references are
+/// dropped before the next DMB is opened.
+pub(crate) struct RebootLinks {
+    listener: TcpListener,
+    clients: Vec<Client>,
+    next_conn_id: u64,
+    door_passes: Option<super::door::SharedPasses>,
+    limits: super::limits::LimitTracker,
+    flood: lifecycle::TopicFlood,
+    started: Instant,
+}
+
 pub struct Server {
     door_passes: Option<super::door::SharedPasses>,
     capture_dir: Option<std::path::PathBuf>,
@@ -2947,7 +2960,7 @@ fn link_local_frame(phase: Phase, typ: u16) -> bool {
     match phase {
         Phase::Handshake => typ == C2S_HANDSHAKE,
         Phase::AwaitingLogin => typ == C2S_HANDSHAKE,
-        Phase::DoorHold { .. } | Phase::AwaitingAdmission | Phase::StartingClient
+        Phase::AwaitingRebootAck | Phase::DoorHold { .. } | Phase::AwaitingAdmission | Phase::StartingClient
         | Phase::AwaitingCertificate { .. } | Phase::Redirecting { .. } | Phase::Quitting { .. } => false,
         Phase::Active => matches!(typ,
             C2S_HANDSHAKE | C2S_RESDECLARE | C2S_RESOURCE |
@@ -3004,14 +3017,48 @@ impl Server {
     }
 
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
-        let listener = TcpListener::bind(config.listen)?;
-        listener.set_nonblocking(true)?;
+        Self::bind_round(config, None)
+    }
+
+    pub(crate) fn recycle_links(self) -> RebootLinks {
+        let mut clients = Vec::new();
+        for mut client in self.clients {
+            if !self.lifecycle.admitted(&client) || client.vm_client.is_none() { continue; }
+            client.send(WORLD_REBOOT, &[]);
+            if client.flush().is_err() { continue; }
+            let mut next = Client::new(client.stream, client.map.addr, client.map.conn_id, client.show_popup_menus);
+            next.reader = client.reader;
+            next.door_pass = client.door_pass;
+            next.map.out = client.map.out;
+            next.map.phase = Phase::AwaitingRebootAck;
+            next.map.key = client.map.key;
+            next.map.seq = client.map.seq;
+            next.map.display_key = client.map.display_key;
+            next.map.computer_id = client.map.computer_id;
+            next.map.build = client.map.build;
+            next.map.require_hub_cert = client.map.require_hub_cert;
+            clients.push(next);
+        }
+        RebootLinks { listener: self.listener, clients, next_conn_id: self.next_conn_id,
+            door_passes: self.door_passes, limits: self.limits, flood: self.lifecycle.flood, started: self.started }
+    }
+
+    pub(crate) fn bind_round(config: ServerConfig, links: Option<RebootLinks>) -> io::Result<Self> {
+        let (listener, clients, next_conn_id, door_passes, limits, flood, started) = match links {
+            Some(old) => (old.listener, old.clients, old.next_conn_id, old.door_passes, old.limits, old.flood, old.started),
+            None => {
+                let listener = TcpListener::bind(config.listen)?;
+                listener.set_nonblocking(true)?;
+                let passes = config.door.as_ref().map(super::door::start).transpose()?;
+                (listener, Vec::new(), 1, passes, super::limits::LimitTracker::new(config.limits.clone()),
+                    lifecycle::TopicFlood::from_limits(&config.limits), Instant::now())
+            }
+        };
         let mut resource_ordinals = HashMap::new();
         for (i, r) in config.resources.iter().enumerate() {
             resource_ordinals.entry(r.id).or_insert(i as u32);
         }
         // Replay captures include the session key. Keep strict sessions out of them.
-        let door_passes = config.door.as_ref().map(super::door::start).transpose()?;
         let capture_dir = if config.strict_login() {
             None
         } else {
@@ -3028,16 +3075,14 @@ impl Server {
             config.listen.ip(),
             config.limits.topic_trust.as_deref(),
         );
-        let flood = lifecycle::TopicFlood::from_limits(&config.limits);
-        let limits = super::limits::LimitTracker::new(config.limits.clone());
         Ok(Self {
             resource_ordinals,
             map_journal: MapJournal::default(),
             door_passes, capture_dir, capture_serial, link_workers: Default::default(),
-            listener, config: Arc::new(config), clients: Vec::new(), world: None,
+            listener, config: Arc::new(config), clients, world: None,
             commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
-            mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
+            mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id,
             winget_replies: Vec::new(), winget_sent: HashMap::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
@@ -3052,7 +3097,7 @@ impl Server {
             failed_links: Vec::new(),
             lifecycle: lifecycle::LinkGate::new(flood, topic_trust),
             limits,
-            started: Instant::now(),
+            started,
             #[cfg(test)]
             clock_offset: Duration::ZERO,
             #[cfg(test)]
@@ -6228,13 +6273,20 @@ impl Server {
         // All other bodies are encrypted with K_login.
         let key = self.clients[idx].key.ok_or("no session key")?;
         let plain = decrypt_body(&f.payload, key).map_err(|_| "bad body checksum".to_string())?;
+        if self.clients[idx].phase == Phase::AwaitingRebootAck {
+            if typ == WORLD_REBOOT {
+                self.refuse_if_topic_banned(idx)?;
+                let phase = if self.config.strict_login() { Phase::AwaitingAdmission } else { Phase::Active };
+                self.clients[idx].phase = phase;
+                self.logins.push(self.clients[idx].login_event());
+                if !self.hold_login(idx) { self.send_init_burst(idx); }
+            }
+            return Ok(());
+        }
         if typ == C2S_CONNECTION_TEST {
             return Err(self.answer_connection_test(idx));
         }
         if typ == C2S_HANDSHAKE {
-            // DD accepts a second version message only on a link a world
-            // reboot recycled. rustyond has no `world.Reboot()` yet, so every
-            // repeat is "unexpected".
             return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
         }
         if self.clients[idx].phase == Phase::AwaitingLogin {

@@ -18,6 +18,7 @@ use std::cell::{Cell, RefCell};
 #[derive(Default)]
 pub(crate) struct WorldLifecycle {
     shutdown: Cell<bool>,
+    reboot: Cell<bool>,
     /// `world/Del` already ran for this shutdown.
     del_ran: Cell<bool>,
     /// The network serve loop ends the world itself (it closes links first).
@@ -82,20 +83,38 @@ impl Vm<'_> {
         self.lifecycle.shutdown.get()
     }
 
-    /// Run `world/Del` for the pending shutdown, once. It may not hold the
-    /// shutdown up: a `world/Del` that sleeps is left behind (DD instead lets
-    /// it sleep for up to 30 seconds).
+    pub(crate) fn reboot_pending(&self) -> bool { self.lifecycle.reboot.get() }
+
+    /// Shutdown gives a sleeping Del up to thirty seconds to finish. Track its
+    /// outermost continuation so a second sleep, or a sleep in a callee, counts
+    /// against the same deadline.
     pub(crate) fn run_world_del(&self) {
-        if self.lifecycle.del_ran.replace(true) {
-            return;
-        }
+        if self.lifecycle.del_ran.replace(true) { return; }
         let Some(proc) = self.world_proc("Del") else { return };
         let suspended = self.exec.suspended.replace(false);
         if let Err(error) = self.call_as(proc, Vec::new(), 0, WORLD, Val::null()) {
             eprintln!("world/Del error: {error}");
         }
-        if self.exec.suspended.get() {
-            eprintln!("[rustyond] world/Del slept; the shutdown does not wait for it (dd.exe waits up to 30 s)");
+        if self.exec.suspended.get() && let Some(hook) = self.hook_suspended_call() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                self.byondapi_pump();
+                self.engine.jobs.pump(self);
+                let next = self.pending.borrow().iter().enumerate().find_map(|(i, task)| {
+                    (task.frames.last().and_then(|f| f.hook) == Some(hook)).then_some((i, task.wake))
+                });
+                let Some((index, wake)) = next else { break };
+                if std::time::Instant::now() >= deadline { break; }
+                if wake <= self.now.get() {
+                    let task = self.pending.borrow_mut().remove(index);
+                    self.resume_chain(task.frames);
+                } else {
+                    let tick = std::time::Duration::from_secs_f64((f64::from(self.world.tick_lag.get()) / 10.0).clamp(0.001, 30.0));
+                    std::thread::sleep(tick.min(deadline.saturating_duration_since(std::time::Instant::now())));
+                    self.advance_clock();
+                }
+            }
+            self.lifecycle.hook_results.borrow_mut().retain(|(id, _, _)| *id != hook);
         }
         self.exec.suspended.set(suspended);
     }
@@ -112,7 +131,7 @@ impl Vm<'_> {
     /// Headless runs end the process once the shutdown's `world/Del` ran.
     /// The serve loop handles its own shutdown (it closes the links first).
     pub(crate) fn finish_headless_shutdown(&self) {
-        if !self.shutdown_pending() || self.lifecycle.serve_loop.get() {
+        if !self.shutdown_pending() || self.reboot_pending() || self.lifecycle.serve_loop.get() {
             return;
         }
         self.run_world_del();
@@ -171,10 +190,13 @@ impl Vm<'_> {
                 Some(Ok(Val::null()))
             }
             "Reboot" => {
-                self.diagnose(
-                    f,
-                    "world/Reboot's default action (reload the world and reconnect clients) is not implemented; the world keeps running".to_owned(),
-                );
+                self.lifecycle.reboot.set(true);
+                self.request_shutdown();
+                // The proc invoking native Reboot never returns to its caller.
+                self.pending.borrow_mut().push(TaskState {
+                    frames: Vec::new(), wake: u64::MAX, winget: None, prompt: None,
+                });
+                self.exec.suspended.set(true);
                 Some(Ok(Val::null()))
             }
             // Default action: look the key up in the host's "ban" config set and

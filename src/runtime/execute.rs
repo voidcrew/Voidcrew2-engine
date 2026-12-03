@@ -2033,6 +2033,10 @@ impl<'a> Vm<'a> {
                             f.flag = false;
                         } else if let Some(result) = self.world_builtin(name, f.src, f) {
                             out = result?;
+                            if self.exec.suspended.get() {
+                                self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
+                                return Ok(Outcome::Yielded);
+                            }
                             f.flag = self.truthy(&out);
                         } else if let Some(result) = self.client_builtin(name, f.src, &argv, f, depth) {
                             out = result?;

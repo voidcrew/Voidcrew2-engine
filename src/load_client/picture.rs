@@ -35,6 +35,12 @@ impl PictureCapture {
         })
     }
 
+    pub(super) fn reboot(&mut self) {
+        self.state = Picture::default();
+        self.errors.clear();
+        self.last_marker = None;
+    }
+
     pub(super) fn apply(&mut self, typ: u16, body: &[u8]) {
         if self.state.apply(typ, body).is_none() {
             let key = format!("0x{typ:04x}");
