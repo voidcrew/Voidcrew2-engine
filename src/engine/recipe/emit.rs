@@ -197,6 +197,11 @@ pub(super) fn level(
     .into_iter()
     .map(|(name, bytes)| ColumnData { name, bytes })
     .collect();
+    let junction_classes = classes
+        .values
+        .iter()
+        .map(|id| spec.classes[id].smoothing_flags & 3 != 0)
+        .collect();
     let data = LevelData {
         width,
         height,
@@ -217,6 +222,7 @@ pub(super) fn level(
             scan_states: scans.values.into_iter().map(str::to_owned).collect(),
             mineral_floors: floors.values,
             icon_states: states,
+            junction_classes: Some(junction_classes),
         },
         meta,
     ))

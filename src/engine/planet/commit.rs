@@ -33,6 +33,10 @@ impl Prepared {
             || n == 0
             || n != width * usize::from(d.height)
             || src.image_candidates.len() != n
+            || src
+                .junction_classes
+                .as_ref()
+                .is_some_and(|c| c.len() != d.classes.len())
         {
             return Err("invalid planet dimensions".into());
         }
@@ -164,9 +168,14 @@ impl Prepared {
             };
             let kind = tiles.bindings.kind(id);
             let values = match col {
-                Packed::Numbers(nums, wanted) if kind == *wanted => {
-                    ColumnValues::Direct(nums.clone())
-                }
+                Packed::Numbers(nums, wanted) if kind == *wanted => ColumnValues::Direct {
+                    values: nums.clone(),
+                    classes: if *name == "smoothing_junction" {
+                        src.junction_classes.clone()
+                    } else {
+                        None
+                    },
+                },
                 Packed::Indices(indices, max)
                     if matches!(kind, ColKind::Palette8 | ColKind::Palette16 | ColKind::Val) =>
                 {
