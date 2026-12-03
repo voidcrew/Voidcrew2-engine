@@ -27,6 +27,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
         entry("rd_area_turfs", 2, area_members),
         entry("rd_area_turf_count", 2, area_count),
+        entry("rd_class_certify", 2, certify::certify),
         entry("rd_image_define", 2, define),
         entry("rd_world_hash", 5, hash),
         entry("rd_level_finish_air", 6, crate::engine::planet::bridge::v2::finish_air),
@@ -123,10 +124,17 @@ const WALLS: &[&str] = &[
     "/turf/closed/mineral/random/high_chance/volcanic/voidcrew",
     "/turf/closed/mineral/random/snow",
 ];
+/// The air-finishing path receives a class path without a VM argument.
 pub(crate) fn reviewed(path: &str) -> bool {
+    let world = crate::runtime::exec_ctx::ExecCtx::current_world();
+    world.as_ref().and_then(|w| w.tiles.as_deref())
+        .map_or_else(|| legacy_reviewed(path), |tiles| tiles.certified.reviewed(path))
+}
+
+pub(super) fn legacy_reviewed(path: &str) -> bool {
     REVIEWED.contains(&path) || BANKS.contains(&path) || WALLS.contains(&path)
 }
-fn emitting(path: &str, state: &str) -> bool {
+pub(super) fn legacy_emitting(path: &str, state: &str) -> bool {
     BANKS[..2].contains(&path) && matches!(state, "basalt1" | "basalt2" | "basalt3" | "basalt5" | "basalt9")
 }
 
@@ -174,7 +182,7 @@ pub(crate) fn class_field(vm: &Vm, class: u32, name: &str) -> Option<Val> {
 
 // The exporter supplies the weighted roll. At definition time verify its result
 // is in the reviewed domain; installing the chosen image performs no second roll.
-fn reviewed_state(path: &str, state: &str) -> bool {
+pub(super) fn legacy_state(path: &str, state: &str) -> bool {
     let numbered = |prefix: &str, first: u8, last: u8| {
         state
             .strip_prefix(prefix)
@@ -220,7 +228,7 @@ pub(crate) fn resolve_planet_images(
     tile: &mut crate::engine::planet::spec::TileClass,
 ) -> Result<(), String> {
     let path = &vm.class_paths[class as usize];
-    if !reviewed(path) {
+    if !vm.world.tiles.as_deref().map_or_else(|| legacy_reviewed(path), |tiles| tiles.certified.reviewed(path)) {
         tile.image = 0;
         for (image, _) in &mut tile.icon_variants {
             *image = 0;
@@ -242,7 +250,7 @@ pub(crate) fn resolve_planet_images(
             }) {
                 continue;
             }
-            let state = (if WALLS.contains(&path.as_str()) { class_field(vm, class, "base_icon_state") } else { effective("icon_state") })
+            let state = (if mineral(path) { class_field(vm, class, "base_icon_state") } else { effective("icon_state") })
                 .filter(|v| v.tag == 0x06)
                 .map(|v| vm.string_of(v.data))
                 .unwrap_or_default();
@@ -309,7 +317,9 @@ pub(super) fn current_air(vm: &Vm, tiles: &TileMap, key: LookKey) -> bool {
             .into_iter()
             .find_map(|f| tiles.image_value(key.image, f))
     };
-    if WALLS.contains(&vm.class_paths[key.class as usize].as_str()) { return true; }
+    let path = &vm.class_paths[key.class as usize];
+    if !tiles.certified.reviewed(path) { return false; }
+    if mineral(path) { return true; }
     let Some(gas) =
         from_row("initial_gas_mix").or_else(|| class_field(vm, key.class, "initial_gas_mix"))
     else {
@@ -319,17 +329,26 @@ pub(super) fn current_air(vm: &Vm, tiles: &TileMap, key: LookKey) -> bool {
 }
 pub(super) fn source_obligation(vm: &Vm, tiles: &TileMap, look: LookKey) -> bool {
     let path = vm.class_paths[look.class as usize].as_str();
-    BANKS[..2].contains(&path) && vm.string_ids("icon_state").into_iter()
-        .find_map(|field| tiles.image_value(look.image, field)).is_some_and(|v| v.tag == 6 && emitting(path, &vm.string_of(v.data)))
+    vm.string_ids("icon_state").into_iter().find_map(|field| tiles.image_value(look.image, field))
+        .or_else(|| class_field(vm, look.class, "icon_state"))
+        .is_some_and(|v| v.tag == 6 && tiles.certified.emitting(path, &vm.string_of(v.data)))
 }
-pub(crate) fn mineral(path: &str) -> bool { WALLS.contains(&path) }
+pub(crate) fn mineral(path: &str) -> bool {
+    path == "/turf/closed/mineral" || path.starts_with("/turf/closed/mineral/")
+}
+
+pub(super) fn image_field(key: &str) -> bool {
+    matches!(key, "flags_1" | "planetary_atmos" | "directional_opacity" | "air" | "initial_gas_mix"
+        | "baseturfs" | "name" | "icon_state" | "smoothing_groups" | "canSmoothWith")
+}
 
 fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let vm = cx.vm;
     let class = api::arg_class(cx, a, 0)?;
     let path = vm.class_paths[class as usize].as_str();
-    let wall = WALLS.contains(&path);
-    if !reviewed(path) {
+    let wall = mineral(path);
+    let registry = &tiles(cx)?.certified;
+    if !registry.reviewed(path) {
         return Err("class is not a reviewed direct turf".into());
     }
     let mut row = BTreeMap::new();
@@ -341,17 +360,7 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         if name == "vis_contents" && v.tag == 0x28 && vm.lists().len(v.data) == 0 {
             continue;
         }
-        if !matches!(
-            name.as_str(),
-            "flags_1" | "version" | "planetary_atmos" | "wall_overlay" | "directional_opacity"
-                | "air"
-                | "initial_gas_mix"
-                | "baseturfs"
-                | "name"
-                | "icon_state"
-                | "smoothing_groups"
-                | "canSmoothWith"
-        ) {
+        if !image_field(&name) && !matches!(name.as_str(), "version" | "wall_overlay") {
             return Err(format!("unsupported image var {name}"));
         }
         row.insert(name, v);
@@ -362,17 +371,17 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     {
         return Err("image has no INITIALIZED_1".into());
     }
-    if let Some(state) = row
+    let state = row
         .get("icon_state")
         .copied()
-        .or_else(|| class_field(vm, class, "icon_state"))
-    {
-        if state.tag != 0
-            && (state.tag != 0x06
-                || !reviewed_state(&vm.class_paths[class as usize], &vm.string_of(state.data)))
-        {
-            return Err("icon_state outside the reviewed image domain".into());
-        }
+        .or_else(|| class_field(vm, class, "icon_state")).unwrap_or_else(Val::null);
+    let allowed = match state.tag {
+        0 => registry.permits_null(path),
+        0x06 => registry.reviewed_state(path, &vm.string_of(state.data)),
+        _ => false,
+    };
+    if !allowed {
+        return Err("icon_state outside the reviewed image domain".into());
     }
     for name in ["smoothing_groups", "canSmoothWith"] {
         if let Some(signature) = class_field(vm, class, name).filter(|v| v.truthy()) {
@@ -384,7 +393,7 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     }
     let version = match row.remove("version") {
         Some(v) if v == Val::num(3.) => 3,
-        None if REVIEWED.contains(&path) => 2,
+        None if registry.is_legacy() && REVIEWED.contains(&path) => 2,
         None => 3,
         _ => return Err("unsupported image version".into()),
     };
@@ -582,15 +591,33 @@ mod image_tests {
     use super::*;
     #[test]
     fn reviewed_classes_and_rolled_source_states_are_exact() {
-        for path in WALLS.iter().chain(BANKS) { assert!(reviewed(path)); }
+        let registry = certify::Registry::default();
+        let legacy: std::collections::BTreeSet<_> = REVIEWED.iter().chain(BANKS).chain(WALLS).copied().collect();
+        let expected = [
+            "/turf/open/misc/asteroid/basalt", "/turf/open/misc/asteroid/basalt/lava_land_surface",
+            "/turf/open/misc/asteroid/snow/icemoon/breathable",
+            "/turf/closed/mineral/random/volcanic/voidcrew", "/turf/closed/mineral/random/high_chance/volcanic/voidcrew",
+            "/turf/closed/mineral/random/snow", "/turf/open/floor/plating/mossy_stone",
+            "/turf/open/floor/plating/rubble", "/turf/open/floor/plating/tunnel",
+            "/turf/open/misc/asteroid/planetary_basalt/lava_land_surface", "/turf/open/misc/asteroid/snow/breathable",
+            "/turf/open/misc/asteroid/sand/beach", "/turf/open/misc/asteroid/sand/beach/dense",
+            "/turf/open/misc/dirt/dry", "/turf/open/misc/dirt/jungle", "/turf/open/misc/dirt/jungle/dark",
+            "/turf/open/misc/dirt/jungle/wasteland", "/turf/open/misc/dirt/snow", "/turf/open/misc/dust",
+            "/turf/open/misc/wasteland",
+        ];
+        assert_eq!(legacy, expected.into_iter().collect());
+        for path in legacy {
+            assert!(registry.reviewed(path));
+            assert!(!registry.reviewed(&format!("{path}/child")));
+        }
         assert!(!reviewed("/turf/closed/mineral/random"));
         for path in &BANKS[..2] {
             for n in 0..=12 {
                 let state = format!("basalt{n}");
-                assert!(reviewed_state(path, &state));
-                assert_eq!(emitting(path, &state), matches!(n, 1|2|3|5|9));
+                assert!(registry.reviewed_state(path, &state));
+                assert_eq!(registry.emitting(path, &state), matches!(n, 1|2|3|5|9));
             }
         }
-        assert!(!emitting(REVIEWED[3], "basalt1"));
+        assert!(!registry.emitting(REVIEWED[3], "basalt1"));
     }
 }
