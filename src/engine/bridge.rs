@@ -324,12 +324,37 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
             max_args: 0,
             call: caps,
         },
+        BridgeEntry {
+            name: "rd_allocator_purge",
+            system: "core",
+            min_args: 0,
+            max_args: 0,
+            call: allocator_purge,
+        },
     ]
 }
 
 fn hello(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     let text = format!("rustdream {} api {API_LEVEL}", env!("CARGO_PKG_VERSION"));
     Ok(BridgeOut::Value(make_text(cx, &text)))
+}
+
+/// Called by the game after a terrain unload has relinquished its footprint.
+fn allocator_purge(_: &BridgeCx, _: &[Val]) -> BridgeResult {
+    unsafe extern "C" { fn mi_collect(force: bool); }
+    let diagnostic = std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_some();
+    let before = diagnostic.then(crate::runtime::progress::process_memory);
+    let start = std::time::Instant::now();
+    // mimalloc's public collection API acts on the calling thread's heap.
+    unsafe { mi_collect(true) };
+    let ms = start.elapsed().as_secs_f64() * 1000.;
+    if let Some((_, private, _)) = before {
+        eprintln!("[allocator-purge] {}", serde_json::json!({
+            "ms": ms, "private_before": private,
+            "private_after": crate::runtime::progress::process_memory().1,
+        }));
+    }
+    Ok(BridgeOut::Value(make_num(ms)))
 }
 
 fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
@@ -339,6 +364,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         .map(|(name, version)| (name, make_num(f64::from(version))))
         .collect();
     versions.push(("tag_index", Val::num(1.)));
+    versions.push(("allocator_purge", Val::num(1.)));
     if versions.iter().any(|(name, _)| *name == "lighting") {
         versions.push(("light_publish_rects", Val::num(1.)));
         versions.push(("light_ambient_neighbors", Val::num(3.)));
