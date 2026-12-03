@@ -6,6 +6,8 @@ edition = "2024"
 [features]
 checked-phase = []
 vm-counters = []
+opcode-sampling = []
+level-check = []
 
 [dependencies]
 smallvec = { version = "1.16", features = ["union"] }
@@ -22,6 +24,13 @@ mimalloc = { version = "0.1", default-features = false }
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# A recoverable wire failure must unwind to its link boundary in production.
+[profile.release]
+panic = "unwind"
 
 # Debug/iteration build: `cargo build --profile fast` -> target/fast/byond-dmb.exe.
 # An edit rebuilds in about 2 s instead of about 24 s (release), and the

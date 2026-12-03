@@ -1276,8 +1276,8 @@ impl Frame {
         Val { tag: 0x28, data: id }
     }
 
-    pub(crate) fn forwarded_args(&self) -> Vec<Val> {
-        self.args_list.get().map_or_else(|| self.args.as_ref().clone(), |id| self.list_items(id))
+    pub(crate) fn forwarded_args(&self) -> CallArgs {
+        self.args_list.get().map_or_else(|| CallArgs::from_slice(&self.args), |id| self.list_items(id).into())
     }
 
     /// Every atom in the world in dd.exe's `for(x in world)` order: mobs, objs, areas,
@@ -1842,7 +1842,7 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
         f.world.light_field_changed(object, kind, id);
     }
     if !is_atom {
-        super::filters::after_var_write(f, object, id, old != Some(val));
+        super::filters::after_var_write(f, object, class, id, old != Some(val));
     }
 }
 
@@ -2379,6 +2379,9 @@ pub(crate) struct Vm<'a> {
     pub(crate) base_dir: String,
     pub(crate) exec: Rc<super::exec_ctx::ExecCtx>,
     pub(crate) debug: DebugFlags,
+    pub(crate) round_profile: Option<Box<super::round_profile::RoundProfile>>,
+    pub(crate) signal_dispatch: Option<super::signal_dispatch::SignalDispatch>,
+    pub(crate) signal_registration: Option<super::signal_dispatch::SignalRegistration>,
     pub(crate) lenient: bool,
     pub(crate) serve: bool,
     pub(crate) gv_newop_seen: Cell<u32>,
@@ -2447,6 +2450,7 @@ pub(crate) struct Vm<'a> {
 
 impl Drop for Vm<'_> {
     fn drop(&mut self) {
+        if let Some(profile) = &self.round_profile { profile.finish(self); }
         self.world.byondapi.unbind_vm(self as *const Self);
     }
 }
@@ -2868,6 +2872,68 @@ pub(super) mod multi_vm_tests {
         test(&mut fixture.vm());
     }
 
+    /// Minimal VM fixture extended with `"verbs"`, `/mob`, `/client`, one verb
+    /// taking `mob in world`, and one verb taking `mob in view()`.
+    pub(crate) fn with_world_arg_test_vm(test: impl FnOnce(&mut Vm<'_>, usize, usize)) {
+        let mut fixture = TestFixture::new(&ProbeConfig {
+            dmb_version: 516,
+            tag: "world arg fixture",
+            ..Default::default()
+        });
+        fixture.strings.push("verbs".into());
+        fixture.string_raw.push(b"verbs".to_vec());
+        let client_class = fixture.class_paths.len() as u32;
+        fixture.class_paths.push("/client".into());
+        fixture.class_obj_names.push("client".into());
+        fixture.class_parents.push(0);
+        fixture.type_order.push(fixture.class_paths.len() - 1);
+
+        let world_mob_args_idx = fixture.lists.len();
+        fixture.lists.push(vec![0x01, 0x7f10, 0, 0]);
+        let local_mob_args_idx = fixture.lists.len();
+        fixture.lists.push(vec![0x01, 0x7d01, 0, 0]);
+
+        let mk_verb = |args: usize| ProcInfo {
+            boot: Default::default(),
+            code: 4,
+            locals: 4,
+            args,
+            waitfor: true,
+            name: 0,
+            desc: 0,
+            verb_cat: 0,
+            head: 0,
+            src: 0,
+            flags: 0,
+            flags_ext: 0,
+            ext_byte: 0,
+        };
+        let world_verb_id = fixture.procs.len();
+        fixture.procs.push(mk_verb(world_mob_args_idx));
+        fixture.proc_paths.push("/client/verb/jump_mob".into());
+        fixture.proc_class.push(client_class);
+        fixture.proc_suffix.push("jump_mob".into());
+        fixture.proc_index.insert("/client/verb/jump_mob".into(), world_verb_id);
+        fixture.previous_proc.push(None);
+
+        let local_verb_id = fixture.procs.len();
+        fixture.procs.push(mk_verb(local_mob_args_idx));
+        fixture.proc_paths.push("/client/verb/inspect_local".into());
+        fixture.proc_class.push(client_class);
+        fixture.proc_suffix.push("inspect_local".into());
+        fixture.proc_index.insert("/client/verb/inspect_local".into(), local_verb_id);
+        fixture.previous_proc.push(None);
+
+        let item_class = fixture.class_paths.iter().position(|p| p == "/obj/probe").unwrap() as u32;
+        fixture.procs.push(mk_verb(world_mob_args_idx));
+        fixture.proc_paths.push("/obj/probe/verb/locate_mob".into());
+        fixture.proc_class.push(item_class);
+        fixture.proc_suffix.push("locate_mob".into());
+        fixture.previous_proc.push(None);
+
+        test(&mut fixture.vm(), world_verb_id, local_verb_id);
+    }
+
     #[derive(Default)]
     struct ProbeConfig {
         dmb_version: u32,
@@ -2940,19 +3006,19 @@ pub(super) mod multi_vm_tests {
             let string_raw = strings.iter().map(|s| s.as_bytes().to_vec()).collect();
             let class_paths: Vec<String> = [
                 "/datum", "/atom", "/atom/movable", "/obj", "/obj/probe", "/turf", "/area",
-                "/image", "/mutable_appearance", "/datum/lighting_object",
+                "/image", "/mutable_appearance", "/datum/lighting_object", "/mob",
             ]
             .into_iter()
             .map(String::from)
             .collect();
             let class_obj_names: Vec<String> = [
                 "datum", "atom", "movable", "obj", "probe", "turf", "area",
-                "image", "mutable_appearance", "lighting_object",
+                "image", "mutable_appearance", "lighting_object", "mob",
             ]
             .into_iter()
             .map(String::from)
             .collect();
-            let class_parents = vec![0xFFFF, 0, 1, 2, 3, 1, 1, 0, 7, 0];
+            let class_parents = vec![0xFFFF, 0, 1, 2, 3, 1, 1, 0, 7, 0, 2];
             let obj_probe_class = 4u32;
 
             // Proc 0: `/proc/run_probe`
@@ -3285,6 +3351,9 @@ pub(super) mod multi_vm_tests {
                 base_dir: String::new(),
                 exec: Rc::new(ExecCtx::new()),
                 debug: DebugFlags::default(),
+                round_profile: None,
+                signal_dispatch: None,
+                signal_registration: None,
                 lenient: false,
                 serve: false,
                 gv_newop_seen: Cell::new(0),
@@ -3449,6 +3518,89 @@ pub(super) mod multi_vm_tests {
     }
 
     #[test]
+    fn guarded_signal_prefixes_preserve_callbacks_and_deletion_gates() {
+        use super::super::signal_dispatch::{SignalDispatch, SignalRegistration};
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "signal.dm", ..Default::default() });
+        let mut name = |s: &str| {
+            let id = fixture.strings.len() as u32;
+            fixture.strings.push(s.into());
+            fixture.string_raw.push(s.as_bytes().into());
+            id
+        };
+        let lookup = name("_listen_lookup");
+        let handlers = name("_signal_procs");
+        let deleted = name("gc_destroyed");
+        let file = fixture.id_of("signal.dm");
+        fixture.proc_paths[0] = "/datum/proc/_SendSignal".into();
+        fixture.proc_paths[2] = "/datum/proc/RegisterSignal".into();
+        fixture.lists[0] = vec![
+            0x84,file,0x85,132,0x33,AM_SET_CACHE,AM_SRC,lookup,0x33,AM_ARG,0,0x7b,
+            0x34,AM_LOCAL,0,0x85,133,0x33,AM_LOCAL,0,0x6d,0x0e,0x0d,0x11,0x3a,
+            0x85,134,0x33,AM_LOCAL,0,0x34,AM_LOCAL,1,0x85,135,0x50,0,0x33,AM_LOCAL,1,
+            0x33,AM_SET_CACHE,AM_LOCAL,1,handlers,0x33,AM_SRC,0x7b,0x33,AM_ARG,0,0x7b,
+            0x33,AM_ARG,1,0xcc,0x7f,0x12,0x85,136,0x50,77,0x12,0,
+        ];
+        fixture.lists[1] = vec![0x50,1,0x24,0x33,AM_ARG,0,0x34,AM_GLOBAL,1,0x50,4,0x12];
+        let mut reg = vec![
+            0x84,file,0x85,17,0x33,AM_ARG,3,0x9e,0x0d,0x11,0x12,
+            0x85,16,0x50,0,0x34,AM_ARG,3,0x85,17,0x33,AM_SRC,0x9e,0xb2,0x2a,
+            0x33,AM_SET_CACHE,AM_SRC,deleted,0xb2,0x2a,0x33,AM_ARG,0,0x9e,0xb2,0x2a,
+            0x33,AM_SET_CACHE,AM_ARG,0,deleted,0x0d,0x11,0x30,0x85,18,0,0x85,20,
+            0x33,AM_ARG,1,0x147,0x0d,0x11,0xa4,0x50,42,0x12
+        ];
+        reg.resize(0xa4, 0);
+        reg.extend([0x85,32,0x33,AM_ARG,3,0x12]);
+        fixture.lists[2] = reg;
+        fixture.lists[3] = vec![0x50,7,0x12];
+        let mut changed = fixture.lists.clone();
+        changed[0][0x1e] = 0x35; // a result-preserving store has a different operand stack
+        changed[2][0x29] = handlers; // target deletion test reads a different field
+        assert!(SignalDispatch::recognize(&fixture.proc_paths, &fixture.procs, &changed, &fixture.strings).is_none());
+        assert!(SignalRegistration::recognize(&fixture.proc_paths, &fixture.procs, &changed, &fixture.strings).is_none());
+
+        for fast in [false, true] {
+            let mut vm = fixture.vm();
+            let _bound = vm.exec.bind_world(&vm.world);
+            if fast {
+                vm.signal_dispatch = Some(SignalDispatch::recognize(vm.proc_paths, vm.procs, vm.lists, vm.strings).unwrap());
+                vm.signal_registration = Some(SignalRegistration::recognize(vm.proc_paths, vm.procs, vm.lists, vm.strings).unwrap());
+            }
+            let signal = Val { tag: 0x06, data: file };
+            let list = |items| Val { tag: 0x28, data: vm.lists().create(items, false) };
+            let listeners = list(vec![]);
+            let procs = list(vec![]);
+            let by_signal = list(vec![]);
+            let args = list(vec![Val::num(19.0)]);
+            let source = Val::object(vm.heap().alloc(4, &[(lookup, listeners), (deleted, Val::null())]));
+            let handler = Val::object(vm.heap().alloc(4, &[(handlers, procs), (deleted, Val::null())]));
+            let roots = super::super::refcount::HostRoots::enter(&vm.exec);
+            for retained in [args, source, handler] { roots.add(retained); }
+            vm.lists().set(listeners.data, signal, handler);
+            vm.lists().set(procs.data, source, by_signal);
+            vm.lists().set(by_signal.data, signal, Val { tag: 0x26, data: 3 });
+            let send = || vm.call(0, vec![signal, args], 0, source).unwrap();
+            assert_eq!(send(), Val::num(7.0));
+            vm.lists().set(by_signal.data, signal, Val { tag: 0x26, data: 1 });
+            send();
+            assert!(vm.exec.suspended.get());
+            vm.now.set(1);
+            vm.drain();
+            assert_eq!(vm.world.globals.borrow()[1], Val::num(19.0));
+            vm.lists().set(listeners.data, signal, list(vec![handler, source]));
+            assert_eq!(send(), Val::num(77.0));
+            assert_eq!(vm.signal_dispatch.as_ref().map_or(0, |s| s.count()), if fast { 2 } else { 0 });
+
+            let register = |sig, value| vm.call(2, vec![handler, sig, Val::null(), value], 0, source).unwrap();
+            assert_eq!(register(signal, Val::null()), Val::num(0.0));
+            assert_eq!(register(signal, Val::num(1.0)), Val::num(1.0));
+            assert_eq!(register(args, Val::num(1.0)), Val::num(42.0));
+            vm.heap().set(handler.data, deleted, Val::num(1.0));
+            assert_eq!(register(signal, Val::num(1.0)), Val::null());
+            assert_eq!(vm.signal_registration.as_ref().map_or(0, |s| s.count()), if fast { 3 } else { 0 });
+        }
+    }
+
+    #[test]
     fn dynamic_callback_keeps_its_bound_argument_across_sleep_and_buffer_reuse() {
         let mut fixture = TestFixture::new(&ProbeConfig { tag: "callback.dm", ..Default::default() });
         let handler = fixture.id_of("callback.dm");
@@ -3503,6 +3655,33 @@ pub(super) mod multi_vm_tests {
             &mut frame, 0, &mut vec![], 0);
         assert!(matches!(err, Err(ref message) if message == "Cannot modify null.alpha."));
         assert_eq!(frame.dbg_line, 83);
+    }
+
+    #[test]
+    fn host_ban_errors_preserve_dot_for_ordinary_and_sleeping_hooks() {
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "hook", ..Default::default() });
+        let mut code = Vec::new();
+        push_num(&mut code, 37.0);
+        code.extend([0x34, crate::bytecode::AM_DOT]); // . = 37
+        push_str(&mut code, fixture.id_of("hook"));
+        code.push(0x12d); // throw
+        fixture.lists[1] = code.clone();
+        let mut sleeping = Vec::new();
+        push_num(&mut sleeping, 1.0);
+        sleeping.push(0x24);
+        sleeping.extend(code);
+        fixture.lists[2] = sleeping;
+        let mut vm = fixture.vm();
+        vm.serve = true;
+        let _bound = vm.exec.bind_world(&vm.world);
+        assert_eq!(vm.call(1, vec![], 0, WORLD), Ok(Val::num(37.0)));
+        assert_eq!(vm.call_isbanned_checked(1, vec![]), Err("hook".into()));
+        vm.call_isbanned_checked(2, vec![]).unwrap();
+        let id = vm.hook_suspended_call().unwrap();
+        vm.now.set(1);
+        vm.drain();
+        assert_eq!(vm.pop_hook_result(), Some((id, Val::num(37.0), Some("hook".into()))));
+        assert_eq!(vm.err_log.borrow().iter().filter(|e| *e == "hook").count(), 3);
     }
 
     #[test]

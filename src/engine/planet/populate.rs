@@ -221,7 +221,7 @@ pub(super) fn plan(
         if c % 1024 == 0 {
             check_cancelled(cx)?;
         }
-        if !grid.ruins[c] && grid.landings.get(c) != Some(&true) {
+        if !grid.ruins[c] && grid.landings.get(c) != Some(&true) && grid.berth.get(c) != Some(&true) {
             area_cells[usize::from(area)].push(c);
         }
     }
@@ -237,6 +237,16 @@ pub(super) fn plan(
     };
     for cells in &area_cells {
         pop.area(cells, cx)?;
+    }
+    // Large surfaces keep a geographically mixed set of spawn sites. The game
+    // wakes a separate, much smaller number of mobs from these candidates.
+    const LARGE_PLANET_SITES: usize = 256;
+    let mobs = &mut pop.plans.mobs;
+    if n > 255 * 255 && mobs.len() > LARGE_PLANET_SITES {
+        let mut sample = Random::new(params.seed, 14);
+        let mut selected: Vec<_> = (0..LARGE_PLANET_SITES).map(|_| sample.take(mobs)).collect();
+        selected.sort_unstable_by_key(|&(cell, _)| cell);
+        *mobs = selected;
     }
     Ok(pop.plans)
 }

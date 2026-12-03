@@ -20,6 +20,8 @@ pub(crate) struct MethodIndex<'a> {
     /// A call operand names the same method for the lifetime of this DMB.
     /// Keep the last receiver class for each compiled operand.
     static_calls: Vec<Cell<Option<StaticCall>>>,
+    /// Polymorphic sites alternate receiver classes, especially in subsystem loops.
+    static_by_class: Box<[Cell<Option<(usize, StaticCall)>>]>,
     /// Interned name and live receiver class determine virtual dispatch.
     dynamic_calls: Box<[DynamicCall]>,
     world: Option<usize>,
@@ -37,6 +39,7 @@ impl<'a> MethodIndex<'a> {
         let count = procs.values().max().map_or(0, |last| last + 1);
         Self { methods, classes, world: owners.get("/world").copied(),
             dynamic_calls: vec![Cell::new(None); 1024].into_boxed_slice(),
+            static_by_class: vec![Cell::new(None); 4096].into_boxed_slice(),
             static_calls: vec![Cell::new(None); count] }
     }
 
@@ -44,12 +47,23 @@ impl<'a> MethodIndex<'a> {
         &self.dynamic_calls[(name as usize ^ class.wrapping_mul(31)) % self.dynamic_calls.len()]
     }
 
+    fn static_slot(&self, id: usize, class: usize) -> &Cell<Option<(usize, StaticCall)>> {
+        &self.static_by_class[(id ^ class.wrapping_mul(31)) % self.static_by_class.len()]
+    }
+
+    fn static_hit(&self, id: usize, class: usize) -> Option<StaticCall> {
+        let last = self.static_calls.get(id)?;
+        if let Some(hit) = last.get() && hit.class == class { return Some(hit); }
+        let (operand, hit) = self.static_slot(id, class).get()?;
+        (operand == id && hit.class == class).then_some(hit)
+    }
+
     fn cached_call(&self, var: &Var, class: usize, cache: Val) -> Option<usize> {
         match *var {
             Var::StaticProc(id) if cache.tag != 0x28 => {
-                let hit = self.static_calls.get(id as usize)?.get()?;
+                let hit = self.static_hit(id as usize, class)?;
                 // Native matrices can share a fallback class with ordinary datums.
-                (hit.class == class && !hit.matrix_builtin).then_some(hit.method.unwrap_or(id as usize))
+                (!hit.matrix_builtin).then_some(hit.method.unwrap_or(id as usize))
             }
             Var::DynamicProc(id) | Var::Field(id) => {
                 let (name, owner, resolved) = self.dynamic_slot(id, class).get()?;
@@ -214,9 +228,11 @@ impl<'a> Vm<'a> {
     pub(super) fn static_method(&self, operand: usize, class: usize, name: &str) -> Option<usize> {
         let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
         let Some(slot) = methods.static_calls.get(operand) else { return self.class_method(class, name) };
-        if let Some(hit) = slot.get() && hit.class == class { return hit.method; }
+        if let Some(hit) = methods.static_hit(operand, class) { return hit.method; }
         let resolved = self.class_method(class, name);
-        slot.set(Some(StaticCall { class, method: resolved, matrix_builtin: Self::matrix_method(name).is_some() }));
+        let entry = StaticCall { class, method: resolved, matrix_builtin: Self::matrix_method(name).is_some() };
+        slot.set(Some(entry));
+        methods.static_slot(operand, class).set(Some((operand, entry)));
         resolved
     }
 
@@ -681,6 +697,16 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn call_as_program(&self, idx: usize, args: CallArgs, depth: usize, src: Val, usr: Val, wait_override: Option<bool>, program: Option<&[u32]>) -> Result<Val, String> {
+        self.call_as_program_inner(idx, args, depth, src, usr, wait_override, program, false)
+    }
+
+    /// Only this host invocation needs the outer frame's error in serve mode.
+    /// Nested calls (including world/Error) keep the usual return-dot semantics.
+    pub(crate) fn call_isbanned_checked(&self, idx: usize, args: Vec<Val>) -> Result<Val, String> {
+        self.call_as_program_inner(idx, args.into(), 0, super::WORLD, Val::null(), None, None, true)
+    }
+
+    fn call_as_program_inner(&self, idx: usize, args: CallArgs, depth: usize, src: Val, usr: Val, wait_override: Option<bool>, program: Option<&[u32]>, return_error: bool) -> Result<Val, String> {
         if depth > DD_RECURSION_LIMIT {
             // dd.exe's safety check, which `world.loop_checks = 0` turns off. Past that
             // rustyond still stops at its own (stack-bound) limit.
@@ -697,6 +723,7 @@ impl<'a> Vm<'a> {
         let _scope = crate::vm_counters::scopes::proc(&self.exec, self.proc_paths.get(idx).map_or("", String::as_str), self.now.get());
         let api_call = self.exec.nowait.replace(false);
         let p = self.procs.get(idx).ok_or_else(|| format!("bad proc {idx}"))?;
+        let _profile = self.round_profile.as_ref().map(|p| p.enter(self, idx, &args, false));
         let waitfor = wait_override.unwrap_or(!api_call && p.waitfor);
         self.exec.suspended.set(false);
         self.proc_calls.set(self.proc_calls.get() + 1);
@@ -806,7 +833,7 @@ impl<'a> Vm<'a> {
             Err(e) if self.exec.open_tries.get() > 0 => Err(e),
             Err(e) => {
                 self.report_frame_error(idx, &f, &e);
-                if self.serve || depth != 0 {
+                if (self.serve && !return_error) || depth != 0 {
                     Ok(f.dot)
                 } else {
                     Err(e)

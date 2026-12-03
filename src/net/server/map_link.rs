@@ -75,7 +75,7 @@ impl MapLink {
                 }
             }
             appearances.sort_by_key(|(id, _)| *id);
-            self.hud = Some(Arc::new(WireHud { appearances, ..hud }));
+            self.set_hud(Arc::new(WireHud { appearances, ..hud }));
             return true;
         }
         let old = self.hud.clone();
@@ -154,7 +154,7 @@ impl MapLink {
             }
         }
         stored_appearances.sort_by_key(|(id, _)| *id);
-        self.hud = Some(Arc::new(WireHud {
+        self.set_hud(Arc::new(WireHud {
             appearances: stored_appearances,
             ..hud
         }));

@@ -59,7 +59,7 @@ pub(crate) struct VisIndex {
 }
 
 impl VisIndex {
-    pub(super) fn owners(&self) -> impl Iterator<Item = u32> + '_ {
+    pub(crate) fn owners(&self) -> impl Iterator<Item = u32> + '_ {
         self.views.values().map(|&(owner, _)| owner)
     }
 

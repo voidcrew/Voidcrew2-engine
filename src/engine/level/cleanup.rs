@@ -277,13 +277,84 @@ pub(super) fn sync(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     )))
 }
 
-pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, String> {
+/// Final read-only publication after a checked release. The optional work limit
+/// lets a wide caller fall back to its watched bands on an expensive live face.
+/// 1 = clean, 0 = dirty, -1 = journal pending, -2 = time limit.
+pub(super) fn released(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let start = Instant::now();
+    let limit = if args.len() > 7 {
+        let us = u64::try_from(api::arg_int(cx, args, 7)?).map_err(|_| "negative seal budget")?;
+        Some(std::time::Duration::from_micros(us))
+    } else {
+        None
+    };
+    let result = |n| Ok(BridgeOut::Value(Val::num(n)));
+    let rect = rect(cx, args)?;
+    let vm = cx.vm;
+    let proto = Proto { class: api::arg_class(cx, args, 5)?, area: area(cx, args[6])? };
+    let mut index = vm.engine.bands.cleanup.borrow_mut();
+    if !index.sync(vm)? {
+        return result(-1.);
+    }
+    let map = tiles(cx)?;
+    if vm.world.light_plane_registered(rect) {
+        return result(0.);
+    }
+    let mut local = Local { schema: index.schema(), defaults: Default::default(), fields: vec![] };
+    let contents = vm.world.contents.borrow();
+    let first = rect.id(0);
+    if local.flags(vm, map, first, proto.class) != 0 || index.schema().init.iter().any(|&f| {
+        vm.heap().get(first, f).is_some_and(|v| v.as_f32() as u32 & 32 != 0)
+    }) {
+        return result(0.);
+    }
+    let rows = if limit.is_some() { (1024 / rect.w).max(1) } else { rect.h };
+    let mut y = rect.y;
+    while y < rect.y + rect.h {
+        if limit.is_some_and(|limit| start.elapsed() >= limit) {
+            return result(-2.);
+        }
+        let strip = Rect { y, h: rows.min(rect.y + rect.h - y), ..rect };
+        if !map.matches_pristine(strip, proto) || strip.ids().any(|id| {
+            contents.vis.contents_list(id).is_some() || contents.vis.locs_list(id).is_some()
+                || vm.world.dir_set.bits(id) != Default::default()
+        }) || strip.boundary_air(vm, map, Some(proto), |_, _, _, _| true) {
+            return result(0.);
+        }
+        let mut dirty = false;
+        index.visit(vm, strip, |_, _, _, _| dirty = true);
+        vm.world.light_cleanup_cells(strip, true, |_, _, _| dirty = true);
+        if dirty {
+            return result(0.);
+        }
+        y += strip.h;
+    }
+    result(1.)
+}
+
+#[derive(Default)]
+pub(super) struct Census {
+    next_row: u16,
+    flags: Flags,
+}
+
+/// Keep the release watch open across census slices. Writes to previously
+/// visited cells, lighting changes and cross-coordinate registrations all enter
+/// the same journal as writes during replacement. Finish syncs it before sealing.
+pub(super) fn certificate(
+    cx: &BridgeCx,
+    op: &bands::Operation,
+    census: &mut Census,
+    max_rows: u16,
+) -> Result<Option<Val>, String> {
     let vm = cx.vm;
     let tiles = op.rect.check(vm)?;
     let index = vm.engine.bands.cleanup.borrow();
-    let mut flags = obligations(vm, op.rect, &index, false)?;
+    let height = max_rows.min(op.rect.h - census.next_row);
+    let strip = Rect { y: op.rect.y + census.next_row, h: height, ..op.rect };
+    let mut flags = obligations(vm, strip, &index, false)?;
     vm.world
-        .light_cleanup_cells(op.rect, true, |id, source, receiver| {
+        .light_cleanup_cells(strip, true, |id, source, receiver| {
             *flags.entry(id).or_default() |= if source {
                 EMITTER
             } else if receiver {
@@ -292,7 +363,9 @@ pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, S
                 SHAFT
             };
         });
-    for (i, id) in op.rect.ids().enumerate() {
+    let first = usize::from(census.next_row) * usize::from(op.rect.w);
+    for (offset, id) in strip.ids().enumerate() {
+        let i = first + offset;
         let mut reason = 0;
         if tiles.class_of(id) != Some(op.proto.class) {
             reason |= PROTOTYPE;
@@ -302,9 +375,6 @@ pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, S
         }
         if op.births.serial(i) != Some(tiles.created_seq(id)) {
             reason |= GENERATION;
-        }
-        if op.modified.contains(&i) {
-            reason |= WRITTEN;
         }
         if index.schema().init.iter().any(|&f| {
             vm.heap()
@@ -316,6 +386,17 @@ pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, S
         if reason != 0 {
             *flags.entry(id).or_default() |= reason;
         }
+    }
+    census.flags.extend(flags);
+    census.next_row += height;
+    if census.next_row < op.rect.h {
+        return Ok(None);
+    }
+    // A write behind either cursor invalidates the receipt, even if it put
+    // the same value back. Include writes since the first verification slice.
+    let flags = &mut census.flags;
+    for &i in &op.modified {
+        *flags.entry(op.rect.id(i)).or_default() |= WRITTEN;
     }
     const LIMIT: usize = 64;
     let mut rows = Vec::new();
@@ -335,7 +416,7 @@ pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, S
     let plane_links = vm.world.light_plane_registered(op.rect);
     let coords =
         |items: &BTreeSet<usize>| object_list(cx, items.iter().map(|&i| op.rect.id(i)).collect());
-    Ok(api::make_assoc(
+    Ok(Some(api::make_assoc(
         cx,
         &[
             (
@@ -358,7 +439,7 @@ pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, S
             ("written_behind", coords(&op.modified)),
             ("conflicts", coords(&op.skipped)),
         ],
-    ))
+    )))
 }
 
 fn registration_rows(cx: &BridgeCx, index: &Index, r: Rect, offset: usize) -> (usize, Val) {

@@ -463,6 +463,17 @@ fn api<R: Send + 'static>(op: impl FnOnce(&Vm, &Ctx) -> Result<R, ApiError> + Se
     api_with_await_hint(None, op)
 }
 
+fn native_panic(vm: &Vm, panic: Box<dyn std::any::Any + Send>) -> ApiError {
+    if vm.serving_clients() {
+        // This boundary can be inside an extern "C" call. Neither unwinding
+        // through native frames nor returning control to a damaged VM is safe.
+        eprintln!("[rustyond] fatal internal error in native VM callback: {}",
+            crate::net::panic_payload_text(&*panic));
+        std::process::exit(1);
+    }
+    ApiError::Plain("[rustyond] internal error in a Byondapi call".into())
+}
+
 fn api_with_await_hint<R: Send + 'static>(
     await_hint: Option<u32>,
     op: impl FnOnce(&Vm, &Ctx) -> Result<R, ApiError> + Send + 'static,
@@ -503,7 +514,7 @@ fn api_with_await_hint<R: Send + 'static>(
         let vm = unsafe { &*cx.vm };
         // A panic must not cross the extern "C" boundary (that aborts the process).
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(vm, &cx)))
-            .unwrap_or_else(|_| Err(ApiError::Plain("[rustyond] internal error in a Byondapi call".into())));
+            .unwrap_or_else(|panic| Err(native_panic(vm, panic)));
         return match out {
             Ok(r) => Some(r),
             Err(ApiError::Plain(msg)) => {
@@ -527,7 +538,7 @@ fn api_with_await_hint<R: Send + 'static>(
     let job: Job = Box::new(move |vm: &Vm| {
         let cx = current().expect("pump pushes a context");
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(vm, &cx)))
-            .unwrap_or_else(|_| Err(ApiError::Plain("[rustyond] internal error in a Byondapi call".into())));
+            .unwrap_or_else(|panic| Err(native_panic(vm, panic)));
         let out = match out {
             Ok(r) => Ok(r),
             Err(ApiError::Plain(msg)) => Err(msg),

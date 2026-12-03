@@ -353,6 +353,13 @@ impl<'a> Vm<'a> {
             && self.master_completed.get().is_none()
         {
             self.master_completed.set(Some(self.now.get()));
+            if std::env::var_os("RUSTYOND_BOOT_INIT_TOTAL").is_some() {
+                if let Some(ms) = self.subsystem_init_total_ms() {
+                    eprintln!("[boot] subsystem_init_total_ms={ms:.2}");
+                } else {
+                    eprintln!("[boot] subsystem_init_total_ms=unavailable");
+                }
+            }
         }
     }
 
@@ -425,12 +432,18 @@ impl<'a> Vm<'a> {
         let mut frames = frames;
         let hook = frames.last().and_then(|c| c.hook);
         let mut value: Option<Val> = None;
+        let mut hook_error: Option<String> = None;
         let mut k = 0;
         // Reinstate suspended callers once for this awake interval. Pop in stack
         // order as the scheduler returns through them (also on catch and yield).
         let mut region_parents = self.world.region_profile.as_ref().map(|p| {
             super::region_profile::ResumeScopes((1..frames.len()).rev()
-                .map(|i| (i, p.enter(self, &frames[i].f, frames[i].proc))).collect())
+                .map(|i| {
+                    let scope = p.enter(self, &frames[i].f, frames[i].proc);
+                    #[cfg(feature = "level-check")]
+                    if let Some(check) = &p.checker { check.resume_or_error("resumed_continuation"); }
+                    (i, scope)
+                }).collect())
         });
         while k < frames.len() {
             if let Some(parents) = &mut region_parents {
@@ -446,6 +459,7 @@ impl<'a> Vm<'a> {
                 k += 1;
                 continue;
             }
+            let _profile = self.round_profile.as_ref().map(|p| p.enter(self, frames[k].proc, &[], true));
             let mut c = frames[k].clone();
             if let Some(v) = value.take() {
                 match c.action {
@@ -563,6 +577,9 @@ impl<'a> Vm<'a> {
                     }
                     host_roots.continuation(&c);
                     self.report_frame_error(c.proc, &c.f, &e);
+                    if hook.is_some() && k + 1 == frames.len() {
+                        hook_error = Some(e);
+                    }
                     value = Some(c.f.dot);
                     k += 1;
                 }
@@ -572,7 +589,7 @@ impl<'a> Vm<'a> {
             super::refcount::release_cont_roots(cont);
         }
         if let Some(id) = hook {
-            self.deliver_hook(id, value.unwrap_or(Val::null()));
+            self.deliver_hook(id, value.unwrap_or(Val::null()), hook_error);
         }
         // The whole chain returned: a `Stat()` that slept ends its stat cycle now.
         if let Some(client) = frames.last().and_then(|outer| outer.stat_cycle) {

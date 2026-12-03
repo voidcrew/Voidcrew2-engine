@@ -1,4 +1,58 @@
 use super::*;
+use std::collections::BTreeMap;
+
+/// Each install band contributes its final area membership and type count in
+/// row-major order. A live edit invalidates the snapshot before publication.
+struct AreaViews {
+    counted_type: Val,
+    class_matches: BTreeMap<u32, bool>,
+    areas: BTreeMap<u32, AreaView>,
+}
+
+struct AreaView {
+    members: Val,
+    matched: usize,
+    batch: Vec<Val>,
+}
+
+impl AreaViews {
+    fn append(&mut self, cx: &BridgeCx, op: &bands::Operation, first: usize) -> Result<(), String> {
+        let tiles = op.rect.check(cx.vm)?;
+        for i in first..op.cursor {
+            let id = op.rect.id(i);
+            let area = tiles.area_of(id).ok_or("installed tile has no area")?;
+            let class = tiles.class_of(id).ok_or("installed tile has no type")?;
+            let tile = Val::object(id);
+            let matched = self.class_matches.entry(class)
+                .or_insert_with(|| cx.vm.is_object_type(cx.frame, tile, self.counted_type));
+            let view = self.areas.entry(area).or_insert_with(|| AreaView {
+                members: api::make_list(cx, &[]),
+                matched: 0,
+                batch: Vec::new(),
+            });
+            view.batch.push(tile);
+            view.matched += usize::from(*matched);
+        }
+        for view in self.areas.values_mut() {
+            if !view.batch.is_empty() {
+                cx.vm.lists().insert_items(view.members.data, usize::MAX, &view.batch);
+                view.batch.clear();
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(self, cx: &BridgeCx, receipt: Val) {
+        let members = api::make_list(cx, &[]);
+        let counts = api::make_list(cx, &[]);
+        for (area, view) in self.areas {
+            cx.vm.lists().set(members.data, Val::object(area), view.members);
+            cx.vm.lists().set(counts.data, Val::object(area), Val::num(view.matched as f32));
+        }
+        set(cx, receipt, "area_lists", members);
+        set(cx, receipt, "area_type_counts", counts);
+    }
+}
 
 pub(super) fn release_rect(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let mut session = prepare_release(cx, a)?;
@@ -128,12 +182,17 @@ impl Sessions {
                     visit(v);
                 }
             }
+            if let Some(views) = &s.area_views {
+                for view in views.areas.values() { visit(view.members); }
+            }
         }
         Some(())
     }
 }
 struct Session {
     receipt: Option<Receipt>,
+    census: cleanup::Census,
+    area_views: Option<AreaViews>,
     op: bands::Operation,
     source: Option<(JobHandle, usize)>,
     convert_ms: Option<f64>,
@@ -152,7 +211,15 @@ impl Session {
         let mut changes = Vec::new();
         let step = if budget.is_some() { 1 } else { rows };
         for _ in 0..rows.div_ceil(step) {
+            let first = self.op.cursor;
             changes.extend(self.op.advance(cx.vm, step)?);
+            if let Some(views) = &mut self.area_views {
+                if self.op.modified.is_empty() && self.op.skipped.is_empty() {
+                    views.append(cx, &self.op, first)?;
+                } else {
+                    self.area_views = None;
+                }
+            }
             if let (Some(r), Some(p)) = (&self.receipt, &self.op.install) {
                 r.append(cx, self.op.rect, p);
             }
@@ -171,6 +238,9 @@ impl Session {
         cx.vm.engine.jobs.record_commit(cx.vm.now.get(), job)?;
         let p = self.op.install.unwrap();
         let receipt = self.receipt.unwrap().finish(cx, &p.stats, self.convert_ms);
+        if let (Some(views), BridgeOut::Value(value)) = (self.area_views, &receipt) {
+            views.publish(cx, *value);
+        }
         if self.convert_ms.is_some() {
             crate::engine::planet::bridge::v2::publish_level(
                 cx,
@@ -202,7 +272,7 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
 
     let reset = match &a[6..] {
         [] => None,
-        [_, v] => Some(Proto {
+        [_, v] | [_, v, _] => Some(Proto {
             class: api::arg_class(cx, a, 6)?,
             area: area(cx, *v)?,
         }),
@@ -225,12 +295,23 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
         (r, i, Some(ms))
     };
     let mut op = bands::Operation::commit(cx.vm, r, install, reset)?;
+    let area_views = if let Some(&counted_type) = a.get(8) {
+        let (w, h, _) = tiles(cx)?.dims();
+        if counted_type.tag != 0x0a || (r.x, r.y, r.w, r.h) != (1, 1, w, h) {
+            return Err("area views require a whole plane and a turf type".into());
+        }
+        Some(AreaViews { counted_type, class_matches: BTreeMap::new(), areas: BTreeMap::new() })
+    } else {
+        None
+    };
     op.ms = start.elapsed().as_secs_f64() * 1000. - convert_ms.unwrap_or(0.);
     Ok(Session {
         op,
         source: Some((job, index)),
         convert_ms,
         receipt: Some(Receipt::new(cx)),
+        census: cleanup::Census::default(),
+        area_views,
     })
 }
 fn prepare_release(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
@@ -247,6 +328,8 @@ fn prepare_release(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
         source: None,
         convert_ms: None,
         receipt: None,
+        census: cleanup::Census::default(),
+        area_views: None,
     })
 }
 
@@ -366,6 +449,10 @@ fn set(cx: &BridgeCx, list: Val, name: &str, value: Val) {
 }
 pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     handle(cx, a)?;
+    let max_rows = if a.len() == 2 { word(cx, a, 1)? } else { u16::MAX };
+    if max_rows == 0 {
+        return Err("certificate row count must be positive".into());
+    }
     let mut current = cx.vm.engine.bands.current.borrow_mut();
     let (_, session) = current.as_ref().unwrap();
     if session.op.cursor != session.op.total() {
@@ -378,15 +465,28 @@ pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         if !cx.vm.engine.bands.cleanup.borrow_mut().sync(cx.vm)? {
             return Ok(cleanup::pending(cx));
         }
-        let op = &mut current.as_mut().unwrap().1.op;
+        let session = &mut current.as_mut().unwrap().1;
+        let op = &mut session.op;
         let tiles = op.rect.check(cx.vm)?;
         op.changes(tiles);
-        Some(cleanup::certificate(cx, op)?)
+        let Some(cert) = cleanup::certificate(cx, op, &mut session.census, max_rows)? else {
+            return Ok(BridgeOut::Value(api::make_assoc(cx, &[
+                ("ready", Val::num(0.)), ("verifying", Val::num(1.)),
+            ])));
+        };
+        Some(cert)
     } else {
         None
     };
     let (_, mut session) = current.take().unwrap();
     drop(current);
+    if session.area_views.is_some() {
+        let tiles = tiles(cx)?;
+        session.op.changes(tiles);
+        if tiles.band_watch.was_resized() || !session.op.modified.is_empty() || !session.op.skipped.is_empty() {
+            session.area_views = None;
+        }
+    }
     session.op.close(cx.vm);
     if let Some((job, _)) = session.source {
         cx.vm.engine.jobs.unhold_level(job, cx.vm.now.get());

@@ -433,6 +433,10 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn exec_slice(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, resumed: bool) -> Result<Outcome, String> {
         let _region = self.world.region_profile.as_ref().and_then(|p| p.enter(self, f, self.exec.cur_proc.get()));
+        #[cfg(feature = "level-check")]
+        if resumed && let Some(check) = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()) {
+            check.resume_or_error("resumed_continuation");
+        }
         self.exec.open_tries.set(self.exec.open_tries.get() + f.tries.len());
         let profile_proc = self.exec.cur_proc.get();
         let native_start = (self.native_sample_proc == Some(profile_proc)).then(|| {
@@ -467,6 +471,10 @@ impl<'a> Vm<'a> {
             if let Err(e) = &out
                 && !extra
             {
+                #[cfg(feature = "level-check")]
+                if let Some(check) = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()) {
+                    check.resume_or_error("runtime_error");
+                }
                 if capture {
                     crate::profiler::error();
                 }
@@ -983,9 +991,20 @@ impl<'a> Vm<'a> {
         mut pc: usize, capture: bool, decoded: &[Instruction]) -> Result<Outcome, String> {
         let fields = self.plain_class_fields.sites.get(self, f.proc_index, words);
         let mut budget: u64 = 0;
+        #[cfg(feature = "opcode-sampling")]
+        let sampler = self.round_profile.as_ref().map(|p| &p.sampler);
+        #[cfg(feature = "opcode-sampling")]
+        let sample_proc = self.exec.cur_proc.get().min(self.proc_paths.len());
+        #[cfg(feature = "opcode-sampling")]
+        let _sample_frame = sampler.map(|s| s.frame(sample_proc));
         // Per-op observers and boot checkpoints need the original dispatch boundary.
-        let pair = !capture && !self.debug.profile && !self.debug.profile_ops && !self.debug.mi
+        let pair = !(cfg!(feature = "opcode-sampling") && self.round_profile.is_some())
+            && !capture && !self.debug.profile && !self.debug.profile_ops && !self.debug.mi
             && f.world.region_profile.is_none();
+        #[cfg(feature = "level-check")]
+        let check = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()).filter(|c| c.active());
+        let fuse_signals = pair && !cfg!(feature = "vm-counters") && self.native_sample_proc != Some(f.proc_index);
+        let signal_dispatch = self.signal_dispatch.as_ref().filter(|s| fuse_signals && s.matches(self, f, words));
         // A chained call (`obj.method()`) is compiled as `SetVar cache`,
         // `PushCache`, arguments, `PopCache`, `Call static_proc[...]`. Remember the
         // PopCache so the call uses the restored cache as its receiver instead of
@@ -995,6 +1014,11 @@ impl<'a> Vm<'a> {
         // (0x13f) decodes and reads it again when the assignment is used as a value
         // (`y = max(x += 5, 0)`), as dd.exe re-evaluates the previous instruction's operand.
         let mut last_aug_operand: Option<usize> = None;
+        if fuse_signals && pc == 0 && let (Some(plan), Some(fields)) = (&self.signal_registration, fields)
+            && let Some(next) = plan.enter(self, f, words, fields, &mut last_aug_operand)?
+        {
+            pc = next;
+        }
         while pc < words.len() {
             budget += 1;
             if capture && budget % 128 == 0 {
@@ -1028,11 +1052,17 @@ impl<'a> Vm<'a> {
                     pc = next;
                 }
             }
+            #[cfg(feature = "level-check")]
+            if let Some(check) = check {
+                check.opcode(f, words, pc, stack);
+            }
             let here = pc;
             let instruction = DECODED.then(|| decoded[pc]);
             let op = instruction.map_or_else(|| words[pc], |i| i.opcode);
             #[cfg(feature = "vm-counters")]
             crate::vm_counters::instruction(op);
+            #[cfg(feature = "opcode-sampling")]
+            if let Some(s) = sampler { s.opcode(sample_proc, op); }
             if !matches!(op, 0x084 | 0x085 | 0x143 | 0x029 | 0x02a) {
                 pending_cache_receiver = false;
             }
@@ -2003,10 +2033,10 @@ impl<'a> Vm<'a> {
                     let argv = if op == 0x2d {
                         let argc = *words.get(pc).ok_or("missing parent argument count")? as usize;
                         pc += 1;
-                        let start = stack.len().checked_sub(argc).ok_or("missing parent arguments")?;
-                        stack.split_off(start)
+                        if argc > stack.len() { return Err("missing parent arguments".into()); }
+                        pop_frame_args(stack, argc)
                     } else if arglist.is_some() {
-                        Vec::new()
+                        CallArgs::from_slice(&[])
                     } else {
                         f.forwarded_args()
                     };
@@ -2016,10 +2046,10 @@ impl<'a> Vm<'a> {
                     let parent_proc = self.parent_proc(cur, name);
                     if let Some(pidx) = parent_proc {
                         let argv = match arglist {
-                            Some(list) => self.bind_arglist(pidx, list, f)?,
+                            Some(list) => self.bind_arglist(pidx, list, f)?.into(),
                             None => argv,
                         };
-                        out = self.call_frame(pidx, argv, depth + 1, f.src, f)?;
+                        out = self.call_frame_args(pidx, argv, depth + 1, f.src, f)?;
                         if self.exec.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
                             return Ok(Outcome::Yielded);
@@ -2028,7 +2058,7 @@ impl<'a> Vm<'a> {
                     } else {
                         // No DM parent: `..()` runs BYOND's built-in proc of the same name.
                         let argv = match arglist {
-                            Some(list) => self.positional_items(list),
+                            Some(list) => self.positional_items(list).into(),
                             None => argv,
                         };
                         if name == "Del" && self.world.ref_counts.borrow_mut().native_del(f.src) {
@@ -3474,6 +3504,14 @@ impl<'a> Vm<'a> {
                         out = self.mark_inline_from_list(f, lst, out);
                     }
                     self.check_gc_read(f, out);
+                    if here == 0x0b && let Some(dispatch) = signal_dispatch
+                        && dispatch.singleton(self, f, words, out, stack)
+                    {
+                        // Preserve the previous assignment operand for PushEval.
+                        last_aug_operand = Some(0x1f);
+                        pc = 0x28;
+                        continue;
+                    }
                     stack.push(out);
                 }
                 0x7c => {
@@ -4431,6 +4469,29 @@ impl<'a> Vm<'a> {
                     if f.aug_rhs != b {
                         super::refcount::counted::candidate(&f.world.ref_counts, f.aug_rhs);
                         f.aug_rhs = b;
+                    }
+                    // A numeric frame local has no overloaded operator or list mutation hook.
+                    // Keep the RHS above for PushEval, including its reference release.
+                    if matches!(op, 0x45..=0x47) && b.tag == 0x2a && !self.debug.assign
+                        && f.world.region_profile.is_none() && let Var::Local(index) = var
+                        && let Some(slot) = f.locals.get_mut(index) && slot.tag == 0x2a
+                    {
+                        let (x, y) = (slot.as_f32(), b.as_f32());
+                        *slot = Val::num(match op { 0x45 => x + y, 0x46 => x - y, _ => x * y });
+                        continue;
+                    }
+                    // For a local ordinary list, scalar append cannot replace its identity.
+                    // Keep the local-store release and savefile directory notification.
+                    if op == 0x45 && matches!(b.tag, 0x00 | 0x06 | 0x2a)
+                        && !self.debug.assign && f.world.region_profile.is_none()
+                        && let Var::Local(index) = var && let Some(&list) = f.locals.get(index)
+                        && list.tag == 0x28 && self.ordinary_list(list.data)
+                        && !f.lists().is_alist(list.data) && !self.list_has_mutation_protocol(list.data)
+                    {
+                        f.lists().append(list.data, &[b], &[]);
+                        self.mark_verbs_list_dirty(list.data);
+                        set_var(f, var, list);
+                        continue;
                     }
                     let receiver = f.cache.get();
                     if op == 0x45 && matches!(var, Var::Field(id) if id == f.world.contents_id)
@@ -6479,6 +6540,13 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn assign(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
+        // Loop counters and scalar temporaries neither normalize a filter nor release a root.
+        if let Var::Local(index) = var && value.tag == 0x2a && f.world.region_profile.is_none()
+            && let Some(slot) = f.locals.get_mut(index) && !counted::tracked(*slot)
+        {
+            *slot = value;
+            return Ok(());
+        }
         let var = self.assignment_target(f, var)?;
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
             && f.world.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
@@ -6966,7 +7034,7 @@ impl<'a> Vm<'a> {
     fn read_var_inner(&self, f: &Frame, var: &Var) -> Result<Val, String> {
         // Frame operands have no field or receiver semantics. get_var also
         // records the operand for the region profiler and honors a realized args list.
-        if matches!(var, Var::Local(_) | Var::Arg(_) | Var::Src | Var::Usr | Var::Dot | Var::Cache | Var::CacheKey) {
+        if matches!(var, Var::Local(_) | Var::Arg(_) | Var::Src | Var::Usr | Var::Dot | Var::Cache | Var::CacheKey | Var::Args | Var::Global(_)) {
             let value = get_var(f, var);
             return Ok(self.live_operand(f, value));
         }
@@ -7302,7 +7370,7 @@ fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
     }
     if f.world.vars_proxies.borrow().contains_key(&lst.data)
         || f.lists().is_alist(lst.data)
-        || f.area_contents_index(lst.data, idx).is_some()
+        || f.world.contents.borrow().area_of_view(lst.data).is_some()
     {
         return Ok(());
     }

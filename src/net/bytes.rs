@@ -112,8 +112,26 @@ impl<'a> Reader<'a> {
         self.p += n + 1;
         Some(s)
     }
+    /// Read a NUL-terminated byte string of at most `max_len` bytes, scanning
+    /// at most `max_len + 1` bytes so oversized inputs fail in bounded time
+    /// without allocating.
+    pub fn cstr_bounded(&mut self, max_len: usize) -> Option<&'a [u8]> {
+        let rest = self.b.get(self.p..)?;
+        let limit = rest.len().min(max_len.saturating_add(1));
+        let n = rest[..limit].iter().position(|&c| c == 0)?;
+        if n > max_len {
+            return None;
+        }
+        let s = &rest[..n];
+        self.p += n + 1;
+        Some(s)
+    }
     pub fn cstr_lossy(&mut self) -> Option<String> {
         self.cstr().map(|b| String::from_utf8_lossy(b).into_owned())
+    }
+    pub fn cstr_lossy_bounded(&mut self, max_len: usize) -> Option<String> {
+        self.cstr_bounded(max_len)
+            .map(|b| String::from_utf8_lossy(b).into_owned())
     }
 }
 
