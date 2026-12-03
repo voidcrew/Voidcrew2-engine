@@ -25,7 +25,6 @@ impl AuthoredGrid {
         let mut cells = Vec::with_capacity(n);
         let mut icon_states = Vec::new();
         let mut plans = Plans::default();
-        let mut junctions = Vec::with_capacity(n);
         let mut adjacency = Vec::with_capacity(n);
         let mut air = Vec::with_capacity(2 * n);
         for (i, &area) in self.areas.iter().enumerate() {
@@ -73,7 +72,6 @@ impl AuthoredGrid {
                 image,
                 flags: u8::from(tile.dense) | (u8::from(tile.opaque) << 1),
             });
-            junctions.push(visual.junction);
             let mut mask = 0;
             if !tile.dense && tile.gas.is_some() {
                 for (bit, dir) in CARDINAL.into_iter().enumerate() {
@@ -93,11 +91,10 @@ impl AuthoredGrid {
                 area_keys: areas.values,
                 looks: looks.values,
                 cells,
+                // The image look carries the worker junction. Eager turfs keep
+                // their class default until DM smooths them; water and shafts
+                // never smooth and their observable junction remains null.
                 columns: vec![
-                    ColumnData {
-                        name: "smoothing_junction",
-                        bytes: junctions,
-                    },
                     ColumnData {
                         name: "atmos_adjacent_turfs",
                         bytes: adjacency,

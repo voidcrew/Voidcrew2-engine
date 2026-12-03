@@ -836,6 +836,8 @@ fn authored_grid_uses_real_neighbors_and_preserves_eager_turfs() {
     let level = &result.levels[0];
     assert!(level.has_smoothing_halo);
     assert_eq!(level.data.cells[0].image, 7);
+    assert_eq!(level.data.looks[level.data.cells[0].look as usize].junction, 21);
     assert_eq!(level.icon_states[level.data.cells[0].look as usize], "loam-21");
     assert_eq!(level.plans.eager, vec![(1, 2)]);
+    assert!(level.data.columns.iter().all(|c| c.name != "smoothing_junction"));
 }
