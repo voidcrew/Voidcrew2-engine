@@ -1,6 +1,7 @@
 //! Native systems owned by one VM.
 
 pub(crate) mod bridge;
+mod air;
 mod census;
 mod hull;
 mod hull_lighting;
@@ -22,6 +23,7 @@ pub(crate) mod world_read;
 use bridge::BridgeEntry;
 
 pub(crate) struct Engine {
+    air: air::Air,
     pub(crate) bands: level::bridge::Sessions,
     pub(crate) jobs: jobs::JobSystem,
     pub(crate) planet: planet::Registry,
@@ -34,6 +36,7 @@ pub(crate) struct Engine {
 impl Engine {
     pub(crate) fn new(workers: usize) -> Self {
         Self {
+            air: Default::default(),
             bands: Default::default(),
             jobs: jobs::JobSystem::new(workers),
             planet: planet::Registry::default(),
@@ -53,6 +56,10 @@ struct System {
 
 // Register an implemented system here to expose its functions and capability together.
 const SYSTEMS: &[System] = &[System {
+    name: "air",
+    version: 1,
+    entries: air::entries,
+}, System {
     name: "core",
     version: 1,
     entries: bridge::bridge_entries,
