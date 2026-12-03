@@ -315,6 +315,92 @@ fn teleport_publishes_lazy_destination_on_the_first_grid() {
 }
 
 #[test]
+fn returning_to_a_changed_floor_cannot_bind_a_recycled_object_look() {
+    for serial in [true, false] {
+        with_lighting_fixture(1, |vm, _| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            }).unwrap();
+            server.capture_serial = serial;
+            let mut scene = crate::net::wire::capture_world_for_tests();
+            let (w, h, d) = vm.world.tiles.as_ref().unwrap().dims();
+            scene.resize_grid(w, h, d);
+            scene.appids.reserve_boot(0..16);
+            server.set_world(scene);
+            let home = tile_id(1, 1, 1);
+            let away = tile_id(1, 1, 2);
+            let mob = vm.heap().alloc(3, &[]);
+            let mut frame = vm.standalone_frame(WORLD, 0);
+            crate::runtime::set_loc(&frame, mob, Val::object(home));
+            frame.set_cache(Val::object(home));
+            let state = vm.alloc_string("icon_state".into());
+            vm.assign_var(&mut frame, Var::Field(state), text(vm, "darkfull"), 0).unwrap();
+            server.apply_visual_mutation(vm, home);
+
+            let (mut client, _peer) = loopback_client();
+            client.conn_id = 51;
+            client.key = Some(8271);
+            client.phase = Phase::Active;
+            client.sent_refresh = true;
+            server.clients.push(client);
+            let target = ViewTarget {
+                mob, eye: mob, mob_mapped: crate::net::wire::mob_has_map_appearance(vm, mob),
+                eye_perspective: false, pos: Some((0, 0, 0)), view: (3, 3), dir: 2,
+            };
+            assert!(server.resync_view(vm, 51, target));
+            let original = decoded_appearances(&server.clients[0]).into_iter()
+                .find(|record| record.icon_state == "darkfull").unwrap();
+            crate::runtime::set_loc(&frame, mob, Val::object(away));
+            server.apply_teleport_mutation(vm, mob);
+            frame.set_cache(Val::object(home));
+            vm.assign_var(&mut frame, Var::Field(vm.alloc_string("alpha".into())), Val::num(200.), 0).unwrap();
+            server.apply_map_mutation(vm, &[], MapMutation::Visual(home));
+            assert!(server.pending_tiles.any());
+            server.clients[0].out.clear();
+
+            crate::runtime::set_loc(&frame, mob, Val::object(home));
+            server.begin_map_tick(vm);
+            server.apply_teleport_mutation(vm, mob);
+            assert!(server.resync_view(vm, 51, target));
+            // A different visible atom can now receive the old floor's id.
+            let object = vm.heap().alloc(3, &[(state, text(vm, "transparent"))]);
+            crate::runtime::set_loc(&frame, object, Val::object(home));
+            server.apply_map_mutation(vm, &[], MapMutation::Created(object));
+            server.flush_object_deltas();
+            server.finish_map_tick(vm);
+
+            let link = &server.clients[0];
+            let mut known = HashMap::from([(original.id, original.clone())]);
+            let mut floor = None;
+            let mut frames = FrameReader::new();
+            frames.feed(&link.out.to_vec());
+            while let Some(packet) = frames.next().unwrap() {
+                let body = decrypt_body(&packet.payload, link.key.unwrap()).unwrap();
+                match packet.typ {
+                    S2C_APPEARANCE => {
+                        let look = AppearanceRecord::decode(&body, wide_verb_ids()).unwrap();
+                        known.insert(look.id, look);
+                    }
+                    S2C_MAPGRID => {
+                        assert_eq!(&body[..6], &[0; 6]);
+                        floor = Some(u32::from_le_bytes(body[6..10].try_into().unwrap()));
+                    }
+                    S2C_CELL_REFRESH if body[..6] == [1, 0, 0, 0, 0, 0] => {
+                        floor = Some(u32::from_le_bytes(body[6..10].try_into().unwrap()));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(known[&original.id].icon_state, "transparent", "old id must actually be reused");
+            let held = &known[&floor.unwrap()];
+            assert_eq!(held.icon_state, "darkfull", "returned cell retained a recycled appearance id");
+            assert_eq!(held.vars.color[3], 200);
+        });
+    }
+}
+
+#[test]
 fn shaft_publishes_the_remote_turf_before_the_holder_link() {
     use crate::net::vis::{self, VisItem, VIS_TURF};
     for serial in [true, false] {
