@@ -1,0 +1,26 @@
+world
+	maxx = 1
+	maxy = 1
+	maxz = 1
+	tick_lag = 0.5
+
+/world/OpenPort(port)
+	return ..()
+
+/world/New()
+	spawn(2)
+		var/next = text2num(world.params["testport"])
+		text2file("start [world.port == next-1]", "trace.txt")
+		var/same = world.OpenPort(world.port)
+		text2file("same [same == next-1]", "trace.txt")
+		var/closed = world.OpenPort("none")
+		text2file("close [closed] null=[isnull(world.port)] value=[world.port]", "trace.txt")
+		var/open = world.OpenPort(next)
+		text2file("switch [open == next] [world.port == next]", "trace.txt")
+		while(!fexists("contact.txt"))
+			sleep(1)
+		text2file(file2text("contact.txt"), "trace.txt")
+		world.OpenPort("none")
+		var/any_port = world.OpenPort("any")
+		text2file("any [any_port == world.port] allowed [any_port in list(next, next-1)]", "trace.txt")
+		shutdown()

@@ -2534,7 +2534,15 @@ fn main() {
     let worker = std::thread::Builder::new()
         .name("rustyond-vm".to_string())
         .stack_size(128 * 1024 * 1024)
-        .spawn(move || run(door))
+        .spawn(move || {
+            let mut restart = RoundRestart::default();
+            loop {
+                restart.requested = false;
+                run(door.clone(), &mut restart);
+                if !restart.requested { break; }
+                runtime::byondapi::end_world();
+            }
+        })
         .expect("spawn VM worker");
     let joined = worker.join();
     // Library threads still waiting on the world get an error instead of hanging.
@@ -2546,7 +2554,13 @@ fn main() {
     }
 }
 
-fn run(door: Option<net::door::Settings>) {
+#[derive(Default)]
+struct RoundRestart {
+    requested: bool,
+    links: Option<net::server::RebootLinks>,
+}
+
+fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
     #[cfg(native_sampling)]
     let _samples = runtime::native_samples::Session::from_env();
     if std::env::args().nth(1).as_deref() == Some("recipe-preview") {
@@ -4162,6 +4176,8 @@ fn run(door: Option<net::door::Settings>) {
     }
     let mut world_fields = HashMap::from([
         (id_of("name"), Val { tag: 0x06, data: world_name }),
+        (id_of("hub"), layout.as_ref().and_then(|l| l.world_hub)
+            .map_or_else(Val::null, |data| Val { tag: 6, data })),
         (id_of("maxx"), Val::num(world_dims.0 as f32)),
         (id_of("maxy"), Val::num(world_dims.1 as f32)),
         (id_of("turf"), Val { tag: 0x0a, data: layout.as_ref().map_or(0xffff, |l| l.world_turf) }),
@@ -4201,6 +4217,7 @@ fn run(door: Option<net::door::Settings>) {
     }
     let world_epoch = next_filter_epoch();
     let mut world = WorldState {
+        dm_profile: Default::default(),
         objects: Default::default(),
         dmlists: Default::default(),
         assoc: Default::default(),
@@ -4492,6 +4509,16 @@ fn run(door: Option<net::door::Settings>) {
         vm.lenient = lenient;
         vm.trace_queue_at(&queue_trace);
         vm.boot_progress("global_init", true, None);
+        if boot && let Some(addr) = listen.as_deref().and_then(parse_listen_addr) {
+            let port = match &restart.links {
+                Some(links) => links.listener.clone(),
+                None => match net::hosted_port::HostedPort::with_ranges(addr, option_value(&args, "-ports")) {
+                    Ok(port) => port,
+                    Err(error) => { eprintln!("[net] cannot bind {addr}: {error}"); return; }
+                },
+            };
+            vm.lifecycle.set_port(&vm, port);
+        }
         initialize_globals(&vm);
         if !boot {
             // `--exec` runs a proc in a world that has loaded its map, as dd.exe's
@@ -4530,6 +4557,11 @@ fn run(door: Option<net::door::Settings>) {
                 vm.created_cfg.take().unwrap_or(0),
                 vm.typekey_sets.get()
             );
+            if vm.reboot_pending() {
+                vm.run_world_del();
+                restart.requested = true;
+                return;
+            }
             if let Some(listen) = listen.as_deref() {
                 // Login creates the first player mob. Use the wire-only fallback until then.
                 vm.drain();
@@ -4618,7 +4650,7 @@ fn run(door: Option<net::door::Settings>) {
                     snapshot.appearances.len(), snapshot.objects.len(), snapshot.area_appids.len(),
                     snapshot.player.x, snapshot.player.y, snapshot.player.z, snapshot.player.appid
                 );
-                let mut server = match net::server::Server::bind(config) {
+                let mut server = match net::server::Server::bind_round(config, restart.links.take(), vm.lifecycle.port.get().cloned()) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("[net] cannot bind {addr}: {e}");
@@ -4715,7 +4747,14 @@ fn run(door: Option<net::door::Settings>) {
                         pending_logins.forget(conn);
                     }
                     if vm.shutdown_pending() {
-                        lifecycle::shutdown_serve(&vm, &mut server);
+                        if vm.reboot_pending() {
+                            vm.run_world_del();
+                            flush_outbound(&mut server, &vm);
+                            restart.links = Some(server.recycle_links());
+                            restart.requested = true;
+                        } else {
+                            lifecycle::shutdown_serve(&vm, &mut server);
+                        }
                         break;
                     }
                     // DD's tick counter runs on wall time (duplicate-key
@@ -4787,6 +4826,7 @@ fn run(door: Option<net::door::Settings>) {
                         sync_client_views(&vm, &mut server, &wire_resources);
                         let map_time = map_started.elapsed() + publish_outbound(&mut server, &vm, true);
                         map_busy += map_time;
+                        vm.world.dm_profile.record_sendmaps(map_time);
                         flush_verb_updates(&mut server, &vm);
                         // TG assigns world.name during MC initialization, well
                         // after the boot snapshot above. DD broadcasts 0x72 on
@@ -4995,6 +5035,11 @@ fn run(door: Option<net::door::Settings>) {
                 if let Some(limit) = mc_deadline {
                     while vm.master_completed.get().is_none() && vm.now.get() < limit {
                         headless_tick(&vm, &mut tick_report);
+                        if vm.reboot_pending() {
+                            vm.run_world_del();
+                            restart.requested = true;
+                            return;
+                        }
                         if let Some(census) = &mut census { census.poll(&vm, None); }
                         vm.log_memory("boot-tick");
                     }
@@ -5010,6 +5055,11 @@ fn run(door: Option<net::door::Settings>) {
                 if mc_deadline.is_none() || vm.master_completed.get().is_some() {
                     for _ in 0..serve_ticks {
                         headless_tick(&vm, &mut tick_report);
+                        if vm.reboot_pending() {
+                            vm.run_world_del();
+                            restart.requested = true;
+                            return;
+                        }
                         if let Some(census) = &mut census { census.poll(&vm, None); }
                     }
                 }

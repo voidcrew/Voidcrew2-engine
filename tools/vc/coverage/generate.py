@@ -169,7 +169,7 @@ def bytecode(rows,dmb,decls,lengths,metadata):
 
 def tests(cat,index,symbols):
     print("Indexing differential and live fixtures and Rust unit-test bodies",flush=True)
-    for root,kind in [("tests/probes_diff","diff"),("tests/live","live")]:
+    for root,kind in [("tests/probes_diff","diff"),("tests/world_lifecycle","diff"),("tests/live","live")]:
         paths = git(ROOT,"ls-files","-z",root).split("\0")
         packs = {}
         for path in paths:

@@ -749,7 +749,9 @@ impl<'a> Vm<'a> {
         let trace = trace_path.map(|path| crate::profiler::trace_start(
             path, resumed, self.world.time.get(), self.capture_src(f, None),
         ));
-        let started = self.debug.profile.then(std::time::Instant::now);
+        let dm = &self.world.dm_profile;
+        let generation = dm.running.get().then(|| dm.generation.get());
+        let started = (self.debug.profile || generation.is_some()).then(std::time::Instant::now);
         if started.is_some() {
             PROF_CHILD_TIME.with(|s| s.borrow_mut().push(0.0));
         }
@@ -795,25 +797,30 @@ impl<'a> Vm<'a> {
                             }
                             child
                         });
-                        PROC_PROFILE.with(|profile| {
-                            let mut profile = profile.borrow_mut();
-                            let entry = profile.entry(profile_proc).or_insert((0, 0.0));
-                            entry.0 += 1;
-                            entry.1 += us;
-                        });
-                        PROC_SELF.with(|profile| {
-                            let mut profile = profile.borrow_mut();
-                            let entry = profile.entry(profile_proc).or_insert((0, 0.0));
-                            entry.0 += 1;
-                            entry.1 += (us - child_us).max(0.0);
-                        });
-                        if profile_root {
-                            ROOT_PROFILE.with(|profile| {
+                        if let Some(generation) = generation {
+                            dm.record(generation, profile_proc, resumed, us, child_us);
+                        }
+                        if self.debug.profile {
+                            PROC_PROFILE.with(|profile| {
                                 let mut profile = profile.borrow_mut();
                                 let entry = profile.entry(profile_proc).or_insert((0, 0.0));
                                 entry.0 += 1;
                                 entry.1 += us;
                             });
+                            PROC_SELF.with(|profile| {
+                                let mut profile = profile.borrow_mut();
+                                let entry = profile.entry(profile_proc).or_insert((0, 0.0));
+                                entry.0 += 1;
+                                entry.1 += (us - child_us).max(0.0);
+                            });
+                            if profile_root {
+                                ROOT_PROFILE.with(|profile| {
+                                    let mut profile = profile.borrow_mut();
+                                    let entry = profile.entry(profile_proc).or_insert((0, 0.0));
+                                    entry.0 += 1;
+                                    entry.1 += us;
+                                });
+                            }
                         }
                     }
                     if capture {
@@ -1950,8 +1957,6 @@ impl<'a> Vm<'a> {
                     let out = self.json_encode_val(f, &v);
                     self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
-                // JSON_STRICT's permissive-grammar counterpart remains incomplete;
-                // comment handling is independent of that bit.
                 0x139 | 0x168 => {
                     let mut flags = 2_u16;
                     if op == 0x168 {
@@ -1968,36 +1973,8 @@ impl<'a> Vm<'a> {
                         }
                     }
                     let v = stack.pop().unwrap_or(Val::null());
-                    // A value that isn't text decodes as "" (dd.exe: json_decode(5) is the
-                    // empty-input error).
                     let text = if v.tag == 0x06 { self.string_of(v.data) } else { String::new() };
-                    if text.bytes().all(|b| b.is_ascii_whitespace()) {
-                        return Err(format!(
-                            "json_decode error: Unexpected character at  (character {})",
-                            text.len() + 1
-                        ));
-                    }
-                    let text = if flags & 2 != 0 {
-                        super::json::without_comments(&text).map_err(|at| format!(
-                            "json_decode error: Unterminated comment at {} (character {})",
-                            text[at..].chars().take(30).collect::<String>(), at + 1,
-                        ))?
-                    } else { std::borrow::Cow::Borrowed(text.as_str()) };
-                    let mut values = serde_json::Deserializer::from_str(&text)
-                        .into_iter::<Box<serde_json::value::RawValue>>();
-                    let parsed = values.next().unwrap_or_else(|| serde_json::from_str(""));
-                    match parsed {
-                        Ok(j) => {
-                            if !text[values.byte_offset()..].trim().is_empty() {
-                                stack.push(Val::null());
-                                continue;
-                            }
-                            let out = self.json_raw_to_val(f, &j)?;
-                            stack.push(out);
-                        }
-                        // dd.exe words its parser errors differently; the prefix matches.
-                        Err(error) => return Err(format!("json_decode error: {error}")),
-                    }
+                    stack.push(self.decode_json(f, &text, flags)?);
                 }
                 // `_dm_database(src, op, ...)`: the /database built-in procs (database.rs).
                 0x12b => {
@@ -2421,8 +2398,12 @@ impl<'a> Vm<'a> {
                         } else if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
                             out = v?;
                             f.flag = false;
-                        } else if let Some(result) = self.world_builtin(name, f.src, f) {
+                        } else if let Some(result) = self.world_builtin(name, f.src, &argv, f) {
                             out = result?;
+                            if self.exec.suspended.get() {
+                                self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
+                                return Ok(Outcome::Yielded);
+                            }
                             f.flag = self.truthy(&out);
                         } else if let Some(result) = self.client_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
@@ -3160,9 +3141,7 @@ impl<'a> Vm<'a> {
                         stack.pop();
                     }
                     let is_walk = base >= 0x8b;
-                    if is_walk {
-                        stack.pop();
-                    }
+                    let lag = if is_walk { stack.pop().unwrap_or_else(Val::null) } else { Val::null() };
                     let kind = if is_walk { base - 5 } else { base };
                     let mut pop = || stack.pop().unwrap_or(Val::null());
                     let (from, target, extra) = match kind {
@@ -3178,36 +3157,14 @@ impl<'a> Vm<'a> {
                         _ => (pop(), Val::null(), Val::null()),
                     };
                     if is_walk {
-                        // Walking is not driven: walk(Ref, 0) and every walk start
-                        // are accepted and do nothing.
+                        self.start_walk(f, from, kind, target, extra, lag);
                         continue;
                     }
                     f.flag = false;
                     if from.tag != 0x29 || !matches!(object_tag(f, from.data), 0x08 | 0x09) {
                         continue;
                     }
-                    let dest = match kind {
-                        0x86 => self.step_dir(f, from, target.as_f32() as i32),
-                        0x87 => self.step_to(f, from, target, extra),
-                        0x88 => self.step_away(f, from, target, extra),
-                        // A zero-length step_towards is a no-op; get_step_towards (0x93)
-                        // still reports the mover's own turf for the same target. A
-                        // turf target is itself a valid destination, which is TG's
-                        // projectile call shape. Density is handled by Move's normal
-                        // Enter/Cross checks, not by a step_towards-specific gate.
-                        0x89 if self.dist_between(f, from, target) <= 0.0 => Val::null(),
-                        0x89 => self.step_towards(f, from, target),
-                        _ => self.step_random(f, from),
-                    };
-                    if dest.tag == 0 {
-                        continue;
-                    }
-                    // A step that resolves to the mover's own tile is a no-op:
-                    // dd.exe returns 0 without calling Move.
-                    if dest.tag == 0x29 && atom_turf(f, from.data) == Some(dest.data) {
-                        continue;
-                    }
-                    let dir = if kind == 0x86 { target.as_f32() } else { self.dir_between(f, from, dest) };
+                    let Some((dest, dir)) = self.step_destination(f, from, kind, target, extra) else { continue };
                     // Moves go through the Move proc, so overrides and the built-in
                     // Enter/Exit/Cross checks all run (checked against dd.exe).
                     let moved = self.call_hook(from, "Move", vec![dest, Val::num(dir)], f, depth)?;

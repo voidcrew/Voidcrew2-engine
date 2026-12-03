@@ -53,6 +53,7 @@ pub const S2C_MAPGRID_DELTA: u16 = 0x0014;
 pub const S2C_FLICK_STATE: u16 = 0x006c;
 // s2c 0x001e is the world-reboot frame (DreamSeeker reconnects on it); a kick
 // is a plain socket shutdown.
+pub const WORLD_REBOOT: u16 = 0x001e;
 /// `[reason u16]` (+ `[version u32]` for reasons 4 and 5), then DD ends the link.
 pub const S2C_QUIT: u16 = 0x0000;
 /// An established DreamSeeker asks to close this one link.

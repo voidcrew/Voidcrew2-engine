@@ -93,12 +93,12 @@ def opcodes(cat):
         else:
             assign(row,"absent",[fallback],"Decoded instruction reaches the VM's unimplemented-opcode error.")
         if name.lower().startswith("walk"):
-            assign(row,"partial",[arms.get(num),locate(EXEC,r"if is_walk \{\s*$",int(arms[num].rsplit(":",1)[1])+10)],"Walk arguments are accepted; the branch exits before scheduling movement.")
+            assign(row,"partial",[arms.get(num),locate("src/runtime/walk.rs","fn advance_walks")],"Schedules tile movement through Move. Pixel speeds and vector walking are incomplete.")
         if name in ("WaitforBegin","WaitforEnd"):
             assign(row,"name only",[arms.get(num)],"Empty legacy wait-counter arm.")
         if name in ("Flick","ShutdownArgs","OutputFtp","OutputRun","JsonDecode","JsonDecodeFlags"):
             row.status = "partial"
-            row.reason = {"Flick":"Icon-value flick is diagnosed and dropped.","ShutdownArgs":"Remote child shutdown is unsupported.","OutputFtp":"Some file-like datum kinds are dropped.","OutputRun":"Some file-like datum kinds are dropped."}.get(name,"Permissive syntax and recursion policy remain incomplete (docs/PARITY-GAPS.md).")
+            row.reason = {"Flick":"Icon-value flick is diagnosed and dropped.","ShutdownArgs":"Remote child shutdown is unsupported.","OutputFtp":"Some file-like datum kinds are dropped.","OutputRun":"Some file-like datum kinds are dropped."}.get(name,"Handles permissive keys, strings and extended numbers. The nested-input limit and malformed Unicode diagnostics are unverified.")
     for row in list(cat.values()):
         if row.category in ("global proc","statement"):
             name = row.label.rsplit("/",1)[-1].lower()
@@ -186,13 +186,18 @@ def reviewed(cat):
         for name in re.findall(r'"(\w+)"',s):
             if name not in {"tag","type","parent_type","vars"} and ref_id("/client/var/"+name) not in cat:
                 cat.add("field:/client/var/"+name,"client var","/client/var/"+name,f"{MAIN}:{n}",True)
-    for proc,pat,reason in [
-        ("Profile",'if cname == "Profile"',"Profiler calls return null."),
-        ("GetConfig",r'if matches!\(cname, "GetConfig"', "Configuration lives in the process and edits do not persist."),
-        ("SetConfig",r'if matches!\(cname, "GetConfig"', "Configuration lives in the process and edits do not persist.")]:
-        setrow("/world/proc/"+proc,"name only" if proc=="Profile" else "partial","src/runtime/builtins.rs",pat,reason)
-    for proc,status,reason in [("Reboot","absent","Default reload and reconnect action only emits a diagnostic."),("IsBanned","partial","Configured ban entries are not evaluated."),("Del","partial","Shutdown does not wait for a sleeping world/Del.")]:
-        setrow("/world/proc/"+proc,status,"src/runtime/lifecycle.rs",f'"{proc}" =>',reason)
+    lifecycle = "src/runtime/lifecycle.rs"
+    config = "src/runtime/world_config.rs"
+    for proc,status,path,pattern,reason in [
+        ("Profile","partial","src/runtime/world_profile.rs","fn world_profile","Per-proc timers and aggregate map sends are available. Native sendmaps subcategories and per-call overhead remain incomplete."),
+        ("GetConfig","partial",config,"fn disk_config","Game-local settings persist. Host-account config interoperability is incomplete."),
+        ("SetConfig","partial",config,"fn disk_config","Game-local settings persist. Host-account config interoperability is incomplete."),
+        ("Reboot","partial",lifecycle,'"Reboot" =>',"Reloads the DMB and carries headless clients across rounds. Stock-client reconnect parity remains unverified."),
+        ("IsBanned","partial",config,"fn config_ban","Local ban matching feeds the login gate. Hub-linked identities and timed expiry are incomplete."),
+        ("IsSubscribed","partial",lifecycle,'"IsSubscribed" =>',"Offline verdicts are available. Member lookups need a hub connection."),
+        ("OpenPort","partial",lifecycle,'"OpenPort" =>',"Hosted worlds can switch, close or choose a port within a launch range. Native cfg/byond.txt port policy is incomplete."),
+        ("Del","partial",lifecycle,"fn run_world_del","Waits for the shutdown continuation with a 30-second deadline. Network waits during shutdown need a fixture.")]:
+        setrow("/world/proc/"+proc,status,path,pattern,reason)
     for row in cat.values():
         leaf = row.label.rsplit("/",1)[-1]
         if row.category == "list proc":

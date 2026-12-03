@@ -8,11 +8,11 @@ This index is generic to rustyond; game-specific investigations belong outside g
 
 | Area | Current implementation | Owning source |
 |---|---|---|
-| Built-in profiling | `world.Profile()` returns null unconditionally; collection and native-format reports remain unimplemented. This can produce profiler warnings when game code requests a dump. | `src/runtime/builtins.rs`, `Profile` branch |
-| Automatic walking | The walk-family opcode branch accepts starts/stops but does not drive movement. Ordinary `step()` and client movement use other paths. | `src/runtime/execute.rs`, `if is_walk` |
-| World reboot | The built-in diagnoses the missing reload/reconnect action and leaves the world running. | `src/runtime/lifecycle.rs`, `world_builtin`, `Reboot` |
-| Configured bans | Built-in `world/IsBanned` returns null, with a diagnostic when the ban config is populated. A DM override is a separate path. | `src/runtime/lifecycle.rs`, `world_builtin`, `IsBanned` |
-| JSON decoder | Comment flags and default comment support are implemented (`ef3856b`); comments preserve string/token boundaries. Permissive keys/strings, extended number forms and the native recursion bound remain incomplete. The special `__number__` object is implemented. | `src/runtime/execute.rs`, `0x139 / 0x168`; `src/runtime/json.rs` |
+| Built-in profiling | Per-proc timers and aggregate SendMaps reports are available. Native overhead, elapsed real time across sleeps and sendmaps subcategories remain incomplete. | `src/runtime/world_profile.rs` |
+| Automatic walking | The scheduler drives tile movement through Move. Pixel speed, vector walking and exact timing across map conditions remain incomplete. | `src/runtime/walk.rs` |
+| World reboot | The VM reloads its DMB and admitted headless clients rejoin on the same socket. Matching the stock client handshake across reboot remains unverified. | `src/main.rs`, `src/net/server.rs` |
+| Configured bans | The default verdict reads persistent game-local ban records. BYOND host-wide bans, sticky learning and expiry remain incomplete. | `src/runtime/world_config.rs` |
+| JSON decoder | Strict, comment-enabled and permissive decoding share a parser. Exact native nesting limits and malformed Unicode diagnostics remain unverified. | `src/runtime/json.rs` |
 | Dynamic text-control byte operations | Non-interned control-bearing strings still use the internal UTF-8 representation in some byte operations. SQLite T35 deliberately checks round trips rather than byte length/text2ascii; passing it does not establish byte-string completeness. | `src/runtime/execute.rs`, text length branch; `tests/probes_diff/dbsqlite/dbsqlite.dm`, T35 |
 
 Other entries in [Runtime status](RUNTIME-STATUS.md#known-gaps) and

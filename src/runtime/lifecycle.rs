@@ -17,7 +17,11 @@ use std::cell::{Cell, RefCell};
 
 #[derive(Default)]
 pub(crate) struct WorldLifecycle {
+    pub(crate) walks: RefCell<std::collections::BTreeMap<u32, super::walk::Walk>>,
+    pub(crate) port: std::cell::OnceCell<crate::net::hosted_port::HostedPort>,
+    pub(crate) removed_bans: RefCell<std::collections::HashSet<String>>,
     shutdown: Cell<bool>,
+    reboot: Cell<bool>,
     /// `world/Del` already ran for this shutdown.
     del_ran: Cell<bool>,
     /// The network serve loop ends the world itself (it closes links first).
@@ -28,6 +32,16 @@ pub(crate) struct WorldLifecycle {
 }
 
 impl WorldLifecycle {
+    pub(crate) fn set_port(&self, vm: &Vm<'_>, port: crate::net::hosted_port::HostedPort) {
+        let _ = self.port.set(port);
+        self.publish_port(vm);
+    }
+
+    fn publish_port(&self, vm: &Vm<'_>) {
+        let value = self.port.get().and_then(|p| p.local_addr().ok()).map_or(Val::num(0.0), |a| Val::num(a.port() as f32));
+        vm.world.set(vm.alloc_string("port".into()), value);
+    }
+
     // vc: roots
     pub(crate) fn try_hook_roots(&self, mut visit: impl FnMut(Val)) -> Option<()> {
         for &(_, value, _) in self.hook_results.try_borrow().ok()?.iter() { visit(value); }
@@ -82,20 +96,38 @@ impl Vm<'_> {
         self.lifecycle.shutdown.get()
     }
 
-    /// Run `world/Del` for the pending shutdown, once. It may not hold the
-    /// shutdown up: a `world/Del` that sleeps is left behind (DD instead lets
-    /// it sleep for up to 30 seconds).
+    pub(crate) fn reboot_pending(&self) -> bool { self.lifecycle.reboot.get() }
+
+    /// Shutdown gives a sleeping Del up to thirty seconds to finish. Track its
+    /// outermost continuation so a second sleep, or a sleep in a callee, counts
+    /// against the same deadline.
     pub(crate) fn run_world_del(&self) {
-        if self.lifecycle.del_ran.replace(true) {
-            return;
-        }
+        if self.lifecycle.del_ran.replace(true) { return; }
         let Some(proc) = self.world_proc("Del") else { return };
         let suspended = self.exec.suspended.replace(false);
         if let Err(error) = self.call_as(proc, Vec::new(), 0, WORLD, Val::null()) {
             eprintln!("world/Del error: {error}");
         }
-        if self.exec.suspended.get() {
-            eprintln!("[rustyond] world/Del slept; the shutdown does not wait for it (dd.exe waits up to 30 s)");
+        if self.exec.suspended.get() && let Some(hook) = self.hook_suspended_call() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                self.byondapi_pump();
+                self.engine.jobs.pump(self);
+                let next = self.pending.borrow().iter().enumerate().find_map(|(i, task)| {
+                    (task.frames.last().and_then(|f| f.hook) == Some(hook)).then_some((i, task.wake))
+                });
+                let Some((index, wake)) = next else { break };
+                if std::time::Instant::now() >= deadline { break; }
+                if wake <= self.now.get() {
+                    let task = self.pending.borrow_mut().remove(index);
+                    self.resume_chain(task.frames);
+                } else {
+                    let tick = std::time::Duration::from_secs_f64((f64::from(self.world.tick_lag.get()) / 10.0).clamp(0.001, 30.0));
+                    std::thread::sleep(tick.min(deadline.saturating_duration_since(std::time::Instant::now())));
+                    self.advance_clock();
+                }
+            }
+            self.lifecycle.hook_results.borrow_mut().retain(|(id, _, _)| *id != hook);
         }
         self.exec.suspended.set(suspended);
     }
@@ -112,7 +144,7 @@ impl Vm<'_> {
     /// Headless runs end the process once the shutdown's `world/Del` ran.
     /// The serve loop handles its own shutdown (it closes the links first).
     pub(crate) fn finish_headless_shutdown(&self) {
-        if !self.shutdown_pending() || self.lifecycle.serve_loop.get() {
+        if !self.shutdown_pending() || self.reboot_pending() || self.lifecycle.serve_loop.get() {
             return;
         }
         self.run_world_del();
@@ -160,35 +192,69 @@ impl Vm<'_> {
 
     /// The built-in `/world` procs reached through `..()` or a call with no
     /// DM override, where rustyond implements them.
-    pub(crate) fn world_builtin(&self, name: &str, src: Val, f: &Frame) -> Option<Result<Val, String>> {
+    pub(crate) fn world_builtin(&self, name: &str, src: Val, args: &[Val], f: &Frame) -> Option<Result<Val, String>> {
         if src != WORLD {
             return None;
         }
         match name {
+            // There is no hub connection in this runtime. Invalid players and
+            // guests have no membership. A member identity needs a hub result.
+            "IsSubscribed" => {
+                let player = args.first().copied().unwrap_or_else(Val::null);
+                let key = match player.tag {
+                    6 => self.string_of(player.data),
+                    0x29 => self.field_by_name(player, "key").filter(|v| v.tag == 6)
+                        .map(|v| self.string_of(v.data)).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let normalized = super::ckey(&key);
+                let guest = normalized.strip_prefix("guest")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                let result = if key.is_empty() || guest {
+                    Val::num(0.0)
+                } else { Val::null() };
+                Some(Ok(result))
+            }
+            "OpenPort" => {
+                let value = args.first().copied().unwrap_or_else(Val::null);
+                let requested = match value.tag {
+                    0 => Some(0),
+                    0x2a if (0.0..=65535.0).contains(&value.as_f32()) => Some(value.as_f32() as u16),
+                    6 => match self.string_of(value.data).to_ascii_lowercase().as_str() {
+                        "any" => Some(0),
+                        "none" => None,
+                        s => match s.parse::<u16>() { Ok(n) => Some(n), Err(_) => return Some(Ok(Val::num(0.0))) },
+                    },
+                    _ => return Some(Ok(Val::num(0.0))),
+                };
+                let result = self.lifecycle.port.get().and_then(|port| {
+                    port.open(requested).ok()?;
+                    self.lifecycle.publish_port(self);
+                    port.local_addr().ok()
+                });
+                Some(Ok(Val::num(result.map_or(0, |addr| addr.port()) as f32)))
+            }
+            "GetConfig" | "SetConfig" => self.builtin_call(name, src, args, f),
+            "Profile" => Some(Ok(self.world_profile(f, args))),
             // Default action: shut the world down.
             "Del" => {
                 self.request_shutdown();
                 Some(Ok(Val::null()))
             }
             "Reboot" => {
-                self.diagnose(
-                    f,
-                    "world/Reboot's default action (reload the world and reconnect clients) is not implemented; the world keeps running".to_owned(),
-                );
+                self.lifecycle.reboot.set(true);
+                self.request_shutdown();
+                // The proc invoking native Reboot never returns to its caller.
+                self.pending.borrow_mut().push(TaskState {
+                    frames: Vec::new(), wake: u64::MAX, winget: None, prompt: None,
+                });
+                self.exec.suspended.set(true);
                 Some(Ok(Val::null()))
             }
-            // Default action: look the key up in the host's "ban" config set and
-            // return its parameters as a list, else null (DM reference). With no
-            // ban entries (a fresh host, and every rustyond run that has not
-            // called SetConfig("ban", ...)) the answer is null, as on dd.exe.
             "IsBanned" => {
-                if self.config_sets.borrow().get("ban").is_some_and(|set| !set.is_empty()) {
-                    self.diagnose(
-                        f,
-                        "world/IsBanned's default does not evaluate \"ban\" config entries; it returns null".to_owned(),
-                    );
-                }
-                Some(Ok(Val::null()))
+                let arg = |i| args.get(i).filter(|v: &&Val| v.tag == 6)
+                    .map(|v| self.string_of(v.data)).unwrap_or_default();
+                Some(self.config_ban(&arg(0), &arg(1), &arg(2)))
             }
             _ => None,
         }

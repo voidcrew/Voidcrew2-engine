@@ -1,0 +1,3 @@
+#define PROBE "worldprofile"
+#include "worldprofile.dm"
+#include "../_shared/oracle.dm"

@@ -1,0 +1,3 @@
+#define PROBE "worldban"
+#include "worldban.dm"
+#include "../_shared/oracle.dm"

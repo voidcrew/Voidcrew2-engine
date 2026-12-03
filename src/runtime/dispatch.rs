@@ -294,7 +294,7 @@ impl<'a> Vm<'a> {
         if let Some(result) = self.client_builtin(name, target, argv, f, depth) {
             return result;
         }
-        if let Some(result) = self.world_builtin(name, target, f) {
+        if let Some(result) = self.world_builtin(name, target, argv, f) {
             return result;
         }
         if let Some(result) = self.matrix_builtin(f, target, name, argv) {
@@ -694,7 +694,7 @@ impl<'a> Vm<'a> {
             }
             _ => return None,
         };
-        if self.debug.profile || self.debug.profile_ops || self.debug.mi
+        if self.debug.profile || self.world.dm_profile.running.get() || self.debug.profile_ops || self.debug.mi
             || self.boot_audit.is_some() || self.world.region_profile.is_some()
             || self.native_sample_proc == Some(idx) || self.predecode.enabled()
             || self.exec.extra_return.get() || crate::profiler::active()

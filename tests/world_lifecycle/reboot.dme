@@ -1,0 +1,55 @@
+// Each world incarnation appends one trace. The driver uses a fresh directory.
+world
+	maxx = 3
+	maxy = 3
+	maxz = 1
+	tick_lag = 0.2
+
+var/global/round_id
+var/global/memory_only = 17
+
+/proc/mark(text)
+	text2file(text, "trace.txt")
+
+/world/New()
+	..()
+	round_id = text2num(file2text("round.txt")) + 1
+	fdel("round.txt")
+	text2file("[round_id]", "round.txt")
+	mark("new [round_id] [memory_only]")
+	memory_only = 99
+	if(!world.params["player"])
+		spawn(1)
+			change_round()
+
+/client/New()
+	. = ..()
+	mark("client [round_id] [key] [computer_id]")
+	spawn(3)
+		change_round()
+
+/proc/change_round()
+	switch(round_id)
+		if(1)
+			world.Reboot()
+		if(2)
+			world.Reboot(1)
+		if(3)
+			world.Reboot(2)
+		if(4)
+			world.Reboot(3)
+		if(5)
+			world.Reboot(0)
+		else
+			shutdown()
+	mark("caller [round_id]")
+
+/world/Reboot(reason)
+	mark("reason [round_id] [isnull(reason) ? "null" : reason]")
+	return ..()
+
+/world/Del()
+	mark("del [round_id]")
+	sleep(1)
+	mark("save [round_id]")
+	return ..()

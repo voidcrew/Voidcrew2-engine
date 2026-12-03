@@ -1,0 +1,3 @@
+#define PROBE "worldsubscription"
+#include "worldsubscription.dm"
+#include "../_shared/oracle.dm"

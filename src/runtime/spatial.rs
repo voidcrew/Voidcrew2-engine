@@ -532,6 +532,9 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        if !self.lifecycle.walks.borrow().is_empty() {
+            self.lifecycle.walks.borrow_mut().retain(|&mover, walk| mover != id && walk.target != Val::object(id));
+        }
         if self.heap().class_of(id).is_some_and(|class| self.world.dir_set.image_class() == Some(class)) {
             self.world.dir_set.set_bits(id, Default::default());
         }

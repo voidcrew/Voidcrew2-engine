@@ -422,6 +422,7 @@ impl Link {
                 typ,
                 S2C_HANDSHAKE
                     | S2C_CLIENT_READY
+                    | WORLD_REBOOT
                     | S2C_SELFREF
                     | S2C_WORLDSTATE
                     | S2C_SYNC_MARKER
@@ -443,6 +444,15 @@ impl Link {
         }
         let mut r = Reader::new(&body);
         match typ {
+            WORLD_REBOOT => {
+                stats.ready = false;
+                self.started = now;
+                self.position = [None, None];
+                self.marker = None;
+                if let Some(bodies) = &mut self.appearance_bodies { bodies.clear(); }
+                if let Some(picture) = &mut self.picture { picture.reboot(); }
+                self.send(WORLD_REBOOT, &[])?;
+            }
             S2C_HANDSHAKE if !self.logged_in => {
                 self.key = login_key(self.key, body.get(11..).ok_or("short handshake response")?);
                 self.logged_in = true;
