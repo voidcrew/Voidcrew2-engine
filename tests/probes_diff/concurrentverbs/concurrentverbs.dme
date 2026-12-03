@@ -1,0 +1,57 @@
+/world
+	name = "Concurrent verbs"
+	maxx = 1
+	maxy = 1
+	maxz = 1
+	tick_lag = 1
+
+/mob
+	var/order = ""
+
+/mob/verb/Hold()
+	order += "hold,"
+	if(client && usr == src)
+		world.log << "WP178_WAIT"
+		winset(src, null, "command=Alongside")
+	// A second invocation on this mob must be able to run during the wait.
+	for(var/i in 1 to 100)
+		sleep(1)
+		if(order == "hold,alongside,")
+			order += "resume"
+			if(client && usr == src)
+				world.log << "WP178_RESUMED"
+			return
+	order += "timeout"
+
+/mob/verb/Alongside()
+	order += "alongside,"
+	if(client && usr == src)
+		world.log << "WP178_ALONGSIDE"
+
+// A real client sends both verbs back through its ordinary command path.
+/mob/Login()
+	..()
+	spawn(5)
+		winset(src, null, "command=Hold")
+
+// The server-free differential driver uses the same verbs and receiver.
+var/global/mob/probe_mob
+
+/proc/start_wait()
+	probe_mob = new
+	probe_mob.Hold()
+
+/proc/run_alongside()
+	probe_mob.Alongside()
+
+/proc/t1()
+	return probe_mob.order
+
+/world/New()
+	..()
+	spawn(0)
+		start_wait()
+	sleep(2)
+	run_alongside()
+	sleep(2)
+	text2file("T1=[t1()]\n", "oracle_concurrentverbs.txt")

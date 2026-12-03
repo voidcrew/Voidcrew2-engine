@@ -90,6 +90,9 @@ $driverLimited = @{
     'controlflow' = @('tr1', 'tr3')
 }
 $seqSpecs = @{
+    'concurrentverbs' = @{
+        't1' = @('start_wait', 'run_alongside', 't1')
+    }
     'staticreceiver' = @{
         't9' = @('t9', 'read_resumed')
         't10' = @('t10', 'read_spawned')

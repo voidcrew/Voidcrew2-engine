@@ -14,6 +14,7 @@ mod commands;
 mod serve_samples;
 mod latency;
 mod load_client;
+mod tgui_trace;
 use engine::metrics;
 use engine::tiles::{self, Proto, TileMap};
 mod input_trace;
@@ -632,6 +633,7 @@ fn dispatch_topics(
             if let Err(error) = result {
                 eprintln!("[topic] /client/Topic error: {}", net::sanitize_single_line(&error));
             }
+            tgui_trace::after_topic(vm, conn, client, &topic.href);
         });
     }
 }
