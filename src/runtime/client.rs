@@ -37,7 +37,11 @@ impl<'a> Vm<'a> {
             return None;
         }
         let heap = self.heap();
-        self.string_ids(name).into_iter().find_map(|id| heap.allocated_get(object.data, id))
+        let ids = self.static_field_ids(name);
+        if ids.is_empty() {
+            return self.dynamic_field_id(name).and_then(|id| heap.allocated_get(object.data, id));
+        }
+        ids.iter().find_map(|&id| heap.allocated_get(object.data, id))
     }
 
     pub(crate) fn locate_by_tag(&self, tag: &str) -> Val {
@@ -51,12 +55,13 @@ impl<'a> Vm<'a> {
         if object.tag != 0x29 {
             return;
         }
-        let mut ids = self.string_ids(name);
-        if ids.is_empty() {
-            ids.push(self.alloc_string(name.to_owned()));
-        }
+        let ids = self.static_field_ids(name);
         let heap = self.heap();
-        for id in ids {
+        if ids.is_empty() {
+            let id = self.dynamic_field_id(name).unwrap_or_else(|| self.alloc_string(name.to_owned()));
+            heap.allocated_set(object.data, id, value);
+        }
+        for &id in ids {
             heap.allocated_set(object.data, id, value);
         }
     }
@@ -847,7 +852,7 @@ impl<'a> Vm<'a> {
         Some(Ok(object))
     }
 
-    pub(crate) fn string_ids(&self, name: &str) -> Vec<u32> {
+    fn static_field_ids(&self, name: &str) -> &[u32] {
         let index = self.static_string_ids.get_or_init(|| {
             let mut index: HashMap<String, Vec<u32>> = HashMap::new();
             for (i, text) in self.strings.iter().enumerate() {
@@ -855,17 +860,22 @@ impl<'a> Vm<'a> {
             }
             index
         });
-        let mut out = index.get(name).cloned().unwrap_or_default();
+        index.get(name).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn dynamic_field_id(&self, name: &str) -> Option<u32> {
         // Runtime strings are interned (`alloc_string`), so a name has at most
         // one dynamic id, and only when the DMB table doesn't spell it.
         let base = self.strings.len() as u32;
-        if out.is_empty()
-            && let Some(&id) = self.world.intern.borrow().get(name)
-            && id >= base
-        {
-            out.push(id);
+        self.world.intern.borrow().get(name).copied().filter(|&id| id >= base)
+    }
+
+    pub(crate) fn string_ids(&self, name: &str) -> Vec<u32> {
+        let ids = self.static_field_ids(name);
+        if ids.is_empty() {
+            return self.dynamic_field_id(name).into_iter().collect();
         }
-        out
+        ids.to_vec()
     }
 
     fn class_is_mob(&self, mut class: u32) -> bool {
