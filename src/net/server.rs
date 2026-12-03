@@ -3934,19 +3934,13 @@ impl Server {
         let mut recycled = Vec::new();
         for event in events {
             let ImageEvent::Update { image, fields, call_id, .. } = event else { continue };
-            // A modify is addressed only to current holders. Delay identity,
-            // location refs and look allocation until there is a recipient.
-            let recipients: Vec<_> = self.images.held.iter().filter_map(|(&conn, held)| {
-                let at = held.images.iter().position(|i| i.object == image)?;
-                Some((conn, at))
-            }).collect();
-            if recipients.is_empty() { continue; }
             let Some(record) = self.images.record_snapshot(
                 vm, resources, world, image, &fields, &mut recycled,
             ) else { continue };
-            for (conn, at) in recipients {
-                self.images.held.get_mut(&conn).unwrap().replace(at, record.clone());
-                frames.entry(call_id).or_insert_with(Vec::new).push((conn, record.clone()));
+            for (conn, held) in self.images.held.iter_mut() {
+                let Some(at) = held.images.iter().position(|i| i.object == image) else { continue };
+                held.replace(at, record.clone());
+                frames.entry(call_id).or_insert_with(Vec::new).push((*conn, record.clone()));
             }
         }
         for appid in recycled {
@@ -9460,7 +9454,7 @@ mod tests {
     }
 
     #[test]
-    fn unheld_animation_update_does_not_reserve_an_image_identity() {
+    fn unheld_animation_update_preserves_allocation_order_and_offers_its_identity_for_collection() {
         use crate::runtime::{ImageEvent, Val};
         crate::runtime::with_test_vm(|vm| {
             let mut server = Server::bind(ServerConfig {
@@ -9468,15 +9462,26 @@ mod tests {
             }).unwrap();
             server.set_world(crate::net::wire::capture_world_for_tests());
             let class = vm.class_paths.iter().position(|path| path == "/image").unwrap() as u32;
-            let object = vm.heap().alloc(class, &[(vm.type_field, Val { tag: 0x3f, data: class })]);
-            let fields = std::rc::Rc::new(vm.fields_of(object));
-            let update = || ImageEvent::Update { image: object, fields: fields.clone(), call_id: 1, order: 1 };
+            let create = || vm.heap().alloc(class, &[(vm.type_field, Val { tag: 0x3f, data: class })]);
+            let hidden = create();
+            let visible = create();
+            let fields = std::rc::Rc::new(vm.fields_of(hidden));
+            let update = || ImageEvent::Update { image: hidden, fields: fields.clone(), call_id: 1, order: 1 };
             server.images.held.entry(5).or_default();
-            assert!(server.record_animate_image_updates(vm, &[], vec![update()]).is_empty());
-            assert_eq!(server.images.census()["ids"], 0);
+            assert!(server.record_animate_image_updates(vm, &[], vec![update(), update()]).is_empty());
+            assert_eq!(server.images.census()["ids"], 1);
+            assert_eq!(server.images.census()["looks"], 1);
             let world = server.world.as_mut().unwrap();
-            let first = server.images.record_snapshot(vm, &[], world, object, &fields, &mut vec![]).unwrap();
-            assert_eq!(first.image_id, 0);
+            let mut released = Vec::new();
+            server.images.finish_publication(world, vec![], |id| released.push(id));
+            assert_eq!(released, [hidden]);
+            assert_eq!(server.images.census()["looks"], 0);
+            assert_eq!(server.images.census()["ids"], 1);
+            let fields2 = std::rc::Rc::new(vm.fields_of(visible));
+            let second = server.images.record_snapshot(vm, &[], world, visible, &fields2, &mut vec![]).unwrap();
+            assert_eq!(second.image_id, 1);
+            let first = server.images.record_snapshot(vm, &[], world, hidden, &fields, &mut vec![]).unwrap();
+            assert_eq!(first.image_id, 0, "a surviving image keeps the number assigned before its first create");
             server.images.held.get_mut(&5).unwrap().images.push(first);
             let updates = server.record_animate_image_updates(vm, &[], vec![update()]);
             assert_eq!(updates[&1][0].0, 5);

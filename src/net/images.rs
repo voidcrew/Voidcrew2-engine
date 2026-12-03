@@ -241,6 +241,9 @@ pub struct ImageCache {
     ids: HashMap<u32, ImageIdentity>,
     free_ids: Vec<u32>,
     next_id: u32,
+    /// Identities first reserved during this publication. An unheld animation
+    /// modify can reserve one without adding a link-change event.
+    new_identities: Vec<u32>,
     /// One extra reference per look named during this publication, including
     /// intermediate updates already superseded in the final set of held images.
     pending_looks: HashSet<u32>,
@@ -316,6 +319,7 @@ impl ImageCache {
         let vis = self.vis_contents(vm, world, object);
         if !self.ids.contains_key(&object) {
             vm.watch_wire_image(object);
+            self.new_identities.push(object);
         }
         let image_id = self.image_id(object);
         Some(WireImage { object, image_id, appid, loc_kind, loc_id, vis })
@@ -410,6 +414,11 @@ impl ImageCache {
         }
         for appid in self.pending_looks.drain() {
             world.release_appearance(appid);
+        }
+        for object in self.new_identities.drain(..) {
+            if self.ids.get(&object).is_some_and(|identity| identity.holders == 0) {
+                candidates.push(object);
+            }
         }
         // Multiple deletions in a publication use the existing deterministic
         // object order before putting their ids on the free stack.
