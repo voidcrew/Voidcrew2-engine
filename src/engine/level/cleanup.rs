@@ -277,6 +277,38 @@ pub(super) fn sync(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     )))
 }
 
+/// Read-only final publication of a previously certified release. A fresh raw
+/// replacement has exactly the prototype columns and no instance fields. A
+/// later write, incoming registration, occupant, or light demands a new
+/// checked receipt. DM checks all leased rectangles in one turn.
+pub(super) fn released(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let r = rect(cx, args)?;
+    let vm = cx.vm;
+    let proto = Proto { class: api::arg_class(cx, args, 5)?, area: area(cx, args[6])? };
+    let mut index = vm.engine.bands.cleanup.borrow_mut();
+    if !index.sync(vm)? {
+        return Ok(BridgeOut::Value(Val::num(-1.)));
+    }
+    let map = tiles(cx)?;
+    let mut clean = map.matches_pristine(r, proto)
+        && !vm.world.contents.borrow().vis.owners().any(|id| r.contains(id))
+        && !r.ids().any(|id| vm.world.dir_set.bits(id) != Default::default())
+        && !r.boundary_air(vm, map, Some(proto), |_, _, _, _| true)
+        && !vm.world.light_plane_registered(r);
+    if clean {
+        // Prototype defaults are shared. Once all cells exactly match the
+        // raw prototype, testing one cell covers their local obligations.
+        let mut local = Local { schema: index.schema(), defaults: Default::default(), fields: vec![] };
+        clean = local.flags(vm, map, r.id(0), proto.class) == 0
+            && !index.schema().init.iter().any(|&f| {
+                vm.heap().get(r.id(0), f).is_some_and(|v| v.as_f32() as u32 & 32 != 0)
+            });
+        index.visit(vm, r, |_, _, _, _| clean = false);
+        vm.world.light_cleanup_cells(r, true, |_, _, _| clean = false);
+    }
+    Ok(BridgeOut::Value(Val::num(f32::from(clean))))
+}
+
 pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, String> {
     let vm = cx.vm;
     let tiles = op.rect.check(vm)?;
