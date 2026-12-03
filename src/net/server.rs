@@ -2063,6 +2063,7 @@ pub struct Server {
     images: super::images::ImageCache,
     /// Image frames recorded before the animation pass and sent at their VM order.
     pending_image_frames: Vec<PendingImageFrame>,
+    image_child_looks: ImageChildLooks,
     /// Every vis_contents holder the VM has, as the wire sees it (`flush_vis_contents`).
     vis: super::snapshot::Shared<VisState>,
     vis_scanned: bool,
@@ -2214,6 +2215,46 @@ fn image_child_records(
         .collect()
 }
 
+/// Every published image child owns one scene look, independently of map
+/// objects, area bindings and cell looks. A pending frame can still name the
+/// old look after a child changes or is deleted.
+#[derive(Default)]
+struct ImageChildLooks {
+    current: HashMap<u32, u32>,
+    retired: Vec<u32>,
+}
+
+impl ImageChildLooks {
+    fn replace(&mut self, object: u32, appid: u32, world: &mut WireWorld) -> bool {
+        match self.current.insert(object, appid) {
+            Some(old) if old == appid => {
+                world.release_appearance(appid); // redundant acquisition for the same owner
+                false
+            }
+            Some(old) => { self.retired.push(old); true }
+            None => true,
+        }
+    }
+
+    fn remove(&mut self, object: u32) {
+        if let Some(id) = self.current.remove(&object) { self.retired.push(id); }
+    }
+
+    /// All queued image frames have either encoded their bytes or captured a
+    /// Looks snapshot. A retracted/deleted child no longer needs its own user.
+    fn finish(&mut self, world: &mut WireWorld, desired: &HashMap<u64, HashMap<u32, (Table, u32)>>) {
+        if !self.current.is_empty() {
+            let held: HashSet<u32> = desired.values().flat_map(|children| children.keys().copied()).collect();
+            self.current.retain(|object, appid| {
+                if held.contains(object) { return true; }
+                self.retired.push(*appid);
+                false
+            });
+        }
+        for appid in self.retired.drain(..) { world.release_appearance(appid); }
+    }
+}
+
 /// The atom records for those children, sent just after the image frame that
 /// names them. The holder itself is not an atom record, so these are not
 /// reachable through the ordinary vis pass.
@@ -2221,6 +2262,7 @@ fn image_vis_records(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
     world: &mut WireWorld,
+    looks: &mut ImageChildLooks,
     children: &[(u32, Table, u32)],
     recycled: &mut Vec<u32>,
 ) -> Vec<WireObject> {
@@ -2235,13 +2277,7 @@ fn image_vis_records(
         if reused {
             recycled.push(appid);
         }
-        // Keep one global user for the child's current look, and let a later
-        // visual mutation find the id it replaces. Interning acquires a user on
-        // every publish, including when the body is unchanged, so release the
-        // previous one here.
-        if let Some(old) = world.visual_appids.insert(object, appid) {
-            world.release_appearance(old);
-        }
+        looks.replace(object, appid, world);
         let (reference, key) = world.refs.ensure(table, object);
         let (x, y, z) = vm_movable_wire_coords(vm, object).unwrap_or((0xffff, 0xffff, 0xffff));
         out.push(WireObject {
@@ -2731,6 +2767,7 @@ impl Server {
             vec_bytes(levels) + levels.iter().map(|v| vec_bytes(v)).sum::<usize>()
         };
         let bytes = level_bytes(&w.turf_ids) + level_bytes(&w.turf_appids) + level_bytes(&w.turf_area_index)
+            + map_bytes(&self.image_child_looks.current) + vec_bytes(&self.image_child_looks.retired)
             + w.area_appids.memory_bytes() + map_bytes(&w.area_index) + map_bytes(&w.visual_appids)
             + map_bytes(&w.layered_appids) + map_bytes(&w.layered_missed) + w.objects.memory_bytes()
             + w.appearances.values().map(|v| vec_bytes(v) + size_of::<(u32, Vec<u8>)>()).sum::<usize>()
@@ -2741,6 +2778,8 @@ impl Server {
             "allocator": w.appids.census(),
             "overlay_looks": w.layered_appids.len(), "incomplete_overlay_looks": w.layered_missed.len(),
             "visual_appids": w.visual_appids.len(), "vis_objects": self.vis_objects.len(),
+            "image_child_looks": self.image_child_looks.current.len(),
+            "pending_child_look_releases": self.image_child_looks.retired.len(),
             "manifest_count": self.config.resources.len(), "manifest_bytes": self.config.resources.iter().map(|r| r.data.len()).sum::<usize>()}))
     }
 
@@ -2788,6 +2827,7 @@ impl Server {
             changed_image_children: Vec::new(),
             images: Default::default(),
             pending_image_frames: Vec::new(),
+            image_child_looks: ImageChildLooks::default(),
             deleted_objects: Vec::new(),
             key_moved_mobs: HashSet::new(),
             closed_clients: Vec::new(),
@@ -2984,6 +3024,7 @@ impl Server {
     /// in place; a full snapshot should only be installed once at boot.
     pub fn set_world(&mut self, world: WireWorld) {
         self.pending_tiles = Default::default();
+        self.image_child_looks = Default::default();
         // Cached animation ids belong to the old scene's allocator.
         self.animations = Default::default();
         for client in &mut self.clients {
@@ -3491,7 +3532,7 @@ impl Server {
             let children = match &frame {
                 Out::Create { image, .. } | Out::Modify(image) => {
                     let records = image_child_entries(vm, world, std::slice::from_ref(image));
-                    image_vis_records(vm, resources, world, &records, &mut recycled)
+                    image_vis_records(vm, resources, world, &mut self.image_child_looks, &records, &mut recycled)
                 }
                 Out::Delete(_) => Vec::new(),
             };
@@ -3653,6 +3694,7 @@ impl Server {
         // Image frames have now named their children, so a stale overlay that
         // was republished earlier in this pass can finally carry its new look.
         self.flush_image_child_deltas();
+        if let Some(world) = &mut self.world { self.image_child_looks.finish(world, &desired); }
         self.send_map_table_refresh(dirty);
     }
 
@@ -4409,7 +4451,8 @@ impl Server {
         };
         // Take the list so the client loop can borrow `self` mutably. A visual
         // mutation arriving during this send is queued for the next pass.
-        let objects: Arc<[(u32,u32)]> = self.changed_image_children.drain(..) .filter_map(|id| Some((id,*world.visual_appids.get(&id)?))).collect();
+        let objects: Arc<[(u32,u32)]> = self.changed_image_children.drain(..)
+            .filter_map(|id| Some((id, *self.image_child_looks.current.get(&id)?))).collect();
         for c in &mut self.clients {
             if !c.sent_refresh {
                 continue;
@@ -4620,8 +4663,7 @@ impl Server {
         let Some(kind @ (0x08 | 0x09)) = live_object_kind(vm, object) else { return };
         let is_image_child = self.clients.iter()
             .any(|c| c.image_children.contains_key(&object));
-        let was_image_child = self.world.as_ref()
-            .is_some_and(|world| world.visual_appids.contains_key(&object));
+        let was_image_child = self.image_child_looks.current.contains_key(&object);
         if !is_image_child && !was_image_child {
             return;
         }
@@ -4634,15 +4676,7 @@ impl Server {
             self.invalidate_appid(id);
         }
         let Some(world) = self.world.as_mut() else { return };
-        let previous = world.visual_appids.insert(object, appid);
-        if let Some(old) = previous {
-            // Balance the user interning just acquired, then stop if the body
-            // resolved to the id the child already had.
-            world.release_appearance(old);
-            if old == appid {
-                return;
-            }
-        }
+        if !self.image_child_looks.replace(object, appid, world) { return; }
         if recycled {
             self.invalidate_appid(appid);
         }
@@ -4718,6 +4752,7 @@ impl Server {
         }
         world.refs.release(object);
         world.visual_appids.remove(&object);
+        self.image_child_looks.remove(object);
         self.deleted_objects.push(object);
     }
 
@@ -5288,6 +5323,8 @@ impl Server {
     /// DMI (kind 3); the engine sends a short DDMI operation string instead when
     /// it can (IconMath::SaveIcon), which rustyond does not build yet.
     pub fn declare_vm_resources(&mut self, vm: &Vm<'_>) {
+        let pending = vm.icon_store.take_client_pending();
+        if pending.is_empty() { return; }
         // A body built before one of these icons had an ordinal names no icon,
         // so its value was left in `layered_missed` for a later rebuild. Find
         // every published atom whose current body still names one of those
@@ -5302,17 +5339,13 @@ impl Server {
         let mut republish = Vec::new();
         if !stale.is_empty() {
             if let Some(world) = self.world.as_ref() {
-                for (&object, &appid) in &world.visual_appids {
+                for (&object, &appid) in world.visual_appids.iter().chain(&self.image_child_looks.current) {
                     let Some(body) = world.appearance_body(appid) else { continue };
                     if referenced_appids(body).iter().any(|id| stale.contains(id)) {
                         republish.push(object);
                     }
                 }
             }
-        }
-        let pending = vm.icon_store.take_client_pending();
-        if pending.is_empty() {
-            return;
         }
         for (id, data) in pending {
             // The bytes stay shared with the icon store's cache entry.
@@ -9095,6 +9128,38 @@ mod tests {
             .collect();
         assert_eq!(types, vec![S2C_ANIMATE, S2C_IMAGE_CREATE],
             "an older fade must reach the client before a newer image: {types:?}");
+    }
+
+    #[test]
+    fn deleted_and_retracted_image_children_release_only_their_own_looks() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let world = server.world.as_mut().unwrap();
+        let body = vec![0, 0, 0, 0, 0xd1];
+        let (look, encoded, _) = world.intern_appearance(body.clone());
+        world.objects.insert(WireObject { appid: look, ..vis_obj(940, 180, 2) });
+        // An image child can be mapped at the same time or use the same
+        // body as a different map record. Each membership holds its own user.
+        for id in [940, 941] {
+            let (child_look, _, _) = world.intern_appearance(body.clone());
+            assert_eq!(child_look, look);
+            server.image_child_looks.replace(id, child_look, world);
+        }
+        let desired = HashMap::from([(1, HashMap::from([(940, (Table::Obj, 180))]))]);
+        server.image_child_looks.finish(world, &desired);
+        assert!(!server.image_child_looks.current.contains_key(&941));
+
+        server.apply_deleted_mutation(940);
+        let world = server.world.as_mut().unwrap();
+        assert_eq!(world.appearance_body(look), Some(encoded.as_slice()), "pending frame must still see the old child");
+        let queued = world.appearances.clone();
+        server.image_child_looks.finish(world, &HashMap::new());
+        assert!(world.appearance_body(look).is_none());
+        let (new_look, _, recycled) = world.intern_appearance(vec![0, 0, 0, 0, 0xd2]);
+        assert_eq!((new_look, recycled), (look, true));
+        assert_eq!(queued.get(&look).unwrap().as_slice(), encoded.as_slice());
     }
 
     #[test]

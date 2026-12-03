@@ -3809,6 +3809,27 @@ impl WireWorld {
         }
         let (old_w, old_h) = (self.width as usize, self.height as usize);
         let (new_w, new_h, new_d) = (width as usize, height as usize, depth as usize);
+        if new_w < old_w || new_h < old_h || depth < self.depth {
+            // An explicitly populated cell holds one appearance user. Visit
+            // only the parts being cropped, before the arrays are rebased.
+            for z in 0..self.depth as usize {
+                if z < new_d && new_w >= old_w && new_h >= old_h { continue; }
+                if self.turf_appids.get(z).is_none_or(|p| p.is_empty())
+                    && self.turf_ids.get(z).is_none_or(|p| p.is_empty()) { continue; }
+                for y in 0..old_h {
+                    let kept = if z < new_d && y < new_h { new_w.min(old_w) } else { 0 };
+                    for x in kept..old_w {
+                        let xy = y * old_w + x;
+                        if let Some(id) = Self::read_level_cell(&self.turf_ids, z, xy).filter(|&id| id != 0) {
+                            self.visual_appids.remove(&id);
+                        }
+                        if let Some(id) = Self::read_level_cell(&self.turf_appids, z, xy).filter(|&id| id != 0) {
+                            self.release_appearance(id);
+                        }
+                    }
+                }
+            }
+        }
         resize_level_plane(&mut self.turf_ids, old_w, old_h, new_w, new_h, new_d);
         resize_level_plane(&mut self.turf_appids, old_w, old_h, new_w, new_h, new_d);
         resize_level_plane(&mut self.turf_area_index, old_w, old_h, new_w, new_h, new_d);
@@ -3971,6 +3992,15 @@ impl WireWorld {
     }
 
     pub fn set_turf_id(&mut self, cell: usize, id: u32) {
+        // ChangeTurf can replace the VM object at an existing coordinate.
+        // Its reverse lookup is an alias; the cell retains its appearance
+        // until the caller publishes the replacement.
+        if let Some((z, xy)) = self.split_cell(cell)
+            && let Some(old) = Self::read_level_cell(&self.turf_ids, z, xy)
+            && old != 0 && old != id
+        {
+            self.visual_appids.remove(&old);
+        }
         self.write_level_cell(0, cell, id);
     }
 
@@ -5113,6 +5143,31 @@ mod tests {
         };
         assert_eq!(world.bounds_body(false), world::INIT_BOUNDS_1);
         assert_eq!(world.bounds_body(true), world::INIT_BOUNDS_2);
+    }
+
+    #[test]
+    fn shrinking_cells_release_users_without_releasing_a_retained_shared_look() {
+        let mut world = capture_defaults();
+        world.resize_grid(2, 2, 2);
+        let mut shared = 0;
+        for cell in 0..8 {
+            let (id, _, _) = world.intern_appearance(vec![0, 0, 0, 0, 0xb1]);
+            shared = id;
+            world.set_turf_appid(cell, id);
+            world.set_turf_id(cell, 100 + cell as u32);
+            world.set_visual_appid(100 + cell as u32, id);
+        }
+        world.set_turf_id(0, 200);
+        world.set_visual_appid(200, shared);
+        assert_eq!(world.visual_appid(100), None);
+        let published = world.send_snapshot();
+        world.resize_grid(1, 1, 1);
+        assert_eq!(world.visual_appids.len(), 1);
+        assert_eq!(world.visual_appid(200), Some(shared));
+        assert!(world.appearance_body(shared).is_some());
+        world.release_appearance(shared);
+        assert!(world.appearance_body(shared).is_none(), "seven cropped users and the remaining one were released");
+        assert!(published.appearance_body(shared).is_some());
     }
 
     #[test]
