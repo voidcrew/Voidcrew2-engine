@@ -1,0 +1,42 @@
+// Single-listener SEND_SIGNAL hot path, including construction of the argument list.
+#define SEND_COUNT 200000
+#define WORK call_ext("rustdream", "byond:rd_vm_counters")()
+
+/datum
+	var/list/_listen_lookup
+	var/list/_signal_procs
+
+/datum/proc/register(datum/target, signal, handler)
+	var/list/procs = (_signal_procs ||= list())
+	var/list/target_procs = (procs[target] ||= list())
+	var/list/lookup = (target._listen_lookup ||= list())
+	target_procs[signal] = handler
+	lookup[signal] = src
+
+/datum/proc/_SendSignal(signal, list/arguments)
+	var/target = _listen_lookup[signal]
+	if(!length(target))
+		var/datum/listener = target
+		return 0 | call(listener, listener._signal_procs[src][signal])(arglist(arguments))
+	CRASH("expected one listener")
+
+/datum/proc/receive(datum/source, value)
+	return value
+
+/proc/send_batch(datum/target, signal)
+	for(var/i in 1 to 100)
+		. += (!target._listen_lookup?[signal] ? 0 : target._SendSignal(signal, list(target, 1)))
+
+/world/New()
+	var/datum/source = new
+	var/datum/listener = new
+	listener.register(source, "changed", nameof(/datum.proc/receive))
+	var/checksum = 0
+	var/before = WORK
+	for(var/batch in 1 to (SEND_COUNT / 100))
+		checksum += send_batch(source, "changed")
+	var/after = WORK
+	if(checksum != SEND_COUNT)
+		CRASH("expected [SEND_COUNT] callback results, got [checksum]")
+	text2file(json_encode(list("sends" = SEND_COUNT, "checksum" = checksum, "before" = before, "after" = after)), "signal-result.json")
+	shutdown()
