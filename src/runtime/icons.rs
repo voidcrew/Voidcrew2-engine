@@ -321,8 +321,7 @@ struct CachedIcon {
     next: Option<u32>,
 }
 
-// Both tables hold weak values only. Collisions cost a cache hit. A different
-// key can never supply pixels, and replacing a slot never retains its old DMI.
+// Selection entries hold weak values. Collisions cost a cache hit.
 const PIXEL_CACHE_SLOTS: usize = 2048;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -513,6 +512,35 @@ pub(crate) struct IconStore<'a> {
     pub(crate) appearance: RefCell<AppearanceIcons>,
 }
 
+/// One immutable wire resource can represent several decoded icons whose
+/// savefile metadata differs. Only structurally equal allocations can share.
+struct ExportedResource {
+    id: u32,
+    pixels: smallvec::SmallVec<[Weak<Icon>; 1]>,
+}
+
+impl ExportedResource {
+    fn share_pixels(&mut self, pixels: &mut Rc<Icon>) -> bool {
+        let mut equal = None;
+        self.pixels.retain(|weak| {
+            let Some(saved) = weak.upgrade() else { return false };
+            if equal.is_none() && (Rc::ptr_eq(pixels, &saved) || **pixels == *saved) {
+                equal = Some(saved);
+            }
+            true
+        });
+        if let Some(saved) = equal {
+            if Rc::ptr_eq(pixels, &saved) {
+                return false;
+            }
+            *pixels = saved;
+            return true;
+        }
+        self.pixels.push(Rc::downgrade(pixels));
+        false
+    }
+}
+
 /// An `/icon` an appearance uses becomes a cache entry, one per distinct icon;
 /// the server declares each to the clients before an appearance names it.
 #[derive(Default)]
@@ -520,15 +548,12 @@ pub(crate) struct AppearanceIcons {
     /// Repeated appearance updates often use the same immutable pixel allocation.
     /// A weak reference releases its pixels and cannot alias a recycled address.
     last_pixels: Option<(Weak<Icon>, Val)>,
-    /// Two independently produced /icons can export the same DMI. Share their
-    /// backing allocations only if the original in-memory metadata also matches.
-    exported: Vec<Option<(u32, Weak<Icon>)>>,
     private_slots_retired: u64,
     pixel_encodes: u64,
     reused_file_encodes: u64,
     shared_exports: u64,
     /// Cache entries made for appearances, by the CRC of their bytes.
-    by_crc: HashMap<u32, Vec<u32>>,
+    by_crc: HashMap<u32, Vec<ExportedResource>>,
     /// Dynamic cache entries an appearance uses that no client list has yet.
     pending: Vec<u32>,
     /// Dynamic cache entry -> its ordinal in the clients' resource list.
@@ -658,26 +683,12 @@ impl IconStore<'_> {
             return *value;
         }
         let old_len = self.dynamic.borrow().len();
-        let value = self.appearance_resource(pixels.file_bytes(), pixels.ref_bytes());
+        let value = self.intern_appearance_resource(pixels.file_bytes(), pixels.ref_bytes(), Some(pixels));
         let mut appearances = self.appearance.borrow_mut();
         appearances.pixel_encodes += 1;
         if self.dynamic.borrow().len() == old_len {
             appearances.reused_file_encodes += 1;
         }
-        if appearances.exported.is_empty() {
-            appearances.exported.resize_with(PIXEL_CACHE_SLOTS, || None);
-        }
-        let bucket = value.data as usize % PIXEL_CACHE_SLOTS;
-        let previous = appearances.exported[bucket].as_ref()
-            .filter(|(resource, _)| *resource == value.data)
-            .and_then(|(_, saved)| saved.upgrade());
-        if let Some(previous) = previous
-            && !Rc::ptr_eq(pixels, &previous) && **pixels == *previous
-        {
-            *pixels = previous;
-            appearances.shared_exports += 1;
-        }
-        appearances.exported[bucket] = Some((value.data, Rc::downgrade(pixels)));
         appearances.last_pixels = Some((Rc::downgrade(pixels), value));
         value
     }
@@ -685,18 +696,35 @@ impl IconStore<'_> {
     /// The cache entry for an icon's DMI bytes, made once per distinct icon
     /// (byondcore IconMath::SaveIcon reuses an existing entry for the same icon).
     pub(crate) fn appearance_resource(&self, bytes: Vec<u8>, reference: Vec<u8>) -> Val {
+        self.intern_appearance_resource(bytes, reference, None)
+    }
+
+    fn intern_appearance_resource(
+        &self,
+        bytes: Vec<u8>,
+        reference: Vec<u8>,
+        pixels: Option<&mut Rc<Icon>>,
+    ) -> Val {
         let crc = crate::net::resource::res_id(&bytes);
-        let known = self.appearance.borrow().by_crc.get(&crc).and_then(|ids| {
-            ids.iter().copied().find(|&id| self.dynamic_bytes(id).is_some_and(|data| *data == bytes[..]))
+        let mut appearances = self.appearance.borrow_mut();
+        let exports = appearances.by_crc.entry(crc).or_default();
+        let known = exports.iter().position(|export| {
+            self.dynamic_bytes(export.id).is_some_and(|data| *data == bytes[..])
         });
-        if let Some(id) = known {
-            return Val { tag: 0x0c, data: id };
+        let export = match known {
+            Some(index) => &mut exports[index],
+            None => {
+                let resource = self.cache_resource(String::new(), bytes);
+                self.set_resource_meta(resource.data, reference.len(), reference);
+                exports.push(ExportedResource { id: resource.data, pixels: Default::default() });
+                exports.last_mut().unwrap()
+            }
+        };
+        let id = export.id;
+        if pixels.is_some_and(|p| export.share_pixels(p)) {
+            appearances.shared_exports += 1;
         }
-        let len = reference.len();
-        let resource = self.cache_resource(String::new(), bytes);
-        self.set_resource_meta(resource.data, len, reference);
-        self.appearance.borrow_mut().by_crc.entry(crc).or_default().push(resource.data);
-        resource
+        Val { tag: 0x0c, data: id }
     }
 
     /// Note that an appearance uses dynamic cache entry `id`, so the clients
@@ -2470,12 +2498,38 @@ mod client_ordinal_tests {
         assert_eq!(store.pixel_resource(&mut other), resource);
         assert!(!Rc::ptr_eq(&a, &other));
         assert_ne!(a.ref_bytes(), other.ref_bytes());
+        let mut plain_again = pixels([21; 4]);
+        assert_eq!(store.pixel_resource(&mut plain_again), resource);
+        assert!(Rc::ptr_eq(&a, &plain_again));
+        let mut west_again = pixels([21; 4]);
+        Rc::make_mut(&mut west_again).ref_state = Some("west".into());
+        assert_eq!(store.pixel_resource(&mut west_again), resource);
+        assert!(Rc::ptr_eq(&other, &west_again));
+        drop(plain_again);
         Rc::make_mut(&mut b).states[0].tiles[0][0] = [5; 4];
         assert_ne!(store.pixel_resource(&mut b), resource);
         assert_eq!(a.states[0].tiles[0][0], [21; 4]);
         let held = Rc::downgrade(&a);
         drop(a);
         assert!(held.upgrade().is_none());
+    }
+
+    #[test]
+    fn colliding_resource_ordinals_keep_their_live_decoded_exports() {
+        let store = store();
+        let mut first = pixels([7; 4]);
+        let first_id = store.pixel_resource(&mut first);
+        for _ in 1..PIXEL_CACHE_SLOTS {
+            store.cache_resource(String::new(), Vec::new());
+        }
+        let mut distant = pixels([8; 4]);
+        let distant_id = store.pixel_resource(&mut distant);
+        assert_eq!(distant_id.data - first_id.data, PIXEL_CACHE_SLOTS as u32);
+
+        let mut repeated = pixels([7; 4]);
+        assert_eq!(store.pixel_resource(&mut repeated), first_id);
+        assert!(Rc::ptr_eq(&first, &repeated));
+        assert!(!Rc::ptr_eq(&distant, &repeated));
     }
 
     #[test]
