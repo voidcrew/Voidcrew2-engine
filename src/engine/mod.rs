@@ -3,6 +3,7 @@
 pub(crate) mod bridge;
 mod census;
 mod hull;
+mod hull_lighting;
 mod aerial;
 pub(crate) mod jobs;
 pub(crate) mod lighting;
@@ -67,6 +68,10 @@ const SYSTEMS: &[System] = &[System {
     name: "hull_transfer",
     version: 1,
     entries: hull::entries,
+}, System {
+    name: "hull_lighting",
+    version: 1,
+    entries: hull_lighting::entries,
 }, System {
     name: "census",
     version: 1,
