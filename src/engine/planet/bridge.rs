@@ -35,7 +35,7 @@ pub(super) struct Output {
 }
 
 // Every field in the v1 records is required, including an explicitly null deadline.
-pub(super) fn record<const N: usize>(
+pub(crate) fn record<const N: usize>(
     cx: &BridgeCx,
     value: Val,
     keys: [&str; N],
@@ -69,7 +69,7 @@ fn number(value: Val, name: &str) -> Result<f32, String> {
     Ok(value.as_f32())
 }
 
-pub(super) fn uint(value: Val, name: &str, min: u32, max: u32) -> Result<u32, String> {
+pub(crate) fn uint(value: Val, name: &str, min: u32, max: u32) -> Result<u32, String> {
     let n = f64::from(number(value, name)?);
     if n.fract() != 0.0 || !(f64::from(min)..=f64::from(max)).contains(&n) {
         return Err(format!("{name} must be an integer in {min}..={max}"));
@@ -77,7 +77,7 @@ pub(super) fn uint(value: Val, name: &str, min: u32, max: u32) -> Result<u32, St
     Ok(n as u32)
 }
 
-pub(super) fn class(cx: &BridgeCx, value: Val, tag: u8, name: &str) -> Result<TypeId, String> {
+pub(crate) fn class(cx: &BridgeCx, value: Val, tag: u8, name: &str) -> Result<TypeId, String> {
     if value.tag == tag && cx.frame.world.class_tags.get(value.data as usize) == Some(&tag) {
         Ok(value.data)
     } else {
@@ -349,7 +349,7 @@ fn submit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     Ok(BridgeOut::Value(Val::num(handle.map_or(0, |h| h.0) as f32)))
 }
 
-pub(super) fn job(cx: &BridgeCx, value: Val) -> Result<JobHandle, String> {
+pub(crate) fn job(cx: &BridgeCx, value: Val) -> Result<JobHandle, String> {
     let h = JobHandle(uint(value, "job handle", 1, 0xffffff)?);
     if cx.vm.engine.jobs.status(h)? != JobStatus::Done {
         return Err("planet job must be DONE".into());
