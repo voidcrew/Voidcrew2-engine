@@ -200,7 +200,7 @@ fn connect(
             let Some(next) = grid.step(c, dir) else {
                 continue;
             };
-            if grid.ruins[next] && cost[next] != 0 {
+            if grid.ruins[next] {
                 continue;
             }
             let d = dist[c] + cost[next];
@@ -212,6 +212,34 @@ fn connect(
                 } else {
                     queue.push_back(next);
                 }
+            }
+        }
+    }
+    // Attach protected dry rooms as leaves of the exterior tree. An exterior
+    // route must survive a later stamp that closes the entire footprint.
+    for c in 0..n {
+        if !grid.ruins[c] || cost[c] != 0 {
+            continue;
+        }
+        if let Some(outside) = CARDINAL
+            .into_iter()
+            .filter_map(|dir| grid.step(c, dir))
+            .filter(|&s| !grid.ruins[s] && dist[s] != u32::MAX)
+            .min_by_key(|&s| dist[s])
+        {
+            parent[c] = outside;
+            queue.push_back(c);
+        }
+    }
+    while let Some(c) = queue.pop_front() {
+        if visits % 1024 == 0 {
+            check_cancelled(cx)?;
+        }
+        visits += 1;
+        for next in CARDINAL.into_iter().filter_map(|dir| grid.step(c, dir)) {
+            if grid.ruins[next] && cost[next] == 0 && parent[next] == usize::MAX {
+                parent[next] = c;
+                queue.push_back(next);
             }
         }
     }
@@ -294,6 +322,7 @@ pub(super) fn generate_stack(
             settings.dock_strip_rows.unwrap_or(spec.dock_strip_rows),
             (i == 0).then_some(ruins),
             settings.rivers,
+            true,
         )?;
         // Overworld-only definitions still have a floor to generate underground.
         if settings.cave_only {

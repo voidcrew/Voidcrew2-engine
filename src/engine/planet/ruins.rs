@@ -9,6 +9,8 @@ use crate::engine::jobs::GenCx;
 use crate::runtime::Val;
 use std::collections::{BTreeSet, VecDeque};
 
+pub(super) mod topology;
+
 #[derive(Default)]
 pub(crate) struct Pool {
     budget: f32,
@@ -135,29 +137,35 @@ fn prefix(width: usize, flags: &[u32]) -> Vec<u32> {
     counts
 }
 
+fn origin_span(size: u16, extent: u16) -> Option<u32> {
+    u32::from(size)
+        .checked_sub(44 + 2 * u32::from(extent / 2))
+        .filter(|&n| n > 0)
+}
+
+fn vacant(rect: Rect, stride: usize, counts: &[u32]) -> bool {
+    let a = usize::from(rect.y) * stride + usize::from(rect.x);
+    let b = a + usize::from(rect.width);
+    let c = a + usize::from(rect.height) * stride;
+    counts[c + usize::from(rect.width)] - counts[c] == counts[b] - counts[a]
+}
+
 fn sample(candidate: &Candidate, w: u16, h: u16, counts: &[u32], rng: &mut Random) -> Option<Rect> {
     // DM round(n/2) floors. The upper bound on the sampled centre is inclusive.
-    let span = |size: u16, extent: u16| {
-        u32::from(size)
-            .checked_sub(44 + 2 * u32::from(extent / 2))
-            .filter(|&n| n > 0)
-    };
-    let nx = span(w, candidate.width)?;
-    let ny = span(h, candidate.height)?;
+    let nx = origin_span(w, candidate.width)?;
+    let ny = origin_span(h, candidate.height)?;
     let stride = usize::from(w) + 1;
     for _ in 0..10_000 {
         let x = 22 + rng.below(u64::from(nx)) as u16;
         let y = 22 + rng.below(u64::from(ny)) as u16;
-        let a = usize::from(y) * stride + usize::from(x);
-        let b = a + usize::from(candidate.width);
-        let c = a + usize::from(candidate.height) * stride;
-        if counts[c + usize::from(candidate.width)] - counts[c] == counts[b] - counts[a] {
-            return Some(Rect {
-                x,
-                y,
-                width: candidate.width,
-                height: candidate.height,
-            });
+        let rect = Rect {
+            x,
+            y,
+            width: candidate.width,
+            height: candidate.height,
+        };
+        if vacant(rect, stride, counts) {
+            return Some(rect);
         }
     }
     None

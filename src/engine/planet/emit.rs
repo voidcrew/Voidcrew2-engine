@@ -217,7 +217,7 @@ impl Grid {
     }
 }
 
-pub(super) const CARDINAL: [(i32, i32); 4] = [(0, 1), (0, -1), (1, 0), (-1, 0)];
+pub(in super::super) const CARDINAL: [(i32, i32); 4] = [(0, 1), (0, -1), (1, 0), (-1, 0)];
 pub(super) const DIAGONAL: [(i32, i32); 4] = [(1, 1), (1, -1), (-1, -1), (-1, 1)];
 
 pub(in super::super) use crate::engine::random::Random;
@@ -294,6 +294,7 @@ pub(crate) fn generate_with_ruins(
         spec.dock_strip_rows,
         Some(ruins),
         true,
+        false,
     )?;
     cx.set_progress(72);
     let mut plans = populate::plan(&grid, spec, params, cx)?;
@@ -326,6 +327,7 @@ pub(super) fn prepare_grid(
     dock_rows: u16,
     surface_reservations: Option<&[Rect]>,
     allow_rivers: bool,
+    stack: bool,
 ) -> Result<PreparedGrid, String> {
     let terrain = r#gen::generate(terrain, params, &TerrainProgress(cx))?;
     let mut grid = Grid::new(terrain.levels.into_iter().next().unwrap(), spec);
@@ -333,7 +335,13 @@ pub(super) fn prepare_grid(
     grid.reserve(dock_rows, surface_reservations.unwrap_or_default())?;
     let (placements, ruin_plan_micros) = if surface_reservations.is_some() {
         let start = Instant::now();
-        let placements = ruins::plan(&spec.ruins, &mut grid, params.seed, cx)?;
+        let original_flags = stack.then(|| grid.flags.clone());
+        let mut placements = ruins::plan(&spec.ruins, &mut grid, params.seed, cx)?;
+        if let Some(flags) = original_flags {
+            ruins::topology::repair(
+                &mut grid, &flags, surface_reservations.unwrap(), &mut placements, params.seed, cx,
+            )?;
+        }
         (placements, start.elapsed().as_micros() as u64)
     } else {
         (Vec::new(), 0)

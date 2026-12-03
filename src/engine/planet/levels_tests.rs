@@ -3,10 +3,22 @@ use std::collections::VecDeque;
 
 // Inspect the encoded cells, exactly as the level converter consumes them.
 // Flood from a single endpoint (stronger than reaching an arbitrary endpoint).
-fn assert_reachable(level: &GeneratedLevel, root: usize, dry_only: bool) {
+fn assert_reachable(level: &GeneratedLevel, root: usize, dry_only: bool, exterior: bool) {
     let data = &level.data;
     let w = usize::from(data.width);
-    let pass = |c: usize| data.cells[c].flags & 1 == 0 && (!dry_only || !river_at(level, c));
+    let mut blocked = vec![false; data.cells.len()];
+    if exterior {
+        for placement in &level.plans.ruins {
+            let r = placement.rect;
+            for y in r.y..r.y + r.height {
+                let first = usize::from(y) * w + usize::from(r.x);
+                blocked[first..first + usize::from(r.width)].fill(true);
+            }
+        }
+    }
+    let pass = |c: usize| {
+        !blocked[c] && data.cells[c].flags & 1 == 0 && (!dry_only || !river_at(level, c))
+    };
     assert!(pass(root));
     let mut seen = vec![false; data.cells.len()];
     let mut work = VecDeque::from([root]);
@@ -75,8 +87,10 @@ fn verify(result: &PlanetResultV2, spec: &PlanetSpecV2) {
     }
     for (root, level) in roots.into_iter().zip(levels) {
         let root = root.expect("each level has an incident link");
-        assert_reachable(level, root, false);
-        assert_reachable(level, root, true);
+        for exterior in [false, true] {
+            assert_reachable(level, root, false, exterior);
+            assert_reachable(level, root, true, exterior);
+        }
     }
 }
 
@@ -105,10 +119,90 @@ fn stacked_open_space_and_both_link_ends_are_connected() {
 }
 
 #[test]
+fn relocates_provisional_footprints_and_reports_fixed_enclosures() {
+    let w = 65usize;
+    let seed = 410001;
+    let rect = |x, y, width, height| Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let proposed = rect(28, 28, 5, 5);
+    for exterior in [false, true] {
+        let fixed = if exterior {
+            vec![rect(27, 28, 1, 8), rect(33, 28, 1, 8), rect(28, 35, 5, 1)]
+        } else {
+            vec![]
+        };
+        let mut turf = vec![1; w * w];
+        if !exterior {
+            for y in 29..32 {
+                for x in 29..32 {
+                    turf[y * w + x] = 3;
+                }
+            }
+            turf[30 * w + 30] = 1;
+        }
+        let make = || {
+            Grid::new(
+                LevelResult {
+                    width: w as u16,
+                    height: w as u16,
+                    turf: turf.clone(),
+                    area: vec![0; w * w],
+                    biome: vec![0; w * w],
+                },
+                &recipe(),
+            )
+        };
+        let mut grid = make();
+        grid.reserve(0, &fixed).unwrap();
+        let base = grid.flags.clone();
+        grid.reserve(0, &[proposed]).unwrap();
+        let mut placements = [ruins::Placement {
+            kind: 128,
+            rect: proposed,
+        }];
+        ruins::topology::repair(
+            &mut grid,
+            &base,
+            &fixed,
+            &mut placements,
+            seed,
+            &Runner::new(1),
+        )
+        .unwrap();
+        assert_ne!(placements[0].rect, proposed);
+        assert_eq!(placements[0].kind, 128);
+        assert_eq!(grid.level.turf, turf);
+
+        let mut fixed = fixed;
+        fixed.push(proposed);
+        let mut grid = make();
+        grid.reserve(0, &fixed).unwrap();
+        let base = grid.flags.clone();
+        let reason =
+            ruins::topology::repair(&mut grid, &base, &fixed, &mut [], seed, &Runner::new(1))
+                .unwrap_err();
+        for detail in [
+            "seed=410001",
+            "depth=0",
+            "component=",
+            "fixed=[Rect",
+            "candidates=0",
+        ] {
+            assert!(reason.contains(detail), "{reason}");
+        }
+    }
+}
+
+#[test]
 fn stack_is_identical_across_worker_counts_and_hashes_links() {
     let mut spec = recipe();
     spec.level_specs[0].links_down = 4;
     spec.level_specs[0].link_spacing = 5;
+    spec.ruins = ruins::test_pool(5, 5);
     let p = GenParams {
         levels: 3,
         ..params(410001, 79, 53, 1)
@@ -117,6 +211,7 @@ fn stack_is_identical_across_worker_counts_and_hashes_links() {
     let four = generate(&spec, &p, &Runner::new(4)).unwrap();
     assert_eq!(one.hash, four.hash);
     assert_eq!(one.levels, four.levels);
+    verify(&one, &spec);
     assert_eq!(one.levels[0].plans.links.len(), 4);
     assert_ne!(one.levels[1].data, one.levels[2].data);
     spec.level_specs[0].link_type = Some(1234);
