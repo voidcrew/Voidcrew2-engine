@@ -95,6 +95,22 @@ fn verb_list(heap: heap::Heap<'_>, object: u32, field: u32, create: impl FnOnce(
 
 #[cfg(test)]
 #[test]
+fn builtin_type_matches_path_segments_and_excludes_filters() {
+    crate::runtime::with_test_vm(|vm| {
+        let f = vm.standalone_frame(Val::null(), 0);
+        let object = Val::object(vm.heap().alloc(0, &[]));
+        vm.builtin_types.borrow_mut().insert(object.data, BuiltinType { tag: 0x24, path: "/database/query".into() });
+        for (path, matched) in [("/data", false), ("/database", true), ("/database/query", true), ("/datum", true)] {
+            let expected = Val { tag: 0x24, data: vm.alloc_string(path.into()) };
+            assert_eq!(vm.is_object_type(&f, object, expected), matched);
+        }
+        vm.builtin_types.borrow_mut().get_mut(&object.data).unwrap().path = super::filters::FILTER_PATH.into();
+        assert!(!vm.is_object_type(&f, object, Val { tag: 0x20, data: 0 }));
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn plain_field_lookup_only_builds_the_requested_class() {
     crate::runtime::with_test_vm(|vm| {
         assert!(vm.is_plain_field(4, vm.alloc_string("name".into())));
@@ -5498,20 +5514,19 @@ impl<'a> Vm<'a> {
         }
         // A built-in datum (`/sound`, `/savefile`, ...) has no class id; its
         // identity is the type path recorded at construction.
-        if let Some(builtin) = self.builtin_types.borrow().get(&value.data).cloned() {
-            let wanted = match expected.tag {
-                0x24 => Some(self.string_of(expected.data)),
-                0x06 => Some(self.string_of(expected.data)),
-                _ => self.class_paths.get(expected.data as usize).cloned(),
-            };
+        if let Some(builtin) = self.builtin_types.borrow().get(&value.data) {
             if builtin.path == super::filters::FILTER_PATH {
                 return false;
             }
-            return wanted.is_some_and(|w| {
-                builtin.path == w
-                    || builtin.path.starts_with(&format!("{w}/"))
-                    || w == "/datum"
-            });
+            let text;
+            let wanted = if expected.tag == 0x24 {
+                text = self.string_text(expected.data);
+                Some(text.as_ref())
+            } else {
+                self.class_paths.get(expected.data as usize).map(String::as_str)
+            };
+            return wanted.is_some_and(|w| builtin.path == w || w == "/datum"
+                || builtin.path.strip_prefix(w).is_some_and(|suffix| suffix.starts_with('/')));
         }
         let Some(mut class) = f.heap().allocated_class(value.data) else { return false };
         // Tag 0x3B with data 0 is the built-in `/client` type path. It carries no
