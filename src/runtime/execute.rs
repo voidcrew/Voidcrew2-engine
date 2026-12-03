@@ -6302,10 +6302,12 @@ impl<'a> Vm<'a> {
         }
         let heap = f.heap();
         let matches_type = |value: &Val| {
-            if value.tag != 0x29 {
-                return false;
-            }
-            let mut class = heap.class_of(value.data).unwrap_or(DELETED_CLASS);
+            // A list may contain a type path itself. Return that original list entry.
+            let mut class = match value.tag {
+                0x29 => heap.class_of(value.data).unwrap_or(DELETED_CLASS),
+                0x08..=0x0b | 0x20 => value.data,
+                _ => return false,
+            };
             for _ in 0..64 {
                 if class == kind.data {
                     return true;
