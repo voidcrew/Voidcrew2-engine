@@ -25,6 +25,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_region_pristine", 7, pristine),
         entry("rd_preserve_turf_refs", 2, preserve_turf_refs),
         entry("rd_region_contents", 5, contents),
+        entry("rd_region_all_type", 6, region_all_type),
         BridgeEntry { max_args: 6, ..entry("rd_region_obligations", 5, cleanup::query) },
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
         entry("rd_area_turfs", 2, area_members),
@@ -74,6 +75,14 @@ fn tiles<'v>(cx: &'v BridgeCx) -> Result<&'v TileMap, String> {
         .tiles
         .as_deref()
         .ok_or_else(|| "level operations require RUSTYOND_TILES=all".into())
+}
+
+/// Same live class test as a DM loop over block(). No turf list allocation.
+fn region_all_type(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let bounds = rect(cx, args)?;
+    api::arg_class(cx, args, 5)?;
+    let all = bounds.ids().all(|id| cx.vm.istype_value(cx.frame, Val::object(id), args[5]));
+    Ok(BridgeOut::Value(Val::num(u8::from(all) as f32)))
 }
 fn ids(cx: &BridgeCx, ids: Vec<u32>) -> BridgeResult {
     Ok(BridgeOut::Value(object_list(cx, ids)))
