@@ -331,7 +331,10 @@ fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
 /// dd.exe reports a rectangular compile-time `world.view` or `world.icon_size`
 /// as `"WxH"` text. The DMB need not intern that text, so the world vars are set
 /// once the VM exists and can allocate it.
-fn intern_world_text(vm: &Vm<'_>, fields: &[(u32, String)]) {
+fn initialize_world_fields(vm: &Vm<'_>, fields: &[(u32, String)], params_id: u32, params: Option<&str>) {
+    if let Some(text) = params && params_id != 0xffff {
+        vm.world.set(params_id, vm.params2list(text));
+    }
     for (field, text) in fields {
         let id = vm.alloc_string(text.clone());
         vm.world.set(*field, Val { tag: 0x06, data: id });
@@ -3795,7 +3798,7 @@ fn run() {
         } else {
             // DD reports a rectangular compile-time view as text; a square one
             // is normalized to its tile radius.
-            // The VM sets the text once it exists (`intern_world_text`).
+            // The VM sets the text once it exists (`initialize_world_fields`).
             Val::null()
         }
     });
@@ -4128,7 +4131,7 @@ fn run() {
         let _execution = vm.exec.bind_world(&vm.world);
         vm.world.byondapi.set_vm(&vm);
         vm.rebuild_ref_counts();
-        intern_world_text(&vm, &world_text_fields);
+        initialize_world_fields(&vm, &world_text_fields, id_of("params"), option_value(&args, "-params"));
         vm.lenient = lenient;
         vm.trace_queue_at(&queue_trace);
         vm.boot_progress("global_init", true, None);
@@ -4809,7 +4812,7 @@ fn run() {
         let _execution = vm.exec.bind_world(&vm.world);
         vm.world.byondapi.set_vm(&vm);
         vm.rebuild_ref_counts();
-        intern_world_text(&vm, &world_text_fields);
+        initialize_world_fields(&vm, &world_text_fields, id_of("params"), option_value(&args, "-params"));
         if exec_idx == usize::MAX && !boot {
             initialize_globals(&vm);
             construct_mapped_atoms(&vm, &mapped_instances, &mapped_areas);

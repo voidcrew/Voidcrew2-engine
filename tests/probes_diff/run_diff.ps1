@@ -310,6 +310,17 @@ function Compile-Probe([string]$dir, [string]$name) {
     return [pscustomobject]@{ Ok = $ok; Text = $txt; ExitCode = $r.ExitCode; Dmb = $dmb; RewriteSkip = $skip }
 }
 
+# An optional URL-encoded parameter string is part of the fixture's oracle key.
+function Get-LaunchParams([string]$dir) {
+    $file = Join-Path $dir 'launch.params'
+    if (Test-Path -LiteralPath $file) {
+        $value = (Get-Content -LiteralPath $file -Raw).Trim()
+        if ($value -match '[\s"]') { throw "URL-encode spaces and quotes in $file" }
+        '-params'
+        $value
+    }
+}
+
 function Invoke-Oracle([string]$dir, [string]$name) {
     if ($OfflineOracle) {
         throw "OfflineOracle: '$name' has no valid cached oracle. DreamDaemon was not started."
@@ -322,6 +333,7 @@ function Invoke-Oracle([string]$dir, [string]$name) {
     $ddArgs = @($name + '.dmb')
     if ($OraclePort) { $ddArgs += $OraclePort }
     $ddArgs += @('-trusted', '-invisible')
+    $ddArgs += @(Get-LaunchParams $dir)
     $p = Start-Process -FilePath $ddExe -ArgumentList $ddArgs -WorkingDirectory $dir `
         -NoNewWindow -RedirectStandardOutput $so -RedirectStandardError $se -PassThru
     $deadline = (Get-Date).AddSeconds($OracleTimeoutSec)
@@ -397,6 +409,7 @@ function Invoke-OursProc([string]$dmb, [string]$dir, [int[]]$ProcIdxs, [bool]$Se
     } else {
         $args = @("`"$dmb`"", '--auto', '--quiet', '--exec', "$($ProcIdxs[0])")
     }
+    $args += @(Get-LaunchParams $dir)
     $r = Invoke-Native -File $oursExe -Argv $args -WorkDir $dir -StdOut $so -StdErr $se -TimeoutSec $OursTimeoutSec
     $out = Get-Text $so
     if (-not $out) { $out = '' }
