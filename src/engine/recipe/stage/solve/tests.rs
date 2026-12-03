@@ -200,3 +200,88 @@ fn reach_corridor_width_and_cheapest_then_reflood() {
     assert_eq!(thin.kinds(1).iter().filter(|&&v| v == 0).count(), 9);
     assert_eq!(thin.mask(mask(&n, Some(1), "seen").unwrap())[20], 1);
 }
+
+#[test]
+fn network_reuses_weighted_trunk_without_leaving_gaps() {
+    let mut expensive = network(true);
+    expensive.as_object_mut().unwrap().remove("cheap_on_out");
+    expensive["cost"] = json!("if(y == 1, 1.2, 1)");
+    let mut cheap = expensive.clone();
+    cheap["cheap_on_out"] = json!(0.1);
+    let (n, b) = fixture(json!([expensive, cheap]));
+    let mut l = Layers::new(&n, 5, 6);
+    l.kinds_mut(0)[6] = 1;
+    l.sites_mut(0)
+        .extend([point(0, 1, 1), point(0, 5, 1), point(0, 3, 6)]);
+    let out = mask(&n, None, "line").unwrap();
+    run(&n, &b[0], &mut l, 1).unwrap();
+    assert_eq!(&l.mask(out)[5..8], &[1, 0, 0]);
+    run(&n, &b[1], &mut l, 1).unwrap();
+    assert_eq!(&l.mask(out)[5..8], &[0, 0, 1]);
+}
+#[test]
+fn document_binds_named_attributes_and_palette_open_classes() {
+    let root = Node::json(
+        r#"{
+        "palette":{"top":{"floor":{},"pit":{"vertical":"open"},"glass":{"vertical":"window"}}},
+        "stages":[{"stage":"sites","out":"p","attrs":[["length","3"]]},
+                  {"stage":"feature","for":"p"},{"stage":"reach","falls":"any"}]
+    }"#,
+    )
+    .unwrap();
+    let bound = declarations::SolverDeclarations::resolve(root).unwrap();
+    let stages = bound.get("stages").unwrap().list().unwrap();
+    assert_eq!(
+        stages[1].get("attrs").unwrap(),
+        &Node::json(r#"["length"]"#).unwrap()
+    );
+    assert_eq!(
+        stages[2].get("open").unwrap(),
+        &Node::json(r#"{"top":["pit"]}"#).unwrap()
+    );
+}
+#[test]
+fn feature_masks_and_tags_read_a_single_step_snapshot() {
+    let (n, b) = fixture(json!([{"stage":"feature","for":"p","steps":[
+        {"mask":{"mask":"line","box":[0,0,4,0],"set":"line or line[-1,0]"}},
+        {"tag":{"level":"top","box":[0,0,4,0],"set":{"t":"if(t[-1,0] == on, on, off)"}}}
+    ]}]));
+    let mut l = Layers::new(&n, 5, 1);
+    let id = mask(&n, None, "line").unwrap();
+    l.mask_mut(id)[0] = 1;
+    l.tag_mut(0)[0] = 1;
+    l.sites_mut(0).push(point(0, 1, 1));
+    run(&n, &b[0], &mut l, 7).unwrap();
+    assert_eq!(l.mask(id), [1, 1, 0, 0, 0]);
+    assert_eq!(l.tag(0), [0, 1, 0, 0, 0]);
+}
+
+#[test]
+fn repair_routes_around_protected_tiles() {
+    let mut r = reach(json!({"level":"top","x":1,"y":2}), "none", json!({}));
+    r["repair"] = json!({"level":"top","mode":"cheapest","kind":"floor","width":1,"through":"kind == wall and y == 1"});
+    r["require"] = json!(["p"]);
+    let (n, b) = fixture(json!([r]));
+    let mut l = Layers::new(&n, 5, 3);
+    l.kinds_mut(0).fill(1);
+    l.kinds_mut(0)[5] = 0;
+    l.kinds_mut(0)[9] = 0;
+    l.sites_mut(0).push(point(0, 5, 2));
+    run(&n, &b[0], &mut l, 1).unwrap();
+    assert_eq!(l.kinds(0), [0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1]);
+}
+#[test]
+fn fall_passes_through_stacked_shafts() {
+    let node=Node::json(r#"{"levels":["a","b","c"],"kinds":{"a":["land","hole"],"b":["land","hole"],"c":["land"]},
+        "sets":{"land":["a.land","b.land","c.land"]},
+        "layers":{"masks":[{"level":"a","name":"seen"},{"level":"b","name":"seen"},{"level":"c","name":"seen"}]}}"#).unwrap();
+    let n = Names::from_doc(&node).unwrap();
+    let mut l = Layers::new(&n, 2, 1);
+    l.kinds_mut(0)[1] = 1;
+    l.kinds_mut(1)[1] = 1;
+    let b=Node::json(r#"{"stage":"reach","start":{"level":"a","x":1,"y":1},"walk":{"a":"land","b":"land","c":"land"},
+        "falls":"any","open":{"a":["hole"],"b":["hole"]},"out":"seen","require":[]}"#).unwrap();
+    run(&n, &b, &mut l, 1).unwrap();
+    assert_eq!(l.mask(mask(&n, Some(1), "seen").unwrap()), [0, 0]);
+    assert_eq!(l.mask(mask(&n, Some(2), "seen").unwrap()), [1, 1]);
+}

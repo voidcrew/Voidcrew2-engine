@@ -17,6 +17,7 @@ struct Repair {
     kind: Kind,
     width: u16,
     cheapest: bool,
+    through: Option<Expr>,
 }
 struct Reach {
     start: Start,
@@ -78,6 +79,11 @@ pub(super) fn decode(b: &Node, n: &Names) -> Result<Box<dyn Stage>, String> {
         }
     }
     let mut open = flags();
+    if b.named("falls")? != "none" && b.get("open").is_none() {
+        return Err(
+            "open: resolve palette vertical classes with SolverDeclarations before dispatch".into(),
+        );
+    }
     if let Some(v) = b.get("open") {
         for (name, ks) in v.entries()? {
             let l = n.level(name)?;
@@ -112,7 +118,7 @@ pub(super) fn decode(b: &Node, n: &Names) -> Result<Box<dyn Stage>, String> {
     let repair = b
         .get("repair")
         .map(|v| {
-            v.keys(&["mode", "level", "kind", "width"])?;
+            v.keys(&["mode", "level", "kind", "width", "through"])?;
             let level = n.level(v.named("level")?)?;
             let kind = n.kind(level, v.named("kind")?)?;
             if !walk[level as usize][kind as usize] || open[level as usize][kind as usize] {
@@ -132,6 +138,7 @@ pub(super) fn decode(b: &Node, n: &Names) -> Result<Box<dyn Stage>, String> {
                 kind,
                 width,
                 cheapest,
+                through: optional_expr(v, "through", n, Some(level), &[])?,
             })
         })
         .transpose()?;
@@ -222,7 +229,7 @@ impl Reach {
         let mut seen = vec![0; total];
         let mut queue = VecDeque::new();
         let kind = |k: usize| l.kinds((k / size) as Level)[k % size] as usize;
-        let solid = |k| self.walk[k / size][kind(k)] && !self.open[k / size][kind(k)];
+        let solid = |k: usize| self.walk[k / size][kind(k)] && !self.open[k / size][kind(k)];
         if solid(start) {
             seen[start] = 1;
             queue.push_back(start);
@@ -270,6 +277,20 @@ impl Reach {
     ) -> Result<bool, String> {
         let goal = |i: usize| seen[i] != 0;
         let (tx, ty) = xy(e.w, target);
+        // Evaluate carve permissions before any changes, including widening.
+        let mut allowed = Vec::new();
+        if let Some(expr) = &r.through {
+            allowed.reserve_exact(seen.len());
+            for y in 1..=e.h {
+                check(cx)?;
+                for x in 1..=e.w {
+                    allowed.push(
+                        expr.eval(&Cell::new(l, e, r.level, i32::from(x), i32::from(y))) != 0.,
+                    );
+                }
+            }
+        }
+        let may_dig = |i: usize| allowed.is_empty() || allowed[i];
         let route = if r.cheapest {
             // A floor step costs one. Digging one extra cell costs more
             // than the longest simple floor route on this footprint.
@@ -283,7 +304,7 @@ impl Reach {
                 |i| {
                     let k = ks[i] as usize;
                     let dig = !self.walk[r.level as usize][k] || self.open[r.level as usize][k];
-                    Some(1 + if dig { weight } else { 0 })
+                    (!dig || may_dig(i)).then_some(1 + if dig { weight } else { 0 })
                 },
                 cx,
             )?
@@ -340,7 +361,9 @@ impl Reach {
                     let (nx, ny) = if horizontal { (x, y + d) } else { (x + d, y) };
                     let at = index(e.w, e.h, nx, ny).unwrap();
                     let k = ks[at] as usize;
-                    if !self.walk[r.level as usize][k] || self.open[r.level as usize][k] {
+                    if may_dig(at)
+                        && (!self.walk[r.level as usize][k] || self.open[r.level as usize][k])
+                    {
                         ks[at] = r.kind;
                     }
                 }

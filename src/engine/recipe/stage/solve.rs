@@ -8,6 +8,8 @@ use crate::engine::jobs::GenCx;
 
 pub(crate) mod declarations;
 mod feature;
+#[cfg(test)]
+mod mycelial;
 mod network;
 mod reach;
 mod sites;

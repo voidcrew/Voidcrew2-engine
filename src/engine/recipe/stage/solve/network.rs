@@ -15,7 +15,7 @@ fn cost_units(n: f32) -> Result<u32, String> {
     if !n.is_finite() || n < 0. || f64::from(n) * 1024. > f64::from(u32::MAX) {
         return Err(format!("invalid network cost {n}"));
     }
-    Ok(((n * 1024.).round() as u32).max(1))
+    Ok((n * 1024.).round() as u32)
 }
 pub(super) fn decode(b: &Node, n: &Names) -> Result<Box<dyn Stage>, String> {
     b.keys(&[
@@ -152,21 +152,18 @@ impl Stage for Network {
                 }
             }
             tree[root] = 1;
-            let mut connected = vec![root];
             nodes.sort_unstable();
             nodes.dedup();
-            nodes.retain(|&i| i != root);
-            while !nodes.is_empty() {
+            let mut nearest: Vec<_> = nodes
+                .into_iter()
+                .filter(|&i| i != root)
+                .map(|i| (squared(xy(e.w, i), xy(e.w, root)), i, root))
+                .collect();
+            // Keep each pending node's nearest connected endpoint. Only one
+            // new endpoint enters the tree each round.
+            while let Some((pos, _)) = nearest.iter().enumerate().min_by_key(|(_, key)| *key) {
                 check(cx)?;
-                let (_, dst, src) = nodes
-                    .iter()
-                    .flat_map(|&b| {
-                        connected
-                            .iter()
-                            .map(move |&a| (squared(xy(e.w, a), xy(e.w, b)), b, a))
-                    })
-                    .min()
-                    .unwrap();
+                let (_, dst, src) = nearest.swap_remove(pos);
                 if tree[dst] == 0 {
                     let step = |i: usize| {
                         let base = costs[i]?;
@@ -186,12 +183,37 @@ impl Stage for Network {
                         .iter()
                         .position(|&i| neighbors(e.w, e.h, i).any(|j| tree[j] != 0))
                         .unwrap();
-                    for &i in &route[..=end] {
-                        tree[i] = 1;
+                    // A zero-cost detour can double back beside itself even
+                    // on a cheapest path. Skip such chords before painting.
+                    let branch = &route[..=end];
+                    if self.no_square && branch.iter().any(|&i| costs[i] == Some(0)) {
+                        let mut order = vec![None; tree.len()];
+                        for (pos, &i) in branch.iter().enumerate() {
+                            order[i] = Some(pos);
+                        }
+                        let mut pos = 0;
+                        loop {
+                            let i = branch[pos];
+                            tree[i] = 1;
+                            if pos == end {
+                                break;
+                            }
+                            pos = neighbors(e.w, e.h, i)
+                                .filter_map(|j| order[j])
+                                .max()
+                                .unwrap();
+                        }
+                    } else {
+                        for &i in branch {
+                            tree[i] = 1;
+                        }
                     }
                 }
-                connected.push(dst);
-                nodes.retain(|&i| i != dst);
+                for key in &mut nearest {
+                    check(cx)?;
+                    let (_, next, _) = *key;
+                    *key = (*key).min((squared(xy(e.w, next), xy(e.w, dst)), next, dst));
+                }
             }
         }
         l.mask_mut(self.out).copy_from_slice(&tree);

@@ -8,6 +8,27 @@ pub(crate) struct SolverDeclarations {
     open: Node,
 }
 impl SolverDeclarations {
+    /// Prepare a schema document for the current three-argument stage decoder.
+    /// The game bridge can do this once at definition time, for JSON or DM input.
+    pub fn resolve(mut root: Node) -> Result<Node, String> {
+        let declarations = Self::read(&root)?;
+        let Node::Map(ref mut entries) = root else {
+            return Err("expected recipe document".into());
+        };
+        let (_, stages) = entries
+            .iter_mut()
+            .find(|(k, _)| k == "stages")
+            .ok_or("missing stages")?;
+        let Node::List(stages) = stages else {
+            return Err("expected list of stages".into());
+        };
+        for (i, stage) in stages.iter_mut().enumerate() {
+            *stage = declarations
+                .bind(stage)
+                .map_err(|e| format!("stage {}: {e}", i + 1))?;
+        }
+        Ok(root)
+    }
     pub fn read(root: &Node) -> Result<Self, String> {
         let mut attrs = BTreeMap::new();
         for stage in root.req("stages")?.list()? {
