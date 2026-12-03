@@ -18,6 +18,7 @@ type Definitions = BTreeMap<u32, Vec<u8>>;
 pub(super) struct PictureCapture {
     state: Picture,
     output: BufWriter<File>,
+    pub(super) last_marker: Option<String>,
     // Keep taking markers after an unrecognised frame, but mark every subsequent
     // snapshot incomplete so it cannot be used as a passing comparison.
     errors: BTreeMap<String, usize>,
@@ -29,6 +30,7 @@ impl PictureCapture {
         Ok(Self {
             state: Picture::default(),
             output: BufWriter::new(file),
+            last_marker: None,
             errors: BTreeMap::new(),
         })
     }
@@ -43,9 +45,24 @@ impl PictureCapture {
         }
     }
 
+    /// Resolve a HUD click through the currently received screen list and looks.
+    /// Names are only usable as a test selector when they identify one object.
+    pub(super) fn screen_object(&self, name: &str, defs: &Definitions) -> Option<u32> {
+        let mut objects = self.state.screen.iter().filter_map(|&((kind, reference), _, look)| {
+            if kind != 2 { return None; }
+            let record = AppearanceRecord::decode_head(defs.get(&look)?, self.state.wide_verbs)?;
+            let received = String::from_utf8_lossy(&record.name);
+            (crate::runtime::strip_text_markers(&received) == name).then_some(reference)
+        });
+        let found = objects.next()?;
+        objects.next().is_none().then_some(found)
+    }
+
     pub(super) fn save(&mut self, marker: &str, defs: &Definitions) -> Result<(), String> {
+        self.last_marker = Some(marker.to_owned());
         let mut row = self.state.snapshot(marker, defs);
         row["decode_errors"] = json!(self.errors);
+        row["mouse_settings"] = json!(std::mem::take(&mut self.state.mouse_settings));
         writeln!(self.output, "{row}")
             .and_then(|_| self.output.flush())
             .map_err(|e| e.to_string())
@@ -63,6 +80,8 @@ struct Record {
 #[derive(Default)]
 pub(super) struct Picture {
     wide_verbs: bool,
+    // Only retain map mouse policy and its macro switches, in receive order.
+    mouse_settings: Vec<Value>,
     world: [u16; 2],
     window: [u16; 2],
     view: [u16; 2],
@@ -118,6 +137,8 @@ impl Picture {
         matches!(
             typ,
             S2C_HANDSHAKE
+                | S2C_CONFIG
+                | S2C_WINSET
                 | S2C_SELFREF
                 | BOUNDS
                 | S2C_MAPGRID
@@ -138,6 +159,28 @@ impl Picture {
         let mut r = Reader::new(body);
         match typ {
             S2C_HANDSHAKE => self.wide_verbs = *body.get(10)? & 2 != 0,
+            S2C_CONFIG => {
+                let switches = r.take(8)?;
+                r.u32le()?;
+                let format_flags = r.u32le()?;
+                if self.mouse_settings.len() < 128 {
+                    self.mouse_settings.push(json!({"switches":switches, "format_flags":format_flags}));
+                }
+            }
+            S2C_WINSET => {
+                let control = r.cstr()?;
+                let setting = r.cstr()?;
+                let tracked = match control {
+                    b"mapwindow.map" => matches!(setting, b"right-click=true" | b"right-click=false"),
+                    b"Shift" | b"ShiftUp" | b"default.Shift" | b"default.ShiftUp" =>
+                        matches!(setting, b"is-disabled=true" | b"is-disabled=false"),
+                    _ => false,
+                };
+                if tracked && self.mouse_settings.len() < 128 {
+                    self.mouse_settings.push(json!({"control":std::str::from_utf8(control).ok()?,
+                        "setting":std::str::from_utf8(setting).ok()?}));
+                }
+            }
             S2C_SELFREF => self.self_ref = Some(r.u32le()?),
             BOUNDS => {
                 self.world = [r.u16le()?, r.u16le()?];
@@ -520,6 +563,11 @@ impl Picture {
                 Some(json!({"id":id, "name":String::from_utf8_lossy(&record.name),
                     "icon":record.icon, "icon_state":record.icon_state, "dir":record.dir,
                     "layer":record.layer, "plane":complete.then_some(record.vars.plane),
+                    "alpha":complete.then_some(record.vars.color[3]),
+                    "render_source":complete.then_some(&record.vars.render_source),
+                    "render_target":complete.then_some(&record.vars.render_target),
+                    "rgba":complete.then_some(record.vars.color), "render_source":complete.then_some(&record.vars.render_source),
+                    "render_target":complete.then_some(&record.vars.render_target),
                     "invisibility":complete.then_some(record.vars.invisibility), "screen_loc":record.screen_loc,
                     "overlay_count":record.overlays.len(), "overlays":record.overlays,
                     "underlay_count":record.underlays.len(), "underlays":record.underlays,

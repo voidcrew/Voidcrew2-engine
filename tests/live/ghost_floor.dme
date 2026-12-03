@@ -1,0 +1,50 @@
+// Two decks and a two-sided HUD control. Each change is initiated by an
+// actual input frame for the received screen object. DM writes a separate
+// truth file beside this DMB for comparison with the client's marker dump.
+/world
+    name = "Ghost floor control"
+    maxx = 15
+    maxy = 15
+    maxz = 2
+    view = 5
+    fps = 10
+    mob = /mob/observer
+
+/mob/observer
+    name = "fixture observer"
+    var/atom/movable/floor_button/control
+
+/mob/observer/Login()
+    ..()
+    name = "fixture observer"
+    loc = locate(8, 8, 2)
+    control = new
+    client.screen += control
+    spawn(3)
+        capture("before")
+
+/mob/observer/proc/capture(label)
+    var/list/receipt = list("marker" = label, "z" = z, "index" = client.screen.Find(control), "count" = client.screen.len, "screen_loc" = control.screen_loc, "icon_state" = control.icon_state, "plane" = control.plane)
+    text2file(json_encode(receipt), "ghost_floor_truth.ndjson")
+    client << output("RD_PICTURE [label]", "rdpicture")
+
+/atom/movable/floor_button
+    name = "change floor"
+    icon = 'runtimeicon_mask.dmi'
+    icon_state = "right_leg"
+    plane = 35
+    screen_loc = "SOUTH: 6, CENTER+4:7"
+
+/atom/movable/floor_button/Click(location, control, params)
+    var/mob/observer/player = usr
+    var/list/modifiers = params2list(params)
+    var/going_up = text2num(modifiers["icon-y"]) > 16
+    var/turf/destination = locate(player.x, player.y, player.z + (going_up ? 1 : -1))
+    if(!destination)
+        return
+    player.loc = destination
+    var/direction = going_up ? "up" : "down"
+    spawn(1)
+        player.capture("[direction]_first")
+        sleep(3)
+        player.capture("[direction]_later")

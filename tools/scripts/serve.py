@@ -67,9 +67,9 @@ def start(args):
     else:
         exe = Path(args.exe) if args.exe else REPO / "target" / args.build / "byond-dmb.exe"
         cmd = [str(exe), dmb.name, "--auto", "--listen", f"{address}:{args.port}", "--ticks", *args.extra]
-    out = open(STATE / f"{args.port}.out", "w")
-    err = open(STATE / f"{args.port}.err", "w")
-    proc = popen(cmd, cwd=dmb.parent, stdout=out, stderr=err)
+    with open(os.devnull if args.discard_server_output else STATE / f"{args.port}.out", "w") as out, \
+         open(os.devnull if args.discard_server_output else STATE / f"{args.port}.err", "w") as err:
+        proc = popen(cmd, cwd=dmb.parent, stdout=out, stderr=err)
     deadline = time.time() + args.max_sec if args.max_sec else None
     pidfile.write_text(json.dumps({"pid": proc.pid, "engine": args.engine, "dmb": str(dmb), "cmd": cmd,
                                    "deadline": deadline}))
@@ -77,11 +77,12 @@ def start(args):
     watchdog = [sys.executable, "-I", str(Path(__file__).resolve()), "watchdog", "--port", str(args.port)]
     popen(watchdog, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     deadline = time.time() + args.wait_sec
+    logs = "" if args.discard_server_output else f"; logs {STATE}\\{args.port}.out/.err"
     while time.time() < deadline:
         if proc.poll() is not None:
-            raise SystemExit(f"server exited with {proc.returncode}; see {STATE / f'{args.port}.err'}")
+            raise SystemExit(f"server exited with {proc.returncode}{logs}")
         if listening(args.port, address):
-            print(f"{args.engine} listening on {address}:{args.port} (pid {proc.pid}); logs {STATE}\\{args.port}.out/.err")
+            print(f"{args.engine} listening on {address}:{args.port} (pid {proc.pid}){logs}")
             return
         time.sleep(0.3)
     raise SystemExit(f"pid {proc.pid} is running but not listening on {args.port} after {args.wait_sec} s")
@@ -152,6 +153,8 @@ def main():
     s.add_argument("--bind-address", help="bind the game socket to this local IPv4 address (DD game port only)")
     s.add_argument("--build", default="release")
     s.add_argument("--exe")
+    s.add_argument("--discard-server-output", action="store_true",
+                   help="discard raw server output for privacy-sensitive client tests")
     s.add_argument("--max-sec", type=float, default=900)
     s.add_argument("--wait-sec", type=float, default=120)
     s.add_argument("extra", nargs="*")

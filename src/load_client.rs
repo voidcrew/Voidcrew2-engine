@@ -29,14 +29,18 @@ const HELP: &str = "byond-dmb load-client --connect 127.0.0.1:PORT --clients N -
 N is 1..80. Each player makes one guest connection. Output is JSON Lines on stdout.
 Scripts repeat. One command per line. # begins a comment on its own line:
   walk north|south|east|west     turn north|south|east|west
-  click DX DY  (each -1..1, relative to the latest server-reported map position)
+  click DX DY [left|right]  (each offset -1..1, relative to the server-reported position)
+  click-screen [ICON-X] ICON-Y NAME  (left click a named HUD object, default X 24; requires --clients 1 --picture)
+  wait-picture MARKER       (wait for a server picture marker, --clients 1 --picture required)
   speak TEXT   open   close    (Voidcrew connected-player benchmark actions)
   idle SECONDS (fractional seconds allowed)
 The client treats static resources as cached and acknowledges tgui windows without rendering.";
 
 enum Action {
     Send(&'static str, u16, Vec<u8>),
-    Click(i16, i16),
+    Click(i16, i16, &'static str),
+    ClickScreen(u8, u8, String),
+    WaitPicture(String),
     Idle(Duration),
 }
 
@@ -67,21 +71,27 @@ fn topic(href: &str) -> Vec<u8> {
     Writer::new().cstr(href).finish()
 }
 
-fn click(x: u16, y: u16) -> Vec<u8> {
+enum ClickTarget {
+    Turf(u16, u16),
+    Screen(u32),
+}
+
+fn click(target: ClickTarget, button: &str, icon_x: u8, icon_y: u8) -> Vec<u8> {
     let mut w = Writer::new();
-    w.raw(&[3, 0, 0xff, 0xff, 0, 0])
-        .u8(3)
-        .u16le(x)
-        .u16le(y)
-        .u8(3)
-        .u8(0)
-        .u8(3)
-        .u16le(x)
-        .u16le(y)
-        .u8(2)
+    w.raw(&[3, 0, 0xff, 0xff, 0, 0]);
+    match target {
+        ClickTarget::Turf(x, y) => {
+            w.u8(3).u16le(x).u16le(y).u8(3).u8(0).u8(3).u16le(x).u16le(y);
+        }
+        ClickTarget::Screen(reference) => {
+            // An object-table click has kind 1. HUD atoms have a null map location.
+            w.u8(1).u32le(reference).u8(3).u8(0).u8(0).u32le(0xffff);
+        }
+    }
+    w.u8(2)
         .cstr("mapwindow.map")
         .u8(2)
-        .cstr("left=1;button=left;icon-x=16;icon-y=16");
+        .cstr(&format!("{button}=1;button={button};icon-x={icon_x};icon-y={icon_y}"));
     w.into_vec()
 }
 
@@ -135,11 +145,31 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
                         .ok_or_else(invalid)
                 };
                 let (x, y) = (coordinate()?, coordinate()?);
+                let button = match words.next() {
+                    None | Some("left") => "left",
+                    Some("right") => "right",
+                    _ => return Err(invalid()),
+                };
                 if words.next().is_some() {
                     return Err(invalid());
                 }
-                Action::Click(x, y)
+                Action::Click(x, y, button)
             }
+            "click-screen" => {
+                let coordinate = |s: &str| s.parse::<u8>().ok().filter(|&n| n > 0).ok_or_else(invalid);
+                let (first, rest) = arg.split_once(char::is_whitespace).ok_or_else(invalid)?;
+                let first = coordinate(first)?;
+                let rest = rest.trim();
+                let (x, y, name) = match rest.split_once(char::is_whitespace) {
+                    Some((second, name)) if second.bytes().all(|b| b.is_ascii_digit()) => {
+                        (first, coordinate(second)?, name.trim())
+                    }
+                    _ => (24, first, rest),
+                };
+                if name.is_empty() { return Err(invalid()); }
+                Action::ClickScreen(x, y, name.to_owned())
+            }
+            "wait-picture" if !arg.is_empty() => Action::WaitPicture(arg.to_owned()),
             _ => return Err(invalid()),
         };
         actions.push(action);
@@ -625,28 +655,44 @@ impl Link {
         }
         if stats.ready && now >= self.next_action {
             let mut delay = Duration::from_millis(200);
+            let mut advance = true;
             match &script[self.action] {
                 Action::Send(name, typ, body) => {
                     *stats.attempted.entry(name).or_default() += 1;
                     self.queue(*typ, body, Some(name))?;
                 }
-                Action::Click(dx, dy) => {
+                Action::Click(dx, dy, button) => {
                     *stats.attempted.entry("click").or_default() += 1;
                     let x = self.position[0].and_then(|x| x.checked_add_signed(*dx));
                     let y = self.position[1].and_then(|y| y.checked_add_signed(*dy));
                     if let (Some(x), Some(y)) = (x, y) {
-                        self.queue(C2S_INPUT, &click(x, y), Some("click"))?;
+                        self.queue(C2S_INPUT, &click(ClickTarget::Turf(x, y), button, 16, 16), Some("click"))?;
                     } else {
                         *stats.unavailable.entry("click").or_default() += 1;
+                    }
+                }
+                Action::ClickScreen(icon_x, icon_y, name) => {
+                    *stats.attempted.entry("click-screen").or_default() += 1;
+                    let reference = self.picture.as_ref().zip(self.appearance_bodies.as_ref())
+                        .and_then(|(picture, defs)| picture.screen_object(name, defs));
+                    if let Some(reference) = reference {
+                        let body = click(ClickTarget::Screen(reference), "left", *icon_x, *icon_y);
+                        self.queue(C2S_INPUT, &body, Some("click-screen"))?;
+                    } else {
+                        *stats.unavailable.entry("click-screen").or_default() += 1;
                     }
                 }
                 Action::Idle(time) => {
                     *stats.attempted.entry("idle").or_default() += 1;
                     delay = (*time).max(Duration::from_millis(10));
                 }
+                Action::WaitPicture(marker) => {
+                    advance = self.picture.as_ref().is_some_and(|p| p.last_marker.as_deref() == Some(marker));
+                    delay = Duration::from_millis(10);
+                }
             }
             self.next_action = now + delay;
-            self.action = (self.action + 1) % script.len();
+            if advance { self.action = (self.action + 1) % script.len(); }
         }
         while let Some(pending) = self.output.front_mut() {
             match self.stream.write(&pending.bytes[pending.offset..]) {
@@ -750,6 +796,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let path = script.ok_or("missing --script")?;
     let script =
         parse_script(&fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?)?;
+    if script.iter().any(|a| matches!(a, Action::ClickScreen(..) | Action::WaitPicture(_))) && (count != 1 || picture_path.is_none()) {
+        return Err("screen clicks and picture waits require --clients 1 and --picture".into());
+    }
     let gap = ramp
         .map_or(Duration::from_millis(500), |r| {
             r / count.saturating_sub(1).max(1) as u32
@@ -910,7 +959,21 @@ mod tests {
             parse_input(bytes, true),
             Some(InputCommand::Move { dir: DIR_EAST })
         ));
-        assert!(matches!(&script[1], Action::Click(1, -1)));
+        assert!(matches!(&script[1], Action::Click(1, -1, "left")));
+        assert!(matches!(parse_script("click 0 1 right").unwrap()[0], Action::Click(0, 1, "right")));
+        assert!(matches!(&parse_script("click-screen 24 change floor").unwrap()[0],
+            Action::ClickScreen(24, 24, name) if name == "change floor"));
+        assert!(matches!(&parse_script("click-screen 21 8 change floor").unwrap()[0],
+            Action::ClickScreen(21, 8, name) if name == "change floor"));
+        let screen = click(ClickTarget::Screen(10709), "left", 24, 24);
+        let Some(InputCommand::Mouse(mouse)) = parse_input(&screen, true) else { panic!("expected HUD click") };
+        assert!(matches!(mouse.over, MouseValue::Atom { kind: 1, ref_id: 10709, .. }));
+        assert!(matches!(mouse.location, MouseValue::Atom { kind: 0, .. }));
+        assert_eq!(mouse.params, "left=1;button=left;icon-x=24;icon-y=24");
+        let turf = click(ClickTarget::Turf(3, 4), "right", 16, 16);
+        let Some(InputCommand::Mouse(mouse)) = parse_input(&turf, true) else { panic!("expected turf click") };
+        assert!(matches!(mouse.over, MouseValue::Atom { kind: 3, x: 3, y: 4, .. }));
+        assert_eq!(mouse.params, "right=1;button=right;icon-x=16;icon-y=16");
         let Action::Send("speak", C2S_TOPIC, bytes) = &script[3] else {
             panic!("expected speech")
         };
@@ -918,6 +981,11 @@ mod tests {
         for bad in [
             "walk foo",
             "click 0 2",
+            "click 0 0 sideways",
+            "click 0 0 right extra",
+            "click-screen 0 change floor",
+            "click-screen 12",
+            "wait-picture",
             "idle -4",
             "idle NaN",
             "close foo",
