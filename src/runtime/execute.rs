@@ -1321,6 +1321,9 @@ impl<'a> Vm<'a> {
                     if let Some(area) = area {
                         fields.push((f.world.loc_id_spatial, area));
                     }
+                    if replaced_turf && let Some(tiles) = self.world.tiles.as_deref() {
+                        crate::engine::level::vertical::retire_air(self, tiles, id);
+                    }
                     heap.replace(id, class_id, &fields);
                     // This opcode historically claimed the inherited turf loc as an edge.
                     // Other turf loc writes use the heap's untracked map link.
@@ -1359,6 +1362,9 @@ impl<'a> Vm<'a> {
                     if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj));
                         return Ok(Outcome::Yielded);
+                    }
+                    if replaced_turf && let Some(tiles) = self.world.tiles.as_deref() {
+                        crate::engine::level::vertical::replaced(self, tiles, id);
                     }
                     // Only now is `obj` about to be owned by the caller's stack
                     // or a local. Queueing it earlier let a constructor's exit

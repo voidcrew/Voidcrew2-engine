@@ -208,6 +208,15 @@ fn stack(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
             }
         }
         lights.topology.levels.insert(z, links);
+        if let Some(tiles) = cx.vm.world.tiles.as_deref().filter(|t| t.level_may_have(z as u16, |c|
+            t.vertical.get(c).is_some_and(crate::engine::level::vertical::Vertical::transparent))) {
+            drop(lights);
+            let (w, h, _) = tiles.dims();
+            for id in (Rect { z: z as u16, x: 1, y: 1, w, h }).ids() {
+                cx.vm.world.light_class_links(id);
+            }
+            lights = registry(cx).borrow_mut();
+        }
         // Sources on other floors can have followed a shaft into this one.
         let lights = &mut *lights;
         for (&(_, _, watched_z), ids) in &lights.watchers {
@@ -228,6 +237,7 @@ fn links(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         }
     };
     let row = source::Links {
+        declared: false,
         transparent: a[1].truthy(),
         below: dest(2)?,
         above: dest(3)?,

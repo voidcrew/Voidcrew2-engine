@@ -27,6 +27,8 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
         entry("rd_area_turfs", 2, area_members),
         entry("rd_area_turf_count", 2, area_count),
+        entry("rd_class_vertical", 2, vertical::declare),
+        entry("rd_vertical_stats", 5, vertical::stats),
         entry("rd_class_certify", 2, certify::certify),
         entry("rd_image_define", 2, define),
         entry("rd_world_hash", 5, hash),

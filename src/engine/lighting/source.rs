@@ -56,6 +56,7 @@ impl Effect {
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Links {
     pub transparent: bool,
+    pub declared: bool,
     pub below: Option<Coords>,
     pub above: Option<Coords>,
 }
@@ -116,6 +117,7 @@ impl Topology {
         self.tiles.get(&p).copied().unwrap_or_else(|| {
             let (_, below, above) = self.levels.get(&p.2).copied().unwrap_or_default();
             Links {
+                declared: false,
                 transparent: false,
                 below: (below > 0).then_some((p.0, p.1, below)),
                 above: (above > 0).then_some((p.0, p.1, above)),

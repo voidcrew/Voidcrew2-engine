@@ -1,7 +1,8 @@
 //! Validate a caller's initialized batch against the immutable worker output and the
 //! latest successful placement. Only publish after reading every candidate.
 use super::*;
-use crate::engine::level::stack::Plane;
+use crate::engine::level::stack::{Plane, traversable_planes};
+use crate::engine::level::vertical::{self, Vertical};
 use crate::engine::level::{bridge, reciprocal};
 use crate::runtime::Vm;
 
@@ -33,24 +34,7 @@ fn vertical_edge(upper: &str, here: Val, linked: Option<Val>) -> Option<bool> {
     Some(false)
 }
 
-fn traversable_planes(vm: &Vm, z: u16, other: u16) -> bool {
-    let Some(levels) = bridge::global(vm, "SSmapping")
-        .and_then(|m| vm.field_by_name(m, "multiz_levels"))
-        .filter(|v| v.tag == 0x28)
-    else {
-        return false;
-    };
-    let permits = |z: u16, direction| {
-        let traits = vm.lists().index_get(levels.data, Val::num(f32::from(z)));
-        traits.tag == 0x28
-            && vm
-                .lists()
-                .index_get(traits.data, Val::num(direction))
-                .truthy()
-    };
-    let (lower, upper) = (z.min(other), z.max(other));
-    permits(lower, 1.) && permits(upper, 2.)
-}
+
 
 struct AirCheck<'a, 'vm> {
     vm: &'a Vm<'vm>,
@@ -89,8 +73,10 @@ impl<'a, 'vm> AirCheck<'a, 'vm> {
             .iter()
             .map(|&id| {
                 let path = vm.class_paths[id as usize].as_str();
-                let base = if path == SHAFT { shaft } else { open };
-                simple_open(path)
+                let vertical = tiles.vertical.get(id);
+                let aperture = vertical.map_or(path == SHAFT, |v| v == Vertical::Open);
+                let base = if aperture { shaft } else { open };
+                (simple_open(path) || aperture)
                     && base.tag == 0x0a
                     && vm.class_method(id as usize, "can_atmos_pass") == open_proc
                     && ["zAirIn", "zAirOut"].iter().all(|name| {
@@ -218,7 +204,15 @@ impl<'a, 'vm> AirCheck<'a, 'vm> {
             let upper = if nz > z { other } else { id };
             let upper_class = self.tiles.class_of(upper)?;
             let path = self.vm.class_paths[upper_class as usize].as_str();
-            if vertical_edge(path, gas, portals.get(&(id, other)).copied())? {
+            let edge = match self.tiles.vertical.get(upper_class) {
+                Some(Vertical::Open) => {
+                    let list = self.vm.field_by_name(Val::object(id), "atmos_adjacent_turfs");
+                    list.is_some_and(|v| v.tag == 0x28 && self.vm.lists().contains(v.data, Val::object(other)))
+                }
+                Some(_) => false,
+                None => vertical_edge(path, gas, portals.get(&(id, other)).copied())?,
+            };
+            if edge {
                 adjacent.push(other);
             }
         }
@@ -262,6 +256,13 @@ pub(crate) fn finish_air(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let Some(plane) = c.plane.filter(|p| Some(*p) == Plane::read(vm, c.rect.z)) else {
             return Ok(BridgeOut::Value(api::make_list(cx, &inputs)));
         };
+        if plane.stacked() && tiles.vertical.active() {
+            for value in &inputs {
+                if value.tag == 0x29 && c.current(tiles, &level.level.data, value.data).is_some() {
+                    vertical::replaced(vm, tiles, value.data);
+                }
+            }
+        }
         let mut portals = HashMap::new();
         for (other_depth, nz) in [
             (depth.checked_sub(1), plane.above),

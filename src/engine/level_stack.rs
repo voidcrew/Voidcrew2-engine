@@ -86,11 +86,33 @@ impl Plane {
         [self.above, self.below].into_iter().flatten().any(|z| {
             let other = tile_id(x, y, z);
             tiles.class_of(other).is_some_and(|class| {
-                vm.class_paths[class as usize].starts_with("/turf/open/openspace")
+                tiles.vertical.get(class).map_or_else(
+                    || vm.class_paths[class as usize].starts_with("/turf/open/openspace"),
+                    vertical::Vertical::transparent,
+                )
             }) || listener_fields.iter().find_map(|&field| vm.heap().allocated_get(other,field))
                 .is_some_and(|v| v.truthy())
         })
     }
+}
+
+pub(crate) fn traversable_planes(vm: &Vm, z: u16, other: u16) -> bool {
+    let Some(levels) = bridge::global(vm, "SSmapping")
+        .and_then(|m| vm.field_by_name(m, "multiz_levels"))
+        .filter(|v| v.tag == 0x28)
+    else {
+        return false;
+    };
+    let permits = |z: u16, direction| {
+        let traits = vm.lists().index_get(levels.data, Val::num(f32::from(z)));
+        traits.tag == 0x28
+            && vm
+                .lists()
+                .index_get(traits.data, Val::num(direction))
+                .truthy()
+    };
+    let (lower, upper) = (z.min(other), z.max(other));
+    permits(lower, 1.) && permits(upper, 2.)
 }
 
 pub(super) fn resolve_rows(
