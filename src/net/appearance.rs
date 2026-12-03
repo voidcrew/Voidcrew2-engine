@@ -358,6 +358,7 @@ pub struct AppearanceRecord {
 
 fn put_pointer(w: &mut Writer, pointer: Pointer) {
     match pointer {
+        Pointer::Number(2) => { w.u8(2).u32le(0xffff); }
         Pointer::Number(n) => { w.u8(n); }
         Pointer::Appearance(id) => { w.u8(2).u32le(id); }
     }
@@ -365,7 +366,10 @@ fn put_pointer(w: &mut Writer, pointer: Pointer) {
 
 fn read_pointer(r: &mut Reader<'_>) -> Option<Pointer> {
     Some(match r.u8()? {
-        2 => Pointer::Appearance(r.u32le()?),
+        2 => match r.u32le()? {
+            0xffff => Pointer::Number(2),
+            id => Pointer::Appearance(id),
+        },
         n => Pointer::Number(n),
     })
 }
@@ -562,16 +566,8 @@ pub fn sort_layered(items: &[(u32, f32)], reversed: bool) -> Vec<u32> {
     ids.into_iter().map(|(id, _)| id).collect()
 }
 
-/// The appearance ids a built `0x0026` body names in its overlay and underlay
-/// lists. A client must have every one before the record itself.
+/// Stock declares cursor appearances, overlays and underlays before their parent.
 pub fn referenced_appids(body: &[u8]) -> Vec<u32> {
-    AppearanceHead::read(&mut Reader::new(body), wide_verb_ids())
-        .map(|head| head.members().collect()).unwrap_or_default()
-}
-
-/// Numeric appearance pointers also keep their targets alive. The overlay
-/// publication order remains the order of the two member lists on the wire.
-pub(super) fn owned_appids(body: &[u8]) -> Vec<u32> {
     let Some(head) = AppearanceHead::read(&mut Reader::new(body), wide_verb_ids()) else {
         return Vec::new();
     };

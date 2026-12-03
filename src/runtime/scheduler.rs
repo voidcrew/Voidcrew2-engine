@@ -779,6 +779,7 @@ impl<'a> Vm<'a> {
         let val = match answer {
             PromptValue::Text(s) => Val { tag: 0x06, data: self.alloc_string(s) },
             PromptValue::Num(n) => Val::num(n),
+            PromptValue::SoundList(list) => list,
             PromptValue::Null => Val::null(),
             PromptValue::ListIndex(i) => choices.get(i).copied().unwrap_or_else(Val::null),
         };

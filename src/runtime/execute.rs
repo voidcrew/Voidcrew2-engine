@@ -5527,16 +5527,19 @@ impl<'a> Vm<'a> {
                     let object = stack.pop().unwrap_or_else(Val::null);
                     let icon = stack.pop().unwrap_or_else(Val::null);
                     if let Some((object, kind)) = self.flick_target(object) {
-                        if icon.tag != 0x06 && icon.tag != 0x00 {
-                            // DD sends an icon value as an icon resource (a 0x006c variant
-                            // whose layout is not known yet), not as a state name.
-                            self.diagnose(f, "flick() with an icon value is not sent to clients".into());
-                        } else {
+                        use crate::net::messages::FlickIcon;
+                        let effect = match self.appearance_icon(icon) {
+                            Val { tag: 0x0c, data } => Some(FlickIcon::Resource(data)),
+                            Val { tag: 0x06, .. } => Some(FlickIcon::State(self.wire_text(icon))),
+                            Val { tag: 0x00, .. } => None,
+                            _ => {
+                                self.diagnose(f, "unsupported flick appearance".into());
+                                None
+                            }
+                        };
+                        if let Some(effect) = effect {
                             self.outbound.borrow_mut().push(Outbound::Flick {
-                                clients: Vec::new(),
-                                object,
-                                kind,
-                                state: self.wire_text(icon),
+                                clients: Vec::new(), object, kind, effect,
                             });
                         }
                     }

@@ -30,6 +30,38 @@ fn wire_log() -> bool {
 }
 
 impl<'a> Vm<'a> {
+    /// The interpreter saves the caller's frame once the native call returns.
+    fn park_client_query(&self) -> u32 {
+        let req = self.winget_next.get().wrapping_add(1);
+        self.winget_next.set(req);
+        self.pending.borrow_mut().push(TaskState {
+            frames: Vec::new(),
+            wake: u64::MAX,
+            winget: None,
+            prompt: Some(PromptWait { id: req, choices: Vec::new() }),
+        });
+        self.exec.suspended.set(true);
+        req
+    }
+
+    pub(crate) fn playing_sounds(&self, channels: &[crate::net::messages::PlayingSound],
+                                 mut file_for: impl FnMut(u32) -> Val) -> Val {
+        let frame = self.standalone_frame(Val::null(), 0);
+        let mut sounds = Vec::with_capacity(channels.len());
+        for channel in channels {
+            let args = [
+                file_for(channel.resource), Val::num(f32::from(channel.repeat)),
+                Val::num(channel.wait), Val::num(f32::from(channel.channel)),
+            ];
+            let sound = self.builtin_datum_new("/sound", &args, &frame).expect("built-in sound");
+            self.set_field_by_name(sound, "offset", Val::num(channel.offset));
+            self.set_field_by_name(sound, "len", Val::num(channel.length));
+            self.set_field_by_name(sound, "status", Val::num(f32::from(channel.status)));
+            sounds.push(sound);
+        }
+        Val { tag: 0x28, data: self.lists().create(sounds, false) }
+    }
+
     /// Read a field by its DM name, including DMBs that intern the same name more
     /// than once. Returns the first populated binding.
     pub(crate) fn field_by_name(&self, object: Val, name: &str) -> Option<Val> {
@@ -234,8 +266,17 @@ impl<'a> Vm<'a> {
                     return Some(self.call_hook(mob, "Move", vec![new_loc, dir], f, depth + 1));
                 }
                 "Logout" => return Some(Ok(Val::null())),
+                "AllowUpload" => return Some(Ok(Val::num(1.0))),
                 // The built-in `client/Stat()` calls `statobj.Stat()`.
                 "Stat" => return Some(self.client_builtin_stat(src, f, depth)),
+                "SoundQuery" => {
+                    if !self.vm_clients.borrow().contains(&src.data) {
+                        return Some(Ok(Val::null()));
+                    }
+                    let req = self.park_client_query();
+                    self.outbound.borrow_mut().push(Outbound::SoundQuery { client: src.data, req });
+                    return Some(Ok(Val::null()));
+                }
                 "MeasureText" => {
                     // dd.exe measures maptext on the client and parks the calling
                     // proc until it answers 0x00fc. TG relies on that sleep: its
@@ -252,20 +293,10 @@ impl<'a> Vm<'a> {
                     let style = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
                     let width = argv.get(2).map_or(0.0, Val::as_f32)
                         .clamp(0.0, f32::from(u16::MAX)) as u16;
-                    let req = self.winget_next.get().wrapping_add(1);
-                    self.winget_next.set(req);
+                    let req = self.park_client_query();
                     self.outbound.borrow_mut().push(Outbound::MeasureText {
                         client: src.data, text, style, width, req,
                     });
-                    // The caller's frame is appended by the opcode's suspended
-                    // check; the client's `WxH` answer is pushed there on resume.
-                    self.pending.borrow_mut().push(TaskState {
-                        frames: Vec::new(),
-                        wake: u64::MAX,
-                        winget: None,
-                        prompt: Some(PromptWait { id: req, choices: Vec::new() }),
-                    });
-                    self.exec.suspended.set(true);
                     return Some(Ok(Val::null()));
                 }
                 _ => return None,
@@ -636,6 +667,7 @@ impl<'a> Vm<'a> {
         self.set_field_by_name(client, "eye", Val::null());
         self.outbound.borrow_mut().push(Outbound::Disconnect { client: client.data });
         self.forget_client_images(client.data);
+        self.world.client_input_ticks.borrow_mut().remove(&client.data);
         self.heap().tombstone(client.data);
         self.vm_clients.borrow_mut().retain(|&id| id != client.data);
     }
@@ -680,6 +712,7 @@ impl<'a> Vm<'a> {
         }
         self.detach_client(object, 0);
         self.forget_client_images(client);
+        self.world.client_input_ticks.borrow_mut().remove(&client);
         self.heap().tombstone(client);
         self.vm_clients.borrow_mut().retain(|&id| id != client);
     }
@@ -896,6 +929,37 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tag_default_tests {
     use super::*;
+
+    #[test]
+    fn inactivity_counts_elapsed_ticks_at_the_current_world_rate() {
+        crate::runtime::with_test_vm(|vm| {
+            let a = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let b = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let f = vm.standalone_frame(a, 0);
+            let id = vm.world.inactivity_id;
+            vm.world.client_input_ticks.borrow_mut().extend([(a.data, 5), (b.data, 2)]);
+            vm.now.set(9);
+            vm.world.tick_lag.set(0.5);
+            f.set_cache(a);
+            assert_eq!(get_var(&f, &Var::Field(id)), Val::num(2.0));
+            vm.world.tick_lag.set(2.0);
+            f.set_cache(b);
+            assert_eq!(get_var(&f, &Var::Field(id)), Val::num(14.0));
+        });
+    }
+
+    #[test]
+    fn native_allow_upload_returns_one_for_small_and_large_files() {
+        crate::runtime::with_test_vm(|vm| {
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let frame = vm.standalone_frame(client, 0);
+            let filename = Val { tag: 6, data: vm.alloc_string("sample.txt".into()) };
+            for size in [1.0, 6_000_000.0] {
+                let answer = vm.client_builtin("AllowUpload", client, &[filename, Val::num(size)], &frame, 0);
+                assert_eq!(answer, Some(Ok(Val::num(1.0))));
+            }
+        });
+    }
 
     #[test]
     fn cached_defaults_preserve_alias_order_nulls_and_live_writes() {

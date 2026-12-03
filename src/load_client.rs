@@ -32,6 +32,7 @@ Scripts repeat. One command per line. # begins a comment on its own line:
   click DX DY [left|right]  (each offset -1..1, relative to the server-reported position)
   click-screen [ICON-X] ICON-Y NAME  (left click a named HUD object, default X 24; requires --clients 1 --picture)
   wait-picture MARKER       (wait for a server picture marker, --clients 1 --picture required)
+  pull-first-packet NAME    (read the first packet of the last matching file offer into the picture receipt)
   speak TEXT   open   close    (Voidcrew connected-player benchmark actions)
   idle SECONDS (fractional seconds allowed)
 The client treats static resources as cached and acknowledges tgui windows without rendering.";
@@ -41,6 +42,7 @@ enum Action {
     Click(i16, i16, &'static str),
     ClickScreen(u8, u8, String),
     WaitPicture(String),
+    PullFirstPacket(String),
     Idle(Duration),
 }
 
@@ -170,6 +172,7 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
                 Action::ClickScreen(x, y, name.to_owned())
             }
             "wait-picture" if !arg.is_empty() => Action::WaitPicture(arg.to_owned()),
+            "pull-first-packet" if !arg.is_empty() => Action::PullFirstPacket(arg.to_owned()),
             _ => return Err(invalid()),
         };
         actions.push(action);
@@ -426,6 +429,7 @@ impl Link {
                     | S2C_WINGET
                     | S2C_WINSET
                     | S2C_MEASURE_TEXT
+                    | S2C_SOUND_QUERY
                     | S2C_BROWSE
                     | S2C_OUTPUT
             )
@@ -494,6 +498,11 @@ impl Link {
                 let flag = r.u8().ok_or("short winget flag")?;
                 let value = self.winget_value(control, prop, flag);
                 self.send(S2C_WINGET, &winget_reply(&value, id))?;
+            }
+            S2C_SOUND_QUERY => {
+                let id = r.u32le().ok_or("short SoundQuery request")?;
+                // This receiver has no audio device or playing channels.
+                self.send(C2S_SOUND_QUERY, &Writer::new().u32le(id).u16le(0).finish())?;
             }
             S2C_MEASURE_TEXT => {
                 let id = body.last_chunk::<4>().ok_or("short MeasureText")?;
@@ -689,6 +698,14 @@ impl Link {
                 Action::WaitPicture(marker) => {
                     advance = self.picture.as_ref().is_some_and(|p| p.last_marker.as_deref() == Some(marker));
                     delay = Duration::from_millis(10);
+                }
+                Action::PullFirstPacket(name) => {
+                    if let Some(id) = self.picture.as_ref().and_then(|p| p.offered_file(name)) {
+                        let body = Writer::new().u32le(id).u32le(u32::MAX).u8(1).finish();
+                        self.queue(C2S_RESOURCE, &body, Some("pull-first-packet"))?;
+                    } else {
+                        *stats.unavailable.entry("pull-first-packet").or_default() += 1;
+                    }
                 }
             }
             self.next_action = now + delay;

@@ -28,7 +28,8 @@ pub(super) fn is_rule_var(name: &str) -> bool {
             | "movement_mode" | "tick_usage" | "map_cpu" | "type" | "verbs" | "address" | "gender"
             | "vars" | "script" | "inactivity" | "authenticate" | "parent_type" | "virtual_eye"
             | "computer_id" | "connection" | "loc" | "x" | "y" | "z" | "screen_loc" | "locs"
-            | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "show_popup_menus"
+            | "mouse_pointer_icon" | "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer"
+            | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "show_popup_menus" | "control_freak" | "show_verb_panel"
     )
 }
 
@@ -190,12 +191,35 @@ impl Vm<'_> {
                 return Err(error);
             }
         }
-        if is_client && name == "show_popup_menus" {
+        if is_client && name == "control_freak" {
+            let requested = value.as_f32() as u16;
+            // The sentinel is compared before the sender restores the compiled value.
+            if self.field_by_name(owner, name).is_none_or(|old| old.as_f32() as u16 != requested) {
+                let effective = if requested == u16::MAX { self.world.control_freak } else { requested };
+                self.set_field_by_name(owner, name, Val::num(f32::from(effective)));
+                self.outbound.borrow_mut().push(Outbound::ControlFreak { client: owner.data, value: effective });
+            }
+            return Ok(true);
+        }
+        if is_client && matches!(name, "show_popup_menus" | "show_verb_panel") {
             let enabled = self.truthy(&value);
             if self.field_by_name(owner, name).is_none_or(|old| self.truthy(&old) != enabled) {
-                self.outbound.borrow_mut().push(Outbound::PopupMenus { client: owner.data, enabled });
+                let effect = if name == "show_verb_panel" {
+                    Outbound::VerbPanel { client: owner.data, enabled }
+                } else {
+                    Outbound::PopupMenus { client: owner.data, enabled }
+                };
+                self.outbound.borrow_mut().push(effect);
             }
             self.set_field_by_name(owner, name, Val::num(u8::from(enabled) as f32));
+            return Ok(true);
+        }
+        if is_client && name == "mouse_pointer_icon" {
+            let normalized = self.normalize_pointer(f, value);
+            if self.field_by_name(owner, name).unwrap_or_else(Val::null) != normalized {
+                self.set_field_by_name(owner, name, normalized);
+                self.outbound.borrow_mut().push(Outbound::MousePointer { client: owner.data, value: normalized });
+            }
             return Ok(true);
         }
         if is_client && matches!(name, "fps" | "tick_lag") {
@@ -218,6 +242,13 @@ impl Vm<'_> {
         }
         let tag = object_tag(f, owner.data);
         match name {
+            "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer" if matches!(tag, 0x08..=0x0b) => {
+                let normalized = self.normalize_pointer(f, value);
+                if normalized == value { return Ok(false); }
+                let mut frame = self.standalone_frame(owner, 0);
+                set_object_field(&mut frame, owner.data, class.unwrap(), id, normalized, None);
+                Ok(true)
+            }
             "gender" if matches!(tag, 0x08..=0x0B) => {
                 let text = (value.tag == 0x06).then(|| self.string_of(value.data));
                 if !matches!(text.as_deref(), Some("neuter" | "male" | "female" | "plural")) {
@@ -305,6 +336,45 @@ impl Vm<'_> {
 #[cfg(test)]
 mod tests {
     use super::{client_frame_ms, client_timing_body, is_rule_var};
+
+    #[test]
+    fn control_freak_assignments_publish_the_effective_word_in_order() {
+        use super::{Val, Outbound, BUILTIN_CLIENT_CLASS};
+        crate::runtime::with_test_vm(|vm| {
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let frame = vm.standalone_frame(client, 0);
+            let id = vm.alloc_string("control_freak".into());
+            vm.set_field_by_name(client, "control_freak", Val::num(0.0));
+            for (input, expected) in [
+                (Val::num(258.9), 258), (Val::num(258.0), 258),
+                (Val::num(-1.0), 0), (Val::num(12.0), 12),
+                (Val { tag: 0x06, data: id }, 0), (Val::num(70000.0), 0),
+            ] {
+                assert!(vm.builtin_write(&frame, client, id, input).unwrap());
+                assert_eq!(vm.field_by_name(client, "control_freak"), Some(Val::num(expected as f32)));
+            }
+            let words: Vec<_> = vm.outbound.borrow().iter().map(|effect| match effect {
+                Outbound::ControlFreak { client: target, value } if *target == client.data => *value,
+                _ => panic!("unexpected outbound event"),
+            }).collect();
+            assert_eq!(words, [258, 0, 12, 0, 0]);
+        });
+    }
+
+    #[test]
+    fn client_header_settings_have_null_dm_initial_values() {
+        use super::{BUILTIN_CLIENT_CLASS, Val, Var, get_var};
+        crate::runtime::with_test_vm(|vm| {
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let frame = vm.standalone_frame(client, 0);
+            frame.set_cache(client);
+            for name in ["control_freak", "show_verb_panel", "preload_rsc"] {
+                let id = vm.alloc_string(name.into());
+                vm.set_field_by_name(client, name, Val::num(1.0));
+                assert_eq!(get_var(&frame, &Var::Initial(Box::new(Var::Field(id)))), Val::null());
+            }
+        });
+    }
 
     #[test]
     fn client_timing_vars_reach_the_builtin_write_hook() {

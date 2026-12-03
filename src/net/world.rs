@@ -23,10 +23,6 @@ pub const INIT_BOUNDS_2: &[u8] = &[
 pub const INIT_EMPTY_8D: &[u8] = &[
 ];
 
-pub const INIT_SKIN_TEXT: &[u8] = &[
-    0x00, 0x00, 0x00, 0x00,
-];
-
 pub const INIT_SELF_REF: &[u8] = &[
     0x00, 0x00, 0x00, 0x00,
 ];

@@ -780,7 +780,7 @@ impl MapLink {
         self.anim_delivered.insert(object);
     }
 
-    pub(super) fn flick(&mut self, world: Option<&WireWorld>, object: u32, kind: u8, state: &str) {
+    pub(super) fn flick(&mut self, world: Option<&WireWorld>, object: u32, kind: u8, effect: &FlickIcon) {
         let mut target_kind = kind;
         let mut ref_id = object;
         let mut aux = 1u16;
@@ -835,7 +835,10 @@ impl MapLink {
         let state_kind = if target_kind == 3 { 0 } else { target_kind };
         self.send(
             S2C_FLICK_STATE,
-            &flick_state(state, state_kind, ref_id, icon, aux),
+            &match effect {
+                FlickIcon::State(state) => flick_state(state, state_kind, ref_id, icon, aux),
+                FlickIcon::Resource(ordinal) => flick_resource(*ordinal, state_kind, ref_id, aux),
+            },
         );
     }
 

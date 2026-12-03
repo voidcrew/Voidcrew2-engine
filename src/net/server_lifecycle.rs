@@ -170,6 +170,7 @@ pub struct LinkGate {
     /// Per connection: the tick it connected, then the tick of its latest
     /// in-game input. On a duplicate key the link with the older value ends.
     pub(super) last_input: HashMap<u64, u64>,
+    active_inputs: HashSet<u32>,
 }
 
 impl LinkGate {
@@ -310,8 +311,16 @@ impl Server {
         self.lifecycle.last_input.insert(conn, self.lifecycle.tick);
     }
 
-    pub(super) fn note_input(&mut self, conn: u64, typ: u16) {
+    pub fn drain_active_inputs(&mut self) -> impl Iterator<Item = u32> + '_ {
+        self.lifecycle.active_inputs.drain()
+    }
+
+    pub(super) fn note_input(&mut self, idx: usize, typ: u16) {
         if stamps_input(typ) {
+            let conn = self.clients[idx].conn_id;
+            if let Some(id) = self.clients[idx].vm_client {
+                self.lifecycle.active_inputs.insert(id);
+            }
             self.lifecycle.last_input.insert(conn, self.lifecycle.tick);
         }
     }

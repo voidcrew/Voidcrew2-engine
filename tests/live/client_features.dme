@@ -1,0 +1,145 @@
+// Application-level wire regression. Run check_client_features.py after compiling.
+#include "popup_clicks.dmf"
+
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+    fps = 10
+    view = 1
+
+/client
+    var/verify_run_offer = 0
+    var/list/fixture_values = list()
+    control_freak = 1
+    show_verb_panel = 0
+#ifdef PRELOAD_DEFAULT
+    preload_rsc = 1
+#else
+    preload_rsc = 0
+#endif
+
+/obj/badge
+    name = "wire fixture badge"
+    icon = 'runtimeicon_mask.dmi'
+    icon_state = "right_leg"
+    screen_loc = "1,1"
+
+/client/proc/record(stage, value)
+    var/list/row = list("stage" = stage, "value" = value)
+    fixture_values += list(row)
+    text2file(json_encode(row), "feature_values.ndjson")
+    src << output("RD_PICTURE [stage]", "rdpicture")
+
+/client/Topic(href, list/params)
+    if(params["rdload_action"] == "open")
+        verify_run_offer = 1
+        record("input", inactivity)
+        return
+    return ..()
+
+/mob/Login()
+    ..()
+    loc = locate(2,2,1)
+    var/obj/badge/b = new
+    client.screen += b
+    spawn(15)
+        client.exercise(b)
+
+/client/proc/exercise(obj/badge/b)
+    record("start", list(connection, byond_version, byond_build, inactivity, control_freak, show_verb_panel, preload_rsc))
+    record("initial-values", list(initial(control_freak), initial(show_verb_panel), initial(preload_rsc)))
+    sleep(4)
+    flick("right_leg", b)
+    record("flick-state", null)
+    sleep(4)
+    flick('client_features/alternate.dmi', b)
+    record("flick-file", null)
+    sleep(4)
+    var/icon/cursor = icon('runtimeicon_mask.dmi', "right_leg")
+    flick(cursor, b)
+    record("flick-icon", null)
+    sleep(4)
+    mouse_pointer_icon = 'runtimeicon_mask.dmi'
+    record("cursor-file", null)
+    sleep(4)
+    mouse_pointer_icon = null
+    record("cursor-clear", isnull(mouse_pointer_icon))
+    sleep(4)
+    b.mouse_drag_pointer = 'runtimeicon_mask.dmi'
+    b.mouse_over_pointer = 'runtimeicon_mask.dmi'
+    sleep(2)
+    record("atom-pointers", null)
+    sleep(4)
+    b.mouse_drag_pointer = MOUSE_ACTIVE_POINTER
+    b.mouse_over_pointer = MOUSE_HAND_POINTER
+    sleep(2)
+    record("atom-numeric", null)
+    sleep(4)
+    control_freak = 6
+    record("control-6", control_freak)
+    sleep(4)
+    control_freak = initial(control_freak)
+    record("control-initial", control_freak)
+    sleep(4)
+    control_freak = 65535
+    record("control-compiled", control_freak)
+    sleep(4)
+    show_verb_panel = 1
+    record("panel-on", show_verb_panel)
+    sleep(4)
+    show_verb_panel = 0
+    record("panel-off", show_verb_panel)
+    sleep(4)
+    record("idle", inactivity)
+    sleep(4)
+    record("upload", list(AllowUpload("fixture.txt", 1), AllowUpload("fixture.txt", 6000000)))
+    sleep(4)
+    var/list/sounds = SoundQuery()
+    record("sounds", islist(sounds) ? sounds.len : null)
+    sleep(4)
+    var/sound/tone = sound('client_features/silence.wav', repeat = 1, channel = 7)
+    src << tone
+    sleep(5)
+    sounds = SoundQuery()
+    var/list/channels = list()
+    for(var/sound/s in sounds)
+        channels += list(list(s.channel, s.repeat, isfile(s.file), s.len, s.offset, s.wait, s.status))
+    record("channels", channels)
+    src << sound(null, channel = 7)
+    sleep(4)
+    text2file("fixture transfer", "feature-note.txt")
+    var/mode = fexists("transfer-mode.txt") ? file2text("transfer-mode.txt") : null
+    if(!mode || mode == "ftp-text")
+        src << ftp("feature-note.txt")
+        record("ftp-text", null)
+    sleep(4)
+    if(!mode || mode == "ftp-text-name")
+        src << ftp("feature-note.txt", "path-name.txt")
+        record("ftp-text-name", null)
+    sleep(4)
+    if(!mode || mode == "ftp-file")
+        src << ftp(file("feature-note.txt"))
+        record("ftp-file", null)
+    sleep(4)
+    if(!mode || mode == "ftp-file-name")
+        src << ftp(file("feature-note.txt"), "file-name.txt")
+        record("ftp-file-name", null)
+    sleep(4)
+    // The only URL points at a closed port on this machine.
+    preload_rsc = "http://127.0.0.1:29639/fixture.zip"
+    record("preload-url", preload_rsc)
+    sleep(4)
+    preload_rsc = 0
+    record("preload-zero", preload_rsc)
+    if(mode == "run-file" || verify_run_offer)
+        // For a native oracle the relay stops forwarding before the RUN offer.
+        // The scripted client instead receives and checks the actual file.
+        if(mode == "run-file")
+            text2file("1", "withhold-desktop-output")
+            sleep(3)
+        src << run(file("feature-note.txt"))
+        record("run-file", null)
+        sleep(4)
+    record("done", null)
+    src << output("RD_PICTURE VALUES [json_encode(fixture_values)]", "rdpicture")

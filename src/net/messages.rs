@@ -36,6 +36,7 @@ pub const S2C_MOB_GONE: u16 = 0x006e;
 pub const S2C_OBJ_GONE: u16 = 0x006f;
 pub const S2C_RESLIST: u16 = 0x000e;
 pub const S2C_CONFIG: u16 = 0x003b;
+pub const S2C_CONTROL_FREAK: u16 = 0x00e2;
 pub const S2C_APPEARANCE: u16 = 0x0026;
 /// Plain `target << text` output: [value\n\0], with no skin control.
 pub const S2C_TEXT_OUTPUT: u16 = 0x0027;
@@ -79,6 +80,7 @@ pub const S2C_WINSET: u16 = 0x00a8;
 pub const S2C_WINGET: u16 = 0x00a9;
 /// `client.MeasureText()` query: `[text\0][style\0][width u16][id u32]`.
 pub const S2C_MEASURE_TEXT: u16 = 0x00fc;
+pub const S2C_SOUND_QUERY: u16 = 0x00fd;
 pub const S2C_SKIN_TEXT: u16 = 0x00af;
 pub const S2C_SKIN_RES: u16 = 0x00ef;
 pub const S2C_CLIENT_READY: u16 = 0x00cd;
@@ -132,6 +134,7 @@ pub const C2S_GROUP_REQUEST: u16 = 0x0019;
 pub const C2S_AREA_QUERY: u16 = 0x0085;
 /// Client's MeasureText answer: `[w u16][h u16][id u32]`.
 pub const C2S_MEASURE_TEXT: u16 = 0x00fc;
+pub const C2S_SOUND_QUERY: u16 = 0x00fd;
 /// Prompt sync marker, echoed back as s2c 0x0090.
 pub const C2S_SYNC_MARKER: u16 = 0x008f;
 pub const C2S_CONNECTION_TEST: u16 = 0x00bf;
@@ -227,6 +230,20 @@ pub fn flick_target(kind: u8, ref_id: u32, aux: u16, appid: u32) -> Vec<u8> {
     w.finish()
 }
 
+/// A whole icon is a VM cache id until delivery resolves its resource ordinal.
+#[derive(Clone, Debug)]
+pub enum FlickIcon {
+    State(String),
+    Resource(u32),
+}
+
+pub fn flick_resource(ordinal: u32, kind: u8, ref_id: u32, generation: u16) -> Vec<u8> {
+    let mut w = Writer::with_capacity(12);
+    w.u8(1).u32le(ordinal).u8(kind).u32le(ref_id);
+    if generation != 0 { w.u16le(generation); }
+    w.finish()
+}
+
 /// 0x006c: the icon state a `flick()` temporarily substitutes. The tail names
 /// the same atom record as the preceding `0x00c7`, plus the icon resource
 /// ordinal already bound to that appearance.
@@ -239,13 +256,18 @@ pub fn flick_state(state: &str, kind: u8, ref_id: u32, icon: u32, aux: u16) -> V
 /// BYOND build number carried by the 0x003b body (516.1667).
 pub const BYOND_BUILD: u32 = 1667;
 
+/// Native client default associated with the two compiled preload flags.
+pub fn compiled_preload_rsc(flags: u32) -> u8 {
+    if flags & 0x1000 != 0 { 2 } else { u8::from(flags & 0x0800 == 0) }
+}
+
 /// 0x003b: global config.
 ///
 /// Layout (DD's `ServerSendClientFlags`): `[0:8]` per-flag bytes, `[8:12]`
 /// resource count, `[12:16]` FormatFlags (the DMB header flags), `[16:20]` the
 /// server protocol version (516) and minimum client version (490) as u16s,
 /// then the link's local/listed byte, that byte and FormatFlags `0x20000`,
-/// the `client.command_text` cstring, the `/client` `default_verb_category`
+/// the external `client.preload_rsc` URL cstring, the `/client` `default_verb_category`
 /// cstring, an optional is-null byte (only when that cstring is empty), the
 /// marker `0xff`, the BYOND build and the DMB compile version.
 ///
@@ -253,7 +275,7 @@ pub const BYOND_BUILD: u32 = 1667;
 /// 12`; byte 5 carries `client.show_verb_panel` (DMB flag `0x0400` clears it).
 /// Not derived yet: bytes 0-1 (set by flag bits 2/3, else whether `/client`
 /// overrides two built-in procs), bytes 2 and 4 (unnamed link fields), the
-/// extra flags word DD writes when bit 31 is set, the live command text and
+/// extra flags word DD writes when bit 31 is set, the per-client external preload URL and
 /// the DMB version, which is written as 516.
 ///
 /// The local byte is written as 1; `set_link_local` patches it per connection.
@@ -270,7 +292,7 @@ pub fn world_config(
     let mut w = Writer::with_capacity(48);
     // DMB FormatFlags bit 0x0400 is `client.show_verb_panel = 0`; stock sends
     // byte 5 as 0 in that case and 1 when the panel is shown.
-    let show_verb_panel = flags & 0x0400 == 0;
+    let show_verb_panel = flags & NO_VERB_PANEL == 0;
     let bit = |n: u32| ((flags >> n) & 1) as u8;
     w.raw(&[
         0x01, 0x01, 0x01,
@@ -308,6 +330,9 @@ pub fn world_config(
 pub fn set_eye_perspective(body: &mut [u8], eye: bool) {
     set_config_flag(body, 0x0800_0000, eye);
 }
+
+/// The desktop reads both byte 5 and this inverse format flag for the verb panel.
+pub const NO_VERB_PANEL: u32 = 0x400;
 
 /// The DMB default and the per-link 0x003b use the same inverted popup bit.
 pub const NO_POPUP_MENUS: u32 = 0x1000_0000;
@@ -367,27 +392,18 @@ pub fn world_info(name: &str) -> Vec<u8> {
     w.into_vec()
 }
 
-/// Stock DD sends a zero skin/hub flag word when the world has no hub and 1
-/// when it does. The same rule applies to both 0x00ef and 0x00af.
-pub fn skin_hub_flags(hub: &str) -> u16 {
-    if hub.is_empty() { 0 } else { 1 }
-}
-
 /// 0x00ef: the world skin by resource id. 0xffffffff means no .dmf skin.
-/// Layout: [resid u32][hub cstring][flags u16].
-pub fn skin_resource(res_id: u32, hub: &str, flags: u16) -> Vec<u8> {
+/// Layout: [resid u32][hub cstring][control_freak u16].
+pub fn skin_resource(res_id: u32, hub: &str, control_freak: u16) -> Vec<u8> {
     let mut w = Writer::with_capacity(8 + hub.len());
-    w.u32le(res_id).cstr_wire(hub).u16le(flags);
+    w.u32le(res_id).cstr_wire(hub).u16le(control_freak);
     w.finish()
 }
 
-/// 0x00af: [skin cstring][hub cstring]? [flags u16]?.
-pub fn skin_text(dmf: &str, hub: &str, flags: Option<u16>) -> Vec<u8> {
+/// 0x00af: [skin cstring][hub cstring][control_freak u16].
+pub fn skin_text(dmf: &str, hub: &str, control_freak: u16) -> Vec<u8> {
     let mut w = Writer::new();
-    w.cstr_wire(dmf).cstr_wire(hub);
-    if let Some(f) = flags {
-        w.u16le(f);
-    }
+    w.cstr_wire(dmf).cstr_wire(hub).u16le(control_freak);
     w.finish()
 }
 
@@ -1097,6 +1113,7 @@ pub fn parse_winget(body: &[u8]) -> Option<WingetRequest> {
 pub enum PromptAnswer {
     Text(String),
     Num(f32),
+    Sounds(Vec<PlayingSound>),
     Null,
     /// An in-list choice resolved to the index the VM registered in wire order.
     Index(usize),
@@ -1108,6 +1125,40 @@ pub enum PromptAnswer {
 pub struct PromptReply {
     pub id: u32,
     pub answer: PromptAnswer,
+}
+
+/// One playing channel reported by DreamSeeker. Resource numbers refer to
+/// the same client manifest used by an outgoing sound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayingSound {
+    pub channel: i16,
+    pub resource: u32,
+    pub repeat: u8,
+    pub offset: f32,
+    pub length: f32,
+    pub wait: f32,
+    pub status: u8,
+}
+
+pub fn parse_sound_query_reply(body: &[u8]) -> Option<PromptReply> {
+    let mut r = Reader::new(body);
+    let id = r.u32le()?;
+    let count = usize::from(r.u16le()?);
+    if r.remaining() != count * 21 { return None; }
+    let mut channels = Vec::with_capacity(count);
+    for _ in 0..count {
+        channels.push(PlayingSound {
+            channel: r.u16le()? as i16,
+            resource: r.u32le()?,
+            repeat: r.u8()?,
+            offset: f32::from_bits(r.u32le()?),
+            length: f32::from_bits(r.u32le()?),
+            wait: f32::from_bits(r.u32le()?),
+            status: r.u8()?,
+        });
+        r.u8()?; // reserved
+    }
+    Some(PromptReply { id, answer: PromptAnswer::Sounds(channels) })
 }
 
 /// c2s 0x00a9: `[value\0][reqid u32 LE]` with backslashes doubled in `value`.
@@ -1584,18 +1635,15 @@ mod tests {
     }
 
     #[test]
-    fn skin_frames_carry_hub_flags() {
-        // keymove: skin but no hub, stock ends both skin frames with flags 0.
-        assert_eq!(skin_hub_flags(""), 0);
-        assert_eq!(skin_resource(0xb5b7_a680, "", skin_hub_flags("")),
+    fn skin_frames_carry_control_freak_independently_of_hub() {
+        assert_eq!(skin_resource(0xb5b7_a680, "", 0),
                    vec![0x80, 0xa6, 0xb7, 0xb5, 0, 0, 0]);
-        assert_eq!(skin_text("abc", "", Some(skin_hub_flags(""))), b"abc\0\0\0\0");
+        assert_eq!(skin_text("abc", "", 0), b"abc\0\0\0\0");
 
-        // TG: hub present, stock ends both skin frames with flags 1.
-        assert_eq!(skin_hub_flags("Exadv1.spacestation13"), 1);
+        assert_eq!(skin_text("", "", 0x1234), &[0, 0, 0x34, 0x12]);
         assert_eq!(skin_resource(0x5d600bed, "Exadv1.spacestation13", 1),
                    [&[0xed, 0x0b, 0x60, 0x5d][..], b"Exadv1.spacestation13\0", &[1, 0][..]].concat());
-        assert_eq!(skin_text("abc", "hub", Some(1)), b"abc\0hub\0\x01\x00");
+        assert_eq!(skin_text("abc", "hub", 1), b"abc\0hub\0\x01\x00");
     }
 
     #[test]
@@ -1622,6 +1670,24 @@ mod tests {
             flick_state("f_oz1", 2, 0, 0, 1),
             vec![0x00, 0x66, 0x5f, 0x6f, 0x7a, 0x31, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
         );
+    }
+
+    #[test]
+    fn whole_icon_flick_names_the_replacement_resource_and_held_atom() {
+        assert_eq!(flick_resource(0x1234, 2, 0x456, 7),
+                   [1, 0x34, 0x12, 0, 0, 2, 0x56, 4, 0, 0, 7, 0]);
+        assert_eq!(flick_resource(0, 1, 17, 0), [1, 0, 0, 0, 0, 1, 17, 0, 0, 0]);
+    }
+
+    #[test]
+    fn numeric_preload_defaults_match_the_two_config_bytes() {
+        for (flags, expected, switches) in [(0, 1, [0, 0]), (0x800, 0, [1, 0]),
+                                             (0x1000, 2, [0, 1]), (0x1800, 2, [1, 1])] {
+            assert_eq!(compiled_preload_rsc(flags), expected);
+            let config = world_config(flags, 2, BYOND_BUILD, None);
+            assert_eq!(&config[6..8], &switches);
+            assert_eq!(config[22], 0);
+        }
     }
 
     #[test]

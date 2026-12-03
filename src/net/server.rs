@@ -414,6 +414,7 @@ pub struct ClientLogin {
     /// `client.key`: the account key, or `Guest-<computer id>` for a guest.
     pub key: String,
     pub addr: SocketAddr,
+    pub version: u32,
     pub build: u32,
     /// `client.computer_id`, decimal, from the login credential.
     pub computer_id: String,
@@ -431,6 +432,7 @@ pub struct ServerConfig {
     pub version: u32,
     /// FormatFlags word in the 0x003b config frame.
     pub world_flags: u32,
+    pub control_freak: u16,
     pub skin: String,
     pub hub: String,
     /// The world's resource availability list. Ordinals are indices in this vec.
@@ -465,6 +467,7 @@ impl Default for ServerConfig {
             require_hub_cert: false,
             version: 516,
             world_flags: 0x2100,
+            control_freak: 0,
             skin: String::new(),
             hub: String::new(),
             resources: Vec::new(),
@@ -671,8 +674,11 @@ struct Client {
     // update carries only changed bodies, so retain the edges for its other
     // surviving placements. The game thread owns these across map windows.
     hud_members: HashMap<u32, Vec<u32>>,
+    desktop_appid: Option<u32>,
     identity_members: Vec<u32>,
     show_popup_menus: bool,
+    show_verb_panel: bool,
+    control_freak: u16,
     map: MapLink,
 }
 
@@ -831,6 +837,7 @@ struct MapLink {
     /// The key DS uses as the mob's display name in `0x0026`.
     display_key: String,
     computer_id: String,
+    client_version: u32,
     build: u32,
     vm_client: Option<u32>,
     /// The vis_contents record this connection was last sent, per holder.
@@ -903,8 +910,22 @@ fn ui_frame(typ: u16) -> bool {
 }
 
 impl Client {
-    fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64, show_popup_menus: bool) -> Self {
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), identity_members: Vec::new(), show_popup_menus, map: MapLink::new(addr, conn_id) }
+    fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64, config: &ServerConfig) -> Self {
+        let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
+        let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
+        let control_freak = config.control_freak;
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
+    }
+
+    fn send_skin(&mut self, config: &ServerConfig) {
+        if self.skin_sent { return; }
+        let body = skin_text(&config.skin, &config.hub, self.control_freak);
+        self.map.send(S2C_SKIN_TEXT, &body);
+    }
+
+    fn install_skin(&mut self, config: &ServerConfig) {
+        self.send_skin(config);
+        self.skin_installed();
     }
 
     fn retain_hud_members(&mut self, world: &mut WireWorld, hud: &WireHud, replace: bool) {
@@ -1014,6 +1035,7 @@ impl MapLink {
             client_rate: 0,
             display_key: String::new(),
             computer_id: String::new(),
+            client_version: 0,
             build: 0,
             vm_client: None,
             vis_sent: HashMap::new(),
@@ -1185,20 +1207,6 @@ impl MapLink {
                 self.browser_event("queued", typ, plain);
             }
         }
-    }
-
-    fn send_skin(&mut self, config: &ServerConfig) {
-        if self.skin_sent { return; }
-        if config.skin.is_empty() {
-            self.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
-        } else {
-            self.send(S2C_SKIN_TEXT, &skin_text(&config.skin, &config.hub, Some(skin_hub_flags(&config.hub))));
-        }
-    }
-
-    fn install_skin(&mut self, config: &ServerConfig) {
-        self.send_skin(config);
-        self.skin_installed();
     }
 
     fn skin_installed(&mut self) {
@@ -1926,7 +1934,7 @@ impl Client {
     fn login_event(&self) -> ClientLogin {
         ClientLogin {
             connection: self.conn_id, key: self.display_key.clone(), addr: self.addr,
-            build: self.build, computer_id: self.computer_id.clone(), topic: self.login_topic.clone(),
+            version: self.client_version, build: self.build, computer_id: self.computer_id.clone(), topic: self.login_topic.clone(),
         }
     }
 
@@ -2195,6 +2203,10 @@ pub struct Server {
     prompt_replies: Vec<PromptReply>,
     /// Parked prompts by id, with the choices the client may ask for.
     prompts: HashMap<u32, PromptRegistration>,
+    /// Sound query id -> the VM client asked for its playing channels.
+    sound_queries: HashMap<u32, u32>,
+    /// Manifest ordinal -> corresponding DM file handle, including runtime uploads.
+    sound_files: HashMap<u32, u32>,
     /// Resources stamped after boot (browse_rsc of files outside the .rsc).
     /// Their ordinals continue after `config.resources`.
     dynamic_resources: Vec<ResourceFile>,
@@ -3040,6 +3052,7 @@ impl Server {
             mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: HashMap::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
+            sound_queries: HashMap::new(), sound_files: HashMap::new(),
             changed_objects: Vec::new(),
             changed_image_children: Vec::new(),
             images: Default::default(),
@@ -3276,6 +3289,7 @@ impl Server {
         for (client, keep_hud) in self.clients.iter_mut().zip(compatible) {
             // These acquisitions were made in the previous allocator.
             client.hud_members.clear();
+            client.desktop_appid = None;
             client.identity_members.clear();
             if let Some(hud) = client.hud.clone() {
                 if !keep_hud {
@@ -3349,20 +3363,32 @@ impl Server {
         true
     }
 
-    /// A client appearance (`0x0026` for a `/client` with this verb list) and
-    /// its id. Identical lists share one id; new ones come from the world's
-    /// single allocator, so they can never collide with HUD or map ids.
-    pub fn client_appearance(&mut self, verbs: &[u16]) -> Option<(u32, Vec<u8>)> {
+    /// Intern the private /client appearance after a verb or cursor change.
+    /// Each connection owns its current binding until replacement or disconnect.
+    pub fn refresh_client_appearance(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u16], cursor: Val) -> Option<u32> {
+        let idx = self.clients.iter().position(|c| c.vm_client == Some(object)
+            && matches!(c.phase, Phase::StartingClient | Phase::Active))?;
         let world = self.world.as_mut()?;
-        let probe = world.client_appearance_with_verbs(verbs, 0)?;
-        if let Some(id) = world.appids.lookup(&probe[4..]) {
-            return world.client_appearance_with_verbs(verbs, id).map(|body| (id, body));
+        let mut sink = LiveOverlays::new(world);
+        let body = super::wire::client_appearance_body(vm, &self.config.resources, verbs, cursor, &mut sink)?;
+        let mut stale = sink.recycled;
+        let (id, _, recycled) = world.intern_appearance(body);
+        if recycled { stale.push(id); }
+        let client = &mut self.clients[idx];
+        if let Some(old) = client.desktop_appid.replace(id) {
+            world.release_appearance(old);
+            if old == id { return Some(id); }
         }
-        let id = world.alloc_appid();
-        world.appids.remember(id, probe[4..].to_vec());
-        let body = world.client_appearance_with_verbs(verbs, id)?;
-        world.set_appearance_body(id, body.clone());
-        Some((id, body))
+        for obsolete in stale { self.invalidate_appid(obsolete); }
+        let client = &mut self.clients[idx];
+        if client.phase == Phase::Active {
+            let looks = self.world.as_ref()?.appearances.clone();
+            client.publish(move |link| {
+                link.ensure_look(&looks, id);
+                link.send(S2C_CLIENTBIND, &WireWorld::clientbind_body(id));
+            });
+        }
+        Some(id)
     }
 
     /// Bound address, useful when `config.listen` uses port 0.
@@ -4422,6 +4448,7 @@ impl Server {
             world.release_appearance(id);
         }
         if let Some(world) = &mut self.world {
+            if let Some(id) = c.desktop_appid { world.release_appearance(id); }
             for child in c.hud_members.drain().flat_map(|(_, children)| children).chain(c.identity_members.drain(..)) {
                 world.release_after_publication(child);
             }
@@ -4526,6 +4553,11 @@ impl Server {
         self.mouse_ext.retain(|m| m.connection != conn_id);
         if let Some(client) = client {
             self.stat_tabs.retain(|(owner, ..)| *owner != client);
+            self.sound_queries.retain(|&id, owner| {
+                if *owner != client { return true; }
+                self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+                false
+            });
             self.prompts.retain(|&id, prompt| {
                 if prompt.client != client { return true; }
                 self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
@@ -5165,7 +5197,7 @@ impl Server {
     /// resolve through this client's live HUD snapshot; map atoms through the
     /// records this client holds. Both frames must name the same record
     /// ref/key and appearance id, or DreamSeeker ignores the flick.
-    pub fn send_flick(&mut self, targets: &[u32], object: u32, kind: u8, state: &str) {
+    pub fn send_flick(&mut self, targets: &[u32], object: u32, kind: u8, effect: &FlickIcon) {
         let world = self.world.as_ref();
         for c in &mut self.clients {
             if !c.sent_refresh {
@@ -5176,9 +5208,9 @@ impl Server {
             }
             if c.plan.is_some() {
                 let scene=world.map(WireWorld::send_snapshot);
-                let state=state.to_owned();
-                c.publish(move |link| link.flick(scene.as_ref(),object,kind,&state));
-            } else { c.flick(world,object,kind,state); }
+                let effect = effect.clone();
+                c.publish(move |link| link.flick(scene.as_ref(), object, kind, &effect));
+            } else { c.flick(world, object, kind, effect); }
         }
     }
 
@@ -5559,21 +5591,6 @@ impl Server {
         sent
     }
 
-    /// Send a refreshed client appearance plus the `0x0038` clientbind that
-    /// rebinds the desktop to it. `object` names the VM `/client` whose `verbs`
-    /// list changed; stock DD emits this pair for every runtime verb assignment.
-    pub fn send_client_appearance(&mut self, object: u32, appid: u32, body: &[u8]) -> bool {
-        let Some(client) = self.clients.iter_mut().find(|c| c.vm_client == Some(object) && c.phase == Phase::Active) else {
-            return false;
-        };
-        client.send(S2C_APPEARANCE, body);
-        let mut rebind = Vec::with_capacity(12);
-        rebind.extend_from_slice(&appid.to_le_bytes());
-        rebind.extend_from_slice(&[0u8; 8]);
-        client.send(S2C_CLIENTBIND, &rebind);
-        true
-    }
-
     /// Stamp a runtime file (browse_rsc) into the resource manifest after boot.
     /// Returns its absolute ordinal; declaration answers serve it from here.
     pub fn add_dynamic_resource(&mut self, file: &ResourceFile) -> u32 {
@@ -5588,6 +5605,24 @@ impl Server {
     /// dynamic manifests. `None` when the bytes were never stamped.
     pub fn resource_ordinal(&self, id: u32) -> Option<u32> {
         self.resource_ordinals.get(&id).copied()
+    }
+
+    pub fn remember_sound_file(&mut self, ordinal: u32, file: u32) {
+        self.sound_files.entry(ordinal).or_insert(file);
+    }
+
+    pub fn sound_query_file(&mut self, vm: &Vm<'_>, ordinal: u32) -> Val {
+        if ordinal == SOUND_NO_FILE { return Val::null(); }
+        if let Some(&id) = self.sound_files.get(&ordinal) {
+            return Val { tag: 0x0c, data: id };
+        }
+        // The skin can play a manifest sound independently of DM sound output.
+        let Some(file) = self.config.resources.iter().chain(&self.dynamic_resources).nth(ordinal as usize) else {
+            return Val::null();
+        };
+        let handle = vm.icon_store.cache_keyed_file(file.name.clone(), (file.id, file.kind), Arc::clone(&file.data));
+        self.sound_files.insert(ordinal, handle.data);
+        handle
     }
 
     /// 0x00fe browse_rsc record: [ordinal u32][cache name cstring]. The client
@@ -5652,6 +5687,17 @@ impl Server {
                     });
                 }
             }
+        }
+    }
+
+    pub fn icon_resource_ordinal(&mut self, vm: &Vm<'_>, id: u32) -> Option<u32> {
+        if id & 0x8000_0000 != 0 {
+            // A resumed DM proc may queue a new icon after the regular declaration pass.
+            self.declare_vm_resources(vm);
+            vm.icon_store.client_ordinal(id)
+        } else {
+            let (crc, _) = vm.icon_store.resources().ok()?.cache_key(id)?;
+            self.resource_ordinal(crc)
         }
     }
 
@@ -5755,6 +5801,16 @@ impl Server {
                 id: req,
                 answer: PromptAnswer::Text(String::new()),
             });
+        }
+    }
+
+    pub fn send_sound_query(&mut self, client: u32, req: u32) {
+        if let Some(link) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)
+            && matches!(c.phase, Phase::Active | Phase::StartingClient)) {
+            self.sound_queries.insert(req, client);
+            link.send(S2C_SOUND_QUERY, &req.to_le_bytes());
+        } else {
+            self.prompt_replies.push(PromptReply { id: req, answer: PromptAnswer::Null });
         }
     }
 
@@ -5924,7 +5980,7 @@ impl Server {
                     let _ = s.set_nodelay(true);
                     let conn_id = self.next_conn_id;
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
-                    let mut c = Client::new(s, addr, conn_id, self.default_show_popup_menus());
+                    let mut c = Client::new(s, addr, conn_id, &self.config);
                     c.require_hub_cert = self.config.strict_login();
                     c.map.connected = now;
                     c.reader
@@ -6322,6 +6378,7 @@ impl Server {
     /// Send the encrypted 0x0001 reply and install K_login for both directions.
     fn establish_key(&mut self, idx: usize, hs: &Handshake, seq: u16) {
         let base = session_key(hs);
+        self.clients[idx].client_version = hs.proto;
         self.clients[idx].build = hs.build();
         // Pick a K_login we control and encode the nonce so Fugue derives exactly it.
         let key = base.wrapping_add(0x1357_9bdf);
@@ -6484,8 +6541,8 @@ impl Server {
                 .and_then(le32)
                 .is_some_and(|flags| flags & 0x0800_0000 != 0);
             c.send(S2C_CONFIG, &config_body);
-            let hub_flags = skin_hub_flags(&self.config.hub);
-            c.send(S2C_SKIN_RES, &skin_resource(self.config.skin_id, &self.config.hub, hub_flags));
+            let skin = skin_resource(self.config.skin_id, &self.config.hub, c.control_freak);
+            c.send(S2C_SKIN_RES, &skin);
         }
         let res_entries: Vec<(u32, u8)> = self.config.resources.iter().chain(&self.dynamic_resources)
             .map(|r| (r.id, r.kind)).collect();
@@ -6532,16 +6589,35 @@ impl Server {
         let mut body = config.config_body.clone();
         set_link_local(&mut body, c.addr.ip().is_loopback());
         set_config_flag(&mut body, NO_POPUP_MENUS, !c.show_popup_menus);
+        set_config_flag(&mut body, NO_VERB_PANEL, !c.show_verb_panel);
+        if let Some(byte) = body.get_mut(5) { *byte = u8::from(c.show_verb_panel); }
         body
+    }
+
+    pub fn set_control_freak(&mut self, client: u32, value: u16) {
+        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
+        c.control_freak = value;
+        c.send(S2C_CONTROL_FREAK, &value.to_le_bytes());
     }
 
     pub fn set_popup_menus(&mut self, client: u32, enabled: bool) {
         let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
         if c.show_popup_menus == enabled { return; }
         c.show_popup_menus = enabled;
+        Self::resend_client_config(&self.config, c);
+    }
+
+    pub fn set_verb_panel(&mut self, client: u32, enabled: bool) {
+        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
+        if c.show_verb_panel == enabled { return; }
+        c.show_verb_panel = enabled;
+        Self::resend_client_config(&self.config, c);
+    }
+
+    fn resend_client_config(config: &ServerConfig, c: &mut Client) {
         // Before the resource manifest the initial config will carry the value.
         if c.res_listed {
-            let mut body = Self::client_config(&self.config, c);
+            let mut body = Self::client_config(config, c);
             set_eye_perspective(&mut body, c.perspective_sent);
             c.send(S2C_CONFIG, &body);
         }
@@ -6616,10 +6692,9 @@ impl Server {
                     c.send_skin(&self.config);
                     c.send(0x0072, &world_info(&world.world_name));
                     c.send(S2C_SELFREF, &WireWorld::self_ref_body(0));
-                    if let Some(body) = world.appearance_body(world.client_appid) {
-                        c.send(S2C_APPEARANCE, body);
-                    }
-                    c.send(S2C_CLIENTBIND, &world.clientbind_body());
+                    let id = c.desktop_appid.unwrap_or(world.client_appid);
+                    c.ensure_appid(world, id);
+                    c.send(S2C_CLIENTBIND, &WireWorld::clientbind_body(id));
                     c.send(0x003e, &world.bounds_body_with(true, view));
                     let (turfs, areas) = world.empty_view_grids(view);
                     c.send(S2C_MAPGRID, &turfs);
@@ -6690,7 +6765,7 @@ impl Server {
         let Some(snapshot) = self.world.as_ref() else { return };
         let c = &mut self.clients[idx];
         let player_appid = snapshot.player.appid;
-        let client_appid = snapshot.client_appid;
+        let client_appid = c.desktop_appid.unwrap_or(snapshot.client_appid);
         let (turf_ids, area_ids, obj_ids) = snapshot.view_appid_groups(x, y, z, viewport);
         let special = |id: &u32| *id != player_appid && *id != client_appid;
         // Stock publishes the screen atoms with the rest of the boot burst:
@@ -6759,11 +6834,8 @@ impl Server {
             c.sent_appids.insert(identity_appid);
         }
         c.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, identity_appid));
-        if let Some(body) = snapshot.appearance_body(client_appid) {
-            c.send(S2C_APPEARANCE, body);
-            c.sent_appids.insert(client_appid);
-        }
-        c.send(S2C_CLIENTBIND, &snapshot.clientbind_body());
+        c.ensure_appid(snapshot, client_appid);
+        c.send(S2C_CLIENTBIND, &WireWorld::clientbind_body(client_appid));
         if let Some(hud) = c.hud.clone() {
             for (id, body) in &hud.appearances {
                 c.send_appearance(snapshot, body);
@@ -7086,7 +7158,7 @@ impl Server {
     }
 
     fn on_command(&mut self, idx: usize, typ: u16, body: &[u8]) -> Result<(), String> {
-        self.note_input(self.clients[idx].conn_id, typ);
+        self.note_input(idx, typ);
         if matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET | C2S_TOPIC) {
             self.clients[idx].ui_event("received", typ, body.len());
         }
@@ -7372,6 +7444,15 @@ impl Server {
                         self.prompts.remove(&reply.id);
                         self.prompt_replies.push(reply);
                     }
+                }
+            }
+            C2S_SOUND_QUERY => {
+                if let Some(id) = le32(body)
+                    && self.clients[idx].vm_client.is_some_and(|owner| self.sound_queries.get(&id) == Some(&owner))
+                    && let Some(reply) = parse_sound_query_reply(body)
+                {
+                    self.sound_queries.remove(&id);
+                    self.prompt_replies.push(reply);
                 }
             }
             C2S_MEASURE_TEXT => {
@@ -8526,7 +8607,59 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, addr) = listener.accept().unwrap();
-        (Client::new(stream, addr, 1, true), peer)
+        (Client::new(stream, addr, 1, &ServerConfig::default()), peer)
+    }
+
+    #[test]
+    fn sound_query_matches_client_and_returns_playing_datums() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let first = server.test_add_active_link(Some(10));
+        server.test_add_active_link(Some(20));
+        server.send_sound_query(10, 51);
+        assert!(server.clients[1].out.is_empty());
+        let mut reader = FrameReader::new();
+        reader.feed(&server.clients[0].out.to_vec());
+        let query = reader.next().unwrap().unwrap();
+        assert_eq!(query.typ, S2C_SOUND_QUERY);
+        assert_eq!(decrypt_body(&query.payload, 0x1357_2468).unwrap(), 51u32.to_le_bytes());
+
+        let mut reply = Writer::new();
+        reply.u32le(51).u16le(1).u16le((-3i16) as u16).u32le(0).u8(2)
+            .f32le(0.25).f32le(11.5).f32le(2.5).u8(16).u8(7);
+        server.on_command(1, C2S_SOUND_QUERY, &reply.buf).unwrap();
+        server.on_command(0, C2S_SOUND_QUERY, &reply.buf[..reply.len() - 1]).unwrap();
+        assert!(server.take_prompt_replies().is_empty());
+        server.on_command(0, C2S_SOUND_QUERY, &reply.buf).unwrap();
+        server.on_command(0, C2S_SOUND_QUERY, &reply.buf).unwrap();
+        let replies = server.take_prompt_replies();
+        assert_eq!(replies.len(), 1);
+        let PromptAnswer::Sounds(channels) = &replies[0].answer else { panic!("expected playing sounds") };
+        crate::runtime::with_test_vm(|vm| {
+            let handle = vm.icon_store.cache_resource("tone.ogg".to_string(), vec![7, 8]);
+            server.remember_sound_file(0, handle.data);
+            let list = vm.playing_sounds(channels, |id| server.sound_query_file(vm, id));
+            assert_eq!(list.tag, 0x28);
+            let sounds = vm.lists().items(list.data);
+            assert_eq!(sounds.len(), 1);
+            let sound = sounds[0];
+            assert_eq!(vm.builtin_types.borrow()[&sound.data].path, "/sound");
+            assert_eq!(vm.field_by_name(sound, "file"), Some(handle));
+            for (name, value) in [("channel", -3.0), ("repeat", 2.0), ("offset", 0.25),
+                                  ("len", 11.5), ("wait", 2.5), ("status", 16.0)] {
+                assert_eq!(vm.field_by_name(sound, name), Some(Val::num(value)));
+            }
+            assert_eq!(server.sound_query_file(vm, SOUND_NO_FILE), Val::null());
+            assert_eq!(server.sound_query_file(vm, u32::MAX), Val::null());
+        });
+
+        server.send_sound_query(20, 52);
+        server.on_command(1, C2S_SOUND_QUERY, &Writer::new().u32le(52).u16le(0).finish()).unwrap();
+        assert_eq!(server.take_prompt_replies()[0].answer, PromptAnswer::Sounds(Vec::new()));
+        server.send_sound_query(10, 53);
+        server.purge_link_queues(first, Some(10));
+        let replies = server.take_prompt_replies();
+        assert_eq!((replies[0].id, &replies[0].answer), (53, &PromptAnswer::Null));
     }
 
     #[test]
@@ -9358,6 +9491,71 @@ mod tests {
     }
 
     #[test]
+    fn both_skin_frames_carry_the_current_control_word() {
+        for (skin, change) in [("", None), ("fixture skin", Some(0x103u16))] {
+            let config = ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                control_freak: 0x202,
+                skin: skin.into(),
+                resources: vec![ResourceFile::new("fixture.txt", vec![1])],
+                ..ServerConfig::default()
+            };
+            let mut server = Server::bind(config).unwrap();
+            let addr = server.local_addr().unwrap();
+            let mut client = MockClient::login(&mut server, addr);
+            let initial = client.read_until(S2C_CLIENT_READY);
+            assert!(initial.contains(&(S2C_SKIN_RES, skin_resource(u32::MAX, "", 0x202))));
+            if let Some(value) = change {
+                let conn = server.clients[0].conn_id;
+                assert!(server.bind_vm_client(conn, 19));
+                server.set_control_freak(19, value);
+            }
+            client.send(&mut server, C2S_PRODUCED, &[]);
+            let world = client.read_until(S2C_SKIN_TEXT);
+            if let Some(value) = change {
+                assert!(world.contains(&(S2C_CONTROL_FREAK, value.to_le_bytes().to_vec())));
+            }
+            assert_eq!(world.last().unwrap().1, skin_text(skin, "", change.unwrap_or(0x202)));
+        }
+    }
+
+    #[test]
+    fn verb_panel_changes_keep_the_other_client_and_other_config_fields_intact() {
+        let mut config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        config.world_flags |= NO_VERB_PANEL;
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let initial = a.read_until(S2C_CLIENT_READY);
+        let mut expected = initial.iter().find(|(typ, _)| *typ == S2C_CONFIG).unwrap().1.clone();
+        assert_eq!(expected[5], 0);
+        let mut b = MockClient::login(&mut server, addr);
+        b.read_until(S2C_CLIENT_READY);
+        let conn = server.clients[0].conn_id;
+        assert!(server.bind_vm_client(conn, 19));
+        server.set_popup_menus(19, false);
+        server.set_verb_panel(19, true);
+        server.set_verb_panel(19, true);
+        server.sync_perspective(0, true);
+        server.set_verb_panel(19, false);
+        let other = server.clients[1].conn_id;
+        assert!(server.send_to_connection(other, S2C_SYNC_MARKER, &42u32.to_le_bytes()));
+        server.poll(Duration::ZERO).unwrap();
+        set_config_flag(&mut expected, NO_POPUP_MENUS, true);
+        assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
+        set_config_flag(&mut expected, NO_VERB_PANEL, false);
+        expected[5] = 1;
+        assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
+        set_eye_perspective(&mut expected, true);
+        assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
+        set_config_flag(&mut expected, NO_VERB_PANEL, true);
+        expected[5] = 0;
+        assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
+        assert!(a.nothing_pending());
+        assert!(!b.read_until(S2C_SYNC_MARKER).iter().any(|(typ, _)| *typ == S2C_CONFIG));
+    }
+
+    #[test]
     fn perspective_config_tracks_vm_changes() {
         let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
         let mut server = Server::bind(config).unwrap();
@@ -9664,6 +9862,61 @@ mod tests {
             out
         }
         assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn dm_client_version_and_build_belong_to_the_peer() {
+        let (mut c, _peer) = loopback_client();
+        c.client_version = 515;
+        c.build = 1647;
+        let login = c.login_event();
+        assert_eq!((login.version, login.build), (515, 1647));
+    }
+
+    #[test]
+    fn cursor_rebind_declares_its_resource_appearance_and_preserves_verbs() {
+        use crate::net::appearance::Pointer;
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let (mut active, _active_peer) = loopback_client();
+            let (mut observer, _observer_peer) = loopback_client();
+            for (client, object) in [(&mut active, 12), (&mut observer, 13)] {
+                client.phase = Phase::Active;
+                client.key = Some(321);
+                client.vm_client = Some(object);
+            }
+            server.clients.extend([active, observer]);
+            let resource = vm.icon_store.cache_resource("aim.dmi".into(), Vec::new());
+            vm.icon_store.set_client_ordinal(resource.data, 41);
+            let id = server.refresh_client_appearance(vm, 12, &[8, 10], resource).unwrap();
+            let queue = server.clients[0].out.to_vec();
+            let mut frames = FrameReader::new();
+            frames.feed(&queue);
+            let mut next = |typ| {
+                let frame = frames.next().unwrap().unwrap();
+                assert_eq!(frame.typ, typ);
+                decrypt_body(&frame.payload, 321).unwrap()
+            };
+            let child = AppearanceRecord::decode(&next(S2C_APPEARANCE), false).unwrap();
+            let parent = AppearanceRecord::decode(&next(S2C_APPEARANCE), false).unwrap();
+            assert_eq!(child.icon, 41);
+            assert_eq!(parent.pointers[0], Pointer::Appearance(child.id));
+            assert_eq!(parent.verbs, [8, 10]);
+            assert_eq!(parent.id, id);
+            assert_eq!(next(S2C_CLIENTBIND), WireWorld::clientbind_body(id));
+            assert!(frames.next().unwrap().is_none());
+            assert_eq!(server.refresh_client_appearance(vm, 12, &[8, 10], resource), Some(id));
+            assert_eq!(server.clients[0].out.len(), queue.len());
+            let clear = server.refresh_client_appearance(vm, 12, &[8, 10], Val::null()).unwrap();
+            let world = server.world.as_ref().unwrap();
+            let cleared = AppearanceRecord::decode(world.appearance_body(clear).unwrap(), false).unwrap();
+            assert_eq!(cleared.pointers[0], Pointer::Number(0));
+            assert_eq!(cleared.verbs, [8, 10]);
+            assert_ne!(id, clear);
+            assert!(server.clients[1].out.to_vec().is_empty());
+            assert!(server.clients[1].desktop_appid.is_none());
+        });
     }
 
     #[test]

@@ -153,6 +153,9 @@ pub(crate) struct WorldState {
     pub(crate) objects: PhaseCell<Vec<ObjSlot>>,
     pub(crate) dmlists: PhaseCell<ListRows<super::lists::Positions>>,
     pub(crate) assoc: PhaseCell<ListRows<Assoc>>,
+    pub(crate) control_freak: u16,
+    pub(crate) show_verb_panel: bool,
+    pub(crate) preload_rsc: u8,
     pub(crate) class_defaults: Vec<Vec<(u32, Val)>>,
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
     /// read must return a non-list sentinel, not the first element.
@@ -161,6 +164,9 @@ pub(crate) struct WorldState {
     pub(crate) atom_fields: std::cell::OnceCell<Box<[AtomField]>>,
     pub(crate) dyn_strings: PhaseCell<Vec<String>>,
     pub(crate) intern: PhaseCell<HashMap<String, u32>>,
+    pub(crate) tick_number: Rc<Cell<u64>>,
+    pub(crate) client_input_ticks: RefCell<HashMap<u32, u64>>,
+    pub(crate) inactivity_id: u32,
     pub(crate) key_ids: Vec<u32>,
     pub(crate) ckey_ids: Vec<u32>,
     /// Interned string id of `len`, the only built-in var a list carries.
@@ -1465,6 +1471,14 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     None
                 };
                 if let Some(cid) = class_id {
+                    // The DMB stores these startup settings in the world header,
+                    // outside the per-class defaults consulted by DM initial().
+                    if frame_class_is_client(f, cid)
+                        && matches!(f.world.strings.get(*id as usize).map(String::as_str),
+                            Some("control_freak" | "preload_rsc" | "show_verb_panel"))
+                    {
+                        return Val::null();
+                    }
                     if let Some(defs) = f.world.class_defaults.get(cid) {
                         for (k, v) in defs {
                             if k == id {
@@ -1489,6 +1503,11 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
         Var::Null => Val::null(),
         Var::Field(id) => {
             let receiver = f.cache.get();
+            if *id == f.world.inactivity_id && receiver.tag == 0x29
+                && let Some(&since) = f.world.client_input_ticks.borrow().get(&receiver.data)
+            {
+                return Val::num(f.world.tick_number.get().saturating_sub(since) as f32 * f.world.tick_lag.get());
+            }
             // A verb/type path value is its own `type`, just like an object's.
             if receiver.tag == 0x26
                 && f.world.strings.get(*id as usize).is_some_and(|s| s == "type")
@@ -2239,6 +2258,7 @@ pub(crate) struct Cont {
 pub(crate) enum PromptValue {
     Text(String),
     Num(f32),
+    SoundList(Val),
     Null,
     ListIndex(usize),
 }
@@ -2280,7 +2300,10 @@ pub(crate) enum Outbound {
     BrowseRsc { clients: Vec<u32>, data: Vec<u8>, name: String },
     /// `winset(player, control, params)` (0x10c).
     WinSet { clients: Vec<u32>, control: String, params: String },
+    MousePointer { client: u32, value: Val },
     PopupMenus { client: u32, enabled: bool },
+    VerbPanel { client: u32, enabled: bool },
+    ControlFreak { client: u32, value: u16 },
     /// `winget(player, control, params)` (0x10d) / `winexists` (0x118): query
     /// only. The client's reply resumes the parked proc through `Vm::resolve_winget`.
     /// `flag` is 0 for winget, 1 for winexists.
@@ -2288,6 +2311,7 @@ pub(crate) enum Outbound {
     /// `client.MeasureText(text, style, width)` (0x00fc): the client measures
     /// maptext and its answer resumes the parked proc through `Vm::resolve_prompt`.
     MeasureText { client: u32, text: String, style: String, width: u16, req: u32 },
+    SoundQuery { client: u32, req: u32 },
     /// A DM `/client` object was destroyed (setting the attached mob's key
     /// empty); the net loop closes the matching connection.
     Disconnect { client: u32 },
@@ -2314,7 +2338,7 @@ pub(crate) enum Outbound {
     /// `flick(icon, object)` (0x05c): temporarily play `state` on `object`.
     /// `kind` is the wire atom kind of `object`; `clients` uses the same
     /// broadcast/`/client` conventions as the other outbound actions.
-    Flick { clients: Vec<u32>, object: u32, kind: u8, state: String },
+    Flick { clients: Vec<u32>, object: u32, kind: u8, effect: crate::net::messages::FlickIcon },
     /// The `0x006a` frame at the end of a client's stat cycle.
     StatPanel { client: u32, frame: super::statpanel::StatFrame },
     /// An already-encoded client frame (`link()` 0x0079, `winclone` 0x00b1,
@@ -2411,7 +2435,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) mob_ids: Rc<Vec<u32>>,
     /// VM ids of live `/client` objects, newest last.
     pub(crate) vm_clients: RefCell<Vec<u32>>,
-    pub(crate) now: Cell<u64>,
+    pub(crate) now: Rc<Cell<u64>>,
     /// dd.exe's generator (Mersenne Twister, seeded by `rand_seed`).
     pub(crate) rng: RefCell<super::pure::MtRand>,
     /// Every DMB string-table id spelling each name (the table has duplicates),
@@ -3051,7 +3075,7 @@ pub(super) mod multi_vm_tests {
                 "filters", "client", "mob", "key", "ckey", "density", "opacity",
                 "parent_type", "transform", "time", "timeofday", "realtime", "tick_lag",
                 "tick_usage", "fps", "log", "maxx", "maxy", "maxz", "blur", "glow",
-                cfg.tag, "second_glow",
+                cfg.tag, "second_glow", "inactivity", "control_freak", "preload_rsc", "show_verb_panel",
             ]
             .into_iter()
             .map(String::from)
@@ -3250,6 +3274,9 @@ pub(super) mod multi_vm_tests {
 
             let epoch = next_filter_epoch();
             let world = WorldOwner::new(WorldState {
+                control_freak: 0,
+                show_verb_panel: true,
+                preload_rsc: 1,
                 objects: Default::default(),
                 dmlists: Default::default(),
                 assoc: Default::default(),
@@ -3267,6 +3294,9 @@ pub(super) mod multi_vm_tests {
                 strings: Rc::new(self.strings.clone()),
                 dyn_strings: Default::default(),
                 intern: Default::default(),
+                tick_number: Default::default(),
+                client_input_ticks: Default::default(),
+                inactivity_id: id_of("inactivity"),
                 key_ids: vec![id_of("key")],
                 ckey_ids: vec![id_of("ckey")],
                 len_id: id_of("len"),
@@ -3361,7 +3391,7 @@ pub(super) mod multi_vm_tests {
                 name_id: id_of("name"),
                 boot_audit: None,
                 var_names: &self.var_names,
-                world,
+                world: world.clone(),
                 large_ids: false,
                 instance_prototypes: Vec::new(),
                 mob_classes: &self.mob_classes,
@@ -3399,7 +3429,7 @@ pub(super) mod multi_vm_tests {
                 client_field: id_of("client"),
                 mob_ids: Rc::new(vec![id_of("mob")]),
                 vm_clients: RefCell::new(Vec::new()),
-                now: Cell::new(0),
+                now: world.tick_number.clone(),
                 rng: RefCell::new(MtRand::new(5489)),
                 static_string_ids: std::cell::OnceCell::new(),
                     string_cache: RefCell::new(HashMap::new()),

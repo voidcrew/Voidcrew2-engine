@@ -342,6 +342,16 @@ fn start_client(
     };
     let client = Val::object(client_id);
     vm.init_client_builtin_fields(client);
+    vm.world.client_input_ticks.borrow_mut().insert(client_id, vm.now.get());
+    vm.set_field_by_name(client, "inactivity", Val::num(0.0));
+    if let Some(value) = vm.field_by_name(client, "mouse_pointer_icon").filter(|v| v.tag != 0) {
+        vm.outbound.borrow_mut().push(Outbound::MousePointer { client: client_id, value });
+    }
+    if client_class == runtime::BUILTIN_CLIENT_CLASS {
+        vm.set_field_by_name(client, "preload_rsc", Val::num(f32::from(vm.world.preload_rsc)));
+        vm.set_field_by_name(client, "control_freak", Val::num(f32::from(vm.world.control_freak)));
+        vm.set_field_by_name(client, "show_verb_panel", Val::num(f32::from(vm.world.show_verb_panel)));
+    }
     vm.set_field_by_name(client, "show_popup_menus", Val::num(u8::from(server.default_show_popup_menus()) as f32));
     let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
     for (name, value) in [
@@ -353,7 +363,7 @@ fn start_client(
         ("connection", text("seeker")),
         ("address", text(&login.addr.ip().to_string())),
         ("computer_id", text(&login.computer_id)),
-        ("byond_version", Val::num(516.0)),
+        ("byond_version", Val::num(login.version as f32)),
         ("byond_build", Val::num(login.build as f32)),
     ] {
         vm.set_field_by_name(client, name, value);
@@ -1785,24 +1795,13 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
         return;
     }
     let trace = net::trace("net");
-    let mut prepared = Vec::new();
     for object in updates {
-        let client = Val { tag: 0x29, data: object };
+        let client = Val::object(object);
         let verbs = net::wire::live_verb_ids(vm, client);
-        let Some((appid, body)) = server.client_appearance(&verbs) else {
-            continue;
-        };
-        prepared.push((object, appid, body, verbs));
-    }
-    for (object, appid, body, verbs) in prepared {
-        let count = verbs.len();
-        // Stock DD sends each verb definition before the appearance that first
-        // advertises it. Reassert them here; otherwise the client resolves the
-        // command once from the login burst and then drops it after the
-        // clientbind rebinds the desktop to this appearance.
+        let cursor = vm.field_by_name(client, "mouse_pointer_icon").unwrap_or_else(Val::null);
         server.send_client_verb_definitions(object, &verbs);
-        if server.send_client_appearance(object, appid, &body) && trace {
-            eprintln!("[verb] refreshed client={object} appid={appid} verbs={count}");
+        if let Some(appid) = server.refresh_client_appearance(vm, object, &verbs, cursor) && trace {
+            eprintln!("[verb] refreshed client={object} appid={appid} verbs={}", verbs.len());
         }
     }
 }
@@ -1913,8 +1912,17 @@ fn publish_outbound(
                 Outbound::WinSet { clients, control, params } => {
                     eprintln!("[out] winset ctl={control:?} targets={clients:?} params={}", preview(params));
                 }
+                Outbound::ControlFreak { client, value } => {
+                    eprintln!("[out] control_freak={value} target={client}");
+                }
+                Outbound::MousePointer { client, value } => {
+                    eprintln!("[out] mouse pointer={value:?} target={client}");
+                }
                 Outbound::PopupMenus { client, enabled } => {
                     eprintln!("[out] popup menus enabled={enabled} target={client}");
+                }
+                Outbound::VerbPanel { client, enabled } => {
+                    eprintln!("[out] verb panel enabled={enabled} target={client}");
                 }
                 Outbound::WinGet { client, control, prop, req, flag } => {
                     eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} flag={flag} target={client}");
@@ -1922,6 +1930,9 @@ fn publish_outbound(
                 Outbound::MeasureText { client, text, style, width, req } => {
                     eprintln!("[out] measure req={req} width={width} style={} text={} target={client}",
                         preview(style), preview(text));
+                }
+                Outbound::SoundQuery { client, req } => {
+                    eprintln!("[out] sound query req={req} target={client}");
                 }
                 Outbound::Disconnect { client } => {
                     eprintln!("[out] disconnect target={client}");
@@ -1953,11 +1964,8 @@ fn publish_outbound(
                         preview(name), preview(params), data.len()
                     );
                 }
-                Outbound::Flick { clients, object, kind, state } => {
-                    eprintln!(
-                        "[out] flick kind={kind} object={object} state={} targets={clients:?}",
-                        preview(state)
-                    );
+                Outbound::Flick { clients, object, kind, .. } => {
+                    eprintln!("[out] flick kind={kind} object={object} targets={clients:?}");
                 }
                 Outbound::StatPanel { client, frame } => {
                     eprintln!(
@@ -1991,7 +1999,7 @@ fn publish_outbound(
             vm.resolve_winget(req, &value);
         }
         for reply in prompts {
-            vm.resolve_prompt(reply.id, prompt_value(reply.answer));
+            vm.resolve_prompt(reply.id, prompt_value(vm, server, reply.answer));
         }
         for action in vm.take_outbound() {
             // Recursive delivery: the common case is a resumed proc with no new
@@ -2010,10 +2018,13 @@ fn publish_outbound(
 }
 
 /// Translate a decoded wire answer into the VM's prompt result type.
-fn prompt_value(answer: net::messages::PromptAnswer) -> PromptValue {
+fn prompt_value(vm: &Vm<'_>, server: &mut net::server::Server, answer: net::messages::PromptAnswer) -> PromptValue {
     match answer {
         net::messages::PromptAnswer::Text(text) => PromptValue::Text(text),
         net::messages::PromptAnswer::Num(number) => PromptValue::Num(number),
+        net::messages::PromptAnswer::Sounds(channels) => {
+            PromptValue::SoundList(vm.playing_sounds(&channels, |ordinal| server.sound_query_file(vm, ordinal)))
+        }
         net::messages::PromptAnswer::Null => PromptValue::Null,
         net::messages::PromptAnswer::Index(index) => PromptValue::ListIndex(index),
         net::messages::PromptAnswer::Choice { .. } => PromptValue::Null,
@@ -2057,6 +2068,7 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         Outbound::MeasureText { client, text, style, width, req } => {
             server.send_measure_text_query(client, &text, &style, width, req);
         }
+        Outbound::SoundQuery { client, req } => server.send_sound_query(client, req),
         Outbound::InputPrompt { client, id, title, default, message, mask, filter, filter_kind, choices } => {
             let wire = choices.into_iter().map(|(text, kind, value, _)| (text, kind, value)).collect::<Vec<_>>();
             server.send_input_prompt(client, id, &title, &default, &message, mask, filter, filter_kind, &wire);
@@ -2085,6 +2097,7 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
                     eprintln!("[rustyond] cannot send missing cached sound resource {id:#x}");
                     return;
                 };
+                server.remember_sound_file(ordinal, *id);
                 *id = ordinal;
             }
             server.send_sound(&clients, &sound);
@@ -2092,15 +2105,25 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         Outbound::Frame { clients, typ, body } => {
             server.send_to_clients(&clients, typ, &body);
         }
+        Outbound::ControlFreak { client, value } => server.set_control_freak(client, value),
+        Outbound::MousePointer { client, value } => {
+            let verbs = net::wire::live_verb_ids(vm, Val::object(client));
+            server.refresh_client_appearance(vm, client, &verbs, value);
+        }
         Outbound::PopupMenus { client, enabled } => server.set_popup_menus(client, enabled),
+        Outbound::VerbPanel { client, enabled } => server.set_verb_panel(client, enabled),
         Outbound::FileSend { clients, res_id, file_type, name, params, data } => {
             server.send_file(&clients, res_id, file_type, &name, &params, data);
         }
         Outbound::Disconnect { client } => {
             server.disconnect_vm_client(client);
         }
-        Outbound::Flick { clients, object, kind, state } => {
-            server.send_flick(&clients, object, kind, &state);
+        Outbound::Flick { clients, object, kind, mut effect } => {
+            if let net::messages::FlickIcon::Resource(id) = &mut effect {
+                let Some(ordinal) = server.icon_resource_ordinal(vm, *id) else { return };
+                *id = ordinal;
+            }
+            server.send_flick(&clients, object, kind, &effect);
         }
         Outbound::StatPanel { client, frame } => {
             if !server.send_stat_frame(client, &frame) {
@@ -3157,6 +3180,12 @@ fn run(door: Option<net::door::Settings>) {
     // Built-in atom vars whose defaults come from the engine rather than the DMB.
     let neutral_gender = Val { tag: 0x06, data: id_of("neuter") };
     // The class flags word's gender field (bits 6-7).
+    let control_freak = layout.as_ref().map_or(0, |l| l.control_freak);
+    let control_freak_id = id_of("control_freak");
+    let show_verb_panel = h.flags & net::messages::NO_VERB_PANEL == 0;
+    let show_verb_panel_id = id_of("show_verb_panel");
+    let preload_rsc = net::messages::compiled_preload_rsc(h.flags);
+    let preload_rsc_id = id_of("preload_rsc");
     let genders = ["neuter", "male", "female", "plural"].map(|g| Val { tag: 0x06, data: id_of(g) });
     // Ids of the built-in vars read from a class entry's own fields.
     let entry_text_ids = ["text", "desc", "suffix", "maptext"].map(|n| id_of(n));
@@ -3443,6 +3472,17 @@ fn run(door: Option<net::door::Settings>) {
                     // The class entry's own dir; SOUTH (2) is the default.
                     let dir = match l.class_list[i].dir { 0 => 2, d => d };
                     map.insert(dir_id, Val::num(f32::from(dir)));
+                }
+            }
+            if class_paths.get(i).is_some_and(|path| path == "/client" || path.starts_with("/client/")) {
+                if preload_rsc_id != 0xffff {
+                    map.entry(preload_rsc_id).or_insert(Val::num(f32::from(preload_rsc)));
+                }
+                if control_freak_id != 0xffff {
+                    map.insert(control_freak_id, Val::num(f32::from(control_freak)));
+                }
+                if show_verb_panel_id != 0xffff {
+                    map.insert(show_verb_panel_id, Val::num(f32::from(show_verb_panel)));
                 }
             }
             if verbs_id != 0xFFFF && !map.contains_key(&verbs_id) {
@@ -4159,6 +4199,9 @@ fn run(door: Option<net::door::Settings>) {
         globals,
         global_vars,
         class_defaults: defaults,
+        control_freak,
+        show_verb_panel,
+        preload_rsc,
         class_list_defaults: list_defaults,
         class_tags,
         class_var_order,
@@ -4168,6 +4211,9 @@ fn run(door: Option<net::door::Settings>) {
         strings: strings.clone(),
         dyn_strings: Default::default(),
         intern: Default::default(),
+        tick_number: Default::default(),
+        client_input_ticks: Default::default(),
+        inactivity_id: id_of("inactivity"),
         key_ids,
         ckey_ids,
         len_id: strings.iter().position(|s| s == "len").map_or(57, |i| i as u32),
@@ -4376,7 +4422,7 @@ fn run(door: Option<net::door::Settings>) {
             client_field: id_of("client"),
             mob_ids: mob_ids.clone(),
             vm_clients: RefCell::new(Vec::new()),
-            now: Cell::new(0),
+            now: world.tick_number.clone(),
             rng: RefCell::new(MtRand::new(5489)),
             static_string_ids: std::cell::OnceCell::new(),
             string_cache: RefCell::new(HashMap::new()),
@@ -4534,6 +4580,7 @@ fn run(door: Option<net::door::Settings>) {
                 if !script.is_empty() {
                     script.extend_from_slice(b"\0\n\0");
                 }
+                config.control_freak = vm.world.control_freak;
                 config.client_script = script;
                 eprintln!(
                     "[net] generated login: skin={} bytes, script id={:?}, script={} bytes, verb frames={}",
@@ -4648,6 +4695,11 @@ fn run(door: Option<net::door::Settings>) {
                     if let Err(e) = poll_result {
                         eprintln!("[net] fatal server error; stopping serve loop: {e}");
                         break;
+                    }
+                    for id in server.drain_active_inputs() {
+                        if let Some(since) = vm.world.client_input_ticks.borrow_mut().get_mut(&id) {
+                            *since = vm.now.get();
+                        }
                     }
                     for conn in server.take_failed_links().into_iter().chain(server.take_closed_connections()) {
                         hover_state.remove(&conn);
@@ -5056,7 +5108,7 @@ fn run(door: Option<net::door::Settings>) {
             boot_progress: None,
             boot_audit: None,
             var_names: &var_names,
-            world,
+            world: world.clone(),
             large_ids: h.large,
             instance_prototypes: layout.as_ref().map(|l| l.inst_list.iter()
                 .zip(&l.instance_initializers).map(|(&(tag, data), &init)| (Val { tag, data }, init)).collect()).unwrap_or_default(),
@@ -5099,7 +5151,7 @@ fn run(door: Option<net::door::Settings>) {
             client_field: id_of("client"),
             mob_ids: mob_ids.clone(),
             vm_clients: RefCell::new(Vec::new()),
-            now: Cell::new(0),
+            now: world.tick_number.clone(),
             rng: RefCell::new(MtRand::new(5489)),
             static_string_ids: std::cell::OnceCell::new(),
             string_cache: RefCell::new(HashMap::new()),
