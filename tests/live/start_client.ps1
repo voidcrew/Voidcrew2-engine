@@ -28,7 +28,7 @@ function Start-Client($request) {
     }
     if ($request.url -notmatch '^byond://[^"\s]+$') { throw 'Invalid DreamSeeker URL' }
     $exe=Join-Path $request.bin 'dreamseeker.exe'
-    return [DesktopDriver]::Launch($request.desktop,('"{0}" "{1}"' -f $exe,$request.url),$request.cwd)
+    return [DesktopDriver]::Launch($request.desktop,('"{0}" {1}' -f $exe,$request.url),$request.cwd)
 }
 
 $user=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())

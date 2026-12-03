@@ -12,6 +12,7 @@ if ([IO.Path]::GetDirectoryName($browserDirectory) -ne $tempRoot.TrimEnd('\','/'
 }
 $env:WEBVIEW2_USER_DATA_FOLDER=$browserDirectory
 $clientId=& "$PSScriptRoot/start_client.ps1" -Desktop $desktop -Url "byond://127.0.0.1:$Port" -WorkingDirectory $env:TEMP
+Write-Output "Hidden browser test client PID $clientId"
 try {
     $watch=[Diagnostics.Stopwatch]::StartNew()
     while ($watch.Elapsed.TotalSeconds -lt 30) {
@@ -19,7 +20,7 @@ try {
             'PASS: browser page sent a Topic to the game'
             return
         }
-        if (!(Get-Process -Id $clientId -ErrorAction SilentlyContinue)) { break }
+        if (!(Get-Process -Id $clientId -ErrorAction SilentlyContinue)) { throw 'DreamSeeker exited before the browser callback' }
         Start-Sleep -Milliseconds 200
     }
     throw 'The browser page did not return a Topic'
