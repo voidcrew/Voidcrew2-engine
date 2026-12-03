@@ -4959,7 +4959,7 @@ impl Server {
         }
         let client = &mut self.clients[idx];
         if query.is_some() {
-            client.send(lifecycle::S2C_HOST_TEXT, b"Sign-in could not be completed. Reconnect to the front door.\n\0");
+            client.send(lifecycle::S2C_HOST_TEXT, b"Sign-in could not be completed. Please connect again.\n\0");
             client.send_quit(QuitReason::CertificateFailed, 0);
             client.phase = Phase::Redirecting { deadline: Instant::now() };
         } else {
