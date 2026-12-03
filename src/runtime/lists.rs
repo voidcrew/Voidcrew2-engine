@@ -664,6 +664,8 @@ impl Lists<'_> {
         };
         self.ensure(id);
         probe::list(id);
+        #[cfg(feature = "level-check")]
+        if let Some(check) = self.region_profile.and_then(|p| p.checker.as_ref()) { check.list_alloc(id); }
         if alist {
             self.alists.borrow_mut().insert(id);
         } else if assoc_only {
