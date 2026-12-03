@@ -7,7 +7,6 @@ A run uses one loopback socket and leaves server logs and a JSON receipt in --ou
 import argparse
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 

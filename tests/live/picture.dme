@@ -51,11 +51,15 @@
 	player.screen += badge
 	spawn(5)
 		player << output("RD_PICTURE login", "rdpicture")
+		// Map publication can precede queued DM output in this tick. Hold
+		// the picture steady until the marker has crossed that boundary.
+		sleep(2)
 		var/obj/eye_marker/camera = new(locate(27, 8, 2))
 		player.perspective = EYE_PERSPECTIVE
 		player.eye = camera
 		sleep(3)
 		player << output("RD_PICTURE overmap-eye", "rdpicture")
+		sleep(2)
 		loc = locate(27, 8, 1)
 		player.eye = src
 		player.perspective = MOB_PERSPECTIVE
