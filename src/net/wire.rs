@@ -3055,6 +3055,18 @@ fn own_mob_word(base: u32, moved: bool) -> u32 {
     if moved { base | 0x200 } else { base }
 }
 
+/// Stock binds a /client appearance containing its current verb list and
+/// mouse_pointer_icon in the first cursor slot, including the null default.
+pub(super) fn client_appearance_body(
+    vm: &Vm<'_>, resources: &[ResourceFile], verbs: &[u16], cursor: Val, sink: &mut dyn OverlaySink,
+) -> Option<Vec<u8>> {
+    let mut record = AppearanceRecord::template(world::APP_CLIENT)?;
+    record.id = 0;
+    record.verbs = verbs.iter().map(|&v| u32::from(v)).collect();
+    record.pointers[0] = cursor_pointer(vm, resources, cursor, sink);
+    Some(live_record_body(vm, &record))
+}
+
 /// The `0x0026` body (id 0) of an appearance value: what an overlay or underlay
 /// goes out as. Its own overlays are interned first.
 fn appearance_value_body<'a>(
@@ -3975,31 +3987,14 @@ impl WireWorld {
         }
     }
 
-    pub fn clientbind_body(&self) -> Vec<u8> {
+    pub fn clientbind_body(appid: u32) -> Vec<u8> {
         let mut w = Writer::with_capacity(12);
-        w.u32le(self.client_appid).u16le(0).u16le(0).u16le(0).u16le(0);
+        w.u32le(appid).u16le(0).u16le(0).u16le(0).u16le(0);
         w.into_vec()
     }
 
     pub fn appearance_body(&self, appid: u32) -> Option<&[u8]> {
         self.appearances.get(&appid).map(|body| body.as_slice())
-    }
-
-    /// Build a client appearance `0x0026` body from a live DM `verbs` list. Stock
-    /// DD sends one of these whenever `add_verb`/`remove_verb` changes the list.
-    pub fn client_appearance_with_verbs(&self, verbs: &[u16], appid: u32) -> Option<Vec<u8>> {
-        appearance(&AppearanceParams {
-            template: world::APP_CLIENT,
-            id: appid,
-            name: "client",
-            icon: 0xffff,
-            icon_state: "",
-            short: "c",
-            dir: DIR_SOUTH,
-            layer: Some(0.0),
-            verbs,
-            ..Default::default()
-        })
     }
 
     /// Rebase the wire map cache onto a new VM grid after `world.maxx/maxy/maxz`

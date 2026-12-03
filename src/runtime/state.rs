@@ -2290,6 +2290,7 @@ pub(crate) enum Outbound {
     BrowseRsc { clients: Vec<u32>, data: Vec<u8>, name: String },
     /// `winset(player, control, params)` (0x10c).
     WinSet { clients: Vec<u32>, control: String, params: String },
+    MousePointer { client: u32, value: Val },
     PopupMenus { client: u32, enabled: bool },
     VerbPanel { client: u32, enabled: bool },
     ControlFreak { client: u32, value: u16 },

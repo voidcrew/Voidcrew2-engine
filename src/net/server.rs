@@ -674,6 +674,7 @@ struct Client {
     // update carries only changed bodies, so retain the edges for its other
     // surviving placements. The game thread owns these across map windows.
     hud_members: HashMap<u32, Vec<u32>>,
+    desktop_appid: Option<u32>,
     identity_members: Vec<u32>,
     show_popup_menus: bool,
     show_verb_panel: bool,
@@ -913,7 +914,7 @@ impl Client {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
         let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig) {
@@ -3288,6 +3289,7 @@ impl Server {
         for (client, keep_hud) in self.clients.iter_mut().zip(compatible) {
             // These acquisitions were made in the previous allocator.
             client.hud_members.clear();
+            client.desktop_appid = None;
             client.identity_members.clear();
             if let Some(hud) = client.hud.clone() {
                 if !keep_hud {
@@ -3361,20 +3363,32 @@ impl Server {
         true
     }
 
-    /// A client appearance (`0x0026` for a `/client` with this verb list) and
-    /// its id. Identical lists share one id; new ones come from the world's
-    /// single allocator, so they can never collide with HUD or map ids.
-    pub fn client_appearance(&mut self, verbs: &[u16]) -> Option<(u32, Vec<u8>)> {
+    /// Intern the private /client appearance after a verb or cursor change.
+    /// Each connection owns its current binding until replacement or disconnect.
+    pub fn refresh_client_appearance(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u16], cursor: Val) -> Option<u32> {
+        let idx = self.clients.iter().position(|c| c.vm_client == Some(object)
+            && matches!(c.phase, Phase::StartingClient | Phase::Active))?;
         let world = self.world.as_mut()?;
-        let probe = world.client_appearance_with_verbs(verbs, 0)?;
-        if let Some(id) = world.appids.lookup(&probe[4..]) {
-            return world.client_appearance_with_verbs(verbs, id).map(|body| (id, body));
+        let mut sink = LiveOverlays::new(world);
+        let body = super::wire::client_appearance_body(vm, &self.config.resources, verbs, cursor, &mut sink)?;
+        let mut stale = sink.recycled;
+        let (id, _, recycled) = world.intern_appearance(body);
+        if recycled { stale.push(id); }
+        let client = &mut self.clients[idx];
+        if let Some(old) = client.desktop_appid.replace(id) {
+            world.release_appearance(old);
+            if old == id { return Some(id); }
         }
-        let id = world.alloc_appid();
-        world.appids.remember(id, probe[4..].to_vec());
-        let body = world.client_appearance_with_verbs(verbs, id)?;
-        world.set_appearance_body(id, body.clone());
-        Some((id, body))
+        for obsolete in stale { self.invalidate_appid(obsolete); }
+        let client = &mut self.clients[idx];
+        if client.phase == Phase::Active {
+            let looks = self.world.as_ref()?.appearances.clone();
+            client.publish(move |link| {
+                link.ensure_look(&looks, id);
+                link.send(S2C_CLIENTBIND, &WireWorld::clientbind_body(id));
+            });
+        }
+        Some(id)
     }
 
     /// Bound address, useful when `config.listen` uses port 0.
@@ -4434,6 +4448,7 @@ impl Server {
             world.release_appearance(id);
         }
         if let Some(world) = &mut self.world {
+            if let Some(id) = c.desktop_appid { world.release_appearance(id); }
             for child in c.hud_members.drain().flat_map(|(_, children)| children).chain(c.identity_members.drain(..)) {
                 world.release_after_publication(child);
             }
@@ -5576,21 +5591,6 @@ impl Server {
         sent
     }
 
-    /// Send a refreshed client appearance plus the `0x0038` clientbind that
-    /// rebinds the desktop to it. `object` names the VM `/client` whose `verbs`
-    /// list changed; stock DD emits this pair for every runtime verb assignment.
-    pub fn send_client_appearance(&mut self, object: u32, appid: u32, body: &[u8]) -> bool {
-        let Some(client) = self.clients.iter_mut().find(|c| c.vm_client == Some(object) && c.phase == Phase::Active) else {
-            return false;
-        };
-        client.send(S2C_APPEARANCE, body);
-        let mut rebind = Vec::with_capacity(12);
-        rebind.extend_from_slice(&appid.to_le_bytes());
-        rebind.extend_from_slice(&[0u8; 8]);
-        client.send(S2C_CLIENTBIND, &rebind);
-        true
-    }
-
     /// Stamp a runtime file (browse_rsc) into the resource manifest after boot.
     /// Returns its absolute ordinal; declaration answers serve it from here.
     pub fn add_dynamic_resource(&mut self, file: &ResourceFile) -> u32 {
@@ -6692,10 +6692,9 @@ impl Server {
                     c.send_skin(&self.config);
                     c.send(0x0072, &world_info(&world.world_name));
                     c.send(S2C_SELFREF, &WireWorld::self_ref_body(0));
-                    if let Some(body) = world.appearance_body(world.client_appid) {
-                        c.send(S2C_APPEARANCE, body);
-                    }
-                    c.send(S2C_CLIENTBIND, &world.clientbind_body());
+                    let id = c.desktop_appid.unwrap_or(world.client_appid);
+                    c.ensure_appid(world, id);
+                    c.send(S2C_CLIENTBIND, &WireWorld::clientbind_body(id));
                     c.send(0x003e, &world.bounds_body_with(true, view));
                     let (turfs, areas) = world.empty_view_grids(view);
                     c.send(S2C_MAPGRID, &turfs);
@@ -6766,7 +6765,7 @@ impl Server {
         let Some(snapshot) = self.world.as_ref() else { return };
         let c = &mut self.clients[idx];
         let player_appid = snapshot.player.appid;
-        let client_appid = snapshot.client_appid;
+        let client_appid = c.desktop_appid.unwrap_or(snapshot.client_appid);
         let (turf_ids, area_ids, obj_ids) = snapshot.view_appid_groups(x, y, z, viewport);
         let special = |id: &u32| *id != player_appid && *id != client_appid;
         // Stock publishes the screen atoms with the rest of the boot burst:
@@ -6835,11 +6834,8 @@ impl Server {
             c.sent_appids.insert(identity_appid);
         }
         c.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, identity_appid));
-        if let Some(body) = snapshot.appearance_body(client_appid) {
-            c.send(S2C_APPEARANCE, body);
-            c.sent_appids.insert(client_appid);
-        }
-        c.send(S2C_CLIENTBIND, &snapshot.clientbind_body());
+        c.ensure_appid(snapshot, client_appid);
+        c.send(S2C_CLIENTBIND, &WireWorld::clientbind_body(client_appid));
         if let Some(hud) = c.hud.clone() {
             for (id, body) in &hud.appearances {
                 c.send_appearance(snapshot, body);
@@ -9875,6 +9871,52 @@ mod tests {
         c.build = 1647;
         let login = c.login_event();
         assert_eq!((login.version, login.build), (515, 1647));
+    }
+
+    #[test]
+    fn cursor_rebind_declares_its_resource_appearance_and_preserves_verbs() {
+        use crate::net::appearance::Pointer;
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let (mut active, _active_peer) = loopback_client();
+            let (mut observer, _observer_peer) = loopback_client();
+            for (client, object) in [(&mut active, 12), (&mut observer, 13)] {
+                client.phase = Phase::Active;
+                client.key = Some(321);
+                client.vm_client = Some(object);
+            }
+            server.clients.extend([active, observer]);
+            let resource = vm.icon_store.cache_resource("aim.dmi".into(), Vec::new());
+            vm.icon_store.set_client_ordinal(resource.data, 41);
+            let id = server.refresh_client_appearance(vm, 12, &[8, 10], resource).unwrap();
+            let queue = server.clients[0].out.to_vec();
+            let mut frames = FrameReader::new();
+            frames.feed(&queue);
+            let mut next = |typ| {
+                let frame = frames.next().unwrap().unwrap();
+                assert_eq!(frame.typ, typ);
+                decrypt_body(&frame.payload, 321).unwrap()
+            };
+            let child = AppearanceRecord::decode(&next(S2C_APPEARANCE), false).unwrap();
+            let parent = AppearanceRecord::decode(&next(S2C_APPEARANCE), false).unwrap();
+            assert_eq!(child.icon, 41);
+            assert_eq!(parent.pointers[0], Pointer::Appearance(child.id));
+            assert_eq!(parent.verbs, [8, 10]);
+            assert_eq!(parent.id, id);
+            assert_eq!(next(S2C_CLIENTBIND), WireWorld::clientbind_body(id));
+            assert!(frames.next().unwrap().is_none());
+            assert_eq!(server.refresh_client_appearance(vm, 12, &[8, 10], resource), Some(id));
+            assert_eq!(server.clients[0].out.len(), queue.len());
+            let clear = server.refresh_client_appearance(vm, 12, &[8, 10], Val::null()).unwrap();
+            let world = server.world.as_ref().unwrap();
+            let cleared = AppearanceRecord::decode(world.appearance_body(clear).unwrap(), false).unwrap();
+            assert_eq!(cleared.pointers[0], Pointer::Number(0));
+            assert_eq!(cleared.verbs, [8, 10]);
+            assert_ne!(id, clear);
+            assert!(server.clients[1].out.to_vec().is_empty());
+            assert!(server.clients[1].desktop_appid.is_none());
+        });
     }
 
     #[test]

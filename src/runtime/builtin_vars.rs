@@ -28,7 +28,7 @@ pub(super) fn is_rule_var(name: &str) -> bool {
             | "movement_mode" | "tick_usage" | "map_cpu" | "type" | "verbs" | "address" | "gender"
             | "vars" | "script" | "inactivity" | "authenticate" | "parent_type" | "virtual_eye"
             | "computer_id" | "connection" | "loc" | "x" | "y" | "z" | "screen_loc" | "locs"
-            | "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer"
+            | "mouse_pointer_icon" | "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer"
             | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "show_popup_menus" | "control_freak" | "show_verb_panel"
     )
 }
@@ -212,6 +212,14 @@ impl Vm<'_> {
                 self.outbound.borrow_mut().push(effect);
             }
             self.set_field_by_name(owner, name, Val::num(u8::from(enabled) as f32));
+            return Ok(true);
+        }
+        if is_client && name == "mouse_pointer_icon" {
+            let normalized = self.normalize_pointer(f, value);
+            if self.field_by_name(owner, name).unwrap_or_else(Val::null) != normalized {
+                self.set_field_by_name(owner, name, normalized);
+                self.outbound.borrow_mut().push(Outbound::MousePointer { client: owner.data, value: normalized });
+            }
             return Ok(true);
         }
         if is_client && matches!(name, "fps" | "tick_lag") {

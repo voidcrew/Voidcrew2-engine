@@ -342,6 +342,9 @@ fn start_client(
     };
     let client = Val::object(client_id);
     vm.init_client_builtin_fields(client);
+    if let Some(value) = vm.field_by_name(client, "mouse_pointer_icon").filter(|v| v.tag != 0) {
+        vm.outbound.borrow_mut().push(Outbound::MousePointer { client: client_id, value });
+    }
     if client_class == runtime::BUILTIN_CLIENT_CLASS {
         vm.set_field_by_name(client, "control_freak", Val::num(f32::from(vm.world.control_freak)));
         vm.set_field_by_name(client, "show_verb_panel", Val::num(f32::from(vm.world.show_verb_panel)));
@@ -1789,24 +1792,13 @@ fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
         return;
     }
     let trace = net::trace("net");
-    let mut prepared = Vec::new();
     for object in updates {
-        let client = Val { tag: 0x29, data: object };
+        let client = Val::object(object);
         let verbs = net::wire::live_verb_ids(vm, client);
-        let Some((appid, body)) = server.client_appearance(&verbs) else {
-            continue;
-        };
-        prepared.push((object, appid, body, verbs));
-    }
-    for (object, appid, body, verbs) in prepared {
-        let count = verbs.len();
-        // Stock DD sends each verb definition before the appearance that first
-        // advertises it. Reassert them here; otherwise the client resolves the
-        // command once from the login burst and then drops it after the
-        // clientbind rebinds the desktop to this appearance.
+        let cursor = vm.field_by_name(client, "mouse_pointer_icon").unwrap_or_else(Val::null);
         server.send_client_verb_definitions(object, &verbs);
-        if server.send_client_appearance(object, appid, &body) && trace {
-            eprintln!("[verb] refreshed client={object} appid={appid} verbs={count}");
+        if let Some(appid) = server.refresh_client_appearance(vm, object, &verbs, cursor) && trace {
+            eprintln!("[verb] refreshed client={object} appid={appid} verbs={}", verbs.len());
         }
     }
 }
@@ -1919,6 +1911,9 @@ fn publish_outbound(
                 }
                 Outbound::ControlFreak { client, value } => {
                     eprintln!("[out] control_freak={value} target={client}");
+                }
+                Outbound::MousePointer { client, value } => {
+                    eprintln!("[out] mouse pointer={value:?} target={client}");
                 }
                 Outbound::PopupMenus { client, enabled } => {
                     eprintln!("[out] popup menus enabled={enabled} target={client}");
@@ -2108,6 +2103,10 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
             server.send_to_clients(&clients, typ, &body);
         }
         Outbound::ControlFreak { client, value } => server.set_control_freak(client, value),
+        Outbound::MousePointer { client, value } => {
+            let verbs = net::wire::live_verb_ids(vm, Val::object(client));
+            server.refresh_client_appearance(vm, client, &verbs, value);
+        }
         Outbound::PopupMenus { client, enabled } => server.set_popup_menus(client, enabled),
         Outbound::VerbPanel { client, enabled } => server.set_verb_panel(client, enabled),
         Outbound::FileSend { clients, res_id, file_type, name, params, data } => {
