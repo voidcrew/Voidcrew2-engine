@@ -90,6 +90,7 @@ fn positional_arguments_keep_order_and_left_pad_missing_operands() {
     assert_eq!(pop_arguments(&mut stack, 2), [Val::num(2.0), Val::num(3.0)]);
     assert_eq!(pop_arguments(&mut stack, 2), [Val::null(), Val::num(1.0)]);
     assert!(stack.is_empty());
+    assert_eq!(pop_arguments(&mut stack, 2), [Val::null(), Val::null()]);
 }
 
 /// Map pixels per tile edge (world.icon_size 32).
@@ -1046,9 +1047,7 @@ impl<'a> Vm<'a> {
                     } else {
                         let argc = *words.get(pc).ok_or("missing constructor argument count")? as usize;
                         pc += 1;
-                        let mut args: Vec<_> = (0..argc).map(|_| stack.pop().unwrap_or_else(Val::null)).collect();
-                        args.reverse();
-                        args
+                        pop_arguments(stack, argc)
                     };
                     let mut tp = stack.pop().unwrap_or(Val::null());
                     let prototype_init = if tp.tag == PROTOTYPE_TAG {
@@ -1887,9 +1886,7 @@ impl<'a> Vm<'a> {
                     let argv = if let Some(list) = arglist {
                         self.positional_items(list)
                     } else {
-                        let mut args: Vec<_> = (0..argc).map(|_| stack.pop().unwrap_or_else(Val::null)).collect();
-                        args.reverse();
-                        args
+                        pop_arguments(stack, argc)
                     };
                     let receiver = pending_cache_receiver.then(|| f.cache.get());
                     pending_cache_receiver = false;
