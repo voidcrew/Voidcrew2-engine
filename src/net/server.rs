@@ -3511,7 +3511,6 @@ impl Server {
                 let (id, _, reused) = world.intern_appearance(body);
                 if reused { fresh.push(id); }
                 if let Some(key) = key {
-                    if super::door::events_enabled() { eprintln!("[door] pass redeemed"); }
                     world.appids.acquire(id);
                     self.pending_tiles.looks.insert(key, id);
                 }
@@ -4939,6 +4938,7 @@ impl Server {
                 let key = self.door_passes.as_ref().unwrap().lock().ok()
                     .and_then(|mut store| store.redeem(&pass, peer, Instant::now()));
                 if let Some(key) = key {
+                    if super::door::events_enabled() { eprintln!("[door] pass redeemed"); }
                     let client = &mut self.clients[idx];
                     client.door_pass = Some(pass);
                     client.display_key = key;
