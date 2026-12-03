@@ -68,6 +68,22 @@ fn prune_horizontal(
     {
         return false;
     }
+    // The call is also reachable directly through call_ext. A custom self-pass
+    // proc or a forced "yes" can ask neighbours about superconductivity even
+    // when blocks_air is set. Only the ordinary blocked self-test is inert.
+    let pass = vm.field_by_name(turf, "can_atmos_pass");
+    if pass != Some(Val::num(0.)) {
+        let method = vm
+            .dispatch_classes(turf)
+            .and_then(|c| vm.class_method(c, "can_atmos_pass"));
+        if pass != Some(Val::num(-1.))
+            || !method.is_some_and(|p| {
+                vm.proc_paths[p] == "/turf/open/can_atmos_pass" && vm.previous_proc[p].is_none()
+            })
+        {
+            return false;
+        }
+    }
     let notice = Val {
         tag: 6,
         data: vm.alloc_string("turf_calculated_adjacent_atmos".into()),
@@ -141,6 +157,7 @@ mod tests {
             vm.lists().set(listeners.data, signal, source);
             vm.set_field_by_name(west, "_listen_lookup", listeners);
             vm.set_field_by_name(source, "blocks_air", Val::num(1.));
+            vm.set_field_by_name(source, "can_atmos_pass", Val::num(0.));
             for (tile, edges) in [
                 (source, source_edges),
                 (north, north_edges),
@@ -154,6 +171,10 @@ mod tests {
             assert_eq!(vm.lists().items(source_edges.data), [north, west, far]);
             assert_eq!(vm.lists().items(north_edges.data), [source]);
             vm.set_field_by_name(west, "_listen_lookup", Val::null());
+            vm.set_field_by_name(source, "can_atmos_pass", Val::num(1.));
+            assert!(!run());
+            assert_eq!(vm.lists().items(source_edges.data), [north, west, far]);
+            vm.set_field_by_name(source, "can_atmos_pass", Val::num(0.));
             assert!(run());
             assert_eq!(vm.lists().items(source_edges.data), [far]);
             assert_eq!(
