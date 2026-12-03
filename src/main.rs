@@ -4334,6 +4334,7 @@ fn run(door: Option<net::door::Settings>) -> (i32, &'static str) {
                 eprintln!("[pidx] {} -> {:?}", key, proc_index.get(key));
             }
         }
+        crash_record::set_tick(0);
         let mut vm = Vm {
             engine: engine::Engine::new(workers), // vc: bridge
             regex_store: RegexStore::new(strings.as_slice()),
@@ -5057,6 +5058,7 @@ fn run(door: Option<net::door::Settings>) -> (i32, &'static str) {
     }
 
     if !exec_seq.is_empty() {
+        crash_record::set_tick(0);
         let vm = Vm {
             engine: engine::Engine::new(workers), // vc: bridge
             regex_store: RegexStore::new(strings.as_slice()),
