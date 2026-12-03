@@ -135,7 +135,7 @@ fn load_server_resources(
     let mut seen: HashSet<u32> = HashSet::new();
     let mut push = |id: u32, kind: u8, name: String, data: Vec<u8>| {
         if seen.insert(id) {
-            out.push(net::server::ResourceFile { id, kind, name, data: data.into() });
+            out.push(net::server::ResourceFile { id, kind, name, data_crc: crc32fast::hash(&data), data: data.into() });
         }
     };
     let mut push_key = |key: (u32, u8)| {
@@ -1095,13 +1095,10 @@ fn client_dm_wire_ref(
     }
 }
 
-/// Which DMB list entries the argproc's type mask lets this client choose.
-fn verb_type_mask_accepts(vm: &Vm<'_>, mask: u32, value: Val) -> bool {
+/// Type bit corresponding to a DM value for verb `as` masks.
+fn verb_val_type_bit(vm: &Vm<'_>, value: Val) -> u32 {
     use runtime::ticker::arg_type;
-    if mask == 0 || mask & arg_type::ANYTHING != 0 {
-        return true;
-    }
-    let bit = match value.tag {
+    match value.tag {
         0x00 => arg_type::NULL,
         0x06 => arg_type::TEXT | arg_type::MESSAGE,
         0x2A => arg_type::NUM,
@@ -1117,8 +1114,19 @@ fn verb_type_mask_accepts(vm: &Vm<'_>, mask: u32, value: Val) -> bool {
                 })
         }
         _ => 0,
-    };
+    }
+}
+
+fn verb_type_mask_accepts_bit(mask: u32, bit: u32) -> bool {
+    if mask == 0 || mask & runtime::ticker::arg_type::ANYTHING != 0 {
+        return true;
+    }
     bit != 0 && mask & bit != 0
+}
+
+/// Which DMB list entries the argproc's type mask lets this client choose.
+fn verb_type_mask_accepts(vm: &Vm<'_>, mask: u32, value: Val) -> bool {
+    verb_type_mask_accepts_bit(mask, verb_val_type_bit(vm, value))
 }
 
 fn verb_list_value(vm: &Vm<'_>, arg: &net::messages::VerbArg, link_z: Option<u16>, refs: &net::wire::WireRefMap) -> Val {
@@ -1301,38 +1309,166 @@ fn dispatch_verb_list_requests(
     }
 }
 
+const WORLD_ARG_ATOM_MASK: u32 = runtime::ticker::arg_type::MOB
+    | runtime::ticker::arg_type::OBJ
+    | runtime::ticker::arg_type::TURF
+    | runtime::ticker::arg_type::AREA;
+
+/// Atom-type bitmask that `proc_id`'s `in world` argument(s) permit.
+fn proc_world_arg_mask(vm: &Vm<'_>, proc_id: usize) -> u32 {
+    let Some(info) = vm.procs.get(proc_id) else {
+        return 0;
+    };
+    let Some(args) = vm.lists.get(info.args) else {
+        return 0;
+    };
+    let mut allowed = 0u32;
+    for arg in args.chunks_exact(4) {
+        let clause_kind = (arg[1] & 0xff) as u8;
+        if clause_kind != runtime::ticker::src_kind::WORLD {
+            continue;
+        }
+        let mask = arg[0];
+        if mask == 0 || (mask & runtime::ticker::arg_type::ANYTHING) != 0 {
+            allowed |= WORLD_ARG_ATOM_MASK;
+        } else {
+            allowed |= mask & WORLD_ARG_ATOM_MASK;
+        }
+    }
+    allowed
+}
+
+/// The stock world popup names a mask, not its verb or source. Check live
+/// installations and the same source rules as invocation before indexing.
+fn client_has_world_arg_verb(vm: &Vm<'_>, server: &net::server::Server, connection: u64, client_id: u32, type_mask: u32) -> bool {
+    let required = if type_mask == 0 || (type_mask & runtime::ticker::arg_type::ANYTHING) != 0 {
+        WORLD_ARG_ATOM_MASK
+    } else {
+        type_mask & WORLD_ARG_ATOM_MASK
+    };
+    if required == 0 {
+        return false;
+    }
+    let client = Val::object(client_id);
+    let mob = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29).unwrap_or(Val::null());
+    let mut allowed = 0;
+    let mut check = |id| {
+        let object = Val::object(id);
+        let Some(list) = vm.field_by_name(object, "verbs").filter(|v| v.tag == 0x28) else { return false };
+        let candidates = vm.lists().with_positions(list.data, |items| {
+            items.iter().filter(|v| v.tag == 0x26).filter_map(|v| {
+                let proc = v.data as usize;
+                let mask = proc_world_arg_mask(vm, proc);
+                (mask & required & !allowed != 0).then_some((proc, mask))
+            }).collect::<Vec<_>>()
+        });
+        for (proc, mask) in candidates {
+            if let Ok(src) = vm.resolve_verb_src(proc, object, client, mob)
+                && let Some(current) = vm.verb_to_run(src, proc) {
+                allowed |= mask & proc_world_arg_mask(vm, current);
+                if required & !allowed == 0 { return true; }
+            }
+        }
+        false
+    };
+    if check(client_id) { return true; }
+    if mob.tag != 0x29 { return false; }
+    if check(mob.data) { return true; }
+    if vm.world.contents.borrow().get(mob.data).iter().copied().any(&mut check) { return true; }
+    server.any_map_verb_source(connection, vm, check)
+}
+
+/// Per-tick cache for `in world` expand/resolve (`0x007c` / plain `0x002d`).
+/// Builds the global atom index once per VM tick and fills names lazily for
+/// requested types. Resolve rechecks the selected name against the live VM.
+#[derive(Default)]
+struct WorldArgCache {
+    tick: Option<u64>,
+    entries: Option<Vec<(Val, u32, Option<String>)>>,
+    index_builds: u64,
+    name_renders: u64,
+}
+
+impl WorldArgCache {
+    fn sync_tick(&mut self, tick: u64) {
+        if self.tick != Some(tick) {
+            self.tick = Some(tick);
+            self.entries = None;
+        }
+    }
+
+    fn ensure_entries(&mut self, vm: &Vm<'_>) -> &mut Vec<(Val, u32, Option<String>)> {
+        if self.entries.is_none() {
+            self.index_builds += 1;
+            let entries = world_arg_atoms(vm)
+                .into_iter()
+                .map(|value| (value, verb_val_type_bit(vm, value), None))
+                .collect();
+            self.entries = Some(entries);
+        }
+        self.entries.as_mut().unwrap()
+    }
+}
+
 /// Answer c2s 0x007c with the world atoms whose names contain the typed text,
 /// and c2s 0x002d plain names with the world atom DD's `Verb_MatchNameInList`
 /// would choose. Unlike 0x003f, neither goes through a DMB argproc: the `in
 /// world` descriptor's high filter byte has no argproc entry.
+///
+/// Served only for an admitted link with a VM client that owns a verb with a
+/// matching `in world` argument. Expand and resolve share one configurable
+/// intake budget per link and use the same tick's global name index.
 fn dispatch_world_arg_requests(
     vm: &Vm<'_>,
-    expands: Vec<net::server::WorldArgInvocation>,
-    resolves: Vec<net::server::WorldArgInvocation>,
+    requests: Vec<net::server::WorldArgInvocation>,
     server: &mut net::server::Server,
+    cache: &mut WorldArgCache,
 ) {
     use net::messages::{
         contains_full_word, input_choices, input_resolved, verb_choice_text, words_equal,
         S2C_INPUT_CHOICES, S2C_INPUT_RESOLVED,
     };
-    if expands.is_empty() && resolves.is_empty() {
-        return;
-    }
-    let atoms = world_arg_atoms(vm);
-    for (invocation, resolving) in expands.into_iter().map(|i| (i, false))
-        .chain(resolves.into_iter().map(|i| (i, true)))
-    {
-        let conn = invocation.connection;
-        let msg_type = if resolving { "world-arg resolve" } else { "world-arg expand" };
-        server.dispatch_shared(conn, msg_type, |server| {
-            let named: Vec<(Val, String)> = atoms.iter().copied()
-                .filter(|&value| verb_type_mask_accepts(vm, invocation.type_mask, value))
-                .map(|value| (value, verb_choice_name(vm, value)))
-                .collect();
+    if requests.is_empty() { return; }
+    cache.sync_tick(vm.now.get());
+    for invocation in requests {
+        let resolving = invocation.resolving;
+        let operation = if resolving { "world-arg resolve" } else { "world-arg expand" };
+        server.dispatch_shared(invocation.connection, operation, |server| {
+            let Some(client_id) = server.vm_client_for(invocation.connection) else {
+                server.note_world_arg_refused(
+                    invocation.connection,
+                    "world_arg_no_client",
+                    "refused in-world arg request without VM client",
+                );
+                return;
+            };
+            if !client_has_world_arg_verb(vm, server, invocation.connection, client_id, invocation.type_mask) {
+                server.note_world_arg_refused(
+                    invocation.connection,
+                    "world_arg_no_verb",
+                    "refused in-world arg request (client has no matching in-world verb)",
+                );
+                return;
+            }
+            cache.ensure_entries(vm);
+            let entries = cache.entries.as_mut().unwrap();
+            let name_renders = &mut cache.name_renders;
             if resolving {
-                let found = named.iter()
-                    .find(|(_, name)| words_equal(&invocation.text, name))
-                    .map(|(value, _)| *value);
+                let mut found = None;
+                for (value, bit, cached_name) in entries.iter_mut() {
+                    if !verb_type_mask_accepts_bit(invocation.type_mask, *bit) {
+                        continue;
+                    }
+                    let name = cached_name.get_or_insert_with(|| {
+                        *name_renders += 1;
+                        verb_choice_name(vm, *value)
+                    });
+                    if words_equal(&invocation.text, name) && vm.heap().exists(value.data)
+                        && words_equal(&invocation.text, &verb_choice_name(vm, *value)) {
+                        found = Some(*value);
+                        break;
+                    }
+                }
                 // DD's `0x0039` reply sends the matched DM value through
                 // `NetRef_EncodeTypeId`, not a client-held table ref.
                 let (kind, value) = found.map_or((0, 0xffff), |value| dm_wire_ref(vm, value));
@@ -1350,9 +1486,17 @@ fn dispatch_world_arg_requests(
             } else {
                 let mut seen = std::collections::HashSet::new();
                 let mut choices = Vec::new();
-                for (_, name) in named {
-                    if seen.insert(name.clone()) && contains_full_word(&invocation.text, &name) {
-                        choices.push(verb_choice_text(&name));
+                for (value, bit, cached_name) in entries.iter_mut() {
+                    if !verb_type_mask_accepts_bit(invocation.type_mask, *bit) {
+                        continue;
+                    }
+                    let name = cached_name.get_or_insert_with(|| {
+                        *name_renders += 1;
+                        verb_choice_name(vm, *value)
+                    });
+                    if contains_full_word(&invocation.text, name) && seen.insert(name.as_str()) {
+                        choices.push(verb_choice_text(name));
+                        if choices.len() == u16::MAX as usize { break; }
                     }
                 }
                 if net::trace("ui") {
@@ -2098,6 +2242,10 @@ fn build_server_config(
     config.motd = option_values(args, "--motd").into_iter().map(str::to_string).collect();
     config.login_domain_key = login_domain_key;
     config.limits = limits;
+    if let Err(err) = config.client_limits.apply_args(args) {
+        eprintln!("[net] invalid limit option: {err}");
+        return None;
+    }
     Some(config)
 }
 
@@ -4424,6 +4572,7 @@ fn run() {
                 let mut busy = std::time::Duration::ZERO;
                 let mut map_busy = std::time::Duration::ZERO;
                 let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
+                let mut world_arg_cache = WorldArgCache::default();
                 let mut last_tick = std::time::Instant::now();
                 loop {
                     if let Some(capture) = &mut capture {
@@ -4455,15 +4604,16 @@ fn run() {
                         previous_poll = std::time::Instant::now();
                     }
                     let network_poll = profiler::stage("network poll (includes wait)");
+                    server.set_command_room(&commands);
                     let poll_result = server.poll(wait);
                     drop(network_poll);
                     if let Err(e) = poll_result {
                         eprintln!("[net] fatal server error; stopping serve loop: {e}");
                         break;
                     }
-                    for conn in server.take_failed_links() {
+                    for conn in server.take_failed_links().into_iter().chain(server.take_closed_connections()) {
                         hover_state.remove(&conn);
-                        commands.forget(conn);
+                        commands.remove_connection(conn);
                         pending_logins.forget(conn);
                     }
                     if vm.shutdown_pending() {
@@ -4497,6 +4647,8 @@ fn run() {
                         }
                         let _tick_work = profiler::stage("tick work");
                         commands.new_tick();
+                        server.advance_tick_after_poll();
+                        world_arg_cache.sync_tick(vm.now.get());
                         let vm_started = serve_timing_enabled().then(std::time::Instant::now);
                         measured_drain(&vm);
                         // DD clears its remembered animate target after due
@@ -4649,13 +4801,12 @@ fn run() {
                     // VM tick and send the answer to the connection that asked.
                     let expands = server.take_verb_expands();
                     let resolves = server.take_verb_resolves();
-                    let world_expands = server.take_world_arg_expands();
-                    let world_resolves = server.take_world_arg_resolves();
+                    let world_args = server.take_world_args();
                     if !expands.is_empty() || !resolves.is_empty()
-                        || !world_expands.is_empty() || !world_resolves.is_empty()
+                        || !world_args.is_empty()
                     {
                         dispatch_verb_list_requests(&vm, expands, resolves, &mut server);
-                        dispatch_world_arg_requests(&vm, world_expands, world_resolves, &mut server);
+                        dispatch_world_arg_requests(&vm, world_args, &mut server, &mut world_arg_cache);
                         measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
@@ -5054,4 +5205,141 @@ mod tests {
         assert_eq!(held_ref_for(Table::Obj, 1638753, &refs), None);
     }
 
+    #[test]
+    fn finding4_world_arg_requires_vm_client_in_world_verb_and_caches_per_tick() {
+        runtime::with_world_arg_test_vm(|vm, world_mob_verb, local_mob_verb| {
+            let obj_class = vm.class_paths.iter().position(|p| p == "/obj/probe").unwrap() as u32;
+            let mob_class = vm.class_paths.iter().position(|p| p == "/mob").unwrap() as u32;
+            let client_class = vm.class_paths.iter().position(|p| p == "/client").unwrap() as u32;
+            let name_field = vm.strings.iter().position(|s| s == "name").unwrap() as u32;
+            let verbs_field = vm.strings.iter().position(|s| s == "verbs").unwrap() as u32;
+
+            // Populate 200 objs + 20 mobs = 220 world atoms.
+            for i in 0..200 {
+                let s = vm.alloc_string(format!("Box {i}"));
+                vm.heap().alloc(obj_class, &[(name_field, Val { tag: 0x06, data: s })]);
+            }
+            for i in 0..20 {
+                let s = vm.alloc_string(format!("Crew {i}"));
+                vm.heap().alloc(mob_class, &[(name_field, Val { tag: 0x06, data: s })]);
+            }
+
+            let make_client_with_verb = |verb_proc: usize| -> u32 {
+                let list_id = vm.lists().create(vec![Val { tag: 0x26, data: verb_proc as u32 }], false);
+                vm.heap().alloc(client_class, &[(verbs_field, Val { tag: 0x28, data: list_id })])
+            };
+            let player_client = make_client_with_verb(local_mob_verb);
+            let admin1_client = make_client_with_verb(world_mob_verb);
+            let admin2_client = make_client_with_verb(world_mob_verb);
+
+            let config = net::server::ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            };
+            let mut server = net::server::Server::bind(config).unwrap();
+            let conn_unbound = server.test_add_active_link(None);
+            let conn_player = server.test_add_active_link(Some(player_client));
+            let conn_admin1 = server.test_add_active_link(Some(admin1_client));
+            let conn_admin2 = server.test_add_active_link(Some(admin2_client));
+
+            let mut cache = WorldArgCache::default();
+            let req = |connection: u64, type_mask: u32, text: &str, resolving| net::server::WorldArgInvocation {
+                resolving,
+                connection,
+                type_mask,
+                text: text.to_owned(),
+            };
+
+            // 1. Unbound link (no VM client) is refused with zero world scans.
+            dispatch_world_arg_requests(
+                vm,
+                (0..5).map(|_| req(conn_unbound, 0x01, "Crew", false)).collect(),
+                &mut server,
+                &mut cache,
+            );
+            assert_eq!(cache.index_builds, 0);
+            assert_eq!(cache.name_renders, 0);
+            assert_eq!(server.test_client_out_len(conn_unbound), Some(0));
+            assert_eq!(server.test_client_drops(conn_unbound).unwrap().world_arg_dropped, 5);
+
+            // 2. Client with only an `in view()` verb (no `in world` verb) is refused.
+            dispatch_world_arg_requests(
+                vm,
+                (0..5).map(|_| req(conn_player, 0x01, "Crew", false)).collect(),
+                &mut server,
+                &mut cache,
+            );
+            assert_eq!(cache.index_builds, 0);
+            assert_eq!(cache.name_renders, 0);
+            assert_eq!(server.test_client_out_len(conn_player), Some(0));
+            assert_eq!(server.test_client_drops(conn_player).unwrap().world_arg_dropped, 5);
+
+            // 3. Admin with `mob in world` cannot widen mask to `obj` (0x02) or all (0).
+            dispatch_world_arg_requests(
+                vm,
+                vec![req(conn_admin1, 0x02, "Box", false)],
+                &mut server,
+                &mut cache,
+            );
+            assert_eq!(cache.index_builds, 0);
+            assert_eq!(server.test_client_out_len(conn_admin1), Some(0));
+            assert_eq!(server.test_client_drops(conn_admin1).unwrap().world_arg_dropped, 1);
+
+            // 4. Next tick: an authorized request is answered,
+            //    index built once, only the 20 matching mob names rendered (not the 200 objs).
+            vm.advance_clock();
+            dispatch_world_arg_requests(
+                vm,
+                vec![req(conn_admin1, 0x01, "Crew", false)],
+                &mut server,
+                &mut cache,
+            );
+            assert_eq!(cache.index_builds, 1);
+            assert_eq!(cache.name_renders, 20);
+            assert!(server.test_client_out_len(conn_admin1).unwrap() > 0);
+            assert_eq!(server.test_client_drops(conn_admin1).unwrap().world_arg_dropped, 1);
+
+            // 5. Same tick: admin2 resolves a mob name using the shared per-tick index with
+            //    zero extra index builds and zero extra name renders.
+            dispatch_world_arg_requests(
+                vm,
+                vec![req(conn_admin2, 0x01, "Crew 5", true)],
+                &mut server,
+                &mut cache,
+            );
+            assert_eq!(cache.index_builds, 1);
+            assert_eq!(cache.name_renders, 20);
+            assert!(server.test_client_out_len(conn_admin2).unwrap() > 0);
+            assert_eq!(server.test_client_drops(conn_admin2).unwrap().world_arg_dropped, 0);
+
+            // 6. Advancing the tick resets per-client budget and rebuilds index once on demand.
+            vm.advance_clock();
+            dispatch_world_arg_requests(
+                vm,
+                vec![req(conn_admin1, 0x01, "Crew 0", false)],
+                &mut server,
+                &mut cache,
+            );
+            assert_eq!(cache.index_builds, 2);
+
+            // Default obj verbs belong to a mob carrying the object. Its
+            // position in inventory cannot change its world argument.
+            let mob = Val::object(vm.heap().alloc(mob_class, &[]));
+            vm.set_field_by_name(Val::object(player_client), "mob", mob);
+            let frame = vm.standalone_frame(mob, 0);
+            for _ in 0..256 {
+                let item = vm.heap().alloc(obj_class, &[]);
+                runtime::set_loc(&frame, item, mob);
+            }
+            let item_proc = vm.proc_paths.iter().position(|p| p == "/obj/probe/verb/locate_mob").unwrap();
+            let list = vm.lists().create(vec![Val { tag: 0x26, data: item_proc as u32 }], false);
+            let carried = vm.heap().alloc(obj_class, &[(verbs_field, Val { tag: 0x28, data: list })]);
+            runtime::set_loc(&frame, carried, mob);
+            assert!(client_has_world_arg_verb(vm, &server, conn_player, player_client, 1));
+            runtime::set_loc(&frame, carried, Val::null());
+            assert!(!client_has_world_arg_verb(vm, &server, conn_player, player_client, 1));
+            cache.sync_tick(vm.now.get() + 1);
+            assert!(cache.entries.is_none());
+        });
+    }
 }

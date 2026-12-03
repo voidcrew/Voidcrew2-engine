@@ -3,6 +3,27 @@
 //! `net/session.cpp` handlers.
 
 use super::bytes::{le32, Reader, Writer};
+use super::client_limits::{
+    DEFAULT_MAX_CONTROL_BYTES, DEFAULT_MAX_PARAMS_BYTES, DEFAULT_MAX_TEXT_ARG_BYTES,
+};
+
+/// Parse-time string length caps for client-to-server input messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseStringLimits {
+    pub max_control: usize,
+    pub max_params: usize,
+    pub max_text: usize,
+}
+
+impl Default for ParseStringLimits {
+    fn default() -> Self {
+        Self {
+            max_control: DEFAULT_MAX_CONTROL_BYTES,
+            max_params: DEFAULT_MAX_PARAMS_BYTES,
+            max_text: DEFAULT_MAX_TEXT_ARG_BYTES,
+        }
+    }
+}
 
 pub const S2C_HANDSHAKE: u16 = 0x0001;
 pub const S2C_WORLDSTATE: u16 = 0x0007;
@@ -150,14 +171,26 @@ pub const C2S_STAT_TAB: u16 = 0x006b;
 
 /// `0x006b` body `[u16 index][u8 token][name\0]`. DD reads the token and the
 /// name only while bytes remain, so a short body still selects by index.
-pub fn parse_stat_tab(body: &[u8]) -> Option<(u16, u8, Option<String>)> {
+pub fn parse_stat_tab_bounded(body: &[u8], max_name: usize) -> Option<(u16, u8, Option<String>)> {
     let index = u16::from_le_bytes([*body.first()?, *body.get(1)?]);
     let token = body.get(2).copied().unwrap_or(0);
-    let name = body.get(3..).filter(|rest| !rest.is_empty()).map(|rest| {
-        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-        String::from_utf8_lossy(&rest[..end]).into_owned()
-    });
+    let name = match body.get(3..).filter(|rest| !rest.is_empty()) {
+        None => None,
+        Some(rest) => {
+            let limit = rest.len().min(max_name.saturating_add(1));
+            let end = rest[..limit].iter().position(|&b| b == 0).unwrap_or(rest.len());
+            if end > max_name {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+        }
+    };
     Some((index, token, name))
+}
+
+#[cfg(test)]
+pub fn parse_stat_tab(body: &[u8]) -> Option<(u16, u8, Option<String>)> {
+    parse_stat_tab_bounded(body, DEFAULT_MAX_CONTROL_BYTES)
 }
 
 // ---------------------------------------------------------------------------
@@ -984,9 +1017,10 @@ pub fn input_choice_text(choice: &str) -> String {
 // c2s parsers
 // ---------------------------------------------------------------------------
 
-/// c2s 0x003c: concatenated declaration ordinals (u32 LE).
-pub fn parse_res_declare(body: &[u8]) -> Vec<u32> {
-    body.chunks_exact(4).filter_map(le32).collect()
+/// c2s 0x003c: concatenated declaration ordinals (u32 LE), bounded to at most
+/// `max_entries` so an oversized frame cannot force a huge allocation.
+pub fn parse_res_declare_bounded(body: &[u8], max_entries: usize) -> Vec<u32> {
+    body.chunks_exact(4).take(max_entries).filter_map(le32).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -1068,11 +1102,16 @@ pub fn parse_winget_reply(body: &[u8]) -> Option<(u32, String)> {
 }
 
 /// c2s 0x0092: [id u32][answer\0].
-pub fn parse_alert_reply(body: &[u8]) -> Option<PromptReply> {
+pub fn parse_alert_reply_bounded(body: &[u8], max_text: usize) -> Option<PromptReply> {
     let mut r = Reader::new(body);
     let id = r.u32le()?;
-    let answer = r.cstr_lossy()?;
+    let answer = r.cstr_lossy_bounded(max_text)?;
     Some(PromptReply { id, answer: PromptAnswer::Text(answer) })
+}
+
+#[cfg(test)]
+pub fn parse_alert_reply(body: &[u8]) -> Option<PromptReply> {
+    parse_alert_reply_bounded(body, DEFAULT_MAX_TEXT_ARG_BYTES)
 }
 
 /// c2s 0x00fc: [w u16][h u16][id u32]. Both dimensions `0xffff` means null;
@@ -1093,12 +1132,12 @@ pub fn parse_measure_reply(body: &[u8]) -> Option<PromptReply> {
 /// c2s 0x0062: [kind u8][value][id u32]. Text (kind 2) is DM-escaped, num
 /// (kind 1) is an f32, and kind 0 carries either the null ref or a server
 /// value from an in-list resolution.
-pub fn parse_input_reply(body: &[u8]) -> Option<PromptReply> {
+pub fn parse_input_reply_bounded(body: &[u8], max_text: usize) -> Option<PromptReply> {
     let mut r = Reader::new(body);
     let kind = r.u8()?;
     let answer = match kind {
         0x02 => {
-            let raw = r.cstr_lossy()?;
+            let raw = r.cstr_lossy_bounded(max_text)?;
             PromptAnswer::Text(unescape_input_text(&raw))
         }
         0x01 => PromptAnswer::Num(f32::from_bits(r.u32le()?)),
@@ -1115,6 +1154,11 @@ pub fn parse_input_reply(body: &[u8]) -> Option<PromptReply> {
     };
     let id = r.u32le()?;
     Some(PromptReply { id, answer })
+}
+
+#[cfg(test)]
+pub fn parse_input_reply(body: &[u8]) -> Option<PromptReply> {
+    parse_input_reply_bounded(body, DEFAULT_MAX_TEXT_ARG_BYTES)
 }
 
 /// c2s 0x0064: [00][id u32][u32 0], asking for an in-list prompt's choices.
@@ -1135,9 +1179,9 @@ pub struct InputResolveRequest {
 }
 
 /// c2s 0x0063: [choice\0][id u32][u32 0].
-pub fn parse_input_resolve(body: &[u8]) -> Option<InputResolveRequest> {
+pub fn parse_input_resolve_bounded(body: &[u8], max_text: usize) -> Option<InputResolveRequest> {
     let mut r = Reader::new(body);
-    let choice = r.cstr_lossy()?;
+    let choice = r.cstr_lossy_bounded(max_text)?;
     let id = r.u32le()?;
     if r.u32le()? != 0 {
         return None;
@@ -1145,22 +1189,41 @@ pub fn parse_input_resolve(body: &[u8]) -> Option<InputResolveRequest> {
     Some(InputResolveRequest { choice, id })
 }
 
+#[cfg(test)]
+pub fn parse_input_resolve(body: &[u8]) -> Option<InputResolveRequest> {
+    parse_input_resolve_bounded(body, DEFAULT_MAX_TEXT_ARG_BYTES)
+}
+
 /// c2s 0x002d: `[type mask u32][name.0xref\0]`. DS sends this when a verb
 /// offered by right-click takes an `in world` atom it cannot encode directly:
 /// a turf has no atom-table ref, so its text name carries the DM ref whose low
 /// bits are the flat cell id.
-pub fn parse_atom_arg_resolve(body: &[u8]) -> Option<(u32, String)> {
+pub fn parse_atom_arg_resolve_bounded(body: &[u8], max_text: usize) -> Option<(u32, String)> {
     let mut r = Reader::new(body);
-    Some((r.u32le()?, r.cstr_lossy()?))
+    Some((r.u32le()?, r.cstr_lossy_bounded(max_text)?))
+}
+
+#[cfg(test)]
+pub fn parse_atom_arg_resolve(body: &[u8]) -> Option<(u32, String)> {
+    parse_atom_arg_resolve_bounded(body, DEFAULT_MAX_TEXT_ARG_BYTES)
 }
 
 /// c2s 0x007c: `[type mask u32][text]`. DD writes a NUL at the reader's cursor
 /// before `ReadStringRef`, so a stock client's body may omit the terminator.
-pub fn parse_world_arg_expand(body: &[u8]) -> Option<(u32, String)> {
+pub fn parse_world_arg_expand_bounded(body: &[u8], max_text: usize) -> Option<(u32, String)> {
     let mask = le32(body.get(0..4)?)?;
     let rest = body.get(4..)?;
-    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    let limit = rest.len().min(max_text.saturating_add(1));
+    let end = rest[..limit].iter().position(|&b| b == 0).unwrap_or(rest.len());
+    if end > max_text {
+        return None;
+    }
     Some((mask, String::from_utf8_lossy(&rest[..end]).into_owned()))
+}
+
+#[cfg(test)]
+pub fn parse_world_arg_expand(body: &[u8]) -> Option<(u32, String)> {
+    parse_world_arg_expand_bounded(body, DEFAULT_MAX_TEXT_ARG_BYTES)
 }
 
 /// Turn the `.0x...` suffix DreamSeeker sends into a c2s atom ref. The high
@@ -1209,8 +1272,8 @@ pub enum VerbArg {
     Atom { kind: u8, ref_id: u32, x: u16, y: u16 },
 }
 
-fn read_verb_arg(r: &mut Reader<'_>) -> Option<VerbArg> {
-    Some(match read_mouse_value(r)? {
+fn read_verb_arg(r: &mut Reader<'_>, max_text: usize) -> Option<VerbArg> {
+    Some(match read_mouse_value(r, max_text)? {
         MouseValue::Text(text) => VerbArg::Text(text),
         MouseValue::Number(number) => VerbArg::Number(number),
         MouseValue::Atom { kind, ref_id, x, y } => VerbArg::Atom { kind, ref_id, x, y },
@@ -1233,7 +1296,7 @@ pub struct VerbListRequest {
     pub text: String,
 }
 
-pub fn parse_verb_list_request(body: &[u8]) -> Option<VerbListRequest> {
+pub fn parse_verb_list_request_bounded(body: &[u8], max_text: usize) -> Option<VerbListRequest> {
     let mut r = Reader::new(body);
     let filter = r.u16le()?;
     let type_mask = r.u32le()?;
@@ -1242,13 +1305,18 @@ pub fn parse_verb_list_request(body: &[u8]) -> Option<VerbListRequest> {
     let argc = r.u8()? as usize;
     let mut args = Vec::with_capacity(argc);
     for _ in 0..argc {
-        args.push(read_verb_arg(&mut r)?);
+        args.push(read_verb_arg(&mut r, max_text)?);
     }
-    let text = r.cstr_lossy()?;
+    let text = r.cstr_lossy_bounded(max_text)?;
     if !r.is_empty() {
         return None;
     }
     Some(VerbListRequest { filter, type_mask, src_kind, src_ref, args, text })
+}
+
+#[cfg(test)]
+pub fn parse_verb_list_request(body: &[u8]) -> Option<VerbListRequest> {
+    parse_verb_list_request_bounded(body, DEFAULT_MAX_TEXT_ARG_BYTES)
 }
 
 /// c2s 0x0002 unified input. The verb shape sent by stock DreamSeeker 516 is
@@ -1321,7 +1389,7 @@ pub enum InputCommand {
     Other,
 }
 
-fn parse_mouse_ext(body: &[u8], wide: bool) -> Option<MouseExtCommand> {
+fn parse_mouse_ext(body: &[u8], wide: bool, limits: ParseStringLimits) -> Option<MouseExtCommand> {
     let mut r = Reader::new(body);
     if r.u8()? != 7 || r.u8()? != 0 {
         return None;
@@ -1343,8 +1411,13 @@ fn parse_mouse_ext(body: &[u8], wide: bool) -> Option<MouseExtCommand> {
     }
     let argc = r.u8()? as usize;
     let mut args = Vec::with_capacity(argc);
-    for _ in 0..argc {
-        args.push(read_mouse_value(&mut r)?);
+    for idx in 0..argc {
+        let max_len = match (proc_id, idx) {
+            (PROC_MOUSE_DROP | PROC_MOUSE_DRAG, 4 | 5) => limits.max_control,
+            (PROC_MOUSE_WHEEL, 4) => limits.max_control,
+            _ => limits.max_params,
+        };
+        args.push(read_mouse_value(&mut r, max_len)?);
     }
     if !r.is_empty() {
         return None;
@@ -1361,11 +1434,11 @@ fn read_atom_ref(r: &mut Reader<'_>) -> Option<MouseValue> {
     }
 }
 
-fn read_mouse_value(r: &mut Reader<'_>) -> Option<MouseValue> {
+fn read_mouse_value(r: &mut Reader<'_>, max_text: usize) -> Option<MouseValue> {
     match r.u8()? {
         0 => read_atom_ref(r),
         1 => Some(MouseValue::Number(f32::from_bits(r.u32le()?))),
-        2 => Some(MouseValue::Text(r.cstr_lossy()?)),
+        2 => Some(MouseValue::Text(r.cstr_lossy_bounded(max_text)?)),
         _ => None,
     }
 }
@@ -1379,7 +1452,7 @@ fn mouse_text(value: MouseValue) -> Option<String> {
     }
 }
 
-fn parse_mouse_at(body: &[u8], sub: u8, padding: usize) -> Option<MouseCommand> {
+fn parse_mouse_at(body: &[u8], sub: u8, padding: usize, limits: ParseStringLimits) -> Option<MouseCommand> {
     let mut r = Reader::new(body);
     if r.u8()? != sub || r.take(3)? != [0x00, 0xff, 0xff] {
         return None;
@@ -1395,18 +1468,18 @@ fn parse_mouse_at(body: &[u8], sub: u8, padding: usize) -> Option<MouseCommand> 
     if r.u8()? != 3 {
         return None;
     }
-    let location = read_mouse_value(&mut r)?;
-    let control = mouse_text(read_mouse_value(&mut r)?)?;
-    let params = mouse_text(read_mouse_value(&mut r)?)?;
+    let location = read_mouse_value(&mut r, limits.max_params)?;
+    let control = mouse_text(read_mouse_value(&mut r, limits.max_control)?)?;
+    let params = mouse_text(read_mouse_value(&mut r, limits.max_params)?)?;
     if !r.is_empty() {
         return None;
     }
     Some(MouseCommand { sub, over, location, control, params })
 }
 
-fn parse_mouse(body: &[u8], sub: u8) -> Option<MouseCommand> {
+fn parse_mouse(body: &[u8], sub: u8, limits: ParseStringLimits) -> Option<MouseCommand> {
     for padding in [2, 1, 0] {
-        if let Some(command) = parse_mouse_at(body, sub, padding) {
+        if let Some(command) = parse_mouse_at(body, sub, padding, limits) {
             return Some(command);
         }
     }
@@ -1414,7 +1487,7 @@ fn parse_mouse(body: &[u8], sub: u8) -> Option<MouseCommand> {
 }
 
 /// `wide`: the world's verb id width (`super::appearance::wide_verb_ids`).
-pub fn parse_input(body: &[u8], wide: bool) -> Option<InputCommand> {
+pub fn parse_input_bounded(body: &[u8], wide: bool, limits: ParseStringLimits) -> Option<InputCommand> {
     let sub = *body.first()?;
     match sub {
         0 => Some(InputCommand::Move { dir: *body.get(2).unwrap_or(&0) }),
@@ -1438,14 +1511,19 @@ pub fn parse_input(body: &[u8], wide: bool) -> Option<InputCommand> {
                 // [0] is an atom ref, whose kind is a second byte. Reading the
                 // tag as the kind shifts every following byte by one and turns
                 // a valid obj ref into null on the VM side.
-                args.push(read_verb_arg(&mut r)?);
+                args.push(read_verb_arg(&mut r, limits.max_text)?);
             }
             Some(InputCommand::Verb { id, src_kind, src_ref, args })
         }
-        3..=6 | 8 => parse_mouse(body, sub).map(InputCommand::Mouse),
-        7 => parse_mouse_ext(body, wide).map(InputCommand::MouseExt),
+        3..=6 | 8 => parse_mouse(body, sub, limits).map(InputCommand::Mouse),
+        7 => parse_mouse_ext(body, wide, limits).map(InputCommand::MouseExt),
         _ => Some(InputCommand::Other),
     }
+}
+
+#[cfg(test)]
+pub fn parse_input(body: &[u8], wide: bool) -> Option<InputCommand> {
+    parse_input_bounded(body, wide, ParseStringLimits::default())
 }
 
 #[cfg(test)]
@@ -2310,5 +2388,65 @@ mod tests {
         let _ = contains_full_word("\\\u{fffd}", "\u{fffd}");
         let _ = contains_full_word("x", "a\\\u{fffd} b");
         assert!(contains_full_word("b", "a\\\u{fffd} b"));
+    }
+
+    #[test]
+    fn finding10_parse_time_string_caps_reject_oversize_fields() {
+        let cap = super::super::client_limits::DEFAULT_MAX_CONTROL_BYTES;
+        let limits = ParseStringLimits::default();
+        assert_eq!(cap, 64 * 1024);
+
+        // Mouse control and params strings: accepted at exact 64 KiB, rejected at 64 KiB + 1.
+        let make_mouse = |control_len: usize, params_len: usize| {
+            let mut body = vec![0x03, 0x00, 0xff, 0xff, 0x03, 0x0d, 0x00, 0x18, 0x00, 0x03];
+            body.extend_from_slice(&[0x00, 0x03, 0x0d, 0x00, 0x18, 0x00]);
+            body.push(0x02);
+            body.extend(std::iter::repeat_n(b'c', control_len));
+            body.push(0);
+            body.push(0x02);
+            body.extend(std::iter::repeat_n(b'p', params_len));
+            body.push(0);
+            body
+        };
+        assert!(parse_input_bounded(&make_mouse(cap, 16), true, limits).is_some());
+        assert!(parse_input_bounded(&make_mouse(cap + 1, 16), true, limits).is_none());
+        assert!(parse_input_bounded(&make_mouse(16, cap), true, limits).is_some());
+        assert!(parse_input_bounded(&make_mouse(16, cap + 1), true, limits).is_none());
+
+        // Verb text argument capped at parse time.
+        let make_verb = |len: usize| {
+            let mut body = vec![0x02, 0x00, 0x01, 0x00, 0x02, 0, 0, 0, 0, 0x01, 0x02];
+            body.extend(std::iter::repeat_n(b'x', len));
+            body.push(0);
+            body
+        };
+        assert!(parse_input_bounded(&make_verb(cap), false, limits).is_some());
+        assert!(parse_input_bounded(&make_verb(cap + 1), false, limits).is_none());
+
+        // Verb list expand/resolve text capped at parse time.
+        let make_vlist = |len: usize| {
+            let mut body = 0x0au16.to_le_bytes().to_vec();
+            body.extend_from_slice(&0x100u32.to_le_bytes());
+            body.push(0x02);
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.push(0);
+            body.extend(std::iter::repeat_n(b'a', len));
+            body.push(0);
+            body
+        };
+        assert!(parse_verb_list_request_bounded(&make_vlist(cap), cap).is_some());
+        assert!(parse_verb_list_request_bounded(&make_vlist(cap + 1), cap).is_none());
+
+        // World arg expand/resolve, prompt replies and stat tab capped at parse time.
+        let mut world_big = 1u32.to_le_bytes().to_vec();
+        world_big.extend(std::iter::repeat_n(b'w', cap + 1));
+        assert!(parse_world_arg_expand_bounded(&world_big, cap).is_none());
+        world_big.push(0);
+        assert!(parse_atom_arg_resolve_bounded(&world_big, cap).is_none());
+
+        let mut tab_big = vec![1, 0, 7];
+        tab_big.extend(std::iter::repeat_n(b't', cap + 1));
+        tab_big.push(0);
+        assert!(parse_stat_tab_bounded(&tab_big, cap).is_none());
     }
 }

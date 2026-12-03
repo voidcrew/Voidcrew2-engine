@@ -125,7 +125,7 @@ impl Viewport {
     }
 }
 
-use super::snapshot::{LevelGrid, Looks, Shared};
+use super::snapshot::{AreaAppids, LevelGrid, Looks, Shared};
 
 #[derive(Clone, Debug)]
 pub struct WireWorld {
@@ -153,7 +153,7 @@ pub struct WireWorld {
     /// all-zero level.
     pub turf_area_index: LevelGrid,
     /// `(compact area index, appearance id)` bindings sent by `0x0020`.
-    pub area_appids: Shared<Vec<(u32, u32)>>,
+    pub area_appids: Shared<AreaAppids>,
     /// Compact area index (the area's wire id) per VM area object.
     pub area_index: HashMap<u32, u32>,
     /// Every map movable on a turf, keyed by VM object id. The boot preview
@@ -3547,12 +3547,11 @@ impl WireWorld {
 
     /// Turf and area appids the given cells reference.
     pub fn cell_appids(&self, cells: &[(u16, u16)], z: u16) -> (Vec<u32>, Vec<u32>) {
-        let binds: HashMap<u32, u32> = self.area_appids.iter().copied().collect();
         let mut turfs = Vec::new();
         let mut areas = Vec::new();
         for &(cx, cy) in cells {
             turfs.push(self.turf_appid(cx, cy, z));
-            if let Some(&appid) = binds.get(&self.area_index(cx, cy, z)) {
+            if let Some(appid) = self.area_appids.get(self.area_index(cx, cy, z)) {
                 areas.push(appid);
             }
         }
@@ -3655,8 +3654,8 @@ impl WireWorld {
             ids.insert(self.turf_appid(cx, cy, z));
             let area = self.area_index(cx, cy, z);
             if area != 0 && area != 0xffff {
-                if let Some((_, appid)) = self.area_appids.iter().find(|(id, _)| *id == area) {
-                    ids.insert(*appid);
+                if let Some(appid) = self.area_appids.get(area) {
+                    ids.insert(appid);
                 }
             }
         }
@@ -3681,12 +3680,11 @@ impl WireWorld {
         let mut turfs = std::collections::BTreeSet::new();
         let mut areas = std::collections::BTreeSet::new();
         let mut objs = std::collections::BTreeSet::new();
-        let binds: HashMap<u32, u32> = self.area_appids.iter().copied().collect();
         for (cx, cy) in self.footprint(ox, oy, view) {
             turfs.insert(self.turf_appid(cx, cy, z));
             let area = self.area_index(cx, cy, z);
             if area != 0xffff {
-                if let Some(&appid) = binds.get(&area) {
+                if let Some(appid) = self.area_appids.get(area) {
                     areas.insert(appid);
                 }
             }
@@ -3817,10 +3815,10 @@ impl WireWorld {
         self.width = width;
         self.height = height;
         self.depth = depth;
-        if !self.area_appids.iter().any(|(index, _)| *index == 0)
+        if !self.area_appids.contains(0)
             && self.has_default_area_cell()
         {
-            self.area_appids.insert(0, (0, 1));
+            self.area_appids.insert_front(0, 1);
         }
         self.view_mode = if self.width >= self.view_w && self.height >= self.view_h {
             3

@@ -353,17 +353,6 @@ impl Server {
         true
     }
 
-    /// Release state shared by EOF, socket errors, host refusals, DM kicks and shutdown.
-    pub(super) fn forget_link(&mut self, c: &Client) {
-        if let (Some(world), Some(appid)) = (self.world.as_mut(), c.identity_appid) {
-            world.release_appearance(appid);
-        }
-        self.lifecycle.held.remove(&c.conn_id);
-        self.lifecycle.last_input.remove(&c.conn_id);
-        self.lifecycle.topic_pending.remove(&c.conn_id);
-        self.purge_link_queues(c.conn_id, c.vm_client);
-    }
-
     /// End one link after a refusal: queue `frames`, flush, close the socket.
     /// A link that already has a VM `/client` is reported through
     /// `take_closed_clients` so its `/client/Del` runs, unless `report` is
@@ -379,23 +368,9 @@ impl Server {
                 c.send_raw_frame(*typ, body.clone());
             }
         }
-        let _ = c.flush();
-        let _ = c.stream.shutdown(std::net::Shutdown::Both);
-        self.forget_link(&c);
-        if report && let Some(object) = c.vm_client {
-            self.closed_clients.push(object);
-        }
-        let extra = self.diag_log.take_disconnect_summary(conn);
-        for line in self.conn_log.log_disconnect(
-            "ended link",
-            c.addr,
-            c.connected.elapsed(),
-            extra,
-            Instant::now(),
-        ) {
-            eprintln!("{line}");
-        }
-        Some(c.vm_client)
+        let client = c.vm_client;
+        self.finish_link(c, LinkEnd::Refusal, report);
+        Some(client)
     }
 
     /// Refuse a login with a plain host-text message (no "Banned by host:" prefix)
@@ -534,11 +509,16 @@ impl Server {
         let now = self.now_instant();
         let c = &mut self.clients[idx];
         c.send_raw_frame(WORLD_TOPIC, world_topic_reply_body(reply));
-        if c.flush().is_err() || c.out.is_empty() {
-            self.close_world_topic(conn);
-        } else {
-            c.topic_io = TopicIo::Writing(now);
-        }
+        let end = match c.flush_socket(&mut self.conn_log) {
+            Ok(()) if !c.out.is_empty() => {
+                c.topic_io = TopicIo::Writing(now);
+                return true;
+            }
+            Ok(()) => LinkEnd::Transport,
+            Err(reason) => reason,
+        };
+        let c = self.clients.remove(idx);
+        self.finish_link(c, end, false);
         true
     }
 
@@ -554,10 +534,8 @@ impl Server {
 
     /// The world is shutting down: flush and close every link.
     pub fn close_all(&mut self) {
-        for mut c in std::mem::take(&mut self.clients) {
-            self.forget_link(&c);
-            let _ = c.flush();
-            let _ = c.stream.shutdown(std::net::Shutdown::Both);
+        for c in std::mem::take(&mut self.clients) {
+            self.finish_link(c, LinkEnd::Shutdown, false);
         }
     }
 }

@@ -61,8 +61,7 @@ pub fn effective_topic_trust(listen: IpAddr, configured: Option<&[IpAddr]>) -> H
     set
 }
 
-/// All configurable network limits for the unauthenticated surface, plus a
-/// clean slot for admitted frame caps (WP-111).
+/// Admission policy and optional absolute wire ceiling after login.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetLimits {
     /// Total concurrent links (admitted + not yet admitted).
@@ -81,8 +80,8 @@ pub struct NetLimits {
     pub log_suppress_secs: u64,
     /// Maximum frame payload in bytes before a link is admitted (4 KiB default).
     pub max_preadmit_frame_bytes: usize,
-    /// Maximum frame payload in bytes after a link is admitted (`None` = wire
-    /// protocol max; reserved for WP-111).
+    /// Optional absolute wire ceiling after admission, in addition to each
+    /// message type's limit in ClientLimits.
     pub max_admitted_frame_bytes: Option<usize>,
     /// Maximum connection tests (`0x00bf`) answered per address per window.
     pub max_conn_tests_per_ip: usize,

@@ -203,6 +203,11 @@ impl C2sFrameReader {
         Ok((hdr + len).saturating_sub(header.len()))
     }
 
+    pub fn header(&self) -> Result<Option<(u16, usize, usize)>, String> {
+        let prefix = if self.mode == C2sMode::Sequenced { 2 } else { 0 };
+        peek_frame_header(self.inner.buf.get(self.inner.pos + prefix..).unwrap_or_default())
+    }
+
     /// Returns `(seq, frame)`; `seq` is 0 for the unsequenced first handshake.
     /// `frame.payload` is still ciphered (under K_login after the handshake).
     pub fn next(&mut self) -> Result<Option<(u16, Frame)>, String> {

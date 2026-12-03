@@ -63,6 +63,14 @@ impl Capture {
 
 impl MapLink {
     pub(super) fn queue_frame(&mut self, frame: &[u8]) {
+        if self.out_overflow {
+            return;
+        }
+        let needed = self.total_queued_bytes().saturating_add(frame.len());
+        if needed > self.out_queue_cap {
+            self.note_out_overflow("frame", needed);
+            return;
+        }
         self.out.extend_from_slice(frame);
         if let Some(capture) = &mut self.capture
             && let Err(error) = capture.frame(frame)

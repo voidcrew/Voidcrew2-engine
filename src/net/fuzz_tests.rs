@@ -13,7 +13,7 @@ use super::handshake::Handshake;
 use super::messages::{
     atom_arg_ref_from_text, contains_full_word, parse_alert_reply, parse_atom_arg_resolve,
     parse_input, parse_input_expand, parse_input_reply, parse_input_resolve, parse_measure_reply,
-    parse_res_declare, parse_resource_pull, parse_stat_tab, parse_verb_list_request,
+    parse_res_declare_bounded, parse_resource_pull, parse_stat_tab, parse_verb_list_request,
     parse_winget_reply, parse_world_arg_expand, verb_list_choice_text, words_equal,
 };
 use super::server::{decode_account_key, parse_login, parse_world_topic, topic_href};
@@ -101,7 +101,9 @@ fn exercise_all_parsers(data: &[u8], domain_key: &[u8], cipher_key: u32) {
 
     // 6. All c2s message body parsers.
     let _ = parse_stat_tab(data);
-    let _ = parse_res_declare(data);
+    let manifest_entries = usize::from(data.first().copied().unwrap_or(0));
+    let ordinals = parse_res_declare_bounded(data, manifest_entries);
+    assert_eq!(ordinals.len(), manifest_entries.min(data.len() / 4));
     let _ = parse_resource_pull(data);
     let _ = parse_winget_reply(data);
     let _ = parse_alert_reply(data);
