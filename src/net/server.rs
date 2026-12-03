@@ -3419,12 +3419,10 @@ impl Server {
         let live: HashSet<u64> = ready.iter().map(|&(_, conn, _)| conn).collect();
         let client_index: HashMap<u64, usize> = ready.iter()
             .map(|&(idx, conn, _)| (conn, idx)).collect();
-        let before = self.images.held.len();
-        self.images.held.retain(|conn, _| live.contains(conn));
-        let purged = self.images.held.len() != before;
-        if let Some(world) = self.world.as_mut() {
-            let _wire = crate::serve_samples::WireStage::StaleImageLooks.time();
-            self.images.release_stale_add_appearances(world);
+        let stale: Vec<_> = self.images.held.keys().filter(|&conn| !live.contains(conn)).copied().collect();
+        let purged = !stale.is_empty();
+        for conn in stale {
+            self.images.forget_connection(conn);
         }
         let fresh: Vec<(u64, u32)> = ready.iter()
             .filter(|(_, conn, _)| !self.images.held.contains_key(conn))
@@ -3473,17 +3471,12 @@ impl Server {
         let mut records: HashMap<(u32, usize), Option<super::images::WireImage>> = HashMap::new();
         let cache = &mut self.images;
         let frames = replay(&mut held, &order, &events, |object, look| {
-            let key = match look {
-                Record::Add(fields) | Record::Update(fields) =>
-                    (object, std::rc::Rc::as_ptr(fields) as usize),
+            let fields = match look {
+                Record::Add(fields) | Record::Update(fields) => fields,
             };
+            let key = (object, std::rc::Rc::as_ptr(fields) as usize);
             records.entry(key)
-                .or_insert_with(|| match look {
-                    Record::Add(fields) =>
-                        cache.record_add(vm, resources, world, object, fields, &mut recycled),
-                    Record::Update(fields) =>
-                        cache.record_update(vm, resources, world, object, fields, &mut recycled),
-                })
+                .or_insert_with(|| cache.record_snapshot(vm, resources, world, object, fields, &mut recycled))
                 .clone()
         });
         // Stock DD publishes an image's `vis_contents` children after the image
@@ -3526,10 +3519,6 @@ impl Server {
             PendingImageFrame { order, conn, frame, children, retracted }
         }).collect();
         self.images.held = held;
-        {
-            let _wire = crate::serve_samples::WireStage::UnheldImages.time();
-            self.images.release_unheld(world, |object| vm.is_image_object(object));
-        }
         for &(_, conn, client) in &ready {
             if touched.contains(&conn) {
                 self.images.check_in_step(conn, &client_image_objects(vm, client));
@@ -3654,6 +3643,9 @@ impl Server {
         drop(animation_timer);
         drop(animation_phase);
         self.flush_image_frames();
+        if let Some(world) = self.world.as_mut() {
+            self.images.finish_publication(world, vm.take_deleted_wire_images());
+        }
         let desired = self.world.as_ref()
             .map(|world| desired_image_children(vm, world, &self.images.held))
             .unwrap_or_default();
@@ -3727,12 +3719,12 @@ impl Server {
         let mut recycled = Vec::new();
         for event in events {
             let ImageEvent::Update { image, fields, call_id, .. } = event else { continue };
-            let Some(record) = self.images.record_update(
+            let Some(record) = self.images.record_snapshot(
                 vm, resources, world, image, &fields, &mut recycled,
             ) else { continue };
             for (conn, held) in self.images.held.iter_mut() {
-                let Some(slot) = held.images.iter_mut().find(|i| i.object == image) else { continue };
-                *slot = record.clone();
+                let Some(at) = held.images.iter().position(|i| i.object == image) else { continue };
+                held.replace(at, record.clone());
                 frames.entry(call_id).or_insert_with(Vec::new).push((*conn, record.clone()));
             }
         }
@@ -4085,7 +4077,7 @@ impl Server {
         self.lifecycle.held.remove(&c.conn_id);
         self.lifecycle.last_input.remove(&c.conn_id);
         self.lifecycle.topic_pending.remove(&c.conn_id);
-        self.images.held.remove(&c.conn_id);
+        self.images.forget_connection(c.conn_id);
         self.pending_image_frames.retain(|frame| frame.conn != c.conn_id);
         self.purge_link_queues(c.conn_id, c.vm_client);
         if end == LinkEnd::Failed && self.lifecycle.gate {
@@ -4999,7 +4991,7 @@ impl Server {
                     added.push(cached);
                 }
             }
-            self.animations.retire(old.into_values());
+            self.animations.retire(old.into_values(), now);
             for id in recycled {
                 self.invalidate_appid(id);
             }

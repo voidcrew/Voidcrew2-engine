@@ -527,6 +527,7 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        self.forget_wire_image(id);
         self.world.light_deleted(id);
         self.world.ref_counts.borrow_mut().forget_finalizer(id);
         self.world.filters.forget_object(id);

@@ -67,6 +67,10 @@ pub(crate) struct ClientImages {
     events: Vec<ImageEvent>,
     visual_vars: HashMap<u32, bool>,
     loc_var: Option<u32>,
+    /// Only images for which the server has assigned a wire id participate.
+    /// These are notifications keyed by identity, never VM reference roots.
+    wire_images: HashSet<u32>,
+    deleted_wire_images: Vec<u32>,
 }
 
 impl ClientImages {
@@ -100,6 +104,21 @@ pub(crate) struct ImageWrite {
 }
 
 impl<'a> Vm<'a> {
+    pub(crate) fn watch_wire_image(&self, image: u32) {
+        self.client_images.borrow_mut().wire_images.insert(image);
+    }
+
+    pub(super) fn forget_wire_image(&self, object: u32) {
+        let mut images = self.client_images.borrow_mut();
+        if images.wire_images.remove(&object) {
+            images.deleted_wire_images.push(object);
+        }
+    }
+
+    pub(crate) fn take_deleted_wire_images(&self) -> Vec<u32> {
+        std::mem::take(&mut self.client_images.borrow_mut().deleted_wire_images)
+    }
+
     /// Register `list` as `client`'s `images` list (client creation).
     pub(crate) fn register_client_images(&self, client: u32, list: u32) {
         let mut images = self.client_images.borrow_mut();
@@ -459,6 +478,22 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_cleanup_notifies_only_registered_wire_images_once() {
+        crate::runtime::with_test_vm(|vm| {
+            let image = vm.heap().alloc(0, &[]);
+            let other = vm.heap().alloc(0, &[]);
+            vm.watch_wire_image(image);
+            vm.watch_wire_image(image);
+            vm.forget_object(other);
+            assert!(vm.take_deleted_wire_images().is_empty());
+            vm.forget_object(image);
+            vm.forget_object(image);
+            assert_eq!(vm.take_deleted_wire_images(), vec![image]);
+            assert!(vm.take_deleted_wire_images().is_empty());
+        });
+    }
 
     #[test]
     #[ignore = "release field lookup microbenchmark; run explicitly with --ignored --nocapture"]

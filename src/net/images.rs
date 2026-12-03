@@ -36,7 +36,6 @@
 //! publish their own looks instead of both naming the final object state.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
 use std::rc::Rc;
 
 use super::bytes::Writer;
@@ -107,9 +106,7 @@ impl Event {
     }
 }
 
-/// Which look a record should name. Add and update snapshots use separate
-/// appearance keys so releasing an add look cannot recycle an update look a
-/// client is still animating.
+/// Which captured look a create or modify frame should name.
 #[derive(Clone, Copy, Debug)]
 pub enum Record<'a> {
     Add(&'a Rc<Fields>),
@@ -135,9 +132,38 @@ pub struct Held {
     /// Images removed since the last flush, oldest first. Their ids go in the
     /// `0x0034`; their `vis` entries say which child records DD retracts.
     pending: Vec<WireImage>,
+    /// The references this link gained or lost during replay. The publisher
+    /// applies these only after every pending ordered frame has its own snapshot.
+    look_changes: Vec<HeldLookChange>,
+}
+
+#[derive(Debug)]
+struct HeldLookChange {
+    object: u32,
+    old: Option<u32>,
+    new: Option<u32>,
 }
 
 impl Held {
+    fn add(&mut self, image: WireImage) {
+        self.look_changes.push(HeldLookChange { object: image.object, old: None, new: Some(image.appid) });
+        self.images.push(image);
+    }
+
+    fn remove(&mut self, at: usize) -> WireImage {
+        let image = self.images.remove(at);
+        self.look_changes.push(HeldLookChange { object: image.object, old: Some(image.appid), new: None });
+        image
+    }
+
+    pub(super) fn replace(&mut self, at: usize, image: WireImage) {
+        let old = self.images[at].appid;
+        if old != image.appid {
+            self.look_changes.push(HeldLookChange { object: image.object, old: Some(old), new: Some(image.appid) });
+        }
+        self.images[at] = image;
+    }
+
     fn take_pending(&mut self) -> Vec<WireImage> {
         // dd.exe's queue is a stack: the newest removal goes out first.
         let mut images = std::mem::take(&mut self.pending);
@@ -168,22 +194,22 @@ pub fn replay(
                 }
                 let Some(image) = record(*object, Record::Add(fields)) else { continue };
                 let flush = h.take_pending();
-                h.images.push(image.clone());
+                h.add(image.clone());
                 out.push((vm_order, *conn, Out::Create { image, flush }));
             }
             Event::Remove { conn, object, .. } => {
                 let Some(h) = held.get_mut(conn) else { continue };
                 if let Some(at) = h.images.iter().position(|i| i.object == *object) {
-                    let gone = h.images.remove(at);
+                    let gone = h.remove(at);
                     h.pending.push(gone);
                 }
             }
             Event::Update { object, fields, .. } => {
                 for conn in order {
                     let Some(h) = held.get_mut(conn) else { continue };
-                    let Some(slot) = h.images.iter_mut().find(|i| i.object == *object) else { continue };
+                    let Some(at) = h.images.iter().position(|i| i.object == *object) else { continue };
                     let Some(image) = record(*object, Record::Update(fields)) else { continue };
-                    *slot = image.clone();
+                    h.replace(at, image.clone());
                     out.push((vm_order, *conn, Out::Modify(image)));
                 }
             }
@@ -201,23 +227,24 @@ pub fn replay(
     out
 }
 
-/// Which look an image appearance belongs to. Every look is tied to the fields
-/// at add/modify time: animate() changes the live object before the network pass
-/// runs, so reading it later would replace the look a frame actually names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum AppearanceKey {
-    Snapshot { object: u32, snapshot: usize, update: bool },
+/// DD can still target a living image by its old numeric id after removal.
+struct ImageIdentity {
+    wire_id: u32,
+    holders: usize,
+    deleted: bool,
 }
 
 /// Server-wide image bookkeeping: an id per image a client holds, the shared
 /// appearance id of each, and what each connection holds.
 #[derive(Default)]
 pub struct ImageCache {
-    ids: HashMap<u32, u32>,
+    ids: HashMap<u32, ImageIdentity>,
     free_ids: Vec<u32>,
     next_id: u32,
-    /// look -> (appid, the body it was interned from).
-    appearances: HashMap<AppearanceKey, (u32, Vec<u8>)>,
+    /// One extra reference per look named during this publication, including
+    /// intermediate updates already superseded in the final set of held images.
+    pending_looks: HashSet<u32>,
+    disconnected_changes: Vec<HeldLookChange>,
     pub held: HashMap<u64, Held>,
     warned_area_loc: bool,
     warned_untracked: bool,
@@ -225,46 +252,39 @@ pub struct ImageCache {
 
 impl ImageCache {
     pub(super) fn census(&self) -> serde_json::Value {
-        serde_json::json!({"ids": self.ids.len(), "looks": self.appearances.len(),
+        let looks: HashSet<_> = self.held.values().flat_map(|h| h.images.iter().map(|i| i.appid))
+            .chain(self.pending_looks.iter().copied()).collect();
+        serde_json::json!({"ids": self.ids.len(), "looks": looks.len(),
             "held": self.held.values().map(|h| h.images.len()).sum::<usize>()})
     }
 
     fn image_id(&mut self, object: u32) -> u32 {
-        if let Some(&id) = self.ids.get(&object) {
-            return id;
+        if let Some(identity) = self.ids.get(&object) {
+            return identity.wire_id;
         }
         let id = self.free_ids.pop().unwrap_or_else(|| {
             let id = self.next_id;
             self.next_id += 1;
             id
         });
-        self.ids.insert(object, id);
+        self.ids.insert(object, ImageIdentity { wire_id: id, holders: 0, deleted: false });
         id
     }
 
     fn intern(
         &mut self,
-        key: AppearanceKey,
         probe: Vec<u8>,
         world: &mut WireWorld,
         recycled: &mut Vec<u32>,
     ) -> u32 {
-        let current = self.appearances.get(&key)
-            .filter(|(_, body)| body.get(4..) == probe.get(4..))
-            .map(|(appid, _)| *appid);
-        match current {
-            Some(appid) => appid,
-            None => {
-                let (appid, _, was_recycled) = world.intern_appearance(probe.clone());
-                if was_recycled {
-                    recycled.push(appid);
-                }
-                if let Some((old, _)) = self.appearances.insert(key, (appid, probe)) {
-                    world.release_appearance(old);
-                }
-                appid
-            }
+        let (appid, _, was_recycled) = world.intern_appearance(probe);
+        if was_recycled {
+            recycled.push(appid);
         }
+        if !self.pending_looks.insert(appid) {
+            world.release_appearance(appid);
+        }
+        appid
     }
 
     /// Encode the recorded look even when a later animate() call has changed the image.
@@ -292,80 +312,29 @@ impl ImageCache {
             None => (0, 0xffff),
         };
         let vis = self.vis_contents(vm, world, object);
+        if !self.ids.contains_key(&object) {
+            vm.watch_wire_image(object);
+        }
         let image_id = self.image_id(object);
         Some(WireImage { object, image_id, appid, loc_kind, loc_id, vis })
     }
 
-    /// The record for `0x0033`, built from the field snapshot taken when the
-    /// image entered the client's list. Each `Add` event has its own snapshot,
-    /// so two adds of one image in a tick can still share an appid by body.
-    pub fn record_add(
+    /// A create or modify names the captured look at the instant of the write.
+    pub fn record_snapshot(
         &mut self,
         vm: &Vm<'_>,
         resources: &[ResourceFile],
         world: &mut WireWorld,
         object: u32,
         fields: &Rc<Fields>,
-        recycled: &mut Vec<u32>,
-    ) -> Option<WireImage> {
-        self.record_snapshot(vm, resources, world, object, fields, false, recycled)
-    }
-
-    /// The record for an image's `0x0035`, built from the look that write left
-    /// behind. A later animate() call must not replace the appid this frame names.
-    pub fn record_update(
-        &mut self,
-        vm: &Vm<'_>,
-        resources: &[ResourceFile],
-        world: &mut WireWorld,
-        object: u32,
-        fields: &Rc<Fields>,
-        recycled: &mut Vec<u32>,
-    ) -> Option<WireImage> {
-        self.record_snapshot(vm, resources, world, object, fields, true, recycled)
-    }
-
-    fn record_snapshot(
-        &mut self,
-        vm: &Vm<'_>,
-        resources: &[ResourceFile],
-        world: &mut WireWorld,
-        object: u32,
-        fields: &Rc<Fields>,
-        update: bool,
         recycled: &mut Vec<u32>,
     ) -> Option<WireImage> {
         if !vm.is_image_object(object) {
             return None;
         }
         let probe = Self::snapshot_appearance_body(vm, resources, object, fields)?;
-        let key = AppearanceKey::Snapshot {
-            object,
-            snapshot: Rc::as_ptr(fields) as usize,
-            update,
-        };
-        let appid = self.intern(key, probe, world, recycled);
+        let appid = self.intern(probe, world, recycled);
         self.wire_record(vm, world, object, appid)
-    }
-
-    /// Drop add-time looks no connection is still being told about. Run at the
-    /// start of a network pass: the previous pass's animate frames have already
-    /// interned their own references to these bodies by then. Modify snapshots
-    /// stay until their image leaves every client's list.
-    pub fn release_stale_add_appearances(&mut self, world: &mut WireWorld) {
-        let held: HashSet<u32> = self.held.values()
-            .flat_map(|h| h.images.iter().map(|i| i.appid))
-            .collect();
-        let stale: Vec<(AppearanceKey, u32)> = self.appearances.iter()
-            .filter(|(key, (appid, _))| {
-                matches!(key, AppearanceKey::Snapshot { update: false, .. }) && !held.contains(appid)
-            })
-            .map(|(&key, &(appid, _))| (key, appid))
-            .collect();
-        for (key, appid) in stale {
-            self.appearances.remove(&key);
-            world.release_appearance(appid);
-        }
     }
 
     /// A DM atom value as `(DM value type, id)`: turf 1 with its flat cell,
@@ -402,39 +371,52 @@ impl ImageCache {
         items.into_iter().filter_map(|item| self.wire_value(vm, world, item)).collect()
     }
 
-    /// Release what no connection holds any more and whose DM image is gone.
-    ///
-    /// A `client.images` removal is not the end of the image's life: TG removes
-    /// its chatmessage image during the grace period while later messages are
-    /// being created. dd.exe keeps that image's per-client id until the image
-    /// itself is deleted, so recycling it here can put a new message under an
-    /// old animation chain. `live_image` is the VM's live `/image` check: an
-    /// explicitly deleted image reads as `DELETED_CLASS` by the time the net
-    /// layer runs.
-    pub fn release_unheld(
-        &mut self,
-        world: &mut WireWorld,
-        live_image: impl Fn(u32) -> bool,
-    ) {
-        let held: HashSet<u32> = self.held.values()
-            .flat_map(|h| h.images.iter().map(|i| i.object))
-            .collect();
-        let dead = |object: u32| !held.contains(&object) && !live_image(object);
-        let stale: Vec<AppearanceKey> = self.appearances.keys().copied()
-            .filter(|key| match key {
-                AppearanceKey::Snapshot { object, .. } => dead(*object),
-            })
-            .collect();
-        for key in stale {
-            if let Some((appid, _)) = self.appearances.remove(&key) {
-                world.release_appearance(appid);
+    pub(super) fn forget_connection(&mut self, conn: u64) {
+        if let Some(mut held) = self.held.remove(&conn) {
+            self.disconnected_changes.append(&mut held.look_changes);
+            self.disconnected_changes.extend(held.images.into_iter().map(|image| HeldLookChange {
+                object: image.object, old: Some(image.appid), new: None,
+            }));
+        }
+    }
+
+    /// The ordered image frames have captured their Looks and animation steps
+    /// own both endpoints. Only the latest look on each link remains pinned.
+    /// VM deletion and last-link removal can arrive in either order.
+    pub(super) fn finish_publication(&mut self, world: &mut WireWorld, mut deleted: Vec<u32>) {
+        let _wire = crate::serve_samples::WireStage::UnheldImages.time();
+        for object in &deleted {
+            if let Some(identity) = self.ids.get_mut(object) {
+                identity.deleted = true;
             }
         }
-        let mut unheld: Vec<u32> = self.ids.keys().copied().filter(|&object| dead(object)).collect();
-        unheld.sort_unstable();
-        for object in unheld {
-            if let Some(id) = self.ids.remove(&object) {
-                self.free_ids.push(id);
+        let changes = self.held.values_mut().flat_map(|held| held.look_changes.drain(..))
+            .chain(self.disconnected_changes.drain(..));
+        for change in changes {
+            let Some(identity) = self.ids.get_mut(&change.object) else { continue };
+            if let Some(appid) = change.new {
+                world.appids.acquire(appid);
+                identity.holders += 1;
+            }
+            if let Some(appid) = change.old {
+                world.release_appearance(appid);
+                identity.holders -= 1;
+                if identity.deleted && identity.holders == 0 {
+                    deleted.push(change.object);
+                }
+            }
+        }
+        for appid in self.pending_looks.drain() {
+            world.release_appearance(appid);
+        }
+        // Multiple deletions in a publication use the existing deterministic
+        // object order before putting their ids on the free stack.
+        deleted.sort_unstable();
+        deleted.dedup();
+        for object in deleted {
+            if self.ids.get(&object).is_some_and(|id| id.holders == 0)
+                && let Some(id) = self.ids.remove(&object) {
+                self.free_ids.push(id.wire_id);
             }
         }
     }
@@ -512,56 +494,71 @@ mod tests {
     }
 
     #[test]
-    fn releasing_an_add_look_keeps_an_update_look_alive() {
+    fn intermediate_modifications_pin_their_looks_until_ordered_publication() {
         let mut cache = ImageCache::default();
         let mut world = capture_world_for_tests();
+        let image_id = cache.image_id(7);
         let mut recycled = Vec::new();
-        let add = cache.intern(
-            AppearanceKey::Snapshot { object: 5, snapshot: 1, update: false },
-            vec![0, 0, 0, 0, 0x11],
-            &mut world,
-            &mut recycled,
-        );
-        let update = cache.intern(
-            AppearanceKey::Snapshot { object: 5, snapshot: 2, update: true },
-            vec![0, 0, 0, 0, 0x22],
-            &mut world,
-            &mut recycled,
-        );
-        assert_ne!(add, update);
-        cache.release_stale_add_appearances(&mut world);
-        assert!(!world.appearances.contains_key(&add));
-        assert!(world.appearances.contains_key(&update));
+        let first = cache.intern(vec![0, 0, 0, 0, 1], &mut world, &mut recycled);
+        for conn in [1, 2] {
+            cache.held.entry(conn).or_default().add(img(7, image_id, first, 0));
+        }
+        cache.finish_publication(&mut world, vec![]);
+
+        let mut history = Vec::new();
+        for i in 2..100 {
+            let appid = cache.intern(vec![0, 0, 0, 0, i], &mut world, &mut recycled);
+            cache.held.get_mut(&1).unwrap().replace(0, img(7, image_id, appid, 0));
+            history.push(appid);
+        }
+        assert!(history.iter().all(|id| world.appearances.contains_key(id)));
+        // The staged sender already captured the bodies for each ordered action.
+        let queued_looks = world.appearances.clone();
+        cache.finish_publication(&mut world, vec![]);
+        let last = history.pop().unwrap();
+        assert!(history.iter().all(|id| !world.appearances.contains_key(id)));
+        assert!(history.iter().all(|id| queued_looks.contains_key(id)));
+        assert!(world.appearances.contains_key(&first), "second link still holds the first look");
+        assert!(world.appearances.contains_key(&last));
+        cache.forget_connection(2);
+        cache.finish_publication(&mut world, vec![]);
+        assert!(!world.appearances.contains_key(&first));
+        assert!(world.appearances.contains_key(&last));
     }
 
     #[test]
     fn a_removed_live_image_keeps_its_wire_id_until_it_is_deleted() {
         let mut cache = ImageCache::default();
         let mut world = capture_world_for_tests();
-        let mut recycled = Vec::new();
         let id = cache.image_id(7);
-        let appid = cache.intern(
-            AppearanceKey::Snapshot { object: 7, snapshot: 1, update: false },
-            vec![0, 0, 0, 0, 0x11],
-            &mut world,
-            &mut recycled,
-        );
+        let appid = cache.intern(vec![0, 0, 0, 0, 0x11], &mut world, &mut Vec::new());
+        let link = cache.held.entry(1).or_default();
+        link.add(img(7, id, appid, 0));
+        link.remove(0);
+        cache.finish_publication(&mut world, vec![]);
 
-        // Removal from client.images leaves the DM /image alive. Its id and look
-        // must stay reserved so a new chat message does not inherit an old
-        // animation chain through a recycled id.
-        cache.release_unheld(&mut world, |_| true);
-        assert_eq!(cache.ids.get(&7), Some(&id));
-        assert!(cache.free_ids.is_empty());
-        assert!(world.appearances.contains_key(&appid));
+        assert_eq!(cache.image_id(7), id);
         assert_eq!(cache.image_id(8), id + 1);
-
-        // The actual deletion is the point where dd.exe recycles them.
-        cache.release_unheld(&mut world, |object| object != 7);
-        assert!(!cache.ids.contains_key(&7));
-        assert_eq!(cache.free_ids, vec![id]);
         assert!(!world.appearances.contains_key(&appid));
+        cache.finish_publication(&mut world, vec![7]);
+        assert!(!cache.ids.contains_key(&7));
         assert_eq!(cache.image_id(9), id);
+    }
+
+    #[test]
+    fn deletion_waits_for_the_last_link_even_if_it_disconnects() {
+        let mut cache = ImageCache::default();
+        let mut world = capture_world_for_tests();
+        let id = cache.image_id(7);
+        let appid = cache.intern(vec![0, 0, 0, 0, 0x11], &mut world, &mut Vec::new());
+        cache.held.entry(1).or_default().add(img(7, id, appid, 0));
+        cache.finish_publication(&mut world, vec![7]);
+        assert_eq!(cache.image_id(8), id + 1);
+        assert!(world.appearances.contains_key(&appid));
+        cache.forget_connection(1);
+        cache.finish_publication(&mut world, vec![]);
+        assert_eq!(cache.image_id(9), id);
+        assert!(!world.appearances.contains_key(&appid));
     }
 
     #[test]

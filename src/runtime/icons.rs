@@ -3,6 +3,7 @@ use crate::format::resources::Resources;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -81,7 +82,7 @@ fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     out
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Icon {
     width: usize,
     height: usize,
@@ -92,7 +93,7 @@ pub(crate) struct Icon {
     ref_state: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct State {
     name: String,
     moving: bool,
@@ -320,6 +321,27 @@ struct CachedIcon {
     next: Option<u32>,
 }
 
+// Both tables hold weak values only. Collisions cost a cache hit. A different
+// key can never supply pixels, and replacing a slot never retains its old DMI.
+const PIXEL_CACHE_SLOTS: usize = 2048;
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct ResourceSelection {
+    resource: u32,
+    state_string: u32,
+    moving: Option<bool>,
+    dir: i32,
+    frame: usize,
+}
+
+impl ResourceSelection {
+    fn bucket(self) -> usize {
+        let mut hash = DefaultHasher::new();
+        self.hash(&mut hash);
+        hash.finish() as usize % PIXEL_CACHE_SLOTS
+    }
+}
+
 pub(crate) struct DecodedIcons {
     entries: HashMap<u32, CachedIcon>,
     bytes: usize,
@@ -328,6 +350,8 @@ pub(crate) struct DecodedIcons {
     newest: Option<u32>,
     live_bases: HashMap<u32, Weak<Icon>>,
     insertions: usize,
+    selections: Vec<Option<(ResourceSelection, Weak<Icon>)>>,
+    selection_hits: u64,
 }
 
 impl Default for DecodedIcons {
@@ -342,7 +366,7 @@ impl Default for DecodedIcons {
 impl DecodedIcons {
     fn with_limit(limit: usize) -> Self {
         Self { entries: HashMap::new(), bytes: 0, limit, oldest: None, newest: None,
-            live_bases: HashMap::new(), insertions: 0 }
+            live_bases: HashMap::new(), insertions: 0, selections: Vec::new(), selection_hits: 0 }
     }
 
     pub(crate) fn memory_stats(&self) -> (usize, usize, usize, usize) {
@@ -351,6 +375,23 @@ impl DecodedIcons {
 
     fn values(&self) -> impl Iterator<Item = &Rc<Icon>> {
         self.entries.values().map(|entry| &entry.icon)
+    }
+
+    fn selection(&mut self, key: ResourceSelection) -> Option<Rc<Icon>> {
+        let (saved_key, pixels) = self.selections.get(key.bucket())?.as_ref()?;
+        if *saved_key != key {
+            return None;
+        }
+        let pixels = pixels.upgrade()?;
+        self.selection_hits += 1;
+        Some(pixels)
+    }
+
+    fn remember_selection(&mut self, key: ResourceSelection, pixels: &Rc<Icon>) {
+        if self.selections.is_empty() {
+            self.selections.resize_with(PIXEL_CACHE_SLOTS, || None);
+        }
+        self.selections[key.bucket()] = Some((key, Rc::downgrade(pixels)));
     }
 
     fn get(&mut self, id: u32) -> Option<Rc<Icon>> {
@@ -479,6 +520,13 @@ pub(crate) struct AppearanceIcons {
     /// Repeated appearance updates often use the same immutable pixel allocation.
     /// A weak reference releases its pixels and cannot alias a recycled address.
     last_pixels: Option<(Weak<Icon>, Val)>,
+    /// Two independently produced /icons can export the same DMI. Share their
+    /// backing allocations only if the original in-memory metadata also matches.
+    exported: Vec<Option<(u32, Weak<Icon>)>>,
+    private_slots_retired: u64,
+    pixel_encodes: u64,
+    reused_file_encodes: u64,
+    shared_exports: u64,
     /// Cache entries made for appearances, by the CRC of their bytes.
     by_crc: HashMap<u32, Vec<u32>>,
     /// Dynamic cache entries an appearance uses that no client list has yet.
@@ -511,6 +559,7 @@ impl IconStore<'_> {
         {
             // Only the intrinsic's unexposed results lie beyond this checkpoint.
             // Bytecodes that also return the temporary must keep those slots.
+            self.appearance.borrow_mut().private_slots_retired += (icons.len() - start) as u64;
             icons.truncate(start);
         }
     }
@@ -525,6 +574,17 @@ impl IconStore<'_> {
             .map(|tile| tile.capacity() * size_of::<Pixel>()).sum();
         let resources = self.dynamic.borrow().iter().map(|(_, bytes)| bytes.len()).sum();
         (icons.len(), decoded, resources)
+    }
+
+    pub(crate) fn pixel_activity(&self) -> serde_json::Value {
+        let appearances = self.appearance.borrow();
+        serde_json::json!({
+            "private_slots_retired": appearances.private_slots_retired,
+            "resource_selection_hits": self.decoded.borrow().selection_hits,
+            "pixel_encodes": appearances.pixel_encodes,
+            "reused_file_encodes": appearances.reused_file_encodes,
+            "shared_exports": appearances.shared_exports,
+        })
     }
 
     pub(crate) fn resources(&self) -> Result<&Resources, String> {
@@ -591,14 +651,34 @@ impl IconStore<'_> {
         }
     }
 
-    fn pixel_resource(&self, pixels: &Rc<Icon>) -> Val {
+    fn pixel_resource(&self, pixels: &mut Rc<Icon>) -> Val {
         if let Some((previous, value)) = &self.appearance.borrow().last_pixels
             && previous.as_ptr() == Rc::as_ptr(pixels)
         {
             return *value;
         }
+        let old_len = self.dynamic.borrow().len();
         let value = self.appearance_resource(pixels.file_bytes(), pixels.ref_bytes());
-        self.appearance.borrow_mut().last_pixels = Some((Rc::downgrade(pixels), value));
+        let mut appearances = self.appearance.borrow_mut();
+        appearances.pixel_encodes += 1;
+        if self.dynamic.borrow().len() == old_len {
+            appearances.reused_file_encodes += 1;
+        }
+        if appearances.exported.is_empty() {
+            appearances.exported.resize_with(PIXEL_CACHE_SLOTS, || None);
+        }
+        let bucket = value.data as usize % PIXEL_CACHE_SLOTS;
+        let previous = appearances.exported[bucket].as_ref()
+            .filter(|(resource, _)| *resource == value.data)
+            .and_then(|(_, saved)| saved.upgrade());
+        if let Some(previous) = previous
+            && !Rc::ptr_eq(pixels, &previous) && **pixels == *previous
+        {
+            *pixels = previous;
+            appearances.shared_exports += 1;
+        }
+        appearances.exported[bucket] = Some((value.data, Rc::downgrade(pixels)));
+        appearances.last_pixels = Some((Rc::downgrade(pixels), value));
         value
     }
 
@@ -825,12 +905,12 @@ impl Icon {
     /// each movement flag, or of the flag `moving` gives (which is then cleared).
     /// The kept states lose their name, so a later Blend pairs "" with ""
     /// (byondcore extractIcon).
-    fn select(&self, name: &str, moving: Option<bool>, dir: i32, frame: usize) -> Result<Self, String> {
+    fn select(self: &Rc<Self>, name: &str, moving: Option<bool>, dir: i32, frame: usize) -> Result<Rc<Self>, String> {
         // dd.exe does not runtime when `icon(file, state)` names a state the DMI
         // does not contain: it leaves the icon as the whole file. TG relies on
         // this for mask states that only exist in some icon revisions.
         if !self.states.iter().any(|state| state.name == name) {
-            return Ok(self.clone());
+            return Ok(Rc::clone(self));
         }
         let flags: &[bool] = match moving {
             Some(moving) => if moving { &[true] } else { &[false] },
@@ -854,12 +934,12 @@ impl Icon {
             state.moving = moving.is_none() && original.moving;
             states.push(state);
         }
-        Ok(Self {
+        Ok(Rc::new(Self {
             width: self.width,
             height: self.height,
             states,
             ref_state: Some(name.to_owned()),
-        })
+        }))
     }
 
     fn select_state(&self, original: &State, dir: i32, frame: usize) -> Result<State, String> {
@@ -1408,16 +1488,29 @@ impl Vm<'_> {
 
     pub(crate) fn icon_new(&self, args: &[Val]) -> Result<Val, String> {
         let arg = |i| args.get(i).copied().unwrap_or_else(Val::null);
-        let mut icon = self.read_icon(arg(0))?;
-        if arg(1).tag != 0 {
-            icon = Rc::new(icon.select(
-                &self.render_val(&arg(1)),
-                (arg(4).tag != 0).then(|| self.truthy(&arg(4))),
-                arg(2).as_f32() as i32,
-                arg(3).as_f32() as usize,
-            )?);
+        let source = arg(0);
+        let state = arg(1);
+        if state.tag == 0 {
+            return Ok(self.store_icon(self.read_icon(source)?));
         }
-        Ok(self.store_icon(icon))
+        let moving = (arg(4).tag != 0).then(|| self.truthy(&arg(4)));
+        let dir = arg(2).as_f32() as i32;
+        let frame = arg(3).as_f32() as usize;
+        // Resource IDs and string IDs have immutable meanings. File paths and
+        // mutable icon handles must read their current contents on each call.
+        let key = (source.tag == 0x0c && state.tag == 0x06).then_some(ResourceSelection {
+            resource: source.data, state_string: state.data, moving, dir, frame,
+        });
+        if let Some(key) = key
+            && let Some(pixels) = self.icon_store.decoded.borrow_mut().selection(key)
+        {
+            return Ok(self.store_icon(pixels));
+        }
+        let pixels = self.read_icon(source)?.select(&self.render_val(&state), moving, dir, frame)?;
+        if let Some(key) = key {
+            self.icon_store.decoded.borrow_mut().remember_selection(key, &pixels);
+        }
+        Ok(self.store_icon(pixels))
     }
 
     /// A freshly constructed `/icon()` with no source is a real zero-sized icon
@@ -1998,9 +2091,13 @@ impl Vm<'_> {
     /// reference, atom icon var; byondcore IconMath::AddToCache). Every dynamic
     /// cache file used this way is queued for the clients.
     pub(crate) fn appearance_icon(&self, value: Val) -> Val {
-        let value = if value.tag == PIXELS || (value.tag == 0x29 && self.is_icon(value)) {
-            let Ok(pixels) = self.icon_pixels(value) else { return value };
-            self.icon_store.pixel_resource(&pixels)
+        let value = if let Some(slot) = self.icon_slot(value) {
+            let mut icons = self.icon_store.icons.borrow_mut();
+            let Some(pixels) = icons.get_mut(slot as usize) else { return value };
+            self.icon_store.pixel_resource(pixels)
+        } else if value.tag == 0x29 && self.is_icon(value) {
+            let Ok(mut pixels) = self.icon_pixels(value) else { return value };
+            self.icon_store.pixel_resource(&mut pixels)
         } else {
             value
         };
@@ -2325,12 +2422,60 @@ mod client_ordinal_tests {
     fn appearance_reuses_pixels_until_mutated() {
         let store = store();
         let mut image = pixels([1, 2, 3, 255]);
-        let first = store.pixel_resource(&image);
-        assert_eq!(store.pixel_resource(&image), first);
+        let first = store.pixel_resource(&mut image);
+        assert_eq!(store.pixel_resource(&mut image), first);
         Rc::make_mut(&mut image).states[0].tiles[0][0] = [9; 4];
-        assert_ne!(store.pixel_resource(&image), first);
-        assert_eq!(store.pixel_resource(&pixels([1, 2, 3, 255])), first);
+        assert_ne!(store.pixel_resource(&mut image), first);
+        assert_eq!(store.pixel_resource(&mut pixels([1, 2, 3, 255])), first);
         assert_eq!(store.dynamic.borrow().len(), 2);
+    }
+
+    #[test]
+    fn repeated_resource_selections_have_independent_handles_and_shared_unmodified_pixels() {
+        crate::runtime::state::multi_vm_tests::with_test_vm(|vm| {
+            let mut source = pixels([11; 4]);
+            Rc::make_mut(&mut source).states[0].name = "idle".into();
+            let resource = vm.icon_store.cache_resource(String::new(), source.file_bytes());
+            let idle = Val { tag: 6, data: vm.alloc_string("idle".into()) };
+            let missing = Val { tag: 6, data: vm.alloc_string("absent".into()) };
+            let a = vm.icon_new(&[resource, idle]).unwrap();
+            let b = vm.icon_new(&[resource, idle]).unwrap();
+            assert_ne!(a, b);
+            assert!(Rc::ptr_eq(&vm.icon_pixels(a).unwrap(), &vm.icon_pixels(b).unwrap()));
+            let base = vm.read_icon(resource).unwrap();
+            let fallback = vm.icon_new(&[resource, missing]).unwrap();
+            assert!(Rc::ptr_eq(&vm.icon_pixels(fallback).unwrap(), &base));
+            let invalid_frame = vm.icon_new(&[resource, idle, Val::null(), Val::num(2.0)]).unwrap();
+            assert!(vm.icon_pixels(invalid_frame).unwrap().states.is_empty());
+            let checkpoint = vm.icon_store.icons.borrow().len();
+            let new_pixels = vm.draw_box(a, Val::null(), [Val::num(1.0); 4]).unwrap();
+            assert_eq!(vm.icon_in_place_since(a, new_pixels, checkpoint), a);
+            assert_eq!(vm.icon_pixels(a).unwrap().states[0].tiles[0][12], [0; 4]);
+            assert_eq!(vm.icon_pixels(b).unwrap().states[0].tiles[0][12], [11; 4]);
+            let c = vm.icon_new(&[resource, idle]).unwrap();
+            assert!(Rc::ptr_eq(&vm.icon_pixels(c).unwrap(), &vm.icon_pixels(b).unwrap()));
+        });
+    }
+
+    #[test]
+    fn repeated_exports_share_equal_pixels_and_preserve_distinct_savefile_metadata() {
+        let store = store();
+        let mut a = pixels([21; 4]);
+        let mut b = pixels([21; 4]);
+        let mut other = pixels([21; 4]);
+        Rc::make_mut(&mut other).ref_state = Some("west".into());
+        let resource = store.pixel_resource(&mut a);
+        assert_eq!(store.pixel_resource(&mut b), resource);
+        assert!(Rc::ptr_eq(&a, &b));
+        assert_eq!(store.pixel_resource(&mut other), resource);
+        assert!(!Rc::ptr_eq(&a, &other));
+        assert_ne!(a.ref_bytes(), other.ref_bytes());
+        Rc::make_mut(&mut b).states[0].tiles[0][0] = [5; 4];
+        assert_ne!(store.pixel_resource(&mut b), resource);
+        assert_eq!(a.states[0].tiles[0][0], [21; 4]);
+        let held = Rc::downgrade(&a);
+        drop(a);
+        assert!(held.upgrade().is_none());
     }
 
     #[test]

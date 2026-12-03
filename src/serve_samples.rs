@@ -240,6 +240,7 @@ impl Window {
             "connections": connections, "queued_bytes": queued_bytes, "commands": commands.len(),
             "pending_tasks": vm.pending.borrow().len(), "runtime_total": runtime_total, "runtime_sites": runtime_sites,
             "storage": storage, "wire_stage_us": WireStage::take(),
+            "pixel_activity": vm.icon_store.pixel_activity(),
             "objects": {"mobs": objects[0], "objs": objects[1], "arena_turfs": objects[2], "areas": objects[3],
                 "other_datums": objects[4], "arena_slots": slots, "virtual_cells": virtual_cells,
                 "list_slots": lists.slot_count(), "dead_lists": dead_lists, "dynamic_strings": vm.world.dyn_strings.borrow().len(),
