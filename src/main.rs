@@ -4232,7 +4232,7 @@ fn run(door: Option<net::door::Settings>) {
         },
         dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
         class_parents,
-        dead_lists: Default::default(),
+        dead_lists: engine::phase::PhaseCell::new(runtime::IdBits::for_heap()),
         assoc_only: Default::default(),
         lent_ids: Default::default(),
         tag_ids: Default::default(),
@@ -4425,7 +4425,7 @@ fn run(door: Option<net::door::Settings>) {
                 }
                 names
             }).collect()).unwrap_or_default(),
-            class_init_programs: RefCell::new(HashMap::new()),
+            class_init_programs: Default::default(),
             parent_methods: Default::default(),
             constructors: Default::default(),
             created_cfg: Cell::new(Some(0)),
@@ -5148,7 +5148,7 @@ fn run(door: Option<net::door::Settings>) {
                 }
                 names
             }).collect()).unwrap_or_default(),
-            class_init_programs: RefCell::new(HashMap::new()),
+            class_init_programs: Default::default(),
             parent_methods: Default::default(),
             constructors: Default::default(),
             created_cfg: Cell::new(Some(0)),

@@ -303,7 +303,7 @@ impl RefCounts {
     }
 
     pub(crate) fn with_class_paths(class_paths: std::rc::Rc<Vec<String>>) -> Self {
-        Self { class_paths, ..Self::default() }
+        Self { class_paths, released: std::array::from_fn(|_| IdBits::for_heap()), ..Self::default() }
     }
 
     pub(crate) fn remember_class(&mut self, id: u32, class: u32) {
@@ -507,7 +507,7 @@ impl RefCounts {
     fn enter_large_world(&mut self) {
         if self.large.is_some() { return; }
         self.deferred_frames = HashSet::new();
-        let mut pending = Pending::default();
+        let mut pending = Pending { words: std::array::from_fn(|_| IdBits::for_heap()), ..Default::default() };
         for (tag, id, _) in std::mem::take(&mut self.zero).into_iter()
             .chain(std::mem::take(&mut self.deferred))
         {

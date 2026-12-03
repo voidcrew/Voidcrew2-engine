@@ -117,16 +117,22 @@ struct BitPage {
 /// individual bits until the last exception disappears.
 #[derive(Default)]
 pub(crate) struct IdBits {
+    // A fixed low-ID window serves the frequently accessed collector words.
+    // Uniform and mixed sparse pages still represent the unbounded tail.
+    direct_words: usize,
+    direct: Vec<u64>,
     full: Vec<u64>,
     mixed: Pages<BitPage>,
     count: usize,
 }
 
 impl IdBits {
+    pub(crate) fn for_heap() -> Self { Self { direct_words: 1 << 16, ..Self::default() } }
+
     pub(crate) fn len(&self) -> usize { self.count }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.full.capacity() * size_of::<u64>() + self.mixed.bytes()
+        (self.direct.capacity() + self.full.capacity()) * size_of::<u64>() + self.mixed.bytes()
     }
 
     fn full(&self, page: usize) -> bool {
@@ -135,6 +141,8 @@ impl IdBits {
 
     #[inline]
     pub(super) fn word(&self, id: u32) -> u64 {
+        let index = id as usize / 64;
+        if index < self.direct_words { return self.direct.get(index).copied().unwrap_or(0); }
         let page = id as usize / BITS;
         if let Some(mixed) = self.mixed.get(page) {
             mixed.words[id as usize / 64 % WORDS]
@@ -162,6 +170,14 @@ impl IdBits {
     }
 
     pub(super) fn insert(&mut self, id: u32) {
+        let index = id as usize / 64;
+        if index < self.direct_words {
+            if self.direct.len() <= index { self.direct.resize(index + 1, 0); }
+            let bit = 1u64 << (id % 64);
+            self.count += usize::from(self.direct[index] & bit == 0);
+            self.direct[index] |= bit;
+            return;
+        }
         let page = id as usize / BITS;
         if self.full(page) { return; }
         let mixed = self.mixed.entry(page, || BitPage { words: [0; WORDS], count: 0 });
@@ -179,6 +195,15 @@ impl IdBits {
     }
 
     pub(super) fn remove(&mut self, id: u32) {
+        let index = id as usize / 64;
+        if index < self.direct_words {
+            if let Some(word) = self.direct.get_mut(index) {
+                let bit = 1u64 << (id % 64);
+                self.count -= usize::from(*word & bit != 0);
+                *word &= !bit;
+            }
+            return;
+        }
         let page = id as usize / BITS;
         let mixed = if self.full(page) {
             self.full[page / 64] &= !(1 << (page % 64));
@@ -199,6 +224,18 @@ impl IdBits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_words_and_sparse_pages_share_count_and_iteration() {
+        let mut bits = IdBits { direct_words: 32, ..Default::default() };
+        for id in [0, 2047, 2048, 2048, 4096] { bits.insert(id); }
+        assert_eq!(bits.len(), 4);
+        bits.remove(2047);
+        bits.remove(2047);
+        assert_eq!(bits.len(), 3);
+        assert_eq!(bits.unset_below(2049).count(), 2047);
+        assert!(bits.contains(2048) && bits.contains(4096) && !bits.contains(2047));
+    }
 
     #[test]
     fn uniform_pages_drop_storage_and_preserve_neighboring_exceptions() {

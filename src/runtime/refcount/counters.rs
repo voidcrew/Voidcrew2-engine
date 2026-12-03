@@ -6,7 +6,7 @@ use super::super::id_pages::Pages;
 const PAGE: usize = 256;
 // Most boot objects and many small-world references use low IDs. Cap the
 // dense prefix so a long-running world's historical tail stays sparse.
-const DIRECT: usize = 128 * 1024;
+const DIRECT: usize = 2 * 1024 * 1024;
 
 struct Page {
     counts: [u8; PAGE],

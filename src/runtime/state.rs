@@ -2458,7 +2458,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) lifecycle: super::lifecycle::WorldLifecycle,
     pub(crate) class_inits: Vec<u32>,
     pub(crate) class_init_overrides: Vec<Vec<u32>>,
-    pub(crate) class_init_programs: RefCell<HashMap<u32, Option<Rc<super::initializers::Initializer>>>>,
+    pub(crate) class_init_programs: std::cell::OnceCell<Box<[std::cell::OnceCell<Option<Rc<super::initializers::Initializer>>>]>>,
     /// Per-DMB constructor resolution, including classes with no New proc.
     pub(crate) parent_methods: std::cell::OnceCell<Vec<std::cell::OnceCell<Option<usize>>>>,
     pub(crate) constructors: std::cell::OnceCell<Box<[std::cell::OnceCell<Option<usize>>]>>,
@@ -3480,7 +3480,7 @@ pub(super) mod multi_vm_tests {
                 lifecycle: Default::default(),
                 class_inits: vec![0xFFFF; class_count],
                 class_init_overrides: vec![Vec::new(); class_count],
-                class_init_programs: RefCell::new(HashMap::new()),
+                class_init_programs: Default::default(),
                 parent_methods: Default::default(),
                 constructors: Default::default(),
                 class_flags_rc: Rc::new(vec![0; class_count]),

@@ -19,6 +19,7 @@ mod filters;
 mod generator;
 mod icons;
 mod id_pages;
+pub(crate) use id_pages::IdBits;
 mod initializers;
 mod json;
 mod lifecycle;

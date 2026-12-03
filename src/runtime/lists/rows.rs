@@ -34,7 +34,7 @@ pub(crate) struct ListRows<T> {
 
 impl<T: Default> ListRows<T> {
     pub(super) fn with_boot_prefix(large: bool) -> Self {
-        Self { direct_limit: if large { 1 << 20 } else { 0 }, ..Default::default() }
+        Self { direct_limit: if large { 1 << 20 } else { 2048 }, ..Default::default() }
     }
 
     pub(crate) fn len(&self) -> usize { self.len }

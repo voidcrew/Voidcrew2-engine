@@ -89,7 +89,7 @@ impl Heap<'_> {
         self.class_of(id).is_some()
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn class_of(&self, id: u32) -> Option<u32> {
         if is_tile(id) { return self.tiles?.class_of(id); }
         self.objects.borrow().get(id as usize).map(|s| s.class_id).filter(|&class| class != DELETED_CLASS)

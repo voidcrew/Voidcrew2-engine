@@ -1321,7 +1321,8 @@ impl<'a> Vm<'a> {
             if budget % 16384 == 0 && self.boot_progress.is_some() {
                 self.boot_progress("bytecode", false, Some(pc));
             }
-            if pair && budget % 16384 != 16383 {
+            while pair && budget % 16384 != 16383
+                && (TICK || self.exec.text_dispatch.get() != super::refcount::TextDispatch::Pending) {
                 // Branches still land on original word offsets. Consume a marker only
                 // when it is actually reached, so a jump past it inherits the old line.
                 let prefix = words[pc];
@@ -1336,14 +1337,17 @@ impl<'a> Vm<'a> {
                             stack.push(self.live_operand(f, value));
                             next
                         }),
+                    0x50 if pc + 2 < words.len() => {
+                        stack.push(Val::num(words[pc + 1] as i32 as f32));
+                        Some(pc + 2)
+                    }
                     _ => None,
                 };
-                if let Some(next) = next {
-                    #[cfg(feature = "vm-counters")]
-                    crate::vm_counters::instruction(prefix);
-                    budget += 1;
-                    pc = next;
-                }
+                let Some(next) = next else { break };
+                #[cfg(feature = "vm-counters")]
+                crate::vm_counters::instruction(prefix);
+                budget += 1;
+                pc = next;
             }
             #[cfg(feature = "level-check")]
             if let Some(check) = check {
@@ -2478,9 +2482,10 @@ impl<'a> Vm<'a> {
                 0x3e | 0x3f | 0x40 | 0x41 | 0x42 | 0x6a => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
-                    if matches!(op, 0x3e..=0x40) && a.tag == 0x2a && b.tag == 0x2a {
+                    if (matches!(op, 0x3e..=0x40) || (op == 0x41 && b.as_f32() != 0.0))
+                        && a.tag == 0x2a && b.tag == 0x2a {
                         let (x, y) = (a.as_f32(), b.as_f32());
-                        stack.push(Val::num(match op { 0x3e => x + y, 0x3f => x - y, _ => x * y }));
+                        stack.push(Val::num(match op { 0x3e => x + y, 0x3f => x - y, 0x40 => x * y, _ => x / y }));
                         continue;
                     }
                     let symbol = match op { 0x3e => "+", 0x3f => "-", 0x40 => "*", 0x41 => "/", 0x42 => "%", _ => "**" };
