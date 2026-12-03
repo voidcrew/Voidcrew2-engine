@@ -155,6 +155,7 @@ pub(crate) struct WorldState {
     pub(crate) assoc: PhaseCell<ListRows<Assoc>>,
     pub(crate) control_freak: u16,
     pub(crate) show_verb_panel: bool,
+    pub(crate) preload_rsc: u8,
     pub(crate) class_defaults: Vec<Vec<(u32, Val)>>,
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
     /// read must return a non-list sentinel, not the first element.
@@ -1470,12 +1471,13 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     None
                 };
                 if let Some(cid) = class_id {
-                    if cid == BUILTIN_CLIENT_CLASS as usize {
-                        match f.world.strings.get(*id as usize).map(String::as_str) {
-                            Some("control_freak") => return Val::num(f32::from(f.world.control_freak)),
-                            Some("show_verb_panel") => return Val::num(f32::from(f.world.show_verb_panel)),
-                            _ => {}
-                        }
+                    // The DMB stores these startup settings in the world header,
+                    // outside the per-class defaults consulted by DM initial().
+                    if frame_class_is_client(f, cid)
+                        && matches!(f.world.strings.get(*id as usize).map(String::as_str),
+                            Some("control_freak" | "preload_rsc" | "show_verb_panel"))
+                    {
+                        return Val::null();
                     }
                     if let Some(defs) = f.world.class_defaults.get(cid) {
                         for (k, v) in defs {
@@ -3073,7 +3075,7 @@ pub(super) mod multi_vm_tests {
                 "filters", "client", "mob", "key", "ckey", "density", "opacity",
                 "parent_type", "transform", "time", "timeofday", "realtime", "tick_lag",
                 "tick_usage", "fps", "log", "maxx", "maxy", "maxz", "blur", "glow",
-                cfg.tag, "second_glow", "inactivity",
+                cfg.tag, "second_glow", "inactivity", "control_freak", "preload_rsc", "show_verb_panel",
             ]
             .into_iter()
             .map(String::from)
@@ -3274,6 +3276,7 @@ pub(super) mod multi_vm_tests {
             let world = WorldOwner::new(WorldState {
                 control_freak: 0,
                 show_verb_panel: true,
+                preload_rsc: 1,
                 objects: Default::default(),
                 dmlists: Default::default(),
                 assoc: Default::default(),

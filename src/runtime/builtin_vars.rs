@@ -362,6 +362,21 @@ mod tests {
     }
 
     #[test]
+    fn client_header_settings_have_null_dm_initial_values() {
+        use super::{BUILTIN_CLIENT_CLASS, Val, Var, get_var};
+        crate::runtime::with_test_vm(|vm| {
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let frame = vm.standalone_frame(client, 0);
+            frame.set_cache(client);
+            for name in ["control_freak", "show_verb_panel", "preload_rsc"] {
+                let id = vm.alloc_string(name.into());
+                vm.set_field_by_name(client, name, Val::num(1.0));
+                assert_eq!(get_var(&frame, &Var::Initial(Box::new(Var::Field(id)))), Val::null());
+            }
+        });
+    }
+
+    #[test]
     fn client_timing_vars_reach_the_builtin_write_hook() {
         assert!(is_rule_var("fps"));
         assert!(is_rule_var("tick_lag"));

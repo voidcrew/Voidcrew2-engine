@@ -348,6 +348,7 @@ fn start_client(
         vm.outbound.borrow_mut().push(Outbound::MousePointer { client: client_id, value });
     }
     if client_class == runtime::BUILTIN_CLIENT_CLASS {
+        vm.set_field_by_name(client, "preload_rsc", Val::num(f32::from(vm.world.preload_rsc)));
         vm.set_field_by_name(client, "control_freak", Val::num(f32::from(vm.world.control_freak)));
         vm.set_field_by_name(client, "show_verb_panel", Val::num(f32::from(vm.world.show_verb_panel)));
     }
@@ -3183,6 +3184,8 @@ fn run(door: Option<net::door::Settings>) {
     let control_freak_id = id_of("control_freak");
     let show_verb_panel = h.flags & net::messages::NO_VERB_PANEL == 0;
     let show_verb_panel_id = id_of("show_verb_panel");
+    let preload_rsc = net::messages::compiled_preload_rsc(h.flags);
+    let preload_rsc_id = id_of("preload_rsc");
     let genders = ["neuter", "male", "female", "plural"].map(|g| Val { tag: 0x06, data: id_of(g) });
     // Ids of the built-in vars read from a class entry's own fields.
     let entry_text_ids = ["text", "desc", "suffix", "maptext"].map(|n| id_of(n));
@@ -3472,6 +3475,9 @@ fn run(door: Option<net::door::Settings>) {
                 }
             }
             if class_paths.get(i).is_some_and(|path| path == "/client" || path.starts_with("/client/")) {
+                if preload_rsc_id != 0xffff {
+                    map.entry(preload_rsc_id).or_insert(Val::num(f32::from(preload_rsc)));
+                }
                 if control_freak_id != 0xffff {
                     map.insert(control_freak_id, Val::num(f32::from(control_freak)));
                 }
@@ -4195,6 +4201,7 @@ fn run(door: Option<net::door::Settings>) {
         class_defaults: defaults,
         control_freak,
         show_verb_panel,
+        preload_rsc,
         class_list_defaults: list_defaults,
         class_tags,
         class_var_order,

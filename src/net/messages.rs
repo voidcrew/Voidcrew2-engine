@@ -256,13 +256,18 @@ pub fn flick_state(state: &str, kind: u8, ref_id: u32, icon: u32, aux: u16) -> V
 /// BYOND build number carried by the 0x003b body (516.1667).
 pub const BYOND_BUILD: u32 = 1667;
 
+/// Native client default associated with the two compiled preload flags.
+pub fn compiled_preload_rsc(flags: u32) -> u8 {
+    if flags & 0x1000 != 0 { 2 } else { u8::from(flags & 0x0800 == 0) }
+}
+
 /// 0x003b: global config.
 ///
 /// Layout (DD's `ServerSendClientFlags`): `[0:8]` per-flag bytes, `[8:12]`
 /// resource count, `[12:16]` FormatFlags (the DMB header flags), `[16:20]` the
 /// server protocol version (516) and minimum client version (490) as u16s,
 /// then the link's local/listed byte, that byte and FormatFlags `0x20000`,
-/// the `client.command_text` cstring, the `/client` `default_verb_category`
+/// the external `client.preload_rsc` URL cstring, the `/client` `default_verb_category`
 /// cstring, an optional is-null byte (only when that cstring is empty), the
 /// marker `0xff`, the BYOND build and the DMB compile version.
 ///
@@ -270,7 +275,7 @@ pub const BYOND_BUILD: u32 = 1667;
 /// 12`; byte 5 carries `client.show_verb_panel` (DMB flag `0x0400` clears it).
 /// Not derived yet: bytes 0-1 (set by flag bits 2/3, else whether `/client`
 /// overrides two built-in procs), bytes 2 and 4 (unnamed link fields), the
-/// extra flags word DD writes when bit 31 is set, the live command text and
+/// extra flags word DD writes when bit 31 is set, the per-client external preload URL and
 /// the DMB version, which is written as 516.
 ///
 /// The local byte is written as 1; `set_link_local` patches it per connection.
@@ -1672,6 +1677,17 @@ mod tests {
         assert_eq!(flick_resource(0x1234, 2, 0x456, 7),
                    [1, 0x34, 0x12, 0, 0, 2, 0x56, 4, 0, 0, 7, 0]);
         assert_eq!(flick_resource(0, 1, 17, 0), [1, 0, 0, 0, 0, 1, 17, 0, 0, 0]);
+    }
+
+    #[test]
+    fn numeric_preload_defaults_match_the_two_config_bytes() {
+        for (flags, expected, switches) in [(0, 1, [0, 0]), (0x800, 0, [1, 0]),
+                                             (0x1000, 2, [0, 1]), (0x1800, 2, [1, 1])] {
+            assert_eq!(compiled_preload_rsc(flags), expected);
+            let config = world_config(flags, 2, BYOND_BUILD, None);
+            assert_eq!(&config[6..8], &switches);
+            assert_eq!(config[22], 0);
+        }
     }
 
     #[test]
