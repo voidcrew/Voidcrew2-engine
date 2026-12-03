@@ -8148,6 +8148,44 @@ mod tests {
     }
 
     #[test]
+    fn three_windows_on_one_link_keep_their_documents_queries_and_topics() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut peer = MockClient::login(&mut server, addr);
+        peer.read_until(S2C_CLIENT_READY);
+        let link = server.clients[0].conn_id;
+        assert!(server.bind_vm_client(link, 17));
+
+        for req in 1..=3 {
+            let window = format!("tgui-window-{req}");
+            let document = browse(&format!("document {req}"), &format!("window={window}"), false);
+            server.send_to_clients(&[17], S2C_BROWSE, &document);
+            server.send_winget_query(17, &window, "", req, 1);
+            server.poll(Duration::ZERO).unwrap();
+            let frames = peer.read_until(S2C_WINGET);
+            assert!(frames.contains(&(S2C_BROWSE, document)));
+            assert_eq!(frames.last(), Some(&(S2C_WINGET, winget_query(&window, "", req, 1))));
+        }
+        assert!(server.take_winget_replies().is_empty());
+
+        for req in [2, 3, 1] {
+            let href = format!("?tgui=1&type=ready&window_id=tgui-window-{req}");
+            peer.send(&mut server, C2S_TOPIC, &Writer::new().cstr(&href).finish());
+            peer.send(&mut server, S2C_WINGET, &winget_reply("MAIN", req));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server.winget_sent.is_empty() && Instant::now() < deadline {
+            server.poll(Duration::from_millis(2)).unwrap();
+        }
+        assert_eq!(server.take_winget_replies(), [2, 3, 1].map(|req| (req, "MAIN".into())));
+        let topics = server.take_topics().into_iter().map(|topic| (topic.connection, topic.href)).collect::<Vec<_>>();
+        assert_eq!(topics, [2, 3, 1].map(|req| (link, format!("tgui=1&type=ready&window_id=tgui-window-{req}"))));
+    }
+
+    #[test]
     fn door_constructor_gets_its_skin_reply_before_releasing_browser_output() {
         let mut server = Server::bind(ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
