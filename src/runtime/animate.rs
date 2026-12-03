@@ -372,7 +372,7 @@ impl Vm<'_> {
         r.objects.retain(|&id, anim| {
             let alive = heap.exists(id) && heap.created_seq(id) == anim.created;
             let expired = if alive {
-                remove_sequences(&self.world.ref_counts, &mut anim.steps, |head| head.end >= 0.0 && head.end < now - 3.5)
+                prune_elapsed_sequences(&self.world.ref_counts, &mut anim.steps, now)
             } else {
                 clear_steps(&self.world.ref_counts, &mut anim.steps);
                 true
@@ -877,14 +877,22 @@ fn remove_sequences(
     steps: &mut Vec<AnimStep>,
     mut doomed: impl FnMut(&AnimStep) -> bool,
 ) -> bool {
+    remove_sequences_at(counts, steps, |_, head| doomed(head))
+}
+
+fn remove_sequences_at(
+    counts: &RefCell<super::refcount::RefCounts>,
+    steps: &mut Vec<AnimStep>,
+    mut doomed: impl FnMut(usize, &AnimStep) -> bool,
+) -> bool {
     let old_len = steps.len();
-    let mut first = true;
+    let mut index = 0;
     let mut remove = false;
     steps.retain(|step| {
-        if first || step.is_head() {
-            remove = doomed(step);
-            first = false;
+        if index == 0 || step.is_head() {
+            remove = doomed(index, step);
         }
+        index += 1;
         if remove {
             release_step(counts, step);
         }
@@ -894,6 +902,17 @@ fn remove_sequences(
         first.flags &= !SEQ_HEAD;
     }
     steps.len() != old_len
+}
+
+/// A plain successor can finish before the next animate() call. Remove its
+/// superseded predecessors in the same pass, while its start is still known.
+fn prune_elapsed_sequences(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>, now: f64) -> bool {
+    let cutoff = now - 3.5;
+    let successor = steps.iter().rposition(|s| s.flags & SEQ_HEAD != 0 && s.start < cutoff);
+    remove_sequences_at(counts, steps, |index, head| {
+        (head.end >= 0.0 && head.end < cutoff)
+            || (head.flags & STEP_SUPERSEDED != 0 && successor.is_some_and(|next| index < next))
+    })
 }
 
 /// Stop a sequence looping: it ends at its next loop boundary after `at`.
@@ -914,7 +933,7 @@ fn end_loop(head: &mut AnimStep, at: f64) {
 /// Settle the existing sequences before a new one starts.
 fn start_sequence(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>, step: &mut AnimStep, flags: u32, tag: u32, now: f64, delay: &mut f64) {
     // Sequences that have run out are dropped (DD allows 3.5 ticks of grace).
-    remove_sequences(counts, steps, |head| head.end >= 0.0 && head.end < now - 3.5);
+    prune_elapsed_sequences(counts, steps, now);
     if flags & ANIMATION_END_NOW != 0 {
         if tag == 0 {
             clear_steps(counts, steps);
@@ -1101,6 +1120,21 @@ mod tests {
             assert_eq!(updates[0].steps[0].uid, 3);
             assert!(vm.take_animations().is_empty());
         });
+    }
+
+    #[test]
+    fn finite_replacement_retires_old_loop_and_preserves_later_parallel_steps() {
+        let mut steps = vec![
+            step(STEP_SUPERSEDED, 0, 0.0, -1.0),
+            step(0, 0, 0.0, -1.0),
+            step(SEQ_HEAD, 0, 10.0, 11.0),
+            step(ANIMATION_PARALLEL, 7, 11.0, -1.0),
+        ];
+        assert!(!prune_elapsed_sequences(&Default::default(), &mut steps, 9.0));
+        assert!(!prune_elapsed_sequences(&Default::default(), &mut steps, 13.5));
+        assert!(prune_elapsed_sequences(&Default::default(), &mut steps, 15.0));
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].tag, 7);
     }
 
     #[test]
