@@ -28,7 +28,7 @@ pub(super) fn is_rule_var(name: &str) -> bool {
             | "movement_mode" | "tick_usage" | "map_cpu" | "type" | "verbs" | "address" | "gender"
             | "vars" | "script" | "inactivity" | "authenticate" | "parent_type" | "virtual_eye"
             | "computer_id" | "connection" | "loc" | "x" | "y" | "z" | "screen_loc" | "locs"
-            | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag"
+            | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "show_popup_menus"
     )
 }
 
@@ -153,7 +153,8 @@ impl Vm<'_> {
     }
 
     fn builtin_write(&self, f: &Frame, owner: Val, id: u32, value: Val) -> Result<bool, String> {
-        let Some(name) = self.strings.get(id as usize).map(String::as_str) else { return Ok(false) };
+        let name = self.string_text(id);
+        let name = name.as_ref();
         match owner.tag {
             APPEARANCE => {
                 return Err(format!("Static appearances are not modifiable. (Attempted to assign appearance.{name}.)"));
@@ -188,6 +189,14 @@ impl Vm<'_> {
             if !unchanged {
                 return Err(error);
             }
+        }
+        if is_client && name == "show_popup_menus" {
+            let enabled = self.truthy(&value);
+            if self.field_by_name(owner, name).is_none_or(|old| self.truthy(&old) != enabled) {
+                self.outbound.borrow_mut().push(Outbound::PopupMenus { client: owner.data, enabled });
+            }
+            self.set_field_by_name(owner, name, Val::num(u8::from(enabled) as f32));
+            return Ok(true);
         }
         if is_client && matches!(name, "fps" | "tick_lag") {
             // `Client_WriteVar` (10174a70) stores `fps` as 1000/fps and

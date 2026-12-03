@@ -1,0 +1,26 @@
+window "main"
+	elem "main"
+		type=MAIN
+		title="Return interface fixture"
+		size=480x320
+		is-default=true
+	elem "mapwindow"
+		type=MAP
+		pos=0,0
+		size=240x240
+		is-default=true
+	elem "browseroutput"
+		type=BROWSER
+		pos=240,0
+		size=240x240
+	elem "statwindow"
+		type=INFO
+		pos=0,240
+		size=240x80
+		is-default=true
+	elem "returnbutton"
+		type=BUTTON
+		pos=245,245
+		size=175x35
+		text="Fixture reconnect"
+		command=".reconnect"

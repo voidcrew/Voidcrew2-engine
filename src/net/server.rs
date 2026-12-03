@@ -502,6 +502,8 @@ enum Phase {
     StartingClient,
     DoorHold { ready: Instant },
     Redirecting { deadline: Instant },
+    /// No further input or publication. Flush the quit reply before FIN.
+    Quitting { deadline: Instant },
     Active,
 }
 
@@ -670,6 +672,7 @@ struct Client {
     // surviving placements. The game thread owns these across map windows.
     hud_members: HashMap<u32, Vec<u32>>,
     identity_members: Vec<u32>,
+    show_popup_menus: bool,
     map: MapLink,
 }
 
@@ -900,8 +903,8 @@ fn ui_frame(typ: u16) -> bool {
 }
 
 impl Client {
-    fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), identity_members: Vec::new(), map: MapLink::new(addr, conn_id) }
+    fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64, show_popup_menus: bool) -> Self {
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), identity_members: Vec::new(), show_popup_menus, map: MapLink::new(addr, conn_id) }
     }
 
     fn retain_hud_members(&mut self, world: &mut WireWorld, hud: &WireHud, replace: bool) {
@@ -1137,6 +1140,7 @@ impl MapLink {
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
     /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
+        if matches!(self.phase, Phase::Quitting { .. }) { return; }
         if matches!(self.phase, Phase::AwaitingCertificate { .. } | Phase::AwaitingAdmission | Phase::DoorHold { .. } | Phase::Redirecting { .. })
             && !matches!(typ, S2C_QUIT | lifecycle::S2C_HOST_TEXT | S2C_CONNECTION_TEST)
         {
@@ -2944,7 +2948,7 @@ fn link_local_frame(phase: Phase, typ: u16) -> bool {
         Phase::Handshake => typ == C2S_HANDSHAKE,
         Phase::AwaitingLogin => typ == C2S_HANDSHAKE,
         Phase::DoorHold { .. } | Phase::AwaitingAdmission | Phase::StartingClient
-        | Phase::AwaitingCertificate { .. } | Phase::Redirecting { .. } => false,
+        | Phase::AwaitingCertificate { .. } | Phase::Redirecting { .. } | Phase::Quitting { .. } => false,
         Phase::Active => matches!(typ,
             C2S_HANDSHAKE | C2S_RESDECLARE | C2S_RESOURCE |
             C2S_VERB_REQUEST | C2S_KEEPALIVE | C2S_SYNC_MARKER | C2S_IDLE_REPLY |
@@ -5839,6 +5843,7 @@ impl Server {
         let mut preadmit_frames = 0;
         while !self.clients[idx].intake.blocked() && !self.clients[idx].out_overflow {
             let c = &mut self.clients[idx];
+            if matches!(c.phase, Phase::Quitting { .. }) { break; }
             let preadmit = !self.lifecycle.admitted(c);
             let pending_topic = self.lifecycle.topic_pending.contains(&c.conn_id);
             let before = budget;
@@ -5919,7 +5924,7 @@ impl Server {
                     let _ = s.set_nodelay(true);
                     let conn_id = self.next_conn_id;
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
-                    let mut c = Client::new(s, addr, conn_id);
+                    let mut c = Client::new(s, addr, conn_id, self.default_show_popup_menus());
                     c.require_hub_cert = self.config.strict_login();
                     c.map.connected = now;
                     c.reader
@@ -6139,6 +6144,11 @@ impl Server {
             }
         }
         for (i, client) in self.clients.iter().enumerate() {
+            if let Phase::Quitting { deadline } = client.phase
+                && (client.out.is_empty() || flush_time >= deadline)
+            {
+                closed.push(i);
+            }
             if let TopicIo::Writing(start) = client.topic_io
                 && (client.out.is_empty() || flush_time.duration_since(start) >= Duration::from_secs(10))
             {
@@ -6469,8 +6479,7 @@ impl Server {
             // needs it before it will declare resources and send 0x00b7.
             // DD's local/listed byte: a loopback peer is the host's own
             // machine. (Config-listed addresses are not modelled.)
-            let mut config_body = self.config.config_body.clone();
-            set_link_local(&mut config_body, c.addr.ip().is_loopback());
+            let config_body = Self::client_config(&self.config, c);
             c.perspective_sent = config_body.get(12..16)
                 .and_then(le32)
                 .is_some_and(|flags| flags & 0x0800_0000 != 0);
@@ -6515,6 +6524,29 @@ impl Server {
         }
     }
 
+    pub fn default_show_popup_menus(&self) -> bool {
+        self.config.world_flags & NO_POPUP_MENUS == 0
+    }
+
+    fn client_config(config: &ServerConfig, c: &Client) -> Vec<u8> {
+        let mut body = config.config_body.clone();
+        set_link_local(&mut body, c.addr.ip().is_loopback());
+        set_config_flag(&mut body, NO_POPUP_MENUS, !c.show_popup_menus);
+        body
+    }
+
+    pub fn set_popup_menus(&mut self, client: u32, enabled: bool) {
+        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
+        if c.show_popup_menus == enabled { return; }
+        c.show_popup_menus = enabled;
+        // Before the resource manifest the initial config will carry the value.
+        if c.res_listed {
+            let mut body = Self::client_config(&self.config, c);
+            set_eye_perspective(&mut body, c.perspective_sent);
+            c.send(S2C_CONFIG, &body);
+        }
+    }
+
     /// Keep the link's `0x003b` FormatFlags in step with `client.perspective`.
     ///
     /// BYOND writes the `EYE_PERSPECTIVE` bit on the link and resends the
@@ -6524,9 +6556,7 @@ impl Server {
         if self.clients[idx].perspective_sent == eye_perspective {
             return;
         }
-        let addr = self.clients[idx].addr;
-        let mut body = self.config.config_body.clone();
-        set_link_local(&mut body, addr.ip().is_loopback());
+        let mut body = Self::client_config(&self.config, &self.clients[idx]);
         set_eye_perspective(&mut body, eye_perspective);
         self.clients[idx].send(S2C_CONFIG, &body);
         self.clients[idx].perspective_sent = eye_perspective;
@@ -7061,6 +7091,19 @@ impl Server {
             self.clients[idx].ui_event("received", typ, body.len());
         }
         match typ {
+            C2S_QUIT => {
+                // Stock acknowledges a voluntary quit with a zero reason. The
+                // client can already be opening another socket for .reconnect.
+                let deadline = self.now_instant() + Duration::from_secs(10);
+                let client = &mut self.clients[idx];
+                client.ui_event("quit_ack", typ, 2);
+                client.send(S2C_QUIT, &0u16.to_le_bytes());
+                client.phase = Phase::Quitting { deadline };
+                let conn = client.conn_id;
+                let object = client.vm_client.take();
+                self.purge_link_queues(conn, object);
+                self.closed_clients.extend(object);
+            }
             C2S_RESDECLARE => {
                 if body.len() < 4 {
                     return Ok(());
@@ -7477,6 +7520,13 @@ impl Server {
             _ if dd_handles_c2s(typ) => {
                 // DD has a handler for this id that rustyond does not implement
                 // yet; keep the link.
+                // Observe only the kind of an ordinary, admitted game request.
+                // A stock client's local commands can otherwise appear inert.
+                if ui_events() && self.lifecycle.admitted(&self.clients[idx])
+                    && dd_handles_game_c2s(typ)
+                {
+                    self.clients[idx].ui_event("unhandled_game", typ, body.len());
+                }
                 if wire_log_enabled() {
                     self.clients[idx].log(format!("unhandled c2s type=0x{typ:04x} len={}", body.len()));
                 }
@@ -8065,14 +8115,33 @@ mod tests {
 
         // The same account passes the stock door again: a dropped link the engine has not
         // noticed yet, or a second client. Another spelling, the same ckey.
-        let (_new, second) = arrive(&mut server, "door fixture");
+        let (mut returning, second) = arrive(&mut server, "door fixture");
         let outcome = server.resolve_duplicate_key(second.connection);
         assert!(outcome.keep_new);
         // The caller deletes the old VM client itself, before the new client/New runs.
         assert_eq!(outcome.ended_clients, vec![17]);
         assert!(server.take_closed_clients().is_empty());
         assert_eq!(old.read_until(S2C_QUIT).last(), Some(&(S2C_QUIT, vec![3, 0])));
-        assert!(server.admit_login(second.connection));
+        // Drive the replacement through the same constructor and publication
+        // path as a fresh join. A lingering hold would consume the preload
+        // while withholding the browser document and the live map.
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        assert!(server.begin_client_new(second.connection));
+        assert!(server.bind_vm_client(second.connection, 18));
+        server.clients[0].player_ready = true;
+        server.send_to_clients(&[18], S2C_BROWSE, b"returning document");
+        server.send_winget_query(18, "mapwindow", "size", 24, 0);
+        returning.send(&mut server, C2S_PRODUCED, &[]);
+        let before = returning.read_until(S2C_WINGET);
+        assert!(before.iter().any(|(kind, _)| *kind == S2C_SKIN_TEXT));
+        returning.send(&mut server, S2C_WINGET, &winget_reply("320x240", 24));
+        assert_eq!(server.take_winget_replies(), [(24, "320x240".to_owned())]);
+        server.finish_client_new(second.connection);
+        server.poll(Duration::ZERO).unwrap();
+        let scene = returning.read_until(S2C_WORLDSTATE);
+        assert!(scene.contains(&(S2C_BROWSE, b"returning document".to_vec())));
+        assert!(scene.iter().any(|(kind, _)| *kind == S2C_MAPGRID));
+        assert!(server.lifecycle.admitted(&server.clients[0]));
         assert_eq!(server.clients.len(), 1);
         assert_eq!(server.clients[0].conn_id, second.connection);
         assert_eq!(server.clients[0].display_key, "door fixture");
@@ -8419,7 +8488,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, addr) = listener.accept().unwrap();
-        (Client::new(stream, addr, 1), peer)
+        (Client::new(stream, addr, 1, true), peer)
     }
 
     #[test]
@@ -9218,6 +9287,36 @@ mod tests {
         let frames = a.read_until(S2C_WORLDSTATE);
         assert!(!frames.iter().any(|(t, _)| *t == S2C_INVIEW));
         assert_eq!(frames.last().unwrap().1[0] & 0x18, 0);
+    }
+
+    #[test]
+    fn popup_menu_assignment_preserves_other_config_and_only_updates_its_link() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let initial = a.read_until(S2C_CLIENT_READY);
+        let original = &initial.iter().find(|(typ, _)| *typ == S2C_CONFIG).unwrap().1;
+        let mut b = MockClient::login(&mut server, addr);
+        b.read_until(S2C_CLIENT_READY);
+        let conn = server.clients[0].conn_id;
+        assert!(server.bind_vm_client(conn, 19));
+        server.set_popup_menus(19, false);
+        server.set_popup_menus(19, false);
+        server.sync_perspective(0, true);
+        server.set_popup_menus(19, true);
+        let other = server.clients[1].conn_id;
+        assert!(server.send_to_connection(other, S2C_SYNC_MARKER, &42u32.to_le_bytes()));
+        server.poll(Duration::ZERO).unwrap();
+        let mut expected = original.clone();
+        set_config_flag(&mut expected, NO_POPUP_MENUS, true);
+        assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
+        set_eye_perspective(&mut expected, true);
+        assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
+        set_config_flag(&mut expected, NO_POPUP_MENUS, false);
+        assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
+        assert!(a.nothing_pending());
+        assert!(!b.read_until(S2C_SYNC_MARKER).iter().any(|(typ, _)| *typ == S2C_CONFIG));
     }
 
     #[test]
@@ -11476,6 +11575,30 @@ mod tests {
         server.poll(Duration::ZERO).unwrap();
         server.poll(Duration::ZERO).unwrap();
         assert_eq!(server.take_topics().pop().unwrap().href, href);
+    }
+
+    #[test]
+    fn voluntary_quit_acknowledges_then_closes_only_the_requesting_link() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut leaving = MockClient::login(&mut server, addr);
+        let mut other = MockClient::login(&mut server, addr);
+        let logins = server.take_logins();
+        assert!(server.bind_vm_client(logins[0].connection, 11));
+        assert!(server.bind_vm_client(logins[1].connection, 12));
+        leaving.read_until(S2C_CLIENT_READY);
+        other.read_until(S2C_CLIENT_READY);
+
+        leaving.send(&mut server, C2S_QUIT, &[]);
+        assert_eq!(leaving.read_until(S2C_QUIT).last().unwrap().1, [0, 0]);
+        assert_eq!(leaving.stream.read(&mut [0u8; 1]).unwrap(), 0);
+        assert_eq!(server.take_closed_clients(), [11]);
+        assert_eq!(server.take_closed_connections(), [logins[0].connection]);
+        assert_eq!(server.clients.len(), 1);
+        other.send(&mut server, C2S_KEEPALIVE, &[]);
+        assert!(other.read_until(S2C_KEEPALIVE).last().unwrap().1.is_empty());
     }
 
     #[test]

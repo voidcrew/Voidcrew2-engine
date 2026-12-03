@@ -341,6 +341,7 @@ fn start_client(
     };
     let client = Val::object(client_id);
     vm.init_client_builtin_fields(client);
+    vm.set_field_by_name(client, "show_popup_menus", Val::num(u8::from(server.default_show_popup_menus()) as f32));
     let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
     for (name, value) in [
         // BYOND normalizes ckey to lowercase alphanumerics. TG indexes
@@ -1910,6 +1911,9 @@ fn publish_outbound(
                 Outbound::WinSet { clients, control, params } => {
                     eprintln!("[out] winset ctl={control:?} targets={clients:?} params={}", preview(params));
                 }
+                Outbound::PopupMenus { client, enabled } => {
+                    eprintln!("[out] popup menus enabled={enabled} target={client}");
+                }
                 Outbound::WinGet { client, control, prop, req, flag } => {
                     eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} flag={flag} target={client}");
                 }
@@ -2086,6 +2090,7 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         Outbound::Frame { clients, typ, body } => {
             server.send_to_clients(&clients, typ, &body);
         }
+        Outbound::PopupMenus { client, enabled } => server.set_popup_menus(client, enabled),
         Outbound::FileSend { clients, res_id, file_type, name, params, data } => {
             server.send_file(&clients, res_id, file_type, &name, &params, data);
         }

@@ -54,6 +54,8 @@ pub const S2C_FLICK_STATE: u16 = 0x006c;
 // is a plain socket shutdown.
 /// `[reason u16]` (+ `[version u32]` for reasons 4 and 5), then DD ends the link.
 pub const S2C_QUIT: u16 = 0x0000;
+/// An established DreamSeeker asks to close this one link.
+pub const C2S_QUIT: u16 = 0x0000;
 pub const S2C_KEEPALIVE: u16 = 0x0016;
 /// `[u32 per member of the client mob's group]`, answering c2s 0x0019.
 pub const S2C_GROUP: u16 = 0x0018;
@@ -158,6 +160,13 @@ pub enum QuitReason {
 /// in-game dispatcher plus the link-level ids). Any other id ends the link
 /// with reason 2.
 pub fn dd_handles_c2s(typ: u16) -> bool {
+    dd_handles_game_c2s(typ) || matches!(typ,
+        // Link level, any login state.
+        0x00 | 0x01 | 0x15 | 0x36 | 0x42 | 0x82 | 0x1f | 0x28 | 0x9e | 0x9f | 0xbf | 0xc2
+    )
+}
+
+pub(super) fn dd_handles_game_c2s(typ: u16) -> bool {
     matches!(
         typ,
         // In-game dispatcher.
@@ -166,8 +175,6 @@ pub fn dd_handles_c2s(typ: u16) -> bool {
             | 0x67 | 0x69 | 0x6a | 0x6b | 0x73 | 0x77 | 0x78 | 0x7c | 0x81 | 0x85 | 0x8f | 0x90
             | 0x92 | 0x9b | 0xa9 | 0xb5 | 0xb7 | 0xfc | 0xfd | 0x100 | 0x101
             // (0xd1, 0xd7 and 0xf5 are accepted only on web-client links.)
-            // Link level, any login state.
-            | 0x00 | 0x01 | 0x15 | 0x36 | 0x42 | 0x82 | 0x1f | 0x28 | 0x9e | 0x9f | 0xbf | 0xc2
     )
 }
 
@@ -299,8 +306,15 @@ pub fn world_config(
 /// this bit, so a live change only needs this word rewritten before the frame
 /// goes out again.
 pub fn set_eye_perspective(body: &mut [u8], eye: bool) {
+    set_config_flag(body, 0x0800_0000, eye);
+}
+
+/// The DMB default and the per-link 0x003b use the same inverted popup bit.
+pub const NO_POPUP_MENUS: u32 = 0x1000_0000;
+
+pub fn set_config_flag(body: &mut [u8], mask: u32, enabled: bool) {
     let Some(flags) = body.get(12..16).and_then(le32) else { return };
-    let flags = if eye { flags | 0x0800_0000 } else { flags & !0x0800_0000 };
+    let flags = if enabled { flags | mask } else { flags & !mask };
     if let Some(word) = body.get_mut(12..16) {
         word.copy_from_slice(&flags.to_le_bytes());
     }
