@@ -1300,7 +1300,7 @@ impl<'a> Vm<'a> {
                 }
                 "Remove" | "RemoveAll" => {
                     let members: Vec<Val> = if name == "RemoveAll" || argv.is_empty() {
-                        f.world.contents.borrow().area_items(area).map(Val::object).collect()
+                        f.world.contents.borrow().area_items(f, area).map(Val::object).collect()
                     } else {
                         argv.iter().copied().collect()
                     };

@@ -6383,7 +6383,7 @@ impl<'a> Vm<'a> {
                 Val { tag: 0x29, data } if found.tag == 0x29 => {
                     let contents = f.world.contents.borrow();
                     if object_tag(f, data) == 0x0b {
-                        contents.area_items(data).any(|id| id == found.data)
+                        contents.area_items(f, data).any(|id| id == found.data)
                     } else {
                         contents.get(data).contains(&found.data)
                     }
@@ -6437,7 +6437,7 @@ impl<'a> Vm<'a> {
                 let contents = f.world.contents.borrow();
                 let is_area = heap.kind_of(data) == 0x0b;
                 if is_area {
-                    contents.area_items(data).map(Val::object).find(matches_type)
+                    contents.area_items(f, data).map(Val::object).find(matches_type)
                 } else {
                     contents.get(data).iter().copied().map(Val::object).find(matches_type)
                 }

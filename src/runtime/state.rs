@@ -1337,7 +1337,7 @@ impl Frame {
         }
         let contents = self.world.contents.borrow();
         if let Some(area) = contents.area_of_view(id) {
-            return contents.area_items(area).map(Val::object).collect();
+            return contents.area_items(self, area).map(Val::object).collect();
         }
         self.lists().positional_items(id)
     }
@@ -1364,7 +1364,7 @@ impl Frame {
     pub(crate) fn contained_atoms(&self, id: u32) -> Vec<Val> {
         let contents = self.world.contents.borrow();
         if object_tag(self, id) == 0x0b {
-            return contents.area_items(id).map(Val::object).collect();
+            return contents.area_items(self, id).map(Val::object).collect();
         }
         contents.get(id).iter().copied().map(Val::object).collect()
     }
@@ -1372,14 +1372,14 @@ impl Frame {
     pub(crate) fn area_contents_len(&self, list: u32) -> Option<usize> {
         let contents = self.world.contents.borrow();
         let area = contents.area_of_view(list)?;
-        Some(contents.area_items(area).count())
+        Some(contents.area_items(self, area).count())
     }
 
     pub(crate) fn area_contents_index(&self, list: u32, key: Val) -> Option<Val> {
         let contents = self.world.contents.borrow();
         let area = contents.area_of_view(list)?;
         let index = key.as_f32() as usize;
-        Some(index.checked_sub(1).and_then(|index| contents.area_items(area).nth(index))
+        Some(index.checked_sub(1).and_then(|index| contents.area_items(self, area).nth(index))
             .map_or_else(Val::null, Val::object))
     }
 
@@ -2094,9 +2094,12 @@ impl ContentsIndex {
         self.view_areas.get(&list).copied()
     }
 
-    pub(crate) fn area_items(&self, area: u32) -> impl Iterator<Item = u32> + '_ {
+    pub(crate) fn area_items<'a>(&'a self, f: &'a Frame, area: u32) -> impl Iterator<Item = u32> + 'a {
         let mapped = self.tiles.as_ref().map(|tiles| tiles.area_members(area));
-        self.get(area).iter().copied().chain(mapped.into_iter().flatten())
+        // A movable placed into an empty area can have that area as its loc,
+        // but area.contents enumerates only turfs and the atoms on those turfs.
+        let turfs = self.get(area).iter().copied().filter(|&id| object_tag(f, id) == 0x0a);
+        turfs.chain(mapped.into_iter().flatten())
             .flat_map(|turf| std::iter::once(turf).chain(self.get(turf).iter().copied()))
     }
 
