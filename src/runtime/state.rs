@@ -3583,7 +3583,8 @@ pub(super) mod multi_vm_tests {
             assert_eq!(vm.find_new_proc(6), None);
             assert_eq!(vm.find_new_proc(u32::MAX), None);
         }
-        assert_eq!(vm.constructors.borrow().len(), 4);
+        let cached = vm.constructors.get().unwrap().iter().filter(|slot| slot.get().is_some()).count();
+        assert_eq!(cached, 4);
     }
 
     #[test]
