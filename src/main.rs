@@ -1629,6 +1629,8 @@ fn flush_map_mutations(
     resources: &[net::server::ResourceFile],
 ) {
     let _stage = profiler::stage("map mutations");
+    #[cfg(feature = "vm-counters")]
+    let _scope = crate::vm_counters::scopes::publication(&vm.exec, vm.now.get());
     let _timer = Timer::start(Stage::MapFlush);
     for _ in 0..2 {
         server.declare_vm_resources(vm);
@@ -3838,6 +3840,7 @@ fn run() {
         class_list_defaults: list_defaults,
         class_tags,
         class_var_order,
+        class_var_lists: layout.as_ref().map(|l| l.class_list.iter().map(|c| c.var_list).collect()).unwrap_or_default(),
         builtin_var_ids,
         world_var_ids,
         strings: strings.clone(),

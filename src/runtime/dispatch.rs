@@ -8,6 +8,9 @@ use std::collections::HashMap;
 pub(crate) struct MethodIndex<'a> {
     methods: Vec<HashMap<&'a str, usize>>,
     classes: Vec<Option<usize>>,
+    /// A call operand names the same method for the lifetime of this DMB.
+    /// Keep the last receiver class for each compiled operand.
+    static_calls: Vec<Cell<Option<(usize, Option<usize>)>>>,
     world: Option<usize>,
 }
 
@@ -20,7 +23,9 @@ impl<'a> MethodIndex<'a> {
             (path, index)
         }).collect();
         let classes = paths.iter().map(|path| owners.get(path.as_str()).copied()).collect();
-        Self { methods, classes, world: owners.get("/world").copied() }
+        let count = procs.values().max().map_or(0, |last| last + 1);
+        Self { methods, classes, world: owners.get("/world").copied(),
+            static_calls: vec![Cell::new(None); count] }
     }
 
     fn lookup(&self, row: Option<usize>, name: &str) -> Option<usize> {
@@ -140,10 +145,37 @@ impl<'a> Vm<'a> {
         }).take(64)
     }
 
+    /// Look up a class-static member's live global slot in the loaded DMB.
+    /// An ordinary declaration on a nearer class shadows its parent's static.
+    pub(crate) fn class_static_slot(&self, class: usize, name: &str) -> Option<usize> {
+        for owner in self.class_chain(Some(class)) {
+            let table = *self.world.class_var_lists.get(owner)?;
+            if table == 0xffff { continue }
+            let declarations = self.lists.get(table as usize)?;
+            for pair in declarations.chunks_exact(2) {
+                let slot = pair[0] as usize;
+                let field = self.var_names.get(slot).and_then(|&id| self.strings.get(id as usize));
+                if field.is_some_and(|s| s == name) {
+                    return (pair[1] == 1).then_some(slot);
+                }
+            }
+        }
+        None
+    }
+
     /// The proc or verb `name` (underscored) that `class` resolves, nearest class first.
     pub(crate) fn class_method(&self, class: usize, name: &str) -> Option<usize> {
         let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
         self.class_chain(Some(class)).find_map(|c| methods.lookup(*methods.classes.get(c)?, name))
+    }
+
+    pub(super) fn static_method(&self, operand: usize, class: usize, name: &str) -> Option<usize> {
+        let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
+        let Some(slot) = methods.static_calls.get(operand) else { return self.class_method(class, name) };
+        if let Some((previous, resolved)) = slot.get() && previous == class { return resolved; }
+        let resolved = self.class_method(class, name);
+        slot.set(Some((class, resolved)));
+        resolved
     }
 
     /// The type path dd.exe names in `undefined proc or verb <path>/<name>()`, and the
@@ -383,7 +415,7 @@ impl<'a> Vm<'a> {
                     }
                     if !name.is_empty()
                         && let Some(class) = self.dispatch_classes(target)
-                        && let Some(i) = self.class_method(class, name)
+                        && let Some(i) = self.static_method(id as usize, class, name)
                     {
                         resolved = i;
                     }
@@ -565,6 +597,8 @@ impl<'a> Vm<'a> {
             }
         }
         // A Byondapi proc call (runtime/byondapi.rs) is waitfor=0.
+        #[cfg(feature = "vm-counters")]
+        let _scope = crate::vm_counters::scopes::proc(&self.exec, self.proc_paths.get(idx).map_or("", String::as_str), self.now.get());
         let api_call = super::byondapi::take_nowait();
         let waitfor = wait_override.unwrap_or(!api_call && self.procs.get(idx).is_none_or(|proc| proc.waitfor));
         self.exec.suspended.set(false);

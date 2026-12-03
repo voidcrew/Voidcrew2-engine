@@ -176,6 +176,8 @@ pub(crate) struct WorldState {
     pub(crate) loc_id_spatial: u32,
     pub(crate) vars_id: u32,
     pub(crate) class_var_order: Vec<Vec<u32>>,
+    /// Direct declaration table for each class. Static declarations point at live global slots.
+    pub(crate) class_var_lists: Vec<u32>,
     pub(crate) builtin_var_ids: HashMap<u8, Vec<u32>>,
     pub(crate) world_var_ids: Vec<u32>,
     pub(crate) vars_proxies: PhaseCell<HashMap<u32, VarProxy>>,
@@ -795,6 +797,8 @@ fn cell_rank(dimensions: (i32, i32, i32), coords: (i32, i32, i32)) -> usize {
 }
 
 pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
+    #[cfg(feature = "vm-counters")]
+    let _scope = crate::vm_counters::scopes::native("set_loc");
     let loc = if loc.tag == 0x29 && matches!(object_tag(f, loc.data), 0x08..=0x0b) {
         loc
     } else {
@@ -831,6 +835,8 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
             f.heap().set(id, f.world.loc_id_spatial, loc);
         }
         if !is_tile(id) {
+            #[cfg(feature = "vm-counters")]
+            let _scope = crate::vm_counters::scopes::native("contents index");
             let mut contents = f.world.contents.borrow_mut();
             if let Some(previous) = previous { contents.remove(previous, id); }
             if let Some(next) = next_data { contents.insert(next, id); }
@@ -3054,6 +3060,7 @@ pub(super) mod multi_vm_tests {
                 class_parents: self.class_parents.clone(),
                 class_tags,
                 class_var_order,
+                class_var_lists: Vec::new(),
                 builtin_var_ids: Default::default(),
                 world_var_ids: Vec::new(),
                 strings: Rc::new(self.strings.clone()),
@@ -3239,6 +3246,25 @@ pub(super) mod multi_vm_tests {
     }
 
     #[test]
+    fn class_static_slots_follow_the_nearest_declaration() {
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "shared", ..Default::default() });
+        let field = fixture.id_of("shared");
+        fixture.var_names = vec![field; 3];
+        let first = fixture.lists.len() as u32;
+        fixture.lists.extend([vec![0, 1], vec![1, 1], vec![2, 0]]);
+        let mut vm = fixture.vm();
+        // /atom and /obj declare separate statics of the same name. /obj/probe
+        // declares an instance member. /turf inherits the /atom static.
+        Rc::get_mut(&mut vm.world).unwrap().class_var_lists =
+            vec![0xffff, first, 0xffff, first + 1, first + 2, 0xffff, 0xffff];
+        assert_eq!(vm.class_static_slot(5, "shared"), Some(0));
+        assert_eq!(vm.class_static_slot(3, "shared"), Some(1));
+        assert_eq!(vm.class_static_slot(4, "shared"), None);
+        assert_eq!(vm.class_static_slot(0, "shared"), None);
+        assert_eq!(vm.class_static_slot(3, "missing"), None);
+    }
+
+    #[test]
     fn class_id_dispatch_preserves_inheritance_and_world_namespace() {
         let mut fixture = TestFixture::new(&ProbeConfig { tag: "methods", ..Default::default() });
         fixture.proc_index.extend([
@@ -3250,6 +3276,10 @@ pub(super) mod multi_vm_tests {
         assert_eq!(vm.class_method(4, "ping"), Some(2));
         assert_eq!(vm.class_method(5, "ping"), Some(1));
         assert_eq!(vm.class_method(0, "ping"), None);
+        // The same static call site sees alternating overridden and inherited methods.
+        for (class, expected) in [(4, Some(2)), (5, Some(1)), (0, None), (4, Some(2))] {
+            assert_eq!(vm.static_method(1, class, "ping"), expected);
+        }
         assert_eq!(vm.world_proc("ping"), Some(3));
     }
 

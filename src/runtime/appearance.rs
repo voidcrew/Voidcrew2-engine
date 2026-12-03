@@ -939,6 +939,8 @@ impl<'a> Vm<'a> {
     /// Items are a private operand snapshot. Publishing this temporary as a DM
     /// list would leave a list ID and an extra reference to each raw operand.
     fn edit_overlay_items(&self, f: &Frame, list: u32, (owner, under): (u32, bool), op: OverlayOp, items: Vec<Val>) {
+        #[cfg(feature = "vm-counters")]
+        let _scope = crate::vm_counters::scopes::native("overlay edit");
         let entries: Vec<_> = items.into_iter().map(|item| self.overlay_appearance(f, item)).collect();
         let lists = self.lists();
         match op {
@@ -967,6 +969,8 @@ impl<'a> Vm<'a> {
     /// list empty (dd.exe). None when `var` is neither.
     pub(crate) fn overlay_assign(&self, f: &Frame, var: &Var, value: Val) -> Option<Val> {
         let (owner, under) = self.overlay_var(f, var)?;
+        #[cfg(feature = "vm-counters")]
+        let _scope = crate::vm_counters::scopes::native("overlay assign");
         let items = if value.tag == 0x28 { f.list_keys(value.data) } else { Vec::new() };
         let list = self.new_overlay_list(f, owner, under, items);
         self.overlay_owner_changed(f, owner);

@@ -337,3 +337,146 @@ fn anonymous_receiver_sends_dark_colored_and_transparent_underlays() {
         ]);
     });
 }
+
+#[test]
+fn headless_turf_edits_publish_latest_live_appearance_to_a_late_view() {
+    with_lighting_fixture(0, |vm, _| {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        let mut scene = crate::net::wire::capture_world_for_tests();
+        let (w, h, d) = vm.world.tiles.as_ref().unwrap().dims();
+        scene.resize_grid(w, h, d);
+        scene.appids.reserve_boot(0..16);
+        server.set_world(scene);
+        vm.world.journal_enabled.set(true);
+        let turf = tile_id(21, 8, 1);
+        let other = tile_id(1, 1, 2);
+        let mut f = vm.standalone_frame(WORLD, 0);
+        let mut edit = |server: &mut Server, id, value| {
+            f.set_cache(Val::object(id));
+            vm.assign_var(&mut f, Var::Field(vm.alloc_string("icon_state".into())), text(vm, value), 0).unwrap();
+            vm.world.note_mutation(MapMutation::Visual(id));
+            crate::flush_map_mutations(server, vm, &[]);
+        };
+        edit(&mut server, turf, "first");
+        edit(&mut server, other, "different-z");
+        edit(&mut server, turf, "last");
+        assert!(server.pending_tiles.any());
+        let (mut client, _) = loopback_client();
+        client.key = Some(2121);
+        client.phase = Phase::Active;
+        server.clients.push(client);
+        let view = Viewport::from_view(3, 3);
+        server.resolve_tiles(vm, (20, 7, 0), view);
+        assert!(server.pending_tiles.any());
+        {
+            let world = server.world.as_ref().unwrap();
+            let client = &mut server.clients[0];
+            client.send_full_cache(world, 20, 7, 0, view);
+            let records = decoded_appearances(client);
+            assert!(records.iter().any(|r| r.icon_state == "last"));
+            assert!(records.iter().all(|r| r.icon_state != "first" && r.icon_state != "different-z"));
+        }
+        server.resolve_tiles(vm, (0, 0, 1), view);
+        assert!(!server.pending_tiles.any());
+        let world = server.world.as_ref().unwrap();
+        let app = world.turf_appid_at_cell(usize::from(w) * usize::from(h)).unwrap();
+        let record = AppearanceRecord::decode(world.appearance_body(app).unwrap(), wide_verb_ids()).unwrap();
+        assert_eq!(record.icon_state, "different-z");
+    });
+}
+
+#[test]
+fn late_clients_receive_current_anonymous_receiver_in_their_first_grid() {
+    with_lighting_fixture(1, |vm, _| {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        }).unwrap();
+        let mut scene = crate::net::wire::capture_world_for_tests();
+        let (w, h, d) = vm.world.tiles.as_ref().unwrap().dims();
+        scene.resize_grid(w, h, d);
+        scene.appids.reserve_boot(0..16);
+        server.set_world(scene);
+        vm.world.journal_enabled.set(true);
+
+        let turf = Val::object(tile_id(1, 1, 1));
+        let light = |name, args: &[Val]| test_light_call(vm, name, args).unwrap();
+        let n = Val::num;
+        for field in ["lighting_object", "affected_turf", "current_underlay", "underlays"] {
+            text(vm, field);
+        }
+        let class = |path: &str| vm.class_paths.iter().position(|p| p == path).unwrap() as u32;
+        let mask = vm.heap().alloc(class("/mutable_appearance"), &[(text(vm, "plane").data, n(-7.))]);
+        let plan = light("rd_light_receiver_plan", &[
+            n(1.), n(1.), n(1.), n(1.), n(1.),
+            Val { tag: 0x20, data: class("/datum/lighting_object") }, Val::object(mask),
+        ]);
+        assert_eq!(vm.lists().index_get(plan.data, text(vm, "accepted")), n(1.));
+
+        for colored in [false, true] {
+            if colored {
+                light("rd_light_set", &[turf, n(5.), n(4.), text(vm, "#ff0000")]);
+                vm.advance_tick();
+                let drained = light("rd_light_drain", &[n(16.), n(1.)]);
+                let rows = vm.lists().items(drained.data);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(vm.lists().items(rows[0].data), [turf, Val::null()]);
+            }
+            crate::flush_map_mutations(&mut server, vm, &[]);
+            assert!(server.pending_tiles.any());
+            let (mut client, _peer) = loopback_client();
+            client.conn_id = 51;
+            client.key = Some(5271);
+            client.phase = Phase::Active;
+            client.sent_refresh = true;
+            server.clients.push(client);
+            assert!(server.resync_view(vm, 51, ViewTarget {
+                mob: 800, eye: 800, mob_mapped: true, eye_perspective: false,
+                pos: Some((0, 0, 0)), view: (3, 3), dir: 2,
+            }));
+
+            // This brand-new link has no cached appearance IDs. Its first cell
+            // is our receiver, so the first map-grid literal must name its turf.
+            let client = server.clients.pop().unwrap();
+            let mut frames = FrameReader::new();
+            frames.feed(&client.out);
+            let mut known = HashMap::new();
+            let mut saw_grid = false;
+            while let Some(frame) = frames.next().unwrap() {
+                let body = decrypt_body(&frame.payload, client.key.unwrap()).unwrap();
+                match frame.typ {
+                    S2C_APPEARANCE => {
+                        let record = AppearanceRecord::decode(&body, wide_verb_ids()).unwrap();
+                        known.insert(record.id, record);
+                    }
+                    S2C_MAPGRID => {
+                        assert_eq!(&body[..6], &[0; 6]);
+                        let id = u32::from_le_bytes(body[6..10].try_into().unwrap());
+                        let parent = &known[&id];
+                        assert_eq!(parent.vars.luminosity, i8::from(colored));
+                        assert_eq!(parent.underlays.len(), 1);
+                        let mask = &known[&parent.underlays[0]];
+                        assert_eq!(mask.vars.plane, -7);
+                        if colored {
+                            assert!(mask.icon_state.is_empty());
+                            let matrix = mask.vars.color_matrix.unwrap();
+                            assert_eq!(matrix, [
+                                1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.,
+                                1., 0., 0., 0., 0., 0., 0., 1.,
+                            ]);
+                        } else {
+                            assert_eq!(mask.icon_state, "lighting_dark");
+                            assert!(mask.vars.color_matrix.is_none());
+                        }
+                        saw_grid = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_grid);
+            assert_eq!(light("rd_light_dm_holder", &[turf]), Val::null());
+        }
+    });
+}
