@@ -20,6 +20,7 @@ pub mod cipher;
 pub mod client_limits;
 pub mod frame;
 pub mod handshake;
+pub(crate) mod hosted_port;
 pub mod ids;
 pub mod images;
 pub mod limits;

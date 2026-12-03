@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 
 #[derive(Default)]
 pub(crate) struct WorldLifecycle {
+    pub(crate) port: std::cell::OnceCell<crate::net::hosted_port::HostedPort>,
     shutdown: Cell<bool>,
     reboot: Cell<bool>,
     /// `world/Del` already ran for this shutdown.
@@ -29,6 +30,16 @@ pub(crate) struct WorldLifecycle {
 }
 
 impl WorldLifecycle {
+    pub(crate) fn set_port(&self, vm: &Vm<'_>, port: crate::net::hosted_port::HostedPort) {
+        let _ = self.port.set(port);
+        self.publish_port(vm);
+    }
+
+    fn publish_port(&self, vm: &Vm<'_>) {
+        let value = self.port.get().and_then(|p| p.local_addr().ok()).map_or(Val::num(0.0), |a| Val::num(a.port() as f32));
+        vm.world.set(vm.alloc_string("port".into()), value);
+    }
+
     // vc: roots
     pub(crate) fn try_hook_roots(&self, mut visit: impl FnMut(Val)) -> Option<()> {
         for &(_, value, _) in self.hook_results.try_borrow().ok()?.iter() { visit(value); }
@@ -184,6 +195,25 @@ impl Vm<'_> {
             return None;
         }
         match name {
+            "OpenPort" => {
+                let value = args.first().copied().unwrap_or_else(Val::null);
+                let requested = match value.tag {
+                    0 => Some(0),
+                    0x2a if (0.0..=65535.0).contains(&value.as_f32()) => Some(value.as_f32() as u16),
+                    6 => match self.string_of(value.data).to_ascii_lowercase().as_str() {
+                        "any" => Some(0),
+                        "none" => None,
+                        s => match s.parse::<u16>() { Ok(n) => Some(n), Err(_) => return Some(Ok(Val::num(0.0))) },
+                    },
+                    _ => return Some(Ok(Val::num(0.0))),
+                };
+                let result = self.lifecycle.port.get().and_then(|port| {
+                    port.open(requested).ok()?;
+                    self.lifecycle.publish_port(self);
+                    port.local_addr().ok()
+                });
+                Some(Ok(Val::num(result.map_or(0, |addr| addr.port()) as f32)))
+            }
             "Profile" => Some(Ok(self.world_profile(f, args))),
             // Default action: shut the world down.
             "Del" => {

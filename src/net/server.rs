@@ -4,7 +4,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
+#[cfg(test)]
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -2159,7 +2161,7 @@ const DOOR_GAME_CHECK_LIMIT: Duration = Duration::from_secs(30);
 /// Transport and host policy survive a round. All per-world references are
 /// dropped before the next DMB is opened.
 pub(crate) struct RebootLinks {
-    listener: TcpListener,
+    pub(crate) listener: super::hosted_port::HostedPort,
     clients: Vec<Client>,
     next_conn_id: u64,
     door_passes: Option<super::door::SharedPasses>,
@@ -2174,7 +2176,7 @@ pub struct Server {
     capture_serial: bool,
     link_workers: crate::engine::jobs::LinkWorkers,
     map_journal: MapJournal,
-    listener: TcpListener,
+    listener: super::hosted_port::HostedPort,
     config: Arc<ServerConfig>,
     clients: Vec<Client>,
     /// One long-lived mutable wire scene. VM journal entries patch it in place
@@ -3017,7 +3019,7 @@ impl Server {
     }
 
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
-        Self::bind_round(config, None)
+        Self::bind_round(config, None, None)
     }
 
     pub(crate) fn recycle_links(self) -> RebootLinks {
@@ -3043,12 +3045,14 @@ impl Server {
             door_passes: self.door_passes, limits: self.limits, flood: self.lifecycle.flood, started: self.started }
     }
 
-    pub(crate) fn bind_round(config: ServerConfig, links: Option<RebootLinks>) -> io::Result<Self> {
+    pub(crate) fn bind_round(config: ServerConfig, links: Option<RebootLinks>, hosted: Option<super::hosted_port::HostedPort>) -> io::Result<Self> {
         let (listener, clients, next_conn_id, door_passes, limits, flood, started) = match links {
             Some(old) => (old.listener, old.clients, old.next_conn_id, old.door_passes, old.limits, old.flood, old.started),
             None => {
-                let listener = TcpListener::bind(config.listen)?;
-                listener.set_nonblocking(true)?;
+                let listener = match hosted {
+                    Some(listener) => listener,
+                    None => super::hosted_port::HostedPort::bind(config.listen)?,
+                };
                 let passes = config.door.as_ref().map(super::door::start).transpose()?;
                 (listener, Vec::new(), 1, passes, super::limits::LimitTracker::new(config.limits.clone()),
                     lifecycle::TopicFlood::from_limits(&config.limits), Instant::now())

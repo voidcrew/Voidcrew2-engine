@@ -4453,6 +4453,16 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         vm.lenient = lenient;
         vm.trace_queue_at(&queue_trace);
         vm.boot_progress("global_init", true, None);
+        if boot && let Some(addr) = listen.as_deref().and_then(parse_listen_addr) {
+            let port = match &restart.links {
+                Some(links) => links.listener.clone(),
+                None => match net::hosted_port::HostedPort::with_ranges(addr, option_value(&args, "-ports")) {
+                    Ok(port) => port,
+                    Err(error) => { eprintln!("[net] cannot bind {addr}: {error}"); return; }
+                },
+            };
+            vm.lifecycle.set_port(&vm, port);
+        }
         initialize_globals(&vm);
         if !boot {
             // `--exec` runs a proc in a world that has loaded its map, as dd.exe's
@@ -4583,7 +4593,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                     snapshot.appearances.len(), snapshot.objects.len(), snapshot.area_appids.len(),
                     snapshot.player.x, snapshot.player.y, snapshot.player.z, snapshot.player.appid
                 );
-                let mut server = match net::server::Server::bind_round(config, restart.links.take()) {
+                let mut server = match net::server::Server::bind_round(config, restart.links.take(), vm.lifecycle.port.get().cloned()) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("[net] cannot bind {addr}: {e}");

@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ def main():
     parser.add_argument("--server", type=Path, required=True)
     parser.add_argument("--starts", type=int, choices=(1, 2), default=1)
     parser.add_argument("--stock", action="store_true")
+    parser.add_argument("--check-port", action="store_true", help="verify the old and new TCP endpoints")
     parser.add_argument("--client", type=Path)
     parser.add_argument("--dmb", type=Path, required=True)
     parser.add_argument("--scratch", type=Path, required=True)
@@ -45,7 +47,7 @@ def main():
             cmd += [str(args.port), "-ports", f"{args.port}-{args.port+1}", "-ip", "127.0.0.1",
                     "-trusted", "-invisible", "-nowebclient", "-close"]
         else:
-            cmd += ["--auto", "--quiet", "--boot", "--listen", addr, "--boot-wall-limit", "28", "--boot-max-rss-mib", "896"]
+            cmd += ["--auto", "--quiet", "--boot", "--listen", addr, "-ports", f"{args.port}-{args.port+1}", "--boot-wall-limit", "28", "--boot-max-rss-mib", "896"]
         cmd += ["-params", f"player={1 if args.client else ''}&testport={args.port+1}"]
         trace = wd / "trace.txt"
         for launch in range(args.starts):
@@ -55,10 +57,17 @@ def main():
                 server = winproc.popen(cmd, cwd=wd, stdout=log, stderr=subprocess.STDOUT)
                 try:
                     while time.monotonic() < deadline and server.poll() is None:
+                        if args.check_port and trace.exists() and "switch " in trace.read_text() and not (wd / "contact.txt").exists():
+                            def listening(port):
+                                try:
+                                    with socket.create_connection(("127.0.0.1", port), timeout=.25):
+                                        return True
+                                except OSError:
+                                    return False
+                            (wd / "contact.txt").write_text(f"tcp {int(listening(args.port))} {int(listening(args.port+1))}")
                         if args.client and client is None and trace.exists():
                             # A boot trace can precede the Rust socket bind. Wait for the
                             # actual listener without consuming the fixture's one player.
-                            import socket
                             try:
                                 with socket.create_connection(("127.0.0.1", args.port), timeout=.2):
                                     pass
