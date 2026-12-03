@@ -266,6 +266,7 @@ impl<'a> Vm<'a> {
                     return Some(self.call_hook(mob, "Move", vec![new_loc, dir], f, depth + 1));
                 }
                 "Logout" => return Some(Ok(Val::null())),
+                "AllowUpload" => return Some(Ok(Val::num(1.0))),
                 // The built-in `client/Stat()` calls `statobj.Stat()`.
                 "Stat" => return Some(self.client_builtin_stat(src, f, depth)),
                 "SoundQuery" => {
@@ -944,6 +945,19 @@ mod tag_default_tests {
             vm.world.tick_lag.set(2.0);
             f.set_cache(b);
             assert_eq!(get_var(&f, &Var::Field(id)), Val::num(14.0));
+        });
+    }
+
+    #[test]
+    fn native_allow_upload_returns_one_for_small_and_large_files() {
+        crate::runtime::with_test_vm(|vm| {
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let frame = vm.standalone_frame(client, 0);
+            let filename = Val { tag: 6, data: vm.alloc_string("sample.txt".into()) };
+            for size in [1.0, 6_000_000.0] {
+                let answer = vm.client_builtin("AllowUpload", client, &[filename, Val::num(size)], &frame, 0);
+                assert_eq!(answer, Some(Ok(Val::num(1.0))));
+            }
         });
     }
 
