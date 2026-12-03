@@ -1,0 +1,60 @@
+// Engine-only bridge regression. These tiles use the game's gas sublist layout.
+#define RD(name) call_ext("rustdream", "byond:" + name)
+/world
+    maxx = 3
+    maxy = 1
+    maxz = 1
+    tick_lag = 1
+
+/datum/gas/oxygen
+/datum/gas/nitrogen
+/datum/gas_mixture/turf
+    var/list/gases
+    var/temperature = 293.15
+    var/temperature_archived = 293.15
+    var/last_share = 0
+    var/volume = 2500
+/turf
+    var/datum/gas_mixture/turf/air
+    var/list/atmos_adjacent_turfs
+    var/planetary_atmos = FALSE
+    var/active_hotspot
+
+/world/New()
+    ..()
+    spawn(0)
+        test_edges()
+
+/proc/test_edges()
+    var/turf/a = locate(1,1,1)
+    var/turf/b = locate(2,1,1)
+    var/list/active = list(a,b)
+    var/list/metadata = list(20)
+    for(var/turf/t in active)
+        var/o2 = t == a ? 20 : 10
+        t.air = new
+        t.air.gases = list(/datum/gas/oxygen = list(o2,o2,metadata), /datum/gas/nitrogen = list(80,80,metadata))
+        t.atmos_adjacent_turfs = list(t == a ? b : a)
+    // The reader keeps the actual gas row across proposal and commit.
+    var/list/held = a.air.gases[/datum/gas/oxygen]
+    RD("rd_air_prepare")(active, 0.0001, 0.1, 8.31)
+    sleep(3)
+    if(RD("rd_air_begin")() != 2)
+        return fail("missing prepared edges")
+    var/diff = RD("rd_air_share")(a,b,0.5,0.5)
+    if(isnull(diff) || diff <= 0 || held[1] != 15 || b.air.gases[/datum/gas/oxygen][1] != 15 || a.air.last_share != 5)
+        return fail("live publication")
+    if(!isnull(RD("rd_air_share")(a,b,0.5,0.5)))
+        return fail("double application")
+    RD("rd_air_prepare")(active,0.0001,0.1,8.31)
+    sleep(3)
+    RD("rd_air_begin")()
+    held[2] = 70 // A machine changed the archived mixture after the window.
+    if(!isnull(RD("rd_air_share")(a,b,0.5,0.5)) || held[1] != 15)
+        return fail("stale archive")
+    world.log << "NATIVE AIR PASS"
+    shutdown()
+
+/proc/fail(message)
+    world.log << "NATIVE AIR FAIL [message]"
+    shutdown()
