@@ -32,7 +32,7 @@ impl SignalDispatch {
             0x85, _, 0x33, AM_LOCAL, 0, 0x34, AM_LOCAL, 1, 0x85, _,
             0x50, 0, 0x33, AM_LOCAL, 1,
             0x33, AM_SET_CACHE, AM_LOCAL, 1, handlers, 0x33, AM_SRC, 0x7b,
-            0x33, AM_ARG, 0, 0x7b, 0x33, AM_ARG, 1, 0xcc, 0x4b, 0x12, 0x85, _, ..
+            0x33, AM_ARG, 0, 0x7b, 0x33, AM_ARG, 1, 0xcc, 0x7f, 0x12, 0x85, _, ..
         ] = words else { return None };
         let field = |id: u32| strings.get((id & !0x1000_0000) as usize).map(String::as_str);
         if field(*lookup) != Some("_listen_lookup") || field(*handlers) != Some("_signal_procs") {
