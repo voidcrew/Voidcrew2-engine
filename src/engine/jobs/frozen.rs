@@ -153,6 +153,17 @@ impl JobSystem {
         self.frozen_pending.get()
     }
 
+    /// Join a built-in system's workers inside a DM call. Queued readers still
+    /// take their usual end-of-tick snapshot, after the VM resumes.
+    pub(crate) fn with_frozen_world<R>(
+        &self,
+        world: &World,
+        system: impl FnOnce(&WorldRead<'_>, &FrozenCx<'_>) -> R,
+    ) -> R {
+        let _priority = WindowPriority::enter(&self.pool);
+        world.freeze(|_, read| system(read, &FrozenCx { pool: &self.pool, seed: 0 }))
+    }
+
     /// Publish built-in system output under the reservation, then lend it to
     /// the disjoint connection sends. Neither needs a DM slot or pumps waiters.
     pub(crate) fn run_window<T: Sync>(

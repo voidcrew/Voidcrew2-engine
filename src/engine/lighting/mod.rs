@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 pub(crate) mod bridge;
+mod publication;
 mod holder_appearance;
 mod holder_schema;
 mod holders;
@@ -280,8 +281,7 @@ struct Publication {
 }
 
 impl Lighting {
-    fn compute(&self, world: &WorldRead, cx: &FrozenCx) -> Publication {
-        let ids: Vec<_> = self.pending.iter().copied().collect();
+    fn compute(&self, world: &WorldRead, cx: &FrozenCx, ids: &[u32]) -> Publication {
         let effects: BTreeMap<_, _> = parallel_map(cx, ids.len(), |i| {
             let id = ids[i];
             let effect = self.sources.get(&id).map_or_else(Effect::default, |s| {
@@ -350,6 +350,13 @@ impl Lighting {
     }
 
     fn publish(&mut self, publication: Publication) {
+        if publication.effects.len() == self.pending.len() {
+            self.pending.clear();
+        } else {
+            for id in publication.effects.keys() {
+                self.pending.remove(id);
+            }
+        }
         for (id, effect) in publication.effects {
             if let Some(old) = self.effects.remove(&id) {
                 for key in old.watched {
@@ -377,7 +384,6 @@ impl Lighting {
                 self.dirty.0.entry(key).or_default().union(mask);
             }
         }
-        self.pending.clear();
     }
 }
 
@@ -406,7 +412,8 @@ impl Vm<'_> {
             move |read, cx| {
                 lights.map(|lights| {
                     if !lights.pending.is_empty() {
-                        let publication = lights.compute(read, cx);
+                        let ids: Vec<_> = lights.pending.iter().copied().collect();
+                        let publication = lights.compute(read, cx, &ids);
                         lights.publish(publication);
                     }
                     &*lights

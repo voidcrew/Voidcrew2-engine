@@ -27,6 +27,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_light_lum", 1, 4, lum),
         entry("rd_light_colors", 1, 1, tile_colors),
         entry("rd_light_drain", 1, 2, drain),
+        entry("rd_light_publish_rects", 2, 2, publication::publish_rects),
         entry("rd_light_pending", 0, 0, pending),
         entry("rd_light_receiver", 1, 1, receiver),
     ];
@@ -275,33 +276,56 @@ fn tile_colors(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
 }
 fn drain(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let limit = usize::try_from(api::arg_int(cx, a, 0)?).map_err(|_| "negative drain limit")?;
-    let mut rows = Vec::new();
-    if let Some(reg) = cx.vm.world.lighting.get() {
-        let owned = a.get(1).is_some_and(Val::truthy);
-        let mut templates = HashMap::new();
-        let dirty = reg.borrow_mut().dirty.take(limit);
-        for p in dirty {
-            if let Some(turf) = cx.vm.turf_at(p.0, p.1, p.2) {
-                let mut row = Vec::with_capacity(14);
-                row.push(Val::object(turf));
-                let tile = reg.borrow().tile(p);
-                if owned && reg.borrow().holders.is_planned(turf) {
-                    let template = templates.entry(p.2).or_insert_with(||
-                        holders::RenderTemplate::for_level(cx, p.2));
-                    if holders::render(cx, turf, tile.as_ref(), template) {
-                        row.push(Val::null());
-                        rows.push(api::make_list(cx, &row));
-                        continue;
-                    }
-                }
-                if let Some(tile) = tile {
-                    append_colors(&mut row, tile);
-                }
+    let Some(reg) = cx.vm.world.lighting.get() else {
+        return Ok(BridgeOut::Value(api::make_list(cx, &[])));
+    };
+    let dirty = reg.borrow_mut().dirty.take(limit);
+    let owned = a.get(1).is_some_and(Val::truthy);
+    Ok(BridgeOut::Value(render_rows(cx, reg, &dirty, owned, false)?))
+}
+
+pub(super) fn render_rows(
+    cx: &BridgeCx,
+    reg: &RefCell<Lighting>,
+    dirty: &[Coords],
+    owned: bool,
+    bounded: bool,
+) -> Result<Val, String> {
+    let mut rows = Vec::with_capacity(dirty.len());
+    let mut templates = HashMap::new();
+    let mut painter = bounded.then(|| publication::HolderPainter::new(cx, reg)).flatten();
+    for &p in dirty {
+        let Some(turf) = cx.vm.turf_at(p.0, p.1, p.2) else {
+            continue;
+        };
+        let mut row = Vec::with_capacity(14);
+        row.push(Val::object(turf));
+        let tile = reg.borrow().tile(p);
+        if owned && reg.borrow().holders.is_planned(turf) {
+            let template = templates
+                .entry(p.2)
+                .or_insert_with(|| holders::RenderTemplate::for_level(cx, p.2));
+            if holders::render(cx, turf, tile.as_ref(), template) {
+                row.push(Val::null());
                 rows.push(api::make_list(cx, &row));
+                continue;
             }
         }
+        if let Some(tile) = tile {
+            if let Some(painter) = painter.as_mut()
+                && let holders::RenderTemplate::Level(template) = templates
+                    .entry(p.2).or_insert_with(|| holders::RenderTemplate::for_level(cx, p.2))
+                && painter.paint(cx, turf, template, &tile)?
+            {
+                // DM still publishes visible luminosity through the turf's virtual callback.
+                row.extend([Val::null(), Val::num(u8::from(tile.lit) as f32)]);
+            } else {
+                append_colors(&mut row, tile);
+            }
+        }
+        rows.push(api::make_list(cx, &row));
     }
-    Ok(BridgeOut::Value(api::make_list(cx, &rows)))
+    Ok(api::make_list(cx, &rows))
 }
 fn pending(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     let count = cx

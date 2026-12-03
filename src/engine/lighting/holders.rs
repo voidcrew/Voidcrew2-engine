@@ -38,6 +38,10 @@ pub(crate) fn available(vm: &Vm) -> bool {
 }
 
 impl Holders {
+    pub(super) fn reviewed_class(&self) -> Option<u32> {
+        self.reviewed.and_then(|(class, valid)| valid.then_some(class))
+    }
+
     pub(super) fn is_planned(&self, id: u32) -> bool {
         self.planned.contains_key(&id)
     }

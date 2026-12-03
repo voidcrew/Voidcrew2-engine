@@ -1,0 +1,176 @@
+//! A hull move needs its two rectangles before the VM yields. Reuse the tick's
+//! source caster and page reducer, including their stable source summation order.
+use super::holder_appearance::Template;
+use super::*;
+use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
+use crate::runtime::{Frame, Val, WORLD};
+
+/// Only the reviewed rd_apply body can be lowered. Use the actual datum, its
+/// private mutable appearance and its live underlay list, which DM can alias.
+pub(super) struct HolderPainter {
+    class: u32,
+    holder: u32,
+    affected: u32,
+    current: u32,
+    frame: Frame,
+}
+
+impl HolderPainter {
+    pub(super) fn new(cx: &BridgeCx, reg: &RefCell<Lighting>) -> Option<Self> {
+        let class = reg.borrow().holders.reviewed_class()?;
+        let key = |name| cx.vm.alloc_string(String::from(name));
+        Some(Self {
+            class,
+            holder: key("lighting_object"),
+            affected: key("affected_turf"),
+            current: key("current_underlay"),
+            frame: cx.vm.standalone_frame(WORLD, 0),
+        })
+    }
+
+    pub(super) fn paint(
+        &mut self,
+        cx: &BridgeCx,
+        turf: u32,
+        template: &Template,
+        light: &TileLight,
+    ) -> Result<bool, String> {
+        let heap = cx.vm.heap();
+        let Some(holder) = heap.get(turf, self.holder).filter(|v| v.tag == 0x29) else {
+            return Ok(false);
+        };
+        if heap.class_of(holder.data) != Some(self.class)
+            || heap.get(holder.data, self.affected) != Some(Val::object(turf))
+        {
+            return Ok(false);
+        }
+        let Some(mask) = heap
+            .get(holder.data, self.current)
+            .filter(|v| v.tag == 0x29)
+        else {
+            return Ok(false);
+        };
+        template.paint_holder(cx.vm, &mut self.frame, cx.depth, turf, mask, light)
+    }
+}
+
+struct Bounds {
+    z: i32,
+    left: i32,
+    bottom: i32,
+    right: i32,
+    top: i32,
+}
+
+impl Bounds {
+    fn read(cx: &BridgeCx, value: Val) -> Result<Self, String> {
+        let row = api::list_items(cx, value)?;
+        if row.len() != 5 {
+            return Err("expected [z, min_x, min_y, max_x, max_y]".into());
+        }
+        let coord = |i| {
+            i32::try_from(api::arg_int(cx, &row, i)?)
+                .map_err(|_| "lighting rectangle exceeds i32".to_string())
+        };
+        let rect = Self {
+            z: coord(0)?,
+            left: coord(1)?,
+            bottom: coord(2)?,
+            right: coord(3)?,
+            top: coord(4)?,
+        };
+        let (w, h, d) = cx.vm.world.grid.borrow().dimensions;
+        if !(1..=d).contains(&rect.z)
+            || rect.left < 1
+            || rect.bottom < 1
+            || rect.right < rect.left
+            || rect.top < rect.bottom
+            || rect.right > w
+            || rect.top > h
+        {
+            return Err("lighting rectangle outside map".into());
+        }
+        Ok(rect)
+    }
+
+    fn includes_corner_page(&self, (px, py, z): PageKey) -> bool {
+        z == self.z
+            && ((self.left - 1) / SIDE..=self.right / SIDE).contains(&px)
+            && ((self.bottom - 1) / SIDE..=self.top / SIDE).contains(&py)
+    }
+
+    fn may_receive(&self, (x, y, z): Coords, src: &Source, multiz: bool) -> bool {
+        if z != self.z && !multiz {
+            return false;
+        }
+        // Vertical portals may shift a footprint sideways. Even there the
+        // attenuation is relative to the original source; negative height can
+        // extend its radius. Round outward and include the shared corner.
+        let radius = src.range.max(1.)
+            + (-src.height).max(0.).sqrt()
+            + src.offset[0].abs().max(src.offset[1].abs())
+            + 2.;
+        (self.left - x).max(x - self.right) as f32 <= radius
+            && (self.bottom - y).max(y - self.top) as f32 <= radius
+    }
+}
+
+pub(super) fn publish_rects(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let rects = [Bounds::read(cx, a[0])?, Bounds::read(cx, a[1])?];
+    let Some(reg) = cx.vm.world.lighting.get() else {
+        return Ok(BridgeOut::Value(api::make_list(cx, &[])));
+    };
+    let mut lights = reg.borrow_mut();
+    if !lights.pending.is_empty() {
+        cx.vm
+            .engine
+            .jobs
+            .with_frozen_world(cx.vm.world.shared(), |world, workers| {
+                let relevant = |id: &u32| {
+                    // A deleted or moved source may have left both rectangles.
+                    if lights.effects.get(id).is_some_and(|old| {
+                        old.pages
+                            .keys()
+                            .any(|&p| rects.iter().any(|r| r.includes_corner_page(p)))
+                    }) {
+                        return true;
+                    }
+                    let Some(src) = lights.sources.get(id) else {
+                        return false;
+                    };
+                    let Some(at) = Source::origin(world, *id) else {
+                        return false;
+                    };
+                    let multiz = lights
+                        .topology
+                        .levels
+                        .get(&at.2)
+                        .is_some_and(|links| links.0);
+                    rects.iter().any(|r| r.may_receive(at, src, multiz))
+                };
+                let ids: Vec<_> = lights.pending.iter().copied().filter(relevant).collect();
+                let publication = lights.compute(world, workers, &ids);
+                lights.publish(publication);
+            });
+    }
+    // The cursor tracks all unacknowledged receiver, area and displayed-color
+    // changes. Intersect once so overlapping rectangles cannot duplicate rows.
+    let mut scope = TileSet::default();
+    for r in rects {
+        scope.rectangle((r.left, r.bottom, r.z), r.right, r.top, true, |_, _| {});
+    }
+    let mut dirty = Vec::new();
+    for (key, requested) in scope.0 {
+        if let Some(pending) = lights.dirty.0.get(&key) {
+            let mask = Mask(std::array::from_fn(|i| pending.0[i] & requested.0[i]));
+            dirty.extend(mask.indices().map(|i| position(key, i)));
+        }
+    }
+    drop(lights);
+    let rows = super::bridge::render_rows(cx, reg, &dirty, true, true)?;
+    let mut lights = reg.borrow_mut();
+    for p in dirty {
+        lights.dirty.set(p, false);
+    }
+    Ok(BridgeOut::Value(rows))
+}
