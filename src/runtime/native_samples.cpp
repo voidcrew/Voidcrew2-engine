@@ -156,6 +156,14 @@ extern "C" bool rd_samples_start(const wchar_t* path) {
     output = _wfopen(path, L"wb");
     if (!output) return false;
     GetCurrentThreadStackLimits(&stack_low, &stack_high);
+    // The committed low limit can move as deeply nested DM calls grow the stack.
+    MEMORY_BASIC_INFORMATION region = {};
+    if (VirtualQuery(&region, &region, sizeof(region))) {
+        stack_low = reinterpret_cast<ULONG_PTR>(region.AllocationBase);
+    }
+    stopping.store(false, std::memory_order_relaxed);
+    initializing.store(false, std::memory_order_relaxed);
+    world_time.store(0, std::memory_order_relaxed);
     worker = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME,
                         FALSE, GetCurrentThreadId());
     timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
