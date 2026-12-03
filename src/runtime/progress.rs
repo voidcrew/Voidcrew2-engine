@@ -67,8 +67,7 @@ impl BootProgress {
 
     pub(crate) fn report(&self, phase: &str, force: bool, counters: impl FnOnce() -> Value) {
         if let Some(reason) = self.sample(phase, force, false, |_| counters()) {
-            let _ = reason;
-            std::process::exit(75);
+            crate::exit_world(75, &format!("guard tripped: {reason}"));
         }
     }
 
@@ -184,9 +183,9 @@ impl Vm<'_> {
                 "audit": self.boot_audit.as_ref().map(|audit| audit.borrow().retained()),
             })
         });
-        if tripped.is_some() {
+        if let Some(reason) = tripped {
             self.print_error_sites();
-            std::process::exit(75);
+            crate::exit_world(75, &format!("guard tripped: {reason}"));
         }
     }
 

@@ -122,7 +122,7 @@ impl Vm<'_> {
         use std::io::Write;
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
-        std::process::exit(0);
+        crate::exit_world(0, "headless DM world shutdown requested");
     }
 
     /// Tag the call that just slept (the newest pending task's outermost

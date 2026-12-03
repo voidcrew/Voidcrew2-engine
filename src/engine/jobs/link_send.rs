@@ -18,6 +18,7 @@ impl LinkWorker {
         let (submit, receive) = mpsc::sync_channel::<Arc<Loan>>(1);
         let (done, finished) = mpsc::channel();
         let thread = thread::Builder::new().name("wire-send".into()).spawn(move || {
+            crate::crash_record::thread_role("wire-send");
             while let Ok(loan) = receive.recv() {
                 loan.help();
                 if done.send(()).is_err() { break; }

@@ -469,7 +469,7 @@ fn native_panic(vm: &Vm, panic: Box<dyn std::any::Any + Send>) -> ApiError {
         // through native frames nor returning control to a damaged VM is safe.
         eprintln!("[rustyond] fatal internal error in native VM callback: {}",
             crate::net::panic_payload_text(&*panic));
-        std::process::exit(1);
+        crate::exit_world(1, "native VM callback panicked");
     }
     ApiError::Plain("[rustyond] internal error in a Byondapi call".into())
 }
