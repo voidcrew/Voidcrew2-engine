@@ -1044,6 +1044,15 @@ impl MapLink {
             .saturating_add(self.pushed_transfer_bytes)
     }
 
+    fn queued_write_end(&self) -> u64 {
+        if let Some(plan) = &self.plan {
+            let out = &plan.original.out;
+            out.written + out.len() as u64 + plan.reserved_frames as u64
+        } else {
+            self.out.written + self.out.len() as u64
+        }
+    }
+
     fn ui_event(&self, event: &str, typ: u16, bytes: usize) {
         if !ui_events() { return; }
         let link = self.plan.as_ref().map_or(self, |p| &*p.original);
@@ -2001,15 +2010,6 @@ impl Client {
 
     fn offer_charge(offer: &[u8]) -> usize {
         offer.len() + std::mem::size_of::<(u32, Transfer, Vec<u8>)>()
-    }
-
-    fn queued_write_end(&self) -> u64 {
-        if let Some(plan) = &self.plan {
-            let out = &plan.original.out;
-            out.written + out.len() as u64 + plan.reserved_frames as u64
-        } else {
-            self.out.written + self.out.len() as u64
-        }
     }
 
     fn start_offer(&mut self, rid: u32, mut t: Transfer, offer: &[u8]) {
