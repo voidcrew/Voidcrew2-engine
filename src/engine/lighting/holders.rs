@@ -42,6 +42,13 @@ pub(crate) fn available(vm: &Vm) -> bool {
 }
 
 impl Holders {
+    fn review(&mut self, vm: &Vm, class: u32) -> bool {
+        if self.reviewed.is_none_or(|(c, _)| c != class) {
+            self.reviewed = Some((class, super::holder_schema::reviewed(vm, class)));
+            self.holder_fields = vm.string_ids("lighting_object");
+        }
+        self.reviewed == Some((class, true))
+    }
     pub(super) fn reviewed_class(&self) -> Option<u32> {
         self.reviewed.and_then(|(class, valid)| valid.then_some(class))
     }
@@ -140,37 +147,164 @@ pub(crate) fn release_obligations(vm: &Vm, rect: Rect) -> Vec<u32> {
 }
 
 pub(super) fn plan(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
-    let start = Instant::now();
     let acknowledge_dark = a.get(7).is_some_and(Val::truthy);
+    let r = crate::engine::level::bridge::rect(cx, a)?;
+    let class = api::arg_class(cx, a, 5)?;
+    plan_ids(
+        cx,
+        r.z,
+        class,
+        a.get(6).copied(),
+        acknowledge_dark,
+        usize::from(r.w) * usize::from(r.h),
+        r.ids(),
+    )
+}
+
+/// A cursor batch can cross many cave runs. Validate the complete live batch before
+/// installing any mask. A border, custom policy, or special turf keeps the original
+/// DM runs and their callback order for the entire batch.
+pub(super) fn terrain_batch(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let vm = cx.vm;
     let r = crate::engine::level::bridge::rect(cx, a)?;
     let class = api::arg_class(cx, a, 5)?;
+    let batch = api::list_items(cx, a[7])?;
+    if batch.len() > 255 || a[8].tag != 0x28 {
+        return Err("invalid terrain batch".into());
+    }
+    let fallback = || Ok(BridgeOut::Value(Val::null()));
+    let Some(tiles) = vm.world.tiles.as_deref() else {
+        return fallback();
+    };
+    let mut methods = HashMap::new();
+    let mut area_modes = HashMap::new();
+    let mut ids = Vec::with_capacity(batch.len());
+    for tile in batch {
+        if tile.tag != 0x29 || !crate::engine::tiles::is_tile(tile.data) {
+            return fallback();
+        }
+        let id = tile.data;
+        let (x, y, z) = tile_xyz(id);
+        if z != r.z || x <= r.x || y <= r.y || x >= r.x + r.w - 1 || y >= r.y + r.h - 1 {
+            return fallback();
+        }
+        let Some(owner) = tiles.area_of(id) else {
+            return fallback();
+        };
+        let Some(kind) = tiles.class_of(id) else {
+            return fallback();
+        };
+        if !*methods.entry(kind).or_insert_with(|| {
+            [
+                "rd_wants_light_receiver",
+                "skips_lighting_object",
+                "rd_dirty_overlay_cell",
+            ]
+            .iter()
+            .all(|name| {
+                vm.class_method(kind as usize, name).is_some_and(|i| {
+                    vm.proc_paths[i] == format!("/turf/proc/{name}")
+                        && vm.previous_proc[i].is_none()
+                })
+            })
+        }) {
+            return fallback();
+        }
+        let area = Val::object(owner);
+        let (static_light, ambient, wash) = *area_modes.entry(owner).or_insert_with(|| {
+            let flag = |s| vm.field_by_name(area, s).is_some_and(|v| vm.truthy(&v));
+            (
+                flag("static_lighting"),
+                flag("ambient_lighting"),
+                flag("base_lighting_alpha"),
+            )
+        });
+        let field = |s| vm.field_by_name(tile, s).unwrap_or_else(Val::null);
+        if !vm.lists().get(a[8].data, area).is_some_and(|v| v.truthy())
+            || field("flags_1").as_f32() as u32 & 32 == 0
+            || field("space_lit").truthy()
+            || field("rd_explicit_light_links").truthy()
+            || field("turf_flags").as_f32() as u32 & 4 != 0
+            || field("_status_traits").truthy()
+        {
+            return fallback();
+        }
+        let range = field("light_range");
+        if !static_light && (!ambient || (wash && (!range.truthy() || range == a[9]))) {
+            return fallback();
+        }
+        ids.push(id);
+    }
+    if a[10].truthy() {
+        return plan_ids(cx, r.z, class, Some(a[6]), true, ids.len(), ids.into_iter());
+    }
+    // The legacy renderer uses real holders immediately. Its committed-interior
+    // constructor has no neighboring callbacks until a corner exists. Keep those
+    // and any externally observed underlays on the ordinary DM constructor.
+    if !bridge::registry(cx).borrow_mut().holders.review(vm, class) {
+        return fallback();
+    }
+    let Some(template) = Template::from_mask(vm, cx.frame, a[6]) else {
+        return fallback();
+    };
+    let mut rejected = Vec::new();
+    for id in ids {
+        let tile = Val::object(id);
+        if ["lighting_corner_NE", "lighting_corner_SE", "lighting_corner_SW", "lighting_corner_NW", "lighting_object"]
+            .iter().any(|s| vm.field_by_name(tile, s).is_some_and(|v| v.truthy()))
+            || vm.world.ref_counts.borrow().vars_memo(id).is_some()
+        {
+            rejected.push(tile);
+            continue;
+        }
+        let Some((installed, changed)) = Installed::install(vm, id, &template) else {
+            rejected.push(tile);
+            continue;
+        };
+        let mask = installed.materialize_mask(vm, id);
+        vm.allocate_lighting_holder(class, id, mask);
+        if changed { luminosity_changed(vm, id); }
+    }
+    Ok(BridgeOut::Value(api::make_assoc(cx, &[
+        ("visibility_changed", api::make_list(cx, &[])),
+        ("rejected", api::make_list(cx, &rejected)),
+    ])))
+}
+
+fn plan_ids(
+    cx: &BridgeCx,
+    z: u16,
+    class: u32,
+    mask: Option<Val>,
+    acknowledge_dark: bool,
+    count: usize,
+    ids: impl Iterator<Item = u32>,
+) -> BridgeResult {
+    let start = Instant::now();
+    let vm = cx.vm;
     let reg = bridge::registry(cx);
     let mut lights = reg.borrow_mut();
     let h = &mut lights.holders;
-    if h.reviewed.is_none_or(|(c, _)| c != class) {
-        h.reviewed = Some((class, super::holder_schema::reviewed(vm, class)));
-        h.holder_fields = vm.string_ids("lighting_object");
-    }
-    let template = if available(vm) && h.reviewed == Some((class, true)) {
-        match a.get(6) {
-            Some(mask) => Template::from_mask(vm, cx.frame, *mask),
-            None => Template::read(vm, cx.frame, i32::from(r.z)),
+    let reviewed = h.review(vm, class);
+    let template = if available(vm) && reviewed {
+        match mask {
+            Some(mask) => Template::from_mask(vm, cx.frame, mask),
+            None => Template::read(vm, cx.frame, i32::from(z)),
         }
     } else {
         None
     };
     let template = template.map(Arc::new);
     if h.reviewed != Some((class, true)) {
-        h.unsupported_class += usize::from(r.w) * usize::from(r.h);
+        h.unsupported_class += count;
     } else if template.is_none() {
-        h.unsupported_template += usize::from(r.w) * usize::from(r.h);
+        h.unsupported_template += count;
     }
     let mut rejected = Vec::new();
     let mut visibility = Vec::new();
     let mut accepted = 0;
     let mut newly_planned = Vec::new();
-    for id in r.ids() {
+    for id in ids {
         let (x, y, z) = tile_xyz(id);
         let p = (i32::from(x), i32::from(y), i32::from(z));
         let birth = vm.heap().created_seq(id);

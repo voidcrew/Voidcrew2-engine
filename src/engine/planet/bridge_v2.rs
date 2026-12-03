@@ -13,6 +13,7 @@ pub(super) const OPTIONS: &[&str] = &[
     "tile_classes",
     "bands",
     "dock_strip_rows",
+    "wide_docks",
     "smooth_areas",
     "level_specs",
 ];
@@ -367,6 +368,18 @@ pub(super) fn parse(
                 }
             }
             "dock_strip_rows" => spec.dock_strip_rows = word(v, &key)?,
+            "wide_docks" => {
+                for row in api::list_items(cx, v)? {
+                    let ([x, y, w, h], _) =
+                        record_with_options(cx, row, ["x", "y", "width", "height"], &["name"])?;
+                    spec.wide_docks.push(emit::Rect {
+                        x: word(x, "dock x")?,
+                        y: word(y, "dock y")?,
+                        width: word(w, "dock width")?,
+                        height: word(h, "dock height")?,
+                    });
+                }
+            }
             "smooth_areas" => {
                 for (areas, row) in
                     spec.smooth_areas

@@ -90,7 +90,7 @@ fn replace_stack_cell(vm: &Vm, server: &mut Server, proto: Proto, offset: u16) {
 
 fn decoded_appearances(link: &MapLink) -> Vec<AppearanceRecord> {
     let mut reader = FrameReader::new();
-    reader.feed(&link.out);
+    reader.feed(&link.out.to_vec());
     let mut records = Vec::new();
     while let Some(frame) = reader.next().unwrap() {
         if frame.typ == S2C_APPEARANCE {
@@ -160,7 +160,7 @@ fn level_stream(vm: &Vm, proto: Proto, serial: bool) -> Capture {
     server.finish_map_tick(vm);
     for c in &server.clients {
         let mut frames = FrameReader::new();
-        frames.feed(&c.out);
+        frames.feed(&c.out.to_vec());
         let mut cells = Vec::new();
         while let Some(frame) = frames.next().unwrap() {
             assert!(!matches!(frame.typ, S2C_MAPGRID | S2C_TURFGRID));
@@ -299,7 +299,7 @@ fn anonymous_receiver_sends_dark_colored_and_transparent_underlays() {
             server.finish_map_tick(vm);
             let link = &mut server.clients[0];
             let mut input = FrameReader::new();
-            input.feed(&link.out);
+            input.feed(&link.out.to_vec());
             let mut target = None;
             while let Some(packet) = input.next().unwrap() {
                 if !matches!(packet.typ, S2C_APPEARANCE | S2C_CELL_REFRESH) {
@@ -441,7 +441,7 @@ fn late_clients_receive_current_anonymous_receiver_in_their_first_grid() {
             // is our receiver, so the first map-grid literal must name its turf.
             let client = server.clients.pop().unwrap();
             let mut frames = FrameReader::new();
-            frames.feed(&client.out);
+            frames.feed(&client.out.to_vec());
             let mut known = HashMap::new();
             let mut saw_grid = false;
             while let Some(frame) = frames.next().unwrap() {

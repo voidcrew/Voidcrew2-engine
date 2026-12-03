@@ -72,7 +72,13 @@ impl BootProgress {
         }
     }
 
-    fn take_census(&self, now: Instant, phase: &str, tripped: bool) -> bool {
+    fn take_census(&self, now: Instant, phase: &str, tripped: bool, live_world: bool) -> bool {
+        // Keep the memory and wall checks on live z allocation. Walking every
+        // list and object during a player survey is reserved for a diagnostic
+        // request or a tripped guard.
+        if live_world && phase == "z_allocated" && !tripped && !self.detailed {
+            return false;
+        }
         let frequent = matches!(phase, "subsystem_init" | "tick" | "proc" | "bytecode");
         if !self.detailed && !tripped && frequent && now < self.next_census.get() {
             return false;
@@ -82,7 +88,7 @@ impl BootProgress {
     }
 
     /// Like `report`, but returns the guard that tripped instead of exiting.
-    fn sample(&self, phase: &str, force: bool, live_growth: bool, counters: impl FnOnce(bool) -> Value) -> Option<&'static str> {
+    fn sample(&self, phase: &str, force: bool, live_world: bool, counters: impl FnOnce(bool) -> Value) -> Option<&'static str> {
         let now = Instant::now();
         if !force && now < self.next_sample.get() {
             return None;
@@ -97,14 +103,10 @@ impl BootProgress {
             None
         };
         self.next_sample.set(now + Duration::from_secs(15));
-        // A live maxz increase still checks the RSS and wall guards at the
-        // allocation site. Walking the entire heap here exceeds a game tick.
-        let census = (!live_growth || self.detailed || reason.is_some())
-            && self.take_census(now, phase, reason.is_some());
         eprintln!("BOOT-PROGRESS {}", json!({
             "phase": phase, "wall_seconds": elapsed.as_secs_f64(), "rss_bytes": rss,
             "private_bytes": private, "page_faults": faults, "guard": reason,
-            "vm": counters(census),
+            "vm": counters(self.take_census(now, phase, reason.is_some(), live_world)),
         }));
         reason
     }
@@ -113,12 +115,12 @@ impl BootProgress {
 impl Vm<'_> {
     pub(crate) fn boot_progress(&self, phase: &str, force: bool, pc: Option<usize>) {
         let Some(progress) = self.boot_progress else { return };
-        if self.master_completed.get().is_some() && !force {
+        let live_world = self.master_completed.get().is_some();
+        if live_world && !force {
             return;
         }
-        let live_growth = phase == "z_allocated" && self.master_completed.get().is_some();
-        let tripped = progress.sample(phase, force, live_growth, |census| {
-            if live_growth && !census {
+        let tripped = progress.sample(phase, force, live_world, |census| {
+            if !census && phase == "z_allocated" {
                 let grid = self.world.grid.borrow();
                 let (maxx, maxy, maxz) = grid.dimensions;
                 return json!({
@@ -303,14 +305,18 @@ pub(crate) fn process_memory() -> (Option<u64>, Option<u64>, Option<u64>) {
 fn guard_checks_keep_full_censuses_on_deadlines_and_milestones() {
     let start = Instant::now();
     let guard = BootProgress::from_args(&["--boot-wall-limit".into(), "60".into()], start).unwrap();
-    assert!(guard.take_census(start, "tick", false));
-    assert!(!guard.take_census(start, "subsystem_init", false));
-    assert!(guard.take_census(start + Duration::from_secs(15), "tick", false));
-    assert!(guard.take_census(start + Duration::from_secs(16), "proc", true));
-    assert!(guard.take_census(start + Duration::from_secs(17), "master_ready", false));
+    assert!(guard.take_census(start, "tick", false, false));
+    assert!(!guard.take_census(start, "subsystem_init", false, false));
+    assert!(guard.take_census(start + Duration::from_secs(15), "tick", false, false));
+    assert!(guard.take_census(start + Duration::from_secs(16), "proc", true, false));
+    assert!(guard.take_census(start + Duration::from_secs(17), "master_ready", false, false));
+    assert!(guard.take_census(start, "z_allocated", false, false));
+    assert!(!guard.take_census(start, "z_allocated", false, true));
+    assert!(guard.take_census(start, "z_allocated", true, true));
     let explicit = BootProgress::from_args(&["--boot-progress".into()], start).unwrap();
-    assert!(explicit.take_census(start, "tick", false));
-    assert!(explicit.take_census(start, "subsystem_init", false));
+    assert!(explicit.take_census(start, "tick", false, false));
+    assert!(explicit.take_census(start, "subsystem_init", false, false));
+    assert!(explicit.take_census(start, "z_allocated", false, true));
 }
 
 #[test]

@@ -156,6 +156,8 @@ pub(crate) struct RefCounts {
     /// stay parked until that frame exits, instead of being re-popped and
     /// rescanned by every nested `refcount()` query.
     deferred: Vec<(u8, u32, usize)>,
+    /// Frames represented in `deferred`. Unrelated returns skip the ordered promotion scan.
+    deferred_frames: HashSet<usize>,
     /// Once the heap becomes large, stack addresses are no longer queue keys.
     /// Only a quiescent scheduler pass can consume this work.
     large: Option<Pending>,
@@ -429,6 +431,7 @@ impl RefCounts {
 
     fn enter_large_world(&mut self) {
         if self.large.is_some() { return; }
+        self.deferred_frames = HashSet::new();
         let mut pending = Pending::default();
         for (tag, id, _) in std::mem::take(&mut self.zero).into_iter()
             .chain(std::mem::take(&mut self.deferred))
@@ -449,6 +452,7 @@ impl RefCounts {
             "diagnostic_class_bytes": self.object_classes.capacity() * size_of::<u32>(),
             "queued": self.zero.len() + self.large.as_ref().map_or(0, |p| p.len), "deferred": self.deferred.len(),
             "queue_bytes": (self.zero.capacity() + self.deferred.capacity()) * size_of::<(u8, u32, usize)>()
+                + self.deferred_frames.capacity() * size_of::<usize>()
                 + self.large.as_ref().map_or(0, |p| p.words.capacity() * 8
                     + p.ready.iter().map(|queue| queue.capacity() * 4).sum::<usize>()),
             "pinned_lists": self.pinned.len(), "keyed_mobs": self.keyed_mobs.len(),
@@ -462,10 +466,18 @@ impl RefCounts {
         })
     }
 
+    fn defer(&mut self, entries: Vec<(u8, u32, usize)>) {
+        for entry in entries {
+            self.deferred_frames.insert(entry.2);
+            self.deferred.push(entry);
+        }
+    }
+
     /// Move values parked for `frame` back into the active queue as that frame
     /// ends. Its own operand stack is gone, so the exit scan can check them
     /// against the caller's roots exactly once.
     pub(crate) fn promote_deferred(&mut self, frame: usize) {
+        if !self.deferred_frames.remove(&frame) { return; }
         let mut index = 0;
         while index < self.deferred.len() {
             if self.deferred[index].2 == frame {
@@ -2294,7 +2306,7 @@ impl<'a> Vm<'a> {
             SETTLE_DRAIN_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         if !deferred.is_empty() {
-            self.world.ref_counts.borrow_mut().deferred.extend(deferred);
+            self.world.ref_counts.borrow_mut().defer(deferred);
         }
         if candidates.is_empty() {
             if count_target {
@@ -2734,11 +2746,27 @@ mod tests {
     }
 
     #[test]
+    fn deferred_promotions_keep_the_original_queue_order() {
+        let mut counts = RefCounts::default();
+        counts.defer(vec![(0x29, 1, 10), (0x29, 2, 20), (0x29, 3, 10), (0x29, 4, 10)]);
+        counts.promote_deferred(99);
+        assert!(counts.zero.is_empty());
+        counts.promote_deferred(10);
+        assert_eq!(counts.zero, [(0x29, 1, 10), (0x29, 4, 10), (0x29, 3, 10)]);
+        assert_eq!(counts.deferred, [(0x29, 2, 20)]);
+        counts.defer(vec![(0x29, 5, 10)]);
+        counts.promote_deferred(10);
+        counts.promote_deferred(20);
+        assert!(counts.deferred_frames.is_empty());
+        assert_eq!(&counts.zero[3..], [(0x29, 5, 10), (0x29, 2, 20)]);
+    }
+
+    #[test]
     fn large_work_survives_deduplication_migration_and_a_partial_drain() {
         let mut counts = RefCounts::default();
         counts.add(Val::object(7));
         for id in 0..10_000 { counts.queue(0x28, id, 0); }
-        counts.deferred.push((0x28, 10_001, 42));
+        counts.defer(vec![(0x28, 10_001, 42)]);
         let sequence = counts.candidate_seq;
         counts.enter_large_world();
         assert!(!counts.has_zero());

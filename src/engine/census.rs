@@ -193,6 +193,20 @@ fn result(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 pub(super) fn entries() -> &'static [BridgeEntry] {
     &[
         BridgeEntry {
+            name: "rd_instance_census_extent",
+            system: "census",
+            min_args: 0,
+            max_args: 0,
+            call: |cx, _| Ok(BridgeOut::Value(Val::num(cx.frame.heap().arena_len() as f32))),
+        },
+        BridgeEntry {
+            name: "rd_instance_census_page",
+            system: "census",
+            min_args: 5,
+            max_args: 5,
+            call: instance_page,
+        },
+        BridgeEntry {
             name: "rd_census",
             system: "census",
             min_args: 0,
@@ -207,4 +221,61 @@ pub(super) fn entries() -> &'static [BridgeEntry] {
             call: result,
         },
     ]
+}
+
+/// Count a bounded part of one live instance-census walk. Z zero selects the
+/// object arena. Physical planes use the width captured at the start of the
+/// walk so an XY expansion between pages cannot shift existing coordinates.
+fn instance_page(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    use crate::engine::tiles::tile_id;
+    use crate::runtime::atom_coords;
+
+    let z = bridge::arg_int(cx, args, 0)?;
+    let width = bridge::arg_int(cx, args, 1)?;
+    let first = bridge::arg_int(cx, args, 2)?;
+    let len = bridge::arg_int(cx, args, 3)?;
+    let filter = args[4];
+    if !(0..=2048).contains(&z) || !(1..=1024).contains(&width)
+        || !(0..=i64::from(u32::MAX)).contains(&first) || !(1..=4096).contains(&len)
+        || (z != 0 && first + len > width * 1024)
+        || (z == 0 && first + len > i64::from(u32::MAX))
+    {
+        return Err("invalid instance census page".into());
+    }
+    if filter != Val::null() {
+        bridge::arg_class(cx, args, 4)?;
+    }
+    let heap = cx.frame.heap();
+    let mut types = BTreeMap::new();
+    let mut by_z = BTreeMap::new();
+    let mut total = 0;
+    for index in first..first + len {
+        let id = if z == 0 { index as u32 } else {
+            tile_id((index % width + 1) as u16, (index / width + 1) as u16, z as u16)
+        };
+        let kind = heap.kind_of(id);
+        if kind == 0 { continue; }
+        if filter == Val::null() {
+            if !matches!(kind, 0x08..=0x0b) { continue; }
+            if matches!(kind, 0x08 | 0x09) {
+                let level = atom_coords(cx.frame, id).map_or(0, |(_, _, level)| level);
+                *by_z.entry(level).or_insert(0u32) += 1;
+            }
+        } else if !cx.vm.istype_value(cx.frame, Val::object(id), filter) {
+            continue;
+        }
+        let ty = heap.get(id, cx.vm.type_field).unwrap_or_else(Val::null);
+        *types.entry((ty.tag, ty.data)).or_insert(0u32) += 1;
+        total += 1;
+    }
+    let lists = cx.frame.lists();
+    let type_counts = bridge::make_list(cx, &[]);
+    for ((tag, data), count) in types {
+        lists.set(type_counts.data, Val { tag, data }, Val::num(count as f32));
+    }
+    let levels = bridge::make_list(cx, &[]);
+    for (level, count) in by_z {
+        lists.set(levels.data, bridge::make_text(cx, &level.to_string()), Val::num(count as f32));
+    }
+    Ok(BridgeOut::Value(bridge::make_list(cx, &[Val::num(total as f32), type_counts, levels])))
 }

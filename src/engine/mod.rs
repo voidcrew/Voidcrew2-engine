@@ -100,7 +100,7 @@ const SYSTEMS: &[System] = &[System {
     entries: hull_lighting::entries,
 }, System {
     name: "census",
-    version: 1,
+    version: 2,
     entries: census::entries,
 }, System {
     name: "recipe",

@@ -98,6 +98,7 @@ pub(in super::super) struct Grid {
     classes: BTreeMap<TypeId, TileClass>,
     pub ruins: Vec<bool>,
     pub river: Vec<bool>,
+    pub berth: Vec<bool>,
     pub landings: Vec<bool>,
     pub flags: Vec<u32>,
     pub mineral: Vec<Option<TypeId>>,
@@ -155,6 +156,7 @@ impl Grid {
             classes,
             ruins: vec![false; len],
             river: vec![false; len],
+            berth: Vec::new(),
             landings: vec![],
             mineral: vec![None; len],
         }
@@ -192,6 +194,38 @@ impl Grid {
         self.amount[c] = to.mineral_amount;
         self.floor[c] = to.mineral_floor;
         self.flags[c] = to.turf_flags | (self.flags[c] & NO_RUINS);
+    }
+
+    fn prepare_berths(&mut self, spec: &PlanetSpecV2) -> Result<(), String> {
+        if spec.wide_docks.is_empty() {
+            return Ok(());
+        }
+        self.berth.resize(self.level.turf.len(), false);
+        let w = usize::from(self.level.width);
+        let river = spec.rivers.as_ref().map(|r| r.turf_type);
+        for dock in &spec.wide_docks {
+            let right = usize::from(dock.x) + usize::from(dock.width);
+            let top = usize::from(dock.y) + usize::from(dock.height);
+            if dock.width == 0 || dock.height == 0 || right > w || top > usize::from(self.level.height)
+            {
+                return Err("empty wide berth or berth outside the surface".into());
+            }
+            for y in usize::from(dock.y)..top {
+                for c in y * w + usize::from(dock.x)..y * w + right {
+                    if self.class(c).dense || Some(self.level.turf[c]) == river {
+                        let biome = &spec.terrain.biomes[usize::from(self.level.biome[c])];
+                        let floor = biome.open.iter().map(|p| p.0)
+                            .find(|id| Some(*id) != river && self.classes.get(id).is_none_or(|t| !t.dense))
+                            .ok_or("wide berth requires walkable biome ground")?;
+                        self.classes.entry(floor).or_default();
+                        self.replace(c, floor);
+                    }
+                    self.flags[c] |= NO_RUINS | NO_LAVA_GEN;
+                    self.berth[c] = true;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(in super::super) fn reserve(
@@ -342,6 +376,9 @@ pub(super) fn prepare_grid(
     let mut grid = Grid::new(terrain.levels.into_iter().next().unwrap(), spec);
     ore::place(&mut grid, &spec.ore, params, cx)?;
     grid.reserve(dock_rows, surface_reservations.unwrap_or_default())?;
+    if !stack && grid.level.turf.len() > CLASSIC_SURFACE_AREA {
+        grid.prepare_berths(spec)?;
+    }
     cx.record_stage("ore_and_reservations", ore_started.elapsed());
     let (placements, ruin_plan_micros) = if surface_reservations.is_some() {
         let start = Instant::now();

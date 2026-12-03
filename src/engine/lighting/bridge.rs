@@ -20,6 +20,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_light_batch", 1, 1, batch),
         entry("rd_light_region", 6, 6, region),
         entry("rd_light_receiver_plan", 6, 8, holders::plan),
+        entry("rd_light_terrain_batch", 11, 11, holders::terrain_batch),
         entry("rd_light_dm_holder", 1, 1, holders::dm_holder),
         entry("rd_light_holder_stats", 0, 0, holders::stats),
         entry("rd_light_stack", 4, 4, stack),
