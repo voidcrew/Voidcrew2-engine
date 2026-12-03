@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 const LIFETIME: Duration = Duration::from_secs(20);
 const MAX_PENDING: usize = 4096;
+/// The gate's own flags. An argument that only resembles one stops the start: ignoring a
+/// misspelling would serve the world with client-supplied names.
+const FLAGS: [&str; 4] = ["--login-mode", "--door-url", "--door-issuer", "--require-hub-cert"];
 pub(super) type Pass = [u8; 32];
 
 pub(crate) fn events_enabled() -> bool {
@@ -23,7 +26,7 @@ pub(crate) struct Settings {
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "invalid front-door configuration or request",
+        "invalid login gate configuration or door request",
     )
 }
 
@@ -46,6 +49,22 @@ pub(super) fn login_pass(topic: &str) -> Option<Pass> {
     decode_hex(topic.strip_prefix("rd=")?)
 }
 
+fn resembles_gate_flag(arg: &str) -> bool {
+    // Values (addresses, the mode word, the world's path) are not options. A pasted long dash
+    // in place of the hyphens still counts as one.
+    if FLAGS.contains(&arg) || !(arg.starts_with('-') || !arg.is_ascii()) {
+        return false;
+    }
+    let squeeze = |text: &str| -> String {
+        text.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let squeezed = squeeze(arg);
+    FLAGS.iter().any(|flag| squeezed.starts_with(&squeeze(*flag)))
+}
+
 impl Settings {
     pub(crate) fn from_args(args: &[String]) -> io::Result<Option<Self>> {
         fn option<'a>(args: &'a [String], name: &str) -> io::Result<Option<&'a str>> {
@@ -64,17 +83,22 @@ impl Settings {
                 .map(|v| Some(v.as_str()))
                 .ok_or_else(invalid)
         }
-        if args.iter().any(|a| {
-            a.starts_with("--login-mode=")
-                || a.starts_with("--door-url=")
-                || a.starts_with("--door-issuer=")
-        }) {
+        // `--login_mode`, `--loginmode`, `-login-mode`, `--login-mode=required` and the like.
+        if args.iter().any(|a| resembles_gate_flag(a)) {
             return Err(invalid());
         }
         let url = option(args, "--door-url")?;
         let issuer = option(args, "--door-issuer")?;
         match option(args, "--login-mode")?.unwrap_or("off") {
-            "off" if url.is_none() && issuer.is_none() => return Ok(None),
+            "off" if url.is_none() && issuer.is_none() => {
+                // A service definition can demand the gate independently of its argument
+                // list, so that a lost or mistyped flag stops the start instead of opening it.
+                return if std::env::var_os("RUSTYOND_REQUIRE_DOOR").is_some() {
+                    Err(invalid())
+                } else {
+                    Ok(None)
+                };
+            }
             "required"
                 if args.iter().any(|a| a == "--listen")
                     && !args.iter().any(|a| a == "--require-hub-cert") => {}
@@ -269,6 +293,12 @@ fn serve_request(mut stream: TcpStream, secret: &Pass, passes: &SharedPasses) ->
 pub(super) fn start(settings: &Settings) -> io::Result<SharedPasses> {
     let listener = TcpListener::bind(settings.listen)?;
     listener.set_nonblocking(true)?;
+    // One line a supervisor can require before it lets anyone reach the game port.
+    eprintln!(
+        "[net] login mode: required (door {}, issuer {})",
+        settings.url,
+        listener.local_addr()?
+    );
     let store = SharedPasses::default();
     let weak = Arc::downgrade(&store);
     let secret = settings.secret;
@@ -416,12 +446,35 @@ mod tests {
                 "--door-issuer",
                 "0.0.0.0:1235",
             ],
+            // A misspelt gate flag must stop the start, not start an open server.
+            vec!["--login_mode", "required"],
+            vec!["--loginmode", "required"],
+            vec!["-login-mode", "required"],
+            vec!["--Login-Mode", "required"],
+            vec!["\u{2014}login-mode", "required"],
+            vec!["--door_url", "byond://example:1"],
+            vec!["--door-issuer=127.0.0.1:1235"],
+            vec!["--require_hub_cert"],
         ] {
             assert!(
-                Settings::from_args(&args.into_iter().map(str::to_string).collect::<Vec<_>>())
-                    .is_err()
+                Settings::from_args(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+                    .is_err(),
+                "{args:?}"
             );
         }
-        assert!(Settings::from_args(&[]).unwrap().is_none());
+        // Ordinary launches, and values that merely contain a flag's name, are untouched.
+        for args in [
+            vec![],
+            vec!["--require-hub-cert"],
+            vec!["--login-mode", "off"],
+            vec!["engine", "login-mode.dmb", "--listen", "127.0.0.1:1234", "--ticks"],
+        ] {
+            assert!(
+                Settings::from_args(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+                    .unwrap()
+                    .is_none(),
+                "{args:?}"
+            );
+        }
     }
 }
