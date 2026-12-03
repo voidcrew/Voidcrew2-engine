@@ -3390,6 +3390,7 @@ impl<'a> Vm<'a> {
                     pc = target;
                 }
                 0x7b => {
+                    f.set_aug_operand(Val::null());
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     self.check_gc_read(f, lst);
@@ -3477,6 +3478,7 @@ impl<'a> Vm<'a> {
                     stack.push(out);
                 }
                 0x7c => {
+                    f.set_aug_operand(Val::null());
                     let idx0 = *stack.last().unwrap_or(&Val::null());
                     if idx0.tag == 0x20 {
                         self.typekey_sets.set(self.typekey_sets.get() + 1);
@@ -4428,10 +4430,7 @@ impl<'a> Vm<'a> {
                     last_aug_operand = Some(pc);
                     let var = self.assignment_target(f, decode_var(words, &mut pc))?;
                     let b = stack.pop().unwrap_or(Val::null());
-                    if f.aug_rhs != b {
-                        super::refcount::counted::candidate(&f.world.ref_counts, f.aug_rhs);
-                        f.aug_rhs = b;
-                    }
+                    f.set_aug_operand(b);
                     let receiver = f.cache.get();
                     if op == 0x45 && matches!(var, Var::Field(id) if id == f.world.contents_id)
                         && receiver.tag == 0x29 && object_tag(f, receiver.data) == 0x0b
