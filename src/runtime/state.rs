@@ -2379,6 +2379,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) base_dir: String,
     pub(crate) exec: Rc<super::exec_ctx::ExecCtx>,
     pub(crate) debug: DebugFlags,
+    pub(crate) round_profile: Option<Box<super::round_profile::RoundProfile>>,
     pub(crate) lenient: bool,
     pub(crate) serve: bool,
     pub(crate) gv_newop_seen: Cell<u32>,
@@ -2447,6 +2448,7 @@ pub(crate) struct Vm<'a> {
 
 impl Drop for Vm<'_> {
     fn drop(&mut self) {
+        if let Some(profile) = &self.round_profile { profile.finish(self); }
         self.world.byondapi.unbind_vm(self as *const Self);
     }
 }
@@ -3285,6 +3287,7 @@ pub(super) mod multi_vm_tests {
                 base_dir: String::new(),
                 exec: Rc::new(ExecCtx::new()),
                 debug: DebugFlags::default(),
+                round_profile: None,
                 lenient: false,
                 serve: false,
                 gv_newop_seen: Cell::new(0),

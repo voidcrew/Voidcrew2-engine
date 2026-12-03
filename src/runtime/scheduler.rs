@@ -446,6 +446,7 @@ impl<'a> Vm<'a> {
                 k += 1;
                 continue;
             }
+            let _profile = self.round_profile.as_ref().map(|p| p.enter(self, frames[k].proc, &[], true));
             let mut c = frames[k].clone();
             if let Some(v) = value.take() {
                 match c.action {

@@ -113,6 +113,7 @@ impl Vm<'_> {
         }
         self.run_world_del();
         // process::exit skips destructors: close the databases first.
+        if let Some(profile) = &self.round_profile { profile.finish(self); }
         self.database_store.close_all();
         use std::io::Write;
         let _ = std::io::stdout().flush();
