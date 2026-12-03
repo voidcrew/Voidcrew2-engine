@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const MISSED: &str = "landmarks_missed";
+
 struct Region {
     x: Option<[Expr; 2]>,
     y: Option<[Expr; 2]>,
@@ -158,10 +160,13 @@ impl Pad {
 impl Stage for Landmarks {
     fn run(&self, l: &mut Layers, e: &Env, cx: &dyn GenCx) -> Result<(), String> {
         let mut missed = vec![];
-        for pad in &self.0 {
+        let original_len = l.pads().len();
+        let mut marked = vec![];
+        let result = self.0.iter().try_for_each(|pad| -> Result<(), String> {
             check(cx)?;
             if let Some(site) = pad.find(l, e, cx)? {
                 let (x0, y0, x1, y1) = pad.bounds(site, e).unwrap();
+                marked.push((pad.reserved, x0, y0, x1, y1));
                 let grid = l.mask_mut(pad.reserved);
                 for y in y0..=y1 {
                     check(cx)?;
@@ -171,10 +176,22 @@ impl Stage for Landmarks {
             } else {
                 missed.push(e.names.palette[pad.name as usize].as_str());
             }
+            Ok(())
+        });
+        if let Err(error) = result {
+            // Every box was empty at selection. Undo even a partially marked box.
+            for (mask, x0, y0, x1, y1) in marked {
+                let grid = l.mask_mut(mask);
+                for y in y0..=y1 {
+                    grid[cell_index(e.w, x0, y)..=cell_index(e.w, x1, y)].fill(0);
+                }
+            }
+            l.pads_mut().truncate(original_len);
+            return Err(error);
         }
         l.pads_mut().sort_by_key(|(_, s)| (s.level, s.y, s.x));
         if !missed.is_empty() {
-            if let Ok(id) = e.names.counter("landmarks_missed") {
+            if let Ok(id) = e.names.counter(MISSED) {
                 l.bump(id, missed.len() as u32);
             }
             eprintln!(

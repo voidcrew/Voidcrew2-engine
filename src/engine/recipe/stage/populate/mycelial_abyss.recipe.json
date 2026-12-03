@@ -1,0 +1,448 @@
+{
+  "recipe": 1,
+  "name": "mycelial_abyss",
+  "note": "Worked example for WP-81. A translation of plan() and the placement rules in voidcrew/modules/mycelial_abyss/worldgen_v2.dm (branch feature/mycelial-abyss, 1,800 lines). Written against design.md Appendix A; never run. Numbers are the DM file's. Entries whose note starts with CHECK were taken from reading notes rather than the code and must be confirmed against the cited lines when this is first run. Coordinates are 1-based, y = 1 is the dock row; in a feature, dx and dy are offsets from the site. sin() takes degrees, as in DM.",
+  "sizes": {"min": 123, "max": 255},
+  "levels": ["canopy", "terraces", "abyss"],
+
+  "params": {
+    "dock_top": 46,
+    "overlook_y": 62,
+    "hostile_bias": [0, 0.10, 0.20]
+  },
+
+  "kinds": {
+    "canopy":   ["loam", "open", "moss", "stone", "water", "amber"],
+    "terraces": ["humus", "open", "lichen", "water", "wall", "bridge_water", "bridge_open", "crystal"],
+    "abyss":    ["basalt", "carpet", "sanctum", "water", "wall"]
+  },
+
+  "sets": {
+    "canopy_walk":    ["canopy.loam", "canopy.moss", "canopy.stone", "canopy.amber"],
+    "canopy_bank":    ["canopy.loam", "canopy.moss", "canopy.amber"],
+    "canopy_wet":     ["canopy.open", "canopy.water"],
+    "terrace_walk":   ["terraces.humus", "terraces.lichen", "terraces.crystal", "terraces.bridge_water", "terraces.bridge_open"],
+    "terrace_ground": ["terraces.humus", "terraces.lichen", "terraces.crystal"],
+    "terrace_hole":   ["terraces.open", "terraces.wall"],
+    "terrace_bridge": ["terraces.bridge_water", "terraces.bridge_open"],
+    "abyss_walk":     ["abyss.basalt", "abyss.carpet", "abyss.sanctum"],
+    "abyss_floor":    ["abyss.basalt", "abyss.carpet"]
+  },
+
+  "layers": {
+    "fields": ["canopy_f", "terrace_f", "cavern_f", "moisture", "biome_f", "z2_elev", "vein_noise"],
+    "masks": ["z3_solid", "z2_open", "z1_open",
+              {"name": "no_bridge", "level": "terraces"},
+              {"name": "vein", "level": "abyss"},
+              {"name": "reached", "level": "canopy"}, {"name": "reached", "level": "terraces"}, {"name": "reached", "level": "abyss"}],
+    "tags": {
+      "wf":      {"levels": ["canopy", "terraces", "abyss"], "values": ["none", "lip", "curtain", "plunge", "wall_entry", "brink_mist"]},
+      "wf_mode": {"levels": ["canopy", "terraces", "abyss"], "values": ["single", "left", "right", "mid"]}
+    },
+    "sites": ["sanctum", "waterfalls", "shores", "bridge_spans", "vein_root", "tap_roots", "ramps_ct", "ramps_ta",
+              "cushions", "updrafts_abyss", "updrafts_terraces"]
+  },
+
+  "areas": {"sanctum": "area_sanctum"},
+
+  "connectors": {
+    "root_ramp": {"object": "root_ramp", "on": "lower", "dir": "north",
+                  "moves": [{"from": [0, 0, "lower"], "to": [0, 1, "upper"], "both": true}],
+                  "note": "tg stairs: open space directly above, walkable cell ahead on the upper level (code/game/objects/structures/stairs.dm:6, :76-106)."},
+    "updraft":   {"object": "updraft", "on": "lower",
+                  "moves": [{"from": [0, 0, "lower"], "to": ["adjacent", "upper"]}]},
+    "cushion":   {"object": "cushion_cap", "on": "lower", "catches_fall": true}
+  },
+
+  "stages": [
+    {"stage": "noise", "out": "canopy_f",  "type": "value", "stream": 1, "octaves": [{"period": 24, "weight": 0.68}, {"period": 11.52, "weight": 0.32}], "warp": {"period": 32, "amp": 9},
+     "note": "build_warped_fbm(size, seed + 1, 24, 9), worldgen_v2.dm:87-103, :211. Second octave period is max(4, scale * 0.48)."},
+    {"stage": "noise", "out": "terrace_f", "type": "value", "stream": 2, "octaves": [{"period": 22, "weight": 0.68}, {"period": 10.56, "weight": 0.32}], "warp": {"period": 32, "amp": 8}},
+    {"stage": "noise", "out": "cavern_f",  "type": "value", "stream": 3, "octaves": [{"period": 20, "weight": 0.68}, {"period": 9.6, "weight": 0.32}],   "warp": {"period": 32, "amp": 7.5}},
+    {"stage": "noise", "out": "moisture",  "type": "value", "stream": 4, "octaves": [{"period": 18, "weight": 0.68}, {"period": 8.64, "weight": 0.32}],  "warp": {"period": 32, "amp": 6}},
+    {"stage": "noise", "out": "biome_f",   "type": "value", "stream": 5, "octaves": [{"period": 26, "weight": 0.68}, {"period": 12.48, "weight": 0.32}], "warp": {"period": 32, "amp": 8}},
+
+    {"stage": "fields", "note": "Pass 1 elevations, worldgen_v2.dm:222-239.", "set": [
+      ["dock_blend",   "clamp(((dock_top + 8) - y) / 10, 0, 1)"],
+      ["ov_d",         "(y - overlook_y) / 9"],
+      ["ov_bell",      "1 / (1 + ov_d * ov_d * 1.4)"],
+      ["border_boost", "clamp((7 - edge) / 7, 0, 1) * 0.45"],
+      ["overlook_dip", "ov_bell * 0.16 * clamp((edge - 6) / 8, 0, 1)"],
+      ["z3_solid",     "clamp(canopy_f + border_boost + dock_blend * 0.65 - overlook_dip, 0, 1) >= 0.46"],
+      ["z2_elev",      "clamp(0.55 * terrace_f + 0.35 * (1 - canopy_f * 0.5) + border_boost * 0.3, 0, 1)"],
+      ["z2_open",      "z2_elev < 0.41 and edge > 7 and y > 10"],
+      ["z1_open",      "cavern_f > 0.38 and edge >= 5"]
+    ]},
+    {"stage": "smooth", "masks": ["z3_solid", "z2_open"], "passes": 2, "on": 3, "off": 1,
+     "note": "smooth_bool_mask: 4 neighbours, 3 or more turns a cell on, 1 or fewer turns it off (:106-120, :243-244)."},
+    {"stage": "fields", "set": [["z1_open", "z1_open or z2_open"]], "note": ":245-247"},
+    {"stage": "smooth", "masks": ["z1_open"], "passes": 2, "on": 3, "off": 1},
+    {"stage": "fields", "note": "Border and landing-shelf locks, :258-263.", "set": [
+      ["z3_solid", "z3_solid or y <= dock_top + 2 or y >= h - 4 or x <= 5 or x >= w - 4"],
+      ["z1_open",  "(z1_open or z2_open) and not (y <= 4 or y >= h - 3 or x <= 4 or x >= w - 3)"]
+    ]},
+
+    {"stage": "paint", "level": "canopy", "note": ":266-280. The stone pad is a superellipse around the berth at (w / 2, 24).", "rules": [
+      {"when": "not z3_solid", "set": "open"},
+      {"when": "sqrt(sqrt((abs(x - w * 0.5) / 44) * (abs(x - w * 0.5) / 44) * (abs(x - w * 0.5) / 44) * (abs(x - w * 0.5) / 44) + (abs(y - 24) / 17) * (abs(y - 24) / 17) * (abs(y - 24) / 17) * (abs(y - 24) / 17))) + (moisture - 0.5) * 0.42 + (canopy_f - 0.5) * 0.25 < 0.88 and moisture < 0.62", "set": "stone"},
+      {"when": "y > dock_top + 2 and biome_f > 0.58 and moisture <= 0.58", "set": "amber"},
+      {"when": "moisture > 0.48", "set": "moss"},
+      {"set": "loam"}
+    ]},
+    {"stage": "paint", "level": "terraces", "note": ":283-292", "rules": [
+      {"when": "z2_open", "set": "open"},
+      {"when": "(z2_elev > 0.72 and z3_solid) or edge < 4", "set": "wall"},
+      {"when": "biome_f > 0.59 and moisture <= 0.54", "set": "crystal"},
+      {"when": "moisture > 0.50", "set": "lichen"},
+      {"set": "humus"}
+    ]},
+    {"stage": "paint", "level": "abyss", "note": ":295-300", "rules": [
+      {"when": "not z1_open", "set": "wall"},
+      {"when": "moisture > 0.56", "set": "carpet"},
+      {"set": "basalt"}
+    ]},
+
+    {"stage": "point", "out": "sanctum", "level": "abyss", "count": 1, "x": ["24", "w - 24"], "y": ["h - 42", "h - 20"], "note": ":305-306"},
+    {"stage": "feature", "for": "sanctum", "note": "Boss room ellipse and the hallway south of it, :307-318.", "steps": [
+      {"paint": {"level": "abyss", "box": [-12, -11, 12, 11], "clamp": {"x": [7, "w - 6"], "y": [7, "h - 6"]}, "when": "hypot(dx / 1.15, dy / 0.92) <= 9.5", "set": "sanctum"}},
+      {"paint": {"level": "abyss", "box": [-2, -15, 2, -8], "clamp": {"x": [6, "w - 5"], "y": [6, "h"]}, "set": "basalt"}},
+      {"site": {"list": "vein_root", "level": "abyss", "at": [0, -11]}}
+    ]},
+
+    {"stage": "sites", "out": "waterfalls", "level": "canopy", "note": "Pass 2, :323-390. CHECK the x extent of the 'no open to the north' box.",
+     "region": {"x": [16, "w - 20"], "y": ["dock_top + 12", "h - 18"]},
+     "require": "kind in canopy_bank and kind[1, 0] in canopy_bank and kind[-1, 0] != open and kind[2, 0] != open and all(-1, -3, 2, -1, kind == open) and not any(-1, 1, 2, 3, kind == open)",
+     "score": "moisture + if(terraces.kind[0, -2] != wall, 0.35, 0)",
+     "select": "best", "max": "3 * area_scale", "spacing": {"self": 24}},
+
+    {"stage": "feature", "for": "waterfalls", "note": "carve_waterfall_chain, :677-911. The fall is two cells wide (dx 0 and 1) and pours south.",
+     "let": [
+       ["side", "if(ax < floor(w / 2), 1, -1)"],
+       ["rxa",  "if(side > 0, 4, -5)"],
+       ["rxb",  "if(side > 0, 7, -2)"],
+       ["bx",   "if(side > 0, 5, -3)"],
+       ["ddx",  "if(side > 0, 6, -5)"]
+     ],
+     "steps": [
+       {"paint": {"level": "canopy", "box": [-5, 1, 7, 7], "margin": 6, "note": "A: lagoon north of the lip, only on solid plateau (:680-698)",
+                  "when": "hypot((dx - 0.5) / 1.45, (dy - 3) / 0.95) <= 3.1 + 0.6 * sin(x * 40 + y * 28) and not any(-1, -1, 1, 1, kind == open)", "set": "water"}},
+       {"paint": {"level": "canopy", "box": [0, 0, 1, 1], "set": "water", "note": "spillway throat (:705-706)"}},
+       {"tag":   {"level": "canopy", "box": [0, 0, 1, 0],  "set": {"wf": "lip", "wf_mode": "if(dx == 0, left, right)"}}},
+       {"tag":   {"level": "canopy", "box": [0, -1, 1, -1], "set": {"wf": "brink_mist", "wf_mode": "if(dx == 0, left, right)"}}},
+       {"paint": {"level": "canopy", "box": [-1, 0, 2, 0], "when": "dx == -1 or dx == 2", "set": "moss", "note": "flanking banks (:713-714)"}},
+       {"paint": {"level": "canopy", "box": [-5, 0, 7, 5], "margin": 5, "when": "kind == loam and hypot(dx - 0.5, dy - 1.5) <= 4.6 + 0.7 * sin((x + y) * 57)", "set": "moss", "note": "moss halo (:715-719)"}},
+
+       {"paint": {"level": "terraces", "box": [-4, 0, 6, 5], "margin": 4, "note": "B: cliff massif under solid canopy (:722-735)",
+                  "with": [["half_w", "2.8 + 1.4 * sin(y * 40 + x * 23) - dy * 0.22"], ["cx_rel", "abs(dx - 0.5)"]],
+                  "when": "canopy.kind != open and ((dy == 0 and dx >= -2 and dx <= 3) or (dy <= 3 and cx_rel <= max(2.2, half_w)) or cx_rel <= half_w - 0.6)", "set": "wall"}},
+       {"paint": {"level": "canopy", "box": [-1, -4, 2, -1], "clamp": {"x": [6, "w - 6"], "y": ["dock_top + 3", "h"]}, "when": "kind != water and wf == none", "set": "open", "note": "skylight over the plunge pool (:738-743)"}},
+       {"paint": {"level": "canopy", "box": [-3, -5, 5, 2], "clamp": {"x": [5, "w - 5"], "y": ["dock_top + 2", "h - 5"]}, "note": "seal stray water (:745-751)",
+                  "when": "kind == water and wf == none and (kind[0, 1] == open or kind[0, -1] == open or kind[1, 0] == open or kind[-1, 0] == open)", "set": "loam"}},
+       {"paint": {"level": "terraces", "box": [-3, -4, 5, -1], "margin": 4, "note": "lichen shores (:758-766)", "rules": [
+         {"when": "kind in terrace_hole and (x + y * 3) % 3 != 0", "set": "lichen"},
+         {"when": "kind in terrace_hole", "set": "humus"},
+         {"when": "kind == humus and hypot(dx - 0.5, dy + 2) <= 4.2 and (x * 5 + y * 7) % 5 < 3", "set": "lichen"}
+       ]}},
+       {"paint": {"level": "terraces", "box": [-1, -3, 3, -1], "set": "water", "note": "plunge pool (:768-771)"}},
+       {"tag":   {"level": "terraces", "box": [0, 0, 1, 0],   "set": {"wf": "wall_entry", "wf_mode": "if(dx == 0, left, right)"}}},
+       {"tag":   {"level": "terraces", "box": [0, -1, 1, -1], "set": {"wf": "curtain", "wf_mode": "if(dx == 0, left, right)"}}},
+       {"tag":   {"level": "terraces", "box": [0, -2, 1, -2], "set": {"wf": "plunge", "wf_mode": "if(dx == 0, left, right)"}}},
+       {"mask":  {"mask": "no_bridge", "level": "terraces", "box": [-2, -4, 4, 0], "margin": 4, "set": 1, "note": ":784-787"}},
+
+       {"paint": {"level": "terraces", "box": ["rxa", -1, "rxb", -1], "when": "kind in terrace_hole and x >= 10 and x < w - 9", "set": "lichen", "note": "C: river banks (:800-805)"}},
+       {"paint": {"level": "terraces", "box": ["rxa", -4, "rxb", -4], "when": "kind in terrace_hole and x >= 10 and x < w - 9", "set": "lichen"}},
+       {"paint": {"level": "terraces", "box": ["rxa", -3, "rxb", -2], "when": "x >= 10 and x < w - 9", "set": "water", "note": "river outflow, four cells toward the map centre (:806-807)"}},
+
+       {"group": {"when": "ax + ddx >= 12 and ax + ddx <= w - 14 and ay - 9 > 8", "note": "second drop, terraces to abyss (:812-909)", "steps": [
+         {"paint": {"level": "terraces", "box": ["ddx", -4, "ddx + 1", -3], "set": "water"}},
+         {"tag":   {"level": "terraces", "box": ["ddx", -4, "ddx + 1", -4], "set": {"wf": "lip", "wf_mode": "if(dx == ddx, left, right)"}}},
+         {"paint": {"level": "terraces", "box": ["ddx - 1", -4, "ddx + 2", -4], "when": "dx == ddx - 1 or dx == ddx + 2", "set": "lichen"}},
+         {"paint": {"level": "terraces", "box": ["ddx - 2", -6, "ddx + 3", -5], "set": "open", "note": "chasm south of the lip (:824-827)"}},
+         {"paint": {"level": "terraces", "box": ["ddx - 3", -7, "ddx + 4", -4], "note": "seal water bordering the chasm (:829-835)",
+                    "when": "kind == water and not (dy == -4 and (dx == ddx or dx == ddx + 1)) and (kind[0, 1] == open or kind[0, -1] == open or kind[1, 0] == open or kind[-1, 0] == open)", "set": "lichen"}},
+         {"tag":   {"level": "terraces", "box": ["ddx", -5, "ddx + 1", -5], "set": {"wf": "brink_mist", "wf_mode": "if(dx == ddx, left, right)"}}},
+         {"group": {"when": "(canopy.kind[ddx, -4] == open or canopy.kind[ddx + 1, -4] == open) and ay - 7 > dock_top + 2", "note": "open both columns in the canopy if it sees half the fall (:843-858)", "steps": [
+           {"paint": {"level": "canopy", "box": ["ddx", -6, "ddx + 1", -4], "when": "kind != water and wf == none", "set": "open"}},
+           {"paint": {"level": "canopy", "box": ["ddx - 1", -7, "ddx + 2", -3],
+                      "when": "kind == water and wf == none and (kind[0, 1] == open or kind[0, -1] == open or kind[1, 0] == open or kind[-1, 0] == open)", "set": "loam"}}
+         ]}},
+         {"paint": {"level": "abyss", "box": ["ddx - 4", -4, "ddx + 5", 0], "margin": 4, "note": "abyss cliff massif (:861-873)",
+                    "with": [["half_w", "2.7 + 1.2 * sin(y * 52 + x * 29) - (dy + 4) * 0.35"], ["cx_r", "abs(dx - ddx - 0.5)"]],
+                    "when": "kind != sanctum and ((dy == -4 and dx >= ddx - 2 and dx <= ddx + 3) or (dy <= -1 and cx_r <= half_w))", "set": "wall"}},
+         {"paint": {"level": "abyss", "box": ["ddx - 3", -8, "ddx + 4", -5], "margin": 4, "note": ":875-880", "rules": [
+           {"when": "kind != sanctum and abs(dx - ddx - 0.5) >= 2.2 and (x * 3 + y) % 2 == 0", "set": "carpet"},
+           {"when": "kind != sanctum", "set": "basalt"}
+         ]}},
+         {"paint": {"level": "abyss", "box": ["ddx - 1", -7, "ddx + 2", -5], "set": "water", "note": "abyss plunge pool (:881-884)"}},
+         {"tag":   {"level": "abyss", "box": ["ddx", -4, "ddx + 1", -4], "set": {"wf": "wall_entry", "wf_mode": "if(dx == ddx, left, right)"}}},
+         {"tag":   {"level": "abyss", "box": ["ddx", -5, "ddx + 1", -5], "set": {"wf": "curtain", "wf_mode": "if(dx == ddx, left, right)"}}},
+         {"tag":   {"level": "abyss", "box": ["ddx", -6, "ddx + 1", -6], "set": {"wf": "plunge", "wf_mode": "if(dx == ddx, left, right)"}}},
+         {"site":  {"list": "shores", "level": "abyss", "at": ["ddx + 3", -6], "when": "ax + ddx + 3 < w - 5 and ay - 6 > 5", "note": ":896-897"}},
+         {"group": {"note": "river bridge across the calm neck (:899-909)",
+                    "when": "not terraces.no_bridge[bx, -2] and not terraces.no_bridge[bx, -3] and bx != ddx and bx != ddx + 1 and terraces.kind[bx, -1] in terrace_ground and terraces.kind[bx, -4] in terrace_ground",
+                    "steps": [
+                      {"paint": {"level": "terraces", "box": ["bx", -3, "bx", -2], "set": "bridge_water"}},
+                      {"count": "river_bridges"}
+                    ]}}
+       ]}},
+       {"count": "waterfalls"}
+     ]},
+
+    {"stage": "sites", "out": "bridge_spans", "level": "terraces", "note": "Pass 3B chasm bridges, :395-444. A site is the solid cell west of an open run of 3 to 7 cells.",
+     "region": {"x": [6, "w - 14"], "y": [16, "h - 16"], "step": [1, 3]},
+     "with": [["span", "run(1, 0, kind == open and not no_bridge and wf == none, 8)"], ["mid", "floor(span / 2) + 1"]],
+     "require": "kind in terrace_ground and kind[-1, 0] in terrace_ground and span >= 3 and span <= 7 and kind[span + 1, 0] in terrace_ground and kind[span + 2, 0] in terrace_ground and (kind[mid, 1] == open or kind[mid, -1] == open)",
+     "attrs": [["span", "span"]],
+     "select": "scan", "max": 5, "spacing": {"self": 18}},
+    {"stage": "feature", "for": "bridge_spans", "steps": [
+      {"paint": {"level": "terraces", "box": [1, 0, "span", 0], "set": "bridge_open"}},
+      {"count": "chasm_bridges"}
+    ]},
+
+    {"stage": "sites", "out": "tap_roots", "level": "abyss", "note": "Pass 4 nodes, :449-466: up to 5 from 180 random tries.",
+     "region": {"x": [10, "w - 10"], "y": [10, "h - 10"]},
+     "require": "kind in abyss_floor",
+     "select": "shuffled", "tries": 180, "max": 5, "spacing": {"self": 22, "lists": {"vein_root": 22, "shores": 22}}},
+    {"stage": "noise", "out": "vein_noise", "type": "value", "stream": 777, "octaves": [{"period": 11, "weight": 0.68}, {"period": 5.28, "weight": 0.32}], "warp": {"period": 32, "amp": 4.5}},
+    {"stage": "network", "out": "vein", "level": "abyss", "note": ":467-494 and carve_vein_path_dijkstra :914-1024. Each node joins the nearest node already in the tree.",
+     "nodes": ["vein_root", "tap_roots", "shores"], "order": "nearest_tree",
+     "passable": "kind in abyss_floor and x > 6 and x < w - 6 and y > 5 and y < h - 5",
+     "cost": "1 + 4.8 * vein_noise", "cheap_on_out": 0.35, "no_2x2": true},
+
+    {"stage": "sites", "out": "ramps_ct", "level": "terraces", "connector": "root_ramp", "note": "5A, :502-522. Prefers a wall behind the ramp; the feature below builds one when there is none.",
+     "region": {"x": [8, "w - 8"], "y": ["dock_top + 4", "h - 8"]},
+     "require": "canopy.kind == open and canopy.kind[0, 1] in canopy_walk and kind in terrace_ground and kind[0, -1] in terrace_walk",
+     "score": "if(kind[0, 1] == wall, 1, 0)", "select": "best", "ties": "scan", "max": 5, "spacing": {"self": 20}},
+    {"stage": "feature", "for": "ramps_ct", "steps": [
+      {"paint": {"level": "terraces", "box": [0, 1, 0, 1], "when": "kind != wall", "set": "wall", "note": "buttress"}}
+    ]},
+    {"stage": "sites", "out": "ramps_ta", "level": "abyss", "connector": "root_ramp", "note": "5B, :525-545. Never lands north onto the boss room (:540).",
+     "region": {"x": [8, "w - 8"], "y": [8, "h - 8"]},
+     "require": "terraces.kind == open and terraces.kind[0, 1] in terrace_walk and kind in abyss_floor and kind[0, -1] in abyss_walk and kind[0, 1] != sanctum",
+     "score": "if(kind[0, 1] == wall, 1, 0)", "select": "best", "ties": "scan", "max": 5, "spacing": {"self": 18}},
+    {"stage": "feature", "for": "ramps_ta", "steps": [
+      {"paint": {"level": "abyss", "box": [0, 1, 0, 1], "when": "kind != wall", "set": "wall"}}
+    ]},
+    {"stage": "sites", "out": "cushions", "level": "terraces", "connector": "cushion", "note": "5C, :547-559",
+     "region": {"x": [8, "w - 8"], "y": ["dock_top + 4", "h - 8"]},
+     "require": "kind in terrace_ground and canopy.kind == open and (canopy.kind[1, 0] in canopy_walk or canopy.kind[-1, 0] in canopy_walk or canopy.kind[0, 1] in canopy_walk or canopy.kind[0, -1] in canopy_walk)",
+     "select": "scan", "max": 6, "spacing": {"self": 16, "lists": {"ramps_ct": 16}}},
+    {"stage": "sites", "out": "updrafts_abyss", "level": "abyss", "connector": "updraft", "note": "5D, :561-590. Spacing 18, relaxed to 9 if fewer than wanted.",
+     "region": {"x": [8, "w - 8"], "y": [8, "h - 8"]},
+     "require": "kind in abyss_floor and not vein and terraces.kind == open and (terraces.kind[1, 0] in terrace_ground or terraces.kind[-1, 0] in terrace_ground or terraces.kind[0, 1] in terrace_ground or terraces.kind[0, -1] in terrace_ground)",
+     "select": "scan", "max": 4, "spacing": {"self": [18, 9]}},
+    {"stage": "sites", "out": "updrafts_abyss", "append": true, "level": "abyss", "connector": "updraft", "when": "count(updrafts_abyss) < 2",
+     "note": "Fallback, :591-602: on a 6-tile grid, pick a floor cell under terrace ground that has ground beside it, and open the cell above (the feature below).",
+     "region": {"x": [12, "w - 12"], "y": [12, "h - 12"], "step": [6, 6]},
+     "require": "kind in abyss_floor and terraces.kind in terrace_ground and not terraces.no_bridge and (terraces.kind[1, 0] in terrace_ground or terraces.kind[-1, 0] in terrace_ground or terraces.kind[0, 1] in terrace_ground or terraces.kind[0, -1] in terrace_ground)",
+     "select": "scan", "max": "2 - count(updrafts_abyss)", "spacing": {"self": 9}},
+    {"stage": "feature", "for": "updrafts_abyss", "steps": [
+      {"paint": {"level": "terraces", "box": [0, 0, 0, 0], "when": "kind != open", "set": "open"}}
+    ]},
+    {"stage": "sites", "out": "updrafts_terraces", "level": "terraces", "connector": "updraft", "note": ":604-615",
+     "region": {"x": [8, "w - 8"], "y": ["dock_top + 4", "h - 8"]},
+     "require": "kind in terrace_ground and canopy.kind == open and (canopy.kind[1, 0] in canopy_walk or canopy.kind[-1, 0] in canopy_walk or canopy.kind[0, 1] in canopy_walk or canopy.kind[0, -1] in canopy_walk)",
+     "select": "scan", "max": 4, "spacing": {"self": 20, "lists": {"cushions": 4, "ramps_ct": 4}}},
+
+    {"stage": "paint", "level": "terraces", "note": "5D clean-up, :617-632: a bridge tile with no gap beside it goes back to lichen. CHECK the exact test.", "rules": [
+      {"when": "kind == bridge_open and not (kind[0, 1] == open or kind[0, -1] == open)", "set": "lichen"},
+      {"when": "kind == bridge_water and not (kind[1, 0] == water or kind[-1, 0] == water or kind[1, 0] == bridge_water or kind[-1, 0] == bridge_water)", "set": "lichen"}
+    ]},
+
+    {"stage": "reach", "note": "5E, :634-665 and run_3d_reachability_bfs :1027-1118. Falls count only onto a ramp or a cushion.",
+     "start": {"level": "canopy", "x": "floor(w / 2)", "y": 20},
+     "walk": {"canopy": "canopy_walk", "terraces": "terrace_walk", "abyss": "abyss_walk"},
+     "connectors": {"root_ramp": ["ramps_ct", "ramps_ta"], "updraft": ["updrafts_terraces", "updrafts_abyss"], "cushion": ["cushions"]},
+     "falls": "caught_only", "out": "reached",
+     "require": ["sanctum"],
+     "repair": {"mode": "corridor", "level": "abyss", "kind": "basalt", "width": 3}},
+
+    {"stage": "fields", "level": "canopy",   "set": [["reserved", "reserved or wf != none"]]},
+    {"stage": "fields", "level": "terraces", "note": "populate_flora_stack reserves around traversal objects, :1436-1452.", "set": [
+      ["reserved", "reserved or no_bridge or wf != none or kind in terrace_bridge or near(ramps_ct, 1) or near(cushions, 1) or near(updrafts_terraces, 1)"]]},
+    {"stage": "fields", "level": "abyss",    "set": [["reserved", "reserved or vein or wf != none or near(ramps_ta, 1) or near(updrafts_abyss, 1) or near(tap_roots, 0)"]]},
+
+    {"stage": "landmarks", "note": "landmarks.dm:70-178. The recipe finds and reserves the pads; DM builds what stands on them (landmarks.dm:180-266).", "pads": [
+      {"name": "survey_lookout",    "level": "canopy",   "region": {"y": ["dock_top + 8", "h - 8"], "step": [3, 3]}, "require": "all(-1, -1, 1, 1, kind in canopy_walk and not reserved)",    "spacing": 22, "reserve": [3, 3], "prefab": "lm_survey_lookout"},
+      {"name": "drying_camp",       "level": "canopy",   "region": {"y": ["dock_top + 8", "h - 8"], "step": [3, 3]}, "require": "all(-1, -1, 1, 1, kind in canopy_walk and not reserved)",    "spacing": 22, "reserve": [3, 3], "prefab": "lm_drying_camp"},
+      {"name": "bridge_waystation", "level": "terraces", "region": {"step": [3, 3]}, "require": "all(-1, -1, 1, 1, kind in terrace_ground and not reserved)", "spacing": 22, "reserve": [3, 3], "prefab": "lm_bridge_waystation"},
+      {"name": "pitcher_blind",     "level": "terraces", "region": {"step": [3, 3]}, "require": "all(-1, -1, 1, 1, kind in terrace_ground and not reserved)", "spacing": 22, "reserve": [3, 3], "prefab": "lm_pitcher_blind"},
+      {"name": "abyssal_drill",     "level": "abyss",    "region": {"step": [3, 3]}, "require": "all(-1, -1, 1, 1, kind in abyss_floor and not reserved)",    "spacing": 22, "reserve": [3, 3], "prefab": "lm_abyssal_drill"},
+      {"name": "sanctum_throne",    "level": "abyss",    "at": "sanctum", "reserve": [7, 5], "prefab": "lm_sanctum_throne"}
+    ]},
+
+    {"stage": "place", "connector": "root_ramp", "at": "ramps_ct"},
+    {"stage": "place", "connector": "root_ramp", "at": "ramps_ta"},
+    {"stage": "place", "connector": "cushion",   "at": "cushions"},
+    {"stage": "place", "connector": "updraft",   "at": "updrafts_abyss"},
+    {"stage": "place", "connector": "updraft",   "at": "updrafts_terraces"},
+    {"stage": "place", "object": "tap_root", "at": "tap_roots", "level": "abyss"},
+    {"stage": "place", "object": "sanctum_lantern", "at": "sanctum", "level": "abyss",
+     "offsets": [[-6, 5], [6, 5], [-7, -2], [7, -2], [-4, -7], [4, -7]], "note": ":1273-1277"},
+
+    {"stage": "decorate", "level": "abyss", "kind": "junction", "from": "vein", "object": "vein", "state": "mycelial_vein-{junction}",
+     "light": {"when": "(x + y) % 5 == 0 or junction == 0 or (vein[0, 1] and vein[0, -1] and vein[1, 0])", "range": 2, "power": 0.7, "color": "#E87CF8"},
+     "note": ":1260-1266, compute_vein_junction :1392-1407"},
+    {"stage": "decorate", "level": "terraces", "kind": "edge", "from": ["open"], "against": "terrace_ground", "sides": ["n", "w", "e"], "object": "cliff", "state": "z2_cliff_{side}", "note": "place_chasm_cliff_edges :1410-1426"},
+    {"stage": "decorate", "level": "canopy",   "kind": "edge", "from": ["open"], "against": "canopy_walk",    "sides": ["n", "w", "e"], "object": "cliff", "state": "z3_cliff_{side}"},
+    {"stage": "decorate", "level": "canopy",   "kind": "tag", "from": "wf", "objects": {"lip": "wf_lip", "brink_mist": "wf_brink_mist"}, "state": "waterfall_{wf}-{wf_mode}", "note": "spawn_waterfall_overlay :1195-1214"},
+    {"stage": "decorate", "level": "terraces", "kind": "tag", "from": "wf", "objects": {"lip": "wf_lip", "brink_mist": "wf_brink_mist", "wall_entry": "wf_wall_entry", "curtain": "wf_curtain", "plunge": "wf_plunge"}, "state": "waterfall_{wf}-{wf_mode}"},
+    {"stage": "decorate", "level": "abyss",    "kind": "tag", "from": "wf", "objects": {"wall_entry": "wf_wall_entry", "curtain": "wf_curtain", "plunge": "wf_plunge"}, "state": "waterfall_{wf}-{wf_mode}"},
+
+    {"stage": "scatter", "level": "canopy", "note": "populate_flora_stack, canopy, :1466-1547. One draw per cell; a row claims a range of it.",
+     "where": "y >= dock_top + 4 and y <= h - 6 and not reserved", "order": "hashed",
+     "groups": {"spores": {"cap": 110}, "trees": {"cap": 150}, "lanterns": {"cap": 64}, "tufts": {"cap": 68}, "blisters": {"cap": 18, "spacing": 7}},
+     "tables": [
+       {"kinds": ["amber"], "rows": [{"above": 0.986, "place": "spores_gold", "group": "spores"}]},
+       {"kinds": ["loam", "moss", "stone"], "rows": [{"above": 0.986, "place": "spores_teal", "group": "spores"}]},
+       {"kinds": ["moss"], "rows": [
+         {"below": 0.085, "place": "canopy_tree", "group": "trees", "spacing": 4, "arg": "hash(x * 3 + y * 5 + seed) % 3 + 1", "unless": "kind[0, 1] in canopy_wet or kind[0, -1] in canopy_wet"},
+         {"below": 0.112, "place": "lantern_tendril", "group": "lanterns"},
+         {"below": 0.145, "place": "gloom_lichen_tuft", "group": "tufts"},
+         {"below": 0.245, "place": "spore_ferns"},
+         {"below": 0.285, "place": "toadstool_ring"},
+         {"below": 0.305, "place": "fallen_log"},
+         {"below": 0.318, "place": "mossy_boulder"}
+       ]},
+       {"kinds": ["amber"], "rows": [
+         {"below": 0.020, "place": "canopy_tree", "group": "trees", "spacing": 6, "arg": "2"},
+         {"below": 0.165, "place": "amber_reeds"},
+         {"below": 0.205, "place": "dew_caps"},
+         {"below": 0.220, "place": "blister_pod", "group": "blisters"},
+         {"below": 0.250, "place": "toadstool_ring"}
+       ]},
+       {"kinds": ["loam", "stone"], "rows": [
+         {"below": 0.055, "place": "spore_ferns"},
+         {"below": 0.088, "place": "toadstool_ring"},
+         {"below": 0.112, "place": "mossy_boulder"},
+         {"below": 0.130, "place": "fallen_log"},
+         {"below": 0.145, "place": "lantern_tendril", "group": "lanterns"}
+       ]}
+     ]},
+
+    {"stage": "scatter", "level": "terraces", "note": "terraces, :1550-1654",
+     "where": "not reserved", "order": "hashed",
+     "groups": {"spores": {"cap": 100}, "lights": {"cap": 145, "spacing": 5}, "lanterns": {"cap": 56}, "tufts": {"cap": 52}, "pitchers": {"cap": 18, "spacing": 6}, "blisters": {"cap": 22}},
+     "tables": [
+       {"kinds": ["crystal"], "rows": [{"above": 0.985, "place": "spores_gold", "group": "spores"}]},
+       {"kinds": ["humus", "lichen"], "rows": [{"above": 0.985, "place": "spores_teal", "group": "spores"}]},
+       {"kinds": ["lichen"], "rows": [
+         {"below": 0.040, "place": "cyan_glowshrooms", "group": "lights"},
+         {"below": 0.068, "place": "glow_vine_mound"},
+         {"below": 0.095, "place": "lantern_tendril", "group": "lanterns"},
+         {"below": 0.125, "place": "gloom_lichen_tuft", "group": "tufts"},
+         {"below": 0.140, "place": "snap_pitcher", "group": "pitchers"},
+         {"below": 0.220, "place": "spore_ferns"},
+         {"below": 0.255, "place": "toadstool_ring"},
+         {"below": 0.280, "place": "root_gnarl"}
+       ]},
+       {"kinds": ["crystal"], "rows": [
+         {"below": 0.048, "place": "crystal_spire"},
+         {"below": 0.075, "place": "cyan_glowshrooms", "group": "lights"},
+         {"below": 0.130, "place": "spore_puddle"},
+         {"below": 0.165, "place": "mossy_boulder"},
+         {"below": 0.195, "place": "abyss_rubble"}
+       ]},
+       {"kinds": ["humus"], "rows": [
+         {"below": 0.045, "place": "amber_lantern_caps"},
+         {"below": 0.070, "place": "lantern_tendril", "group": "lanterns"},
+         {"below": 0.088, "place": "blister_pod", "group": "blisters"},
+         {"below": 0.102, "place": "snap_pitcher", "group": "pitchers"},
+         {"below": 0.160, "place": "spore_puddle"},
+         {"below": 0.215, "place": "root_gnarl"},
+         {"below": 0.245, "place": "amber_reeds"},
+         {"below": 0.265, "place": "fallen_log"}
+       ]}
+     ]},
+
+    {"stage": "scatter", "level": "abyss", "note": "abyss, :1657-1719. Gold spores and ruin tiles near the boss room.",
+     "where": "not reserved", "order": "hashed",
+     "groups": {"spores": {"cap": 90}, "lights": {"cap": 85, "spacing": 6}, "blisters": {"cap": 20, "spacing": 7}, "lanterns": {"cap": 32}},
+     "tables": [
+       {"kinds": ["basalt", "carpet"], "where": "near(sanctum, 17)", "rows": [
+         {"above": 0.984, "place": "spores_gold", "group": "spores"},
+         {"below": 0.085, "place": "sanctum_ruin_tiles"}
+       ]},
+       {"kinds": ["basalt", "carpet"], "where": "not near(sanctum, 17)", "rows": [{"above": 0.984, "place": "spores_violet", "group": "spores"}]},
+       {"kinds": ["carpet"], "where": "not near(sanctum, 17)", "rows": [
+         {"below": 0.036, "place": "violet_coral", "group": "lights"},
+         {"below": 0.055, "place": "blister_pod", "group": "blisters"},
+         {"below": 0.130, "place": "toadstool_ring"},
+         {"below": 0.175, "place": "spore_puddle"}
+       ]},
+       {"kinds": ["basalt"], "where": "not near(sanctum, 17)", "rows": [
+         {"below": 0.030, "place": "obsidian_geode"},
+         {"below": 0.048, "place": "lantern_tendril", "group": "lanterns"},
+         {"below": 0.125, "place": "abyss_rubble"},
+         {"below": 0.155, "place": "root_gnarl"}
+       ]}
+     ]},
+
+    {"stage": "fauna", "level": "canopy", "note": "register_fauna_spawns, :1723-1749",
+     "where": "y >= dock_top + 7 and kind in canopy_bank", "step": [4, 4], "chance": 0.40, "cap": 48,
+     "tables": [
+       {"kinds": ["loam", "moss"], "default": "spore_moth", "rows": [{"below": "0.15 + hostile_bias", "mob": "blight_spitter"}, {"below": "0.48 + hostile_bias", "mob": "root_stalker"}]},
+       {"kinds": ["amber"],        "default": "spore_moth", "rows": [{"below": "0.48 + hostile_bias", "mob": "root_stalker"}], "note": "no spitters on amber"}
+     ]},
+    {"stage": "fauna", "level": "terraces", "note": ":1752-1774",
+     "where": "kind in terrace_ground", "step": [4, 4], "chance": 0.35, "cap": 48,
+     "tables": [{"kinds": ["humus", "lichen", "crystal"], "default": "lantern_beetle",
+                 "rows": [{"below": "0.35 + hostile_bias * 0.5", "mob": "blight_spitter"}, {"below": "0.70 + hostile_bias * 0.5", "mob": "root_stalker"}]}]},
+    {"stage": "fauna", "level": "abyss", "note": ":1777-1800",
+     "where": "kind in abyss_floor", "step": [4, 4], "chance": 0.35, "cap": 38,
+     "tables": [{"kinds": ["basalt", "carpet"], "default": "abyssal_weaver",
+                 "rows": [{"below": 0.15, "mob": "root_stalker"}, {"below": 0.45, "mob": "blight_spitter"}]}]}
+  ],
+
+  "palette": {
+    "canopy": {
+      "open":  {"turf": "shaft", "vertical": "open"},
+      "loam":  {"turf": "canopy_loam"},
+      "moss":  {"turf": "canopy_moss"},
+      "stone": {"turf": "canopy_stone"},
+      "amber": {"turf": "amber_meadow"},
+      "water": {"turf": "spore_water"}
+    },
+    "terraces": {
+      "open":         {"turf": "shaft", "vertical": "open"},
+      "humus":        {"turf": "humus_loam"},
+      "lichen":       {"turf": "gloom_lichen"},
+      "crystal":      {"turf": "crystal_terrace"},
+      "water":        {"turf": "spore_water"},
+      "wall":         {"turf": "terrace_wall"},
+      "bridge_water": {"turf": "root_bridge_water"},
+      "bridge_open":  {"turf": "root_bridge_chasm", "vertical": "window"}
+    },
+    "abyss": {
+      "basalt":  {"turf": "abyss_basalt"},
+      "carpet":  {"turf": "spore_carpet"},
+      "sanctum": {"turf": "sanctum_floor", "area": "sanctum"},
+      "water":   {"turf": "spore_water"},
+      "wall":    {"turf": [["abyss_wall", 26], ["abyss_wall_amethyst", 1], ["abyss_wall_amber", 1], ["abyss_wall_fungi", 1]],
+                  "note": "The DM picks by (x * 17 + y * 31 + seed) % 29: 0, 1, 2 are the glowing ore walls (:1241-1250)."}
+    }
+  },
+
+  "checks": {
+    "retries": 3,
+    "note": "audit_invariants, worldgen_v2.dm:1121-1187. The DM returns the counts; the pass marks here are this recipe's.",
+    "list": [
+      {"name": "waterfalls",        "count": "waterfalls",        "min": 1, "on_fail": "retry"},
+      {"name": "river_bridges",     "count": "river_bridges",     "min": 0},
+      {"name": "chasm_bridges",     "count": "chasm_bridges",     "min": 1, "on_fail": "retry"},
+      {"name": "ramps_canopy",      "count": "ramps_ct",          "min": 1, "on_fail": "retry"},
+      {"name": "ramps_abyss",       "count": "ramps_ta",          "min": 1, "on_fail": "retry"},
+      {"name": "cushions",          "count": "cushions",          "min": 1},
+      {"name": "updrafts_abyss",    "count": "updrafts_abyss",    "min": 2, "on_fail": "retry"},
+      {"name": "updrafts_terraces", "count": "updrafts_terraces", "min": 1},
+      {"name": "sanctum_reachable", "reached": "sanctum",         "on_fail": "fail"},
+      {"name": "dock_holes",        "level": "canopy",   "none": "y <= dock_top + 2 and kind == open", "on_fail": "fail"},
+      {"name": "stray_canopy_water", "level": "canopy",  "none": "kind == water and wf == none and (kind[0, 1] == open or kind[0, -1] == open or kind[1, 0] == open or kind[-1, 0] == open)", "on_fail": "retry"},
+      {"name": "bad_bridges",       "level": "terraces", "none": "kind in terrace_bridge and (no_bridge and kind == bridge_open)", "on_fail": "retry"},
+      {"name": "orphan_bridges",    "level": "terraces", "none": "kind == bridge_open and not (kind[0, 1] == open or kind[0, -1] == open)", "on_fail": "retry"},
+      {"name": "amber_meadow",      "level": "canopy",   "some": "kind == amber", "min": 1},
+      {"name": "crystal_terrace",   "level": "terraces", "some": "kind == crystal", "min": 1},
+      {"name": "vein_2x2",          "level": "abyss",    "none": "vein and vein[1, 0] and vein[0, 1] and vein[1, 1]", "on_fail": "fail"}
+    ]
+  }
+}
