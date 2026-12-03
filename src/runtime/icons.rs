@@ -3,6 +3,7 @@ use crate::format::resources::Resources;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -84,8 +85,13 @@ fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     out
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Icon {
+    // fcopy of an untouched icon returns the source PNG, including ancillary chunks.
+    original: Option<IconSource>,
+    // Width()/Height() stay zero for a newly constructed /icon, even after
+    // Insert supplies an atlas used by GetPixel, Blend and file export.
+    reports_zero_size: bool,
     width: usize,
     height: usize,
     states: Vec<State>,
@@ -95,7 +101,13 @@ pub(crate) struct Icon {
     ref_state: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
+enum IconSource {
+    Resource(u32),
+    File(Rc<[u8]>),
+}
+
+#[derive(Clone, PartialEq)]
 struct State {
     name: String,
     moving: bool,
@@ -144,6 +156,16 @@ impl State {
 }
 
 impl Icon {
+    fn empty() -> Self {
+        Self { width: 0, height: 0, states: Vec::new(), reports_zero_size: true, original: None, ref_state: None }
+    }
+
+    fn edit(icon: &mut Rc<Self>) -> &mut Self {
+        let icon = Rc::make_mut(icon);
+        icon.original = None;
+        icon
+    }
+
     /// A valid DMI PNG for a decoded icon. Empty icons use dd.exe's canonical
     /// bytes (see `EMPTY_ICON_BASE64`); other icons get a palette PNG plus the
     /// DMI description block that BYOND's savefile serialiser expects.
@@ -323,6 +345,27 @@ struct CachedIcon {
     next: Option<u32>,
 }
 
+// A mutation sweeps just one bucket of weak selection hints. Live keys in
+// the same bucket must still share their decoded buffers on the next lookup.
+const PIXEL_CACHE_SLOTS: usize = 2048;
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct ResourceSelection {
+    resource: u32,
+    state_string: u32,
+    moving: Option<bool>,
+    dir: i32,
+    frame: usize,
+}
+
+impl ResourceSelection {
+    fn bucket(self) -> usize {
+        let mut hash = DefaultHasher::new();
+        self.hash(&mut hash);
+        hash.finish() as usize % PIXEL_CACHE_SLOTS
+    }
+}
+
 pub(crate) struct DecodedIcons {
     entries: HashMap<u32, CachedIcon>,
     bytes: usize,
@@ -331,6 +374,8 @@ pub(crate) struct DecodedIcons {
     newest: Option<u32>,
     live_bases: HashMap<u32, Weak<Icon>>,
     insertions: usize,
+    selections: Vec<Vec<(ResourceSelection, Weak<Icon>)>>,
+    selection_hits: u64,
 }
 
 impl Default for DecodedIcons {
@@ -345,7 +390,7 @@ impl Default for DecodedIcons {
 impl DecodedIcons {
     fn with_limit(limit: usize) -> Self {
         Self { entries: HashMap::new(), bytes: 0, limit, oldest: None, newest: None,
-            live_bases: HashMap::new(), insertions: 0 }
+            live_bases: HashMap::new(), insertions: 0, selections: Vec::new(), selection_hits: 0 }
     }
 
     pub(crate) fn memory_stats(&self) -> (usize, usize, usize, usize) {
@@ -354,6 +399,23 @@ impl DecodedIcons {
 
     fn values(&self) -> impl Iterator<Item = &Rc<Icon>> {
         self.entries.values().map(|entry| &entry.icon)
+    }
+
+    fn selection(&mut self, key: ResourceSelection) -> Option<Rc<Icon>> {
+        let (_, pixels) = self.selections.get(key.bucket())?.iter()
+            .find(|(saved, _)| *saved == key)?;
+        let pixels = pixels.upgrade()?;
+        self.selection_hits += 1;
+        Some(pixels)
+    }
+
+    fn remember_selection(&mut self, key: ResourceSelection, pixels: &Rc<Icon>) {
+        if self.selections.is_empty() {
+            self.selections.resize_with(PIXEL_CACHE_SLOTS, Vec::new);
+        }
+        let bucket = &mut self.selections[key.bucket()];
+        bucket.retain(|(saved, weak)| *saved != key && weak.strong_count() != 0);
+        bucket.push((key, Rc::downgrade(pixels)));
     }
 
     fn get(&mut self, id: u32) -> Option<Rc<Icon>> {
@@ -475,6 +537,35 @@ pub(crate) struct IconStore<'a> {
     pub(crate) appearance: RefCell<AppearanceIcons>,
 }
 
+/// One immutable wire resource can represent several decoded icons whose
+/// savefile metadata differs. Only structurally equal allocations can share.
+struct ExportedResource {
+    id: u32,
+    pixels: smallvec::SmallVec<[Weak<Icon>; 1]>,
+}
+
+impl ExportedResource {
+    fn share_pixels(&mut self, pixels: &mut Rc<Icon>) -> bool {
+        let mut equal = None;
+        self.pixels.retain(|weak| {
+            let Some(saved) = weak.upgrade() else { return false };
+            if equal.is_none() && (Rc::ptr_eq(pixels, &saved) || **pixels == *saved) {
+                equal = Some(saved);
+            }
+            true
+        });
+        if let Some(saved) = equal {
+            if Rc::ptr_eq(pixels, &saved) {
+                return false;
+            }
+            *pixels = saved;
+            return true;
+        }
+        self.pixels.push(Rc::downgrade(pixels));
+        false
+    }
+}
+
 /// An `/icon` an appearance uses becomes a cache entry, one per distinct icon;
 /// the server declares each to the clients before an appearance names it.
 #[derive(Default)]
@@ -482,8 +573,12 @@ pub(crate) struct AppearanceIcons {
     /// Repeated appearance updates often use the same immutable pixel allocation.
     /// A weak reference releases its pixels and cannot alias a recycled address.
     last_pixels: Option<(Weak<Icon>, Val)>,
+    private_slots_retired: u64,
+    pixel_encodes: u64,
+    reused_file_encodes: u64,
+    shared_exports: u64,
     /// Cache entries made for appearances, by the CRC of their bytes.
-    by_crc: HashMap<u32, Vec<u32>>,
+    by_crc: HashMap<u32, Vec<ExportedResource>>,
     /// Dynamic cache entries an appearance uses that no client list has yet.
     pending: Vec<u32>,
     /// Dynamic cache entry -> its ordinal in the clients' resource list.
@@ -500,12 +595,17 @@ impl IconStore<'_> {
         debug_assert_eq!(pixels.len(), width * height);
         let mut frame = State::new(String::new());
         frame.tiles.push(pixels);
-        let icon = Icon { width, height, states: vec![frame], ref_state: None };
+        let icon = Icon { width, height, reports_zero_size: false, states: vec![frame], original: None, ref_state: None };
         (icon.file_bytes(), icon.ref_bytes())
     }
 
     fn replace_pixels(&self, target: u32, source: u32, temporary_start: Option<usize>) {
-        self.icons.borrow_mut().replace(target, source, temporary_start);
+        let mut icons = self.icons.borrow_mut();
+        let before = icons.len();
+        icons.replace(target, source, temporary_start);
+        if icons.len() < before {
+            self.appearance.borrow_mut().private_slots_retired += (before - icons.len()) as u64;
+        }
     }
 
     fn get_pixels(&self, id: u32) -> Option<Rc<Icon>> {
@@ -522,6 +622,17 @@ impl IconStore<'_> {
             .map(|tile| tile.capacity() * size_of::<Pixel>()).sum();
         let resources = self.dynamic.borrow().iter().map(|(_, bytes)| bytes.len()).sum();
         (icons.len(), decoded, resources)
+    }
+
+    pub(crate) fn pixel_activity(&self) -> serde_json::Value {
+        let appearances = self.appearance.borrow();
+        serde_json::json!({
+            "private_slots_retired": appearances.private_slots_retired,
+            "resource_selection_hits": self.decoded.borrow().selection_hits,
+            "pixel_encodes": appearances.pixel_encodes,
+            "reused_file_encodes": appearances.reused_file_encodes,
+            "shared_exports": appearances.shared_exports,
+        })
     }
 
     pub(crate) fn resources(&self) -> Result<&Resources, String> {
@@ -588,32 +699,55 @@ impl IconStore<'_> {
         }
     }
 
-    fn pixel_resource(&self, pixels: &Rc<Icon>) -> Val {
+    fn pixel_resource(&self, pixels: &mut Rc<Icon>) -> Val {
         if let Some((previous, value)) = &self.appearance.borrow().last_pixels
             && previous.as_ptr() == Rc::as_ptr(pixels)
         {
             return *value;
         }
-        let value = self.appearance_resource(pixels.file_bytes(), pixels.ref_bytes());
-        self.appearance.borrow_mut().last_pixels = Some((Rc::downgrade(pixels), value));
+        let old_len = self.dynamic.borrow().len();
+        let value = self.intern_appearance_resource(pixels.file_bytes(), pixels.ref_bytes(), Some(pixels));
+        let mut appearances = self.appearance.borrow_mut();
+        appearances.pixel_encodes += 1;
+        if self.dynamic.borrow().len() == old_len {
+            appearances.reused_file_encodes += 1;
+        }
+        appearances.last_pixels = Some((Rc::downgrade(pixels), value));
         value
     }
 
     /// The cache entry for an icon's DMI bytes, made once per distinct icon
     /// (byondcore IconMath::SaveIcon reuses an existing entry for the same icon).
     pub(crate) fn appearance_resource(&self, bytes: Vec<u8>, reference: Vec<u8>) -> Val {
+        self.intern_appearance_resource(bytes, reference, None)
+    }
+
+    fn intern_appearance_resource(
+        &self,
+        bytes: Vec<u8>,
+        reference: Vec<u8>,
+        pixels: Option<&mut Rc<Icon>>,
+    ) -> Val {
         let crc = crate::net::resource::res_id(&bytes);
-        let known = self.appearance.borrow().by_crc.get(&crc).and_then(|ids| {
-            ids.iter().copied().find(|&id| self.dynamic_bytes(id).is_some_and(|data| *data == bytes[..]))
+        let mut appearances = self.appearance.borrow_mut();
+        let exports = appearances.by_crc.entry(crc).or_default();
+        let known = exports.iter().position(|export| {
+            self.dynamic_bytes(export.id).is_some_and(|data| *data == bytes[..])
         });
-        if let Some(id) = known {
-            return Val { tag: 0x0c, data: id };
+        let export = match known {
+            Some(index) => &mut exports[index],
+            None => {
+                let resource = self.cache_resource(String::new(), bytes);
+                self.set_resource_meta(resource.data, reference.len(), reference);
+                exports.push(ExportedResource { id: resource.data, pixels: Default::default() });
+                exports.last_mut().unwrap()
+            }
+        };
+        let id = export.id;
+        if pixels.is_some_and(|p| export.share_pixels(p)) {
+            appearances.shared_exports += 1;
         }
-        let len = reference.len();
-        let resource = self.cache_resource(String::new(), bytes);
-        self.set_resource_meta(resource.data, len, reference);
-        self.appearance.borrow_mut().by_crc.entry(crc).or_default().push(resource.data);
-        resource
+        Val { tag: 0x0c, data: id }
     }
 
     /// Note that an appearance uses dynamic cache entry `id`, so the clients
@@ -807,7 +941,9 @@ impl Icon {
         Ok(Self {
             width,
             height,
+            reports_zero_size: false,
             states,
+            original: None,
             ref_state: None,
         })
     }
@@ -822,12 +958,12 @@ impl Icon {
     /// each movement flag, or of the flag `moving` gives (which is then cleared).
     /// The kept states lose their name, so a later Blend pairs "" with ""
     /// (byondcore extractIcon).
-    fn select(&self, name: &str, moving: Option<bool>, dir: i32, frame: usize) -> Result<Self, String> {
+    fn select(self: &Rc<Self>, name: &str, moving: Option<bool>, dir: i32, frame: usize) -> Result<Rc<Self>, String> {
         // dd.exe does not runtime when `icon(file, state)` names a state the DMI
         // does not contain: it leaves the icon as the whole file. TG relies on
         // this for mask states that only exist in some icon revisions.
         if !self.states.iter().any(|state| state.name == name) {
-            return Ok(self.clone());
+            return Ok(Rc::clone(self));
         }
         let flags: &[bool] = match moving {
             Some(moving) => if moving { &[true] } else { &[false] },
@@ -851,12 +987,14 @@ impl Icon {
             state.moving = moving.is_none() && original.moving;
             states.push(state);
         }
-        Ok(Self {
+        Ok(Rc::new(Self {
             width: self.width,
             height: self.height,
+            reports_zero_size: self.reports_zero_size,
             states,
+            original: None,
             ref_state: Some(name.to_owned()),
-        })
+        }))
     }
 
     fn select_state(&self, original: &State, dir: i32, frame: usize) -> Result<State, String> {
@@ -1136,8 +1274,11 @@ impl Vm<'_> {
     /// stays false, matching dd.exe.
     pub(crate) fn icon_file_bytes(&self, value: Val) -> Option<Vec<u8>> {
         match value.tag {
-            PIXELS => self.icon_store.get_pixels(value.data)
-                .map(|icon| icon.file_bytes()),
+            PIXELS => self.icon_store.get_pixels(value.data).and_then(|icon| match &icon.original {
+                Some(IconSource::Resource(id)) => self.icon_store.resource(*id).map(Cow::into_owned),
+                Some(IconSource::File(bytes)) => Some(bytes.to_vec()),
+                None => Some(icon.file_bytes()),
+            }),
             0x29 => {
                 let inner = self.heap().get(value.data, self.icon_field);
                 if let Some(inner) = inner.filter(|inner| inner.tag == PIXELS) {
@@ -1160,7 +1301,7 @@ impl Vm<'_> {
                     return self.icon_ref_bytes(inner);
                 }
                 self.zero_sized_icon(value).then(|| {
-                    let icon = Icon { width: 0, height: 0, states: Vec::new(), ref_state: None };
+                    let icon = Icon::empty();
                     icon.ref_bytes()
                 })
             }
@@ -1168,10 +1309,8 @@ impl Vm<'_> {
         }
     }
 
-    /// `new /icon()` is an object with no decoded pixel value. DD keeps it as a
-    /// zero-sized icon: reads report 0 and every transform is a no-op that leaves
-    /// the object unchanged. Treating it as an errored pixel value makes TG's
-    /// `getFlatIcon()` return null and produces the `null.Scale()` cascade.
+    /// Whether this icon has an empty pixel atlas. This changes after Insert,
+    /// even for an icon that still reports zero from Width() and Height().
     pub(crate) fn zero_sized_icon(&self, value: Val) -> bool {
         if value.tag == PIXELS {
             return self.icon_store.get_pixels(value.data)
@@ -1359,7 +1498,7 @@ impl Vm<'_> {
                 return self.icon_pixels(inner);
             }
             if self.zero_sized_icon(value) {
-                return Ok(Rc::new(Icon { width: 0, height: 0, states: Vec::new(), ref_state: None }));
+                return Ok(Rc::new(Icon::empty()));
             }
         }
         Err(format!(
@@ -1379,7 +1518,9 @@ impl Vm<'_> {
             let bytes = self
                 .file_bytes(value)
                 .ok_or_else(|| format!("cannot read icon resource {}", self.render_val(&value)))?;
-            let icon = Rc::new(Icon::decode(&bytes)?);
+            let mut icon = Icon::decode(&bytes)?;
+            icon.original = Some(IconSource::Resource(value.data));
+            let icon = Rc::new(icon);
             self.icon_store.decoded.borrow_mut().insert(value.data, Rc::clone(&icon));
             return Ok(icon);
         }
@@ -1387,23 +1528,38 @@ impl Vm<'_> {
             let bytes = self
                 .file_bytes(value)
                 .ok_or_else(|| format!("cannot read icon resource {}", self.render_val(&value)))?;
-            return Ok(Rc::new(Icon::decode(&bytes)?));
+            let mut icon = Icon::decode(&bytes)?;
+            icon.original = Some(IconSource::File(bytes.into_owned().into()));
+            return Ok(Rc::new(icon));
         }
         self.icon_pixels(value)
     }
 
     pub(crate) fn icon_new(&self, args: &[Val]) -> Result<Val, String> {
         let arg = |i| args.get(i).copied().unwrap_or_else(Val::null);
-        let mut icon = self.read_icon(arg(0))?;
-        if arg(1).tag != 0 {
-            icon = Rc::new(icon.select(
-                &self.render_val(&arg(1)),
-                (arg(4).tag != 0).then(|| self.truthy(&arg(4))),
-                arg(2).as_f32() as i32,
-                arg(3).as_f32() as usize,
-            )?);
+        let source = arg(0);
+        let state = arg(1);
+        if state.tag == 0 {
+            return Ok(self.store_icon(self.read_icon(source)?));
         }
-        Ok(self.store_icon(icon))
+        let moving = (arg(4).tag != 0).then(|| self.truthy(&arg(4)));
+        let dir = arg(2).as_f32() as i32;
+        let frame = arg(3).as_f32() as usize;
+        // Resource IDs and string IDs have immutable meanings. File paths and
+        // mutable icon handles must read their current contents on each call.
+        let key = (source.tag == 0x0c && state.tag == 0x06).then_some(ResourceSelection {
+            resource: source.data, state_string: state.data, moving, dir, frame,
+        });
+        if let Some(key) = key
+            && let Some(pixels) = self.icon_store.decoded.borrow_mut().selection(key)
+        {
+            return Ok(self.store_icon(pixels));
+        }
+        let pixels = self.read_icon(source)?.select(&self.render_val(&state), moving, dir, frame)?;
+        if let Some(key) = key {
+            self.icon_store.decoded.borrow_mut().remember_selection(key, &pixels);
+        }
+        Ok(self.store_icon(pixels))
     }
 
     /// A freshly constructed `/icon()` with no source is a real zero-sized icon
@@ -1411,7 +1567,7 @@ impl Vm<'_> {
     /// `PIXELS` internally; returning an object here makes Width/Scale read a
     /// null receiver.
     pub(crate) fn new_empty_icon(&self) -> Val {
-        self.store_icon(Rc::new(Icon { width: 0, height: 0, states: Vec::new(), ref_state: None }))
+        self.store_icon(Rc::new(Icon::empty()))
     }
 
     /// Method-call form of the icon built-ins. Some DM call sites use the
@@ -1438,6 +1594,7 @@ impl Vm<'_> {
         let result = match name {
             "Width" => return Some(self.icon_size(target, Val::num(1.0))),
             "Height" => return Some(self.icon_size(target, Val::num(2.0))),
+            "GetPixel" => return Some(self.icon_pixel(&args)),
             "IconStates" => {
                 return Some(self.icon_states(target).map(|states| Val {
                     tag: 0x28,
@@ -1502,7 +1659,7 @@ impl Vm<'_> {
             return Ok(base);
         }
         let mut result = self.icon_pixels(base)?;
-        let base = Rc::make_mut(&mut result);
+        let base = Icon::edit(&mut result);
         let color = if source.tag == 0x06 {
             // Blend accepts the same colour strings as the rest of DM: #rgb,
             // #rgba, #rrggbb, #rrggbbaa and HTML colour names.
@@ -1612,8 +1769,7 @@ impl Vm<'_> {
         let dir = arg(3).as_f32() as i32;
         let frame = (arg(4).as_f32() as usize).max(1);
         let moving = self.truthy(&arg(5));
-        // A zero-sized source has no pixels to copy. A completely empty source
-        // is a no-op, which TG relies on after getFlatIcon()'s `no_anim` cleanup.
+        // An empty source atlas has no pixels to copy.
         // A zero-sized source that still has state metadata records the requested
         // name on the destination without changing its pixels.
         if self.zero_sized_icon(new_icon) {
@@ -1621,7 +1777,7 @@ impl Vm<'_> {
                 return Ok(base);
             }
             let mut pixels = self.icon_pixels(base)?;
-            let icon = Rc::make_mut(&mut pixels);
+            let icon = Icon::edit(&mut pixels);
             if !icon.states.iter().any(|state| state.name == name && state.moving == moving) {
                 let mut state = State::new(name);
                 state.moving = moving;
@@ -1629,47 +1785,28 @@ impl Vm<'_> {
             }
             return Ok(self.store_icon(pixels));
         }
-        // Inserting pixels into a zero-sized destination is also a no-op for
-        // the pixels, but dd.exe still records the requested state name. That
-        // is what `icon_states(cleaned)` sees in TG's flattened icons.
-        if self.zero_sized_icon(base) {
-            let mut zero = self.icon_pixels(base)?;
-            let icon = Rc::make_mut(&mut zero);
-            if !icon.states.iter().any(|state| state.name == name && state.moving == moving) {
-                // Invalid direction values are "unspecified", like 0.
-                let direction = if dir == 0 {
-                    0
-                } else {
-                    DIRECTIONS
-                        .iter()
-                        .position(|&value| value == dir)
-                        .unwrap_or(0)
-                };
-                let mut state = State::new(name);
-                state.moving = moving;
-                state.directions = if direction >= 4 { 8 } else if direction > 0 { 4 } else { 1 };
-                state.frames = frame;
-                icon.states.push(state);
-            }
-            return Ok(self.store_icon(zero));
-        }
         let source = self.read_icon(new_icon)?;
-        let tile = source
-            .states
-            .first()
-            .and_then(|state| state.tiles.first())
-            .ok_or("bad icon operation")?;
+        let incoming = source.states.first().ok_or("bad icon operation")?;
+        let tile = incoming.tiles.first().ok_or("bad icon operation")?;
         let mut result = self.icon_pixels(base)?;
         if (result.width, result.height) != (source.width, source.height) {
             result = Rc::new(Self::scale_pixels(&result, source.width, source.height)?);
         }
-        let icon = Rc::make_mut(&mut result);
+        let icon = Icon::edit(&mut result);
         let index = match icon
             .states
             .iter()
             .position(|state| state.name == name && state.moving == moving)
         {
             Some(index) => index,
+            None if dir == 0 && arg(4).as_f32() == 0.0 && arg(6).as_f32() == 0.0 => {
+                // Inserting a complete state retains its animation and directional frames.
+                let mut state = incoming.clone();
+                state.name = name;
+                state.moving = moving;
+                icon.states.push(state);
+                return Ok(self.store_icon(result));
+            }
             None => {
                 let mut state = State::new(name);
                 state.moving = moving;
@@ -1772,7 +1909,7 @@ impl Vm<'_> {
             _ => return Err("bad icon operation".into()),
         }
         let mut result = self.icon_pixels(base)?;
-        for state in &mut Rc::make_mut(&mut result).states {
+        for state in &mut Icon::edit(&mut result).states {
             // Transparent pixels are mapped too, keeping their stored RGB: an alpha
             // offset makes them visible (dd.exe, tests/probes_diff/iconops T29).
             for pixel in state.tiles.iter_mut().flatten() {
@@ -1820,7 +1957,7 @@ impl Vm<'_> {
         let x2 = if x2.tag == 0 { x1 } else { x2.as_f32() as i64 };
         let y2 = if y2.tag == 0 { y1 } else { y2.as_f32() as i64 };
         let mut result = self.icon_pixels(value)?;
-        let icon = Rc::make_mut(&mut result);
+        let icon = Icon::edit(&mut result);
         let (width, height) = (icon.width as i64, icon.height as i64);
         let (xa, xb) = (x1.min(x2).max(1), x1.max(x2).min(width));
         let (ya, yb) = (y1.min(y2).max(1), y1.max(y2).min(height));
@@ -1855,7 +1992,7 @@ impl Vm<'_> {
         let factor = |v: Val| if v.tag == 0 || v.as_f32() < 0.0 { r } else { v.as_f32() };
         let factors = [r, factor(g), factor(b)];
         let mut result = self.icon_pixels(value)?;
-        for state in &mut Rc::make_mut(&mut result).states {
+        for state in &mut Icon::edit(&mut result).states {
             for pixel in state.tiles.iter_mut().flatten() {
                 for (component, k) in pixel.iter_mut().zip(factors) {
                     *component = (f32::from(*component) * k).round().clamp(0.0, 255.0) as u8;
@@ -1992,9 +2129,13 @@ impl Vm<'_> {
     /// reference, atom icon var; byondcore IconMath::AddToCache). Every dynamic
     /// cache file used this way is queued for the clients.
     pub(crate) fn appearance_icon(&self, value: Val) -> Val {
-        let value = if value.tag == PIXELS || (value.tag == 0x29 && self.is_icon(value)) {
-            let Ok(pixels) = self.icon_pixels(value) else { return value };
-            self.icon_store.pixel_resource(&pixels)
+        let value = if let Some(slot) = self.icon_slot(value) {
+            let mut icons = self.icon_store.icons.borrow_mut();
+            let Some(pixels) = icons.get_mut(slot) else { return value };
+            self.icon_store.pixel_resource(pixels)
+        } else if value.tag == 0x29 && self.is_icon(value) {
+            let Ok(mut pixels) = self.icon_pixels(value) else { return value };
+            self.icon_store.pixel_resource(&mut pixels)
         } else {
             value
         };
@@ -2056,7 +2197,7 @@ impl Vm<'_> {
         };
         let (old, new) = (color(old)?, color(new)?);
         let mut result = self.icon_pixels(value)?;
-        for pixel in Rc::make_mut(&mut result).states.iter_mut().flat_map(|s| s.tiles.iter_mut()).flatten() {
+        for pixel in Icon::edit(&mut result).states.iter_mut().flat_map(|s| s.tiles.iter_mut()).flatten() {
             let keep_alpha = match old {
                 None if pixel[3] == 0 => false,
                 None => continue,
@@ -2092,7 +2233,9 @@ impl Vm<'_> {
 
     pub(crate) fn icon_size(&self, icon: Val, axis: Val) -> Result<Val, String> {
         let icon = self.icon_pixels(icon)?;
-        let size = if axis.as_f32() == 1.0 {
+        let size = if icon.reports_zero_size {
+            0
+        } else if axis.as_f32() == 1.0 {
             icon.width
         } else {
             icon.height
@@ -2201,7 +2344,9 @@ fn transform_tiles(
     Ok(Icon {
         width,
         height,
+        reports_zero_size: icon.reports_zero_size,
         states,
+        original: None,
         ref_state: None,
     })
 }
@@ -2252,7 +2397,7 @@ mod dmi_export_tests {
         walk.tiles = (0..8).map(|i| tile(i, w, h, 40)).collect();
         let mut idle = State::new("idle".into());
         idle.tiles = vec![tile(99, w, h, 40)];
-        let icon = Icon { width: w, height: h, states: vec![walk, idle], ref_state: None };
+        let icon = Icon { width: w, height: h, reports_zero_size: false, states: vec![walk, idle], original: None, ref_state: None };
         let back = round_trip(&icon);
         assert_eq!(back.states.len(), 2);
         assert_eq!(back.states[0].name, "walk");
@@ -2269,7 +2414,7 @@ mod dmi_export_tests {
         let (w, h) = (32, 32);
         let mut state = State::new(String::new());
         state.tiles = vec![tile(1, w, h, 1000)];
-        let icon = Icon { width: w, height: h, states: vec![state], ref_state: None };
+        let icon = Icon { width: w, height: h, reports_zero_size: false, states: vec![state], original: None, ref_state: None };
         let back = round_trip(&icon);
         assert_eq!(back.states[0].tiles, icon.states[0].tiles);
     }
@@ -2279,7 +2424,7 @@ mod dmi_export_tests {
         let (w, h) = (4, 4);
         let mut state = State::new(String::new());
         state.tiles = vec![tile(1, w, h, 2)];
-        let icon = Icon { width: w, height: h, states: vec![state], ref_state: None };
+        let icon = Icon { width: w, height: h, reports_zero_size: false, states: vec![state], original: None, ref_state: None };
         let bytes = icon.dmi_png().unwrap();
         let idat = bytes.windows(4).position(|c| c == b"IDAT").unwrap();
         assert_eq!(&bytes[idat + 4..idat + 6], &[0x08, 0x99]);
@@ -2302,7 +2447,7 @@ mod client_ordinal_tests {
     fn pixels(colour: Pixel) -> Rc<Icon> {
         let mut state = State::new(String::new());
         state.tiles.push(vec![colour; 16]);
-        Rc::new(Icon { width: 4, height: 4, states: vec![state], ref_state: None })
+        Rc::new(Icon { width: 4, height: 4, reports_zero_size: false, states: vec![state], original: None, ref_state: None })
     }
 
     #[test]
@@ -2319,12 +2464,104 @@ mod client_ordinal_tests {
     fn appearance_reuses_pixels_until_mutated() {
         let store = store();
         let mut image = pixels([1, 2, 3, 255]);
-        let first = store.pixel_resource(&image);
-        assert_eq!(store.pixel_resource(&image), first);
+        let first = store.pixel_resource(&mut image);
+        assert_eq!(store.pixel_resource(&mut image), first);
         Rc::make_mut(&mut image).states[0].tiles[0][0] = [9; 4];
-        assert_ne!(store.pixel_resource(&image), first);
-        assert_eq!(store.pixel_resource(&pixels([1, 2, 3, 255])), first);
+        assert_ne!(store.pixel_resource(&mut image), first);
+        assert_eq!(store.pixel_resource(&mut pixels([1, 2, 3, 255])), first);
         assert_eq!(store.dynamic.borrow().len(), 2);
+    }
+
+    #[test]
+    fn repeated_resource_selections_have_independent_handles_and_shared_unmodified_pixels() {
+        crate::runtime::state::multi_vm_tests::with_test_vm(|vm| {
+            let mut source = pixels([11; 4]);
+            Rc::make_mut(&mut source).states[0].name = "idle".into();
+            let resource = vm.icon_store.cache_resource(String::new(), source.file_bytes());
+            let idle = Val { tag: 6, data: vm.alloc_string("idle".into()) };
+            let missing = Val { tag: 6, data: vm.alloc_string("absent".into()) };
+            let a = vm.icon_new(&[resource, idle]).unwrap();
+            let b = vm.icon_new(&[resource, idle]).unwrap();
+            assert_ne!(a, b);
+            assert!(Rc::ptr_eq(&vm.icon_pixels(a).unwrap(), &vm.icon_pixels(b).unwrap()));
+            let base = vm.read_icon(resource).unwrap();
+            let fallback = vm.icon_new(&[resource, missing]).unwrap();
+            assert!(Rc::ptr_eq(&vm.icon_pixels(fallback).unwrap(), &base));
+            let invalid_frame = vm.icon_new(&[resource, idle, Val::null(), Val::num(2.0)]).unwrap();
+            assert!(vm.icon_pixels(invalid_frame).unwrap().states.is_empty());
+            let checkpoint = vm.icon_store.icons.borrow().len();
+            let new_pixels = vm.draw_box(a, Val::null(), [Val::num(1.0); 4]).unwrap();
+            assert_eq!(vm.icon_in_place_since(a, new_pixels, checkpoint), a);
+            assert_eq!(vm.icon_pixels(a).unwrap().states[0].tiles[0][12], [0; 4]);
+            assert_eq!(vm.icon_pixels(b).unwrap().states[0].tiles[0][12], [11; 4]);
+            let c = vm.icon_new(&[resource, idle]).unwrap();
+            assert!(Rc::ptr_eq(&vm.icon_pixels(c).unwrap(), &vm.icon_pixels(b).unwrap()));
+        });
+    }
+
+    #[test]
+    fn live_resource_selections_survive_bucket_collisions() {
+        let mut cache = DecodedIcons::with_limit(0);
+        let first = ResourceSelection { resource: 1, state_string: 0, moving: None, dir: 0, frame: 1 };
+        let second = (1..).map(|state_string| ResourceSelection { state_string, ..first })
+            .find(|key| key.bucket() == first.bucket()).unwrap();
+        let a = pixels([1; 4]);
+        let b = pixels([2; 4]);
+        cache.remember_selection(first, &a);
+        cache.remember_selection(second, &b);
+        assert!(Rc::ptr_eq(&cache.selection(first).unwrap(), &a));
+        assert!(Rc::ptr_eq(&cache.selection(second).unwrap(), &b));
+        drop(a);
+        cache.remember_selection(second, &b);
+        assert!(cache.selection(first).is_none());
+        assert_eq!(cache.selections[second.bucket()].len(), 1);
+    }
+
+    #[test]
+    fn repeated_exports_share_equal_pixels_and_preserve_distinct_savefile_metadata() {
+        let store = store();
+        let mut a = pixels([21; 4]);
+        let mut b = pixels([21; 4]);
+        let mut other = pixels([21; 4]);
+        Rc::make_mut(&mut other).ref_state = Some("west".into());
+        let resource = store.pixel_resource(&mut a);
+        assert_eq!(store.pixel_resource(&mut b), resource);
+        assert!(Rc::ptr_eq(&a, &b));
+        assert_eq!(store.pixel_resource(&mut other), resource);
+        assert!(!Rc::ptr_eq(&a, &other));
+        assert_ne!(a.ref_bytes(), other.ref_bytes());
+        let mut plain_again = pixels([21; 4]);
+        assert_eq!(store.pixel_resource(&mut plain_again), resource);
+        assert!(Rc::ptr_eq(&a, &plain_again));
+        let mut west_again = pixels([21; 4]);
+        Rc::make_mut(&mut west_again).ref_state = Some("west".into());
+        assert_eq!(store.pixel_resource(&mut west_again), resource);
+        assert!(Rc::ptr_eq(&other, &west_again));
+        drop(plain_again);
+        Rc::make_mut(&mut b).states[0].tiles[0][0] = [5; 4];
+        assert_ne!(store.pixel_resource(&mut b), resource);
+        assert_eq!(a.states[0].tiles[0][0], [21; 4]);
+        let held = Rc::downgrade(&a);
+        drop(a);
+        assert!(held.upgrade().is_none());
+    }
+
+    #[test]
+    fn colliding_resource_ordinals_keep_their_live_decoded_exports() {
+        let store = store();
+        let mut first = pixels([7; 4]);
+        let first_id = store.pixel_resource(&mut first);
+        for _ in 1..PIXEL_CACHE_SLOTS {
+            store.cache_resource(String::new(), Vec::new());
+        }
+        let mut distant = pixels([8; 4]);
+        let distant_id = store.pixel_resource(&mut distant);
+        assert_eq!(distant_id.data - first_id.data, PIXEL_CACHE_SLOTS as u32);
+
+        let mut repeated = pixels([7; 4]);
+        assert_eq!(store.pixel_resource(&mut repeated), first_id);
+        assert!(Rc::ptr_eq(&first, &repeated));
+        assert!(!Rc::ptr_eq(&distant, &repeated));
     }
 
     #[test]
@@ -2371,7 +2608,7 @@ mod client_ordinal_tests {
         state.delay = Some("1,2".into());
         state.extra.push(("loop".into(), "3".into()));
         state.tiles = vec![vec![[13, 24, 35, 46]; 1024], vec![[124, 82, 31, 0]; 1024]];
-        let icon = Rc::new(Icon { width: 32, height: 32, states: vec![state], ref_state: Some("selected".into()) });
+        let icon = Rc::new(Icon { width: 32, height: 32, states: vec![state], ref_state: Some("selected".into()), original: None, reports_zero_size: false });
         let dmi = icon.file_bytes();
         let ddmi = icon.ref_bytes();
         store.icons.borrow_mut().push(icon);

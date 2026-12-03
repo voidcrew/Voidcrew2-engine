@@ -413,6 +413,15 @@ impl Vm<'_> {
         connections: &[u64],
         send: impl Fn(usize, Option<&Lighting>) + Sync,
     ) {
+        self.run_link_window(&Default::default(), connections, send);
+    }
+
+    pub(crate) fn run_link_window(
+        &self,
+        workers: &crate::engine::jobs::LinkWorkers,
+        connections: &[u64],
+        send: impl Fn(usize, Option<&Lighting>) + Sync,
+    ) {
         let jobs = &self.engine.jobs;
         let registry = self.world.lighting.get();
         if let Some(reg) = registry {
@@ -430,6 +439,7 @@ impl Vm<'_> {
         jobs.run_window(
             self.world.shared(),
             connections,
+            workers,
             move |read, cx| {
                 lights.map(|lights| {
                     if !lights.pending.is_empty() {

@@ -1,0 +1,15 @@
+var/constructed = 0
+world/mob = /mob/player
+
+/mob/player/New()
+	constructed++
+	..()
+
+/world/New()
+	..()
+	spawn(2)
+		var/result = "T1=[constructed]"
+		world.log << "PROBE [result]"
+		if(world.params["oracle"])
+			text2file(result, "oracle_unconnected.txt")
+		del(world)

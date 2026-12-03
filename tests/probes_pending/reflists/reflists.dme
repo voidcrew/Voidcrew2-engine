@@ -1,0 +1,29 @@
+/proc/count_owners(datum/subject)
+    return refcount(subject)
+
+/proc/discard(datum/subject)
+    var/list/owner = list(subject, 0)
+    owner = null
+
+/proc/t1()
+    var/datum/subject = new
+    discard(subject)
+    return count_owners(subject)
+
+/proc/t2()
+    var/datum/subject = new
+    var/list/owner = list(subject, 0)
+    var/held = count_owners(subject)
+    owner = null
+    return "[held]|[count_owners(subject)]"
+
+/proc/t3()
+    var/datum/subject = new
+    var/list/owner = list(subject, 0)
+    var/held = refcount(subject)
+    owner = null
+    return "[held]|[refcount(subject)]"
+
+/world/New()
+    text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]", "oracle_reflists.txt")
+    del(world)

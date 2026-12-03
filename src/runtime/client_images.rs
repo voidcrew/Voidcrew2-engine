@@ -45,19 +45,31 @@ pub(crate) enum ImageEvent {
 }
 
 impl ImageEvent {
-    /// The wire flush uses the target handle and captured look together.
-    /// Both remain native roots until the queue is handed to that flush.
+    fn image(&self) -> u32 {
+        match *self {
+            Self::Add { image, .. } | Self::Remove { image, .. } | Self::Update { image, .. } => image,
+        }
+    }
+
+    /// The target and field values in a queued look. They are native-owned snapshots, not DM
+    /// slots, so they keep a value alive until the net layer sends the frame.
     pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
+        visit(Val::object(self.image()));
         match self {
-            ImageEvent::Add { image, fields, .. } | ImageEvent::Update { image, fields, .. } => {
-                visit(Val::object(*image));
+            ImageEvent::Add { fields, .. } | ImageEvent::Update { fields, .. } => {
                 for (_, value) in fields.entries() {
                     visit(value);
                 }
             }
-            ImageEvent::Remove { image, .. } => visit(Val::object(*image)),
+            ImageEvent::Remove { .. } => {}
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WireImageState {
+    PublishingOrHeld,
+    Released,
 }
 
 /// The clients' `images` lists and the changes waiting for the net layer.
@@ -68,6 +80,10 @@ pub(crate) struct ClientImages {
     events: Vec<ImageEvent>,
     visual_vars: HashMap<u32, bool>,
     loc_var: Option<u32>,
+    /// Only images for which the server has assigned a wire id participate.
+    /// These are notifications keyed by identity, never VM reference roots.
+    wire_images: HashMap<u32, WireImageState>,
+    deleted_wire_images: Vec<u32>,
 }
 
 impl ClientImages {
@@ -101,6 +117,36 @@ pub(crate) struct ImageWrite {
 }
 
 impl<'a> Vm<'a> {
+    pub(crate) fn watch_wire_image(&self, image: u32) {
+        self.client_images.borrow_mut().wire_images.insert(image, WireImageState::PublishingOrHeld);
+    }
+
+    /// Last-link removal has finished publication. A new create can revoke
+    /// this state before the next quiescent collection.
+    pub(crate) fn released_wire_image(&self, image: u32) {
+        if let Some(state) = self.client_images.borrow_mut().wire_images.get_mut(&image)
+            && *state != WireImageState::Released
+        {
+            *state = WireImageState::Released;
+            counted::candidate(&self.world.ref_counts, Val::object(image));
+        }
+    }
+
+    pub(super) fn wire_image_held(&self, image: u32) -> bool {
+        self.client_images.borrow().wire_images.get(&image) == Some(&WireImageState::PublishingOrHeld)
+    }
+
+    pub(super) fn forget_wire_image(&self, object: u32) {
+        let mut images = self.client_images.borrow_mut();
+        if images.wire_images.remove(&object).is_some() {
+            images.deleted_wire_images.push(object);
+        }
+    }
+
+    pub(crate) fn take_deleted_wire_images(&self) -> Vec<u32> {
+        std::mem::take(&mut self.client_images.borrow_mut().deleted_wire_images)
+    }
+
     /// Register `list` as `client`'s `images` list (client creation).
     pub(crate) fn register_client_images(&self, client: u32, list: u32) {
         let mut images = self.client_images.borrow_mut();
@@ -461,6 +507,22 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_cleanup_notifies_only_registered_wire_images_once() {
+        crate::runtime::with_test_vm(|vm| {
+            let image = vm.heap().alloc(0, &[]);
+            let other = vm.heap().alloc(0, &[]);
+            vm.watch_wire_image(image);
+            vm.watch_wire_image(image);
+            vm.forget_object(other);
+            assert!(vm.take_deleted_wire_images().is_empty());
+            vm.forget_object(image);
+            vm.forget_object(image);
+            assert_eq!(vm.take_deleted_wire_images(), vec![image]);
+            assert!(vm.take_deleted_wire_images().is_empty());
+        });
+    }
 
     #[test]
     #[ignore = "release field lookup microbenchmark; run explicitly with --ignored --nocapture"]

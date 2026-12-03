@@ -220,7 +220,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> V
                     .map(|(_, ids)| size_of::<(u32,Vec<u32>)>() + vec_bytes(ids)).sum::<usize>()},
         "journal": {"events": journal.len(), "event_bytes": journal.capacity() * size_of::<MapMutation>(),
                     "keys": index.len(), "index_bytes": index.capacity() * size_of::<(MutationKey,usize)>()},
-        "scene": server.and_then(Server::scene_memory),
+        "scene": server.and_then(|server| server.scene_memory(vm)),
         "vm_tables": {"vector_bytes": vec_bytes(&vm.world.vectors.borrow()),
                       "vars_proxy_bytes": map_bytes(&vm.world.vars_proxies.borrow()),
                       "alist_index_bytes": vm.world.alist_ids.borrow().capacity() * size_of::<u32>(),

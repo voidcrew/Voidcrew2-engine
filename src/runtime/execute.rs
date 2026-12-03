@@ -3746,6 +3746,7 @@ impl<'a> Vm<'a> {
                     pc = target;
                 }
                 0x7b => {
+                    f.set_aug_operand(Val::null());
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     // A ListGet replaces the augmented operand scratch, even for
@@ -3847,6 +3848,7 @@ impl<'a> Vm<'a> {
                     stack.push(out);
                 }
                 0x7c => {
+                    f.set_aug_operand(Val::null());
                     let idx0 = *stack.last().unwrap_or(&Val::null());
                     if idx0.tag == 0x20 {
                         self.typekey_sets.set(self.typekey_sets.get() + 1);
@@ -4798,10 +4800,7 @@ impl<'a> Vm<'a> {
                     last_aug_operand = Some(pc);
                     let var = self.assignment_target(f, decode_var(words, &mut pc))?;
                     let b = stack.pop().unwrap_or(Val::null());
-                    if f.aug_rhs != b {
-                        super::refcount::counted::candidate(&f.world.ref_counts, f.aug_rhs);
-                        f.aug_rhs = b;
-                    }
+                    f.set_aug_operand(b);
                     // A numeric frame local has no overloaded operator or list mutation hook.
                     // Keep the RHS above for PushEval, including its reference release.
                     if matches!(op, 0x45..=0x47) && b.tag == 0x2a && !self.debug.assign
@@ -6040,34 +6039,53 @@ impl<'a> Vm<'a> {
         Val::null()
     }
 
+    // Newly constructed empty icons use pixel-store handles; sourced icons can
+    // live on the object heap. Both have the same DM class for type checks.
+    fn typecheck_class(&self, f: &Frame, value: Val) -> Option<u32> {
+        match value.tag {
+            PIXELS => self.class_by_path("/icon").map(|id| id as u32),
+            0x29 => f.heap().allocated_class(value.data),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_object_type(&self, f: &Frame, value: Val, expected: Val) -> bool {
-        if value.tag != 0x29 || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
+        if !matches!(value.tag, 0x29 | PIXELS) || !matches!(expected.tag, 0x08..=0x0b | 0x20 | 0x24 | 0x3b | 0x3F) {
             return false;
         }
+        // A built-in path number (notably /savefile = 0) is not an index
+        // into the DMB class table. Other built-in paths carry a string id.
+        let builtin_path = (expected.tag == 0x24).then(|| {
+            builtin_type_path(expected.data)
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| self.string_text(expected.data))
+        });
         // A built-in datum (`/sound`, `/savefile`, ...) has no class id; its
         // identity is the type path recorded at construction.
-        if let Some(builtin) = self.builtin_types.borrow().get(&value.data) {
+        if value.tag == 0x29 && let Some(builtin) = self.builtin_types.borrow().get(&value.data) {
             if builtin.path == super::filters::FILTER_PATH {
                 return false;
             }
-            let text;
-            let wanted = if expected.tag == 0x24 {
-                text = self.string_text(expected.data);
-                Some(text.as_ref())
-            } else {
+            let wanted = builtin_path.as_deref().or_else(|| {
                 self.class_paths.get(expected.data as usize).map(String::as_str)
-            };
+            });
             return wanted.is_some_and(|w| builtin.path == w || w == "/datum"
                 || builtin.path.strip_prefix(w).is_some_and(|suffix| suffix.starts_with('/')));
         }
-        let Some(mut class) = f.heap().allocated_class(value.data) else { return false };
+        let Some(mut class) = self.typecheck_class(f, value) else { return false };
         // Tag 0x3B with data 0 is the built-in `/client` type path. It carries no
         // class id, unlike 0x08..=0x0B/0x20/0x3F type paths.
         if expected.tag == 0x3b && expected.data == 0 {
             return self.class_is_client(class);
         }
+        let expected_class = if let Some(path) = builtin_path {
+            let Some(index) = self.class_by_path(&path) else { return false };
+            index as u32
+        } else {
+            expected.data
+        };
         for _ in 0..64 {
-            if class == expected.data {
+            if class == expected_class {
                 return true;
             }
             let Some(&parent) = self.world.class_parents.get(class as usize) else { break };
@@ -6649,7 +6667,7 @@ impl<'a> Vm<'a> {
     /// /image values in dd.exe). None for any other Type.
     pub(crate) fn istype_instance_or_appearance(&self, f: &Frame, v: Val, ty: Val) -> Option<bool> {
         let class = match ty.tag {
-            0x29 => f.heap().allocated_class(ty.data),
+            0x29 | PIXELS => self.typecheck_class(f, ty),
             super::appearance::APPEARANCE => self.world.dir_set.image_class(),
             _ => return None,
         };
@@ -6694,10 +6712,12 @@ impl<'a> Vm<'a> {
         }
         let heap = f.heap();
         let matches_type = |value: &Val| {
-            if value.tag != 0x29 {
-                return false;
-            }
-            let mut class = heap.class_of(value.data).unwrap_or(DELETED_CLASS);
+            // A list may contain a type path itself. Return that original list entry.
+            let mut class = match value.tag {
+                0x29 => heap.class_of(value.data).unwrap_or(DELETED_CLASS),
+                0x08..=0x0b | 0x20 => value.data,
+                _ => return false,
+            };
             for _ in 0..64 {
                 if class == kind.data {
                     return true;
@@ -7391,6 +7411,13 @@ impl<'a> Vm<'a> {
         if let Var::Field(id) = *var {
             if f.cache.get().tag == 0 {
                 return Err(format!("Cannot read null.{}", self.string_of(id)));
+            }
+            // stddef's /icon procs operate on src.icon. A native icon handle
+            // already refers to that storage and shares it with all aliases.
+            if f.cache.get().tag == PIXELS && id == self.icon_field && f.cache.get() == f.src
+                && self.proc_paths.get(self.exec.cur_proc.get()).is_some_and(|path| path.starts_with("/icon/"))
+            {
+                return Ok(f.cache.get());
             }
             self.observe_lighting_field(f, id);
         }

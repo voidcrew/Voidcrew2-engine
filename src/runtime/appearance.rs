@@ -547,8 +547,19 @@ impl<'a> Vm<'a> {
         self.observe_lighting_turf(source);
         let ids = self.appearance_var_ids();
         let names = ids.base.iter().chain(if with_mutable_extras { &ids.extra[..] } else { &[] });
+        let filters = self.filters_id();
         let values: Vec<(u32, Val)> = names
-            .filter_map(|&id| self.appearance_source_var(f, source, id).map(|v| (id, v)))
+            .filter_map(|&id| {
+                let value = if source.tag == APPEARANCE {
+                    // Interned snapshots omit defaults. Restoring one must also
+                    // clear a destination's old alpha, offsets, overlays, etc.
+                    Some(self.appearance_field_owned(f, source, id))
+                } else {
+                    self.appearance_source_var(f, source, id)
+                        .or_else(|| (id == filters && f.heap().own(target, id).is_some()).then(Val::null))
+                };
+                value.map(|v| (id, v))
+            })
             .collect();
         let mutable = self.is_mutable_appearance(f, Val::object(target));
         let mut owned = Vec::with_capacity(values.len());
@@ -563,6 +574,8 @@ impl<'a> Vm<'a> {
                     self.new_overlay_list(f, target, id == ids.underlays, items)
                 };
                 Val { tag: 0x28, data: list }
+            } else if id == filters {
+                self.copy_appearance_filters(f, target, v)
             } else {
                 v
             };
@@ -588,12 +601,15 @@ impl<'a> Vm<'a> {
     pub(crate) fn image_from_appearance(&self, f: &Frame, image: u32, source: Val) {
         let app = if source.tag == APPEARANCE { source } else { self.read_appearance(f, source) };
         let ids = self.appearance_var_ids();
+        let filters = self.filters_id();
         let mut owned: Vec<(u32, Val)> = Vec::new();
         for &id in ids.base.iter().chain(&ids.extra) {
             let v = self.appearance_field_owned(f, app, id);
             let v = if (id == ids.overlays || id == ids.underlays) && v.tag == 0x28 {
                 let items = self.lists().items(v.data);
                 Val { tag: 0x28, data: self.new_overlay_list(f, image, id == ids.underlays, items) }
+            } else if id == filters {
+                self.copy_appearance_filters(f, image, v)
             } else {
                 v
             };
@@ -662,6 +678,7 @@ impl<'a> Vm<'a> {
         fields.dedup_by_key(|(id, _)| *id);
         let mut key: Vec<(u32, u8, u32)> = Vec::with_capacity(fields.len() + 1);
         let mut stored: Vec<(u32, Val)> = Vec::with_capacity(fields.len() + 1);
+        let filters = self.filters_id();
         let mut frozen: Vec<(usize, Vec<Val>)> = Vec::new();
         let mut matrices: Vec<(usize, [f32; 6])> = Vec::new();
         for (id, v) in fields.drain(..) {
@@ -680,7 +697,13 @@ impl<'a> Vm<'a> {
                     continue;
                 }
                 key.push((id, 0x28, items.len() as u32));
-                key.extend(items.iter().map(|x| (u32::MAX, x.tag, x.data)));
+                for item in &items {
+                    if id == filters && self.is_filter(*item) {
+                        self.append_filter_appearance_key(f, *item, &mut key);
+                    } else {
+                        key.push((u32::MAX, item.tag, item.data));
+                    }
+                }
                 frozen.push((stored.len(), items));
                 stored.push((id, v));
                 continue;
@@ -716,7 +739,12 @@ impl<'a> Vm<'a> {
                 return Val { tag: APPEARANCE, data: id };
             }
         }
-        for (at, items) in frozen {
+        for (at, mut items) in frozen {
+            if stored[at].0 == filters {
+                for filter in items.iter_mut().filter(|v| self.is_filter(**v)) {
+                    *filter = self.copy_filter_value(f, *filter);
+                }
+            }
             stored[at].1 = Val { tag: 0x28, data: self.lists().create(items, false) };
         }
         for (at, m) in matrices {

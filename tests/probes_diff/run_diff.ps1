@@ -310,6 +310,17 @@ function Compile-Probe([string]$dir, [string]$name) {
     return [pscustomobject]@{ Ok = $ok; Text = $txt; ExitCode = $r.ExitCode; Dmb = $dmb; RewriteSkip = $skip }
 }
 
+# An optional URL-encoded parameter string is part of the fixture's oracle key.
+function Get-LaunchParams([string]$dir) {
+    $file = Join-Path $dir 'launch.params'
+    if (Test-Path -LiteralPath $file) {
+        $value = (Get-Content -LiteralPath $file -Raw).Trim()
+        if ($value -match '[\s"]') { throw "URL-encode spaces and quotes in $file" }
+        '-params'
+        $value
+    }
+}
+
 function Invoke-Oracle([string]$dir, [string]$name) {
     if ($OfflineOracle) {
         throw "OfflineOracle: '$name' has no valid cached oracle. DreamDaemon was not started."
@@ -325,6 +336,7 @@ function Invoke-Oracle([string]$dir, [string]$name) {
         $ddArgs += @($OraclePort, '-ip', '127.0.0.1', '-ports', $OraclePort, '-nowebclient')
     }
     $ddArgs += @('-trusted', '-invisible')
+    $ddArgs += @(Get-LaunchParams $dir)
     $p = Start-Process -FilePath $ddExe -ArgumentList $ddArgs -WorkingDirectory $dir `
         -NoNewWindow -RedirectStandardOutput $so -RedirectStandardError $se -PassThru
     $deadline = (Get-Date).AddSeconds($OracleTimeoutSec)
@@ -400,6 +412,7 @@ function Invoke-OursProc([string]$dmb, [string]$dir, [int[]]$ProcIdxs, [bool]$Se
     } else {
         $args = @("`"$dmb`"", '--auto', '--quiet', '--exec', "$($ProcIdxs[0])")
     }
+    $args += @(Get-LaunchParams $dir)
     $r = Invoke-Native -File $oursExe -Argv $args -WorkDir $dir -StdOut $so -StdErr $se -TimeoutSec $OursTimeoutSec
     $out = Get-Text $so
     if (-not $out) { $out = '' }
@@ -680,7 +693,20 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
 
     # --- 3. ours proc map ---
     $procMap = $null
-    if (-not $NoOurs) {
+    $listenRows = $null
+    if (-not $NoOurs -and $name -eq 'unconnected') {
+        $port = if ($OraclePort) { $OraclePort } else { 0 }
+        $so = Join-Path $dir 'ours_log.txt'
+        $se = New-TempName $dir 'ours_err'
+        $argv = @("`"$($cmp.Dmb)`"", '--auto', '--quiet', '--listen', "127.0.0.1:$port")
+        $serve = Invoke-Native -File $oursExe -Argv $argv -WorkDir $dir -StdOut $so -StdErr $se -TimeoutSec $OursTimeoutSec
+        $output = if (-not $serve.TimedOut -and $serve.ExitCode -eq 0) {
+            (Get-Content -LiteralPath $so | Where-Object { $_ -match '^PROBE ' }) -replace '^PROBE ', ''
+        }
+        $listenRows = (ConvertFrom-OracleText ($output -join "`n")).Map
+        Remove-Item -LiteralPath $se
+    }
+    elseif (-not $NoOurs) {
         $procMap = Get-OursProcMap -dmb $cmp.Dmb -dir $dir
         Say "  ours procs     $(($procMap.Keys | Sort-Object) -join ', ')"
     }
@@ -723,6 +749,15 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
         if ($NoOurs) {
             $status = 'ORACLE_ONLY'
             $note = 'runtime skipped'
+        }
+        elseif ($null -ne $listenRows) {
+            if ($listenRows.ContainsKey($key)) {
+                $oursValue = $listenRows[$key]
+                $status = Compare-Values $oracleValue $oursValue
+            } else {
+                $status = 'OURS_NOEXEC'
+                $note = 'listener did not report the check and exit normally'
+            }
         }
         elseif ($specs.ContainsKey($key)) {
             $procNames = @($specs[$key])

@@ -1,0 +1,29 @@
+/datum/stage
+/datum/stage/child
+/datum/other
+
+/proc/t1()
+    var/list/steps = list(/datum/other, /datum/stage)
+    return (locate(/datum/stage) in steps) == /datum/stage
+
+/proc/t2()
+    var/list/steps = list(/datum/stage/child)
+    return (locate(/datum/stage) in steps) == /datum/stage/child
+
+/proc/t3()
+    var/datum/stage/child/active = new
+    var/list/steps = list(/datum/stage, active)
+    return (locate(/datum/stage) in steps) == /datum/stage
+
+/proc/t4()
+    var/datum/stage/child/active = new
+    var/list/steps = list(active, /datum/stage)
+    return (locate(/datum/stage) in steps) == active
+
+/proc/t5()
+    var/list/steps = list(/datum/other = /datum/stage)
+    return isnull(locate(/datum/stage) in steps)
+
+/world/New()
+    text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]", "oracle_locatepaths.txt")
+    del(world)

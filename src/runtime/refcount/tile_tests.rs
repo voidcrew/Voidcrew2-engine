@@ -354,6 +354,174 @@ fn registered_image_owns_one_reference_across_install_override_and_release() {
 }
 
 #[test]
+fn published_image_waits_for_list_aliases_wire_release_and_queued_targets() {
+    with_large_tiles(|vm, _, _| {
+        let f = vm.standalone_frame(WORLD, 0);
+        let image = vm.new_image(&f, &[], Val::null()).unwrap();
+        let tile = tile_id(1, 1, 1);
+        vm.heap().set(image.data, vm.world.loc_id_spatial, Val::object(tile));
+        let list = vm.lists().create_pinned(vec![], false);
+        vm.register_client_images(100, list);
+        vm.client_images_add(&f, list, image).unwrap();
+        vm.watch_wire_image(image.data);
+        drop(vm.take_plain_image_events());
+        tick(vm);
+        assert_eq!(vm.ref_target(0x0d, image.data), image);
+        assert!(vm.client_images_remove(&f, list, image));
+        drop(vm.take_plain_image_events());
+        tick(vm);
+        assert!(vm.heap().exists(image.data), "the wire can still hold a queued deletion");
+
+        vm.released_wire_image(image.data);
+        vm.watch_wire_image(image.data);
+        tick(vm);
+        assert!(vm.heap().exists(image.data), "a fresh create revokes the previous release");
+        vm.released_wire_image(image.data);
+        vm.client_images_add(&f, list, image).unwrap();
+        assert!(vm.client_images_remove(&f, list, image));
+        tick(vm);
+        assert!(vm.heap().exists(image.data), "replay still needs the add/remove target");
+        drop(vm.take_plain_image_events());
+        vm.record_image_update(image.data, vm.fields_of(image.data), 8);
+        tick(vm);
+        assert!(vm.heap().exists(image.data), "the deferred animated update names the image");
+        drop(vm.take_animate_image_events());
+
+        vm.heap().set(tile, vm.name_id, image);
+        tick(vm);
+        assert_eq!(vm.ref_target(0x0d, image.data), image, "a DM holder can still re-add it");
+        vm.heap().unset(tile, vm.name_id);
+        for _ in 0..4 { tick(vm); }
+        assert_eq!(vm.ref_target(0x0d, image.data), Val::null());
+        assert_eq!(vm.take_deleted_wire_images(), [image.data]);
+        assert!(vm.world.dir_set.take_attached_images(tile).is_none());
+        assert_eq!(vm.world.dir_set.bits(image.data), Default::default());
+    });
+}
+
+#[test]
+fn released_image_preserves_overlay_and_vars_aliases_and_retires_its_vis_view() {
+    with_large_tiles(|vm, _, _| {
+        let world_frame = vm.standalone_frame(WORLD, 0);
+        let image = vm.new_image(&world_frame, &[], Val::null()).unwrap();
+        let f = vm.standalone_frame(image, 0);
+        let [over, _, _, _, vis, ..] = vm.special_list_ids();
+        vm.ensure_overlay_list(&f, &Var::Field(over));
+        let old_view = vm.heap().own(image.data, over).unwrap();
+        let replacement = Val { tag: 0x28, data: vm.lists().create(vec![], false) };
+        let new_view = vm.overlay_assign(&f, &Var::Field(over), replacement).unwrap();
+        vm.heap().set(image.data, over, new_view);
+        assert_ne!(old_view, new_view);
+        let vars = make_vars_list(&f);
+        assert!(vm.ensure_vis_field(&f, vis));
+        let visual = vm.heap().own(image.data, vis).unwrap();
+        let child = Val::object(vm.heap().alloc(3, &[]));
+        assert!(vm.vis_add_value(visual, child));
+        let child_locs = vm.world.contents.borrow().vis.locs_list(child.data).unwrap();
+
+        let tiles = [tile_id(1, 1, 1), tile_id(2, 1, 1), tile_id(3, 1, 1), tile_id(4, 1, 1)];
+        for (id, value) in tiles.into_iter().zip([old_view, vars, visual, child]) {
+            vm.heap().set(id, vm.name_id, value);
+        }
+        vm.watch_wire_image(image.data);
+        vm.released_wire_image(image.data);
+        tick(vm);
+        assert!(vm.heap().exists(image.data));
+        vm.heap().unset(tiles[1], vm.name_id);
+        tick(vm);
+        assert!(vm.heap().exists(image.data), "the alias to a replaced overlay still targets the owner");
+        assert_eq!(vm.overlay_list_owner(old_view.data), Some((image.data, false)));
+        vm.heap().unset(tiles[0], vm.name_id);
+        for _ in 0..4 { tick(vm); }
+        assert!(!vm.heap().exists(image.data));
+        assert!(vm.overlay_list_owner(old_view.data).is_none());
+        assert!(vm.overlay_list_owner(new_view.data).is_none());
+        assert!(vm.world.contents.borrow().vis.view(visual.data).is_none());
+        assert!(!vm.lists().contains(child_locs, image));
+        assert_eq!(vm.take_deleted_wire_images(), [image.data]);
+    });
+}
+
+#[test]
+fn active_and_remembered_animation_targets_survive_last_link_release() {
+    with_large_tiles(|vm, _, _| {
+        let mut f = vm.standalone_frame(WORLD, 0);
+        let start = |f: &mut Frame| {
+            let image = vm.new_image(f, &[], Val::null()).unwrap();
+            let args = vm.lists().create(vec![image, Val::num(100.0)], false);
+            vm.animate_op(f, Val { tag: 0x28, data: args }, 0).unwrap();
+            vm.lists().cut(args, 0..2);
+            vm.watch_wire_image(image.data);
+            vm.released_wire_image(image.data);
+            image
+        };
+        let active = start(&mut f);
+        vm.world.animations.clear_last_target();
+        tick(vm);
+        assert!(vm.heap().exists(active.data), "the active chain owns the image");
+        let remembered = start(&mut f);
+        vm.null_animate_op(&mut f, remembered).unwrap();
+        tick(vm);
+        assert!(vm.heap().exists(remembered.data), "an implicit continuation still names its target");
+        vm.null_animate_op(&mut f, active).unwrap();
+        vm.world.animations.clear_last_target();
+        drop(vm.take_animate_image_events());
+        for _ in 0..4 { tick(vm); }
+        assert!(!vm.heap().exists(active.data));
+        assert!(!vm.heap().exists(remembered.data));
+    });
+}
+
+#[test]
+fn queued_and_parked_input_choices_keep_the_original_image_alive() {
+    with_large_tiles(|vm, _, _| {
+        let f = vm.standalone_frame(WORLD, 0);
+        let image = vm.new_image(&f, &[], Val::null()).unwrap();
+        vm.watch_wire_image(image.data);
+        vm.released_wire_image(image.data);
+        vm.outbound.borrow_mut().push(Outbound::InputPrompt {
+            client: 100, id: 9, title: String::new(), default: String::new(),
+            message: String::new(), mask: 0, filter: 0, filter_kind: 0,
+            choices: vec![("image".into(), 0x0d, image.data, image)],
+        });
+        tick(vm);
+        assert!(vm.heap().exists(image.data));
+        vm.pending.borrow_mut().push(TaskState {
+            frames: vec![], wake: u64::MAX, winget: None,
+            prompt: Some(PromptWait { id: 9, choices: vec![image] }),
+        });
+        vm.outbound.borrow_mut().clear();
+        tick(vm);
+        assert_eq!(vm.ref_target(0x0d, image.data), image);
+        vm.resolve_prompt(9, PromptValue::ListIndex(0));
+        for _ in 0..4 { tick(vm); }
+        assert!(!vm.heap().exists(image.data));
+    });
+}
+
+#[test]
+fn unowned_image_retires_while_tagged_and_filter_bearing_images_survive() {
+    with_large_tiles(|vm, _, _| {
+        let f = vm.standalone_frame(WORLD, 0);
+        let unannounced = vm.new_image(&f, &[], Val::null()).unwrap();
+        let tagged = vm.new_image(&f, &[], Val::null()).unwrap();
+        let tag = vm.alloc_string("tag".into());
+        vm.heap().set(tagged.data, tag, Val { tag: 0x06, data: vm.alloc_string("published".into()) });
+        let filtered = vm.new_image(&f, &[], Val::null()).unwrap();
+        let filters = vm.special_list_ids()[3];
+        vm.ensure_overlay_list(&vm.standalone_frame(filtered, 0), &Var::Field(filters));
+        for image in [tagged, filtered] {
+            vm.watch_wire_image(image.data);
+            vm.released_wire_image(image.data);
+        }
+        for _ in 0..4 { tick(vm); }
+        assert!(!vm.heap().exists(unannounced.data));
+        assert!(vm.heap().exists(tagged.data));
+        assert!(vm.heap().exists(filtered.data));
+    });
+}
+
+#[test]
 fn tile_contents_and_native_views_survive_only_while_owned() {
     with_large_tiles(|vm, _, proto| {
         let tile = tile_id(WIDTH, HEIGHT, 1);

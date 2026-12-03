@@ -320,6 +320,20 @@ impl WorldRead<'_> {
         }
     }
 
+    /// Physical arena data for the wire HUD digest. Reserved and tombstoned
+    /// slots preserve their header and can still have detached own fields.
+    pub(crate) fn allocated_arena_fields(
+        &self, id: u32, mut visit: impl FnMut(u32, Val),
+    ) -> Option<(u32, u32)> {
+        debug_assert!(!is_tile(id));
+        let slot = self.objects.read(self.token).get(id as usize)?;
+        for (field, value) in slot.stored_fields().entries() {
+            visit(field, value);
+        }
+        self.bindings.entries(id, slot.class_id, visit);
+        Some((slot.class_id, slot.created))
+    }
+
     pub(crate) fn dimensions(&self) -> Coords {
         self.token.check();
         self.dimensions

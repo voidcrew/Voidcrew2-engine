@@ -6,6 +6,8 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 
 pub(crate) mod frozen;
+mod link_send;
+pub(crate) use link_send::LinkWorkers;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Write;

@@ -1200,7 +1200,8 @@ impl<'a> Vm<'a> {
                     || (v.tag == 0x29 && (counts.keyed_mobs.contains(&v.data) || counts.soft_dels.contains(&v.data)))
             };
             if v.tag == 0x29 && (matches!(self.heap().kind_of(v.data), 0x08 | 0x09)
-                || (self.world.ref_counts.borrow().large.is_some() && self.is_image_view_owner(v.data))) {
+                || (self.is_image_view_owner(v.data)
+                    && (self.world.ref_counts.borrow().large.is_some() || self.wire_image_released(v.data)))) {
                 self.check_movable_view_aliases(v, batch, roots);
             }
             if !possible && (v.tag != 0x29 || !self.has_gc_tag(v.data)) {
@@ -1377,6 +1378,16 @@ impl<'a> Vm<'a> {
             || self.known_filter_list_owner(Val { tag: 0x28, data: id }).is_some()
     }
 
+    fn native_image_holds(&self, id: u32, class: u32) -> bool {
+        if self.wire_image_held(id) { return true; }
+        // Filter proxies can retain their owner through a raw native ID. A
+        // published image with a custom destructor follows its existing lifecycle.
+        let filters = self.special_list_ids()[3];
+        self.heap().own(id, filters).is_some()
+            || self.heap().get(id, filters).is_some_and(|v| v.tag != 0)
+            || (self.wire_image_released(id) && self.class_method(class as usize, "Del").is_some())
+    }
+
     fn datum_can_finalize(&self, id: u32, class: u32) -> bool {
         let path = self.class_paths.get(class as usize).map(String::as_str).unwrap_or("");
         let ordinary = path == "/datum" || path.starts_with("/datum/");
@@ -1384,7 +1395,7 @@ impl<'a> Vm<'a> {
         // shared default transforms, which have an uncounted reserved ID range.
         let matrix = path == "/matrix" && !(self.shared_transform.get()..self.shared_transform_end).contains(&id)
             && id != self.shared_transform.get();
-        if self.has_gc_tag(id) { return false; }
+        if self.has_gc_tag(id) || (self.world.dir_set.is_image_class(class) && self.native_image_holds(id, class)) { return false; }
         match self.heap().kind_of(id) {
             _ if self.world.dir_set.is_mutable_class(class) => self.heap().loc_of(id).is_none(),
             // Image.loc is a weak, one-way attachment. Client images lists hold
@@ -2705,7 +2716,7 @@ impl<'a> Vm<'a> {
                     || kind == 0x0A
                     || kind == 0x0B
                     || self.class_is_client(class)
-                    || (image_owner && self.small_image_views_hold(id, &root_hits))
+                    || (image_owner && (self.native_image_holds(id, class) || self.small_image_views_hold(id, &root_hits)))
                 {
                     continue;
                 }
@@ -2743,7 +2754,7 @@ impl<'a> Vm<'a> {
                     counted::candidate(&self.world.ref_counts, Val::object(id));
                     continue;
                 }
-                if image_owner && self.small_image_views_hold(id, &root_hits) { continue; }
+                if image_owner && (self.native_image_holds(id, class) || self.small_image_views_hold(id, &root_hits)) { continue; }
                 let Some(roots) = batch_roots.as_ref() else {
                     self.world.ref_counts.borrow_mut().queue(tag, id, origin);
                     continue;

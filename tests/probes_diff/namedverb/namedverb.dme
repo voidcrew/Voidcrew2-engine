@@ -1,0 +1,23 @@
+/mob/verb/reset_view()
+	set name = "Restore View"
+	return "base"
+
+/mob/special/reset_view()
+	return "child"
+
+/proc/invoke_view(mob/M)
+	return M.reset_view()
+
+/proc/t1()
+	return invoke_view(new /mob)
+
+/proc/t2()
+	return invoke_view(new /mob/special)
+
+/proc/t3()
+	var/mob/M = new
+	return "[hascall(M, "reset_view")]|[hascall(M, "Restore View")]|[hascall(M, "Restore_View")]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]", "oracle_namedverb.txt")
+	del(world)

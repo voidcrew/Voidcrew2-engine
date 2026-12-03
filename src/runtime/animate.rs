@@ -341,15 +341,21 @@ impl Vm<'_> {
         selected.into_iter().map(|(object, by_call)| {
             let steps = match r.objects.get_mut(&object) {
                 Some(anim) => {
-                    let steps = anim.steps.clone();
-                    for step in &mut anim.steps {
+                    let mut end = anim.steps.first().map_or(0.0, |step| step.end);
+                    anim.steps.iter_mut().map(|step| {
+                        if step.is_head() { end = step.end; }
+                        // Appending or ending a loop can revise the head after an
+                        // intermediate step was recorded. Its endpoints must
+                        // survive through the last iteration of the whole chain.
+                        let mut published = step.clone();
+                        published.end = end;
                         release_step(&self.world.ref_counts, step);
                         step.from = None;
                         step.to = None;
                         step.from_filters = None;
                         step.to_filters = None;
-                    }
-                    steps
+                        published
+                    }).collect()
                 }
                 None => Vec::new(),
             };
@@ -357,28 +363,26 @@ impl Vm<'_> {
         }).collect()
     }
 
-    /// Forget deleted objects and sequences that have run out; the emptied objects are
-    /// marked so the net loop can release the appearances it kept for them.
+    /// The wire cache also needs partial expiry on objects that still have other
+    /// animations. A pruning-only update retires old endpoints without sending
+    /// a new animation call to clients.
     fn prune_animations(&self, r: &mut Registry, now: f64) {
         let heap = self.heap();
-        let mut gone = Vec::new();
-        for (&id, anim) in r.objects.iter_mut() {
+        let dirty = &mut r.dirty;
+        r.objects.retain(|&id, anim| {
             let alive = heap.exists(id) && heap.created_seq(id) == anim.created;
-            if alive {
-                remove_sequences(&self.world.ref_counts, &mut anim.steps, |head| head.end >= 0.0 && head.end < now - 3.5);
+            let expired = if alive {
+                prune_elapsed_sequences(&self.world.ref_counts, &mut anim.steps, now)
+            } else {
+                clear_steps(&self.world.ref_counts, &mut anim.steps);
+                true
+            };
+            let keep = !anim.steps.is_empty();
+            if expired || !keep {
+                dirty.entry(id).or_insert(false);
             }
-            if !alive || anim.steps.is_empty() {
-                gone.push(id);
-            }
-        }
-        for id in gone {
-            if let Some(anim) = r.objects.remove(&id) {
-                for step in &anim.steps {
-                    release_step(&self.world.ref_counts, step);
-                }
-            }
-            r.mark(id, false);
-        }
+            keep
+        });
     }
 
     fn creation_of(&self, object: u32) -> u32 {
@@ -649,9 +653,8 @@ impl Vm<'_> {
                 if head.loops > 0 {
                     head.end = head.start + f64::from(head.loops) * f64::from(head.duration);
                 }
-                // Every step in the sequence keeps the head's expiry and tag, so
-                // the net layer can retain all of their looks until it has
-                // finished. The sequence id is deliberately not copied: DD's
+                // The head owns the current expiry. The net layer reads it
+                // for all steps on publication. The sequence id is not copied: DD's
                 // appended nodes keep their own stale id.
                 step.end = head.end;
                 if step.command.is_some() {
@@ -867,34 +870,49 @@ fn sequence_heads(steps: &mut [AnimStep]) -> impl Iterator<Item = &mut AnimStep>
     steps.iter_mut().enumerate().filter(|(i, s)| *i == 0 || s.is_head()).map(|(_, s)| s)
 }
 
-/// Split a step list into sequences: (start, end) index ranges.
-fn sequences(steps: &[AnimStep]) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    for (i, step) in steps.iter().enumerate() {
-        if i == 0 || step.is_head() {
-            out.push((i, i + 1));
-        } else if let Some(last) = out.last_mut() {
-            last.1 = i + 1;
-        }
-    }
-    out
+/// Remove complete sequences in place. An unchanged chain keeps its allocation
+/// and string/snapshot payloads. The first step always begins a sequence.
+fn remove_sequences(
+    counts: &RefCell<super::refcount::RefCounts>,
+    steps: &mut Vec<AnimStep>,
+    mut doomed: impl FnMut(&AnimStep) -> bool,
+) -> bool {
+    remove_sequences_at(counts, steps, |_, head| doomed(head))
 }
 
-fn remove_sequences(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>, mut doomed: impl FnMut(&AnimStep) -> bool) {
-    let mut keep = Vec::with_capacity(steps.len());
-    for (start, end) in sequences(steps) {
-        if !doomed(&steps[start]) {
-            keep.extend_from_slice(&steps[start..end]);
-        } else {
-            for step in &steps[start..end] {
-                release_step(counts, step);
-            }
+fn remove_sequences_at(
+    counts: &RefCell<super::refcount::RefCounts>,
+    steps: &mut Vec<AnimStep>,
+    mut doomed: impl FnMut(usize, &AnimStep) -> bool,
+) -> bool {
+    let old_len = steps.len();
+    let mut index = 0;
+    let mut remove = false;
+    steps.retain(|step| {
+        if index == 0 || step.is_head() {
+            remove = doomed(index, step);
         }
-    }
-    *steps = keep;
+        index += 1;
+        if remove {
+            release_step(counts, step);
+        }
+        !remove
+    });
     if let Some(first) = steps.first_mut() {
         first.flags &= !SEQ_HEAD;
     }
+    steps.len() != old_len
+}
+
+/// A plain successor can finish before the next animate() call. Remove its
+/// superseded predecessors in the same pass, while its start is still known.
+fn prune_elapsed_sequences(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>, now: f64) -> bool {
+    let cutoff = now - 3.5;
+    let successor = steps.iter().rposition(|s| s.flags & SEQ_HEAD != 0 && s.start < cutoff);
+    remove_sequences_at(counts, steps, |index, head| {
+        (head.end >= 0.0 && head.end < cutoff)
+            || (head.flags & STEP_SUPERSEDED != 0 && successor.is_some_and(|next| index < next))
+    })
 }
 
 /// Stop a sequence looping: it ends at its next loop boundary after `at`.
@@ -915,7 +933,7 @@ fn end_loop(head: &mut AnimStep, at: f64) {
 /// Settle the existing sequences before a new one starts.
 fn start_sequence(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>, step: &mut AnimStep, flags: u32, tag: u32, now: f64, delay: &mut f64) {
     // Sequences that have run out are dropped (DD allows 3.5 ticks of grace).
-    remove_sequences(counts, steps, |head| head.end >= 0.0 && head.end < now - 3.5);
+    prune_elapsed_sequences(counts, steps, now);
     if flags & ANIMATION_END_NOW != 0 {
         if tag == 0 {
             clear_steps(counts, steps);
@@ -1042,6 +1060,81 @@ mod tests {
             call_id: 1,
             continued: false,
         }
+    }
+
+    #[test]
+    fn published_endpoints_use_the_current_end_of_each_sequence() {
+        crate::runtime::with_test_vm(|vm| {
+            let id = vm.heap().alloc(0, &[]);
+            let created = vm.heap().created_seq(id);
+            // The middle step was recorded before the sequence was lengthened.
+            // The second chain has since ended what used to be an infinite loop.
+            let steps = vec![
+                step(0, 0, 0.0, 24.0), step(0, 0, 0.0, 6.0), step(0, 0, 0.0, 24.0),
+                step(ANIMATION_PARALLEL, 3, 0.0, 30.0), step(0, 3, 0.0, -1.0),
+            ];
+            let mut registry = vm.world.animations.inner.borrow_mut();
+            registry.objects.insert(id, ObjAnim { created, steps });
+            registry.mark(id, true);
+            drop(registry);
+            let updates = vm.take_animations();
+            let ends: Vec<_> = updates[0].steps.iter().map(|step| step.end).collect();
+            assert_eq!(ends, [24.0, 24.0, 24.0, 30.0, 30.0]);
+        });
+    }
+
+    #[test]
+    fn partial_expiry_retires_wire_endpoints_without_resending_the_remaining_loop() {
+        crate::runtime::with_test_vm(|vm| {
+            let id = vm.heap().alloc(0, &[]);
+            let created = vm.heap().created_seq(id);
+            let make_step = |uid, flags, end| {
+                let mut value = step(flags, 0, 0.0, end);
+                value.uid = uid;
+                value
+            };
+            let steps = vec![
+                make_step(1, 0, 8.0),
+                make_step(2, 0, 8.0),
+                make_step(3, ANIMATION_PARALLEL, -1.0),
+            ];
+            let allocation = steps.as_ptr();
+            {
+                let mut r = vm.world.animations.inner.borrow_mut();
+                r.objects.insert(id, ObjAnim { created, steps });
+                r.flushes = 255;
+            }
+            vm.world.time.set(11.5);
+            assert!(vm.take_animations().is_empty(), "strict grace boundary");
+            {
+                let mut r = vm.world.animations.inner.borrow_mut();
+                assert_eq!(r.objects[&id].steps.as_ptr(), allocation);
+                r.flushes = 255;
+            }
+            vm.world.time.set(12.0);
+            let updates = vm.take_animations();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].object, id);
+            assert!(!updates[0].by_call);
+            assert_eq!(updates[0].steps.len(), 1);
+            assert_eq!(updates[0].steps[0].uid, 3);
+            assert!(vm.take_animations().is_empty());
+        });
+    }
+
+    #[test]
+    fn finite_replacement_retires_old_loop_and_preserves_later_parallel_steps() {
+        let mut steps = vec![
+            step(STEP_SUPERSEDED, 0, 0.0, -1.0),
+            step(0, 0, 0.0, -1.0),
+            step(SEQ_HEAD, 0, 10.0, 11.0),
+            step(ANIMATION_PARALLEL, 7, 11.0, -1.0),
+        ];
+        assert!(!prune_elapsed_sequences(&Default::default(), &mut steps, 9.0));
+        assert!(!prune_elapsed_sequences(&Default::default(), &mut steps, 13.5));
+        assert!(prune_elapsed_sequences(&Default::default(), &mut steps, 15.0));
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].tag, 7);
     }
 
     #[test]

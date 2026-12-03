@@ -215,6 +215,11 @@ pub struct AppidAllocator {
 }
 
 impl AppidAllocator {
+    pub(super) fn census(&self) -> serde_json::Value {
+        serde_json::json!({"dynamic": self.users.len(), "reserved": self.reserved.len(),
+            "free": self.free.len(), "interned": self.intern.len()})
+    }
+
     pub(crate) fn memory_bytes(&self) -> usize {
         use crate::engine::memory::{map_bytes, vec_bytes};
         (self.reserved.capacity() + self.free.len()) * size_of::<u32>() + map_bytes(&self.users)
@@ -301,6 +306,13 @@ impl AppidAllocator {
         self.intern.insert(body, id);
     }
 
+    pub(super) fn replace_remembered(&mut self, id: u32, body: &[u8]) {
+        if let Some(old) = self.interned_body.remove(&id) {
+            if self.intern.get(&old) == Some(&id) { self.intern.remove(&old); }
+            if let Some(key) = body.get(4..) { self.remember(id, key.to_vec()); }
+        }
+    }
+
     /// One more atom uses `id`. Ids outside the dynamic pool are permanent and
     /// ignore this.
     pub fn acquire(&mut self, id: u32) {
@@ -308,6 +320,12 @@ impl AppidAllocator {
             *n = n.saturating_add(1);
         }
     }
+
+    pub(super) fn dynamic(&self, id: u32) -> bool {
+        self.users.contains_key(&id)
+    }
+
+    pub(super) fn reserved(&self, id: u32) -> bool { self.reserved.contains(&id) }
 
     /// One atom stopped using `id`. Returns true when the id was freed.
     pub fn release(&mut self, id: u32) -> bool {

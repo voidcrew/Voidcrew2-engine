@@ -57,17 +57,18 @@ impl PixelSlots {
     pub(super) fn push(&mut self, icon: Rc<Icon>) { self.slots.push(Slot::Decoded(icon)); }
 
     pub(super) fn get(&mut self, id: u32) -> Option<Rc<Icon>> {
+        self.get_mut(id).map(|icon| Rc::clone(icon))
+    }
+
+    pub(super) fn get_mut(&mut self, id: u32) -> Option<&mut Rc<Icon>> {
         if !self.retired.is_empty() && let Some(ready) = self.retired.get_mut(&id) { *ready = false; }
         let slot = self.slots.get_mut(id as usize)?;
-        match slot {
-            Slot::Decoded(icon) => Some(Rc::clone(icon)),
-            Slot::Packed(packed) => {
-                let icon = packed.restore();
-                *slot = Slot::Decoded(Rc::clone(&icon));
-                self.restored += 1;
-                Some(icon)
-            }
+        if let Slot::Packed(packed) = slot {
+            *slot = Slot::Decoded(packed.restore());
+            self.restored += 1;
         }
+        let Slot::Decoded(icon) = slot else { unreachable!() };
+        Some(icon)
     }
 
     pub(super) fn replace(&mut self, target: u32, source: u32, checkpoint: Option<usize>) {

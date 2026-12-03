@@ -297,49 +297,13 @@ impl BootStorage {
     }
 }
 
-fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
-    let mob_id = vm.strings.iter().position(|s| s == "mob").map(|i| i as u32);
-    let from_world = mob_id
-        .map(|id| vm.world.get(id))
-        .filter(|v| matches!(v.tag, 0x08 | 0x0b) && (v.data as usize) < vm.class_paths.len())
-        .map(|v| v.data);
-    let class_id = from_world.or_else(|| {
-        for preferred in ["/mob/player", "/mob/dead/new_player", "/mob"] {
-            if let Some(id) = vm.class_paths.iter().position(|p| p == preferred) {
-                return Some(id as u32);
-            }
-        }
-        vm.class_paths.iter().position(|p| class_type_tag(p) == 0x08).map(|id| id as u32)
-    })?;
-
-    let heap = vm.heap();
-    if let Some(id) = (0..heap.arena_len())
-        .find(|&id| heap.class_of(id) == Some(class_id) && heap.loc_of(id).is_some()) {
-        return Some(id);
-    }
-
-    vm.world.class_defaults.get(class_id as usize)?;
-    // Inherited defaults are resolved from `class_defaults` on read; copying
-    // all ~174 fields into every instance is what made the TG world use
-    // gigabytes of RSS. Keep only the fields this instance actually sets.
-    let tag = vm.world.class_tags.get(class_id as usize).copied().unwrap_or(0x08);
-    let id = heap.alloc(class_id, &[(vm.type_field, Val { tag, data: class_id })]);
-    let object = Val::object(id);
-    if let Err(error) = vm.run_initializers(class_id, object, 0, None) {
-        eprintln!("[net] player initializer error: {error}");
-    }
-    if let Some(new) = vm.find_new_proc(class_id) {
-        if let Err(error) = vm.call(new, Vec::new(), 0, object) {
-            eprintln!("[net] player New error: {error}");
-        }
-    }
-    Some(id)
-}
-
 /// dd.exe reports a rectangular compile-time `world.view` or `world.icon_size`
 /// as `"WxH"` text. The DMB need not intern that text, so the world vars are set
 /// once the VM exists and can allocate it.
-fn intern_world_text(vm: &Vm<'_>, fields: &[(u32, String)]) {
+fn initialize_world_fields(vm: &Vm<'_>, fields: &[(u32, String)], params_id: u32, params: Option<&str>) {
+    if let Some(text) = params && params_id != 0xffff {
+        vm.world.set(params_id, vm.params2list(text));
+    }
     for (field, text) in fields {
         let id = vm.alloc_string(text.clone());
         vm.world.set(*field, Val { tag: 0x06, data: id });
@@ -370,6 +334,7 @@ fn start_client(
     login: &net::server::ClientLogin,
     door_verified: bool,
 ) -> Option<u32> {
+    let _timer = serve_samples::WireStage::ClientLogin.time();
     // A world that never declares `/client` has no class for it; BYOND still
     // creates a built-in client, which this id stands for.
     let client_class = vm.class_paths.iter().position(|p| p == "/client")
@@ -613,6 +578,7 @@ fn dispatch_topics(
     topics: Vec<net::server::TopicInvocation>,
     server: &mut net::server::Server,
 ) {
+    let _timer = serve_samples::WireStage::TopicDispatch.time();
     let _stage = profiler::stage("topic execution");
     for topic in topics {
         let conn = topic.connection;
@@ -693,6 +659,7 @@ fn run_commands(
         return;
     }
     let started = serve_timing_enabled().then(std::time::Instant::now);
+    let _timer = serve_samples::WireStage::CommandDispatch.time();
     let count = ready.len();
     let execution = profiler::stage("command execution");
     let _pressure = serve_samples::Phase::Vm.enter();
@@ -910,6 +877,7 @@ fn sync_client_views(
 ) {
     let _stage = profiler::stage("client views");
     let _pressure = serve_samples::Phase::Views.enter();
+    let _wire = serve_samples::WireStage::Views.time();
     let _send = serve_samples::SendTimer::start(false);
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
@@ -930,10 +898,9 @@ fn refresh_client_huds(
 ) {
     let _stage = profiler::stage("HUD");
     let _pressure = serve_samples::Phase::Hud.enter();
+    let _wire = serve_samples::WireStage::Hud.time();
     let _send = serve_samples::SendTimer::start(false);
-    for (connection, client_id) in server.active_vm_clients() {
-        server.refresh_client_hud(vm, resources, connection, client_id);
-    }
+    server.refresh_client_huds(vm, resources);
     server.refresh_client_images(vm, resources);
     server.map_checkpoint("hud", vm);
 }
@@ -1813,6 +1780,7 @@ fn dispatch_mouse_ext(
 /// at runtime. Stock DD emits one appearance + clientbind pair per mutation.
 fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
     let _stage = profiler::stage("outbound verb updates");
+    let _wire = serve_samples::WireStage::Verbs.time();
     let _send = serve_samples::SendTimer::start(false);
     let updates = vm.take_verb_updates();
     if updates.is_empty() {
@@ -1858,6 +1826,7 @@ fn flush_map_mutations(
 ) {
     let _stage = profiler::stage("map mutations");
     let _pressure = serve_samples::Phase::Mutations.enter();
+    let _wire = serve_samples::WireStage::Mutations.time();
     let _send = serve_samples::SendTimer::start(false);
     #[cfg(feature = "vm-counters")]
     let _scope = crate::vm_counters::scopes::publication(&vm.exec, vm.now.get());
@@ -1906,6 +1875,7 @@ fn publish_outbound(
     mut map_window: bool,
 ) -> std::time::Duration {
     let mut window_time = std::time::Duration::ZERO;
+    let _wire = serve_samples::WireStage::Outbound.time();
     let _send = serve_samples::SendTimer::start(false);
     let mut join = |server: &mut net::server::Server| {
         if std::mem::take(&mut map_window) {
@@ -2030,6 +2000,7 @@ fn publish_outbound(
     server.flush_images_then_animations(vm);
     server.map_checkpoint("outbound", vm);
     join(server);
+    server.finish_overlay_publication();
     window_time
 }
 
@@ -2138,6 +2109,7 @@ fn dispatch_stat_tabs(
     server: &mut net::server::Server,
     vm: &Vm<'_>,
 ) {
+    let _timer = serve_samples::WireStage::ClientStat.time();
     for (client, index, token, name) in server.take_stat_tabs() {
         let Some(conn) = server.connection_for_vm_client(client) else {
             continue;
@@ -4105,7 +4077,7 @@ fn run(door: Option<net::door::Settings>) {
         } else {
             // DD reports a rectangular compile-time view as text; a square one
             // is normalized to its tile radius.
-            // The VM sets the text once it exists (`intern_world_text`).
+            // The VM sets the text once it exists (`initialize_world_fields`).
             Val::null()
         }
     });
@@ -4440,7 +4412,7 @@ fn run(door: Option<net::door::Settings>) {
         let _execution = vm.exec.bind_world(&vm.world);
         vm.world.byondapi.set_vm(&vm);
         vm.rebuild_ref_counts();
-        intern_world_text(&vm, &world_text_fields);
+        initialize_world_fields(&vm, &world_text_fields, id_of("params"), option_value(&args, "-params"));
         vm.lenient = lenient;
         vm.trace_queue_at(&queue_trace);
         vm.boot_progress("global_init", true, None);
@@ -4483,19 +4455,8 @@ fn run(door: Option<net::door::Settings>) {
                 vm.typekey_sets.get()
             );
             if let Some(listen) = listen.as_deref() {
-                // The wire snapshot still needs one representative mob, but
-                // login now creates a separate real client and mob in the VM.
-                let preview_mob = ensure_listen_player(&vm);
-                if let Some(player_id) = preview_mob {
-                    vm.drain();
-                    let class_path = vm.heap().class_of(player_id)
-                        .and_then(|class| vm.class_paths.get(class as usize))
-                        .cloned()
-                        .unwrap_or_else(|| "?".to_string());
-                    eprintln!("[net] VM snapshot mob object={player_id} class={class_path}");
-                } else {
-                    eprintln!("[net] no /mob class found for VM snapshot");
-                }
+                // Login creates the first player mob. Use the wire-only fallback until then.
+                vm.drain();
                 let client_class = class_paths.iter().position(|path| path == "/client");
                 let override_list = client_class
                     .and_then(|index| layout.as_ref()?.class_list.get(index))
@@ -4573,7 +4534,7 @@ fn run(door: Option<net::door::Settings>) {
                     vm.icon_store.set_client_ordinal(id, ordinal as u32);
                 }
                 let wire_resources = config.resources.clone();
-                let snapshot = net::wire::from_vm(&vm, &config.resources, preview_mob);
+                let snapshot = net::wire::from_vm(&vm, &config.resources, None);
                 eprintln!(
                     "[net] VM snapshot {}x{}x{} with {} appearances, {} movables, {} areas; player ({},{},{}) appid={}",
                     snapshot.width, snapshot.height, snapshot.depth,
@@ -4660,7 +4621,7 @@ fn run(door: Option<net::door::Settings>) {
                     }
                     let network_poll = profiler::stage("network poll (includes wait)");
                     server.set_command_room(&commands);
-                    let poll_result = server.poll(wait);
+                    let poll_result = server.poll_with_jobs(wait, Some(&vm.engine.jobs));
                     drop(network_poll);
                     if let Err(e) = poll_result {
                         eprintln!("[net] fatal server error; stopping serve loop: {e}");
@@ -4725,7 +4686,10 @@ fn run(door: Option<net::door::Settings>) {
                         // DD's per-tick client update runs the due `client/Stat`
                         // cycles, for links that are fully connected.
                         vm.set_stat_ready(server.stat_ready_clients());
-                        vm.run_stat_cycles();
+                        {
+                            let _timer = serve_samples::WireStage::ClientStat.time();
+                            vm.run_stat_cycles();
+                        }
                         drop(vm_phase);
                         drop(world_work);
                         let vm_time = vm_started.map(|started| started.elapsed());
@@ -5171,7 +5135,7 @@ fn run(door: Option<net::door::Settings>) {
         let _execution = vm.exec.bind_world(&vm.world);
         vm.world.byondapi.set_vm(&vm);
         vm.rebuild_ref_counts();
-        intern_world_text(&vm, &world_text_fields);
+        initialize_world_fields(&vm, &world_text_fields, id_of("params"), option_value(&args, "-params"));
         if exec_idx == usize::MAX && !boot {
             initialize_globals(&vm);
             construct_mapped_atoms(&vm, &mapped_instances, &mapped_areas);
