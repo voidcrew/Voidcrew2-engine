@@ -753,6 +753,7 @@ impl<'a> Vm<'a> {
                 self.world.ticker.loop_budget,
             ),
         };
+        let mut poison = self.exec.poison_on_panic();
         self.exec.call_stack.borrow_mut().push(idx);
         self.exec.trace.borrow_mut().push(super::errors::TraceFrame::of(idx, &f));
         if p.boot == super::progress::BootProc::InitSubsystem && self.boot_progress.is_some() {
@@ -790,6 +791,7 @@ impl<'a> Vm<'a> {
                 if p.boot == super::progress::BootProc::MasterInit { self.record_completion(idx); }
                 // The first return after a Byondapi await also ends the caller.
                 if self.exec.extra_return.replace(false) {
+                    poison.disarm();
                     return Err(super::byondapi::EXTRA_RETURN_MARK.into());
                 }
                 Ok(v)
@@ -806,13 +808,14 @@ impl<'a> Vm<'a> {
             Err(e) if self.exec.open_tries.get() > 0 => Err(e),
             Err(e) => {
                 self.report_frame_error(idx, &f, &e);
-                if self.serve || depth != 0 {
+                if (self.serve && !(depth == 0 && self.exec.return_top_error.get())) || depth != 0 {
                     Ok(f.dot)
                 } else {
                     Err(e)
                 }
             }
         };
+        poison.disarm();
         // Parked frames and their stacks already have independent snapshots.
         // Limit idle capacity after unusually large or deeply recursive calls.
         if stack.capacity() <= 256 && f.locals.capacity() <= 256 && f.args.capacity() <= 256

@@ -24,13 +24,17 @@ pub(crate) struct WorldLifecycle {
     serve_loop: Cell<bool>,
     next_hook: Cell<u32>,
     /// Engine calls that slept and have since returned: (hook id, result).
-    hook_results: RefCell<std::collections::VecDeque<(u32, Val)>>,
+    hook_results: RefCell<std::collections::VecDeque<(u32, Result<Val, String>)>>,
 }
 
 impl WorldLifecycle {
     // vc: roots
     pub(crate) fn try_hook_roots(&self, mut visit: impl FnMut(Val)) -> Option<()> {
-        for &(_, value) in self.hook_results.try_borrow().ok()?.iter() { visit(value); }
+        for (_, result) in self.hook_results.try_borrow().ok()?.iter() {
+            if let Ok(value) = *result {
+                visit(value);
+            }
+        }
         Some(())
     }
 }
@@ -141,7 +145,11 @@ impl Vm<'_> {
     }
 
     pub(crate) fn deliver_hook(&self, id: u32, value: Val) {
-        self.lifecycle.hook_results.borrow_mut().push_back((id, value));
+        self.lifecycle.hook_results.borrow_mut().push_back((id, Ok(value)));
+    }
+
+    pub(crate) fn deliver_hook_err(&self, id: u32, error: String) {
+        self.lifecycle.hook_results.borrow_mut().push_back((id, Err(error)));
     }
 
     /// Hooked calls that returned since the previous call.
@@ -149,7 +157,7 @@ impl Vm<'_> {
         self.lifecycle.hook_results.borrow().len()
     }
 
-    pub(crate) fn pop_hook_result(&self) -> Option<(u32, Val)> {
+    pub(crate) fn pop_hook_result(&self) -> Option<(u32, Result<Val, String>)> {
         self.lifecycle.hook_results.borrow_mut().pop_front()
     }
 

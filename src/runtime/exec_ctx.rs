@@ -47,6 +47,14 @@ pub(crate) struct ExecCtx {
     pub(super) region: RegionExec,
     /// World this execution context belongs to, for FFI/legacy callbacks without a Vm handle.
     pub(super) world: RefCell<Weak<WorldOwner>>,
+    /// Return a top-level (`depth == 0`) runtime error from `call_as` even in
+    /// serve mode (after reporting it normally), so engine callers like
+    /// `world/IsBanned` can distinguish a runtime error from a `null` return.
+    pub(crate) return_top_error: Cell<bool>,
+    /// Set if a Rust panic unwound out of DM proc or built-in execution,
+    /// leaving `call_stack`, `trace`, `open_tries`, `ref_counts`, or
+    /// `WorldState` potentially half-changed.
+    pub(crate) vm_poisoned: Cell<bool>,
 }
 
 thread_local! {
@@ -91,7 +99,17 @@ impl ExecCtx {
             parents: Default::default(),
             region: Default::default(),
             world: RefCell::new(Weak::new()),
+            return_top_error: Cell::new(false),
+            vm_poisoned: Cell::new(false),
         }
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.vm_poisoned.get()
+    }
+
+    pub(crate) fn poison_on_panic(&self) -> PoisonGuard<'_> {
+        PoisonGuard { ctx: self, armed: true }
     }
 
     pub(crate) fn set_world(&self, world: &Rc<WorldOwner>) {
@@ -131,6 +149,26 @@ impl ExecCtx {
 
     pub(crate) fn current() -> Rc<Self> {
         Self::try_current().expect("DM execution requires a bound ExecCtx")
+    }
+}
+
+#[must_use]
+pub(crate) struct PoisonGuard<'a> {
+    ctx: &'a ExecCtx,
+    armed: bool,
+}
+
+impl PoisonGuard<'_> {
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PoisonGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ctx.vm_poisoned.set(true);
+        }
     }
 }
 
