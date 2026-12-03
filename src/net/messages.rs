@@ -54,6 +54,8 @@ pub const S2C_FLICK_STATE: u16 = 0x006c;
 // is a plain socket shutdown.
 /// `[reason u16]` (+ `[version u32]` for reasons 4 and 5), then DD ends the link.
 pub const S2C_QUIT: u16 = 0x0000;
+/// An established DreamSeeker asks to close this one link.
+pub const C2S_QUIT: u16 = 0x0000;
 pub const S2C_KEEPALIVE: u16 = 0x0016;
 /// `[u32 per member of the client mob's group]`, answering c2s 0x0019.
 pub const S2C_GROUP: u16 = 0x0018;

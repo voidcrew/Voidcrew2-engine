@@ -500,6 +500,8 @@ enum Phase {
     StartingClient,
     DoorHold { ready: Instant },
     Redirecting { deadline: Instant },
+    /// No further input or publication. Flush the quit reply before FIN.
+    Quitting { deadline: Instant },
     Active,
 }
 
@@ -1127,6 +1129,7 @@ impl MapLink {
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
     /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
+        if matches!(self.phase, Phase::Quitting { .. }) { return; }
         if matches!(self.phase, Phase::AwaitingCertificate { .. } | Phase::AwaitingAdmission | Phase::DoorHold { .. } | Phase::Redirecting { .. })
             && !matches!(typ, S2C_QUIT | lifecycle::S2C_HOST_TEXT | S2C_CONNECTION_TEST)
         {
@@ -2935,7 +2938,7 @@ fn link_local_frame(phase: Phase, typ: u16) -> bool {
         Phase::Handshake => typ == C2S_HANDSHAKE,
         Phase::AwaitingLogin => typ == C2S_HANDSHAKE,
         Phase::DoorHold { .. } | Phase::AwaitingAdmission | Phase::StartingClient
-        | Phase::AwaitingCertificate { .. } | Phase::Redirecting { .. } => false,
+        | Phase::AwaitingCertificate { .. } | Phase::Redirecting { .. } | Phase::Quitting { .. } => false,
         Phase::Active => matches!(typ,
             C2S_HANDSHAKE | C2S_RESDECLARE | C2S_RESOURCE |
             C2S_VERB_REQUEST | C2S_KEEPALIVE | C2S_SYNC_MARKER | C2S_IDLE_REPLY |
@@ -5822,6 +5825,7 @@ impl Server {
         let mut preadmit_frames = 0;
         while !self.clients[idx].intake.blocked() && !self.clients[idx].out_overflow {
             let c = &mut self.clients[idx];
+            if matches!(c.phase, Phase::Quitting { .. }) { break; }
             let preadmit = !self.lifecycle.admitted(c);
             let pending_topic = self.lifecycle.topic_pending.contains(&c.conn_id);
             let before = budget;
@@ -6122,6 +6126,11 @@ impl Server {
             }
         }
         for (i, client) in self.clients.iter().enumerate() {
+            if let Phase::Quitting { deadline } = client.phase
+                && (client.out.is_empty() || flush_time >= deadline)
+            {
+                closed.push(i);
+            }
             if let TopicIo::Writing(start) = client.topic_io
                 && (client.out.is_empty() || flush_time.duration_since(start) >= Duration::from_secs(10))
             {
@@ -7061,6 +7070,19 @@ impl Server {
             self.clients[idx].ui_event("received", typ, body.len());
         }
         match typ {
+            C2S_QUIT => {
+                // Stock acknowledges a voluntary quit with a zero reason. The
+                // client can already be opening another socket for .reconnect.
+                let deadline = self.now_instant() + Duration::from_secs(10);
+                let client = &mut self.clients[idx];
+                client.ui_event("quit_ack", typ, 2);
+                client.send(S2C_QUIT, &0u16.to_le_bytes());
+                client.phase = Phase::Quitting { deadline };
+                let conn = client.conn_id;
+                let object = client.vm_client.take();
+                self.purge_link_queues(conn, object);
+                self.closed_clients.extend(object);
+            }
             C2S_RESDECLARE => {
                 if body.len() < 4 {
                     return Ok(());
@@ -7480,7 +7502,7 @@ impl Server {
                 // Observe only the kind of an ordinary, admitted game request.
                 // A stock client's local commands can otherwise appear inert.
                 if ui_events() && self.lifecycle.admitted(&self.clients[idx])
-                    && (dd_handles_game_c2s(typ) || typ == S2C_QUIT)
+                    && dd_handles_game_c2s(typ)
                 {
                     self.clients[idx].ui_event("unhandled_game", typ, body.len());
                 }
@@ -11526,6 +11548,30 @@ mod tests {
         server.poll(Duration::ZERO).unwrap();
         server.poll(Duration::ZERO).unwrap();
         assert_eq!(server.take_topics().pop().unwrap().href, href);
+    }
+
+    #[test]
+    fn voluntary_quit_acknowledges_then_closes_only_the_requesting_link() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut leaving = MockClient::login(&mut server, addr);
+        let mut other = MockClient::login(&mut server, addr);
+        let logins = server.take_logins();
+        assert!(server.bind_vm_client(logins[0].connection, 11));
+        assert!(server.bind_vm_client(logins[1].connection, 12));
+        leaving.read_until(S2C_CLIENT_READY);
+        other.read_until(S2C_CLIENT_READY);
+
+        leaving.send(&mut server, C2S_QUIT, &[]);
+        assert_eq!(leaving.read_until(S2C_QUIT).last().unwrap().1, [0, 0]);
+        assert_eq!(leaving.stream.read(&mut [0u8; 1]).unwrap(), 0);
+        assert_eq!(server.take_closed_clients(), [11]);
+        assert_eq!(server.take_closed_connections(), [logins[0].connection]);
+        assert_eq!(server.clients.len(), 1);
+        other.send(&mut server, C2S_KEEPALIVE, &[]);
+        assert!(other.read_until(S2C_KEEPALIVE).last().unwrap().1.is_empty());
     }
 
     #[test]
