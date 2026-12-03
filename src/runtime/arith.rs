@@ -121,11 +121,11 @@ impl<'a> Vm<'a> {
     /// "|="): `Some(result)` when A's type defines one. Built-in datums (/matrix,
     /// /icon, /sound, ...) keep their built-in arithmetic.
     pub(crate) fn call_operator(&self, f: &Frame, a: Val, symbol: &str, b: Val, depth: usize) -> Result<Option<Val>, String> {
-        self.call_operator_args(f, a, symbol, vec![b], depth)
+        self.call_operator_args(f, a, symbol, &[b], depth)
     }
 
     /// `call_operator` with any argument list: `-A` and `++A` pass none, `A++` passes 1.
-    pub(crate) fn call_operator_args(&self, f: &Frame, a: Val, symbol: &str, args: Vec<Val>, depth: usize) -> Result<Option<Val>, String> {
+    pub(crate) fn call_operator_args(&self, f: &Frame, a: Val, symbol: &str, args: &[Val], depth: usize) -> Result<Option<Val>, String> {
         if a.tag != 0x29 || self.builtin_types.borrow().contains_key(&a.data) {
             return Ok(None);
         }
@@ -139,7 +139,7 @@ impl<'a> Vm<'a> {
             return Ok(None);
         };
         let suspended = self.exec.suspended.replace(false);
-        let result = self.call_frame(proc, args, depth + 1, a, f);
+        let result = self.call_frame(proc, args.to_vec(), depth + 1, a, f);
         self.exec.suspended.set(suspended);
         result.map(Some)
     }

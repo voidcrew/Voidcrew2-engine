@@ -95,6 +95,19 @@ fn verb_list(heap: heap::Heap<'_>, object: u32, field: u32, create: impl FnOnce(
 
 #[cfg(test)]
 #[test]
+fn numeric_operators_preserve_fractional_values_and_signed_zero() {
+    crate::runtime::with_test_vm(|vm| {
+        let mut f = vm.standalone_frame(Val::null(), 0);
+        for (op, x, y, expected) in [(0x3e, 0.5, 2.25, 2.75_f32), (0x3f, 0.5, 2.25, -1.75), (0x40, -0.0, 2.0, -0.0)] {
+            let mut operands = vec![Val::num(x), Val::num(y)];
+            let Ok(Outcome::Done(result)) = vm.exec(&[op, 0x12], &mut f, 0, &mut operands, 0) else { panic!("numeric opcode {op}") };
+            assert_eq!(result, Val::num(expected));
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn builtin_type_matches_path_segments_and_excludes_filters() {
     crate::runtime::with_test_vm(|vm| {
         let f = vm.standalone_frame(Val::null(), 0);
@@ -1975,6 +1988,11 @@ impl<'a> Vm<'a> {
                 0x3e | 0x3f | 0x40 | 0x41 | 0x42 | 0x6a => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
+                    if matches!(op, 0x3e..=0x40) && a.tag == 0x2a && b.tag == 0x2a {
+                        let (x, y) = (a.as_f32(), b.as_f32());
+                        stack.push(Val::num(match op { 0x3e => x + y, 0x3f => x - y, _ => x * y }));
+                        continue;
+                    }
                     let symbol = match op { 0x3e => "+", 0x3f => "-", 0x40 => "*", 0x41 => "/", 0x42 => "%", _ => "**" };
                     if let Some(result) = self.call_operator(f, a, symbol, b, depth)? {
                         stack.push(result);
@@ -2943,7 +2961,8 @@ impl<'a> Vm<'a> {
                     // `++A` is that result (src when null), of `A++` the old A (dd.exe).
                     let symbol = if matches!(op, 0x62 | 0x63) { "++" } else { "--" };
                     let post = matches!(op, 0x63 | 0x65);
-                    let args = if post { vec![Val::num(1.0)] } else { Vec::new() };
+                    let one = [Val::num(1.0)];
+                    let args: &[Val] = if post { &one } else { &[] };
                     if let Some(r) = self.call_operator_args(f, old, symbol, args, depth)? {
                         if r.tag != 0x00 {
                             self.assign(f, var, r, depth)?;
@@ -2965,7 +2984,7 @@ impl<'a> Vm<'a> {
                     // Statement `A++` / `++A` on a datum: operator++() runs and its result
                     // is discarded (dd.exe).
                     let symbol = if op == 0x66 { "++" } else { "--" };
-                    if self.call_operator_args(f, get_var(f, &var), symbol, Vec::new(), depth)?.is_some() {
+                    if self.call_operator_args(f, get_var(f, &var), symbol, &[], depth)?.is_some() {
                         continue;
                     }
                     let cur = get_var(f, &var).as_f32();
@@ -3324,7 +3343,7 @@ impl<'a> Vm<'a> {
                         self.global_index_write(f, idx, value)?;
                         continue;
                     }
-                    if self.call_operator_args(f, lst, "[]=", vec![idx, value], depth)?.is_some() {
+                    if self.call_operator_args(f, lst, "[]=", &[idx, value], depth)?.is_some() {
                         continue;
                     }
                     if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some() {
@@ -3546,7 +3565,7 @@ impl<'a> Vm<'a> {
                 }
                 0x81 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    if let Some(result) = self.call_operator_args(f, v, "~", Vec::new(), depth)? {
+                    if let Some(result) = self.call_operator_args(f, v, "~", &[], depth)? {
                         stack.push(result);
                         continue;
                     }
@@ -4246,7 +4265,7 @@ impl<'a> Vm<'a> {
                 0x3d => {
                     let v = stack.pop().unwrap_or(Val::null());
                     // -A calls A.operator-() with no argument.
-                    if let Some(result) = self.call_operator_args(f, v, "-", Vec::new(), depth)? {
+                    if let Some(result) = self.call_operator_args(f, v, "-", &[], depth)? {
                         stack.push(result);
                         continue;
                     }
@@ -6408,7 +6427,7 @@ impl<'a> Vm<'a> {
             let receiver = f.cache.get();
             let key = f.cache_key.get();
             if receiver.tag != 0x28 {
-                if let Some(result) = self.call_operator_args(f, receiver, "[]=", vec![key, value], depth)? {
+                if let Some(result) = self.call_operator_args(f, receiver, "[]=", &[key, value], depth)? {
                     let _ = result;
                     return Ok(());
                 }

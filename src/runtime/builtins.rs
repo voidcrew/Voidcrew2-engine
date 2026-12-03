@@ -186,7 +186,7 @@ impl<'a> Vm<'a> {
         let error = std::cell::RefCell::new(None);
         let out = dm_format_str(pat, args, |value, code, article| {
             if error.borrow().is_some() { return String::new(); }
-            let name = match self.call_operator_args(f, value, "\"\"", Vec::new(), depth) {
+            let name = match self.call_operator_args(f, value, "\"\"", &[], depth) {
                 Ok(value) => value.filter(|v| v.tag == 0x06),
                 Err(e) => { *error.borrow_mut() = Some(e); return String::new(); }
             };
