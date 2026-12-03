@@ -5599,8 +5599,14 @@ impl Server {
     pub fn send_browse_rsc(&mut self, targets: &[u32], ordinal: u32, name: &str) {
         let body = browse_rsc(&[(ordinal, name)]);
         self.catch_up_resource_lists(targets);
+        let file = if ui_events() {
+            self.config.resources.iter().chain(&self.dynamic_resources).nth(ordinal as usize)
+        } else { None };
         for c in &mut self.clients {
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
+                if let Some(file) = file {
+                    eprintln!("[ui-asset] link={} ordinal={ordinal} size={}", c.conn_id, file.data.len());
+                }
                 if !(self.lifecycle.admitted(c) || (c.phase == Phase::StartingClient && !targets.is_empty())) {
                     c.browser_event("refused", S2C_BROWSE_RSC, &body);
                     continue;

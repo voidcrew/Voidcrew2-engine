@@ -39,7 +39,6 @@ Add-Type -AssemblyName System.Drawing
 if (-not ('DesktopDriver' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'DesktopDriver.cs') -ReferencedAssemblies System.Drawing
 }
-$seeker = Join-Path $(if ($env:BYOND_BIN) { $env:BYOND_BIN } else { 'C:\Program Files (x86)\BYOND\bin' }) 'dreamseeker.exe'
 $webviewRoot = Join-Path $env:TEMP "rustyond-live-webview\$Desktop"
 
 # -Title matches anywhere in the title (`-Title 'Station 13'`; from Git Bash a
@@ -80,11 +79,6 @@ $vk = @{ up = 0x26; down = 0x28; left = 0x25; right = 0x27; enter = 0x0D; escape
 
 switch ($Action) {
     'start' {
-        # A DreamSeeker already open on the user's desktop might take the new
-        # connection over and show it there; don't risk it.
-        $mine = @([DesktopDriver]::Windows($Desktop) | ForEach-Object { $_.Pid } | Sort-Object -Unique)
-        $theirs = @(Get-Process dreamseeker -ErrorAction SilentlyContinue | Where-Object { $mine -notcontains $_.Id })
-        if ($theirs.Count) { throw "a DreamSeeker is open on the user's desktop (pid $($theirs.Id -join ',')); not starting a test client next to it" }
         $deadline = (Get-Date).AddSeconds($WaitSec)
         $listening = $SkipPortCheck.IsPresent
         while (-not $listening -and (Get-Date) -lt $deadline) {
@@ -101,16 +95,13 @@ switch ($Action) {
         # with different arguments (-DevTools) gets no browser controls at all.
         $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $webviewRoot ([DateTime]::Now.Ticks)
         if ($DevTools) { $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$DevTools --remote-allow-origins=*" }
-        # Wait for a game window that was not there before, so a second client
-        # does not report the first one's window.
-        $before = @(Game-Windows | ForEach-Object { $_.Handle })
         $url = "byond://127.0.0.1:$Port"
         if ($Query) { $url += "?$Query" }
-        $id = [DesktopDriver]::Launch($Desktop, "`"$seeker`" $url", $env:TEMP)
+        $id = & "$PSScriptRoot/start_client.ps1" -Desktop $Desktop -Url $url -WorkingDirectory $env:TEMP
         $win = $null
         while (-not $win -and (Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 300
-            $win = Game-Windows | Where-Object { $before -notcontains $_.Handle } | Select-Object -First 1
+            $win = Game-Windows | Where-Object { $_.Pid -eq $id } | Select-Object -First 1
         }
         if ($win) { "window '$($win.Title)' up on $Desktop (pid $($win.Pid))" } else { throw "launched pid $id; no new '$Title' window after $WaitSec s" }
     }
