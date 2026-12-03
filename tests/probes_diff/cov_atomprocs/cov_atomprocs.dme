@@ -1,0 +1,4 @@
+#define PROBE "cov_atomprocs"
+#include "cov_atomprocs.dm"
+#include "cov_atomprocs.dmm"
+#include "../_shared/oracle.dm"

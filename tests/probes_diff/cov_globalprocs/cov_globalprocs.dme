@@ -1,0 +1,3 @@
+#define PROBE "cov_globalprocs"
+#include "cov_globalprocs.dm"
+#include "../_shared/oracle.dm"

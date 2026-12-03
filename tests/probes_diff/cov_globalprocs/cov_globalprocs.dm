@@ -1,0 +1,115 @@
+#define DEBUG
+
+/datum/cov_gp_item
+	var/x = 11
+	var/tmp/tx = 22
+	var/const/cx = 33
+	var/static/sx = 44
+
+/obj/cov_gp_atom
+	name = "gp_atom"
+	override = 1
+
+/proc/cov_gp_sum(a, b = 10, c = 100)
+	return a + b + c
+
+/datum/cov_gp_base
+	var/val = 0
+	New(a = 0, b = 0)
+		val = a + b
+	proc/compute(a, b)
+		return a * 10 + b
+
+/datum/cov_gp_child
+	parent_type = /datum/cov_gp_base
+	compute(a, b)
+		return ..(arglist(list(a + 1, b + 2)))
+
+// @cov ref:/proc/initial
+/proc/t1()
+	var/datum/cov_gp_item/d = new
+	d.x = 99
+	var/obj/cov_gp_atom/a = new
+	return "[initial(d.x)]|[initial(/datum/cov_gp_item::x)]|[initial(d.vars["x"])]|[initial(d.type)]|[initial(d.parent_type)]|[isnull(initial(a.override))]"
+
+// @cov ref:/proc/nameof
+/proc/t2()
+	var/datum/cov_gp_item/d = new
+	var/my_local = 1
+	return "[nameof(d.x)]|[nameof(my_local)]|[nameof(/datum/cov_gp_item::tx)]"
+
+// @cov ref:/proc/sound
+/proc/t3()
+	var/sound/s = sound(null, repeat = 1, wait = 0, channel = 3, volume = 75)
+	s.pitch = 1.5
+	s.x = 2
+	s.y = -3
+	s.z = 1
+	s.falloff = 4
+	s.priority = 10
+	return "[istype(s, /sound)]|[s.repeat]|[s.wait]|[s.channel]|[s.volume]|[s.pitch]|[s.x]|[s.y]|[s.z]|[s.falloff]|[s.priority]"
+
+// @cov ref:/proc/exception
+/proc/t4()
+	try
+		throw EXCEPTION("boom_msg")
+	catch(var/exception/e)
+		return "[istype(e, /exception)]|[e.name]|[findtext(e.file, "cov_globalprocs") > 0]|[e.line > 0]"
+	return "NO_CATCH"
+
+// @cov ref:/proc/floor
+/proc/t5()
+	var/vector/v = floor(vector(1.9, -1.2))
+	return "[floor(3.9)]|[floor(-3.1)]|[floor(0)]|[floor(5)]|[v.x],[v.y]"
+
+// @cov ref:/proc/arglist
+/proc/t6()
+	var/r1 = cov_gp_sum(arglist(list(1, 2, 3)))
+	var/r2 = cov_gp_sum(arglist(list(5, "c" = 200)))
+	var/datum/cov_gp_child/ch = new
+	var/r3 = ch.compute(2, 3)
+	var/datum/cov_gp_base/b = new /datum/cov_gp_base(arglist(list(7, 8)))
+	return "[r1]|[r2]|[r3]|[b.val]"
+
+// @cov ref:/proc/file
+/proc/t7()
+	var/p = "cov_gp_file.txt"
+	if (fexists(p))
+		fdel(p)
+	var/f = file(p)
+	var/is_f = isfile(f)
+	f << "abc"
+	var/ex1 = fexists(p)
+	var/txt = trimtext(file2text(f))
+	var/len = length(f)
+	fdel(p)
+	var/ex2 = fexists(p)
+	return "[is_f]|[ex1]|[txt]|[len > 0]|[ex2]"
+
+// @cov ref:/proc/assert
+/proc/t8()
+	ASSERT(1)
+	var/caught = 0
+	try
+		ASSERT(0)
+	catch(var/exception/e)
+		caught = 1
+	return "ok|[caught]"
+
+// @cov ref:/proc/regex_quote
+/proc/t9()
+	return REGEX_QUOTE("a.b+c(d)\[e]^$?*|\\")
+
+// @cov ref:/proc/issaved
+/proc/t10()
+	var/datum/cov_gp_item/d = new
+	return "[issaved(d.x)]|[issaved(d.tx)]|[issaved(d.cx)]|[issaved(d.sx)]|[issaved(d.vars["x"])]|[issaved(d.vars["tx"])]"
+
+// @cov ref:/proc/call_ext
+/proc/t11()
+	var/err = 0
+	try
+		call_ext("definitely_missing_cov_lib_999.dll", "no_such_fn")()
+	catch(var/exception/e)
+		err = 1
+	return "err=[err]"
