@@ -37,3 +37,28 @@
 	var/address = ref(M)
 	M = null
 	return "[isnull(locate(address))]|[view.len]"
+
+// Observe the augmented operand before and after an indexed read.
+/proc/t5()
+	var/obj/anchor = new
+	var/image/I = image(null)
+	var/address = ref(I)
+	anchor.overlays += I
+	var/count_after_add = refcount(I)
+	I = null
+	var/gone_after_drop = isnull(locate(address))
+	var/list/other = list(17)
+	var/item = other[1]
+	return "[count_after_add]|[gone_after_drop]|[item]|[isnull(locate(address))]"
+
+var/global/list/escaped_image_view
+/proc/escape_image_view()
+	var/image/I = image(null)
+	escaped_image_view = I.overlays
+	return ref(I)
+
+/proc/t6()
+	var/address = escape_image_view()
+	var/held = !isnull(locate(address))
+	escaped_image_view = null
+	return "[held]|[isnull(locate(address))]"
