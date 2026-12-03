@@ -4917,8 +4917,10 @@ impl Server {
     }
 
     fn on_door_login(&mut self, idx: usize, login: LoginCredential) {
-        let pass = super::door::login_pass(&login.topic);
-        let redirect = link(&self.config.door.as_ref().unwrap().url);
+        let query = login.topic.strip_suffix("&retry=1");
+        let pass = super::door::login_pass(query.unwrap_or(&login.topic));
+        let door = &self.config.door.as_ref().unwrap().url;
+        let redirect = if login.topic.is_empty() { link(door) } else { link(&format!("{door}?retry=1")) };
         if let Some(pass) = pass {
             // The retained marker lives as long as the link, even past the issue TTL.
             let mut duplicate = false;
@@ -4949,8 +4951,15 @@ impl Server {
                 }
             }
         }
-        if super::door::events_enabled() { eprintln!("[door] redirect"); }
-        self.clients[idx].redirect_to_door(&redirect);
+        let client = &mut self.clients[idx];
+        if query.is_some() {
+            client.send(lifecycle::S2C_HOST_TEXT, b"Sign-in could not be completed. Reconnect to the front door.\n\0");
+            client.send_quit(QuitReason::CertificateFailed, 0);
+            client.phase = Phase::Redirecting { deadline: Instant::now() };
+        } else {
+            if super::door::events_enabled() { eprintln!("[door] redirect"); }
+            client.redirect_to_door(&redirect);
+        }
     }
 
     fn on_login(&mut self, idx: usize, body: &[u8]) -> Result<(), String> {
@@ -6361,6 +6370,34 @@ mod tests {
         server.poll(Duration::ZERO).unwrap();
         assert_eq!(server.take_closed_clients(), vec![17]);
         assert!(server.take_logins().is_empty());
+    }
+
+    #[test]
+    fn duplicate_during_door_hold_never_reaches_the_vm_and_a_failed_retry_stops() {
+        let settings = super::super::door::fixture_settings();
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), door: Some(settings),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.set_login_gate(true);
+        let addr = server.listener.local_addr().unwrap();
+        let peer: SocketAddr = "192.0.2.20:1234".parse().unwrap();
+        let token = server.door_passes.as_ref().unwrap().lock().unwrap()
+            .issue("Hold Fixture", peer.ip(), Instant::now()).unwrap();
+        let mut first = MockClient::handshake(&mut server, addr);
+        server.clients[0].map.addr = peer;
+        let mut second = MockClient::handshake(&mut server, addr);
+        server.clients[1].map.addr = peer;
+        let topic = format!("rd={token}&retry=1");
+        // The socket reader, login parser, admission hold, and refusal all run normally.
+        let mut frame = topic.into_bytes();
+        frame.push(0);
+        first.send(&mut server, C2S_LOGIN, &frame);
+        assert!(matches!(server.clients[0].phase, Phase::DoorHold { .. }));
+        second.send(&mut server, C2S_LOGIN, &frame);
+        assert!(server.take_logins().is_empty());
+        assert!(server.clients.is_empty());
+        assert!(second.read_until(S2C_QUIT).iter().all(|(typ,_)| *typ != S2C_LINK));
     }
 
     #[test]
