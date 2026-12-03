@@ -3249,6 +3249,10 @@ pub(super) mod multi_vm_tests {
         assert_eq!(vm.class_method(4, "ping"), Some(2));
         assert_eq!(vm.class_method(5, "ping"), Some(1));
         assert_eq!(vm.class_method(0, "ping"), None);
+        // The same static call site sees alternating overridden and inherited methods.
+        for (class, expected) in [(4, Some(2)), (5, Some(1)), (0, None), (4, Some(2))] {
+            assert_eq!(vm.static_method(1, class, "ping"), expected);
+        }
         assert_eq!(vm.world_proc("ping"), Some(3));
     }
 
