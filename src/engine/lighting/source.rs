@@ -10,6 +10,9 @@ pub(super) struct Fields {
     pub directional: Vec<u32>,
     pub flags: Vec<u32>,
     pub dir: Vec<u32>,
+    pub ambient: Vec<u32>,
+    pub static_lighting: Vec<u32>,
+    pub base_alpha: Vec<u32>,
 }
 
 impl Fields {
@@ -21,6 +24,9 @@ impl Fields {
             directional: vm.string_ids("directional_opacity"),
             flags: vm.string_ids("flags_1"),
             dir: vm.string_ids("dir"),
+            ambient: vm.string_ids("ambient_lighting"),
+            static_lighting: vm.string_ids("static_lighting"),
+            base_alpha: vm.string_ids("base_lighting_alpha"),
         }
     }
 }

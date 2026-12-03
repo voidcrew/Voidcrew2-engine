@@ -93,6 +93,36 @@ struct Lamp {
     angle: f32,
     height: f32,
 }
+
+#[test]
+fn ambient_bleed_uses_current_neighbor_receiver_area_and_type() {
+    fixture(0, |vm, proto| {
+        let ambient = text(vm, "ambient_lighting").data;
+        let alpha = text(vm, "base_lighting_alpha").data;
+        let static_light = text(vm, "static_lighting").data;
+        let candidate = tile(vm, (2, 2, 1));
+        let excluded = vm.text_to_path("/obj/probe");
+        let check = |point, excluded| {
+            call(vm, "rd_light_bleed_target_near", &[tile(vm, point), excluded]).unwrap().truthy()
+        };
+        assert!(!check((1, 1, 1), excluded));
+        call(vm, "rd_light_region", &[1., 2., 2., 1., 1., 1.].map(N)).unwrap();
+        assert!(check((1, 1, 1), excluded));
+        assert!(!check((1, 1, 1), vm.text_to_path("/turf")));
+        assert!(!check((1, 1, 2), excluded));
+        vm.heap().set(proto.area, ambient, N(1.));
+        vm.heap().set(proto.area, alpha, N(160.));
+        assert!(!check((1, 1, 1), excluded));
+        vm.heap().set(proto.area, static_light, N(1.));
+        assert!(check((1, 1, 1), excluded));
+        let dark = vm.heap().alloc(vm.world.default_area, &[]);
+        set_loc(&vm.standalone_frame(WORLD, 0), candidate.data, Val::object(dark));
+        vm.heap().set(proto.area, static_light, N(0.));
+        assert!(check((1, 1, 1), excluded));
+        call(vm, "rd_light_region", &[1., 2., 2., 1., 1., 0.].map(N)).unwrap();
+        assert!(!check((1, 1, 1), excluded));
+    });
+}
 impl Lamp {
     fn row(&self, vm: &Vm) -> Vec<Val> {
         let [r, g, b] = self.rgb;

@@ -31,6 +31,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_light_pending", 0, 0, pending),
         entry("rd_light_publication_ms", 0, 0, publication_ms),
         entry("rd_light_receiver", 1, 1, receiver),
+        entry("rd_light_bleed_target_near", 2, 2, bleed_target_near),
     ];
     ENTRIES
 }
@@ -255,6 +256,43 @@ fn receiver(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         .get()
         .is_some_and(|r| r.borrow().receivers.has(p));
     Ok(BridgeOut::Value(Val::num(u8::from(enabled) as f32)))
+}
+
+/// The live receiver and area-policy predicate in update_ambient_bleed().
+/// Never query the holder field: observing a renderer-owned mask creates a DM datum.
+fn bleed_target_near(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let (center_x, center_y, z) = turf(cx, a, 0)?;
+    let excluded = a[1];
+    api::arg_class(cx, a, 1)?;
+    let Some(registry) = cx.vm.world.lighting.get() else {
+        return Ok(BridgeOut::Value(Val::num(0.)));
+    };
+    let lights = registry.borrow();
+    let heap = cx.vm.heap();
+    let field = |area, ids: &[u32]| {
+        ids.iter()
+            .find_map(|&id| heap.get(area, id))
+            .is_some_and(|v| cx.vm.truthy(&v))
+    };
+    for y in center_y - 1..=center_y + 1 {
+        for x in center_x - 1..=center_x + 1 {
+            if !lights.receivers.has((x, y, z)) {
+                continue;
+            }
+            let Some(id) = cx.vm.turf_at(x, y, z) else { continue };
+            let Some(area) = heap.loc_of(id) else { continue };
+            if field(area, &lights.fields.ambient)
+                && !field(area, &lights.fields.static_lighting)
+                && field(area, &lights.fields.base_alpha)
+            {
+                continue;
+            }
+            if !cx.vm.istype_value(cx.frame, Val::object(id), excluded) {
+                return ok();
+            }
+        }
+    }
+    Ok(BridgeOut::Value(Val::num(0.)))
 }
 
 fn lum(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
