@@ -18,6 +18,9 @@ pub(crate) mod phase;
 pub(crate) mod planet;
 pub(crate) mod probe;
 pub(crate) mod random;
+pub(crate) mod recipe;
+#[path = "recipe/bridge.rs"]
+pub(crate) mod recipe_bridge;
 pub(crate) mod template;
 pub(crate) mod vars;
 pub(crate) mod world_read;
@@ -31,6 +34,7 @@ pub(crate) struct Engine {
     pub(crate) bands: level::bridge::Sessions,
     pub(crate) jobs: jobs::JobSystem,
     pub(crate) planet: planet::Registry,
+    pub(crate) recipes: std::cell::RefCell<recipe::Registry<recipe_bridge::Definition>>,
     pub(crate) templates: template::spawn::Registry,
     pub(crate) bridge: bridge::Bridge,
     pub(crate) light_neighbors: std::cell::OnceCell<lighting::NeighborFields>,
@@ -46,6 +50,7 @@ impl Engine {
             bands: Default::default(),
             jobs: jobs::JobSystem::new(workers),
             planet: planet::Registry::default(),
+            recipes: Default::default(),
             templates: Default::default(),
             bridge: bridge::Bridge::from_env(),
             light_neighbors: Default::default(),
@@ -93,6 +98,10 @@ const SYSTEMS: &[System] = &[System {
     name: "census",
     version: 1,
     entries: census::entries,
+}, System {
+    name: "recipe",
+    version: 1,
+    entries: recipe_bridge::entries,
 }, System {
     name: "planet",
     version: 2,
