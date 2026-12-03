@@ -441,6 +441,7 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
     const ENTRIES: &[BridgeEntry] = &[
         entry("rd_planet_define", 1, define),
         entry("rd_planet_submit", 2, submit),
+        entry("rd_planet_from_grid", 1, v2::from_grid),
         entry("rd_planet_info", 1, info),
         entry("rd_planet_apply", 7, super::apply::apply),
         entry("rd_planet_dump", 1, dump),

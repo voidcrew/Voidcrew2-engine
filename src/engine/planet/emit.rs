@@ -7,6 +7,9 @@ use std::collections::btree_map::Entry;
 use std::ops::Range;
 use std::time::Instant;
 
+#[path = "authored.rs"]
+pub(crate) mod authored;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Cell {
     pub class: u16,

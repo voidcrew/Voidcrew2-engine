@@ -22,6 +22,15 @@ pub(super) struct Visual {
 
 fn junction(grid: &Grid, spec: &PlanetSpecV2, c: usize) -> Option<u8> {
     let class = grid.class(c);
+    let home = usize::from(grid.level.area[c]);
+    junction_for(class, |dir| {
+        grid.step(c, dir)
+            .filter(|&n| spec.smooth_areas[home].as_ref().is_none_or(|areas| areas.contains(&grid.level.area[n])))
+            .map(|n| grid.class(n))
+    })
+}
+
+pub(super) fn junction_for<'a>(class: &TileClass, neighbor_at: impl Fn((i32, i32)) -> Option<&'a TileClass>) -> Option<u8> {
     let flags = class.smoothing_flags;
     if flags & (BITMASK | CARDINALS_ONLY) == 0 {
         return Some(0);
@@ -29,17 +38,10 @@ fn junction(grid: &Grid, spec: &PlanetSpecV2, c: usize) -> Option<u8> {
     if flags & (OBJ | BORDER_OBJECT | PROC_FILTER) != 0 {
         return None;
     }
-    let home = usize::from(grid.level.area[c]);
     let matches = |dir| -> Option<bool> {
-        let n = grid.step(c, dir).filter(|&n| {
-            spec.smooth_areas[home]
-                .as_ref()
-                .is_none_or(|areas| areas.contains(&grid.level.area[n]))
-        });
-        let Some(n) = n else {
+        let Some(neighbor) = neighbor_at(dir) else {
             return Some(flags & BORDER != 0);
         };
-        let neighbor = grid.class(n);
         let matched = class
             .can_smooth_with
             .iter()
