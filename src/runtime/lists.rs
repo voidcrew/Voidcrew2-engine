@@ -974,15 +974,6 @@ impl Lists<'_> {
     pub(crate) fn copy(&self, id: u32, range: Option<std::ops::Range<usize>>) -> u32 {
         if let Some(p) = self.region_profile { p.list(id, false, "list.copy"); }
         let alist = self.is_alist(id);
-        let items: Vec<Val> = {
-            let lists = self.items.borrow();
-            let all = lists.get(id as usize).map_or(&[][..], Vec::as_slice);
-            match &range {
-                Some(r) => all[r.start.min(all.len())..r.end.min(all.len())].to_vec(),
-                None => all.to_vec(),
-            }
-        };
-        let values = self.values_of(id);
         let nid = self.create(Vec::new(), alist);
         if alist {
             let tree = self.assoc.borrow().get(id as usize).cloned().unwrap_or_default();
@@ -992,6 +983,15 @@ impl Lists<'_> {
             }
             self.assoc.borrow_mut()[nid as usize] = tree;
         } else {
+            let items: Vec<Val> = {
+                let lists = self.items.borrow();
+                let all = lists.get(id as usize).map_or(&[][..], Vec::as_slice);
+                match &range {
+                    Some(r) => all[r.start.min(all.len())..r.end.min(all.len())].to_vec(),
+                    None => all.to_vec(),
+                }
+            };
+            let values = self.values_of(id);
             self.append(nid, &items, &values);
         }
         nid
@@ -1047,6 +1047,18 @@ impl Vm<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_and_membership_keep_their_distinct_numeric_equality() {
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(Val::null(), 0);
+            let id = f.push_list(vec![Val::null(), Val::num(-0.0), Val::num(f32::NAN)]);
+            assert_eq!(vm.list_method("Find", id, &[Val::num(0.0)], &f), Ok(Val::num(1.0)));
+            assert_eq!(vm.list_method("Find", id, &[Val::num(0.0), Val::num(2.0)], &f), Ok(Val::num(0.0)));
+            assert_eq!(vm.list_method("Find", id, &[Val::num(f32::NAN)], &f), Ok(Val::num(3.0)));
+            assert!(!f.lists().contains(id, Val::num(f32::NAN)));
+        });
+    }
 
     #[test]
     fn replacing_null_associations_preserves_keys_and_value_ownership() {

@@ -1317,7 +1317,6 @@ impl<'a> Vm<'a> {
         }
         let lists = f.lists();
         let alist = lists.is_alist(id);
-        let items = f.list_keys(id);
         // List arguments contribute their items (an alist its keys).
         let spread = |args: &[Val]| -> Vec<Val> {
             args.iter().flat_map(|a| if a.tag == 0x28 { f.list_keys(a.data) } else { vec![*a] }).collect()
@@ -1369,6 +1368,7 @@ impl<'a> Vm<'a> {
                 if targets.is_empty() {
                     return Ok(Val::num(0.0));
                 }
+                let items = f.list_keys(id);
                 let matches = |v: &Val| targets.iter().any(|target| val_eq(v, target));
                 if alist {
                     let removed = items.iter().filter(|key| matches(key) && lists.remove_key(id, **key)).count();
@@ -1385,25 +1385,29 @@ impl<'a> Vm<'a> {
                 if alist {
                     return Ok(Val::num(f32::from(u8::from(lists.contains(id, v)))));
                 }
-                let len = items.len() as i64;
-                let number = |i: usize| argv.get(i).filter(|a| a.tag == 0x2A).map(|a| a.as_f32() as i64);
-                let start = number(1).unwrap_or(1);
-                let end = match number(2).unwrap_or(0) {
-                    0 => len + 1,
-                    e if e < 0 || e > len + 1 => return Err("list index out of bounds".into()),
-                    e => e,
-                };
-                if start < 0 {
-                    return Ok(Val::num(0.0));
-                }
-                let (s0, e0) = (start.max(1) as usize - 1, end as usize - 1);
-                let found = items.get(s0..e0.max(s0)).unwrap_or(&[]).iter().position(|x| find_eq(x, &v));
-                Ok(Val::num(found.map_or(0.0, |p| (s0 + p + 1) as f32)))
+                f.with_list_positions(id, |items| {
+                    let len = items.len() as i64;
+                    let number = |i: usize| argv.get(i).filter(|a| a.tag == 0x2A).map(|a| a.as_f32() as i64);
+                    let start = number(1).unwrap_or(1);
+                    let end = match number(2).unwrap_or(0) {
+                        0 => len + 1,
+                        e if e < 0 || e > len + 1 => return Err("list index out of bounds".into()),
+                        e => e,
+                    };
+                    if start < 0 {
+                        return Ok(Val::num(0.0));
+                    }
+                    let (s0, e0) = (start.max(1) as usize - 1, end as usize - 1);
+                    let found = items.get(s0..e0.max(s0)).unwrap_or(&[]).iter().position(|x| find_eq(x, &v));
+                    Ok(Val::num(found.map_or(0.0, |p| (s0 + p + 1) as f32)))
+                })
             }
             "Copy" | "Cut" => {
                 let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
                 let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
-                let (s0, e0) = list_range(start, end, items.len())?;
+                let view = (id == WORLD_CONTENTS.data || area.is_some()).then(|| f.list_keys(id));
+                let len = view.as_ref().map_or_else(|| lists.len(id), Vec::len);
+                let (s0, e0) = list_range(start, end, len)?;
                 if alist {
                     // Only the whole alist may be copied or cut; Start 0 means the same
                     // as Start 1 for this form (both empty the association tree).
@@ -1413,12 +1417,12 @@ impl<'a> Vm<'a> {
                     if name == "Copy" {
                         return Ok(Val { tag: 0x28, data: lists.copy(id, None) });
                     }
-                    for key in &items[s0..e0] {
+                    for key in &f.list_keys(id)[s0..e0] {
                         lists.remove_key(id, *key);
                     }
                     return Ok(Val::null());
                 }
-                if name == "Copy" && (id == WORLD_CONTENTS.data || f.area_contents_len(id).is_some()) {
+                if name == "Copy" && let Some(items) = view {
                     // A contents view has no storage of its own: copy what it shows.
                     Ok(Val { tag: 0x28, data: f.push_list(items[s0..e0].to_vec()) })
                 } else if name == "Copy" {
@@ -1440,10 +1444,11 @@ impl<'a> Vm<'a> {
                     return Err("insert not allowed for this list".into());
                 }
                 let idx = argv.first().map(|v| v.as_f32()).unwrap_or(1.0) as i64;
-                if idx > items.len() as i64 + 1 {
+                let len = lists.len(id);
+                if idx > len as i64 + 1 {
                     return Err("list index out of bounds".into());
                 }
-                let at = if idx < 1 { items.len() } else { idx as usize - 1 };
+                let at = if idx < 1 { len } else { idx as usize - 1 };
                 let inserted = spread(argv.get(1..).unwrap_or(&[]));
                 lists.dirty(id);
                 let n = lists.insert_items(id, at, &inserted);
@@ -1469,9 +1474,9 @@ impl<'a> Vm<'a> {
                 // dd.exe only takes List_Splice's clamping path when item arguments are
                 // present; a two-argument Splice is List_Cut and keeps Cut's strict range.
                 let (s0, e0) = if argv.len() >= 3 {
-                    splice_range(start, end, items.len())
+                    splice_range(start, end, lists.len(id))
                 } else {
-                    list_range(start, end, items.len())?
+                    list_range(start, end, lists.len(id))?
                 };
                 let repl = spread(argv.get(2..).unwrap_or(&[]));
                 lists.cut(id, s0..e0);

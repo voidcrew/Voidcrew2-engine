@@ -1236,6 +1236,16 @@ impl Frame {
         self.lists().positional_items(id)
     }
 
+    /// Inspect the positional sequence without cloning ordinary list storage.
+    /// World and area views have no backing vector.
+    pub(crate) fn with_list_positions<R>(&self, id: u32, visit: impl FnOnce(&[Val]) -> R) -> R {
+        if id == WORLD_CONTENTS.data || self.world.contents.borrow().area_of_view(id).is_some() {
+            visit(&self.list_items(id))
+        } else {
+            self.lists().with_positions(id, visit)
+        }
+    }
+
     /// What `for (x in L)` visits: the vector of a `/list` (every key is in it), an
     /// alist's keys in tree order, or a world/area contents view.
     pub(crate) fn list_keys(&self, id: u32) -> Vec<Val> {

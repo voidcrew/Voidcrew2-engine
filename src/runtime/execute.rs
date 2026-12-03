@@ -3823,22 +3823,18 @@ impl<'a> Vm<'a> {
                             let needle = stack.pop().unwrap_or(Val::null());
                             let cont = stack.pop().unwrap_or(Val::null());
                             if cont.tag == 0x28 {
-                                let items = f.list_items(cont.data);
-                                if self.debug.isin {
-                                    eprintln!(
-                                        "[isin2] cont={} len={} items={:?} needle=({},{},{})",
-                                        cont.data,
-                                        items.len(),
-                                        items.iter().take(4).map(|v| (v.tag, v.data, v.as_f32())).collect::<Vec<_>>(),
-                                        needle.tag, needle.data, needle.as_f32()
-                                    );
-                                }
-                                for it in &items {
-                                    if val_eq(it, &needle) {
-                                        found = true;
-                                        break;
+                                found = f.with_list_positions(cont.data, |items| {
+                                    if self.debug.isin {
+                                        eprintln!(
+                                            "[isin2] cont={} len={} items={:?} needle=({},{},{})",
+                                            cont.data,
+                                            items.len(),
+                                            items.iter().take(4).map(|v| (v.tag, v.data, v.as_f32())).collect::<Vec<_>>(),
+                                            needle.tag, needle.data, needle.as_f32()
+                                        );
                                     }
-                                }
+                                    items.iter().any(|it| val_eq(it, &needle))
+                                });
                                 if !found && f.lists().is_alist(cont.data) {
                                     found = f.lists().contains(cont.data, needle);
                                 }
