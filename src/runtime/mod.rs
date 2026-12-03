@@ -56,7 +56,7 @@ pub(crate) use vis::{VisIndex, VisSide};
 pub(crate) use lifecycle::BanVerdict;
 pub(crate) use execute::{local_utc_offset_hours, params_decode};
 pub(crate) use text::ckey;
-pub(crate) use icons::IconStore;
+pub(crate) use icons::{Icon, IconStore};
 pub(crate) use appearance::{AppearanceBits, DirSet, APPEARANCE, bound_cells};
 pub(crate) use regex::RegexStore;
 pub(crate) use pure::MtRand;

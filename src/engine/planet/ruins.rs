@@ -13,24 +13,24 @@ pub(super) mod topology;
 
 #[derive(Default)]
 pub(crate) struct Pool {
-    budget: f32,
-    minerals: f32,
-    entries: Vec<Candidate>,
+    pub(super) budget: f32,
+    pub(super) minerals: f32,
+    pub(super) entries: Vec<Candidate>,
 }
 
-struct Candidate {
-    kind: TypeId,
-    group: String,
-    width: u16,
-    height: u16,
-    cost: f32,
-    minerals: f32,
-    weight: f32,
-    duplicates: bool,
-    forced: bool,
-    unpickable: bool,
-    exclude: Vec<TypeId>,
-    linked: Vec<TypeId>,
+pub(super) struct Candidate {
+    pub(super) kind: TypeId,
+    pub(super) group: String,
+    pub(super) width: u16,
+    pub(super) height: u16,
+    pub(super) cost: f32,
+    pub(super) minerals: f32,
+    pub(super) weight: f32,
+    pub(super) duplicates: bool,
+    pub(super) forced: bool,
+    pub(super) unpickable: bool,
+    pub(super) exclude: Vec<TypeId>,
+    pub(super) linked: Vec<TypeId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

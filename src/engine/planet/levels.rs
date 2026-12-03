@@ -59,6 +59,9 @@ impl LevelSpec {
 // chunks run serially, preserving cancellation without nested pool loans.
 struct LayerCx<'a>(&'a dyn GenCx);
 impl GenCx for LayerCx<'_> {
+    fn record_stage(&self, stage: &'static str, elapsed: std::time::Duration) {
+        self.0.record_stage(stage, elapsed)
+    }
     fn seed(&self) -> u64 {
         self.0.seed()
     }
@@ -343,6 +346,7 @@ pub(super) fn generate_stack(
     let ruin_plan_micros = grids[0].ruin_plan_micros;
     cx.set_progress(55);
     let mut links = vec![Vec::new(); n];
+    let links_started = Instant::now();
     for i in 0..n - 1 {
         let (above, below) = grids.split_at_mut(i + 1);
         let (upper, lower) = (&mut above[i].grid, &mut below[0].grid);
@@ -356,17 +360,22 @@ pub(super) fn generate_stack(
         }
     }
     cx.set_progress(60);
+    cx.record_stage("level_links", links_started.elapsed());
     let grids: Vec<_> = grids.into_iter().map(Mutex::new).collect();
     let levels = by_level(cx, n, |i, inner| {
         let mut prepared = grids[i].lock().unwrap();
         let emit::PreparedGrid {
             grid, placements, ..
         } = &mut *prepared;
+        let corridors_started = Instant::now();
         connect(grid, spec, &spec.level_specs[i], inner, false)?;
         if grid.ruins.iter().any(|&reserved| reserved) && !exterior_connected(grid, inner)? {
             connect(grid, spec, &spec.level_specs[i], inner, true)?;
         }
+        inner.record_stage("corridors", corridors_started.elapsed());
+        let population_started = Instant::now();
         let mut plans = populate::plan(grid, spec, &params[i], inner)?;
+        inner.record_stage("population", population_started.elapsed());
         plans.ruins = std::mem::take(placements);
         plans.links.clone_from(&links[i]);
         emit::encode(grid, spec, params[i].seed, plans, inner)
