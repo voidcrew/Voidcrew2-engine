@@ -2,23 +2,12 @@
 //! An empty or released ID reads the shared empty value. The page is allocated
 //! on the first write and dropped when its last physical row is released.
 use std::ops::{Index, IndexMut};
-use super::super::id_pages::Pages;
-
-const PAGE: usize = 128;
-const EMPTY: u32 = u32::MAX;
+mod index;
+use index::{EMPTY, RowIndex};
 
 // A planet can take the live row count just past a power of two. Grow backing
 // storage in fixed blocks so this does not double or copy the entire table.
 const ROWS_PER_BLOCK: usize = 1024;
-
-struct Page {
-    slots: [u32; PAGE],
-    occupied: usize,
-}
-
-impl Default for Page {
-    fn default() -> Self { Self { slots: [EMPTY; PAGE], occupied: 0 } }
-}
 
 struct Block<T> {
     values: Vec<T>,
@@ -35,7 +24,7 @@ impl<T> Default for Block<T> {
 #[derive(Default)]
 pub(crate) struct ListRows<T> {
     len: usize,
-    pages: Pages<Page>,
+    index: RowIndex,
     blocks: Vec<Block<T>>,
     row_count: usize,
     empty: T,
@@ -50,7 +39,7 @@ impl<T: Default> ListRows<T> {
 
     pub(crate) fn get(&self, id: usize) -> Option<&T> {
         if id >= self.len { return None; }
-        let slot = self.pages.get(id / PAGE).map_or(EMPTY, |p| p.slots[id % PAGE]);
+        let slot = self.index.get(id);
         Some(if slot == EMPTY {
             &self.empty
         } else {
@@ -61,32 +50,21 @@ impl<T: Default> ListRows<T> {
 
     pub(crate) fn get_mut(&mut self, id: usize) -> Option<&mut T> {
         if id >= self.len { return None; }
-        let page = self.pages.entry(id / PAGE, Page::default);
-        let slot = &mut page.slots[id % PAGE];
-        if *slot == EMPTY {
-            let row = self.row_count;
-            *slot = u32::try_from(row).expect("physical list row overflow");
-            assert_ne!(*slot, EMPTY, "physical list row overflow");
+        let new = u32::try_from(self.row_count).expect("physical list row overflow");
+        let row = self.index.insert_if_absent(id, new) as usize;
+        if row == self.row_count {
+            assert_ne!(new, EMPTY, "physical list row overflow");
             let block = row / ROWS_PER_BLOCK;
             if block == self.blocks.len() { self.blocks.push(Block::default()); }
             self.blocks[block].values.push(T::default());
             self.blocks[block].owners.push(id as u32);
             self.row_count += 1;
-            page.occupied += 1;
         }
-        let row = *slot as usize;
         Some(&mut self.blocks[row / ROWS_PER_BLOCK].values[row % ROWS_PER_BLOCK])
     }
 
     pub(crate) fn take(&mut self, id: usize) -> Option<T> {
-        let page = self.pages.get_mut(id / PAGE)?;
-        let row = std::mem::replace(&mut page.slots[id % PAGE], EMPTY);
-        if row == EMPTY { return None; }
-        page.occupied -= 1;
-        if page.occupied == 0 {
-            self.pages.remove(id / PAGE);
-        }
-        let row = row as usize;
+        let row = self.index.take(id)? as usize;
         self.row_count -= 1;
         let last = self.row_count;
         let block = &mut self.blocks[last / ROWS_PER_BLOCK];
@@ -97,7 +75,7 @@ impl<T: Default> ListRows<T> {
         } else {
             let dest = &mut self.blocks[row / ROWS_PER_BLOCK];
             dest.owners[row % ROWS_PER_BLOCK] = owner as u32;
-            self.pages.get_mut(owner / PAGE).unwrap().slots[owner % PAGE] = row as u32;
+            self.index.move_row(owner, row as u32);
             std::mem::replace(&mut dest.values[row % ROWS_PER_BLOCK], tail)
         };
         // Keep one spare block to avoid allocator churn at a block boundary.
@@ -117,8 +95,12 @@ impl<T: Default> ListRows<T> {
     }
 
     pub(crate) fn header_bytes(&self) -> usize {
-        self.pages.bytes() + self.blocks.capacity() * size_of::<Block<T>>()
+        self.index.bytes() + self.blocks.capacity() * size_of::<Block<T>>()
             + self.blocks.len() * ROWS_PER_BLOCK * (size_of::<T>() + size_of::<u32>())
+    }
+
+    pub(crate) fn compact_index(&mut self) -> (usize, usize) {
+        self.index.compact(self.len)
     }
 }
 
@@ -142,6 +124,7 @@ impl<T: Default> IndexMut<usize> for ListRows<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use index::PAGE;
     #[test]
     fn growth_across_blocks_preserves_existing_and_recycled_rows() {
         let mut table = ListRows::<Vec<u32>>::default();
@@ -181,7 +164,7 @@ mod tests {
         table[0].push(12);
         table[PAGE + 1].push(34);
         assert_eq!(table.take(0), Some(vec![12]));
-        assert!(table.pages.get(0).is_none());
+        assert_eq!(table.index.get(0), EMPTY);
         table[2 * PAGE].push(56);
         assert_eq!(table.row_count, 2);
         assert!(table[0].is_empty());
@@ -190,5 +173,89 @@ mod tests {
         assert!(table.get(4 * PAGE).is_none());
         assert_eq!(table.iter().count(), 4 * PAGE);
         assert_eq!(table.take(0), None);
+    }
+
+    #[test]
+    fn compacted_pages_support_updates_swap_repair_promotion_and_reuse() {
+        let mut table = ListRows::<u32>::default();
+        table.grow_empty(5 * PAGE);
+        for id in [0, 2, PAGE, 2 * PAGE, 2 * PAGE + 127] { table[id] = id as u32 + 1; }
+        assert_eq!(table.compact_index().0, 3);
+        table[2] = 76;
+        assert_eq!(table.take(PAGE), Some(PAGE as u32 + 1));
+        assert_eq!(table[2 * PAGE + 127], 2 * PAGE as u32 + 128); // tail row moved into the hole
+        assert_eq!(table.take(2), Some(76));
+        assert_eq!(table.index.get(2), EMPTY);
+        for id in 1..=18 { table[id] = id as u32 * 3; } // short page becomes dense again
+        assert_eq!(table[0], 1);
+        assert_eq!(table.take(0), Some(1));
+        table[PAGE] = 42; // previously emptied page
+        table[2 * PAGE + 127] = 99;
+        assert_eq!(table.get(5 * PAGE), None);
+        assert_eq!(table.get_mut(5 * PAGE), None);
+        assert_eq!(table.take(5 * PAGE), None);
+        let present: Vec<_> = table.iter().copied().enumerate().filter(|(_, v)| *v != 0).collect();
+        let mut expected: Vec<_> = (1..=18).map(|id| (id, id as u32 * 3)).collect();
+        expected.extend([(PAGE, 42), (2 * PAGE, 2 * PAGE as u32 + 1), (2 * PAGE + 127, 99)]);
+        assert_eq!(present, expected);
+        assert_eq!(table.allocated().count(), expected.len());
+    }
+
+    #[test]
+    fn quiet_pass_resumes_after_each_budget_and_preserves_the_append_page() {
+        let mut table = ListRows::<u32>::default();
+        let far = index::MAX_SCANNED_PAGES * PAGE;
+        let append = far + PAGE;
+        table.grow_empty(append + 1);
+        table[far] = 17;
+        table[append] = 42;
+        assert_eq!(table.compact_index().0, 0);
+        assert_eq!(table.compact_index().0, 1);
+        assert_eq!(table[append], 42);
+        assert_eq!(table[far], 17);
+
+        let mut table = ListRows::<u32>::default();
+        let filled = index::MAX_PACKED_PAGES + 17;
+        table.grow_empty(filled * PAGE + 1);
+        for page in 0..filled { table[page * PAGE] = page as u32 + 1; }
+        assert_eq!(table.compact_index().0, index::MAX_PACKED_PAGES);
+        assert_eq!(table.compact_index().0, 17);
+        for page in 0..filled { assert_eq!(table[page * PAGE], page as u32 + 1); }
+    }
+
+    #[test]
+    fn sparse_survivors_reduce_forward_index_capacity_at_unload() {
+        // The 40-player hour added ~1 live list per 491 issued IDs. Keep a
+        // densely used boot prefix and that ratio in the following million.
+        let mut table = ListRows::<u32>::default();
+        let prefix = 16 * 1024;
+        let end = prefix + 1024 * 1024;
+        table.grow_empty(end);
+        for id in 0..end { table[id] = id as u32 + 1; }
+        for id in prefix..end {
+            if (id - prefix) % 491 != 0 { assert_eq!(table.take(id), Some(id as u32 + 1)); }
+        }
+        // Original index: one pointer and full-size page per occupied page
+        // plus the reclaimed spare allocation. Match the identical live IDs.
+        let mut original = crate::runtime::id_pages::Pages::<([u32; PAGE], usize)>::default();
+        for id in (0..prefix).chain((prefix..end).step_by(491)) {
+            original.entry(id / PAGE, || ([EMPTY; PAGE], 0));
+        }
+        let unused_page = prefix / PAGE + 1;
+        original.entry(unused_page, || ([EMPTY; PAGE], 0));
+        original.remove(unused_page);
+        let before = table.index.bytes();
+        let start = std::time::Instant::now();
+        let (pages, saved) = table.compact_index();
+        let elapsed = start.elapsed();
+        let after = table.index.bytes();
+        eprintln!("issued={end} live_rows={} pages_packed={pages} original={} index_before={before} index_after={after} saved={saved} elapsed_us={}",
+            table.row_count, original.bytes(), elapsed.as_micros());
+        assert_eq!(saved, before - after);
+        assert!(pages > 2000 && after * 3 < original.bytes());
+        assert_eq!(table.compact_index(), (0, 0));
+        for id in (0..prefix).chain((prefix..end).step_by(491)) {
+            assert_eq!(table[id], id as u32 + 1);
+        }
     }
 }

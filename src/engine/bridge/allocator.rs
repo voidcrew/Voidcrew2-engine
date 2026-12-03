@@ -74,9 +74,14 @@ pub(crate) fn finish_vm(vm: &crate::runtime::Vm<'_>, diagnostic: bool) -> Option
     let start = std::time::Instant::now();
     let (moved, copied, saved) = vm.heap().compact_field_buffers();
     let field_ms = start.elapsed().as_secs_f64() * 1000.;
+    let start = std::time::Instant::now();
+    let [(list_pages, list_saved), (assoc_pages, assoc_saved)] = vm.lists().compact_indices();
+    let list_ms = start.elapsed().as_secs_f64() * 1000.;
     collect_thread();
     before.map(|pages| json!({
         "repacked_field_buffers": moved, "field_bytes_copied": copied, "field_capacity_bytes_saved": saved,
+        "list_index_pages_packed": list_pages, "list_index_capacity_saved": list_saved,
+        "assoc_index_pages_packed": assoc_pages, "assoc_index_capacity_saved": assoc_saved, "list_index_ms": list_ms,
         "field_ms": field_ms, "vm_pages_before": pages, "vm_pages_after": page_summary(),
     }))
 }

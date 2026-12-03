@@ -330,6 +330,10 @@ pub(super) struct ListMemory {
 }
 
 impl Lists<'_> {
+    pub(crate) fn compact_indices(&self) -> [(usize, usize); 2] {
+        [self.items.borrow_mut().compact_index(), self.assoc.borrow_mut().compact_index()]
+    }
+
     /// IDs are append-only. A profiling slice can identify its new temporaries
     /// without keeping a reference to, or iterating, the list arena.
     pub(crate) fn slot_count(&self) -> usize {
