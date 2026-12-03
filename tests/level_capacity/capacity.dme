@@ -1,0 +1,228 @@
+// Headless world. Compile the same source with the desired initial MAP_SIDE.
+#ifndef MAP_SIDE
+#define MAP_SIDE 1
+#endif
+#define RD(name) call_ext("rustdream", "byond:" + name)
+#define SAMPLE(label) RD("rd_test_level_sample")(label)
+#define FLOOR /turf/open/misc/dirt/dry
+
+/world
+    maxx = MAP_SIDE
+    maxy = MAP_SIDE
+    maxz = 1
+    turf = /turf/base
+    area = /area/base
+    tick_lag = 1
+/turf/base
+/area/base
+/area/surface
+/area/cave
+/turf
+    var/flags_1 = 0
+    var/baseturfs
+    var/air
+    var/initial_gas_mix = "probe"
+    var/smoothing_junction = 0
+/turf/plain
+/turf/plain/proc/Initialize()
+    flags_1 |= 32
+    baseturfs = /turf/plain
+    air = shared_air
+/turf/open/misc/dirt/dry
+/datum/biome/plain
+/datum/gas_mixture/immutable/planetary/shared_turf
+/datum/controller
+    var/list/planetary_shared_turf_air = list()
+    var/list/planetary = list()
+var/global/datum/controller/GLOB
+var/global/datum/controller/SSair
+var/global/datum/shared_air
+var/global/image_id
+var/global/recipe_id
+var/global/area/base_area
+var/global/list/areas
+var/global/mode
+var/global/side
+var/global/worker_count
+
+/proc/check(ok, reason)
+    if(!ok)
+        throw EXCEPTION(reason)
+
+/proc/setup()
+    GLOB = new
+    SSair = new
+    shared_air = new /datum/gas_mixture/immutable/planetary/shared_turf
+    GLOB.planetary_shared_turf_air["probe"] = shared_air
+    SSair.planetary["probe"] = new /datum/gas_mixture/immutable/planetary
+    var/turf/start = locate(1,1,1)
+    base_area = start.loc
+    areas = list(new /area/surface, new /area/cave)
+    image_id = RD("rd_image_define")(FLOOR, list("flags_1"=32, "baseturfs"=FLOOR, "air"=shared_air))
+    RD("rd_var_bind")(list(list(/turf, "smoothing_junction", "tile", "u8")))
+
+/proc/climate(rows)
+    var/path = /datum/biome/plain
+    var/list/table = list()
+    for(var/i in 1 to rows)
+        table += list(list(path,path,path,path,path))
+    return table
+
+/proc/define_planet()
+    var/list/biome = list("key"=/datum/biome/plain, "open"=list(FLOOR=1), "closed"=list(FLOOR=1))
+    return RD("rd_planet_define")(list("v"=2, "name"="chunk", "mountain_height"=0.52, "perlin_zoom"=17, \
+        "heat_shares"=list(1,1,1,1,1,1), "cave_heat_shares"=list(1,1,1,1), "humidity_shares"=list(1,1,1,1,1), \
+        "ca"=list(47,3,4,3), "biomes"=list(biome), "overworld"=climate(6), "caves"=climate(4), \
+        "tile_classes"=list(FLOOR=list("gas"="probe","image"=image_id))))
+
+/proc/submit(n, seed)
+    var/handle = RD("rd_planet_submit")(recipe_id,list("seed"=seed,"width"=n,"height"=n,"band"=1,"levels"=1,"deadline"=null))
+    check(handle, "job refused")
+    return handle
+
+/proc/await_done(handle)
+    while(TRUE)
+        var/status = RD("rd_job_poll")(handle)
+        if(status == 2)
+            return
+        check(status < 2, "job status [status]")
+        sleep(world.tick_lag)
+
+/proc/install_tiles()
+    var/image_mode = mode == "image"
+    var/job = RD("rd_test_level")(255,255, image_mode ? FLOOR : /turf/plain, image_mode ? image_id : 0, /turf/plain, image_mode ? 0 : 1)
+    await_done(job)
+    SAMPLE("install_start")
+    for(var/y = 1, y <= side, y += 255)
+        for(var/x = 1, x <= side, x += 255)
+            var/list/r = RD("rd_level_commit")(job,1,1,x,y,areas)
+            check(r["tiles"] == 65025 && r["eager"] == (image_mode ? 0 : 65025), "tile receipt at [x],[y]")
+            if(mode == "simple")
+                for(var/turf/plain/t in r["eager_tiles"])
+                    t.Initialize()
+            r = null
+            sleep(world.tick_lag)
+    SAMPLE("install_end")
+    RD("rd_job_free")(job)
+    var/turf/last = locate(side,side,1)
+    check(last && last.loc == areas[1] && last.type == (image_mode ? FLOOR : /turf/plain), "far corner")
+    check(last.flags_1 == (mode == "bound" ? 0 : 32), "setup flag")
+    if(!image_mode)
+        check(last.smoothing_junction == 65024 % 11, "bound u8")
+    if(mode == "simple" || image_mode)
+        check(last.air == shared_air && last.baseturfs == last.type, "setup fields")
+
+/proc/commit_one(job, n, x, y)
+    var/list/r = RD("rd_level_commit")(job,1,1,x,y,areas)
+    check(r["tiles"] == n*n && !r["eager"], "chunk commit receipt eager=[r["eager"]]")
+    return r["ms"]
+
+/proc/release_one(n, x, y)
+    var/list/r = RD("rd_level_release")(1,x,y,n,n,/turf/base,base_area)
+    check(r["tiles"] == n*n && locate(x+n-1,y+n-1,1):type == /turf/base, "chunk release receipt")
+    return r["ms"]
+
+/proc/chunks()
+    recipe_id = define_planet()
+    var/n = text2num(world.GetConfig("env","PROBE_CHUNK"))
+    // Offset in the plane, aligned to the engine's 16-tile internal blocks.
+    var/x = 257
+    var/y = 385
+    SAMPLE("single_start")
+    var/job = submit(n, 41)
+    await_done(job)
+    var/list/info = RD("rd_planet_info")(job)
+    world.log << "PROBE gen_ms=[info["gen_ms"]]"
+    SAMPLE("single_generated")
+    sleep(world.tick_lag)
+    var/c = commit_one(job,n,x,y)
+    sleep(world.tick_lag)
+    SAMPLE("single_installed")
+    var/r = release_one(n,x,y)
+    sleep(world.tick_lag)
+    SAMPLE("single_released")
+    world.log << "PROBE commit_ms=[c] release_ms=[r]"
+    RD("rd_job_free")(job)
+    // Eight outstanding jobs for every worker count. Yield after each completed chunk.
+    SAMPLE("batch_start")
+    for(var/b in 0 to 3)
+        var/list/jobs = list()
+        for(var/i in 1 to 8)
+            jobs += submit(n,42+b*8+i)
+        for(var/i in 1 to 8)
+            var/h = jobs[i]
+            await_done(h)
+            commit_one(h,n,x,y)
+            release_one(n,x,y)
+            RD("rd_job_free")(h)
+            sleep(world.tick_lag)
+    SAMPLE("batch_end")
+    if(worker_count == 1)
+        // A retained plan isolates the cost of repeatedly installing and releasing the rectangle.
+        job = submit(n,41)
+        await_done(job)
+        SAMPLE("cycle_0")
+        for(var/i in 1 to 1000)
+            commit_one(job,n,x,y)
+            release_one(n,x,y)
+            sleep(world.tick_lag)
+            if(!(i % 250))
+                SAMPLE("cycle_[i]")
+        RD("rd_job_free")(job)
+        sleep(world.tick_lag)
+        SAMPLE("cycle_free")
+
+/proc/run_probe()
+    try
+        if(mode == "chunk")
+            chunks()
+        else if(mode == "growth")
+            SAMPLE("grow_xy_start")
+            world.maxx = side
+            world.maxy = side
+            SAMPLE("grow_xy_end")
+            world.maxz = 2
+            SAMPLE("grow_z_end")
+            check(locate(side,side,2), "grown z")
+        else if(mode == "limits")
+            world.maxx = 1024
+            world.maxy = 1024
+            world.maxz = 2048
+            var/turf/t = locate(1024,1024,2048)
+            check(t && t.x == 1024 && t.y == 1024 && t.z == 2048, "last tile")
+            world.log << "PROBE corner [t.x] [t.y] [t.z]"
+            var/rejected = 0
+            try
+                world.maxx = 2040
+            catch(var/exception/e)
+                rejected += !!findtext(e.name, "tile handle range")
+            try
+                world.maxy = 1025
+            catch(var/exception/ey)
+                rejected += !!findtext(ey.name, "tile handle range")
+            try
+                world.maxz = 2049
+            catch(var/exception/ez)
+                rejected += !!findtext(ez.name, "tile handle range")
+            check(rejected == 3, "dimension guards [rejected]")
+        else
+            check(world.maxx == side && world.maxy == side && world.maxz == 1, "boot dimensions")
+            install_tiles()
+        sleep(world.tick_lag)
+        SAMPLE("settled")
+        sleep(101 * world.tick_lag)
+        SAMPLE("idle_end")
+        world.log << "PROBE PASS"
+    catch(var/exception/e)
+        world.log << "PROBE FAIL [e.name] [e.file]:[e.line]"
+    shutdown()
+
+/world/New()
+    ..()
+    mode = world.GetConfig("env","PROBE_MODE")
+    side = text2num(world.GetConfig("env","PROBE_SIDE"))
+    worker_count = text2num(world.GetConfig("env","PROBE_WORKERS"))
+    setup()
+    SAMPLE("ready")
+    spawn(1)
+        run_probe()
