@@ -29,7 +29,7 @@ pub(super) fn is_rule_var(name: &str) -> bool {
             | "vars" | "script" | "inactivity" | "authenticate" | "parent_type" | "virtual_eye"
             | "computer_id" | "connection" | "loc" | "x" | "y" | "z" | "screen_loc" | "locs"
             | "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer"
-            | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "show_popup_menus" | "control_freak"
+            | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "show_popup_menus" | "control_freak" | "show_verb_panel"
     )
 }
 
@@ -201,10 +201,15 @@ impl Vm<'_> {
             }
             return Ok(true);
         }
-        if is_client && name == "show_popup_menus" {
+        if is_client && matches!(name, "show_popup_menus" | "show_verb_panel") {
             let enabled = self.truthy(&value);
             if self.field_by_name(owner, name).is_none_or(|old| self.truthy(&old) != enabled) {
-                self.outbound.borrow_mut().push(Outbound::PopupMenus { client: owner.data, enabled });
+                let effect = if name == "show_verb_panel" {
+                    Outbound::VerbPanel { client: owner.data, enabled }
+                } else {
+                    Outbound::PopupMenus { client: owner.data, enabled }
+                };
+                self.outbound.borrow_mut().push(effect);
             }
             self.set_field_by_name(owner, name, Val::num(u8::from(enabled) as f32));
             return Ok(true);

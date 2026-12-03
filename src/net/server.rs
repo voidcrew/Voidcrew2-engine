@@ -676,6 +676,7 @@ struct Client {
     hud_members: HashMap<u32, Vec<u32>>,
     identity_members: Vec<u32>,
     show_popup_menus: bool,
+    show_verb_panel: bool,
     control_freak: u16,
     map: MapLink,
 }
@@ -910,8 +911,9 @@ fn ui_frame(typ: u16) -> bool {
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64, config: &ServerConfig) -> Self {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
+        let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), identity_members: Vec::new(), show_popup_menus, control_freak, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig) {
@@ -6587,6 +6589,8 @@ impl Server {
         let mut body = config.config_body.clone();
         set_link_local(&mut body, c.addr.ip().is_loopback());
         set_config_flag(&mut body, NO_POPUP_MENUS, !c.show_popup_menus);
+        set_config_flag(&mut body, NO_VERB_PANEL, !c.show_verb_panel);
+        if let Some(byte) = body.get_mut(5) { *byte = u8::from(c.show_verb_panel); }
         body
     }
 
@@ -6600,9 +6604,20 @@ impl Server {
         let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
         if c.show_popup_menus == enabled { return; }
         c.show_popup_menus = enabled;
+        Self::resend_client_config(&self.config, c);
+    }
+
+    pub fn set_verb_panel(&mut self, client: u32, enabled: bool) {
+        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
+        if c.show_verb_panel == enabled { return; }
+        c.show_verb_panel = enabled;
+        Self::resend_client_config(&self.config, c);
+    }
+
+    fn resend_client_config(config: &ServerConfig, c: &mut Client) {
         // Before the resource manifest the initial config will carry the value.
         if c.res_listed {
-            let mut body = Self::client_config(&self.config, c);
+            let mut body = Self::client_config(config, c);
             set_eye_perspective(&mut body, c.perspective_sent);
             c.send(S2C_CONFIG, &body);
         }
@@ -9506,6 +9521,42 @@ mod tests {
             }
             assert_eq!(world.last().unwrap().1, skin_text(skin, "", change.unwrap_or(0x202)));
         }
+    }
+
+    #[test]
+    fn verb_panel_changes_keep_the_other_client_and_other_config_fields_intact() {
+        let mut config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        config.world_flags |= NO_VERB_PANEL;
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut a = MockClient::login(&mut server, addr);
+        let initial = a.read_until(S2C_CLIENT_READY);
+        let mut expected = initial.iter().find(|(typ, _)| *typ == S2C_CONFIG).unwrap().1.clone();
+        assert_eq!(expected[5], 0);
+        let mut b = MockClient::login(&mut server, addr);
+        b.read_until(S2C_CLIENT_READY);
+        let conn = server.clients[0].conn_id;
+        assert!(server.bind_vm_client(conn, 19));
+        server.set_popup_menus(19, false);
+        server.set_verb_panel(19, true);
+        server.set_verb_panel(19, true);
+        server.sync_perspective(0, true);
+        server.set_verb_panel(19, false);
+        let other = server.clients[1].conn_id;
+        assert!(server.send_to_connection(other, S2C_SYNC_MARKER, &42u32.to_le_bytes()));
+        server.poll(Duration::ZERO).unwrap();
+        set_config_flag(&mut expected, NO_POPUP_MENUS, true);
+        assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
+        set_config_flag(&mut expected, NO_VERB_PANEL, false);
+        expected[5] = 1;
+        assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
+        set_eye_perspective(&mut expected, true);
+        assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
+        set_config_flag(&mut expected, NO_VERB_PANEL, true);
+        expected[5] = 0;
+        assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
+        assert!(a.nothing_pending());
+        assert!(!b.read_until(S2C_SYNC_MARKER).iter().any(|(typ, _)| *typ == S2C_CONFIG));
     }
 
     #[test]

@@ -344,6 +344,7 @@ fn start_client(
     vm.init_client_builtin_fields(client);
     if client_class == runtime::BUILTIN_CLIENT_CLASS {
         vm.set_field_by_name(client, "control_freak", Val::num(f32::from(vm.world.control_freak)));
+        vm.set_field_by_name(client, "show_verb_panel", Val::num(f32::from(vm.world.show_verb_panel)));
     }
     vm.set_field_by_name(client, "show_popup_menus", Val::num(u8::from(server.default_show_popup_menus()) as f32));
     let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
@@ -1922,6 +1923,9 @@ fn publish_outbound(
                 Outbound::PopupMenus { client, enabled } => {
                     eprintln!("[out] popup menus enabled={enabled} target={client}");
                 }
+                Outbound::VerbPanel { client, enabled } => {
+                    eprintln!("[out] verb panel enabled={enabled} target={client}");
+                }
                 Outbound::WinGet { client, control, prop, req, flag } => {
                     eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} flag={flag} target={client}");
                 }
@@ -2105,6 +2109,7 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         }
         Outbound::ControlFreak { client, value } => server.set_control_freak(client, value),
         Outbound::PopupMenus { client, enabled } => server.set_popup_menus(client, enabled),
+        Outbound::VerbPanel { client, enabled } => server.set_verb_panel(client, enabled),
         Outbound::FileSend { clients, res_id, file_type, name, params, data } => {
             server.send_file(&clients, res_id, file_type, &name, &params, data);
         }
@@ -3175,6 +3180,8 @@ fn run(door: Option<net::door::Settings>) {
     // The class flags word's gender field (bits 6-7).
     let control_freak = layout.as_ref().map_or(0, |l| l.control_freak);
     let control_freak_id = id_of("control_freak");
+    let show_verb_panel = h.flags & net::messages::NO_VERB_PANEL == 0;
+    let show_verb_panel_id = id_of("show_verb_panel");
     let genders = ["neuter", "male", "female", "plural"].map(|g| Val { tag: 0x06, data: id_of(g) });
     // Ids of the built-in vars read from a class entry's own fields.
     let entry_text_ids = ["text", "desc", "suffix", "maptext"].map(|n| id_of(n));
@@ -3466,6 +3473,9 @@ fn run(door: Option<net::door::Settings>) {
             if class_paths.get(i).is_some_and(|path| path == "/client" || path.starts_with("/client/")) {
                 if control_freak_id != 0xffff {
                     map.insert(control_freak_id, Val::num(f32::from(control_freak)));
+                }
+                if show_verb_panel_id != 0xffff {
+                    map.insert(show_verb_panel_id, Val::num(f32::from(show_verb_panel)));
                 }
             }
             if verbs_id != 0xFFFF && !map.contains_key(&verbs_id) {
@@ -4183,6 +4193,7 @@ fn run(door: Option<net::door::Settings>) {
         global_vars,
         class_defaults: defaults,
         control_freak,
+        show_verb_panel,
         class_list_defaults: list_defaults,
         class_tags,
         class_var_order,

@@ -154,6 +154,7 @@ pub(crate) struct WorldState {
     pub(crate) dmlists: PhaseCell<ListRows<super::lists::Positions>>,
     pub(crate) assoc: PhaseCell<ListRows<Assoc>>,
     pub(crate) control_freak: u16,
+    pub(crate) show_verb_panel: bool,
     pub(crate) class_defaults: Vec<Vec<(u32, Val)>>,
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
     /// read must return a non-list sentinel, not the first element.
@@ -1466,10 +1467,12 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     None
                 };
                 if let Some(cid) = class_id {
-                    if cid == BUILTIN_CLIENT_CLASS as usize
-                        && f.world.strings.get(*id as usize).is_some_and(|s| s == "control_freak")
-                    {
-                        return Val::num(f32::from(f.world.control_freak));
+                    if cid == BUILTIN_CLIENT_CLASS as usize {
+                        match f.world.strings.get(*id as usize).map(String::as_str) {
+                            Some("control_freak") => return Val::num(f32::from(f.world.control_freak)),
+                            Some("show_verb_panel") => return Val::num(f32::from(f.world.show_verb_panel)),
+                            _ => {}
+                        }
                     }
                     if let Some(defs) = f.world.class_defaults.get(cid) {
                         for (k, v) in defs {
@@ -2288,6 +2291,7 @@ pub(crate) enum Outbound {
     /// `winset(player, control, params)` (0x10c).
     WinSet { clients: Vec<u32>, control: String, params: String },
     PopupMenus { client: u32, enabled: bool },
+    VerbPanel { client: u32, enabled: bool },
     ControlFreak { client: u32, value: u16 },
     /// `winget(player, control, params)` (0x10d) / `winexists` (0x118): query
     /// only. The client's reply resumes the parked proc through `Vm::resolve_winget`.
@@ -3260,6 +3264,7 @@ pub(super) mod multi_vm_tests {
             let epoch = next_filter_epoch();
             let world = WorldOwner::new(WorldState {
                 control_freak: 0,
+                show_verb_panel: true,
                 objects: Default::default(),
                 dmlists: Default::default(),
                 assoc: Default::default(),

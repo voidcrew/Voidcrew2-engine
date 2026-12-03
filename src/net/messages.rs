@@ -287,7 +287,7 @@ pub fn world_config(
     let mut w = Writer::with_capacity(48);
     // DMB FormatFlags bit 0x0400 is `client.show_verb_panel = 0`; stock sends
     // byte 5 as 0 in that case and 1 when the panel is shown.
-    let show_verb_panel = flags & 0x0400 == 0;
+    let show_verb_panel = flags & NO_VERB_PANEL == 0;
     let bit = |n: u32| ((flags >> n) & 1) as u8;
     w.raw(&[
         0x01, 0x01, 0x01,
@@ -325,6 +325,9 @@ pub fn world_config(
 pub fn set_eye_perspective(body: &mut [u8], eye: bool) {
     set_config_flag(body, 0x0800_0000, eye);
 }
+
+/// The desktop reads both byte 5 and this inverse format flag for the verb panel.
+pub const NO_VERB_PANEL: u32 = 0x400;
 
 /// The DMB default and the per-link 0x003b use the same inverted popup bit.
 pub const NO_POPUP_MENUS: u32 = 0x1000_0000;
