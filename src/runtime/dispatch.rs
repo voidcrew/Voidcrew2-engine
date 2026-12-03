@@ -248,6 +248,34 @@ impl<'a> Vm<'a> {
         self.dispatch_classes(target).is_some_and(|class| self.class_method(class, &method_path(name)).is_some())
     }
 
+    pub(crate) fn parent_proc(&self, current: usize, name: &str) -> Option<usize> {
+        if let Some(previous) = self.previous_proc.get(current).copied().flatten() {
+            return Some(previous);
+        }
+        let rows = self.parent_methods.get_or_init(|| {
+            (0..self.procs.len()).map(|_| std::cell::OnceCell::new()).collect()
+        });
+        *rows.get(current)?.get_or_init(|| {
+            let class = *self.proc_class.get(current)?;
+            if self.class_is_client(class) && self.is_client_builtin(name) {
+                return None;
+            }
+            let suffix = self.proc_suffix.get(current).map_or("", String::as_str);
+            let segment = suffix.trim_start_matches('/');
+            let mut parent = *self.world.class_parents.get(class as usize)?;
+            while parent != 0xffff {
+                let path = self.class_paths.get(parent as usize)?;
+                if let Some(&proc) = self.proc_index.get(&format!("{path}{suffix}"))
+                    .or_else(|| self.proc_index.get(&format!("{path}/proc/{segment}")))
+                {
+                    return Some(proc);
+                }
+                parent = *self.world.class_parents.get(parent as usize)?;
+            }
+            None
+        })
+    }
+
     pub(crate) fn find_new_proc(&self, class_id: u32) -> Option<usize> {
         self.class_paths.get(class_id as usize)?;
         *self.constructors.borrow_mut().entry(class_id).or_insert_with(|| self.resolve_new_proc(class_id))

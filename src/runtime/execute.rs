@@ -1868,47 +1868,8 @@ impl<'a> Vm<'a> {
                     };
                     let cur = self.exec.cur_proc.get();
                     let name = self.proc_paths.get(cur).and_then(|p| p.rsplit('/').next()).unwrap_or("");
-                    // A proc defined on /client overrides BYOND's built-in of
-                    // the same name, so its `..()` parent is that built-in even
-                    // when a DM /datum proc shares the name (TG's Topic does).
-                    let client_builtin_parent = self.proc_class.get(cur).copied()
-                        .is_some_and(|cid| self.class_is_client(cid) && self.is_client_builtin(name));
                     let mut out = Val::null();
-                    let parent_proc = self.previous_proc.get(cur).copied().flatten().or_else(|| {
-                        // A proc defined on /client overrides BYOND's built-in of
-                        // the same name. Don't accidentally resolve a same-named
-                        // proc on /datum as its parent.
-                        if client_builtin_parent {
-                            return None;
-                        }
-
-                        let cid = *self.proc_class.get(cur).unwrap_or(&0xFFFF);
-                        let suffix = self.proc_suffix.get(cur).map(String::as_str).unwrap_or("");
-                        let seg = suffix.trim_start_matches('/');
-                        let mut parent = *self.world.class_parents.get(cid as usize).unwrap_or(&0xFFFF);
-
-                        while parent != 0xFFFF {
-                            let Some(ppath) = self.class_paths.get(parent as usize) else {
-                                break;
-                            };
-
-                            let want = format!("{}{}", ppath, suffix);
-                            let want_proc = format!("{}/proc/{}", ppath, seg);
-
-                            let found = self
-                                .proc_index
-                                .get(&want)
-                                .or_else(|| self.proc_index.get(&want_proc));
-
-                            if let Some(&pidx) = found {
-                                return Some(pidx);
-                            }
-
-                            parent = *self.world.class_parents.get(parent as usize).unwrap_or(&0xFFFF);
-                        }
-
-                        None
-                    });
+                    let parent_proc = self.parent_proc(cur, name);
                     if let Some(pidx) = parent_proc {
                         let argv = match arglist {
                             Some(list) => self.bind_arglist(pidx, list, f)?,

@@ -4081,6 +4081,7 @@ fn run() {
                 names
             }).collect()).unwrap_or_default(),
             class_init_programs: RefCell::new(HashMap::new()),
+            parent_methods: Default::default(),
             constructors: RefCell::new(HashMap::new()),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),
@@ -4755,6 +4756,7 @@ fn run() {
                 names
             }).collect()).unwrap_or_default(),
             class_init_programs: RefCell::new(HashMap::new()),
+            parent_methods: Default::default(),
             constructors: RefCell::new(HashMap::new()),
             created_cfg: Cell::new(0),
             typekey_sets: Cell::new(0),

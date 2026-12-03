@@ -2330,6 +2330,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) class_init_overrides: Vec<Vec<u32>>,
     pub(crate) class_init_programs: RefCell<HashMap<u32, Option<Rc<super::initializers::Initializer>>>>,
     /// Per-DMB constructor resolution, including classes with no New proc.
+    pub(crate) parent_methods: OnceCell<Vec<OnceCell<Option<usize>>>>,
     pub(crate) constructors: RefCell<HashMap<u32, Option<usize>>>,
     /// Compiled appearance words from the DMB class table, for wire generation.
     pub(crate) class_flags_rc: Rc<Vec<u32>>,
@@ -3204,6 +3205,7 @@ pub(super) mod multi_vm_tests {
                 class_inits: vec![0xFFFF; class_count],
                 class_init_overrides: vec![Vec::new(); class_count],
                 class_init_programs: RefCell::new(HashMap::new()),
+                parent_methods: OnceCell::new(),
                 constructors: RefCell::new(HashMap::new()),
                 class_flags_rc: Rc::new(vec![0; class_count]),
                 genesis_seen: Cell::new(false),
@@ -3245,6 +3247,21 @@ pub(super) mod multi_vm_tests {
         assert_eq!(vm.builtin_class("/savefile", &mut fields), 0);
         assert_eq!(fields.pop(), Some((vm.type_field, Val { tag: 0x24, data: 0 })));
         assert_eq!(vm.text_to_path("/matrix").data, 3);
+    }
+
+    #[test]
+    fn parent_method_precedence_and_cached_misses() {
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "parents", ..Default::default() });
+        fixture.proc_class = vec![4; 4];
+        fixture.proc_suffix = vec!["/Initialize".into(), "/Initialize".into(), "/Missing".into(), "/Other".into()];
+        fixture.proc_index.insert("/atom/proc/Initialize".into(), 3);
+        fixture.proc_index.insert("/obj/Initialize".into(), 2);
+        fixture.previous_proc[0] = Some(1);
+        let vm = fixture.vm();
+        assert_eq!(vm.parent_proc(0, "Initialize"), Some(1));
+        assert_eq!(vm.parent_proc(1, "Initialize"), Some(2));
+        assert_eq!(vm.parent_proc(2, "Missing"), None);
+        assert_eq!(vm.parent_methods.get().unwrap()[2].get(), Some(&None));
     }
 
     #[test]
