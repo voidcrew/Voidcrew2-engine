@@ -1734,10 +1734,19 @@ impl Client {
         offer.len() + std::mem::size_of::<(u32, Transfer, Vec<u8>)>()
     }
 
+    fn queued_write_end(&self) -> u64 {
+        if let Some(plan) = &self.plan {
+            let out = &plan.original.out;
+            out.written + out.len() as u64 + plan.reserved_frames as u64
+        } else {
+            self.out.written + self.out.len() as u64
+        }
+    }
+
     fn start_offer(&mut self, rid: u32, mut t: Transfer, offer: &[u8]) {
         self.send(S2C_RESOURCE, offer);
         t.last_activity = Instant::now();
-        t.write_end = self.out.written + self.out.len() as u64;
+        t.write_end = self.queued_write_end();
         self.transfers.insert(rid, t);
     }
 
@@ -3676,7 +3685,14 @@ impl Server {
         std::mem::take(&mut self.closed_connections)
     }
 
-    /// Reset per-tick per-link intake budgets on every active link.
+    pub(crate) fn advance_tick_after_poll(&mut self) {
+        for c in &mut self.clients {
+            c.intake.advance_tick_after_poll();
+        }
+    }
+
+    /// Advance a test clock between polls.
+    #[cfg(test)]
     pub fn new_tick(&mut self) {
         for c in &mut self.clients {
             c.intake.new_tick();
@@ -5041,6 +5057,7 @@ impl Server {
         //    that already exceeded their outgoing queue cap during VM work.
         let limits = self.config.limits.clone();
         for (i, client) in self.clients.iter_mut().enumerate() {
+            client.intake.begin_poll();
             if !client.limits_applied {
                 client.apply_limits(&limits);
             }
@@ -5844,21 +5861,9 @@ impl Server {
     /// (`0x006e` / `0x006f`) so the client frees them.
     fn answer_poll(&mut self, idx: usize, table: Table, body: &[u8]) {
         let Some(world) = self.world.as_ref() else { return };
-        let max_ids = self.config.limits.max_ids_per_message;
-        let raw_count = body.len() / 4;
         let c = &mut self.clients[idx];
-        if raw_count > max_ids {
-            c.drops.ids_truncated += (raw_count - max_ids) as u64;
-            c.log_limit("poll_ids", || {
-                format!("truncated atom poll from {raw_count} to {max_ids} ids")
-            });
-        }
         let mut gone = Vec::new();
-        let mut seen = HashSet::new();
-        for id in body.chunks_exact(4).take(max_ids).filter_map(le32) {
-            if !seen.insert(id) {
-                continue;
-            }
+        for id in body.chunks_exact(4).filter_map(le32) {
             let appid = if table == Table::Mob && id == c.self_rec.reference && c.self_mob.is_some() {
                 Some(c.identity_appid.unwrap_or(world.player.appid))
             } else if let Some(held) = c.held.get(&(table, id)) {
@@ -5895,20 +5900,8 @@ impl Server {
     /// one `0x0087 [area]`.
     fn answer_area_query(&mut self, idx: usize, body: &[u8]) {
         let world = self.world.as_ref();
-        let max_ids = self.config.limits.max_ids_per_message;
-        let raw_count = body.len() / 4;
         let c = &mut self.clients[idx];
-        if raw_count > max_ids {
-            c.drops.ids_truncated += (raw_count - max_ids) as u64;
-            c.log_limit("area_query_ids", || {
-                format!("truncated area query from {raw_count} to {max_ids} ids")
-            });
-        }
-        let mut seen = HashSet::new();
-        for id in body.chunks_exact(4).take(max_ids).filter_map(le32) {
-            if !seen.insert(id) {
-                continue;
-            }
+        for id in body.chunks_exact(4).filter_map(le32) {
             let appid = world.and_then(|w| w.area_appids.get(id));
             match (world, appid) {
                 (Some(world), Some(appid)) => {
@@ -5931,20 +5924,8 @@ impl Server {
     /// and appids are recycled across a round.
     fn resend_appearances(&mut self, idx: usize, body: &[u8]) {
         let Some(world) = self.world.as_ref() else { return };
-        let max_ids = self.config.limits.max_ids_per_message;
-        let raw_count = body.len() / 4;
         let c = &mut self.clients[idx];
-        if raw_count > max_ids {
-            c.drops.ids_truncated += (raw_count - max_ids) as u64;
-            c.log_limit("appearance_req_ids", || {
-                format!("truncated appearance request from {raw_count} to {max_ids} ids")
-            });
-        }
-        let mut seen = HashSet::new();
-        for appid in body.chunks_exact(4).take(max_ids).filter_map(le32) {
-            if !seen.insert(appid) {
-                continue;
-            }
+        for appid in body.chunks_exact(4).filter_map(le32) {
             if c.identity_appid == Some(appid) {
                 if let Some(identity) = c.identity_body.clone() {
                     c.send_appearance(world, &identity);
@@ -5997,28 +5978,16 @@ impl Server {
                 }
             }
             C2S_VERB_REQUEST => {
-                let max_ids = self.config.limits.max_ids_per_message;
-                let raw_count = body.len() / 4;
-                if raw_count > max_ids {
-                    let c = &mut self.clients[idx];
-                    c.drops.ids_truncated += (raw_count - max_ids) as u64;
-                    c.log_limit("verb_req_ids", || {
-                        format!("truncated verb request from {raw_count} to {max_ids} ids")
-                    });
-                }
                 let mut requested_count = 0usize;
                 let mut answered_count = 0usize;
                 let config = Arc::clone(&self.config);
                 let c = &mut self.clients[idx];
-                let mut seen = HashSet::new();
                 for id in body
                     .chunks_exact(4)
-                    .take(max_ids)
                     .filter_map(le32)
                     .filter_map(|id| u16::try_from(id).ok())
                 {
                     requested_count += 1;
-                    if !seen.insert(id) { continue; }
                     if let Some(frame) = config.verb_definitions.get(&id) {
                         c.send(0x0011, frame);
                         answered_count += 1;
@@ -6507,7 +6476,7 @@ impl Server {
         }
         let body = make_data(pull.rid, pkt, total, off as u32, &body_payload);
         c.send(S2C_RESOURCE, &body);
-        let write_end = c.out.written + c.out.len() as u64;
+        let write_end = c.queued_write_end();
         if let Some(t) = c.transfers.get_mut(&pull.rid) { t.write_end = write_end; }
     }
 
@@ -8884,7 +8853,18 @@ mod tests {
         let later = Instant::now() + Duration::from_secs(61);
         assert_eq!(c.expire_transfers(later, Duration::from_secs(60)), 1);
         server.answer_declaration(0, &[199]);
-        assert!(server.clients[0].transfers.contains_key(&200));
+        let last = &server.clients[0].transfers[&200];
+        let (total, expected) = (last.total, last.payload.len());
+        let mut received = 0;
+        for pkt in 1..total {
+            server.clients[0].out.clear();
+            server.receive_command(0, C2S_RESOURCE, make_pull(200, pkt)).unwrap();
+            let frames = decode_queued_frames(&server.clients[0].out.to_vec(), 13);
+            received += frames[0].1.len() - 20;
+        }
+        assert_eq!(received, expected);
+        assert!(server.clients[0].transfers.is_empty());
+        assert!(!server.clients[0].out_overflow);
     }
 
     #[test]
@@ -9112,23 +9092,30 @@ mod tests {
         assert_eq!(c.resolve_ref(Table::Obj, 77), Some(5077));
         server.clients.push(c);
 
-        // 10,000 area IDs in one frame -> capped at 4,096.
+        // The first service answers 4,096 IDs. The rest survive across polls.
         let area_body: Vec<u8> = (0u32..10_000).flat_map(|id| id.to_le_bytes()).collect();
-        server.on_command(0, C2S_AREA_QUERY, &area_body).unwrap();
-        assert_eq!(server.clients[0].drops.ids_truncated, 10_000 - 4096);
+        server.receive_command(0, C2S_AREA_QUERY, area_body).unwrap();
+        assert!(server.clients[0].intake.blocked());
         let frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
         let area_answers = frames
             .iter()
             .filter(|(t, _)| *t == S2C_AREA_APPEARANCE || *t == S2C_AREA_GONE)
             .count();
         assert_eq!(area_answers, 4096);
+        for _ in 0..2 { server.service_pending(0).unwrap(); }
+        assert!(!server.clients[0].intake.blocked());
+        let areas: Vec<_> = decode_queued_frames(&server.clients[0].out.to_vec(), key)
+            .into_iter()
+            .filter(|(typ, _)| matches!(*typ, S2C_AREA_APPEARANCE | S2C_AREA_GONE))
+            .map(|(_, body)| le32(&body[..4]).unwrap()).collect();
+        assert_eq!(areas, (0..10_000).collect::<Vec<_>>());
 
         // Duplicate area IDs in one frame are deduplicated.
         server.clients[0].out.clear();
         let dup_areas: Vec<u8> = std::iter::repeat_n(5u32, 500)
             .flat_map(|id| id.to_le_bytes())
             .collect();
-        server.on_command(0, C2S_AREA_QUERY, &dup_areas).unwrap();
+        server.receive_command(0, C2S_AREA_QUERY, dup_areas).unwrap();
         let dup_frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
         let dup_answers = dup_frames
             .iter()
@@ -9136,11 +9123,13 @@ mod tests {
             .count();
         assert_eq!(dup_answers, 1);
 
-        // 10,000 obj poll IDs -> capped at 4,096, HUD refs answered via hud_by_ref map.
+        // HUD refs resolve through the index and all unknown refs get their release.
         server.clients[0].out.clear();
         let poll_body: Vec<u8> = (0u32..10_000).flat_map(|id| id.to_le_bytes()).collect();
-        server.on_command(0, C2S_POLL_OBJS, &poll_body).unwrap();
-        assert_eq!(server.clients[0].drops.ids_truncated, 2 * (10_000 - 4096));
+        server.receive_command(0, C2S_POLL_OBJS, poll_body).unwrap();
+        for _ in 0..2 { server.service_pending(0).unwrap(); }
+        assert!(!server.clients[0].intake.blocked());
+        assert_eq!(server.clients[0].drops.ids_truncated, 0);
         let poll_frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
         let binds = poll_frames.iter().filter(|(t, _)| *t == S2C_OBJBIND).count();
         let gone_ids: usize = poll_frames
@@ -9149,7 +9138,7 @@ mod tests {
             .map(|(_, b)| b.len() / 4)
             .sum();
         assert_eq!(binds, 120);
-        assert_eq!(gone_ids, 4096 - 120);
+        assert_eq!(gone_ids, 10_000 - 120);
     }
 
     #[test]
@@ -9168,7 +9157,12 @@ mod tests {
         for t in server.take_topics() { *counts.entry(t.connection).or_insert(0) += 1; }
         assert_eq!(counts.len(), 80);
         assert!(counts.values().all(|&n| n == 32));
-        server.new_tick();
+        // The VM advances just after polling. Actions it is about to dispatch
+        // count in the new tick even if it polls again before the next deadline.
+        server.advance_tick_after_poll();
+        server.poll(Duration::ZERO).unwrap();
+        assert!(server.take_topics().is_empty());
+        server.advance_tick_after_poll();
         server.poll(Duration::ZERO).unwrap();
         let resumed: HashSet<_> = server.take_topics().into_iter().map(|t| t.connection).collect();
         assert_eq!(resumed, counts.into_keys().collect());

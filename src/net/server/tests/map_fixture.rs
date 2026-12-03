@@ -363,7 +363,7 @@ fn recorded_map_streams() {
             std::fs::write(path, serde_json::to_vec(&recording.0).unwrap()).unwrap();
         }
     }
-    // Verify the recorded stock map stream stays far below the 8 MiB per-link queue cap.
+    // Verify the serial map regression fixture stays below the per-link queue cap.
     let mut max_pass_bytes = 0usize;
     let mut totals: BTreeMap<u64, usize> = BTreeMap::new();
     for row in &serial.0 {

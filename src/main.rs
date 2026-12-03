@@ -1335,9 +1335,8 @@ fn client_has_world_arg_verb(vm: &Vm<'_>, server: &net::server::Server, connecti
 }
 
 /// Per-tick cache for `in world` expand/resolve (`0x007c` / plain `0x002d`).
-/// Ensures `world_arg_atoms` is scanned at most once per VM tick, each atom's
-/// name is rendered at most once per tick (and only for requested atom kinds),
-/// and each client is served at most once per tick.
+/// Builds the global atom index once per VM tick and fills names lazily for
+/// requested types. Resolve rechecks the selected name against the live VM.
 #[derive(Default)]
 struct WorldArgCache {
     tick: Option<u64>,
@@ -1373,8 +1372,8 @@ impl WorldArgCache {
 /// world` descriptor's high filter byte has no argproc entry.
 ///
 /// Served only for an admitted link with a VM client that owns a verb with a
-/// matching `in world` argument, at most once per client per tick, sharing a
-/// per-tick name index built lazily at most once per tick.
+/// matching `in world` argument. Expand and resolve share one configurable
+/// intake budget per link and use the same tick's global name index.
 fn dispatch_world_arg_requests(
     vm: &Vm<'_>,
     requests: Vec<net::server::WorldArgInvocation>,
@@ -4520,7 +4519,7 @@ fn run() {
                         }
                         let _tick_work = profiler::stage("tick work");
                         commands.new_tick();
-                        server.new_tick();
+                        server.advance_tick_after_poll();
                         world_arg_cache.sync_tick(vm.now.get());
                         let vm_started = serve_timing_enabled().then(std::time::Instant::now);
                         measured_drain(&vm);

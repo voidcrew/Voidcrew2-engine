@@ -15,6 +15,7 @@ enum Budget {
 #[derive(Default)]
 pub(super) struct Intake {
     used: [u32; 6],
+    admitted_this_poll: [u32; 6],
     pending: Option<Pending>,
     command_room: Option<usize>,
 }
@@ -87,8 +88,19 @@ impl Intake {
         self.pending.is_some()
     }
 
+    pub(super) fn begin_poll(&mut self) {
+        self.admitted_this_poll.fill(0);
+    }
+
+    pub(super) fn advance_tick_after_poll(&mut self) {
+        // The VM dispatches this poll's events after advancing its clock.
+        self.used = self.admitted_this_poll;
+    }
+
+    #[cfg(test)]
     pub(super) fn new_tick(&mut self) {
-        self.used.fill(0);
+        self.begin_poll();
+        self.advance_tick_after_poll();
     }
 
     fn take(&mut self, budget: Budget, limits: &ClientLimits) -> bool {
@@ -113,6 +125,7 @@ impl Intake {
             *room -= 1;
         }
         *used += 1;
+        self.admitted_this_poll[budget as usize] += 1;
         true
     }
 }

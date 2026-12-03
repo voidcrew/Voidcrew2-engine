@@ -12,12 +12,12 @@ use super::messages::*;
 /// Maximum bytes waiting for one link across its send queue (`out`), pre-skin
 /// UI buffer (`pending_ui`), and unpulled pushed files (`send_file`).
 pub const DEFAULT_MAX_OUT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
-/// Unpulled resource or pushed-file transfers older than this are dropped.
+/// Base idle time for an offered transfer, before its last-packet transit allowance.
 pub const DEFAULT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum simultaneous open transfers per link.
 pub const DEFAULT_MAX_ACTIVE_TRANSFERS: usize = 64;
-/// Maximum IDs processed from one area-query, atom-poll, verb-request or
-/// appearance-request frame.
+/// Maximum IDs serviced from one area-query, atom-poll, verb-request or
+/// appearance-request frame at a time. Remaining IDs resume on a later poll.
 pub const DEFAULT_MAX_IDS_PER_MESSAGE: usize = 4096;
 /// Sustained appearance resend rate per link (`0x000c` / `0x0023`).
 pub const DEFAULT_APPEARANCE_RESENDS_PER_SEC: u32 = 512;
