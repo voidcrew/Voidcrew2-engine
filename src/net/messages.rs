@@ -299,8 +299,15 @@ pub fn world_config(
 /// this bit, so a live change only needs this word rewritten before the frame
 /// goes out again.
 pub fn set_eye_perspective(body: &mut [u8], eye: bool) {
+    set_config_flag(body, 0x0800_0000, eye);
+}
+
+/// The DMB default and the per-link 0x003b use the same inverted popup bit.
+pub const NO_POPUP_MENUS: u32 = 0x1000_0000;
+
+pub fn set_config_flag(body: &mut [u8], mask: u32, enabled: bool) {
     let Some(flags) = body.get(12..16).and_then(le32) else { return };
-    let flags = if eye { flags | 0x0800_0000 } else { flags & !0x0800_0000 };
+    let flags = if enabled { flags | mask } else { flags & !mask };
     if let Some(word) = body.get_mut(12..16) {
         word.copy_from_slice(&flags.to_le_bytes());
     }
