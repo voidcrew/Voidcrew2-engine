@@ -1,0 +1,36 @@
+world
+	hub = "Rustyond.ConfigFixture"
+	maxx = 1
+	maxy = 1
+	maxz = 1
+
+/world/New()
+	var/key = "rustyondprobe"
+	if(!fexists("first.txt"))
+		text2file("first", "first.txt")
+		world.SetConfig("APP/admin", key, "role=admin")
+		world.SetConfig("APP/ban", key, "reason=fixture&message=Test+only")
+		text2file("saved", "trace.txt")
+	else if(fexists("removed.txt"))
+		text2file("fresh [json_encode(world.IsBanned(key, "192.0.2.23", "5", "seeker"))]", "trace.txt")
+	else
+		text2file("removed", "removed.txt")
+		var/other = world.IsBanned("RustyondNoEntryFixture", "192.0.2.99", "999", "seeker")
+		text2file("miss [json_encode(other)]", "trace.txt")
+		var/list/names = world.GetConfig("admin")
+		text2file("admin [key in names] [world.GetConfig("admin", key)]", "trace.txt")
+		var/admin_record = ""
+		for(var/name in names)
+			if(findtext("[name]", key))
+				admin_record = "[name]"
+		text2file("admin record [admin_record] list [islist(names)]", "trace.txt")
+		var/list/keys = world.GetConfig("ban")
+		text2file("ban [key in keys] [world.GetConfig("ban", key)]", "trace.txt")
+		var/list/b = world.IsBanned(key, "192.0.2.23", "5", "seeker")
+		text2file("verdict [json_encode(b)]", "trace.txt")
+		world.SetConfig("APP/admin", key, null)
+		world.SetConfig("APP/ban", key, null)
+		var/list/remaining = world.GetConfig("ban")
+		text2file("removed [isnull(world.GetConfig("admin", key))] [isnull(world.GetConfig("ban", key))] listed [key in remaining]", "trace.txt")
+		text2file("cleared [json_encode(world.IsBanned(key))] [json_encode(world.IsBanned(key, "192.0.2.23", "5", "seeker"))]", "trace.txt")
+	shutdown()

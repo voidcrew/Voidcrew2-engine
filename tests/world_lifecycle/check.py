@@ -23,7 +23,7 @@ def stop(child):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", type=Path, required=True)
-    parser.add_argument("--starts", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--starts", type=int, choices=(1, 2, 3), default=1)
     parser.add_argument("--stock", action="store_true")
     parser.add_argument("--check-port", action="store_true", help="verify the old and new TCP endpoints")
     parser.add_argument("--client", type=Path)
@@ -50,6 +50,8 @@ def main():
             cmd += ["--auto", "--quiet", "--boot", "--listen", addr, "-ports", f"{args.port}-{args.port+1}", "--boot-wall-limit", "28", "--boot-max-rss-mib", "896"]
         cmd += ["-params", f"player={1 if args.client else ''}&testport={args.port+1}"]
         trace = wd / "trace.txt"
+        config_files = {}
+        receipt_paths = []
         for launch in range(args.starts):
             deadline = time.monotonic() + 30
             with args.out.with_suffix(f".{launch}.server.log").open("wb") as log, args.out.with_suffix(f".{launch}.client.log").open("wb") as clog:
@@ -86,8 +88,18 @@ def main():
                     stop(server)
             if exited != 0:
                 break
+            if launch == 0 and args.starts > 1:
+                # The first process wrote only fixture records to this isolated cfg.
+                config_files = {p.relative_to(wd).as_posix(): p.read_text(errors="replace")
+                                for p in sorted((wd / "cfg").rglob("*.txt"))}
+                receipt_paths = [p.relative_to(wd).as_posix() for p in sorted(wd.rglob("*"))
+                                 if p.is_file() and p.suffix not in (".dmb", ".rsc")]
         lines = trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []
-        args.out.write_text(json.dumps({"trace": lines, "exit": exited}, indent=2), encoding="utf-8")
+        receipt = {"trace": lines, "exit": exited}
+        if args.starts > 1:
+            receipt["config_files"] = config_files
+            receipt["files_after_first_exit"] = receipt_paths
+        args.out.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
         print(f"{dmb.stem} {'stock' if args.stock else 'candidate'}: {len(lines)} events, exit={exited}")
         if args.expect:
             def normalize(events):

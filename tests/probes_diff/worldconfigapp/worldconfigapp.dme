@@ -1,0 +1,3 @@
+#define PROBE "worldconfigapp"
+#include "worldconfigapp.dm"
+#include "../_shared/oracle.dm"

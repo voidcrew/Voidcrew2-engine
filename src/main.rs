@@ -4127,6 +4127,8 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
     }
     let mut world_fields = HashMap::from([
         (id_of("name"), Val { tag: 0x06, data: world_name }),
+        (id_of("hub"), layout.as_ref().and_then(|l| l.world_hub)
+            .map_or_else(Val::null, |data| Val { tag: 6, data })),
         (id_of("maxx"), Val::num(world_dims.0 as f32)),
         (id_of("maxy"), Val::num(world_dims.1 as f32)),
         (id_of("turf"), Val { tag: 0x0a, data: layout.as_ref().map_or(0xffff, |l| l.world_turf) }),

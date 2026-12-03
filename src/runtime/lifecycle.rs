@@ -233,6 +233,7 @@ impl Vm<'_> {
                 });
                 Some(Ok(Val::num(result.map_or(0, |addr| addr.port()) as f32)))
             }
+            "GetConfig" | "SetConfig" => self.builtin_call(name, src, args, f),
             "Profile" => Some(Ok(self.world_profile(f, args))),
             // Default action: shut the world down.
             "Del" => {

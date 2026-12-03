@@ -1004,14 +1004,7 @@ impl<'a> Vm<'a> {
                 _ => {}
             }
         }
-        // `sound(file, repeat, wait, channel, volume)` builds a `/sound` datum.
-        // Without this, `sound(...)` returned null and every caller that read a
-        // sound var (TG's achievement sounds) failed.
-        // `/world` configuration store. `GetConfig`/`SetConfig` keep a
-        // per-set map of parameters; TG reads `GetConfig("admin")` and
-        // `GetConfig("ban")` as the list of stored names, and clears entries
-        // with `SetConfig(set, name, null)`. Nothing persists between runs.
-        if matches!(cname, "GetConfig" | "SetConfig") {
+        if target == WORLD && matches!(cname, "GetConfig" | "SetConfig") {
             let set = argv.first().map(|v| self.render_val(v)).unwrap_or_default();
             // The "env" set is the process environment: GetConfig reads it (null when
             // unset, and null with no name), SetConfig with text sets a variable and
@@ -1041,55 +1034,7 @@ impl<'a> Vm<'a> {
                 self.config_sets.borrow_mut().entry(set).or_default().insert(name, value);
                 return Some(Ok(Val::null()));
             }
-            match cname {
-                "GetConfig" => {
-                    // No parameter: the list of names in the set.
-                    let param = argv.get(1).map(|v| self.render_val(v));
-                    let empty = match param.as_deref() {
-                        None => true,
-                        Some("") => true,
-                        _ => false,
-                    };
-                    if empty {
-                        let names: Vec<Val> = self
-                            .config_sets
-                            .borrow()
-                            .get(&set)
-                            .map(|entries| {
-                                entries
-                                    .keys()
-                                    .filter_map(|k| {
-                                        let id = self.alloc_string(k.clone());
-                                        Some(Val { tag: 0x06, data: id })
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let id = f.push_list(names);
-                        return Some(Ok(Val { tag: 0x28, data: id }));
-                    }
-                    let name = param.unwrap_or_default();
-                    let value = self
-                        .config_sets
-                        .borrow()
-                        .get(&set)
-                        .and_then(|entries| entries.get(&name).cloned())
-                        .unwrap_or_else(Val::null);
-                    return Some(Ok(value));
-                }
-                _ => {
-                    let name = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
-                    let value = argv.get(2).copied().unwrap_or_else(Val::null);
-                    let mut sets = self.config_sets.borrow_mut();
-                    let entries = sets.entry(set).or_default();
-                    if value.tag == 0x00 {
-                        entries.remove(&name);
-                    } else {
-                        entries.insert(name, value);
-                    }
-                    return Some(Ok(Val::null()));
-                }
-            }
+            return Some(self.disk_config(f, cname, &set, argv));
         }
         // `/client` membership query. BYOND returns the days of membership left,
         // or 0 for a non-member. A guest server has no hub identity, so every
