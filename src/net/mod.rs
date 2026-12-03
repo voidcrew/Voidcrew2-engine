@@ -15,6 +15,7 @@
 pub mod animate;
 pub mod appearance;
 pub mod bytes;
+pub(crate) mod door;
 pub mod cipher;
 pub mod frame;
 pub mod handshake;

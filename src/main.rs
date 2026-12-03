@@ -359,6 +359,7 @@ fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
 fn start_client(
     vm: &Vm<'_>,
     login: &net::server::ClientLogin,
+    door_verified: bool,
 ) -> Option<u32> {
     // A world that never declares `/client` has no class for it; BYOND still
     // creates a built-in client, which this id stands for.
@@ -386,6 +387,11 @@ fn start_client(
         ("byond_build", Val::num(login.build as f32)),
     ] {
         vm.set_field_by_name(client, name, value);
+    }
+    if door_verified && net::door::events_enabled() {
+        let matched = vm.field_by_name(client, "key").is_some_and(|v| v.tag == 0x06 && vm.string_of(v.data) == login.key)
+            && vm.field_by_name(client, "ckey").is_some_and(|v| v.tag == 0x06 && vm.string_of(v.data) == runtime::ckey(&login.key));
+        eprintln!("[door] VM identity match={matched}");
     }
     vm.vm_clients.borrow_mut().push(client_id);
     // BYOND hands `/client/New` the existing world mob with this key as `usr`,
@@ -2259,13 +2265,17 @@ fn main() {
         }
         return;
     }
+    let door = net::door::Settings::from_args(&env::args().collect::<Vec<_>>()).unwrap_or_else(|error| {
+        eprintln!("[net] {error}");
+        std::process::exit(2);
+    });
     // DM global initializers recurse much deeper than the default 8 MiB main
     // thread stack on a full tgstation world. The VM is non-Send, so instead
     // of moving it we run the entire program body on a large-stack worker.
     let worker = std::thread::Builder::new()
         .name("rustyond-vm".to_string())
         .stack_size(128 * 1024 * 1024)
-        .spawn(run)
+        .spawn(move || run(door))
         .expect("spawn VM worker");
     let joined = worker.join();
     // Library threads still waiting on the world get an error instead of hanging.
@@ -2273,7 +2283,7 @@ fn main() {
     joined.unwrap();
 }
 
-fn run() {
+fn run(door: Option<net::door::Settings>) {
     if std::env::args().nth(1).as_deref() == Some("recipe-preview") {
         if let Err(error) = engine::recipe::preview::command(&std::env::args().skip(2).collect::<Vec<_>>()) {
             eprintln!("{error}");
@@ -4205,6 +4215,8 @@ fn run() {
                 let Some(mut config) = build_server_config(
                     path, &dmb_map, &args, listen, default_verb_category, login_domain_key,
                 ) else { return };
+                let door_verified = door.is_some();
+                config.door = door;
                 // DD fixes the proc id width once, when the DMB loads; the
                 // handshake, 0x0011, 0x0026 and c2s verbs all follow it.
                 net::appearance::set_wide_verb_ids(vm.large_ids, vm.procs.len());
@@ -4451,7 +4463,7 @@ fn run() {
                         // login data, not to the delayed mob-bound burst: TG's
                         // /client/New can set client.fps before its mob exists.
                         server.send_initial_timing(login.connection);
-                        let started_client = start_client(&vm, &login);
+                        let started_client = start_client(&vm, &login, door_verified);
                         let new_slept = vm.exec.suspended.replace(false);
                         if let Some(client_id) = started_client {
                             // DD checks the mob once New returns, however long it sleeps.

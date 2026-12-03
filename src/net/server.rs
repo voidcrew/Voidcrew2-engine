@@ -406,6 +406,7 @@ pub struct ServerConfig {
     pub listen: SocketAddr,
     /// Hold member identities outside the VM until a trusted verdict exists.
     pub require_hub_cert: bool,
+    pub(crate) door: Option<super::door::Settings>,
     /// Server protocol major version reported in the handshake reply.
     pub version: u32,
     /// FormatFlags word in the 0x003b config frame.
@@ -436,6 +437,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: "127.0.0.1:4000".parse().unwrap(),
+            door: None,
             require_hub_cert: false,
             version: 516,
             world_flags: 0x2100,
@@ -458,6 +460,10 @@ impl Default for ServerConfig {
     }
 }
 
+impl ServerConfig {
+    fn strict_login(&self) -> bool { self.require_hub_cert || self.door.is_some() }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Handshake,
@@ -466,6 +472,8 @@ enum Phase {
     AwaitingCertificate { deadline: Instant },
     /// The guest check passed. The existing VM ban gate still owns admission.
     AwaitingAdmission,
+    DoorHold { ready: Instant },
+    Redirecting { deadline: Instant },
     Active,
 }
 
@@ -479,6 +487,7 @@ struct Transfer {
 
 struct Client {
     stream: TcpStream,
+    door_pass: Option<super::door::Pass>,
     reader: C2sFrameReader,
     transfers: HashMap<u32, Transfer>,
     map: MapLink,
@@ -676,7 +685,7 @@ fn wire_eye_ref(world: &WireWorld, eye: u32, mob: u32) -> Option<EyeRef> {
 
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
-        Self { stream, reader: C2sFrameReader::new(), transfers: HashMap::new(), map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, reader: C2sFrameReader::new(), transfers: HashMap::new(), map: MapLink::new(addr, conn_id) }
     }
 }
 
@@ -777,7 +786,7 @@ impl MapLink {
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
     /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
-        if matches!(self.phase, Phase::AwaitingCertificate { .. } | Phase::AwaitingAdmission)
+        if matches!(self.phase, Phase::AwaitingCertificate { .. } | Phase::AwaitingAdmission | Phase::DoorHold { .. } | Phase::Redirecting { .. })
             && !matches!(typ, S2C_QUIT | lifecycle::S2C_HOST_TEXT | S2C_CONNECTION_TEST)
         {
             return;
@@ -1471,6 +1480,20 @@ impl MapLink {
 }
 
 impl Client {
+    fn login_event(&self) -> ClientLogin {
+        ClientLogin {
+            connection: self.conn_id, key: self.display_key.clone(), addr: self.addr,
+            build: self.build, computer_id: self.computer_id.clone(), topic: self.login_topic.clone(),
+        }
+    }
+
+    fn redirect_to_door(&mut self, body: &[u8]) {
+        // The operator-configured link is the sole pre-admission UI message.
+        self.phase = Phase::AwaitingLogin;
+        self.send(S2C_LINK, body);
+        self.phase = Phase::Redirecting { deadline: Instant::now() + Duration::from_secs(2) };
+    }
+
     /// Flush as much of the output buffer as the socket accepts.
     fn flush(&mut self) -> io::Result<()> {
         while !self.out.is_empty() {
@@ -1495,6 +1518,7 @@ impl Client {
 const CACHE_SLACK: u16 = 4;
 
 pub struct Server {
+    door_passes: Option<super::door::SharedPasses>,
     capture_dir: Option<std::path::PathBuf>,
     capture_serial: bool,
     prepared_vis_dirty: Vec<u32>,
@@ -2204,11 +2228,12 @@ impl Server {
             resource_ordinals.entry(r.id).or_insert(i as u32);
         }
         // Replay captures include the session key. Keep strict sessions out of them.
-        let capture_dir = if config.require_hub_cert { None } else { capture::Capture::directory()? };
+        let door_passes = config.door.as_ref().map(super::door::start).transpose()?;
+        let capture_dir = if config.strict_login() { None } else { capture::Capture::directory()? };
         let capture_serial = capture_dir.is_some() && std::env::var_os("RUSTYOND_MAP_CAPTURE_SERIAL").is_some();
         Ok(Self {
             resource_ordinals,
-            capture_dir, capture_serial, prepared_vis_dirty: Vec::new(),
+            door_passes, capture_dir, capture_serial, prepared_vis_dirty: Vec::new(),
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
             verbs: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_arg_expands: Vec::new(), world_arg_resolves: Vec::new(),
@@ -3486,6 +3511,7 @@ impl Server {
                 let (id, _, reused) = world.intern_appearance(body);
                 if reused { fresh.push(id); }
                 if let Some(key) = key {
+                    if super::door::events_enabled() { eprintln!("[door] pass redeemed"); }
                     world.appids.acquire(id);
                     self.pending_tiles.looks.insert(key, id);
                 }
@@ -4565,7 +4591,7 @@ impl Server {
                     let conn_id = self.next_conn_id;
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
                     let mut c = Client::new(s, addr, conn_id);
-                    c.require_hub_cert = self.config.require_hub_cert;
+                    c.require_hub_cert = self.config.strict_login();
                     if let Some(dir) = &self.capture_dir { c.capture = Some(capture::Capture::open(dir,conn_id)?); }
                     eprintln!("[net] connect {} id={conn_id}", c.addr);
                     self.clients.push(c);
@@ -4691,6 +4717,19 @@ impl Server {
             self.send_world_burst(i);
         }
 
+        if self.door_passes.is_some() {
+            for (i, client) in self.clients.iter_mut().enumerate() {
+                match client.phase {
+                    Phase::DoorHold { ready } if now >= ready && !closed.contains(&i) => {
+                        client.phase = Phase::AwaitingAdmission;
+                        self.logins.push(client.login_event());
+                    }
+                    Phase::Redirecting { deadline } if now >= deadline => closed.push(i),
+                    _ => {}
+                }
+            }
+        }
+
         // 3. Keepalives and writes. A client that reached EOF may still have
         //    queued replies (for example the handshake answer); flush those too.
         let has_world = self.world.is_some();
@@ -4807,6 +4846,9 @@ impl Server {
             }
             return Err(self.clients[idx].send_quit(QuitReason::CertificateFailed, 0));
         }
+        if matches!(self.clients[idx].phase, Phase::Redirecting { .. } | Phase::DoorHold { .. }) {
+            return Ok(());
+        }
         if self.clients[idx].phase == Phase::AwaitingAdmission {
             return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
         }
@@ -4875,8 +4917,48 @@ impl Server {
         c.phase = Phase::AwaitingLogin;
     }
 
+    fn on_door_login(&mut self, idx: usize, login: LoginCredential) {
+        let pass = super::door::login_pass(&login.topic);
+        let redirect = link(&self.config.door.as_ref().unwrap().url);
+        if let Some(pass) = pass {
+            // The retained marker lives as long as the link, even past the issue TTL.
+            let mut duplicate = false;
+            for other in &mut self.clients {
+                if other.door_pass == Some(pass) {
+                    if !matches!(other.phase, Phase::Redirecting { .. }) {
+                        other.redirect_to_door(&redirect);
+                        other.phase = Phase::Redirecting { deadline: Instant::now() };
+                    }
+                    duplicate = true;
+                }
+            }
+            if duplicate {
+                eprintln!("[door] duplicate pass; revoking associated links");
+            } else {
+                let peer = self.clients[idx].addr.ip();
+                let key = self.door_passes.as_ref().unwrap().lock().ok()
+                    .and_then(|mut store| store.redeem(&pass, peer, Instant::now()));
+                if let Some(key) = key {
+                    let client = &mut self.clients[idx];
+                    client.door_pass = Some(pass);
+                    client.display_key = key;
+                    client.computer_id = login.computer_id.to_string();
+                    client.phase = Phase::DoorHold { ready: Instant::now() + Duration::from_secs(1) };
+                    self.lifecycle.held.insert(client.conn_id);
+                    return;
+                }
+            }
+        }
+        if super::door::events_enabled() { eprintln!("[door] redirect"); }
+        self.clients[idx].redirect_to_door(&redirect);
+    }
+
     fn on_login(&mut self, idx: usize, body: &[u8]) -> Result<(), String> {
         let login = parse_login(body, &self.config.login_domain_key);
+        if self.config.door.is_some() {
+            self.on_door_login(idx, login);
+            return Ok(());
+        }
         if self.config.require_hub_cert {
             if login.account_key.is_some() {
                 let c = &mut self.clients[idx];
@@ -4922,14 +5004,7 @@ impl Server {
             c.login_topic = login.topic;
         }
         let c = &self.clients[idx];
-        self.logins.push(ClientLogin {
-            connection: c.conn_id,
-            key: c.display_key.clone(),
-            addr: c.addr,
-            build: c.build,
-            computer_id: c.computer_id.clone(),
-            topic: c.login_topic.clone(),
-        });
+        self.logins.push(c.login_event());
         if !self.hold_login(idx) {
             self.send_init_burst(idx);
         }
@@ -6225,6 +6300,67 @@ mod tests {
         let login = parse_login(b"guest", &[]);
         assert_eq!(login.computer_id, res_id(b""));
         assert!(!login.guest_check);
+    }
+
+    #[test]
+    fn front_door_uses_the_issued_identity_and_revokes_every_link_on_reuse() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            door: Some(super::super::door::fixture_settings()),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.set_login_gate(true);
+        let addr = server.listener.local_addr().unwrap();
+        let peer: SocketAddr = "192.0.2.15:12345".parse().unwrap();
+        let issue = |s: &Server| {
+            let pass = s.door_passes.as_ref().unwrap().lock().unwrap()
+                .issue("Door Fixture", peer.ip(), Instant::now()).unwrap();
+            format!("rd={pass}")
+        };
+        let credential = |topic| LoginCredential {
+            topic, computer_id: 5, guest_check: false, guest_record: false,
+            account_key: Some("Untrusted Fixture".into()),
+        };
+
+        let _direct = MockClient::handshake(&mut server, addr);
+        server.on_door_login(0, credential(String::new()));
+        assert!(matches!(server.clients[0].phase, Phase::Redirecting { .. }));
+        assert!(server.take_logins().is_empty());
+
+        let pass = issue(&server);
+        let _owner = MockClient::handshake(&mut server, addr);
+        server.clients[1].map.addr = peer;
+        server.on_door_login(1, credential(pass.clone()));
+        assert!(matches!(server.clients[1].phase, Phase::DoorHold { .. }));
+        assert!(server.take_logins().is_empty());
+        server.clients[1].phase = Phase::DoorHold { ready: Instant::now() };
+        server.poll(Duration::ZERO).unwrap();
+        let login = server.take_logins().pop().unwrap();
+        assert_eq!(login.key, "Door Fixture");
+        assert!(login.topic.is_empty());
+        assert!(server.admit_login(login.connection));
+        assert!(server.bind_vm_client(login.connection, 17));
+
+        // A fresh pass for the same identity follows WP-89's incumbent-wins rule.
+        let fresh = issue(&server);
+        let _new = MockClient::handshake(&mut server, addr);
+        server.clients[2].map.addr = peer;
+        server.on_door_login(2, credential(fresh));
+        server.clients[2].phase = Phase::DoorHold { ready: Instant::now() };
+        server.poll(Duration::ZERO).unwrap();
+        let new = server.take_logins().pop().unwrap();
+        assert!(!server.resolve_duplicate_key(new.connection).keep_new);
+        assert!(server.clients.iter().any(|c| c.conn_id == login.connection && c.phase == Phase::Active));
+
+        // Even a second presentation from a different address revokes the first link.
+        let _reused = MockClient::handshake(&mut server, addr);
+        server.on_door_login(2, credential(pass));
+        assert!(matches!(server.clients[1].phase, Phase::Redirecting { .. }));
+        assert!(matches!(server.clients[2].phase, Phase::Redirecting { .. }));
+        assert!(!server.login_ready_for_vm(login.connection));
+        server.poll(Duration::ZERO).unwrap();
+        assert_eq!(server.take_closed_clients(), vec![17]);
+        assert!(server.take_logins().is_empty());
     }
 
     #[test]

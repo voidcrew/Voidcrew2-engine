@@ -247,7 +247,7 @@ impl Server {
 
     /// A disconnected or unverified strict login must never run world/IsBanned.
     pub fn login_ready_for_vm(&self, conn: u64) -> bool {
-        !self.config.require_hub_cert || self.index_of(conn)
+        !self.config.strict_login() || self.index_of(conn)
             .is_some_and(|idx| self.clients[idx].phase == Phase::AwaitingAdmission)
     }
 
@@ -255,7 +255,7 @@ impl Server {
     /// skin and resource frames. False when the link is gone.
     pub fn admit_login(&mut self, conn: u64) -> bool {
         let Some(idx) = self.index_of(conn) else { return false };
-        if self.config.require_hub_cert {
+        if self.config.strict_login() {
             if self.clients[idx].phase != Phase::AwaitingAdmission { return false }
             self.clients[idx].phase = Phase::Active;
         }
@@ -330,7 +330,7 @@ impl Server {
     pub fn resolve_duplicate_key(&mut self, conn: u64) -> DuplicateKey {
         let mut outcome = DuplicateKey::default();
         let Some(idx) = self.index_of(conn) else { return outcome };
-        if self.config.require_hub_cert && self.clients[idx].phase != Phase::AwaitingAdmission {
+        if self.config.strict_login() && self.clients[idx].phase != Phase::AwaitingAdmission {
             return outcome;
         }
         let ckey = crate::runtime::ckey(&self.clients[idx].display_key);
@@ -344,7 +344,7 @@ impl Server {
             .map(|c| c.conn_id)
             .collect();
         for other in others {
-            if self.config.require_hub_cert {
+            if self.config.strict_login() {
                 // A checked guest is still uncertified. Never evict its incumbent.
                 self.end_with_reason(conn, quit::DUPLICATE_KEY, true);
                 return outcome;
