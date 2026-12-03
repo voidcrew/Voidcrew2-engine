@@ -335,6 +335,10 @@ impl Server {
     /// tick is not later ends (a tie ends the newcomer). The ended link gets
     /// `0x0000` reason 3. An ended older link's VM client is returned for the
     /// caller to delete before it runs the new `client/New`.
+    ///
+    /// Behind the stock door every login carries a fresh stock sign-in, so the
+    /// newcomer always replaces the older link. With `--require-hub-cert` the
+    /// newcomer is an unverified guest and the incumbent always stays.
     pub fn resolve_duplicate_key(&mut self, conn: u64) -> DuplicateKey {
         let mut outcome = DuplicateKey::default();
         let Some(idx) = self.index_of(conn) else { return outcome };
@@ -352,10 +356,21 @@ impl Server {
             .map(|c| c.conn_id)
             .collect();
         for other in others {
-            if self.config.strict_login() {
+            if self.config.require_hub_cert {
                 // A checked guest is still uncertified. Never evict its incumbent.
                 self.end_with_reason(conn, quit::DUPLICATE_KEY, true);
                 return outcome;
+            }
+            if self.config.door.is_some() {
+                // Both links hold a pass from the stock door, and this one is the more
+                // recent stock sign-in for the key. As on DreamDaemon it replaces the older
+                // link. Keeping the incumbent would lock a player out behind their own dead
+                // connection, and would protect whoever had won a race for an earlier pass.
+                let ended = self.end_link(other, &[(S2C_QUIT, quit::DUPLICATE_KEY.to_le_bytes().to_vec())], false);
+                if let Some(Some(client)) = ended {
+                    outcome.ended_clients.push(client);
+                }
+                continue;
             }
             let mine = self.lifecycle.last_input.get(&conn).copied().unwrap_or(0);
             let theirs = self.lifecycle.last_input.get(&other).copied().unwrap_or(0);

@@ -6382,6 +6382,52 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_door_pass_for_a_connected_key_replaces_the_older_link() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            door: Some(super::super::door::fixture_settings()),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.open_door();
+        server.set_login_gate(true);
+        let addr = server.listener.local_addr().unwrap();
+        let peer: SocketAddr = "192.0.2.16:12345".parse().unwrap();
+        // One stock sign-in carried through the door hold, up to the VM's login queue.
+        let arrive = |server: &mut Server, key: &str| {
+            let pass = server.door_passes.as_ref().unwrap().lock().unwrap()
+                .issue(key, peer.ip(), Instant::now()).unwrap();
+            let client = MockClient::handshake(server, addr);
+            let idx = server.clients.len() - 1;
+            server.clients[idx].map.addr = peer;
+            server.on_door_login(idx, LoginCredential {
+                topic: format!("rd={pass}"), computer_id: 5, guest_check: false, guest_record: false,
+                account_key: None,
+            });
+            server.clients[idx].phase = Phase::DoorHold { ready: Instant::now() };
+            server.poll(Duration::ZERO).unwrap();
+            (client, server.take_logins().pop().unwrap())
+        };
+        let (mut old, first) = arrive(&mut server, "Door Fixture");
+        assert!(server.resolve_duplicate_key(first.connection).keep_new);
+        assert!(server.admit_login(first.connection));
+        assert!(server.bind_vm_client(first.connection, 17));
+
+        // The same account passes the stock door again: a dropped link the engine has not
+        // noticed yet, or a second client. Another spelling, the same ckey.
+        let (_new, second) = arrive(&mut server, "door fixture");
+        let outcome = server.resolve_duplicate_key(second.connection);
+        assert!(outcome.keep_new);
+        // The caller deletes the old VM client itself, before the new client/New runs.
+        assert_eq!(outcome.ended_clients, vec![17]);
+        assert!(server.take_closed_clients().is_empty());
+        assert_eq!(old.read_until(S2C_QUIT).last(), Some(&(S2C_QUIT, vec![3, 0])));
+        assert!(server.admit_login(second.connection));
+        assert_eq!(server.clients.len(), 1);
+        assert_eq!(server.clients[0].conn_id, second.connection);
+        assert_eq!(server.clients[0].display_key, "door fixture");
+    }
+
+    #[test]
     fn duplicate_during_door_hold_never_reaches_the_vm_and_a_failed_retry_stops() {
         let settings = super::super::door::fixture_settings();
         let mut server = Server::bind(ServerConfig {
