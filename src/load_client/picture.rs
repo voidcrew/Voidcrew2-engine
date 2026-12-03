@@ -179,8 +179,9 @@ impl Picture {
                             self.turf_vis.insert(pos, items(&mut r)?);
                         }
                         k @ (2 | 3) => {
-                            self.atoms.entry((k, r.u32le()?)).or_default().children =
-                                items(&mut r)?;
+                            let id = (k, r.u32le()?);
+                            let children = items(&mut r)?;
+                            self.atoms.entry(id).or_default().children = children;
                         }
                         _ => return None,
                     }
