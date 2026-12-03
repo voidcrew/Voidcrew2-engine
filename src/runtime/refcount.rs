@@ -2097,13 +2097,17 @@ impl<'a> Vm<'a> {
             for &value in extra_roots {
                 note(value);
             }
-            with_frames(&self.exec, |frames| {
-                for frame in frames {
-                    if !std::ptr::eq(*frame, f) {
-                        for_each_frame_value_inner(frame, false, &mut note);
+            // Outer-root enumeration below already visits these frame slots.
+            // Only a query needs their separate contribution to the direct count.
+            if count_target {
+                with_frames(&self.exec, |frames| {
+                    for frame in frames {
+                        if !std::ptr::eq(*frame, f) {
+                            for_each_frame_value_inner(frame, false, &mut note);
+                        }
                     }
-                }
-            });
+                });
+            }
         }
         if let Some(start) = direct_start {
             QUERY_DIRECT_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2320,6 +2324,26 @@ impl<'a> Vm<'a> {
             report("deferred");
             return;
         }
+        // Most parent returns only release src, which this exit explicitly protects.
+        // Keep the retry path when a native owner cannot be borrowed, and keep the
+        // complete inventory for diagnostics and any batch that might run Del.
+        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let guard_enabled = *GUARD.get_or_init(|| {
+            ["RUSTYOND_REFCOUNT_GUARD", "RUSTYOND_REFCOUNT_GUARD_LOG", "RUSTYOND_REFCOUNT_GUARD_STATS"]
+                .iter().any(|name| std::env::var_os(name).is_some())
+        });
+        if !frame_roots && !count_target && !guard_enabled && collector_mode() != CollectorMode::Guard
+            && candidates.iter().all(|&(tag, data, _)| extra_roots.contains(&Val { tag, data }))
+            && self.for_each_native_root_value(f, false, |_| {}).is_some()
+        {
+            *direct = 0;
+            *outer = 0;
+            if stats {
+                SETTLE_DEFERRED.fetch_add(candidates.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            report("protected on exit");
+            return;
+        }
         let candidate_keys: std::collections::HashSet<u64> = candidates
             .iter()
             .map(|&(tag, id, _)| {
@@ -2349,9 +2373,6 @@ impl<'a> Vm<'a> {
         // RUSTYOND_REFCOUNT_GUARD=1; production queries must not traverse the
         // heap. RUSTYOND_REFCOUNT_AUDIT independently compares the table with
         // the walker (and catches over-counts as well as under-counts).
-        let guard_enabled = std::env::var_os("RUSTYOND_REFCOUNT_GUARD").is_some()
-            || std::env::var_os("RUSTYOND_REFCOUNT_GUARD_LOG").is_some()
-            || std::env::var_os("RUSTYOND_REFCOUNT_GUARD_STATS").is_some();
         let guard = if guard_enabled && collector_mode() != CollectorMode::Guard {
             let started = std::time::Instant::now();
             let mut walk = self.walk();

@@ -17,6 +17,7 @@ use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::images::WireImage;
 use super::messages::*;
 use super::resource::{make_bundle_offer, make_data, BundleStream, SharedBundleFile};
+use super::snapshot::Looks;
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
@@ -84,7 +85,7 @@ fn init_timing(tick_ms: u32) -> Vec<u8> {
 /// on a query the desktop client never answers cannot stall the UI forever.
 /// How long a `winget`/`winexists` query may wait for its answer. The client
 /// answers everything eventually, but a client that is busy pulling resource
-/// bundles answers late — stock TG's login asks seven `winexists` while the
+/// bundles answers late â€” stock TG's login asks seven `winexists` while the
 /// resource stream is still running, and those replies land well over three
 /// seconds later. Timing them out resumed the parked proc with an empty string,
 /// and `winexists` maps that to "control does not exist", which is what made TG
@@ -174,6 +175,8 @@ pub(super) struct LoginCredential {
     /// The credential's guest check word equals `CRC("Guest" + hex)`. DD
     /// refuses a guest key record without it (`0x0000` reason 6).
     pub(super) guest_check: bool,
+    /// Recognized guest record with a distinct mode byte before its tail.
+    guest_record: bool,
     /// Account name decoded from a mode-0 member record. This is the key DD
     /// uses before hub certification; it is not authenticated.
     pub(super) account_key: Option<String>,
@@ -238,11 +241,6 @@ pub(super) fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<Str
     let raw = std::str::from_utf8(&name[..end]).ok()?;
     // DD splits at `|` (the gender suffix) before storing ClientLink.key.
     let key = raw.split('|').next().unwrap_or("");
-    // A guest record also decrypts to a name; DD replaces it with
-    // `Guest-<computer id>`, which the caller already derives from the tail.
-    if key.eq_ignore_ascii_case("Guest") {
-        return None;
-    }
     if key.is_empty() || key.len() >= 0x1f
         || super::log_limit::has_disallowed_key_chars(key)
         || !key.bytes().any(|b| b.is_ascii_alphanumeric())
@@ -285,16 +283,16 @@ pub(super) fn parse_login(body: &[u8], domain_key: &[u8]) -> LoginCredential {
         .is_some_and(|word| word == res_id(format!("Guest{hex}").as_bytes()));
     // Mode 0 carries a BYOND account record; 0xff is a Steam/guest record and
     // has no account name to display.
-    let account_key = match body.get(cursor) {
-        Some(0) if tail_len <= len => {
-            let record_end = len - tail_len;
-            (cursor + 1 <= record_end)
-                .then(|| decode_account_key(&body[cursor + 1..record_end], domain_key))
-                .flatten()
-        }
-        _ => None,
+    let record = len.checked_sub(tail_len).and_then(|end| body.get(cursor..end));
+    let (guest_record, account_key) = match record.and_then(|r| r.split_first()) {
+        Some((0xff, _)) => (true, None),
+        Some((0, data)) => match decode_account_key(data, domain_key) {
+            Some(name) if name.eq_ignore_ascii_case("Guest") => (true, None),
+            name => (false, name),
+        },
+        _ => (false, None),
     };
-    LoginCredential { topic, computer_id, guest_check, account_key }
+    LoginCredential { topic, computer_id, guest_check, guest_record, account_key }
 }
 
 #[derive(Clone, Debug)]
@@ -424,6 +422,9 @@ pub struct ClientLogin {
 #[derive(Clone)]
 pub struct ServerConfig {
     pub listen: SocketAddr,
+    /// Hold member identities outside the VM until a trusted verdict exists.
+    pub require_hub_cert: bool,
+    pub(crate) door: Option<super::door::Settings>,
     /// Server protocol major version reported in the handshake reply.
     pub version: u32,
     /// FormatFlags word in the 0x003b config frame.
@@ -458,6 +459,8 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: "127.0.0.1:4000".parse().unwrap(),
+            door: None,
+            require_hub_cert: false,
             version: 516,
             world_flags: 0x2100,
             skin: String::new(),
@@ -481,10 +484,22 @@ impl Default for ServerConfig {
     }
 }
 
+impl ServerConfig {
+    fn strict_login(&self) -> bool { self.require_hub_cert || self.door.is_some() }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Handshake,
     AwaitingLogin,
+    /// No VM login or world traffic while the member lacks a verdict.
+    AwaitingCertificate { deadline: Instant },
+    /// The guest check passed. The existing VM ban gate still owns admission.
+    AwaitingAdmission,
+    /// Door login passed IsBanned and is running the game's client/New.
+    StartingClient,
+    DoorHold { ready: Instant },
+    Redirecting { deadline: Instant },
     Active,
 }
 
@@ -641,6 +656,8 @@ enum TopicIo {
 
 struct Client {
     stream: TcpStream,
+    door_pass: Option<super::door::Pass>,
+    door_check_deadline: Option<Instant>,
     reader: C2sFrameReader,
     topic_io: TopicIo,
     intake: intake::Intake,
@@ -659,6 +676,7 @@ impl std::ops::DerefMut for Client {
 }
 
 struct MapLink {
+    require_hub_cert: bool,
     capture: Option<capture::Capture>,
     plan: Option<MapPlan>,
     conn_id: u64,
@@ -862,7 +880,7 @@ fn wire_eye_ref(world: &WireWorld, eye: u32, mob: u32) -> Option<EyeRef> {
 
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
-        Self { stream, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), map: MapLink::new(addr, conn_id) }
     }
 }
 
@@ -870,6 +888,7 @@ impl MapLink {
     fn new(addr: SocketAddr, conn_id: u64) -> Self {
         let defaults = ClientLimits::default();
         Self {
+            require_hub_cert: false,
             capture: None,
             plan: None,
             conn_id,
@@ -951,7 +970,7 @@ impl MapLink {
 
     /// A client event, printed with `RUSTYOND_WIRE_LOG`.
     fn log(&self, s: impl Into<String>) {
-        if wire_log_enabled() {
+        if !self.require_hub_cert && wire_log_enabled() {
             eprintln!("[net] {}: {}", self.addr, super::sanitize_single_line(&s.into()));
         }
     }
@@ -1035,6 +1054,11 @@ impl MapLink {
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
     /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
+        if matches!(self.phase, Phase::AwaitingCertificate { .. } | Phase::AwaitingAdmission | Phase::DoorHold { .. } | Phase::Redirecting { .. })
+            && !matches!(typ, S2C_QUIT | lifecycle::S2C_HOST_TEXT | S2C_CONNECTION_TEST)
+        {
+            return;
+        }
         if self.key.is_none() || self.out_overflow { return; }
         let len = Self::encrypted_frame_len(plain.len());
         let needed = self.total_queued_bytes().saturating_add(len);
@@ -1051,7 +1075,7 @@ impl MapLink {
         let Some(key) = self.key else { return };
         let body = encrypt_body(plain, key);
         if let Some(frame) = encode_frame(typ, &body) {
-            if wire_log_enabled() {
+            if wire_log_enabled() && !self.require_hub_cert {
                 eprintln!(
                     "{}",
                     super::format_wire_frame_tx(self.addr, typ, &frame, super::wire_log_secrets())
@@ -1099,14 +1123,18 @@ impl MapLink {
 
     /// Publish `appid`'s body to this connection unless it already has it.
     fn ensure_appid(&mut self, world: &WireWorld, appid: u32) {
+        self.ensure_look(&world.appearances, appid);
+    }
+
+    fn ensure_look(&mut self, looks: &Looks, appid: u32) {
         if appid == 0xffff || self.sent_appids.contains(&appid) {
             return;
         }
-        if let Some(body) = world.appearance_body(appid) {
+        if let Some(body) = looks.get(&appid) {
             // DD sends an appearance's overlays and underlays before it.
             for child in referenced_appids(body) {
                 if child != appid {
-                    self.ensure_appid(world, child);
+                    self.ensure_look(looks, child);
                 }
             }
             self.send(S2C_APPEARANCE, body);
@@ -1714,7 +1742,7 @@ impl MapLink {
 
     fn send_raw_frame(&mut self, typ: u16, encrypted_body: Vec<u8>) {
         if let Some(frame) = encode_frame(typ, &encrypted_body) {
-            if wire_log_enabled() {
+            if wire_log_enabled() && !self.require_hub_cert {
                 eprintln!(
                     "{}",
                     super::format_wire_frame_tx(self.addr, typ, &frame, super::wire_log_secrets())
@@ -1727,6 +1755,20 @@ impl MapLink {
 }
 
 impl Client {
+    fn login_event(&self) -> ClientLogin {
+        ClientLogin {
+            connection: self.conn_id, key: self.display_key.clone(), addr: self.addr,
+            build: self.build, computer_id: self.computer_id.clone(), topic: self.login_topic.clone(),
+        }
+    }
+
+    fn redirect_to_door(&mut self, body: &[u8]) {
+        // The operator-configured link is the sole pre-admission UI message.
+        self.phase = Phase::AwaitingLogin;
+        self.send(S2C_LINK, body);
+        self.phase = Phase::Redirecting { deadline: Instant::now() + Duration::from_secs(2) };
+    }
+
     fn check_admitted_size(&mut self, typ: u16, len: usize, limits: &ClientLimits, total_resources: usize) -> Result<(), String> {
         let max_plain = limits.max_frame_bytes(typ, total_resources);
         if len <= max_plain.saturating_add(1) { return Ok(()); }
@@ -1768,7 +1810,7 @@ impl Client {
                     *budget -= n;
                     if pending_topic { return Err("unexpected data on world topic link".into()); }
                     self.last_input_at = now;
-                    if wire_log_enabled() && super::wire_log_secrets() {
+                    if !self.require_hub_cert && wire_log_enabled() && super::wire_log_secrets() {
                         eprintln!("[net] <- {} {}", self.addr, hex_dump(&buf[..n]));
                     }
                     self.reader.feed(&buf[..n]);
@@ -1904,6 +1946,7 @@ impl Client {
 
     /// Flush as much of the output buffer as the socket accepts.
     fn flush(&mut self) -> io::Result<()> {
+        let _send = if self.map.out.is_empty() { None } else { crate::serve_samples::SendTimer::start(true) };
         let before = self.map.out.written;
         while !self.map.out.is_empty() {
             let front = self.map.out.front_slice();
@@ -1933,7 +1976,16 @@ impl Client {
 /// ServerResizeClientMap 101caec0, 101e3f60).
 const CACHE_SLACK: u16 = 4;
 
+/// Behind the stock door, how long a link may stay connected without having sent its login.
+/// A stock client sends it within a round trip or two of connecting; a link that does not
+/// is only holding a place (and, once connection limits are merged, a pre-admission slot).
+/// A world Topic link also waits in this state, so a `world/Topic` that sleeps longer than
+/// this loses its reply in door mode.
+const DOOR_LOGIN_LIMIT: Duration = Duration::from_secs(15);
+const DOOR_GAME_CHECK_LIMIT: Duration = Duration::from_secs(30);
+
 pub struct Server {
+    door_passes: Option<super::door::SharedPasses>,
     capture_dir: Option<std::path::PathBuf>,
     capture_serial: bool,
     prepared_vis_dirty: Vec<u32>,
@@ -2657,6 +2709,8 @@ fn link_local_frame(phase: Phase, typ: u16) -> bool {
     match phase {
         Phase::Handshake => typ == C2S_HANDSHAKE,
         Phase::AwaitingLogin => typ == C2S_HANDSHAKE,
+        Phase::DoorHold { .. } | Phase::AwaitingAdmission | Phase::StartingClient
+        | Phase::AwaitingCertificate { .. } | Phase::Redirecting { .. } => false,
         Phase::Active => matches!(typ,
             C2S_HANDSHAKE | C2S_RESDECLARE | C2S_RESOURCE |
             C2S_VERB_REQUEST | C2S_KEEPALIVE | C2S_SYNC_MARKER | C2S_IDLE_REPLY |
@@ -2686,6 +2740,10 @@ impl Server {
             "manifest_count": self.config.resources.len(), "manifest_bytes": self.config.resources.iter().map(|r| r.data.len()).sum::<usize>()}))
     }
 
+    pub(crate) fn send_queue_size(&self) -> (usize, usize) {
+        (self.clients.len(), self.clients.iter().map(|c| c.out.len() + c.pending_ui_bytes).sum())
+    }
+
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
         let listener = TcpListener::bind(config.listen)?;
         listener.set_nonblocking(true)?;
@@ -2693,11 +2751,17 @@ impl Server {
         for (i, r) in config.resources.iter().enumerate() {
             resource_ordinals.entry(r.id).or_insert(i as u32);
         }
-        let capture_dir = match capture::Capture::directory() {
-            Ok(dir) => dir,
-            Err(error) => {
-                eprintln!("[map-capture] disabled: {error}");
-                None
+        // Replay captures include the session key. Keep strict sessions out of them.
+        let door_passes = config.door.as_ref().map(super::door::start).transpose()?;
+        let capture_dir = if config.strict_login() {
+            None
+        } else {
+            match capture::Capture::directory() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    eprintln!("[map-capture] disabled: {error}");
+                    None
+                }
             }
         };
         let capture_serial = capture_dir.is_some() && std::env::var_os("RUSTYOND_MAP_CAPTURE_SERIAL").is_some();
@@ -2709,7 +2773,7 @@ impl Server {
         let limits = super::limits::LimitTracker::new(config.limits.clone());
         Ok(Self {
             resource_ordinals,
-            capture_dir, capture_serial, prepared_vis_dirty: Vec::new(),
+            door_passes, capture_dir, capture_serial, prepared_vis_dirty: Vec::new(),
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
             commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
@@ -3099,6 +3163,9 @@ impl Server {
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
             return false;
         };
+        if client.require_hub_cert && !matches!(client.phase, Phase::Active | Phase::StartingClient) {
+            return false;
+        }
         client.vm_client = Some(object);
         true
     }
@@ -3536,14 +3603,14 @@ impl Server {
     fn send_image_frame(&mut self, pending: PendingImageFrame) {
         let Some(world) = self.world.as_ref() else { return };
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == pending.conn) else { return };
-        client.publish_scene(world, move |link, world| {
+        client.publish_looks(&world.appearances, move |link, looks| {
             if link.capture.is_some() {
                 link.record("image-input", &serde_json::json!({
                     "order": pending.order, "frame": format!("{:?}", pending.frame),
                     "children": format!("{:?}", pending.children),
                 }));
             }
-            link.image_frame(world, pending);
+            link.image_frame(looks, pending);
         });
     }
 
@@ -3563,6 +3630,7 @@ impl Server {
     }
 
     fn flush_images_and_selected_animations(&mut self, vm: &Vm<'_>, images_only: bool) {
+        let _pressure = crate::serve_samples::Phase::Images.enter();
         let config = Arc::clone(&self.config);
         let plain = vm.take_plain_image_events();
         let animate_images = vm.take_animate_image_events();
@@ -3570,7 +3638,9 @@ impl Server {
         self.refresh_client_images_events(vm, &config.resources, plain);
         let update_frames = self.record_animate_image_updates(vm, &config.resources, animate_images);
         let animations = if images_only { vm.take_image_animations() } else { vm.take_animations() };
+        let animation_phase = crate::serve_samples::Phase::Animations.enter();
         self.send_animations(vm, animations, &update_frames);
+        drop(animation_phase);
         self.flush_image_frames();
         let desired = self.world.as_ref()
             .map(|world| desired_image_children(vm, world, &self.images.held))
@@ -4436,9 +4506,9 @@ impl Server {
             let Some(world) = self.world.as_ref() else { return };
             for c in &mut self.clients {
                 if !c.sent_refresh { continue; }
-                c.publish_scene(world, move |c, world| {
+                c.publish_looks(&world.appearances, move |c, looks| {
                     if !c.areas_bound.contains(&index) { return; }
-                    c.ensure_appid(world, appid);
+                    c.ensure_look(looks, appid);
                     for body in WireWorld::cell_refresh_bodies(&[], &[(index, appid)]) {
                         c.send(S2C_CELL_REFRESH, &body);
                     }
@@ -4494,20 +4564,7 @@ impl Server {
             if !c.sent_refresh || !c.caches_cell(x, y, z) {
                 continue;
             }
-            c.publish_scene(world, move |c, world| {
-                c.ensure_appid(world, appid);
-                let binding = area_appid.filter(|_| c.areas_bound.insert(area))
-                    .map(|area_appid| {
-                        c.ensure_appid(world, area_appid);
-                        (area, area_appid)
-                    });
-                let refresh = WireWorld::cell_refresh_bodies(
-                    &[(cell as u32, appid, area)], binding.as_slice(),
-                );
-                for body in &refresh {
-                    c.send(S2C_CELL_REFRESH, body);
-                }
-            });
+            c.publish_cell(&world.appearances, cell as u32, appid, area, area_appid);
         }
         if trace {
             eprintln!("[map] turf={object} appid={appid} cell={cell} previous={previous}");
@@ -4994,7 +5051,7 @@ impl Server {
             let images = self.images.held.get(&c.conn_id).map(|h| &h.images[..]).unwrap_or(&[]);
             let targets: HashMap<_,_> = images.iter().map(|i| (i.object,i.image_id)).collect();
             let chains = chains.clone();
-            c.publish_scene(world,move |link,w| {
+            c.publish_looks(&world.appearances, move |link,looks| {
                 for object in std::mem::take(&mut link.anim_pending) {
                     if link.anim_delivered.contains(&object) { continue; }
                     if let Some(steps) = chains.get(&object) {
@@ -5002,7 +5059,7 @@ impl Server {
                             call_id:steps[0].call_id, continued:false,
                             steps:steps.iter().map(|s| s.step.clone()).collect(),
                         };
-                        link.animation(w,object,&frame,send_time,targets.get(&object).copied());
+                        link.animation(looks,object,&frame,send_time,targets.get(&object).copied());
                     }
                 }
                 link.anim_delivered.clear();
@@ -5030,8 +5087,8 @@ impl Server {
                 let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == conn) else { continue };
                 let appid = image.appid;
                 let body = image.body();
-                client.publish_scene(world,move |link,w| {
-                    link.ensure_appid(w,appid);
+                client.publish_looks(&world.appearances,move |link,looks| {
+                    link.ensure_look(looks,appid);
                     link.send(S2C_IMAGE_MODIFY,&body);
                 });
             }
@@ -5050,7 +5107,7 @@ impl Server {
             let image = self.images.held.get(&c.conn_id)
                 .and_then(|h| h.images.iter().find(|i| i.object == object)).map(|i| i.image_id);
             let frame=frame.clone();
-            c.publish_scene(world,move |link,w| link.animation(w,object,&frame,send_time,image));
+            c.publish_looks(&world.appearances,move |link,looks| link.animation(looks,object,&frame,send_time,image));
         }
     }
 
@@ -5479,6 +5536,8 @@ impl Server {
                     let conn_id = self.next_conn_id;
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
                     let mut c = Client::new(s, addr, conn_id);
+                    c.require_hub_cert = self.config.strict_login();
+                    c.map.connected = now;
                     c.reader
                         .set_max_payload(Some(self.limits.config().max_preadmit_frame_bytes));
                     if let Some(dir) = &self.capture_dir {
@@ -5538,8 +5597,17 @@ impl Server {
 
         let mut closed = Vec::new();
         let mut panicked = Vec::new();
+        let now = self.now_instant();
         for i in 0..self.clients.len() {
             let link = &mut self.clients[i];
+            if self.door_passes.is_some() && (
+                link.door_check_deadline.is_some_and(|limit| now >= limit)
+                || (matches!(link.phase, Phase::Handshake | Phase::AwaitingLogin)
+                    && now.duration_since(link.connected) >= DOOR_LOGIN_LIMIT)
+            ) {
+                closed.push(i);
+                continue;
+            }
             link.intake.begin_poll();
             if !link.limits_applied { link.apply_limits(&self.config.client_limits); }
             if link.out_overflow {
@@ -5611,6 +5679,20 @@ impl Server {
             self.send_world_burst(i);
         }
 
+        if self.door_passes.is_some() {
+            let now = self.now_instant();
+            for (i, client) in self.clients.iter_mut().enumerate() {
+                match client.phase {
+                    Phase::DoorHold { ready } if now >= ready && !closed.contains(&i) => {
+                        client.phase = Phase::AwaitingAdmission;
+                        self.logins.push(client.login_event());
+                    }
+                    Phase::Redirecting { deadline } if now >= deadline => closed.push(i),
+                    _ => {}
+                }
+            }
+        }
+
         let flush_time = self.now_instant();
         // 3. Keepalives and writes. A client that reached EOF may still have
         //    queued replies (for example the handshake answer); flush those too.
@@ -5663,6 +5745,15 @@ impl Server {
             self.finish_link(c, end, true);
         }
 
+        if self.config.require_hub_cert {
+            let expired: Vec<_> = self.clients.iter().filter_map(|c| match c.phase {
+                Phase::AwaitingCertificate { deadline } if now >= deadline => Some(c.conn_id),
+                _ => None,
+            }).collect();
+            for conn in expired {
+                self.refuse_certification(conn, QuitReason::CertificateFailed);
+            }
+        }
         self.flush_log_limiters();
 
         if !self.pending_latency.is_empty() {
@@ -5687,7 +5778,7 @@ impl Server {
             let resources = self.config.resources.len() + self.dynamic_resources.len();
             self.clients[idx].check_admitted_size(typ, f.payload.len(), &self.config.client_limits, resources)?;
         }
-        if wire_log_enabled() && !super::wire_log_secrets() {
+        if !self.clients[idx].require_hub_cert && wire_log_enabled() && !super::wire_log_secrets() {
             eprintln!(
                 "{}",
                 super::format_wire_frame_rx(self.clients[idx].addr, seq, typ, &f.payload, false)
@@ -5733,8 +5824,22 @@ impl Server {
                 return Err(format!("expected 0x1a login, got 0x{typ:04x}"));
             }
             self.refuse_if_topic_banned(idx)?;
-            self.on_login(idx, &plain);
+            return self.on_login(idx, &plain);
+        }
+        if matches!(self.clients[idx].phase, Phase::AwaitingCertificate { .. }) {
+            if typ == C2S_CERT_ANSWER {
+                eprintln!("[net] certificate answer: {} application bytes; verifier unavailable", plain.len());
+            }
+            return Err(self.clients[idx].send_quit(QuitReason::CertificateFailed, 0));
+        }
+        if matches!(self.clients[idx].phase, Phase::Redirecting { .. } | Phase::DoorHold { .. } | Phase::StartingClient) {
             return Ok(());
+        }
+        if self.clients[idx].phase == Phase::AwaitingAdmission {
+            return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
+        }
+        if self.config.require_hub_cert && typ == C2S_CERT_ANSWER {
+            return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
         }
 
         let c = &self.clients[idx];
@@ -5775,14 +5880,15 @@ impl Server {
         if hs.field2 >= 0x205 {
             return Err(self.clients[idx].send_quit(QuitReason::VersionTooNew, hs.field2));
         }
-        let base = session_key(&hs);
         let seq = if seq != 0 { seq } else { hs.first_seq().max(1) };
         self.establish_key(idx, &hs, seq);
-        let key = self.clients[idx].key.unwrap();
-        self.clients[idx].log(format!(
-            "handshake proto={} build={} seq={} base={:08x} key={:08x}",
-            hs.proto, hs.build(), seq, base, key
-        ));
+        let c = &self.clients[idx];
+        if c.require_hub_cert {
+            c.log(format!("handshake proto={} build={}", hs.proto, hs.build()));
+        } else {
+            c.log(format!("handshake proto={} build={} seq={} base={:08x} key={:08x}",
+                hs.proto, hs.build(), seq, session_key(&hs), c.key.unwrap()));
+        }
         Ok(())
     }
 
@@ -5809,12 +5915,96 @@ impl Server {
         c.phase = Phase::AwaitingLogin;
     }
 
-    fn on_login(&mut self, idx: usize, body: &[u8]) {
+    fn on_door_login(&mut self, idx: usize, login: LoginCredential) {
+        let query = login.topic.strip_suffix("&retry=1");
+        let pass = super::door::login_pass(query.unwrap_or(&login.topic));
+        let door = &self.config.door.as_ref().unwrap().url;
+        let redirect = if login.topic.is_empty() { link(door) } else { link(&format!("{door}?retry=1")) };
+        let peer = self.clients[idx].addr.ip();
+        if let Some(pass) = pass && !self.is_proof_banned(peer) {
+            // The retained marker lives as long as the link, even past the issue TTL.
+            // Only a second presentation from the address the pass was issued to is in
+            // doubt: either link could be the real player, so neither is kept. From any
+            // other address the pass could never have been redeemed. That presenter is
+            // refused below and the admitted link is left alone; otherwise anyone who once
+            // read a spent pass off the wire could end that session from anywhere.
+            let presenter = self.clients[idx].addr.ip().to_canonical();
+            let mut duplicate = false;
+            for other in &mut self.clients {
+                if other.door_pass == Some(pass) && other.addr.ip().to_canonical() == presenter {
+                    if !matches!(other.phase, Phase::Redirecting { .. }) {
+                        other.redirect_to_door(&redirect);
+                        other.phase = Phase::Redirecting { deadline: Instant::now() };
+                    }
+                    duplicate = true;
+                }
+            }
+            if duplicate {
+                eprintln!("[door] duplicate pass; revoking associated links");
+            } else {
+                let now = self.now_instant();
+                let verdict = self.door_passes.as_ref().unwrap().lock().ok()
+                    .map(|mut store| store.redeem(&pass, peer, now));
+                if let Some(Some(key)) = verdict {
+                    if super::door::events_enabled() { eprintln!("[door] pass redeemed"); }
+                    let client = &mut self.clients[idx];
+                    client.door_pass = Some(pass);
+                    client.display_key = key;
+                    client.computer_id = login.computer_id.to_string();
+                    client.phase = Phase::DoorHold { ready: now + Duration::from_secs(1) };
+                    client.door_check_deadline = Some(now + DOOR_GAME_CHECK_LIMIT);
+                    self.lifecycle.held.insert(client.conn_id);
+                    return;
+                }
+                if verdict.is_some() {
+                    self.record_proof_failure(peer);
+                }
+            }
+        }
+        let client = &mut self.clients[idx];
+        if query.is_some() {
+            client.send(lifecycle::S2C_HOST_TEXT, b"Sign-in could not be completed. Please connect again.\n\0");
+            client.send_quit(QuitReason::CertificateFailed, 0);
+            client.phase = Phase::Redirecting { deadline: Instant::now() };
+        } else {
+            if super::door::events_enabled() { eprintln!("[door] redirect"); }
+            client.redirect_to_door(&redirect);
+        }
+    }
+
+    fn on_login(&mut self, idx: usize, body: &[u8]) -> Result<(), String> {
         let login = parse_login(body, &self.config.login_domain_key);
+        if self.config.door.is_some() {
+            self.on_door_login(idx, login);
+            return Ok(());
+        }
+        if self.config.require_hub_cert {
+            if login.account_key.is_some() {
+                let c = &mut self.clients[idx];
+                c.phase = Phase::AwaitingCertificate { deadline: Instant::now() + Duration::from_secs(5) };
+                // No hub verifier is available. Keep even loopback member claims
+                // out of the login queue and out of duplicate resolution.
+                self.lifecycle.held.insert(c.conn_id);
+                return Ok(());
+            }
+            if !login.guest_record || !login.guest_check {
+                return Err(self.clients[idx].send_quit(QuitReason::BadKey, 0));
+            }
+            let ckey = crate::runtime::ckey(&format!("Guest-{}", login.computer_id));
+            if self.clients.iter().any(|other| matches!(other.phase, Phase::Active | Phase::AwaitingAdmission)
+                && crate::runtime::ckey(&other.display_key) == ckey)
+            {
+                return Err(self.clients[idx].send_quit(QuitReason::DuplicateKey, 0));
+            }
+        }
         let mut guest_check_warn = None;
         {
             let c = &mut self.clients[idx];
-            c.phase = Phase::Active;
+            c.phase = if self.config.require_hub_cert && self.lifecycle.gate {
+                Phase::AwaitingAdmission
+            } else {
+                Phase::Active
+            };
             c.computer_id = login.computer_id.to_string();
             // A mode-0 record gives us DD's locally decoded key. It is shown
             // as-is but never certified by the hub, so it is display-only.
@@ -5842,17 +6032,11 @@ impl Server {
             });
         }
         let c = &self.clients[idx];
-        self.logins.push(ClientLogin {
-            connection: c.conn_id,
-            key: c.display_key.clone(),
-            addr: c.addr,
-            build: c.build,
-            computer_id: c.computer_id.clone(),
-            topic: c.login_topic.clone(),
-        });
+        self.logins.push(c.login_event());
         if !self.hold_login(idx) {
             self.send_init_burst(idx);
         }
+        Ok(())
     }
 
     /// First half of the stock login sequence: config, skin-by-resource,
@@ -6517,6 +6701,11 @@ impl Server {
             C2S_AREA_QUERY => self.answer_area_query(idx, body),
             C2S_PRODUCED => {
                 // Stock DD waits for this before continuing world init.
+                let c = &self.clients[idx];
+                if self.config.door.is_some() && super::door::events_enabled()
+                    && !c.sent_refresh && !c.pending_world {
+                    eprintln!("[door] client finished initial preload; requested resources={}", c.declared_ordinals.len());
+                }
                 self.send_world_burst(idx);
             }
             0x000d => {
@@ -7263,7 +7452,7 @@ mod tests {
         body[41] = 0x1a;
         let login = parse_login(&body, &[]);
         assert_eq!(login, LoginCredential {
-            topic: String::new(), computer_id: cid, guest_check: true, account_key: None,
+            topic: String::new(), computer_id: cid, guest_check: true, guest_record: false, account_key: None,
         });
 
         // The leading cstring is TopicData with one `?`/`#` dropped, never a key.
@@ -7288,6 +7477,293 @@ mod tests {
     }
 
     #[test]
+    fn front_door_uses_the_issued_identity_and_revokes_every_link_on_reuse() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            door: Some(super::super::door::fixture_settings()),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.open_door();
+        server.set_login_gate(true);
+        let addr = server.listener.local_addr().unwrap();
+        let peer: SocketAddr = "192.0.2.15:12345".parse().unwrap();
+        let issue = |s: &Server| {
+            let pass = s.door_passes.as_ref().unwrap().lock().unwrap()
+                .issue("Door Fixture", peer.ip(), Instant::now()).unwrap();
+            format!("rd={pass}")
+        };
+        let credential = |topic| LoginCredential {
+            topic, computer_id: 5, guest_check: false, guest_record: false,
+            account_key: Some("Untrusted Fixture".into()),
+        };
+
+        let _direct = MockClient::handshake(&mut server, addr);
+        server.on_door_login(0, credential(String::new()));
+        assert!(matches!(server.clients[0].phase, Phase::Redirecting { .. }));
+        assert!(server.take_logins().is_empty());
+
+        let pass = issue(&server);
+        let _owner = MockClient::handshake(&mut server, addr);
+        server.clients[1].map.addr = peer;
+        server.on_door_login(1, credential(pass.clone()));
+        assert!(matches!(server.clients[1].phase, Phase::DoorHold { .. }));
+        assert!(server.take_logins().is_empty());
+        server.clients[1].phase = Phase::DoorHold { ready: Instant::now() };
+        server.poll(Duration::ZERO).unwrap();
+        let login = server.take_logins().pop().unwrap();
+        assert_eq!(login.key, "Door Fixture");
+        assert!(login.topic.is_empty());
+        assert!(server.admit_login(login.connection));
+        assert!(server.bind_vm_client(login.connection, 17));
+
+        // The same pass again from another address can never have been redeemed there. It
+        // is refused and the admitted link is not touched: a spent pass read off the wire
+        // must not let a stranger end the session from somewhere else.
+        let _stranger = MockClient::handshake(&mut server, addr);
+        server.on_door_login(2, credential(pass.clone()));
+        assert!(matches!(server.clients[2].phase, Phase::Redirecting { .. }));
+        assert_eq!(server.clients[1].phase, Phase::Active);
+        assert_eq!(server.clients[1].vm_client, Some(17));
+        assert!(server.take_closed_clients().is_empty());
+        assert!(server.take_logins().is_empty());
+
+        // From the address the pass was issued to, the two links cannot be told apart:
+        // neither is kept.
+        let _reused = MockClient::handshake(&mut server, addr);
+        server.clients[3].map.addr = peer;
+        server.on_door_login(3, credential(pass));
+        assert!(matches!(server.clients[1].phase, Phase::Redirecting { .. }));
+        assert!(matches!(server.clients[3].phase, Phase::Redirecting { .. }));
+        assert!(!server.login_ready_for_vm(login.connection));
+        server.poll(Duration::ZERO).unwrap();
+        assert_eq!(server.take_closed_clients(), vec![17]);
+        assert!(server.take_logins().is_empty());
+    }
+
+    #[test]
+    fn a_fresh_door_pass_for_a_connected_key_replaces_the_older_link() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            door: Some(super::super::door::fixture_settings()),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.open_door();
+        server.set_login_gate(true);
+        let addr = server.listener.local_addr().unwrap();
+        let peer: SocketAddr = "192.0.2.16:12345".parse().unwrap();
+        // One stock sign-in carried through the door hold, up to the VM's login queue.
+        let arrive = |server: &mut Server, key: &str| {
+            let pass = server.door_passes.as_ref().unwrap().lock().unwrap()
+                .issue(key, peer.ip(), Instant::now()).unwrap();
+            let client = MockClient::handshake(server, addr);
+            let idx = server.clients.len() - 1;
+            server.clients[idx].map.addr = peer;
+            server.on_door_login(idx, LoginCredential {
+                topic: format!("rd={pass}"), computer_id: 5, guest_check: false, guest_record: false,
+                account_key: None,
+            });
+            server.clients[idx].phase = Phase::DoorHold { ready: Instant::now() };
+            server.poll(Duration::ZERO).unwrap();
+            (client, server.take_logins().pop().unwrap())
+        };
+        let (mut old, first) = arrive(&mut server, "Door Fixture");
+        assert!(server.resolve_duplicate_key(first.connection).keep_new);
+        assert!(server.admit_login(first.connection));
+        assert!(server.bind_vm_client(first.connection, 17));
+
+        // The same account passes the stock door again: a dropped link the engine has not
+        // noticed yet, or a second client. Another spelling, the same ckey.
+        let (_new, second) = arrive(&mut server, "door fixture");
+        let outcome = server.resolve_duplicate_key(second.connection);
+        assert!(outcome.keep_new);
+        // The caller deletes the old VM client itself, before the new client/New runs.
+        assert_eq!(outcome.ended_clients, vec![17]);
+        assert!(server.take_closed_clients().is_empty());
+        assert_eq!(old.read_until(S2C_QUIT).last(), Some(&(S2C_QUIT, vec![3, 0])));
+        assert!(server.admit_login(second.connection));
+        assert_eq!(server.clients.len(), 1);
+        assert_eq!(server.clients[0].conn_id, second.connection);
+        assert_eq!(server.clients[0].display_key, "door fixture");
+    }
+
+    #[test]
+    fn parked_door_logins_keep_the_pending_cap_and_expire_through_link_cleanup() {
+        for starting_new in [false, true] {
+            let mut cfg = ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                door: Some(super::super::door::fixture_settings()),
+                ..ServerConfig::default()
+            };
+            cfg.limits.max_preadmit_total = 1;
+            let cap = Some(cfg.limits.max_preadmit_frame_bytes);
+            let mut server = Server::bind(cfg).unwrap();
+            server.set_login_gate(true);
+            let addr = server.local_addr().unwrap();
+            let _parked = MockClient::handshake(&mut server, addr);
+            let conn = server.clients[0].conn_id;
+            server.clients[0].phase = Phase::AwaitingAdmission;
+            server.clients[0].door_check_deadline = Some(server.now_instant() + DOOR_GAME_CHECK_LIMIT);
+            server.lifecycle.held.insert(conn);
+            if starting_new {
+                assert!(server.begin_client_new(conn));
+                assert!(server.bind_vm_client(conn, 19));
+            }
+            let _other = TcpStream::connect(addr).unwrap();
+            server.poll(Duration::ZERO).unwrap();
+            assert_eq!(server.clients.len(), 1);
+            assert_eq!(server.clients[0].reader.max_payload(), cap);
+            server.advance_clock(DOOR_GAME_CHECK_LIMIT);
+            server.poll(Duration::ZERO).unwrap();
+            assert!(server.clients.is_empty());
+            assert!(server.lifecycle.held.is_empty());
+            assert_eq!(server.take_closed_clients(), if starting_new { vec![19] } else { vec![] });
+            server.finish_client_new(conn);
+            let _replacement = MockClient::handshake(&mut server, addr);
+            assert_eq!(server.clients.len(), 1);
+        }
+    }
+
+    #[test]
+    fn only_rejected_door_proofs_charge_the_limiter_and_bans_preserve_unspent_grants() {
+        let mut cfg = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            door: Some(super::super::door::fixture_settings()),
+            ..ServerConfig::default()
+        };
+        cfg.limits.max_proof_failures_per_ip = 1;
+        let mut server = Server::bind(cfg).unwrap();
+        server.open_door();
+        let addr = server.local_addr().unwrap();
+        let _client = MockClient::handshake(&mut server, addr);
+        let peer: SocketAddr = "192.0.2.2:12345".parse().unwrap();
+        server.clients[0].map.addr = peer;
+        let credential = |topic| LoginCredential {
+            topic, computer_id: 1, guest_check: false, guest_record: false, account_key: None,
+        };
+        server.on_door_login(0, credential(String::new()));
+        assert!(!server.is_proof_banned(peer.ip()));
+        server.on_door_login(0, credential(format!("rd={}", "00".repeat(32))));
+        assert!(server.is_proof_banned(peer.ip()));
+        let token = server.door_passes.as_ref().unwrap().lock().unwrap()
+            .issue("Fixture", peer.ip(), server.now_instant()).unwrap();
+        server.on_door_login(0, credential(format!("rd={token}")));
+        assert!(server.clients[0].door_pass.is_none());
+        assert!(server.door_passes.as_ref().unwrap().lock().unwrap()
+            .redeem(&super::super::door::login_pass(&format!("rd={token}")).unwrap(), peer.ip(), server.now_instant())
+            .is_some());
+    }
+
+    #[test]
+    fn a_link_that_never_logs_in_is_dropped_behind_the_door_only() {
+        for door in [false, true] {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                door: door.then(super::super::door::fixture_settings),
+                ..ServerConfig::default()
+            }).unwrap();
+            let addr = server.listener.local_addr().unwrap();
+            // One link that never sends its version message, one that stops after it.
+            let _silent = TcpStream::connect(addr).unwrap();
+            let _stalled = MockClient::handshake(&mut server, addr);
+            server.poll(Duration::ZERO).unwrap();
+            let phases: Vec<Phase> = server.clients.iter().map(|c| c.phase).collect();
+            assert!(
+                phases.len() == 2 && phases.contains(&Phase::Handshake) && phases.contains(&Phase::AwaitingLogin),
+                "{phases:?}"
+            );
+            // Inside the limit both stay.
+            server.poll(Duration::ZERO).unwrap();
+            assert_eq!(server.clients.len(), 2);
+            for client in &mut server.clients {
+                client.map.connected -= DOOR_LOGIN_LIMIT;
+            }
+            server.poll(Duration::ZERO).unwrap();
+            // A launch without the door keeps its old behaviour.
+            assert_eq!(server.clients.len(), if door { 0 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn duplicate_during_door_hold_never_reaches_the_vm_and_a_failed_retry_stops() {
+        let settings = super::super::door::fixture_settings();
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), door: Some(settings),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.open_door();
+        server.set_login_gate(true);
+        let addr = server.listener.local_addr().unwrap();
+        let peer: SocketAddr = "192.0.2.20:1234".parse().unwrap();
+        let token = server.door_passes.as_ref().unwrap().lock().unwrap()
+            .issue("Hold Fixture", peer.ip(), Instant::now()).unwrap();
+        let mut first = MockClient::handshake(&mut server, addr);
+        server.clients[0].map.addr = peer;
+        let mut second = MockClient::handshake(&mut server, addr);
+        server.clients[1].map.addr = peer;
+        let topic = format!("rd={token}&retry=1");
+        // The socket reader, login parser, admission hold, and refusal all run normally.
+        let mut frame = topic.into_bytes();
+        frame.push(0);
+        first.send(&mut server, C2S_LOGIN, &frame);
+        assert!(matches!(server.clients[0].phase, Phase::DoorHold { .. }));
+        second.send(&mut server, C2S_LOGIN, &frame);
+        assert!(server.take_logins().is_empty());
+        assert!(server.clients.is_empty());
+        assert!(second.read_until(S2C_QUIT).iter().all(|(typ,_)| *typ != S2C_LINK));
+    }
+
+    #[test]
+    fn strict_guests_need_a_valid_record_and_cannot_evict_an_incumbent() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), require_hub_cert: true,
+            ..ServerConfig::default()
+        }).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+        let mut guest = vec![0u8; 34];
+        guest[1] = 0xff;
+        guest[24..28].copy_from_slice(&super::super::resource::res_id(b"Guest").to_le_bytes());
+        guest[28] = 26;
+
+        for invalid in [0x21, 0] {
+            // Neither an unknown mode nor a malformed member is a guest,
+            // even with the correct guest check word.
+            let mut bad_mode = guest.clone();
+            bad_mode[1] = invalid;
+            let mut peer = MockClient::handshake(&mut server, addr);
+            peer.send(&mut server, C2S_LOGIN, &bad_mode);
+            assert_eq!(peer.read_until(S2C_QUIT), vec![(S2C_QUIT, vec![6, 0])]);
+        }
+        let mut bad_check = guest.clone();
+        bad_check[24] ^= 1;
+        let mut peer = MockClient::handshake(&mut server, addr);
+        peer.send(&mut server, C2S_LOGIN, &bad_check);
+        assert_eq!(peer.read_until(S2C_QUIT), vec![(S2C_QUIT, vec![6, 0])]);
+        assert!(server.take_logins().is_empty());
+
+        let mut incumbent = MockClient::handshake(&mut server, addr);
+        incumbent.send(&mut server, C2S_LOGIN, &guest);
+        let conn = server.take_logins().pop().unwrap().connection;
+        assert!(server.login_ready_for_vm(conn));
+        assert!(incumbent.nothing_pending());
+        for admitted in [false, true] {
+            if admitted {
+                assert!(server.resolve_duplicate_key(conn).keep_new);
+                assert!(server.admit_login(conn));
+                assert!(server.bind_vm_client(conn, 77));
+            }
+            server.set_tick(100);
+            let mut newer = MockClient::handshake(&mut server, addr);
+            newer.send(&mut server, C2S_LOGIN, &guest);
+            assert_eq!(newer.read_until(S2C_QUIT), vec![(S2C_QUIT, vec![3, 0])]);
+            assert_eq!(server.clients.len(), 1);
+            assert_eq!(server.clients[0].conn_id, conn);
+            assert!(server.take_closed_clients().is_empty());
+            assert!(server.take_logins().is_empty());
+        }
+    }
+
+    #[test]
     fn member_credential_decodes_the_account_key() {
         // Decrypted 0x001a body from the recorded signed-in client login
         // (logs/tg-movement.cap.txt, decrypted under K_login 0x1A7318CD).
@@ -7302,8 +7778,7 @@ mod tests {
         assert_eq!(parse_login(&broken, &[]).account_key, None);
     }
 
-    #[test]
-    fn member_credential_uses_the_world_domain_cipher() {
+    fn example_member_record() -> Vec<u8> {
         // Inverse of tfm_decode, for building a client-side record in the test.
         fn tfm_encode(data: &mut [u8], key: &[u8]) {
             if key.is_empty() {
@@ -7319,8 +7794,6 @@ mod tests {
                 key_idx = if key_idx + 1 < key.len() { key_idx + 1 } else { 0 };
             }
         }
-        assert_eq!(login_domain_key(b"abc"), b"ace");
-
         let name = b"Bob";
         let mut record = vec![0u8; name.len() + 1 + 7];
         record[0] = (name.len() + 1) as u8;
@@ -7334,10 +7807,57 @@ mod tests {
         body.extend_from_slice(&record);
         body.extend_from_slice(&[0; 6]); // six-byte tail with discriminator 0
 
+        body
+    }
+
+    #[test]
+    fn member_credential_uses_the_world_domain_cipher() {
+        assert_eq!(login_domain_key(b"abc"), b"ace");
+        let body = example_member_record();
         let key = login_domain_key(b"tg.example");
         assert_eq!(parse_login(&body, &key).account_key.as_deref(), Some("Bob"));
         assert_eq!(parse_login(&body, b"wrong").account_key, None);
         assert_eq!(parse_login(&body, &[]).account_key, None);
+    }
+
+    #[test]
+    fn strict_member_requires_a_trusted_verdict() {
+        let body = example_member_record();
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), require_hub_cert: true,
+            login_domain_key: login_domain_key(b"tg.example"), ..ServerConfig::default()
+        }).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+        let mut peer = MockClient::handshake(&mut server, addr);
+        peer.send(&mut server, C2S_LOGIN, &body);
+        let conn = server.clients[0].conn_id;
+        assert!(!server.login_ready_for_vm(conn));
+        assert!(server.take_logins().is_empty());
+        assert!(server.lifecycle.held.contains(&conn));
+        assert!(!server.resolve_duplicate_key(conn).keep_new);
+        assert!(!server.admit_login(conn));
+        assert!(!server.bind_vm_client(conn, 77));
+        assert!(peer.nothing_pending());
+        peer.send(&mut server, C2S_CERT_ANSWER, &[0; 5]);
+        assert_eq!(peer.read_until(S2C_QUIT), vec![(S2C_QUIT, vec![9, 0])]);
+        assert!(!server.refuse_certification(conn, QuitReason::ClockSkew));
+        assert!(server.lifecycle.held.is_empty());
+        assert!(server.take_logins().is_empty());
+
+        let mut clock_peer = MockClient::handshake(&mut server, addr);
+        clock_peer.send(&mut server, C2S_LOGIN, &body);
+        let conn = server.clients[0].conn_id;
+        assert!(server.refuse_certification(conn, QuitReason::ClockSkew));
+        assert_eq!(clock_peer.read_until(S2C_QUIT), vec![(S2C_QUIT, vec![7, 0])]);
+
+        let mut idle = MockClient::handshake(&mut server, addr);
+        idle.send(&mut server, C2S_LOGIN, &body);
+        server.clients[0].phase = Phase::AwaitingCertificate { deadline: Instant::now() };
+        server.poll(Duration::ZERO).unwrap();
+        assert_eq!(idle.read_until(S2C_QUIT), vec![(S2C_QUIT, vec![9, 0])]);
+        assert!(server.clients.is_empty());
+        assert!(server.lifecycle.held.is_empty());
     }
 
     #[test]
@@ -8195,6 +8715,44 @@ mod tests {
         let mut input = anim_input_calls(object, steps);
         input.immediate = true;
         input
+    }
+
+    #[test]
+    fn private_image_animation_fanout_shares_looks_and_never_pins_the_scene() {
+        use super::super::images::{Out, WireImage};
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default()
+        }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let mut inputs = Vec::new();
+        let mut updates = HashMap::new();
+        // Every image belongs to just one link, but an animation dispatch
+        // still checks authoritative map, HUD and image ownership on each.
+        for id in 1..=8u32 {
+            let (mut c, _peer) = loopback_client();
+            c.conn_id = id.into();
+            c.sent_refresh = true;
+            c.phase = Phase::Active;
+            c.key = Some(7);
+            c.begin_map(Arc::from([]));
+            server.clients.push(c);
+            for n in 0..32 {
+                let object = id * 1000 + n;
+                let call = u64::from(object);
+                let image = WireImage {object, image_id:n+1, appid:0xffff, loc_kind:0, loc_id:0, vis:vec![]};
+                server.images.held.entry(id.into()).or_default().images.push(image.clone());
+                server.pending_image_frames.push(PendingImageFrame {
+                    conn:id.into(), order:call, frame:Out::Modify(image.clone()), children:vec![], retracted:None
+                });
+                updates.insert(call, vec![(id.into(),image)]);
+                inputs.push(image_anim_input_calls(object,&[(call,call,false,b"A",b"B")]));
+            }
+        }
+        let before = server.world.as_ref().unwrap().turf_appids.holders();
+        server.send_animation_frames_with(inputs, 10.0, 10.0, &updates);
+        // Previously 8*256 broadcasts + two modify frames per call + the
+        // per-link replay each held a separate full WireWorld descriptor.
+        assert_eq!(server.world.as_ref().unwrap().turf_appids.holders(), before);
     }
 
     fn appearances(frames: &[(u16, Vec<u8>)]) -> Vec<(u32, Vec<u8>)> {
@@ -10421,7 +10979,7 @@ mod tests {
         }
 
         // Clean keys still decode normally.
-        for name in ["Clean Player_1", "A.J-X", "O'Brien", "MixedCase99", "Café"] {
+        for name in ["Clean Player_1", "A.J-X", "O'Brien", "MixedCase99", "CafÃ©"] {
             let good = build_login_with_key(name.as_bytes());
             assert_eq!(parse_login(&good, &[]).account_key.as_deref(), Some(name));
         }

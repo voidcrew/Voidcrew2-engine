@@ -353,6 +353,13 @@ impl<'a> Vm<'a> {
             && self.master_completed.get().is_none()
         {
             self.master_completed.set(Some(self.now.get()));
+            if std::env::var_os("RUSTYOND_BOOT_INIT_TOTAL").is_some() {
+                if let Some(ms) = self.subsystem_init_total_ms() {
+                    eprintln!("[boot] subsystem_init_total_ms={ms:.2}");
+                } else {
+                    eprintln!("[boot] subsystem_init_total_ms=unavailable");
+                }
+            }
         }
     }
 
@@ -640,7 +647,7 @@ impl<'a> Vm<'a> {
         self.dump_proc_profile();
     }
 
-    pub(crate) fn memory_sample(&self, label: &str, request: Option<serde_json::Value>, server: Option<&crate::net::server::Server>) {
+    pub(crate) fn memory_sample(&self, label: &str, request: Option<serde_json::Value>, server: Option<&crate::net::server::Server>) -> serde_json::Value {
         let heap = self.heap();
         let objects = heap.arena_len() as usize;
         let list_memory = self.lists().memory_sample();
@@ -661,11 +668,16 @@ impl<'a> Vm<'a> {
         // of showing up only as a field count.
         let mut by_class: HashMap<usize, usize> = HashMap::new();
         let mut fields = 0;
-        let mut dead_objects = objects;
+        let mut live_objects = 0usize;
+        let mut virtual_turfs = 0usize;
         heap.for_each(&mut |id, class| {
             fields += heap.own_len(id);
             *by_class.entry(class as usize).or_insert(0) += 1;
-            dead_objects -= 1;
+            if crate::engine::tiles::is_tile(id) {
+                virtual_turfs += 1;
+            } else {
+                live_objects += 1;
+            }
         });
         let mut top: Vec<(usize, usize)> = by_class.into_iter().collect();
         top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
@@ -689,10 +701,11 @@ impl<'a> Vm<'a> {
         let (cache_entries, cache_bytes, cache_limit, weak_entries) = cache.memory_stats();
         let (rss, private, _) = super::progress::process_memory();
         let stores = crate::engine::memory::stores(self, server);
-        eprintln!("[mem-detail] {}", serde_json::json!({
+        let detail = serde_json::json!({
             "request": request, "stores": stores,
             "label": label, "tick": self.now.get(), "rss_bytes": rss, "private_bytes": private,
-            "object_slots": objects, "live_objects": objects - dead_objects, "dead_objects": dead_objects,
+            "object_slots": objects, "live_objects": live_objects, "dead_objects": objects - live_objects,
+            "virtual_turfs": virtual_turfs,
             "object_table_bytes": heap.arena_capacity() * size_of::<ObjSlot>(),
             "list_slots": lists, "dead_lists": list_memory.dead, "list_storage_bytes": list_memory.bytes,
             "assoc_entries": list_memory.assoc_entries,
@@ -705,7 +718,9 @@ impl<'a> Vm<'a> {
             "filter_cache_entries": self.world.filters.cache_sizes(),
             "refcounts": self.world.ref_counts.borrow().memory_stats(),
             "zero_count_reclamation_allowed": super::refcount::reclamation_allowed(objects + lists),
-        }));
+        });
+        eprintln!("[mem-detail] {detail}");
+        detail
     }
 
     /// Remove and return every queued client message (net loop side).

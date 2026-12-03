@@ -145,8 +145,13 @@ pub const MIN_CLIENT_VERSION: u32 = 490;
 #[repr(u16)]
 pub enum QuitReason {
     Unexpected = 2,
+    DuplicateKey = 3,
     VersionTooNew = 4,
     VersionTooOld = 5,
+    BadKey = 6,
+    /// Reserved for an established clock-skew verdict.
+    ClockSkew = 7,
+    CertificateFailed = 9,
 }
 
 /// Whether DD 516 has a handler for this c2s id on a logged-in link (its
@@ -453,7 +458,6 @@ pub fn measure_text_query(text: &str, style: &str, width: u16, id: u32) -> Vec<u
 }
 
 /// Reply to a c2s 0x00a9: [value\0][reqid u32 LE], backslashes doubled.
-#[cfg(test)]
 pub fn winget_reply(value: &str, reqid: u32) -> Vec<u8> {
     let mut w = Writer::new();
     // DD writes the string id with PutStr; backslashes are doubled by the

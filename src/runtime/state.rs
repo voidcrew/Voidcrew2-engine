@@ -1276,8 +1276,8 @@ impl Frame {
         Val { tag: 0x28, data: id }
     }
 
-    pub(crate) fn forwarded_args(&self) -> Vec<Val> {
-        self.args_list.get().map_or_else(|| self.args.as_ref().clone(), |id| self.list_items(id))
+    pub(crate) fn forwarded_args(&self) -> CallArgs {
+        self.args_list.get().map_or_else(|| CallArgs::from_slice(&self.args), |id| self.list_items(id).into())
     }
 
     /// Every atom in the world in dd.exe's `for(x in world)` order: mobs, objs, areas,
@@ -1842,7 +1842,7 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
         f.world.light_field_changed(object, kind, id);
     }
     if !is_atom {
-        super::filters::after_var_write(f, object, id, old != Some(val));
+        super::filters::after_var_write(f, object, class, id, old != Some(val));
     }
 }
 

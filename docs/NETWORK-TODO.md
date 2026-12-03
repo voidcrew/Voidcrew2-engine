@@ -359,6 +359,63 @@ the initial value, and two Guest clients on dd.exe have not been compared. A
 guest body without a valid check word is logged (dd.exe refuses it with reason
 6) but kept.
 
+### Optional admission gate for uncertified keys
+
+Pass `--require-hub-cert` with `--listen` to require a trusted verdict before a member
+claim can reach DM, including on loopback. This first pass has no hub verifier.
+Member logins therefore end with certificate failure (quit 9) within five seconds
+of the login record being processed. An unsolicited certificate answer cannot
+admit a member. Reason 7 is available to a server-side clock-skew verdict. The
+native clock comparison, stock challenge and acknowledgment/re-key are still open.
+
+A recognized guest record with a valid guest check word can proceed under its
+engine-derived guest name and through the normal VM ban gate. A bad guest record
+ends with quit 6. A checked guest cannot evict an existing or already waiting
+guest of the same key (quit 3). Strict links skip raw socket logging and map replay
+capture, which would otherwise store handshake material. The default login behavior
+is the one described above.
+
+### Logins vouched for by a stock DreamDaemon door
+
+`--login-mode required --door-url byond://<host>:<port> --door-issuer 127.0.0.1:<port>`
+(with `--listen`) admits only a login whose connect query is `rd=<pass>`. The pass comes
+from a tiny world on stock DreamDaemon (`tools/door/`), which is where BYOND verifies the
+account. `client.key` and `client.ckey` come from the pass, never from the login record;
+the game sees an empty connect query. A login without a live pass is sent to the door with
+a link. A start with these flags prints `[net] login mode: required (...)`; a supervisor
+should require that line before it lets anyone reach the game port.
+
+- The 64 hex digit shared secret is read from standard input (one line, an anonymous pipe)
+  before the world loads. A terminal, a missing or malformed secret, a non-loopback issuer
+  address, or an argument that only resembles a gate flag (`--login_mode`,
+  `--login-mode=required`, `--door_url`) ends the start with exit code 2. Setting
+  `RUSTYOND_REQUIRE_DOOR` in the service environment makes a start without the door fail
+  the same way, so a lost flag cannot open the server.
+- The door proves itself per request; the secret never crosses the socket. It fetches
+  `GET /challenge` (64 hex digits, single use, 10 s) and then
+  `GET /issue/<challenge>/<proof>/<addr>/<key>/<ckey>`, where the last three are the
+  lowercase hex of the player's address, key and ckey as stock DreamDaemon reports them and
+  `proof = sha1(secret "/" sha1(secret "/" challenge "/" addr "/" key "/" ckey))` over the
+  text exactly as sent. A pass is issued only when the engine's own `ckey()` of the key
+  equals the door's.
+- A pass is 256 random bits, lives 20 s, works once, and is bound to one key, one peer
+  address and one engine process. One pending pass per ckey, eight per address, 4,096 in
+  all. Issuing starts once the world can take players (after `Master` initialization on
+  /tg/station).
+- The first presentation waits one second before `world/IsBanned`. The same pass
+  presented again from the same address ends every link on it; from any other address it
+  is refused and nothing else changes. A fresh pass for a key that is already connected
+  replaces the older link (quit 3), as a second login does on DreamDaemon.
+- A link that has not sent its login within 15 s is closed. `world/Topic` is not handed
+  the sender's `Keys` list in this mode (nor with `--require-hub-cert`): nothing can
+  verify it.
+- `RUSTYOND_DOOR_EVENTS` prints `[door]` event lines (pass issued, pass redeemed,
+  redirect, VM identity match) without names or pass values. Raw socket logging and replay
+  capture stay off, as with `--require-hub-cert`.
+
+Not compared with dd.exe: nothing here has a stock counterpart except the duplicate-login
+quit reason.
+
 ## World lifecycle on the wire
 
 With the VM serving, a login waits for `world/IsBanned(key, address,

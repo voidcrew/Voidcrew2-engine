@@ -11,7 +11,9 @@ mod engine {
 mod binary;
 mod bytecode;
 mod commands;
+mod serve_samples;
 mod latency;
+mod load_client;
 use engine::metrics;
 use engine::tiles::{self, Proto, TileMap};
 mod input_trace;
@@ -360,6 +362,7 @@ fn start_client(
     server: &mut net::server::Server,
     vm: &Vm<'_>,
     login: &net::server::ClientLogin,
+    door_verified: bool,
 ) -> Option<u32> {
     // A world that never declares `/client` has no class for it; BYOND still
     // creates a built-in client, which this id stands for.
@@ -387,6 +390,11 @@ fn start_client(
         ("byond_build", Val::num(login.build as f32)),
     ] {
         vm.set_field_by_name(client, name, value);
+    }
+    if door_verified && net::door::events_enabled() {
+        let matched = vm.field_by_name(client, "key").is_some_and(|v| v.tag == 0x06 && vm.string_of(v.data) == login.key)
+            && vm.field_by_name(client, "ckey").is_some_and(|v| v.tag == 0x06 && vm.string_of(v.data) == runtime::ckey(&login.key));
+        eprintln!("[door] VM identity match={matched}");
     }
     vm.vm_clients.borrow_mut().push(client_id);
     // BYOND hands `/client/New` the existing world mob with this key as `usr`,
@@ -681,6 +689,7 @@ fn run_commands(
     let started = serve_timing_enabled().then(std::time::Instant::now);
     let count = ready.len();
     let execution = profiler::stage("command execution");
+    let _pressure = serve_samples::Phase::Vm.enter();
     for command in ready {
         let received = command.received_at();
         let connection = command.connection();
@@ -894,6 +903,8 @@ fn sync_client_views(
     resources: &[net::server::ResourceFile],
 ) {
     let _stage = profiler::stage("client views");
+    let _pressure = serve_samples::Phase::Views.enter();
+    let _send = serve_samples::SendTimer::start(false);
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
         if let Some(target) = client_view_target(vm, client_id) {
@@ -912,6 +923,8 @@ fn refresh_client_huds(
     resources: &[net::server::ResourceFile],
 ) {
     let _stage = profiler::stage("HUD");
+    let _pressure = serve_samples::Phase::Hud.enter();
+    let _send = serve_samples::SendTimer::start(false);
     for (connection, client_id) in server.active_vm_clients() {
         server.refresh_client_hud(vm, resources, connection, client_id);
     }
@@ -1794,6 +1807,7 @@ fn dispatch_mouse_ext(
 /// at runtime. Stock DD emits one appearance + clientbind pair per mutation.
 fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
     let _stage = profiler::stage("outbound verb updates");
+    let _send = serve_samples::SendTimer::start(false);
     let updates = vm.take_verb_updates();
     if updates.is_empty() {
         return;
@@ -1837,6 +1851,8 @@ fn flush_map_mutations(
     resources: &[net::server::ResourceFile],
 ) {
     let _stage = profiler::stage("map mutations");
+    let _pressure = serve_samples::Phase::Mutations.enter();
+    let _send = serve_samples::SendTimer::start(false);
     #[cfg(feature = "vm-counters")]
     let _scope = crate::vm_counters::scopes::publication(&vm.exec, vm.now.get());
     let _timer = Timer::start(Stage::MapFlush);
@@ -1884,9 +1900,11 @@ fn publish_outbound(
     mut map_window: bool,
 ) -> std::time::Duration {
     let mut window_time = std::time::Duration::ZERO;
+    let _send = serve_samples::SendTimer::start(false);
     let mut join = |server: &mut net::server::Server| {
         if std::mem::take(&mut map_window) {
             let started = std::time::Instant::now();
+            let _pressure = serve_samples::Phase::MapWorkers.enter();
             server.finish_map_tick(vm);
             window_time = started.elapsed();
         }
@@ -2205,6 +2223,7 @@ fn build_server_config(
     let dmb_path = std::path::Path::new(path);
     let mut config = net::server::ServerConfig::default();
     config.listen = addr;
+    config.require_hub_cert = args.iter().any(|arg| arg == "--require-hub-cert");
     if let Some(v) = option_value(args, "--version").and_then(parse_u32_arg) {
         config.version = v;
     }
@@ -2455,6 +2474,7 @@ mod client_category_tests {
 }
 
 fn measured_drain(vm: &Vm<'_>) {
+    let _pressure = serve_samples::Phase::Vm.enter();
     let _timer = Timer::start(Stage::Drain);
     vm.drain();
 }
@@ -2472,13 +2492,25 @@ fn headless_tick(vm: &Vm<'_>, report: &mut Option<metrics::Reporter>) {
 
 fn main() {
     let mut args = env::args().skip(1);
-    if args.next().as_deref() == Some("planet-preview") {
+    let command = args.next();
+    if command.as_deref() == Some("load-client") {
+        if let Err(error) = load_client::run(args) {
+            eprintln!("load-client: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if command.as_deref() == Some("planet-preview") {
         if let Err(error) = planet_preview::run(args) {
             eprintln!("planet-preview: {error}");
             std::process::exit(2);
         }
         return;
     }
+    let door = net::door::Settings::from_args(&env::args().collect::<Vec<_>>()).unwrap_or_else(|error| {
+        eprintln!("[net] {error}");
+        std::process::exit(2);
+    });
     // DM global initializers recurse much deeper than the default 8 MiB main
     // thread stack on a full tgstation world. The VM is non-Send, so instead
     // of moving it we run the entire program body on a large-stack worker.
@@ -2486,7 +2518,7 @@ fn main() {
     let worker = std::thread::Builder::new()
         .name("rustyond-vm".to_string())
         .stack_size(128 * 1024 * 1024)
-        .spawn(run)
+        .spawn(move || run(door))
         .expect("spawn VM worker");
     let joined = worker.join();
     // Library threads still waiting on the world get an error instead of hanging.
@@ -2498,7 +2530,7 @@ fn main() {
     }
 }
 
-fn run() {
+fn run(door: Option<net::door::Settings>) {
     if std::env::args().nth(1).as_deref() == Some("recipe-preview") {
         if let Err(error) = engine::recipe::preview::command(&std::env::args().skip(2).collect::<Vec<_>>()) {
             eprintln!("{error}");
@@ -2515,6 +2547,7 @@ fn run() {
     if args.len() < 2 {
         eprintln!("usage: {} <world.dmb> [--listen host:port] [--jobs N] [options]", args[0]);
         eprintln!("       {} planet-preview --help", args[0]);
+        eprintln!("       {} load-client --help", args[0]);
         return;
     }
     let path = &args[1];
@@ -4474,6 +4507,8 @@ fn run() {
                 let Some(mut config) = build_server_config(
                     path, &dmb_map, &args, listen, default_verb_category, login_domain_key, net_limits,
                 ) else { return };
+                let door_verified = door.is_some();
+                config.door = door;
                 // DD fixes the proc id width once, when the DMB loads; the
                 // handshake, 0x0011, 0x0026 and c2s verbs all follow it.
                 net::appearance::set_wide_verb_ids(vm.large_ids, vm.procs.len());
@@ -4566,6 +4601,7 @@ fn run() {
                 let mut commands = commands::CommandQueue::default();
                 commands.enable_timing(serve_timing_enabled());
                 let mut capture = profiler::Control::from_env(vm.proc_paths);
+                let mut samples = serve_samples::Window::from_env();
                 let mut previous_poll = std::time::Instant::now();
                 // VM and map-send time since the current tick began, for
                 // `world.cpu` and `world.map_cpu`.
@@ -4574,7 +4610,17 @@ fn run() {
                 let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
                 let mut world_arg_cache = WorldArgCache::default();
                 let mut last_tick = std::time::Instant::now();
+                let mut door_waiting = door_verified;
+                let has_station_master = door_verified
+                    && vm.proc_index.contains_key("/datum/controller/master/Initialize")
+                    && engine::level::bridge::global(&vm, "Master").is_some();
                 loop {
+                    // A listening socket precedes station initialization by many
+                    // seconds. Keep reconnecting clients on DD during that gap.
+                    if door_waiting && (!has_station_master || vm.master_completed.get().is_some()) {
+                        server.open_door();
+                        door_waiting = false;
+                    }
                     if let Some(capture) = &mut capture {
                         let was_active = profiler::active();
                         capture.poll(vm.now.get());
@@ -4637,9 +4683,12 @@ fn run() {
                         // information goes out. Commands that arrive between
                         // ticks run as they come (below).
                         vm.record_tick_cpu(busy, map_busy, last_tick.elapsed());
+                        last_tick = std::time::Instant::now();
+                        if let Some(samples) = &mut samples {
+                            samples.tick(interval, busy, &vm, &server, &commands);
+                        }
                         busy = std::time::Duration::ZERO;
                         map_busy = std::time::Duration::ZERO;
-                        last_tick = std::time::Instant::now();
                         let animation_clock_gap = f64::from(vm.world.tick_lag.get());
                         vm.advance_clock();
                         if profiler::active() {
@@ -4662,11 +4711,13 @@ fn run() {
                         run_commands(&vm, &mut server, &wire_resources, ready);
                         clear_last_target(&vm.world);
                         let world_work = profiler::stage("world tick and client Stat");
+                        let vm_phase = serve_samples::Phase::Vm.enter();
                         vm.world_tick();
                         // DD's per-tick client update runs the due `client/Stat`
                         // cycles, for links that are fully connected.
                         vm.set_stat_ready(server.stat_ready_clients());
                         vm.run_stat_cycles();
+                        drop(vm_phase);
                         drop(world_work);
                         let vm_time = vm_started.map(|started| started.elapsed());
                         if let Some(census) = &mut census { census.poll(&vm, Some(&server)); }
@@ -4742,8 +4793,10 @@ fn run() {
                             // The world's timing frame belongs to the head of the
                             // login data, not to the delayed mob-bound burst: TG's
                             // /client/New can set client.fps before its mob exists.
-                            server.send_initial_timing(login.connection);
-                            let started_client = start_client(server, &vm, &login);
+                            if !door_verified {
+                                server.send_initial_timing(login.connection);
+                            }
+                            let started_client = start_client(server, &vm, &login, door_verified);
                             let new_slept = vm.exec.suspended.replace(false);
                             if let Some(client_id) = started_client {
                                 // DD checks the mob once New returns, however long it sleeps.

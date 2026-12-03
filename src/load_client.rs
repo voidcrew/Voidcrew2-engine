@@ -1,0 +1,966 @@
+//! Headless, warm-cache players for a loopback RustDream benchmark.
+use crate::net::{
+    bytes::{Reader, Writer, le32},
+    cipher::decrypt_body,
+    frame::{Frame, FrameReader, encode_c2s, encode_frame},
+    handshake::{Handshake, login_key, session_key},
+    messages::*,
+    resource::res_id,
+    world::{DIR_EAST, DIR_NORTH, DIR_SOUTH, DIR_WEST},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs,
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+const HELP: &str = "byond-dmb load-client --connect 127.0.0.1:PORT --clients N --script FILE
+  --ramp SECONDS       first-to-last login interval (default 2/s, maximum 3/s)
+  --duration SECONDS   hold after last login attempt (default 60, maximum 43200)
+  --stop-file PATH     finish early when this local file appears
+N is 1..80. Each player makes one guest connection. Output is JSON Lines on stdout.
+Scripts repeat. One command per line. # begins a comment on its own line:
+  walk north|south|east|west     turn north|south|east|west
+  click DX DY  (each -1..1, relative to the latest server-reported map position)
+  speak TEXT   open   close    (Voidcrew connected-player benchmark actions)
+  idle SECONDS (fractional seconds allowed)
+The client treats static resources as cached and acknowledges tgui windows without rendering.";
+
+enum Action {
+    Send(&'static str, u16, Vec<u8>),
+    Click(i16, i16),
+    Idle(Duration),
+}
+
+fn seconds(text: &str, max: f64) -> Result<Duration, String> {
+    let n: f64 = text
+        .parse()
+        .map_err(|_| format!("invalid seconds {text:?}"))?;
+    if !n.is_finite() || !(0.0..=max).contains(&n) {
+        return Err(format!("seconds outside 0..{max}: {text:?}"));
+    }
+    Ok(Duration::from_secs_f64(n))
+}
+
+fn href_value(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            write!(&mut out, "%{b:02X}").unwrap();
+        }
+    }
+    out
+}
+
+fn topic(href: &str) -> Vec<u8> {
+    Writer::new().cstr(href).finish()
+}
+
+fn click(x: u16, y: u16) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.raw(&[3, 0, 0xff, 0xff, 0, 0])
+        .u8(3)
+        .u16le(x)
+        .u16le(y)
+        .u8(3)
+        .u8(0)
+        .u8(3)
+        .u16le(x)
+        .u16le(y)
+        .u8(2)
+        .cstr("mapwindow.map")
+        .u8(2)
+        .cstr("left=1;button=left;icon-x=16;icon-y=16");
+    w.into_vec()
+}
+
+fn parse_script(script: &str) -> Result<Vec<Action>, String> {
+    let mut actions = Vec::new();
+    for (i, line) in script.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (verb, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let arg = arg.trim();
+        let invalid = || format!("invalid script line {}: {line:?}", i + 1);
+        let action = match verb {
+            "idle" => Action::Idle(seconds(arg, 43200.0)?),
+            "walk" | "turn" => {
+                let dir = match arg {
+                    "north" => DIR_NORTH,
+                    "south" => DIR_SOUTH,
+                    "east" => DIR_EAST,
+                    "west" => DIR_WEST,
+                    _ => return Err(invalid()),
+                };
+                if verb == "walk" {
+                    Action::Send("walk", C2S_INPUT, vec![0, 0, dir])
+                } else {
+                    Action::Send(
+                        "turn",
+                        C2S_TOPIC,
+                        topic(&format!("?rdload_action=turn&direction={arg}")),
+                    )
+                }
+            }
+            "speak" if !arg.is_empty() && arg.len() <= 256 => Action::Send(
+                "speak",
+                C2S_TOPIC,
+                topic(&format!("?rdload_action=speak&text={}", href_value(arg))),
+            ),
+            "open" | "close" if arg.is_empty() => Action::Send(
+                if verb == "open" { "open" } else { "close" },
+                C2S_TOPIC,
+                topic(&format!("?rdload_action={verb}")),
+            ),
+            "click" => {
+                let mut words = arg.split_whitespace();
+                let mut coordinate = || {
+                    words
+                        .next()
+                        .and_then(|v| v.parse::<i16>().ok())
+                        .filter(|n| (-1..=1).contains(n))
+                        .ok_or_else(invalid)
+                };
+                let (x, y) = (coordinate()?, coordinate()?);
+                if words.next().is_some() {
+                    return Err(invalid());
+                }
+                Action::Click(x, y)
+            }
+            _ => return Err(invalid()),
+        };
+        actions.push(action);
+    }
+    if actions.is_empty() {
+        return Err("empty script".into());
+    }
+    Ok(actions)
+}
+
+/// The normal guest credential used in the engine's guest fixture. The game
+/// gets the player's fixture label in /client/New(TopicData) and a Guest key.
+fn guest_login(label: &str) -> (String, Vec<u8>) {
+    let mut digest = *b"RustDreamBench00";
+    digest[13..].copy_from_slice(&label.as_bytes()[label.len() - 3..]);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let name = format!("Guest-{}", res_id(hex.as_bytes()));
+    let mut w = Writer::new();
+    w.cstr(&format!("?rdload={label}"))
+        .u8(0xff)
+        .raw(&[0; 13])
+        .u8(0)
+        .u32le(0)
+        .u8(0x7f)
+        .raw(&digest)
+        .u32le(res_id(format!("Guest{hex}").as_bytes()))
+        .u8(0x1a)
+        .raw(&[0; 5]);
+    (name, w.into_vec())
+}
+
+#[derive(Default)]
+struct Traffic {
+    bytes: u64,
+    // Completed wire frames, including headers, cipher checksum, and sequence.
+    kinds: BTreeMap<u16, (u64, u64)>,
+}
+
+impl Traffic {
+    fn frame(&mut self, typ: u16, len: usize) {
+        let (messages, bytes) = self.kinds.entry(typ).or_default();
+        *messages += 1;
+        *bytes += len as u64;
+    }
+    fn add(&mut self, other: &Self) {
+        self.bytes += other.bytes;
+        for (typ, (count, size)) in &other.kinds {
+            let (messages, bytes) = self.kinds.entry(*typ).or_default();
+            *messages += count;
+            *bytes += size;
+        }
+    }
+    fn by_kind(&self) -> Value {
+        self.kinds
+            .iter()
+            .map(|(typ, (messages, bytes))| {
+                (
+                    format!("0x{typ:04x}"),
+                    json!({"messages":messages, "bytes":bytes}),
+                )
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    rx: Traffic,
+    tx: Traffic,
+    ready: bool,
+    rtts: u64,
+    rtt_sum_ms: f64,
+    rtt_max_ms: f64,
+    actions: u64,
+    attempted: BTreeMap<&'static str, u64>,
+    sent: BTreeMap<&'static str, u64>,
+    unavailable: BTreeMap<&'static str, u64>,
+}
+
+impl Stats {
+    fn add(&mut self, s: &Self) {
+        self.rx.add(&s.rx);
+        self.tx.add(&s.tx);
+        self.rtts += s.rtts;
+        self.rtt_sum_ms += s.rtt_sum_ms;
+        self.rtt_max_ms = self.rtt_max_ms.max(s.rtt_max_ms);
+        self.actions += s.actions;
+        for (dst, src) in [
+            (&mut self.attempted, &s.attempted),
+            (&mut self.sent, &s.sent),
+            (&mut self.unavailable, &s.unavailable),
+        ] {
+            for (&name, count) in src {
+                *dst.entry(name).or_default() += count;
+            }
+        }
+    }
+    fn insert(&self, value: &mut Value, details: bool) {
+        value["rx_bytes"] = self.rx.bytes.into();
+        value["tx_bytes"] = self.tx.bytes.into();
+        value["actions"] = self.actions.into();
+        value["rtt_count"] = self.rtts.into();
+        value["rtt_mean_ms"] = (self.rtts > 0)
+            .then(|| self.rtt_sum_ms / self.rtts as f64)
+            .into();
+        value["rtt_max_ms"] = (self.rtts > 0).then_some(self.rtt_max_ms).into();
+        if details {
+            value["rx_by_kind"] = self.rx.by_kind();
+            value["tx_by_kind"] = self.tx.by_kind();
+            value["action_attempts"] = json!(self.attempted);
+            value["action_frames_sent"] = json!(self.sent);
+            value["actions_without_target"] = json!(self.unavailable);
+        }
+    }
+}
+
+struct Pending {
+    typ: u16,
+    bytes: Vec<u8>,
+    offset: usize,
+    action: Option<&'static str>,
+}
+
+struct Link {
+    stream: TcpStream,
+    reader: FrameReader,
+    output: VecDeque<Pending>,
+    key: u32,
+    sequence: u16,
+    logged_in: bool,
+    login: Vec<u8>,
+    started: Instant,
+    next_health: Instant,
+    marker: Option<(u32, Instant)>,
+    next_marker_id: u32,
+    next_action: Instant,
+    action: usize,
+    // The initial world-state gives both zero-based axes. A step or teleport
+    // updates the axes that changed; each axis precedes its window-tile offset.
+    position: [Option<u16>; 2],
+    // The desktop is fixed at 800x600. Voidcrew moves a four-pixel split
+    // handle to fit the map and then asks for the map pane's new width.
+    map_width: u16,
+}
+
+impl Link {
+    fn connect(addr: SocketAddr, id: usize, login: Vec<u8>, now: Instant) -> Result<Self, String> {
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+            .map_err(|e| e.to_string())?;
+        stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+        stream.set_nodelay(true).map_err(|e| e.to_string())?;
+        let hs = Handshake {
+            proto: SERVER_PROTOCOL_VERSION.into(),
+            field2: 276,
+            field3: 0x1122_3344 + id as u32,
+            extra1: (BYOND_BUILD << 16) | 7,
+        };
+        let bytes = encode_frame(C2S_HANDSHAKE, &hs.encode()).unwrap();
+        Ok(Self {
+            stream,
+            reader: FrameReader::new(),
+            output: [Pending {
+                typ: C2S_HANDSHAKE,
+                bytes,
+                offset: 0,
+                action: None,
+            }]
+            .into(),
+            key: session_key(&hs),
+            sequence: hs.first_seq(),
+            logged_in: false,
+            login,
+            started: now,
+            next_health: now,
+            marker: None,
+            next_marker_id: 1,
+            next_action: now,
+            action: 0,
+            position: [None, None],
+            map_width: 500,
+        })
+    }
+
+    fn send(&mut self, typ: u16, body: &[u8]) -> Result<(), String> {
+        self.queue(typ, body, None)
+    }
+
+    fn queue(&mut self, typ: u16, body: &[u8], action: Option<&'static str>) -> Result<(), String> {
+        if self.output.len() >= 256 {
+            return Err("outgoing queue full".into());
+        }
+        let bytes = encode_c2s(self.sequence, typ, body, self.key).ok_or("frame too large")?;
+        self.sequence = self.sequence.wrapping_add(1);
+        self.output.push_back(Pending {
+            typ,
+            bytes,
+            offset: 0,
+            action,
+        });
+        Ok(())
+    }
+
+    fn receive(&mut self, frame: Frame, now: Instant, stats: &mut Stats) -> Result<(), String> {
+        let typ = frame.typ;
+        if typ == S2C_QUIT {
+            let body = if self.logged_in {
+                decrypt_body(&frame.payload, self.key).unwrap_or_default()
+            } else {
+                frame.payload
+            };
+            let reason = body.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+            return Err(format!("server quit (reason {reason:?})"));
+        }
+        // Payload is opaque for counted map, sound and interface messages.
+        // Decrypt only the handful that drive link and window state.
+        if !matches!(
+            typ,
+            S2C_HANDSHAKE
+                | S2C_CLIENT_READY
+                | S2C_SELFREF
+                | S2C_WORLDSTATE
+                | S2C_SYNC_MARKER
+                | C2S_SYNC_MARKER
+                | S2C_WINGET
+                | S2C_WINSET
+                | S2C_MEASURE_TEXT
+                | S2C_BROWSE
+                | S2C_OUTPUT
+        ) {
+            return Ok(());
+        }
+        let body = decrypt_body(&frame.payload, self.key)
+            .map_err(|_| format!("checksum for 0x{typ:04x}"))?;
+        let mut r = Reader::new(&body);
+        match typ {
+            S2C_HANDSHAKE if !self.logged_in => {
+                self.key = login_key(self.key, body.get(11..).ok_or("short handshake response")?);
+                self.logged_in = true;
+                let login = std::mem::take(&mut self.login);
+                self.send(C2S_LOGIN, &login)?;
+            }
+            S2C_CLIENT_READY => {
+                self.send(C2S_RESDECLARE, &[])?;
+                self.send(C2S_PRODUCED, &[])?;
+            }
+            S2C_SELFREF => stats.ready = true,
+            S2C_WORLDSTATE => {
+                let flags = r.u8().ok_or("short worldstate")?;
+                for (axis, mask) in self.position.iter_mut().zip([0x02, 0x04]) {
+                    if flags & mask != 0 {
+                        *axis = Some(r.u16le().ok_or("short worldstate axis")?);
+                        r.u16le().ok_or("short worldstate offset")?;
+                    }
+                }
+            }
+            C2S_SYNC_MARKER => self.send(C2S_IDLE_REPLY, &body)?,
+            S2C_SYNC_MARKER => {
+                if let Some((id, sent)) = self.marker
+                    && le32(&body) == Some(id)
+                {
+                    let ms = now.duration_since(sent).as_secs_f64() * 1000.0;
+                    stats.rtts += 1;
+                    stats.rtt_sum_ms += ms;
+                    stats.rtt_max_ms = stats.rtt_max_ms.max(ms);
+                    self.marker = None;
+                }
+            }
+            S2C_WINSET => {
+                let control = r.cstr().ok_or("short winset control")?;
+                let props = r.cstr().ok_or("short winset properties")?;
+                if control == b"mainwindow.split" {
+                    for prop in String::from_utf8_lossy(props).split(';') {
+                        if let Some(pct) = prop
+                            .strip_prefix("splitter=")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|n| n.is_finite())
+                        {
+                            self.map_width =
+                                ((800.0 * pct / 100.0).round() - 4.0).clamp(0.0, 796.0) as u16;
+                        }
+                    }
+                }
+            }
+            S2C_WINGET => {
+                let control = r.cstr().ok_or("short winget control")?;
+                let prop = r.cstr().ok_or("short winget property")?;
+                let id = r.u32le().ok_or("short winget id")?;
+                let flag = r.u8().ok_or("short winget flag")?;
+                let value = self.winget_value(control, prop, flag);
+                self.send(S2C_WINGET, &winget_reply(&value, id))?;
+            }
+            S2C_MEASURE_TEXT => {
+                let id = body.last_chunk::<4>().ok_or("short MeasureText")?;
+                let mut w = Writer::new();
+                self.send(
+                    C2S_MEASURE_TEXT,
+                    &w.u16le(u16::MAX).u16le(u16::MAX).raw(id).finish(),
+                )?;
+            }
+            S2C_BROWSE => {
+                let html = r.cstr().unwrap_or_default();
+                let params = r.cstr().unwrap_or_default();
+                if r.u8() != Some(0) {
+                    return Ok(());
+                }
+                if params == b"window=asset_cache_browser&file=asset_cache_send_verify.htm" {
+                    // The browse queue is FIFO. Only acknowledge the exact
+                    // receipt sent by browse_queue_flush after its assets.
+                    let job = html
+                        .strip_prefix(
+                            b"<script>window.location.href='byond://?asset_cache_confirm_arrival=",
+                        )
+                        .and_then(|rest| rest.strip_suffix(b"'</script>"))
+                        .and_then(|s| std::str::from_utf8(s).ok())
+                        .and_then(|s| s.parse::<u32>().ok());
+                    if let Some(job) = job {
+                        self.send(
+                            C2S_TOPIC,
+                            &topic(&format!("?asset_cache_confirm_arrival={job}")),
+                        )?;
+                    }
+                } else if html.windows(13).any(|s| s == b"tgui:windowId") {
+                    let params = String::from_utf8_lossy(params);
+                    if let Some(id) = params.split(';').find_map(|s| s.strip_prefix("window=")) {
+                        self.window_event(id, "ready")?;
+                    }
+                }
+            }
+            S2C_OUTPUT => {
+                let value = r.cstr().unwrap_or_default();
+                // Suspended windows receive an encoded JSON ping when reopened.
+                if value.len() < 256 {
+                    let lower = String::from_utf8_lossy(value).to_ascii_lowercase();
+                    if lower.contains("%22type%22%3a%22ping%22") {
+                        let control = String::from_utf8_lossy(r.cstr().unwrap_or_default());
+                        if let Some(id) = control.strip_suffix(":update") {
+                            self.window_event(id.trim_end_matches(".browser"), "ping/reply")?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn window_event(&mut self, id: &str, event: &str) -> Result<(), String> {
+        if !id.is_empty()
+            && id.len() <= 80
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            self.send(
+                C2S_TOPIC,
+                &topic(&format!("?tgui=1&window_id={id}&type={event}")),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn winget_value(&self, controls: &[u8], prop: &[u8], flag: u8) -> String {
+        let value = |control: &[u8]| -> String {
+            if flag == 1 || prop == b"type" {
+                match control {
+                    b"asset_cache_browser" | b"browseroutput" | b"statbrowser" => "BROWSER",
+                    b"tgui_say" => "MAIN",
+                    name if name.starts_with(b"tgui-window-") => "MAIN",
+                    _ => "",
+                }
+                .into()
+            } else {
+                match prop {
+                    b"dpi" => "96".into(),
+                    b"size" if control == b"mapwindow" => format!("{}x600", self.map_width),
+                    b"size" => "800x600".into(),
+                    b"is-visible" => "true".into(),
+                    _ => String::new(),
+                }
+            }
+        };
+        if !controls.contains(&b';') {
+            return value(controls);
+        }
+        let prop = String::from_utf8_lossy(prop);
+        controls
+            .split(|&b| b == b';')
+            .filter(|ctl| !ctl.is_empty())
+            .map(|ctl| format!("{}.{}={}", String::from_utf8_lossy(ctl), prop, value(ctl)))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        stats: &mut Stats,
+        script: &[Action],
+        scratch: &mut [u8],
+    ) -> Result<(), String> {
+        // A map burst on one socket must leave the other players time to send.
+        for _ in 0..8 {
+            match self.stream.read(scratch) {
+                Ok(0) => return Err("server closed socket (EOF)".into()),
+                Ok(n) => {
+                    stats.rx.bytes += n as u64;
+                    self.reader.feed(&scratch[..n]);
+                    let mut before = self.reader.buffered();
+                    while let Some(frame) = self.reader.next()? {
+                        let after = self.reader.buffered();
+                        stats.rx.frame(frame.typ, before - after);
+                        before = after;
+                        self.receive(frame, now, stats)?;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        if !stats.ready && now.duration_since(self.started) >= Duration::from_secs(180) {
+            return Err("did not receive player binding within 180s".into());
+        }
+        if self.logged_in && now >= self.next_health {
+            self.send(C2S_KEEPALIVE, &[])?;
+            if let Some((_, sent)) = self.marker {
+                if now.duration_since(sent) > Duration::from_secs(120) {
+                    return Err("no marker reply within 120s".into());
+                }
+            } else {
+                let id = self.next_marker_id;
+                self.send(C2S_SYNC_MARKER, &id.to_le_bytes())?;
+                self.marker = Some((id, now));
+                self.next_marker_id = id.wrapping_add(1);
+            }
+            self.next_health = now + Duration::from_secs(5);
+        }
+        if stats.ready && now >= self.next_action {
+            let mut delay = Duration::from_millis(200);
+            match &script[self.action] {
+                Action::Send(name, typ, body) => {
+                    *stats.attempted.entry(name).or_default() += 1;
+                    self.queue(*typ, body, Some(name))?;
+                }
+                Action::Click(dx, dy) => {
+                    *stats.attempted.entry("click").or_default() += 1;
+                    let x = self.position[0].and_then(|x| x.checked_add_signed(*dx));
+                    let y = self.position[1].and_then(|y| y.checked_add_signed(*dy));
+                    if let (Some(x), Some(y)) = (x, y) {
+                        self.queue(C2S_INPUT, &click(x, y), Some("click"))?;
+                    } else {
+                        *stats.unavailable.entry("click").or_default() += 1;
+                    }
+                }
+                Action::Idle(time) => {
+                    *stats.attempted.entry("idle").or_default() += 1;
+                    delay = (*time).max(Duration::from_millis(10));
+                }
+            }
+            self.next_action = now + delay;
+            self.action = (self.action + 1) % script.len();
+        }
+        while let Some(pending) = self.output.front_mut() {
+            match self.stream.write(&pending.bytes[pending.offset..]) {
+                Ok(0) => return Err("socket stopped accepting output".into()),
+                Ok(n) => {
+                    stats.tx.bytes += n as u64;
+                    pending.offset += n;
+                    if pending.offset == pending.bytes.len() {
+                        stats.tx.frame(pending.typ, pending.offset);
+                        if let Some(name) = pending.action {
+                            *stats.sent.entry(name).or_default() += 1;
+                            stats.actions += 1;
+                        }
+                        self.output.pop_front();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Player {
+    label: String,
+    guest: String,
+    link: Option<Link>,
+    stats: Stats,
+    reason: Option<String>,
+}
+
+fn emit(mut value: Value) -> Result<(), String> {
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_millis() as u64;
+    value["unix_ms"] = unix_ms.into();
+    let mut out = io::stdout().lock();
+    writeln!(out, "{value}")
+        .and_then(|_| out.flush())
+        .map_err(|e| e.to_string())
+}
+
+fn report(event: &str, players: &[Player], start: Instant, requested: usize) -> Result<(), String> {
+    let mut total = Stats::default();
+    for p in players {
+        total.add(&p.stats);
+    }
+    let mut row = json!({"event":event,"elapsed_s":start.elapsed().as_secs_f64(),"requested":requested,
+        "attempted":players.len(),"active":players.iter().filter(|p|p.link.is_some()).count(),
+        "ready":players.iter().filter(|p|p.link.is_some() && p.stats.ready).count(),
+        "disconnects":players.iter().filter(|p|p.reason.is_some()).count()});
+    total.insert(&mut row, event == "summary");
+    emit(row)
+}
+
+pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut connect = None;
+    let mut clients = None;
+    let mut ramp = None;
+    let mut duration = Duration::from_secs(60);
+    let mut script = None;
+    let mut stop_file = None;
+    while let Some(arg) = args.next() {
+        if arg == "--help" || arg == "-h" {
+            println!("{HELP}");
+            return Ok(());
+        }
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {arg}"))?;
+        match arg.as_str() {
+            "--connect" => connect = Some(value),
+            "--clients" => {
+                clients = Some(value.parse::<usize>().map_err(|_| "invalid player count")?)
+            }
+            "--ramp" => ramp = Some(seconds(&value, 43200.0)?),
+            "--duration" => duration = seconds(&value, 43200.0)?,
+            "--script" => script = Some(PathBuf::from(value)),
+            "--stop-file" => stop_file = Some(PathBuf::from(value)),
+            _ => return Err(format!("unknown option {arg}")),
+        }
+    }
+    let count = clients
+        .filter(|n| (1..=80).contains(n))
+        .ok_or("--clients must be 1..80")?;
+    let connect = connect.ok_or("missing --connect")?;
+    let addrs: Vec<_> = connect
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .collect();
+    if addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback() && a.port() != 0) {
+        return Err("--connect must resolve exclusively to loopback".into());
+    }
+    // Match the harness's IPv4 listener when localhost also resolves to ::1.
+    let addr = *addrs.iter().find(|a| a.is_ipv4()).unwrap_or(&addrs[0]);
+    let path = script.ok_or("missing --script")?;
+    let script =
+        parse_script(&fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?)?;
+    let gap = ramp
+        .map_or(Duration::from_millis(500), |r| {
+            r / count.saturating_sub(1).max(1) as u32
+        })
+        .max(Duration::from_millis(334));
+    if duration.is_zero() {
+        return Err("duration must be positive".into());
+    }
+    let start = Instant::now();
+    emit(
+        json!({"event":"start","connect":addr.to_string(),"requested":count,"login_gap_s":gap.as_secs_f64(),
+        "duration_s":duration.as_secs_f64(),"cache":"warm","script":path.display().to_string()}),
+    )?;
+    let mut next_login = start;
+    let mut next_sample = start + Duration::from_secs(30);
+    let mut stop_at = None;
+    let mut players = Vec::with_capacity(count);
+    let mut scratch = vec![0; 32768];
+    loop {
+        let now = Instant::now();
+        if stop_file.as_ref().is_some_and(|p| p.is_file()) || stop_at.is_some_and(|end| now >= end)
+        {
+            break;
+        }
+        if players.len() < count && now >= next_login {
+            let id = players.len() + 1;
+            let label = format!("rdload{id:03}");
+            let (guest, login) = guest_login(&label);
+            let (link, reason) = match Link::connect(addr, id, login, now) {
+                Ok(link) => (Some(link), None),
+                Err(e) => (None, Some(format!("connect: {e}"))),
+            };
+            if let Some(e) = &reason {
+                emit(
+                    json!({"event":"disconnect","player":label,"elapsed_s":start.elapsed().as_secs_f64(),"reason":e}),
+                )?;
+            }
+            players.push(Player {
+                label,
+                guest,
+                link,
+                stats: Stats::default(),
+                reason,
+            });
+            next_login = Instant::now() + gap;
+            if id == count {
+                stop_at = Some(Instant::now() + duration);
+            }
+        }
+        for player in &mut players {
+            if let Some(link) = &mut player.link {
+                let was_ready = player.stats.ready;
+                if let Err(e) = link.poll(Instant::now(), &mut player.stats, &script, &mut scratch)
+                {
+                    emit(
+                        json!({"event":"disconnect","player":player.label,"elapsed_s":start.elapsed().as_secs_f64(),"reason":e}),
+                    )?;
+                    player.reason = Some(e);
+                    player.link = None;
+                } else if !was_ready && player.stats.ready {
+                    emit(
+                        json!({"event":"ready","player":player.label,"guest":player.guest,"elapsed_s":start.elapsed().as_secs_f64()}),
+                    )?;
+                }
+            }
+        }
+        if now >= next_sample {
+            report("sample", &players, start, count)?;
+            next_sample += Duration::from_secs(30);
+        }
+        if players.len() == count && players.iter().all(|p| p.link.is_none()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for p in &players {
+        let mut row = json!({"event":"player","player":p.label,"guest":p.guest,"ready":p.stats.ready,"disconnect_reason":p.reason});
+        p.stats.insert(&mut row, true);
+        emit(row)?;
+    }
+    report("summary", &players, start, count)?;
+    if players.len() != count || players.iter().any(|p| p.reason.is_some() || !p.stats.ready) {
+        return Err("cohort incomplete; see JSONL for player results".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::server::{Server, ServerConfig};
+    use std::collections::HashSet;
+
+    #[test]
+    fn fit_viewport_reads_both_control_sizes_and_resizes_the_map() {
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let started = Instant::now();
+        let (_, login) = guest_login("rdload001");
+        let mut link = Link::connect(server.local_addr().unwrap(), 1, login, started).unwrap();
+        let mut stats = Stats::default();
+        let mut scratch = [0; 4096];
+        let script = [Action::Idle(Duration::from_secs(60))];
+        let mut pump = |server: &mut Server, stats: &mut Stats| {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "winget deadline exceeded"
+            );
+            link.poll(Instant::now(), stats, &script, &mut scratch)
+                .unwrap();
+            server.poll(Duration::from_millis(1)).unwrap();
+        };
+        while !stats.ready {
+            pump(&mut server, &mut stats);
+        }
+        let login = server.take_logins().pop().unwrap();
+        server.bind_vm_client(login.connection, 1);
+        server.send_winget_query(1, "mainwindow.split;mapwindow", "size", 101, 0);
+        server.send_to_clients(
+            &[1],
+            S2C_WINSET,
+            &winset("mainwindow.split", "splitter=60.5"),
+        );
+        server.send_winget_query(1, "mapwindow", "size", 102, 0);
+        let mut replies = vec![];
+        while replies.len() < 2 {
+            pump(&mut server, &mut stats);
+            replies.extend(server.take_winget_replies());
+        }
+        assert_eq!(
+            replies,
+            [
+                (
+                    101,
+                    "mainwindow.split.size=800x600;mapwindow.size=500x600".into()
+                ),
+                (102, "480x600".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn script_uses_the_servers_input_shapes() {
+        let script = parse_script("# comment\nwalk east\nclick 1 -1\nidle 0.1\nspeak hello & goodbye\nturn west\nopen\nclose").unwrap();
+        let Action::Send("walk", C2S_INPUT, bytes) = &script[0] else {
+            panic!("expected walk")
+        };
+        assert!(matches!(
+            parse_input(bytes, true),
+            Some(InputCommand::Move { dir: DIR_EAST })
+        ));
+        assert!(matches!(&script[1], Action::Click(1, -1)));
+        let Action::Send("speak", C2S_TOPIC, bytes) = &script[3] else {
+            panic!("expected speech")
+        };
+        assert_eq!(bytes, b"?rdload_action=speak&text=hello%20%26%20goodbye\0");
+        for bad in [
+            "walk foo",
+            "click 0 2",
+            "idle -4",
+            "idle NaN",
+            "close foo",
+            "",
+        ] {
+            assert!(parse_script(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn warm_cache_guest_links_get_unique_logins_and_marker_echoes() {
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let now = Instant::now();
+        let mut links = Vec::new();
+        let mut expected = HashSet::new();
+        for id in 1..=2 {
+            let (name, login) = guest_login(&format!("rdload{id:03}"));
+            expected.insert(name);
+            links.push((
+                Link::connect(server.local_addr().unwrap(), id, login, now).unwrap(),
+                Stats::default(),
+            ));
+        }
+        let mut scratch = [0; 4096];
+        let script =
+            parse_script("idle 0\nwalk east\nclick 0 -1\nturn west\nspeak Testing\nopen\nclose")
+                .unwrap();
+        while links.iter().any(|(_, s)| s.actions < 6 || s.rtts == 0) {
+            assert!(
+                now.elapsed() < Duration::from_secs(3),
+                "guest login timed out"
+            );
+            for (link, s) in &mut links {
+                if s.actions < 6 {
+                    link.next_action = now;
+                }
+                link.poll(Instant::now(), s, &script, &mut scratch).unwrap();
+            }
+            server.poll(Duration::from_millis(1)).unwrap();
+        }
+        let logins = server.take_logins();
+        let mut received = vec![];
+        let mut clicks = vec![];
+        let mut commands = vec![];
+        while received.len() < 8 || clicks.len() < 2 || commands.len() < 2 {
+            assert!(
+                now.elapsed() < Duration::from_secs(3),
+                "unfinished server dispatch"
+            );
+            server.poll(Duration::from_millis(1)).unwrap();
+            received.extend(server.take_topics());
+            clicks.extend(server.take_mouse());
+            commands.extend(server.take_commands());
+        }
+        for login in &logins {
+            let topics: Vec<_> = received
+                .iter()
+                .filter(|t| t.connection == login.connection)
+                .map(|t| t.href.as_str())
+                .collect();
+            assert_eq!(
+                topics,
+                [
+                    "rdload_action=turn&direction=west",
+                    "rdload_action=speak&text=Testing",
+                    "rdload_action=open",
+                    "rdload_action=close"
+                ]
+            );
+            let mouse = clicks
+                .iter()
+                .find(|m| m.connection == login.connection)
+                .unwrap();
+            assert!(matches!(
+                mouse.command.over,
+                MouseValue::Atom {
+                    kind: 3,
+                    x: 4,
+                    y: 4,
+                    ..
+                }
+            ));
+            assert!(commands.iter().any(|cmd| matches!(cmd,crate::net::server::ClientCommand::Move(m) if m.connection == login.connection && m.dir == DIR_EAST)));
+        }
+        assert_eq!(expected.len(), 2);
+        assert_eq!(
+            logins.iter().map(|l| l.key.clone()).collect::<HashSet<_>>(),
+            expected
+        );
+        assert_eq!(
+            logins
+                .iter()
+                .map(|l| l.topic.as_str())
+                .collect::<HashSet<_>>(),
+            ["rdload=rdload001", "rdload=rdload002"]
+                .into_iter()
+                .collect()
+        );
+    }
+}

@@ -3,6 +3,7 @@
 //! rereading. Nothing here owns a VM reference or calls into DM.
 use super::*;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -67,6 +68,57 @@ impl Scan {
 }
 
 #[derive(Default)]
+struct TileCensus {
+    dims: (u16, u16, u16),
+    pending: VecDeque<Rect>,
+    offset: usize,
+}
+
+impl TileCensus {
+    fn resize(&mut self, dims: (u16, u16, u16)) {
+        let (w, h, d) = dims;
+        let (mut old_w, mut old_h, mut old_d) = self.dims;
+        if dims == self.dims {
+            return;
+        }
+        self.dims = dims;
+        let small_plane_resized = w <= 255 && h <= 255 && (w != old_w || h != old_h);
+        if small_plane_resized || w < old_w || h < old_h || d < old_d {
+            self.pending.clear();
+            self.offset = 0;
+            (old_w, old_h, old_d) = (0, 0, 0);
+        }
+        if w == 0 || h == 0 {
+            return;
+        }
+        // Packed ids and creation serials inside the old bounds survive growth.
+        // Their registration lists remain watched, including during a partial census.
+        for z in 1..=old_d {
+            if w > old_w && old_h > 0 {
+                self.pending.push_back(Rect { z, x: old_w + 1, y: 1, w: w - old_w, h: old_h });
+            }
+            if h > old_h {
+                self.pending.push_back(Rect { z, x: 1, y: old_h + 1, w, h: h - old_h });
+            }
+        }
+        for z in old_d + 1..=d {
+            self.pending.push_back(Rect { z, x: 1, y: 1, w, h });
+        }
+    }
+
+    fn next(&mut self) -> Option<u32> {
+        let rect = *self.pending.front()?;
+        let id = rect.id(self.offset);
+        self.offset += 1;
+        if self.offset == usize::from(rect.w) * usize::from(rect.h) {
+            self.pending.pop_front();
+            self.offset = 0;
+        }
+        Some(id)
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Index {
     scan: Option<Scan>,
     schema: Option<Schema>,
@@ -76,8 +128,7 @@ pub(crate) struct Index {
     by_owner: HashMap<Owner, References>,
     by_tile: BTreeMap<u32, BTreeSet<Edge>>,
     objects: u32,
-    cells: usize,
-    dims: (u16, u16, u16),
+    cells: TileCensus,
     star: Option<Val>,
     star_field: u32,
 }
@@ -106,15 +157,6 @@ impl Index {
         vm.world.ref_counts.borrow_mut().cleanup = Some(self.journal.clone());
     }
 
-    fn update_dims(&mut self, dims: (u16, u16, u16)) {
-        // Appended planes follow the unvisited suffix in the same linear order.
-        // Existing owners and their aliases still receive normal journal writes.
-        if dims.0 != self.dims.0 || dims.1 != self.dims.1 || dims.2 < self.dims.2 {
-            self.cells = 0;
-        }
-        self.dims = dims;
-    }
-
     pub(in super::super) fn sync(&mut self, vm: &Vm) -> Result<bool, String> {
         if vm.world.ref_counts.borrow().cleanup.is_none() {
             self.init(vm);
@@ -124,10 +166,7 @@ impl Index {
             .tiles
             .as_deref()
             .ok_or("cleanup requires tile storage")?;
-        let dims = tiles.dims();
-        self.update_dims(dims);
-        let (w, h, d) = dims;
-        let plane = usize::from(w) * usize::from(h);
+        self.cells.resize(tiles.dims());
         let star = global(vm, "starlight");
         if self.star != star {
             self.star = star;
@@ -153,14 +192,8 @@ impl Index {
             let owner = if self.objects < vm.heap().arena_len() {
                 self.objects += 1;
                 Some(self.objects - 1)
-            } else if self.cells < plane * usize::from(d) {
-                let i = self.cells;
-                self.cells += 1;
-                Some(tile_id(
-                    (i % usize::from(w)) as u16 + 1,
-                    ((i % plane) / usize::from(w)) as u16 + 1,
-                    (i / plane) as u16 + 1,
-                ))
+            } else if let Some(id) = self.cells.next() {
+                Some(id)
             } else if let Some(owner) = self.journal.changes.borrow_mut().pending.pop_first() {
                 owner
             } else {
@@ -322,23 +355,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn growth_preserves_an_incomplete_wide_census() {
+        let mut census = TileCensus::default();
+        census.resize((255, 2, 1));
+        let mut seen = BTreeSet::from([census.next().unwrap()]);
+        census.resize((256, 3, 2));
+        seen.insert(census.next().unwrap());
+        census.resize((260, 4, 3));
+        while let Some(id) = census.next() {
+            assert!(seen.insert(id), "visited a retained coordinate twice");
+        }
+        for z in 1..=3 {
+            for y in 1..=4 {
+                for x in 1..=260 {
+                    assert!(seen.contains(&tile_id(x, y, z)));
+                }
+            }
+        }
+        assert_eq!(seen.len(), 260 * 4 * 3);
+        census.resize((256, 3, 1));
+        assert_eq!(std::iter::from_fn(|| census.next()).count(), 256 * 3);
+    }
+
+    #[test]
     fn appended_planes_keep_partial_sweep_and_queued_old_owner_edits() {
         let mut index = Index::default();
-        index.update_dims((10, 12, 3));
-        index.cells = 205;
+        index.cells.resize((10, 12, 3));
+        for _ in 0..205 {
+            index.cells.next().unwrap();
+        }
         let owner = Some(tile_id(5, 4, 1));
         index.journal.changes.borrow_mut().pending.insert(owner);
-        index.update_dims((10, 12, 6));
-        assert_eq!(index.cells, 205);
+        index.cells.resize((10, 12, 6));
         assert!(index.journal.changes.borrow().pending.contains(&owner));
-        index.cells = 720;
-        index.update_dims((10, 12, 7));
-        assert_eq!(index.cells, 720);
-        index.update_dims((10, 12, 6));
-        assert_eq!(index.cells, 0);
-        index.cells = 205;
-        index.update_dims((12, 10, 6));
-        assert_eq!(index.cells, 0);
+        assert_eq!(std::iter::from_fn(|| index.cells.next()).count(), 720 - 205);
+        index.cells.resize((10, 12, 7));
+        assert_eq!(std::iter::from_fn(|| index.cells.next()).count(), 120);
+        index.cells.resize((10, 12, 6));
+        assert_eq!(index.cells.next(), Some(tile_id(1, 1, 1)));
+        index.cells.resize((12, 10, 6));
+        assert_eq!(index.cells.next(), Some(tile_id(1, 1, 1)));
     }
 
     #[test]
@@ -353,13 +409,13 @@ mod tests {
             let mut index = Index::default();
             while !index.sync(vm).unwrap() {}
             assert!(index.by_tile.contains_key(&old.data));
-            let old_cells = index.cells;
             tiles.grow_z(3, proto);
             let new = Val::object(tile_id(2, 2, 3));
             vm.lists().cut(list, 0..256);
             vm.lists().append(list, &[new], &[]);
             while !index.sync(vm).unwrap() {}
-            assert_eq!(index.cells, old_cells / 2 * 3);
+            assert_eq!(index.cells.dims, tiles.dims());
+            assert!(index.cells.pending.is_empty());
             assert!(!index.by_tile.contains_key(&old.data));
             assert!(index.by_tile[&new.data].contains(&(Some(owner), field, LISTENER)));
         });

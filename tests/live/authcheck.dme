@@ -1,0 +1,12 @@
+/world
+    name = "WP89 auth test"
+    maxx = 1
+    maxy = 1
+    maxz = 1
+
+/client
+    authenticate = 1
+
+/mob/Login()
+    ..()
+    world.log << "WP89 ADMITTED [findtext(key, "Guest-") == 1 ? "guest" : "member"]"

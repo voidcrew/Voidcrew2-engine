@@ -272,7 +272,9 @@ impl Heap<'_> {
 
     fn is_tag(&self, field: u32) -> bool {
         let ids = self.tag_ids();
-        ids.contains(&field) || (ids.is_empty() && self.dynamic_tag() == Some(field))
+        ids.contains(&field) || (ids.is_empty()
+            && self.world.is_some_and(|w| field as usize >= w.strings.len())
+            && self.dynamic_tag() == Some(field))
     }
 
     fn slot_tag(&self, id: u32, slot: &ObjSlot) -> Option<u32> {

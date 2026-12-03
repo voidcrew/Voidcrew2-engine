@@ -10,6 +10,9 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "opcode-sampling")]
+mod opcode_samples;
+
 #[derive(Copy, Clone, Default)]
 struct Stat {
     calls: u64,
@@ -95,12 +98,16 @@ impl Counts {
 }
 
 pub(crate) struct RoundProfile {
+    #[cfg(feature = "opcode-sampling")]
+    pub(super) sampler: opcode_samples::Sampler,
     roles: Vec<Role>,
     counts: RefCell<Counts>,
     output: RefCell<BufWriter<File>>,
 }
 
 pub(crate) struct Scope<'a> {
+    #[cfg(feature = "opcode-sampling")]
+    _site: opcode_samples::SiteScope<'a>,
     profile: &'a RoundProfile,
     previous: Option<usize>,
 }
@@ -126,6 +133,8 @@ impl RoundProfile {
             std::fs::create_dir_all(parent)?;
         }
         Ok(Self {
+            #[cfg(feature = "opcode-sampling")]
+            sampler: Default::default(),
             roles: paths.iter().map(|s| Role::from_path(s)).collect(),
             counts: RefCell::new(Counts {
                 stats: vec![Stat::default(); paths.len() + 1],
@@ -143,6 +152,8 @@ impl RoundProfile {
         counts.charge(Instant::now());
         // A continuation of a native synthetic frame has no DMB proc index.
         let proc = proc.min(self.roles.len());
+        #[cfg(feature = "opcode-sampling")]
+        let site = self.sampler.frame(proc);
         let previous = counts.active.replace(proc);
         if resumed {
             counts.stats[proc].resumes += 1;
@@ -151,6 +162,8 @@ impl RoundProfile {
             match role {
                 Role::Begin | Role::End => {
                     self.flush(vm, &mut counts);
+                    #[cfg(feature = "opcode-sampling")]
+                    if role == Role::Begin { self.sampler.start(); }
                     counts.phase = if role == Role::Begin {
                         "workload"
                     } else {
@@ -171,6 +184,8 @@ impl RoundProfile {
             counts.stats[proc].calls += 1;
         }
         Scope {
+            #[cfg(feature = "opcode-sampling")]
+            _site: site,
             profile: self,
             previous,
         }
@@ -207,6 +222,8 @@ impl RoundProfile {
     }
 
     fn flush(&self, vm: &Vm<'_>, counts: &mut Counts) {
+        #[cfg(feature = "opcode-sampling")]
+        let samples = self.sampler.finish();
         let path = |proc| vm.proc_paths.get(proc).map_or("<native>", String::as_str);
         let site = |s: Site| {
             json!({
@@ -234,6 +251,12 @@ impl RoundProfile {
         let row = json!({"phase": counts.phase, "tick": vm.now.get(), "procs": procs, "signals": signals,
             "signal_fast_total": vm.signal_dispatch.as_ref().map_or(0, |s| s.count()),
             "registration_fast_total": vm.signal_registration.as_ref().map_or(0, |s| s.count())});
+        #[cfg(feature = "opcode-sampling")]
+        let row = {
+            let mut row = row;
+            row["opcode_samples"] = json!(samples);
+            row
+        };
         serde_json::to_writer(&mut *out, &row).expect("write RUSTYOND_ROUND_PROFILE");
         writeln!(out)
             .and_then(|()| out.flush())
