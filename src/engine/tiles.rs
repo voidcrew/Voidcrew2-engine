@@ -802,6 +802,47 @@ impl TileMap {
             self.bindings.entries(id, level.class(id), |m, v| out.push((m.field, v)));
         }
     }
+
+    /// Fields which must release an edge before new /turf releases its area.
+    /// Immutable image fields are rooted once by the image and have no tile edge.
+    fn replacement_prefix(&self, id: u32, loc: u32) -> Option<Vec<u32>> {
+        let levels = self.levels.borrow();
+        let level = levels.get(self.level(id)?)?;
+        let cell = level.cell(id);
+        let mut fields = Vec::new();
+        if cell.flags & F_OWN == 0 {
+            return Some(fields);
+        }
+        let class = level.classes.decode(id, cell.class);
+        // When both image and binding aliases apply, retain the ordinary
+        // effective-field walk, including its two layers of canonicalization.
+        if cell.image != 0 && self.bindings.class_has(class) {
+            return None;
+        }
+        if let Some(row) = level.fields.get(&id) {
+            fields.extend(row.entries()
+                .take_while(|(field, _)| *field < loc)
+                .filter(|(field, value)| *field != self.type_field && counted::tracked(*value))
+                .map(|(field, _)| field));
+        }
+        if self.bindings.class_has(class) {
+            self.bindings.entries(id, class, |m, v| {
+                if m.field < loc && m.field != self.type_field && counted::tracked(v) {
+                    fields.push(m.field);
+                }
+            });
+            fields.sort_unstable();
+        }
+        Some(fields)
+    }
+
+    pub(crate) fn retire_before_area(&self, id: u32, loc: u32) -> bool {
+        let Some(fields) = self.replacement_prefix(id, loc) else { return false; };
+        for field in fields {
+            self.unset(id, field);
+        }
+        true
+    }
     pub(crate) fn own_fields(&self, id: u32, out: &mut Vec<(u32, Val)>) {
         self.stored_fields(id, out);
         out.sort_unstable_by_key(|p| p.0);
@@ -1613,5 +1654,27 @@ mod tests {
         assert!(!map.has_own(id));
         map.touched_in(1, 1, 1, 33, 20, &mut scratch);
         assert!(scratch.is_empty());
+    }
+
+    #[test]
+    fn new_turf_retires_only_earlier_owned_edges_before_its_area() {
+        let map = map();
+        let id = tile_id(2, 2, 1);
+        let early = Val::object(10);
+        let late = Val::object(11);
+        let held_list = Val { tag: 0x28, data: 12 };
+        for (field, value) in [(25, late), (19, held_list), (10, early), (11, Val::num(4.))] {
+            map.set_own(id, field, value);
+        }
+        assert_eq!(map.replacement_prefix(id, 20), Some(vec![10, 19]));
+        assert!(map.retire_before_area(id, 20));
+        assert_eq!(map.counts.borrow().object(10), 0);
+        assert_eq!(map.counts.borrow().list(12), 0);
+        assert_eq!(map.counts.borrow().object(11), 1);
+        let area = map.area_of(id);
+        map.set_class(id, 2);
+        assert_eq!(map.counts.borrow().object(11), 0);
+        assert_eq!(map.area_of(id), area);
+        assert!(!map.has_own(id));
     }
 }

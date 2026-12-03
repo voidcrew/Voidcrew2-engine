@@ -1311,18 +1311,7 @@ impl<'a> Vm<'a> {
                         self.observe_lighting_turf(location);
                     }
                     let id = if replaced_turf {
-                        // The old bulk clear released all edges, including loc, in field-id order.
-                        if area.is_some() {
-                            let mut old = Vec::new();
-                            heap.own_fields(location.data, &mut old);
-                            for (field, value) in old {
-                                if field == f.world.loc_id_spatial {
-                                    counted::track_remove(&f.world.ref_counts, value);
-                                    break;
-                                }
-                                heap.unset(location.data, field);
-                            }
-                        }
+                        if let Some(area) = area { heap.retire_turf_area(location.data, area); }
                         location.data
                     } else {
                         // Heap::alloc queues live objects immediately. Reserve an id so a
