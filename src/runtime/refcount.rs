@@ -1390,7 +1390,10 @@ impl<'a> Vm<'a> {
             // Image.loc is a weak, one-way attachment. Client images lists hold
             // the image itself; applying it to overlays holds its copied look.
             _ if self.world.dir_set.is_image_class(class) => true,
-            0x20 => (ordinary || matrix) && !self.class_is_client(class),
+            // Sound output copies the play fields. An /icon wrapper owns an
+            // ordinary field naming independent raw pixels. Neither output
+            // mechanism keeps the wrapper itself once its DM owners leave.
+            0x20 => (ordinary || matrix || matches!(path, "/sound" | "/icon")) && !self.class_is_client(class),
             0x08 | 0x09 => self.nullspace_leaf(id),
             _ => false,
         }
@@ -1824,7 +1827,7 @@ impl<'a> Vm<'a> {
                 if self.world.dir_set.is_image_class(class) {
                     self.retire_private_movable_views(id);
                 }
-                self.forget_object(id);
+                self.forget_datum(id, class);
                 self.heap().tombstone(id);
             }
             retired_objects += 1;
@@ -2749,7 +2752,7 @@ impl<'a> Vm<'a> {
                 self.guard_release(&mut batch_guard, roots, target);
                 self.world.ref_counts.borrow_mut().finalizing.remove(&id);
                 if image_owner { self.retire_private_movable_views(id); }
-                self.forget_object(id);
+                self.forget_datum(id, class);
                 if stats {
                     SETTLE_KILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }

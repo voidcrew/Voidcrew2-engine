@@ -6404,7 +6404,7 @@ impl<'a> Vm<'a> {
     /// lists fill fixed float blocks, and `offset`/`pitch`/`params`/`atom`
     /// set their flag only when given. A non-resource file slot sends no file;
     /// /sound/New, rather than output, caches scalar text/file arguments.
-    fn sound_fields(&self, v: Val) -> Option<super::super::net::messages::SoundFields> {
+    pub(super) fn sound_fields(&self, v: Val) -> Option<super::super::net::messages::SoundFields> {
         use super::super::net::messages::*;
         let var = |name: &str| self.field_by_name(v, name).unwrap_or(Val::null());
         let num = |name: &str| -> f32 {

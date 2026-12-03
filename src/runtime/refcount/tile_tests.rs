@@ -83,6 +83,38 @@ fn datum(vm: &Vm) -> Val {
     Val::object(vm.heap().alloc(class as u32, &[]))
 }
 
+#[test]
+fn ephemeral_native_datums_release_after_the_last_owner_and_preserve_queued_sound() {
+    with_large_tiles(|vm, _, _| {
+        let frame = vm.standalone_frame(WORLD, 0);
+        let sound = vm.builtin_datum_new("/sound", &[], &frame).unwrap();
+        let volume = vm.alloc_string("volume".into());
+        vm.heap().set(sound.data, volume, Val::num(37.0));
+        let play = vm.sound_fields(sound).unwrap();
+        let expected = play.volume;
+        vm.outbound.borrow_mut().push(Outbound::Sound { clients: vec![14], sound: play });
+        let icon = Val::object(vm.heap().alloc(vm.class_by_path("/icon").unwrap() as u32, &[]));
+        let sound_ref = vm.ref_text(sound);
+        let icon_ref = vm.ref_text(icon);
+        let holder = vm.lists().create_pinned(vec![sound, icon], false);
+        tick(vm);
+        assert_eq!(vm.locate_text_ref(&sound_ref, false).0, sound);
+        assert_eq!(vm.locate_text_ref(&icon_ref, false).0, icon);
+        vm.lists().kill(holder);
+        let roots = HostRoots::enter(&vm.exec);
+        roots.add(icon);
+        tick(vm);
+        assert!(!vm.heap().exists(sound.data));
+        assert!(vm.heap().exists(icon.data));
+        assert!(matches!(&vm.outbound.borrow()[0], Outbound::Sound { clients, sound }
+            if clients == &[14] && sound.volume == expected));
+        drop(roots);
+        tick(vm);
+        assert_eq!(vm.locate_text_ref(&sound_ref, false).0, Val::null());
+        assert_eq!(vm.locate_text_ref(&icon_ref, false).0, Val::null());
+    });
+}
+
 fn tick(vm: &Vm) {
     vm.now.set(vm.now.get() + 1);
     vm.collect_tick();

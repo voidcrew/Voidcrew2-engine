@@ -725,6 +725,7 @@ impl<'a> Vm<'a> {
             "dynamic_string_bytes": self.world.dyn_strings.borrow().literal_bytes(),
             "intern_key_bytes": 0,
             "icon_slots": icon_slots, "unique_pixel_bytes": pixel_bytes, "dynamic_resource_bytes": resource_bytes,
+            "retired_icon_pixels": request.is_some().then(|| self.icon_store.icons.borrow().memory_stats()),
             "decoded_cache_entries": cache_entries, "decoded_cache_bytes": cache_bytes,
             "decoded_cache_limit": cache_limit, "decoded_base_weak_entries": weak_entries,
             "filter_cache_entries": self.world.filters.cache_sizes(),

@@ -525,7 +525,7 @@ impl Vm<'_> {
         if matches!(kind, 0x08 | 0x09) {
             self.delete_movable(f, v.data);
         } else {
-            self.forget_object(v.data);
+            self.forget_datum(v.data, class);
             f.heap().tombstone(v.data);
         }
     }
