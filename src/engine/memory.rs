@@ -158,6 +158,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
                   "assoc_only_count": vm.world.assoc_only.borrow().len(),
                   "assoc_only_bytes": vm.world.assoc_only.borrow().bytes()},
         "strings": string_stats,
+        "text_refs": vm.world.lent_ids.memory_stats(),
         "appearances": vm.appearances.borrow().memory_stats(),
         "resources": {"dynamic_count": vm.icon_store.dynamic.borrow().len(),
                       "archive": vm.icon_store.resources.get().and_then(|r| r.as_ref().ok()).map(|r| r.memory_stats())},

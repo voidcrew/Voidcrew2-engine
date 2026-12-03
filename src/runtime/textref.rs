@@ -52,6 +52,23 @@ impl LentIds {
         }
     }
 
+    pub(crate) fn memory_stats(&self) -> serde_json::Value {
+        let mut mapped = 0;
+        let mut free = 0;
+        let mut bytes = (self.by_icon.borrow().capacity() + self.by_slot.borrow().capacity())
+            * size_of::<(u32, u32)>();
+        for table in self.slots.iter().filter_map(OnceCell::get) {
+            let table = table.borrow();
+            mapped += table.by_handle.len();
+            free += table.free.len();
+            bytes += size_of::<TextSlots>()
+                + (table.by_handle.capacity() + table.by_slot.capacity()) * size_of::<(u32, u32)>()
+                + table.free.capacity() * size_of::<u32>();
+        }
+        serde_json::json!({"mapped_handles": mapped, "free_spellings": free,
+            "icon_handles": self.by_icon.borrow().len(), "capacity_bytes_estimate": bytes})
+    }
+
     pub(crate) fn assert_idle(&self) {
         drop(self.by_slot.borrow_mut());
         drop(self.by_icon.borrow_mut());

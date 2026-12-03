@@ -188,6 +188,7 @@ impl Window {
             "refcounts": vm.world.ref_counts.borrow().memory_stats(),
             "scene": server.scene_memory(),
             "strings": vm.world.dyn_strings.borrow().memory(),
+            "text_refs": vm.world.lent_ids.memory_stats(),
             "string_producers": vm.world.dyn_strings.borrow().producers(vm.proc_paths),
         });
         let n = self.intervals.len();
