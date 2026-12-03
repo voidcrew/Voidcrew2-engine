@@ -1,0 +1,3 @@
+#define PROBE "imagegc"
+#include "imagegc.dm"
+#include "../_shared/oracle.dm"
