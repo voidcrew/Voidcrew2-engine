@@ -1,6 +1,8 @@
 """Transparent BYOND wire relay with raw-frame logging.
 
-Usage: python wire_relay.py <listen_port> <target_port> <log_path>
+Usage: python wire_relay.py <listen_port> <target_port> <log_path> [--metadata-only]
+
+Use --metadata-only to record just direction, frame type and wire length.
 
 Accepts any number of connections until stopped. Each connection that sends
 data gets its own log: the first one writes <log_path>, later ones
@@ -8,15 +10,22 @@ data gets its own log: the first one writes <log_path>, later ones
 anything (a port probe) writes no log and takes no number.
 """
 
+import argparse
 import os
 import socket
 import struct
-import sys
 import threading
 
-listen_port = int(sys.argv[1])
-target_port = int(sys.argv[2])
-log_path = sys.argv[3]
+args = argparse.ArgumentParser(description=__doc__)
+args.add_argument("listen_port", type=int)
+args.add_argument("target_port", type=int)
+args.add_argument("log_path")
+args.add_argument("--metadata-only", action="store_true")
+args.add_argument("--address", default="127.0.0.1", help="local IPv4 address of both relay and server")
+options = args.parse_args()
+listen_port = options.listen_port
+target_port = options.target_port
+log_path = options.log_path
 
 
 class FrameParser:
@@ -65,7 +74,7 @@ class Connection:
 
     def __init__(self, client):
         self.client = client
-        self.server = socket.create_connection(("127.0.0.1", target_port))
+        self.server = socket.create_connection((options.address, target_port))
         self.lock = threading.Lock()
         self.file = None
         self.c2s = FrameParser()
@@ -89,8 +98,11 @@ class Connection:
                 if not chunk:
                     break
                 for seq, typ, payload in parser.feed(chunk):
-                    tag = "" if seq is None else f" seq={seq:04x}"
-                    self.log(f"{direction}{tag} type=0x{typ:04x} len={len(payload)} {payload.hex(' ')}")
+                    if options.metadata_only:
+                        self.log(f"{direction} type=0x{typ:04x} len={len(payload)}")
+                    else:
+                        tag = "" if seq is None else f" seq={seq:04x}"
+                        self.log(f"{direction}{tag} type=0x{typ:04x} len={len(payload)} {payload.hex(' ')}")
                     # Only c2s frames carry the 2-byte sequence prefix, from the
                     # server's 0x0001 reply on; s2c frames stay unsequenced.
                     if direction == "s2c" and typ == 0x0001:
@@ -125,9 +137,9 @@ if os.path.dirname(log_path):
 
 relay = socket.socket()
 relay.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-relay.bind(("127.0.0.1", listen_port))
+relay.bind((options.address, listen_port))
 relay.listen(8)
-print(f"relay listening 127.0.0.1:{listen_port} -> 127.0.0.1:{target_port}", flush=True)
+print(f"relay listening {options.address}:{listen_port} -> {options.address}:{target_port}", flush=True)
 
 while True:
     client, caddr = relay.accept()
