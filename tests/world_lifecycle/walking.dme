@@ -1,0 +1,52 @@
+world
+	maxx = 9
+	maxy = 9
+	maxz = 1
+	tick_lag = 0.2
+
+/obj/walker
+	var/moves = 0
+	var/record_steps = FALSE
+
+/obj/walker/Move()
+	. = ..()
+	if(.)
+		moves++
+		if(record_steps)
+			world.log << "walk_to move at [world.time] to [x],[y]"
+
+/world/New()
+	var/obj/walker/w = new(locate(2,5,1))
+	var/turf/target = locate(7,5,1)
+	walk(w, WEST, 2)
+	walk(w, EAST, 1)
+	text2file("immediate [w.x],[w.y]", "trace.txt")
+	sleep(2)
+	walk(w, 0)
+	var/last = w.x
+	sleep(2)
+	text2file("direction [last > 2] stopped [w.x == last]", "trace.txt")
+	w.loc = locate(2,5,1)
+	w.record_steps = TRUE
+	world.log << "walk_to start at [world.time]"
+	walk_to(w, target, 0, 1)
+	sleep(4)
+	text2file("to early [w.loc == target]", "trace.txt")
+	sleep(8)
+	text2file("to [w.x],[w.y] distance [get_dist(w, target)]", "trace.txt")
+	w.record_steps = FALSE
+	w.loc = locate(4,5,1)
+	walk_towards(w, target, 1)
+	sleep(3)
+	text2file("towards [w.loc == target]", "trace.txt")
+	w.loc = locate(6,5,1)
+	walk_away(w, target, 3, 1)
+	sleep(3)
+	text2file("away [get_dist(w, target) >= 3]", "trace.txt")
+	w.loc = locate(5,5,1)
+	w.moves = 0
+	walk_rand(w, 1)
+	sleep(3)
+	walk(w, 0)
+	text2file("random [w.moves > 0]", "trace.txt")
+	shutdown()

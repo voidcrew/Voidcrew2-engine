@@ -2780,9 +2780,7 @@ impl<'a> Vm<'a> {
                         stack.pop();
                     }
                     let is_walk = base >= 0x8b;
-                    if is_walk {
-                        stack.pop();
-                    }
+                    let lag = if is_walk { stack.pop().unwrap_or_else(Val::null) } else { Val::null() };
                     let kind = if is_walk { base - 5 } else { base };
                     let mut pop = || stack.pop().unwrap_or(Val::null());
                     let (from, target, extra) = match kind {
@@ -2798,36 +2796,14 @@ impl<'a> Vm<'a> {
                         _ => (pop(), Val::null(), Val::null()),
                     };
                     if is_walk {
-                        // Walking is not driven: walk(Ref, 0) and every walk start
-                        // are accepted and do nothing.
+                        self.start_walk(f, from, kind, target, extra, lag);
                         continue;
                     }
                     f.flag = false;
                     if from.tag != 0x29 || !matches!(object_tag(f, from.data), 0x08 | 0x09) {
                         continue;
                     }
-                    let dest = match kind {
-                        0x86 => self.step_dir(f, from, target.as_f32() as i32),
-                        0x87 => self.step_to(f, from, target, extra),
-                        0x88 => self.step_away(f, from, target, extra),
-                        // A zero-length step_towards is a no-op; get_step_towards (0x93)
-                        // still reports the mover's own turf for the same target. A
-                        // turf target is itself a valid destination, which is TG's
-                        // projectile call shape. Density is handled by Move's normal
-                        // Enter/Cross checks, not by a step_towards-specific gate.
-                        0x89 if self.dist_between(f, from, target) <= 0.0 => Val::null(),
-                        0x89 => self.step_towards(f, from, target),
-                        _ => self.step_random(f, from),
-                    };
-                    if dest.tag == 0 {
-                        continue;
-                    }
-                    // A step that resolves to the mover's own tile is a no-op:
-                    // dd.exe returns 0 without calling Move.
-                    if dest.tag == 0x29 && atom_turf(f, from.data) == Some(dest.data) {
-                        continue;
-                    }
-                    let dir = if kind == 0x86 { target.as_f32() } else { self.dir_between(f, from, dest) };
+                    let Some((dest, dir)) = self.step_destination(f, from, kind, target, extra) else { continue };
                     // Moves go through the Move proc, so overrides and the built-in
                     // Enter/Exit/Cross checks all run (checked against dd.exe).
                     let moved = self.call_hook(from, "Move", vec![dest, Val::num(dir)], f, depth)?;

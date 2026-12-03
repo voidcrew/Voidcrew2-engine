@@ -231,6 +231,7 @@ impl<'a> Vm<'a> {
                     let Some(mob) = self.field_by_name(src, "mob").filter(|v| v.tag == 0x29) else {
                         return Some(Ok(Val::null()));
                     };
+                    self.lifecycle.walks.borrow_mut().remove(&mob.data);
                     return Some(self.call_hook(mob, "Move", vec![new_loc, dir], f, depth + 1));
                 }
                 "Logout" => return Some(Ok(Val::null())),

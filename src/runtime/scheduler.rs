@@ -386,6 +386,10 @@ impl<'a> Vm<'a> {
         super::byondapi::end_tick(self);
         self.boot_progress("tick", self.now.get() % 10 == 0 && self.master_completed.get().is_none(), None);
         self.maybe_dump_proc_profile();
+        // A sleeper at the same deadline observes the completed walk step.
+        if !self.lifecycle.walks.borrow().is_empty() {
+            self.advance_walks();
+        }
     }
 
     /// `world/Tick()`: once a tick, after the woken sleepers and queued commands

@@ -8,7 +8,72 @@
 
 use super::state::*;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Walk {
+    pub(crate) kind: u32,
+    pub(crate) target: Val,
+    pub(crate) limit: Val,
+    interval: u64,
+    next: u64,
+}
+
 impl<'a> Vm<'a> {
+
+    pub(crate) fn start_walk(&self, f: &Frame, from: Val, kind: u32, target: Val, limit: Val, lag: Val) {
+        if from.tag != 0x29 || !matches!(object_tag(f, from.data), 0x08 | 0x09) { return; }
+        let mut walks = self.lifecycle.walks.borrow_mut();
+        if kind == 0x86 && target.as_f32() == 0.0 || (0x87..=0x89).contains(&kind) && target.tag != 0x29 {
+            walks.remove(&from.data);
+            return;
+        }
+        // The 516 tile walk with lag 1 steps at world.time +1, +2, ...
+        // even on a 0.2-decisecond tick. Round up to a scheduler deadline.
+        let tick_lag = self.world.tick_lag.get().max(0.001);
+        let interval = ((lag.as_f32().max(0.0) / tick_lag).ceil() as u64).max(1);
+        walks.insert(from.data, Walk { kind, target, limit, interval, next: self.now.get().saturating_add(interval) });
+    }
+
+    /// Move can cancel, replace, or delete another walk. Check each deadline
+    /// again and release the queue borrow before calling game code.
+    pub(crate) fn advance_walks(&self) {
+        let now = self.now.get();
+        let due: Vec<_> = self.lifecycle.walks.borrow().iter()
+            .filter_map(|(&id, walk)| (walk.next <= now).then_some(id)).collect();
+        for id in due {
+            let walk = {
+                let mut walks = self.lifecycle.walks.borrow_mut();
+                let Some(walk) = walks.get_mut(&id).filter(|w| w.next <= now) else { continue };
+                walk.next = now.saturating_add(walk.interval);
+                *walk
+            };
+            let from = Val::object(id);
+            let mut f = self.standalone_frame(from, 0);
+            f.usr = Val::null();
+            if walk.kind == 0x87 && self.dist_between(&f, from, walk.target) > (self.view_size.0.max(self.view_size.1) - 1) as f32 {
+                continue;
+            }
+            let Some((dest, direction)) = self.step_destination(&f, from, walk.kind, walk.target, walk.limit) else { continue };
+            let saved = self.exec.suspended.replace(false);
+            if let Err(error) = self.call_hook(from, "Move", vec![dest, Val::num(direction)], &f, 0) {
+                eprintln!("walk Move error: {error}");
+            }
+            self.exec.suspended.set(saved);
+        }
+    }
+
+    pub(crate) fn step_destination(&self, f: &Frame, from: Val, kind: u32, target: Val, limit: Val) -> Option<(Val, f32)> {
+        let dest = match kind {
+            0x86 => self.step_dir(f, from, target.as_f32() as i32),
+            0x87 => self.step_to(f, from, target, limit),
+            0x88 => self.step_away(f, from, target, limit),
+            0x89 if self.dist_between(f, from, target) <= 0.0 => Val::null(),
+            0x89 => self.step_towards(f, from, target),
+            _ => self.step_random(f, from),
+        };
+        if dest.tag == 0 || (dest.tag == 0x29 && atom_turf(f, from.data) == Some(dest.data)) { return None; }
+        let dir = if kind == 0x86 { target.as_f32() } else { self.dir_between(f, from, dest) };
+        Some((dest, dir))
+    }
 
     /// Move the mob bound to a wire connection one step in `dir`, using the real
     /// movement chain. Returns the mob and its new turf, if it moved.

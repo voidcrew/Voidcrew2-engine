@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 
 #[derive(Default)]
 pub(crate) struct WorldLifecycle {
+    pub(crate) walks: RefCell<std::collections::BTreeMap<u32, super::walk::Walk>>,
     pub(crate) port: std::cell::OnceCell<crate::net::hosted_port::HostedPort>,
     shutdown: Cell<bool>,
     reboot: Cell<bool>,
