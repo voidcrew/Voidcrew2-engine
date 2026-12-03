@@ -1,3 +1,6 @@
+mod definition;
+pub(crate) use definition::*;
+
 use super::seam::{Kind, LayerId, Level};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,7 +61,7 @@ impl<'de> Deserialize<'de> for Node {
 }
 impl Node {
     pub fn json(s: &str) -> Result<Self, String> {
-        serde_json::from_str(s).map_err(|e| e.to_string())
+        serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())
     }
     pub fn text(&self) -> Result<&str, String> {
         match self {
@@ -122,6 +125,12 @@ impl Node {
         }
         Ok(rows.iter().filter(|(k, _)| k != "note"))
     }
+    pub fn items(&self, key: &str) -> Result<&[Node], String> {
+        self.req(key)?.list().map_err(|e| format!("{key}: {e}"))
+    }
+    pub fn number(&self, key: &str) -> Result<f32, String> {
+        self.req(key)?.num().map_err(|e| format!("{key}: {e}"))
+    }
     pub fn named(&self, k: &str) -> Result<&str, String> {
         self.req(k)?.text().map_err(|e| format!("{k}: {e}"))
     }
@@ -149,6 +158,7 @@ pub(crate) struct Names {
     pub sites: Vec<String>,
     pub counters: Vec<String>,
     pub palette: Vec<String>,
+    pub connectors: BTreeMap<String, Connector>,
 }
 
 pub(crate) fn index(items: &[String], s: &str, what: &str) -> Result<usize, String> {
@@ -397,6 +407,13 @@ impl Names {
             .map(String::from)
             .to_vec();
         symbols(root, "", &mut n.palette);
+        if let Some(defs) = root.get("connectors") {
+            for (name, row) in defs.entries()? {
+                let connector =
+                    Connector::decode(row, &n).map_err(|e| format!("connectors.{name}: {e}"))?;
+                n.connectors.insert(name.clone(), connector);
+            }
+        }
         Ok(n)
     }
 }
