@@ -360,10 +360,8 @@ impl Server {
         }
         self.lifecycle.held.remove(&c.conn_id);
         self.lifecycle.last_input.remove(&c.conn_id);
-        self.logins.retain(|login| login.connection != c.conn_id);
-        if self.lifecycle.topic_pending.remove(&c.conn_id) {
-            self.lifecycle.world_topics.retain(|topic| topic.connection != c.conn_id);
-        }
+        self.lifecycle.topic_pending.remove(&c.conn_id);
+        self.purge_link_queues(c.conn_id, c.vm_client);
     }
 
     /// End one link after a refusal: queue `frames`, flush, close the socket.
@@ -387,8 +385,30 @@ impl Server {
         if report && let Some(object) = c.vm_client {
             self.closed_clients.push(object);
         }
-        eprintln!("[net] ended link {} ({:?})", c.addr, c.connected.elapsed());
+        let extra = self.diag_log.take_disconnect_summary(conn);
+        for line in self.conn_log.log_disconnect(
+            "ended link",
+            c.addr,
+            c.connected.elapsed(),
+            extra,
+            Instant::now(),
+        ) {
+            eprintln!("{line}");
+        }
         Some(c.vm_client)
+    }
+
+    /// Refuse a login with a plain host-text message (no "Banned by host:" prefix)
+    /// and quit reason 10, ending the link cleanly.
+    pub fn refuse_with_text(&mut self, conn: u64, message: &str) -> bool {
+        let mut frames = Vec::new();
+        if !message.is_empty() {
+            let mut body = format!("{message}\n").into_bytes();
+            body.push(0);
+            frames.push((S2C_HOST_TEXT, body));
+        }
+        frames.push((S2C_QUIT, quit::BANNED.to_le_bytes().to_vec()));
+        self.end_link(conn, &frames, false).is_some()
     }
 
     /// `world/IsBanned` said no: `0x00b6` "Banned by host: <message>\n" when
@@ -419,6 +439,7 @@ impl Server {
     pub fn resolve_duplicate_key(&mut self, conn: u64) -> DuplicateKey {
         let mut outcome = DuplicateKey::default();
         let Some(idx) = self.index_of(conn) else { return outcome };
+        let addr = self.clients[idx].addr;
         let ckey = crate::runtime::ckey(&self.clients[idx].display_key);
         if ckey.is_empty() {
             outcome.keep_new = true;
@@ -433,11 +454,11 @@ impl Server {
             let mine = self.lifecycle.last_input.get(&conn).copied().unwrap_or(0);
             let theirs = self.lifecycle.last_input.get(&other).copied().unwrap_or(0);
             if mine <= theirs {
-                eprintln!("[net] duplicate key {ckey:?}: dropping the new connection={conn}");
+                self.log_peer_event(addr, "duplicate_key", || format!("[net] duplicate key {ckey:?}: dropping the new connection={conn}"));
                 self.end_with_reason(conn, quit::DUPLICATE_KEY, true);
                 return outcome;
             }
-            eprintln!("[net] duplicate key {ckey:?}: dropping connection={other}");
+            self.log_peer_event(addr, "duplicate_key", || format!("[net] duplicate key {ckey:?}: dropping connection={other}"));
             let ended = self.end_link(other, &[(S2C_QUIT, quit::DUPLICATE_KEY.to_le_bytes().to_vec())], false);
             if let Some(Some(client)) = ended {
                 outcome.ended_clients.push(client);
@@ -482,7 +503,12 @@ impl Server {
             .map(str::to_owned)
             .unwrap_or(query);
         if wire_log_enabled() {
-            c.log(format!("world topic {query:?} from {peer_addr}"));
+            c.log(super::super::format_wire_topic_log(
+                "world topic",
+                &query,
+                Some(&format!("from {peer_addr}")),
+                super::super::wire_log_secrets(),
+            ));
         }
         self.lifecycle.topic_pending.insert(conn_id);
         self.lifecycle.world_topics.push(WorldTopic {
@@ -988,6 +1014,22 @@ mod tests {
         let frames = a.read_until(S2C_QUIT);
         assert_eq!(frames[0].0, S2C_HOST_TEXT);
         assert_eq!(frames[0].1, b"Banned by host: go away\n\0");
+        assert_eq!(frames[1], (S2C_QUIT, vec![10, 0]));
+        assert!(server.clients.is_empty());
+    }
+
+    #[test]
+    fn refuse_with_text_sends_plain_host_text_and_ends_link() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+        let mut a = super::super::tests::MockClient::login(&mut server, addr);
+        let login = server.take_logins().pop().unwrap();
+        assert!(server.refuse_with_text(login.connection, "Login check failed; please try again."));
+        let frames = a.read_until(S2C_QUIT);
+        assert_eq!(frames[0].0, S2C_HOST_TEXT);
+        assert_eq!(frames[0].1, b"Login check failed; please try again.\n\0");
         assert_eq!(frames[1], (S2C_QUIT, vec![10, 0]));
         assert!(server.clients.is_empty());
     }

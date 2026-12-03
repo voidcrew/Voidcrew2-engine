@@ -425,6 +425,7 @@ impl<'a> Vm<'a> {
         let mut frames = frames;
         let hook = frames.last().and_then(|c| c.hook);
         let mut value: Option<Val> = None;
+        let mut hook_error: Option<String> = None;
         let mut k = 0;
         // Reinstate suspended callers once for this awake interval. Pop in stack
         // order as the scheduler returns through them (also on catch and yield).
@@ -569,6 +570,9 @@ impl<'a> Vm<'a> {
                     }
                     host_roots.continuation(&c);
                     self.report_frame_error(c.proc, &c.f, &e);
+                    if hook.is_some() && k + 1 == frames.len() {
+                        hook_error = Some(e);
+                    }
                     value = Some(c.f.dot);
                     k += 1;
                 }
@@ -578,7 +582,7 @@ impl<'a> Vm<'a> {
             super::refcount::release_cont_roots(cont);
         }
         if let Some(id) = hook {
-            self.deliver_hook(id, value.unwrap_or(Val::null()));
+            self.deliver_hook(id, value.unwrap_or(Val::null()), hook_error);
         }
         // The whole chain returned: a `Stat()` that slept ends its stat cycle now.
         if let Some(client) = frames.last().and_then(|outer| outer.stat_cycle) {

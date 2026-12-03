@@ -357,6 +357,7 @@ fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
 /// are written here; every TG datum and piece of GLOB bookkeeping is created by
 /// the unmodified `/client/New` in the DMB.
 fn start_client(
+    server: &mut net::server::Server,
     vm: &Vm<'_>,
     login: &net::server::ClientLogin,
 ) -> Option<u32> {
@@ -409,11 +410,9 @@ fn start_client(
         }
     };
     match result {
-        Ok(_) => eprintln!(
-            "[net] /client/New started connection={} object={client_id}",
-            login.connection
-        ),
-        Err(error) => eprintln!("[net] /client/New error: {error}"),
+        Ok(_) => server.log_peer_event(login.addr, "client_new", || format!(
+            "[net] /client/New started connection={} object={client_id}", login.connection)),
+        Err(error) => server.log_peer_event(login.addr, "client_new_error", || format!("[net] /client/New error: {error}")),
     }
     Some(client_id)
 }
@@ -598,47 +597,68 @@ pub(crate) fn topic_args(vm: &Vm<'_>, href: Val, href_list: Val) -> Vec<Val> {
 fn dispatch_topics(
     vm: &Vm<'_>,
     topics: Vec<net::server::TopicInvocation>,
-    server: &net::server::Server,
+    server: &mut net::server::Server,
 ) {
     let _stage = profiler::stage("topic execution");
     for topic in topics {
-        let Some(client_id) = server.vm_client_for(topic.connection) else {
-            eprintln!("[topic] connection={} has no VM client", topic.connection);
-            continue;
-        };
-        let client = Val::object(client_id);
-        // A client without a mob still gets its Topic, with usr null
-        // (Client_CallTopic does not depend on the mob).
-        let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
-            .unwrap_or(Val::null());
-        let class = vm.heap().class_of(client_id).map(|class| class as usize);
-        let proc = class.and_then(|class| vm.class_method(class, "Topic"));
-        let href = Val { tag: 0x06, data: vm.alloc_string(topic.href.clone()) };
-        let href_list = vm.params2list(&topic.href);
-        let args = topic_args(vm, href, href_list);
-        if net::trace("ui") {
-            let hsrc = args.get(2).copied().unwrap_or(Val::null());
-            eprintln!(
-                "[topic] client={} proc={} href={:?} hsrc={} cmd={:?}",
-                client_id,
-                proc.and_then(|proc| vm.proc_paths.get(proc)).map_or("<built-in>", String::as_str),
-                topic.href,
-                if hsrc.tag == 0x29 { hsrc.data as i64 } else { -1 },
-                args.get(3).map(|cmd| vm.string_of(cmd.data)),
-            );
-        }
-        let result = match proc {
-            Some(proc) => vm.call_as(proc, args, 0, client, player),
-            // No DM override: the built-in redirects to `hsrc.Topic()`.
-            None => {
-                let mut frame = vm.standalone_frame(client, 0);
-                frame.usr = player;
-                vm.client_builtin("Topic", client, &args, &frame, 0).unwrap_or(Ok(Val::null()))
+        let conn = topic.connection;
+        server.dispatch_shared(conn, "client/Topic", |server| {
+            let Some(client_id) = server.vm_client_for(topic.connection) else {
+                server.log_link_diag(topic.connection, net::DiagKind::TopicNoClient, || {
+                    format!("[topic] connection={} has no VM client", topic.connection)
+                });
+                return;
+            };
+            let client = Val::object(client_id);
+            // A client without a mob still gets its Topic, with usr null
+            // (Client_CallTopic does not depend on the mob).
+            let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
+                .unwrap_or(Val::null());
+            let class = vm.heap().class_of(client_id).map(|class| class as usize);
+            let proc = class.and_then(|class| vm.class_method(class, "Topic"));
+            let href = Val { tag: 0x06, data: vm.alloc_string(topic.href.clone()) };
+            let href_list = vm.params2list(&topic.href);
+            let args = topic_args(vm, href, href_list);
+            if net::trace("ui") {
+                let hsrc = args.get(2).copied().unwrap_or(Val::null());
+                let proc_name = proc
+                    .and_then(|proc| vm.proc_paths.get(proc))
+                    .map_or("<built-in>", String::as_str);
+                let hsrc_id = if hsrc.tag == 0x29 { hsrc.data as i64 } else { -1 };
+                if net::wire_log_secrets() {
+                    let cmd = args.get(3).map(|cmd| net::escape_log_text(&vm.string_of(cmd.data)));
+                    eprintln!(
+                        "[topic] client={} proc={} href={} hsrc={} cmd={}",
+                        client_id,
+                        proc_name,
+                        net::escape_log_text(&topic.href),
+                        hsrc_id,
+                        cmd.as_deref().unwrap_or("None"),
+                    );
+                } else {
+                    let cmd_len = args.get(3).map(|cmd| vm.string_of(cmd.data).len());
+                    eprintln!(
+                        "[topic] client={} proc={} href_len={} hsrc={} cmd_len={cmd_len:?}",
+                        client_id,
+                        proc_name,
+                        topic.href.len(),
+                        hsrc_id,
+                    );
+                }
             }
-        };
-        if let Err(error) = result {
-            eprintln!("[topic] /client/Topic error: {error}");
-        }
+            let result = match proc {
+                Some(proc) => vm.call_as(proc, args, 0, client, player),
+                // No DM override: the built-in redirects to `hsrc.Topic()`.
+                None => {
+                    let mut frame = vm.standalone_frame(client, 0);
+                    frame.usr = player;
+                    vm.client_builtin("Topic", client, &args, &frame, 0).unwrap_or(Ok(Val::null()))
+                }
+            };
+            if let Err(error) = result {
+                eprintln!("[topic] /client/Topic error: {}", net::sanitize_single_line(&error));
+            }
+        });
     }
 }
 
@@ -674,14 +694,20 @@ fn run_commands(
             commands::Command::Move(_) => "input -> move flush",
             commands::Command::Verb(_) => "input -> verb flush",
         };
+        let msg_type = match &command {
+            commands::Command::Move(_) => "move",
+            commands::Command::Verb(_) => "verb",
+        };
         if let Some(received) = received {
             latency::record("input -> dispatch", received.elapsed());
         }
         let dispatch_started = std::time::Instant::now();
-        match command {
-            commands::Command::Move(step) => dispatch_moves(vm, vec![step], server, resources),
-            commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server),
-        }
+        server.dispatch_shared(connection, msg_type, |server| {
+            match command {
+                commands::Command::Move(step) => dispatch_moves(vm, vec![step], server, resources),
+                commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server),
+            }
+        });
         latency::record("command dispatch", dispatch_started.elapsed());
         if let Some(trace) = trace { trace.record("dispatch_end", Some(dispatch_started.elapsed()), 0, Some(vm.now.get()), label); }
         if let Some(received) = received {
@@ -714,10 +740,12 @@ fn queue_server_commands(
             if profiler::active() {
                 profiler::command_dropped();
             }
-            eprintln!(
-                "[rustyond] connection={connection}: more than {} commands waiting; command dropped",
-                commands::MAX_BACKLOG
-            );
+            server.log_link_diag(connection, net::DiagKind::CommandBacklogDropped, || {
+                format!(
+                    "[rustyond] connection={connection}: more than {} commands waiting; command dropped",
+                    commands::MAX_BACKLOG
+                )
+            });
         }
     }
 }
@@ -751,7 +779,7 @@ fn dispatch_moves(
                 server.apply_moved_mob(vm, step.connection, mob.data, turf, dir);
             }
             Ok(None) => {}
-            Err(error) => eprintln!("[move] client={client_id} dir={} error: {error}", step.dir),
+            Err(error) => eprintln!("[move] client={client_id} dir={} error: {}", step.dir, net::sanitize_single_line(&error)),
         }
     }
 }
@@ -894,11 +922,13 @@ fn refresh_client_huds(
 fn dispatch_verbs(
     vm: &Vm<'_>,
     verbs: Vec<net::server::VerbInvocation>,
-    server: &net::server::Server,
+    server: &mut net::server::Server,
 ) {
     for verb in verbs {
         let Some(client_id) = server.vm_client_for(verb.connection) else {
-            eprintln!("[verb] connection={} has no VM client", verb.connection);
+            server.log_link_diag(verb.connection, net::DiagKind::VerbNoClient, || {
+                format!("[verb] connection={} has no VM client", verb.connection)
+            });
             continue;
         };
         let client = Val::object(client_id);
@@ -909,7 +939,9 @@ fn dispatch_verbs(
         // is already the VM proc index.
         let proc_id = verb.id as usize;
         let Some(path) = vm.proc_paths.get(proc_id).cloned() else {
-            eprintln!("[verb] id={} outside DMB proc table", verb.id);
+            server.log_link_diag(verb.connection, net::DiagKind::VerbBadId, || {
+                format!("[verb] id={} outside DMB proc table", verb.id)
+            });
             continue;
         };
         // Any proc can be a verb: the engine checks no flag, category or path,
@@ -931,10 +963,12 @@ fn dispatch_verbs(
         let src = match vm.resolve_verb_src(proc_id, sent_src, client, player) {
             Ok(src) => src,
             Err(why) => {
-                eprintln!(
-                    "[verb] client={} id={} {path} refused: {why} (src ref {:#x} kind {})",
-                    verb.client, verb.id, verb.src_ref, verb.src_kind
-                );
+                server.log_link_diag(verb.connection, net::DiagKind::VerbSrcRefused, || {
+                    format!(
+                        "[verb] client={} id={} {path} refused: {why} (src ref {:#x} kind {})",
+                        verb.client, verb.id, verb.src_ref, verb.src_kind
+                    )
+                });
                 continue;
             }
         };
@@ -973,7 +1007,9 @@ fn dispatch_verbs(
             }
         }
         if let Some(why) = refused {
-            eprintln!("[verb] client={} id={} {path} refused: {why}", verb.client, verb.id);
+            server.log_link_diag(verb.connection, net::DiagKind::VerbArgRefused, || {
+                format!("[verb] client={} id={} {path} refused: {why}", verb.client, verb.id)
+            });
             continue;
         }
         if net::trace("ui") {
@@ -988,12 +1024,14 @@ fn dispatch_verbs(
         // The checks above use the sent proc's settings; what runs is src's own
         // verb of that name (MobCommand calls it by name on src).
         let Some(run) = vm.verb_to_run(src, proc_id) else {
-            eprintln!("[verb] client={} id={} {path}: src has no verb of that name", verb.client, verb.id);
+            server.log_link_diag(verb.connection, net::DiagKind::VerbNoSuchOnSrc, || {
+                format!("[verb] client={} id={} {path}: src has no verb of that name", verb.client, verb.id)
+            });
             continue;
         };
         match vm.call_as(run, args, 0, src, player) {
             Ok(_) => {}
-            Err(error) => eprintln!("[verb] {path} error: {error}"),
+            Err(error) => eprintln!("[verb] {path} error: {}", net::sanitize_single_line(&error)),
         }
     }
 }
@@ -1160,100 +1198,106 @@ fn dispatch_verb_list_requests(
     for (invocation, resolving) in expands.into_iter().map(|i| (i, false))
         .chain(resolves.into_iter().map(|i| (i, true)))
     {
-        let Some(client_id) = server.vm_client_for(invocation.connection) else {
-            eprintln!("[verb-list] connection={} has no VM client", invocation.connection);
-            continue;
-        };
-        let client = Val::object(client_id);
-        let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
-            .unwrap_or(Val::null());
-        let link_z = link_avatar_z(vm, client);
-        // A resolve can name any atom the client holds; the request's `refs`
-        // only carries its src and supplied args, so use the full held map.
-        let wire_refs = server.client_held_refs(invocation.connection);
-        let src = verb_list_src_val(
-            vm,
-            invocation.request.src_kind,
-            invocation.request.src_ref,
-            link_z,
-            client,
-            &invocation.refs,
-        );
-        let Some(list) = call_verb_argproc(vm, &invocation, src, player, link_z) else {
-            let body = if resolving { input_resolved(0, 0xffff) } else { input_choices(&[]) };
-            let typ = if resolving { S2C_INPUT_RESOLVED } else { S2C_INPUT_CHOICES };
-            server.send_to_connection(invocation.connection, typ, &body);
-            continue;
-        };
-        let items = verb_list_items(vm, list);
-        if resolving {
-            let text = verb_list_choice_text(&invocation.request.text);
-            let suffix_ref = atom_arg_ref_from_text(&invocation.request.text);
-            let listed: Vec<(Val, String, (u8, u32))> = items.iter().copied()
-                .map(|value| (value, verb_choice_name(vm, value), client_dm_wire_ref(vm, value, &wire_refs)))
-                .collect();
-            // DS appends a unique atom ref to every picked name. Two atoms in
-            // view() can share a name, so prefer that exact ref over the name.
-            let found = suffix_ref.and_then(|want| {
-                listed.iter().find(|(value, _, wire)| {
-                    verb_type_mask_accepts(vm, invocation.request.type_mask, *value)
-                        && *wire == want
-                }).map(|(value, _, _)| *value)
-            }).or_else(|| {
-                listed.iter().find(|(value, name, _)| {
-                    verb_type_mask_accepts(vm, invocation.request.type_mask, *value)
-                        && words_equal(text, name)
-                }).map(|(value, _, _)| *value)
-            });
-            let (kind, value) = found.map_or((0, 0xffff), |value| {
-                client_dm_wire_ref(vm, value, &wire_refs)
-            });
-            if net::trace("ui") {
-                let listed_dbg: Vec<(u32, &str, (u8, u32))> = listed.iter()
-                    .map(|(value, name, wire)| (value.data, name.as_str(), *wire))
+        let conn = invocation.connection;
+        let msg_type = if resolving { "verb-list resolve" } else { "verb-list expand" };
+        server.dispatch_shared(conn, msg_type, |server| {
+            let Some(client_id) = server.vm_client_for(invocation.connection) else {
+                server.log_link_diag(invocation.connection, net::DiagKind::VerbListNoClient, || {
+                    format!("[verb-list] connection={} has no VM client", invocation.connection)
+                });
+                return;
+            };
+            let client = Val::object(client_id);
+            let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
+                .unwrap_or(Val::null());
+            let link_z = link_avatar_z(vm, client);
+            // A resolve can name any atom the client holds; the request's `refs`
+            // only carries its src and supplied args, so use the full held map.
+            let wire_refs = server.client_held_refs(invocation.connection);
+            let src = verb_list_src_val(
+                vm,
+                invocation.request.src_kind,
+                invocation.request.src_ref,
+                link_z,
+                client,
+                &invocation.refs,
+            );
+            let Some(list) = call_verb_argproc(vm, &invocation, src, player, link_z) else {
+                let body = if resolving { input_resolved(0, 0xffff) } else { input_choices(&[]) };
+                let typ = if resolving { S2C_INPUT_RESOLVED } else { S2C_INPUT_CHOICES };
+                server.send_to_connection(invocation.connection, typ, &body);
+                return;
+            };
+            let items = verb_list_items(vm, list);
+            if resolving {
+                let text = verb_list_choice_text(&invocation.request.text);
+                let suffix_ref = atom_arg_ref_from_text(&invocation.request.text);
+                let listed: Vec<(Val, String, (u8, u32))> = items.iter().copied()
+                    .map(|value| (value, verb_choice_name(vm, value), client_dm_wire_ref(vm, value, &wire_refs)))
                     .collect();
-                eprintln!(
-                    "[verb-list] resolve filter={} proc={:?} mask={:#x} req_src={:#x}/{:#x} src={:#x}/{} player={:#x}/{} text={:?} name={:?} ref={:?} listed={:?} -> {}:{}",
-                    invocation.request.filter,
-                    vm.argprocs.get(invocation.request.filter as usize),
-                    invocation.request.type_mask,
-                    invocation.request.src_kind,
-                    invocation.request.src_ref,
-                    src.tag,
-                    src.data,
-                    player.tag,
-                    player.data,
-                    invocation.request.text,
-                    text,
-                    suffix_ref,
-                    listed_dbg,
-                    kind,
-                    value,
+                // DS appends a unique atom ref to every picked name. Two atoms in
+                // view() can share a name, so prefer that exact ref over the name.
+                let found = suffix_ref.and_then(|want| {
+                    listed.iter().find(|(value, _, wire)| {
+                        verb_type_mask_accepts(vm, invocation.request.type_mask, *value)
+                            && *wire == want
+                    }).map(|(value, _, _)| *value)
+                }).or_else(|| {
+                    listed.iter().find(|(value, name, _)| {
+                        verb_type_mask_accepts(vm, invocation.request.type_mask, *value)
+                            && words_equal(text, name)
+                    }).map(|(value, _, _)| *value)
+                });
+                let (kind, value) = found.map_or((0, 0xffff), |value| {
+                    client_dm_wire_ref(vm, value, &wire_refs)
+                });
+                if net::trace("ui") {
+                    let listed_dbg: Vec<(u32, &str, (u8, u32))> = listed.iter()
+                        .map(|(value, name, wire)| (value.data, name.as_str(), *wire))
+                        .collect();
+                    eprintln!(
+                        "[verb-list] resolve filter={} proc={:?} mask={:#x} req_src={:#x}/{:#x} src={:#x}/{} player={:#x}/{} text={} name={} ref={:?} listed={:?} -> {}:{}",
+                        invocation.request.filter,
+                        vm.argprocs.get(invocation.request.filter as usize),
+                        invocation.request.type_mask,
+                        invocation.request.src_kind,
+                        invocation.request.src_ref,
+                        src.tag,
+                        src.data,
+                        player.tag,
+                        player.data,
+                        net::escape_log_text(&invocation.request.text),
+                        net::escape_log_text(text),
+                        suffix_ref,
+                        listed_dbg,
+                        kind,
+                        value,
+                    );
+                }
+                server.send_to_connection(
+                    invocation.connection,
+                    S2C_INPUT_RESOLVED,
+                    &input_resolved(kind, value),
+                );
+            } else {
+                let mut seen = std::collections::HashSet::new();
+                let mut choices = Vec::new();
+                for value in items {
+                    if !verb_type_mask_accepts(vm, invocation.request.type_mask, value) {
+                        continue;
+                    }
+                    let name = verb_choice_name(vm, value);
+                    if seen.insert(name.clone()) && contains_full_word(&invocation.request.text, &name) {
+                        choices.push(verb_choice_text(&name));
+                    }
+                }
+                server.send_to_connection(
+                    invocation.connection,
+                    S2C_INPUT_CHOICES,
+                    &input_choices(&choices),
                 );
             }
-            server.send_to_connection(
-                invocation.connection,
-                S2C_INPUT_RESOLVED,
-                &input_resolved(kind, value),
-            );
-        } else {
-            let mut seen = std::collections::HashSet::new();
-            let mut choices = Vec::new();
-            for value in items {
-                if !verb_type_mask_accepts(vm, invocation.request.type_mask, value) {
-                    continue;
-                }
-                let name = verb_choice_name(vm, value);
-                if seen.insert(name.clone()) && contains_full_word(&invocation.request.text, &name) {
-                    choices.push(verb_choice_text(&name));
-                }
-            }
-            server.send_to_connection(
-                invocation.connection,
-                S2C_INPUT_CHOICES,
-                &input_choices(&choices),
-            );
-        }
+        });
     }
 }
 
@@ -1278,48 +1322,52 @@ fn dispatch_world_arg_requests(
     for (invocation, resolving) in expands.into_iter().map(|i| (i, false))
         .chain(resolves.into_iter().map(|i| (i, true)))
     {
-        let named: Vec<(Val, String)> = atoms.iter().copied()
-            .filter(|&value| verb_type_mask_accepts(vm, invocation.type_mask, value))
-            .map(|value| (value, verb_choice_name(vm, value)))
-            .collect();
-        if resolving {
-            let found = named.iter()
-                .find(|(_, name)| words_equal(&invocation.text, name))
-                .map(|(value, _)| *value);
-            // DD's `0x0039` reply sends the matched DM value through
-            // `NetRef_EncodeTypeId`, not a client-held table ref.
-            let (kind, value) = found.map_or((0, 0xffff), |value| dm_wire_ref(vm, value));
-            if net::trace("ui") {
-                eprintln!(
-                    "[world-arg] resolve mask={:#x} text={:?} -> {}:{}",
-                    invocation.type_mask, invocation.text, kind, value
-                );
-            }
-            server.send_to_connection(
-                invocation.connection,
-                S2C_INPUT_RESOLVED,
-                &input_resolved(kind, value),
-            );
-        } else {
-            let mut seen = std::collections::HashSet::new();
-            let mut choices = Vec::new();
-            for (_, name) in named {
-                if seen.insert(name.clone()) && contains_full_word(&invocation.text, &name) {
-                    choices.push(verb_choice_text(&name));
+        let conn = invocation.connection;
+        let msg_type = if resolving { "world-arg resolve" } else { "world-arg expand" };
+        server.dispatch_shared(conn, msg_type, |server| {
+            let named: Vec<(Val, String)> = atoms.iter().copied()
+                .filter(|&value| verb_type_mask_accepts(vm, invocation.type_mask, value))
+                .map(|value| (value, verb_choice_name(vm, value)))
+                .collect();
+            if resolving {
+                let found = named.iter()
+                    .find(|(_, name)| words_equal(&invocation.text, name))
+                    .map(|(value, _)| *value);
+                // DD's `0x0039` reply sends the matched DM value through
+                // `NetRef_EncodeTypeId`, not a client-held table ref.
+                let (kind, value) = found.map_or((0, 0xffff), |value| dm_wire_ref(vm, value));
+                if net::trace("ui") {
+                    eprintln!(
+                        "[world-arg] resolve mask={:#x} text={} -> {}:{}",
+                        invocation.type_mask, net::escape_log_text(&invocation.text), kind, value
+                    );
                 }
-            }
-            if net::trace("ui") {
-                eprintln!(
-                    "[world-arg] expand mask={:#x} text={:?} choices={:?}",
-                    invocation.type_mask, invocation.text, choices
+                server.send_to_connection(
+                    invocation.connection,
+                    S2C_INPUT_RESOLVED,
+                    &input_resolved(kind, value),
+                );
+            } else {
+                let mut seen = std::collections::HashSet::new();
+                let mut choices = Vec::new();
+                for (_, name) in named {
+                    if seen.insert(name.clone()) && contains_full_word(&invocation.text, &name) {
+                        choices.push(verb_choice_text(&name));
+                    }
+                }
+                if net::trace("ui") {
+                    eprintln!(
+                        "[world-arg] expand mask={:#x} text={} choices={:?}",
+                        invocation.type_mask, net::escape_log_text(&invocation.text), choices
+                    );
+                }
+                server.send_to_connection(
+                    invocation.connection,
+                    S2C_INPUT_CHOICES,
+                    &input_choices(&choices),
                 );
             }
-            server.send_to_connection(
-                invocation.connection,
-                S2C_INPUT_CHOICES,
-                &input_choices(&choices),
-            );
-        }
+        });
     }
 }
 
@@ -1429,112 +1477,119 @@ fn report_mouse_result(
         eprintln!("[mouse] client={client_id} {name} fully_created={ready} result={result:?}");
     }
     if let Err(error) = result {
-        eprintln!("[mouse] {name} error: {error}");
+        eprintln!("[mouse] {name} error: {}", net::sanitize_single_line(&error));
     }
 }
 
 fn dispatch_mouse(
     vm: &Vm<'_>,
     mouse: Vec<net::server::MouseInvocation>,
-    server: &net::server::Server,
+    server: &mut net::server::Server,
     hover: &mut HashMap<u64, HoverState>,
 ) {
     let _stage = profiler::stage("mouse execution");
     for invocation in mouse {
-        let Some(client_id) = server.vm_client_for(invocation.connection) else {
-            hover.remove(&invocation.connection);
-            eprintln!("[mouse] connection={} has no VM client", invocation.connection);
-            continue;
-        };
-        let client = Val::object(client_id);
-        let link_z = link_avatar_z(vm, client);
-        let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
-            .unwrap_or(Val::null());
-        let command = invocation.command;
-        let over = mouse_value_val(
-            vm,
-            command.over.clone(),
-            invocation.self_ref,
-            link_z,
-            &invocation.refs,
-        );
-        let location = mouse_value_val(
-            vm,
-            command.location,
-            invocation.self_ref,
-            link_z,
-            &invocation.refs,
-        );
-        let control = command.control;
-        let params = command.params;
+        let conn = invocation.connection;
+        server.dispatch_shared(conn, "mouse", |server| {
+            let Some(client_id) = server.vm_client_for(invocation.connection) else {
+                hover.remove(&invocation.connection);
+                server.log_link_diag(invocation.connection, net::DiagKind::MouseNoClient, || {
+                    format!("[mouse] connection={} has no VM client", invocation.connection)
+                });
+                return;
+            };
+            let client = Val::object(client_id);
+            let link_z = link_avatar_z(vm, client);
+            let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
+                .unwrap_or(Val::null());
+            let command = invocation.command;
+            let over = mouse_value_val(
+                vm,
+                command.over.clone(),
+                invocation.self_ref,
+                link_z,
+                &invocation.refs,
+            );
+            let location = mouse_value_val(
+                vm,
+                command.location,
+                invocation.self_ref,
+                link_z,
+                &invocation.refs,
+            );
+            let control = command.control;
+            let params = command.params;
 
-        if command.sub == 8 {
-            let previous = hover.get(&invocation.connection).cloned();
-            let same = previous.as_ref().is_some_and(|state| {
-                same_mouse_value(&state.over, &command.over) && state.control == control
-            });
-            if same {
-                let state = previous.as_ref().unwrap();
-                if !mouse_value_is_null(&command.over) {
-                    let result = call_mouse_proc(
-                        vm, client_id, player, "MouseMove", state.object.clone(),
-                        location, &control, &params,
-                    );
-                    report_mouse_result(vm, client, client_id, "MouseMove", &result);
-                }
-                if let Some(state) = hover.get_mut(&invocation.connection) {
-                    state.object = over;
-                }
-            } else {
-                if let Some(state) = previous {
-                    let result = call_mouse_proc(
-                        vm, client_id, player.clone(), "MouseExited", state.object,
-                        location.clone(), &control, &params,
-                    );
-                    report_mouse_result(vm, client, client_id, "MouseExited", &result);
-                }
-                if mouse_value_is_null(&command.over) {
-                    hover.remove(&invocation.connection);
+            if command.sub == 8 {
+                let previous = hover.get(&invocation.connection).cloned();
+                let same = previous.as_ref().is_some_and(|state| {
+                    same_mouse_value(&state.over, &command.over) && state.control == control
+                });
+                if same {
+                    let state = previous.as_ref().unwrap();
+                    if !mouse_value_is_null(&command.over) {
+                        let result = call_mouse_proc(
+                            vm, client_id, player, "MouseMove", state.object.clone(),
+                            location, &control, &params,
+                        );
+                        report_mouse_result(vm, client, client_id, "MouseMove", &result);
+                    }
+                    if let Some(state) = hover.get_mut(&invocation.connection) {
+                        state.object = over;
+                    }
                 } else {
-                    let result = call_mouse_proc(
-                        vm, client_id, player, "MouseEntered", over.clone(),
-                        location, &control, &params,
-                    );
-                    report_mouse_result(vm, client, client_id, "MouseEntered", &result);
-                    hover.insert(invocation.connection, HoverState {
-                        over: command.over,
-                        object: over,
-                        control,
-                    });
+                    if let Some(state) = previous {
+                        let result = call_mouse_proc(
+                            vm, client_id, player.clone(), "MouseExited", state.object,
+                            location.clone(), &control, &params,
+                        );
+                        report_mouse_result(vm, client, client_id, "MouseExited", &result);
+                    }
+                    if mouse_value_is_null(&command.over) {
+                        hover.remove(&invocation.connection);
+                    } else {
+                        let result = call_mouse_proc(
+                            vm, client_id, player, "MouseEntered", over.clone(),
+                            location, &control, &params,
+                        );
+                        report_mouse_result(vm, client, client_id, "MouseEntered", &result);
+                        hover.insert(invocation.connection, HoverState {
+                            over: command.over,
+                            object: over,
+                            control,
+                        });
+                    }
                 }
+                return;
             }
-            continue;
-        }
 
-        let name = match command.sub {
-            3 => "Click",
-            4 => "DblClick",
-            5 => "MouseUp",
-            6 => "MouseDown",
-            other => {
-                if net::trace("ui") {
-                    eprintln!("[mouse] unhandled subtype {other:#x}");
+            let name = match command.sub {
+                3 => "Click",
+                4 => "DblClick",
+                5 => "MouseUp",
+                6 => "MouseDown",
+                other => {
+                    if net::trace("ui") {
+                        eprintln!("[mouse] unhandled subtype {other:#x}");
+                    }
+                    return;
                 }
-                continue;
+            };
+            // A click naming an obj/mob this connection does not hold is dropped
+            // rather than delivered with a null or foreign object.
+            if let net::messages::MouseValue::Atom { kind: 1 | 2, ref_id, .. } = command.over {
+                if over.tag != 0x29 {
+                    server.log_link_diag(invocation.connection, net::DiagKind::MouseRefused, || {
+                        format!("[mouse] client={client_id} {name} refused: unknown ref {ref_id:#x}")
+                    });
+                    return;
+                }
             }
-        };
-        // A click naming an obj/mob this connection does not hold is dropped
-        // rather than delivered with a null or foreign object.
-        if let net::messages::MouseValue::Atom { kind: 1 | 2, ref_id, .. } = command.over {
-            if over.tag != 0x29 {
-                eprintln!("[mouse] client={client_id} {name} refused: unknown ref {ref_id:#x}");
-                continue;
-            }
-        }
-        let result = call_mouse_proc(
-            vm, client_id, player, name, over, location, &control, &params,
-        );
-        report_mouse_result(vm, client, client_id, name, &result);
+            let result = call_mouse_proc(
+                vm, client_id, player, name, over, location, &control, &params,
+            );
+            report_mouse_result(vm, client, client_id, name, &result);
+        });
     }
 }
 
@@ -1545,41 +1600,49 @@ fn dispatch_mouse(
 fn dispatch_mouse_ext(
     vm: &Vm<'_>,
     calls: Vec<net::server::MouseExtInvocation>,
-    server: &net::server::Server,
+    server: &mut net::server::Server,
 ) {
     let _stage = profiler::stage("extended mouse execution");
     for invocation in calls {
-        let Some(client_id) = server.vm_client_for(invocation.connection) else {
-            continue;
-        };
-        let Some(name) = invocation.command.proc_name() else {
-            eprintln!(
-                "[rustyond] mouse subtype 7 names proc {:#x}, which rustyond does not map; dropped",
-                invocation.command.proc_id
-            );
-            continue;
-        };
-        let client = Val::object(client_id);
-        let link_z = link_avatar_z(vm, client);
-        let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
-            .unwrap_or(Val::null());
-        let args: Vec<Val> = invocation.command.args.iter().cloned()
-            .map(|value| mouse_value_val(vm, value, invocation.self_ref, link_z, &invocation.refs))
-            .collect();
-        let object = args.first().copied().unwrap_or(Val::null());
-        if let Some(net::messages::MouseValue::Atom { kind: 1 | 2, ref_id, .. }) = invocation.command.args.first() {
-            if object.tag != 0x29 {
-                eprintln!("[mouse] client={client_id} {name} refused: unknown ref {ref_id:#x}");
-                continue;
+        let conn = invocation.connection;
+        server.dispatch_shared(conn, "mouse-ext", |server| {
+            let Some(client_id) = server.vm_client_for(invocation.connection) else {
+                return;
+            };
+            let Some(name) = invocation.command.proc_name() else {
+                let proc_id = invocation.command.proc_id;
+                server.log_link_diag(invocation.connection, net::DiagKind::MouseExtUnmapped, || {
+                    format!(
+                        "[rustyond] mouse subtype 7 names proc {proc_id:#x}, which rustyond does not map; dropped"
+                    )
+                });
+                return;
+            };
+            let client = Val::object(client_id);
+            let link_z = link_avatar_z(vm, client);
+            let player = vm.field_by_name(client, "mob").filter(|v| v.tag == 0x29)
+                .unwrap_or(Val::null());
+            let args: Vec<Val> = invocation.command.args.iter().cloned()
+                .map(|value| mouse_value_val(vm, value, invocation.self_ref, link_z, &invocation.refs))
+                .collect();
+            let object = args.first().copied().unwrap_or(Val::null());
+            if let Some(net::messages::MouseValue::Atom { kind: 1 | 2, ref_id, .. }) = invocation.command.args.first() {
+                if object.tag != 0x29 {
+                    let ref_id = *ref_id;
+                    server.log_link_diag(invocation.connection, net::DiagKind::MouseRefused, || {
+                        format!("[mouse] client={client_id} {name} refused: unknown ref {ref_id:#x}")
+                    });
+                    return;
+                }
             }
-        }
-        let client_class = vm.heap().class_of(client_id).map(|class| class as usize);
-        let result = if let Some(proc) = client_class.and_then(|class| vm.class_method(class, name)) {
-            vm.call_as(proc, args, 0, client, player)
-        } else {
-            atom_mouse_proc(vm, name, object, args.get(1..).unwrap_or(&[]).to_vec(), player)
-        };
-        report_mouse_result(vm, client, client_id, name, &result);
+            let client_class = vm.heap().class_of(client_id).map(|class| class as usize);
+            let result = if let Some(proc) = client_class.and_then(|class| vm.class_method(class, name)) {
+                vm.call_as(proc, args, 0, client, player)
+            } else {
+                atom_mouse_proc(vm, name, object, args.get(1..).unwrap_or(&[]).to_vec(), player)
+            };
+            report_mouse_result(vm, client, client_id, name, &result);
+        });
     }
 }
 
@@ -1696,7 +1759,7 @@ fn publish_outbound(
                 if t.len() < s.len() {
                     t.push('…');
                 }
-                t.replace('\n', "\\n")
+                net::escape_log_text(&t)
             };
             match &action {
                 Outbound::Output { clients, text, control } => {
@@ -1903,9 +1966,17 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
 }
 
 /// Tab selections (`0x006b`) start a stat cycle for the new panel at once.
-fn dispatch_stat_tabs(server: &mut net::server::Server, vm: &Vm<'_>) {
+fn dispatch_stat_tabs(
+    server: &mut net::server::Server,
+    vm: &Vm<'_>,
+) {
     for (client, index, token, name) in server.take_stat_tabs() {
-        vm.stat_tab_selected(client, index, token, name.as_deref());
+        let Some(conn) = server.connection_for_vm_client(client) else {
+            continue;
+        };
+        server.dispatch_shared(conn, "stat-tab", |_| {
+            vm.stat_tab_selected(client, index, token, name.as_deref());
+        });
     }
 }
 
@@ -2263,6 +2334,7 @@ fn main() {
     // DM global initializers recurse much deeper than the default 8 MiB main
     // thread stack on a full tgstation world. The VM is non-Send, so instead
     // of moving it we run the entire program body on a large-stack worker.
+    net::install_link_panic_hook();
     let worker = std::thread::Builder::new()
         .name("rustyond-vm".to_string())
         .stack_size(128 * 1024 * 1024)
@@ -2271,7 +2343,11 @@ fn main() {
     let joined = worker.join();
     // Library threads still waiting on the world get an error instead of hanging.
     runtime::byondapi::end_world();
-    joined.unwrap();
+    if let Err(payload) = joined {
+        let msg = net::panic_payload_text(&*payload);
+        eprintln!("[rustyond] fatal internal error on VM thread: {msg}");
+        std::process::exit(1);
+    }
 }
 
 fn run() {
@@ -2307,6 +2383,40 @@ fn run() {
             std::process::exit(2);
         }
     };
+    if args.iter().any(|a| a == "--wire-log-secrets") {
+        net::enable_wire_log_secrets();
+    }
+    let explicit_isbanned_error = if args.iter().any(|a| a == "--isbanned-error") {
+        let Some(raw) = option_value(&args, "--isbanned-error") else {
+            eprintln!("[net] --isbanned-error requires a value ('deny' or 'allow')");
+            std::process::exit(2);
+        };
+        match lifecycle::IsBannedErrorPolicy::parse(raw) {
+            Ok(policy) => Some(policy),
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        None
+    };
+    let allow_debug_on_public = args.iter().any(|a| a == "--allow-debug-on-public");
+    if let Some(listen_str) = listen.as_deref() {
+        let Some(listen_addr) = parse_listen_addr(listen_str) else {
+            eprintln!("[net] invalid --listen address {listen_str:?}");
+            std::process::exit(2);
+        };
+        if let Err(msg) = net::check_public_debug_switches(
+            listen_addr,
+            net::wire_log_configured(),
+            net::map_capture_configured(),
+            allow_debug_on_public,
+        ) {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    }
     let progress = progress::BootProgress::from_args(&args, started);
     let mut lists_off: usize = args
         .iter()
@@ -4296,7 +4406,9 @@ fn run() {
                 vm.hand_shutdown_to_serve_loop();
                 server.set_login_gate(true);
                 let serve_started = std::time::Instant::now();
-                let mut pending_logins = lifecycle::PendingLogins::default();
+                let isbanned_error_policy = explicit_isbanned_error
+                    .unwrap_or_else(|| lifecycle::IsBannedErrorPolicy::default_for_listen(addr));
+                let mut pending_logins = lifecycle::PendingLogins::new(isbanned_error_policy);
                 eprintln!("[net] listening on {addr}");
                 // Ticks run continuously while serving, as in dd.exe (`--ticks`
                 // is still accepted and changes nothing). The first snapshot is
@@ -4348,6 +4460,11 @@ fn run() {
                     if let Err(e) = poll_result {
                         eprintln!("[net] fatal server error; stopping serve loop: {e}");
                         break;
+                    }
+                    for conn in server.take_failed_links() {
+                        hover_state.remove(&conn);
+                        commands.forget(conn);
+                        pending_logins.forget(conn);
                     }
                     if vm.shutdown_pending() {
                         lifecycle::shutdown_serve(&vm, &mut server);
@@ -4419,7 +4536,7 @@ fn run() {
                         // titles in step as well as logins that arrive later.
                         let live_name = net::wire::live_world_name(&vm);
                         if server.update_world_name(&live_name) {
-                            eprintln!("[net] world.name changed: {live_name}");
+                            eprintln!("[net] world.name changed: {}", net::sanitize_single_line(&live_name));
                         }
                         // Preserve the accumulated/saved gap from tick entry even
                         // when DM changed tick_lag during this pass.
@@ -4448,7 +4565,10 @@ fn run() {
                     // Logins whose sleeping IsBanned has returned go first.
                     let mut admitted = pending_logins.poll(&vm, &mut server);
                     for login in server.take_logins() {
-                        match lifecycle::gate_login(&vm, &mut server, &login, &mut pending_logins) {
+                        let conn = login.connection;
+                        match server.dispatch_shared(conn, "login gate", |server| {
+                            lifecycle::gate_login(&vm, server, &login, &mut pending_logins)
+                        }) {
                             lifecycle::Gate::Admit => admitted.push(login),
                             lifecycle::Gate::Wait => {}
                             lifecycle::Gate::Stop => {
@@ -4458,46 +4578,53 @@ fn run() {
                         }
                     }
                     for login in admitted {
-                        // The world's timing frame belongs to the head of the
-                        // login data, not to the delayed mob-bound burst: TG's
-                        // /client/New can set client.fps before its mob exists.
-                        server.send_initial_timing(login.connection);
-                        let started_client = start_client(&vm, &login);
-                        let new_slept = vm.exec.suspended.replace(false);
-                        if let Some(client_id) = started_client {
-                            // DD checks the mob once New returns, however long it sleeps.
-                            if new_slept {
-                                pending_logins.watch_new(&vm, &login, client_id);
-                            } else if lifecycle::refuse_unbound_client(&vm, &mut server, &login, client_id) {
-                                measured_drain(&vm);
-                                flush_outbound(&mut server, &vm);
-                                continue;
+                        let conn = login.connection;
+                        let refused = server.dispatch_shared(conn, "login bind", |server| {
+                            // The world's timing frame belongs to the head of the
+                            // login data, not to the delayed mob-bound burst: TG's
+                            // /client/New can set client.fps before its mob exists.
+                            server.send_initial_timing(login.connection);
+                            let started_client = start_client(server, &vm, &login);
+                            let new_slept = vm.exec.suspended.replace(false);
+                            if let Some(client_id) = started_client {
+                                // DD checks the mob once New returns, however long it sleeps.
+                                if new_slept {
+                                    pending_logins.watch_new(&vm, &login, client_id);
+                                } else if lifecycle::refuse_unbound_client(&vm, server, &login, client_id) {
+                                    measured_drain(&vm);
+                                    flush_outbound(server, &vm);
+                                    return true;
+                                }
                             }
-                        }
-                        if let Some(client_id) = started_client {
-                            server.declare_vm_resources(&vm);
-                            // Generate the HUD before releasing the world burst:
-                            // `set_vm_player` can send it immediately. Its ids
-                            // must continue the current world snapshot.
-                            server.refresh_client_hud(&vm, &wire_resources, login.connection, client_id);
-                            // Stock DD centres the viewport on the client's own
-                            // mob, not on the snapshot's pre-login placeholder.
-                            // `bind_vm_mob` (below) records that position and
-                            // releases a world burst held back until now.
-                            if !server.bind_vm_client(login.connection, client_id) {
-                                eprintln!("[net] connection={} gone before client bind", login.connection);
-                            } else if let Some(target) = client_view_target(&vm, client_id) {
-                                // A mob in a container binds to the outermost
-                                // turf and one in nullspace to the fallback view,
-                                // so the burst is never held back forever.
-                                server.bind_vm_mob(&vm, login.connection, target);
+                            if let Some(client_id) = started_client {
+                                server.declare_vm_resources(&vm);
+                                // Generate the HUD before releasing the world burst:
+                                // `set_vm_player` can send it immediately. Its ids
+                                // must continue the current world snapshot.
+                                server.refresh_client_hud(&vm, &wire_resources, login.connection, client_id);
+                                // Stock DD centres the viewport on the client's own
+                                // mob, not on the snapshot's pre-login placeholder.
+                                // `bind_vm_mob` (below) records that position and
+                                // releases a world burst held back until now.
+                                if !server.bind_vm_client(login.connection, client_id) {
+                                    eprintln!("[net] connection={} gone before client bind", login.connection);
+                                } else if let Some(target) = client_view_target(&vm, client_id) {
+                                    // A mob in a container binds to the outermost
+                                    // turf and one in nullspace to the fallback view,
+                                    // so the burst is never held back forever.
+                                    server.bind_vm_mob(&vm, login.connection, target);
+                                }
+                                // The world burst just bound the boot snapshot's
+                                // placeholder player. Override it immediately with
+                                // the VM mob that actually owns this client.
+                                sync_player_identities(&vm, server, &wire_resources);
+                            } else {
+                                eprintln!("[net] no /client class for connection={}", login.connection);
                             }
-                            // The world burst just bound the boot snapshot's
-                            // placeholder player. Override it immediately with
-                            // the VM mob that actually owns this client.
-                            sync_player_identities(&vm, &mut server, &wire_resources);
-                        } else {
-                            eprintln!("[net] no /client class for connection={}", login.connection);
+                            false
+                        });
+                        if refused {
+                            continue;
                         }
                         measured_drain(&vm);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
@@ -4557,7 +4684,7 @@ fn run() {
                     }
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
-                        dispatch_mouse(&vm, mouse, &server, &mut hover_state);
+                        dispatch_mouse(&vm, mouse, &mut server, &mut hover_state);
                         measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
@@ -4566,7 +4693,7 @@ fn run() {
                     }
                     let mouse_ext = server.take_mouse_ext();
                     if !mouse_ext.is_empty() {
-                        dispatch_mouse_ext(&vm, mouse_ext, &server);
+                        dispatch_mouse_ext(&vm, mouse_ext, &mut server);
                         measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
@@ -4575,7 +4702,7 @@ fn run() {
                     }
                     let topics = server.take_topics();
                     if !topics.is_empty() {
-                        dispatch_topics(&vm, topics, &server);
+                        dispatch_topics(&vm, topics, &mut server);
                         measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
@@ -4926,4 +5053,5 @@ mod tests {
         assert_eq!(held_ref_for(Table::Mob, 1638753, &refs), Some(0x4c));
         assert_eq!(held_ref_for(Table::Obj, 1638753, &refs), None);
     }
+
 }

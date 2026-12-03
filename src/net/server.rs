@@ -110,6 +110,8 @@ use map_tick::MapPlan;
 #[path = "server_lifecycle.rs"]
 mod lifecycle;
 pub use lifecycle::{quit, TopicReply};
+#[cfg(test)]
+pub(super) use lifecycle::parse_world_topic;
 
 fn hex_dump(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 3);
@@ -141,27 +143,27 @@ fn strip_topic_lead(s: &str) -> &str {
 
 /// The `0x0081` body is a NUL-terminated href. Keep it as text; the VM's
 /// `params2list` performs BYOND's percent/plus decoding when it builds href_list.
-fn topic_href(body: &[u8]) -> String {
+pub(super) fn topic_href(body: &[u8]) -> String {
     let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
     strip_topic_lead(&String::from_utf8_lossy(&body[..end])).to_owned()
 }
 
 /// What a `0x001a` login body says about the connecting client.
 #[derive(Debug, PartialEq)]
-struct LoginCredential {
+pub(super) struct LoginCredential {
     /// The connect URL's query (`byond://host:port?TopicData`), with one
     /// leading `#`/`?` dropped. DD hands it to `client/New(TopicData)` and on
     /// to `client/Topic`; it is never the key.
-    topic: String,
+    pub(super) topic: String,
     /// `client.computer_id`: the resource CRC (CRC-32/XFER) of the lowercase
     /// hex of the credential's machine digest.
-    computer_id: u32,
+    pub(super) computer_id: u32,
     /// The credential's guest check word equals `CRC("Guest" + hex)`. DD
     /// refuses a guest key record without it (`0x0000` reason 6).
-    guest_check: bool,
+    pub(super) guest_check: bool,
     /// Account name decoded from a mode-0 member record. This is the key DD
     /// uses before hub certification; it is not authenticated.
-    account_key: Option<String>,
+    pub(super) account_key: Option<String>,
 }
 
 /// The fixed Tfm key applied to mode-0 account records before the world-domain
@@ -196,7 +198,7 @@ fn tfm_decode(data: &mut [u8], key: &[u8]) {
 /// Decode the account name from a mode-0 login record without hub help. The
 /// clock-skew words are deliberately not enforced: they belong to DD's hub
 /// challenge path, and a display-only key must survive an offline server.
-fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
+pub(super) fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
     let mut plain = record.to_vec();
     tfm_decode(&mut plain, LOGIN_TFM_KEY);
     tfm_decode(&mut plain, domain_key);
@@ -229,7 +231,7 @@ fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
         return None;
     }
     if key.is_empty() || key.len() >= 0x1f
-        || key.bytes().any(|b| matches!(b, b'<' | b'>' | b'"' | b'\\' | 0xff))
+        || super::log_limit::has_disallowed_key_chars(key)
         || !key.bytes().any(|b| b.is_ascii_alphanumeric())
     {
         return None;
@@ -242,7 +244,7 @@ fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
 /// from the end (0 -> 6 bytes, 1..5 -> 12, n -> n + 6). The tail is
 /// `[u8][u32 window][u8 resource flags]`, then, when it is long enough, a
 /// 16-byte machine digest and the guest check word.
-fn parse_login(body: &[u8], domain_key: &[u8]) -> LoginCredential {
+pub(super) fn parse_login(body: &[u8], domain_key: &[u8]) -> LoginCredential {
     use super::resource::res_id;
     let len = body.len();
     let end = body.iter().position(|&b| b == 0).unwrap_or(len);
@@ -758,7 +760,7 @@ impl MapLink {
     /// A client event, printed with `RUSTYOND_WIRE_LOG`.
     fn log(&self, s: impl Into<String>) {
         if wire_log_enabled() {
-            eprintln!("[net] {}: {}", self.addr, s.into());
+            eprintln!("[net] {}: {}", self.addr, super::sanitize_single_line(&s.into()));
         }
     }
 
@@ -790,7 +792,10 @@ impl MapLink {
         let body = encrypt_body(plain, key);
         if let Some(frame) = encode_frame(typ, &body) {
             if wire_log_enabled() {
-                eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
+                eprintln!(
+                    "{}",
+                    super::format_wire_frame_tx(self.addr, typ, &frame, super::wire_log_secrets())
+                );
             }
             if !self.skin_sent && skin_dependent(typ) {
                 if self.pending_ui_bytes + frame.len() > PENDING_UI_CAP {
@@ -1462,7 +1467,10 @@ impl MapLink {
     fn send_raw_frame(&mut self, typ: u16, encrypted_body: Vec<u8>) {
         if let Some(frame) = encode_frame(typ, &encrypted_body) {
             if wire_log_enabled() {
-                eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
+                eprintln!(
+                    "{}",
+                    super::format_wire_frame_tx(self.addr, typ, &frame, super::wire_log_secrets())
+                );
             }
             self.queue_frame(&frame);
         }
@@ -1471,6 +1479,46 @@ impl MapLink {
 }
 
 impl Client {
+    /// Stop at this header and its declared end. Dispatch can change the
+    /// sequence prefix and the size policy before the next byte is read.
+    fn read_next_frame(&mut self, pending_topic: bool, budget: &mut usize, now: Instant)
+        -> Result<Option<(u16, Frame)>, String>
+    {
+        match self.topic_io {
+            TopicIo::Writing(_) => return Ok(None),
+            TopicIo::HalfClosed(start) if now.duration_since(start) < Duration::from_secs(30) => return Ok(None),
+            TopicIo::HalfClosed(_) => return Err("world topic peer closed while waiting for a reply".into()),
+            TopicIo::Reading => {}
+        }
+        let mut buf = [0; 8192];
+        loop {
+            let limit = self.reader.max_payload().unwrap_or(super::frame::K_MAX_EXT_PAYLOAD);
+            let size = self.reader.limited_read_size(limit)?;
+            if size == 0 { return self.reader.next(); }
+            let read_len = size.min(*budget).min(buf.len());
+            if read_len == 0 { return Ok(None); }
+            match self.stream.read(&mut buf[..read_len]) {
+                Ok(0) if pending_topic => {
+                    self.topic_io = TopicIo::HalfClosed(now);
+                    return Ok(None);
+                }
+                Ok(0) => return Err("peer closed".into()),
+                Ok(n) => {
+                    *budget -= n;
+                    if pending_topic { return Err("unexpected data on world topic link".into()); }
+                    self.last_input_at = now;
+                    if wire_log_enabled() && super::wire_log_secrets() {
+                        eprintln!("[net] <- {} {}", self.addr, hex_dump(&buf[..n]));
+                    }
+                    self.reader.feed(&buf[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+
     /// Flush as much of the output buffer as the socket accepts.
     fn flush(&mut self) -> io::Result<()> {
         while !self.out.is_empty() {
@@ -1504,7 +1552,7 @@ pub struct Server {
     /// One long-lived mutable wire scene. VM journal entries patch it in place
     /// instead of replacing it with a fresh full snapshot after every tick.
     world: Option<WireWorld>,
-    verbs: Vec<VerbInvocation>,
+    commands: Vec<ClientCommand>,
     /// Decoded verb-argument expansions (c2s 0x003f) and resolutions (c2s
     /// 0x0039), both of which need a VM call before a reply can be sent.
     verb_expands: Vec<VerbListInvocation>,
@@ -1513,11 +1561,6 @@ pub struct Server {
     /// 0x002d), both built from the VM's world atoms on a tick.
     world_arg_expands: Vec<WorldArgInvocation>,
     world_arg_resolves: Vec<WorldArgInvocation>,
-    /// Decoded arrow-key steps waiting for the VM's real `Move()` chain.
-    moves: Vec<MoveIntent>,
-    /// Arrival order of `moves` and `verbs` (true: the next verb), so the
-    /// tick loop can run each client's commands in the order it sent them.
-    command_order: Vec<bool>,
     /// Decoded mouse commands waiting for the VM's `/client` mouse procs.
     mouse: Vec<MouseInvocation>,
     /// Decoded c2s 0x0002 subtype 7 calls (MouseDrag/MouseDrop/MouseWheel).
@@ -1558,6 +1601,7 @@ pub struct Server {
     /// VM `/client` ids whose wire connection closed, waiting for the VM to run
     /// their `/client/Del` and destroy the object.
     closed_clients: Vec<u32>,
+    failed_links: Vec<u64>,
     /// Login gate, input ticks and world Topic queue (`server_lifecycle.rs`).
     lifecycle: lifecycle::LinkGate,
     /// Pre-admission connection, rate, connection-test and proof-failure limits.
@@ -1582,6 +1626,14 @@ pub struct Server {
     pending_tiles: super::wire::PendingTiles,
     /// Dispatched commands whose response flush has not happened yet.
     pending_latency: HashMap<u64, Vec<(Instant, &'static str, Option<crate::input_trace::CommandTrace>)>>,
+    last_log_flush: Option<Instant>,
+    /// Per-link rate limiter for default per-message diagnostics.
+    diag_log: super::log_limit::LinkDiagLimiter,
+    /// Per-address flood collapser for connect/disconnect lines.
+    conn_log: super::log_limit::AddrConnLimiter,
+    /// Test hook: force a panic after `handle_frame` for `(conn_id, c2s_type)`.
+    #[cfg(test)]
+    panic_on_c2s: Option<(u64, u16)>,
 }
 
 /// Where a vis_contents holder is, for the wire.
@@ -2187,6 +2239,34 @@ fn removal_order(mut closed: Vec<usize>) -> Vec<usize> {
     closed
 }
 
+enum InputFailure {
+    Protocol(String),
+    Panic(String),
+}
+
+impl From<String> for InputFailure {
+    fn from(error: String) -> Self { Self::Protocol(error) }
+}
+
+/// An unwind in these handlers can only discard this socket's buffers and
+/// connection-tagged entries. Unknown/future handlers, shared prompt and
+/// winget completion, and session-wide Topic accounting fail closed.
+fn link_local_frame(phase: Phase, typ: u16) -> bool {
+    match phase {
+        Phase::Handshake => typ == C2S_HANDSHAKE,
+        Phase::AwaitingLogin => typ == C2S_HANDSHAKE,
+        Phase::Active => matches!(typ,
+            C2S_HANDSHAKE | C2S_RESDECLARE | C2S_RESOURCE |
+            C2S_VERB_REQUEST | C2S_KEEPALIVE | C2S_SYNC_MARKER | C2S_IDLE_REPLY |
+            C2S_APPEARANCE_REQUEST | C2S_APPEARANCE_REQUEST_ONE | C2S_APPEARANCE_DROPPED |
+            C2S_RESYNC_MOB | C2S_RESYNC_OBJ | C2S_GROUP_REQUEST | C2S_CLIENT_RATE |
+            C2S_AREA_QUERY | C2S_PRODUCED | 0x000d | C2S_TOPIC | C2S_INPUT_EXPAND |
+            C2S_ATOM_ARG_RESOLVE | C2S_WORLD_ARG_EXPAND | C2S_INPUT_RESOLVE |
+            C2S_POLL_MOBS | C2S_POLL_OBJS | C2S_INPUT | C2S_VERB_EXPAND |
+            C2S_LIST_RESOLVE | C2S_CERT_ANSWER | C2S_STAT_TAB),
+    }
+}
+
 impl Server {
     pub(crate) fn scene_memory(&self) -> Option<serde_json::Value> {
         use crate::engine::memory::{map_bytes, vec_bytes};
@@ -2211,7 +2291,13 @@ impl Server {
         for (i, r) in config.resources.iter().enumerate() {
             resource_ordinals.entry(r.id).or_insert(i as u32);
         }
-        let capture_dir = capture::Capture::directory()?;
+        let capture_dir = match capture::Capture::directory() {
+            Ok(dir) => dir,
+            Err(error) => {
+                eprintln!("[map-capture] disabled: {error}");
+                None
+            }
+        };
         let capture_serial = capture_dir.is_some() && std::env::var_os("RUSTYOND_MAP_CAPTURE_SERIAL").is_some();
         let topic_trust = super::limits::effective_topic_trust(
             config.listen.ip(),
@@ -2223,9 +2309,9 @@ impl Server {
             resource_ordinals,
             capture_dir, capture_serial, prepared_vis_dirty: Vec::new(),
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
-            verbs: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
+            commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_arg_expands: Vec::new(), world_arg_resolves: Vec::new(),
-            moves: Vec::new(), command_order: Vec::new(), mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
+            mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
@@ -2235,6 +2321,7 @@ impl Server {
             deleted_objects: Vec::new(),
             key_moved_mobs: HashSet::new(),
             closed_clients: Vec::new(),
+            failed_links: Vec::new(),
             lifecycle: lifecycle::LinkGate::new(flood, topic_trust),
             limits,
             started: Instant::now(),
@@ -2249,6 +2336,11 @@ impl Server {
             pending_tiles: Default::default(),
             animations: Default::default(),
             pending_latency: HashMap::new(),
+            last_log_flush: None,
+            diag_log: Default::default(),
+            conn_log: Default::default(),
+            #[cfg(test)]
+            panic_on_c2s: None,
         })
     }
 
@@ -2514,20 +2606,7 @@ impl Server {
     /// Verbs and arrow-key steps decoded since the previous poll, in the
     /// order they arrived.
     pub fn take_commands(&mut self) -> Vec<ClientCommand> {
-        let mut verbs = std::mem::take(&mut self.verbs).into_iter();
-        let mut moves = std::mem::take(&mut self.moves).into_iter();
-        let mut out: Vec<ClientCommand> = std::mem::take(&mut self.command_order)
-            .into_iter()
-            .filter_map(|verb| if verb {
-                verbs.next().map(ClientCommand::Verb)
-            } else {
-                moves.next().map(ClientCommand::Move)
-            })
-            .collect();
-        // Anything queued without an order entry keeps verbs-then-moves order.
-        out.extend(verbs.map(ClientCommand::Verb));
-        out.extend(moves.map(ClientCommand::Move));
-        out
+        std::mem::take(&mut self.commands)
     }
 
     /// Verb-argument expansion requests (c2s 0x003f) since the previous poll.
@@ -3432,8 +3511,103 @@ impl Server {
         self.forget_link(&client);
         let _ = client.flush();
         let _ = client.stream.shutdown(std::net::Shutdown::Both);
-        eprintln!("[net] kicked {} ({:?})", client.addr, client.connected.elapsed());
+        let extra = self.diag_log.take_disconnect_summary(client.conn_id);
+        for line in self.conn_log.log_disconnect(
+            "kicked",
+            client.addr,
+            client.connected.elapsed(),
+            extra,
+            Instant::now(),
+        ) {
+            eprintln!("{line}");
+        }
         true
+    }
+
+    /// Record a rate-limited per-link diagnostic (at most one stderr line per
+    /// link per minute, reporting the exact accumulated count).
+    pub fn log_link_diag(
+        &mut self,
+        conn_id: u64,
+        kind: super::DiagKind,
+        detail: impl FnOnce() -> String,
+    ) {
+        let Some(addr) = self.conn_addr(conn_id) else { return };
+        let now = Instant::now();
+        if let Some(report) = self.diag_log.record(conn_id, addr, kind, now, detail) {
+            for line in self.conn_log.diagnostic(report, now) { eprintln!("{line}"); }
+        }
+    }
+
+    pub fn log_peer_event(&mut self, addr: SocketAddr, kind: &'static str, detail: impl FnOnce() -> String) {
+        for line in self.conn_log.event(addr, kind, Instant::now(), detail) { eprintln!("{line}"); }
+    }
+
+    /// Peer socket address of a live connection, if still connected.
+    pub fn conn_addr(&self, conn_id: u64) -> Option<SocketAddr> {
+        self.clients
+            .iter()
+            .find(|c| c.conn_id == conn_id)
+            .map(|c| c.addr)
+    }
+
+    /// Stable connection id for a bound VM `/client` object, if still connected.
+    pub fn connection_for_vm_client(&self, client_id: u32) -> Option<u64> {
+        self.clients
+            .iter()
+            .find(|c| c.vm_client == Some(client_id))
+            .map(|c| c.conn_id)
+    }
+
+    /// Never resume a possibly half-mutated VM, shared appearance pool or
+    /// another client's output. Unwind the worker, dropping all sockets, and
+    /// let main terminate the process after waking foreign library callers.
+    pub fn dispatch_shared<T>(&mut self, conn: u64, operation: &str, work: impl FnOnce(&mut Self) -> T) -> T {
+        let addr = self.conn_addr(conn);
+        super::catch_link_panic(|| work(self)).unwrap_or_else(|payload| {
+            let msg = super::panic_payload_text(&*payload);
+            std::panic::resume_unwind(Box::new(format!(
+                "shared game state during {operation} for {addr:?} (conn={conn}): {msg}"
+            )))
+        })
+    }
+
+    pub fn take_failed_links(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.failed_links)
+    }
+
+    fn purge_link_queues(&mut self, conn_id: u64, client: Option<u32>) {
+        self.commands.retain(|cmd| cmd.connection() != conn_id);
+        self.topics.retain(|t| t.connection != conn_id);
+        self.verb_expands.retain(|v| v.connection != conn_id);
+        self.verb_resolves.retain(|v| v.connection != conn_id);
+        self.mouse.retain(|m| m.connection != conn_id);
+        self.mouse_ext.retain(|m| m.connection != conn_id);
+        if let Some(client) = client {
+            self.stat_tabs.retain(|(owner, ..)| *owner != client);
+            self.prompts.retain(|&id, prompt| {
+                if prompt.client != client { return true; }
+                self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+                false
+            });
+        }
+        self.logins.retain(|l| l.connection != conn_id);
+        self.world_arg_expands.retain(|w| w.connection != conn_id);
+        self.world_arg_resolves.retain(|w| w.connection != conn_id);
+        self.lifecycle.world_topics.retain(|t| t.connection != conn_id);
+        self.pending_latency.remove(&conn_id);
+    }
+
+    fn flush_log_limiters(&mut self) {
+        let now = Instant::now();
+        if self.last_log_flush.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) { return; }
+        self.last_log_flush = Some(now);
+        for report in self.diag_log.flush_due(now) {
+            for line in self.conn_log.diagnostic(report, now) { eprintln!("{line}"); }
+        }
+        for line in self.conn_log.flush_due(now) {
+            eprintln!("{line}");
+        }
     }
 
     /// Send a frame to the clients a VM outbound action targets: the ids name
@@ -4653,55 +4827,49 @@ impl Server {
         }
     }
 
-    /// Read through one framing boundary at a time. A handshake changes the
-    /// framing mode and admission can lift the limit on the very next header.
-    fn read_limited_client(&mut self, idx: usize, had_work: &mut bool) -> Result<(), String> {
-        let now = self.now_instant();
-        match self.clients[idx].topic_io {
-            TopicIo::Writing(_) => return Ok(()),
-            TopicIo::HalfClosed(start) => {
-                return if now.duration_since(start) < Duration::from_secs(30) {
-                    Ok(())
-                } else {
-                    Err("world topic peer closed while waiting for a reply".into())
-                };
+    fn dispatch_frame(&mut self, idx: usize, typ: u16,
+        work: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), InputFailure>
+    {
+        let c = &self.clients[idx];
+        let (phase, addr, conn) = (c.phase, c.addr, c.conn_id);
+        match super::catch_link_panic(|| {
+            let result = work(self);
+            #[cfg(test)]
+            if self.panic_on_c2s == Some((conn, typ)) { panic!("test fault after handling frame"); }
+            result
+        }) {
+            Ok(result) => result.map_err(InputFailure::Protocol),
+            Err(payload) => {
+                let msg = super::panic_payload_text(&*payload);
+                if !link_local_frame(phase, typ) {
+                    std::panic::resume_unwind(Box::new(format!(
+                        "shared frame handler 0x{typ:04x} for {addr} (conn={conn}): {msg}"
+                    )));
+                }
+                Err(InputFailure::Panic(format!("c2s type=0x{typ:04x}: {msg}")))
             }
-            TopicIo::Reading => {}
         }
-        let mut buf = [0u8; 8192];
-        let mut budget = self.clients[idx].reader.max_payload().unwrap().saturating_add(12).min(65536);
-        let mut dispatched = 0;
-        while let Some(limit) = self.clients[idx].reader.max_payload() {
+    }
+
+    fn poll_input(&mut self, idx: usize, had_work: &mut bool) -> Result<(), InputFailure> {
+        let now = self.now_instant();
+        let mut budget = self.clients[idx].reader.max_payload()
+            .map_or(65536, |limit| limit.saturating_add(12).min(65536));
+        let mut preadmit_frames = 0;
+        loop {
             let c = &mut self.clients[idx];
-            let size = c.reader.limited_read_size(limit)?;
-            if size == 0 {
-                let (seq, frame) = c.reader.next()?.expect("complete limited frame");
-                self.handle_frame(idx, seq, frame)?;
-                dispatched += 1;
-                if dispatched == 16 { break; }
-                continue;
-            }
-            if budget == 0 { break; }
-            let pending = self.lifecycle.topic_pending.contains(&c.conn_id);
-            let read_len = size.min(budget).min(buf.len());
-            match c.stream.read(&mut buf[..read_len]) {
-                Ok(0) if pending => {
-                    // TCP FIN can be a query client half-closing its write side.
-                    c.topic_io = TopicIo::HalfClosed(now);
-                    break;
-                }
-                Ok(0) => return Err("peer closed".into()),
-                Ok(n) => {
-                    *had_work = true;
-                    if pending { return Err("unexpected data on world topic link".into()); }
-                    c.last_input_at = Instant::now();
-                    if wire_log_enabled() { eprintln!("[net] <- {} {}", c.addr, hex_dump(&buf[..n])); }
-                    c.reader.feed(&buf[..n]);
-                    budget -= n;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.to_string()),
+            let preadmit = !self.lifecycle.admitted(c);
+            let pending_topic = self.lifecycle.topic_pending.contains(&c.conn_id);
+            let before = budget;
+            let frame = super::catch_link_panic(|| c.read_next_frame(pending_topic, &mut budget, now))
+                .map_err(|p| InputFailure::Panic(super::panic_payload_text(&*p)))??;
+            *had_work |= before != budget;
+            let Some((seq, frame)) = frame else { break };
+            *had_work = true;
+            self.dispatch_frame(idx, frame.typ, |server| server.handle_frame(idx, seq, frame))?;
+            if preadmit {
+                preadmit_frames += 1;
+                if preadmit_frames >= 16 { break; }
             }
         }
         Ok(())
@@ -4778,7 +4946,9 @@ impl Server {
                             }
                         }
                     }
-                    eprintln!("[net] connect {} id={conn_id}", c.addr);
+                    for line in self.conn_log.log_connect(c.addr, conn_id, Instant::now()) {
+                        eprintln!("{line}");
+                    }
                     *preadmit_total += 1;
                     *by_ip.entry(ip_norm).or_default() += 1;
                     self.clients.push(c);
@@ -4822,82 +4992,21 @@ impl Server {
         }
 
         let mut closed = Vec::new();
-        let mut drop_frames = Vec::new();
-
-        // 1. Read bytes into each client's frame reader. EOF only means no more
-        //    bytes will arrive; frames already buffered must still be handled.
-        for (i, client) in self.clients.iter_mut().enumerate() {
-            let mut buf = [0u8; 65536];
-            if client.reader.max_payload().is_some() { continue; }
-            loop {
-                match client.stream.read(&mut buf) {
-                    Ok(0) => {
-                        if !closed.contains(&i) {
-                            closed.push(i);
-                        }
-                        break;
-                    }
-                    Ok(n) => {
-                        client.last_input_at = Instant::now();
-                        if wire_log_enabled() {
-                            eprintln!("[net] <- {} {}", client.addr, hex_dump(&buf[..n]));
-                        }
-                        client.reader.feed(&buf[..n]);
-                        had_work = true;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        client.log(format!("!! read error: {e}"));
-                        if !closed.contains(&i) {
-                            closed.push(i);
-                        }
-                        break;
+        let mut panicked = Vec::new();
+        for i in 0..self.clients.len() {
+            if let Err(reason) = self.poll_input(i, &mut had_work) {
+                let c = &self.clients[i];
+                match reason {
+                    InputFailure::Protocol(msg) => c.log(format!("!! input: {msg}")),
+                    InputFailure::Panic(msg) => {
+                        let (addr, conn) = (c.addr, c.conn_id);
+                        self.log_peer_event(addr, "input_panic", || format!(
+                            "[net] panic handling input from {addr} (conn={conn}): {msg}; ending link"
+                        ));
+                        panicked.push(i);
                     }
                 }
-            }
-        }
-
-        // 2. Drain complete frames. Collect them first so the mutable borrow of
-        //    `self.clients` ends before `handle_frame` mutably borrows `self`.
-        let mut frames: Vec<Vec<(u16, Frame)>> = vec![Vec::new(); self.clients.len()];
-        for (i, client) in self.clients.iter_mut().enumerate() {
-            if client.reader.max_payload().is_some() { continue; }
-            loop {
-                match client.reader.next() {
-                    Ok(Some(item)) => frames[i].push(item),
-                    Ok(None) => break,
-                    Err(e) => {
-                        client.log(format!("!! framing error: {e}"));
-                        drop_frames.push(i);
-                        if !closed.contains(&i) {
-                            closed.push(i);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        for (i, fs) in frames.into_iter().enumerate() {
-            if drop_frames.contains(&i) {
-                continue;
-            }
-            if self.clients[i].reader.max_payload().is_some() {
-                if let Err(e) = self.read_limited_client(i, &mut had_work) {
-                    if wire_log_enabled() { self.clients[i].log(e); }
-                    closed.push(i);
-                }
-                continue;
-            }
-            for (seq, f) in fs {
-                let err = self.handle_frame(i, seq, f);
-                if let Err(e) = err {
-                    self.clients[i].log(format!("!! handle error: {e}"));
-                    if !closed.contains(&i) {
-                        closed.push(i);
-                    }
-                    break;
-                }
+                closed.push(i);
             }
         }
 
@@ -4926,12 +5035,13 @@ impl Server {
         //     the burst after `BURST_WAIT` anyway (fallback view), so login
         //     never hangs on a mob in nullspace or one the VM never places.
         let overdue: Vec<usize> = self.clients.iter().enumerate()
-            .filter(|(_, c)| c.pending_world && !c.sent_refresh
+            .filter(|(i, c)| !panicked.contains(i) && c.pending_world && !c.sent_refresh
                 && c.world_requested.is_some_and(|t| t.elapsed() >= BURST_WAIT))
             .map(|(i, _)| i)
             .collect();
         for i in overdue {
-            eprintln!("[net] {} mob not placed after {BURST_WAIT:?}; sending the world anyway", self.clients[i].addr);
+            let addr = self.clients[i].addr;
+            self.log_peer_event(addr, "mob_not_placed", || format!("[net] {addr} mob not placed after {BURST_WAIT:?}; sending the world anyway"));
             self.clients[i].player_ready = true;
             if let Some(world) = self.world.as_ref() {
                 let (x, y, z) = (world.player.x, world.player.y, world.player.z);
@@ -4948,6 +5058,9 @@ impl Server {
         //    queued replies (for example the handshake answer); flush those too.
         let has_world = self.world.is_some();
         for (i, client) in self.clients.iter_mut().enumerate() {
+            if panicked.contains(&i) {
+                continue;
+            }
             if !closed.contains(&i)
                 && self.lifecycle.admitted(client)
                 && client.last_keepalive.elapsed() >= Duration::from_secs(2)
@@ -4962,9 +5075,19 @@ impl Server {
                     client.send(S2C_WORLDSTATE, &[0u8; 12]);
                 }
             }
-            if let Err(e) = client.flush() {
-                client.log(format!("!! write error: {e}"));
-                if !closed.contains(&i) {
+            match super::catch_link_panic(|| client.flush()) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    client.log(format!("!! write error: {e}"));
+                    closed.push(i);
+                }
+                Err(payload) => {
+                    let addr = client.addr;
+                    let msg = super::panic_payload_text(&*payload);
+                    for line in self.conn_log.event(addr, "write_panic", Instant::now(), ||
+                        format!("[net] panic flushing {addr}: {msg}; ending link"))
+                    { eprintln!("{line}"); }
+                    panicked.push(i);
                     closed.push(i);
                 }
             }
@@ -4976,13 +5099,29 @@ impl Server {
         }
 
         for i in removal_order(closed) {
+            let was_panicked = panicked.contains(&i);
             let c = self.clients.remove(i);
+            if was_panicked {
+                let _ = c.stream.shutdown(std::net::Shutdown::Both);
+                if self.lifecycle.gate { self.failed_links.push(c.conn_id); }
+            }
             self.forget_link(&c);
             if let Some(object) = c.vm_client {
                 self.closed_clients.push(object);
             }
-            eprintln!("[net] disconnect {} ({:?})", c.addr, c.connected.elapsed());
+            let extra = self.diag_log.take_disconnect_summary(c.conn_id);
+            for line in self.conn_log.log_disconnect(
+                "disconnect",
+                c.addr,
+                c.connected.elapsed(),
+                extra,
+                Instant::now(),
+            ) {
+                eprintln!("{line}");
+            }
         }
+
+        self.flush_log_limiters();
 
         if !self.pending_latency.is_empty() {
             for (_, entries) in self.pending_latency.drain() {
@@ -5002,6 +5141,12 @@ impl Server {
 
     fn handle_frame(&mut self, idx: usize, seq: u16, f: Frame) -> Result<(), String> {
         let typ = f.typ;
+        if wire_log_enabled() && !super::wire_log_secrets() {
+            eprintln!(
+                "{}",
+                super::format_wire_frame_rx(self.clients[idx].addr, seq, typ, &f.payload, false)
+            );
+        }
         if self.clients[idx].capture.is_some() && self.clients[idx].phase == Phase::Active {
             self.clients[idx].record("input",&serde_json::json!({"seq":seq,"type":typ,"payload":hex_dump(&f.payload)}));
         }
@@ -5119,6 +5264,7 @@ impl Server {
 
     fn on_login(&mut self, idx: usize, body: &[u8]) {
         let login = parse_login(body, &self.config.login_domain_key);
+        let mut guest_check_warn = None;
         {
             let c = &mut self.clients[idx];
             c.phase = Phase::Active;
@@ -5131,14 +5277,22 @@ impl Server {
                 // DD refuses a *guest* key record whose check word is missing
                 // or wrong (reason 6); a member record skips the check. Keep
                 // unknown records as guests rather than dropping the link.
-                eprintln!(
-                    "[net] {} login credential has no valid guest check ({} bytes); DD would refuse a guest record",
-                    c.addr,
-                    body.len()
-                );
+                guest_check_warn = Some((c.conn_id, body.len()));
             }
-            c.log(format!("login 0x1a key={:?} topic={:?} ({} bytes)", c.display_key, login.topic, body.len()));
+            c.log(super::format_wire_login_log(
+                &c.display_key,
+                &login.topic,
+                body.len(),
+                super::wire_log_secrets(),
+            ));
             c.login_topic = login.topic;
+        }
+        if let Some((conn_id, body_len)) = guest_check_warn {
+            self.log_link_diag(conn_id, super::DiagKind::GuestCheckMissing, || {
+                format!(
+                    "login credential has no valid guest check ({body_len} bytes); DD would refuse a guest record"
+                )
+            });
         }
         let c = &self.clients[idx];
         self.logins.push(ClientLogin {
@@ -5461,7 +5615,10 @@ impl Server {
         c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, identity_appid, snapshot.turf_stat_ref(x, y, z)));
         // One line per connection: the point from which the client has the map,
         // which tests wait for before sending input (tests/live).
-        eprintln!("[net] world burst sent to {}", c.addr);
+        let addr = c.addr;
+        for line in self.conn_log.event(addr, "world_burst", Instant::now(), || format!("[net] world burst sent to {addr}")) {
+            eprintln!("{line}");
+        }
         c.last_keepalive = Instant::now();
         c.reset_records();
         for o in &map_items {
@@ -5491,13 +5648,12 @@ impl Server {
     /// `apply_moved_mob` serializes whatever the DM world actually did.
     fn move_player(&mut self, idx: usize, dir: u8) {
         let connection = self.clients[idx].conn_id;
-        self.moves.push(MoveIntent {
+        self.commands.push(ClientCommand::Move(MoveIntent {
             connection,
             dir,
             received_at: Some(self.clients[idx].last_input_at),
             trace: crate::input_trace::received(connection, "move", u16::from(dir), self.clients[idx].last_input_at),
-        });
-        self.command_order.push(false);
+        }));
     }
 
     /// Serialize a VM-confirmed mob move to the owning connection. `turf` is the
@@ -5786,7 +5942,12 @@ impl Server {
                 let href = topic_href(body);
                 let connection = self.clients[idx].conn_id;
                 self.topics.push(TopicInvocation { connection, href: href.clone() });
-                self.clients[idx].log(format!("topic {href:?}"));
+                self.clients[idx].log(super::format_wire_topic_log(
+                    "topic",
+                    &href,
+                    None,
+                    super::wire_log_secrets(),
+                ));
             }
             0x00a9 => {
                 // Reply to our winget query: [value\0][reqid u32], backslashes
@@ -5798,23 +5959,17 @@ impl Server {
                         hex_dump(body)
                     );
                 }
-                if let Some(value_end) = body.iter().position(|&b| b == 0) {
-                    let raw = String::from_utf8_lossy(&body[..value_end]);
-                    let value = raw.replace("\\\\", "\\");
-                    let req_id = body
-                        .get(value_end + 1..value_end + 5)
-                        .and_then(le32);
-                    if let Some(req_id) = req_id {
-                        if wire_log_enabled() {
-                            eprintln!(
-                                "[net] winget answer req={req_id} value={value:?}"
-                            );
-                        }
-                        self.winget_sent.retain(|&(id, _)| id != req_id);
-                        self.winget_replies.push((req_id, value));
-                    } else if wire_log_enabled() {
-                        eprintln!("[net] winget answer with unreadable req id");
+                if let Some((req_id, value)) = parse_winget_reply(body) {
+                    if wire_log_enabled() {
+                        eprintln!(
+                            "[net] winget answer req={req_id} value={}",
+                            super::escape_log_text(&value)
+                        );
                     }
+                    self.winget_sent.retain(|&(id, _)| id != req_id);
+                    self.winget_replies.push((req_id, value));
+                } else if wire_log_enabled() && body.contains(&0) {
+                    eprintln!("[net] winget answer with unreadable req id");
                 }
             }
             C2S_INPUT_EXPAND => {
@@ -5989,7 +6144,7 @@ impl Server {
                                 "verb id={id} src_kind={src_kind} src_ref={src_ref} self={}",
                                 src_ref == self_ref
                             ));
-                            self.verbs.push(VerbInvocation {
+                            self.commands.push(ClientCommand::Verb(VerbInvocation {
                                 client: idx,
                                 connection: self.clients[idx].conn_id,
                                 received_at: Some(self.clients[idx].last_input_at),
@@ -6000,8 +6155,7 @@ impl Server {
                                 self_ref,
                                 args,
                                 refs,
-                            });
-                            self.command_order.push(true);
+                            }));
                         }
                         _ => {}
                     }
@@ -6061,7 +6215,10 @@ impl Server {
             _ => {
                 // DD's in-game dispatcher logs "Unexpected message", sends
                 // reason 2 and drops the link for any other id.
-                eprintln!("[net] {} unexpected c2s type=0x{typ:04x}; ending the link", self.clients[idx].addr);
+                let conn_id = self.clients[idx].conn_id;
+                self.log_link_diag(conn_id, super::DiagKind::UnexpectedC2s, || {
+                    format!("unexpected c2s type=0x{typ:04x}; ending the link")
+                });
                 return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
             }
         }
@@ -8689,5 +8846,202 @@ mod tests {
 
         server.advance_clock(Duration::from_secs(1));
         assert!(!server.is_proof_banned(peer));
+    }
+
+    #[test]
+    fn forced_panic_in_one_link_ends_only_that_link_and_second_link_keeps_working() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let mut a = MockClient::login(&mut server, addr);
+        let mut b = MockClient::login(&mut server, addr);
+        assert_eq!(server.clients.len(), 2);
+        let conn_a = server.clients[0].conn_id;
+        let conn_b = server.clients[1].conn_id;
+
+        // Force a panic while handling C2S_KEEPALIVE on link A only.
+        server.panic_on_c2s = Some((conn_a, C2S_KEEPALIVE));
+
+        // Previously accepted items from the failed link must also disappear.
+        a.stream.write_all(&encode_c2s(9, C2S_TOPIC, b"?discard=1\0", a.key).unwrap()).unwrap();
+        // Both clients send frames concurrently.
+        let frame_a = encode_c2s(10, C2S_KEEPALIVE, &[], a.key).unwrap();
+        a.stream.write_all(&frame_a).unwrap();
+        let frame_b = encode_c2s(10, C2S_KEEPALIVE, &[], b.key).unwrap();
+        b.stream.write_all(&frame_b).unwrap();
+        let topic_b = encode_c2s(11, C2S_TOPIC, b"?still_alive=1\0", b.key).unwrap();
+        b.stream.write_all(&topic_b).unwrap();
+
+        // Poll must succeed (no panic escapes, server keeps running).
+        for _ in 0..20 {
+            server.poll(Duration::from_millis(5)).unwrap();
+            if server.clients.len() == 1 && server.topics.iter().any(|t| t.connection == conn_b) {
+                break;
+            }
+        }
+        // Only link A was ended; link B stays live.
+        assert_eq!(server.clients.len(), 1);
+        assert_eq!(server.clients[0].conn_id, conn_b);
+
+        // Link A's socket sees EOF or reset (server shut it down).
+        a.stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut drain = [0u8; 256];
+        let mut saw_eof = false;
+        for _ in 0..16 {
+            match a.stream.read(&mut drain) {
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => {
+                    saw_eof = true;
+                    break;
+                }
+                Err(e) => panic!("expected EOF or reset: {e}"),
+            }
+        }
+        assert!(saw_eof, "panicking link A must be closed");
+
+        // Link B received its keepalive reply and its Topic reached the queue.
+        let frames_b = b.read_until(S2C_KEEPALIVE);
+        assert!(frames_b.iter().any(|(t, _)| *t == S2C_KEEPALIVE));
+        let topics = server.take_topics();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].connection, conn_b);
+        assert_eq!(topics[0].href, "still_alive=1");
+
+        // Link B continues to be served on subsequent polls.
+        b.send(&mut server, C2S_KEEPALIVE, &[]);
+        server.poll(Duration::from_millis(10)).unwrap();
+        let more_b = b.read_until(S2C_KEEPALIVE);
+        assert!(more_b.iter().any(|(t, _)| *t == S2C_KEEPALIVE));
+    }
+
+    #[test]
+    fn vm_unwind_closes_all_peers_without_resuming_dispatch() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let (address_tx, address_rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(move || {
+            let mut server = Server::bind(config).unwrap();
+            address_tx.send(server.local_addr().unwrap()).unwrap();
+            ready_rx.recv().unwrap();
+            server.poll(Duration::ZERO).unwrap();
+            assert_eq!(server.clients.len(), 2);
+            crate::runtime::with_test_vm(|vm| {
+                let _bound = vm.exec.bind_world(&vm.world);
+                server.dispatch_shared(1, "login bind", |_| {
+                    // The fixture stores its new object into global[0]. Hold
+                    // a reader so the actual VM write unwinds after allocation.
+                    let _held = vm.world.globals.borrow();
+                    let _ = vm.call(0, Vec::new(), 0, crate::runtime::WORLD);
+                });
+            });
+        }).unwrap();
+        let addr = address_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let peers = [TcpStream::connect(addr).unwrap(), TcpStream::connect(addr).unwrap()];
+        ready_tx.send(()).unwrap();
+        let fatal = super::super::panic_payload_text(&*worker.join().unwrap_err());
+        assert!(fatal.contains("shared game state during login bind") && fatal.contains("borrowed"), "{fatal}");
+        for mut peer in peers {
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            match peer.read(&mut [0]) {
+                Ok(0) => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => {}
+                result => panic!("worker failed to close its socket: {result:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn key_with_line_break_is_rejected_and_ban_log_is_single_line() {
+        fn build_login_with_key(name: &[u8]) -> Vec<u8> {
+            fn tfm_encode(data: &mut [u8], key: &[u8]) {
+                let mut sum = 0u8;
+                let mut key_idx = 0usize;
+                for i in (0..data.len()).rev() {
+                    let plain = data[i];
+                    let next_sum = sum.wrapping_add(plain);
+                    data[i] = plain.wrapping_add(key[key_idx]).wrapping_add(sum);
+                    sum = next_sum;
+                    key_idx = if key_idx + 1 < key.len() { key_idx + 1 } else { 0 };
+                }
+            }
+            let mut record = vec![0u8; name.len() + 1 + 7];
+            record[0] = (name.len() + 1) as u8;
+            record[1..1 + name.len()].copy_from_slice(name);
+            let n = record.len();
+            record[n - 2] = record[..n - 2].iter().fold(0u8, |a, &b| a ^ b);
+            record[n - 1] = record[..n - 1].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+            tfm_encode(&mut record, LOGIN_TFM_KEY);
+            let mut body = vec![0, 0]; // empty TopicData, mode 0
+            body.extend_from_slice(&record);
+            body.extend_from_slice(&[0; 6]);
+            body
+        }
+
+        // Control-character and line-break keys are refused at decode time.
+        for bad in [
+            &b"Evil\nForged"[..],
+            &b"Evil\rForged"[..],
+            &b"Evil\tTab"[..],
+            &b"Evil\x1bEsc"[..],
+            &b"Evil\x7fDel"[..],
+            "Evil\u{2028}Sep".as_bytes(),
+            "Evil\u{2029}Para".as_bytes(),
+        ] {
+            let body = build_login_with_key(bad);
+            assert_eq!(
+                parse_login(&body, &[]).account_key,
+                None,
+                "control-char key {:?} must be rejected",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Clean keys still decode normally.
+        for name in ["Clean Player_1", "A.J-X", "O'Brien", "MixedCase99", "Café"] {
+            let good = build_login_with_key(name.as_bytes());
+            assert_eq!(parse_login(&good, &[]).account_key.as_deref(), Some(name));
+        }
+
+        // Defense in depth: even if a crafted key with line breaks reaches the
+        // ban log formatter directly, it produces strictly one log line.
+        let ban_line = super::super::log_limit::format_ban_denial_log(
+            "Evil\nDenied access to 'Admin' connecting from 1.2.3.4\r",
+            "10.0.0.5".parse().unwrap(),
+        );
+        assert_eq!(ban_line.lines().count(), 1);
+        assert!(!ban_line.contains('\n'));
+        assert!(!ban_line.contains('\r'));
+    }
+
+    #[test]
+    fn capture_open_failure_disables_capture_for_link_without_stopping_server() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        // Point capture_dir at a regular file so opening `dir/link-1.s2c` fails.
+        let blocker = std::env::temp_dir().join(format!(
+            "rustyond-wp113-cap-blocker-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        server.capture_dir = Some(blocker.clone());
+
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        assert_eq!(server.clients.len(), 1);
+        assert!(server.clients[0].capture.is_none(), "capture must be disabled on open failure");
+
+        // Link continues operating normally.
+        client.send(&mut server, C2S_KEEPALIVE, &[]);
+        server.poll(Duration::from_millis(10)).unwrap();
+        let frames = client.read_until(S2C_KEEPALIVE);
+        assert!(frames.iter().any(|(t, _)| *t == S2C_KEEPALIVE));
+
+        let _ = std::fs::remove_file(&blocker);
     }
 }

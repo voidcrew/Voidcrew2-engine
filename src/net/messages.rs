@@ -801,12 +801,10 @@ pub fn verb_pick_text(choice: &str) -> String {
 /// Returns the byte offset in `phrase` just after a full-word match, like
 /// BYOND's `FullWordsEquiv` returning a cursor into the phrase. The caller
 /// decides whether a partial match is enough.
-fn full_words_equiv(word: &str, phrase: &str) -> Option<usize> {
-    if word.eq_ignore_ascii_case(phrase) {
-        return Some(phrase.len());
+fn full_words_equiv(w: &[u8], p: &[u8]) -> Option<usize> {
+    if w.eq_ignore_ascii_case(p) {
+        return Some(p.len());
     }
-    let w = word.as_bytes();
-    let p = phrase.as_bytes();
     let mut i = 0;
     let mut j = 0;
     loop {
@@ -814,13 +812,13 @@ fn full_words_equiv(word: &str, phrase: &str) -> Option<usize> {
         while i < w.len() && !matches!(w[i], b' ' | b'\t' | b'\n' | b'.' | b'-' | b'\\') {
             i += 1;
         }
-        let seg = &word[wi..i];
+        let seg = &w[wi..i];
         let pj = j;
         while j < p.len() && !matches!(p[j], b' ' | b'\t' | b'\n' | b'.' | b'-' | b'\\') {
             j += 1;
         }
         if p[pj..j].len() < seg.len()
-            || !p[pj..pj + seg.len()].eq_ignore_ascii_case(seg.as_bytes())
+            || !p[pj..pj + seg.len()].eq_ignore_ascii_case(seg)
         {
             return None;
         }
@@ -873,8 +871,7 @@ fn full_words_equiv(word: &str, phrase: &str) -> Option<usize> {
 /// One whitespace-delimited word of a name, using the same quote and backslash
 /// rules as BYOND's word scanner (`FUN_1024c310`). Returns the start and end of
 /// the next word, or `None` at the end of the text.
-fn next_word(text: &str, mut at: usize) -> Option<(usize, usize)> {
-    let bytes = text.as_bytes();
+fn next_word(bytes: &[u8], mut at: usize) -> Option<(usize, usize)> {
     while at < bytes.len() && bytes[at].is_ascii_whitespace() {
         at += 1;
     }
@@ -911,10 +908,11 @@ fn next_word(text: &str, mut at: usize) -> Option<(usize, usize)> {
 /// BYOND's `WordsEqual`: a typed word names a phrase if `FullWordsEquiv`
 /// consumes the whole phrase from its start or from one of its later words.
 pub fn words_equal(word: &str, phrase: &str) -> bool {
+    let w = word.as_bytes();
     let bytes = phrase.as_bytes();
     let mut at = 0;
-    while let Some((start, end)) = next_word(phrase, at) {
-        if full_words_equiv(word, &phrase[start..]) == Some(bytes.len() - start) {
+    while let Some((start, end)) = next_word(bytes, at) {
+        if full_words_equiv(w, &bytes[start..]) == Some(bytes.len() - start) {
             return true;
         }
         at = end;
@@ -925,9 +923,11 @@ pub fn words_equal(word: &str, phrase: &str) -> bool {
 /// Expansion filters its list by whether the typed text contains the name as a
 /// whole word. An empty typed string therefore offers every name.
 pub fn contains_full_word(word: &str, text: &str) -> bool {
+    let w = word.as_bytes();
+    let bytes = text.as_bytes();
     let mut at = 0;
-    while let Some((start, end)) = next_word(text, at) {
-        if full_words_equiv(word, &text[start..]).is_some() {
+    while let Some((start, end)) = next_word(bytes, at) {
+        if full_words_equiv(w, &bytes[start..]).is_some() {
             return true;
         }
         at = end;
@@ -1056,6 +1056,15 @@ pub enum PromptAnswer {
 pub struct PromptReply {
     pub id: u32,
     pub answer: PromptAnswer,
+}
+
+/// c2s 0x00a9: `[value\0][reqid u32 LE]` with backslashes doubled in `value`.
+pub fn parse_winget_reply(body: &[u8]) -> Option<(u32, String)> {
+    let value_end = body.iter().position(|&b| b == 0)?;
+    let raw = String::from_utf8_lossy(&body[..value_end]);
+    let value = raw.replace("\\\\", "\\");
+    let req_id = body.get(value_end + 1..value_end + 5).and_then(le32)?;
+    Some((req_id, value))
 }
 
 /// c2s 0x0092: [id u32][answer\0].
@@ -2290,5 +2299,16 @@ mod tests {
             verb_list_choice_text("reinforced-window.0x2007ead"),
             "reinforced window"
         ));
+    }
+
+    #[test]
+    fn word_matching_handles_backslash_before_multibyte_utf8() {
+        // Regression: byte stepping `+= 2` past `\` followed by multi-byte UTF-8
+        // must never slice `&str` on a non-char boundary.
+        let bad = "\\\u{fffd} \\é \"\\é\"";
+        let _ = words_equal(bad, bad);
+        let _ = contains_full_word("\\\u{fffd}", "\u{fffd}");
+        let _ = contains_full_word("x", "a\\\u{fffd} b");
+        assert!(contains_full_word("b", "a\\\u{fffd} b"));
     }
 }
