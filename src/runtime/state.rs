@@ -2499,10 +2499,10 @@ fn flush_literal(literal: &mut Vec<u8>, out: &mut String) {
     }
 }
 
-pub(crate) fn dm_format_str(
+pub(crate) fn dm_format_str<T: AsRef<str>>(
     pat: &[u8],
     args: &[Val],
-    render: impl Fn(Val, u8, u8) -> String,
+    render: impl Fn(Val, u8, u8) -> T,
     render_ref: impl Fn(Val) -> String,
 ) -> String {
     let mut out = String::new();
@@ -2526,7 +2526,7 @@ pub(crate) fn dm_format_str(
                 1..=4 => {
                     if let Some(v) = args.get(ai) {
                         ai += 1;
-                        out.push_str(&render(*v, code, article));
+                        out.push_str(render(*v, code, article).as_ref());
                         article = 0;
                         last = Some(*v);
                     }
@@ -2854,6 +2854,69 @@ pub(super) mod multi_vm_tests {
             dmb_version: 516, tag: "collector fixture", ..Default::default()
         });
         test(&mut fixture.vm());
+    }
+
+    #[test]
+    fn formatted_winset_owns_its_bytes_and_held_text_keeps_its_id() {
+        let mut fixture = TestFixture::new(&ProbeConfig { dmb_version: 516, tag: "winset text", ..Default::default() });
+        let pattern = fixture.string_raw.len() as u32;
+        let raw = b"command=.update_ping+\xff\x01";
+        fixture.strings.push(String::from_utf8_lossy(raw).into_owned());
+        fixture.string_raw.push(raw.to_vec());
+        let timestamp = 1234.0_f32 / 7.0;
+        let number = super::super::execute::format_sigfigs(timestamp, 32.0);
+        let command = format!("command=.update_ping+{number}");
+        let mut reference_bytes = None;
+        for (debug, small, materialize) in [(true, false, true), (false, true, true), (false, false, false)] {
+            let mut vm = fixture.vm();
+            // The ordinary debug path observes every text operation. The loaded
+            // VM keeps its object releases on tick boundaries.
+            vm.debug.len = debug;
+            if !small { vm.exec.text_dispatch.set(super::super::refcount::TextDispatch::TickCollector); }
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            let mut stack = vec![client, Val::null(), Val::num(timestamp), Val::num(32.0)];
+            let words = [0x56, 0x02, pattern, 1, 0x10c, 0x00];
+            assert!(matches!(vm.exec(&words, &mut frame, 0, &mut stack, 0), Ok(Outcome::Done(_))));
+            let output = std::mem::take(&mut *vm.outbound.borrow_mut());
+            let [Outbound::WinSet { clients, control, params }] = &output[..] else { panic!("one WinSet"); };
+            assert_eq!(clients, &[client.data]);
+            assert!(control.is_empty());
+            assert_eq!(params.as_bytes(), command.as_bytes());
+            if materialize { reference_bytes = Some(params.as_bytes().to_vec()); }
+            else { assert_eq!(Some(params.as_bytes()), reference_bytes.as_deref()); }
+            for text in [&number, &command] {
+                assert_eq!(vm.world.dyn_strings.borrow().find(vm.strings, text).is_some(), materialize);
+            }
+            // Returning the expression gives the caller an ordinary canonical
+            // ID that can be held as a list key or reached through a public ref.
+            let mut stack = vec![Val::num(timestamp), Val::num(32.0)];
+            let Ok(Outcome::Done(held)) = vm.exec(&[0x56, 0x02, pattern, 1, 0x12], &mut frame, 0, &mut stack, 0)
+                else { panic!("returned command"); };
+            assert_eq!(vm.world.dyn_strings.borrow().find(vm.strings, &command), Some(held.data));
+            let saved = vm.ref_text(held);
+            let (ty, slot, _) = super::super::textref::parse_text_ref(&saved).unwrap();
+            assert_eq!(vm.ref_target(ty, slot), held);
+            assert_eq!(vm.string_of(held.data).as_bytes(), command.as_bytes());
+            let mut stack = vec![Val::num(timestamp), Val::num(32.0)];
+            let Ok(Outcome::Done(held_number)) = vm.exec(&[0x56, 0x12], &mut frame, 0, &mut stack, 0)
+                else { panic!("returned number text"); };
+            assert_eq!(vm.world.dyn_strings.borrow().find(vm.strings, &number), Some(held_number.data));
+            assert_eq!(vm.ref_target(6, held_number.data), held_number);
+        }
+
+        // Native code can provide a raw control ID. If it names the row the
+        // numeric conversion is about to allocate, keep the original sequence.
+        let vm = fixture.vm();
+        vm.exec.text_dispatch.set(super::super::refcount::TextDispatch::TickCollector);
+        let next = (vm.strings.len() + vm.world.dyn_strings.borrow().len()) as u32;
+        let mut stack = vec![WORLD, Val { tag: 6, data: next }, Val::num(timestamp), Val::num(32.0)];
+        let mut frame = vm.standalone_frame(Val::null(), 0);
+        assert!(matches!(vm.exec(&[0x56, 0x02, pattern, 1, 0x10c, 0x00], &mut frame, 0, &mut stack, 0), Ok(Outcome::Done(_))));
+        let output = vm.outbound.borrow();
+        let [Outbound::WinSet { control, params, .. }] = &output[..] else { panic!("raw-control WinSet"); };
+        assert_eq!(control, &number);
+        assert_eq!(params, &command);
     }
 
     /// Minimal VM fixture extended with `"verbs"`, `/mob`, `/client`, one verb

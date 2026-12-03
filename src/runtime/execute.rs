@@ -548,6 +548,32 @@ impl<'a> Vm<'a> {
         Val { tag: 6, data: self.alloc_string(text) }
     }
 
+    fn can_consume_winset_text(&self, stack: &[Val]) -> bool {
+        let [.., player, control] = stack else { return false };
+        let dispatch = self.exec.text_dispatch.get();
+        let safe_boundary = dispatch == super::refcount::TextDispatch::TickCollector
+            || dispatch == super::refcount::TextDispatch::Ready && !stack.iter().copied().any(counted::tracked);
+        safe_boundary && matches!(player.tag, 0 | 0x0e | 0x29) && (control.tag == 0
+            || control.tag == 6 && (control.data as usize) < self.strings.len() + self.world.dyn_strings.borrow().len())
+    }
+
+    /// The queue takes ownership of a completed string. A target, control
+    /// or pending finalizer that could see intermediate IDs keeps dispatch.
+    fn finish_generated_text(&self, text: String, words: &[u32], pc: &mut usize, budget: &mut u64,
+        fuse: bool, f: &Frame, stack: &mut Vec<Val>, temporary: &mut Option<TemporaryArgument>) {
+        if fuse && words.get(*pc) == Some(&0x10c) && *budget % 16384 != 16383 && self.can_consume_winset_text(stack) {
+            let control = stack.pop().unwrap();
+            let player = stack.pop().unwrap();
+            self.queue_winset(player, control, || text);
+            #[cfg(feature = "vm-counters")]
+            crate::vm_counters::instruction(0x10c);
+            *pc += 1;
+            *budget += 1;
+        } else {
+            stack.push(self.text_operand(text, words, *pc, fuse, f, temporary));
+        }
+    }
+
     /// Interpolated text, concatenation and ref() often feed an immediate consumer.
     /// These instructions cannot publish their temporary operand. Compare using
     /// the canonical ID to preserve DMB duplicates and distinct raw-byte twins.
@@ -567,20 +593,23 @@ impl<'a> Vm<'a> {
         if let [0x02, pattern, argc, ..] = format && *argc != 0 && (*argc as usize - 1) <= stack.len()
             && let Some(pattern) = self.string_raw.get(*pattern as usize)
             && let Some(count) = simple_text_format(pattern) && count == *argc as usize
-            && stack[stack.len() - (count - 1)..].iter().all(|v| v.tag == 6)
+            && stack[stack.len() - (count - 1)..].iter().all(|v| v.tag == 6
+                && (v.data as usize) < self.strings.len() + self.world.dyn_strings.borrow().len())
+            && (format.get(3) != Some(&0x10c) || self.can_consume_winset_text(&stack[..stack.len() - (count - 1)]))
         {
             const RAW: Val = Val { tag: 0xfe, data: 0 };
             stack.push(RAW);
-            let args = pop_arguments(stack, count);
-            let out = dm_format_str(pattern, &args, |v, _, _| {
-                if v == RAW { text.clone() } else { self.string_of(v.data) }
+            let first = stack.len() - count;
+            let out = dm_format_str(pattern, &stack[first..], |v, _, _| {
+                if v == RAW { std::borrow::Cow::Borrowed(text.as_str()) } else { self.string_text(v.data) }
             }, |_| unreachable!());
+            stack.truncate(first);
             if jump { *pc = tail[1] as usize; *budget += 1; }
             #[cfg(feature = "vm-counters")]
             { if jump { crate::vm_counters::instruction(0x0f); } crate::vm_counters::instruction(0x02); }
             *pc += 3;
             *budget += 1;
-            stack.push(Val { tag: 6, data: self.alloc_string(out) });
+            self.finish_generated_text(out, words, pc, budget, true, f, stack, temporary);
             return;
         }
         // copytext(a, ...) + literal + copytext(b, n + 1) occurs in DM's
@@ -679,7 +708,7 @@ impl<'a> Vm<'a> {
                 return;
             }
             _ => {
-                stack.push(self.text_operand(text, words, *pc, !tail.is_empty(), f, temporary));
+                self.finish_generated_text(text, words, pc, budget, !tail.is_empty(), f, stack, temporary);
                 return;
             }
         };
@@ -3692,8 +3721,7 @@ impl<'a> Vm<'a> {
                     // (num2text(1234567) is "1.23457e+06").
                     let v = stack.pop().unwrap_or(Val::null());
                     let text = format_sigfigs(v.as_f32(), 6.0);
-                    let id = self.alloc_string(text);
-                    stack.push(Val { tag: 0x06, data: id });
+                    self.push_generated_text(text, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 0x78 => {
                     let mut k = pc;
@@ -5391,8 +5419,7 @@ impl<'a> Vm<'a> {
                     } else {
                         "0".to_string()
                     };
-                    let id = self.alloc_string(text);
-                    stack.push(Val { tag: 0x06, data: id });
+                    self.push_generated_text(text, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 0x17c => {
                     let pairs = *words.get(pc).ok_or("missing NewAlist pair count")? as usize;
@@ -5536,13 +5563,7 @@ impl<'a> Vm<'a> {
                     let params = stack.pop().unwrap_or(Val::null());
                     let control = stack.pop().unwrap_or(Val::null());
                     let player = stack.pop().unwrap_or(Val::null());
-                    if let Some(clients) = self.wire_targets(&player) {
-                        self.outbound.borrow_mut().push(Outbound::WinSet {
-                            clients,
-                            control: self.wire_text(control),
-                            params: self.winset_params(params),
-                        });
-                    }
+                    self.queue_winset(player, control, || self.winset_params(params));
                 }
                 // winclone(player, window_name, clone_name): s2c 0x00b1
                 // [template][clone]; the client builds the clone.
@@ -6550,7 +6571,14 @@ impl<'a> Vm<'a> {
         });
     }
 
-    fn winset_params(&self, v: Val) -> String {        match v.tag {
+    fn queue_winset(&self, player: Val, control: Val, params: impl FnOnce() -> String) {
+        if let Some(clients) = self.wire_targets(&player) {
+            self.outbound.borrow_mut().push(Outbound::WinSet { clients, control: self.wire_text(control), params: params() });
+        }
+    }
+
+    fn winset_params(&self, v: Val) -> String {
+        match v.tag {
             0x00 => String::new(),
             0x28 => {
                 let lists = self.lists();
