@@ -1,0 +1,11 @@
+use super::seam::*;
+pub(crate) mod populate;
+pub(crate) mod solve;
+
+pub(crate) fn decode(kind: &str, body: &Node, names: &Names) -> Result<Box<dyn Stage>, String> {
+    let decoders: &[Decode] = &[solve::decode, populate::decode];
+    decoders
+        .iter()
+        .find_map(|decode| decode(kind, body, names))
+        .unwrap_or_else(|| Err(format!("stage: unknown stage kind '{kind}'")))
+}
