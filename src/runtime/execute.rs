@@ -7002,6 +7002,13 @@ impl<'a> Vm<'a> {
             if f.cache.get().tag == 0 {
                 return Err(format!("Cannot read null.{}", self.string_of(id)));
             }
+            // stddef's /icon procs operate on src.icon. A native icon handle
+            // already refers to that storage and shares it with all aliases.
+            if f.cache.get().tag == PIXELS && id == self.icon_field && f.cache.get() == f.src
+                && self.proc_paths.get(self.exec.cur_proc.get()).is_some_and(|path| path.starts_with("/icon/"))
+            {
+                return Ok(f.cache.get());
+            }
             self.observe_lighting_field(f, id);
         }
         if let Var::Field(id) = *var && f.cache.get().tag == 0x29 {

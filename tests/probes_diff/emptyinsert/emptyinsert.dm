@@ -237,3 +237,15 @@
     var/icon/poster = solid_tile(5,5,"#b9c0c7")
     poster.Insert(layer,"copied",SOUTH,1)
     return "[layer.Width()]x[layer.Height()]|[layer.GetPixel(4,4)]|[layer.GetPixel(4,4,"large")]|[poster.Width()]x[poster.Height()]|[poster.GetPixel(4,4,"copied")]"
+
+/proc/t39()
+    var/icon/layer = portrait_layer()
+    var/icon/shared = layer
+    layer.Blend("#ff0000",ICON_MULTIPLY)
+    return "[shared.GetPixel(1,1)]|[shared.GetPixel(2,3)]|[shared.Width()]"
+
+/proc/t40()
+    var/icon/layer = portrait_layer()
+    var/icon/overlay = solid_tile(1,1,"#8866cc")
+    layer.Blend(overlay, ICON_OVERLAY, x=2, y=3)
+    return "[layer.GetPixel(1,1)]|[layer.GetPixel(2,3)]"
