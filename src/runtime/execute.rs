@@ -174,6 +174,34 @@ fn addtext_renders_mixed_stack_values_in_order() {
 
 #[cfg(test)]
 #[test]
+fn temporary_text_is_consumed_before_it_reaches_the_pool() {
+    crate::runtime::with_test_vm(|vm| {
+        let mut f = vm.standalone_frame(Val::null(), 0);
+        let obj = WORLD;
+        let raw = vm.ref_text(obj);
+        let text = |s: &str| Val { tag: 6, data: vm.alloc_string(s.to_owned()) };
+        let cases = [
+            (vec![0x148, 0x6d, 0x12], vec![obj], Val::num(raw.len() as f32)),
+            (vec![0x148, 0x5b, 0x12], vec![obj], obj),
+            (vec![0x148, 0x50, 4, 0x50, 6, 0x6e, 0x12], vec![obj], text(&raw[3..5])),
+            (vec![0x148, 0x37, 0x12], vec![text("not the ref"), obj], Val::num(0.0)),
+            (vec![0x148, 0x38, 0x12], vec![text("not the ref"), obj], Val::num(1.0)),
+            (vec![0x148, 0x3e, 0x12], vec![text("object="), obj], text(&format!("object={raw}"))),
+            (vec![0x148, 0x6c, 3, 0x12], vec![text("count"), Val::num(7.0), obj], text(&format!("count7{raw}"))),
+        ];
+        for (words, mut stack, expected) in cases {
+            let Ok(Outcome::Done(value)) = vm.exec(&words, &mut f, 0, &mut stack, 0) else { panic!("generated text expression"); };
+            assert_eq!(value, expected);
+            assert_eq!(vm.world.dyn_strings.borrow().find(vm.strings, &raw), None);
+        }
+        let mut stack = vec![obj];
+        let Ok(Outcome::Done(escaped)) = vm.exec(&[0x148, 0x12], &mut f, 0, &mut stack, 0) else { panic!("escaping text"); };
+        assert_eq!(vm.world.dyn_strings.borrow().find(vm.strings, &raw), Some(escaped.data));
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn numeric_operators_preserve_fractional_values_and_signed_zero() {
     crate::runtime::with_test_vm(|vm| {
         let mut f = vm.standalone_frame(Val::null(), 0);
@@ -424,6 +452,87 @@ impl<'a> Vm<'a> {
             "returned": returned.filter(|value| value.tag == 0x29).map(describe),
             "client": client.map(|value| value.data),
             "screen_len": screen.map(|list| self.lists().len(list.data))})
+    }
+
+    /// Interpolated text, concatenation and ref() often feed an immediate consumer.
+    /// These instructions cannot publish their temporary operand. Compare using
+    /// the canonical ID to preserve DMB duplicates and distinct raw-byte twins.
+    fn push_generated_text(&self, text: String, words: &[u32], pc: &mut usize, budget: &mut u64,
+        pair: bool, f: &mut Frame, stack: &mut Vec<Val>) {
+        // A pending small-world release can call Del at the next dispatch boundary.
+        let tail = if pair && self.exec.text_dispatch.get() != super::refcount::TextDispatch::Pending
+            && !self.debug.len && *budget % 16384 < 16381 {
+            words.get(*pc..).unwrap_or_default()
+        } else { &[][..] };
+        let value = match tail {
+            [op @ (0x6d | 0x14d), ..] if *op == 0x14d || !text.contains('\u{fffd}') => {
+                Val::num(if *op == 0x14d { text.chars().count() } else { text.len() } as f32)
+            }
+            [0x5b, ..] if super::textref::parse_text_ref(&text).is_some_and(|(ty, _, _)| ty != 6) => {
+                self.locate_text(&text)
+            }
+            [op @ (0x37 | 0x38), ..] if stack.last().is_none_or(|v| v.tag != 6
+                || (v.data as usize) < self.strings.len() + self.world.dyn_strings.borrow().len()) => {
+                let other = stack.pop().unwrap_or_else(Val::null);
+                let equal = other.tag == 6 && {
+                    let mut pool = self.world.dyn_strings.borrow_mut();
+                    pool.load_dmb(self.strings);
+                    pool.find(self.strings, &text) == Some(other.data)
+                        && self.string_raw.get(other.data as usize).is_none_or(|raw| text_bytes_match(raw, &text))
+                };
+                f.flag = equal == (*op == 0x37);
+                Val::num(u8::from(f.flag) as f32)
+            }
+            [0x3e, ..] if stack.last().is_some_and(|left| left.tag == 6
+                && (left.data as usize) < self.strings.len() + self.world.dyn_strings.borrow().len()) => {
+                let left = stack.pop().unwrap();
+                let mut joined = self.string_of(left.data);
+                joined.push_str(&text);
+                Val { tag: 6, data: self.alloc_string(joined) }
+            }
+            [0x6c, argc, ..] if *argc != 0 && (*argc as usize - 1) <= stack.len()
+                && stack[stack.len() - (*argc as usize - 1)..].iter().all(|v| matches!(v.tag, 0 | 0x2a)
+                    || v.tag == 6 && (v.data as usize) < self.strings.len() + self.world.dyn_strings.borrow().len()) => {
+                let mut joined = String::new();
+                for left in stack.drain(stack.len() - (*argc as usize - 1)..) {
+                    self.append_text_value(&mut joined, left);
+                }
+                joined.push_str(&text);
+                #[cfg(feature = "vm-counters")]
+                crate::vm_counters::instruction(0x6c);
+                *pc += 2;
+                *budget += 1;
+                stack.push(Val { tag: 6, data: self.alloc_string(joined) });
+                return;
+            }
+            [0x50, from, 0x50, to, copy @ (0x6e | 0x14e), ..] if text.is_ascii() => {
+                // PushInt goes through f32 even when the literal does not fit exactly.
+                let len = text.len() as i64;
+                let position = |value: u32| {
+                    let value = (value as i32 as f32) as i64;
+                    if value < 0 { (len + value).max(0) } else { (value - 1).clamp(0, len) }
+                };
+                let start = position(*from) as usize;
+                let end = if *to == 0 { text.len() } else { position(*to) as usize }.max(start);
+                let value = Val { tag: 6, data: self.alloc_string(text[start..end].to_owned()) };
+                #[cfg(feature = "vm-counters")]
+                for instruction in [0x50, 0x50, *copy] { crate::vm_counters::instruction(instruction); }
+                let _ = copy;
+                *pc += 5;
+                *budget += 3;
+                stack.push(value);
+                return;
+            }
+            _ => {
+                stack.push(Val { tag: 6, data: self.alloc_string(text) });
+                return;
+            }
+        };
+        #[cfg(feature = "vm-counters")]
+        crate::vm_counters::instruction(words[*pc]);
+        *budget += 1;
+        *pc += 1;
+        stack.push(value);
     }
 
     /// Run `words` from `pc`, landing runtime errors on this frame's open `try` blocks.
@@ -1765,8 +1874,7 @@ impl<'a> Vm<'a> {
                 }
                 0x148 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let id = self.alloc_string(self.ref_text(v));
-                    stack.push(Val { tag: 0x06, data: id });
+                    self.push_generated_text(self.ref_text(v), words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack);
                 }
                 0x14e => {
                     let end = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
@@ -3110,7 +3218,7 @@ impl<'a> Vm<'a> {
                     for value in stack.drain(start..) {
                         self.append_text_value(&mut out, value);
                     }
-                    stack.push(Val { tag: 0x06, data: self.alloc_string(out) });
+                    self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack);
                 }
                 0x60 => {
                     if let Some(Instruction { next, operands: Operands::Constant(value), .. }) = instruction {
@@ -4786,8 +4894,7 @@ impl<'a> Vm<'a> {
                     let argv = pop_arguments(stack, argc);
                     let pat = self.string_raw.get(pid as usize).map(Vec::as_slice).unwrap_or_default();
                     let out = self.format_in(f, pat, &argv, depth)?;
-                    let id = self.alloc_string(out);
-                    stack.push(Val { tag: 0x06, data: id });
+                    self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack);
                 }
                 // `f["key"] << value` stores into a savefile rather than
                 // emitting output.
