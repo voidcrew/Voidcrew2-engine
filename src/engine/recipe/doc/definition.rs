@@ -1,5 +1,6 @@
 use super::super::{
     expr::{Expr, Scope},
+    input::Input,
     seam::{Kind, Level, Stage},
     stage::{
         self,
@@ -100,6 +101,7 @@ pub(crate) struct Tile {
     pub vertical: Vertical,
 }
 pub(crate) enum Action {
+    Input(Input),
     Stage(Box<dyn Stage>),
     Check(Check),
 }
@@ -418,7 +420,9 @@ impl Recipe {
                 if when.as_ref().is_some_and(|e| !e.is_stage_condition()) {
                     return Err("when: expected band, params, counts or scalar math".into());
                 }
-                let action = if kind == "check" {
+                let action = if kind == "input" {
+                    Action::Input(Input::decode(stage, &names)?)
+                } else if kind == "check" {
                     Action::Check(Check::decode(stage, &names, true)?)
                 } else {
                     Action::Stage(stage::decode(kind, stage, &names)?)

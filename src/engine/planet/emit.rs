@@ -72,6 +72,9 @@ pub(crate) struct GeneratedLevel {
     pub mineral_floors: Vec<TypeId>,
     /// Final icon state for each look, in look-palette order.
     pub icon_states: Vec<String>,
+    /// Classes which actually smooth. Other recipe classes keep their own junction default.
+    /// Classic output has an explicit junction at every cell.
+    pub junction_classes: Option<std::sync::Arc<[bool]>>,
 }
 
 pub(crate) struct PlanetResultV2 {
@@ -564,6 +567,7 @@ pub(super) fn encode(
         gas_strings: gas.values.into_iter().map(str::to_owned).collect(),
         scan_states: scans.values.into_iter().map(str::to_owned).collect(),
         icon_states,
+        junction_classes: None,
     })
 }
 
@@ -623,6 +627,10 @@ pub(crate) fn hash_level(level: &GeneratedLevel) -> u64 {
     h.strings(&level.scan_states);
     h.ids(&level.mineral_floors);
     h.strings(&level.icon_states);
+    if let Some(applies) = &level.junction_classes {
+        h.bytes(b"junction-classes");
+        h.list(applies, |h, enabled| h.bytes(&[u8::from(*enabled)]));
+    }
     let p = &level.plans;
     for plan in [
         &p.objects,

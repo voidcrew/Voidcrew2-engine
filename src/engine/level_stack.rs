@@ -80,17 +80,39 @@ impl Plane {
     }
 
     // A live registration can observe multiz_turf_new, and an existing shaft
-    // can own transparency state. Preserve the full initializer at these sites.
+    // can own transparency state. These sites need the ordinary DM notifications.
     pub fn live_above_or_below(self, vm: &Vm, tiles: &TileMap, id: u32, listener_fields: &[u32]) -> bool {
         let (x, y, _) = tile_xyz(id);
         [self.above, self.below].into_iter().flatten().any(|z| {
             let other = tile_id(x, y, z);
             tiles.class_of(other).is_some_and(|class| {
-                vm.class_paths[class as usize].starts_with("/turf/open/openspace")
+                tiles.vertical.get(class).map_or_else(
+                    || vm.class_paths[class as usize].starts_with("/turf/open/openspace"),
+                    vertical::Vertical::transparent,
+                )
             }) || listener_fields.iter().find_map(|&field| vm.heap().allocated_get(other,field))
                 .is_some_and(|v| v.truthy())
         })
     }
+}
+
+pub(crate) fn traversable_planes(vm: &Vm, z: u16, other: u16) -> bool {
+    let Some(levels) = bridge::global(vm, "SSmapping")
+        .and_then(|m| vm.field_by_name(m, "multiz_levels"))
+        .filter(|v| v.tag == 0x28)
+    else {
+        return false;
+    };
+    let permits = |z: u16, direction| {
+        let traits = vm.lists().index_get(levels.data, Val::num(f32::from(z)));
+        traits.tag == 0x28
+            && vm
+                .lists()
+                .index_get(traits.data, Val::num(direction))
+                .truthy()
+    };
+    let (lower, upper) = (z.min(other), z.max(other));
+    permits(lower, 1.) && permits(upper, 2.)
 }
 
 pub(super) fn resolve_rows(
@@ -175,7 +197,7 @@ pub(super) fn resolve_rows(
                     let key = apps.iter().map(|v| v.data).collect();
                     let value = *lists.entry(key).or_insert_with(|| {
                         tiles
-                            .cached_overlay_list(overlays, |v| vm.lists().items(v.data) == apps)
+                            .cached_image_value(overlays, |v| vm.lists().items(v.data) == apps)
                             .unwrap_or_else(|| Val {
                                 tag: 0x28,
                                 data: vm.lists().create(apps, false),

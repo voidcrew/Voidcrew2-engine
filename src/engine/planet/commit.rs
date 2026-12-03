@@ -7,6 +7,7 @@ use crate::engine::level::{
     bands::{ColumnValues, Layout},
     bridge::table,
 };
+use crate::engine::recipe_bridge::perimeter::Perimeter;
 use crate::engine::vars::ColKind;
 use crate::runtime::Val;
 use std::collections::{BTreeMap, HashMap};
@@ -33,6 +34,10 @@ impl Prepared {
             || n == 0
             || n != width * usize::from(d.height)
             || src.image_candidates.len() != n
+            || src
+                .junction_classes
+                .as_ref()
+                .is_some_and(|c| c.len() != d.classes.len())
         {
             return Err("invalid planet dimensions".into());
         }
@@ -44,7 +49,10 @@ impl Prepared {
             let pending = eager.next_if(|e| e.0 as usize == i).is_some();
             let candidate = pending && src.image_candidates[i];
             let edge = i < width || i + width >= n || i % width == 0 || i % width == width - 1;
-            let key = (c.class, c.area, c.look, c.flags, pending, candidate, edge);
+            // Before a recipe owns a footprint, two identical edge looks may
+            // still acquire different junctions from its eventual neighbors.
+            let rim_cell = (edge && src.plans.recipe.is_some() && c.image != 0).then_some(i);
+            let key = (c.class, c.area, c.look, c.flags, pending, candidate, edge, rim_cell);
             let index = *seen.entry(key).or_insert_with(|| {
                 representatives.push((i, pending, candidate, edge));
                 (representatives.len() - 1) as u32
@@ -149,6 +157,7 @@ impl Prepared {
         &self,
         cx: &BridgeCx,
         src: &GeneratedLevel,
+        perimeter: Option<&Perimeter>,
     ) -> Result<(LevelData, Vec<(&'static str, ColumnValues)>), String> {
         let d = &src.data;
         let tiles = cx
@@ -164,9 +173,14 @@ impl Prepared {
             };
             let kind = tiles.bindings.kind(id);
             let values = match col {
-                Packed::Numbers(nums, wanted) if kind == *wanted => {
-                    ColumnValues::Direct(nums.clone())
-                }
+                Packed::Numbers(nums, wanted) if kind == *wanted => ColumnValues::Direct {
+                    values: nums.clone(),
+                    classes: if *name == "smoothing_junction" {
+                        src.junction_classes.clone()
+                    } else {
+                        None
+                    },
+                },
                 Packed::Indices(indices, max)
                     if matches!(kind, ColKind::Palette8 | ColKind::Palette16 | ColKind::Val) =>
                 {
@@ -245,28 +259,43 @@ impl Prepared {
         for &(i, pending, candidate, edge) in &self.representatives {
             let c = d.cells[i];
             let look = d.looks[usize::from(c.look)];
-            let wall =
-                crate::engine::level::bridge::mineral(&cx.vm.class_paths[look.class as usize]);
+            let path = &cx.vm.class_paths[look.class as usize];
+            let wall = crate::engine::level::bridge::mineral(path);
+            let smoothed = tiles.certified.is_smoothed(path);
+            let edge_look = if smoothed && edge {
+                perimeter.and_then(|p| p.look(d, i))
+            } else {
+                None
+            };
+            let junction = edge_look.as_ref().map_or(look.junction, |(n, _)| *n);
+            let worker_state = wall || smoothed;
             let image = if look.image == 0
                 || (pending && !(candidate && tiles.image_version(look.image) >= 3))
-                || (wall && edge)
+                || (smoothed && perimeter.is_none())
+                || (edge && worker_state && edge_look.is_none())
             {
                 0
-            } else if !wall {
+            } else if !worker_state {
                 look.image
-            } else if let Some(&id) = variants.get(&c.look) {
+            } else if let Some(&id) = variants.get(&(c.look, junction)) {
                 id
             } else {
                 let field = cx.vm.alloc_string("icon_state".into());
-                let state = api::make_text(cx, &src.icon_states[usize::from(c.look)]);
-                let id = tiles.specialize_image(look.image, &[(field, state)])?;
-                variants.insert(c.look, id);
+                let state = edge_look.as_ref().map_or(src.icon_states[usize::from(c.look)].as_str(), |(_, s)| s);
+                let state = api::make_text(cx, state);
+                let mut fields = vec![(field, state)];
+                if smoothed {
+                    let field = cx.vm.alloc_string("smoothing_junction".into());
+                    fields.push((field, Val::num(f32::from(junction))));
+                }
+                let id = tiles.specialize_image(look.image, &fields)?;
+                variants.insert((c.look, junction), id);
                 id
             };
             let key = LookKey {
                 class: look.class,
                 image,
-                junction: look.junction,
+                junction,
                 variant: image,
             };
             let index = if let Some(&index) = indices.get(&key) {

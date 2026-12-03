@@ -25,6 +25,81 @@ fn decode(j: &Json) -> Result<Recipe, String> {
 }
 
 #[test]
+fn input_rejects_bad_dimensions_ranges_and_missing_names() {
+    use super::{input::Inputs, run::generate_with_inputs};
+    let recipe = decode(&small(json!([
+        {"stage":"input","level":"top","grid":"kind","sites":["camp"]}
+    ])))
+    .unwrap();
+    for (payload, expected) in [
+        (json!({}), "missing input level 'top'"),
+        (
+            json!({"top":{"sites":{"camp":[]}}}),
+            "missing input grid 'top.kind'",
+        ),
+        (json!({"top":{"kind":[0,1]}}), "expected 4 cells, got 2"),
+        (json!({"top":{"kind":[0,1,2,1]}}), "cell 3: 2 outside 0..1"),
+        (
+            json!({"top":{"kind":[0,1,0,1]}}),
+            "missing input site list 'top.camp'",
+        ),
+        (
+            json!({"top":{"kind":[0,1,0,1],"sites":{"camp":[5]}}}),
+            "site index 5 outside 1..4",
+        ),
+        (json!({"top":{"extra":[0]}}), "undeclared grid 'extra'"),
+        (
+            json!({"top":{"sites":{"typo":[]}}}),
+            "undeclared site list 'typo'",
+        ),
+    ] {
+        let supplied = Inputs::from_file_node(&Node::json(&payload.to_string()).unwrap()).unwrap();
+        let err = generate_with_inputs(&recipe, 2, 2, 0, &supplied, &NoCx(1)).unwrap_err();
+        assert!(err.message.contains(expected), "{}", err.message);
+    }
+}
+
+#[test]
+fn input_kinds_and_points_feed_paint_checks_and_population_on_one_and_eight_workers() {
+    use super::{input::Inputs, preview::with_inputs};
+    let recipe = Arc::new(decode(&small(json!([
+        {"stage":"input","level":"top","grid":"kind","sites":["camp"]},
+        {"stage":"input","level":"bottom","grid":"land"},
+        {"stage":"paint","level":"bottom","rules":[{"when":"top.kind == clay and land","set":"silt"}]},
+        {"stage":"check","name":"camps","count":"camp","min":2,"max":2,"on_fail":"fail"},
+        {"stage":"scatter","level":"bottom","where":1,"order":"scan","groups":{"flora":{"cap":8}},
+         "tables":[{"kinds":["silt"],"rows":[{"below":1,"place":"plant","group":"flora"}]}]}
+    ]))).unwrap());
+    let payload = Node::json(
+        r#"{
+        "top":{"kind":[0,1,1,1,1,0],"sites":{"camp":[6,1]}},
+        "bottom":{"land":[1,0,1,1,0,0]}
+    }"#,
+    )
+    .unwrap();
+    let mut hashes = vec![];
+    for workers in [1, 8] {
+        let inputs = Inputs::from_file_node(&payload).unwrap();
+        let out = with_inputs(recipe.clone(), 3, 2, 0, 1042, workers, inputs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.layers.kinds(0), &[0, 1, 1, 1, 1, 0]);
+        assert_eq!(out.layers.kinds(1), &[0, 0, 1, 1, 0, 0]);
+        let sites = out
+            .layers
+            .sites(0)
+            .iter()
+            .map(|s| (s.level, s.x, s.y))
+            .collect::<Vec<_>>();
+        assert_eq!(sites, [(0, 3, 2), (0, 1, 1)]);
+        assert_eq!(out.layers.objects().len(), 2);
+        assert!(out.report.checks[0].ok);
+        hashes.push(out.hash);
+    }
+    assert_eq!(hashes[0], hashes[1]);
+}
+
+#[test]
 fn diagnostics_include_the_stage_and_offending_key() {
     let paint = json!({"stage":"paint","level":"top","rules":[{"set":"clay"}]});
     let baseline = small(json!([paint]));

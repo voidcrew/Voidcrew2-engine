@@ -47,7 +47,10 @@ impl Layout {
 }
 
 pub(crate) enum ColumnValues {
-    Direct(Arc<[Val]>),
+    Direct {
+        values: Arc<[Val]>,
+        classes: Option<Arc<[bool]>>,
+    },
     Indexed {
         indices: Arc<[u16]>,
         dictionary: Vec<Val>,
@@ -57,7 +60,7 @@ pub(crate) enum ColumnValues {
 impl ColumnValues {
     fn get(&self, i: usize, class: usize) -> Val {
         match self {
-            Self::Direct(v) => v[i],
+            Self::Direct { values, .. } => values[i],
             Self::Indexed {
                 indices,
                 dictionary,
@@ -82,6 +85,7 @@ pub(crate) struct Install {
     pub(crate) areas: Vec<u32>,
     pub(crate) plane: Option<stack::Plane>,
     fallback: Vec<u16>,
+    multiz_classes: Vec<bool>,
     listener_fields: Vec<u32>,
     air: Vec<Option<Val>>,
     v3: Vec<bool>,
@@ -156,7 +160,13 @@ impl Fixture {
             } else {
                 values(vm, col, kind, n)?.into()
             };
-            streams.push((col.name, ColumnValues::Direct(vals)));
+            streams.push((
+                col.name,
+                ColumnValues::Direct {
+                    values: vals,
+                    classes: None,
+                },
+            ));
         }
         Install::begin(
             vm,
@@ -165,6 +175,7 @@ impl Fixture {
             areas,
             self.layout.clone(),
             streams,
+            false,
         )
     }
 }
@@ -176,6 +187,7 @@ impl Install {
         area_keys: &[(u8, u32)],
         layout: Layout,
         streams: Vec<(&'static str, ColumnValues)>,
+        image_multiz: bool,
     ) -> Result<Self, String> {
         let tiles = r.empty(vm)?;
         if data.classes.is_empty()
@@ -244,7 +256,8 @@ impl Install {
         for c in &mut data.cells {
             let class = data.classes[c.class as usize];
             let eager = c.image != 0
-                && (plane.is_none()
+                && (tiles.vertical.get(class).is_some_and(vertical::Vertical::transparent)
+                    || plane.is_none()
                     || !eligible[c.look as usize]
                     || ((stacked || lit[c.area as usize]) && tiles.image_version(c.image) < 3));
             let mut index = c.look;
@@ -314,7 +327,11 @@ impl Install {
             let fields: Vec<_> = data
                 .classes
                 .iter()
-                .map(|&class| {
+                .enumerate()
+                .map(|(i, &class)| {
+                    if matches!(&values, ColumnValues::Direct { classes: Some(enabled), .. } if !enabled[i]) {
+                        return None;
+                    }
                     ids.iter()
                         .find_map(|&f| tiles.bindings.member(class, f).filter(|m| m.column == id))
                 })
@@ -373,7 +390,7 @@ impl Install {
                     ..
                 } => dictionary.iter().chain(defaults).for_each(remember),
                 // The planet worker only makes immediate numbers in this variant.
-                ColumnValues::Direct(items)
+                ColumnValues::Direct { values: items, .. }
                     if !matches!(
                         tiles.bindings.kind(id),
                         ColKind::Bit | ColKind::U8 | ColKind::U16 | ColKind::U32 | ColKind::F32
@@ -398,12 +415,18 @@ impl Install {
             .classes
             .iter()
             .any(|&class| vm.heap().tagged_class(class));
+        let multiz_classes = data
+            .classes
+            .iter()
+            .map(|&class| image_multiz && tiles.certified.is_smoothed(&vm.class_paths[class as usize]))
+            .collect();
         Ok(Self {
             data,
             layout,
             areas,
             plane,
             fallback,
+            multiz_classes,
             listener_fields: vm.string_ids("_listen_lookup"),
             air,
             v3,
@@ -424,7 +447,7 @@ impl Install {
         })
     }
 
-    fn cell(&self, vm: &Vm, tiles: &TileMap, rect: Rect, i: usize) -> Cell {
+    fn cell(&mut self, vm: &Vm, tiles: &TileMap, rect: Rect, i: usize) -> Cell {
         let k = self.layout.rows[i] as usize;
         let mut c = self.data.cells[k];
         if c.image != 0
@@ -432,8 +455,12 @@ impl Install {
                 p.stacked() && p.live_above_or_below(vm, tiles, rect.id(i), &self.listener_fields)
             })
         {
-            c.image = 0;
-            c.look = self.fallback[k];
+            if self.multiz_classes[usize::from(c.class)] {
+                self.stats.image_multiz.push(rect.id(i));
+            } else {
+                c.image = 0;
+                c.look = self.fallback[k];
+            }
         }
         c
     }
@@ -897,7 +924,16 @@ impl Install {
     pub fn masks(&self) -> Option<&[u8]> {
         self.layout.masks.as_deref()
     }
+    /// The authored producer queues each visited turf in placement order. Its
+    /// first reciprocal insertions determine the order of future SSair work.
+    pub(crate) fn defer_horizontal_air(&mut self) {
+        self.stats.ordinary_air = true;
+        self.any_air_rows = false;
+    }
     fn missing(&mut self, r: Rect, i: usize, tiles: &TileMap, skipped: &BTreeSet<usize>) {
+        if self.stats.ordinary_air {
+            return;
+        }
         for d in [1, 3] {
             if let Some(j) = neighbour(i, d, r.w as usize, self.layout.rows.len())
                 && !skipped.contains(&j)
@@ -1038,6 +1074,11 @@ impl Install {
                         data: list,
                     },
                 );
+            }
+        }
+        if self.plane.is_some_and(|p| p.stacked()) && tiles.vertical.active() {
+            for id in sub.ids() {
+                vertical::replaced(vm, tiles, id);
             }
         }
     }

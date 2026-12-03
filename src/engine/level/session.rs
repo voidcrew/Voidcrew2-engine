@@ -76,6 +76,7 @@ struct Receipt {
     air: Val,
     lighting: Val,
     sources: Val,
+    image_multiz: Val,
     eager: Val,
     masks: Val,
 }
@@ -86,6 +87,7 @@ impl Receipt {
             air: empty(),
             lighting: empty(),
             sources: empty(),
+            image_multiz: empty(),
             eager: empty(),
             masks: empty(),
         }
@@ -101,6 +103,7 @@ impl Receipt {
             (self.air, &p.stats.air_boundary),
             (self.lighting, &p.stats.lighting),
             (self.sources, &p.stats.sources),
+            (self.image_multiz, &p.stats.image_multiz),
         ] {
             append(
                 dst,
@@ -144,6 +147,7 @@ impl Receipt {
                 ("lighting_tiles", self.lighting),
                 ("source_tiles", self.sources),
                 ("eager_tiles", self.eager),
+                ("image_multiz", self.image_multiz),
                 (
                     "previous_areas",
                     object_list(cx, stats.previous_areas.clone()),
@@ -152,6 +156,9 @@ impl Receipt {
                 ("area_tiles", areas),
             ],
         );
+        if stats.ordinary_air {
+            cx.vm.lists().set(list.data, api::make_text(cx, "ordinary_air"), Val::num(1.));
+        }
         if let Some(ms) = convert {
             cx.vm
                 .lists()
@@ -178,7 +185,7 @@ impl Sessions {
         if let Some((_, s)) = &*self.current.try_borrow().ok()? {
             s.op.visit_roots(visit);
             if let Some(r) = &s.receipt {
-                for v in [r.air, r.lighting, r.sources, r.eager, r.masks] {
+                for v in [r.air, r.lighting, r.sources, r.image_multiz, r.eager, r.masks] {
                     visit(v);
                 }
             }
@@ -278,12 +285,23 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
         }),
         _ => return Err("provide both release turf class and release area".into()),
     };
+    // The optional ninth argument selects a whole-plane area count (turf path)
+    // or supplies the recipe's perimeter and air policy (options list).
+    let (counted_type, recipe_options) = match a.get(8).copied() {
+        None => (None, None),
+        Some(v) if v.tag == 0x0a => (Some(v), None),
+        Some(v) if v.tag == 0x28 => (None, Some(v)),
+        Some(_) => return Err("expected a counted turf type or recipe options list".into()),
+    };
     let (r, install, convert_ms) = if let Ok(data) =
         cx.vm
             .engine
             .jobs
             .with_output(job, |levels: &Vec<bands::Fixture>| {
                 let d = levels.get(index).ok_or("missing job level")?;
+                if recipe_options.is_some() {
+                    return Err("authored commit options require a recipe job".into());
+                }
                 let (w, h) = d.dims();
                 let r = Rect { z, x, y, w, h };
                 Ok::<_, String>((r, d.resolve(cx.vm, r, &areas)?, None))
@@ -291,13 +309,13 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
         data?
     } else {
         let (r, i, ms) =
-            crate::engine::planet::bridge::v2::prepare_level(cx, job, index, z, x, y, &areas)?;
+            crate::engine::planet::bridge::v2::prepare_level(cx, job, index, z, x, y, &areas, recipe_options)?;
         (r, i, Some(ms))
     };
     let mut op = bands::Operation::commit(cx.vm, r, install, reset)?;
-    let area_views = if let Some(&counted_type) = a.get(8) {
+    let area_views = if let Some(counted_type) = counted_type {
         let (w, h, _) = tiles(cx)?.dims();
-        if counted_type.tag != 0x0a || (r.x, r.y, r.w, r.h) != (1, 1, w, h) {
+        if (r.x, r.y, r.w, r.h) != (1, 1, w, h) {
             return Err("area views require a whole plane and a turf type".into());
         }
         Some(AreaViews { counted_type, class_matches: BTreeMap::new(), areas: BTreeMap::new() })

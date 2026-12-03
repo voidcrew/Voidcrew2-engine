@@ -53,6 +53,7 @@ fn fixture(w: u16, h: u16) -> (Names, Level, Layers) {
     (
         names,
         Level {
+            smoothed_classes: Default::default(),
             junction_images: BTreeMap::new(),
             tiles,
             classes,

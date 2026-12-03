@@ -137,6 +137,17 @@ impl Vm<'_> {
             return;
         }
         let tripped = progress.sample(phase, force, live_world, |census| {
+            if !census && phase == "z_allocated" {
+                let grid = self.world.grid.borrow();
+                let (maxx, maxy, maxz) = grid.dimensions;
+                return json!({
+                    "tick": self.now.get(), "world_time": self.world.time.get(), "pc": pc,
+                    "proc": self.proc_paths.get(self.exec.cur_proc.get()), "proc_calls": self.proc_calls.get(),
+                    "grid": {"maxx": maxx, "maxy": maxy, "maxz": maxz, "cells": grid.turfs.len(), "positions": grid.positions.len()},
+                    "object_slots": self.heap().arena_len(), "lists": self.world.dmlists.borrow().len(),
+                    "full_census": false,
+                });
+            }
             if !census {
                 return json!({ "tick": self.now.get(), "world_time": self.world.time.get(), "pc": pc,
                     "proc": self.proc_paths.get(self.exec.cur_proc.get()), "proc_calls": self.proc_calls.get() });
@@ -323,4 +334,22 @@ fn guard_checks_keep_full_censuses_on_deadlines_and_milestones() {
     assert!(explicit.take_census(start, "tick", false, false));
     assert!(explicit.take_census(start, "subsystem_init", false, false));
     assert!(explicit.take_census(start, "z_allocated", false, true));
+}
+
+#[test]
+fn live_z_growth_respects_guard_and_diagnostic_modes() {
+    let start = Instant::now();
+    let guard = BootProgress::from_args(&["--boot-max-rss-mib".into(), "1048576".into()], start).unwrap();
+    let observed = Cell::new(true);
+    let capture = |census| { observed.set(census); Value::Null };
+    assert_eq!(guard.sample("z_allocated", true, true, capture), None);
+    assert!(!observed.get());
+    assert_eq!(guard.sample("z_allocated", true, false, capture), None);
+    assert!(observed.get());
+    let explicit = BootProgress::from_args(&["--boot-progress".into()], start).unwrap();
+    assert_eq!(explicit.sample("z_allocated", true, true, capture), None);
+    assert!(observed.get());
+    let expired = BootProgress::from_args(&["--boot-wall-limit".into(), "1".into()], start - Duration::from_secs(2)).unwrap();
+    assert_eq!(expired.sample("z_allocated", true, true, capture), Some("wall deadline"));
+    assert!(observed.get());
 }

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 pub(crate) mod bands;
 pub(crate) mod certify;
+pub(crate) mod vertical;
 #[path = "level_bridge.rs"]
 pub(crate) mod bridge;
 #[path = "level_stack.rs"]
@@ -43,6 +44,8 @@ pub(crate) struct InstallStats {
     pub previous_areas: Vec<u32>,
     /// Row-major offsets and class ids to initialize on the VM thread.
     pub eager: Vec<(u32, u32)>,
+    pub image_multiz: Vec<u32>,
+    pub ordinary_air: bool,
     pub sources: Vec<u32>,
     pub lighting: Vec<u32>,
     pub air_boundary: Vec<u32>,

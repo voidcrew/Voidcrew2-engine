@@ -227,6 +227,44 @@ impl WorldState {
             reg.borrow_mut().remove(id);
         }
     }
+    /// Rebuild the ordinary stack row from the installed class. Explicit trait
+    /// changes and shifted reservations own their coordinates until replacement.
+    pub(crate) fn light_class_links(&self, id: u32) {
+        let (Some(tiles), Some(reg)) = (self.tiles.as_deref(), self.lighting.get()) else { return };
+        if !crate::engine::level::vertical::aperture(tiles, id) {
+            return;
+        }
+        let (x, y, z) = crate::engine::tiles::tile_xyz(id);
+        let p = (i32::from(x), i32::from(y), i32::from(z));
+        let mut lights = reg.borrow_mut();
+        if lights.topology.tiles.get(&p).is_some_and(|row| !row.declared) {
+            return;
+        }
+        let (_, below, above) = lights.topology.levels.get(&p.2).copied().unwrap_or_default();
+        let row = (below > 0 || above > 0).then_some(source::Links {
+            transparent: true,
+            below: (below > 0).then_some((p.0, p.1, below)),
+            above: (above > 0).then_some((p.0, p.1, above)),
+            declared: true,
+        });
+        if lights.topology.set_links(p, row) {
+            lights.invalidate_point(p);
+            tiles.band_watch.write(id);
+            for z in [below, above].into_iter().filter(|z| *z > 0) {
+                tiles.band_watch.checked_region(z, p.0, p.1, 1, 1);
+            }
+        }
+    }
+
+    pub(crate) fn light_vertical_counts(&self, id: u32) -> (bool, bool, usize) {
+        let Some(reg) = self.lighting.get() else { return (false, false, 0) };
+        let (x, y, z) = crate::engine::tiles::tile_xyz(id);
+        let p = (i32::from(x), i32::from(y), i32::from(z));
+        let lights = reg.borrow();
+        let row = lights.topology.tiles.get(&p);
+        (row.is_some_and(|r| r.transparent && r.below.is_some()), row.is_some(),
+            lights.topology.incoming.get(&p).copied().unwrap_or_default())
+    }
     pub(crate) fn light_turf_replaced(&self, id: u32) {
         if let Some(reg) = self.lighting.get() {
             let mut lights = reg.borrow_mut();

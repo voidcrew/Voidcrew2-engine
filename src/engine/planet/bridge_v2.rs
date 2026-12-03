@@ -532,6 +532,7 @@ use crate::engine::tiles::{TileMap, tile_id, tile_xyz};
 struct Installed {
     rect: InstalledRect,
     births: crate::engine::level::bands::Births,
+    ordinary_air: bool,
     plane: Option<crate::engine::level::stack::Plane>,
     areas: Vec<u32>,
     lighting: Vec<u32>,
@@ -855,15 +856,25 @@ impl Output {
 }
 
 pub(crate) fn prepare_level(cx: &BridgeCx, job: JobHandle, index: usize, z: u16, x: u16, y: u16,
-    areas: &[(u8,u32)]) -> Result<(InstalledRect,crate::engine::level::bands::Install,f64),String> {
+    areas: &[(u8,u32)], options: Option<Val>) -> Result<(InstalledRect,crate::engine::level::bands::Install,f64),String> {
     use crate::engine::level::bands::Install;
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
         let selected = out.levels.get(index).ok_or("missing planet job level")?;
         let start = std::time::Instant::now();
-        let (data, columns) = selected.prepared.resolve(cx,&selected.level)?;
+        let (perimeter, ordinary_air) = options.map(|opts| {
+            let details = out.recipe.as_ref().ok_or("authored commit options require a recipe job")?;
+            details.commit_options(cx, index, &selected.level.data, opts)
+        }).transpose()?.unwrap_or((None, false));
+        let (data, columns) = selected.prepared.resolve(cx, &selected.level, perimeter.as_ref())?;
         let convert_ms = start.elapsed().as_secs_f64()*1000.;
         let rect = InstalledRect { z,x,y,w:data.width,h:data.height };
-        let plan = Install::begin(cx.vm,rect,data,areas,selected.prepared.layout.clone(),columns)?;
+        let mut plan = Install::begin(
+            cx.vm, rect, data, areas, selected.prepared.layout.clone(), columns,
+            perimeter.is_some_and(|p| p.image_multiz),
+        )?;
+        if ordinary_air {
+            plan.defer_horizontal_air();
+        }
         Ok((rect,plan,convert_ms))
     })?
 }
@@ -873,9 +884,27 @@ pub(crate) fn publish_level(cx: &BridgeCx, job: JobHandle, index: usize, rect: I
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
         let selected = &out.levels[index];
         selected.installed.replace(Some(Installed {
+            ordinary_air: plan.stats.ordinary_air,
             rect,births,plane:plan.plane,areas:plan.areas,lighting:plan.stats.lighting,cursor:Cell::new(0),
         }));
         selected.publish_eager(plan.stats.eager);
+    })
+}
+
+/// Turf references keep their coordinates across ChangeTurf, including same-type replacements.
+pub(super) fn image_current(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let handle = job(cx, args[0])?;
+    let depth = (uint(args[1], "depth", 1, u16::MAX.into())? - 1) as usize;
+    let turf = args[2];
+    let tiles = cx.vm.world.tiles.as_deref().ok_or("image lookup requires tiles")?;
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        let current = turf.tag == 0x29 && out.levels.get(depth).is_some_and(|level| {
+            level.installed.borrow().as_ref().is_some_and(|c| {
+                c.current(tiles, &level.level.data, turf.data).is_some()
+                    && tiles.installed_image(turf.data) != 0
+            })
+        });
+        BridgeOut::Value(Val::num(if current { 1. } else { 0. }))
     })
 }
 
@@ -989,6 +1018,9 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
         let level = &out.levels.get(depth).ok_or("missing worker depth")?.level;
         let d = &level.data;
+        if level.biome_keys.is_empty() {
+            return Err("authored terrain has no generated biome rows".into());
+        }
         let col = |name| &d.columns.iter().find(|c| c.name == name).unwrap().bytes;
         let (biome, flags, river, ore, amt, scan, floor, junction) = (
             d.columns.iter().find(|c|c.name=="generating_biome").map(|c| &c.bytes),
@@ -1024,7 +1056,11 @@ fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     nullable(scan)
                         .map_or_else(Val::null, |j| api::make_text(cx, &level.scan_states[j])),
                     nullable(floor).map_or_else(Val::null, |j| path(level.mineral_floors[j])),
-                    Val::num(f32::from(junction[i])),
+                    if level.junction_classes.as_ref().is_some_and(|a| !a[usize::from(cell.class)]) {
+                        crate::engine::level::bridge::class_field(cx.vm, d.classes[usize::from(cell.class)], "smoothing_junction").unwrap_or_else(Val::null)
+                    } else {
+                        Val::num(f32::from(junction[i]))
+                    },
                     api::make_text(cx, &level.icon_states[usize::from(cell.look)]),
                 ],
             ));

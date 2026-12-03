@@ -1,0 +1,64 @@
+// Reuse the level fixture's real worker, air mixtures and substrate.
+#include "../../probes_diff/level/level.dm"
+
+/datum/vertical_mapping
+	var/list/multiz_levels = list(list(1, 0), list(0, 1))
+	var/list/z_level_to_stack = list(list(2, 1), list(2, 1))
+	var/list/z_level_to_plane_offset = list(1, 0)
+var/global/datum/vertical_mapping/SSmapping = new
+/turf/open
+	var/can_atmos_pass = -1
+/turf/open/proc/can_atmos_pass()
+	return TRUE
+/turf/open/declared/New()
+	..()
+	air = GLOB.planetary_shared_turf_air["O2=20"]
+/turf/open/declared/window
+/turf/open/declared/solid
+
+/proc/vertical_start()
+	setup(4)
+	world.maxz = 2
+	RD("rd_class_vertical")(/turf/open/declared, "open")
+	RD("rd_class_vertical")(/turf/open/declared/window, "window")
+	RD("rd_class_vertical")(/turf/open/declared/solid, "solid")
+	RD("rd_light_stack")(2, 1, 1, 0)
+	RD("rd_light_stack")(1, 1, 0, 2)
+	new /turf/open/declared/solid(locate(2, 2, 1))
+	job = RD("rd_test_level")(1, 1, /turf/open/declared, 0, /turf/eager, 0)
+	return "prepared"
+
+/proc/vertical_state()
+	var/list/row = RD("rd_vertical_stats")(2, 2, 2, 1, 1)
+	return "[row["air_down"]]/[row["light_down"]]"
+
+/proc/vertical_finish()
+	if(RD("rd_job_poll")(job) != 2)
+		return "pending"
+	var/list/receipt = RD("rd_level_commit")(job, 1, 2, 2, 2, list(A))
+	var/turf/upper = locate(2, 2, 2)
+	var/list/states = list(vertical_state())
+	// Eager constructor now supplies a gas mixture.
+	upper = new /turf/open/declared(upper)
+	states += vertical_state()
+	upper = new /turf/open/declared/solid(upper)
+	states += vertical_state()
+	upper = new /turf/open/declared/window(upper)
+	states += vertical_state()
+	upper = new /turf/open/declared(upper)
+	states += vertical_state()
+	var/turf/lower = locate(2, 2, 1)
+	lower = new /turf/base(lower)
+	states += vertical_state()
+	new /turf/open/declared/solid(lower)
+	states += vertical_state()
+	RD("rd_level_release")(1, 2, 2, 1, 1, /turf/base, original)
+	states += vertical_state()
+	RD("rd_level_release")(2, 2, 2, 1, 1, /turf/base, original)
+	var/list/end = RD("rd_vertical_stats")(1, 2, 2, 1, 1)
+	if(end["air_refs"] || end["light_rows"] || end["light_incoming"])
+		return "done:release left links"
+	var/sequence = jointext(states, " ")
+	if(receipt["eager"] != 1 || sequence != "0/1 1/1 0/0 0/1 1/1 0/1 1/1 0/0")
+		return "done:failed [sequence]"
+	return "done:PASS [sequence]"

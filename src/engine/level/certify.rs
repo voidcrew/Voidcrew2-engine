@@ -5,11 +5,15 @@ use crate::runtime::Val;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod smoothed;
+pub(crate) use smoothed::Smoothed;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Declaration {
     states: BTreeSet<String>,
     emitting: BTreeSet<String>,
     evidence: Evidence,
+    smoothed: Option<Smoothed>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +26,14 @@ enum Evidence {
 pub(crate) struct Registry(RefCell<Option<BTreeMap<String, Declaration>>>);
 
 impl Registry {
+    pub(crate) fn is_smoothed(&self, path: &str) -> bool {
+        self.0.borrow().as_ref().is_some_and(|m| m.get(path).is_some_and(|d| d.smoothed.is_some()))
+    }
+
+    pub(super) fn smoothed(&self, path: &str) -> Option<Smoothed> {
+        self.0.borrow().as_ref()?.get(path)?.smoothed.clone()
+    }
+
     pub(super) fn is_legacy(&self) -> bool {
         self.0.borrow().is_none()
     }
@@ -125,6 +137,7 @@ fn check_probe(
     class: u32,
     probe: Val,
     states: &BTreeSet<String>,
+    smoothed: Option<&Smoothed>,
 ) -> Result<(), String> {
     let vm = cx.vm;
     let path = &vm.class_paths[class as usize];
@@ -135,10 +148,18 @@ fn check_probe(
     if requested < 2 || requested != api::arg_int(cx, &[field(cx, probe, "completed")?], 0)? {
         return Err("incomplete probe sample coverage".into());
     }
+    if let Some(appearance) = smoothed {
+        appearance.check_samples(cx, class, probe, requested)?;
+    }
     let row = field(cx, probe, "row")?;
     let default = |key: &str| class_field(vm, class, key).unwrap_or_else(Val::null);
     for (k, v) in api::assoc_items(cx, row)? {
         let key = api::arg_text(cx, &[k], 0)?;
+        if let Some(appearance) = smoothed
+            && appearance.check_probe_field(cx, &key, v)?
+        {
+            continue;
+        }
         image_var(&key)?;
         let valid = match key.as_str() {
             "flags_1" => v.tag == 0x2a && v.as_f32() as u32 & 32 != 0,
@@ -267,7 +288,7 @@ fn check_probe(
 
 fn parse(cx: &BridgeCx, class: u32, row: Val) -> Result<Declaration, String> {
     let fields: BTreeMap<_, _> =
-        api::spec_fields(cx, row, &["icon_states", "emitting", "evidence", "probe"])?
+        api::spec_fields(cx, row, &["icon_states", "emitting", "evidence", "probe", "smoothed"])?
             .into_iter()
             .collect();
     let states = match fields.get("icon_states").filter(|v| v.tag != 0) {
@@ -289,16 +310,20 @@ fn parse(cx: &BridgeCx, class: u32, row: Val) -> Result<Declaration, String> {
     if !emitting.is_subset(&states) {
         return Err("emitting state outside icon_states".into());
     }
+    let smoothed = fields.get("smoothed").filter(|v| v.tag != 0)
+        .map(|&value| Smoothed::parse(cx, class, value)).transpose()?;
     let evidence =
         match api::arg_text(cx, &[*fields.get("evidence").ok_or("missing evidence")?], 0)?.as_str()
         {
-            "reviewed" => Evidence::Reviewed,
+            "reviewed" if smoothed.is_none() => Evidence::Reviewed,
+            "reviewed" => return Err("smoothed images require constructor probe evidence".into()),
             "probe" => {
                 check_probe(
                     cx,
                     class,
                     *fields.get("probe").ok_or("missing probe evidence")?,
                     &states,
+                    smoothed.as_ref(),
                 )?;
                 Evidence::Probe
             }
@@ -308,6 +333,7 @@ fn parse(cx: &BridgeCx, class: u32, row: Val) -> Result<Declaration, String> {
         states,
         emitting,
         evidence,
+        smoothed,
     })
 }
 
@@ -355,6 +381,7 @@ mod tests {
             states: ["a", "b"].map(String::from).into(),
             emitting: ["b".to_owned()].into(),
             evidence: Evidence::Reviewed,
+            smoothed: None,
         };
         assert!(registry.reviewed(legacy));
         assert!(registry.record(legacy, Err("listener".into())).is_err());

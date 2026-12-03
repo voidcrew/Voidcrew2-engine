@@ -1,7 +1,8 @@
 //! Validate a caller's initialized batch against the immutable worker output and the
 //! latest successful placement. Only publish after reading every candidate.
 use super::*;
-use crate::engine::level::stack::Plane;
+use crate::engine::level::stack::{Plane, traversable_planes};
+use crate::engine::level::vertical::{self, Vertical};
 use crate::engine::level::{bridge, reciprocal};
 use crate::runtime::Vm;
 
@@ -33,24 +34,7 @@ fn vertical_edge(upper: &str, here: Val, linked: Option<Val>) -> Option<bool> {
     Some(false)
 }
 
-fn traversable_planes(vm: &Vm, z: u16, other: u16) -> bool {
-    let Some(levels) = bridge::global(vm, "SSmapping")
-        .and_then(|m| vm.field_by_name(m, "multiz_levels"))
-        .filter(|v| v.tag == 0x28)
-    else {
-        return false;
-    };
-    let permits = |z: u16, direction| {
-        let traits = vm.lists().index_get(levels.data, Val::num(f32::from(z)));
-        traits.tag == 0x28
-            && vm
-                .lists()
-                .index_get(traits.data, Val::num(direction))
-                .truthy()
-    };
-    let (lower, upper) = (z.min(other), z.max(other));
-    permits(lower, 1.) && permits(upper, 2.)
-}
+
 
 struct AirCheck<'a, 'vm> {
     vm: &'a Vm<'vm>,
@@ -90,8 +74,10 @@ impl<'a, 'vm> AirCheck<'a, 'vm> {
             .iter()
             .map(|&id| {
                 let path = vm.class_paths[id as usize].as_str();
-                let base = if path == SHAFT { shaft } else { open };
-                simple_open(path)
+                let vertical = tiles.vertical.get(id);
+                let aperture = vertical.map_or(path == SHAFT, |v| v == Vertical::Open);
+                let base = if aperture { shaft } else { open };
+                (simple_open(path) || aperture)
                     && base.tag == 0x0a
                     && vm.class_method(id as usize, "can_atmos_pass") == open_proc
                     && ["zAirIn", "zAirOut"].iter().all(|name| {
@@ -231,7 +217,12 @@ impl<'a, 'vm> AirCheck<'a, 'vm> {
             let upper = if nz > z { other } else { id };
             let upper_class = self.tiles.class_of(upper)?;
             let path = self.vm.class_paths[upper_class as usize].as_str();
-            if vertical_edge(path, gas, portals.get(&(id, other)).copied())? {
+            let edge = match self.tiles.vertical.get(upper_class) {
+                Some(Vertical::Open) => (portals.get(&(id, other)) == Some(&gas)).then_some(true)?,
+                Some(_) => false,
+                None => vertical_edge(path, gas, portals.get(&(id, other)).copied())?,
+            };
+            if edge {
                 adjacent.push(other);
             }
         }
@@ -263,18 +254,28 @@ pub(crate) fn finish_air(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         word(args[4], "y")?,
     );
     let inputs = api::list_items(cx, args[5])?;
+    if inputs.iter().any(|v| v.tag != 0x29) {
+        return Err("expected a list of turfs".into());
+    }
     let vm = cx.vm;
     vm.engine.jobs.with_output(job, |out: &Output| {
         let level = out.levels.get(depth).ok_or("missing level")?;
         let guard = level.installed.borrow();
         let c = guard.as_ref().ok_or("level has not been committed")?;
         let tiles = vm.world.tiles.as_deref().ok_or("air requires tiles")?;
-        if origin != (c.rect.z, c.rect.x, c.rect.y) {
+        if c.ordinary_air || origin != (c.rect.z, c.rect.x, c.rect.y) {
             return Ok(BridgeOut::Value(api::make_list(cx, &inputs)));
         }
         let Some(plane) = c.plane.filter(|p| Some(*p) == Plane::read(vm, c.rect.z)) else {
             return Ok(BridgeOut::Value(api::make_list(cx, &inputs)));
         };
+        if plane.stacked() && tiles.vertical.active() {
+            for value in &inputs {
+                if c.current(tiles, &level.level.data, value.data).is_some() {
+                    vertical::replaced(vm, tiles, value.data);
+                }
+            }
+        }
         let mut portals = HashMap::new();
         for (other_depth, nz) in [
             (depth.checked_sub(1), plane.above),
@@ -300,6 +301,19 @@ pub(crate) fn finish_air(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 continue;
             }
             let mut check = AirCheck::new(vm, tiles, placement, other)?;
+            // A declared shaft need not occur in the worker's legacy sparse
+            // landing list. Validate its opposite endpoint in the live placement.
+            for value in &inputs {
+                if c.offset(value.data).is_none() { continue; }
+                let (x, y, _) = tile_xyz(value.data);
+                let other_id = tile_id(x, y, nz);
+                let upper = if nz > c.rect.z { other_id } else { value.data };
+                if tiles.class_of(upper).and_then(|class| tiles.vertical.get(class)) == Some(Vertical::Open)
+                    && let Some(gas) = check.endpoint(other_id)
+                {
+                    portals.insert((value.data, other_id), gas);
+                }
+            }
             let links = &out.levels[depth.min(other_depth)].level.plans.links;
             for &(i, _) in links {
                 let x = c.rect.x + (i % u32::from(c.rect.w)) as u16;
@@ -314,9 +328,6 @@ pub(crate) fn finish_air(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let mut rejected = Vec::new();
         let mut edges: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for value in inputs {
-            if value.tag != 0x29 {
-                return Err("expected a list of turfs".into());
-            }
             let id = value.data;
             let Some(neighbours) = check.neighbours(id, &portals) else {
                 rejected.push(value);

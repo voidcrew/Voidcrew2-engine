@@ -45,7 +45,7 @@ pub(crate) fn record<const N: usize>(
 
 type Fields = BTreeMap<String, Val>;
 
-fn record_with_options<const N: usize>(
+pub(crate) fn record_with_options<const N: usize>(
     cx: &BridgeCx,
     value: Val,
     keys: [&str; N],
@@ -441,6 +441,7 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
     const ENTRIES: &[BridgeEntry] = &[
         entry("rd_planet_define", 1, define),
         entry("rd_planet_submit", 2, submit),
+        entry("rd_planet_image_current", 3, v2::image_current),
         entry("rd_planet_info", 1, info),
         entry("rd_planet_apply", 7, super::apply::apply),
         entry("rd_planet_dump", 1, dump),

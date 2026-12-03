@@ -441,6 +441,7 @@ impl ImageRow {
 }
 
 pub(crate) struct TileMap {
+    pub(crate) vertical: super::level::vertical::Registry,
     pub(crate) certified: super::level::certify::Registry,
     pub(crate) bindings: Rc<Bindings>,
     pub(crate) listener_fields: Vec<u32>,
@@ -483,6 +484,7 @@ impl TileMap {
         next_creation: Rc<Counter<u32>>,
     ) -> Self {
         Self {
+            vertical: Default::default(),
             certified: Default::default(),
             band_watch: Default::default(),
             images: PhaseCell::default(),
@@ -602,6 +604,14 @@ impl TileMap {
         for level in self.levels.borrow_mut().iter_mut() {
             level.chunks.compact(0, 0, 63, 63, level.uniform);
         }
+    }
+    /// A palette can retain a former class, so this is only a cheap negative test.
+    pub(crate) fn level_may_have(&self, z: u16, mut matches: impl FnMut(u32) -> bool) -> bool {
+        let levels = self.levels.borrow();
+        let Some(level) = z.checked_sub(1).and_then(|i| levels.get(usize::from(i))) else {
+            return false;
+        };
+        level.classes.ids.iter().chain(level.classes.overflow.values()).any(|&c| matches(c))
     }
     pub(crate) fn class_of(&self, id: u32) -> Option<u32> {
         let class = self.levels.borrow().get(self.level(id)?)?.class(id);
@@ -968,7 +978,7 @@ impl TileMap {
         self.intern_image(ImageRow { class, values, aliases, version, derived: false })
     }
 
-    pub(crate) fn cached_overlay_list(&self, field: u32, matches: impl Fn(Val) -> bool) -> Option<Val> {
+    pub(crate) fn cached_image_value(&self, field: u32, matches: impl Fn(Val) -> bool) -> Option<Val> {
         self.images.borrow().iter().filter_map(|row| row.value(field)).find(|&v| matches(v))
     }
 
