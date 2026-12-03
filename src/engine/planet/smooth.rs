@@ -1,5 +1,5 @@
 use super::super::{GenCx, check_cancelled, filled, noise};
-use super::emit::{CARDINAL, DIAGONAL, Grid};
+use super::emit::{CARDINAL, DIAGONAL};
 use super::*;
 use std::sync::Mutex;
 
@@ -12,7 +12,7 @@ const BORDER_OBJECT: u8 = 64;
 const PROC_FILTER: u8 = 128;
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Visual {
+pub(crate) struct Visual {
     pub junction: u8,
     pub deferred: bool,
     pub adjacent: u8,
@@ -20,7 +20,25 @@ pub(super) struct Visual {
     pub bleed: bool,
 }
 
-fn junction(grid: &Grid, spec: &PlanetSpecV2, c: usize) -> Option<u8> {
+pub(crate) struct Surface<'a> {
+    pub level: &'a LevelResult,
+    pub classes: &'a BTreeMap<TypeId, TileClass>,
+}
+
+impl Surface<'_> {
+    fn class(&self, cell: usize) -> &TileClass {
+        &self.classes[&self.level.turf[cell]]
+    }
+
+    fn step(&self, cell: usize, (dx, dy): (i32, i32)) -> Option<usize> {
+        let w = usize::from(self.level.width);
+        let x = (cell % w).checked_add_signed(dx as isize)?;
+        let y = (cell / w).checked_add_signed(dy as isize)?;
+        (x < w && y < usize::from(self.level.height)).then(|| y * w + x)
+    }
+}
+
+fn junction(grid: &Surface, smooth_areas: &[Option<Vec<u8>>], c: usize) -> Option<u8> {
     let class = grid.class(c);
     let flags = class.smoothing_flags;
     if flags & (BITMASK | CARDINALS_ONLY) == 0 {
@@ -32,8 +50,9 @@ fn junction(grid: &Grid, spec: &PlanetSpecV2, c: usize) -> Option<u8> {
     let home = usize::from(grid.level.area[c]);
     let matches = |dir| -> Option<bool> {
         let n = grid.step(c, dir).filter(|&n| {
-            spec.smooth_areas[home]
-                .as_ref()
+            smooth_areas
+                .get(home)
+                .and_then(Option::as_ref)
                 .is_none_or(|areas| areas.contains(&grid.level.area[n]))
         });
         let Some(n) = n else {
@@ -66,13 +85,13 @@ fn junction(grid: &Grid, spec: &PlanetSpecV2, c: usize) -> Option<u8> {
     Some(mask)
 }
 
-pub(super) fn corner(class: &TileClass, junction: u8) -> bool {
+pub(crate) fn corner(class: &TileClass, junction: u8) -> bool {
     class.dense
         && class.smoothing_flags & DIAGONAL_CORNERS != 0
         && matches!(junction, 5 | 6 | 10 | 9 | 21 | 38 | 74 | 137)
 }
 
-pub(super) fn icon_state(class: &TileClass, v: Visual) -> String {
+pub(crate) fn icon_state(class: &TileClass, v: Visual) -> String {
     let base = if v.variant == 0 {
         &class.base_icon_state
     } else {
@@ -87,9 +106,10 @@ pub(super) fn icon_state(class: &TileClass, v: Visual) -> String {
     format!("{base}-{}{suffix}", v.junction)
 }
 
-pub(super) fn bake(
-    grid: &Grid,
-    spec: &PlanetSpecV2,
+pub(crate) fn bake(
+    grid: &Surface,
+    smooth_areas: &[Option<Vec<u8>>],
+    classic_bleed: bool,
     seed: u64,
     cx: &dyn GenCx,
 ) -> Result<Vec<Visual>, String> {
@@ -105,7 +125,7 @@ pub(super) fn bake(
         let mut out = chunks[chunk].lock().unwrap();
         for (slot, c) in out.iter_mut().zip(range) {
             let class = grid.class(c);
-            let junction = junction(grid, spec, c);
+            let junction = junction(grid, smooth_areas, c);
             let mut adjacent = 0;
             if !class.dense && class.gas.is_some() {
                 for (i, dir) in CARDINAL.into_iter().enumerate() {
@@ -117,7 +137,8 @@ pub(super) fn bake(
                     }
                 }
             }
-            let bleed = grid.level.area[c] == AREA_SURFACE
+            let bleed = classic_bleed
+                && grid.level.area[c] == AREA_SURFACE
                 && CARDINAL
                     .into_iter()
                     .chain(DIAGONAL)

@@ -41,8 +41,10 @@ pub(crate) struct LevelData {
     pub columns: Vec<ColumnData>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct Plans {
+    /// Recipe placements carry constructor arguments and per-instance fields.
+    pub recipe: Option<crate::engine::recipe_bridge::emit::Placements>,
     pub ruins: Vec<ruins::Placement>,
     pub objects: Vec<(u32, TypeId)>,
     pub mobs: Vec<(u32, TypeId)>,
@@ -55,7 +57,7 @@ pub(crate) struct Plans {
     pub links: Vec<(u32, Option<TypeId>)>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct GeneratedLevel {
     pub data: LevelData,
     pub plans: Plans,
@@ -358,18 +360,18 @@ pub(super) fn prepare_grid(
 }
 
 /// Assign indices on first row-major use, independent of map iteration order.
-struct Palette<T> {
+pub(crate) struct Palette<T> {
     indices: BTreeMap<T, u16>,
-    values: Vec<T>,
+    pub(crate) values: Vec<T>,
 }
 impl<T: Ord + Copy> Palette<T> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             indices: BTreeMap::new(),
             values: vec![],
         }
     }
-    fn index(&mut self, value: T) -> Result<u16, String> {
+    pub(crate) fn index(&mut self, value: T) -> Result<u16, String> {
         Ok(match self.indices.entry(value) {
             Entry::Occupied(e) => *e.get(),
             Entry::Vacant(e) => {
@@ -380,7 +382,7 @@ impl<T: Ord + Copy> Palette<T> {
             }
         })
     }
-    fn write_optional(&mut self, value: Option<T>, bytes: &mut Vec<u8>) -> Result<(), String> {
+    pub(crate) fn write_optional(&mut self, value: Option<T>, bytes: &mut Vec<u8>) -> Result<(), String> {
         let index = match value {
             None => 0,
             Some(v) => self
@@ -400,7 +402,10 @@ pub(super) fn encode(
     mut plans: Plans,
     cx: &dyn GenCx,
 ) -> Result<GeneratedLevel, String> {
-    let visuals = smooth::bake(grid, spec, seed, cx)?;
+    let visuals = smooth::bake(
+        &smooth::Surface { level: &grid.level, classes: &grid.classes },
+        &spec.smooth_areas, true, seed, cx,
+    )?;
     let (mut classes, mut areas, mut looks) = (Palette::new(), Palette::new(), Palette::new());
     let (mut biomes, mut gas, mut minerals, mut scans, mut floors) = (
         Palette::new(),
