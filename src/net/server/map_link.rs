@@ -590,13 +590,13 @@ impl MapLink {
         }
     }
 
-    pub(super) fn image_frame(&mut self, world: &WireWorld, pending: PendingImageFrame) {
+    pub(super) fn image_frame(&mut self, looks: &Looks, pending: PendingImageFrame) {
         use crate::net::images::{
             Out, S2C_IMAGE_CREATE, S2C_IMAGE_DELETE, S2C_IMAGE_MODIFY, delete_body,
         };
         match pending.frame {
             Out::Create { image, flush } => {
-                self.ensure_appid(world, image.appid);
+                self.ensure_look(looks, image.appid);
                 if !flush.is_empty() {
                     let ids: Vec<u32> = flush.iter().map(|gone| gone.image_id).collect();
                     self.send(S2C_IMAGE_DELETE, &delete_body(&ids));
@@ -607,7 +607,7 @@ impl MapLink {
                 self.anim_pending.push(image.object);
             }
             Out::Modify(image) => {
-                self.ensure_appid(world, image.appid);
+                self.ensure_look(looks, image.appid);
                 self.send(S2C_IMAGE_MODIFY, &image.body());
             }
             Out::Delete(images) => {
@@ -632,7 +632,7 @@ impl MapLink {
         for record in &pending.children {
             let table = Table::for_kind(record.kind);
             if self.held.get(&(table, record.reference)) != Some(&Held::of(record)) {
-                self.ensure_appid(world, record.appid);
+                self.ensure_look(looks, record.appid);
                 self.send_frames(WireWorld::object_frames(std::slice::from_ref(&record)));
                 self.hold(table, record);
             }
@@ -696,7 +696,7 @@ impl MapLink {
 
     pub(super) fn animation(
         &mut self,
-        world: &WireWorld,
+        looks: &Looks,
         object: u32,
         frame: &AnimFrame,
         send_time: f64,
@@ -729,8 +729,8 @@ impl MapLink {
             return;
         };
         for step in &frame.steps {
-            self.ensure_appid(world, step.from);
-            self.ensure_appid(world, step.to);
+            self.ensure_look(looks, step.from);
+            self.ensure_look(looks, step.to);
         }
         self.send(
             S2C_ANIMATE,
