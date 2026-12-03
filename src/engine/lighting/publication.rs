@@ -5,6 +5,40 @@ use super::*;
 use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
 use crate::runtime::{Frame, Val, WORLD};
 
+/// Direct update() paints the published corners before subsequent callbacks
+/// inspect this holder. Return 1/2 for dark/lit so DM runs its virtual
+/// visibility setter after the underlay change, or zero for the full DM path.
+pub(super) fn paint_holder(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let vm = cx.vm;
+    let fallback = || Ok(BridgeOut::Value(Val::num(0.)));
+    let [holder, defaults] = *args else { unreachable!() };
+    let Some(registry) = vm.world.lighting.get() else { return fallback() };
+    let heap = vm.heap();
+    let Some(class) = registry.borrow().holders.reviewed_class() else { return fallback() };
+    if holder.tag != 0x29 || heap.class_of(holder.data) != Some(class) || defaults.tag != 0x28
+        || vm.lists().is_alist(defaults.data) {
+        return fallback();
+    }
+    let Some(turf) = vm.field_by_name(holder, "affected_turf").filter(|v| v.tag == 0x29) else { return fallback() };
+    let Some(p) = vm.world.grid.borrow().positions.coords(turf.data) else { return fallback() };
+    if vm.field_by_name(turf, "lighting_object") != Some(holder)
+        || !heap.class_of(turf.data).and_then(|c| vm.class_method(c as usize, "rd_light_colors"))
+            .is_some_and(|i| vm.proc_paths[i] == "/turf/proc/rd_light_colors" && vm.previous_proc[i].is_none()) {
+        return fallback();
+    }
+    let (tile, fields) = {
+        let reg = registry.borrow();
+        let Some(tile) = reg.tile(p) else { return fallback() };
+        (tile, *reg.holders.paint.get_or_init(|| super::holder_appearance::PaintFields::new(vm)))
+    };
+    let mut frame = vm.standalone_frame(turf, cx.depth);
+    let default = vm.lists().index_get(defaults.data, Val::num(p.2 as f32));
+    let Some(plane) = fields.template_plane(vm, &frame, default) else { return fallback() };
+    let Some(mask) = vm.field_by_name(holder, "current_underlay") else { return fallback() };
+    if !fields.paint(vm, &mut frame, cx.depth, turf.data, mask, plane, &tile)? { return fallback() }
+    Ok(BridgeOut::Value(Val::num(if tile.lit { 2. } else { 1. })))
+}
+
 /// Only the reviewed rd_apply body can be lowered. Use the actual datum, its
 /// private mutable appearance and its live underlay list, which DM can alias.
 pub(super) struct HolderPainter {

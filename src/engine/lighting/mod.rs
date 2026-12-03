@@ -17,6 +17,8 @@ mod holders;
 pub(crate) use holders::{materialize_holder, release_obligations};
 pub(crate) use holders::available as holders_available;
 mod source;
+mod neighbors;
+pub(crate) use neighbors::NeighborFields;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -191,8 +191,14 @@ impl Heap<'_> {
     #[inline]
     pub(crate) fn get(&self, id: u32, field: u32) -> Option<Val> {
         if is_tile(id) {
-            return self.own(id, field).or_else(|| {
-                let class = self.class_of(id)?;
+            let tiles = self.tiles?;
+            let (class, own) = if field == self.loc || field == tiles.type_field {
+                if let Some(value) = self.own(id, field) { return Some(value); }
+                (tiles.class_of(id)?, None)
+            } else {
+                tiles.field_if(id, field, |_| true)?
+            };
+            return own.or_else(|| {
                 self.bindings.member(class, field).and_then(|m| m.default)
                     .or_else(|| class_default_value(self.defaults, self.tags, class, field))
             });

@@ -26,6 +26,7 @@ pub(crate) struct Engine {
     pub(crate) planet: planet::Registry,
     pub(crate) templates: template::spawn::Registry,
     pub(crate) bridge: bridge::Bridge,
+    pub(crate) light_neighbors: std::cell::OnceCell<lighting::NeighborFields>,
     pub(crate) probe: probe::Probe,
 }
 
@@ -37,6 +38,7 @@ impl Engine {
             planet: planet::Registry::default(),
             templates: Default::default(),
             bridge: bridge::Bridge::from_env(),
+            light_neighbors: Default::default(),
             probe: probe::Probe::default(),
         }
     }

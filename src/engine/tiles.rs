@@ -653,6 +653,9 @@ impl TileMap {
     }
 
     fn own_in_cell(&self, level: &Level, id: u32, cell: Cell, class: u32, field: u32) -> Option<Val> {
+        if cell.flags & F_OWN == 0 {
+            return self.image_value(cell.image, self.image_field(cell.image, field));
+        }
         let field = self.image_field(cell.image, field);
         let member = self.bindings.member(class, field);
         let stored_field = member.map_or(field, |m| m.field);
@@ -755,8 +758,11 @@ impl TileMap {
         }
         let flag = self.field_flag(field);
         let mut cell = level.cell(id);
-        cell.flags = (cell.flags & !flag) | F_OWN | if v.truthy() { flag } else { 0 };
-        level.write(id, cell);
+        let flags = (cell.flags & !flag) | F_OWN | if v.truthy() { flag } else { 0 };
+        if flags != cell.flags {
+            cell.flags = flags;
+            level.write(id, cell);
+        }
     }
     pub(crate) fn unset(&self, id: u32, field: u32) -> Option<Val> {
         self.band_watch.write(id);

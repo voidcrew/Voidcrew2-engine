@@ -10,6 +10,35 @@
 /turf/var/dynamic_lumcount = 0
 /turf/var/datum/lighting_object/lighting_object
 /turf/var/light_on = FALSE
+/turf/var/light_range = 0
+/turf/var/light_power = 0
+/turf/var/light_color
+/area/var/ambient_lighting = FALSE
+/area/var/static_lighting = FALSE
+/area/var/base_lighting_alpha = 0
+/area/var/base_lighting_color
+/turf/proc/rd_light_colors()
+    return RD("rd_light_colors")(src)
+/turf/proc/rd_light_receiver()
+    return !!lighting_object
+/turf/cordon
+/turf/special/rd_light_receiver()
+    return TRUE
+/turf/proc/enable_ambient_bleed(area/ground)
+    if(light_range && light_range != 1.85)
+        return
+    light_on = TRUE
+    light_power = ground.base_lighting_alpha / 255 / 1.25
+    light_color = ground.base_lighting_color
+/turf/proc/ambient_bleed_area()
+    return loc
+/turf/proc/disable_ambient_bleed()
+    if(light_range == 1.85)
+        light_on = FALSE
+/turf/proc/update_ambient_bleed()
+    return
+/turf/special/edge/enable_ambient_bleed(area/ground)
+    return ..()
 /turf/open/space/proc/enable_starlight(known_boundary)
     if(!light_on)
         light_on = TRUE
@@ -83,4 +112,35 @@
     sky.enable_starlight(TRUE)
     if(!RD("rd_light_boundary_work")(start, 1, 0))
         return fail_light("lit sky with a custom callback still needs its update")
+    if(!RD("rd_light_sky_target_near")(sky, /turf/open/space, /turf/cordon) || RD("rd_light_sky_target_near")(sky, /turf, /turf/cordon))
+        return fail_light("sky boundary follows current types")
+    if(RD("rd_light_bleed_target_near")(start, /turf/cordon, TRUE) || !RD("rd_light_bleed_target_near")(finish, /turf/cordon, TRUE))
+        return fail_light("DM holder query uses actual holder membership")
+    var/turf/special/custom = new(locate(5,2,1))
+    if(!isnull(RD("rd_light_bleed_target_near")(finish, /turf/cordon, TRUE)))
+        return fail_light("custom receiver requires the DM loop")
+    var/area/ground = new
+    ground.ambient_lighting = TRUE
+    ground.base_lighting_alpha = 255
+    ground.base_lighting_color = "#ffffff"
+    ground.contents += custom
+    if(!RD("rd_light_boundary_work")(finish, TRUE, TRUE, 1.85, 1.25, "#8589fa", "#123456"))
+        return fail_light("unlit ambient neighbor needs a wakeup")
+    custom.enable_ambient_bleed(ground)
+    if(RD("rd_light_boundary_work")(finish, TRUE, TRUE, 1.85, 1.25, "#8589fa", "#123456"))
+        return fail_light("correct ambient color and power")
+    ground.base_lighting_color = "#888888"
+    if(!RD("rd_light_boundary_work")(finish, TRUE, TRUE, 1.85, 1.25, "#8589fa", "#123456"))
+        return fail_light("updated area color must reach a live source")
+    custom = new /turf/special/edge(custom)
+    custom.enable_ambient_bleed(ground)
+    if(!RD("rd_light_boundary_work")(finish, TRUE, TRUE, 1.85, 1.25, "#8589fa", "#123456"))
+        return fail_light("custom ambient callback still runs with matching color")
+    var/mutable_appearance/default_mask = new
+    default_mask.plane = -12
+    RD("rd_light_receiver_plan")(1, 6, 4, 1, 1, /datum/lighting_object, default_mask)
+    var/list/under = finish.underlays
+    var/mutable_appearance/current = holder.current_underlay
+    if(RD("rd_light_paint_holder")(holder, list(default_mask)) != 1 || finish.underlays != under || holder.current_underlay != current || current.plane != -12 || current.icon_state != "lighting_dark")
+        return fail_light("direct holder repaint preserves live aliases and plane")
     world.log << "NATIVE LIGHT PASS"

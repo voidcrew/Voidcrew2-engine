@@ -9,6 +9,8 @@
 //! Operands of other kinds (vectors, resources, procs, ...) are left to the caller.
 
 use super::state::*;
+use super::lists::equality_key;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -215,12 +217,17 @@ impl<'a> Vm<'a> {
         let right = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
         let has = |items: &[Val], v: &Val| items.iter().any(|x| val_eq(x, v));
         let out: Vec<Val> = match op {
-            "&" => multiset_and(left, right.clone()),
+            "&" => multiset_and(left, right),
             "|" => {
                 let mut out = left;
-                for x in right {
-                    if !has(&out, &x) {
-                        out.push(x);
+                if right.len() >= 64 {
+                    let mut present: HashSet<_> = out.iter().copied().filter_map(equality_key).collect();
+                    out.extend(right.into_iter().filter(|&item| equality_key(item).is_none_or(|key| present.insert(key))));
+                } else {
+                    for x in right {
+                        if !has(&out, &x) {
+                            out.push(x);
+                        }
                     }
                 }
                 out
@@ -272,6 +279,20 @@ impl<'a> Vm<'a> {
 /// `L & M` keeps an item of L only while M has an unused matching copy:
 /// `list(7,1,7,9) & list(7,9)` is 7,9 (dd.exe).
 pub(crate) fn multiset_and(left: Vec<Val>, mut pool: Vec<Val>) -> Vec<Val> {
+    if left.len() >= 64 && pool.len() >= 64 {
+        let mut counts = HashMap::<_, usize>::with_capacity(pool.len());
+        for key in pool.into_iter().filter_map(equality_key) {
+            *counts.entry(key).or_default() += 1;
+        }
+        return left.into_iter().filter(|&value| {
+            if let Some(n) = equality_key(value).and_then(|k| counts.get_mut(&k)) && *n > 0 {
+                *n -= 1;
+                true
+            } else {
+                false
+            }
+        }).collect();
+    }
     left.into_iter().filter(|x| match pool.iter().position(|p| val_eq(p, x)) {
         Some(i) => { pool.remove(i); true }
         None => false,

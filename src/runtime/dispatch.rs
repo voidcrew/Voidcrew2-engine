@@ -637,7 +637,7 @@ impl<'a> Vm<'a> {
         self.call_frame_args(idx, args.into(), depth, src, f)
     }
 
-    pub(super) fn call_frame_args(&self, idx: usize, args: CallArgs, depth: usize, src: Val, f: &Frame) -> Result<Val, String> {
+    pub(crate) fn call_frame_args(&self, idx: usize, args: CallArgs, depth: usize, src: Val, f: &Frame) -> Result<Val, String> {
         self.check_gc_read(f, src);
         let _caller = super::refcount::ActiveFrame::enter(&self.exec, f);
         self.call_as_program(idx, args, depth, src, f.usr, None, None)

@@ -3871,6 +3871,7 @@ fn run() {
         mutation_index: RefCell::new(HashMap::new()),
         lighting: Default::default(),
         has_planned_light_holders: Cell::new(false),
+        atom_fields: Default::default(),
         journal_enabled: Cell::new(false),
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),
