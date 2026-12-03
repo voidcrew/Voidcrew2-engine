@@ -490,31 +490,36 @@ impl Vm<'_> {
         if self.class_is_client(class) {
             return Ok(());
         }
-        let kind = object_tag(f, v.data);
+        let kind = f.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
         if matches!(kind, 0x0A | 0x0B) {
             return Ok(());
         }
         if let Some(p) = &f.world.region_profile { p.object(f, v, true, "del"); }
-        if let Some(proc) = self.class_method(class as usize, "Del") {
+        if let Some(proc) = self.destructor(class as usize) {
             // `del` does not wait for a Del() that sleeps.
             let suspended = self.exec.suspended.replace(false);
             let result = self.call_frame(proc, Vec::new(), depth + 1, v, f);
             self.exec.suspended.set(suspended);
             result?;
+            // A user destructor can already have deleted or replaced its receiver.
+            self.finish_delete(f, v);
+        } else {
+            self.finish_delete_class(f, v, class, kind);
         }
-        if !f.heap().exists(v.data) {
-            return Ok(());
-        }
-        self.finish_delete(f, v);
         Ok(())
     }
 
     pub(crate) fn finish_delete(&self, f: &Frame, v: Val) {
-        let kind = object_tag(f, v.data);
+        let Some(class) = f.heap().class_of(v.data) else { return };
+        let kind = f.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
+        self.finish_delete_class(f, v, class, kind);
+    }
+
+    fn finish_delete_class(&self, f: &Frame, v: Val, class: u32, kind: u8) {
         if self.database_store.delete_crashes(v.data) {
             self.diagnose(f, super::database::SECOND_CLOSE.into());
         }
-        if self.is_image_value(f, v) {
+        if self.is_image_family(class) && self.is_image_value(f, v) {
             self.forget_client_image(f, v.data);
         }
         if matches!(kind, 0x08 | 0x09) {

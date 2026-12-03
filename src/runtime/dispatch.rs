@@ -24,6 +24,7 @@ pub(crate) struct MethodIndex<'a> {
     static_by_class: Box<[Cell<Option<(usize, StaticCall)>>]>,
     /// Interned name and live receiver class determine virtual dispatch.
     dynamic_calls: Box<[DynamicCall]>,
+    last_destructor: Cell<Option<(usize, Option<usize>)>>,
     world: Option<usize>,
 }
 
@@ -38,6 +39,7 @@ impl<'a> MethodIndex<'a> {
         let classes = paths.iter().map(|path| owners.get(path.as_str()).copied()).collect();
         let count = procs.values().max().map_or(0, |last| last + 1);
         Self { methods, classes, world: owners.get("/world").copied(),
+            last_destructor: Cell::new(None),
             dynamic_calls: vec![Cell::new(None); 1024].into_boxed_slice(),
             static_by_class: vec![Cell::new(None); 4096].into_boxed_slice(),
             static_calls: vec![Cell::new(None); count] }
@@ -212,6 +214,18 @@ impl<'a> Vm<'a> {
     pub(crate) fn class_method(&self, class: usize, name: &str) -> Option<usize> {
         let methods = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
         self.class_chain(Some(class)).find_map(|c| methods.lookup(*methods.classes.get(c)?, name))
+    }
+
+    /// Deletions often retire a batch of one class. Cache inherited Del as well
+    /// as the native-only case, using this DMB's immutable method index.
+    pub(crate) fn destructor(&self, class: usize) -> Option<usize> {
+        let index = self.method_index.get_or_init(|| MethodIndex::new(self.class_paths, self.proc_index));
+        if let Some((owner, proc)) = index.last_destructor.get() && owner == class {
+            return proc;
+        }
+        let proc = self.class_method(class, "Del");
+        index.last_destructor.set(Some((class, proc)));
+        proc
     }
 
     pub(super) fn dynamic_method(&self, name_id: u32, class: usize, name: &str) -> Option<usize> {
