@@ -526,9 +526,15 @@ impl<'a> Vm<'a> {
         let filters = self.filters_id();
         let values: Vec<(u32, Val)> = names
             .filter_map(|&id| {
-                self.appearance_source_var(f, source, id)
-                    .or_else(|| (id == filters && f.heap().own(target, id).is_some()).then(Val::null))
-                    .map(|v| (id, v))
+                let value = if source.tag == APPEARANCE {
+                    // Interned snapshots omit defaults. Restoring one must also
+                    // clear a destination's old alpha, offsets, overlays, etc.
+                    Some(self.appearance_field_owned(f, source, id))
+                } else {
+                    self.appearance_source_var(f, source, id)
+                        .or_else(|| (id == filters && f.heap().own(target, id).is_some()).then(Val::null))
+                };
+                value.map(|v| (id, v))
             })
             .collect();
         let mutable = self.is_mutable_appearance(f, Val::object(target));

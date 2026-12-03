@@ -1,0 +1,40 @@
+// A replay saves an appearance, draws the atom elsewhere, then restores it.
+/proc/t1()
+    var/obj/O = new
+    var/saved = O.appearance
+    O.alpha = 0
+    O.pixel_w = -32
+    O.pixel_z = 32
+    O.appearance = saved
+    return "[O.alpha]|[O.pixel_w]|[O.pixel_z]|[saved == O.appearance]"
+
+/proc/t2()
+    var/obj/O = new
+    var/mutable_appearance/M = new(O)
+    var/saved = M.appearance
+    O.mouse_opacity = 0
+    O.invisibility = 12
+    O.icon_state = "temporary"
+    O.appearance = saved
+    return "[O.mouse_opacity]|[O.invisibility]|[O.icon_state]|[O.alpha]"
+
+/proc/t3()
+    var/obj/O = new
+    var/mutable_appearance/direct = new(O)
+    var/mutable_appearance/snapshot = new(O.appearance)
+    var/list/out = list()
+    for(var/field in list("alpha","icon_state","invisibility","mouse_opacity","blend_mode","pixel_w"))
+        out += "[direct.vars[field] == snapshot.vars[field]]"
+    return out.Join("|")
+
+/proc/t4()
+    var/obj/O = new
+    var/saved = O.appearance
+    O.overlays += "temporary"
+    O.underlays += "shadow"
+    O.appearance = saved
+    return "[O.overlays.len]|[O.underlays.len]|[O.appearance == saved]"
+
+/world/New()
+    text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]", "oracle_lookrestore.txt")
+    del(world)
