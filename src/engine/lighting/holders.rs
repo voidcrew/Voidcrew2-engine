@@ -441,6 +441,42 @@ pub(super) fn render(
     true
 }
 
+/// An admitted raw replacement would otherwise observe the old mask and
+/// convert it into a DM holder just as the old turf's fields are discarded.
+/// Withdraw only the still-private plan belonging to the caller's receipt.
+pub(super) fn retire_plan(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let vm = cx.vm;
+    let pos = bridge::turf(cx, args, 0)?;
+    let id = args[0].data;
+    let serial = api::arg_text(cx, args, 1)?;
+    let birth = u32::from_str_radix(&serial, 16)
+        .ok().filter(|_| serial.len() == 8 && serial.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("expected an eight-digit turf creation serial")?;
+    let unchanged = BridgeOut::Value(Val::num(0.));
+    let Some(reg) = vm.world.lighting.get() else { return Ok(unchanged) };
+    let mut lights = reg.borrow_mut();
+    if !lights.holders.planned.get(&id).is_some_and(|p| p.birth == birth)
+        || vm.heap().created_seq(id) != birth || lights.holders.holder(vm, id).truthy()
+    {
+        return Ok(unchanged);
+    }
+    let plan = lights.holders.planned.remove(&id).unwrap();
+    lights.holders.dropped += 1;
+    lights.receivers.set(pos, false);
+    lights.dirty.set(pos, false);
+    drop(lights);
+    if let Some(tiles) = &vm.world.tiles {
+        tiles.band_watch.write(id);
+    }
+    if plan.mask.remove(vm, id) {
+        luminosity_changed(vm, id);
+    }
+    if let Some(trace) = &vm.engine.bridge.light_trace {
+        trace.event(vm, id, "retire_private_plan", None);
+    }
+    Ok(BridgeOut::Value(Val::num(1.)))
+}
+
 pub(super) fn dm_holder(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let id = api::arg_object(cx, a, 0)?;
     if cx.vm.heap().kind_of(id) != 0x0a {
@@ -503,6 +539,45 @@ pub(super) fn stats(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
 mod tests {
     use super::*;
     use super::super::{test_light_call, with_lighting_fixture};
+
+    #[test]
+    fn retiring_the_private_birth_prevents_raw_swap_from_republishing_the_old_receiver() {
+        with_lighting_fixture(0, |vm, _| {
+            for name in ["lighting_object", "affected_turf", "current_underlay", "underlays"] {
+                vm.alloc_string(name.into());
+            }
+            let class = |path: &str| vm.class_paths.iter().position(|p| p == path).unwrap() as u32;
+            let holder = Val { tag: 0x20, data: class("/datum/lighting_object") };
+            let mask = Val::object(vm.heap().alloc(class("/mutable_appearance"), &[]));
+            let mut args = [1., 1., 1., 2., 1.].map(Val::num).to_vec();
+            args.extend([holder, mask]);
+            test_light_call(vm, "rd_light_receiver_plan", &args).unwrap();
+            let turf = |x| Val::object(vm.turf_at(x, 1, 1).unwrap());
+            let (unobserved, observed) = (turf(1), turf(2));
+            let retire = |t: Val, n: u32| {
+                let serial = Val { tag: 6, data: vm.alloc_string(format!("{n:08x}")) };
+                test_light_call(vm, "rd_light_retire_plan", &[t, serial]).unwrap()
+            };
+            let birth = vm.heap().created_seq(unobserved.data);
+            assert_eq!(retire(unobserved, birth + 1), Val::num(0.));
+            materialize_holder(vm, observed.data);
+            let real = test_light_call(vm, "rd_light_dm_holder", &[observed]).unwrap();
+            assert!(real.truthy());
+            assert_eq!(retire(observed, vm.heap().created_seq(observed.data)), Val::num(0.));
+            assert_eq!(test_light_call(vm, "rd_light_dm_holder", &[observed]).unwrap(), real);
+
+            assert_eq!(retire(unobserved, birth), Val::num(1.));
+            assert_eq!(retire(unobserved, birth), Val::num(0.));
+            // The new opcode performs these steps on the two sides of raw replacement.
+            materialize_holder(vm, unobserved.data);
+            vm.world.light_turf_replaced(unobserved.data);
+            let lights = vm.world.lighting.get().unwrap().borrow();
+            assert!(!lights.receiver_at(unobserved.data));
+            assert!(!lights.dirty.has((1, 1, 1)));
+            assert!(lights.receiver_at(observed.data));
+            assert!(lights.dirty.has((2, 1, 1)));
+        });
+    }
 
     #[test]
     fn acknowledging_the_initial_dark_mask_keeps_preexisting_lit_rows() {

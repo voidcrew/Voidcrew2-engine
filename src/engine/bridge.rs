@@ -356,6 +356,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     }
     if super::lighting::holders_available(cx.vm) {
         versions.push(("renderer_owned_holders", Val::num(1.)));
+        versions.push(("light_retire_plan", Val::num(1.)));
         versions.push(("terrain_holder_batches", Val::num(1.)));
     }
     if versions.iter().any(|(name, _)| *name == "level") {
