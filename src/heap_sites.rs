@@ -1,0 +1,351 @@
+//! Optional live Rust allocation census. The wrapper delegates to the same
+//! allocator as the ordinary build. Stack capture and address tracking sample
+//! live blocks; lightweight per-thread totals count every successful operation.
+use serde_json::{Value, json};
+use std::alloc::{GlobalAlloc, Layout};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(feature = "vm-counters")]
+use crate::vm_counters::allocator::Allocator as Backend;
+#[cfg(not(feature = "vm-counters"))]
+use mimalloc::MiMalloc as Backend;
+
+const FRAMES: usize = 16;
+const STACK_LIMIT: usize = 4096;
+const SHARDS: usize = 64;
+const BANDS: [(usize, u64); 5] = [(0, 1024), (128, 256), (1024, 32), (16 << 10, 4), (128 << 10, 1)];
+
+#[repr(C)]
+struct ModuleInfo { base: *mut c_void, size: u32, entry: *mut c_void }
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetEnvironmentVariableW(name: *const u16, buffer: *mut u16, size: u32) -> u32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn K32GetModuleInformation(process: *mut c_void, module: *mut c_void, info: *mut ModuleInfo, size: u32) -> i32;
+}
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16;
+}
+unsafe extern "C" {
+    fn mi_usable_size(block: *const c_void) -> usize;
+}
+
+// Start the totals before main so freeing an allocation made by argument or
+// thread initialization is accounted for. The Win32 query does not allocate
+// Rust memory. Cached states are 0 (uninitialized), 1 (off), and 2 (enabled).
+static MODE: AtomicU8 = AtomicU8::new(0);
+static SITES: OnceLock<Sites> = OnceLock::new();
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn enabled() -> bool {
+    match MODE.load(Relaxed) {
+        0 => {
+            const NAME: &[u16] = &[82,85,83,84,89,79,78,68,95,72,69,65,80,95,83,73,84,69,83,0]; // RUSTYOND_HEAP_SITES
+            let active = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), ptr::null_mut(), 0) } != 0;
+            let state = if active { 2 } else { 1 };
+            match MODE.compare_exchange(0, state, Relaxed, Relaxed) {
+                Ok(_) => active,
+                Err(previous) => previous == 2,
+            }
+        }
+        state => state == 2,
+    }
+}
+
+#[repr(align(64))]
+struct Shard { blocks: AtomicI64, requested: AtomicI64, usable: AtomicI64 }
+impl Shard {
+    const fn new() -> Self {
+        Self { blocks: AtomicI64::new(0), requested: AtomicI64::new(0), usable: AtomicI64::new(0) }
+    }
+    fn change(&self, blocks: i64, requested: i64, usable: i64) {
+        if blocks != 0 { self.blocks.fetch_add(blocks, Relaxed); }
+        self.requested.fetch_add(requested, Relaxed);
+        self.usable.fetch_add(usable, Relaxed);
+    }
+}
+static APP: [Shard; SHARDS] = [const { Shard::new() }; SHARDS];
+static BOOKKEEPING: [Shard; SHARDS] = [const { Shard::new() }; SHARDS];
+
+struct Thread { shard: usize, internal: Cell<bool> }
+thread_local! {
+    // Neither field has a destructor; allocator hooks also work during thread teardown.
+    static THREAD: Thread = Thread { shard: NEXT_SHARD.fetch_add(1, Relaxed) % SHARDS, internal: Cell::new(false) };
+}
+impl Thread {
+    fn totals(&self) -> &Shard {
+        if self.internal.get() { &BOOKKEEPING[self.shard] } else { &APP[self.shard] }
+    }
+    fn bookkeeping<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Reset<'a>(&'a Cell<bool>, bool);
+        impl Drop for Reset<'_> { fn drop(&mut self) { self.0.set(self.1); } }
+        let _reset = Reset(&self.internal, self.internal.replace(true));
+        f()
+    }
+}
+
+struct Image { name: String, base: usize, end: usize }
+struct Sites { image: Image, live: Mutex<HashMap<usize, Sample>> }
+
+pub(crate) fn configure(command: Option<&str>) {
+    if matches!(command, Some("load-client" | "planet-preview")) {
+        MODE.store(1, Relaxed);
+        return;
+    }
+    if !enabled() { return; }
+    THREAD.with(|thread| thread.bookkeeping(|| {
+        let mut info = ModuleInfo { base: ptr::null_mut(), size: 0, entry: ptr::null_mut() };
+        // Both handles are borrowed from this process. This range is fixed for
+        // the lifetime of the executable, independent of ASLR.
+        let ok = unsafe { K32GetModuleInformation(GetCurrentProcess(), GetModuleHandleW(ptr::null()),
+            &mut info, size_of::<ModuleInfo>() as u32) };
+        if ok == 0 { eprintln!("[heap-sites] executable range unavailable"); }
+        let name = std::env::current_exe().ok().and_then(|p| p.file_name().map(|v| v.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "byond-dmb.exe".into());
+        let base = info.base as usize;
+        let _ = SITES.set(Sites { image: Image { name, base, end: base.saturating_add(info.size as usize) },
+            live: Mutex::new(HashMap::new()) });
+    }));
+}
+
+fn band(size: usize) -> usize {
+    match size { 0..128 => 0, 128..1024 => 1, 1024..16384 => 2, 16384..131072 => 3, _ => 4 }
+}
+
+fn selected(address: usize, size: usize) -> bool {
+    let weight = BANDS[band(size)].1;
+    if weight == 1 { return true; }
+    // MurmurHash3's 64-bit finalizer mixes out mimalloc's pointer alignment.
+    let mut h = address as u64;
+    h = (h ^ (h >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h = (h ^ (h >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    (h ^ (h >> 33)) & (weight - 1) == 0
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+struct Stack([u32; FRAMES]);
+impl Image {
+    #[inline(never)]
+    fn stack(&self) -> Stack {
+        let mut raw = [ptr::null_mut(); FRAMES + 8];
+        let n = unsafe { RtlCaptureStackBackTrace(1, raw.len() as u32, raw.as_mut_ptr(), ptr::null_mut()) };
+        let mut stack = Stack([0; FRAMES]);
+        for (slot, pc) in stack.0.iter_mut().zip(raw[..usize::from(n)].iter().map(|&p| p as usize)
+                .filter(|&p| p > self.base && p < self.end)) {
+            *slot = (pc - self.base) as u32;
+        }
+        stack
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Sample { stack: Stack, requested: usize, usable: usize }
+impl Sites {
+    fn insert(&self, address: usize, row: Sample) {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).insert(address, row);
+    }
+    fn remove(&self, address: usize) -> Option<Sample> {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&address)
+    }
+    fn record(&self, address: usize, requested: usize, usable: usize) {
+        self.insert(address, Sample { stack: self.image.stack(), requested, usable });
+    }
+}
+
+pub(crate) struct Allocator;
+
+fn allocated(block: *mut u8, requested: usize) -> *mut u8 {
+    if !block.is_null() && enabled() {
+        THREAD.with(|thread| {
+            let usable = unsafe { mi_usable_size(block.cast()) };
+            thread.totals().change(1, requested as i64, usable as i64);
+            if !thread.internal.get() && selected(block as usize, requested) && let Some(sites) = SITES.get() {
+                thread.bookkeeping(|| sites.record(block as usize, requested, usable));
+            }
+        });
+    }
+    block
+}
+
+// SAFETY: the underlying allocator receives the caller's unmodified allocation
+// and layout. We query usable size while each block is valid and remove an old
+// address before the backing allocator can hand that address to another thread.
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        allocated(unsafe { Backend.alloc(layout) }, layout.size())
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        allocated(unsafe { Backend.alloc_zeroed(layout) }, layout.size())
+    }
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        if enabled() {
+            THREAD.with(|thread| {
+                let usable = unsafe { mi_usable_size(block.cast()) };
+                thread.totals().change(-1, -(layout.size() as i64), -(usable as i64));
+                if !thread.internal.get() && selected(block as usize, layout.size()) && let Some(sites) = SITES.get() {
+                    thread.bookkeeping(|| sites.remove(block as usize));
+                }
+            });
+        }
+        unsafe { Backend.dealloc(block, layout) };
+    }
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if !enabled() { return unsafe { Backend.realloc(block, layout, size) }; }
+        THREAD.with(|thread| {
+            let old_usable = unsafe { mi_usable_size(block.cast()) };
+            let sites = SITES.get().filter(|_| !thread.internal.get());
+            let old = sites.filter(|_| selected(block as usize, layout.size()))
+                .and_then(|s| thread.bookkeeping(|| s.remove(block as usize)));
+            let result = unsafe { Backend.realloc(block, layout, size) };
+            if result.is_null() {
+                // Failed realloc leaves the original address and ownership intact.
+                if let (Some(s), Some(row)) = (sites, old) { thread.bookkeeping(|| s.insert(block as usize, row)); }
+            } else {
+                let usable = unsafe { mi_usable_size(result.cast()) };
+                thread.totals().change(0, size as i64 - layout.size() as i64, usable as i64 - old_usable as i64);
+                if let Some(s) = sites.filter(|_| selected(result as usize, size)) {
+                    thread.bookkeeping(|| s.record(result as usize, size, usable));
+                }
+            }
+            result
+        })
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Totals {
+    blocks: u64,
+    requested: u64,
+    usable: u64,
+    est_blocks: u64,
+    est_requested: u64,
+    est_usable: u64,
+}
+impl Totals {
+    fn add(&mut self, row: Sample) {
+        let weight = BANDS[band(row.requested)].1;
+        self.blocks += 1;
+        self.requested += row.requested as u64;
+        self.usable += row.usable as u64;
+        self.est_blocks += weight;
+        self.est_requested += weight * row.requested as u64;
+        self.est_usable += weight * row.usable as u64;
+    }
+    fn combine(&mut self, other: Self) {
+        self.blocks += other.blocks;
+        self.requested += other.requested;
+        self.usable += other.usable;
+        self.est_blocks += other.est_blocks;
+        self.est_requested += other.est_requested;
+        self.est_usable += other.est_usable;
+    }
+    fn json(self) -> Value {
+        json!({"sampled_blocks": self.blocks, "sampled_requested_bytes": self.requested,
+            "sampled_usable_bytes": self.usable, "estimated_blocks": self.est_blocks,
+            "estimated_requested_bytes": self.est_requested, "estimated_usable_bytes": self.est_usable})
+    }
+}
+
+#[derive(Default)]
+struct Exact { blocks: i64, requested: i64, usable: i64 }
+fn exact(shards: &[Shard]) -> Exact {
+    let mut total = Exact::default();
+    for shard in shards {
+        total.blocks += shard.blocks.load(Relaxed);
+        total.requested += shard.requested.load(Relaxed);
+        total.usable += shard.usable.load(Relaxed);
+    }
+    total
+}
+
+struct Report {
+    exact: Exact,
+    overhead: Exact,
+    all: Totals,
+    bands: [Totals; BANDS.len()],
+    rows: Vec<(Stack, Totals)>,
+    tail: Totals,
+    stacks_total: usize,
+}
+impl Sites {
+    fn report(&self) -> Report {
+        // Account before allocating the scratch space used to group stacks.
+        // Worker allocations may continue during a census. Per-thread signed
+        // deltas include blocks allocated on one thread and freed on another.
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let exact_app = exact(&APP);
+        let overhead = exact(&BOOKKEEPING);
+        let mut all = Totals::default();
+        let mut bands = [Totals::default(); BANDS.len()];
+        let mut grouped: HashMap<Stack, Totals> = HashMap::new();
+        for &row in live.values() {
+            all.add(row);
+            bands[band(row.requested)].add(row);
+            grouped.entry(row.stack).or_default().add(row);
+        }
+        drop(live);
+        let mut rows: Vec<_> = grouped.into_iter().collect();
+        rows.sort_unstable_by_key(|(stack, totals)| (std::cmp::Reverse(totals.est_usable), *stack));
+        let stacks_total = rows.len();
+        let mut tail = Totals::default();
+        for (_, sums) in rows.drain(STACK_LIMIT.min(stacks_total)..) { tail.combine(sums); }
+        Report { exact: exact_app, overhead, all, bands, rows, tail, stacks_total }
+    }
+}
+
+impl Report {
+    fn json(&self, image: &Image) -> Value {
+        let mut out = self.all.json();
+        let bands: Vec<_> = self.bands.iter().zip(BANDS).map(|(totals, (min, weight))| {
+            let mut band = totals.json();
+            band["min_requested_bytes"] = min.into();
+            band["weight"] = weight.into();
+            band
+        }).collect();
+        let stacks: Vec<_> = self.rows.iter().map(|(stack, totals)| {
+            let mut row = totals.json();
+            let len = stack.0.iter().position(|&rva| rva == 0).unwrap_or(FRAMES);
+            row["rvas"] = json!(&stack.0[..len]);
+            row
+        }).collect();
+        let mut tail = self.tail.json();
+        tail["stack_count"] = (self.stacks_total - self.rows.len()).into();
+        let exact = &self.exact;
+        let fields = json!({
+            "version": 1, "module": image.name, "frame_format": "exe_rva", "frame_limit": FRAMES, "stack_limit": STACK_LIMIT,
+            "live_blocks": exact.blocks, "live_requested_bytes": exact.requested, "live_usable_bytes": exact.usable,
+            "sampler_table_bytes": self.overhead.usable, "sampler_requested_bytes": self.overhead.requested,
+            "sampler_blocks": self.overhead.blocks,
+            "sampled_fraction_of_live_usable": (exact.usable > 0).then(|| self.all.usable as f64 / exact.usable as f64),
+            "stacks_total": self.stacks_total
+        });
+        if let Value::Object(fields) = fields { out.as_object_mut().unwrap().extend(fields); }
+        out["bands"] = Value::Array(bands);
+        out["stacks"] = Value::Array(stacks);
+        out["tail"] = tail;
+        out
+    }
+}
+
+pub(crate) fn snapshot() -> Option<Value> {
+    let sites = SITES.get()?;
+    Some(THREAD.with(|thread| {
+        // Growth of the live map and census scratch may call the global
+        // allocator. The TLS guard counts that storage separately and skips
+        // stack registration. Build the caller-owned JSON after releasing the
+        // map, so its later ordinary destruction balances its allocation.
+        let report = thread.bookkeeping(|| sites.report());
+        let value = report.json(&sites.image);
+        thread.bookkeeping(|| drop(report));
+        value
+    }))
+}

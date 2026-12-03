@@ -701,6 +701,14 @@ impl<'a> Vm<'a> {
         let (cache_entries, cache_bytes, cache_limit, weak_entries) = cache.memory_stats();
         let (rss, private, _) = super::progress::process_memory();
         let stores = crate::engine::memory::stores(self, server);
+        #[cfg(all(windows, feature = "heap-sites"))]
+        let stores = {
+            let mut stores = stores;
+            if request.is_some() && let Some(sites) = crate::heap_sites::snapshot() {
+                stores["heap_sites"] = sites;
+            }
+            stores
+        };
         let detail = serde_json::json!({
             "request": request, "stores": stores,
             "label": label, "tick": self.now.get(), "rss_bytes": rss, "private_bytes": private,

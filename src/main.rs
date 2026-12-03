@@ -2,6 +2,8 @@
 
 #[macro_use]
 mod vm_counters;
+#[cfg(all(windows, feature = "heap-sites"))]
+mod heap_sites;
 mod engine {
     #[path = "mod.rs"]
     mod systems;
@@ -38,11 +40,15 @@ use metrics::{Stage, Timer};
 use runtime::animate::clear_last_target;
 use runtime::*;
 
-#[cfg(feature = "vm-counters")]
+#[cfg(all(windows, feature = "heap-sites"))]
+#[global_allocator]
+static GLOBAL: heap_sites::Allocator = heap_sites::Allocator;
+
+#[cfg(all(feature = "vm-counters", not(all(windows, feature = "heap-sites"))))]
 #[global_allocator]
 static GLOBAL: vm_counters::allocator::Allocator = vm_counters::allocator::Allocator;
 
-#[cfg(not(feature = "vm-counters"))]
+#[cfg(not(any(feature = "vm-counters", all(windows, feature = "heap-sites"))))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -2493,6 +2499,8 @@ fn headless_tick(vm: &Vm<'_>, report: &mut Option<metrics::Reporter>) {
 fn main() {
     let mut args = env::args().skip(1);
     let command = args.next();
+    #[cfg(all(windows, feature = "heap-sites"))]
+    heap_sites::configure(command.as_deref());
     if command.as_deref() == Some("load-client") {
         if let Err(error) = load_client::run(args) {
             eprintln!("load-client: {error}");

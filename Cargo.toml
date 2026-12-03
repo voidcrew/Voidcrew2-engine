@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 checked-phase = []
+heap-sites = []
 vm-counters = []
 opcode-sampling = []
 level-check = []
