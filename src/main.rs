@@ -4535,7 +4535,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 Some(links) => links.listener.clone(),
                 None => match net::hosted_port::HostedPort::with_ranges(addr, option_value(&args, "-ports")) {
                     Ok(port) => port,
-                    Err(error) => { eprintln!("[net] cannot bind {addr}: {error}"); return; }
+                    Err(error) => { eprintln!("[net] cannot bind {addr}: {error}"); return (1, "listen socket bind failed"); }
                 },
             };
             vm.lifecycle.set_port(&vm, port);
