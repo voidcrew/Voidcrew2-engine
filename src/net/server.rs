@@ -7158,7 +7158,7 @@ impl Server {
     }
 
     fn on_command(&mut self, idx: usize, typ: u16, body: &[u8]) -> Result<(), String> {
-        self.note_input(self.clients[idx].conn_id, typ);
+        self.note_input(idx, typ);
         if matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET | C2S_TOPIC) {
             self.clients[idx].ui_event("received", typ, body.len());
         }

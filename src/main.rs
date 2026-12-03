@@ -342,6 +342,8 @@ fn start_client(
     };
     let client = Val::object(client_id);
     vm.init_client_builtin_fields(client);
+    vm.world.client_input_ticks.borrow_mut().insert(client_id, vm.now.get());
+    vm.set_field_by_name(client, "inactivity", Val::num(0.0));
     if let Some(value) = vm.field_by_name(client, "mouse_pointer_icon").filter(|v| v.tag != 0) {
         vm.outbound.borrow_mut().push(Outbound::MousePointer { client: client_id, value });
     }
@@ -4202,6 +4204,9 @@ fn run(door: Option<net::door::Settings>) {
         strings: strings.clone(),
         dyn_strings: Default::default(),
         intern: Default::default(),
+        tick_number: Default::default(),
+        client_input_ticks: Default::default(),
+        inactivity_id: id_of("inactivity"),
         key_ids,
         ckey_ids,
         len_id: strings.iter().position(|s| s == "len").map_or(57, |i| i as u32),
@@ -4410,7 +4415,7 @@ fn run(door: Option<net::door::Settings>) {
             client_field: id_of("client"),
             mob_ids: mob_ids.clone(),
             vm_clients: RefCell::new(Vec::new()),
-            now: Cell::new(0),
+            now: world.tick_number.clone(),
             rng: RefCell::new(MtRand::new(5489)),
             static_string_ids: std::cell::OnceCell::new(),
             string_cache: RefCell::new(HashMap::new()),
@@ -4683,6 +4688,11 @@ fn run(door: Option<net::door::Settings>) {
                     if let Err(e) = poll_result {
                         eprintln!("[net] fatal server error; stopping serve loop: {e}");
                         break;
+                    }
+                    for id in server.drain_active_inputs() {
+                        if let Some(since) = vm.world.client_input_ticks.borrow_mut().get_mut(&id) {
+                            *since = vm.now.get();
+                        }
                     }
                     for conn in server.take_failed_links().into_iter().chain(server.take_closed_connections()) {
                         hover_state.remove(&conn);
@@ -5091,7 +5101,7 @@ fn run(door: Option<net::door::Settings>) {
             boot_progress: None,
             boot_audit: None,
             var_names: &var_names,
-            world,
+            world: world.clone(),
             large_ids: h.large,
             instance_prototypes: layout.as_ref().map(|l| l.inst_list.iter()
                 .zip(&l.instance_initializers).map(|(&(tag, data), &init)| (Val { tag, data }, init)).collect()).unwrap_or_default(),
@@ -5134,7 +5144,7 @@ fn run(door: Option<net::door::Settings>) {
             client_field: id_of("client"),
             mob_ids: mob_ids.clone(),
             vm_clients: RefCell::new(Vec::new()),
-            now: Cell::new(0),
+            now: world.tick_number.clone(),
             rng: RefCell::new(MtRand::new(5489)),
             static_string_ids: std::cell::OnceCell::new(),
             string_cache: RefCell::new(HashMap::new()),

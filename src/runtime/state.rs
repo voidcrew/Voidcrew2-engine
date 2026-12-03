@@ -163,6 +163,9 @@ pub(crate) struct WorldState {
     pub(crate) atom_fields: std::cell::OnceCell<Box<[AtomField]>>,
     pub(crate) dyn_strings: PhaseCell<Vec<String>>,
     pub(crate) intern: PhaseCell<HashMap<String, u32>>,
+    pub(crate) tick_number: Rc<Cell<u64>>,
+    pub(crate) client_input_ticks: RefCell<HashMap<u32, u64>>,
+    pub(crate) inactivity_id: u32,
     pub(crate) key_ids: Vec<u32>,
     pub(crate) ckey_ids: Vec<u32>,
     /// Interned string id of `len`, the only built-in var a list carries.
@@ -1498,6 +1501,11 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
         Var::Null => Val::null(),
         Var::Field(id) => {
             let receiver = f.cache.get();
+            if *id == f.world.inactivity_id && receiver.tag == 0x29
+                && let Some(&since) = f.world.client_input_ticks.borrow().get(&receiver.data)
+            {
+                return Val::num(f.world.tick_number.get().saturating_sub(since) as f32 * f.world.tick_lag.get());
+            }
             // A verb/type path value is its own `type`, just like an object's.
             if receiver.tag == 0x26
                 && f.world.strings.get(*id as usize).is_some_and(|s| s == "type")
@@ -2425,7 +2433,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) mob_ids: Rc<Vec<u32>>,
     /// VM ids of live `/client` objects, newest last.
     pub(crate) vm_clients: RefCell<Vec<u32>>,
-    pub(crate) now: Cell<u64>,
+    pub(crate) now: Rc<Cell<u64>>,
     /// dd.exe's generator (Mersenne Twister, seeded by `rand_seed`).
     pub(crate) rng: RefCell<super::pure::MtRand>,
     /// Every DMB string-table id spelling each name (the table has duplicates),
@@ -3065,7 +3073,7 @@ pub(super) mod multi_vm_tests {
                 "filters", "client", "mob", "key", "ckey", "density", "opacity",
                 "parent_type", "transform", "time", "timeofday", "realtime", "tick_lag",
                 "tick_usage", "fps", "log", "maxx", "maxy", "maxz", "blur", "glow",
-                cfg.tag, "second_glow",
+                cfg.tag, "second_glow", "inactivity",
             ]
             .into_iter()
             .map(String::from)
@@ -3283,6 +3291,9 @@ pub(super) mod multi_vm_tests {
                 strings: Rc::new(self.strings.clone()),
                 dyn_strings: Default::default(),
                 intern: Default::default(),
+                tick_number: Default::default(),
+                client_input_ticks: Default::default(),
+                inactivity_id: id_of("inactivity"),
                 key_ids: vec![id_of("key")],
                 ckey_ids: vec![id_of("ckey")],
                 len_id: id_of("len"),
@@ -3377,7 +3388,7 @@ pub(super) mod multi_vm_tests {
                 name_id: id_of("name"),
                 boot_audit: None,
                 var_names: &self.var_names,
-                world,
+                world: world.clone(),
                 large_ids: false,
                 instance_prototypes: Vec::new(),
                 mob_classes: &self.mob_classes,
@@ -3415,7 +3426,7 @@ pub(super) mod multi_vm_tests {
                 client_field: id_of("client"),
                 mob_ids: Rc::new(vec![id_of("mob")]),
                 vm_clients: RefCell::new(Vec::new()),
-                now: Cell::new(0),
+                now: world.tick_number.clone(),
                 rng: RefCell::new(MtRand::new(5489)),
                 static_string_ids: std::cell::OnceCell::new(),
                     string_cache: RefCell::new(HashMap::new()),

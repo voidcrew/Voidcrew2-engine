@@ -666,6 +666,7 @@ impl<'a> Vm<'a> {
         self.set_field_by_name(client, "eye", Val::null());
         self.outbound.borrow_mut().push(Outbound::Disconnect { client: client.data });
         self.forget_client_images(client.data);
+        self.world.client_input_ticks.borrow_mut().remove(&client.data);
         self.heap().tombstone(client.data);
         self.vm_clients.borrow_mut().retain(|&id| id != client.data);
     }
@@ -710,6 +711,7 @@ impl<'a> Vm<'a> {
         }
         self.detach_client(object, 0);
         self.forget_client_images(client);
+        self.world.client_input_ticks.borrow_mut().remove(&client);
         self.heap().tombstone(client);
         self.vm_clients.borrow_mut().retain(|&id| id != client);
     }
@@ -926,6 +928,24 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tag_default_tests {
     use super::*;
+
+    #[test]
+    fn inactivity_counts_elapsed_ticks_at_the_current_world_rate() {
+        crate::runtime::with_test_vm(|vm| {
+            let a = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let b = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let f = vm.standalone_frame(a, 0);
+            let id = vm.world.inactivity_id;
+            vm.world.client_input_ticks.borrow_mut().extend([(a.data, 5), (b.data, 2)]);
+            vm.now.set(9);
+            vm.world.tick_lag.set(0.5);
+            f.set_cache(a);
+            assert_eq!(get_var(&f, &Var::Field(id)), Val::num(2.0));
+            vm.world.tick_lag.set(2.0);
+            f.set_cache(b);
+            assert_eq!(get_var(&f, &Var::Field(id)), Val::num(14.0));
+        });
+    }
 
     #[test]
     fn cached_defaults_preserve_alias_order_nulls_and_live_writes() {
