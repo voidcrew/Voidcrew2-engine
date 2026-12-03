@@ -6727,7 +6727,7 @@ impl<'a> Vm<'a> {
     /// Called only where DM can observe the receiver's object or appearance identity.
     /// The map serializer, lighting renderer and cleanup index keep using raw heap reads.
     fn observe_lighting_field(&self, owner: Val, field: u32) {
-        if owner.tag != 0x29 || !crate::engine::tiles::is_tile(owner.data) || self.world.lighting.get().is_none() {
+        if !self.world.has_planned_light_holders.get() || owner.tag != 0x29 || !crate::engine::tiles::is_tile(owner.data) {
             return;
         }
         let observed = |name: &str| matches!(name, "lighting_object" | "underlays" | "appearance" | "vars");
@@ -6739,7 +6739,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(super) fn observe_lighting_turf(&self, owner: Val) {
-        if owner.tag == 0x29 && crate::engine::tiles::is_tile(owner.data) && self.world.lighting.get().is_some() {
+        if self.world.has_planned_light_holders.get() && owner.tag == 0x29 && crate::engine::tiles::is_tile(owner.data) {
             crate::engine::lighting::materialize_holder(self, owner.data);
         }
     }

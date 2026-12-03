@@ -189,8 +189,10 @@ pub(crate) struct WorldState {
     pub(crate) mutations: RefCell<Vec<MapMutation>>,
     /// Journal position of each recorded (kind, atom), for O(1) dedupe.
     pub(crate) mutation_index: RefCell<HashMap<MutationKey, usize>>,
-    /// Set by the serve loop; nothing is recorded until something drains it.
     pub(crate) lighting: crate::engine::lighting::Registry,
+    /// A game that has never installed a holder needs no DM observation checks.
+    pub(crate) has_planned_light_holders: Cell<bool>,
+    /// Set by the serve loop; nothing is recorded until something drains it.
     pub(crate) journal_enabled: Cell<bool>,
     pub(crate) time: Cell<f64>,
     /// Native active clock is one saved tick ahead between main-tick passes.
@@ -3082,6 +3084,7 @@ pub(super) mod multi_vm_tests {
                 mutations: RefCell::new(Vec::new()),
                 mutation_index: RefCell::new(HashMap::new()),
                 lighting: Default::default(),
+                has_planned_light_holders: Cell::new(false),
                 journal_enabled: Cell::new(false),
                 time: Cell::new(0.0),
                 animation_clock_gap: Cell::new(0.0),
