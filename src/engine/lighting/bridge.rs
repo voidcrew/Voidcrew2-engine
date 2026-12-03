@@ -32,6 +32,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_light_publication_ms", 0, 0, publication_ms),
         entry("rd_light_receiver", 1, 1, receiver),
         entry("rd_light_bleed_target_near", 2, 2, bleed_target_near),
+        entry("rd_light_boundary_work", 3, 3, boundary_work),
     ];
     ENTRIES
 }
@@ -269,11 +270,6 @@ fn bleed_target_near(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     };
     let lights = registry.borrow();
     let heap = cx.vm.heap();
-    let field = |area, ids: &[u32]| {
-        ids.iter()
-            .find_map(|&id| heap.get(area, id))
-            .is_some_and(|v| cx.vm.truthy(&v))
-    };
     for y in center_y - 1..=center_y + 1 {
         for x in center_x - 1..=center_x + 1 {
             if !lights.receivers.has((x, y, z)) {
@@ -281,13 +277,54 @@ fn bleed_target_near(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
             }
             let Some(id) = cx.vm.turf_at(x, y, z) else { continue };
             let Some(area) = heap.loc_of(id) else { continue };
-            if field(area, &lights.fields.ambient)
-                && !field(area, &lights.fields.static_lighting)
-                && field(area, &lights.fields.base_alpha)
-            {
+            if ambient_area(cx, &lights.fields, area) {
                 continue;
             }
             if !cx.vm.istype_value(cx.frame, Val::object(id), excluded) {
+                return ok();
+            }
+        }
+    }
+    Ok(BridgeOut::Value(Val::num(0.)))
+}
+
+fn field_enabled(cx: &BridgeCx, atom: u32, fields: &[u32]) -> bool {
+    fields.iter()
+        .find_map(|&id| cx.vm.heap().get(atom, id))
+        .is_some_and(|v| cx.vm.truthy(&v))
+}
+
+fn ambient_area(cx: &BridgeCx, f: &Fields, area: u32) -> bool {
+    field_enabled(cx, area, &f.ambient)
+        && !field_enabled(cx, area, &f.static_lighting)
+        && field_enabled(cx, area, &f.base_alpha)
+}
+
+/// Can any cell require one of the requested boundary callbacks? Only elide
+/// the entire pass when none can do work. Once any callback can run, DM
+/// evaluates the rest in order against the world that callback leaves behind.
+fn boundary_work(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let (center_x, center_y, z) = turf(cx, a, 0)?;
+    let registry = registry(cx).borrow();
+    let f = &registry.fields;
+    let sky = a[1].truthy();
+    let ambient = a[2].truthy();
+    for y in center_y - 1..=center_y + 1 {
+        for x in center_x - 1..=center_x + 1 {
+            let Some(id) = cx.vm.turf_at(x, y, z) else { continue };
+            if sky && cx.vm.istype_value(cx.frame, Val::object(id), f.space) {
+                // An already-lit ordinary space turf returns immediately from
+                // enable_starlight(TRUE). Open shafts also maintain a signal below.
+                let standard = f.enable_starlight.is_some_and(|base| {
+                    cx.vm.heap().class_of(id)
+                        .and_then(|c| cx.vm.class_method(c as usize, "enable_starlight")) == Some(base)
+                });
+                if !standard || !field_enabled(cx, id, &f.light_on) {
+                    return ok();
+                }
+            } else if ambient
+                && cx.vm.heap().loc_of(id).is_some_and(|area| ambient_area(cx, f, area))
+            {
                 return ok();
             }
         }

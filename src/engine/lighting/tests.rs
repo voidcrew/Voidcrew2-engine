@@ -113,7 +113,10 @@ fn ambient_bleed_uses_current_neighbor_receiver_area_and_type() {
         vm.heap().set(proto.area, ambient, N(1.));
         vm.heap().set(proto.area, alpha, N(160.));
         assert!(!check((1, 1, 1), excluded));
+        let neighborhood = [tile(vm, (1, 1, 1)), N(0.), N(1.)];
+        assert!(call(vm, "rd_light_boundary_work", &neighborhood).unwrap().truthy());
         vm.heap().set(proto.area, static_light, N(1.));
+        assert!(!call(vm, "rd_light_boundary_work", &neighborhood).unwrap().truthy());
         assert!(check((1, 1, 1), excluded));
         let dark = vm.heap().alloc(vm.world.default_area, &[]);
         set_loc(&vm.standalone_frame(WORLD, 0), candidate.data, Val::object(dark));
