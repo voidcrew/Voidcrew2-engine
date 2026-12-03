@@ -1,0 +1,3 @@
+#define PROBE "parallaxlayers"
+#include "parallaxlayers.dm"
+#include "../_shared/oracle.dm"

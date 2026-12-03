@@ -325,7 +325,7 @@ pub struct EyeRef {
 }
 
 /// The eye/vision values a `0x0007` frame carries.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct EyeState {
     pub eye_flags: u32,
     pub see_in_dark: u8,
@@ -343,6 +343,29 @@ pub struct EyeState {
     /// object id is only a fallback for an eye with no map record. Vision
     /// diffs ignore it.
     pub eye_ref: Option<EyeRef>,
+    /// A turf eye has a map cell rather than a movable record. Preserve its
+    /// coordinates for the map publisher when it chooses the self-record look.
+    pub turf_eye: Option<(u16, u16, u16)>,
+}
+
+// Map captures include this text in their per-link cache checkpoints. Preserve
+// existing checkpoints for ordinary eyes and expose the projected cell for turf eyes.
+impl std::fmt::Debug for EyeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut state = f.debug_struct("EyeState");
+        state.field("eye_flags", &self.eye_flags)
+            .field("see_in_dark", &self.see_in_dark)
+            .field("see_invisible", &self.see_invisible)
+            .field("sight", &self.sight)
+            .field("view_mode", &self.view_mode)
+            .field("glide_size", &self.glide_size)
+            .field("pixel", &self.pixel)
+            .field("eye_ref", &self.eye_ref);
+        if let Some(cell) = self.turf_eye {
+            state.field("turf_eye", &cell);
+        }
+        state.finish()
+    }
 }
 
 impl PartialEq for EyeState {
@@ -1217,6 +1240,7 @@ pub fn eye_state_for_vm(vm: &Vm<'_>, id: u32, view_mode: u8) -> Option<EyeState>
         // The caller fills the bound client's offset and explicit-eye wire ref.
         pixel: [0; 4],
         eye_ref: None,
+        turf_eye: None,
     })
 }
 
@@ -3733,6 +3757,20 @@ impl WireWorld {
         Self::read_level_cell(&self.turf_appids, z as usize, xy).unwrap_or(0xffff)
     }
 
+    /// Initialize a connecting player's map control with the negotiated cache
+    /// dimensions. Every cell is empty and there are no area bindings.
+    pub(super) fn empty_view_grids(&self, view: Viewport) -> (Vec<u8>, Vec<u8>) {
+        let (w, h) = view.cache();
+        let cells = usize::from(w.min(self.width)) * usize::from(h.min(self.height));
+        let mut runs = Writer::new();
+        encode_rle(&mut runs, &vec![0xffff; cells]);
+        let mut areas = runs.into_vec();
+        let mut turfs = vec![0; 6]; // cache origin and level
+        turfs.extend_from_slice(&areas);
+        areas.extend_from_slice(&0u16.to_le_bytes()); // area binding count
+        (turfs, areas)
+    }
+
     /// 0x0061: y-outer/x-inner RLE of turf appearance ids.
     #[cfg(test)]
     pub fn map_grid_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {
@@ -4755,6 +4793,7 @@ impl WireWorld {
             glide_size: self.glide_size,
             pixel: [0; 4],
             eye_ref: None,
+            turf_eye: None,
         }
     }
 

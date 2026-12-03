@@ -1298,12 +1298,7 @@ impl<'a> Vm<'a> {
         let check = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()).filter(|c| c.active());
         let fuse_signals = pair && !cfg!(feature = "vm-counters") && self.native_sample_proc != Some(f.proc_index);
         let signal_dispatch = self.signal_dispatch.as_ref().filter(|s| fuse_signals && s.matches(self, f, words));
-        // A chained call (`obj.method()`) is compiled as `SetVar cache`,
-        // `PushCache`, arguments, `PopCache`, `Call static_proc[...]`. Remember the
-        // PopCache so the call uses the restored cache as its receiver instead of
-        // falling back to `src` when the proc's owner matches the caller's owner.
         let mut temporary_argument = None;
-        let mut pending_cache_receiver = false;
         // Where the last compound assignment's variable operand starts: `PushEval`
         // (0x13f) decodes and reads it again when the assignment is used as a value
         // (`y = max(x += 5, 0)`), as dd.exe re-evaluates the previous instruction's operand.
@@ -1333,7 +1328,6 @@ impl<'a> Vm<'a> {
                     0x33 => self.frame_operand(f, words, pc + 1)
                         .filter(|&(_, next)| next < words.len())
                         .map(|(value, next)| {
-                            pending_cache_receiver = false;
                             stack.push(self.live_operand(f, value));
                             next
                         }),
@@ -1365,9 +1359,6 @@ impl<'a> Vm<'a> {
             crate::vm_counters::instruction(op);
             #[cfg(feature = "opcode-sampling")]
             if let Some(s) = sampler { s.opcode(sample_proc, op); }
-            if !matches!(op, 0x084 | 0x085 | 0x143 | 0x029 | 0x02a) {
-                pending_cache_receiver = false;
-            }
             let target_proc = if self.debug.profile {
                 let cur = self.exec.cur_proc.get();
                 self.proc_paths.get(cur).and_then(|p| match p.as_str() {
@@ -2040,7 +2031,6 @@ impl<'a> Vm<'a> {
                         let v = stack.remove(0);
                         f.set_cache(v);
                     }
-                    pending_cache_receiver = true;
                 }
                 // Legacy tan (pre-516 DMBs): the argument is in degrees.
                 0x144 => {
@@ -2306,19 +2296,15 @@ impl<'a> Vm<'a> {
                     } else {
                         pop_frame_args(stack, argc)
                     };
-                    let receiver = if let Some(value) = method_receiver {
+                    if let Some(value) = method_receiver {
                         f.set_cache(value);
-                        Some(value)
-                    } else {
-                        pending_cache_receiver.then(|| f.cache.get())
-                    };
-                    pending_cache_receiver = false;
+                    }
                     let native_site = if op == 0x29 && words.get(pc) == Some(&0x116) && pair
                         && self.exec.text_dispatch.get() == super::refcount::TextDispatch::TickCollector {
                         self.world.dyn_strings.borrow_mut().last_join = None;
                         legacy_argument_site(words, pc)
                     } else { None };
-                    let r = self.invoke(var, argv, f, depth, arglist, receiver)?;
+                    let r = self.invoke(var, argv, f, depth, arglist, None)?;
                     if let Some((call_pc, after)) = native_site && r.tag == 6
                         && let Some((frame, id, len, proc)) = self.world.dyn_strings.borrow_mut().last_join.take()
                         && frame == f as *const Frame as usize && r.data == id {
@@ -4332,6 +4318,16 @@ impl<'a> Vm<'a> {
                             let needle = stack.pop().unwrap_or(Val::null());
                             let cont = stack.pop().unwrap_or(Val::null());
                             if cont.tag == 0x28 {
+                                // An overlays or underlays list tests a mutable appearance by its
+                                // current snapshot. Find() and ordinary lists use the original value.
+                                let needle = if needle.tag == 0x29
+                                    && f.heap().class_of(needle.data).is_some_and(|class| self.world.dir_set.is_mutable_class(class))
+                                    && self.overlay_list_owner(cont.data).is_some()
+                                {
+                                    self.read_appearance(f, needle)
+                                } else {
+                                    needle
+                                };
                                 found = f.with_list_positions(cont.data, |items| {
                                     if self.debug.isin {
                                         eprintln!(
@@ -4824,22 +4820,21 @@ impl<'a> Vm<'a> {
                         set_var(f, var, list);
                         continue;
                     }
-                    let receiver = f.cache.get();
-                    if op == 0x45 && matches!(var, Var::Field(id) if id == f.world.contents_id)
-                        && receiver.tag == 0x29 && object_tag(f, receiver.data) == 0x0b
-                    {
-                        let turfs = if b.tag == 0x28 {
-                            self.positional_items(b)
-                        } else { vec![b] };
-                        for turf in turfs {
-                            if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0a {
-                                set_loc(f, turf.data, receiver);
-                            }
-                        }
-                        continue;
-                    }
                     self.ensure_overlay_list(f, &var);
                     let a = get_var(f, &var);
+                    if matches!(op, 0x45 | 0x46) && a.tag == 0x28 {
+                        let area = f.world.contents.borrow().area_of_view(a.data);
+                        if let Some(area) = area {
+                            if op == 0x45 {
+                                self.add_area_contents(f, area, b)?;
+                            } else {
+                                self.dm_sub_inplace(f, a, b);
+                            }
+                            // The saved view and the direct field address the same area.
+                            // Storing the view back would replace and replay its contents.
+                            continue;
+                        }
+                    }
                     // `overlays += x` / `|=` / `-=` convert x to appearances (dd.exe).
                     if matches!(op, 0x45 | 0x46 | 0x4b) && a.tag == 0x28 {
                         let edit = if op == 0x46 {
@@ -6698,7 +6693,7 @@ impl<'a> Vm<'a> {
                 Val { tag: 0x29, data } if found.tag == 0x29 => {
                     let contents = f.world.contents.borrow();
                     if object_tag(f, data) == 0x0b {
-                        contents.area_items(data).any(|id| id == found.data)
+                        contents.area_items(f, data).any(|id| id == found.data)
                     } else {
                         contents.get(data).contains(&found.data)
                     }
@@ -6707,10 +6702,26 @@ impl<'a> Vm<'a> {
             };
             return if inside { found } else { Val::null() };
         }
-        if !matches!(kind.tag, 0x08..=0x0b | 0x20) {
-            return Val::null();
-        }
         let heap = f.heap();
+        let search_class = match kind.tag {
+            0x08..=0x0b | 0x20 => Some(kind.data),
+            0x29 if container != WORLD => heap.class_of(kind.data),
+            _ => None,
+        };
+        let Some(search_class) = search_class else {
+            let Val { tag: 0x28, data } = container else { return Val::null() };
+            let entries = f.list_items(data);
+            // Native lists match other lists of the same kind, independently of their contents.
+            let alist_type = kind.tag == 0x59
+                && self.class_paths.get(kind.data as usize).is_some_and(|path| path == "/alist");
+            if kind.tag == 0x28 || alist_type {
+                let alist = alist_type || f.lists().is_alist(kind.data);
+                return entries.into_iter().find(|entry| {
+                    entry.tag == 0x28 && f.lists().is_alist(entry.data) == alist
+                }).unwrap_or_else(Val::null);
+            }
+            return entries.into_iter().find(|entry| val_eq(entry, &kind)).unwrap_or_else(Val::null);
+        };
         let matches_type = |value: &Val| {
             // A list may contain a type path itself. Return that original list entry.
             let mut class = match value.tag {
@@ -6719,7 +6730,7 @@ impl<'a> Vm<'a> {
                 _ => return false,
             };
             for _ in 0..64 {
-                if class == kind.data {
+                if class == search_class {
                     return true;
                 }
                 let Some(&parent) = self.world.class_parents.get(class as usize) else { break };
@@ -6736,7 +6747,7 @@ impl<'a> Vm<'a> {
                 let contents = f.world.contents.borrow();
                 let is_area = heap.kind_of(data) == 0x0b;
                 if is_area {
-                    contents.area_items(data).map(Val::object).find(matches_type)
+                    contents.area_items(f, data).map(Val::object).find(matches_type)
                 } else {
                     contents.get(data).iter().copied().map(Val::object).find(matches_type)
                 }

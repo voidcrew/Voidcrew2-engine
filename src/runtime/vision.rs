@@ -567,7 +567,7 @@ impl Vm<'_> {
         let shown = |item: u32| Some(item) != skip && self.shows(item, sight.see_invisible, &invisibility);
         if tag == 0x0B {
             out.push(center);
-            out.extend(f.world.contents.borrow().area_items(id).map(Val::object));
+            out.extend(f.world.contents.borrow().area_items(f, id).map(Val::object));
             return Ok(out);
         }
         if !matches!(tag, 0x08..=0x0A) {

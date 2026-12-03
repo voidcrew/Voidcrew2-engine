@@ -1969,6 +1969,10 @@ fn publish_outbound(
         if matches!(action, Outbound::Disconnect { .. }) {
             server.map_checkpoint("before-disconnect", vm);
             join(server);
+        } else if let Outbound::WinGet { client, .. } = &action
+            && server.needs_constructor_interface(*client)
+        {
+            join(server);
         }
         deliver_outbound(server, vm, action);
     }
@@ -3229,6 +3233,7 @@ fn run(door: Option<net::door::Settings>) {
             }
             chain.reverse();
             let mut map: HashMap<u32, Val> = HashMap::new();
+            let mut state_from_record = false;
             let mut list_fields: HashMap<u32, u32> = HashMap::new();
             for &ci in &chain {
                 let c = &l.class_list[ci];
@@ -3295,6 +3300,13 @@ fn run(door: Option<net::door::Settings>) {
                 }
                 if c.icon_state != 0xFFFF {
                     map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
+                    state_from_record = true;
+                } else if state_from_record {
+                    // An ancestor's class record named a state and this record carries the sentinel:
+                    // the class cleared it (`icon_state = null`). A `/datum` var that merely shares the
+                    // name never sets a record state, so its value in the var tables is left alone.
+                    map.remove(&icon_state_id);
+                    state_from_record = false;
                 }
                 if c.layer.is_finite() {
                     map.insert(layer_id, Val::num(c.layer));
@@ -3575,6 +3587,7 @@ fn run(door: Option<net::door::Settings>) {
                 }
                 chain.reverse();
                 let mut map: HashMap<u32, Val> = HashMap::new();
+                let mut state_from_record = false;
                 for ci in chain {
                     let c = &l.class_list[ci];
                     parse_table(c.builtin_overrides, true, &mut map);
@@ -3584,6 +3597,13 @@ fn run(door: Option<net::door::Settings>) {
                     }
                     if c.icon_state != 0xFFFF {
                         map.insert(icon_state_id, Val { tag: 0x06, data: c.icon_state });
+                        state_from_record = true;
+                    } else if state_from_record {
+                        // An ancestor's class record named a state and this record carries the sentinel:
+                        // the class cleared it (`icon_state = null`). A `/datum` var that merely shares the
+                        // name never sets a record state, so its value in the var tables is left alone.
+                        map.remove(&icon_state_id);
+                        state_from_record = false;
                     }
                     if c.layer.is_finite() {
                         map.insert(layer_id, Val::num(c.layer));
@@ -4158,6 +4178,7 @@ fn run(door: Option<net::door::Settings>) {
         size_id,
         vectors: Default::default(),
         loc_id_spatial,
+        density_id,
         vars_id,
         vars_proxies: Default::default(),
         alist_ids: Default::default(),

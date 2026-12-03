@@ -268,6 +268,214 @@ fn stacked_level_and_dm_lighting_streams_match_serial() {
 }
 
 #[test]
+fn teleport_publishes_lazy_destination_on_the_first_grid() {
+    for serial in [true, false] {
+        with_lighting_fixture(1, |vm, proto| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            }).unwrap();
+            server.capture_serial = serial;
+            let mut scene = crate::net::wire::capture_world_for_tests();
+            let (w, h, d) = vm.world.tiles.as_ref().unwrap().dims();
+            scene.resize_grid(w, h, d);
+            scene.appids.reserve_boot(0..16);
+            let view = scene.viewport();
+            let (mut client, _peer) = loopback_client();
+            let mob = vm.heap().alloc(3, &[]);
+            client.self_mob = Some(mob);
+            client.key = Some(8271);
+            client.phase = Phase::Active;
+            client.sent_refresh = true;
+            client.send_full_cache(&scene, 6, 2, 1, view);
+            client.out.clear();
+            server.set_world(scene);
+            server.clients.push(client);
+            vm.world.journal_enabled.set(true);
+            replace_stack_cell(vm, &mut server, proto, 1);
+            crate::runtime::set_loc(&vm.standalone_frame(WORLD, 0), mob, Val::object(tile_id(7, 3, 1)));
+            server.begin_map_tick(vm);
+            server.apply_teleport_mutation(vm, mob);
+            server.finish_map_tick(vm);
+            let link = &server.clients[0];
+            let appearances = decoded_appearances(link);
+            let ore = appearances.iter().find(|record| record.icon_state == "ore")
+                .expect("newly visible ore must be defined during the teleport");
+            let world = server.world.as_ref().unwrap();
+            assert_eq!(world.turf_appid(6, 2, 0), ore.id);
+            let mut frames = FrameReader::new();
+            frames.feed(&link.out.to_vec());
+            let grids: Vec<_> = std::iter::from_fn(|| frames.next().unwrap())
+                .filter(|frame| frame.typ == S2C_MAPGRID)
+                .map(|frame| decrypt_body(&frame.payload, link.key.unwrap()).unwrap())
+                .collect();
+            assert_eq!(grids, [world.map_grid_body_with(6, 2, 0, view)]);
+        });
+    }
+}
+
+#[test]
+fn returning_to_a_changed_floor_cannot_bind_a_recycled_object_look() {
+    for serial in [true, false] {
+        with_lighting_fixture(1, |vm, _| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            }).unwrap();
+            server.capture_serial = serial;
+            let mut scene = crate::net::wire::capture_world_for_tests();
+            let (w, h, d) = vm.world.tiles.as_ref().unwrap().dims();
+            scene.resize_grid(w, h, d);
+            scene.appids.reserve_boot(0..16);
+            server.set_world(scene);
+            let home = tile_id(1, 1, 1);
+            let away = tile_id(1, 1, 2);
+            let mob = vm.heap().alloc(3, &[]);
+            let mut frame = vm.standalone_frame(WORLD, 0);
+            crate::runtime::set_loc(&frame, mob, Val::object(home));
+            frame.set_cache(Val::object(home));
+            let state = vm.alloc_string("icon_state".into());
+            vm.assign_var(&mut frame, Var::Field(state), text(vm, "darkfull"), 0).unwrap();
+            server.apply_visual_mutation(vm, home);
+
+            let (mut client, _peer) = loopback_client();
+            client.conn_id = 51;
+            client.key = Some(8271);
+            client.phase = Phase::Active;
+            client.sent_refresh = true;
+            server.clients.push(client);
+            let target = ViewTarget {
+                mob, eye: mob, mob_mapped: crate::net::wire::mob_has_map_appearance(vm, mob),
+                eye_perspective: false, pos: Some((0, 0, 0)), view: (3, 3), dir: 2,
+            };
+            assert!(server.resync_view(vm, 51, target));
+            let original = decoded_appearances(&server.clients[0]).into_iter()
+                .find(|record| record.icon_state == "darkfull").unwrap();
+            crate::runtime::set_loc(&frame, mob, Val::object(away));
+            server.apply_teleport_mutation(vm, mob);
+            frame.set_cache(Val::object(home));
+            vm.assign_var(&mut frame, Var::Field(vm.alloc_string("alpha".into())), Val::num(200.), 0).unwrap();
+            server.apply_map_mutation(vm, &[], MapMutation::Visual(home));
+            assert!(server.pending_tiles.any());
+            server.clients[0].out.clear();
+
+            crate::runtime::set_loc(&frame, mob, Val::object(home));
+            server.begin_map_tick(vm);
+            server.apply_teleport_mutation(vm, mob);
+            assert!(server.resync_view(vm, 51, target));
+            // A different visible atom can now receive the old floor's id.
+            let object = vm.heap().alloc(3, &[(state, text(vm, "transparent"))]);
+            crate::runtime::set_loc(&frame, object, Val::object(home));
+            server.apply_map_mutation(vm, &[], MapMutation::Created(object));
+            server.flush_object_deltas();
+            server.finish_map_tick(vm);
+
+            let link = &server.clients[0];
+            let mut known = HashMap::from([(original.id, original.clone())]);
+            let mut floor = None;
+            let mut frames = FrameReader::new();
+            frames.feed(&link.out.to_vec());
+            while let Some(packet) = frames.next().unwrap() {
+                let body = decrypt_body(&packet.payload, link.key.unwrap()).unwrap();
+                match packet.typ {
+                    S2C_APPEARANCE => {
+                        let look = AppearanceRecord::decode(&body, wide_verb_ids()).unwrap();
+                        known.insert(look.id, look);
+                    }
+                    S2C_MAPGRID => {
+                        assert_eq!(&body[..6], &[0; 6]);
+                        floor = Some(u32::from_le_bytes(body[6..10].try_into().unwrap()));
+                    }
+                    S2C_CELL_REFRESH if body[..6] == [1, 0, 0, 0, 0, 0] => {
+                        floor = Some(u32::from_le_bytes(body[6..10].try_into().unwrap()));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(known[&original.id].icon_state, "transparent", "old id must actually be reused");
+            let held = &known[&floor.unwrap()];
+            assert_eq!(held.icon_state, "darkfull", "returned cell retained a recycled appearance id");
+            assert_eq!(held.vars.color[3], 200);
+        });
+    }
+}
+
+#[test]
+fn shaft_publishes_the_remote_turf_before_the_holder_link() {
+    use crate::net::vis::{self, VisItem, VIS_TURF};
+    for serial in [true, false] {
+        with_lighting_fixture(1, |vm, proto| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            }).unwrap();
+            server.capture_serial = serial;
+            let mut scene = crate::net::wire::capture_world_for_tests();
+            let (w, h, d) = vm.world.tiles.as_ref().unwrap().dims();
+            scene.resize_grid(w, h, d);
+            scene.appids.reserve_boot(0..16);
+            let (mut client, _peer) = loopback_client();
+            client.key = Some(8213);
+            client.phase = Phase::Active;
+            client.sent_refresh = true;
+            client.send_full_cache(&scene, 6, 2, 1, scene.viewport());
+            client.out.clear();
+            server.set_world(scene);
+            server.clients.push(client);
+            vm.world.journal_enabled.set(true);
+            replace_stack_cell(vm, &mut server, proto, 1);
+            let lower_cell = 2 * u32::from(w) + 6;
+            let upper = tile_id(7, 3, 2);
+            server.vis.set(upper, Some(VisHolder {
+                place: VisPlace::Turf(6, 2, 1),
+                items: vec![VisEntry::Turf { cell: lower_cell, x: 6, y: 2, z: 0 }],
+            }));
+            server.begin_map_tick(vm);
+            server.flush_vis_contents(vm);
+            // Change the area's binding after the remote cell publishes it
+            // for the first time. The preparing thread still has the old link.
+            let world = server.world.as_ref().unwrap();
+            let area = world.turf_area_index_at_cell(lower_cell as usize).unwrap();
+            let area_appid = world.area_appids.get(area).unwrap();
+            server.map_journal.area(&mut server.clients, &world.appearances, area, area_appid);
+            server.finish_map_tick(vm);
+            let link = &server.clients[0];
+            let ore = decoded_appearances(link).into_iter().find(|r| r.icon_state == "ore")
+                .expect("remote lower turf appearance");
+            let mut frames = FrameReader::new();
+            frames.feed(&link.out.to_vec());
+            let mut lower_seen = false;
+            let mut holder_seen = false;
+            let mut area_seen = false;
+            let holder = vis::turf_record(6, 2, 1, server.world.as_ref().unwrap().turf_appid(6, 2, 1),
+                vec![VisItem { kind: VIS_TURF, value: lower_cell }]);
+            while let Some(frame) = frames.next().unwrap() {
+                let body = decrypt_body(&frame.payload, link.key.unwrap()).unwrap();
+                if frame.typ == S2C_CELL_REFRESH && body[..2] == 1u16.to_le_bytes() {
+                    assert_eq!(&body[2..6], &lower_cell.to_le_bytes());
+                    assert_eq!(&body[6..10], &ore.id.to_le_bytes());
+                    lower_seen = true;
+                } else if frame.typ == S2C_VIS_REFRESH {
+                    assert!(lower_seen);
+                    assert_eq!(body, vis::cell_refresh_bodies(std::slice::from_ref(&holder))[0]);
+                    holder_seen = true;
+                } else if frame.typ == S2C_CELL_REFRESH && body[..2] == 0u16.to_le_bytes() {
+                    assert!(holder_seen);
+                    assert_eq!(body, WireWorld::cell_refresh_bodies(&[], &[(area, area_appid)])[0]);
+                    area_seen = true;
+                }
+            }
+            assert!(holder_seen && area_seen);
+            server.clients[0].out.clear();
+            server.begin_map_tick(vm);
+            server.flush_vis_contents(vm);
+            server.finish_map_tick(vm);
+            assert!(server.clients[0].out.is_empty(), "unchanged shaft resent records");
+        });
+    }
+}
+
+#[test]
 fn anonymous_receiver_sends_dark_colored_and_transparent_underlays() {
     with_lighting_fixture(1, |vm, _| {
         let mut server = Server::bind(ServerConfig {

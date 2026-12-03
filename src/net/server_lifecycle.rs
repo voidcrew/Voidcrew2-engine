@@ -387,7 +387,14 @@ impl Server {
             self.clients[idx].door_check_deadline = None;
         }
         if self.lifecycle.held.remove(&conn) {
-            self.send_init_burst(idx);
+            if self.clients[idx].res_listed {
+                // The constructor used the skin already. Retain the client's
+                // manifest ordinals and finish the original world request once.
+                self.clients[idx].reader.set_max_payload(self.limits.config().max_admitted_frame_bytes);
+                if self.clients[idx].pending_world { self.send_world_burst(idx); }
+            } else {
+                self.send_init_burst(idx);
+            }
         }
         true
     }

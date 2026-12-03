@@ -765,6 +765,9 @@ struct MapLink {
     /// image's `vis_contents` is modified rather than the image removed.
     image_children: HashMap<u32, (Table, u32)>,
     vis_required: HashSet<u32>,
+    // Off-cache cells currently referenced by visible vis_contents, and the
+    // turf appearance / area binding last published for each one.
+    vis_remote: std::collections::BTreeMap<(u16, u16, u16), (u32, u32)>,
     /// Footprint the last `0x0061` armed: `(origin x, origin y, z, w, h)`.
     /// Turf refreshes outside it are left to the next full map refresh.
     cache: Option<(u16, u16, u16, u16, u16)>,
@@ -884,6 +887,16 @@ fn wire_eye_ref(world: &WireWorld, eye: u32, mob: u32) -> Option<EyeRef> {
         .map(|(reference, _)| EyeRef { tag, reference })
 }
 
+// Metadata only, independent of wire logging so this also works behind the stock door.
+fn ui_events() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("RUSTYOND_UI_EVENTS").as_deref() == Ok("1"))
+}
+
+fn ui_frame(typ: u16) -> bool {
+    skin_dependent(typ) || matches!(typ, S2C_RESOURCE | S2C_RESLIST | S2C_SKIN_TEXT | S2C_SKIN_RES)
+}
+
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
         Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), identity_members: Vec::new(), map: MapLink::new(addr, conn_id) }
@@ -972,6 +985,7 @@ impl MapLink {
             held_by_object: Default::default(),
             image_children: HashMap::new(),
             vis_required: HashSet::new(),
+            vis_remote: Default::default(),
             cache: None,
             cache_centre: None,
             vision_sent: VisionSent::fresh(),
@@ -1028,8 +1042,19 @@ impl MapLink {
             .saturating_add(self.pushed_transfer_bytes)
     }
 
+    fn ui_event(&self, event: &str, typ: u16, bytes: usize) {
+        if !ui_events() { return; }
+        let link = self.plan.as_ref().map_or(self, |p| &*p.original);
+        eprintln!("[ui] link={} event={event} kind={typ} bytes={bytes} queued={} written={} cap={} credits={} decl_refused={} pull_repeat={} expired={}",
+            self.conn_id, self.total_queued_bytes(), link.out.written, self.out_queue_cap,
+            self.res_decl_credits, link.drops.res_declare_refused, link.drops.res_pull_repeat, link.drops.transfer_expired);
+    }
+
     /// Log a limit hit at most once per minute on this link.
     pub(super) fn log_limit(&mut self, kind: &'static str, detail: impl FnOnce() -> String) {
+        if matches!(self.phase, Phase::StartingClient | Phase::Active) {
+            self.ui_event(kind, 0, 0);
+        }
         if let Some(suppressed) = self.limit_log.hit(Instant::now()) {
             let msg = detail();
             if suppressed > 0 {
@@ -1090,6 +1115,14 @@ impl MapLink {
         encrypted.saturating_add(if encrypted > 65535 { 10 } else { 4 })
     }
 
+    // Browser documents can send Topic callbacks immediately. Keep them in wire
+    // order until the game accepts the client; its constructor can still set
+    // controls and ask the installed skin for a synchronous property.
+    fn hold_ui(&self, typ: u16) -> bool {
+        skin_dependent(typ) && (!self.skin_sent ||
+            (self.phase == Phase::StartingClient && !matches!(typ, S2C_WINSET | S2C_WINGET)))
+    }
+
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
     /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
@@ -1098,11 +1131,15 @@ impl MapLink {
         {
             return;
         }
-        if self.key.is_none() || self.out_overflow { return; }
+        if self.key.is_none() || self.out_overflow {
+            if self.out_overflow && ui_frame(typ) { self.ui_event("drop_queue", typ, plain.len()); }
+            return;
+        }
         let len = Self::encrypted_frame_len(plain.len());
         let needed = self.total_queued_bytes().saturating_add(len);
         if needed > self.out_queue_cap {
-            if !self.skin_sent && skin_dependent(typ) { self.pending_ui_dropped += 1; }
+            if self.hold_ui(typ) { self.pending_ui_dropped += 1; }
+            if ui_frame(typ) { self.ui_event("drop_queue", typ, plain.len()); }
             self.note_out_overflow("frame", needed);
             return;
         }
@@ -1120,24 +1157,43 @@ impl MapLink {
                     super::format_wire_frame_tx(self.addr, typ, &frame, super::wire_log_secrets())
                 );
             }
-            if !self.skin_sent && skin_dependent(typ) {
+            if self.hold_ui(typ) {
                 self.pending_ui_bytes += frame.len();
                 self.pending_ui.push(frame);
+                self.ui_event("held_ui", typ, plain.len());
             } else {
                 self.queue_frame(&frame);
+                if ui_frame(typ) { self.ui_event("queued", typ, plain.len()); }
             }
         }
     }
 
-    /// The skin is on the wire now, so release any login UI the VM queued.
-    fn skin_installed(&mut self) {
-        if self.skin_sent {
-            return;
+    fn send_skin(&mut self, config: &ServerConfig) {
+        if self.skin_sent { return; }
+        if config.skin.is_empty() {
+            self.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
+        } else {
+            self.send(S2C_SKIN_TEXT, &skin_text(&config.skin, &config.hub, Some(skin_hub_flags(&config.hub))));
         }
+    }
+
+    fn install_skin(&mut self, config: &ServerConfig) {
+        self.send_skin(config);
+        self.skin_installed();
+    }
+
+    fn skin_installed(&mut self) {
         self.skin_sent = true;
-        self.pending_ui_bytes = 0;
+        self.ui_event("release_skin", S2C_SKIN_TEXT, self.pending_ui_bytes);
         for frame in std::mem::take(&mut self.pending_ui) {
-            self.queue_frame(&frame);
+            if self.phase == Phase::StartingClient && !matches!(
+                super::frame::peek_frame_header(&frame), Ok(Some((S2C_WINSET | S2C_WINGET, _, _)))
+            ) {
+                self.pending_ui.push(frame);
+            } else {
+                self.pending_ui_bytes -= frame.len();
+                self.queue_frame(&frame);
+            }
         }
     }
 
@@ -1199,14 +1255,17 @@ impl MapLink {
         if eye == mob {
             return fallback;
         }
-        let Some(appid) = world.and_then(|world| world.objects.get(eye)).map(|o| o.appid) else {
+        let Some(world) = world else { return fallback };
+        let appid = if let Some((x, y, z)) = self.view.as_ref().and_then(|view| view.eye_state.turf_eye) {
+            world.turf_appid(x, y, z)
+        } else if let Some(object) = world.objects.get(eye) {
+            object.appid
+        } else {
             return fallback;
         };
         // A map appearance normally goes out with the viewport's object frames,
         // but an eye atom outside the cache still needs its body before `0x0007`.
-        if let Some(world) = world {
-            self.ensure_appid(world, appid);
-        }
+        self.ensure_appid(world, appid);
         appid
     }
 
@@ -1395,6 +1454,7 @@ impl MapLink {
         self.held_by_object.clear();
         self.image_children.clear();
         self.vis_required.clear();
+        self.vis_remote.clear();
         self.vis_sent.clear();
         self.vis_touched.clear();
         self.vis_full = true;
@@ -1645,17 +1705,32 @@ impl MapLink {
         ids
     }
 
-    fn reachable_vis(&self, world: &WireWorld, state: &VisState) -> HashSet<u32> {
+    fn reachable_vis(&self, world: &WireWorld, state: &VisState) -> VisRequirements {
         let mut pending = self.visible_holders(state, Some(world));
         let mut visited = HashSet::new();
-        let mut required = HashSet::new();
+        let mut required = VisRequirements::default();
         while let Some(id) = pending.pop() {
             if !visited.insert(id) { continue; }
             if let Some(holder) = state.holders.get(&id) {
                 for entry in &holder.items {
-                    if let VisEntry::Movable(object) = *entry {
-                        required.insert(object);
-                        pending.push(object);
+                    match *entry {
+                        VisEntry::Movable(object) => {
+                            required.movables.insert(object);
+                            pending.push(object);
+                        }
+                        VisEntry::Turf { x, y, z, .. }
+                            if x < world.width && y < world.height && z < world.depth
+                            && !self.caches_cell(x, y, z) && required.turfs.insert((x, y, z)) =>
+                        {
+                            // A projected cell can itself be transparent. Its
+                            // contents occupy their normal world coordinates.
+                            pending.extend(state.turfs.range((z,y,x,0)..=(z,y,x,u32::MAX)).map(|p| p.3));
+                            for object in world.objects.in_rect(x, y, 1, 1, z) {
+                                required.movables.insert(object.object_id);
+                                pending.push(object.object_id);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1679,7 +1754,12 @@ impl MapLink {
         let full = std::mem::take(&mut self.vis_full) || cache_moved;
         let touched = std::mem::take(&mut self.vis_touched);
         let ids: BTreeSet<u32> = if full {
-            self.visible_holders(state, None).into_iter().chain(self.vis_sent.keys().copied()).collect()
+            let mut ids: BTreeSet<_> = self.visible_holders(state, None).into_iter()
+                .chain(self.vis_sent.keys().copied()).collect();
+            for &(x, y, z) in self.vis_remote.keys() {
+                ids.extend(state.turfs.range((z,y,x,0)..=(z,y,x,u32::MAX)).map(|p| p.3));
+            }
+            ids
         } else {
             let mut ids: BTreeSet<u32> = state.changed.iter().copied().collect();
             for &object in &touched {
@@ -1698,7 +1778,8 @@ impl MapLink {
                 // The holder emptied or was deleted: a connection that was shown its
                 // contents is told they are gone, where it still has the record.
                 let empty = match self.vis_sent.remove(&id) {
-                    Some(VisRecord::Turf { x, y, z, items, .. }) if !items.is_empty() && self.caches_cell(x, y, z) => {
+                    Some(VisRecord::Turf { x, y, z, items, .. }) if !items.is_empty()
+                        && (self.caches_cell(x, y, z) || self.vis_remote.contains_key(&(x,y,z))) => {
                         Some(turf_record(x, y, z, 0xffff, Vec::new()))
                     }
                     Some(VisRecord::Atom { kind, reference, items }) if !items.is_empty()
@@ -1718,9 +1799,8 @@ impl MapLink {
             let mut skipped = 0;
             for entry in &holder.items {
                 match *entry {
-                    // A turf the connection has not been sent (remote turfs need the
-                    // `0x00f1` record rustyond does not create yet).
-                    VisEntry::Turf { cell, x, y, z } if self.caches_cell(x, y, z) => {
+                    VisEntry::Turf { cell, x, y, z } if self.caches_cell(x, y, z)
+                        || self.vis_remote.contains_key(&(x,y,z)) => {
                         items.push(VisItem { kind: VIS_TURF, value: cell });
                     }
                     VisEntry::Movable(object) => match self.known_vis_ref(object) {
@@ -1731,7 +1811,8 @@ impl MapLink {
                 }
             }
             let record = match holder.place {
-                VisPlace::Turf(x, y, z) if self.caches_cell(x, y, z) => {
+                VisPlace::Turf(x, y, z) if self.caches_cell(x, y, z)
+                    || self.vis_remote.contains_key(&(x,y,z)) => {
                     Some(turf_record(x, y, z, turf_appid(x, y, z), items))
                 }
                 VisPlace::Movable(object) => self.known_vis_ref(object).map(|(table, reference)| {
@@ -2034,6 +2115,9 @@ impl Client {
             }
         }
         if self.map.out.written > before {
+            if matches!(self.phase, Phase::Active | Phase::StartingClient) {
+                self.ui_event("write", 0, (self.map.out.written - before) as usize);
+            }
             let now = Instant::now();
             for t in self.transfers.values_mut().filter(|t| t.write_end > before) {
                 t.last_activity = now;
@@ -2092,7 +2176,7 @@ pub struct Server {
     stat_tabs: Vec<(u32, u16, u8, Option<String>)>,
     /// Outstanding s2c winget queries and when each was sent, for the refusal
     /// deadline in `poll`.
-    winget_sent: Vec<(u32, Instant)>,
+    winget_sent: HashMap<u32, (u64, Instant)>,
     /// Decoded `input()`/`alert()` answers waiting for the VM.
     prompt_replies: Vec<PromptReply>,
     /// Parked prompts by id, with the choices the client may ask for.
@@ -2182,6 +2266,12 @@ enum VisEntry {
 struct VisHolder {
     place: VisPlace,
     items: Vec<VisEntry>,
+}
+
+#[derive(Default)]
+struct VisRequirements {
+    movables: HashSet<u32>,
+    turfs: std::collections::BTreeSet<(u16, u16, u16)>,
 }
 
 /// The wire's view of every non-empty vis_contents.
@@ -2459,8 +2549,7 @@ fn note_unsent_vis(count: usize) {
     static NOTED: AtomicBool = AtomicBool::new(false);
     if count > 0 && !NOTED.swap(true, Ordering::Relaxed) {
         eprintln!(
-            "[rustyond] vis_contents: {count} entries not sent (images, atoms in nullspace or out of the \
-             client's view, and remote turfs need records rustyond does not create yet; docs/NETWORK-TODO.md)"
+            "[rustyond] vis_contents: {count} entries have no publishable atom or map record"
         );
     }
 }
@@ -2474,6 +2563,13 @@ fn vm_turf_wire_coords(vm: &Vm<'_>, turf: u32) -> Option<(u16, u16, u16)> {
         return None;
     }
     Some(((x - 1) as u16, (y - 1) as u16, (z - 1) as u16))
+}
+
+fn explicit_turf_eye(vm: &Vm<'_>, mob: u32, eye: u32) -> Option<(u16, u16, u16)> {
+    if eye == mob || super::wire::live_object_kind(vm, eye) != Some(0x0a) {
+        return None;
+    }
+    vm_turf_wire_coords(vm, eye)
 }
 
 /// Flat wire cell of a VM turf.
@@ -2928,7 +3024,7 @@ impl Server {
             commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
             mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
-            winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
+            winget_replies: Vec::new(), winget_sent: HashMap::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
             changed_image_children: Vec::new(),
@@ -3067,14 +3163,14 @@ impl Server {
         }
         let state = &*self.vis;
         let requirements: Vec<_> = if state.holders.is_empty() {
-            (0..self.clients.len()).map(|_| HashSet::new()).collect()
+            (0..self.clients.len()).map(|_| VisRequirements::default()).collect()
         } else if self.capture_serial || self.clients.len() <= 1 {
             self.clients.iter().map(|c| {
-                if c.sent_refresh { c.reachable_vis(world, state) } else { HashSet::new() }
+                if c.sent_refresh { c.reachable_vis(world, state) } else { VisRequirements::default() }
             }).collect()
         } else {
             let links: Vec<_> = self.clients.iter_mut()
-                .map(|c| std::sync::Mutex::new((&mut c.map, HashSet::new()))).collect();
+                .map(|c| std::sync::Mutex::new((&mut c.map, VisRequirements::default()))).collect();
             vm.engine.jobs.run_link_jobs(&self.link_workers, links.len(), |i| {
                 let mut slot = links[i].lock().unwrap();
                 if slot.0.sent_refresh { slot.1 = slot.0.reachable_vis(world, state); }
@@ -3082,7 +3178,16 @@ impl Server {
             links.into_iter().map(|slot| slot.into_inner().unwrap().1).collect()
         };
         let needed: std::collections::BTreeSet<u32> = requirements.iter()
-            .flat_map(|ids| ids.iter().copied()).collect();
+            .flat_map(|required| required.movables.iter().copied()).collect();
+        if self.pending_tiles.any() {
+            let mut cells = Vec::new();
+            for required in &requirements {
+                for &(x, y, z) in &required.turfs {
+                    cells.extend(self.pending_tiles.drain_view(z, x, y, 1, 1));
+                }
+            }
+            self.resolve_pending_cells(vm, cells);
+        }
         let dirty = std::mem::take(&mut self.vis_dirty);
         let resources = &self.config.resources;
         let world = self.world.as_mut().unwrap();
@@ -3126,6 +3231,9 @@ impl Server {
             for (c, required) in self.clients.iter_mut().zip(requirements) {
                 if !c.sent_refresh { continue; }
                 let batch = batch.clone();
+                if !required.turfs.is_empty() {
+                    c.note_area_bindings();
+                }
                 c.publish(move |link| {
                     let (state, records, recycled, scene) = &*batch;
                     link.publish_vis(scene, state, records, recycled, required);
@@ -4055,6 +4163,7 @@ impl Server {
         let eye = eye_state_for_vm(vm, target.mob, world.view_mode).map(|mut eye| {
             if let Some(client) = c.vm_client { eye.pixel = super::wire::pixel_offsets(vm, client); }
             eye.eye_ref = wire_eye_ref(world, target.eye, target.mob);
+            eye.turf_eye = explicit_turf_eye(vm, target.mob, target.eye);
             eye
         });
         if self.capture_dir.is_some() {
@@ -4095,6 +4204,7 @@ impl Server {
         let eye = self.world.as_ref()
             .and_then(|world| eye_state_for_vm(vm, target.mob, world.view_mode))
             .map(|mut eye| {
+                eye.turf_eye = explicit_turf_eye(vm, target.mob, target.eye);
                 if let Some(client) = client {
                     eye.pixel = super::wire::pixel_offsets(vm, client);
                 }
@@ -4389,6 +4499,11 @@ impl Server {
     }
 
     fn purge_link_queues(&mut self, conn_id: u64, client: Option<u32>) {
+        self.winget_sent.retain(|&req, (owner, _)| {
+            if *owner != conn_id { return true; }
+            self.winget_replies.push((req, String::new()));
+            false
+        });
         self.commands.retain(|cmd| cmd.connection() != conn_id);
         self.topics.retain(|t| t.connection != conn_id);
         self.verb_expands.retain(|v| v.connection != conn_id);
@@ -4425,10 +4540,12 @@ impl Server {
     /// `/client` objects; an empty slice is a `world` broadcast.
     pub fn send_to_clients(&mut self, targets: &[u32], typ: u16, body: &[u8]) {
         for c in &mut self.clients {
-            if !self.lifecycle.admitted(c) {
-                continue;
-            }
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
+                if !(self.lifecycle.admitted(c) ||
+                    (c.phase == Phase::StartingClient && !targets.is_empty() && skin_dependent(typ))) {
+                    if c.phase == Phase::StartingClient && ui_frame(typ) { c.ui_event("drop_admission", typ, body.len()); }
+                    continue;
+                }
                 c.send(typ, body);
             }
         }
@@ -4550,13 +4667,19 @@ impl Server {
 
     fn resolve_tiles(&mut self, vm: &Vm<'_>, (x, y, z): (u16, u16, u16), view: Viewport) {
         if !self.pending_tiles.any() { return; }
+        let Some(world) = self.world.as_ref() else { return };
+        let (ox, oy, w, h) = world.cache_rect(x, y, view);
+        let (w, h) = (w.min(world.width.saturating_sub(ox)), h.min(world.height.saturating_sub(oy)));
+        let cells = self.pending_tiles.drain_view(z, ox, oy, w, h);
+        self.resolve_pending_cells(vm, cells);
+    }
+
+    fn resolve_pending_cells(&mut self, vm: &Vm<'_>, cells: Vec<(u32, bool)>) {
         let Some(world) = self.world.as_mut() else { return };
         let Some(tiles) = vm.world.tiles.as_deref() else { return };
-        let (ox, oy, w, h) = world.cache_rect(x, y, view);
         let mut fresh = Vec::new();
         let mut retry = Vec::new();
-        let (w, h) = (w.min(world.width.saturating_sub(ox)), h.min(world.height.saturating_sub(oy)));
-        for (turf, exact) in self.pending_tiles.drain_view(z, ox, oy, w, h) {
+        for (turf, exact) in cells {
             let missed = vm.icon_store.missed_ordinals();
             let Some(cell) = vm_turf_cell(vm, world, turf) else { continue };
             let area = tiles.area_of(turf)
@@ -4662,6 +4785,10 @@ impl Server {
         let xy_changed = (world.width, world.height) != old_xy;
         let z_shrunk = world.depth < old_depth;
         if xy_changed || z_shrunk {
+            // Turf entries contain flat cell IDs. Recompute them against the
+            // new dimensions and drop holders on levels that disappeared.
+            self.vis = Default::default();
+            self.vis_scanned = false;
             for client in &mut self.clients {
                 if !client.sent_refresh {
                     continue;
@@ -4673,7 +4800,11 @@ impl Server {
                     client.send(0x003e, &world.bounds_body_with(true, viewport));
                     // The map cache origin depends on world dimensions, so an already
                     // connected client cannot reuse its last viewport refresh.
-                    client.publish(|link| link.view_sent = None);
+                    client.publish(|link| {
+                        link.view_sent = None;
+                        link.vis_full = true;
+                        link.vis_remote.clear();
+                    });
                 } else if client.player_z >= world.depth
                     || client.cache.is_some_and(|(_, _, z, _, _)| z >= world.depth)
                 {
@@ -4978,6 +5109,18 @@ impl Server {
         // Inside a container the view sync follows the outermost turf instead.
         let Some(pos) = vm_movable_wire_coords(vm, id) else { return };
         let mob_mapped = crate::net::wire::mob_has_map_appearance(vm, id);
+        // A full-cache teleport marks its destination as already sent. Resolve
+        // lazy terrain before either the serial send or its worker snapshot.
+        if self.pending_tiles.any() {
+            for i in 0..self.clients.len() {
+                let c = &self.clients[i];
+                if c.sent_refresh && c.self_mob == Some(id)
+                    && let Some(world) = self.world.as_ref()
+                {
+                    self.resolve_tiles(vm, pos, c.viewport_in(world));
+                }
+            }
+        }
         self.teleport_own_mob(id, pos, mob_mapped);
     }
 
@@ -5446,10 +5589,10 @@ impl Server {
         let body = browse_rsc(&[(ordinal, name)]);
         self.catch_up_resource_lists(targets);
         for c in &mut self.clients {
-            if !self.lifecycle.admitted(c) {
-                continue;
-            }
-            if targets.is_empty() || c.vm_client.is_some_and(|client| targets.contains(&client)) {
+            if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
+                if !(self.lifecycle.admitted(c) || (c.phase == Phase::StartingClient && !targets.is_empty())) {
+                    continue;
+                }
                 c.send(S2C_BROWSE_RSC, &body);
             }
         }
@@ -5465,7 +5608,7 @@ impl Server {
         let dynamics = &self.dynamic_resources;
         let total = statics.len() + dynamics.len();
         for c in &mut self.clients {
-            let listed = self.lifecycle.admitted(c) || (c.phase == Phase::AwaitingLogin && c.res_listed);
+            let listed = self.lifecycle.admitted(c) || (matches!(c.phase, Phase::AwaitingLogin | Phase::StartingClient) && c.res_listed);
             if !listed || c.res_sent >= total {
                 continue;
             }
@@ -5538,21 +5681,29 @@ impl Server {
         self.catch_up_resource_lists(&[]);
     }
 
+    /// The first query from a door constructor starts resource negotiation.
+    /// That state belongs to the socket across ticks, outside a map worker plan.
+    pub(crate) fn needs_constructor_interface(&self, client: u32) -> bool {
+        self.config.door.is_some() && self.clients.iter().any(|c|
+            c.vm_client == Some(client) && c.phase == Phase::StartingClient && !c.res_listed)
+    }
+
     /// s2c 0x00a9 winget/winexists query; the client's answer resumes the parked
     /// VM task. `flag` is 0 for winget and 1 for winexists. Only the connection
     /// that owns the querying `/client` gets the question.
     pub fn send_winget_query(&mut self, client: u32, control: &str, prop: &str, req: u32, flag: u8) {
         let body = winget_query(control, prop, req, flag);
-        let mut delivered = false;
-        for c in &mut self.clients {
-            if c.phase == Phase::Active && c.vm_client == Some(client) {
-                c.send(S2C_WINGET, &body);
-                delivered = true;
+        if let Some(idx) = self.clients.iter().position(|c|
+            c.vm_client == Some(client) && matches!(c.phase, Phase::Active | Phase::StartingClient)) {
+            // A verified game's constructor may synchronously ask about the
+            // skin. Start the client's interface only when it needs that reply.
+            if self.clients[idx].phase == Phase::StartingClient && !self.clients[idx].res_listed {
+                self.send_init_burst(idx);
+                self.send_initial_timing(self.clients[idx].conn_id);
             }
-        }
-        if delivered {
-            self.winget_sent.retain(|&(id, _)| id != req);
-            self.winget_sent.push((req, Instant::now()));
+            let c = &mut self.clients[idx];
+            c.send(S2C_WINGET, &body);
+            self.winget_sent.insert(req, (c.conn_id, Instant::now()));
         } else {
             self.winget_replies.push((req, String::new()));
         }
@@ -5857,8 +6008,8 @@ impl Server {
             client.resume_offers(self.config.client_limits.max_active_transfers);
         }
         let mut expired = Vec::new();
-        self.winget_sent.retain(|&(req, sent)| {
-            if now.duration_since(sent) >= WINGET_TIMEOUT {
+        self.winget_sent.retain(|&req, (_, sent)| {
+            if now.duration_since(*sent) >= WINGET_TIMEOUT {
                 expired.push(req);
                 false
             } else {
@@ -6071,7 +6222,17 @@ impl Server {
             }
             return Err(self.clients[idx].send_quit(QuitReason::CertificateFailed, 0));
         }
-        if matches!(self.clients[idx].phase, Phase::Redirecting { .. } | Phase::DoorHold { .. } | Phase::StartingClient) {
+        if self.clients[idx].phase == Phase::StartingClient {
+            // IsBanned accepted this player. Only the resource loader and replies
+            // to this link's skin queries may run while client/New is parked.
+            if self.clients[idx].res_listed && matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET | C2S_KEEPALIVE | C2S_SYNC_MARKER) {
+                let resources = self.config.resources.len() + self.dynamic_resources.len();
+                self.clients[idx].check_admitted_size(typ, f.payload.len(), &self.config.client_limits, resources)?;
+                return self.receive_command(idx, typ, plain);
+            }
+            return Ok(());
+        }
+        if matches!(self.clients[idx].phase, Phase::Redirecting { .. } | Phase::DoorHold { .. }) {
             return Ok(());
         }
         if self.clients[idx].phase == Phase::AwaitingAdmission {
@@ -6121,13 +6282,9 @@ impl Server {
         }
         let seq = if seq != 0 { seq } else { hs.first_seq().max(1) };
         self.establish_key(idx, &hs, seq);
-        let c = &self.clients[idx];
-        if c.require_hub_cert {
-            c.log(format!("handshake proto={} build={}", hs.proto, hs.build()));
-        } else {
-            c.log(format!("handshake proto={} build={} seq={} base={:08x} key={:08x}",
-                hs.proto, hs.build(), seq, session_key(&hs), c.key.unwrap()));
-        }
+        self.clients[idx].log(format!(
+            "handshake proto={} build={} seq={}", hs.proto, hs.build(), seq
+        ));
         Ok(())
     }
 
@@ -6282,10 +6439,9 @@ impl Server {
     /// resource list, then the empty 0x00cd "continue" frame. Stock DreamDaemon
     /// sends these before it expects the client's 0x003c resource declaration.
     fn send_init_burst(&mut self, idx: usize) {
-        // The link is now admitted: switch from the pre-admission frame cap to
-        // the optional wire ceiling plus the per-message client limits.
-        let admitted_limit = self.limits.config().max_admitted_frame_bytes;
-        self.clients[idx].reader.set_max_payload(admitted_limit);
+        if self.clients[idx].phase != Phase::StartingClient {
+            self.clients[idx].reader.set_max_payload(self.limits.config().max_admitted_frame_bytes);
+        }
         {
             let c = &mut self.clients[idx];
             // The skin resource id is handshake metadata: the desktop client
@@ -6394,6 +6550,43 @@ impl Server {
         if self.clients[idx].sent_refresh {
             return;
         }
+        if self.clients[idx].phase == Phase::StartingClient {
+            let c = &mut self.clients[idx];
+            if !c.pending_world {
+                c.pending_world = true;
+                // DreamSeeker services its named controls after entering the
+                // world window. Give it a blank viewport until the game accepts
+                // this client. It must not see the live map, HUD or player yet.
+                if let Some(world) = &self.world {
+                    let view = world.viewport();
+                    c.send(0x00c8, &tile_size(world.tile_w, world.tile_h, world.map_format));
+                    c.send(0x003e, &world.bounds_body_with(false, view));
+                    c.send(0x008d, &self.config.client_script);
+                    c.send_skin(&self.config);
+                    c.send(0x0072, &world_info(&world.world_name));
+                    c.send(S2C_SELFREF, &WireWorld::self_ref_body(0));
+                    if let Some(body) = world.appearance_body(world.client_appid) {
+                        c.send(S2C_APPEARANCE, body);
+                    }
+                    c.send(S2C_CLIENTBIND, &world.clientbind_body());
+                    c.send(0x003e, &world.bounds_body_with(true, view));
+                    let (turfs, areas) = world.empty_view_grids(view);
+                    c.send(S2C_MAPGRID, &turfs);
+                    c.send(S2C_TURFGRID, &areas);
+                    c.send(S2C_INVIEW, &EMPTY_TABLE_BODY);
+                    let eye = world.eye_state();
+                    let delta = VisionDelta { bounds: true, ..VisionSent::fresh().delta(&eye) };
+                    c.send(S2C_WORLDSTATE, &world.worldstate_for_live_eye_mode(
+                        0, 0, 0, 2, true, view, &eye, SelfRec { reference: 0, key: 0 },
+                        &delta, 0xffff, SelfRecordMode::Empty, 0, 0,
+                    ));
+                } else {
+                    c.send_skin(&self.config);
+                }
+                c.skin_installed();
+            }
+            return;
+        }
         // A production snapshot is centred on each client's own login mob. If
         // the VM has not created that mob yet, wait instead of sending a burst
         // that would park the viewport at the snapshot's fallback position.
@@ -6417,8 +6610,7 @@ impl Server {
             c.send(0x00c8, world::INIT_TILE_SIZE);
             c.send(0x003e, world::INIT_BOUNDS_1);
             c.send(0x008d, world::INIT_EMPTY_8D);
-            c.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
-            c.skin_installed();
+            c.install_skin(&self.config);
             c.send(0x0072, &world_info("Rustyond Test"));
             c.send(S2C_SELFREF, world::INIT_SELF_REF);
             c.send(S2C_APPEARANCE, world::APP_MOB);
@@ -6501,14 +6693,7 @@ impl Server {
         // Stock always declares the skin before world info. An empty body tells
         // DreamSeeker to load its default interface; without it the client
         // creates its windows hidden and never shows the map.
-        if !config.skin.is_empty() {
-            c.send(S2C_SKIN_TEXT, &skin_text(&config.skin, &config.hub, Some(skin_hub_flags(&config.hub))));
-        } else {
-            c.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
-        }
-        // No-skin fixtures never name controls, but still release any queued UI
-        // so the connection cannot hang with a full pending buffer.
-        c.skin_installed();
+        c.install_skin(&config);
         c.send(0x0072, &world_info(&snapshot.world_name));
         c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
         let named_boot_body = if identity_body.is_none() {
@@ -6572,10 +6757,15 @@ impl Server {
         c.vision_sent = VisionSent::fresh();
         let delta = VisionDelta { bounds: true, ..c.take_vision(&eye, None) };
         let (record, mode) = c.take_self_record(Some(snapshot), mob, eye_atom);
+        let self_appid = if eye.turf_eye.is_some() {
+            c.self_appearance_appid(Some(snapshot), mob, dir)
+        } else {
+            identity_appid
+        };
         c.send(
             S2C_WORLDSTATE,
             &snapshot.worldstate_for_live_eye_mode(
-                x, y, z, dir, true, viewport, &eye, record, &delta, identity_appid,
+                x, y, z, dir, true, viewport, &eye, record, &delta, self_appid,
                 mode, mob, eye_atom,
             ),
         );
@@ -6692,6 +6882,7 @@ impl Server {
             .filter(|value| value.tag == 0x29)
             .map_or(mob, |value| value.data);
         let eye = eye_state_for_vm(vm, eye_atom, view_mode).map(|mut eye| {
+            eye.turf_eye = explicit_turf_eye(vm, mob, eye_atom);
             if let Some(client) = client_id {
                 eye.pixel = super::wire::pixel_offsets(vm, client);
             }
@@ -6845,6 +7036,9 @@ impl Server {
 
     fn on_command(&mut self, idx: usize, typ: u16, body: &[u8]) -> Result<(), String> {
         self.note_input(self.clients[idx].conn_id, typ);
+        if matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET | C2S_TOPIC) {
+            self.clients[idx].ui_event("received", typ, body.len());
+        }
         match typ {
             C2S_RESDECLARE => {
                 if body.len() < 4 {
@@ -6967,6 +7161,15 @@ impl Server {
                     });
                     return Ok(());
                 };
+                if ui_events() {
+                    // Stock tgui uses a client Topic for window readiness. Match only
+                    // these two public markers and never emit the URL or its values.
+                    let mut fields = href.trim_start_matches('?').split([';', '&']);
+                    if fields.clone().any(|s| s == "tgui=1") && fields.clone().any(|s| s == "type=ready")
+                        && fields.any(|s| s == "window_id=browseroutput") {
+                        self.clients[idx].ui_event("chat_ready", typ, body.len());
+                    }
+                }
                 let connection = self.clients[idx].conn_id;
                 self.topics.push(TopicInvocation { connection, href: href.clone() });
                 self.clients[idx].log(super::format_wire_topic_log(
@@ -6993,8 +7196,10 @@ impl Server {
                             super::escape_log_text(&value)
                         );
                     }
-                    self.winget_sent.retain(|&(id, _)| id != req_id);
-                    self.winget_replies.push((req_id, value));
+                    if self.winget_sent.get(&req_id).is_some_and(|&(owner, _)| owner == self.clients[idx].conn_id) {
+                        self.winget_sent.remove(&req_id);
+                        self.winget_replies.push((req_id, value));
+                    }
                 } else if wire_log_enabled() && body.contains(&0) {
                     eprintln!("[net] winget answer with unreadable req id");
                 }
@@ -7341,7 +7546,10 @@ impl Server {
         let c = &mut self.clients[idx];
         let now = Instant::now();
         let (pkt, total, off, body_payload, complete, freed) = {
-            let Some(t) = c.transfers.get_mut(&pull.rid) else { return };
+            let Some(t) = c.transfers.get_mut(&pull.rid) else {
+                c.ui_event("unknown_transfer", C2S_RESOURCE, 0);
+                return;
+            };
             let total = t.total;
             let payload_len = t.payload.len();
             if pull.next_pkt == 0 || pull.next_pkt >= total {
@@ -7623,6 +7831,23 @@ mod tests {
         server.clients[0].view.as_mut().unwrap().eye = 1;
         let eye = server.clients[0].self_appearance_appid(server.world.as_ref(), 900, 2);
         assert_eq!(eye, 3, "eye perspective names the eye atom's appearance");
+
+        // A fixed turf eye is absent from the movable table. Its self-record
+        // appearance still follows the eye as it does for a remote movable.
+        let c = &mut server.clients[0];
+        let self_ref = c.self_rec.reference;
+        let view = c.view.as_mut().unwrap();
+        view.eye = 123;
+        view.eye_state.turf_eye = Some((5, 5, 0));
+        assert!(c.cache_state().contains("turf_eye: (5, 5, 0)"));
+        let eye = c.self_appearance_appid(server.world.as_ref(), 900, 2);
+        assert_eq!(eye, 2, "the chart cell supplies the look when the player is elsewhere");
+        let (record, mode) = c.take_self_record(server.world.as_ref(), 900, 123);
+        assert_eq!((record.reference, mode), (self_ref, SelfRecordMode::Full));
+        let view = c.view.as_mut().unwrap();
+        view.eye = 900;
+        view.eye_state.turf_eye = None;
+        assert_eq!(c.self_appearance_appid(server.world.as_ref(), 900, 2), 4242);
     }
 
     #[test]
@@ -7824,6 +8049,61 @@ mod tests {
         assert_eq!(server.clients.len(), 1);
         assert_eq!(server.clients[0].conn_id, second.connection);
         assert_eq!(server.clients[0].display_key, "door fixture");
+    }
+
+    #[test]
+    fn door_constructor_gets_its_skin_reply_before_releasing_browser_output() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            door: Some(super::super::door::fixture_settings()),
+            resources: vec![ResourceFile::new("fixture.css", vec![1, 2, 3])],
+            ..ServerConfig::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut peer = MockClient::handshake(&mut server, addr);
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let conn = server.clients[0].conn_id;
+        server.clients[0].phase = Phase::AwaitingAdmission;
+        server.clients[0].player_ready = true;
+        server.lifecycle.held.insert(conn);
+        assert!(server.begin_client_new(conn));
+        assert!(server.bind_vm_client(conn, 17));
+
+        crate::runtime::with_test_vm(|vm| {
+            server.begin_map_tick(vm);
+            server.send_browse_rsc(&[17], 0, "fixture.css");
+            server.send_to_clients(&[17], S2C_BROWSE, b"document");
+            vm.outbound.borrow_mut().push(crate::Outbound::WinGet {
+                client: 17, control: "mapwindow".into(), prop: "size".into(), req: 23, flag: 0,
+            });
+            crate::publish_outbound(&mut server, vm, true);
+        });
+        assert!(server.clients[0].res_listed);
+        assert_eq!(server.clients[0].res_decl_credits, 1);
+        assert!(server.take_winget_replies().is_empty());
+        peer.send(&mut server, C2S_PRODUCED, &[]);
+        let initial = peer.read_until(S2C_WINGET);
+        assert!(initial.iter().any(|(kind, _)| *kind == S2C_SKIN_TEXT));
+        let world = server.world.as_ref().unwrap();
+        let grids = world.empty_view_grids(world.viewport());
+        assert!(initial.contains(&(S2C_MAPGRID, grids.0)));
+        assert!(initial.contains(&(S2C_TURFGRID, grids.1)));
+        assert!(initial.iter().any(|(kind, body)| *kind == S2C_WORLDSTATE && body.ends_with(&[0; 11])));
+        assert!(!initial.iter().any(|(kind, _)| matches!(*kind, S2C_BROWSE | S2C_BROWSE_RSC | S2C_HUD | S2C_REFBIND)));
+        assert!(!server.clients[0].sent_refresh);
+        peer.send(&mut server, S2C_WINGET, &winget_reply("320x240", 23));
+        assert_eq!(server.take_winget_replies(), [(23, "320x240".to_owned())]);
+        assert!(server.lifecycle.held.contains(&conn));
+
+        server.finish_client_new(conn);
+        server.poll(Duration::ZERO).unwrap();
+        let scene = peer.read_until(S2C_WORLDSTATE);
+        let kinds: Vec<_> = scene.iter().map(|(kind, _)| *kind).collect();
+        assert!(kinds.windows(2).any(|p| p == [S2C_BROWSE_RSC, S2C_BROWSE]));
+        assert!(!kinds.contains(&S2C_SKIN_TEXT));
+        assert!(!kinds.contains(&S2C_RESLIST));
+        assert_eq!(server.clients[0].pending_ui_bytes, 0);
+        assert!(server.lifecycle.admitted(&server.clients[0]));
     }
 
     #[test]
@@ -8165,12 +8445,12 @@ mod tests {
         state.set(42, Some(vis_movable_holder(42, &[43])));
         assert_eq!(c.known_vis_ref(777), Some((Table::Obj, 40)));
         assert_eq!(c.known_vis_ref(900), Some((Table::Mob, 80)));
-        assert_eq!(c.reachable_vis(&world, &state), HashSet::from([900, 42, 43]));
+        assert_eq!(c.reachable_vis(&world, &state).movables, HashSet::from([900, 42, 43]));
         state.set(777, None);
-        assert_eq!(c.reachable_vis(&world, &state), HashSet::from([42, 43]));
+        assert_eq!(c.reachable_vis(&world, &state).movables, HashSet::from([42, 43]));
         c.hold(Table::Obj, &vis_obj(42, 42, 1));
         state.set(778, None);
-        assert!(c.reachable_vis(&world, &state).is_empty());
+        assert!(c.reachable_vis(&world, &state).movables.is_empty());
     }
 
     #[test]
@@ -8390,11 +8670,11 @@ mod tests {
         state.set(901, None);
         c.begin_map();
         state.set(901, Some(vis_movable_holder(901, &[904, 977])));
-        assert_eq!(c.reachable_vis(&world, &state), HashSet::from([901, 904, 922, 925, 977]));
+        assert_eq!(c.reachable_vis(&world, &state).movables, HashSet::from([901, 904, 922, 925, 977]));
         // An off-map held atom remains nameable for its own vis record. It does
         // not independently root its children.
         assert!(c.visible_holders(&state, None).contains(&903));
-        assert!(!c.reachable_vis(&world, &state).contains(&923));
+        assert!(!c.reachable_vis(&world, &state).movables.contains(&923));
     }
 
     fn vis_items_of(record: &super::super::vis::VisRecord) -> Vec<u32> {

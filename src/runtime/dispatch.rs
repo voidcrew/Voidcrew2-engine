@@ -62,9 +62,9 @@ impl<'a> MethodIndex<'a> {
         (operand == id && hit.class == class).then_some(hit)
     }
 
-    fn cached_call(&self, var: &Var, class: usize, cache: Val) -> Option<usize> {
+    fn cached_call(&self, var: &Var, class: usize) -> Option<usize> {
         match *var {
-            Var::StaticProc(id) if cache.tag != 0x28 => {
+            Var::StaticProc(id) => {
                 let hit = self.static_hit(id as usize, class)?;
                 // Native matrices can share a fallback class with ordinary datums.
                 (!hit.matrix_builtin).then_some(hit.method.unwrap_or(id as usize))
@@ -443,36 +443,20 @@ impl<'a> Vm<'a> {
             }
         }
 
-        // Implicit proc calls use the frame src; receiver calls that were not wrapped
-        // in an explicit set_cache use whatever receiver the cache holds.
-        let mut target = if let Some(receiver) = receiver {
-            receiver
-        } else if let Var::StaticProc(id) = &var {
-            let owner = self.proc_class.get(*id as usize).copied();
-            let caller = self.proc_class.get(self.exec.cur_proc.get()).copied();
-            if owner != caller && f.cache.get().tag == 0x29 {
-                f.cache.get()
-            } else {
-                f.src
-            }
-        } else {
-            f.cache.get()
-        };
-        // `a.f()`, and implicit `f()` inside a proc (compiled as `src.f()`), name their
-        // receiver; dd.exe refuses to run a proc on one that isn't an object.
-        let mut explicit = receiver.is_some();
+        // A bare method operand reuses the receiver register. Even f() names src
+        // via SetCache, unless the compiler already has src in that register.
+        let mut target = receiver.unwrap_or_else(|| f.cache.get());
         while let Var::SetCache(lhs, rhs) = var {
             let t = self.read_var(f, &lhs)?;
             f.set_cache(t);
             target = t;
             var = *rhs;
-            explicit = true;
         }
         self.check_gc_read(f, target);
         if target.tag == 0x29 && !self.debug.dynamic
             && let Some(methods) = self.method_index.get()
             && let Some(class) = self.dispatch_classes(target)
-            && let Some(proc) = methods.cached_call(&var, class, f.cache.get())
+            && let Some(proc) = methods.cached_call(&var, class)
         {
             return self.invoke_resolved(proc, target, argv, arglist, f, depth);
         }
@@ -481,7 +465,7 @@ impl<'a> Vm<'a> {
             Var::DynamicProc(id) | Var::Field(id) => Some(self.string_text(*id)),
             _ => None,
         };
-        if explicit && matches!(target.tag, 0x00 | 0x06 | 0x2A) {
+        if matches!(target.tag, 0x00 | 0x06 | 0x2A) {
             let name = method.unwrap_or_default();
             return Err(format!("Cannot execute {}.{name}().", self.describe_arg(f, target)));
         }
@@ -508,13 +492,10 @@ impl<'a> Vm<'a> {
                 // compile time, but the runtime src class may override it.
                 let mut resolved = id as usize;
                 if let Some(name) = &method {
-                    let cached = f.cache.get();
-                    if cached.tag == 0x28 {
-                        let owner = self.proc_class.get(resolved).map(|&c| c as usize);
-                        let owned_by_source = self.class_chain(self.dispatch_classes(target)).any(|class| Some(class) == owner);
-                        if !owned_by_source && let Some(result) = self.builtin_call(name, cached, native_args(), f) {
-                            return result;
-                        }
+                    if target.tag == 0x28
+                        && let Some(result) = self.builtin_call(name, target, native_args(), f)
+                    {
+                        return result;
                     }
                     if !name.is_empty()
                         && let Some(class) = self.dispatch_classes(target)

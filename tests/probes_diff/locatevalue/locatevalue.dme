@@ -1,0 +1,55 @@
+/world
+    maxx = 2
+    maxy = 1
+    maxz = 1
+
+/datum/mind
+/datum/mind/child
+/datum/unrelated
+/obj/pod
+/proc/marker()
+/proc/second_marker()
+
+/proc/lookup(needle, haystack)
+    return locate(needle) in haystack
+
+// An instance is a prototype. A matching subtype or type-path entry can come first.
+/proc/t1()
+    var/datum/mind/needle = new
+    var/datum/mind/other = new
+    var/datum/mind/child/sub = new
+    var/datum/unrelated/U = new
+    var/list/value_slot = list("key" = needle)
+    return "[lookup(needle,list(other,needle)) == other]|[lookup(needle,list(U,sub,other)) == sub]|[isnull(lookup(sub,list(other)))]|[lookup(needle,list(/datum/mind,other)) == /datum/mind]|[isnull(lookup(needle,value_slot))]"
+
+// A plain or associative list matches the first list of its own kind.
+/proc/t2()
+    var/list/needle = list(11)
+    var/list/first = list(22)
+    var/alist/A = alist("key" = 13)
+    var/list/lists = list(A,first,needle)
+    return "[lookup(needle,lists) == first]|[lookup(A,lists) == A]|[lookup(/list,lists) == first]|[lookup(/alist,lists) == A]|[isnull(lookup(13,A))]"
+
+// Numbers and proc paths must match their values. Text still resolves as a reference.
+/proc/t3()
+    var/proc_path = /proc/marker
+    var/list/items = list(29,/proc/second_marker,7,proc_path,"plain text")
+    return "[lookup(7,items)]|[isnull(lookup(44,items))]|[lookup(proc_path,items) == proc_path]|[isnull(lookup("plain text",items))]|[isnull(lookup(0,list(null)))]"
+
+// Direct contents of atoms and areas use the same prototype match. World only accepts paths or refs.
+/proc/t4()
+    var/turf/T = locate(1,1,1)
+    var/area/A = T.loc
+    var/obj/pod/P = new(T)
+    var/obj/pod/child = new(P)
+    return "[lookup(child,T) == P]|[lookup(child,P) == child]|[lookup(T,A) == T]|[lookup(P,A) == P]|[isnull(lookup(P,world))]|[isnull(lookup(P,null))]"
+
+/world/New()
+    ..()
+    var/list/results = list()
+    results += "T1=[t1()]"
+    results += "T2=[t2()]"
+    results += "T3=[t3()]"
+    results += "T4=[t4()]"
+    text2file(jointext(results, "\n"), "oracle_locatevalue.txt")
+    del(world)
