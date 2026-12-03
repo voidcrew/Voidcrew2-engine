@@ -331,7 +331,7 @@ impl Checker {
         // A late lookup equals a phase-entry lookup only when every ancestor
         // and the reviewed datum binding survived unchanged. A move away and
         // back in one phase is still stale. Excessive nesting fails closed.
-        for _ in 0..64 {
+        for depth in 0..64 {
             if changes.get(&id).is_some_and(|epoch| *epoch > phase.epoch) {
                 return Err(CHANGED);
             }
@@ -354,6 +354,10 @@ impl Checker {
                 }
                 Some(0x08 | 0x09) => id = heap.loc_of(id).ok_or("unlocated_atom")?,
                 Some(0x0b) => return Err("area_may_span_levels"),
+                // Only the original subject may use a datum binding. Resolve
+                // its target on the next iteration so retirement/replacement
+                // is attributed to the generation that invalidated the phase.
+                _ if depth != 0 => return Err("nonspatial_owner_target"),
                 _ => {
                     let family = self
                         .bindings
@@ -367,9 +371,6 @@ impl Checker {
                     let atom = values.next().filter(|v| v.tag == 0x29).ok_or("unbound_datum")?;
                     if values.any(|value| value != atom) {
                         return Err("ambiguous_datum_binding");
-                    }
-                    if !matches!(heap.kind_of(atom.data), 0x08..=0x0a) {
-                        return Err("unbound_datum");
                     }
                     id = atom.data;
                 }
