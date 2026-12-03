@@ -3881,7 +3881,7 @@ fn run() {
         vars_proxies: Default::default(),
         alist_ids: Default::default(),
         bindings: tiles.as_ref().map(|map| map.bindings.clone()).unwrap_or_default(),
-        region_profile: runtime::region_profile::RegionProfile::open(&proc_paths),
+        region_profile: runtime::region_profile::RegionProfile::open(&proc_paths, &class_paths, &strings),
         grid: engine::phase::PhaseCell::new(MapGrid { dimensions: world_dims, turfs: grid_turfs, positions: MapPositions { arena: turf_pos_map, tiles: tiles.clone() } }),
         tiles,
         mutations: RefCell::new(Vec::new()),

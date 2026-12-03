@@ -6,6 +6,7 @@ edition = "2024"
 [features]
 checked-phase = []
 vm-counters = []
+level-check = []
 
 [dependencies]
 smallvec = { version = "1.16", features = ["union"] }

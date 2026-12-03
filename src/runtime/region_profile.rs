@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::time::{Duration, Instant};
+#[cfg(feature = "level-check")]
+mod check;
+#[cfg(feature = "level-check")]
+pub(crate) use check::Checker;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Region {
@@ -121,6 +125,9 @@ pub(super) struct RegionExec {
 
 pub(crate) struct RegionProfile {
     enabled: Cell<bool>,
+    #[cfg(feature = "level-check")]
+    pub(crate) checker: Option<Checker>,
+    trace: bool,
     all_writes: bool,
     next_phase: Cell<u64>,
     global_names: OnceCell<HashMap<usize, u32>>,
@@ -128,23 +135,30 @@ pub(crate) struct RegionProfile {
     rects: RefCell<Vec<[i32; 6]>>,
     owners: RefCell<HashMap<u32, Owner>>,
     sites: RefCell<HashMap<Fault, usize>>,
-    out: RefCell<BufWriter<File>>,
+    out: RefCell<BufWriter<Box<dyn Write>>>,
     tick: Cell<(u64, f64)>,
     busy: Cell<Duration>,
 }
 
 impl RegionProfile {
     pub(crate) fn assert_idle(&self) {
+        #[cfg(feature = "level-check")]
+        if let Some(check) = &self.checker { check.assert_idle(); }
         drop(self.rects.borrow_mut());
         drop(self.owners.borrow_mut());
         drop(self.sites.borrow_mut());
         drop(self.out.borrow_mut());
     }
 
-    pub(crate) fn open(paths: &[String]) -> Option<Box<Self>> {
-        let path = std::env::var_os("RUSTYOND_REGION_PROFILE")?;
-        let begin = std::env::var("RUSTYOND_REGION_BEGIN").ok();
-        let end = std::env::var("RUSTYOND_REGION_END").ok();
+    pub(crate) fn open(paths: &[String], _classes: &[String], _strings: &[String]) -> Option<Box<Self>> {
+        let path = std::env::var_os("RUSTYOND_REGION_PROFILE");
+        let check = cfg!(feature = "level-check") && std::env::var("RUSTYOND_LEVEL_CHECK").as_deref() == Ok("1");
+        let trace = path.is_some();
+        if !trace && !check { return None; }
+        let begin = std::env::var("RUSTYOND_REGION_BEGIN").ok()
+            .or_else(|| check.then(|| "/proc/rdprof_begin_sample".into()));
+        let end = std::env::var("RUSTYOND_REGION_END").ok()
+            .or_else(|| check.then(|| "/proc/rdprof_end_sample".into()));
         let all_writes = std::env::var("RUSTYOND_REGION_ALL_WRITES").as_deref() == Ok("1");
         let kinds = paths
             .iter()
@@ -156,14 +170,21 @@ impl RegionProfile {
                 } else if p == "/proc/rdprof_region_rect" {
                     Kind::Rect
                 } else {
-                    kind(p, all_writes)
+                    kind(p, all_writes || check)
                 }
             })
             .collect();
-        let mut out = BufWriter::new(File::create(path).expect("open RUSTYOND_REGION_PROFILE"));
+        let dest: Box<dyn Write> = match path {
+            Some(path) => Box::new(File::create(path).expect("open RUSTYOND_REGION_PROFILE")),
+            None => Box::new(std::io::sink()),
+        };
+        let mut out = BufWriter::new(dest);
         writeln!(out, "REGION\t{}", if all_writes { 2 } else { 1 }).unwrap();
         Some(Box::new(Self {
             enabled: Cell::new(begin.is_none()),
+            #[cfg(feature = "level-check")]
+            checker: check.then(|| Checker::new(_classes, _strings)),
+            trace,
             all_writes,
             next_phase: Cell::new(1),
             global_names: OnceCell::new(),
@@ -185,7 +206,7 @@ impl RegionProfile {
         let area = object_tag(f, id) == 0x0b;
         // Multi-level areas have only a representative coordinate. It does
         // not establish exclusive ownership of their vars or contents.
-        if self.all_writes && area {
+        if (self.all_writes || !self.trace) && area {
             return Region::default();
         }
         let Some(turf) = (if area { Some(id) } else { atom_turf(f, id) }) else {
@@ -261,7 +282,9 @@ impl RegionProfile {
     }
 
     pub(crate) fn var(&self, f: &Frame, var: &Var, value: Val, write: bool) {
-        if !self.enabled.get() {
+        #[cfg(feature = "level-check")]
+        if let Some(check) = &self.checker { check.variable(f, var, value, write); }
+        if !self.trace || !self.enabled.get() {
             return;
         }
         let (receiver, member) = match *var {
@@ -303,7 +326,9 @@ impl RegionProfile {
     }
 
     pub(crate) fn proxy(&self, f: &Frame, proxy: VarProxy, member: u32, value: Val, write: bool) {
-        if self.enabled.get() {
+        #[cfg(feature = "level-check")]
+        if let Some(check) = &self.checker { check.resume_or_error("aliased_index_or_proxy"); }
+        if self.trace && self.enabled.get() {
             let receiver = match proxy {
                 VarProxy::Obj(id) => Val::object(id),
                 VarProxy::Global => Val::null(),
@@ -333,7 +358,9 @@ impl RegionProfile {
     }
 
     pub(crate) fn object(&self, f: &Frame, v: Val, write: bool, op: &'static str) {
-        if self.enabled.get() && v.tag == 0x29 {
+        #[cfg(feature = "level-check")]
+        if let Some(check) = &self.checker { check.object(f, v); }
+        if self.trace && self.enabled.get() && v.tag == 0x29 {
             let class = f.heap().allocated_class(v.data).unwrap_or(SHARED);
             self.charge(
                 Owner {
@@ -348,7 +375,7 @@ impl RegionProfile {
     }
 
     pub(crate) fn list_child(&self, id: u32, value: Val) {
-        if self.enabled.get() && value.tag == 0x28 {
+        if self.trace && self.enabled.get() && value.tag == 0x28 {
             let parent = self.owners.borrow().get(&id).copied();
             if let Some(owner) = parent {
                 self.remember(value, owner);
@@ -357,7 +384,9 @@ impl RegionProfile {
     }
 
     pub(crate) fn list(&self, id: u32, write: bool, op: &'static str) {
-        if !self.enabled.get() {
+        #[cfg(feature = "level-check")]
+        if let Some(check) = &self.checker { check.list(id, write); }
+        if !self.trace || !self.enabled.get() {
             return;
         }
         if let Some(owner) = self.owners.borrow().get(&id).copied() {
@@ -385,6 +414,7 @@ impl RegionProfile {
     }
 
     pub(crate) fn line(&self, f: &Frame) {
+        if !self.trace { return; }
         ExecCtx::current().region.pos.set(Position {
             proc: f.proc_index,
             file: f.dbg_file,
@@ -444,6 +474,8 @@ impl RegionProfile {
         if let Some(parent) = units.last_mut() {
             parent.time += now.duration_since(parent.since);
         }
+        #[cfg(feature = "level-check")]
+        if let Some(check) = &self.checker { check.push(f, kind); }
         units.push(Unit {
             proc,
             subsystem,
@@ -491,6 +523,8 @@ impl RegionProfile {
         }
         if kind == Kind::Begin && !self.enabled.replace(true) {
             self.busy.set(Duration::ZERO);
+            #[cfg(feature = "level-check")]
+            if let Some(check) = &self.checker { check.begin(); }
             // Measurement starts midway through a drain.
             vm.exec.region.envelope.set(Some(Instant::now()));
             writeln!(
@@ -504,6 +538,8 @@ impl RegionProfile {
         if kind == Kind::End && self.enabled.replace(false) {
             self.end_envelope();
             self.flush_tick();
+            #[cfg(feature = "level-check")]
+            if let Some(check) = &self.checker { check.end(); }
             let mut out = self.out.borrow_mut();
             writeln!(out, "M\tend\t{}\t{}", vm.now.get(), f.world.time.get()).unwrap();
             out.flush().unwrap();
@@ -565,6 +601,12 @@ impl RegionProfile {
         let mut unit = units.pop().unwrap();
         if self.enabled.get() {
             unit.time += unit.since.elapsed();
+        }
+        #[cfg(feature = "level-check")]
+        if let Some(check) = &self.checker {
+            check.pop(unit.time.as_nanos(), unit.home.z != 0, self.enabled.get());
+        }
+        if self.trace && self.enabled.get() {
             let ids = unit.faults.map(|f| self.site_id(vm, f));
             let global_read = self.site_id(vm, unit.global_read);
             let writes: Vec<_> = unit
@@ -634,6 +676,8 @@ impl RegionProfile {
     fn flush_tick(&self) {
         let (tick, wt) = self.tick.get();
         let busy = self.busy.take().as_nanos();
+        #[cfg(feature = "level-check")]
+        if let Some(check) = &self.checker { check.busy(busy); }
         let mut out = self.out.borrow_mut();
         writeln!(out, "T\t{tick}\t{wt}\t{busy}").unwrap();
         out.flush().unwrap();

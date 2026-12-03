@@ -433,6 +433,10 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn exec_slice(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, mut pc: usize, resumed: bool) -> Result<Outcome, String> {
         let _region = self.world.region_profile.as_ref().and_then(|p| p.enter(self, f, self.exec.cur_proc.get()));
+        #[cfg(feature = "level-check")]
+        if resumed && let Some(check) = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()) {
+            check.resume_or_error("resumed_continuation");
+        }
         self.exec.open_tries.set(self.exec.open_tries.get() + f.tries.len());
         let profile_proc = self.exec.cur_proc.get();
         let native_start = (self.native_sample_proc == Some(profile_proc)).then(|| {
@@ -467,6 +471,10 @@ impl<'a> Vm<'a> {
             if let Err(e) = &out
                 && !extra
             {
+                #[cfg(feature = "level-check")]
+                if let Some(check) = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()) {
+                    check.resume_or_error("runtime_error");
+                }
                 if capture {
                     crate::profiler::error();
                 }
@@ -986,6 +994,8 @@ impl<'a> Vm<'a> {
         // Per-op observers and boot checkpoints need the original dispatch boundary.
         let pair = !capture && !self.debug.profile && !self.debug.profile_ops && !self.debug.mi
             && f.world.region_profile.is_none();
+        #[cfg(feature = "level-check")]
+        let check = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()).filter(|c| c.active());
         // A chained call (`obj.method()`) is compiled as `SetVar cache`,
         // `PushCache`, arguments, `PopCache`, `Call static_proc[...]`. Remember the
         // PopCache so the call uses the restored cache as its receiver instead of
@@ -1027,6 +1037,10 @@ impl<'a> Vm<'a> {
                     budget += 1;
                     pc = next;
                 }
+            }
+            #[cfg(feature = "level-check")]
+            if let Some(check) = check {
+                check.opcode(f, words, pc, stack);
             }
             let here = pc;
             let instruction = DECODED.then(|| decoded[pc]);
