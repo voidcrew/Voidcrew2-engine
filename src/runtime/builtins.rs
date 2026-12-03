@@ -612,7 +612,7 @@ impl<'a> Vm<'a> {
     /// Flag the owner of a tracked `verbs` list after an actual mutation. TG's
     /// `add_verb` is a DMB proc that uses `verbs +=`, so this is what drives the
     /// runtime `0x0026` appearance refresh for admin verbs.
-    fn mark_verbs_list_dirty(&self, id: u32) {
+    pub(super) fn mark_verbs_list_dirty(&self, id: u32) {
         if let Some(&owner) = self.verb_list_owners.borrow().get(&id) {
             self.mark_verbs_dirty(owner);
         }
@@ -878,6 +878,13 @@ impl<'a> Vm<'a> {
             "Join" | "Add" | "Remove" | "RemoveAll" | "Find" | "Copy" | "Cut" | "Insert"
                 | "Swap" | "Splice"
         );
+        if list_method && target.tag == 0x28 {
+            let result = self.list_method(cname, target.data, argv, f);
+            if let Err(why) = self.savefile_dir_changed(target.data) {
+                return Some(Err(why));
+            }
+            return Some(result);
+        }
         if list_method
             && (is_typepath_list_default(target)
                 || matches!(target.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20))
@@ -1220,20 +1227,6 @@ impl<'a> Vm<'a> {
                 return Some(Ok(out));
             }
             return Some(Ok(Val::null()));
-        }
-        if target.tag == 0x28 {
-            let known = matches!(
-                cname,
-                "Join" | "Add" | "Remove" | "RemoveAll" | "Find" | "Copy" | "Cut" | "Insert"
-                    | "Swap" | "Splice"
-            );
-            if known {
-                let result = self.list_method(cname, target.data, argv, f);
-                if let Err(why) = self.savefile_dir_changed(target.data) {
-                    return Some(Err(why));
-                }
-                return Some(result);
-            }
         }
         None
     }
