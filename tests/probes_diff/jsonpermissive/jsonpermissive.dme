@@ -1,0 +1,3 @@
+#define PROBE "jsonpermissive"
+#include "jsonpermissive.dm"
+#include "../_shared/oracle.dm"
