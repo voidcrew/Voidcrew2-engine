@@ -119,7 +119,12 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn truthy(&self, v: &Val) -> bool {
         if v.tag == 0x06 {
-            return !self.string_of(v.data).is_empty();
+            let index = v.data as usize;
+            if let Some(text) = self.strings.get(index) {
+                return !text.is_empty();
+            }
+            return self.world.dyn_strings.borrow().get(index - self.strings.len())
+                .is_some_and(|text| !text.is_empty());
         }
         // A deleted object's references read as null.
         if v.tag == 0x29 {

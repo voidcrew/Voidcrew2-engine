@@ -158,6 +158,7 @@ pub(crate) struct WorldState {
     /// read must return a non-list sentinel, not the first element.
     pub(crate) class_list_defaults: Vec<Vec<(u32, u32)>>,
     pub(crate) strings: Rc<Vec<String>>,
+    pub(crate) atom_fields: std::cell::OnceCell<Box<[AtomField]>>,
     pub(crate) dyn_strings: PhaseCell<Vec<String>>,
     pub(crate) intern: PhaseCell<HashMap<String, u32>>,
     pub(crate) key_ids: Vec<u32>,
@@ -847,12 +848,10 @@ fn cell_rank(dimensions: (i32, i32, i32), coords: (i32, i32, i32)) -> usize {
 pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     #[cfg(feature = "vm-counters")]
     let _scope = crate::vm_counters::scopes::native("set_loc");
-    let loc = if loc.tag == 0x29 && matches!(object_tag(f, loc.data), 0x08..=0x0b) {
-        loc
-    } else {
-        Val::null()
-    };
-    if loc.tag == 0x29 {
+    let next_kind = if loc.tag == 0x29 { object_tag(f, loc.data) } else { 0 };
+    let loc = if matches!(next_kind, 0x08..=0x0b) { loc } else { Val::null() };
+    if loc.tag == 0x29 && loc.data == id { return; }
+    if matches!(next_kind, 0x08 | 0x09) {
         let mut ancestor = Some(loc.data);
         while let Some(next) = ancestor {
             if next == id {
@@ -872,11 +871,10 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     }
     let previous_data = previous;
     let next_data = (loc.tag == 0x29).then_some(loc.data);
-    let is_turf = matches!(object_tag(f, id), 0x0A);
-    let previous_area = previous.filter(|&id| matches!(object_tag(f, id), 0x0B));
-    let next_area = (loc.tag == 0x29 && matches!(object_tag(f, loc.data), 0x0B))
-        .then_some(loc.data);
-    if f.heap().exists(id) {
+    let class = f.heap().class_of(id);
+    let kind = class.map(|c| f.world.class_tags.get(c as usize).copied().unwrap_or(0x20));
+    let is_turf = kind == Some(0x0a);
+    if class.is_some() {
         if is_turf {
             f.heap().set_untracked(id, f.world.loc_id_spatial, loc);
         } else {
@@ -909,12 +907,12 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
             // A turf leaving an area invalidates that area's cached first turf;
             // the next x/y/z read recomputes it from the grid. A turf joining
             // an area becomes its first turf if it is earlier in cell order.
-            if let Some(area) = previous_area {
+            if let Some(area) = previous.filter(|&id| object_tag(f, id) == 0x0b) {
                 if grid.positions.get(&area) == Some(&coords) {
                     grid.positions.remove(&area);
                 }
             }
-            if let Some(area) = next_area {
+            if let Some(area) = next_data.filter(|_| next_kind == 0x0b) {
                 let replace = grid.positions.get(&area).copied().is_none_or(|old| {
                     cell_rank(grid.dimensions, coords) < cell_rank(grid.dimensions, old)
                 });
@@ -924,7 +922,7 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
             }
         }
     }
-    if previous_data != next_data && matches!(object_tag(f, id), 0x08 | 0x09) {
+    if previous_data != next_data && matches!(kind, Some(0x08 | 0x09)) {
         if let Some(tiles) = &f.world.tiles {
             if let Some(loc) = previous_data.filter(|id| is_tile(*id)) { tiles.move_member(loc, false); }
             if let Some(loc) = next_data.filter(|id| is_tile(*id)) { tiles.move_member(loc, true); }
@@ -1690,64 +1688,90 @@ pub(crate) fn readonly_write_error(f: &Frame, owner: Val, name: &str, is_client:
     (tag == 0x08 && name == "group").then(|| "Cannot write to mob.group.".to_owned())
 }
 
-/// What an atom's built-in var stores for a written value (dd.exe,
-/// tests/probes_diff/builtinwrites T8/T10): the flag vars keep one bit, and the
-/// text vars keep only text.
-fn coerce_atom_var(f: &Frame, id: u32, val: Val) -> Val {
-    let Some(name) = f.world.strings.get(id as usize).map(String::as_str) else { return val };
-    // Numeric appearance vars are converted to their stored width before they are
-    // read back. Non-numbers store 0; NaN stores 0 for the integer fields. `dir` is
-    // handled by set_var because obj/mob zero/unchanged writes are skipped.
-    let number = || -> f32 {
-        if val.tag == 0x2A {
-            let x = val.as_f32();
-            if x.is_nan() { 0.0 } else { x.trunc() }
-        } else {
-            0.0
-        }
-    };
-    match name {
-        "alpha" => return Val::num(number().clamp(0.0, 255.0)),
-        "pixel_x" | "pixel_y" | "pixel_z" | "pixel_w"
-        | "maptext_x" | "maptext_y" => return Val::num(number().clamp(-32767.0, 32767.0)),
-        "maptext_width" | "maptext_height" => {
-            let n = number();
-            return Val::num(if n <= 0.0 { 32.0 } else { n.min(65535.0) });
-        }
-        "invisibility" | "infra_luminosity" | "luminosity" => {
-            return Val::num(number().clamp(-127.0, 127.0));
-        }
-        "dir" => return val,
-        _ => {}
-    }
-    let is_flag = matches!(name, "density" | "opacity" | "override" | "mouse_drop_zone");
-    let is_text = matches!(name, "name" | "desc" | "suffix" | "text" | "icon_state" | "maptext");
-    if !is_flag && !is_text {
-        return val;
-    }
-    if is_text {
-        return if val.tag == 0x06 { val } else { Val::null() };
-    }
-    Val::num(if val.truthy() { 1.0 } else { 0.0 })
+#[derive(Clone, Copy, Default)]
+enum AtomCoercion {
+    #[default]
+    None,
+    Alpha,
+    Offset,
+    MapSize,
+    SignedByte,
+    Flag,
+    Text,
 }
 
-/// Var ids that can change an atom's `0x0026` appearance or its map placement.
-fn is_visual_field(f: &Frame, id: u32) -> bool {
-    let Some(name) = f.world.strings.get(id as usize).map(String::as_str) else {
-        return false;
-    };
-    // Every appearance field the wire encodes (MakeProtoObjAppearance/SetAnimVar).
-    matches!(
-        name,
-        "name" | "icon" | "icon_state" | "dir" | "layer" | "color" | "alpha"
-            | "invisibility" | "pixel_x" | "pixel_y" | "pixel_w" | "pixel_z"
-            | "glide_size" | "plane" | "blend_mode" | "render_source" | "render_target"
-            | "appearance_flags" | "verbs" | "transform" | "opacity" | "density"
-            | "mouse_opacity" | "animate_movement" | "maptext" | "maptext_width" | "maptext_height" | "maptext_x"
-            | "maptext_y" | "suffix" | "text" | "luminosity" | "mouse_over_pointer"
-            | "mouse_drag_pointer" | "mouse_drop_pointer" | "icon_w" | "icon_z" | "vis_flags"
-            | "infra_luminosity" | "screen_loc" | "filters" | "overlays" | "underlays"
-    )
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AtomField {
+    coercion: AtomCoercion,
+    effects: u8,
+}
+
+impl AtomField {
+    const VISUAL: u8 = 1;
+    const LIGHT_INPUT: u8 = 2;
+    pub(super) const HOLDER: u8 = 4;
+
+    fn new(name: &str) -> Self {
+        use AtomCoercion::*;
+        let coercion = match name {
+            "alpha" => Alpha,
+            "pixel_x" | "pixel_y" | "pixel_z" | "pixel_w" | "maptext_x" | "maptext_y" => Offset,
+            "maptext_width" | "maptext_height" => MapSize,
+            "invisibility" | "infra_luminosity" | "luminosity" => SignedByte,
+            "density" | "opacity" | "override" | "mouse_drop_zone" => Flag,
+            "name" | "desc" | "suffix" | "text" | "icon_state" | "maptext" => Text,
+            _ => None,
+        };
+        // Every appearance field the wire encodes (MakeProtoObjAppearance/SetAnimVar).
+        let visual = matches!(
+            name,
+            "name" | "icon" | "icon_state" | "dir" | "layer" | "color" | "alpha"
+                | "invisibility" | "pixel_x" | "pixel_y" | "pixel_w" | "pixel_z"
+                | "glide_size" | "plane" | "blend_mode" | "render_source" | "render_target"
+                | "appearance_flags" | "verbs" | "transform" | "opacity" | "density"
+                | "mouse_opacity" | "animate_movement" | "maptext" | "maptext_width" | "maptext_height" | "maptext_x"
+                | "maptext_y" | "suffix" | "text" | "luminosity" | "mouse_over_pointer"
+                | "mouse_drag_pointer" | "mouse_drop_pointer" | "icon_w" | "icon_z" | "vis_flags"
+                | "infra_luminosity" | "screen_loc" | "filters" | "overlays" | "underlays"
+        );
+        let input = matches!(name, "opacity" | "directional_opacity" | "luminosity" | "invisibility" | "flags_1" | "dir");
+        let holder = matches!(name, "lighting_object" | "underlays" | "appearance" | "vars");
+        let effects = (u8::from(visual) * Self::VISUAL)
+            | (u8::from(input) * Self::LIGHT_INPUT)
+            | (u8::from(holder) * Self::HOLDER);
+        Self { coercion, effects }
+    }
+
+    pub(super) fn has(self, effect: u8) -> bool { self.effects & effect != 0 }
+
+    fn coerce(self, value: Val) -> Val {
+        use AtomCoercion::*;
+        let number = || {
+            let x = value.as_f32();
+            if x.is_nan() { 0. } else { x.trunc() }
+        };
+        match self.coercion {
+            None => value,
+            Alpha => Val::num(number().clamp(0., 255.)),
+            Offset => Val::num(number().clamp(-32767., 32767.)),
+            MapSize => {
+                let n = number();
+                Val::num(if n <= 0. { 32. } else { n.min(65535.) })
+            }
+            SignedByte => Val::num(number().clamp(-127., 127.)),
+            Flag => Val::num(u8::from(value.truthy()) as f32),
+            Text => if value.tag == 0x06 { value } else { Val::null() },
+        }
+    }
+}
+
+impl WorldState {
+    /// Static field names and their engine-side effects are shared by every
+    /// turf generation. Dynamic ids retain the generic observer path.
+    pub(super) fn atom_field(&self, id: u32) -> Option<AtomField> {
+        self.atom_fields.get_or_init(|| self.strings.iter().map(|s| AtomField::new(s)).collect())
+            .get(id as usize).copied()
+    }
 }
 
 /// The bytecode field cache and dynamic writes share coercion, observers and barriers.
@@ -1796,7 +1820,8 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
         }
     }
     let is_atom = matches!(kind, 0x08..=0x0b);
-    let val = if is_atom { coerce_atom_var(f, id, val) } else { val };
+    let field = if is_atom { f.world.atom_field(id) } else { None };
+    let val = field.map_or(val, |f| f.coerce(val));
     // Insertion already found the previous own value. Only an absent
     // entry needs the class row to recover the old effective value.
     let old = match site {
@@ -1807,17 +1832,18 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
     if is_dir {
         f.world.dir_set.note_write(object, class, kind, old, val);
     }
-    if is_atom && old != Some(val)
+    if old != Some(val) && field.is_some_and(|f| f.has(AtomField::VISUAL))
         && (f.world.journal_enabled.get()
             || (is_tile(object) && f.world.tiles.as_ref().is_some_and(|tiles| tiles.has_installed_looks())))
-        && is_visual_field(f, id)
     {
         f.world.note_mutation(MapMutation::Visual(object));
     }
-    if is_atom && old != Some(val) {
+    if is_atom && old != Some(val) && field.is_none_or(|f| f.has(AtomField::LIGHT_INPUT)) {
         f.world.light_field_changed(object, kind, id);
     }
-    super::filters::after_var_write(f, object, id, old != Some(val));
+    if !is_atom {
+        super::filters::after_var_write(f, object, id, old != Some(val));
+    }
 }
 
 pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
@@ -3147,6 +3173,7 @@ pub(super) mod multi_vm_tests {
                 mutation_index: RefCell::new(HashMap::new()),
                 lighting: Default::default(),
                 has_planned_light_holders: Cell::new(false),
+                atom_fields: Default::default(),
                 journal_enabled: Cell::new(false),
                 time: Cell::new(0.0),
                 animation_clock_gap: Cell::new(0.0),

@@ -6918,6 +6918,11 @@ impl<'a> Vm<'a> {
         if !self.world.has_planned_light_holders.get() {
             return;
         }
+        let observed = self.world.atom_field(field).map_or_else(
+            || matches!(self.string_text(field).as_ref(), "lighting_object" | "underlays" | "appearance" | "vars"),
+            |f| f.has(AtomField::HOLDER),
+        );
+        if !observed { return; }
         let receiver = f.cache.get();
         // These receivers have their own native fields or class defaults. Other
         // bare operands use field_target, including cache-less writes to src.
@@ -6926,12 +6931,7 @@ impl<'a> Vm<'a> {
         }
         let Some(owner) = field_target(f) else { return };
         if !crate::engine::tiles::is_tile(owner as u32) { return; }
-        let observed = |name: &str| matches!(name, "lighting_object" | "underlays" | "appearance" | "vars");
-        let observes_holder = self.strings.get(field as usize)
-            .map_or_else(|| observed(&self.string_of(field)), |name| observed(name));
-        if observes_holder {
-            crate::engine::lighting::materialize_holder(self, owner as u32);
-        }
+        crate::engine::lighting::materialize_holder(self, owner as u32);
     }
 
     pub(super) fn observe_lighting_turf(&self, owner: Val) {

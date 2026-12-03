@@ -7,7 +7,9 @@ mod turf;
 
 use super::bridge::{BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
 use crate::runtime::refcount::HostRoots;
-use crate::runtime::{Frame, Val, Var, Vm, atom_coords, object_loc, set_loc};
+use crate::runtime::{CallArgs, Frame, Val, Var, Vm, atom_coords, object_loc, set_loc};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 const TURF: u8 = 1;
 const AREA: u8 = 2;
@@ -137,6 +139,7 @@ fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     };
     let mut run = Transfer {
         timings: timings.as_ref(),
+        methods: RefCell::new(HashMap::new()),
         vm,
         caller: f,
         depth: cx.depth + 1,
@@ -180,6 +183,7 @@ fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
 struct Transfer<'v, 'a> {
     timings: Option<&'v timing::Timings>,
+    methods: RefCell<HashMap<(usize, &'static str), Option<usize>>>,
     vm: &'v Vm<'a>,
     caller: &'v Frame,
     depth: usize,
@@ -231,17 +235,19 @@ impl Transfer<'_, '_> {
         object_loc(self.caller, v.data).map_or_else(Val::null, Val::object)
     }
 
-    fn method(&self, obj: Val, name: &str) -> Option<usize> {
-        self.vm.class_method(self.vm.dispatch_classes(obj)?, name)
+    fn method(&self, obj: Val, name: &'static str) -> Option<usize> {
+        let class = self.vm.dispatch_classes(obj)?;
+        *self.methods.borrow_mut().entry((class, name))
+            .or_insert_with(|| self.vm.class_method(class, name))
     }
 
-    fn is_base(&self, obj: Val, name: &str, path: &str) -> bool {
+    fn is_base(&self, obj: Val, name: &'static str, path: &str) -> bool {
         self.method(obj, name).is_some_and(|idx| {
             self.vm.proc_paths[idx] == path && self.vm.previous_proc[idx].is_none()
         })
     }
 
-    fn call(&self, obj: Val, name: &str, args: &[Val]) -> Result<Val, String> {
+    fn call(&self, obj: Val, name: &'static str, args: &[Val]) -> Result<Val, String> {
         let idx = self
             .method(obj, name)
             .ok_or_else(|| format!("missing hull callback {name}"))?;
@@ -252,7 +258,7 @@ impl Transfer<'_, '_> {
         let _time = self.timings.map(|timings| timings.start(name));
         let result = self
             .vm
-            .call_frame(idx, args.to_vec(), self.depth, obj, self.caller)?;
+            .call_frame_args(idx, CallArgs::from_slice(args), self.depth, obj, self.caller)?;
         if self.vm.exec.suspended.replace(false) {
             return Err(format!("{name} yielded during synchronous hull transfer"));
         }
