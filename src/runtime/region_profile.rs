@@ -266,6 +266,10 @@ impl RegionProfile {
         }
         let (receiver, member) = match *var {
             Var::Field(id) if f.cache.get().tag != 0 => (f.cache.get(), id),
+            // A bare field in set_var/get_var resolves through field_target
+            // to src when there is no cached receiver. Explicit null member
+            // accesses are rejected by read_on_receiver/write_receiver first.
+            Var::Field(id) if self.all_writes && f.src.tag == 0x29 => (f.src, id),
             Var::Global(slot) => {
                 if !self.all_writes && !write && value.tag != 0x28 {
                     return;

@@ -21,6 +21,7 @@ assert ai[-1] == fire[-1]
 assert sites[int(ai[-3])][-1] == "global"
 writes = {int(site): int(count) for site, count in (pair.split(":") for pair in ai[-2].split(","))}
 assert int(ai[9]) in writes and all(count >= 1 for count in writes.values())
+assert any(sites[site][3:5] == ["/datum/ai_controller", "plans"] for site in writes)
 foreign_scores = [sites[site] for site in writes if sites[site][4] == "score" and sites[site][-1] == "foreign"]
 globals_written = [sites[site] for site in writes if sites[site][4] == "shared_score"]
 assert foreign_scores and len({site[2] for site in globals_written}) == 2

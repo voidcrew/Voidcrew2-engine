@@ -32,8 +32,10 @@ var/global/shared_score = 0
 
 /datum/ai_controller
 	var/obj/pawn
+	var/plans = 0
 
 /datum/ai_controller/proc/SelectBehaviors(obj/other)
+	plans++
 	pawn.score = shared_score
 	other.score++
 	shared_score = 1
