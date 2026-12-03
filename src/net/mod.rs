@@ -38,6 +38,26 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
+thread_local! {
+    static IN_LINK_BOUNDARY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A caught network panic has its own escaped diagnostic with peer and
+/// operation. Keep the existing hook for all other threads and boundaries.
+pub(crate) fn install_link_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !IN_LINK_BOUNDARY.get() { previous(info); }
+    }));
+}
+
+pub(super) fn catch_link_panic<T>(work: impl FnOnce() -> T) -> std::thread::Result<T> {
+    let previous = IN_LINK_BOUNDARY.replace(true);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    IN_LINK_BOUNDARY.set(previous);
+    result
+}
+
 static WIRE_LOG_SECRETS_CLI: AtomicBool = AtomicBool::new(false);
 
 /// Opt in to printing unredacted login bodies and Topic strings in the wire log
@@ -58,11 +78,7 @@ pub fn wire_log_secrets() -> bool {
             return false;
         };
         let value = value.to_string_lossy();
-        let trimmed = value.trim();
-        !trimmed.is_empty()
-            && !trimmed.eq_ignore_ascii_case("0")
-            && !trimmed.eq_ignore_ascii_case("false")
-            && !trimmed.eq_ignore_ascii_case("no")
+        value.trim() == "1"
     })
 }
 
@@ -217,6 +233,10 @@ mod wire_redaction_tests {
         let rx_wtopic = format_wire_frame_rx(addr, 0, 0x0083, secret, false);
         assert!(rx_wtopic.contains("<redacted>"));
         assert!(!rx_wtopic.contains("73 65 63 72 65 74"));
+
+        let reply = format_wire_frame_tx(addr, 0x0083, secret, false);
+        assert!(reply.contains("<redacted>") && !reply.contains("73 65 63 72 65 74"));
+        assert!(format_wire_frame_tx(addr, 0x0083, secret, true).contains("73 65 63 72 65 74"));
 
         // Non-sensitive frames still show hex.
         let rx_keep = format_wire_frame_rx(addr, 3, messages::C2S_KEEPALIVE, &[0xde, 0xad], false);

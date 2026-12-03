@@ -121,20 +121,6 @@ impl<'a> Vm<'a> {
         f: &Frame,
         depth: usize,
     ) -> Option<Result<Val, String>> {
-        let mut poison = self.exec.poison_on_panic();
-        let out = self.client_builtin_inner(name, src, argv, f, depth);
-        poison.disarm();
-        out
-    }
-
-    fn client_builtin_inner(
-        &self,
-        name: &str,
-        src: Val,
-        argv: &[Val],
-        f: &Frame,
-        depth: usize,
-    ) -> Option<Result<Val, String>> {
         let class = self.heap().class_of(src.data)?;
         if self.class_is_client(class) {
             match name {

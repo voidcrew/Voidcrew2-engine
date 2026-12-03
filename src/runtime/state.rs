@@ -3506,6 +3506,33 @@ pub(super) mod multi_vm_tests {
     }
 
     #[test]
+    fn host_ban_errors_preserve_dot_for_ordinary_and_sleeping_hooks() {
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "hook", ..Default::default() });
+        let mut code = Vec::new();
+        push_num(&mut code, 37.0);
+        code.extend([0x34, crate::bytecode::AM_DOT]); // . = 37
+        push_str(&mut code, fixture.id_of("hook"));
+        code.push(0x12d); // throw
+        fixture.lists[1] = code.clone();
+        let mut sleeping = Vec::new();
+        push_num(&mut sleeping, 1.0);
+        sleeping.push(0x24);
+        sleeping.extend(code);
+        fixture.lists[2] = sleeping;
+        let mut vm = fixture.vm();
+        vm.serve = true;
+        let _bound = vm.exec.bind_world(&vm.world);
+        assert_eq!(vm.call(1, vec![], 0, WORLD), Ok(Val::num(37.0)));
+        assert_eq!(vm.call_isbanned_checked(1, vec![]), Err("hook".into()));
+        vm.call_isbanned_checked(2, vec![]).unwrap();
+        let id = vm.hook_suspended_call().unwrap();
+        vm.now.set(1);
+        vm.drain();
+        assert_eq!(vm.pop_hook_result(), Some((id, Val::num(37.0), Some("hook".into()))));
+        assert_eq!(vm.err_log.borrow().iter().filter(|e| *e == "hook").count(), 3);
+    }
+
+    #[test]
     fn sleeping_proc_keeps_dmb_code_and_synthesized_programs_survive_their_caller() {
         let program = |value| {
             let mut words = Vec::new();

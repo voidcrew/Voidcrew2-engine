@@ -1501,7 +1501,7 @@ pub struct Server {
     /// One long-lived mutable wire scene. VM journal entries patch it in place
     /// instead of replacing it with a fresh full snapshot after every tick.
     world: Option<WireWorld>,
-    verbs: Vec<VerbInvocation>,
+    commands: Vec<ClientCommand>,
     /// Decoded verb-argument expansions (c2s 0x003f) and resolutions (c2s
     /// 0x0039), both of which need a VM call before a reply can be sent.
     verb_expands: Vec<VerbListInvocation>,
@@ -1510,11 +1510,6 @@ pub struct Server {
     /// 0x002d), both built from the VM's world atoms on a tick.
     world_arg_expands: Vec<WorldArgInvocation>,
     world_arg_resolves: Vec<WorldArgInvocation>,
-    /// Decoded arrow-key steps waiting for the VM's real `Move()` chain.
-    moves: Vec<MoveIntent>,
-    /// Arrival order of `moves` and `verbs` (true: the next verb), so the
-    /// tick loop can run each client's commands in the order it sent them.
-    command_order: Vec<bool>,
     /// Decoded mouse commands waiting for the VM's `/client` mouse procs.
     mouse: Vec<MouseInvocation>,
     /// Decoded c2s 0x0002 subtype 7 calls (MouseDrag/MouseDrop/MouseWheel).
@@ -1555,6 +1550,7 @@ pub struct Server {
     /// VM `/client` ids whose wire connection closed, waiting for the VM to run
     /// their `/client/Del` and destroy the object.
     closed_clients: Vec<u32>,
+    failed_links: Vec<u64>,
     /// Login gate, input ticks and world Topic queue (`server_lifecycle.rs`).
     lifecycle: lifecycle::LinkGate,
     /// The animate() step lists clients were last sent, with their appearance ids.
@@ -1572,10 +1568,11 @@ pub struct Server {
     /// Dispatched commands whose response flush has not happened yet.
     pending_latency: HashMap<u64, Vec<(Instant, &'static str, Option<crate::input_trace::CommandTrace>)>>,
     /// Per-link rate limiter for default per-message diagnostics (at most 1 line/link/minute).
+    last_log_flush: Option<Instant>,
     diag_log: super::log_limit::LinkDiagLimiter,
     /// Per-address flood collapser for connect/disconnect lines.
     conn_log: super::log_limit::AddrConnLimiter,
-    /// Test hook: force a panic inside `handle_frame` for `(conn_id, c2s_type)`.
+    /// Test hook: force a panic after `handle_frame` for `(conn_id, c2s_type)`.
     #[cfg(test)]
     panic_on_c2s: Option<(u64, u16)>,
 }
@@ -2183,6 +2180,25 @@ fn removal_order(mut closed: Vec<usize>) -> Vec<usize> {
     closed
 }
 
+/// An unwind in these handlers can only discard this socket's buffers and
+/// connection-tagged entries. Unknown/future handlers, shared prompt and
+/// winget completion, and session-wide Topic accounting fail closed.
+fn link_local_frame(phase: Phase, typ: u16) -> bool {
+    match phase {
+        Phase::Handshake => typ == C2S_HANDSHAKE || typ == C2S_CONNECTION_TEST,
+        Phase::AwaitingLogin => matches!(typ, C2S_LOGIN | C2S_CONNECTION_TEST | C2S_HANDSHAKE),
+        Phase::Active => matches!(typ,
+            C2S_CONNECTION_TEST | C2S_HANDSHAKE | C2S_RESDECLARE | C2S_RESOURCE |
+            C2S_VERB_REQUEST | C2S_KEEPALIVE | C2S_SYNC_MARKER | C2S_IDLE_REPLY |
+            C2S_APPEARANCE_REQUEST | C2S_APPEARANCE_REQUEST_ONE | C2S_APPEARANCE_DROPPED |
+            C2S_RESYNC_MOB | C2S_RESYNC_OBJ | C2S_GROUP_REQUEST | C2S_CLIENT_RATE |
+            C2S_AREA_QUERY | C2S_PRODUCED | 0x000d | C2S_TOPIC | C2S_INPUT_EXPAND |
+            C2S_ATOM_ARG_RESOLVE | C2S_WORLD_ARG_EXPAND | C2S_INPUT_RESOLVE |
+            C2S_POLL_MOBS | C2S_POLL_OBJS | C2S_INPUT | C2S_VERB_EXPAND |
+            C2S_LIST_RESOLVE | C2S_CERT_ANSWER | C2S_STAT_TAB),
+    }
+}
+
 impl Server {
     pub(crate) fn scene_memory(&self) -> Option<serde_json::Value> {
         use crate::engine::memory::{map_bytes, vec_bytes};
@@ -2219,9 +2235,9 @@ impl Server {
             resource_ordinals,
             capture_dir, capture_serial, prepared_vis_dirty: Vec::new(),
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
-            verbs: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
+            commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_arg_expands: Vec::new(), world_arg_resolves: Vec::new(),
-            moves: Vec::new(), command_order: Vec::new(), mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
+            mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
@@ -2230,7 +2246,7 @@ impl Server {
             pending_image_frames: Vec::new(),
             deleted_objects: Vec::new(),
             key_moved_mobs: HashSet::new(),
-            closed_clients: Vec::new(),
+            closed_clients: Vec::new(), failed_links: Vec::new(),
             lifecycle: lifecycle::LinkGate::default(),
             vis: Default::default(),
             vis_scanned: false,
@@ -2239,6 +2255,7 @@ impl Server {
             pending_tiles: Default::default(),
             animations: Default::default(),
             pending_latency: HashMap::new(),
+            last_log_flush: None,
             diag_log: Default::default(),
             conn_log: Default::default(),
             #[cfg(test)]
@@ -2421,20 +2438,7 @@ impl Server {
     /// Verbs and arrow-key steps decoded since the previous poll, in the
     /// order they arrived.
     pub fn take_commands(&mut self) -> Vec<ClientCommand> {
-        let mut verbs = std::mem::take(&mut self.verbs).into_iter();
-        let mut moves = std::mem::take(&mut self.moves).into_iter();
-        let mut out: Vec<ClientCommand> = std::mem::take(&mut self.command_order)
-            .into_iter()
-            .filter_map(|verb| if verb {
-                verbs.next().map(ClientCommand::Verb)
-            } else {
-                moves.next().map(ClientCommand::Move)
-            })
-            .collect();
-        // Anything queued without an order entry keeps verbs-then-moves order.
-        out.extend(verbs.map(ClientCommand::Verb));
-        out.extend(moves.map(ClientCommand::Move));
-        out
+        std::mem::take(&mut self.commands)
     }
 
     /// Verb-argument expansion requests (c2s 0x003f) since the previous poll.
@@ -3336,6 +3340,8 @@ impl Server {
         // client sees EOF, no message. (s2c 0x001e is the world-reboot frame,
         // which makes DreamSeeker reconnect.)
         let mut client = self.clients.remove(i);
+        self.lifecycle.last_input.remove(&client.conn_id);
+        self.lifecycle.held.remove(&client.conn_id);
         // A live identity owns one user count on its interned appid. Mirror the
         // socket-disconnect path so a DM kick does not pin the body forever.
         if let Some(world) = self.world.as_mut() {
@@ -3350,7 +3356,7 @@ impl Server {
             "kicked",
             client.addr,
             client.connected.elapsed(),
-            extra.as_deref(),
+            extra,
             Instant::now(),
         ) {
             eprintln!("{line}");
@@ -3366,10 +3372,15 @@ impl Server {
         kind: super::DiagKind,
         detail: impl FnOnce() -> String,
     ) {
-        let addr = self.conn_addr(conn_id);
-        if let Some(line) = self.diag_log.record(conn_id, addr, kind, Instant::now(), detail) {
-            eprintln!("{line}");
+        let Some(addr) = self.conn_addr(conn_id) else { return };
+        let now = Instant::now();
+        if let Some(report) = self.diag_log.record(conn_id, addr, kind, now, detail) {
+            for line in self.conn_log.diagnostic(report, now) { eprintln!("{line}"); }
         }
+    }
+
+    pub fn log_peer_event(&mut self, addr: SocketAddr, kind: &'static str, detail: impl FnOnce() -> String) {
+        for line in self.conn_log.event(addr, kind, Instant::now(), detail) { eprintln!("{line}"); }
     }
 
     /// Peer socket address of a live connection, if still connected.
@@ -3388,36 +3399,39 @@ impl Server {
             .map(|c| c.conn_id)
     }
 
-    /// End a link immediately after an unexpected panic in per-link handling or
-    /// dispatch plumbing. Does not flush potentially half-built outbound frames.
-    /// Returns the link's VM `/client` id if one was bound so the serve loop can
-    /// tear it down via `vm.client_gone`.
-    pub fn abort_link(&mut self, conn_id: u64) -> Option<u32> {
-        self.purge_link_queues(conn_id);
-        self.lifecycle.last_input.remove(&conn_id);
-        self.lifecycle.held.remove(&conn_id);
-        let extra = self.diag_log.take_disconnect_summary(conn_id);
-        let idx = self.clients.iter().position(|c| c.conn_id == conn_id)?;
-        let c = self.clients.remove(idx);
-        if let Some(world) = self.world.as_mut() {
-            if let Some(appid) = c.identity_appid {
-                world.release_appearance(appid);
-            }
-        }
-        let _ = c.stream.shutdown(std::net::Shutdown::Both);
-        for line in self.conn_log.log_disconnect(
-            "aborted",
-            c.addr,
-            c.connected.elapsed(),
-            extra.as_deref(),
-            Instant::now(),
-        ) {
-            eprintln!("{line}");
-        }
-        c.vm_client
+    /// Never resume a possibly half-mutated VM, shared appearance pool or
+    /// another client's output. Unwind the worker, dropping all sockets, and
+    /// let main terminate the process after waking foreign library callers.
+    pub fn dispatch_shared<T>(&mut self, conn: u64, operation: &str, work: impl FnOnce(&mut Self) -> T) -> T {
+        let addr = self.conn_addr(conn);
+        super::catch_link_panic(|| work(self)).unwrap_or_else(|payload| {
+            let msg = super::panic_payload_text(&*payload);
+            std::panic::resume_unwind(Box::new(format!(
+                "shared game state during {operation} for {addr:?} (conn={conn}): {msg}"
+            )))
+        })
     }
 
-    fn purge_link_queues(&mut self, conn_id: u64) {
+    pub fn take_failed_links(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.failed_links)
+    }
+
+    fn purge_link_queues(&mut self, conn_id: u64, client: Option<u32>) {
+        self.commands.retain(|cmd| cmd.connection() != conn_id);
+        self.topics.retain(|t| t.connection != conn_id);
+        self.verb_expands.retain(|v| v.connection != conn_id);
+        self.verb_resolves.retain(|v| v.connection != conn_id);
+        self.mouse.retain(|m| m.connection != conn_id);
+        self.mouse_ext.retain(|m| m.connection != conn_id);
+        if let Some(client) = client {
+            self.stat_tabs.retain(|(owner, ..)| *owner != client);
+            self.prompts.retain(|&id, prompt| {
+                if prompt.client != client { return true; }
+                self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+                false
+            });
+        }
+        if self.lifecycle.gate { self.failed_links.push(conn_id); }
         self.logins.retain(|l| l.connection != conn_id);
         self.world_arg_expands.retain(|w| w.connection != conn_id);
         self.world_arg_resolves.retain(|w| w.connection != conn_id);
@@ -3427,8 +3441,10 @@ impl Server {
 
     fn flush_log_limiters(&mut self) {
         let now = Instant::now();
-        for line in self.diag_log.flush_due(now) {
-            eprintln!("{line}");
+        if self.last_log_flush.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) { return; }
+        self.last_log_flush = Some(now);
+        for report in self.diag_log.flush_due(now) {
+            for line in self.conn_log.diagnostic(report, now) { eprintln!("{line}"); }
         }
         for line in self.conn_log.flush_due(now) {
             eprintln!("{line}");
@@ -4667,7 +4683,7 @@ impl Server {
                         match capture::Capture::open(dir, conn_id) {
                             Ok(cap) => c.capture = Some(cap),
                             Err(error) => {
-                                eprintln!("[map-capture] link {conn_id} disabled: {error}");
+                                self.log_peer_event(addr, "capture_error", || format!("[map-capture] link {conn_id} disabled: {error}"));
                             }
                         }
                     }
@@ -4693,7 +4709,7 @@ impl Server {
         for (i, client) in self.clients.iter_mut().enumerate() {
             let addr = client.addr;
             let conn_id = client.conn_id;
-            let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let step = super::catch_link_panic(|| {
                 let mut buf = [0u8; 65536];
                 let mut read_closed = false;
                 let mut read_work = false;
@@ -4725,7 +4741,7 @@ impl Server {
                     }
                 }
                 (read_closed, read_work)
-            }));
+            });
             match step {
                 Ok((read_closed, read_work)) => {
                     if read_work {
@@ -4758,7 +4774,7 @@ impl Server {
             }
             let addr = client.addr;
             let conn_id = client.conn_id;
-            let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let step = super::catch_link_panic(|| {
                 let mut out = Vec::new();
                 let mut failed = false;
                 loop {
@@ -4773,7 +4789,7 @@ impl Server {
                     }
                 }
                 (out, failed)
-            }));
+            });
             match step {
                 Ok((out, failed)) => {
                     frames[i] = out;
@@ -4805,9 +4821,15 @@ impl Server {
                 let addr = self.clients[i].addr;
                 let conn_id = self.clients[i].conn_id;
                 let typ = f.typ;
-                let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.handle_frame(i, seq, f)
-                }));
+                let phase = self.clients[i].phase;
+                let handled = super::catch_link_panic(|| {
+                    let result = self.handle_frame(i, seq, f);
+                    #[cfg(test)]
+                    if self.panic_on_c2s == Some((conn_id, typ)) {
+                        panic!("test fault after handling frame");
+                    }
+                    result
+                });
                 match handled {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
@@ -4819,6 +4841,11 @@ impl Server {
                     }
                     Err(payload) => {
                         let msg = super::panic_payload_text(&*payload);
+                        if !link_local_frame(phase, typ) {
+                            std::panic::resume_unwind(Box::new(format!(
+                                "shared frame handler 0x{typ:04x} for {addr} (conn={conn_id}): {msg}"
+                            )));
+                        }
                         eprintln!(
                             "[net] panic handling c2s type=0x{typ:04x} from {addr} (conn={conn_id}): {msg}; ending link"
                         );
@@ -4859,12 +4886,13 @@ impl Server {
         //     the burst after `BURST_WAIT` anyway (fallback view), so login
         //     never hangs on a mob in nullspace or one the VM never places.
         let overdue: Vec<usize> = self.clients.iter().enumerate()
-            .filter(|(i, c)| !closed.contains(i) && c.pending_world && !c.sent_refresh
+            .filter(|(i, c)| !panicked.contains(i) && c.pending_world && !c.sent_refresh
                 && c.world_requested.is_some_and(|t| t.elapsed() >= BURST_WAIT))
             .map(|(i, _)| i)
             .collect();
         for i in overdue {
-            eprintln!("[net] {} mob not placed after {BURST_WAIT:?}; sending the world anyway", self.clients[i].addr);
+            let addr = self.clients[i].addr;
+            self.log_peer_event(addr, "mob_not_placed", || format!("[net] {addr} mob not placed after {BURST_WAIT:?}; sending the world anyway"));
             self.clients[i].player_ready = true;
             if let Some(world) = self.world.as_ref() {
                 let (x, y, z) = (world.player.x, world.player.y, world.player.z);
@@ -4910,7 +4938,7 @@ impl Server {
             let c = self.clients.remove(i);
             if was_panicked {
                 let _ = c.stream.shutdown(std::net::Shutdown::Both);
-                self.purge_link_queues(c.conn_id);
+                self.purge_link_queues(c.conn_id, c.vm_client);
             }
             if let Some(world) = self.world.as_mut() {
                 // A live identity owns one user count on its interned id. Other
@@ -4930,7 +4958,7 @@ impl Server {
                 "disconnect",
                 c.addr,
                 c.connected.elapsed(),
-                extra.as_deref(),
+                extra,
                 Instant::now(),
             ) {
                 eprintln!("{line}");
@@ -4962,10 +4990,6 @@ impl Server {
                 "{}",
                 super::format_wire_frame_rx(self.clients[idx].addr, seq, typ, &f.payload, false)
             );
-        }
-        #[cfg(test)]
-        if self.panic_on_c2s == Some((self.clients[idx].conn_id, typ)) {
-            panic!("forced test failure in handle_frame for c2s 0x{typ:04x}");
         }
         if self.clients[idx].capture.is_some() && self.clients[idx].phase == Phase::Active {
             self.clients[idx].record("input",&serde_json::json!({"seq":seq,"type":typ,"payload":hex_dump(&f.payload)}));
@@ -5416,7 +5440,10 @@ impl Server {
         c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, identity_appid, snapshot.turf_stat_ref(x, y, z)));
         // One line per connection: the point from which the client has the map,
         // which tests wait for before sending input (tests/live).
-        eprintln!("[net] world burst sent to {}", c.addr);
+        let addr = c.addr;
+        for line in self.conn_log.event(addr, "world_burst", Instant::now(), || format!("[net] world burst sent to {addr}")) {
+            eprintln!("{line}");
+        }
         c.last_keepalive = Instant::now();
         c.reset_records();
         for o in &map_items {
@@ -5446,13 +5473,12 @@ impl Server {
     /// `apply_moved_mob` serializes whatever the DM world actually did.
     fn move_player(&mut self, idx: usize, dir: u8) {
         let connection = self.clients[idx].conn_id;
-        self.moves.push(MoveIntent {
+        self.commands.push(ClientCommand::Move(MoveIntent {
             connection,
             dir,
             received_at: Some(self.clients[idx].last_input_at),
             trace: crate::input_trace::received(connection, "move", u16::from(dir), self.clients[idx].last_input_at),
-        });
-        self.command_order.push(false);
+        }));
     }
 
     /// Serialize a VM-confirmed mob move to the owning connection. `turf` is the
@@ -5943,7 +5969,7 @@ impl Server {
                                 "verb id={id} src_kind={src_kind} src_ref={src_ref} self={}",
                                 src_ref == self_ref
                             ));
-                            self.verbs.push(VerbInvocation {
+                            self.commands.push(ClientCommand::Verb(VerbInvocation {
                                 client: idx,
                                 connection: self.clients[idx].conn_id,
                                 received_at: Some(self.clients[idx].last_input_at),
@@ -5954,8 +5980,7 @@ impl Server {
                                 self_ref,
                                 args,
                                 refs,
-                            });
-                            self.command_order.push(true);
+                            }));
                         }
                         _ => {}
                     }
@@ -8297,6 +8322,8 @@ mod tests {
         // Force a panic while handling C2S_KEEPALIVE on link A only.
         server.panic_on_c2s = Some((conn_a, C2S_KEEPALIVE));
 
+        // Previously accepted items from the failed link must also disappear.
+        a.stream.write_all(&encode_c2s(9, C2S_TOPIC, b"?discard=1\0", a.key).unwrap()).unwrap();
         // Both clients send frames concurrently.
         let frame_a = encode_c2s(10, C2S_KEEPALIVE, &[], a.key).unwrap();
         a.stream.write_all(&frame_a).unwrap();
@@ -8327,10 +8354,11 @@ mod tests {
                     break;
                 }
                 Ok(_) => continue,
-                Err(_) => {
+                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => {
                     saw_eof = true;
                     break;
                 }
+                Err(e) => panic!("expected EOF or reset: {e}"),
             }
         }
         assert!(saw_eof, "panicking link A must be closed");
@@ -8348,6 +8376,41 @@ mod tests {
         server.poll(Duration::from_millis(10)).unwrap();
         let more_b = b.read_until(S2C_KEEPALIVE);
         assert!(more_b.iter().any(|(t, _)| *t == S2C_KEEPALIVE));
+    }
+
+    #[test]
+    fn vm_unwind_closes_all_peers_without_resuming_dispatch() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let (address_tx, address_rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(move || {
+            let mut server = Server::bind(config).unwrap();
+            address_tx.send(server.local_addr().unwrap()).unwrap();
+            ready_rx.recv().unwrap();
+            server.poll(Duration::ZERO).unwrap();
+            assert_eq!(server.clients.len(), 2);
+            crate::runtime::with_test_vm(|vm| {
+                server.dispatch_shared(1, "login bind", |_| {
+                    // The fixture stores its new object into global[0]. Hold
+                    // a reader so the actual VM write unwinds after allocation.
+                    let _held = vm.world.globals.borrow();
+                    let _ = vm.call(0, Vec::new(), 0, crate::runtime::WORLD);
+                });
+            });
+        }).unwrap();
+        let addr = address_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let peers = [TcpStream::connect(addr).unwrap(), TcpStream::connect(addr).unwrap()];
+        ready_tx.send(()).unwrap();
+        let fatal = super::super::panic_payload_text(&*worker.join().unwrap_err());
+        assert!(fatal.contains("shared game state during login bind"), "{fatal}");
+        for mut peer in peers {
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            match peer.read(&mut [0]) {
+                Ok(0) => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => {}
+                result => panic!("worker failed to close its socket: {result:?}"),
+            }
+        }
     }
 
     #[test]
@@ -8397,8 +8460,10 @@ mod tests {
         }
 
         // Clean keys still decode normally.
-        let good = build_login_with_key(b"Clean Player_1");
-        assert_eq!(parse_login(&good, &[]).account_key.as_deref(), Some("Clean Player_1"));
+        for name in ["Clean Player_1", "A.J-X", "O'Brien", "MixedCase99", "Café"] {
+            let good = build_login_with_key(name.as_bytes());
+            assert_eq!(parse_login(&good, &[]).account_key.as_deref(), Some(name));
+        }
 
         // Defense in depth: even if a crafted key with line breaks reaches the
         // ban log formatter directly, it produces strictly one log line.

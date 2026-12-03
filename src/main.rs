@@ -357,6 +357,7 @@ fn make_object(vm: &Vm<'_>, class_id: u32) -> Option<u32> {
 /// are written here; every TG datum and piece of GLOB bookkeeping is created by
 /// the unmodified `/client/New` in the DMB.
 fn start_client(
+    server: &mut net::server::Server,
     vm: &Vm<'_>,
     login: &net::server::ClientLogin,
 ) -> Option<u32> {
@@ -409,11 +410,9 @@ fn start_client(
         }
     };
     match result {
-        Ok(_) => eprintln!(
-            "[net] /client/New started connection={} object={client_id}",
-            login.connection
-        ),
-        Err(error) => eprintln!("[net] /client/New error: {error}"),
+        Ok(_) => server.log_peer_event(login.addr, "client_new", || format!(
+            "[net] /client/New started connection={} object={client_id}", login.connection)),
+        Err(error) => server.log_peer_event(login.addr, "client_new_error", || format!("[net] /client/New error: {error}")),
     }
     Some(client_id)
 }
@@ -593,92 +592,17 @@ pub(crate) fn topic_args(vm: &Vm<'_>, href: Val, href_list: Val) -> Vec<Val> {
     args
 }
 
-/// Outcome of running one per-client dispatch inside `contain_client_dispatch`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DispatchOutcome {
-    Ok,
-    /// A panic occurred in per-client dispatch plumbing outside VM proc
-    /// execution. The link was logged and ended; the server carries on.
-    LinkAborted,
-    /// A panic occurred inside VM proc/built-in execution (`vm.is_poisoned()`).
-    /// Shared VM state may be inconsistent; the serve loop must stop cleanly.
-    FatalVmPoisoned,
-}
-
-/// Contain a panic inside per-client dispatch plumbing to that link.
-///
-/// A DM runtime error inside a proc uses `Result::Err` and never panics. If a
-/// Rust panic unwinds from inside running VM proc/built-in execution,
-/// `vm.is_poisoned()` is set and this returns `FatalVmPoisoned` rather than
-/// papering over half-changed VM state.
-fn contain_dispatch_inner(
-    is_poisoned: impl Fn() -> bool,
-    on_client_gone: impl FnOnce(u32),
-    server: &mut net::server::Server,
-    hover: Option<&mut HashMap<u64, HoverState>>,
-    conn_id: u64,
-    msg_type: &str,
-    work: impl FnOnce(&mut net::server::Server),
-) -> DispatchOutcome {
-    let addr = server
-        .conn_addr(conn_id)
-        .map_or_else(|| "unknown".to_owned(), |a| a.to_string());
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(server))) {
-        Ok(()) => DispatchOutcome::Ok,
-        Err(payload) => {
-            let msg = net::panic_payload_text(&*payload);
-            if is_poisoned() {
-                eprintln!(
-                    "[net] FATAL: panic inside VM proc execution while dispatching {msg_type} for {addr} (conn={conn_id}): {msg}; shared VM state may be inconsistent, stopping server cleanly"
-                );
-                return DispatchOutcome::FatalVmPoisoned;
-            }
-            eprintln!(
-                "[net] panic dispatching {msg_type} for {addr} (conn={conn_id}): {msg}; ending link"
-            );
-            if let Some(hover) = hover {
-                hover.remove(&conn_id);
-            }
-            if let Some(client_id) = server.abort_link(conn_id) {
-                on_client_gone(client_id);
-            }
-            DispatchOutcome::LinkAborted
-        }
-    }
-}
-
-fn contain_client_dispatch(
-    vm: &Vm<'_>,
-    server: &mut net::server::Server,
-    hover: Option<&mut HashMap<u64, HoverState>>,
-    conn_id: u64,
-    msg_type: &str,
-    work: impl FnOnce(&mut net::server::Server),
-) -> DispatchOutcome {
-    contain_dispatch_inner(
-        || vm.is_poisoned(),
-        |client_id| vm.client_gone(client_id),
-        server,
-        hover,
-        conn_id,
-        msg_type,
-        work,
-    )
-}
-
 /// Deliver c2s `0x0081` topics to the real DMB `/client/Topic`. `src` is the
 /// bound client and `usr` its mob, which is the guard TG uses at entry.
-/// Returns `true` if a fatal VM-poisoned panic occurred.
 fn dispatch_topics(
     vm: &Vm<'_>,
     topics: Vec<net::server::TopicInvocation>,
     server: &mut net::server::Server,
-    hover: &mut HashMap<u64, HoverState>,
-) -> bool {
+) {
     let _stage = profiler::stage("topic execution");
     for topic in topics {
         let conn = topic.connection;
-        let outcome = contain_client_dispatch(vm, server, Some(hover), conn, "client/Topic", |server| {
+        server.dispatch_shared(conn, "client/Topic", |server| {
             let Some(client_id) = server.vm_client_for(topic.connection) else {
                 server.log_link_diag(topic.connection, net::DiagKind::TopicNoClient, || {
                     format!("[topic] connection={} has no VM client", topic.connection)
@@ -735,11 +659,7 @@ fn dispatch_topics(
                 eprintln!("[topic] /client/Topic error: {}", net::sanitize_single_line(&error));
             }
         });
-        if outcome == DispatchOutcome::FatalVmPoisoned {
-            return true;
-        }
     }
-    false
 }
 
 /// Run client commands the queue released, in order, then let the procs they
@@ -754,10 +674,9 @@ fn run_commands(
     server: &mut net::server::Server,
     resources: &[net::server::ResourceFile],
     ready: Vec<commands::Command>,
-    hover: &mut HashMap<u64, HoverState>,
-) -> bool {
+) {
     if ready.is_empty() {
-        return false;
+        return;
     }
     let started = serve_timing_enabled().then(std::time::Instant::now);
     let count = ready.len();
@@ -783,19 +702,15 @@ fn run_commands(
             latency::record("input -> dispatch", received.elapsed());
         }
         let dispatch_started = std::time::Instant::now();
-        let outcome = contain_client_dispatch(vm, server, Some(hover), connection, msg_type, |server| {
+        server.dispatch_shared(connection, msg_type, |server| {
             match command {
                 commands::Command::Move(step) => dispatch_moves(vm, vec![step], server, resources),
                 commands::Command::Verb(verb) => dispatch_verbs(vm, vec![verb], server),
             }
         });
-        if outcome == DispatchOutcome::FatalVmPoisoned {
-            drop(execution);
-            return true;
-        }
         latency::record("command dispatch", dispatch_started.elapsed());
         if let Some(trace) = trace { trace.record("dispatch_end", Some(dispatch_started.elapsed()), 0, Some(vm.now.get()), label); }
-        if outcome == DispatchOutcome::Ok && let Some(received) = received {
+        if let Some(received) = received {
             server.note_command_dispatched(connection, received, kind, trace);
         }
     }
@@ -804,7 +719,6 @@ fn run_commands(
     if let Some(started) = started {
         eprintln!("[serve-stage] commands={count} elapsed_us={}", started.elapsed().as_micros());
     }
-    false
 }
 
 /// Move the commands decoded by the last poll into the per-client queue.
@@ -865,7 +779,7 @@ fn dispatch_moves(
                 server.apply_moved_mob(vm, step.connection, mob.data, turf, dir);
             }
             Ok(None) => {}
-            Err(error) => eprintln!("[move] client={client_id} dir={} error: {error}", step.dir),
+            Err(error) => eprintln!("[move] client={client_id} dir={} error: {}", step.dir, net::sanitize_single_line(&error)),
         }
     }
 }
@@ -1117,7 +1031,7 @@ fn dispatch_verbs(
         };
         match vm.call_as(run, args, 0, src, player) {
             Ok(_) => {}
-            Err(error) => eprintln!("[verb] {path} error: {error}"),
+            Err(error) => eprintln!("[verb] {path} error: {}", net::sanitize_single_line(&error)),
         }
     }
 }
@@ -1275,8 +1189,7 @@ fn dispatch_verb_list_requests(
     expands: Vec<net::server::VerbListInvocation>,
     resolves: Vec<net::server::VerbListInvocation>,
     server: &mut net::server::Server,
-    hover: &mut HashMap<u64, HoverState>,
-) -> bool {
+) {
     use net::messages::{
         atom_arg_ref_from_text, contains_full_word, input_choices, input_resolved,
         verb_choice_text, verb_list_choice_text, words_equal, S2C_INPUT_CHOICES,
@@ -1287,7 +1200,7 @@ fn dispatch_verb_list_requests(
     {
         let conn = invocation.connection;
         let msg_type = if resolving { "verb-list resolve" } else { "verb-list expand" };
-        let outcome = contain_client_dispatch(vm, server, Some(hover), conn, msg_type, |server| {
+        server.dispatch_shared(conn, msg_type, |server| {
             let Some(client_id) = server.vm_client_for(invocation.connection) else {
                 server.log_link_diag(invocation.connection, net::DiagKind::VerbListNoClient, || {
                     format!("[verb-list] connection={} has no VM client", invocation.connection)
@@ -1385,11 +1298,7 @@ fn dispatch_verb_list_requests(
                 );
             }
         });
-        if outcome == DispatchOutcome::FatalVmPoisoned {
-            return true;
-        }
     }
-    false
 }
 
 /// Answer c2s 0x007c with the world atoms whose names contain the typed text,
@@ -1401,14 +1310,13 @@ fn dispatch_world_arg_requests(
     expands: Vec<net::server::WorldArgInvocation>,
     resolves: Vec<net::server::WorldArgInvocation>,
     server: &mut net::server::Server,
-    hover: &mut HashMap<u64, HoverState>,
-) -> bool {
+) {
     use net::messages::{
         contains_full_word, input_choices, input_resolved, verb_choice_text, words_equal,
         S2C_INPUT_CHOICES, S2C_INPUT_RESOLVED,
     };
     if expands.is_empty() && resolves.is_empty() {
-        return false;
+        return;
     }
     let atoms = world_arg_atoms(vm);
     for (invocation, resolving) in expands.into_iter().map(|i| (i, false))
@@ -1416,7 +1324,7 @@ fn dispatch_world_arg_requests(
     {
         let conn = invocation.connection;
         let msg_type = if resolving { "world-arg resolve" } else { "world-arg expand" };
-        let outcome = contain_client_dispatch(vm, server, Some(hover), conn, msg_type, |server| {
+        server.dispatch_shared(conn, msg_type, |server| {
             let named: Vec<(Val, String)> = atoms.iter().copied()
                 .filter(|&value| verb_type_mask_accepts(vm, invocation.type_mask, value))
                 .map(|value| (value, verb_choice_name(vm, value)))
@@ -1460,11 +1368,7 @@ fn dispatch_world_arg_requests(
                 );
             }
         });
-        if outcome == DispatchOutcome::FatalVmPoisoned {
-            return true;
-        }
     }
-    false
 }
 
 fn mouse_value_val(
@@ -1573,7 +1477,7 @@ fn report_mouse_result(
         eprintln!("[mouse] client={client_id} {name} fully_created={ready} result={result:?}");
     }
     if let Err(error) = result {
-        eprintln!("[mouse] {name} error: {error}");
+        eprintln!("[mouse] {name} error: {}", net::sanitize_single_line(&error));
     }
 }
 
@@ -1582,11 +1486,11 @@ fn dispatch_mouse(
     mouse: Vec<net::server::MouseInvocation>,
     server: &mut net::server::Server,
     hover: &mut HashMap<u64, HoverState>,
-) -> bool {
+) {
     let _stage = profiler::stage("mouse execution");
     for invocation in mouse {
         let conn = invocation.connection;
-        let outcome = contain_client_dispatch(vm, server, None, conn, "mouse", |server| {
+        server.dispatch_shared(conn, "mouse", |server| {
             let Some(client_id) = server.vm_client_for(invocation.connection) else {
                 hover.remove(&invocation.connection);
                 server.log_link_diag(invocation.connection, net::DiagKind::MouseNoClient, || {
@@ -1686,13 +1590,7 @@ fn dispatch_mouse(
             );
             report_mouse_result(vm, client, client_id, name, &result);
         });
-        if outcome == DispatchOutcome::LinkAborted {
-            hover.remove(&conn);
-        } else if outcome == DispatchOutcome::FatalVmPoisoned {
-            return true;
-        }
     }
-    false
 }
 
 /// c2s 0x0002 subtype 7: MouseDrag / MouseDrop / MouseWheel with the
@@ -1703,12 +1601,11 @@ fn dispatch_mouse_ext(
     vm: &Vm<'_>,
     calls: Vec<net::server::MouseExtInvocation>,
     server: &mut net::server::Server,
-    hover: &mut HashMap<u64, HoverState>,
-) -> bool {
+) {
     let _stage = profiler::stage("extended mouse execution");
     for invocation in calls {
         let conn = invocation.connection;
-        let outcome = contain_client_dispatch(vm, server, Some(hover), conn, "mouse-ext", |server| {
+        server.dispatch_shared(conn, "mouse-ext", |server| {
             let Some(client_id) = server.vm_client_for(invocation.connection) else {
                 return;
             };
@@ -1746,11 +1643,7 @@ fn dispatch_mouse_ext(
             };
             report_mouse_result(vm, client, client_id, name, &result);
         });
-        if outcome == DispatchOutcome::FatalVmPoisoned {
-            return true;
-        }
     }
-    false
 }
 
 /// Send refreshed `0x0026` appearances for clients whose DM `verbs` list changed
@@ -2076,20 +1969,15 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
 fn dispatch_stat_tabs(
     server: &mut net::server::Server,
     vm: &Vm<'_>,
-    hover: &mut HashMap<u64, HoverState>,
-) -> bool {
+) {
     for (client, index, token, name) in server.take_stat_tabs() {
         let Some(conn) = server.connection_for_vm_client(client) else {
             continue;
         };
-        let outcome = contain_client_dispatch(vm, server, Some(hover), conn, "stat-tab", |_| {
+        server.dispatch_shared(conn, "stat-tab", |_| {
             vm.stat_tab_selected(client, index, token, name.as_deref());
         });
-        if outcome == DispatchOutcome::FatalVmPoisoned {
-            return true;
-        }
     }
-    false
 }
 
 /// The 0x003b category field is a tri-state: an unset var has DM's built-in
@@ -2444,6 +2332,7 @@ fn main() {
     // DM global initializers recurse much deeper than the default 8 MiB main
     // thread stack on a full tgstation world. The VM is non-Send, so instead
     // of moving it we run the entire program body on a large-stack worker.
+    net::install_link_panic_hook();
     let worker = std::thread::Builder::new()
         .name("rustyond-vm".to_string())
         .stack_size(128 * 1024 * 1024)
@@ -4524,7 +4413,6 @@ fn run() {
                 let mut map_busy = std::time::Duration::ZERO;
                 let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
                 let mut last_tick = std::time::Instant::now();
-                let mut fatal_vm_poison = false;
                 loop {
                     if let Some(capture) = &mut capture {
                         let was_active = profiler::active();
@@ -4561,6 +4449,11 @@ fn run() {
                         eprintln!("[net] server error: {e}");
                         break;
                     }
+                    for conn in server.take_failed_links() {
+                        hover_state.remove(&conn);
+                        commands.forget(conn);
+                        pending_logins.forget(conn);
+                    }
                     if vm.shutdown_pending() {
                         lifecycle::shutdown_serve(&vm, &mut server);
                         break;
@@ -4569,10 +4462,7 @@ fn run() {
                     // resolution reads it).
                     server.set_tick((serve_started.elapsed().as_secs_f64() * 10.0
                         / f64::from(vm.world.tick_lag.get()).max(0.01)) as u64);
-                    if lifecycle::answer_world_topics(&vm, &mut server, &mut pending_logins) {
-                        fatal_vm_poison = true;
-                        break;
-                    }
+                    lifecycle::answer_world_topics(&vm, &mut server, &mut pending_logins);
                     let work_started = std::time::Instant::now();
                     if last_tick.elapsed() >= tick_interval {
                         let interval = last_tick.elapsed();
@@ -4605,10 +4495,7 @@ fn run() {
                         // sync, not after the tick's VM work.
                         queue_server_commands(&vm, &mut server, &mut commands);
                         let ready = commands.take_ready();
-                        if run_commands(&vm, &mut server, &wire_resources, ready, &mut hover_state) {
-                            fatal_vm_poison = true;
-                            break;
-                        }
+                        run_commands(&vm, &mut server, &wire_resources, ready);
                         clear_last_target(&vm.world);
                         let world_work = profiler::stage("world tick and client Stat");
                         vm.world_tick();
@@ -4667,101 +4554,70 @@ fn run() {
                     let mut admitted = pending_logins.poll(&vm, &mut server);
                     for login in server.take_logins() {
                         let conn = login.connection;
-                        let mut gate_out = None;
-                        let outcome = contain_client_dispatch(
-                            &vm,
-                            &mut server,
-                            Some(&mut hover_state),
-                            conn,
-                            "login gate",
-                            |server| {
-                                gate_out = Some(lifecycle::gate_login(&vm, server, &login, &mut pending_logins));
-                            },
-                        );
-                        if outcome == DispatchOutcome::FatalVmPoisoned {
-                            fatal_vm_poison = true;
-                            break;
-                        }
-                        match gate_out {
-                            Some(lifecycle::Gate::Admit) => admitted.push(login),
-                            Some(lifecycle::Gate::Wait) | None => {}
-                            Some(lifecycle::Gate::Stop) => {
+                        match server.dispatch_shared(conn, "login gate", |server| {
+                            lifecycle::gate_login(&vm, server, &login, &mut pending_logins)
+                        }) {
+                            lifecycle::Gate::Admit => admitted.push(login),
+                            lifecycle::Gate::Wait => {}
+                            lifecycle::Gate::Stop => {
                                 measured_drain(&vm);
                                 flush_outbound(&mut server, &vm);
                             }
                         }
                     }
-                    if fatal_vm_poison {
-                        break;
-                    }
                     for login in admitted {
                         let conn = login.connection;
-                        let mut should_continue = false;
-                        let outcome = contain_client_dispatch(
-                            &vm,
-                            &mut server,
-                            Some(&mut hover_state),
-                            conn,
-                            "login bind",
-                            |server| {
-                                // The world's timing frame belongs to the head of the
-                                // login data, not to the delayed mob-bound burst: TG's
-                                // /client/New can set client.fps before its mob exists.
-                                server.send_initial_timing(login.connection);
-                                let started_client = start_client(&vm, &login);
-                                let new_slept = vm.exec.suspended.replace(false);
-                                if let Some(client_id) = started_client {
-                                    // DD checks the mob once New returns, however long it sleeps.
-                                    if new_slept {
-                                        pending_logins.watch_new(&vm, &login, client_id);
-                                    } else if lifecycle::refuse_unbound_client(&vm, server, &login, client_id) {
-                                        measured_drain(&vm);
-                                        flush_outbound(server, &vm);
-                                        should_continue = true;
-                                        return;
-                                    }
+                        let refused = server.dispatch_shared(conn, "login bind", |server| {
+                            // The world's timing frame belongs to the head of the
+                            // login data, not to the delayed mob-bound burst: TG's
+                            // /client/New can set client.fps before its mob exists.
+                            server.send_initial_timing(login.connection);
+                            let started_client = start_client(server, &vm, &login);
+                            let new_slept = vm.exec.suspended.replace(false);
+                            if let Some(client_id) = started_client {
+                                // DD checks the mob once New returns, however long it sleeps.
+                                if new_slept {
+                                    pending_logins.watch_new(&vm, &login, client_id);
+                                } else if lifecycle::refuse_unbound_client(&vm, server, &login, client_id) {
+                                    measured_drain(&vm);
+                                    flush_outbound(server, &vm);
+                                    return true;
                                 }
-                                if let Some(client_id) = started_client {
-                                    server.declare_vm_resources(&vm);
-                                    // Generate the HUD before releasing the world burst:
-                                    // `set_vm_player` can send it immediately. Its ids
-                                    // must continue the current world snapshot.
-                                    server.refresh_client_hud(&vm, &wire_resources, login.connection, client_id);
-                                    // Stock DD centres the viewport on the client's own
-                                    // mob, not on the snapshot's pre-login placeholder.
-                                    // `bind_vm_mob` (below) records that position and
-                                    // releases a world burst held back until now.
-                                    if !server.bind_vm_client(login.connection, client_id) {
-                                        eprintln!("[net] connection={} gone before client bind", login.connection);
-                                    } else if let Some(target) = client_view_target(&vm, client_id) {
-                                        // A mob in a container binds to the outermost
-                                        // turf and one in nullspace to the fallback view,
-                                        // so the burst is never held back forever.
-                                        server.bind_vm_mob(&vm, login.connection, target);
-                                    }
-                                    // The world burst just bound the boot snapshot's
-                                    // placeholder player. Override it immediately with
-                                    // the VM mob that actually owns this client.
-                                    sync_player_identities(&vm, server, &wire_resources);
-                                } else {
-                                    eprintln!("[net] no /client class for connection={}", login.connection);
+                            }
+                            if let Some(client_id) = started_client {
+                                server.declare_vm_resources(&vm);
+                                // Generate the HUD before releasing the world burst:
+                                // `set_vm_player` can send it immediately. Its ids
+                                // must continue the current world snapshot.
+                                server.refresh_client_hud(&vm, &wire_resources, login.connection, client_id);
+                                // Stock DD centres the viewport on the client's own
+                                // mob, not on the snapshot's pre-login placeholder.
+                                // `bind_vm_mob` (below) records that position and
+                                // releases a world burst held back until now.
+                                if !server.bind_vm_client(login.connection, client_id) {
+                                    eprintln!("[net] connection={} gone before client bind", login.connection);
+                                } else if let Some(target) = client_view_target(&vm, client_id) {
+                                    // A mob in a container binds to the outermost
+                                    // turf and one in nullspace to the fallback view,
+                                    // so the burst is never held back forever.
+                                    server.bind_vm_mob(&vm, login.connection, target);
                                 }
-                            },
-                        );
-                        if outcome == DispatchOutcome::FatalVmPoisoned {
-                            fatal_vm_poison = true;
-                            break;
-                        }
-                        if should_continue || outcome == DispatchOutcome::LinkAborted {
+                                // The world burst just bound the boot snapshot's
+                                // placeholder player. Override it immediately with
+                                // the VM mob that actually owns this client.
+                                sync_player_identities(&vm, server, &wire_resources);
+                            } else {
+                                eprintln!("[net] no /client class for connection={}", login.connection);
+                            }
+                            false
+                        });
+                        if refused {
                             continue;
                         }
                         measured_drain(&vm);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
-                    }
-                    if fatal_vm_poison {
-                        break;
                     }
                     // A winget answer resumes the parked proc, which may queue
                     // more outbound messages before the flush below.
@@ -4786,12 +4642,8 @@ fn run() {
                     if !expands.is_empty() || !resolves.is_empty()
                         || !world_expands.is_empty() || !world_resolves.is_empty()
                     {
-                        if dispatch_verb_list_requests(&vm, expands, resolves, &mut server, &mut hover_state)
-                            || dispatch_world_arg_requests(&vm, world_expands, world_resolves, &mut server, &mut hover_state)
-                        {
-                            fatal_vm_poison = true;
-                            break;
-                        }
+                        dispatch_verb_list_requests(&vm, expands, resolves, &mut server);
+                        dispatch_world_arg_requests(&vm, world_expands, world_resolves, &mut server);
                         measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
@@ -4807,10 +4659,7 @@ fn run() {
                     queue_server_commands(&vm, &mut server, &mut commands);
                     let ready = commands.take_ready();
                     let ran_commands = !ready.is_empty();
-                    if run_commands(&vm, &mut server, &wire_resources, ready, &mut hover_state) {
-                        fatal_vm_poison = true;
-                        break;
-                    }
+                    run_commands(&vm, &mut server, &wire_resources, ready);
                     // An instant verb can replace `client.mob` between ticks.
                     // Refresh before the next network poll so its `0x0009` and
                     // appearance requests name the new appid, not the one the
@@ -4823,10 +4672,7 @@ fn run() {
                     }
                     let mouse = server.take_mouse();
                     if !mouse.is_empty() {
-                        if dispatch_mouse(&vm, mouse, &mut server, &mut hover_state) {
-                            fatal_vm_poison = true;
-                            break;
-                        }
+                        dispatch_mouse(&vm, mouse, &mut server, &mut hover_state);
                         measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
@@ -4835,10 +4681,7 @@ fn run() {
                     }
                     let mouse_ext = server.take_mouse_ext();
                     if !mouse_ext.is_empty() {
-                        if dispatch_mouse_ext(&vm, mouse_ext, &mut server, &mut hover_state) {
-                            fatal_vm_poison = true;
-                            break;
-                        }
+                        dispatch_mouse_ext(&vm, mouse_ext, &mut server);
                         measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
@@ -4847,10 +4690,7 @@ fn run() {
                     }
                     let topics = server.take_topics();
                     if !topics.is_empty() {
-                        if dispatch_topics(&vm, topics, &mut server, &mut hover_state) {
-                            fatal_vm_poison = true;
-                            break;
-                        }
+                        dispatch_topics(&vm, topics, &mut server);
                         measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
@@ -4860,25 +4700,16 @@ fn run() {
                     }
                     // A tab select runs Stat for the new panel when it arrives.
                     if server.has_stat_tabs() {
-                        if dispatch_stat_tabs(&mut server, &vm, &mut hover_state) {
-                            fatal_vm_poison = true;
-                            break;
-                        }
+                        dispatch_stat_tabs(&mut server, &vm);
                         flush_outbound(&mut server, &vm);
                     }
                     busy += work_started.elapsed();
-                }
-                if fatal_vm_poison {
-                    server.close_all();
                 }
                 if let Some(capture) = capture {
                     capture.shutdown();
                 }
                 input_trace::shutdown();
                 vm.dump_proc_profile();
-                if fatal_vm_poison {
-                    std::process::exit(1);
-                }
                 return;
             }
             if serve_ticks > 0 || mc_deadline.is_some() {
@@ -5208,97 +5039,4 @@ mod tests {
         assert_eq!(held_ref_for(Table::Obj, 1638753, &refs), None);
     }
 
-    #[test]
-    fn poison_guard_flags_unwound_vm_proc_and_disarms_on_normal_return() {
-        let exec = std::rc::Rc::new(runtime::exec_ctx::ExecCtx::new());
-        assert!(!exec.is_poisoned());
-        {
-            let mut guard = exec.poison_on_panic();
-            guard.disarm();
-        }
-        assert!(!exec.is_poisoned());
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = exec.poison_on_panic();
-            panic!("simulated panic inside VM proc execution");
-        }));
-        assert!(caught.is_err());
-        assert!(exec.is_poisoned());
-    }
-
-    #[test]
-    fn contain_dispatch_aborts_bad_link_and_reports_fatal_on_vm_poison() {
-        use std::io::Write;
-        use std::net::TcpStream;
-        use std::time::Duration;
-
-        let config = net::server::ServerConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            ..net::server::ServerConfig::default()
-        };
-        let mut server = net::server::Server::bind(config).unwrap();
-        let addr = server.local_addr().unwrap();
-        let mut s1 = TcpStream::connect(addr).unwrap();
-        let mut s2 = TcpStream::connect(addr).unwrap();
-        for _ in 0..20 {
-            server.poll(Duration::from_millis(5)).unwrap();
-            if server.conn_addr(1).is_some() && server.conn_addr(2).is_some() {
-                break;
-            }
-        }
-        assert!(server.conn_addr(1).is_some());
-        assert!(server.conn_addr(2).is_some());
-
-        let exec = std::rc::Rc::new(runtime::exec_ctx::ExecCtx::new());
-        let mut hover = HashMap::new();
-        hover.insert(
-            1,
-            HoverState {
-                over: net::messages::MouseValue::Number(1.0),
-                object: Val::null(),
-                control: "map".into(),
-            },
-        );
-        hover.insert(
-            2,
-            HoverState {
-                over: net::messages::MouseValue::Number(2.0),
-                object: Val::null(),
-                control: "map".into(),
-            },
-        );
-
-        // 1. Panic in per-client plumbing (VM not poisoned): aborts link 1 only, link 2 survives.
-        let outcome = contain_dispatch_inner(
-            || exec.is_poisoned(),
-            |_| {},
-            &mut server,
-            Some(&mut hover),
-            1,
-            "client/Topic",
-            |_| panic!("forced dispatch plumbing panic"),
-        );
-        assert_eq!(outcome, DispatchOutcome::LinkAborted);
-        assert!(server.conn_addr(1).is_none());
-        assert!(server.conn_addr(2).is_some());
-        assert!(!hover.contains_key(&1));
-        assert!(hover.contains_key(&2));
-        let _ = s1.write(&[0]);
-        let _ = s2.write(&[]);
-
-        // 2. Panic while VM proc PoisonGuard is armed: NOT papered over -> FatalVmPoisoned.
-        let outcome2 = contain_dispatch_inner(
-            || exec.is_poisoned(),
-            |_| {},
-            &mut server,
-            Some(&mut hover),
-            2,
-            "verb",
-            |_| {
-                let _guard = exec.poison_on_panic();
-                panic!("forced panic inside VM proc");
-            },
-        );
-        assert_eq!(outcome2, DispatchOutcome::FatalVmPoisoned);
-        assert!(exec.is_poisoned());
-    }
 }

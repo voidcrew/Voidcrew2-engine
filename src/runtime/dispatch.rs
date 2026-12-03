@@ -681,6 +681,16 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn call_as_program(&self, idx: usize, args: CallArgs, depth: usize, src: Val, usr: Val, wait_override: Option<bool>, program: Option<&[u32]>) -> Result<Val, String> {
+        self.call_as_program_inner(idx, args, depth, src, usr, wait_override, program, false)
+    }
+
+    /// Only this host invocation needs the outer frame's error in serve mode.
+    /// Nested calls (including world/Error) keep the usual return-dot semantics.
+    pub(crate) fn call_isbanned_checked(&self, idx: usize, args: Vec<Val>) -> Result<Val, String> {
+        self.call_as_program_inner(idx, args.into(), 0, super::WORLD, Val::null(), None, None, true)
+    }
+
+    fn call_as_program_inner(&self, idx: usize, args: CallArgs, depth: usize, src: Val, usr: Val, wait_override: Option<bool>, program: Option<&[u32]>, return_error: bool) -> Result<Val, String> {
         if depth > DD_RECURSION_LIMIT {
             // dd.exe's safety check, which `world.loop_checks = 0` turns off. Past that
             // rustyond still stops at its own (stack-bound) limit.
@@ -753,7 +763,6 @@ impl<'a> Vm<'a> {
                 self.world.ticker.loop_budget,
             ),
         };
-        let mut poison = self.exec.poison_on_panic();
         self.exec.call_stack.borrow_mut().push(idx);
         self.exec.trace.borrow_mut().push(super::errors::TraceFrame::of(idx, &f));
         if p.boot == super::progress::BootProc::InitSubsystem && self.boot_progress.is_some() {
@@ -791,7 +800,6 @@ impl<'a> Vm<'a> {
                 if p.boot == super::progress::BootProc::MasterInit { self.record_completion(idx); }
                 // The first return after a Byondapi await also ends the caller.
                 if self.exec.extra_return.replace(false) {
-                    poison.disarm();
                     return Err(super::byondapi::EXTRA_RETURN_MARK.into());
                 }
                 Ok(v)
@@ -808,14 +816,13 @@ impl<'a> Vm<'a> {
             Err(e) if self.exec.open_tries.get() > 0 => Err(e),
             Err(e) => {
                 self.report_frame_error(idx, &f, &e);
-                if (self.serve && !(depth == 0 && self.exec.return_top_error.get())) || depth != 0 {
+                if (self.serve && !return_error) || depth != 0 {
                     Ok(f.dot)
                 } else {
                     Err(e)
                 }
             }
         };
-        poison.disarm();
         // Parked frames and their stacks already have independent snapshots.
         // Limit idle capacity after unusually large or deeply recursive calls.
         if stack.capacity() <= 256 && f.locals.capacity() <= 256 && f.args.capacity() <= 256

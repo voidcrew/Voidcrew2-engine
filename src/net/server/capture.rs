@@ -15,7 +15,7 @@ pub(super) struct Capture {
 
 impl Capture {
     pub(super) fn directory() -> io::Result<Option<PathBuf>> {
-        let Some(dir) = std::env::var_os("RUSTYOND_MAP_CAPTURE") else {
+        let Some(dir) = std::env::var_os("RUSTYOND_MAP_CAPTURE").filter(|dir| !dir.is_empty()) else {
             return Ok(None);
         };
         let dir = PathBuf::from(dir);

@@ -461,7 +461,6 @@ impl<'a> Vm<'a> {
             }
             let host_roots = super::refcount::HostRoots::enter(&self.exec);
             for outer in &frames[k + 1..] { host_roots.continuation(outer); }
-            let mut poison = self.exec.poison_on_panic();
             let prev_proc = self.exec.cur_proc.get();
             self.exec.cur_proc.set(c.proc);
             self.exec.call_stack.borrow_mut().push(c.proc);
@@ -493,7 +492,6 @@ impl<'a> Vm<'a> {
             self.exec.call_stack.borrow_mut().pop();
             self.exec.trace.borrow_mut().pop();
             self.exec.cur_proc.set(prev_proc);
-            poison.disarm();
             if self.debug.mi {
                 if let Some(pp) = self.proc_paths.get(c.proc) {
                     if pp.ends_with("/datum/controller/master/Initialize") {
@@ -566,7 +564,7 @@ impl<'a> Vm<'a> {
                     }
                     host_roots.continuation(&c);
                     self.report_frame_error(c.proc, &c.f, &e);
-                    if k + 1 == frames.len() {
+                    if hook.is_some() && k + 1 == frames.len() {
                         hook_error = Some(e);
                     }
                     value = Some(c.f.dot);
@@ -578,10 +576,7 @@ impl<'a> Vm<'a> {
             super::refcount::release_cont_roots(cont);
         }
         if let Some(id) = hook {
-            match hook_error {
-                Some(err) => self.deliver_hook_err(id, err),
-                None => self.deliver_hook(id, value.unwrap_or(Val::null())),
-            }
+            self.deliver_hook(id, value.unwrap_or(Val::null()), hook_error);
         }
         // The whole chain returned: a `Stat()` that slept ends its stat cycle now.
         if let Some(client) = frames.last().and_then(|outer| outer.stat_cycle) {

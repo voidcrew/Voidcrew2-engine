@@ -39,19 +39,16 @@ impl<'a> Vm<'a> {
         let Some(name) = client_dir_proc(dir) else {
             return Ok(None);
         };
-        let mut poison = self.exec.poison_on_panic();
         let frame = self.standalone_frame(mob, depth);
         let client_class = self.heap().class_of(client.data).map(|class| class as usize);
         let moved = match client_class.and_then(|class| self.class_method(class, name)) {
-            Some(proc) => self.call_as(proc, Vec::new(), depth + 1, client, mob),
+            Some(proc) => self.call_as(proc, Vec::new(), depth + 1, client, mob)?,
             None => match self.client_builtin(name, client, &[], &frame, depth) {
-                Some(result) => result,
-                None => Ok(Val::null()),
+                Some(result) => result?,
+                None => Val::null(),
             },
         };
         drop(frame);
-        poison.disarm();
-        let moved = moved?;
         if !self.truthy(&moved) {
             return Ok(None);
         }

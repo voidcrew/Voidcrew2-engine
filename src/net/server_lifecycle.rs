@@ -272,6 +272,9 @@ impl Server {
         }
         let _ = c.flush();
         let _ = c.stream.shutdown(std::net::Shutdown::Both);
+        if let Some(appid) = c.identity_appid && let Some(world) = self.world.as_mut() {
+            world.release_appearance(appid);
+        }
         self.lifecycle.held.remove(&conn);
         self.lifecycle.last_input.remove(&conn);
         if report && let Some(object) = c.vm_client {
@@ -282,7 +285,7 @@ impl Server {
             "ended link",
             c.addr,
             c.connected.elapsed(),
-            extra.as_deref(),
+            extra,
             Instant::now(),
         ) {
             eprintln!("{line}");
@@ -331,6 +334,7 @@ impl Server {
     pub fn resolve_duplicate_key(&mut self, conn: u64) -> DuplicateKey {
         let mut outcome = DuplicateKey::default();
         let Some(idx) = self.index_of(conn) else { return outcome };
+        let addr = self.clients[idx].addr;
         let ckey = crate::runtime::ckey(&self.clients[idx].display_key);
         if ckey.is_empty() {
             outcome.keep_new = true;
@@ -345,11 +349,11 @@ impl Server {
             let mine = self.lifecycle.last_input.get(&conn).copied().unwrap_or(0);
             let theirs = self.lifecycle.last_input.get(&other).copied().unwrap_or(0);
             if mine <= theirs {
-                eprintln!("[net] duplicate key {ckey:?}: dropping the new connection={conn}");
+                self.log_peer_event(addr, "duplicate_key", || format!("[net] duplicate key {ckey:?}: dropping the new connection={conn}"));
                 self.end_with_reason(conn, quit::DUPLICATE_KEY, true);
                 return outcome;
             }
-            eprintln!("[net] duplicate key {ckey:?}: dropping connection={other}");
+            self.log_peer_event(addr, "duplicate_key", || format!("[net] duplicate key {ckey:?}: dropping connection={other}"));
             let ended = self.end_link(other, &[(S2C_QUIT, quit::DUPLICATE_KEY.to_le_bytes().to_vec())], false);
             if let Some(Some(client)) = ended {
                 outcome.ended_clients.push(client);

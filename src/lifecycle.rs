@@ -57,14 +57,14 @@ fn text(vm: &Vm<'_>, s: &str) -> Val {
 }
 
 /// Call a world proc for the engine and say whether it slept. The caller's
-/// suspension state is left as it was. Sets `return_top_error` so a top-level
-/// runtime error is still returned as `Err` even in serve mode (after being
-/// reported normally).
-fn call_world(vm: &Vm<'_>, proc: usize, args: Vec<Val>) -> (Result<Val, String>, bool) {
+/// suspension state is left as it was.
+fn call_world(vm: &Vm<'_>, proc: usize, args: Vec<Val>, check_ban_error: bool) -> (Result<Val, String>, bool) {
     let saved = vm.suspended.replace(false);
-    let saved_err = vm.return_top_error.replace(true);
-    let result = vm.call_as(proc, args, 0, WORLD, Val::null());
-    vm.return_top_error.set(saved_err);
+    let result = if check_ban_error {
+        vm.call_isbanned_checked(proc, args)
+    } else {
+        vm.call_as(proc, args, 0, WORLD, Val::null())
+    };
     let slept = vm.suspended.replace(saved);
     (result, slept)
 }
@@ -107,8 +107,10 @@ impl PendingLogins {
         }
     }
 
-    pub fn isbanned_error_policy(&self) -> IsBannedErrorPolicy {
-        self.isbanned_error_policy
+    pub fn forget(&mut self, conn: u64) {
+        self.bans.retain(|_, login| login.connection != conn);
+        self.news.retain(|_, (login, _)| login.connection != conn);
+        self.topics.retain(|_, connection| *connection != conn);
     }
 
     /// A `client/New` that slept: check its mob when it returns.
@@ -126,27 +128,18 @@ impl PendingLogins {
     pub fn poll(&mut self, vm: &Vm<'_>, server: &mut Server) -> Vec<ClientLogin> {
         let mut admitted = Vec::new();
         for _ in 0..vm.hook_result_count() {
-            let Some((id, outcome)) = vm.pop_hook_result() else { break };
+            let Some((id, value, error)) = vm.pop_hook_result() else { break };
             if let Some(login) = self.bans.remove(&id) {
-                match outcome {
-                    Ok(value) => {
-                        if finish_gate(vm, server, &login, vm.ban_verdict(value)) {
-                            admitted.push(login);
-                        }
-                    }
-                    Err(error) => {
-                        if handle_isbanned_error(vm, server, &login, &error, self.isbanned_error_policy) {
-                            admitted.push(login);
-                        }
-                    }
-                }
+                let allow = if self.isbanned_error_policy == IsBannedErrorPolicy::Deny && let Some(error) = error {
+                    handle_isbanned_error(vm, server, &login, &error, self.isbanned_error_policy)
+                } else {
+                    finish_gate(vm, server, &login, vm.ban_verdict(value))
+                };
+                if allow { admitted.push(login); }
             } else if let Some((login, client_id)) = self.news.remove(&id) {
                 refuse_unbound_client(vm, server, &login, client_id);
             } else if let Some(connection) = self.topics.remove(&id) {
-                match outcome {
-                    Ok(value) => send_topic_reply(vm, server, connection, value),
-                    Err(error) => eprintln!("world/Topic error: {}", crate::net::sanitize_single_line(&error)),
-                }
+                send_topic_reply(vm, server, connection, value);
             }
         }
         admitted
@@ -164,12 +157,12 @@ pub fn handle_isbanned_error(
 ) -> bool {
     match policy {
         IsBannedErrorPolicy::Deny => {
-            eprintln!(
+            server.log_peer_event(login.addr, "ban_check_error", || format!(
                 "[net] ERROR: world/IsBanned runtime error for {} connecting from {}: {}; refusing login",
                 escape_log_text(&login.key),
                 login.addr.ip(),
                 escape_log_text(error)
-            );
+            ));
             server.refuse_with_text(login.connection, ISBANNED_ERROR_TRY_AGAIN);
             false
         }
@@ -192,7 +185,7 @@ pub fn gate_login(vm: &Vm<'_>, server: &mut Server, login: &ClientLogin, pending
                 text(vm, &login.computer_id),
                 text(vm, "seeker"),
             ];
-            match call_world(vm, proc, args) {
+            match call_world(vm, proc, args, pending.isbanned_error_policy == IsBannedErrorPolicy::Deny) {
                 (Ok(result), false) => vm.ban_verdict(result),
                 (Ok(_), true) => match vm.hook_suspended_call() {
                     Some(id) => {
@@ -213,7 +206,7 @@ pub fn gate_login(vm: &Vm<'_>, server: &mut Server, login: &ClientLogin, pending
                         server,
                         login,
                         &error,
-                        pending.isbanned_error_policy(),
+                        pending.isbanned_error_policy,
                     ) {
                         Gate::Admit
                     } else {
@@ -235,7 +228,7 @@ pub fn gate_login(vm: &Vm<'_>, server: &mut Server, login: &ClientLogin, pending
 /// been sent its config, skin and resource frames.
 fn finish_gate(vm: &Vm<'_>, server: &mut Server, login: &ClientLogin, verdict: BanVerdict) -> bool {
     if let BanVerdict::Deny(message) = verdict {
-        eprintln!("{}", format_ban_denial_log(&login.key, login.addr.ip()));
+        server.log_peer_event(login.addr, "ban_denied", || format_ban_denial_log(&login.key, login.addr.ip()));
         server.refuse_banned(login.connection, message.as_deref());
         return false;
     }
@@ -259,7 +252,7 @@ pub fn refuse_unbound_client(vm: &Vm<'_>, server: &mut Server, login: &ClientLog
     if mob.tag == 0x29 && vm.truthy(&mob) {
         return false;
     }
-    eprintln!("[net] connection={} has no mob after client/New: ended", login.connection);
+    server.log_peer_event(login.addr, "no_mob", || format!("[net] connection={} has no mob after client/New: ended", login.connection));
     server.end_with_reason(login.connection, server::quit::NO_MOB, false);
     vm.client_gone(client_id);
     true
@@ -267,19 +260,14 @@ pub fn refuse_unbound_client(vm: &Vm<'_>, server: &mut Server, login: &ClientLog
 
 /// Answer the world Topic queries since the last poll: `world/Topic(T, Addr,
 /// Master, Keys)` with null usr, its number or text sent back on the link.
-/// Returns `true` if a panic occurred inside VM proc execution (shared VM state
-/// may be inconsistent and the serve loop should stop cleanly).
-pub fn answer_world_topics(vm: &Vm<'_>, server: &mut Server, pending: &mut PendingLogins) -> bool {
+pub fn answer_world_topics(vm: &Vm<'_>, server: &mut Server, pending: &mut PendingLogins) {
     let topics = server.take_world_topics();
     if topics.is_empty() {
-        return false;
+        return;
     }
     for topic in topics {
         let conn = topic.connection;
-        let addr = server
-            .conn_addr(conn)
-            .map_or_else(|| "unknown".to_owned(), |a| a.to_string());
-        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        server.dispatch_shared(conn, "world/Topic", |server| {
             // The built-in world/Topic does nothing and returns null.
             let Some(proc) = vm.world_proc("Topic") else { return };
             let keys = match &topic.keys {
@@ -292,7 +280,7 @@ pub fn answer_world_topics(vm: &Vm<'_>, server: &mut Server, pending: &mut Pendi
             };
             // rustyond has no parent DreamDaemon, so no sender is Master.
             let args = vec![text(vm, &topic.query), text(vm, &topic.addr), Val::null(), keys];
-            match call_world(vm, proc, args) {
+            match call_world(vm, proc, args, false) {
                 (Ok(_), true) => match vm.hook_suspended_call() {
                     Some(id) => {
                         pending.topics.insert(id, topic.connection);
@@ -302,25 +290,9 @@ pub fn answer_world_topics(vm: &Vm<'_>, server: &mut Server, pending: &mut Pendi
                 (Err(error), _) => eprintln!("world/Topic error: {}", crate::net::sanitize_single_line(&error)),
                 (Ok(value), false) => send_topic_reply(vm, server, topic.connection, value),
             }
-        }));
-        if let Err(payload) = step {
-            let msg = crate::net::panic_payload_text(&*payload);
-            if vm.is_poisoned() {
-                eprintln!(
-                    "[net] FATAL: panic inside VM proc execution while dispatching world/Topic for {addr} (conn={conn}): {msg}; shared VM state may be inconsistent, stopping server cleanly"
-                );
-                return true;
-            }
-            eprintln!(
-                "[net] panic dispatching world/Topic for {addr} (conn={conn}): {msg}; ending link"
-            );
-            if let Some(client_id) = server.abort_link(conn) {
-                vm.client_gone(client_id);
-            }
-        }
+        });
     }
     vm.drain();
-    false
 }
 
 /// Send `world/Topic`'s number or text result back on its link.

@@ -79,6 +79,11 @@ impl CommandQueue {
         true
     }
 
+    pub(crate) fn forget(&mut self, connection: u64) {
+        self.queues.retain(|(conn, _)| *conn != connection);
+        self.used.remove(&connection);
+    }
+
     /// A new tick: every client gets one regular command again.
     pub(crate) fn new_tick(&mut self) {
         self.used.clear();

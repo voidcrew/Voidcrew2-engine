@@ -84,13 +84,13 @@ fn exercise_all_parsers(data: &[u8], domain_key: &[u8], cipher_key: u32) {
     let login = parse_login(data, domain_key);
     if let Some(key) = &login.account_key {
         assert!(
-            !super::log_limit::has_disallowed_key_chars(key),
+            !key.chars().any(char::is_control),
             "decoded key contained disallowed character: {key:?}"
         );
     }
     if let Some(key) = decode_account_key(data, domain_key) {
         assert!(
-            !super::log_limit::has_disallowed_key_chars(&key),
+            !key.chars().any(char::is_control),
             "decoded key contained disallowed character: {key:?}"
         );
     }

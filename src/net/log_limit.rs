@@ -1,7 +1,7 @@
 //! Rate-limited logging, log-line escaping, key character filtering, and
 //! public-listener safety checks for the network server.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -190,270 +190,174 @@ impl DiagKind {
     }
 }
 
+type Counts = [u64; DiagKind::COUNT];
+
+fn breakdown(counts: &Counts) -> String {
+    DiagKind::ALL.iter().filter_map(|kind| {
+        let count = counts[*kind as usize];
+        (count != 0).then(|| format!("{}={count}", kind.label()))
+    }).collect::<Vec<_>>().join(", ")
+}
+
+pub struct DiagReport {
+    addr: SocketAddr,
+    counts: Counts,
+    pub line: String,
+}
+
 struct LinkDiagState {
-    addr: Option<SocketAddr>,
+    addr: SocketAddr,
     last_emit: Option<Instant>,
     total: u64,
-    suppressed: u64,
-    by_kind: [u64; DiagKind::COUNT],
+    pending: u64,
+    counts: Counts,
 }
 
 impl LinkDiagState {
-    fn breakdown(&self) -> String {
-        let mut parts = Vec::new();
-        for kind in DiagKind::ALL {
-            let n = self.by_kind[kind as usize];
-            if n > 0 {
-                parts.push(format!("{}={n}", kind.label()));
-            }
-        }
-        parts.join(", ")
-    }
-
-    fn reset_suppressed(&mut self) {
-        self.suppressed = 0;
-        self.by_kind = [0; DiagKind::COUNT];
+    fn report(&mut self, conn: u64, now: Instant) -> DiagReport {
+        let counts = std::mem::take(&mut self.counts);
+        let pending = std::mem::take(&mut self.pending);
+        self.last_emit = Some(now);
+        let line = format!("[diag] conn={conn} addr={} count={pending} total={} ({})",
+            self.addr, self.total, breakdown(&counts));
+        DiagReport { addr: self.addr, counts, line }
     }
 }
 
-/// Per-link diagnostic counter allowing at most one log line per link per
-/// `DIAG_WINDOW` (60 s), reporting the exact accumulated count.
 #[derive(Default)]
 pub struct LinkDiagLimiter {
     links: HashMap<u64, LinkDiagState>,
 }
 
 impl LinkDiagLimiter {
-    /// Record one diagnostic event on `conn_id`. Returns `Some(line)` only
-    /// when this link has not emitted within `DIAG_WINDOW`; otherwise increments
-    /// the counter without invoking `detail` (zero heap allocation under flood).
-    pub fn record(
-        &mut self,
-        conn_id: u64,
-        addr: Option<SocketAddr>,
-        kind: DiagKind,
-        now: Instant,
-        detail: impl FnOnce() -> String,
-    ) -> Option<String> {
-        let state = self.links.entry(conn_id).or_insert_with(|| LinkDiagState {
-            addr,
-            last_emit: None,
-            total: 0,
-            suppressed: 0,
-            by_kind: [0; DiagKind::COUNT],
+    pub fn record(&mut self, conn: u64, addr: SocketAddr, kind: DiagKind, now: Instant,
+                  detail: impl FnOnce() -> String) -> Option<DiagReport> {
+        let state = self.links.entry(conn).or_insert_with(|| LinkDiagState {
+            addr, last_emit: None, total: 0, pending: 0, counts: Counts::default(),
         });
-        if state.addr.is_none() {
-            state.addr = addr;
-        }
         state.total = state.total.saturating_add(1);
-        let addr_text = state
-            .addr
-            .map_or_else(|| "unknown".to_owned(), |a| a.to_string());
-        match state.last_emit {
-            None => {
-                state.last_emit = Some(now);
-                let msg = sanitize_single_line(&detail());
-                Some(format!(
-                    "[diag] conn={conn_id} addr={addr_text} count=1 total=1 ({}=1): {msg}",
-                    kind.label()
-                ))
-            }
-            Some(last) if now.saturating_duration_since(last) >= DIAG_WINDOW => {
-                state.suppressed = state.suppressed.saturating_add(1);
-                state.by_kind[kind as usize] = state.by_kind[kind as usize].saturating_add(1);
-                let count = state.suppressed;
-                let total = state.total;
-                let breakdown = state.breakdown();
-                state.reset_suppressed();
-                state.last_emit = Some(now);
-                let msg = sanitize_single_line(&detail());
-                Some(format!(
-                    "[diag] conn={conn_id} addr={addr_text} count={count} total={total} ({breakdown}; last: {msg})"
-                ))
-            }
-            Some(_) => {
-                state.suppressed = state.suppressed.saturating_add(1);
-                state.by_kind[kind as usize] = state.by_kind[kind as usize].saturating_add(1);
-                None
-            }
-        }
-    }
-
-    /// Emit one summary line for each link with suppressed diagnostics whose
-    /// `DIAG_WINDOW` has elapsed.
-    pub fn flush_due(&mut self, now: Instant) -> Vec<String> {
-        let mut out = Vec::new();
-        for (&conn_id, state) in &mut self.links {
-            if state.suppressed == 0 {
-                continue;
-            }
-            if state
-                .last_emit
-                .is_some_and(|last| now.saturating_duration_since(last) >= DIAG_WINDOW)
-            {
-                let addr_text = state
-                    .addr
-                    .map_or_else(|| "unknown".to_owned(), |a| a.to_string());
-                let count = state.suppressed;
-                let total = state.total;
-                let breakdown = state.breakdown();
-                state.reset_suppressed();
-                state.last_emit = Some(now);
-                out.push(format!(
-                    "[diag] conn={conn_id} addr={addr_text} count={count} total={total} ({breakdown})"
-                ));
-            }
-        }
-        out
-    }
-
-    /// Remove per-link state on disconnect. If diagnostics were suppressed
-    /// since the last emitted line, returns a compact inline summary suffix
-    /// for the disconnect line (emitting no extra log line).
-    pub fn take_disconnect_summary(&mut self, conn_id: u64) -> Option<String> {
-        let state = self.links.remove(&conn_id)?;
-        if state.suppressed == 0 {
+        state.pending = state.pending.saturating_add(1);
+        let count = &mut state.counts[kind as usize];
+        *count = count.saturating_add(1);
+        if state.last_emit.is_some_and(|last| now.duration_since(last) < DIAG_WINDOW) {
             return None;
         }
-        Some(format!(
-            "suppressed_diags={} total_diags={} ({})",
-            state.suppressed,
-            state.total,
-            state.breakdown()
-        ))
+        let mut report = state.report(conn, now);
+        let _ = write!(report.line, ": {}", sanitize_single_line(&detail()));
+        Some(report)
+    }
+
+    pub fn flush_due(&mut self, now: Instant) -> Vec<DiagReport> {
+        self.links.iter_mut().filter_map(|(&conn, state)| {
+            (state.pending != 0 && state.last_emit.is_some_and(|t| now.duration_since(t) >= DIAG_WINDOW))
+                .then(|| state.report(conn, now))
+        }).collect()
+    }
+
+    pub fn take_disconnect_summary(&mut self, conn: u64) -> Option<DiagReport> {
+        let state = self.links.remove(&conn)?;
+        (state.pending != 0).then(|| DiagReport {
+            addr: state.addr,
+            counts: state.counts,
+            line: format!("suppressed_diags={} total_diags={} ({})",
+                state.pending, state.total, breakdown(&state.counts)),
+        })
     }
 }
 
+#[derive(Default)]
 struct AddrConnState {
-    window_start: Instant,
-    connects_printed: u32,
-    disconnects_printed: u32,
-    connects_suppressed: u64,
-    disconnects_suppressed: u64,
+    printed: BTreeMap<&'static str, u32>,
+    suppressed: BTreeMap<&'static str, u64>,
 }
 
 impl AddrConnState {
-    fn new(now: Instant) -> Self {
-        Self {
-            window_start: now,
-            connects_printed: 0,
-            disconnects_printed: 0,
-            connects_suppressed: 0,
-            disconnects_suppressed: 0,
-        }
+    fn add(&mut self, label: &'static str, count: u64) {
+        let total = self.suppressed.entry(label).or_default();
+        *total = total.saturating_add(count);
     }
 
-    fn take_summary(&mut self, ip: IpAddr, now: Instant) -> Option<String> {
-        if now.saturating_duration_since(self.window_start) < DIAG_WINDOW {
-            return None;
+    fn admit(&mut self, label: &'static str) -> bool {
+        let count = self.printed.entry(label).or_default();
+        if *count == CONN_BURST_LIMIT {
+            self.add(label, 1);
+            return false;
         }
-        let line = if self.connects_suppressed > 0 || self.disconnects_suppressed > 0 {
-            Some(format!(
-                "[net] addr={ip} connection flood summary (last {}s): connects={} disconnects={}",
-                DIAG_WINDOW.as_secs(),
-                self.connects_suppressed,
-                self.disconnects_suppressed
-            ))
-        } else {
-            None
-        };
-        self.window_start = now;
-        self.connects_printed = 0;
-        self.disconnects_printed = 0;
-        self.connects_suppressed = 0;
-        self.disconnects_suppressed = 0;
-        line
+        *count += 1;
+        true
+    }
+
+    fn fold(&mut self, report: DiagReport) {
+        for kind in DiagKind::ALL {
+            let count = report.counts[kind as usize];
+            if count != 0 { self.add(kind.label(), count); }
+        }
     }
 }
 
-/// Per-IP rate limiter for connect/disconnect log lines: normal traffic logs
-/// individual lines as usual, while floods collapse to one summary count per
-/// address per `DIAG_WINDOW`.
+/// Address churn shares one overflow bucket once the window's table fills.
+/// No active address loses its budget or pending evidence to eviction.
 #[derive(Default)]
 pub struct AddrConnLimiter {
+    window_start: Option<Instant>,
     addrs: HashMap<IpAddr, AddrConnState>,
+    overflow: AddrConnState,
 }
 
 impl AddrConnLimiter {
-    fn entry_for(&mut self, ip: IpAddr, now: Instant) -> &mut AddrConnState {
-        if !self.addrs.contains_key(&ip) && self.addrs.len() >= MAX_TRACKED_ADDRS {
-            // Evict expired idle entries first; if still full, evict oldest.
-            self.addrs.retain(|_, s| {
-                now.saturating_duration_since(s.window_start) < DIAG_WINDOW
-                    || s.connects_suppressed > 0
-                    || s.disconnects_suppressed > 0
-            });
-            if self.addrs.len() >= MAX_TRACKED_ADDRS {
-                if let Some(&oldest) = self
-                    .addrs
-                    .iter()
-                    .min_by_key(|(_, s)| s.window_start)
-                    .map(|(k, _)| k)
-                {
-                    self.addrs.remove(&oldest);
-                }
-            }
+    fn bucket(&mut self, ip: IpAddr) -> &mut AddrConnState {
+        if self.addrs.len() >= MAX_TRACKED_ADDRS && !self.addrs.contains_key(&ip) {
+            return &mut self.overflow;
         }
-        self.addrs.entry(ip).or_insert_with(|| AddrConnState::new(now))
-    }
-
-    pub fn log_connect(&mut self, addr: SocketAddr, conn_id: u64, now: Instant) -> Vec<String> {
-        let mut lines = Vec::new();
-        let state = self.entry_for(addr.ip(), now);
-        if let Some(summary) = state.take_summary(addr.ip(), now) {
-            lines.push(summary);
-        }
-        if state.connects_printed < CONN_BURST_LIMIT {
-            state.connects_printed += 1;
-            lines.push(format!("[net] connect {addr} id={conn_id}"));
-        } else {
-            state.connects_suppressed = state.connects_suppressed.saturating_add(1);
-        }
-        lines
-    }
-
-    pub fn log_disconnect(
-        &mut self,
-        label: &str,
-        addr: SocketAddr,
-        elapsed: Duration,
-        extra: Option<&str>,
-        now: Instant,
-    ) -> Vec<String> {
-        let mut lines = Vec::new();
-        let state = self.entry_for(addr.ip(), now);
-        if let Some(summary) = state.take_summary(addr.ip(), now) {
-            lines.push(summary);
-        }
-        if state.disconnects_printed < CONN_BURST_LIMIT {
-            state.disconnects_printed += 1;
-            match extra {
-                Some(suffix) => lines.push(format!(
-                    "[net] {label} {addr} ({elapsed:?}) {}",
-                    sanitize_single_line(suffix)
-                )),
-                None => lines.push(format!("[net] {label} {addr} ({elapsed:?})")),
-            }
-        } else {
-            state.disconnects_suppressed = state.disconnects_suppressed.saturating_add(1);
-        }
-        lines
+        self.addrs.entry(ip).or_default()
     }
 
     pub fn flush_due(&mut self, now: Instant) -> Vec<String> {
-        let mut lines = Vec::new();
-        let mut evict = Vec::new();
-        for (&ip, state) in &mut self.addrs {
-            if now.saturating_duration_since(state.window_start) >= DIAG_WINDOW {
-                if let Some(summary) = state.take_summary(ip, now) {
-                    lines.push(summary);
-                } else {
-                    evict.push(ip);
-                }
-            }
+        if now.duration_since(*self.window_start.get_or_insert(now)) < DIAG_WINDOW {
+            return Vec::new();
         }
-        for ip in evict {
-            self.addrs.remove(&ip);
+        self.window_start = Some(now);
+        let mut lines = Vec::new();
+        let buckets = self.addrs.drain().map(|(ip, state)| (Some(ip), state))
+            .chain(std::iter::once((None, std::mem::take(&mut self.overflow))));
+        for (ip, state) in buckets {
+            if state.suppressed.is_empty() { continue; }
+            let counts = state.suppressed.iter().map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>().join(" ");
+            let ip = ip.map_or_else(|| "other-addresses".into(), |ip| ip.to_string());
+            lines.push(format!("[net] addr={ip} flood summary: {counts}"));
+        }
+        lines
+    }
+
+    pub fn event(&mut self, addr: SocketAddr, kind: &'static str, now: Instant,
+                 detail: impl FnOnce() -> String) -> Vec<String> {
+        let mut lines = self.flush_due(now);
+        if self.bucket(addr.ip()).admit(kind) { lines.push(sanitize_single_line(&detail())); }
+        lines
+    }
+
+    pub fn diagnostic(&mut self, report: DiagReport, now: Instant) -> Vec<String> {
+        let mut lines = self.flush_due(now);
+        let bucket = self.bucket(report.addr.ip());
+        if bucket.admit("diagnostics") { lines.push(report.line); } else { bucket.fold(report); }
+        lines
+    }
+
+    pub fn log_connect(&mut self, addr: SocketAddr, conn: u64, now: Instant) -> Vec<String> {
+        self.event(addr, "connects", now, || format!("[net] connect {addr} id={conn}"))
+    }
+
+    pub fn log_disconnect(&mut self, label: &str, addr: SocketAddr, elapsed: Duration,
+                          tail: Option<DiagReport>, now: Instant) -> Vec<String> {
+        let mut lines = self.flush_due(now);
+        let bucket = self.bucket(addr.ip());
+        if bucket.admit("disconnects") {
+            let mut line = format!("[net] {label} {addr} ({elapsed:?})");
+            if let Some(report) = tail { let _ = write!(line, " {}", report.line); }
+            lines.push(line);
+        } else if let Some(report) = tail {
+            bucket.fold(report);
         }
         lines
     }
@@ -536,7 +440,7 @@ mod tests {
         for i in 0..1000 {
             if let Some(line) = limiter.record(
                 1,
-                Some(addr),
+                addr,
                 DiagKind::MouseRefused,
                 t0 + Duration::from_millis(i),
                 || format!("mouse refused #{i}"),
@@ -546,7 +450,7 @@ mod tests {
         }
         // Within the first minute: at most one line for 1000 refused messages.
         assert_eq!(emitted.len(), 1);
-        assert!(emitted[0].contains("count=1"));
+        assert!(emitted[0].line.contains("count=1"));
 
         // Still inside the 60s window: flush emits nothing.
         assert!(limiter.flush_due(t0 + Duration::from_secs(59)).is_empty());
@@ -554,12 +458,12 @@ mod tests {
         // Once 60s elapses: flush emits exactly one summary with count=999 total=1000.
         let flushed = limiter.flush_due(t0 + Duration::from_secs(60));
         assert_eq!(flushed.len(), 1);
-        assert!(flushed[0].contains("count=999"), "got {}", flushed[0]);
-        assert!(flushed[0].contains("total=1000"), "got {}", flushed[0]);
-        assert!(flushed[0].contains("mouse_refused=999"), "got {}", flushed[0]);
+        assert!(flushed[0].line.contains("count=999"), "got {}", flushed[0].line);
+        assert!(flushed[0].line.contains("total=1000"), "got {}", flushed[0].line);
+        assert!(flushed[0].line.contains("mouse_refused=999"), "got {}", flushed[0].line);
 
         // Second link is independent.
-        let line2 = limiter.record(2, Some(addr), DiagKind::VerbBadId, t0, || "bad id".into());
+        let line2 = limiter.record(2, addr, DiagKind::VerbBadId, t0, || "bad id".into());
         assert!(line2.is_some());
     }
 
@@ -589,5 +493,25 @@ mod tests {
         assert!(flushed[0].contains("10.0.0.1"), "got {}", flushed[0]);
         assert!(flushed[0].contains("connects=195"), "got {}", flushed[0]);
         assert!(flushed[0].contains("disconnects=195"), "got {}", flushed[0]);
+    }
+
+    #[test]
+    fn rotating_addresses_preserve_counts_and_closed_link_diagnostics() {
+        let mut limiter = AddrConnLimiter::default();
+        let t = Instant::now();
+        let addr = |i: usize| SocketAddr::new(IpAddr::from((i as u32).to_be_bytes()), 1);
+        for i in 0..MAX_TRACKED_ADDRS + 20 {
+            limiter.log_connect(addr(i), i as u64, t);
+        }
+        for _ in 0..CONN_BURST_LIMIT {
+            limiter.log_disconnect("disconnect", addr(1), Duration::ZERO, None, t);
+        }
+        let mut counts = Counts::default();
+        counts[DiagKind::UnexpectedC2s as usize] = 3;
+        let tail = DiagReport { addr: addr(1), counts, line: "tail".into() };
+        assert!(limiter.log_disconnect("disconnect", addr(1), Duration::ZERO, Some(tail), t).is_empty());
+        let summary = limiter.flush_due(t + DIAG_WINDOW).join("\n");
+        assert!(summary.contains("other-addresses flood summary: connects=15"));
+        assert!(summary.contains("disconnects=1 unexpected_c2s=3"));
     }
 }
