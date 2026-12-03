@@ -10,10 +10,35 @@ use hashbrown::HashTable;
 // across the low bucket bits and the high control bits of the hash table.
 fn hash(handle: u32) -> u64 { u64::from(handle).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
 
+const RECENT: usize = 256;
+const UNBOUND: u32 = u32::MAX;
+
+// Allocation usually runs forward through VM handles. Keep the latest page
+// directly indexed so short-lived remaps need neither a hash insert nor a
+// lookup on release. Only survivors spill to the old-handle index.
+struct RecentPage {
+    base: u32,
+    slots: [u32; RECENT],
+    used: usize,
+}
+
+impl Default for RecentPage {
+    fn default() -> Self { Self { base: 0, slots: [UNBOUND; RECENT], used: 0 } }
+}
+
+impl RecentPage {
+    #[inline]
+    fn index(&self, handle: u32) -> Option<usize> {
+        let offset = handle.wrapping_sub(self.base);
+        (offset < RECENT as u32).then_some(offset as usize)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ShortSlots {
-    occupied: IdBits,
+    direct: IdBits,
     exposed: IdBits,
+    recent: RecentPage,
     by_handle: HashTable<u32>, // stores only slots; by_slot owns the handle used for equality
     by_slot: SparseIds,
     free: Vec<u32>,
@@ -23,12 +48,17 @@ pub(super) struct ShortSlots {
 
 impl ShortSlots {
     pub(super) fn handle(&self, slot: u32) -> Option<u32> {
-        self.occupied.contains(slot).then(|| self.by_slot.get(slot as usize).unwrap_or(slot))
+        self.by_slot.get(slot as usize).or_else(|| self.direct.contains(slot).then_some(slot))
     }
 
     pub(super) fn spelling(&self, handle: u32) -> Option<u32> {
-        self.by_handle.find(hash(handle), |&slot| self.by_slot.get(slot as usize) == Some(handle)).copied()
-            .or_else(|| (handle <= MAX_TEXT_SLOT && self.handle(handle) == Some(handle)).then_some(handle))
+        let remapped = if let Some(offset) = self.recent.index(handle) {
+            let slot = self.recent.slots[offset];
+            (slot != UNBOUND).then_some(slot)
+        } else {
+            self.by_handle.find(hash(handle), |&slot| self.by_slot.get(slot as usize) == Some(handle)).copied()
+        };
+        remapped.or_else(|| (handle <= MAX_TEXT_SLOT && self.direct.contains(handle)).then_some(handle))
     }
 
     /// An internal value can survive temporary exhaustion of the public
@@ -49,48 +79,81 @@ impl ShortSlots {
     /// Preserve untouched, directly representable numbers. Above the 24-bit
     /// limit the scan crosses each previously occupied word at most once.
     fn unused(&mut self, handle: u32) -> Option<u32> {
-        if handle <= MAX_TEXT_SLOT && !self.occupied.contains(handle) { return Some(handle); }
+        if handle <= MAX_TEXT_SLOT && self.handle(handle).is_none() { return Some(handle); }
         while self.next <= MAX_TEXT_SLOT {
             let base = self.next & !63;
-            let available = !self.occupied.word(base) & (u64::MAX << (self.next % 64));
-            if available != 0 {
+            let mut available = !self.direct.word(base) & (u64::MAX << (self.next % 64));
+            while available != 0 {
                 let slot = base + available.trailing_zeros();
-                self.next = slot + 1;
-                return Some(slot);
+                if self.by_slot.get(slot as usize).is_none() {
+                    self.next = slot + 1;
+                    return Some(slot);
+                }
+                available &= available - 1;
             }
             self.next = base + 64;
         }
         None
     }
 
+    fn remember_remap(&mut self, handle: u32, slot: u32) {
+        let base = handle & !(RECENT as u32 - 1);
+        if base > self.recent.base {
+            if self.recent.used != 0 {
+                for (offset, old) in self.recent.slots.iter_mut().enumerate() {
+                    if *old == UNBOUND { continue; }
+                    let key = self.recent.base + offset as u32;
+                    self.by_handle.insert_unique(hash(key), *old, |&s| hash(self.by_slot.get(s as usize).unwrap()));
+                    *old = UNBOUND;
+                }
+                self.recent.used = 0;
+            }
+            self.recent.base = base;
+        }
+        self.by_slot.set(slot as usize, handle);
+        if let Some(offset) = self.recent.index(handle) {
+            debug_assert_eq!(self.recent.slots[offset], UNBOUND);
+            self.recent.slots[offset] = slot;
+            self.recent.used += 1;
+        } else {
+            // An older handle can acquire its first slot after exhaustion.
+            self.by_handle.insert_unique(hash(handle), slot, |&s| hash(self.by_slot.get(s as usize).unwrap()));
+        }
+    }
+
     /// Return whether DM already knows a spelling for this new occupant. Its
     /// small-world zero transition can then be visible before the next tick.
     pub(super) fn bind(&mut self, handle: u32) -> bool {
         let Some(slot) = self.free.pop().or_else(|| self.unused(handle)) else { return false };
-        if slot != handle {
-            self.by_slot.set(slot as usize, handle);
-            self.by_handle.insert_unique(hash(handle), slot, |&s| hash(self.by_slot.get(s as usize).unwrap()));
-        }
-        self.occupied.insert(slot);
+        if slot == handle { self.direct.insert(slot); }
+        else { self.remember_remap(handle, slot); }
         self.exposed.contains(slot)
     }
 
     pub(super) fn release(&mut self, handle: u32) {
-        let slot = if let Ok(entry) = self.by_handle.find_entry(hash(handle), |&s| self.by_slot.get(s as usize) == Some(handle)) {
-            let (slot, _) = entry.remove();
+        let remapped = if let Some(offset) = self.recent.index(handle) {
+            let slot = std::mem::replace(&mut self.recent.slots[offset], UNBOUND);
+            if slot != UNBOUND { self.recent.used -= 1; }
+            (slot != UNBOUND).then_some(slot)
+        } else {
+            self.by_handle.find_entry(hash(handle), |&s| self.by_slot.get(s as usize) == Some(handle))
+                .ok().map(|entry| entry.remove().0)
+        };
+        let slot = if let Some(slot) = remapped {
             self.by_slot.take(slot as usize);
             slot
-        } else if handle <= MAX_TEXT_SLOT && self.handle(handle) == Some(handle) {
+        } else if handle <= MAX_TEXT_SLOT && self.direct.contains(handle) {
+            self.direct.remove(handle);
             handle
         } else { return; };
-        self.occupied.remove(slot);
         self.free.push(slot);
     }
 
     pub(super) fn stats(&self) -> (usize, usize, usize, usize) {
-        let bytes = self.by_handle.allocation_size() + self.by_slot.bytes()
-            + self.free.capacity() * size_of::<u32>() + self.occupied.bytes() + self.exposed.bytes();
-        (self.occupied.len(), self.by_handle.len(), self.free.len(), bytes)
+        let remapped = self.by_handle.len() + self.recent.used;
+        let bytes = self.by_handle.allocation_size() + self.by_slot.bytes() + size_of::<RecentPage>()
+            + self.free.capacity() * size_of::<u32>() + self.direct.bytes() + self.exposed.bytes();
+        (self.direct.len() + remapped, remapped, self.free.len(), bytes)
     }
 }
 
@@ -128,6 +191,25 @@ mod tests {
         slots.release(0);
         assert_eq!(slots.expose_handle(late), Some(0));
         assert_eq!(slots.handle(0), Some(late));
+    }
+
+    #[test]
+    fn live_remaps_survive_recent_page_rollover_and_out_of_order_binding() {
+        let mut slots = ShortSlots::default();
+        for id in 0..4 { slots.bind(id); }
+        for id in (0..4).rev() { slots.release(id); }
+        let first = MAX_TEXT_SLOT + 1;
+        let next_page = first + RECENT as u32;
+        slots.bind(first);
+        slots.bind(next_page);
+        slots.bind(first + 1); // comes in after the recent page has advanced
+        for (slot, handle) in [(0, first), (1, next_page), (2, first + 1)] {
+            assert_eq!(slots.handle(slot), Some(handle));
+            assert_eq!(slots.spelling(handle), Some(slot));
+            slots.release(handle);
+            assert_eq!(slots.handle(slot), None);
+        }
+        assert_eq!(slots.stats().0, 0);
     }
 
     #[test]
