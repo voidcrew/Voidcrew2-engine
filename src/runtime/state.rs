@@ -2354,7 +2354,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) genesis_seen: Cell<bool>,
     /// Declared field ids that have no special read/write behaviour, per class.
     /// Built lazily from `class_var_order` and `class_defaults`.
-    pub(crate) plain_class_fields: std::cell::OnceCell<Vec<std::cell::OnceCell<std::collections::HashSet<u32>>>>,
+    pub(crate) plain_class_fields: super::execute::PlainFieldCache,
     pub(crate) density_id: u32,
     pub(crate) opacity_id: u32,
     pub(crate) view_size: (i32, i32),
@@ -3229,7 +3229,7 @@ pub(super) mod multi_vm_tests {
                 constructors: RefCell::new(HashMap::new()),
                 class_flags_rc: Rc::new(vec![0; class_count]),
                 genesis_seen: Cell::new(false),
-                plain_class_fields: std::cell::OnceCell::new(),
+                plain_class_fields: Default::default(),
                 density_id: id_of("density"),
                 opacity_id: id_of("opacity"),
                 view_size: (15, 15),
@@ -3324,6 +3324,63 @@ pub(super) mod multi_vm_tests {
             assert_eq!(vm.find_new_proc(u32::MAX), None);
         }
         assert_eq!(vm.constructors.borrow().len(), 4);
+    }
+
+    #[test]
+    fn member_operands_preserve_live_overrides_across_sleep_and_report_the_resumed_line() {
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "member.dm", ..Default::default() });
+        let proc = 0;
+        let field = fixture.strings.iter().position(|s| s == "alpha").unwrap() as u32;
+        let file = fixture.strings.iter().position(|s| s == "member.dm").unwrap() as u32;
+        let mut code = vec![0x84, file, 0x85, 10];
+        // Set and read the same declared field through an argument and a local.
+        code.extend([0x33, AM_ARG, 0, 0x34, AM_LOCAL, 0, 0x50, 41,
+            0x34, AM_SET_CACHE, AM_LOCAL, 0, field, 0x33, AM_SET_CACHE, AM_ARG, 0, field,
+            0x34, AM_GLOBAL, 1, 0x50, 1, 0x24]);
+        code.extend([0x85, 71, 0x33, AM_SET_CACHE, AM_LOCAL, 0, field, 0x34, AM_GLOBAL, 2,
+            0x85, 72, 0x33, AM_SET_CACHE, AM_ARG, 1, field, 0x12]);
+        fixture.lists[fixture.procs[proc].code] = code;
+        let vm = fixture.vm();
+        let _bound = vm.exec.bind_world(&vm.world);
+        let object = Val::object(vm.heap().alloc(4, &[]));
+        vm.call(proc, vec![object, Val::null()], 0, object).unwrap();
+        assert_eq!(vm.world.globals.borrow()[1], Val::num(41.0));
+        assert_eq!(vm.pending.borrow().iter().count(), 1);
+        vm.heap().set(object.data, field, Val::null());
+        vm.world.globals.borrow_mut()[2] = Val::num(99.0);
+        vm.now.set(1);
+        vm.drain();
+        assert_eq!(vm.world.globals.borrow()[2], Val::null());
+        let sites = vm.error_sites.borrow();
+        let site = &sites[&("Cannot read null.alpha".into(), "member.dm".into(), 72)];
+        assert!(site.desc.contains("source file: member.dm,72"));
+        assert!(site.desc.contains("run_probe("));
+    }
+
+    #[test]
+    fn member_cache_checks_class_and_target_on_every_access() {
+        let fixture = TestFixture::new(&ProbeConfig::default());
+        let vm = fixture.vm();
+        let _bound = vm.exec.bind_world(&vm.world);
+        let common = vm.alloc_string("alpha".into());
+        let declared = Val::object(vm.heap().alloc(4, &[]));
+        let other = Val::object(vm.heap().alloc(0, &[]));
+        let mut frame = vm.standalone_frame(declared, 0);
+        for value in [Val::num(255.0), Val::null(), Val::num(42.0)] {
+            if value != Val::num(255.0) { vm.heap().set(declared.data, common, value); }
+            frame.src = declared;
+            let read = [0x33, AM_SET_CACHE, AM_SRC, common, 0x12];
+            let result = vm.exec(&read, &mut frame, 0, &mut Vec::new(), 0);
+            assert!(matches!(result, Ok(Outcome::Done(v)) if v == value));
+            frame.src = other;
+            let err = vm.exec(&read, &mut frame, 0, &mut Vec::new(), 0);
+            assert!(matches!(err, Err(ref message) if message.contains("undefined variable")));
+        }
+        frame.src = Val::null();
+        let err = vm.exec(&[0x85, 83, 0x50, 9, 0x34, AM_SET_CACHE, AM_SRC, common],
+            &mut frame, 0, &mut vec![], 0);
+        assert!(matches!(err, Err(ref message) if message == "Cannot modify null.alpha."));
+        assert_eq!(frame.dbg_line, 83);
     }
 
     #[test]

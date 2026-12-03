@@ -8,6 +8,21 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// Compiled field declarations and defaults are immutable for the life of a VM.
+#[derive(Default)]
+pub(crate) struct PlainFieldCache {
+    rows: std::cell::OnceCell<Vec<std::cell::OnceCell<std::collections::HashSet<u32>>>>,
+    recent: std::cell::OnceCell<Box<[std::cell::Cell<Option<FieldDefault>>]>>,
+}
+
+#[derive(Clone, Copy)]
+struct FieldDefault {
+    class: u32,
+    field: u32,
+    value: Option<Val>,
+    ordinary_write: bool,
+}
+
 /// Split a `shell()` command into an executable and arguments. dd.exe starts
 /// the executable directly, so a missing program returns null instead of a
 /// shell's exit status. Quoted executables/arguments stay single tokens.
@@ -182,7 +197,7 @@ fn plain_field_lookup_only_builds_the_requested_class() {
         assert!(vm.is_plain_field(4, vm.alloc_string("name".into())));
         assert!(!vm.is_plain_field(4, vm.alloc_string("filters".into())));
         assert!(!vm.is_plain_field(4, vm.alloc_string("not declared".into())));
-        let rows = vm.plain_class_fields.get().unwrap();
+        let rows = vm.plain_class_fields.rows.get().unwrap();
         assert_eq!(rows.iter().filter(|row| row.get().is_some()).count(), 1);
     });
 }
@@ -2036,11 +2051,14 @@ impl<'a> Vm<'a> {
                 }
                 0x34 | 0x35 => {
                     last_aug_operand = Some(pc);
+                    let v = stack.pop().unwrap_or(Val::null());
                     let var = if let Some(Instruction { next, operands: Operands::Variable(slot), .. }) = instruction {
                         pc = next as usize;
                         slot.var()
+                    } else if let Some((base, member)) = self.frame_member_operand(f, words, &mut pc) {
+                        self.write_receiver(f, base, &member)?;
+                        member
                     } else { decode_var(words, &mut pc) };
-                    let v = stack.pop().unwrap_or(Val::null());
                     self.assign(f, var, v, depth)?;
                     if op == 0x35 {
                         stack.push(v);
@@ -6371,15 +6389,18 @@ impl<'a> Vm<'a> {
     fn assignment_target(&self, f: &Frame, mut var: Var) -> Result<Var, String> {
         while let Var::SetCache(receiver, field) = var {
             let owner = self.read_var(f, &receiver)?;
-            f.set_cache(owner);
             var = *field;
-            if let Var::Field(id) = var
-                && matches!(owner.tag, 0x00 | 0x06 | 0x2A)
-            {
-                return Err(format!("Cannot modify {}.{}.", self.describe_arg(f, owner), self.string_of(id)));
-            }
+            self.write_receiver(f, owner, &var)?;
         }
         Ok(var)
+    }
+
+    fn write_receiver(&self, f: &Frame, owner: Val, member: &Var) -> Result<(), String> {
+        f.set_cache(owner);
+        if let Var::Field(id) = *member && matches!(owner.tag, 0x00 | 0x06 | 0x2A) {
+            return Err(format!("Cannot modify {}.{}.", self.describe_arg(f, owner), self.string_of(id)));
+        }
+        Ok(())
     }
 
     /// The normal var write, for runtime modules outside this file (animate()).
@@ -6402,6 +6423,12 @@ impl<'a> Vm<'a> {
         } else {
             value
         };
+        // Frame slots never go through an object's field, list or image setters.
+        // set_var retains argument-list writes, GC barriers and region observations.
+        if matches!(var, Var::Local(_) | Var::Arg(_) | Var::Cache | Var::CacheKey | Var::Src | Var::Usr | Var::Dot | Var::Global(_)) {
+            set_var(f, var, value);
+            return Ok(());
+        }
         // An image a client shows sends 0x0035 when a visual var changes.
         let image_write = self.image_write_watch(f, &var);
         self.assign_resolved(f, var, value, depth)?;
@@ -6412,10 +6439,22 @@ impl<'a> Vm<'a> {
     }
 
     fn assign_resolved(&self, f: &mut Frame, var: Var, value: Val, depth: usize) -> Result<(), String> {
-        let filter_receiver = {
-            let cache = f.cache.get();
-            (cache.tag == 0x29 && self.is_filter(cache)).then_some(cache)
-        };
+        let cache = f.cache.get();
+        let class = (cache.tag == 0x29).then(|| f.heap().class_of(cache.data)).flatten();
+        let filter_receiver = class.filter(|&class| self.is_filter_class(cache.data, class)).map(|_| cache);
+        // Restrict the shortcut to regular atom/datum instances. Image tracking
+        // wraps this method, and set_var still runs the heap and publication hooks.
+        if let Var::Field(id) = var
+            && let Some(class) = class
+            && filter_receiver.is_none()
+            && f.world.region_profile.is_none()
+            && matches!(f.world.class_tags.get(class as usize), Some(0x08..=0x0b | 0x20))
+            && !self.class_is_client(class) && !self.is_image_family(class) && !self.is_savefile(cache)
+            && self.plain_field(class, id).ordinary_write
+        {
+            set_var(f, var, value);
+            return Ok(());
+        }
         // A proxy to a filter that left its owner's list is stale. It still reads
         // its old fields, but dd.exe rejects writes through it with `bad filter`.
         if let Some(cache) = filter_receiver
@@ -6680,7 +6719,7 @@ impl<'a> Vm<'a> {
 
     fn is_plain_field(&self, class_id: u32, field: u32) -> bool {
         let class = class_id as usize;
-        let rows = self.plain_class_fields.get_or_init(|| {
+        let rows = self.plain_class_fields.rows.get_or_init(|| {
             let count = self.world.class_var_order.len().max(self.world.class_defaults.len());
             (0..count).map(|_| std::cell::OnceCell::new()).collect()
         });
@@ -6693,22 +6732,79 @@ impl<'a> Vm<'a> {
         }).contains(&field)
     }
 
-    fn read_operand(&self, f: &Frame, words: &[u32], pc: &mut usize) -> Result<Val, String> {
-        // These direct reads avoid the recursive operand decoder on cold procedures too.
-        if let Some(&token) = words.get(*pc) {
-            let slot = match token {
-                crate::bytecode::AM_LOCAL | crate::bytecode::AM_ARG => {
-                    let index = words.get(*pc + 1).copied().unwrap_or(0) as usize;
-                    *pc += 1;
-                    Some(if token == crate::bytecode::AM_LOCAL { Var::Local(index) } else { Var::Arg(index) })
-                }
-                id if !crate::bytecode::is_access_modifier(id) => Some(Var::Field(id & !0x1000_0000)),
-                _ => None,
-            };
-            if let Some(slot) = slot {
-                *pc += 1;
-                return self.read_var(f, &slot);
+    /// Cache only immutable metadata. Every read still consults the current receiver,
+    /// bound storage and instance overrides, even for an explicit null.
+    fn plain_field(&self, class: u32, field: u32) -> FieldDefault {
+        const SLOTS: usize = 2048;
+        let recent = self.plain_class_fields.recent.get_or_init(|| {
+            (0..SLOTS).map(|_| std::cell::Cell::new(None)).collect()
+        });
+        let slot = &recent[(class.wrapping_mul(31) ^ field) as usize % SLOTS];
+        if let Some(hit) = slot.get() && hit.class == class && hit.field == field {
+            return hit;
+        }
+        let value = self.is_plain_field(class, field).then(|| {
+            class_default_value(&self.world.class_defaults, &self.world.class_tags, class, field)
+                .unwrap_or_else(Val::null)
+        });
+        let ordinary_write = value.is_some() && field != self.client_field && self.strings.get(field as usize)
+            .is_some_and(|name| !super::builtin_vars::is_rule_var(name));
+        let entry = FieldDefault { class, field, value, ordinary_write };
+        slot.set(Some(entry));
+        entry
+    }
+
+    #[inline]
+    fn frame_operand(&self, f: &Frame, words: &[u32], pc: usize) -> Option<(Val, usize)> {
+        use crate::bytecode::*;
+        let token = *words.get(pc)?;
+        let value = match token {
+            AM_SRC => f.src,
+            AM_USR => f.usr,
+            AM_DOT => f.dot,
+            AM_CACHE => f.cache.get(),
+            AM_CACHE_KEY => f.cache_key.get(),
+            AM_LOCAL | AM_ARG => {
+                let index = words.get(pc + 1).copied().unwrap_or(0) as usize;
+                let value = if token == AM_ARG { f.argument(index) }
+                    else { f.locals.get(index).copied().unwrap_or_else(Val::null) };
+                return Some((value, pc + 2));
             }
+            _ => return None,
+        };
+        Some((value, pc + 1))
+    }
+
+    #[inline]
+    fn live_operand(&self, f: &Frame, value: Val) -> Val {
+        self.check_gc_read(f, value);
+        if value.tag == 0x28 && f.lists().is_dead(value.data) { Val::null() } else { value }
+    }
+
+    /// Decode the common set_cache(frame slot, field) operand without constructing
+    /// a recursive Var. Profiling still visits each component of the original operand.
+    fn frame_member_operand(&self, f: &Frame, words: &[u32], pc: &mut usize) -> Option<(Val, Var)> {
+        if words.get(*pc) != Some(&crate::bytecode::AM_SET_CACHE) || f.world.region_profile.is_some() {
+            return None;
+        }
+        let (base, next) = self.frame_operand(f, words, *pc + 1)?;
+        let field = *words.get(next)?;
+        if crate::bytecode::is_access_modifier(field) { return None; }
+        *pc = next + 1;
+        Some((self.live_operand(f, base), Var::Field(field & !0x1000_0000)))
+    }
+
+    fn read_operand(&self, f: &Frame, words: &[u32], pc: &mut usize) -> Result<Val, String> {
+        if f.world.region_profile.is_none() && let Some((value, next)) = self.frame_operand(f, words, *pc) {
+            *pc = next;
+            return Ok(self.live_operand(f, value));
+        }
+        if let Some((receiver, member)) = self.frame_member_operand(f, words, pc) {
+            return self.read_on_receiver(f, receiver, &member);
+        }
+        if let Some(&id) = words.get(*pc) && !crate::bytecode::is_access_modifier(id) {
+            *pc += 1;
+            return self.read_var(f, &Var::Field(id & !0x1000_0000));
         }
         // The usual receiver.member read consumes both operands immediately.
         // The region profiler also records the composite SetCache operand.
@@ -6723,6 +6819,10 @@ impl<'a> Vm<'a> {
 
     fn read_member(&self, f: &Frame, base: &Var, member: &Var) -> Result<Val, String> {
         let receiver = self.read_var(f, base)?;
+        self.read_on_receiver(f, receiver, member)
+    }
+
+    fn read_on_receiver(&self, f: &Frame, receiver: Val, member: &Var) -> Result<Val, String> {
         f.set_cache(receiver);
         if receiver.tag == 0 && let Var::Field(id) = *member {
             return Err(format!("Cannot read null.{}", self.string_of(id)));
@@ -6744,8 +6844,7 @@ impl<'a> Vm<'a> {
         // records the operand for the region profiler and honors a realized args list.
         if matches!(var, Var::Local(_) | Var::Arg(_) | Var::Src | Var::Usr | Var::Dot | Var::Cache | Var::CacheKey) {
             let value = get_var(f, var);
-            self.check_gc_read(f, value);
-            return Ok(if value.tag == 0x28 && f.lists().is_dead(value.data) { Val::null() } else { value });
+            return Ok(self.live_operand(f, value));
         }
         if matches!(var, Var::CacheIndex) && f.cache.get().tag == 0x28
             && f.world.vars_proxies.borrow().get(&f.cache.get().data).copied() == Some(VarProxy::Global)
@@ -6761,16 +6860,15 @@ impl<'a> Vm<'a> {
             let mut filter = false;
             if let Some(out) = heap.plain_field_if(receiver.data, id, |class| {
                 filter = self.is_filter_class(receiver.data, class);
-                if filter { return false; }
+                if filter { return None; }
                 let eligible = match f.world.class_tags.get(class as usize) {
                     Some(0x20) => !self.class_is_client(class) && !self.is_image_family(class) && !self.is_savefile(receiver),
                     Some(0x08..=0x0b) => f.world.region_profile.is_none(),
                     _ => false,
                 };
-                eligible && self.is_plain_field(class, id)
+                if eligible { self.plain_field(class, id).value } else { None }
             }) {
-                self.check_gc_read(f, out);
-                return Ok(if out.tag == 0x28 && f.lists().is_dead(out.data) { Val::null() } else { out });
+                return Ok(self.live_operand(f, out));
             }
             if filter {
                 let resolved = self.resolve_filter_ref(f, receiver);
