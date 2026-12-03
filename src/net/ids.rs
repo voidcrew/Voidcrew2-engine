@@ -325,6 +325,8 @@ impl AppidAllocator {
         self.users.contains_key(&id)
     }
 
+    pub(super) fn reserved(&self, id: u32) -> bool { self.reserved.contains(&id) }
+
     /// One atom stopped using `id`. Returns true when the id was freed.
     pub fn release(&mut self, id: u32) -> bool {
         let Some(n) = self.users.get_mut(&id) else { return false };

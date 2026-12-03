@@ -3146,11 +3146,33 @@ impl Server {
         self.image_child_looks = Default::default();
         // Cached animation ids belong to the old scene's allocator.
         self.animations = Default::default();
-        for client in &mut self.clients {
+        // Make every compatibility check against the fresh allocation table
+        // before the first surviving HUD reserves any of its external IDs.
+        let compatible: Vec<_> = self.clients.iter().map(|c|
+            self.world.as_ref().zip(c.hud.as_deref())
+                .is_none_or(|(old,hud)| world.can_keep_hud(old,hud))).collect();
+        for (client, keep_hud) in self.clients.iter_mut().zip(compatible) {
             // These acquisitions were made in the previous allocator.
             client.hud_members.clear();
             client.identity_members.clear();
-            if let Some(hud) = client.hud.clone() { client.retain_hud_members(&mut world, &hud, true); }
+            if let Some(hud) = client.hud.clone() {
+                if !keep_hud {
+                    // Retract obsolete placements before a new map frame can
+                    // bind their numeric child IDs to another appearance.
+                    if client.plan.is_some() {
+                        client.set_hud(Arc::new(WireHud::default()));
+                        client.hud_fingerprint = None;
+                    }
+                    client.publish(|link| {
+                        link.update_hud(None, WireHud::default());
+                        link.hud_fingerprint = None;
+                    });
+                } else {
+                    world.reserve_appids(hud.appearances.iter().map(|(id,_)| *id)
+                        .chain(hud.placements.iter().map(|p| p.appid)));
+                    client.retain_hud_members(&mut world, &hud, true);
+                }
+            }
             if client.phase == Phase::Handshake {
                 client.player_x = world.player.x;
                 client.player_y = world.player.y;
@@ -9207,7 +9229,7 @@ mod tests {
     }
 
     #[test]
-    fn appearance_pointer_and_overlay_duplicates_own_the_target_until_publication() {
+    fn repeated_appearance_pointers_own_the_target_until_publication() {
         use crate::net::appearance::Pointer;
         let mut world = crate::net::wire::capture_world_for_tests();
         let (pointer,_,_) = world.intern_appearance(layered_body(0,"pointer",vec![],vec![]));
@@ -9222,6 +9244,32 @@ mod tests {
         world.release_appearance(parent);
         world.finish_overlay_publication();
         assert!(world.appearance_body(pointer).is_none());
+    }
+
+    #[test]
+    fn replacing_the_scene_retracts_a_hud_before_its_child_id_can_alias() {
+        use crate::net::wire::{OverlaySink, WireHudPlacement};
+        let mut server = Server::bind(ServerConfig { listen:"127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+        let (mut c, _peer) = loopback_client();
+        c.key = Some(123);
+        c.phase = Phase::Active;
+        let conn = c.conn_id;
+        server.clients.push(c);
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let world = server.world.as_mut().unwrap();
+        let child = LiveOverlays::new(world).intern(42,layered_body(0,"old",vec![],vec![]),1.,true);
+        let hud = world.alloc_appid();
+        server.set_client_hud(conn, WireHud {
+            placements:vec![WireHudPlacement {object_id:11,ref_id:22,key:1,ver:1,appid:hud,kind:2,icon:0xffff}],
+            appearances:vec![(hud,layered_body(hud,"hud",vec![child],vec![]))],
+        });
+        server.finish_overlay_publication();
+        let mut replacement = crate::net::wire::capture_world_for_tests();
+        let (rebound,_,_) = replacement.intern_appearance(layered_body(0,"different",vec![],vec![]));
+        assert_eq!(rebound, child);
+        server.set_world(replacement);
+        assert!(server.clients[0].hud.as_ref().unwrap().placements.is_empty());
+        assert!(server.clients[0].hud_members.is_empty());
     }
 
     #[test]

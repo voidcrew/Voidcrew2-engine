@@ -4061,6 +4061,31 @@ impl WireWorld {
         children
     }
 
+    /// A fresh allocator can reuse a number the old HUD or a nested member
+    /// already named. Carry that HUD over only when all those bindings agree.
+    pub(super) fn can_keep_hud(&self, previous: &Self, hud: &WireHud) -> bool {
+        if hud.placements.iter().any(|p| self.appids.dynamic(p.appid)) { return false; }
+        let mut seen = HashSet::new();
+        let mut children = Vec::new();
+        for (id, body) in &hud.appearances {
+            if self.appids.dynamic(*id)
+                || (self.appids.reserved(*id) && self.appearance_body(*id) != Some(body.as_slice()))
+            { return false; }
+            seen.insert(*id);
+            children.extend(super::appearance::owned_appids(body));
+        }
+        children.extend(hud.placements.iter().map(|p| p.appid));
+        while let Some(id) = children.pop() {
+            if id == 0xffff || !seen.insert(id) { continue; }
+            match (previous.appearance_body(id), self.appearance_body(id)) {
+                (Some(old), Some(new)) if old == new => children.extend(super::appearance::owned_appids(new)),
+                (None, None) if previous.appids.reserved(id) && self.appids.reserved(id) => {},
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn forget_overlay_value(&mut self, value: u32) {
         let old = self.layered_appids.remove(&value).map(|(id,_)| id)
             .or_else(|| self.layered_missed.remove(&value));
