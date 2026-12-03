@@ -63,6 +63,8 @@ pub(crate) struct GeneratedLevel {
     pub data: LevelData,
     /// The worker resolved the actual world neighbours outside this footprint.
     pub has_smoothing_halo: bool,
+    /// The consumer will replay vertical Initialize notifications for smoothed images.
+    pub image_multiz: bool,
     pub plans: Plans,
     /// Legacy eager sites whose only reason was cave lighting or a landing.
     pub image_candidates: Vec<bool>,
@@ -511,6 +513,7 @@ pub(super) fn encode(
     cx.record_stage("encoding", encoding_started.elapsed());
     Ok(GeneratedLevel {
         has_smoothing_halo: false,
+        image_multiz: false,
         data: LevelData {
             width: grid.level.width,
             height: grid.level.height,

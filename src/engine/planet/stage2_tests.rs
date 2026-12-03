@@ -800,6 +800,7 @@ fn lighting_alone_can_promote_a_legacy_eager_site() {
     grid.landings[0] = true;
     let encode_grid = |g: &Grid| encode(g, &spec, 1, Plans::default(), &Runner::new(1)).unwrap();
     let result = encode_grid(&grid);
+    assert!(!result.image_multiz);
     assert!(result.image_candidates[0] && result.image_candidates[4]);
     grid.classes.get_mut(&3).unwrap().smoothing_flags |= 32;
     assert!(encode_grid(&grid).image_candidates.iter().all(|v| !v));
@@ -832,9 +833,11 @@ fn authored_grid_uses_real_neighbors_and_preserves_eager_turfs() {
         ],
         classes: [(1, loam), (2, wall), (3, cordon)].into(),
         areas: vec![0, 0],
+        image_multiz: true,
     }.encode(&Runner::new(1)).unwrap();
     let level = &result.levels[0];
     assert!(level.has_smoothing_halo);
+    assert!(level.image_multiz);
     assert_eq!(level.data.cells[0].image, 7);
     assert_eq!(level.data.looks[level.data.cells[0].look as usize].junction, 21);
     assert_eq!(level.icon_states[level.data.cells[0].look as usize], "loam-21");

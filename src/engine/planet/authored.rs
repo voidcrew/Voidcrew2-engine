@@ -8,6 +8,7 @@ pub(crate) struct AuthoredGrid {
     pub padded: Vec<Option<TypeId>>,
     pub areas: Vec<u8>,
     pub classes: BTreeMap<TypeId, TileClass>,
+    pub image_multiz: bool,
 }
 
 impl AuthoredGrid {
@@ -106,6 +107,7 @@ impl AuthoredGrid {
                 ],
             },
             has_smoothing_halo: true,
+            image_multiz: self.image_multiz,
             plans,
             image_candidates: vec![false; n],
             biome_keys: vec![],

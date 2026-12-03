@@ -527,8 +527,12 @@ struct LevelOutput {
 /// Import frozen type selections from an authored DM planner. Area identifiers
 /// index the palette provided at commit. No VM values cross the worker boundary.
 pub(super) fn from_grid(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
-    let [w, h, paths, area_keys, class_rows] =
-        record(cx, args[0], ["width", "height", "padded", "areas", "classes"])?;
+    let ([w, h, paths, area_keys, class_rows], options) = record_with_options(
+        cx, args[0], ["width", "height", "padded", "areas", "classes"], &["image_multiz"],
+    )?;
+    let image_multiz = options
+        .get("image_multiz")
+        .map_or(Ok(0), |&v| uint(v, "image_multiz", 0, 1))? != 0;
     let width = uint(w, "width", 1, 1024)? as u16;
     let height = uint(h, "height", 1, 1024)? as u16;
     let stride = usize::from(width) + 2;
@@ -557,7 +561,7 @@ pub(super) fn from_grid(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         }
     }
     let areas = area_keys.into_iter().map(|a| byte(a, "area key")).collect::<Result<Vec<_>, _>>()?;
-    let grid = emit::authored::AuthoredGrid { width, height, padded, areas, classes };
+    let grid = emit::authored::AuthoredGrid { width, height, padded, areas, classes, image_multiz };
     let job = JobSpec {
         system: "planet", seed: 0, deadline_tick: None, latency_ticks: None, bytes_hint: n * 112,
         run: Box::new(move |worker| package(grid.encode(worker)?, BTreeSet::new(), worker)),
@@ -844,7 +848,10 @@ pub(crate) fn prepare_level(cx: &BridgeCx, job: JobHandle, index: usize, z: u16,
         let (data, columns) = selected.prepared.resolve(cx,&selected.level)?;
         let convert_ms = start.elapsed().as_secs_f64()*1000.;
         let rect = InstalledRect { z,x,y,w:data.width,h:data.height };
-        let plan = Install::begin(cx.vm,rect,data,areas,selected.prepared.layout.clone(),columns)?;
+        let plan = Install::begin(
+            cx.vm, rect, data, areas, selected.prepared.layout.clone(), columns,
+            selected.level.image_multiz,
+        )?;
         Ok((rect,plan,convert_ms))
     })?
 }
@@ -857,6 +864,23 @@ pub(crate) fn publish_level(cx: &BridgeCx, job: JobHandle, index: usize, rect: I
             rect,births,plane:plan.plane,areas:plan.areas,lighting:plan.stats.lighting,cursor:Cell::new(0),
         }));
         selected.publish_eager(plan.stats.eager);
+    })
+}
+
+/// Turf references keep their coordinates across ChangeTurf, including same-type replacements.
+pub(super) fn image_current(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let handle = job(cx, args[0])?;
+    let depth = (uint(args[1], "depth", 1, u16::MAX.into())? - 1) as usize;
+    let turf = args[2];
+    let tiles = cx.vm.world.tiles.as_deref().ok_or("image lookup requires tiles")?;
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        let current = turf.tag == 0x29 && out.levels.get(depth).is_some_and(|level| {
+            level.installed.borrow().as_ref().is_some_and(|c| {
+                c.current(tiles, &level.level.data, turf.data).is_some()
+                    && tiles.installed_image(turf.data) != 0
+            })
+        });
+        BridgeOut::Value(Val::num(if current { 1. } else { 0. }))
     })
 }
 

@@ -43,6 +43,7 @@ pub(crate) struct InstallStats {
     pub previous_areas: Vec<u32>,
     /// Row-major offsets and class ids to initialize on the VM thread.
     pub eager: Vec<(u32, u32)>,
+    pub image_multiz: Vec<u32>,
     pub sources: Vec<u32>,
     pub lighting: Vec<u32>,
     pub air_boundary: Vec<u32>,
