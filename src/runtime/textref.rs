@@ -21,6 +21,9 @@ use super::state::*;
 use std::collections::HashMap;
 use std::cell::{OnceCell, RefCell};
 
+mod short;
+use short::ShortSlots;
+
 const MAX_TEXT_SLOT: u32 = 0x00ff_ffff;
 
 /// Datum ids lent to values that rustyond keeps outside the object table
@@ -30,6 +33,7 @@ pub(crate) struct LentIds {
     by_icon: RefCell<HashMap<u32, u32>>,
     by_slot: RefCell<HashMap<u32, u32>>,
     slots: [OnceCell<Box<RefCell<TextSlots>>>; 256],
+    short: [RefCell<ShortSlots>; 3],
     // Preserve already published coordinate turf references across XY growth.
     turf_layout: OnceCell<RefCell<TurfTextLayout>>,
 }
@@ -37,25 +41,30 @@ pub(crate) struct LentIds {
 impl Default for LentIds {
     fn default() -> Self {
         Self { by_icon: Default::default(), by_slot: Default::default(),
-            slots: std::array::from_fn(|_| OnceCell::new()), turf_layout: OnceCell::new() }
+            slots: std::array::from_fn(|_| OnceCell::new()), short: Default::default(), turf_layout: OnceCell::new() }
     }
 }
 
 impl LentIds {
-    /// Numeric spelling is observable only once exposed to DM. When an exposed
-    /// slot becomes free, bind it at creation so a saved text ref can locate a
-    /// new occupant even before anyone calls ref() on that occupant.
-    pub(crate) fn new_reference(&self, kind: u8, handle: u32) -> bool {
-        self.slots[kind as usize].get().is_some_and(|rows| rows.borrow_mut().reuse(handle))
-    }
-
-    pub(crate) fn release_reference(&self, kind: u8, handle: u32) {
-        if let Some(rows) = self.slots[kind as usize].get() {
-            rows.borrow_mut().release(handle);
+    fn short(&self, kind: u8) -> Option<&RefCell<ShortSlots>> {
+        match kind {
+            0x0f => Some(&self.short[0]),
+            0x55 => Some(&self.short[1]),
+            0x21 => Some(&self.short[2]),
+            _ => None,
         }
     }
 
+    pub(crate) fn new_reference(&self, kind: u8, handle: u32) -> bool {
+        self.short(kind).is_some_and(|rows| rows.borrow_mut().bind(handle))
+    }
+
+    pub(crate) fn release_reference(&self, kind: u8, handle: u32) {
+        if let Some(rows) = self.short(kind) { rows.borrow_mut().release(handle); }
+    }
+
     pub(crate) fn memory_stats(&self) -> serde_json::Value {
+        let mut public = 0;
         let mut mapped = 0;
         let mut free = 0;
         let mut bytes = (self.by_icon.borrow().capacity() + self.by_slot.borrow().capacity())
@@ -63,12 +72,17 @@ impl LentIds {
         for table in self.slots.iter().filter_map(OnceCell::get) {
             let table = table.borrow();
             mapped += table.by_handle.len();
-            free += table.free.len();
             bytes += size_of::<TextSlots>()
-                + (table.by_handle.capacity() + table.by_slot.capacity()) * size_of::<(u32, u32)>()
-                + table.free.capacity() * size_of::<u32>();
+                + (table.by_handle.capacity() + table.by_slot.capacity()) * size_of::<(u32, u32)>();
         }
-        serde_json::json!({"mapped_handles": mapped, "free_spellings": free,
+        for table in &self.short {
+            let (live, remapped, vacant, storage) = table.borrow().stats();
+            public += live;
+            mapped += remapped;
+            free += vacant;
+            bytes += storage;
+        }
+        serde_json::json!({"live_short_slots": public, "mapped_handles": mapped, "free_spellings": free,
             "icon_handles": self.by_icon.borrow().len(), "capacity_bytes_estimate": bytes})
     }
 
@@ -76,6 +90,7 @@ impl LentIds {
         drop(self.by_slot.borrow_mut());
         drop(self.by_icon.borrow_mut());
         for table in self.slots.iter().filter_map(OnceCell::get) { drop(table.borrow_mut()); }
+        for table in &self.short { drop(table.borrow_mut()); }
         if let Some(layout) = self.turf_layout.get() { drop(layout.borrow_mut()); }
     }
 }
@@ -141,27 +156,12 @@ impl TurfTextLayout {
 struct TextSlots {
     by_handle: HashMap<u32, u32>,
     by_slot: HashMap<u32, u32>,
-    free: Vec<u32>,
     next: u32,
     prune_at: usize,
     exhausted: bool,
 }
 
 impl TextSlots {
-    fn reuse(&mut self, handle: u32) -> bool {
-        let Some(slot) = self.free.pop() else { return false };
-        self.by_slot.insert(slot, handle);
-        self.by_handle.insert(handle, slot);
-        true
-    }
-
-    fn release(&mut self, handle: u32) {
-        if let Some(slot) = self.by_handle.remove(&handle) {
-            self.by_slot.remove(&slot);
-            self.free.push(slot);
-        }
-    }
-
     fn handle(&self, slot: u32) -> u32 {
         self.by_slot.get(&slot).copied().unwrap_or(slot)
     }
@@ -170,10 +170,6 @@ impl TextSlots {
         debug_assert!(handle > max_slot);
         if let Some(&slot) = self.by_handle.get(&handle) {
             return Some(slot);
-        }
-        if !self.free.is_empty() {
-            self.reuse(handle);
-            return self.by_handle.get(&handle).copied();
         }
         // Drop bindings to old targets in amortized batches. Without this a
         // long round that formats short-lived lists would fill both maps.
@@ -279,28 +275,25 @@ impl Vm<'_> {
         let slot = if matches!(v.tag, 0x28 | 0x29 | super::icons::PIXELS) && v != WORLD_CONTENTS {
             if !self.text_handle_live(kind, id) { return "[0x0]".into(); }
             if matches!(v.tag, 0x28 | 0x29) { self.world.ref_counts.borrow_mut().observe_text_target(v); }
-            if id <= MAX_TEXT_SLOT && !matches!(kind, 0x0f | 0x55 | 0x21) && table.get().is_none() {
-                return format!("[0x{:x}]", (u32::from(kind) << 24) | id);
+            if let Some(rows) = lent.short(kind) {
+                let mut rows = rows.borrow_mut();
+                let Some(slot) = rows.spelling(id) else { return "[0x0]".into() };
+                rows.expose(slot);
+                slot
+            } else if id <= MAX_TEXT_SLOT {
+                if table.get().is_some_and(|s| s.borrow().handle(id) != id) { return "[0x0]".into(); }
+                id
+            } else {
+                let mut slots = table.get_or_init(Default::default).borrow_mut();
+                let Some(slot) = slots.assign(id, MAX_TEXT_SLOT, |prior| self.text_handle_live(kind, prior)) else {
+                    if !slots.exhausted {
+                        eprintln!("[rustyond] exhausted 24-bit text references of type 0x{kind:02x}");
+                        slots.exhausted = true;
+                    }
+                    return "[0x0]".into();
+                };
+                slot
             }
-            let mut slots = table.get_or_init(Default::default).borrow_mut();
-            let slot = if let Some(&slot) = slots.by_handle.get(&id) {
-                Some(slot)
-            } else if id <= MAX_TEXT_SLOT && slots.handle(id) == id {
-                if matches!(kind, 0x0f | 0x55 | 0x21) {
-                    slots.by_handle.insert(id, id);
-                }
-                Some(id)
-            } else if id > MAX_TEXT_SLOT {
-                slots.assign(id, MAX_TEXT_SLOT, |candidate| self.text_handle_live(kind, candidate))
-            } else { None };
-            let Some(slot) = slot else {
-                if !slots.exhausted {
-                    eprintln!("[rustyond] exhausted 24-bit text references of type 0x{kind:02x}");
-                    slots.exhausted = true;
-                }
-                return "[0x0]".into();
-            };
-            slot
         } else {
             // Numeric values and engine sentinel values use their raw bits.
             id
@@ -333,25 +326,20 @@ impl Vm<'_> {
 
     /// The live value a `(type id, id)` pair names, or null (TestRef per type).
     pub(crate) fn ref_target(&self, type_id: u8, spelling: u32) -> Val {
-        let id = if let Some(table) = self.world.lent_ids.slots[type_id as usize].get() {
-            let slots = table.borrow();
-            let handle = slots.handle(spelling);
-            if slots.by_handle.get(&handle).is_some_and(|&known| known != spelling) {
-                return Val::null();
+        let lent = &self.world.lent_ids;
+        if let Some(rows) = lent.short(type_id) {
+            let Some(handle) = rows.borrow().handle(spelling) else { return Val::null() };
+            let value = self.lookup_handle(type_id, handle);
+            if value.tag != 0 {
+                rows.borrow_mut().expose(spelling);
+                if matches!(value.tag, 0x28 | 0x29) {
+                    self.world.ref_counts.borrow_mut().observe_text_target(value);
+                }
             }
-            handle
-        } else { spelling };
-        let value = self.lookup_handle(type_id, id);
-        if matches!(type_id, 0x0f | 0x55 | 0x21) && value.tag != 0 {
-            // A successful lookup of hand-built hex text also exposes its
-            // spelling, even when this VM never formatted the original handle.
-            let table = self.world.lent_ids.slots[type_id as usize].get_or_init(Default::default);
-            table.borrow_mut().by_handle.entry(id).or_insert(spelling);
-            if matches!(value.tag, 0x28 | 0x29) {
-                self.world.ref_counts.borrow_mut().observe_text_target(value);
-            }
+            return value;
         }
-        value
+        let id = lent.slots[type_id as usize].get().map_or(spelling, |s| s.borrow().handle(spelling));
+        self.lookup_handle(type_id, id)
     }
 
     fn lookup_handle(&self, type_id: u8, id: u32) -> Val {
@@ -466,19 +454,20 @@ mod tests {
     #[test]
     fn exposed_spelling_rebinds_at_allocation_and_accepts_a_second_retirement() {
         let refs = super::LentIds::default();
-        let table = refs.slots[0x0f].get_or_init(Default::default);
-        table.borrow_mut().by_handle.insert(42, 42);
+        let table = refs.short(0x0f).unwrap();
+        assert!(!refs.new_reference(0x0f, 42));
+        table.borrow_mut().expose(42);
         refs.release_reference(0x0f, 42);
         assert!(!refs.new_reference(0x55, 90)); // independent /alist space
         assert!(refs.new_reference(0x0f, 91));
-        assert_eq!(table.borrow().handle(42), 91);
-        assert_eq!(table.borrow().by_handle.get(&91), Some(&42));
+        assert_eq!(table.borrow().handle(42), Some(91));
+        assert_eq!(table.borrow().spelling(91), Some(42));
         refs.release_reference(0x0f, 91);
         refs.release_reference(0x0f, 91); // one release per occupant
         assert!(refs.new_reference(0x0f, 92));
         assert!(!refs.new_reference(0x0f, 93));
-        assert_eq!(table.borrow().handle(42), 92);
-        assert!(!table.borrow().by_handle.contains_key(&91));
+        assert_eq!(table.borrow().handle(42), Some(92));
+        assert!(table.borrow().spelling(91).is_none());
     }
 
     #[test]

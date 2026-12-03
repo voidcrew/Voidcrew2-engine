@@ -63,3 +63,56 @@
 	var/held = locate(address) == s
 	s = null
 	return "[held]|[isnull(locate(address))]"
+
+
+// All three neighbours are kept alive until the middle one is deleted. The
+// predicted spelling never passes through ref() or locate() before deletion.
+/proc/next_spelling(value)
+	var/s = ref(value)
+	var/n = text2num(copytext(s, -7, -1), 16)
+	return "[copytext(s, 1, -7)][num2text(n + 1, 6, 16)]\]"
+
+/proc/t7()
+	var/list/keep = new/list(256)
+	for(var/i in 1 to 256)
+		keep[i] = new/datum
+	var/datum/first = new
+	var/datum/middle = new
+	var/datum/last = new
+	var/address = next_spelling(first)
+	del middle
+	var/datum/replacement = new
+	return "[locate(address) == replacement]|[locate(ref(last)) == last]"
+
+/proc/t8()
+	var/list/keep = new/list(256)
+	for(var/i in 1 to 256)
+		keep[i] = list(i)
+	var/list/first = list(1)
+	var/list/middle = list(2)
+	var/list/last = list(3)
+	var/address = next_spelling(first)
+	del middle
+	var/list/replacement = list(4)
+	return "[locate(address) == replacement]|[locate(ref(last)) == last]"
+
+/proc/t9()
+	var/list/keep = new/list(256)
+	for(var/i in 1 to 256)
+		keep[i] = new/datum
+	var/datum/a = new
+	var/datum/b = new
+	var/datum/c = new
+	var/datum/d = new
+	var/list/spellings = list(ref(a), ref(b), ref(c), ref(d))
+	del b
+	del d
+	del a
+	del c
+	var/list/replacements = new/list(4)
+	for(var/i in 1 to 4)
+		replacements[i] = new/datum
+	var/list/order = list()
+	for(var/address in spellings)
+		order += replacements.Find(locate(address))
+	return jointext(order, ",")

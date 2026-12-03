@@ -125,6 +125,7 @@ impl<T: Default> ListRows<T> {
 impl ListRows<super::Positions> {
     pub(crate) fn push(&mut self, items: super::Positions) {
         let id = self.len;
+        assert!(id < u32::MAX as usize, "VM list handle space exhausted");
         self.grow_empty(id + 1);
         if !items.is_empty() { self[id] = items; }
     }

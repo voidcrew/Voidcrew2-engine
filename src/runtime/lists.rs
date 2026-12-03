@@ -539,7 +539,10 @@ impl Lists<'_> {
         let mut associations = ListRows::default();
         associations.grow_empty(positions.len());
         let mut lists = ListRows::default();
-        for items in positions { lists.push(items.into()); }
+        for (id, items) in positions.into_iter().enumerate() {
+            self.bind_text_reference(id as u32, false);
+            lists.push(items.into());
+        }
         self.items.replace(lists);
         self.assoc.replace(associations);
     }
