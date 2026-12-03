@@ -2872,6 +2872,68 @@ pub(super) mod multi_vm_tests {
         test(&mut fixture.vm());
     }
 
+    /// Minimal VM fixture extended with `"verbs"`, `/mob`, `/client`, one verb
+    /// taking `mob in world`, and one verb taking `mob in view()`.
+    pub(crate) fn with_world_arg_test_vm(test: impl FnOnce(&mut Vm<'_>, usize, usize)) {
+        let mut fixture = TestFixture::new(&ProbeConfig {
+            dmb_version: 516,
+            tag: "world arg fixture",
+            ..Default::default()
+        });
+        fixture.strings.push("verbs".into());
+        fixture.string_raw.push(b"verbs".to_vec());
+        let client_class = fixture.class_paths.len() as u32;
+        fixture.class_paths.push("/client".into());
+        fixture.class_obj_names.push("client".into());
+        fixture.class_parents.push(0);
+        fixture.type_order.push(fixture.class_paths.len() - 1);
+
+        let world_mob_args_idx = fixture.lists.len();
+        fixture.lists.push(vec![0x01, 0x7f10, 0, 0]);
+        let local_mob_args_idx = fixture.lists.len();
+        fixture.lists.push(vec![0x01, 0x7d01, 0, 0]);
+
+        let mk_verb = |args: usize| ProcInfo {
+            boot: Default::default(),
+            code: 4,
+            locals: 4,
+            args,
+            waitfor: true,
+            name: 0,
+            desc: 0,
+            verb_cat: 0,
+            head: 0,
+            src: 0,
+            flags: 0,
+            flags_ext: 0,
+            ext_byte: 0,
+        };
+        let world_verb_id = fixture.procs.len();
+        fixture.procs.push(mk_verb(world_mob_args_idx));
+        fixture.proc_paths.push("/client/verb/jump_mob".into());
+        fixture.proc_class.push(client_class);
+        fixture.proc_suffix.push("jump_mob".into());
+        fixture.proc_index.insert("/client/verb/jump_mob".into(), world_verb_id);
+        fixture.previous_proc.push(None);
+
+        let local_verb_id = fixture.procs.len();
+        fixture.procs.push(mk_verb(local_mob_args_idx));
+        fixture.proc_paths.push("/client/verb/inspect_local".into());
+        fixture.proc_class.push(client_class);
+        fixture.proc_suffix.push("inspect_local".into());
+        fixture.proc_index.insert("/client/verb/inspect_local".into(), local_verb_id);
+        fixture.previous_proc.push(None);
+
+        let item_class = fixture.class_paths.iter().position(|p| p == "/obj/probe").unwrap() as u32;
+        fixture.procs.push(mk_verb(world_mob_args_idx));
+        fixture.proc_paths.push("/obj/probe/verb/locate_mob".into());
+        fixture.proc_class.push(item_class);
+        fixture.proc_suffix.push("locate_mob".into());
+        fixture.previous_proc.push(None);
+
+        test(&mut fixture.vm(), world_verb_id, local_verb_id);
+    }
+
     #[derive(Default)]
     struct ProbeConfig {
         dmb_version: u32,
@@ -3593,6 +3655,33 @@ pub(super) mod multi_vm_tests {
             &mut frame, 0, &mut vec![], 0);
         assert!(matches!(err, Err(ref message) if message == "Cannot modify null.alpha."));
         assert_eq!(frame.dbg_line, 83);
+    }
+
+    #[test]
+    fn host_ban_errors_preserve_dot_for_ordinary_and_sleeping_hooks() {
+        let mut fixture = TestFixture::new(&ProbeConfig { tag: "hook", ..Default::default() });
+        let mut code = Vec::new();
+        push_num(&mut code, 37.0);
+        code.extend([0x34, crate::bytecode::AM_DOT]); // . = 37
+        push_str(&mut code, fixture.id_of("hook"));
+        code.push(0x12d); // throw
+        fixture.lists[1] = code.clone();
+        let mut sleeping = Vec::new();
+        push_num(&mut sleeping, 1.0);
+        sleeping.push(0x24);
+        sleeping.extend(code);
+        fixture.lists[2] = sleeping;
+        let mut vm = fixture.vm();
+        vm.serve = true;
+        let _bound = vm.exec.bind_world(&vm.world);
+        assert_eq!(vm.call(1, vec![], 0, WORLD), Ok(Val::num(37.0)));
+        assert_eq!(vm.call_isbanned_checked(1, vec![]), Err("hook".into()));
+        vm.call_isbanned_checked(2, vec![]).unwrap();
+        let id = vm.hook_suspended_call().unwrap();
+        vm.now.set(1);
+        vm.drain();
+        assert_eq!(vm.pop_hook_result(), Some((id, Val::num(37.0), Some("hook".into()))));
+        assert_eq!(vm.err_log.borrow().iter().filter(|e| *e == "hook").count(), 3);
     }
 
     #[test]

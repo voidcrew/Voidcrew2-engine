@@ -10,7 +10,7 @@ impl Capture {
     fn checkpoint(&mut self, label: &str, server: &mut Server) {
         for c in &mut server.clients {
             self.0.push(json!({"pass":label, "connection":c.conn_id,
-                "bytes":hex_dump(&c.out), "cache":c.cache_state()}));
+                "bytes":hex_dump(&c.out.to_vec()), "cache":c.cache_state()}));
             c.out.clear();
         }
     }
@@ -24,7 +24,7 @@ fn mark(server: &mut Server, pass: usize) -> Checkpoints {
         let result = result.clone();
         c.publish(move |link| {
             let row = json!({"pass":format!("map-{pass}"),"connection":link.conn_id,
-                "bytes":hex_dump(&link.out),"cache":link.cache_state()});
+                "bytes":hex_dump(&link.out.to_vec()),"cache":link.cache_state()});
             result.lock().unwrap().insert(link.conn_id, row);
             link.out.clear();
         });
@@ -85,7 +85,7 @@ fn fixture(
         c.self_mob = Some(800 + i as u32);
         c.player_x = 21 + (i % 3) as u16;
         c.player_y = 17;
-        c.hud = Some(Arc::new(WireHud::default()));
+        c.set_hud(Arc::new(WireHud::default()));
         c.send(S2C_OUTPUT, b"preceding UI");
         server.clients.push(c);
     }
@@ -363,6 +363,24 @@ fn recorded_map_streams() {
             std::fs::write(path, serde_json::to_vec(&recording.0).unwrap()).unwrap();
         }
     }
+    // Verify the serial map regression fixture stays below the per-link queue cap.
+    let mut max_pass_bytes = 0usize;
+    let mut totals: BTreeMap<u64, usize> = BTreeMap::new();
+    for row in &serial.0 {
+        let conn = row["connection"].as_u64().unwrap();
+        let len = row["bytes"].as_str().unwrap().split_ascii_whitespace().count();
+        max_pass_bytes = max_pass_bytes.max(len);
+        *totals.entry(conn).or_default() += len;
+    }
+    let max_total_bytes = totals.values().copied().max().unwrap_or(0);
+    assert!(
+        max_pass_bytes < 64 * 1024,
+        "peak single-pass map fixture bytes {max_pass_bytes} should stay far below 8 MiB cap"
+    );
+    assert!(
+        max_total_bytes < 128 * 1024,
+        "cumulative 4-pass map fixture bytes {max_total_bytes} should stay far below 8 MiB cap"
+    );
 }
 
 #[test]
@@ -443,7 +461,7 @@ fn tick_journal_rebuilds_a_missed_icon_before_the_prompt_barrier() {
                     .unwrap();
                 assert_eq!(appearance_icon(body), ordinal);
                 let mut reader = FrameReader::new();
-                reader.feed(&c.out);
+                reader.feed(&c.out.to_vec());
                 assert_eq!(reader.next().unwrap().unwrap().typ, S2C_RESLIST);
                 assert_eq!(reader.next().unwrap().unwrap().typ, S2C_APPEARANCE);
             }

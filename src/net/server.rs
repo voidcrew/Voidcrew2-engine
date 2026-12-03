@@ -2,7 +2,7 @@
 //! client socket (all non-blocking), so no locks are needed and the VM on the
 //! main thread can drive it between polls.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 use super::appearance::{referenced_appids, wide_verb_ids, AppearanceRecord};
 use super::bytes::{le32, Writer};
 use super::cipher::{decrypt_body, encrypt_body};
+use super::client_limits::{ClientDropCounters, ClientLimits, LimitLog, TokenBucket};
 use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
 use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::images::WireImage;
 use super::messages::*;
-use super::resource::{bundle_plain_size, make_bundle_offer, make_data, build_bundle, BundleFile};
+use super::resource::{make_bundle_offer, make_data, BundleStream, SharedBundleFile};
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
 use super::wire::{
@@ -94,15 +95,13 @@ const WINGET_TIMEOUT: Duration = Duration::from_secs(30);
 /// to place its mob before the burst goes out anyway. A mob that never reaches
 /// a turf must not leave the connection without a map, skin or UI forever.
 const BURST_WAIT: Duration = Duration::from_secs(10);
-/// Skin-dependent UI held back before the skin is installed. A client that
-/// never finishes login must not grow this without bound.
-const PENDING_UI_CAP: usize = 16 * 1024 * 1024;
 
 fn wire_log_enabled() -> bool {
     crate::net::trace("net")
 }
 
 mod capture;
+mod intake;
 mod map_link;
 mod map_tick;
 use map_tick::MapPlan;
@@ -110,6 +109,8 @@ use map_tick::MapPlan;
 #[path = "server_lifecycle.rs"]
 mod lifecycle;
 pub use lifecycle::{quit, TopicReply};
+#[cfg(test)]
+pub(super) use lifecycle::parse_world_topic;
 
 fn hex_dump(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 3);
@@ -139,29 +140,43 @@ fn strip_topic_lead(s: &str) -> &str {
     s.strip_prefix(|c| c == '#' || c == '?').unwrap_or(s)
 }
 
-/// The `0x0081` body is a NUL-terminated href. Keep it as text; the VM's
-/// `params2list` performs BYOND's percent/plus decoding when it builds href_list.
-fn topic_href(body: &[u8]) -> String {
-    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
-    strip_topic_lead(&String::from_utf8_lossy(&body[..end])).to_owned()
+/// The `0x0081` body is a NUL-terminated href. Reject bodies whose href
+/// exceeds `max_len` bytes before allocating; the VM's `params2list` performs
+/// BYOND's percent/plus decoding when it builds href_list.
+fn parse_topic_href(body: &[u8], max_len: usize) -> Option<String> {
+    let probe = body.len().min(max_len.saturating_add(1));
+    let end = match body[..probe].iter().position(|&b| b == 0) {
+        Some(pos) => pos,
+        None if body.len() <= max_len => body.len(),
+        None => return None,
+    };
+    if end > max_len {
+        return None;
+    }
+    Some(strip_topic_lead(&String::from_utf8_lossy(&body[..end])).to_owned())
+}
+
+#[cfg(test)]
+pub(super) fn topic_href(body: &[u8]) -> String {
+    parse_topic_href(body, super::client_limits::DEFAULT_MAX_TOPIC_BYTES).unwrap_or_default()
 }
 
 /// What a `0x001a` login body says about the connecting client.
 #[derive(Debug, PartialEq)]
-struct LoginCredential {
+pub(super) struct LoginCredential {
     /// The connect URL's query (`byond://host:port?TopicData`), with one
     /// leading `#`/`?` dropped. DD hands it to `client/New(TopicData)` and on
     /// to `client/Topic`; it is never the key.
-    topic: String,
+    pub(super) topic: String,
     /// `client.computer_id`: the resource CRC (CRC-32/XFER) of the lowercase
     /// hex of the credential's machine digest.
-    computer_id: u32,
+    pub(super) computer_id: u32,
     /// The credential's guest check word equals `CRC("Guest" + hex)`. DD
     /// refuses a guest key record without it (`0x0000` reason 6).
-    guest_check: bool,
+    pub(super) guest_check: bool,
     /// Account name decoded from a mode-0 member record. This is the key DD
     /// uses before hub certification; it is not authenticated.
-    account_key: Option<String>,
+    pub(super) account_key: Option<String>,
 }
 
 /// The fixed Tfm key applied to mode-0 account records before the world-domain
@@ -196,7 +211,7 @@ fn tfm_decode(data: &mut [u8], key: &[u8]) {
 /// Decode the account name from a mode-0 login record without hub help. The
 /// clock-skew words are deliberately not enforced: they belong to DD's hub
 /// challenge path, and a display-only key must survive an offline server.
-fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
+pub(super) fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
     let mut plain = record.to_vec();
     tfm_decode(&mut plain, LOGIN_TFM_KEY);
     tfm_decode(&mut plain, domain_key);
@@ -229,7 +244,7 @@ fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
         return None;
     }
     if key.is_empty() || key.len() >= 0x1f
-        || key.bytes().any(|b| matches!(b, b'<' | b'>' | b'"' | b'\\' | 0xff))
+        || super::log_limit::has_disallowed_key_chars(key)
         || !key.bytes().any(|b| b.is_ascii_alphanumeric())
     {
         return None;
@@ -242,7 +257,7 @@ fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
 /// from the end (0 -> 6 bytes, 1..5 -> 12, n -> n + 6). The tail is
 /// `[u8][u32 window][u8 resource flags]`, then, when it is long enough, a
 /// 16-byte machine digest and the guest check word.
-fn parse_login(body: &[u8], domain_key: &[u8]) -> LoginCredential {
+pub(super) fn parse_login(body: &[u8], domain_key: &[u8]) -> LoginCredential {
     use super::resource::res_id;
     let len = body.len();
     let end = body.iter().position(|&b| b == 0).unwrap_or(len);
@@ -289,12 +304,13 @@ pub struct ResourceFile {
     pub kind: u8,
     /// Shared: a run-time icon's bytes are the icon store's own.
     pub data: Arc<[u8]>,
+    pub data_crc: u32,
 }
 
 impl ResourceFile {
     pub fn new(name: &str, data: impl Into<Arc<[u8]>>) -> Self {
         let data = data.into();
-        Self { id: super::resource::res_id(&data), name: name.into(), kind: 0, data }
+        Self { id: super::resource::res_id(&data), name: name.into(), kind: 0, data_crc: crc32fast::hash(&data), data }
     }
 }
 
@@ -330,6 +346,7 @@ pub struct VerbListInvocation {
 /// rather than carrying a `.0x` ref. DD builds both from every atom in world.
 #[derive(Clone, Debug)]
 pub struct WorldArgInvocation {
+    pub resolving: bool,
     pub connection: u64,
     pub type_mask: u32,
     pub text: String,
@@ -431,6 +448,10 @@ pub struct ServerConfig {
     pub motd: Vec<String>,
     /// Transformed `world.domain` bytes used as the second login-record cipher.
     pub login_domain_key: Vec<u8>,
+    /// Unauthenticated/pre-admission network limits and `--topic-trust`.
+    pub limits: super::limits::NetLimits,
+    /// Per-client memory, queue and rate limits (WP-111).
+    pub client_limits: ClientLimits,
 }
 
 impl Default for ServerConfig {
@@ -454,6 +475,8 @@ impl Default for ServerConfig {
             verb_definitions: HashMap::new(),
             motd: Vec::new(),
             login_domain_key: Vec::new(),
+            limits: super::limits::NetLimits::default(),
+            client_limits: ClientLimits::default(),
         }
     }
 }
@@ -465,18 +488,164 @@ enum Phase {
     Active,
 }
 
+/// Non-shifting outgoing byte buffer backed by a `VecDeque<u8>`.
+#[derive(Default)]
+pub(super) struct OutQueue {
+    buf: VecDeque<u8>,
+    written: u64,
+}
+
+impl OutQueue {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub(super) fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.buf.extend(bytes);
+    }
+
+    pub(super) fn front_slice(&self) -> &[u8] {
+        let (front, back) = self.buf.as_slices();
+        if !front.is_empty() { front } else { back }
+    }
+
+    pub(super) fn consume(&mut self, n: usize) {
+        self.buf.drain(..n);
+        self.written += n as u64;
+        if self.buf.is_empty() && self.buf.capacity() > 64 * 1024 {
+            self.buf.shrink_to(0);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear(&mut self) {
+        self.written += self.buf.len() as u64;
+        self.buf.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn to_vec(&self) -> Vec<u8> {
+        let (a, b) = self.buf.as_slices();
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        out
+    }
+}
+
+enum TransferPayload {
+    File { packets: Vec<Option<Arc<[u8]>>>, len: usize },
+    Bundle(BundleStream),
+}
+
+impl TransferPayload {
+    fn len(&self) -> usize {
+        match self {
+            Self::File { len, .. } => *len,
+            Self::Bundle(bundle) => bundle.compressed_len(),
+        }
+    }
+
+    fn take_packet(&mut self, index: usize, start: usize, end: usize) -> Vec<u8> {
+        match self {
+            Self::File { packets, .. } => packets[index].take().expect("first pull of packet").to_vec(),
+            Self::Bundle(bundle) => bundle.read_range(start, end),
+        }
+    }
+}
+
 struct Transfer {
     total: u32,
-    payload: Vec<u8>,
+    payload: TransferPayload,
     /// Bytes per data packet: `RES_CHUNK` for load_rsc bundles,
     /// `FILE_PACKET` for whole-file pushes.
     chunk: usize,
+    /// True for pushed files (`send_file`), whose byte size counts against the
+    /// link's outgoing queue cap until pulled or expired.
+    held_file_bytes: usize,
+    /// Absolute output position of the end of the offered/requested packet.
+    write_end: u64,
+    last_packet_len: usize,
+    ordinals: Vec<u32>,
+    /// Bit `(pkt - 1)` is set once data packet `pkt` (`1..total`) was sent.
+    sent_packets: Vec<u64>,
+    sent_count: u32,
+    /// Created time or last valid pull time, for the idle expiry sweep.
+    last_activity: Instant,
+}
+
+impl Transfer {
+    fn new(
+        total: u32,
+        payload: TransferPayload,
+        chunk: usize,
+        counts_against_queue: bool,
+        now: Instant,
+    ) -> Self {
+        let data_packets = total.saturating_sub(1) as usize;
+        let words = data_packets.div_ceil(64);
+        Self {
+            total,
+            held_file_bytes: if counts_against_queue { payload.len() } else { 0 },
+            payload,
+            chunk,
+            write_end: 0,
+            last_packet_len: 0,
+            ordinals: Vec::new(),
+            sent_packets: vec![0u64; words],
+            sent_count: 0,
+            last_activity: now,
+        }
+    }
+
+    fn data_packets(&self) -> u32 {
+        self.total.saturating_sub(1)
+    }
+
+    /// Record `pkt` (`1..total`) as sent. Returns `false` if already sent.
+    fn mark_sent(&mut self, pkt: u32, now: Instant) -> bool {
+        let bit_idx = (pkt - 1) as usize;
+        let word = bit_idx / 64;
+        let mask = 1u64 << (bit_idx % 64);
+        let Some(slot) = self.sent_packets.get_mut(word) else {
+            return false;
+        };
+        if *slot & mask != 0 {
+            return false;
+        }
+        *slot |= mask;
+        self.sent_count = self.sent_count.saturating_add(1);
+        self.last_activity = now;
+        true
+    }
+
+    fn is_complete(&self) -> bool {
+        self.sent_count >= self.data_packets()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TopicIo {
+    Reading,
+    HalfClosed(Instant),
+    Writing(Instant),
 }
 
 struct Client {
     stream: TcpStream,
     reader: C2sFrameReader,
+    topic_io: TopicIo,
+    intake: intake::Intake,
     transfers: HashMap<u32, Transfer>,
+    waiting_offers: VecDeque<(u32, Transfer, Vec<u8>)>,
     map: MapLink,
 }
 
@@ -494,7 +663,15 @@ struct MapLink {
     plan: Option<MapPlan>,
     conn_id: u64,
     addr: SocketAddr,
-    out: Vec<u8>,
+    out: OutQueue,
+    /// Per-link outgoing queue cap (`out` + `pending_ui` + pushed files).
+    out_queue_cap: usize,
+    /// Total bytes of unpulled pushed files (`send_file`) held for this link.
+    pushed_transfer_bytes: usize,
+    /// True once this link exceeded `out_queue_cap`; `poll()` ends the link.
+    out_overflow: bool,
+    /// Whether `ServerConfig::limits` have been copied onto this link.
+    limits_applied: bool,
     /// UI frames the VM emits during client login. DreamSeeker has no skin yet
     /// at that point, so winsets would produce "Element ... not found" and the
     /// browse bodies would be dropped. They are replayed once 0x00af is sent.
@@ -513,6 +690,17 @@ struct MapLink {
     /// The login burst's resource list has gone out, so later entries reach
     /// this connection as incremental `0x000e` frames.
     res_listed: bool,
+    /// Number of server `S2C_RESLIST` waves not yet answered by a `0x003c`
+    /// declaration (1 for login, +1 per incremental dynamic list wave).
+    res_decl_credits: u32,
+    /// Resource ordinals already declared by this link (never re-served).
+    declared_ordinals: HashSet<u32>,
+    /// Rate limiter for `C2S_APPEARANCE_REQUEST` / `C2S_APPEARANCE_REQUEST_ONE`.
+    appearance_resend_bucket: TokenBucket,
+    /// Rate limiter for per-link limit log lines (at most 1 per minute).
+    limit_log: LimitLog,
+    /// Counts of dropped/refused requests on this link.
+    drops: ClientDropCounters,
     sent_refresh: bool,
     /// The world's initial `0x0037` has gone out. This can precede the world
     /// burst: a sleeping `/client/New` may set `client.fps` before its mob is
@@ -521,6 +709,9 @@ struct MapLink {
     vm_bound: bool,
     /// The generated `client.screen` HUD for this connection, if any.
     hud: Option<Arc<WireHud>>,
+    /// O(1) lookup index over `hud.placements` by `(Table, ref_id)`, keeping
+    /// the first matching entry to match linear-scan semantics.
+    hud_by_ref: Arc<HashMap<(Table, u32), super::wire::WireHudPlacement>>,
     /// Whether the first HUD batch (op 2) has been sent; later ones use op 3.
     hud_sent: bool,
     /// `hud_fingerprint` of the screen the stored `hud` was built from; `None`
@@ -671,18 +862,23 @@ fn wire_eye_ref(world: &WireWorld, eye: u32, mob: u32) -> Option<EyeRef> {
 
 impl Client {
     fn new(stream: TcpStream, addr: SocketAddr, conn_id: u64) -> Self {
-        Self { stream, reader: C2sFrameReader::new(), transfers: HashMap::new(), map: MapLink::new(addr, conn_id) }
+        Self { stream, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), map: MapLink::new(addr, conn_id) }
     }
 }
 
 impl MapLink {
     fn new(addr: SocketAddr, conn_id: u64) -> Self {
+        let defaults = ClientLimits::default();
         Self {
             capture: None,
             plan: None,
             conn_id,
             addr,
-            out: Vec::new(),
+            out: OutQueue::new(),
+            out_queue_cap: defaults.max_out_queue_bytes,
+            pushed_transfer_bytes: 0,
+            out_overflow: false,
+            limits_applied: false,
             pending_ui: Vec::new(),
             pending_ui_bytes: 0,
             pending_ui_dropped: 0,
@@ -692,10 +888,19 @@ impl MapLink {
             seq: 1,
             res_sent: 0,
             res_listed: false,
+            res_decl_credits: 0,
+            declared_ordinals: HashSet::new(),
+            appearance_resend_bucket: TokenBucket::new(
+                defaults.appearance_resends_per_sec,
+                defaults.appearance_resend_burst,
+            ),
+            limit_log: LimitLog::default(),
+            drops: ClientDropCounters::default(),
             sent_refresh: false,
             timing_sent: false,
             vm_bound: false,
             hud: None,
+            hud_by_ref: Arc::new(HashMap::new()),
             hud_sent: false,
             hud_fingerprint: None,
             keepalive: 0,
@@ -747,8 +952,62 @@ impl MapLink {
     /// A client event, printed with `RUSTYOND_WIRE_LOG`.
     fn log(&self, s: impl Into<String>) {
         if wire_log_enabled() {
-            eprintln!("[net] {}: {}", self.addr, s.into());
+            eprintln!("[net] {}: {}", self.addr, super::sanitize_single_line(&s.into()));
         }
+    }
+
+    pub(super) fn apply_limits(&mut self, limits: &ClientLimits) {
+        self.out_queue_cap = limits.max_out_queue_bytes;
+        self.appearance_resend_bucket = TokenBucket::new(
+            limits.appearance_resends_per_sec,
+            limits.appearance_resend_burst,
+        );
+        self.limits_applied = true;
+    }
+
+    /// Everything currently waiting in memory for this link: socket send
+    /// queue, pre-skin UI buffer, and unpulled pushed files.
+    pub(super) fn total_queued_bytes(&self) -> usize {
+        if let Some(plan) = &self.plan { return plan.original.total_queued_bytes().saturating_add(plan.reserved_frames); }
+        self.out.len().saturating_add(self.pending_ui_bytes)
+            .saturating_add(self.pushed_transfer_bytes)
+    }
+
+    /// Log a limit hit at most once per minute on this link.
+    pub(super) fn log_limit(&mut self, kind: &'static str, detail: impl FnOnce() -> String) {
+        if let Some(suppressed) = self.limit_log.hit(Instant::now()) {
+            let msg = detail();
+            if suppressed > 0 {
+                eprintln!("[net] {} limit({kind}): {msg} (+{suppressed} suppressed)", self.addr);
+            } else {
+                eprintln!("[net] {} limit({kind}): {msg}", self.addr);
+            }
+        }
+    }
+
+    pub(super) fn note_out_overflow(&mut self, source: &'static str, needed: usize) {
+        self.out_overflow = true;
+        if let Some(plan) = &mut self.plan { plan.original.out_overflow = true; }
+        let cap = self.out_queue_cap;
+        self.log_limit("out_queue_cap", || {
+            format!("outgoing queue cap {cap} exceeded ({needed} bytes via {source}); ending link")
+        });
+    }
+
+    pub(super) fn set_pushed_transfer_bytes(&mut self, bytes: usize) {
+        self.pushed_transfer_bytes = bytes;
+        if let Some(plan) = &mut self.plan {
+            plan.original.pushed_transfer_bytes = bytes;
+        }
+    }
+
+    pub(super) fn set_hud(&mut self, hud: Arc<WireHud>) {
+        let mut by_ref = HashMap::with_capacity(hud.placements.len());
+        for &p in &hud.placements {
+            by_ref.entry((Table::for_wire_kind(p.kind), p.ref_id)).or_insert(p);
+        }
+        self.hud = Some(hud);
+        self.hud_by_ref = Arc::new(by_ref);
     }
 
     /// Queue DD's `0x0000` quit message: `[reason u16]`, plus the version word
@@ -768,10 +1027,24 @@ impl MapLink {
         format!("quit reason {}", reason as u16)
     }
 
+    fn encrypted_frame_len(plain: usize) -> usize {
+        let encrypted = plain.saturating_add(1);
+        encrypted.saturating_add(if encrypted > 65535 { 10 } else { 4 })
+    }
+
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
     /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
-        if self.plan.is_some() {
+        if self.key.is_none() || self.out_overflow { return; }
+        let len = Self::encrypted_frame_len(plain.len());
+        let needed = self.total_queued_bytes().saturating_add(len);
+        if needed > self.out_queue_cap {
+            if !self.skin_sent && skin_dependent(typ) { self.pending_ui_dropped += 1; }
+            self.note_out_overflow("frame", needed);
+            return;
+        }
+        if let Some(plan) = &mut self.plan {
+            plan.reserved_frames += len;
             let body = plain.to_vec();
             return self.publish(move |link| link.send(typ, &body));
         }
@@ -779,19 +1052,12 @@ impl MapLink {
         let body = encrypt_body(plain, key);
         if let Some(frame) = encode_frame(typ, &body) {
             if wire_log_enabled() {
-                eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
+                eprintln!(
+                    "{}",
+                    super::format_wire_frame_tx(self.addr, typ, &frame, super::wire_log_secrets())
+                );
             }
             if !self.skin_sent && skin_dependent(typ) {
-                if self.pending_ui_bytes + frame.len() > PENDING_UI_CAP {
-                    if self.pending_ui_dropped == 0 {
-                        eprintln!(
-                            "[net] {} pre-skin UI buffer full ({} bytes); dropping frames",
-                            self.addr, self.pending_ui_bytes
-                        );
-                    }
-                    self.pending_ui_dropped += 1;
-                    return;
-                }
                 self.pending_ui_bytes += frame.len();
                 self.pending_ui.push(frame);
             } else {
@@ -1433,9 +1699,7 @@ impl MapLink {
         if let Some(held) = self.held.get(&(table, reference)) {
             return Some(held.object);
         }
-        self.hud.as_ref()?.placements.iter()
-            .find(|p| p.ref_id == reference && Table::for_wire_kind(p.kind) == table)
-            .map(|p| p.object_id)
+        self.hud_by_ref.get(&(table, reference)).map(|p| p.object_id)
     }
 
     /// Whether flat map cell `(x, y, z)` is inside the footprint this client
@@ -1451,7 +1715,10 @@ impl MapLink {
     fn send_raw_frame(&mut self, typ: u16, encrypted_body: Vec<u8>) {
         if let Some(frame) = encode_frame(typ, &encrypted_body) {
             if wire_log_enabled() {
-                eprintln!("[net] -> {} type=0x{typ:04x} {}", self.addr, hex_dump(&frame));
+                eprintln!(
+                    "{}",
+                    super::format_wire_frame_tx(self.addr, typ, &frame, super::wire_log_secrets())
+                );
             }
             self.queue_frame(&frame);
         }
@@ -1460,17 +1727,200 @@ impl MapLink {
 }
 
 impl Client {
+    fn check_admitted_size(&mut self, typ: u16, len: usize, limits: &ClientLimits, total_resources: usize) -> Result<(), String> {
+        let max_plain = limits.max_frame_bytes(typ, total_resources);
+        if len <= max_plain.saturating_add(1) { return Ok(()); }
+        self.drops.frame_oversize += 1;
+        self.log_limit("frame_size", || format!("refused oversize frame type=0x{typ:04x} len={len} max={max_plain}"));
+        Err(self.send_quit(QuitReason::Unexpected, 0))
+    }
+
+    /// Stop at this header and its declared end. Dispatch can change the
+    /// sequence prefix and the size policy before the next byte is read.
+    fn read_next_frame(&mut self, pending_topic: bool, budget: &mut usize, now: Instant,
+        admitted: Option<(&ClientLimits, usize)>)
+        -> Result<Option<(u16, Frame)>, String>
+    {
+        match self.topic_io {
+            TopicIo::Writing(_) => return Ok(None),
+            TopicIo::HalfClosed(start) if now.duration_since(start) < Duration::from_secs(30) => return Ok(None),
+            TopicIo::HalfClosed(_) => return Err("world topic peer closed while waiting for a reply".into()),
+            TopicIo::Reading => {}
+        }
+        let mut buf = [0; 8192];
+        loop {
+            if let Some((limits, resources)) = admitted
+                && let Some((typ, _, len)) = self.reader.header()? {
+                self.check_admitted_size(typ, len, limits, resources)?;
+            }
+            let limit = self.reader.max_payload().unwrap_or(super::frame::K_MAX_EXT_PAYLOAD);
+            let size = self.reader.limited_read_size(limit)?;
+            if size == 0 { return self.reader.next(); }
+            let read_len = size.min(*budget).min(buf.len());
+            if read_len == 0 { return Ok(None); }
+            match self.stream.read(&mut buf[..read_len]) {
+                Ok(0) if pending_topic => {
+                    self.topic_io = TopicIo::HalfClosed(now);
+                    return Ok(None);
+                }
+                Ok(0) => return Err("peer closed".into()),
+                Ok(n) => {
+                    *budget -= n;
+                    if pending_topic { return Err("unexpected data on world topic link".into()); }
+                    self.last_input_at = now;
+                    if wire_log_enabled() && super::wire_log_secrets() {
+                        eprintln!("[net] <- {} {}", self.addr, hex_dump(&buf[..n]));
+                    }
+                    self.reader.feed(&buf[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+
+    /// A full transfer table (or another live transfer using the same wire
+    /// ID) delays the offer. Its payload and queue node remain charged.
+    fn offer_transfer(&mut self, rid: u32, t: Transfer, offer: Vec<u8>, slots: usize) {
+        if self.out_overflow { return; }
+        let queued = !self.waiting_offers.is_empty() || self.transfers.len() >= slots
+            || self.transfers.contains_key(&rid);
+        let overhead = if queued { Self::offer_charge(&offer) } else { 0 };
+        let charge = t.held_file_bytes.saturating_add(overhead);
+        let needed = self.total_queued_bytes().saturating_add(charge);
+        if needed > self.out_queue_cap {
+            self.note_out_overflow("transfer", needed);
+            return;
+        }
+        let next = self.pushed_transfer_bytes + charge;
+        self.set_pushed_transfer_bytes(next);
+        if queued {
+            self.waiting_offers.push_back((rid, t, offer));
+        } else {
+            self.start_offer(rid, t, &offer);
+        }
+    }
+
+    fn offer_charge(offer: &[u8]) -> usize {
+        offer.len() + std::mem::size_of::<(u32, Transfer, Vec<u8>)>()
+    }
+
+    fn queued_write_end(&self) -> u64 {
+        if let Some(plan) = &self.plan {
+            let out = &plan.original.out;
+            out.written + out.len() as u64 + plan.reserved_frames as u64
+        } else {
+            self.out.written + self.out.len() as u64
+        }
+    }
+
+    fn start_offer(&mut self, rid: u32, mut t: Transfer, offer: &[u8]) {
+        self.send(S2C_RESOURCE, offer);
+        t.last_activity = Instant::now();
+        t.write_end = self.queued_write_end();
+        self.transfers.insert(rid, t);
+    }
+
+    fn resume_offers(&mut self, slots: usize) {
+        while self.transfers.len() < slots && !self.out_overflow {
+            let Some((rid, _, _)) = self.waiting_offers.front() else { break };
+            if self.transfers.contains_key(rid) { break; }
+            let (rid, transfer, offer) = self.waiting_offers.pop_front().unwrap();
+            let next = self.pushed_transfer_bytes - Self::offer_charge(&offer);
+            self.set_pushed_transfer_bytes(next);
+            self.start_offer(rid, transfer, &offer);
+        }
+    }
+
+    fn pull_waits_for_output(&self, body: &[u8]) -> bool {
+        if self.out.is_empty() { return false; }
+        let Some(pull) = parse_resource_pull(body) else { return false };
+        let Some(t) = self.transfers.get(&pull.rid) else { return false };
+        if pull.next_pkt == 0 || pull.next_pkt >= t.total { return false; }
+        let bit = (pull.next_pkt - 1) as usize;
+        if t.sent_packets[bit / 64] & (1 << (bit % 64)) != 0 { return false; }
+        let len = t.chunk.min(t.payload.len() - bit * t.chunk);
+        let freed = if t.held_file_bytes > 0 { len } else { 0 };
+        let plain = len + 20;
+        let wire = MapLink::encrypted_frame_len(plain);
+        self.total_queued_bytes().saturating_sub(freed).saturating_add(wire) > self.out_queue_cap
+    }
+
+    fn expire_transfers(&mut self, now: Instant, timeout: Duration) -> usize {
+        if self.transfers.is_empty() {
+            return 0;
+        }
+        let mut expired = 0usize;
+        let mut freed_pushed = 0usize;
+        let map = &mut self.map;
+        self.transfers.retain(|_, t| {
+            // TCP may accept the last packet into its kernel buffer well
+            // before the peer receives it. Budget transit at 4 KiB/s in
+            // addition to the idle timeout. Initial idle offers still use 60s.
+            let transit = Duration::from_secs(t.last_packet_len.div_ceil(4096) as u64);
+            if now.saturating_duration_since(t.last_activity) >= timeout.saturating_add(transit) {
+                expired += 1;
+                freed_pushed += t.held_file_bytes;
+                if !t.ordinals.is_empty() {
+                    for ord in &t.ordinals { map.declared_ordinals.remove(ord); }
+                    map.res_decl_credits = map.res_decl_credits.saturating_add(1);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if freed_pushed > 0 {
+            let next = self.map.pushed_transfer_bytes.saturating_sub(freed_pushed);
+            self.map.set_pushed_transfer_bytes(next);
+        }
+        if expired > 0 {
+            self.map.drops.transfer_expired += expired as u64;
+            self.map.log_limit("transfer_timeout", || {
+                format!("dropped {expired} unpulled transfer(s) after {timeout:?}")
+            });
+        }
+        expired
+    }
+
+    fn flush_socket(&mut self, logs: &mut super::log_limit::AddrConnLimiter) -> Result<(), LinkEnd> {
+        match super::catch_link_panic(|| self.flush()) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                self.log(format!("!! write error: {error}"));
+                Err(LinkEnd::Transport)
+            }
+            Err(payload) => {
+                let addr = self.addr;
+                let msg = super::panic_payload_text(&*payload);
+                for line in logs.event(addr, "write_panic", Instant::now(), ||
+                    format!("[net] panic flushing {addr}: {msg}; ending link"))
+                { eprintln!("{line}"); }
+                Err(LinkEnd::Failed)
+            }
+        }
+    }
+
     /// Flush as much of the output buffer as the socket accepts.
     fn flush(&mut self) -> io::Result<()> {
-        while !self.out.is_empty() {
-            match self.stream.write(&self.map.out) {
+        let before = self.map.out.written;
+        while !self.map.out.is_empty() {
+            let front = self.map.out.front_slice();
+            match self.stream.write(front) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closed")),
                 Ok(n) => {
-                    self.out.drain(..n);
+                    self.map.out.consume(n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
+            }
+        }
+        if self.map.out.written > before {
+            let now = Instant::now();
+            for t in self.transfers.values_mut().filter(|t| t.write_end > before) {
+                t.last_activity = now;
             }
         }
         Ok(())
@@ -1493,20 +1943,14 @@ pub struct Server {
     /// One long-lived mutable wire scene. VM journal entries patch it in place
     /// instead of replacing it with a fresh full snapshot after every tick.
     world: Option<WireWorld>,
-    verbs: Vec<VerbInvocation>,
+    commands: Vec<ClientCommand>,
     /// Decoded verb-argument expansions (c2s 0x003f) and resolutions (c2s
     /// 0x0039), both of which need a VM call before a reply can be sent.
     verb_expands: Vec<VerbListInvocation>,
     verb_resolves: Vec<VerbListInvocation>,
     /// `in world` expansions (c2s 0x007c) and plain-name resolves (c2s
     /// 0x002d), both built from the VM's world atoms on a tick.
-    world_arg_expands: Vec<WorldArgInvocation>,
-    world_arg_resolves: Vec<WorldArgInvocation>,
-    /// Decoded arrow-key steps waiting for the VM's real `Move()` chain.
-    moves: Vec<MoveIntent>,
-    /// Arrival order of `moves` and `verbs` (true: the next verb), so the
-    /// tick loop can run each client's commands in the order it sent them.
-    command_order: Vec<bool>,
+    world_args: Vec<WorldArgInvocation>,
     /// Decoded mouse commands waiting for the VM's `/client` mouse procs.
     mouse: Vec<MouseInvocation>,
     /// Decoded c2s 0x0002 subtype 7 calls (MouseDrag/MouseDrop/MouseWheel).
@@ -1547,8 +1991,20 @@ pub struct Server {
     /// VM `/client` ids whose wire connection closed, waiting for the VM to run
     /// their `/client/Del` and destroy the object.
     closed_clients: Vec<u32>,
+    failed_links: Vec<u64>,
+    /// Ordinary closures. Failed gated links use failed_links instead.
+    /// The VM drains both before dispatching any more work.
+    closed_connections: Vec<u64>,
     /// Login gate, input ticks and world Topic queue (`server_lifecycle.rs`).
     lifecycle: lifecycle::LinkGate,
+    /// Pre-admission connection, rate, connection-test and proof-failure limits.
+    limits: super::limits::LimitTracker,
+    /// Monotonic origin for `monotonic_secs()` (immune to wall-clock jumps).
+    started: Instant,
+    #[cfg(test)]
+    clock_offset: Duration,
+    #[cfg(test)]
+    injected_accept_errors: std::collections::VecDeque<io::Error>,
     /// The animate() step lists clients were last sent, with their appearance ids.
     animations: super::animate::AnimCache,
     /// `client.images` ids, appearances and what each connection holds.
@@ -1563,6 +2019,14 @@ pub struct Server {
     pending_tiles: super::wire::PendingTiles,
     /// Dispatched commands whose response flush has not happened yet.
     pending_latency: HashMap<u64, Vec<(Instant, &'static str, Option<crate::input_trace::CommandTrace>)>>,
+    last_log_flush: Option<Instant>,
+    /// Per-link rate limiter for default per-message diagnostics.
+    diag_log: super::log_limit::LinkDiagLimiter,
+    /// Per-address flood collapser for connect/disconnect lines.
+    conn_log: super::log_limit::AddrConnLimiter,
+    /// Test hook: force a panic after `handle_frame` for `(conn_id, c2s_type)`.
+    #[cfg(test)]
+    panic_on_c2s: Option<(u64, u16)>,
 }
 
 /// Where a vis_contents holder is, for the wire.
@@ -2057,7 +2521,7 @@ fn ensure_live_area(
 ) -> Option<u32> {
     let index = world.area_index.get(&area).copied();
     if let Some(index) = index
-        && world.area_appids.iter().any(|&(bound, _)| bound == index)
+        && world.area_appids.contains(index)
     {
         return Some(index);
     }
@@ -2168,6 +2632,43 @@ fn removal_order(mut closed: Vec<usize>) -> Vec<usize> {
     closed
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkEnd {
+    Transport,
+    Failed,
+    Refusal,
+    Kick,
+    Shutdown,
+}
+
+enum InputFailure {
+    Protocol(String),
+    Panic(String),
+}
+
+impl From<String> for InputFailure {
+    fn from(error: String) -> Self { Self::Protocol(error) }
+}
+
+/// An unwind in these handlers can only discard this socket's buffers and
+/// connection-tagged entries. Unknown/future handlers, shared prompt and
+/// winget completion, and session-wide Topic accounting fail closed.
+fn link_local_frame(phase: Phase, typ: u16) -> bool {
+    match phase {
+        Phase::Handshake => typ == C2S_HANDSHAKE,
+        Phase::AwaitingLogin => typ == C2S_HANDSHAKE,
+        Phase::Active => matches!(typ,
+            C2S_HANDSHAKE | C2S_RESDECLARE | C2S_RESOURCE |
+            C2S_VERB_REQUEST | C2S_KEEPALIVE | C2S_SYNC_MARKER | C2S_IDLE_REPLY |
+            C2S_APPEARANCE_REQUEST | C2S_APPEARANCE_REQUEST_ONE | C2S_APPEARANCE_DROPPED |
+            C2S_RESYNC_MOB | C2S_RESYNC_OBJ | C2S_GROUP_REQUEST | C2S_CLIENT_RATE |
+            C2S_AREA_QUERY | C2S_PRODUCED | 0x000d | C2S_TOPIC | C2S_INPUT_EXPAND |
+            C2S_ATOM_ARG_RESOLVE | C2S_WORLD_ARG_EXPAND | C2S_INPUT_RESOLVE |
+            C2S_POLL_MOBS | C2S_POLL_OBJS | C2S_INPUT | C2S_VERB_EXPAND |
+            C2S_LIST_RESOLVE | C2S_CERT_ANSWER | C2S_STAT_TAB),
+    }
+}
+
 impl Server {
     pub(crate) fn scene_memory(&self) -> Option<serde_json::Value> {
         use crate::engine::memory::{map_bytes, vec_bytes};
@@ -2176,7 +2677,7 @@ impl Server {
             vec_bytes(levels) + levels.iter().map(|v| vec_bytes(v)).sum::<usize>()
         };
         let bytes = level_bytes(&w.turf_ids) + level_bytes(&w.turf_appids) + level_bytes(&w.turf_area_index)
-            + vec_bytes(&w.area_appids) + map_bytes(&w.area_index) + map_bytes(&w.visual_appids)
+            + w.area_appids.memory_bytes() + map_bytes(&w.area_index) + map_bytes(&w.visual_appids)
             + map_bytes(&w.layered_appids) + map_bytes(&w.layered_missed) + w.objects.memory_bytes()
             + w.appearances.values().map(|v| vec_bytes(v) + size_of::<(u32, Vec<u8>)>()).sum::<usize>()
             + w.appids.memory_bytes() + w.refs.memory_bytes();
@@ -2192,15 +2693,27 @@ impl Server {
         for (i, r) in config.resources.iter().enumerate() {
             resource_ordinals.entry(r.id).or_insert(i as u32);
         }
-        let capture_dir = capture::Capture::directory()?;
+        let capture_dir = match capture::Capture::directory() {
+            Ok(dir) => dir,
+            Err(error) => {
+                eprintln!("[map-capture] disabled: {error}");
+                None
+            }
+        };
         let capture_serial = capture_dir.is_some() && std::env::var_os("RUSTYOND_MAP_CAPTURE_SERIAL").is_some();
+        let topic_trust = super::limits::effective_topic_trust(
+            config.listen.ip(),
+            config.limits.topic_trust.as_deref(),
+        );
+        let flood = lifecycle::TopicFlood::from_limits(&config.limits);
+        let limits = super::limits::LimitTracker::new(config.limits.clone());
         Ok(Self {
             resource_ordinals,
             capture_dir, capture_serial, prepared_vis_dirty: Vec::new(),
             listener, config: Arc::new(config), clients: Vec::new(), world: None,
-            verbs: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
-            world_arg_expands: Vec::new(), world_arg_resolves: Vec::new(),
-            moves: Vec::new(), command_order: Vec::new(), mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
+            commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
+            world_args: Vec::new(),
+            mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
             winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
@@ -2210,7 +2723,15 @@ impl Server {
             deleted_objects: Vec::new(),
             key_moved_mobs: HashSet::new(),
             closed_clients: Vec::new(),
-            lifecycle: lifecycle::LinkGate::default(),
+            closed_connections: Vec::new(),
+            failed_links: Vec::new(),
+            lifecycle: lifecycle::LinkGate::new(flood, topic_trust),
+            limits,
+            started: Instant::now(),
+            #[cfg(test)]
+            clock_offset: Duration::ZERO,
+            #[cfg(test)]
+            injected_accept_errors: std::collections::VecDeque::new(),
             vis: Default::default(),
             vis_scanned: false,
             vis_objects: HashMap::new(),
@@ -2218,7 +2739,99 @@ impl Server {
             pending_tiles: Default::default(),
             animations: Default::default(),
             pending_latency: HashMap::new(),
+            last_log_flush: None,
+            diag_log: Default::default(),
+            conn_log: Default::default(),
+            #[cfg(test)]
+            panic_on_c2s: None,
         })
+    }
+
+    pub(super) fn now_instant(&self) -> Instant {
+        #[cfg(test)]
+        {
+            Instant::now() + self.clock_offset
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+
+    pub(super) fn monotonic_secs(&self) -> u64 {
+        self.now_instant().saturating_duration_since(self.started).as_secs()
+    }
+
+    pub(super) fn log_reject(&mut self, addr: SocketAddr, reason: impl std::fmt::Display) {
+        let now = self.now_instant();
+        if let Some(suppressed) = self.limits.should_log_reject(addr.ip(), now) {
+            if suppressed > 0 {
+                eprintln!("[net] rejected {addr}: {reason} (+{suppressed} suppressed)");
+            } else {
+                eprintln!("[net] rejected {addr}: {reason}");
+            }
+        }
+    }
+
+    fn accept_next(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+        #[cfg(test)]
+        if let Some(err) = self.injected_accept_errors.pop_front() {
+            return Err(err);
+        }
+        self.listener.accept()
+    }
+
+    /// Counters for connection/rate/test/ban rejections and accept errors.
+    #[allow(dead_code)]
+    pub fn limit_stats(&self) -> &super::limits::LimitStats {
+        self.limits.stats()
+    }
+
+    /// Number of accept errors observed since this server started.
+    #[allow(dead_code)]
+    pub fn accept_errors(&self) -> u64 {
+        self.limits.stats().accept_errors
+    }
+
+    /// Check whether `ip` is currently banned after repeated identity proof
+    /// failures (WP-100 hook: call before querying the identity source).
+    #[allow(dead_code)]
+    pub fn is_proof_banned(&mut self, ip: std::net::IpAddr) -> bool {
+        let now = self.now_instant();
+        let banned = self.limits.is_proof_banned(ip, now);
+        if banned {
+            self.limits.record_proof_ban_refusal();
+        }
+        banned
+    }
+
+    /// Record one identity proof failure for `ip` (WP-100 hook). Returns `true`
+    /// when `ip` is now banned for `proof_ban_secs` (default 5 min after 10
+    /// failures in 1 min).
+    #[allow(dead_code)]
+    pub fn record_proof_failure(&mut self, ip: std::net::IpAddr) -> bool {
+        let now = self.now_instant();
+        let banned = self.limits.record_proof_failure(ip, now);
+        if banned
+            && let Some(suppressed) = self.limits.should_log_reject(ip, now)
+        {
+            if suppressed > 0 {
+                eprintln!("[net] {ip} identity proof refused by failure limiter (+{suppressed} suppressed)");
+            } else {
+                eprintln!("[net] {ip} identity proof refused by failure limiter");
+            }
+        }
+        banned
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_clock(&mut self, delta: Duration) {
+        self.clock_offset += delta;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_accept_error(&mut self, err: io::Error) {
+        self.injected_accept_errors.push_back(err);
     }
 
     /// Bring every connection's view of vis_contents in line with the VM: the holders
@@ -2396,20 +3009,7 @@ impl Server {
     /// Verbs and arrow-key steps decoded since the previous poll, in the
     /// order they arrived.
     pub fn take_commands(&mut self) -> Vec<ClientCommand> {
-        let mut verbs = std::mem::take(&mut self.verbs).into_iter();
-        let mut moves = std::mem::take(&mut self.moves).into_iter();
-        let mut out: Vec<ClientCommand> = std::mem::take(&mut self.command_order)
-            .into_iter()
-            .filter_map(|verb| if verb {
-                verbs.next().map(ClientCommand::Verb)
-            } else {
-                moves.next().map(ClientCommand::Move)
-            })
-            .collect();
-        // Anything queued without an order entry keeps verbs-then-moves order.
-        out.extend(verbs.map(ClientCommand::Verb));
-        out.extend(moves.map(ClientCommand::Move));
-        out
+        std::mem::take(&mut self.commands)
     }
 
     /// Verb-argument expansion requests (c2s 0x003f) since the previous poll.
@@ -2422,14 +3022,9 @@ impl Server {
         std::mem::take(&mut self.verb_resolves)
     }
 
-    /// `in world` expansion requests (c2s 0x007c) since the previous poll.
-    pub fn take_world_arg_expands(&mut self) -> Vec<WorldArgInvocation> {
-        std::mem::take(&mut self.world_arg_expands)
-    }
-
-    /// Plain-name `in world` resolves (c2s 0x002d) since the previous poll.
-    pub fn take_world_arg_resolves(&mut self) -> Vec<WorldArgInvocation> {
-        std::mem::take(&mut self.world_arg_resolves)
+    /// Expansions and resolutions in the order the client sent them.
+    pub fn take_world_args(&mut self) -> Vec<WorldArgInvocation> {
+        std::mem::take(&mut self.world_args)
     }
 
     /// Mouse commands decoded since the previous poll, for the main thread.
@@ -3072,10 +3667,10 @@ impl Server {
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
             return false;
         };
-        if client.plan.is_some() { client.hud = Some(Arc::new(hud.clone())); }
+        if client.plan.is_some() { client.set_hud(Arc::new(hud.clone())); }
         client.publish(move |link| {
             link.anim_pending.extend(hud.placements.iter().map(|p| p.object_id));
-            link.hud = Some(Arc::new(hud));
+            link.set_hud(Arc::new(hud));
             link.vis_full = true;
         });
         true
@@ -3121,7 +3716,7 @@ impl Server {
         };
         self.reserve_hud_appids(&hud);
         let c = &mut self.clients[idx];
-        if c.plan.is_some() { c.hud = Some(Arc::new(hud.clone())); }
+        if c.plan.is_some() { c.set_hud(Arc::new(hud.clone())); }
         match self.world.as_ref() {
             Some(world) => c.publish_scene(world, move |link, world| { link.update_hud(Some(world), hud); }),
             None => c.publish(move |link| { link.update_hud(None, hud); }),
@@ -3266,6 +3861,26 @@ impl Server {
     }
 
     /// The VM `/client` object owned by a connection, for verb routing.
+    /// Sources advertised to this connection beyond its own mob and inventory.
+    pub(crate) fn any_map_verb_source(&self, connection: u64, vm: &Vm<'_>, mut check: impl FnMut(u32) -> bool) -> bool {
+        let Some(c) = self.clients.iter().find(|c| c.conn_id == connection) else { return false };
+        if c.held_by_object.keys().copied().chain(c.hud_by_ref.values().map(|p| p.object_id)).any(&mut check) {
+            return true;
+        }
+        let Some((ox, oy, z, w, h)) = c.cache else { return false };
+        let mut areas = HashSet::new();
+        for y in i32::from(oy)..i32::from(oy) + i32::from(h) {
+            for x in i32::from(ox)..i32::from(ox) + i32::from(w) {
+                if let Some(turf) = vm.turf_at(x + 1, y + 1, i32::from(z) + 1) {
+                    if check(turf) { return true; }
+                    if let Some(area) = vm.field_by_name(Val::object(turf), "loc").filter(|v| v.tag == 0x29)
+                        && areas.insert(area.data) && check(area.data) { return true; }
+                }
+            }
+        }
+        false
+    }
+
     pub fn vm_client_for(&self, connection: u64) -> Option<u32> {
         self.clients.iter().find(|c| c.conn_id == connection)?.vm_client
     }
@@ -3301,6 +3916,110 @@ impl Server {
         std::mem::take(&mut self.closed_clients)
     }
 
+    /// Connection ids whose link ended since the previous call, so the serve
+    /// loop can remove per-connection state (`hover_state`, command queues).
+    pub fn take_closed_connections(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.closed_connections)
+    }
+
+    pub(crate) fn advance_tick_after_poll(&mut self) {
+        for c in &mut self.clients {
+            c.intake.advance_tick_after_poll();
+        }
+    }
+
+    /// Advance a test clock between polls.
+    #[cfg(test)]
+    pub fn new_tick(&mut self) {
+        for c in &mut self.clients {
+            c.intake.new_tick();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_add_active_link(&mut self, vm_client: Option<u32>) -> u64 {
+        let (mut c, _peer) = tests::loopback_client();
+        let conn_id = self.next_conn_id;
+        self.next_conn_id = self.next_conn_id.wrapping_add(1);
+        c.conn_id = conn_id;
+        c.phase = Phase::Active;
+        c.key = Some(0x1357_2468);
+        c.skin_sent = true;
+        c.vm_client = vm_client;
+        c.apply_limits(&self.config.client_limits);
+        self.clients.push(c);
+        conn_id
+    }
+
+    #[cfg(test)]
+    pub fn test_client_drops(&self, conn: u64) -> Option<ClientDropCounters> {
+        self.clients.iter().find(|c| c.conn_id == conn).map(|c| c.drops.clone())
+    }
+
+    #[cfg(test)]
+    pub fn test_client_out_len(&self, conn: u64) -> Option<usize> {
+        self.clients.iter().find(|c| c.conn_id == conn).map(|c| c.out.len())
+    }
+
+    /// Record a world-arg request refused by the VM dispatcher (no client,
+    /// no matching `in world` verb, or per-tick cap exceeded).
+    pub fn note_world_arg_refused(&mut self, connection: u64, kind: &'static str, detail: &str) {
+        if let Some(c) = self.clients.iter_mut().find(|c| c.conn_id == connection) {
+            c.drops.world_arg_dropped += 1;
+            c.log_limit(kind, || detail.to_owned());
+        }
+    }
+
+    /// Own the removed socket so no second teardown can release its references.
+    fn finish_link(&mut self, mut c: Client, mut end: LinkEnd, report_vm_client: bool) {
+        let label = match end {
+            LinkEnd::Kick => "kicked",
+            LinkEnd::Refusal => "ended link",
+            LinkEnd::Shutdown => "shutdown",
+            LinkEnd::Transport | LinkEnd::Failed => "disconnect",
+        };
+        // The poll loop already flushed ordinary transport closures. A failed
+        // handler may have left a partial reply which must never be flushed.
+        if matches!(end, LinkEnd::Kick | LinkEnd::Refusal | LinkEnd::Shutdown)
+            && let Err(LinkEnd::Failed) = c.flush_socket(&mut self.conn_log)
+        {
+            end = LinkEnd::Failed;
+        }
+        if end == LinkEnd::Failed {
+            let _ = c.stream.shutdown(std::net::Shutdown::Both);
+        } else {
+            // Queue FIN behind the final reply. On Windows, closing with a
+            // small unread body still in the socket can reset even a sent quit.
+            // Discard only immediately available bytes, with a fixed work cap.
+            let _ = c.stream.shutdown(std::net::Shutdown::Write);
+            let mut discard = [0u8; 4096];
+            for _ in 0..16 {
+                if !matches!(c.stream.read(&mut discard), Ok(n) if n > 0) { break; }
+            }
+        }
+        if let Some(world) = self.world.as_mut() && let Some(id) = c.identity_appid {
+            world.release_appearance(id);
+        }
+        self.lifecycle.held.remove(&c.conn_id);
+        self.lifecycle.last_input.remove(&c.conn_id);
+        self.lifecycle.topic_pending.remove(&c.conn_id);
+        self.images.held.remove(&c.conn_id);
+        self.pending_image_frames.retain(|frame| frame.conn != c.conn_id);
+        self.purge_link_queues(c.conn_id, c.vm_client);
+        if end == LinkEnd::Failed && self.lifecycle.gate {
+            self.failed_links.push(c.conn_id);
+        } else {
+            self.closed_connections.push(c.conn_id);
+        }
+        if report_vm_client && let Some(object) = c.vm_client {
+            self.closed_clients.push(object);
+        }
+        let extra = self.diag_log.take_disconnect_summary(c.conn_id);
+        for line in self.conn_log.log_disconnect(label, c.addr, c.connected.elapsed(), extra, Instant::now()) {
+            eprintln!("{line}");
+        }
+    }
+
     /// Close the connection owned by one VM `/client` (a DM-side kick such as
     /// setting the attached mob's key empty).
     pub fn disconnect_vm_client(&mut self, object: u32) -> bool {
@@ -3310,25 +4029,101 @@ impl Server {
         // DD's `del client` deallocates the link and shuts the socket down: the
         // client sees EOF, no message. (s2c 0x001e is the world-reboot frame,
         // which makes DreamSeeker reconnect.)
-        let mut client = self.clients.remove(i);
-        // A live identity owns one user count on its interned appid. Mirror the
-        // socket-disconnect path so a DM kick does not pin the body forever.
-        if let Some(world) = self.world.as_mut() {
-            if let Some(appid) = client.identity_appid {
-                world.release_appearance(appid);
-            }
-        }
-        let _ = client.flush();
-        let _ = client.stream.shutdown(std::net::Shutdown::Both);
-        eprintln!("[net] kicked {} ({:?})", client.addr, client.connected.elapsed());
+        let client = self.clients.remove(i);
+        self.finish_link(client, LinkEnd::Kick, false);
         true
+    }
+
+    /// Record a rate-limited per-link diagnostic (at most one stderr line per
+    /// link per minute, reporting the exact accumulated count).
+    pub fn log_link_diag(
+        &mut self,
+        conn_id: u64,
+        kind: super::DiagKind,
+        detail: impl FnOnce() -> String,
+    ) {
+        let Some(addr) = self.conn_addr(conn_id) else { return };
+        let now = Instant::now();
+        if let Some(report) = self.diag_log.record(conn_id, addr, kind, now, detail) {
+            for line in self.conn_log.diagnostic(report, now) { eprintln!("{line}"); }
+        }
+    }
+
+    pub fn log_peer_event(&mut self, addr: SocketAddr, kind: &'static str, detail: impl FnOnce() -> String) {
+        for line in self.conn_log.event(addr, kind, Instant::now(), detail) { eprintln!("{line}"); }
+    }
+
+    /// Peer socket address of a live connection, if still connected.
+    pub fn conn_addr(&self, conn_id: u64) -> Option<SocketAddr> {
+        self.clients
+            .iter()
+            .find(|c| c.conn_id == conn_id)
+            .map(|c| c.addr)
+    }
+
+    /// Stable connection id for a bound VM `/client` object, if still connected.
+    pub fn connection_for_vm_client(&self, client_id: u32) -> Option<u64> {
+        self.clients
+            .iter()
+            .find(|c| c.vm_client == Some(client_id))
+            .map(|c| c.conn_id)
+    }
+
+    /// Never resume a possibly half-mutated VM, shared appearance pool or
+    /// another client's output. Unwind the worker, dropping all sockets, and
+    /// let main terminate the process after waking foreign library callers.
+    pub fn dispatch_shared<T>(&mut self, conn: u64, operation: &str, work: impl FnOnce(&mut Self) -> T) -> T {
+        let addr = self.conn_addr(conn);
+        super::catch_link_panic(|| work(self)).unwrap_or_else(|payload| {
+            let msg = super::panic_payload_text(&*payload);
+            std::panic::resume_unwind(Box::new(format!(
+                "shared game state during {operation} for {addr:?} (conn={conn}): {msg}"
+            )))
+        })
+    }
+
+    pub fn take_failed_links(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.failed_links)
+    }
+
+    fn purge_link_queues(&mut self, conn_id: u64, client: Option<u32>) {
+        self.commands.retain(|cmd| cmd.connection() != conn_id);
+        self.topics.retain(|t| t.connection != conn_id);
+        self.verb_expands.retain(|v| v.connection != conn_id);
+        self.verb_resolves.retain(|v| v.connection != conn_id);
+        self.mouse.retain(|m| m.connection != conn_id);
+        self.mouse_ext.retain(|m| m.connection != conn_id);
+        if let Some(client) = client {
+            self.stat_tabs.retain(|(owner, ..)| *owner != client);
+            self.prompts.retain(|&id, prompt| {
+                if prompt.client != client { return true; }
+                self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+                false
+            });
+        }
+        self.logins.retain(|l| l.connection != conn_id);
+        self.world_args.retain(|w| w.connection != conn_id);
+        self.lifecycle.world_topics.retain(|t| t.connection != conn_id);
+        self.pending_latency.remove(&conn_id);
+    }
+
+    fn flush_log_limiters(&mut self) {
+        let now = Instant::now();
+        if self.last_log_flush.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) { return; }
+        self.last_log_flush = Some(now);
+        for report in self.diag_log.flush_due(now) {
+            for line in self.conn_log.diagnostic(report, now) { eprintln!("{line}"); }
+        }
+        for line in self.conn_log.flush_due(now) {
+            eprintln!("{line}");
+        }
     }
 
     /// Send a frame to the clients a VM outbound action targets: the ids name
     /// `/client` objects; an empty slice is a `world` broadcast.
     pub fn send_to_clients(&mut self, targets: &[u32], typ: u16, body: &[u8]) {
         for c in &mut self.clients {
-            if c.phase != Phase::Active {
+            if !self.lifecycle.admitted(c) {
                 continue;
             }
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
@@ -3433,7 +4228,7 @@ impl Server {
                                     let area = world.turf_area_index_at_cell(cell as usize).unwrap_or(0xffff);
                                     c.ensure_appid(world, app);
                                     if area != 0xffff && c.areas_bound.insert(area)
-                                        && let Some(&(_, id)) = world.area_appids.iter().find(|p| p.0 == area) {
+                                        && let Some(id) = world.area_appids.get(area) {
                                         c.ensure_appid(world, id);
                                         bindings.push((area, id));
                                     }
@@ -3623,18 +4418,14 @@ impl Server {
             let Some(index) = world.area_index.get(&object).copied() else {
                 return;
             };
-            let Some(&(_, old_area_appid)) = world.area_appids.iter().find(|&&(area, _)| area == index) else {
+            let Some(old_area_appid) = world.area_appids.get(index) else {
                 return;
             };
             let mut fresh = Vec::new();
             let Some(body) = map_body(vm, &config.resources, world, object, 0, &mut fresh) else { return };
             let (appid, _, recycled) = world.intern_appearance(body);
             world.release_appearance(old_area_appid);
-            for binding in world.area_appids.iter_mut() {
-                if binding.0 == index {
-                    binding.1 = appid;
-                }
-            }
+            world.area_appids.set(index, appid);
             world.set_visual_appid(object, appid);
             for id in fresh {
                 self.invalidate_appid(id);
@@ -3668,7 +4459,7 @@ impl Server {
             None => 0xffff,
         };
         let previous_area = world.turf_area_index_at_cell(cell).unwrap_or(0xffff);
-        let area_appid = world.area_appids.iter().find(|&&(index, _)| index == area).map(|&(_, appid)| appid);
+        let area_appid = world.area_appids.get(area);
         let Some(probe) = map_body(vm, &config.resources, world, object, 0, &mut fresh) else { return };
         let (appid, _, recycled) = world.intern_appearance(probe);
         if !fresh.is_empty() {
@@ -4270,7 +5061,7 @@ impl Server {
     pub fn send_sound(&mut self, targets: &[u32], sound: &SoundFields) {
         self.catch_up_resource_lists(targets);
         for c in &mut self.clients {
-            if c.phase != Phase::Active {
+            if !self.lifecycle.admitted(c) {
                 continue;
             }
             if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
@@ -4288,15 +5079,33 @@ impl Server {
     pub fn send_file(&mut self, targets: &[u32], res_id: u32, file_type: u8, name: &str, params: &str, data: Vec<u8>) {
         let offer = file_offer(res_id, data.len(), file_type, name, params);
         let total = file_packet_count(data.len());
+        let len = data.len();
+        let packets: Vec<_> = data.chunks(FILE_PACKET).map(|chunk| Some(Arc::<[u8]>::from(chunk))).collect();
+        drop(data);
+        let now = Instant::now();
+        let limits = self.config.client_limits.clone();
         for c in &mut self.clients {
-            if c.phase != Phase::Active {
+            if !self.lifecycle.admitted(c) {
                 continue;
             }
             if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
                 continue;
             }
-            c.send(S2C_RESOURCE, &offer);
-            c.transfers.insert(res_id, Transfer { total, payload: data.clone(), chunk: FILE_PACKET });
+            if !c.limits_applied {
+                c.apply_limits(&limits);
+            }
+            if total > 1 {
+                let transfer = Transfer::new(
+                    total,
+                    TransferPayload::File { packets: packets.clone(), len },
+                    FILE_PACKET,
+                    true,
+                    now,
+                );
+                c.offer_transfer(res_id, transfer, offer.clone(), limits.max_active_transfers);
+            } else {
+                c.send(S2C_RESOURCE, &offer);
+            }
         }
     }
 
@@ -4367,7 +5176,7 @@ impl Server {
         let body = browse_rsc(&[(ordinal, name)]);
         self.catch_up_resource_lists(targets);
         for c in &mut self.clients {
-            if c.phase != Phase::Active {
+            if !self.lifecycle.admitted(c) {
                 continue;
             }
             if targets.is_empty() || c.vm_client.is_some_and(|client| targets.contains(&client)) {
@@ -4386,7 +5195,7 @@ impl Server {
         let dynamics = &self.dynamic_resources;
         let total = statics.len() + dynamics.len();
         for c in &mut self.clients {
-            let listed = c.phase == Phase::Active || (c.phase == Phase::AwaitingLogin && c.res_listed);
+            let listed = self.lifecycle.admitted(c) || (c.phase == Phase::AwaitingLogin && c.res_listed);
             if !listed || c.res_sent >= total {
                 continue;
             }
@@ -4399,7 +5208,14 @@ impl Server {
                     c.send(S2C_RESLIST, &res_list(chunk));
                 }
                 c.res_sent = total;
-                if c.plan.is_some() { c.publish(move |link| link.res_sent = total); }
+                c.res_decl_credits = c.res_decl_credits.saturating_add(missing.len().div_ceil(1000) as u32);
+                let next_credits = c.res_decl_credits;
+                if c.plan.is_some() {
+                    c.publish(move |link| {
+                        link.res_sent = total;
+                        link.res_decl_credits = next_credits;
+                    });
+                }
             }
         }
     }
@@ -4469,6 +5285,8 @@ impl Server {
         if delivered {
             self.winget_sent.retain(|&(id, _)| id != req);
             self.winget_sent.push((req, Instant::now()));
+        } else {
+            self.winget_replies.push((req, String::new()));
         }
     }
 
@@ -4515,6 +5333,10 @@ impl Server {
         filter_kind: u8,
         choices: &[(String, u8, u32)],
     ) {
+        if !self.clients.iter().any(|c| c.phase == Phase::Active && c.vm_client == Some(client)) {
+            self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+            return;
+        }
         let body = input_prompt(title, default, message, mask, filter, filter_kind, id);
         self.prompts.insert(id, PromptRegistration {
             client,
@@ -4529,6 +5351,10 @@ impl Server {
 
     /// s2c 0x0092 `alert()` request, with stock's three button slots.
     pub fn send_alert_request(&mut self, client: u32, id: u32, message: &str, title: &str, buttons: &[String]) {
+        if !self.clients.iter().any(|c| c.phase == Phase::Active && c.vm_client == Some(client)) {
+            self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+            return;
+        }
         let body = alert_request(id, message, title, buttons);
         self.prompts.insert(id, PromptRegistration {
             client,
@@ -4541,105 +5367,212 @@ impl Server {
         }
     }
 
+    fn dispatch_frame(&mut self, idx: usize, typ: u16,
+        work: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), InputFailure>
+    {
+        let c = &self.clients[idx];
+        let (phase, addr, conn) = (c.phase, c.addr, c.conn_id);
+        match super::catch_link_panic(|| {
+            let result = work(self);
+            #[cfg(test)]
+            if self.panic_on_c2s == Some((conn, typ)) { panic!("test fault after handling frame"); }
+            result
+        }) {
+            Ok(result) => result.map_err(InputFailure::Protocol),
+            Err(payload) => {
+                let msg = super::panic_payload_text(&*payload);
+                if !link_local_frame(phase, typ) {
+                    std::panic::resume_unwind(Box::new(format!(
+                        "shared frame handler 0x{typ:04x} for {addr} (conn={conn}): {msg}"
+                    )));
+                }
+                Err(InputFailure::Panic(format!("c2s type=0x{typ:04x}: {msg}")))
+            }
+        }
+    }
+
+    fn poll_input(&mut self, idx: usize, had_work: &mut bool) -> Result<(), InputFailure> {
+        let now = self.now_instant();
+        let mut budget = self.clients[idx].reader.max_payload()
+            .map_or(65536, |limit| limit.saturating_add(12).min(65536));
+        if let Some(typ) = self.clients[idx].intake.pending_type() {
+            self.dispatch_frame(idx, typ, |server| server.service_pending(idx))?;
+        }
+        let resources = self.config.resources.len() + self.dynamic_resources.len();
+        let mut preadmit_frames = 0;
+        while !self.clients[idx].intake.blocked() && !self.clients[idx].out_overflow {
+            let c = &mut self.clients[idx];
+            let preadmit = !self.lifecycle.admitted(c);
+            let pending_topic = self.lifecycle.topic_pending.contains(&c.conn_id);
+            let before = budget;
+            let frame = super::catch_link_panic(|| c.read_next_frame(pending_topic, &mut budget, now,
+                (!preadmit).then_some((&self.config.client_limits, resources))))
+                .map_err(|p| InputFailure::Panic(super::panic_payload_text(&*p)))??;
+            *had_work |= before != budget;
+            let Some((seq, frame)) = frame else { break };
+            *had_work = true;
+            self.dispatch_frame(idx, frame.typ, |server| server.handle_frame(idx, seq, frame))?;
+            if preadmit {
+                preadmit_frames += 1;
+                if preadmit_frames >= 16 { break; }
+            }
+        }
+        Ok(())
+    }
+
     /// One pass: accept new clients, read and handle frames, send keepalives, flush.
+    /// Returns `Err` only when the listening socket itself has suffered a fatal
+    /// error; per-connection and transient accept errors are logged and counted.
     pub fn poll(&mut self, timeout: Duration) -> io::Result<()> {
+        const MAX_ACCEPTS_PER_POLL: usize = 256;
+        const MAX_TRANSIENT_ACCEPT_ERRORS_PER_POLL: usize = 8;
+
         let mut had_work = false;
-        loop {
-            match self.listener.accept() {
+        let mut transient_accept_errors = 0usize;
+        // Build the occupancy snapshot only if accept succeeds. During this
+        // loop new clients are the only change; all other transitions are read
+        // from the live client list on the next poll.
+        let mut occupancy = None;
+        for _ in 0..MAX_ACCEPTS_PER_POLL {
+            match self.accept_next() {
                 Ok((s, addr)) => {
-                    s.set_nonblocking(true)?;
+                    let now = self.now_instant();
+                    let ip_norm = super::limits::normalize_ip(addr.ip());
+                    let total_links = self.clients.len();
+                    let (preadmit_total, by_ip) = occupancy.get_or_insert_with(|| {
+                        let mut total = 0usize;
+                        let mut by_ip = HashMap::new();
+                        for c in self.clients.iter().filter(|c| !self.lifecycle.admitted(c)) {
+                            total += 1;
+                            *by_ip.entry(super::limits::normalize_ip(c.addr.ip())).or_insert(0usize) += 1;
+                        }
+                        (total, by_ip)
+                    });
+                    let preadmit_for_ip = by_ip.get(&ip_norm).copied().unwrap_or(0);
+                    if let Err(reason) = self.limits.check_accept(
+                        addr.ip(),
+                        total_links,
+                        *preadmit_total,
+                        preadmit_for_ip,
+                        now,
+                    ) {
+                        self.log_reject(addr, reason);
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                        drop(s);
+                        had_work = true;
+                        continue;
+                    }
+                    if let Err(e) = s.set_nonblocking(true) {
+                        if let Some(suppressed) = self.limits.record_accept_error(now) {
+                            let count = self.limits.stats().accept_errors;
+                            if suppressed > 0 {
+                                eprintln!("[net] accept socket setup error for {addr} (count={count}, +{suppressed} suppressed): {e}");
+                            } else {
+                                eprintln!("[net] accept socket setup error for {addr} (count={count}): {e}");
+                            }
+                        }
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                        drop(s);
+                        continue;
+                    }
                     let _ = s.set_nodelay(true);
                     let conn_id = self.next_conn_id;
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
                     let mut c = Client::new(s, addr, conn_id);
-                    if let Some(dir) = &self.capture_dir { c.capture = Some(capture::Capture::open(dir,conn_id)?); }
-                    eprintln!("[net] connect {} id={conn_id}", c.addr);
+                    c.reader
+                        .set_max_payload(Some(self.limits.config().max_preadmit_frame_bytes));
+                    if let Some(dir) = &self.capture_dir {
+                        match capture::Capture::open(dir, conn_id) {
+                            Ok(cap) => c.capture = Some(cap),
+                            Err(e) => {
+                                if let Some(suppressed) = self.limits.record_accept_error(now) {
+                                    eprintln!("[map-capture] link {conn_id} failed to open: {e} (+{suppressed} suppressed)");
+                                }
+                            }
+                        }
+                    }
+                    for line in self.conn_log.log_connect(c.addr, conn_id, Instant::now()) {
+                        eprintln!("{line}");
+                    }
+                    *preadmit_total += 1;
+                    *by_ip.entry(ip_norm).or_default() += 1;
                     self.clients.push(c);
                     self.note_connect(conn_id);
                     had_work = true;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-
-        let mut closed = Vec::new();
-        let mut drop_frames = Vec::new();
-
-        // 1. Read bytes into each client's frame reader. EOF only means no more
-        //    bytes will arrive; frames already buffered must still be handled.
-        for (i, client) in self.clients.iter_mut().enumerate() {
-            let mut buf = [0u8; 65536];
-            loop {
-                match client.stream.read(&mut buf) {
-                    Ok(0) => {
-                        if !closed.contains(&i) {
-                            closed.push(i);
-                        }
-                        break;
-                    }
-                    Ok(n) => {
-                        client.last_input_at = Instant::now();
-                        if wire_log_enabled() {
-                            eprintln!("[net] <- {} {}", client.addr, hex_dump(&buf[..n]));
-                        }
-                        client.reader.feed(&buf[..n]);
-                        had_work = true;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        client.log(format!("!! read error: {e}"));
-                        if !closed.contains(&i) {
-                            closed.push(i);
-                        }
-                        break;
-                    }
+                Err(e) if super::limits::is_fatal_accept_error(&e) => {
+                    let now = self.now_instant();
+                    let _ = self.limits.record_accept_error(now);
+                    let count = self.limits.stats().accept_errors;
+                    eprintln!(
+                        "[net] fatal listening socket error on {} (accept_errors={count}): {e}; stopping server",
+                        self.config.listen
+                    );
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("listening socket failed on {}: {e}", self.config.listen),
+                    ));
                 }
-            }
-        }
-
-        // 2. Drain complete frames. Collect them first so the mutable borrow of
-        //    `self.clients` ends before `handle_frame` mutably borrows `self`.
-        let mut frames: Vec<Vec<(u16, Frame)>> = vec![Vec::new(); self.clients.len()];
-        for (i, client) in self.clients.iter_mut().enumerate() {
-            loop {
-                match client.reader.next() {
-                    Ok(Some(item)) => frames[i].push(item),
-                    Ok(None) => break,
-                    Err(e) => {
-                        client.log(format!("!! framing error: {e}"));
-                        drop_frames.push(i);
-                        if !closed.contains(&i) {
-                            closed.push(i);
+                Err(e) => {
+                    let now = self.now_instant();
+                    if let Some(suppressed) = self.limits.record_accept_error(now) {
+                        let count = self.limits.stats().accept_errors;
+                        if suppressed > 0 {
+                            eprintln!("[net] accept error (count={count}, +{suppressed} suppressed): {e}");
+                        } else {
+                            eprintln!("[net] accept error (count={count}): {e}");
                         }
-                        break;
                     }
-                }
-            }
-        }
-        for (i, fs) in frames.into_iter().enumerate() {
-            if drop_frames.contains(&i) {
-                continue;
-            }
-            for (seq, f) in fs {
-                let err = self.handle_frame(i, seq, f);
-                if let Err(e) = err {
-                    self.clients[i].log(format!("!! handle error: {e}"));
-                    if !closed.contains(&i) {
-                        closed.push(i);
+                    if super::limits::is_per_connection_accept_error(&e)
+                        && transient_accept_errors < MAX_TRANSIENT_ACCEPT_ERRORS_PER_POLL
+                    {
+                        transient_accept_errors += 1;
+                        continue;
                     }
                     break;
                 }
             }
         }
 
+        let mut closed = Vec::new();
+        let mut panicked = Vec::new();
+        for i in 0..self.clients.len() {
+            let link = &mut self.clients[i];
+            link.intake.begin_poll();
+            if !link.limits_applied { link.apply_limits(&self.config.client_limits); }
+            if link.out_overflow {
+                closed.push(i);
+                continue;
+            }
+            if let Err(reason) = self.poll_input(i, &mut had_work) {
+                let c = &self.clients[i];
+                match reason {
+                    InputFailure::Protocol(msg) => c.log(format!("!! input: {msg}")),
+                    InputFailure::Panic(msg) => {
+                        let (addr, conn) = (c.addr, c.conn_id);
+                        self.log_peer_event(addr, "input_panic", || format!(
+                            "[net] panic handling input from {addr} (conn={conn}): {msg}; ending link"
+                        ));
+                        panicked.push(i);
+                    }
+                }
+                closed.push(i);
+            }
+        }
+
         // 2b. Stock DS holds a skin-dependent winget for three seconds and then
         //     answers it with an empty string. Do the same for queries it never
         //     answers so a DM proc parked on winget/winexists cannot stall the
-        //     login UI indefinitely.
+        //     login UI indefinitely. Also expire unpulled resource/file transfers.
         let now = Instant::now();
+        let transfer_timeout = self.config.client_limits.transfer_timeout;
+        for (i, client) in self.clients.iter_mut().enumerate() {
+            if closed.contains(&i) { continue; }
+            client.expire_transfers(now, transfer_timeout);
+            client.resume_offers(self.config.client_limits.max_active_transfers);
+        }
         let mut expired = Vec::new();
         self.winget_sent.retain(|&(req, sent)| {
             if now.duration_since(sent) >= WINGET_TIMEOUT {
@@ -4660,12 +5593,13 @@ impl Server {
         //     the burst after `BURST_WAIT` anyway (fallback view), so login
         //     never hangs on a mob in nullspace or one the VM never places.
         let overdue: Vec<usize> = self.clients.iter().enumerate()
-            .filter(|(_, c)| c.pending_world && !c.sent_refresh
+            .filter(|(i, c)| !panicked.contains(i) && c.pending_world && !c.sent_refresh
                 && c.world_requested.is_some_and(|t| t.elapsed() >= BURST_WAIT))
             .map(|(i, _)| i)
             .collect();
         for i in overdue {
-            eprintln!("[net] {} mob not placed after {BURST_WAIT:?}; sending the world anyway", self.clients[i].addr);
+            let addr = self.clients[i].addr;
+            self.log_peer_event(addr, "mob_not_placed", || format!("[net] {addr} mob not placed after {BURST_WAIT:?}; sending the world anyway"));
             self.clients[i].player_ready = true;
             if let Some(world) = self.world.as_ref() {
                 let (x, y, z) = (world.player.x, world.player.y, world.player.z);
@@ -4677,12 +5611,22 @@ impl Server {
             self.send_world_burst(i);
         }
 
+        let flush_time = self.now_instant();
         // 3. Keepalives and writes. A client that reached EOF may still have
         //    queued replies (for example the handshake answer); flush those too.
         let has_world = self.world.is_some();
         for (i, client) in self.clients.iter_mut().enumerate() {
+            if panicked.contains(&i) {
+                continue;
+            }
+            if client.out_overflow {
+                if !closed.contains(&i) {
+                    closed.push(i);
+                }
+                continue;
+            }
             if !closed.contains(&i)
-                && client.phase == Phase::Active
+                && self.lifecycle.admitted(client)
                 && client.last_keepalive.elapsed() >= Duration::from_secs(2)
             {
                 client.last_keepalive = Instant::now();
@@ -4695,31 +5639,31 @@ impl Server {
                     client.send(S2C_WORLDSTATE, &[0u8; 12]);
                 }
             }
-            if let Err(e) = client.flush() {
-                client.log(format!("!! write error: {e}"));
+            if client.out_overflow {
                 if !closed.contains(&i) {
                     closed.push(i);
                 }
+                continue;
+            }
+            if let Err(end) = client.flush_socket(&mut self.conn_log) {
+                if end == LinkEnd::Failed { panicked.push(i); }
+                closed.push(i);
+            }
+            if let TopicIo::Writing(start) = client.topic_io
+                && (client.out.is_empty() || flush_time.duration_since(start) >= Duration::from_secs(10))
+            {
+                closed.push(i);
             }
         }
 
         for i in removal_order(closed) {
+            let was_panicked = panicked.contains(&i);
             let c = self.clients.remove(i);
-            if let Some(world) = self.world.as_mut() {
-                // A live identity owns one user count on its interned id. Other
-                // clients may still use the same look, so release rather than
-                // removing the body directly.
-                if let Some(appid) = c.identity_appid {
-                    world.release_appearance(appid);
-                }
-            }
-            if let Some(object) = c.vm_client {
-                self.closed_clients.push(object);
-            }
-            self.lifecycle.last_input.remove(&c.conn_id);
-            self.lifecycle.held.remove(&c.conn_id);
-            eprintln!("[net] disconnect {} ({:?})", c.addr, c.connected.elapsed());
+            let end = if was_panicked { LinkEnd::Failed } else { LinkEnd::Transport };
+            self.finish_link(c, end, true);
         }
+
+        self.flush_log_limiters();
 
         if !self.pending_latency.is_empty() {
             for (_, entries) in self.pending_latency.drain() {
@@ -4739,6 +5683,16 @@ impl Server {
 
     fn handle_frame(&mut self, idx: usize, seq: u16, f: Frame) -> Result<(), String> {
         let typ = f.typ;
+        if self.lifecycle.admitted(&self.clients[idx]) {
+            let resources = self.config.resources.len() + self.dynamic_resources.len();
+            self.clients[idx].check_admitted_size(typ, f.payload.len(), &self.config.client_limits, resources)?;
+        }
+        if wire_log_enabled() && !super::wire_log_secrets() {
+            eprintln!(
+                "{}",
+                super::format_wire_frame_rx(self.clients[idx].addr, seq, typ, &f.payload, false)
+            );
+        }
         if self.clients[idx].capture.is_some() && self.clients[idx].phase == Phase::Active {
             self.clients[idx].record("input",&serde_json::json!({"seq":seq,"type":typ,"payload":hex_dump(&f.payload)}));
         }
@@ -4746,6 +5700,9 @@ impl Server {
         // The first handshake is unsequenced and unencrypted. C2sFrameReader
         // strips the 2-byte sequence from every later frame.
         if self.clients[idx].phase == Phase::Handshake {
+            if self.lifecycle.topic_pending.contains(&self.clients[idx].conn_id) {
+                return Err("unexpected frame on world topic link".into());
+            }
             if typ == C2S_CONNECTION_TEST {
                 return Err(self.answer_connection_test(idx));
             }
@@ -4775,16 +5732,29 @@ impl Server {
             if typ != C2S_LOGIN {
                 return Err(format!("expected 0x1a login, got 0x{typ:04x}"));
             }
+            self.refuse_if_topic_banned(idx)?;
             self.on_login(idx, &plain);
             return Ok(());
         }
 
-        self.on_command(idx, typ, &plain)
+        let c = &self.clients[idx];
+        if self.lifecycle.held.contains(&c.conn_id) {
+            if typ == C2S_KEEPALIVE && c.out.is_empty() { self.clients[idx].send(S2C_KEEPALIVE, &[]); }
+            return Ok(());
+        }
+        self.receive_command(idx, typ, plain)
     }
 
     /// c2s `0x00bf`, a hub/host connection test, valid on a link in any
-    /// state: DD answers `0x00bf [1]` and ends the link.
+    /// state: DD answers `0x00bf [1]` and ends the link. Throttled to 5 per
+    /// address per minute by default.
     fn answer_connection_test(&mut self, idx: usize) -> String {
+        let addr = self.clients[idx].addr;
+        let now = self.now_instant();
+        if !self.limits.admit_connection_test(addr.ip(), now) {
+            self.log_reject(addr, "connection test refused by limiter");
+            return "connection test refused".to_owned();
+        }
         let c = &mut self.clients[idx];
         if c.key.is_some() {
             c.send(S2C_CONNECTION_TEST, &[1]);
@@ -4841,6 +5811,7 @@ impl Server {
 
     fn on_login(&mut self, idx: usize, body: &[u8]) {
         let login = parse_login(body, &self.config.login_domain_key);
+        let mut guest_check_warn = None;
         {
             let c = &mut self.clients[idx];
             c.phase = Phase::Active;
@@ -4853,14 +5824,22 @@ impl Server {
                 // DD refuses a *guest* key record whose check word is missing
                 // or wrong (reason 6); a member record skips the check. Keep
                 // unknown records as guests rather than dropping the link.
-                eprintln!(
-                    "[net] {} login credential has no valid guest check ({} bytes); DD would refuse a guest record",
-                    c.addr,
-                    body.len()
-                );
+                guest_check_warn = Some((c.conn_id, body.len()));
             }
-            c.log(format!("login 0x1a key={:?} topic={:?} ({} bytes)", c.display_key, login.topic, body.len()));
+            c.log(super::format_wire_login_log(
+                &c.display_key,
+                &login.topic,
+                body.len(),
+                super::wire_log_secrets(),
+            ));
             c.login_topic = login.topic;
+        }
+        if let Some((conn_id, body_len)) = guest_check_warn {
+            self.log_link_diag(conn_id, super::DiagKind::GuestCheckMissing, || {
+                format!(
+                    "login credential has no valid guest check ({body_len} bytes); DD would refuse a guest record"
+                )
+            });
         }
         let c = &self.clients[idx];
         self.logins.push(ClientLogin {
@@ -4880,6 +5859,10 @@ impl Server {
     /// resource list, then the empty 0x00cd "continue" frame. Stock DreamDaemon
     /// sends these before it expects the client's 0x003c resource declaration.
     fn send_init_burst(&mut self, idx: usize) {
+        // The link is now admitted: switch from the pre-admission frame cap to
+        // the optional wire ceiling plus the per-message client limits.
+        let admitted_limit = self.limits.config().max_admitted_frame_bytes;
+        self.clients[idx].reader.set_max_payload(admitted_limit);
         {
             let c = &mut self.clients[idx];
             // The skin resource id is handshake metadata: the desktop client
@@ -4903,6 +5886,9 @@ impl Server {
         self.clients[idx].res_sent = res_entries.len();
         self.clients[idx].res_listed = true;
         if !res_entries.is_empty() {
+            self.clients[idx].res_decl_credits = self.clients[idx]
+                .res_decl_credits
+                .saturating_add(res_entries.len().div_ceil(1000) as u32);
             let c = &mut self.clients[idx];
             // Split large lists so each frame stays well below the extended-escape threshold.
             for chunk in res_entries.chunks(1000) {
@@ -5179,7 +6165,10 @@ impl Server {
         c.send(S2C_STAT_PANEL, &WireWorld::stat_panel_body(me, identity_appid, snapshot.turf_stat_ref(x, y, z)));
         // One line per connection: the point from which the client has the map,
         // which tests wait for before sending input (tests/live).
-        eprintln!("[net] world burst sent to {}", c.addr);
+        let addr = c.addr;
+        for line in self.conn_log.event(addr, "world_burst", Instant::now(), || format!("[net] world burst sent to {addr}")) {
+            eprintln!("{line}");
+        }
         c.last_keepalive = Instant::now();
         c.reset_records();
         for o in &map_items {
@@ -5209,13 +6198,12 @@ impl Server {
     /// `apply_moved_mob` serializes whatever the DM world actually did.
     fn move_player(&mut self, idx: usize, dir: u8) {
         let connection = self.clients[idx].conn_id;
-        self.moves.push(MoveIntent {
+        self.commands.push(ClientCommand::Move(MoveIntent {
             connection,
             dir,
             received_at: Some(self.clients[idx].last_input_at),
             trace: crate::input_trace::received(connection, "move", u16::from(dir), self.clients[idx].last_input_at),
-        });
-        self.command_order.push(false);
+        }));
     }
 
     /// Serialize a VM-confirmed mob move to the owning connection. `turf` is the
@@ -5356,9 +6344,7 @@ impl Server {
                 Some(c.identity_appid.unwrap_or(world.player.appid))
             } else if let Some(held) = c.held.get(&(table, id)) {
                 Some(held.appid)
-            } else if let Some(p) = c.hud.as_ref().and_then(|hud| hud.placements.iter()
-                .find(|p| p.ref_id == id && Table::for_wire_kind(p.kind) == table))
-            {
+            } else if let Some(p) = c.hud_by_ref.get(&(table, id)) {
                 Some(p.appid)
             } else if let Some(object) = world.refs.owner(table, id) {
                 world.objects.get(object).map(|o| o.appid)
@@ -5372,11 +6358,14 @@ impl Server {
                     c.ensure_appid(world, appid);
                     let typ = if table == Table::Mob { S2C_REFBIND } else { S2C_OBJBIND };
                     c.send(typ, &WireWorld::refbind_body(id, appid));
+                    if c.out_overflow {
+                        break;
+                    }
                 }
                 None => gone.extend_from_slice(&id.to_le_bytes()),
             }
         }
-        if !gone.is_empty() {
+        if !gone.is_empty() && !c.out_overflow {
             let typ = if table == Table::Mob { S2C_MOB_GONE } else { S2C_OBJ_GONE };
             c.send(typ, &gone);
         }
@@ -5389,7 +6378,7 @@ impl Server {
         let world = self.world.as_ref();
         let c = &mut self.clients[idx];
         for id in body.chunks_exact(4).filter_map(le32) {
-            let appid = world.and_then(|w| w.area_appids.iter().find(|&&(area, _)| area == id).map(|&(_, a)| a));
+            let appid = world.and_then(|w| w.area_appids.get(id));
             match (world, appid) {
                 (Some(world), Some(appid)) => {
                     c.ensure_appid(world, appid);
@@ -5399,11 +6388,16 @@ impl Server {
                 }
                 _ => c.send(S2C_AREA_GONE, &id.to_le_bytes()),
             }
+            if c.out_overflow {
+                break;
+            }
         }
     }
 
     /// c2s `0x000c` / `0x0023`: the client lacks these appearances; DD resends
-    /// each one even if it was sent before.
+    /// each one even if it was sent before. Deduplicated per frame and rate-
+    /// limited per link because DreamSeeker evicts cached appearances (`0x0073`)
+    /// and appids are recycled across a round.
     fn resend_appearances(&mut self, idx: usize, body: &[u8]) {
         let Some(world) = self.world.as_ref() else { return };
         let c = &mut self.clients[idx];
@@ -5411,11 +6405,17 @@ impl Server {
             if c.identity_appid == Some(appid) {
                 if let Some(identity) = c.identity_body.clone() {
                     c.send_appearance(world, &identity);
+                    if c.out_overflow {
+                        break;
+                    }
                     continue;
                 }
             }
             c.sent_appids.remove(&appid);
             c.ensure_appid(world, appid);
+            if c.out_overflow {
+                break;
+            }
         }
     }
 
@@ -5423,7 +6423,29 @@ impl Server {
         self.note_input(self.clients[idx].conn_id, typ);
         match typ {
             C2S_RESDECLARE => {
-                let ords = parse_res_declare(body);
+                if body.len() < 4 {
+                    return Ok(());
+                }
+                if self.clients[idx].res_decl_credits == 0 {
+                    let c = &mut self.clients[idx];
+                    c.drops.res_declare_refused += 1;
+                    c.log_limit("res_declare_repeat", || {
+                        "refused resource declaration (already declared current resource list)".to_owned()
+                    });
+                    return Ok(());
+                }
+                let total_resources = self.config.resources.len() + self.dynamic_resources.len();
+                let raw_count = body.len() / 4;
+                if raw_count > total_resources {
+                    let c = &mut self.clients[idx];
+                    c.drops.ids_truncated += (raw_count - total_resources) as u64;
+                    c.log_limit("res_declare_cap", || {
+                        format!(
+                            "capped resource declaration from {raw_count} to {total_resources} entries"
+                        )
+                    });
+                }
+                let ords = parse_res_declare_bounded(body, total_resources);
                 self.answer_declaration(idx, &ords);
             }
             C2S_RESOURCE => {
@@ -5432,22 +6454,28 @@ impl Server {
                 }
             }
             C2S_VERB_REQUEST => {
-                let requested: Vec<u16> = body.chunks_exact(4)
+                let mut requested_count = 0usize;
+                let mut answered_count = 0usize;
+                let config = Arc::clone(&self.config);
+                let c = &mut self.clients[idx];
+                for id in body
+                    .chunks_exact(4)
                     .filter_map(le32)
                     .filter_map(|id| u16::try_from(id).ok())
-                    .collect();
-                let answers: Vec<Vec<u8>> = requested.iter()
-                    .filter_map(|id| self.config.verb_definitions.get(id).cloned())
-                    .collect();
-                let c = &mut self.clients[idx];
-                for frame in &answers {
-                    c.send(0x0011, frame);
+                {
+                    requested_count += 1;
+                    if let Some(frame) = config.verb_definitions.get(&id) {
+                        c.send(0x0011, frame);
+                        answered_count += 1;
+                        if c.out_overflow {
+                            break;
+                        }
+                    }
                 }
                 if wire_log_enabled() {
                     c.log(format!(
                         "verb request ids={} answered={}",
-                        requested.len(),
-                        answers.len()
+                        requested_count, answered_count
                     ));
                 }
             }
@@ -5501,10 +6529,23 @@ impl Server {
                 }
             }
             C2S_TOPIC => {
-                let href = topic_href(body);
+                let max_topic = self.config.client_limits.max_topic_bytes;
+                let Some(href) = parse_topic_href(body, max_topic) else {
+                    let c = &mut self.clients[idx];
+                    c.drops.topic_oversize += 1;
+                    c.log_limit("topic_size", || {
+                        format!("dropped oversize topic href (limit {max_topic} bytes)")
+                    });
+                    return Ok(());
+                };
                 let connection = self.clients[idx].conn_id;
                 self.topics.push(TopicInvocation { connection, href: href.clone() });
-                self.clients[idx].log(format!("topic {href:?}"));
+                self.clients[idx].log(super::format_wire_topic_log(
+                    "topic",
+                    &href,
+                    None,
+                    super::wire_log_secrets(),
+                ));
             }
             0x00a9 => {
                 // Reply to our winget query: [value\0][reqid u32], backslashes
@@ -5516,23 +6557,17 @@ impl Server {
                         hex_dump(body)
                     );
                 }
-                if let Some(value_end) = body.iter().position(|&b| b == 0) {
-                    let raw = String::from_utf8_lossy(&body[..value_end]);
-                    let value = raw.replace("\\\\", "\\");
-                    let req_id = body
-                        .get(value_end + 1..value_end + 5)
-                        .and_then(le32);
-                    if let Some(req_id) = req_id {
-                        if wire_log_enabled() {
-                            eprintln!(
-                                "[net] winget answer req={req_id} value={value:?}"
-                            );
-                        }
-                        self.winget_sent.retain(|&(id, _)| id != req_id);
-                        self.winget_replies.push((req_id, value));
-                    } else if wire_log_enabled() {
-                        eprintln!("[net] winget answer with unreadable req id");
+                if let Some((req_id, value)) = parse_winget_reply(body) {
+                    if wire_log_enabled() {
+                        eprintln!(
+                            "[net] winget answer req={req_id} value={}",
+                            super::escape_log_text(&value)
+                        );
                     }
+                    self.winget_sent.retain(|&(id, _)| id != req_id);
+                    self.winget_replies.push((req_id, value));
+                } else if wire_log_enabled() && body.contains(&0) {
+                    eprintln!("[net] winget answer with unreadable req id");
                 }
             }
             C2S_INPUT_EXPAND => {
@@ -5552,7 +6587,8 @@ impl Server {
                 // encode a turf's ref directly, so it sends the name and DM
                 // ref from the popup row and waits for a ResolveReply before
                 // it sends the verb frame. dd.exe's reply is [kind][cell][0].
-                if let Some((mask, text)) = parse_atom_arg_resolve(body) {
+                let max_text = self.config.client_limits.max_text_arg_bytes;
+                if let Some((mask, text)) = parse_atom_arg_resolve_bounded(body, max_text) {
                     if let Some((kind, value)) = atom_arg_ref_from_text(&text) {
                         let reply = input_resolved(kind, value);
                         self.clients[idx].log(format!("atom arg resolve {text:?} -> {kind}:{value}"));
@@ -5561,7 +6597,8 @@ impl Server {
                         // The world-atom popup DD builds for 0x007c sends a
                         // plain name, without a `.0x` suffix. Find that atom
                         // among the world atoms on the next VM tick.
-                        self.world_arg_resolves.push(WorldArgInvocation {
+                        self.world_args.push(WorldArgInvocation {
+                            resolving: true,
                             connection: self.clients[idx].conn_id,
                             type_mask: mask,
                             text,
@@ -5572,11 +6609,13 @@ impl Server {
             C2S_WORLD_ARG_EXPAND => {
                 // DD builds the `in world` popup from every atom in world,
                 // filtered by this mask and the typed text.
-                if let Some((type_mask, text)) = parse_world_arg_expand(body) {
+                let max_text = self.config.client_limits.max_text_arg_bytes;
+                if let Some((type_mask, text)) = parse_world_arg_expand_bounded(body, max_text) {
                     self.clients[idx].log(format!(
                         "world arg expand mask={type_mask:#x} text={text:?}"
                     ));
-                    self.world_arg_expands.push(WorldArgInvocation {
+                    self.world_args.push(WorldArgInvocation {
+                        resolving: false,
                         connection: self.clients[idx].conn_id,
                         type_mask,
                         text,
@@ -5585,7 +6624,8 @@ impl Server {
             }
             C2S_INPUT_RESOLVE => {
                 // [choice\0][id u32][u32 0]: answer with the registered DMValue.
-                if let Some(req) = parse_input_resolve(body) {
+                let max_text = self.config.client_limits.max_text_arg_bytes;
+                if let Some(req) = parse_input_resolve_bounded(body, max_text) {
                     // DreamSeeker sends the choice already escaped by listPickText:
                     // DM-escaped, spaces as '-', one trailing space. Compare that
                     // directly with the same transformation of each shown choice.
@@ -5602,7 +6642,8 @@ impl Server {
             }
             0x0092 => {
                 // Alert answer: [id u32][answer\0].
-                if let Some(reply) = parse_alert_reply(body) {
+                let max_text = self.config.client_limits.max_text_arg_bytes;
+                if let Some(reply) = parse_alert_reply_bounded(body, max_text) {
                     let owner = self.clients[idx].vm_client;
                     if self.prompts.get(&reply.id)
                         .is_some_and(|p| owner.is_some_and(|client| client == p.client))
@@ -5616,7 +6657,8 @@ impl Server {
             S2C_INPUT_PROMPT => {
                 // Input answer: [kind u8][value][id u32]. Map an in-list value
                 // back to its registered index before handing it to the VM.
-                if let Some(mut reply) = parse_input_reply(body) {
+                let max_text = self.config.client_limits.max_text_arg_bytes;
+                if let Some(mut reply) = parse_input_reply_bounded(body, max_text) {
                     let owner = self.clients[idx].vm_client;
                     if self.prompts.get(&reply.id)
                         .is_some_and(|p| owner.is_some_and(|client| client == p.client))
@@ -5654,7 +6696,12 @@ impl Server {
             C2S_POLL_MOBS => self.answer_poll(idx, Table::Mob, body),
             C2S_POLL_OBJS => self.answer_poll(idx, Table::Obj, body),
             C2S_INPUT => {
-                if let Some(cmd) = parse_input(body, super::appearance::wide_verb_ids()) {
+                let str_limits = ParseStringLimits {
+                    max_control: self.config.client_limits.max_control_bytes,
+                    max_params: self.config.client_limits.max_params_bytes,
+                    max_text: self.config.client_limits.max_text_arg_bytes,
+                };
+                if let Some(cmd) = parse_input_bounded(body, super::appearance::wide_verb_ids(), str_limits) {
                     self.clients[idx].log(format!("input {cmd:?}"));
                     let mut wanted: Vec<(u8, u32)> = Vec::new();
                     match &cmd {
@@ -5684,7 +6731,9 @@ impl Server {
                     }
                     let refs = self.client_ref_map(idx, &wanted);
                     match cmd {
-                        InputCommand::Move { dir } => self.move_player(idx, dir),
+                        InputCommand::Move { dir } => {
+                            self.move_player(idx, dir);
+                        }
                         InputCommand::Mouse(command) => {
                             self.mouse.push(MouseInvocation {
                                 connection: self.clients[idx].conn_id,
@@ -5707,7 +6756,7 @@ impl Server {
                                 "verb id={id} src_kind={src_kind} src_ref={src_ref} self={}",
                                 src_ref == self_ref
                             ));
-                            self.verbs.push(VerbInvocation {
+                            self.commands.push(ClientCommand::Verb(VerbInvocation {
                                 client: idx,
                                 connection: self.clients[idx].conn_id,
                                 received_at: Some(self.clients[idx].last_input_at),
@@ -5718,15 +6767,15 @@ impl Server {
                                 self_ref,
                                 args,
                                 refs,
-                            });
-                            self.command_order.push(true);
+                            }));
                         }
                         _ => {}
                     }
                 }
             }
             C2S_VERB_EXPAND | C2S_LIST_RESOLVE => {
-                if let Some(request) = parse_verb_list_request(body) {
+                let max_text = self.config.client_limits.max_text_arg_bytes;
+                if let Some(request) = parse_verb_list_request_bounded(body, max_text) {
                     let mut wanted: Vec<(u8, u32)> = Vec::new();
                     if Table::for_input_kind(request.src_kind).is_some() {
                         wanted.push((request.src_kind, request.src_ref));
@@ -5760,8 +6809,9 @@ impl Server {
             C2S_CERT_ANSWER => { /* guest server: ignore hub certificates */ }
             C2S_STAT_TAB => {
                 // [u16 index][u8 token][name\0]: the player picked a stat tab.
+                let max_control = self.config.client_limits.max_control_bytes;
                 if let (Some(client), Some((index, token, name))) =
-                    (self.clients[idx].vm_client, parse_stat_tab(body))
+                    (self.clients[idx].vm_client, parse_stat_tab_bounded(body, max_control))
                 {
                     if wire_log_enabled() {
                         self.clients[idx].log(format!("stat tab index={index} token={token} name={name:?}"));
@@ -5779,7 +6829,10 @@ impl Server {
             _ => {
                 // DD's in-game dispatcher logs "Unexpected message", sends
                 // reason 2 and drops the link for any other id.
-                eprintln!("[net] {} unexpected c2s type=0x{typ:04x}; ending the link", self.clients[idx].addr);
+                let conn_id = self.clients[idx].conn_id;
+                self.log_link_diag(conn_id, super::DiagKind::UnexpectedC2s, || {
+                    format!("unexpected c2s type=0x{typ:04x}; ending the link")
+                });
                 return Err(self.clients[idx].send_quit(QuitReason::Unexpected, 0));
             }
         }
@@ -5790,53 +6843,118 @@ impl Server {
         if ords.is_empty() {
             return;
         }
+        let total_resources = self.config.resources.len() + self.dynamic_resources.len();
+        let max_active_transfers = self.config.client_limits.max_active_transfers;
         let static_count = self.config.resources.len();
-        let files: Vec<BundleFile> = ords
-            .iter()
-            .filter_map(|&ord| {
-                self.config.resources.get(ord as usize)
-                    .or_else(|| self.dynamic_resources.get(ord as usize - static_count))
-            })
-            .map(|r| BundleFile { id: r.id, name: r.name.clone(), data: r.data.to_vec() })
-            .collect();
+        let announced = self.clients[idx].res_sent.min(total_resources);
+        if self.clients[idx].res_decl_credits == 0 {
+            let c = &mut self.clients[idx];
+            c.drops.res_declare_refused += 1;
+            c.log_limit("res_declare_repeat", || {
+                "refused resource declaration (already declared current resource list)".to_owned()
+            });
+            return;
+        }
+        self.clients[idx].res_decl_credits -= 1;
+        if ords.len() > total_resources {
+            let excess = ords.len() - total_resources;
+            let c = &mut self.clients[idx];
+            c.drops.ids_truncated += excess as u64;
+            c.log_limit("res_declare_cap", || {
+                format!("capped resource declaration from {} to {} entries", ords.len(), total_resources)
+            });
+        }
+        let mut files: Vec<SharedBundleFile> = Vec::new();
+        let mut accepted = Vec::new();
+        for &ord in ords.iter().take(total_resources) {
+            if (ord as usize) >= announced {
+                continue;
+            }
+            if !self.clients[idx].declared_ordinals.insert(ord) {
+                continue;
+            }
+            let resource = self
+                .config
+                .resources
+                .get(ord as usize)
+                .or_else(|| self.dynamic_resources.get(ord as usize - static_count));
+            if let Some(r) = resource {
+                accepted.push(ord);
+                files.push(SharedBundleFile {
+                    id: r.id,
+                    name: r.name.clone(),
+                    data: Arc::clone(&r.data),
+                    data_crc: r.data_crc,
+                });
+            }
+        }
         if files.is_empty() {
             return;
         }
-        let payload = build_bundle(&files);
-        let total = 1 + ((payload.len() + RES_CHUNK - 1) / RES_CHUNK) as u32;
         let rid = files[0].id;
-        let c = &mut self.clients[idx];
-        c.send(
-            S2C_RESOURCE,
-            &make_bundle_offer(
-                rid,
-                total,
-                bundle_plain_size(&files) as u32,
-                payload.len() as u32,
-            ),
+        let bundle = BundleStream::new(files);
+        let plain_size = bundle.plain_len();
+        let compressed_size = bundle.compressed_len();
+        let total = 1 + compressed_size.div_ceil(RES_CHUNK) as u32;
+        let mut transfer = Transfer::new(
+            total,
+            TransferPayload::Bundle(bundle),
+            RES_CHUNK,
+            false,
+            Instant::now(),
         );
-        c.transfers.insert(rid, Transfer { total, payload, chunk: RES_CHUNK });
+        transfer.ordinals = accepted;
+        let c = &mut self.clients[idx];
+        c.offer_transfer(rid, transfer, make_bundle_offer(rid, total, plain_size as u32, compressed_size as u32), max_active_transfers);
     }
 
     fn answer_pull(&mut self, idx: usize, pull: &ResourcePull) {
         let c = &mut self.clients[idx];
-        let Some(t) = c.transfers.get(&pull.rid) else { return };
-        let total = t.total;
-        let payload_len = t.payload.len();
-        if pull.next_pkt == 0 || pull.next_pkt >= total {
-            return;
-        }
-        let pkt = pull.next_pkt;
-        let off = ((pkt - 1) as usize) * t.chunk;
-        let end = (off + t.chunk).min(payload_len);
-        if off >= payload_len {
-            return;
-        }
-        let body = make_data(pull.rid, pkt, total, off as u32, &t.payload[off..end]);
-        c.send(S2C_RESOURCE, &body);
-        if pkt + 1 >= total {
+        let now = Instant::now();
+        let (pkt, total, off, body_payload, complete, freed) = {
+            let Some(t) = c.transfers.get_mut(&pull.rid) else { return };
+            let total = t.total;
+            let payload_len = t.payload.len();
+            if pull.next_pkt == 0 || pull.next_pkt >= total {
+                return;
+            }
+            let pkt = pull.next_pkt;
+            let off = ((pkt - 1) as usize) * t.chunk;
+            let end = (off + t.chunk).min(payload_len);
+            if off >= payload_len {
+                return;
+            }
+            if !t.mark_sent(pkt, now) {
+                c.drops.res_pull_repeat += 1;
+                c.log_limit("res_pull_repeat", || {
+                    format!("refused repeated resource pull rid={:#x} pkt={pkt}", pull.rid)
+                });
+                return;
+            }
+            let slice = t.payload.take_packet((pkt - 1) as usize, off, end);
+            let freed = t.held_file_bytes.min(slice.len());
+            t.held_file_bytes -= freed;
+            t.last_packet_len = slice.len();
+            let complete = t.is_complete();
+            (pkt, total, off, slice, complete, freed)
+        };
+        if complete {
             c.transfers.remove(&pull.rid);
         }
+        if freed > 0 {
+            let next = c.pushed_transfer_bytes - freed;
+            c.set_pushed_transfer_bytes(next);
+        }
+        // A stock client can drain offers serially. Genuine pull progress
+        // also keeps its other, as-yet-unstarted offers available.
+        for t in c.transfers.values_mut().filter(|t| t.sent_count == 0) {
+            t.last_activity = now;
+            t.last_packet_len = body_payload.len();
+        }
+        let body = make_data(pull.rid, pkt, total, off as u32, &body_payload);
+        c.send(S2C_RESOURCE, &body);
+        let write_end = c.queued_write_end();
+        if let Some(t) = c.transfers.get_mut(&pull.rid) { t.write_end = write_end; }
     }
 
     // ---- broadcast helpers -------------------------------------------------
@@ -5851,7 +6969,7 @@ mod tests {
     use super::super::frame::{encode_c2s, encode_frame, FrameReader};
     use super::super::view::ViewTarget;
     use super::super::handshake::login_key;
-    use super::super::resource::make_pull;
+    use super::super::resource::{build_bundle, make_pull, BundleFile};
 
     fn recv_frame(stream: &mut TcpStream, reader: &mut FrameReader) -> Frame {
         loop {
@@ -6109,6 +7227,8 @@ mod tests {
             layered_body(0, "kicked look", vec![], vec![])).unwrap();
         assert!(server.world.as_ref().unwrap().appearance_body(appid).is_some());
         assert!(server.disconnect_vm_client(77));
+        assert!(server.take_logins().is_empty(), "a kicked link cannot start a VM login");
+        assert!(!server.lifecycle.last_input.contains_key(&conn));
         assert!(server.world.as_ref().unwrap().appearance_body(appid).is_none());
     }
 
@@ -6228,7 +7348,7 @@ mod tests {
         assert_eq!(topic_href(b"x=1\0"), "x=1");
     }
 
-    fn loopback_client() -> (Client, TcpStream) {
+    pub(super) fn loopback_client() -> (Client, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, addr) = listener.accept().unwrap();
@@ -6249,7 +7369,7 @@ mod tests {
         let sound = SoundFields::plain(ordinal);
         server.send_sound(&[], &sound);
         let mut reader = FrameReader::new();
-        reader.feed(&server.clients[0].out);
+        reader.feed(&server.clients[0].out.to_vec());
         let declaration = reader.next().unwrap().unwrap();
         assert_eq!(declaration.typ, S2C_RESLIST);
         assert_eq!(decrypt_body(&declaration.payload, 123).unwrap(), res_list(&[(file.id, 2)]));
@@ -6260,7 +7380,7 @@ mod tests {
         server.clients[0].out.clear();
         server.send_sound(&[], &sound);
         let mut reader = FrameReader::new();
-        reader.feed(&server.clients[0].out);
+        reader.feed(&server.clients[0].out.to_vec());
         assert_eq!(reader.next().unwrap().unwrap().typ, S2C_SOUND);
         assert!(reader.next().unwrap().is_none());
     }
@@ -6271,7 +7391,7 @@ mod tests {
         let world = crate::net::wire::capture_world_for_tests();
         c.self_mob = Some(900);
         c.self_rec = SelfRec { reference: 80, key: 7 };
-        c.hud = Some(Arc::new(WireHud {
+        c.set_hud(Arc::new(WireHud {
             appearances: Vec::new(),
             placements: vec![
                 super::super::wire::WireHudPlacement { object_id: 777, ref_id: 40, key: 1, ver: 1, appid: 3, kind: 2, icon: 0xffff },
@@ -6312,7 +7432,7 @@ mod tests {
     fn inview_positions(client: &Client) -> (Vec<u32>, Vec<u32>) {
         let key = client.key.unwrap();
         let mut reader = FrameReader::new();
-        reader.feed(&client.out);
+        reader.feed(&client.out.to_vec());
         let mut placed = Vec::new();
         let mut offview = Vec::new();
         while let Some(frame) = reader.next().unwrap() {
@@ -6712,7 +7832,7 @@ mod tests {
     }
 
     impl MockClient {
-        pub(super) fn login(server: &mut Server, addr: SocketAddr) -> Self {
+        fn handshake(server: &mut Server, addr: SocketAddr) -> Self {
             let mut stream = TcpStream::connect(addr).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let hs = Handshake {
@@ -6728,7 +7848,11 @@ mod tests {
             let reply = recv_handshake(server, &mut stream, &mut reader);
             let plain = decrypt_body(&reply.payload, base).unwrap();
             let key = login_key(base, &plain[11..]);
-            let mut client = Self { stream, reader, key, seq: 7 };
+            Self { stream, reader, key, seq: 7 }
+        }
+
+        pub(super) fn login(server: &mut Server, addr: SocketAddr) -> Self {
+            let mut client = Self::handshake(server, addr);
             client.send(server, C2S_LOGIN, b"guest");
             client
         }
@@ -7772,28 +8896,32 @@ mod tests {
         body.extend_from_slice(b"Assistant");
         client.send(&mut server, C2S_WORLD_ARG_EXPAND, &body);
         server.poll(Duration::from_millis(50)).unwrap();
-        let expands = server.take_world_arg_expands();
+        let expands = server.take_world_args();
         assert_eq!(expands.len(), 1);
+        assert!(!expands[0].resolving);
         assert_eq!(expands[0].connection, connection);
         assert_eq!(expands[0].type_mask, 1);
         assert_eq!(expands[0].text, "Assistant");
-        assert!(server.take_world_arg_resolves().is_empty());
+        assert!(server.take_world_args().is_empty());
 
         body.push(0);
         client.send(&mut server, C2S_ATOM_ARG_RESOLVE, &body);
-        server.poll(Duration::from_millis(50)).unwrap();
-        let resolves = server.take_world_arg_resolves();
+        assert!(server.take_world_args().is_empty());
+        server.new_tick();
+        server.poll(Duration::ZERO).unwrap();
+        let resolves = server.take_world_args();
         assert_eq!(resolves.len(), 1);
+        assert!(resolves[0].resolving);
         assert_eq!(resolves[0].connection, connection);
         assert_eq!(resolves[0].type_mask, 1);
         assert_eq!(resolves[0].text, "Assistant");
-        assert!(server.take_world_arg_expands().is_empty());
+        assert!(server.take_world_args().is_empty());
 
         // A `.0x` ref still takes DD's immediate reply path.
         let mut ref_body = 0x0001u32.to_le_bytes().to_vec();
         ref_body.extend_from_slice(b"Assistant.0x3000123\0");
         client.send(&mut server, C2S_ATOM_ARG_RESOLVE, &ref_body);
-        assert!(server.take_world_arg_resolves().is_empty());
+        assert!(server.take_world_args().is_empty());
         server.poll(Duration::from_millis(50)).unwrap();
         let frames = client.read_until(S2C_INPUT_RESOLVED);
         assert_eq!(frames.last().unwrap().1, input_resolved(2, 0x123));
@@ -8041,5 +9169,1298 @@ mod tests {
         server.notify_world_resize((60, 60), 1);
         assert!(server.clients[0].view_sent.is_none());
         assert!(!server.clients[0].out.is_empty());
+    }
+
+    fn decode_queued_frames(bytes: &[u8], key: u32) -> Vec<(u16, Vec<u8>)> {
+        let mut reader = FrameReader::new();
+        reader.feed(bytes);
+        let mut out = Vec::new();
+        while let Some(f) = reader.next().unwrap() {
+            let body = decrypt_body(&f.payload, key).unwrap();
+            out.push((f.typ, body));
+        }
+        out
+    }
+
+    #[test]
+    fn finding1_resdeclare_dedups_shares_buffers_and_allows_one_per_wave() {
+        let resources: Vec<ResourceFile> = (0u8..4)
+            .map(|i| ResourceFile::new(&format!("r{i}.dmi"), vec![0x30 + i; 64 * 1024]))
+            .collect();
+        let expected_ptrs: Vec<*const u8> = resources.iter().map(|r| r.data.as_ptr()).collect();
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            resources: resources.clone(),
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let (mut c, _peer) = loopback_client();
+        let key = 0x4242_1111;
+        c.phase = Phase::Active;
+        c.key = Some(key);
+        c.skin_sent = true;
+        c.res_listed = true;
+        c.res_sent = resources.len();
+        c.res_decl_credits = 1;
+        c.apply_limits(&server.config.client_limits);
+        server.clients.push(c);
+
+        // Hostile declaration: 10,000 repeated entries across 4 resources (before fix:
+        // copied 10,000 * 64 KiB = 640 MiB twice into per-link heap buffers).
+        let mut body = Vec::with_capacity(10_000 * 4);
+        for i in 0u32..10_000 {
+            body.extend_from_slice(&(i % 4).to_le_bytes());
+        }
+        server.on_command(0, C2S_RESDECLARE, &body).unwrap();
+
+        assert_eq!(server.clients[0].drops.ids_truncated, 10_000 - 4);
+        assert_eq!(server.clients[0].res_decl_credits, 0);
+        assert_eq!(server.clients[0].transfers.len(), 1);
+        let rid = resources[0].id;
+        let transfer = server.clients[0].transfers.get(&rid).unwrap();
+        match &transfer.payload {
+            TransferPayload::Bundle(stream) => {
+                assert_eq!(stream.file_count(), 4);
+                assert_eq!(stream.file_ptrs(), expected_ptrs);
+                assert!(
+                    stream.owned_metadata_bytes() < 2048,
+                    "bundle must not copy payload bytes; metadata={}",
+                    stream.owned_metadata_bytes()
+                );
+            }
+            TransferPayload::File { .. } => panic!("expected zero-copy BundleStream"),
+        }
+
+        // Pull packet 1 and confirm byte parity with build_bundle of the 4 unique files.
+        server.clients[0].out.clear();
+        server.on_command(0, C2S_RESOURCE, &make_pull(rid, 1)).unwrap();
+        let frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, S2C_RESOURCE);
+        let expected_bundle = build_bundle(
+            &resources
+                .iter()
+                .map(|r| BundleFile { id: r.id, name: r.name.clone(), data: r.data.to_vec() })
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(&frames[0].1[20..], expected_bundle.as_slice());
+
+        // Second declaration without a new S2C_RESLIST wave is refused.
+        server.clients[0].out.clear();
+        let repeat_body: Vec<u8> = (0u32..4).flat_map(|i| i.to_le_bytes()).collect();
+        server.on_command(0, C2S_RESDECLARE, &repeat_body).unwrap();
+        assert_eq!(server.clients[0].drops.res_declare_refused, 1);
+        assert!(server.clients[0].out.is_empty());
+
+        // A dynamic browse_rsc wave grants one fresh credit; already-declared
+        // ordinals remain deduplicated while the new ordinal is served.
+        let dyn_file = ResourceFile::new("dyn.js", vec![0x77; 128]);
+        let dyn_ord = server.add_dynamic_resource(&dyn_file);
+        server.send_browse_rsc(&[], dyn_ord, &dyn_file.name);
+        assert_eq!(server.clients[0].res_decl_credits, 1);
+        server.clients[0].out.clear();
+        let mut wave2 = Vec::new();
+        wave2.extend_from_slice(&0u32.to_le_bytes()); // already declared
+        wave2.extend_from_slice(&dyn_ord.to_le_bytes());
+        server.on_command(0, C2S_RESDECLARE, &wave2).unwrap();
+        assert_eq!(server.clients[0].res_decl_credits, 0);
+        let transfer2 = server.clients[0].transfers.get(&dyn_file.id).unwrap();
+        match &transfer2.payload {
+            TransferPayload::Bundle(stream) => assert_eq!(stream.file_count(), 1),
+            _ => panic!("expected bundle"),
+        }
+    }
+
+    #[test]
+    fn slow_first_join_drains_large_bundle_and_waiting_offers() {
+        let mut resource = ResourceFile::new("resource.dmi", vec![42; 1024 * 1024]);
+        let mut resources = Vec::new();
+        for id in 1..=200 {
+            resource.id = id;
+            resources.push(resource.clone());
+        }
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            resources,
+            client_limits: ClientLimits { max_active_transfers: 1, ..Default::default() },
+            ..Default::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let (mut c, _peer) = loopback_client();
+        c.phase = Phase::Active;
+        c.skin_sent = true;
+        c.key = Some(13);
+        c.vm_client = Some(7);
+        c.res_decl_credits = 2;
+        c.res_sent = 200;
+        server.clients.push(c);
+        server.answer_declaration(0, &(0..199).collect::<Vec<_>>());
+        server.answer_declaration(0, &[199]);
+        assert_eq!(server.clients[0].waiting_offers.len(), 1);
+        let (total, bundle_len) = {
+            let t = &server.clients[0].transfers[&1];
+            (t.total, t.payload.len())
+        };
+        // The next legal pull cannot fit yet. It survives the partial write.
+        let c = &mut server.clients[0];
+        c.out.clear();
+        let cap = c.out_queue_cap;
+        c.out.extend_from_slice(&vec![0; cap - 1024]);
+        server.receive_command(0, C2S_RESOURCE, make_pull(1, 1)).unwrap();
+        assert!(server.clients[0].intake.blocked());
+        server.clients[0].out.consume(512);
+        server.service_pending(0).unwrap();
+        assert!(server.clients[0].intake.blocked());
+        server.clients[0].out.clear();
+        server.service_pending(0).unwrap();
+        assert!(!server.clients[0].intake.blocked());
+        let mut payload_bytes = 0;
+        for pkt in 1..total {
+            if pkt > 1 {
+                server.receive_command(0, C2S_RESOURCE, make_pull(1, pkt)).unwrap();
+            }
+            let c = &mut server.clients[0];
+            assert!(!c.out_overflow && c.total_queued_bytes() <= cap);
+            let len = decode_queued_frames(&c.out.to_vec(), 13)[0].1.len() - 20;
+            payload_bytes += len;
+            c.out.clear();
+            if pkt == 1 {
+                let later = Instant::now() + Duration::from_secs(95);
+                assert_eq!(c.expire_transfers(later, Duration::from_secs(60)), 0);
+            }
+        }
+        assert_eq!(payload_bytes, bundle_len);
+        let c = &mut server.clients[0];
+        c.resume_offers(1);
+        assert!(c.waiting_offers.is_empty() && c.transfers.contains_key(&200));
+        let later = Instant::now() + Duration::from_secs(61);
+        assert_eq!(c.expire_transfers(later, Duration::from_secs(60)), 1);
+        server.answer_declaration(0, &[199]);
+        let last = &server.clients[0].transfers[&200];
+        let (total, expected) = (last.total, last.payload.len());
+        let mut received = 0;
+        for pkt in 1..total {
+            server.clients[0].out.clear();
+            server.receive_command(0, C2S_RESOURCE, make_pull(200, pkt)).unwrap();
+            let frames = decode_queued_frames(&server.clients[0].out.to_vec(), 13);
+            received += frames[0].1.len() - 20;
+        }
+        assert_eq!(received, expected);
+        assert!(server.clients[0].transfers.is_empty());
+        assert!(!server.clients[0].out_overflow);
+    }
+
+    #[test]
+    fn pushed_packets_release_their_charge_and_same_id_offers_wait() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            client_limits: ClientLimits { max_out_queue_bytes: FILE_PACKET * 2 + 2048, ..Default::default() },
+            ..Default::default()
+        }).unwrap();
+        let (mut c, _peer) = loopback_client();
+        c.phase = Phase::Active;
+        c.skin_sent = true;
+        c.vm_client = Some(7);
+        c.key = Some(42);
+        server.clients.push(c);
+        server.send_file(&[7], 12, 0, "a", "", vec![3; 2 * FILE_PACKET]);
+        server.send_file(&[7], 12, 0, "b", "", vec![4; 8]);
+        assert_eq!(server.clients[0].waiting_offers.len(), 1);
+        for pkt in [2, 1] {
+            server.clients[0].out.clear();
+            server.receive_command(0, C2S_RESOURCE, make_pull(12, pkt)).unwrap();
+            assert!(!server.clients[0].out_overflow);
+            let data = decode_queued_frames(&server.clients[0].out.to_vec(), 42);
+            assert_eq!(data[0].1[20..], vec![3; FILE_PACKET]);
+        }
+        let c = &mut server.clients[0];
+        c.resume_offers(64);
+        assert_eq!(c.pushed_transfer_bytes, 8);
+        c.out.clear();
+        server.receive_command(0, C2S_RESOURCE, make_pull(12, 1)).unwrap();
+        assert_eq!(server.clients[0].pushed_transfer_bytes, 0);
+        assert_eq!(decode_queued_frames(&server.clients[0].out.to_vec(), 42)[0].1[20..], [4; 8]);
+    }
+
+    #[test]
+    fn finding2_out_queue_fifo_and_shrink_without_front_shift() {
+        let mut q = OutQueue::new();
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        for i in 0u32..256 {
+            let chunk: Vec<u8> = (0..1024).map(|j| ((i as usize + j) & 0xff) as u8).collect();
+            q.extend_from_slice(&chunk);
+            expected.extend_from_slice(&chunk);
+            let mut want = 377usize;
+            while want > 0 && !q.is_empty() {
+                let s = q.front_slice();
+                let take = s.len().min(want);
+                actual.extend_from_slice(&s[..take]);
+                q.consume(take);
+                want -= take;
+            }
+        }
+        while !q.is_empty() {
+            let s = q.front_slice();
+            let take = s.len().min(509);
+            actual.extend_from_slice(&s[..take]);
+            q.consume(take);
+        }
+        assert_eq!(actual, expected);
+        assert!(q.is_empty());
+        assert!(q.buf.capacity() <= 64 * 1024);
+    }
+
+    #[test]
+    fn finding2_out_queue_cap_ends_stalled_link_and_bounds_memory() {
+        assert_eq!(ClientLimits::default().max_out_queue_bytes, 8 * 1024 * 1024);
+        let mut limits = ClientLimits::default();
+        limits.max_out_queue_bytes = 64 * 1024;
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            client_limits: limits,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let _stalled = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        server.clients[0].skin_sent = true;
+
+        // Queue 200 * 2 KiB (~400 KiB) without the peer reading.
+        let payload = vec![b'A'; 2048];
+        for _ in 0..200 {
+            server.clients[0].send(S2C_OUTPUT, &payload);
+        }
+        assert!(server.clients[0].out_overflow);
+        assert!(
+            server.clients[0].total_queued_bytes() <= 64 * 1024,
+            "queued bytes {} exceeded 64 KiB cap",
+            server.clients[0].total_queued_bytes()
+        );
+
+        server.poll(Duration::ZERO).unwrap();
+        assert!(server.clients.is_empty(), "stalled link over cap must be ended");
+        assert!(server.take_closed_connections().contains(&conn));
+    }
+
+    #[test]
+    fn finding2_transfer_pull_refuses_repeats_and_amplification_capped() {
+        let big = ResourceFile::new("big.dmi", vec![0x41; 600 * 1024]);
+        let mut verb_definitions = HashMap::new();
+        for id in 1u16..=4 {
+            let mut def = vec![0u8; 64];
+            def[..2].copy_from_slice(&id.to_le_bytes());
+            verb_definitions.insert(id, def);
+        }
+        let mut limits = ClientLimits::default();
+        limits.appearance_resends_per_sec = 10;
+        limits.appearance_resend_burst = 4;
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            resources: vec![big.clone()],
+            verb_definitions,
+            client_limits: limits,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        for appid in 100u32..125 {
+            let mut body = appid.to_le_bytes().to_vec();
+            body.extend_from_slice(&[0u8; 40]);
+            world.set_appearance_body(appid, body);
+        }
+        server.set_world(world);
+
+        let (mut c, _peer) = loopback_client();
+        let key = 0x5555_2222;
+        c.phase = Phase::Active;
+        c.key = Some(key);
+        c.skin_sent = true;
+        c.res_listed = true;
+        c.res_sent = 1;
+        c.res_decl_credits = 1;
+        c.apply_limits(&server.config.client_limits);
+        server.clients.push(c);
+
+        // Part A: Transfer packet repeats are refused (0 bytes queued instead of 20 * 512 KiB).
+        server.on_command(0, C2S_RESDECLARE, &0u32.to_le_bytes()).unwrap();
+        server.clients[0].out.clear();
+        server.on_command(0, C2S_RESOURCE, &make_pull(big.id, 1)).unwrap();
+        assert!(server.clients[0].out.len() > 500 * 1024);
+        server.clients[0].out.clear();
+        for _ in 0..20 {
+            server.on_command(0, C2S_RESOURCE, &make_pull(big.id, 1)).unwrap();
+        }
+        assert_eq!(server.clients[0].out.len(), 0);
+        assert_eq!(server.clients[0].drops.res_pull_repeat, 20);
+        // Pulling packet 2 completes and removes the transfer.
+        server.on_command(0, C2S_RESOURCE, &make_pull(big.id, 2)).unwrap();
+        assert!(!server.clients[0].out.is_empty());
+        assert!(server.clients[0].transfers.is_empty());
+
+        // One definition per ID in a batch. A later cache miss can fetch it again.
+        server.clients[0].out.clear();
+        let verb_spam: Vec<u8> = std::iter::repeat_n(1u32, 500)
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
+        server.receive_command(0, C2S_VERB_REQUEST, verb_spam).unwrap();
+        let verb_frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+        assert_eq!(verb_frames.len(), 1);
+        assert_eq!(verb_frames[0].0, 0x0011);
+        server.clients[0].out.clear();
+        server.receive_command(0, C2S_VERB_REQUEST, 1u32.to_le_bytes().to_vec()).unwrap();
+        assert_eq!(decode_queued_frames(&server.clients[0].out.to_vec(), key), verb_frames);
+
+        // Part C: C2S_APPEARANCE_REQUEST deduplicates within a frame and enforces token bucket.
+        server.clients[0].out.clear();
+        let dup_app: Vec<u8> = std::iter::repeat_n(100u32, 100)
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
+        server.receive_command(0, C2S_APPEARANCE_REQUEST, dup_app).unwrap();
+        let app_frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+        assert_eq!(app_frames.len(), 1, "100 duplicate appids must send once");
+
+        server.clients[0].out.clear();
+        let flood_apps: Vec<u8> = (101u32..121)
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
+        server.receive_command(0, C2S_APPEARANCE_REQUEST, flood_apps).unwrap();
+        let flood_frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+        assert_eq!(flood_frames.len(), 3, "burst 4 minus 1 used leaves 3 replies");
+        assert!(server.clients[0].intake.blocked());
+        server.clients[0].appearance_resend_bucket = TokenBucket::new(10, 20);
+        server.service_pending(0).unwrap();
+        assert!(!server.clients[0].intake.blocked());
+        assert_eq!(decode_queued_frames(&server.clients[0].out.to_vec(), key).len(), 20);
+    }
+
+    #[test]
+    fn finding9_poll_and_area_queries_cap_ids_dedup_and_use_maps() {
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        let mut areas = Vec::new();
+        for id in 0u32..120 {
+            let appid = 200 + id;
+            let mut body = appid.to_le_bytes().to_vec();
+            body.extend_from_slice(&[0u8; 32]);
+            world.set_appearance_body(appid, body);
+            areas.push((id, appid));
+        }
+        world.area_appids = areas.into();
+        server.set_world(world);
+
+        let (mut c, _peer) = loopback_client();
+        let key = 0x7777_1111;
+        c.phase = Phase::Active;
+        c.key = Some(key);
+        c.skin_sent = true;
+        c.apply_limits(&server.config.client_limits);
+        let placements: Vec<_> = (0u32..120)
+            .map(|i| super::super::wire::WireHudPlacement {
+                object_id: 5000 + i,
+                ref_id: i,
+                key: 1,
+                ver: 1,
+                appid: 200 + i,
+                kind: 2,
+                icon: 0,
+            })
+            .collect();
+        c.set_hud(Arc::new(WireHud { placements, appearances: Vec::new() }));
+        assert_eq!(c.resolve_ref(Table::Obj, 77), Some(5077));
+        server.clients.push(c);
+
+        // The first service answers 4,096 IDs. The rest survive across polls.
+        let area_body: Vec<u8> = (0u32..10_000).flat_map(|id| id.to_le_bytes()).collect();
+        server.receive_command(0, C2S_AREA_QUERY, area_body).unwrap();
+        assert!(server.clients[0].intake.blocked());
+        let frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+        let area_answers = frames
+            .iter()
+            .filter(|(t, _)| *t == S2C_AREA_APPEARANCE || *t == S2C_AREA_GONE)
+            .count();
+        assert_eq!(area_answers, 4096);
+        for _ in 0..2 { server.service_pending(0).unwrap(); }
+        assert!(!server.clients[0].intake.blocked());
+        let areas: Vec<_> = decode_queued_frames(&server.clients[0].out.to_vec(), key)
+            .into_iter()
+            .filter(|(typ, _)| matches!(*typ, S2C_AREA_APPEARANCE | S2C_AREA_GONE))
+            .map(|(_, body)| le32(&body[..4]).unwrap()).collect();
+        assert_eq!(areas, (0..10_000).collect::<Vec<_>>());
+
+        // Duplicate area IDs in one frame are deduplicated.
+        server.clients[0].out.clear();
+        let dup_areas: Vec<u8> = std::iter::repeat_n(5u32, 500)
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
+        server.receive_command(0, C2S_AREA_QUERY, dup_areas).unwrap();
+        let dup_frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+        let dup_answers = dup_frames
+            .iter()
+            .filter(|(t, _)| *t == S2C_AREA_APPEARANCE)
+            .count();
+        assert_eq!(dup_answers, 1);
+
+        // HUD refs resolve through the index and all unknown refs get their release.
+        server.clients[0].out.clear();
+        let poll_body: Vec<u8> = (0u32..10_000).flat_map(|id| id.to_le_bytes()).collect();
+        server.receive_command(0, C2S_POLL_OBJS, poll_body).unwrap();
+        for _ in 0..2 { server.service_pending(0).unwrap(); }
+        assert!(!server.clients[0].intake.blocked());
+        assert_eq!(server.clients[0].drops.ids_truncated, 0);
+        let poll_frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+        let binds = poll_frames.iter().filter(|(t, _)| *t == S2C_OBJBIND).count();
+        let gone_ids: usize = poll_frames
+            .iter()
+            .filter(|(t, _)| *t == S2C_OBJ_GONE)
+            .map(|(_, b)| b.len() / 4)
+            .sum();
+        assert_eq!(binds, 120);
+        assert_eq!(gone_ids, 10_000 - 120);
+    }
+
+    #[test]
+    fn eighty_loopback_players_have_independent_default_budgets() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let _peers: Vec<_> = (0..80).map(|_| MockClient::login(&mut server, addr)).collect();
+        for link in &mut server.clients {
+            let frame = encode_c2s(1, C2S_TOPIC, b"n=1", link.key.unwrap()).unwrap();
+            link.reader.feed(&frame.repeat(33));
+        }
+        server.poll(Duration::ZERO).unwrap();
+        let mut counts = HashMap::new();
+        for t in server.take_topics() { *counts.entry(t.connection).or_insert(0) += 1; }
+        assert_eq!(counts.len(), 80);
+        assert!(counts.values().all(|&n| n == 32));
+        // The VM advances just after polling. Actions it is about to dispatch
+        // count in the new tick even if it polls again before the next deadline.
+        server.advance_tick_after_poll();
+        server.poll(Duration::ZERO).unwrap();
+        assert!(server.take_topics().is_empty());
+        server.advance_tick_after_poll();
+        server.poll(Duration::ZERO).unwrap();
+        let resumed: HashSet<_> = server.take_topics().into_iter().map(|t| t.connection).collect();
+        assert_eq!(resumed, counts.into_keys().collect());
+    }
+
+    #[test]
+    fn admitted_header_and_exact_size_topic_use_wire_lengths() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let _peer = MockClient::login(&mut server, addr);
+        let link = &mut server.clients[0];
+        let key = link.key.unwrap();
+        let mut href = vec![b'x'; 65536];
+        href.push(0);
+        link.reader.feed(&encode_c2s(1, C2S_TOPIC, &href, key).unwrap());
+        server.poll(Duration::ZERO).unwrap();
+        assert_eq!(server.take_topics()[0].href.len(), 65536);
+        // Sequence + extended header, with no body delivered.
+        let mut header = vec![0, 2, 0, 0xa0, 0, 6];
+        header.extend(C2S_TOPIC.to_be_bytes());
+        header.extend(65539u32.to_be_bytes());
+        server.clients[0].reader.feed(&header);
+        server.poll(Duration::ZERO).unwrap();
+        assert!(server.clients.is_empty());
+    }
+
+    #[test]
+    fn map_plan_reserves_ui_before_cloning_or_pushing_files() {
+        let (mut client, _peer) = loopback_client();
+        client.key = Some(321);
+        client.out_queue_cap = 4096;
+        client.out.extend_from_slice(&[1; 2000]);
+        client.begin_map(Arc::from([]));
+        client.send(S2C_OUTPUT, &[2; 1500]);
+        assert_eq!(client.total_queued_bytes(), 3505);
+        client.send(S2C_OUTPUT, &[3; 700]);
+        assert!(client.out_overflow && client.plan.as_ref().unwrap().original.out_overflow);
+        assert_eq!(client.plan.as_ref().unwrap().reserved_frames, 1505);
+    }
+
+    #[test]
+    fn lag_burst_preserves_actions_and_other_links_keep_running() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let _first = MockClient::login(&mut server, addr);
+        let _second = MockClient::login(&mut server, addr);
+        server.clients[0].vm_client = Some(7);
+        server.clients[1].vm_client = Some(8);
+        let key = server.clients[0].key.unwrap();
+        let mut wire = Vec::new();
+        let mut push = |typ, body: &[u8]| wire.extend(encode_c2s(1, typ, body, key).unwrap());
+        let mut click = vec![3, 0, 0xff, 0xff, 3, 13, 0, 24, 0, 3, 0, 3, 13, 0, 24, 0];
+        click.extend_from_slice(b"\x02main.map\0\x02left=1\0");
+        let mut vlist = 10u16.to_le_bytes().to_vec();
+        vlist.extend_from_slice(&[0, 1, 0, 0, 2, 1, 0, 0, 0, 0, b'A', 0]);
+        for i in 0..100 { push(C2S_TOPIC, format!("n={i}\0").as_bytes()); }
+        for _ in 0..150 { push(C2S_INPUT, &click); }
+        for _ in 0..50 { push(C2S_VERB_EXPAND, &vlist); }
+        for _ in 0..20 { push(C2S_STAT_TAB, &[1, 0, 7, b'A', 0]); }
+        for _ in 0..100 { push(C2S_INPUT, &[0, 0, 2]); }
+        server.clients[0].reader.feed(&wire);
+        let peer_key = server.clients[1].key.unwrap();
+        server.clients[1].reader.feed(&encode_c2s(1, C2S_TOPIC, b"peer", peer_key).unwrap());
+        let mut topics = Vec::new();
+        let mut totals = [0; 4];
+        for tick in 0..20 {
+            if tick > 0 { server.new_tick(); }
+            server.poll(Duration::ZERO).unwrap();
+            let mut batch = server.take_topics();
+            if tick == 0 {
+                assert_eq!(batch.len(), 33);
+                assert_eq!(batch.pop().unwrap().href, "peer");
+            }
+            assert!(batch.len() <= 32);
+            topics.extend(batch.into_iter().map(|t| t.href));
+            let counts = [server.take_mouse().len(), server.take_verb_expands().len(),
+                server.take_stat_tabs().len(), server.take_commands().len()];
+            for ((total, n), budget) in totals.iter_mut().zip(counts).zip([64, 16, 4, 64]) {
+                assert!(n <= budget);
+                *total += n;
+            }
+        }
+        assert_eq!(topics, (0..100).map(|i| format!("n={i}")).collect::<Vec<_>>());
+        assert_eq!(totals, [150, 50, 20, 100]);
+        assert!(!server.clients[0].intake.blocked());
+    }
+
+    #[test]
+    fn finding14_transfers_expire_pushed_files_and_pending_ui_count_against_cap_and_disconnect_cleans_up() {
+        // Part A: Unpulled transfer expires after 60 s.
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let _peer = MockClient::login(&mut server, addr);
+        server.clients[0].vm_client = Some(42);
+        server.clients[0].skin_sent = true;
+        server.send_file(&[42], 0x9999, 0, "notes.txt", "##action=ftp", vec![0x61; 4096]);
+        assert_eq!(server.clients[0].transfers.len(), 1);
+        assert_eq!(server.clients[0].pushed_transfer_bytes, 4096);
+        server.clients[0].transfers.get_mut(&0x9999).unwrap().last_activity =
+            Instant::now() - Duration::from_secs(61);
+        server.poll(Duration::ZERO).unwrap();
+        assert!(server.clients[0].transfers.is_empty());
+        assert_eq!(server.clients[0].pushed_transfer_bytes, 0);
+        assert_eq!(server.clients[0].drops.transfer_expired, 1);
+
+        // Part C: Disconnect clears all per-connection maps.
+        let conn = server.clients[0].conn_id;
+        server.prompts.insert(
+            1,
+            PromptRegistration { client: 42, choices: vec![("A".into(), 0, 1)] },
+        );
+        server.images.held.insert(conn, super::super::images::Held::default());
+        server.lifecycle.last_input.insert(conn, 10);
+        server.lifecycle.held.insert(conn);
+        server.pending_latency.insert(conn, Vec::new());
+        server.disconnect_vm_client(42);
+        assert!(server.clients.is_empty());
+        assert!(server.prompts.is_empty());
+        assert!(server.take_prompt_replies().iter().any(|r| r.id == 1 && matches!(r.answer, PromptAnswer::Null)));
+        assert!(server.images.held.is_empty());
+        assert!(server.lifecycle.last_input.is_empty());
+        assert!(server.lifecycle.held.is_empty());
+        assert!(server.pending_latency.is_empty());
+        assert_eq!(server.take_closed_connections(), vec![conn]);
+
+        // Part B: pending_ui and pushed files share the outgoing queue cap and end the link.
+        let mut limits = ClientLimits::default();
+        limits.max_out_queue_bytes = 32 * 1024;
+        let config2 = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            client_limits: limits,
+            ..ServerConfig::default()
+        };
+        let mut server2 = Server::bind(config2).unwrap();
+        let addr2 = server2.local_addr().unwrap();
+        let _peer2 = MockClient::login(&mut server2, addr2);
+        let conn2 = server2.clients[0].conn_id;
+        server2.clients[0].vm_client = Some(99);
+        server2.clients[0].skin_sent = false;
+        server2.clients[0].out.clear();
+        server2.clients[0].send(S2C_OUTPUT, &vec![b'U'; 20 * 1024]);
+        assert!(server2.clients[0].pending_ui_bytes >= 20 * 1024);
+        assert!(!server2.clients[0].out_overflow);
+
+        // Pushing a 16 KiB file pushes combined total past 32 KiB -> overflow + link ended.
+        server2.send_file(&[99], 0xaaaa, 0, "big.bin", "##action=ftp", vec![0xab; 16 * 1024]);
+        assert!(server2.clients[0].out_overflow);
+        assert!(server2.clients[0].transfers.is_empty());
+        assert!(server2.clients[0].total_queued_bytes() <= 32 * 1024);
+        server2.poll(Duration::ZERO).unwrap();
+        assert!(server2.clients.is_empty());
+        assert!(server2.take_closed_connections().contains(&conn2));
+    }
+
+    #[test]
+    fn item7_admitted_frame_size_cap_ends_link_before_command_dispatch() {
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let (mut c, _peer) = loopback_client();
+        let key = 0x1234_5678;
+        c.phase = Phase::Active;
+        c.key = Some(key);
+        c.skin_sent = true;
+        c.apply_limits(&server.config.client_limits);
+        server.clients.push(c);
+
+        // 64 KiB + 1 plaintext Topic frame is rejected before decrypt_body / on_command.
+        let oversize = Frame {
+            typ: C2S_TOPIC,
+            payload: encrypt_body(&vec![b't'; 64 * 1024 + 2], key),
+        };
+        let err = server.handle_frame(0, 1, oversize).unwrap_err();
+        assert_eq!(err, "quit reason 2");
+        assert_eq!(server.clients[0].drops.frame_oversize, 1);
+        assert!(server.take_topics().is_empty());
+        let frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+        assert_eq!(frames, vec![(S2C_QUIT, 2u16.to_le_bytes().to_vec())]);
+
+        // Manifest-scaled C2S_RESDECLARE cap: 20,000 resources -> 80,000-byte cap.
+        let big_resources: Vec<ResourceFile> = (0u32..20_000)
+            .map(|i| ResourceFile { id: i + 1, kind: 3, name: String::new(), data: Arc::from([]), data_crc: 0 })
+            .collect();
+        let mut server_big = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            resources: big_resources,
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let (mut c2, _peer2) = loopback_client();
+        c2.phase = Phase::Active;
+        c2.key = Some(key);
+        c2.skin_sent = true;
+        c2.apply_limits(&server_big.config.client_limits);
+        server_big.clients.push(c2);
+        let ok_resdecl = Frame {
+            typ: C2S_RESDECLARE,
+            payload: encrypt_body(&vec![0u8; 70_000], key),
+        };
+        assert!(server_big.handle_frame(0, 1, ok_resdecl).is_ok());
+        let bad_resdecl = Frame {
+            typ: C2S_RESDECLARE,
+            payload: encrypt_body(&vec![0u8; 90_000], key),
+        };
+        assert_eq!(server_big.handle_frame(0, 2, bad_resdecl).unwrap_err(), "quit reason 2");
+        assert_eq!(server_big.clients[0].drops.frame_oversize, 1);
+
+        // Over real TCP, a 100-byte C2S_RESOURCE (> 64 B small-control cap) ends the link.
+        let addr = server.local_addr().unwrap();
+        server.clients.clear();
+        let mut client = MockClient::login(&mut server, addr);
+        let _ = client.read_until(S2C_CLIENT_READY);
+        client.send(&mut server, C2S_RESOURCE, &vec![0u8; 100]);
+        assert!(server.clients.is_empty(), "oversize control frame must end link");
+        let quit_frames = client.read_until(S2C_QUIT);
+        assert_eq!(quit_frames.last().unwrap(), &(S2C_QUIT, 2u16.to_le_bytes().to_vec()));
+    }
+
+    fn assert_peer_closed(server: &mut Server, peer: &mut TcpStream) {
+        peer.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut buf = [0u8; 16];
+        loop {
+            server.poll(Duration::from_millis(2)).unwrap();
+            match peer.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => panic!("expected closed link with no reply, got {n} bytes: {:02x?}", &buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    return;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    assert!(Instant::now() < deadline, "peer was not closed before deadline");
+                }
+                Err(e) => panic!("unexpected read error: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn accept_limits_enforce_total_preadmit_per_ip_and_connect_rate() {
+        // Exercise strict loopback opt-in with deliberately small per-IP limits.
+        let limits = crate::net::limits::NetLimits {
+            limit_loopback: true, max_preadmit_per_ip: 4, max_connects_per_ip: 10, ..Default::default()
+        };
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), limits, ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let mut held_peers: Vec<TcpStream> = Vec::new();
+        for _ in 0..4 {
+            held_peers.push(TcpStream::connect(addr).unwrap());
+            server.poll(Duration::from_millis(2)).unwrap();
+        }
+        assert_eq!(server.clients.len(), 4);
+
+        // 5th pre-admission connection from the same address is closed at once.
+        let mut fifth = TcpStream::connect(addr).unwrap();
+        assert_peer_closed(&mut server, &mut fifth);
+        assert_eq!(server.clients.len(), 4);
+        assert_eq!(server.limit_stats().rejected_preadmit_per_ip, 1);
+
+        // Close those 4, then make 6 more connections (total 10 in 10 s).
+        drop(held_peers);
+        for _ in 0..20 {
+            server.poll(Duration::from_millis(2)).unwrap();
+            if server.clients.is_empty() {
+                break;
+            }
+        }
+        assert!(server.clients.is_empty());
+        for _ in 0..6 {
+            let p = TcpStream::connect(addr).unwrap();
+            server.poll(Duration::from_millis(2)).unwrap();
+            drop(p);
+            for _ in 0..20 {
+                server.poll(Duration::from_millis(2)).unwrap();
+                if server.clients.is_empty() {
+                    break;
+                }
+            }
+        }
+        // 11th connection within 10 s hits the per-IP connect rate limit.
+        let mut eleventh = TcpStream::connect(addr).unwrap();
+        assert_peer_closed(&mut server, &mut eleventh);
+        assert_eq!(server.limit_stats().rejected_connect_rate, 1);
+
+        // Advancing 10 s lets the address connect again.
+        server.advance_clock(Duration::from_secs(10));
+        let _ok = TcpStream::connect(addr).unwrap();
+        server.poll(Duration::from_millis(2)).unwrap();
+        assert_eq!(server.clients.len(), 1);
+
+        // 2. Total link cap (configured small for test) counts admitted + pre-admit links,
+        //    and pre-admit total cap frees a slot once a link is admitted.
+        let mut limits = super::super::limits::NetLimits::default();
+        limits.max_connections = 3;
+        limits.max_preadmit_total = 2;
+        limits.max_preadmit_per_ip = 4;
+        limits.max_connects_per_ip = 20;
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), limits, ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let _a = MockClient::login(&mut server, addr); // admitted (1 total, 0 pre-admit)
+        let _p1 = TcpStream::connect(addr).unwrap();
+        let _p2 = TcpStream::connect(addr).unwrap();
+        server.poll(Duration::from_millis(2)).unwrap();
+        assert_eq!(server.clients.len(), 3);
+
+        // 4th link hits total cap (3).
+        let mut over_total = TcpStream::connect(addr).unwrap();
+        assert_peer_closed(&mut server, &mut over_total);
+        assert_eq!(server.limit_stats().rejected_total_links, 1);
+
+        // Drop admitted link: now 2 total, 2 pre-admit -> hits pre-admit total cap (2).
+        drop(_a);
+        for _ in 0..20 {
+            server.poll(Duration::from_millis(2)).unwrap();
+            if server.clients.len() == 2 {
+                break;
+            }
+        }
+        let mut over_preadmit = TcpStream::connect(addr).unwrap();
+        assert_peer_closed(&mut server, &mut over_preadmit);
+        assert_eq!(server.limit_stats().rejected_preadmit_total, 1);
+    }
+
+    #[test]
+    fn admission_applies_before_the_next_coalesced_frame() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut peer = MockClient::handshake(&mut server, addr);
+        let mut batch = encode_c2s(peer.seq, C2S_LOGIN, b"guest", peer.key).unwrap();
+        let href = "x".repeat(5000);
+        let mut body = href.as_bytes().to_vec();
+        body.push(0);
+        batch.extend(encode_c2s(peer.seq + 1, C2S_TOPIC, &body, peer.key).unwrap());
+        peer.stream.write_all(&batch).unwrap();
+        // The second frame may stay in TCP until the next poll.
+        server.poll(Duration::ZERO).unwrap();
+        server.poll(Duration::ZERO).unwrap();
+        assert_eq!(server.take_topics().pop().unwrap().href, href);
+    }
+
+    #[test]
+    fn loopback_mock_clients_can_wait_together_and_reconnect_with_defaults() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
+        let mut server = Server::bind(config).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+        for _ in 0..2 {
+            let mut peers: Vec<_> = (0..40).map(|_| MockClient::login(&mut server, addr)).collect();
+            let logins = server.take_logins();
+            assert_eq!(logins.len(), peers.len());
+            for (login, peer) in logins.into_iter().zip(&mut peers) {
+                assert!(server.admit_login(login.connection));
+                server.poll(Duration::ZERO).unwrap();
+                peer.read_until(S2C_CLIENT_READY);
+                peer.send(&mut server, C2S_KEEPALIVE, &[]);
+                assert_eq!(peer.read_until(S2C_KEEPALIVE).last().unwrap().1, Vec::<u8>::new());
+            }
+            drop(peers);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !server.clients.is_empty() {
+                server.poll(Duration::from_millis(2)).unwrap();
+                assert!(Instant::now() < deadline);
+            }
+        }
+    }
+
+    #[test]
+    fn held_login_releases_capacity_on_admission_and_refusal() {
+        let limits = crate::net::limits::NetLimits { max_preadmit_total: 1, ..Default::default() };
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), limits, ..Default::default()
+        }).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+        let mut held = MockClient::login(&mut server, addr);
+        let login = server.take_logins().pop().unwrap();
+        let mut waiting = TcpStream::connect(addr).unwrap();
+        assert_peer_closed(&mut server, &mut waiting);
+        server.send_to_clients(&[], S2C_TEXT_OUTPUT, b"broadcast");
+        held.send(&mut server, C2S_SYNC_MARKER, b"before");
+        held.send(&mut server, C2S_TOPIC, b"held=1\0");
+        assert!(server.take_topics().is_empty());
+        assert!(!server.clients[0].intake.blocked());
+        assert!(held.nothing_pending());
+        assert!(server.admit_login(login.connection));
+        server.poll(Duration::ZERO).unwrap();
+        held.read_until(S2C_CLIENT_READY);
+        held.send(&mut server, C2S_SYNC_MARKER, b"after");
+        assert_eq!(held.read_until(S2C_SYNC_MARKER).last().unwrap().1, b"after");
+
+        let _refused = MockClient::login(&mut server, addr);
+        let refused = server.take_logins().pop().unwrap();
+        assert!(server.refuse_banned(refused.connection, None));
+        let _next = MockClient::login(&mut server, addr);
+        assert_eq!(server.take_logins().len(), 1);
+    }
+
+    #[test]
+    fn accept_error_is_counted_and_server_keeps_serving() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let _existing = MockClient::login(&mut server, addr);
+        assert_eq!(server.clients.len(), 1);
+
+        // Inject transient per-connection and resource accept errors.
+        server.inject_accept_error(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "peer reset before accept",
+        ));
+        server.inject_accept_error(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "connection aborted in backlog",
+        ));
+        #[cfg(windows)]
+        let resource_err = io::Error::from_raw_os_error(10024); // WSAEMFILE
+        #[cfg(not(windows))]
+        let resource_err = io::Error::new(io::ErrorKind::Other, "too many open files");
+        server.inject_accept_error(resource_err);
+
+        // Poll handles all three transient errors without stopping the server.
+        server.poll(Duration::ZERO).unwrap();
+        assert_eq!(server.accept_errors(), 3);
+
+        // A new real TCP client still connects and logs in while the existing one stays alive.
+        let _second = MockClient::login(&mut server, addr);
+        assert_eq!(server.clients.len(), 2);
+
+        // A fatal listening-socket error stops the server with a clear message.
+        #[cfg(windows)]
+        let fatal_err = io::Error::from_raw_os_error(10038); // WSAENOTSOCK
+        #[cfg(not(windows))]
+        let fatal_err = io::Error::new(io::ErrorKind::InvalidInput, "not a listening socket");
+        server.inject_accept_error(fatal_err);
+        let err = server.poll(Duration::ZERO).unwrap_err();
+        assert!(
+            err.to_string().contains("listening socket failed"),
+            "unexpected fatal message: {err}"
+        );
+        assert_eq!(server.accept_errors(), 4);
+    }
+
+    #[test]
+    fn preadmit_oversized_frame_header_ends_link_without_buffering() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        server.set_login_gate(true);
+        let addr = server.local_addr().unwrap();
+
+        // 1. Pre-handshake short header announcing 4097 bytes (no body sent at all).
+        let mut p1 = TcpStream::connect(addr).unwrap();
+        p1.write_all(&[0x00, 0x01, 0x10, 0x01]).unwrap();
+        assert_peer_closed(&mut server, &mut p1);
+        assert!(server.clients.is_empty());
+
+        // 2. Pre-handshake extended header announcing 16 MiB (0xffffff).
+        let mut p2 = TcpStream::connect(addr).unwrap();
+        p2.write_all(&[0x00, 0xa0, 0x00, 0x06, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff])
+            .unwrap();
+        assert_peer_closed(&mut server, &mut p2);
+        assert!(server.clients.is_empty());
+
+        // 3. Held login (post-handshake, still not admitted): 4 KiB cap still applies.
+        let mut held = MockClient::login(&mut server, addr);
+        let login = server.take_logins().pop().unwrap();
+        assert_eq!(server.clients.len(), 1);
+        held.stream
+            .write_all(&[0x00, 0x08, 0x00, 0x16, 0x10, 0x01])
+            .unwrap();
+        assert_peer_closed(&mut server, &mut held.stream);
+        assert!(server.clients.is_empty());
+        assert!(!server.admit_login(login.connection));
+
+        // 4. After admission, the pre-admission cap is replaced by max_admitted_frame_bytes (None by default).
+        let mut admitted = MockClient::login(&mut server, addr);
+        let login = server.take_logins().pop().unwrap();
+        assert!(server.admit_login(login.connection));
+        server.poll(Duration::ZERO).unwrap();
+        admitted.read_until(S2C_CLIENT_READY);
+        let href = "x".repeat(5000);
+        admitted.send(&mut server, C2S_TOPIC, href.as_bytes());
+        assert_eq!(server.take_topics().pop().unwrap().href, href);
+    }
+
+    #[test]
+    fn connection_test_answers_five_per_minute_then_drops() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let req = encode_frame(C2S_CONNECTION_TEST, &[]).unwrap();
+
+        // First 5 connection tests each get s2c 0x00bf [1] and close.
+        for i in 0..5 {
+            let mut peer = TcpStream::connect(addr).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            peer.write_all(&req).unwrap();
+            let mut reply = [0u8; 5];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            peer.set_nonblocking(true).unwrap();
+            let mut got = 0usize;
+            while got < reply.len() {
+                server.poll(Duration::from_millis(2)).unwrap();
+                match peer.read(&mut reply[got..]) {
+                    Ok(0) => panic!("connection test #{i} closed before reply"),
+                    Ok(n) => got += n,
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                        assert!(Instant::now() < deadline, "connection test #{i} timed out");
+                    }
+                    Err(e) => panic!("read failed: {e}"),
+                }
+            }
+            assert_eq!(reply, [0x00, 0xbf, 0x00, 0x01, 0x01]);
+            assert_peer_closed(&mut server, &mut peer);
+            assert!(server.clients.is_empty());
+        }
+
+        // 6th within the same minute is dropped with no reply.
+        let mut sixth = TcpStream::connect(addr).unwrap();
+        sixth.write_all(&req).unwrap();
+        assert_peer_closed(&mut server, &mut sixth);
+        assert_eq!(server.limit_stats().rejected_conn_test_rate, 1);
+
+        // After 60 s the rate window expires and connection test answers again.
+        server.advance_clock(Duration::from_secs(60));
+        let mut again = TcpStream::connect(addr).unwrap();
+        again.write_all(&req).unwrap();
+        again.set_nonblocking(true).unwrap();
+        let mut reply = [0u8; 5];
+        let mut got = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while got < reply.len() {
+            server.poll(Duration::from_millis(2)).unwrap();
+            match again.read(&mut reply[got..]) {
+                Ok(0) => panic!("post-window connection test closed before reply"),
+                Ok(n) => got += n,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                    assert!(Instant::now() < deadline);
+                }
+                Err(e) => panic!("read failed: {e}"),
+            }
+        }
+        assert_eq!(reply, [0x00, 0xbf, 0x00, 0x01, 0x01]);
+    }
+
+    #[test]
+    fn proof_failure_counter_bans_and_expires_through_server_api() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let peer: std::net::IpAddr = "203.0.113.42".parse().unwrap();
+
+        for _ in 0..9 {
+            assert!(!server.record_proof_failure(peer));
+            assert!(!server.is_proof_banned(peer));
+        }
+        assert!(server.record_proof_failure(peer));
+        assert!(server.is_proof_banned(peer));
+        assert_eq!(server.limit_stats().rejected_proof_ban, 1);
+
+        server.advance_clock(Duration::from_secs(299));
+        assert!(server.is_proof_banned(peer));
+        assert_eq!(server.limit_stats().rejected_proof_ban, 2);
+
+        server.advance_clock(Duration::from_secs(1));
+        assert!(!server.is_proof_banned(peer));
+    }
+
+    #[test]
+    fn forced_panic_in_one_link_ends_only_that_link_and_second_link_keeps_working() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let mut a = MockClient::login(&mut server, addr);
+        let mut b = MockClient::login(&mut server, addr);
+        assert_eq!(server.clients.len(), 2);
+        let conn_a = server.clients[0].conn_id;
+        let conn_b = server.clients[1].conn_id;
+
+        // Force a panic while handling C2S_KEEPALIVE on link A only.
+        server.panic_on_c2s = Some((conn_a, C2S_KEEPALIVE));
+
+        // Previously accepted items from the failed link must also disappear.
+        a.stream.write_all(&encode_c2s(9, C2S_TOPIC, b"?discard=1\0", a.key).unwrap()).unwrap();
+        // Both clients send frames concurrently.
+        let frame_a = encode_c2s(10, C2S_KEEPALIVE, &[], a.key).unwrap();
+        a.stream.write_all(&frame_a).unwrap();
+        let frame_b = encode_c2s(10, C2S_KEEPALIVE, &[], b.key).unwrap();
+        b.stream.write_all(&frame_b).unwrap();
+        let topic_b = encode_c2s(11, C2S_TOPIC, b"?still_alive=1\0", b.key).unwrap();
+        b.stream.write_all(&topic_b).unwrap();
+
+        // Poll must succeed (no panic escapes, server keeps running).
+        for _ in 0..20 {
+            server.poll(Duration::from_millis(5)).unwrap();
+            if server.clients.len() == 1 && server.topics.iter().any(|t| t.connection == conn_b) {
+                break;
+            }
+        }
+        // Only link A was ended; link B stays live.
+        assert_eq!(server.clients.len(), 1);
+        assert_eq!(server.clients[0].conn_id, conn_b);
+
+        // Link A's socket sees EOF or reset (server shut it down).
+        a.stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut drain = [0u8; 256];
+        let mut saw_eof = false;
+        for _ in 0..16 {
+            match a.stream.read(&mut drain) {
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => {
+                    saw_eof = true;
+                    break;
+                }
+                Err(e) => panic!("expected EOF or reset: {e}"),
+            }
+        }
+        assert!(saw_eof, "panicking link A must be closed");
+
+        // Link B received its keepalive reply and its Topic reached the queue.
+        let frames_b = b.read_until(S2C_KEEPALIVE);
+        assert!(frames_b.iter().any(|(t, _)| *t == S2C_KEEPALIVE));
+        let topics = server.take_topics();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].connection, conn_b);
+        assert_eq!(topics[0].href, "still_alive=1");
+
+        // Link B continues to be served on subsequent polls.
+        b.send(&mut server, C2S_KEEPALIVE, &[]);
+        server.poll(Duration::from_millis(10)).unwrap();
+        let more_b = b.read_until(S2C_KEEPALIVE);
+        assert!(more_b.iter().any(|(t, _)| *t == S2C_KEEPALIVE));
+    }
+
+    #[test]
+    fn resumed_input_fault_discards_its_link_once() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            client_limits: ClientLimits { topics_per_tick: 1, ..Default::default() },
+            ..Default::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut first = MockClient::login(&mut server, addr);
+        let mut second = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        server.set_login_gate(true);
+
+        first.send(&mut server, C2S_TOPIC, b"first\0");
+        first.send(&mut server, C2S_TOPIC, b"second\0");
+        assert!(server.clients[0].intake.blocked());
+        assert_eq!(server.take_topics()[0].href, "first");
+        server.panic_on_c2s = Some((conn, C2S_TOPIC));
+        server.new_tick();
+        server.poll(Duration::ZERO).unwrap();
+
+        assert_eq!(server.clients.len(), 1);
+        assert!(server.take_topics().is_empty());
+        assert_eq!(server.take_failed_links(), vec![conn]);
+        assert!(server.take_closed_connections().is_empty());
+        second.send(&mut server, C2S_KEEPALIVE, &[]);
+        assert_eq!(second.read_until(S2C_KEEPALIVE).last().unwrap().0, S2C_KEEPALIVE);
+    }
+
+    #[test]
+    fn vm_unwind_closes_all_peers_without_resuming_dispatch() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let (address_tx, address_rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(move || {
+            let mut server = Server::bind(config).unwrap();
+            address_tx.send(server.local_addr().unwrap()).unwrap();
+            ready_rx.recv().unwrap();
+            server.poll(Duration::ZERO).unwrap();
+            assert_eq!(server.clients.len(), 2);
+            crate::runtime::with_test_vm(|vm| {
+                let _bound = vm.exec.bind_world(&vm.world);
+                server.dispatch_shared(1, "login bind", |_| {
+                    // The fixture stores its new object into global[0]. Hold
+                    // a reader so the actual VM write unwinds after allocation.
+                    let _held = vm.world.globals.borrow();
+                    let _ = vm.call(0, Vec::new(), 0, crate::runtime::WORLD);
+                });
+            });
+        }).unwrap();
+        let addr = address_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let peers = [TcpStream::connect(addr).unwrap(), TcpStream::connect(addr).unwrap()];
+        ready_tx.send(()).unwrap();
+        let fatal = super::super::panic_payload_text(&*worker.join().unwrap_err());
+        assert!(fatal.contains("shared game state during login bind") && fatal.contains("borrowed"), "{fatal}");
+        for mut peer in peers {
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            match peer.read(&mut [0]) {
+                Ok(0) => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => {}
+                result => panic!("worker failed to close its socket: {result:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn key_with_line_break_is_rejected_and_ban_log_is_single_line() {
+        fn build_login_with_key(name: &[u8]) -> Vec<u8> {
+            fn tfm_encode(data: &mut [u8], key: &[u8]) {
+                let mut sum = 0u8;
+                let mut key_idx = 0usize;
+                for i in (0..data.len()).rev() {
+                    let plain = data[i];
+                    let next_sum = sum.wrapping_add(plain);
+                    data[i] = plain.wrapping_add(key[key_idx]).wrapping_add(sum);
+                    sum = next_sum;
+                    key_idx = if key_idx + 1 < key.len() { key_idx + 1 } else { 0 };
+                }
+            }
+            let mut record = vec![0u8; name.len() + 1 + 7];
+            record[0] = (name.len() + 1) as u8;
+            record[1..1 + name.len()].copy_from_slice(name);
+            let n = record.len();
+            record[n - 2] = record[..n - 2].iter().fold(0u8, |a, &b| a ^ b);
+            record[n - 1] = record[..n - 1].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+            tfm_encode(&mut record, LOGIN_TFM_KEY);
+            let mut body = vec![0, 0]; // empty TopicData, mode 0
+            body.extend_from_slice(&record);
+            body.extend_from_slice(&[0; 6]);
+            body
+        }
+
+        // Control-character and line-break keys are refused at decode time.
+        for bad in [
+            &b"Evil\nForged"[..],
+            &b"Evil\rForged"[..],
+            &b"Evil\tTab"[..],
+            &b"Evil\x1bEsc"[..],
+            &b"Evil\x7fDel"[..],
+            "Evil\u{2028}Sep".as_bytes(),
+            "Evil\u{2029}Para".as_bytes(),
+        ] {
+            let body = build_login_with_key(bad);
+            assert_eq!(
+                parse_login(&body, &[]).account_key,
+                None,
+                "control-char key {:?} must be rejected",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Clean keys still decode normally.
+        for name in ["Clean Player_1", "A.J-X", "O'Brien", "MixedCase99", "Café"] {
+            let good = build_login_with_key(name.as_bytes());
+            assert_eq!(parse_login(&good, &[]).account_key.as_deref(), Some(name));
+        }
+
+        // Defense in depth: even if a crafted key with line breaks reaches the
+        // ban log formatter directly, it produces strictly one log line.
+        let ban_line = super::super::log_limit::format_ban_denial_log(
+            "Evil\nDenied access to 'Admin' connecting from 1.2.3.4\r",
+            "10.0.0.5".parse().unwrap(),
+        );
+        assert_eq!(ban_line.lines().count(), 1);
+        assert!(!ban_line.contains('\n'));
+        assert!(!ban_line.contains('\r'));
+    }
+
+    #[test]
+    fn capture_open_failure_disables_capture_for_link_without_stopping_server() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        // Point capture_dir at a regular file so opening `dir/link-1.s2c` fails.
+        let blocker = std::env::temp_dir().join(format!(
+            "rustyond-wp113-cap-blocker-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        server.capture_dir = Some(blocker.clone());
+
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        assert_eq!(server.clients.len(), 1);
+        assert!(server.clients[0].capture.is_none(), "capture must be disabled on open failure");
+
+        // Link continues operating normally.
+        client.send(&mut server, C2S_KEEPALIVE, &[]);
+        server.poll(Duration::from_millis(10)).unwrap();
+        let frames = client.read_until(S2C_KEEPALIVE);
+        assert!(frames.iter().any(|(t, _)| *t == S2C_KEEPALIVE));
+
+        let _ = std::fs::remove_file(&blocker);
     }
 }

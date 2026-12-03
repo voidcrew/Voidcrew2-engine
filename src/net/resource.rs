@@ -1,6 +1,8 @@
 //! Resource ids, resource payload cipher, gzip bundles and 0x009f packets
 //! (Fugue net/resource.cpp, net/respump.cpp, net/inflate.cpp).
 
+use std::sync::Arc;
+
 use super::bytes::{le32, Writer};
 
 // Table n is the remainder for one input byte followed by n zero bytes.
@@ -81,20 +83,19 @@ pub fn decode_resource(wire: &[u8], id: u32) -> Vec<u8> {
     out
 }
 
-/// Standard gzip CRC-32 (poly 0xEDB88320), required by Fugue's gunzip.
+#[cfg(test)]
 fn gzip_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-        }
-    }
-    !crc
+    crc32fast::hash(data)
 }
+
+const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff];
+const EMPTY_STORED_BLOCK: [u8; 5] = [0x01, 0x00, 0x00, 0xff, 0xff];
+const STORED_BLOCK_MAX: usize = 0xffff;
+const STORED_BLOCK_STRIDE: usize = 5 + STORED_BLOCK_MAX;
 
 /// A valid gzip stream using DEFLATE "stored" (uncompressed) blocks. Fugue's
 /// inflater supports block type 0, so no compressor dependency is needed.
+#[cfg(test)]
 pub fn gzip_stored(data: &[u8]) -> Vec<u8> {
     let mut w = Writer::with_capacity(data.len() + 64);
     // gzip header: magic, deflate, no flags, mtime=0, XFL=0, OS=255 (unknown).
@@ -117,6 +118,7 @@ pub fn gzip_stored(data: &[u8]) -> Vec<u8> {
 
 /// One record inside a load_rsc gzip bundle:
 ///   [rl u32][0x01], then rl bytes of [1][id u32][8 pad][size u32][name\0][file bytes].
+#[cfg(test)]
 fn bundle_record(id: u32, name: &str, data: &[u8]) -> Vec<u8> {
     let mut r = Vec::with_capacity(17 + name.len() + 1 + data.len());
     r.push(1);
@@ -131,6 +133,7 @@ fn bundle_record(id: u32, name: &str, data: &[u8]) -> Vec<u8> {
     w.finish()
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct BundleFile {
     pub id: u32,
@@ -139,12 +142,202 @@ pub struct BundleFile {
 }
 
 /// Build a gzipped bundle holding one record per declared resource.
+#[cfg(test)]
 pub fn build_bundle(files: &[BundleFile]) -> Vec<u8> {
     let mut plain = Vec::new();
     for f in files {
         plain.extend_from_slice(&bundle_record(f.id, &f.name, &f.data));
     }
     gzip_stored(&plain)
+}
+
+/// Shared-buffer file entry for [`BundleStream`]: borrows the manifest's
+/// `Arc<[u8]>` directly instead of copying resource bytes per client.
+#[derive(Clone, Debug)]
+pub struct SharedBundleFile {
+    pub id: u32,
+    pub name: String,
+    pub data: Arc<[u8]>,
+    pub data_crc: u32,
+}
+
+/// Write the 23 + `name.len()` byte header preceding a file's data inside a
+/// `load_rsc` bundle record.
+fn bundle_record_header(id: u32, name: &str, data_len: usize) -> Vec<u8> {
+    let inner_len = 17 + name.len() + 1 + data_len;
+    let mut h = Vec::with_capacity(23 + name.len());
+    h.extend_from_slice(&(inner_len as u32).to_le_bytes());
+    h.push(1);
+    h.push(1);
+    h.extend_from_slice(&id.to_le_bytes());
+    h.extend_from_slice(&[0u8; 8]);
+    h.extend_from_slice(&(data_len as u32).to_le_bytes());
+    h.extend_from_slice(name.as_bytes());
+    h.push(0);
+    h
+}
+
+/// Virtual gzip-stored `load_rsc` bundle backed by shared `Arc<[u8]>` slices.
+///
+/// Produces byte-for-byte identical output to [`build_bundle`], materializing
+/// only the requested packet range when the client pulls it, so declaring the
+/// whole `.rsc` manifest never copies file bytes per connection.
+#[derive(Clone, Debug)]
+pub struct BundleStream {
+    files: Vec<SharedBundleFile>,
+    /// Cumulative plain-stream start offset for each file (len = files.len() + 1).
+    plain_offsets: Vec<usize>,
+    plain_len: usize,
+    compressed_len: usize,
+    crc32: u32,
+}
+
+impl BundleStream {
+    pub fn new(files: Vec<SharedBundleFile>) -> Self {
+        let mut plain_offsets = Vec::with_capacity(files.len() + 1);
+        let mut plain_len = 0usize;
+        let mut crc = crc32fast::Hasher::new();
+        plain_offsets.push(0);
+        for f in &files {
+            let hdr = bundle_record_header(f.id, &f.name, f.data.len());
+            crc.update(&hdr);
+            crc.combine(&crc32fast::Hasher::new_with_initial_len(f.data_crc, f.data.len() as u64));
+            plain_len += hdr.len() + f.data.len();
+            plain_offsets.push(plain_len);
+        }
+        let num_blocks = if plain_len == 0 {
+            1
+        } else {
+            plain_len.div_ceil(STORED_BLOCK_MAX)
+        };
+        let compressed_len = GZIP_HEADER.len() + plain_len + num_blocks * 5 + 8;
+        Self {
+            files,
+            plain_offsets,
+            plain_len,
+            compressed_len,
+            crc32: crc.finalize(),
+        }
+    }
+
+    pub fn plain_len(&self) -> usize {
+        self.plain_len
+    }
+
+    pub fn compressed_len(&self) -> usize {
+        self.compressed_len
+    }
+
+    /// Approximate per-link heap bytes owned by this bundle (excluding the
+    /// shared `Arc<[u8]>` file payloads).
+    #[cfg(test)]
+    pub fn owned_metadata_bytes(&self) -> usize {
+        self.files.capacity() * std::mem::size_of::<SharedBundleFile>()
+            + self.files.iter().map(|f| f.name.capacity()).sum::<usize>()
+            + self.plain_offsets.capacity() * std::mem::size_of::<usize>()
+    }
+
+    #[cfg(test)]
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    #[cfg(test)]
+    pub fn file_ptrs(&self) -> Vec<*const u8> {
+        self.files.iter().map(|f| f.data.as_ptr()).collect()
+    }
+
+    /// Materialize compressed bytes in `[start..end]` (`end <= compressed_len`).
+    pub fn read_range(&self, start: usize, end: usize) -> Vec<u8> {
+        let end = end.min(self.compressed_len);
+        if start >= end {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(end - start);
+        let mut pos = start;
+
+        // 1. 10-byte gzip header.
+        if pos < GZIP_HEADER.len() {
+            let stop = end.min(GZIP_HEADER.len());
+            out.extend_from_slice(&GZIP_HEADER[pos..stop]);
+            pos = stop;
+        }
+
+        // 2. Stored DEFLATE blocks.
+        let body_end = self.compressed_len - 8;
+        if self.plain_len == 0 {
+            if pos < end && pos < body_end {
+                let stop = end.min(body_end);
+                out.extend_from_slice(&EMPTY_STORED_BLOCK[pos - GZIP_HEADER.len()..stop - GZIP_HEADER.len()]);
+                pos = stop;
+            }
+        } else {
+            while pos < end && pos < body_end {
+                let rel = pos - GZIP_HEADER.len();
+                let block_idx = rel / STORED_BLOCK_STRIDE;
+                let in_block = rel % STORED_BLOCK_STRIDE;
+                let plain_start = block_idx * STORED_BLOCK_MAX;
+                let block_data_len = (self.plain_len - plain_start).min(STORED_BLOCK_MAX);
+                if in_block < 5 {
+                    let last = plain_start + block_data_len == self.plain_len;
+                    let n = block_data_len as u16;
+                    let n_bytes = n.to_le_bytes();
+                    let inv_bytes = (!n).to_le_bytes();
+                    let hdr = [u8::from(last), n_bytes[0], n_bytes[1], inv_bytes[0], inv_bytes[1]];
+                    let take = (5 - in_block).min(end - pos);
+                    out.extend_from_slice(&hdr[in_block..in_block + take]);
+                    pos += take;
+                } else {
+                    let data_off = in_block - 5;
+                    let plain_off = plain_start + data_off;
+                    let take = (block_data_len - data_off).min(end - pos);
+                    self.copy_plain_range(plain_off, take, &mut out);
+                    pos += take;
+                }
+            }
+        }
+
+        // 3. 8-byte gzip trailer (CRC32 + ISIZE).
+        if pos < end {
+            let mut trailer = [0u8; 8];
+            trailer[0..4].copy_from_slice(&self.crc32.to_le_bytes());
+            trailer[4..8].copy_from_slice(&(self.plain_len as u32).to_le_bytes());
+            let tr_off = pos - body_end;
+            let take = (8 - tr_off).min(end - pos);
+            out.extend_from_slice(&trailer[tr_off..tr_off + take]);
+        }
+
+        out
+    }
+
+    fn copy_plain_range(&self, mut plain_off: usize, mut remaining: usize, out: &mut Vec<u8>) {
+        if remaining == 0 {
+            return;
+        }
+        let mut fi = self.plain_offsets.partition_point(|&o| o <= plain_off).saturating_sub(1);
+        while remaining > 0 {
+            let f = &self.files[fi];
+            let file_start = self.plain_offsets[fi];
+            let in_file = plain_off - file_start;
+            let hdr_len = 23 + f.name.len();
+            if in_file < hdr_len {
+                let hdr = bundle_record_header(f.id, &f.name, f.data.len());
+                let take = (hdr_len - in_file).min(remaining);
+                out.extend_from_slice(&hdr[in_file..in_file + take]);
+                plain_off += take;
+                remaining -= take;
+            } else {
+                let data_off = in_file - hdr_len;
+                let take = (f.data.len() - data_off).min(remaining);
+                out.extend_from_slice(&f.data[data_off..data_off + take]);
+                plain_off += take;
+                remaining -= take;
+            }
+            if plain_off == self.plain_offsets[fi + 1] {
+                fi += 1;
+            }
+        }
+    }
 }
 
 /// 0x009f DATA packet (packet >= 1), with the already-enciphered payload.
@@ -165,6 +358,7 @@ pub fn make_pull(rid: u32, next_pkt: u32) -> Vec<u8> {
 
 /// Uncompressed size of a `build_bundle` payload, used by the stock bundle
 /// offer's size field.
+#[cfg(test)]
 pub fn bundle_plain_size(files: &[BundleFile]) -> usize {
     // Each record is [rl u32][flag u8] + [1][id u32][8 pad][size u32][name\0][data],
     // i.e. 23 + name + data bytes. The old 22-byte count omitted the leading
@@ -373,5 +567,69 @@ mod tests {
         // Stored-block framing: BFINAL=1, BTYPE=00, LEN, ~LEN.
         assert_eq!(bundle[10], 1);
         assert_eq!(u16::from_le_bytes([bundle[11], bundle[12]]), record.len() as u16);
+    }
+
+    #[test]
+    fn bundle_stream_matches_build_bundle_across_boundaries_and_chunks() {
+        let cases: Vec<Vec<(u32, &str, Vec<u8>)>> = vec![
+            vec![],
+            vec![(1, "empty.bin", vec![])],
+            vec![(2, "small.dmi", b"PNGDATA".to_vec())],
+            // Exact stored-block boundaries around 65,535 bytes.
+            vec![(3, "b1.dmi", vec![0x3a; 65_535 - 29])],
+            vec![(4, "b2.dmi", vec![0x4b; 65_535])],
+            vec![
+                (5, "first.dmi", (0..70_000).map(|i| (i * 31) as u8).collect()),
+                (6, "second.ogg", (0..130_000).map(|i| (i * 17 + 5) as u8).collect()),
+                (7, "tail.txt", b"end".to_vec()),
+            ],
+        ];
+        for files in cases {
+            let owned: Vec<BundleFile> = files
+                .iter()
+                .map(|(id, name, data)| BundleFile {
+                    id: *id,
+                    name: (*name).into(),
+                    data: data.clone(),
+                })
+                .collect();
+            let shared_arcs: Vec<Arc<[u8]>> = files
+                .iter()
+                .map(|(_, _, data)| Arc::<[u8]>::from(data.as_slice()))
+                .collect();
+            let shared: Vec<SharedBundleFile> = files
+                .iter()
+                .zip(&shared_arcs)
+                .map(|((id, name, _), arc)| SharedBundleFile {
+                    id: *id,
+                    name: (*name).into(),
+                    data: Arc::clone(arc),
+                    data_crc: crc32fast::hash(arc),
+                })
+                .collect();
+
+            let expected = build_bundle(&owned);
+            let stream = BundleStream::new(shared);
+            assert_eq!(stream.plain_len(), bundle_plain_size(&owned));
+            assert_eq!(stream.compressed_len(), expected.len());
+            // Verify shared backing pointers (zero copy of file payloads).
+            for (ptr, arc) in stream.file_ptrs().into_iter().zip(&shared_arcs) {
+                assert_eq!(ptr, arc.as_ptr());
+            }
+            // Full read matches byte-for-byte.
+            assert_eq!(stream.read_range(0, stream.compressed_len()), expected);
+            // Odd-sized chunked reads (crossing gzip header, stored block headers,
+            // file boundaries and trailer) reassemble identically.
+            for step in [7usize, 513, 65_537, 512 * 1024] {
+                let mut reassembled = Vec::new();
+                let mut off = 0;
+                while off < stream.compressed_len() {
+                    let end = (off + step).min(stream.compressed_len());
+                    reassembled.extend_from_slice(&stream.read_range(off, end));
+                    off = end;
+                }
+                assert_eq!(reassembled, expected, "step={step}");
+            }
+        }
     }
 }

@@ -187,7 +187,12 @@ pub(crate) fn try_call(
         }
     }));
     let name = PANIC_FUNCTION.replace(previous).unwrap_or("<function>");
-    Some(result.unwrap_or_else(|_| Err(format!("rustdream: {name}: internal error"))))
+    Some(result.unwrap_or_else(|payload| {
+        if vm.serving_clients() {
+            std::panic::resume_unwind(payload);
+        }
+        Err(format!("rustdream: {name}: internal error"))
+    }))
 }
 
 fn argument(args: &[Val], i: usize, tag: u8, expected: &str) -> Result<Val, String> {
