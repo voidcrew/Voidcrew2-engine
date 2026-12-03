@@ -1,0 +1,25 @@
+macro "default"
+	elem "Shift"
+		name="SHIFT"
+		command=".winset :map.right-click=false"
+	elem "ShiftUp"
+		name="SHIFT+UP"
+		command=".winset :map.right-click=true"
+
+window "mapwindow"
+	elem "mapwindow"
+		type=MAIN
+		title="Popup clicks"
+		size=288x224
+		is-default=true
+		macro="default"
+	elem "map"
+		type=MAP
+		pos=0,0
+		size=224x224
+		is-default=true
+		right-click=true
+	elem "rdpicture"
+		type=OUTPUT
+		pos=225,0
+		size=60x220

@@ -9249,6 +9249,8 @@ mod tests {
         server.set_popup_menus(19, false);
         server.sync_perspective(0, true);
         server.set_popup_menus(19, true);
+        let other = server.clients[1].conn_id;
+        assert!(server.send_to_connection(other, S2C_SYNC_MARKER, &42u32.to_le_bytes()));
         server.poll(Duration::ZERO).unwrap();
         let mut expected = original.clone();
         set_config_flag(&mut expected, NO_POPUP_MENUS, true);
@@ -9258,7 +9260,7 @@ mod tests {
         set_config_flag(&mut expected, NO_POPUP_MENUS, false);
         assert_eq!(a.read_until(S2C_CONFIG).last().unwrap().1, expected);
         assert!(a.nothing_pending());
-        assert!(b.nothing_pending());
+        assert!(!b.read_until(S2C_SYNC_MARKER).iter().any(|(typ, _)| *typ == S2C_CONFIG));
     }
 
     #[test]

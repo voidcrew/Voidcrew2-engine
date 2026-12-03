@@ -1,0 +1,124 @@
+// A single upper tile is opened by the first right click, revealing the
+// lower turf. Both clicks on the opening precede the move to the lower deck.
+#include "popup_clicks.dmf"
+
+/world
+    name = "Popup clicks"
+    maxx = 15
+    maxy = 15
+    maxz = 2
+    view = 3
+    fps = 10
+    turf = /turf/deck
+
+/turf
+    icon = 'runtimeicon_mask.dmi'
+    icon_state = "right_leg"
+    vis_flags = VIS_INHERIT_ID
+
+/turf/deck
+    name = "fixture deck"
+    mouse_opacity = 2
+
+/turf/plating
+    name = "fixture plating"
+    mouse_opacity = 2
+
+/turf/opening
+    name = "fixture opening"
+    icon_state = ""
+    mouse_opacity = 0
+
+// Like the game's click catcher, this sits behind the map. A transparent
+// opening may pass the physical click to it. Its repeated tile covers the
+// fixed seven-by-seven view without needing a scaled runtime icon.
+/obj/catcher
+    name = "fixture click catcher"
+    icon = 'runtimeicon_mask.dmi'
+    icon_state = "right_leg"
+    plane = -100
+    mouse_opacity = 2
+    screen_loc = "1,1 to 7,7"
+
+/world/New()
+    ..()
+    new /turf/plating(locate(9,8,2))
+
+/client
+#ifdef START_CLOSED
+    show_popup_menus = 0
+#endif
+    var/click_count = 0
+
+/mob/Login()
+    ..()
+    name = "fixture observer"
+    loc = locate(8,8,2)
+    client.screen += new /obj/catcher
+    spawn(3)
+        client.setup_clicks()
+
+/client/proc/mark(stage)
+    text2file(json_encode(list("marker" = stage, "menus" = show_popup_menus)), "popup_truth.ndjson")
+    src << output("RD_PICTURE [stage]", "rdpicture")
+
+/client/proc/setup_clicks()
+    mark("initial")
+    sleep(2)
+    winset(src, "mapwindow.map", "right-click=true")
+    winset(src, "ShiftUp", "is-disabled=false")
+    winset(src, "Shift", "is-disabled=false")
+    sleep(2)
+    mark("shift-only")
+    sleep(2)
+    show_popup_menus = 0
+    sleep(2)
+    mark("disabled")
+    sleep(2)
+    show_popup_menus = 0
+    sleep(2)
+    mark("disabled-again")
+    sleep(2)
+    show_popup_menus = 1
+    sleep(2)
+    mark("restored")
+    sleep(2)
+    winset(src, "mapwindow.map", "right-click=false")
+    winset(src, "default.Shift", "is-disabled=true")
+    winset(src, "default.ShiftUp", "is-disabled=true")
+    sleep(2)
+    mark("map-menu")
+    sleep(2)
+    show_popup_menus = 0
+    sleep(2)
+    mark("ready")
+
+/client/Click(atom/target, atom/location, control, params)
+    if(click_count >= 6)
+        return
+    var/sequence = ++click_count
+    var/list/modifiers = params2list(params)
+    var/raw_type = "[target?.type]"
+    var/screen_position = modifiers["screen-loc"]
+    if(istype(target, /obj/catcher))
+        // Map the reported screen tile back to world coordinates, as the
+        // game does. The view center in this fixture is screen tile (4,4).
+        var/list/axes = splittext(screen_position, ",")
+        if(length(axes) == 2)
+            var/list/h = splittext(axes[1], ":")
+            var/list/v = splittext(axes[2], ":")
+            target = locate(mob.x + text2num(h[1]) - 4, mob.y + text2num(v[1]) - 4, mob.z)
+            location = target
+            modifiers["icon-x"] = h[2]
+            modifiers["icon-y"] = v[2]
+    // Keep only fixture fields. Neither DM references nor session identity
+    // are needed to compare target, location, modifiers and mouse offsets.
+    var/list/event = list("click" = sequence, "raw_type" = raw_type, "type" = "[target?.type]", "x" = target?.x, "y" = target?.y, "z" = target?.z, "loc_type" = "[location?.type]", "loc_z" = location?.z, "control" = control, "screen_loc" = screen_position, "button" = modifiers["button"], "left" = modifiers["left"], "right" = modifiers["right"], "icon_x" = modifiers["icon-x"], "icon_y" = modifiers["icon-y"])
+    text2file(json_encode(event), "popup_truth.ndjson")
+    if(click_count == 2 && istype(target, /turf/plating) && modifiers["right"])
+        var/turf/opening/opening = new(target)
+        opening.vis_contents += locate(9,8,1)
+    if(click_count == 4)
+        mob.loc = locate(8,8,1)
+    spawn(2)
+        mark("click-[sequence]")

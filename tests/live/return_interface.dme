@@ -1,0 +1,91 @@
+// Bring two consecutive connections through the same interface initialization.
+// The optional switch file asks the first stock client to execute .reconnect.
+#include "return_interface.dmf"
+
+/world
+	name = "Return interface fixture"
+	maxx = 3
+	maxy = 3
+	maxz = 1
+	view = 1
+	fps = 10
+	turf = /turf/return_floor
+	mob = /mob/return_player
+
+/turf/return_floor
+	name = "return floor"
+	icon = 'runtimeicon_mask.dmi'
+
+/obj/return_badge
+	name = "return badge"
+	icon = 'runtimeicon_mask.dmi'
+	screen_loc = "1,1"
+
+/mob/return_player
+	name = "return player"
+	var/visits = 0
+
+/mob/return_player/Login()
+	. = ..()
+	loc = locate(2, 2, 1)
+	visits++
+	client.screen += new /obj/return_badge
+
+/mob/return_player/verb/check_map()
+	set category = "Fixture"
+	return loc
+
+var/global/connection_count = 0
+
+/client
+	var/visit = 0
+
+/client/New()
+	visit = ++connection_count
+	. = ..()
+	var/mob/return_player/player = mob
+	text2file("joined [visit] [player.visits]", "return-events.txt")
+	src << browse_rsc('runtimeicon_mask.dmi', "return-badge.png")
+	src << browse({"
+		<!doctype html><meta id="tgui:windowId" content="browseroutput">
+		<script>
+		function signal(event) {
+			var url = 'byond://?tgui=1&window_id=browseroutput&type=' + event;
+			if (window.cef_to_byond) window.cef_to_byond(url);
+			else location.href = url;
+		}
+		</script>
+		<body onload="signal('document')">
+		<img src="return-badge.png" onload="setTimeout(function(){signal('ready')}, 250)">
+		</body>
+	"}, "window=browseroutput")
+	var/dimensions = winget(src, "mapwindow", "size")
+	text2file("skin [visit] [text2num(dimensions) > 0 && findtext(dimensions, "x") > 1]", "return-events.txt")
+	spawn(4)
+		src << output("RD_PICTURE joined-[visit]", "rdpicture")
+		var/stock_command = fexists("return-command.txt")
+		if(visit == 1)
+			if(stock_command)
+				spawn(0)
+					var/address = winget(src, null, "url")
+					var/expected_port = text2num(file2text("return-command.txt"))
+					text2file("url [!!length(address)] [!!findtext(address, ":[expected_port]")]", "return-events.txt")
+			sleep(stock_command ? 50 : 2)
+			text2file("command 1", "return-events.txt")
+			winset(src, null, "command=.reconnect")
+			sleep(2)
+			src << output("RD_PICTURE command-1", "rdpicture")
+		if(stock_command && !fexists("return-drop.txt"))
+			sleep(60)
+			text2file("drop [visit]", "return-events.txt")
+			text2file("1", "return-drop.txt")
+			mob.key = null
+
+/client/Topic(href, list/href_list)
+	if(href_list["tgui"] == "1" && href_list["window_id"] == "browseroutput" && href_list["type"] == "ready")
+		text2file("ready [visit]", "return-events.txt")
+	if(href_list["window_id"] == "browseroutput" && href_list["type"] == "document")
+		text2file("document [visit]", "return-events.txt")
+
+/client/Stat()
+	statpanel("Fixture", "Map", "Ready")

@@ -63,6 +63,9 @@ impl PictureCapture {
         let mut row = self.state.snapshot(marker, defs);
         row["decode_errors"] = json!(self.errors);
         row["mouse_settings"] = json!(std::mem::take(&mut self.state.mouse_settings));
+        if self.state.reconnect_commands != 0 {
+            row["reconnect_commands"] = json!(std::mem::take(&mut self.state.reconnect_commands));
+        }
         writeln!(self.output, "{row}")
             .and_then(|_| self.output.flush())
             .map_err(|e| e.to_string())
@@ -82,6 +85,7 @@ pub(super) struct Picture {
     wide_verbs: bool,
     // Only retain map mouse policy and its macro switches, in receive order.
     mouse_settings: Vec<Value>,
+    reconnect_commands: u32,
     world: [u16; 2],
     window: [u16; 2],
     view: [u16; 2],
@@ -170,6 +174,9 @@ impl Picture {
             S2C_WINSET => {
                 let control = r.cstr()?;
                 let setting = r.cstr()?;
+                if control.is_empty() && setting == b"command=.reconnect" {
+                    self.reconnect_commands = self.reconnect_commands.saturating_add(1);
+                }
                 let tracked = match control {
                     b"mapwindow.map" => matches!(setting, b"right-click=true" | b"right-click=false"),
                     b"Shift" | b"ShiftUp" | b"default.Shift" | b"default.ShiftUp" =>
@@ -563,9 +570,6 @@ impl Picture {
                 Some(json!({"id":id, "name":String::from_utf8_lossy(&record.name),
                     "icon":record.icon, "icon_state":record.icon_state, "dir":record.dir,
                     "layer":record.layer, "plane":complete.then_some(record.vars.plane),
-                    "alpha":complete.then_some(record.vars.color[3]),
-                    "render_source":complete.then_some(&record.vars.render_source),
-                    "render_target":complete.then_some(&record.vars.render_target),
                     "rgba":complete.then_some(record.vars.color), "render_source":complete.then_some(&record.vars.render_source),
                     "render_target":complete.then_some(&record.vars.render_target),
                     "invisibility":complete.then_some(record.vars.invisibility), "screen_loc":record.screen_loc,
