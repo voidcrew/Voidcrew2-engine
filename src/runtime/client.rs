@@ -7,7 +7,6 @@
 //! preferences, tgui and persistent-client bookkeeping.
 
 use super::state::*;
-use std::collections::HashMap;
 
 #[inline]
 pub(super) fn cached_tag_value(
@@ -886,21 +885,15 @@ impl<'a> Vm<'a> {
     }
 
     fn static_field_ids(&self, name: &str) -> &[u32] {
-        let index = self.static_string_ids.get_or_init(|| {
-            let mut index: HashMap<String, Vec<u32>> = HashMap::new();
-            for (i, text) in self.strings.iter().enumerate() {
-                index.entry(text.clone()).or_default().push(i as u32);
-            }
-            index
-        });
-        index.get(name).map(Vec::as_slice).unwrap_or_default()
+        self.static_string_ids.get_or_init(|| super::strings::StaticNames::new(self.strings))
+            .get(self.strings, name)
     }
 
     fn dynamic_field_id(&self, name: &str) -> Option<u32> {
         // Runtime strings are interned (`alloc_string`), so a name has at most
         // one dynamic id, and only when the DMB table doesn't spell it.
         let base = self.strings.len() as u32;
-        self.world.intern.borrow().get(name).copied().filter(|&id| id >= base)
+        self.world.dyn_strings.borrow().find(self.strings, name).filter(|&id| id >= base)
     }
 
     pub(crate) fn string_ids(&self, name: &str) -> Vec<u32> {
@@ -929,6 +922,7 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tag_default_tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn inactivity_counts_elapsed_ticks_at_the_current_world_rate() {

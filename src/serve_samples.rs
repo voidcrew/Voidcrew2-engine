@@ -277,22 +277,21 @@ impl Window {
             .collect();
         runtime_sites.sort_unstable();
         let lists = vm.lists();
-        let dead_lists: u64 = lists
-            .dead
-            .borrow()
-            .iter()
-            .map(|bits| u64::from(bits.count_ones()))
-            .sum();
+        let dead_lists = lists.dead.borrow().len();
         let (icons, pixels, resources) = vm.icon_store.retained_bytes();
         let (decoded_entries, decoded_bytes, decoded_limit, _) = vm.icon_store.decoded.borrow().memory_stats();
         let fields = heap.memory_sample(vm.class_paths.len());
         let storage = json!({
-            "arena_bytes": heap.arena_capacity() * size_of::<crate::runtime::ObjSlot>(),
+            "arena_bytes": heap.arena_bytes(), "arena_index_bytes": heap.arena_index_bytes(),
+            "arena_history_bytes": heap.arena_history_bytes(),
             "live_field_bytes": fields.live_field_bytes, "dead_field_bytes": fields.dead_field_bytes,
             "list_header_bytes": lists.items.borrow().header_bytes(),
             "assoc_header_bytes": lists.assoc.borrow().header_bytes(),
             "refcounts": vm.world.ref_counts.borrow().memory_stats(),
             "scene": server.scene_memory(vm),
+            "strings": vm.world.dyn_strings.borrow().memory(),
+            "text_refs": vm.world.lent_ids.memory_stats(),
+            "string_producers": vm.world.dyn_strings.borrow().producers(vm.proc_paths),
         });
         let n = self.intervals.len();
         let row = json!({

@@ -120,6 +120,57 @@ fn pop_frame_args(stack: &mut Vec<Val>, count: usize) -> CallArgs {
     pop_arguments(stack, count).into()
 }
 
+/// Only operands that can stay in native temporaries through a nested DM call
+/// need a shadow root. Unknown instructions keep the complete stack.
+#[inline]
+fn callback_operands<'s>(op: u32, operand: Option<&u32>, stack: &'s [Val]) -> &'s [Val] {
+    use crate::bytecode::{AM_ARG, AM_CACHE, AM_CACHE_KEY, AM_DOT, AM_GLOBAL, AM_LOCAL, AM_SRC, AM_USR};
+    match op {
+        // Stack, branch, iterator cursor, literal, and primitive type operations.
+        0x00 | 0x0d..=0x17 | 0x19 | 0x1a | 0x21 | 0x23 | 0x36 | 0x4f..=0x51
+        | 0x53..=0x55 | 0x60 | 0x84 | 0x85 | 0x9c | 0x9e..=0xa0 | 0x142 | 0x143 | 0x15b | 0x15c => &[],
+        // Plain frame/global slots cannot call a user-defined field accessor.
+        0x33..=0x35 if matches!(operand, Some(&(AM_ARG | AM_CACHE | AM_CACHE_KEY | AM_DOT
+            | AM_GLOBAL | AM_LOCAL | AM_SRC | AM_USR))) => &[],
+        0x37..=0x42 | 0x6a if matches!(stack, [.., a, b] if a.tag == 0x2a && b.tag == 0x2a) => &[],
+        // CallGlob transfers its argument suffix into the callee's rooted
+        // frame. Earlier operands still belong to the suspended caller.
+        0x30 => &stack[..stack.len().saturating_sub(operand.copied().unwrap_or(0) as usize)],
+        // An explicitly deleted object is src in its Del callback. After that
+        // callback its direct references are cleared before the following settle.
+        0x0c if stack.last().is_some_and(|v| v.tag == 0x29) => &stack[..stack.len() - 1],
+        _ => stack,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TemporaryArgument { call_pc: usize, after: usize, id: u32, len: usize, proc: usize }
+
+/// Between creation and the external call, permit only pushes of static text.
+fn legacy_argument_site(words: &[u32], mut pc: usize) -> Option<(usize, usize)> {
+    let mut after = 0;
+    while let Some([0x60, tag, _, ..]) = words.get(pc..) {
+        if *tag & 255 != 6 { return None; }
+        pc += 3;
+        after += 1;
+    }
+    matches!(words.get(pc..), Some([0x116, argc, ..]) if after < *argc as usize).then_some((pc, after))
+}
+
+/// Ordinary literal bytes and plain text insertions have no DM callbacks or
+/// article/ref side effects. More complex format codes use the interpreter.
+fn simple_text_format(pattern: &[u8]) -> Option<usize> {
+    let mut count = 0;
+    let mut bytes = pattern.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte == 0xff {
+            if !matches!(bytes.next(), Some(1 | 2)) { return None; }
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
 /// Map pixels per tile edge (world.icon_size 32).
 const PIXELS_PER_TILE: i32 = 32;
 
@@ -169,6 +220,56 @@ fn addtext_renders_mixed_stack_values_in_order() {
         let mut stack = values.to_vec();
         let Ok(Outcome::Done(result)) = vm.exec(&[0x6c, 4, 0x12], &mut f, 0, &mut stack, 0) else { panic!("AddText") };
         assert_eq!(vm.string_of(result.data), "name42dynamic ✓");
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn temporary_text_is_consumed_before_it_reaches_the_pool() {
+    crate::runtime::with_test_vm(|vm| {
+        let mut f = vm.standalone_frame(Val::null(), 0);
+        let obj = WORLD;
+        let raw = vm.ref_text(obj);
+        let text = |s: &str| Val { tag: 6, data: vm.alloc_string(s.to_owned()) };
+        let cases = [
+            (vec![0x148, 0x6d, 0x12], vec![obj], Val::num(raw.len() as f32)),
+            (vec![0x148, 0x5b, 0x12], vec![obj], obj),
+            (vec![0x148, 0x50, 4, 0x50, 6, 0x6e, 0x12], vec![obj], text(&raw[3..5])),
+            (vec![0x148, 0x37, 0x12], vec![text("not the ref"), obj], Val::num(0.0)),
+            (vec![0x148, 0x38, 0x12], vec![text("not the ref"), obj], Val::num(1.0)),
+            (vec![0x148, 0x3e, 0x12], vec![text("object="), obj], text(&format!("object={raw}"))),
+            (vec![0x148, 0x6c, 3, 0x12], vec![text("count"), Val::num(7.0), obj], text(&format!("count7{raw}"))),
+        ];
+        for (words, mut stack, expected) in cases {
+            let Ok(Outcome::Done(value)) = vm.exec(&words, &mut f, 0, &mut stack, 0) else { panic!("generated text expression"); };
+            assert_eq!(value, expected);
+            assert_eq!(vm.world.dyn_strings.borrow().find(vm.strings, &raw), None);
+        }
+        let mut stack = vec![obj];
+        let Ok(Outcome::Done(escaped)) = vm.exec(&[0x148, 0x12], &mut f, 0, &mut stack, 0) else { panic!("escaping text"); };
+        assert_eq!(vm.world.dyn_strings.borrow().find(vm.strings, &raw), Some(escaped.data));
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn transient_copytext_fragments_reach_only_the_final_spelling() {
+    use crate::bytecode::AM_LOCAL;
+    crate::runtime::with_test_vm(|vm| {
+        let mut f = vm.standalone_frame(Val::null(), 0);
+        let dna = Val { tag: 6, data: vm.alloc_string("TACGAT".into()) };
+        let marker = vm.alloc_string("X".into());
+        f.locals = vec![dna, Val::num(3.0)];
+        let literal_tag = ((marker >> 16) << 8) | 6;
+        let words = [0x6e, 0x60, literal_tag, marker & 0xffff, 0x3e, 0x33, AM_LOCAL, 0,
+            0x33, AM_LOCAL, 1, 0x50, 1, 0x3e, 0x60, 0, 0, 0x6e, 0x3e, 0x12];
+        let mut stack = vec![dna, Val::num(1.0), Val::num(3.0)];
+        let Ok(Outcome::Done(value)) = vm.exec(&words, &mut f, 0, &mut stack, 0) else { panic!("copytext"); };
+        assert_eq!(vm.string_of(value.data), "TAXGAT");
+        let pool = vm.world.dyn_strings.borrow();
+        for fragment in ["TA", "TAX", "GAT"] { assert_eq!(pool.find(vm.strings, fragment), None); }
+        assert_eq!(simple_text_format(b"\"\xff\x02\":\xff\x01"), Some(2));
+        assert_eq!(simple_text_format(b"\xff\x04"), None);
     });
 }
 
@@ -426,6 +527,198 @@ impl<'a> Vm<'a> {
             "screen_len": screen.map(|list| self.lists().len(list.data))})
     }
 
+    fn text_operand(&self, text: String, words: &[u32], pc: usize, enabled: bool, f: &Frame,
+        pending: &mut Option<TemporaryArgument>) -> Val {
+        if enabled && text.len() >= 128 && self.exec.text_dispatch.get() == super::refcount::TextDispatch::TickCollector {
+            let site = legacy_argument_site(words, pc).or_else(|| {
+                // file_append(json + LF, "[directory]/filename") leaves the
+                // first operand on the stack while formatting a scalar path.
+                let [0x33, crate::bytecode::AM_GLOBAL, global, 0x02, pattern, 1, 0x116, 2, ..] = words.get(pc..)? else { return None };
+                let value = *f.world.globals.borrow().get(*global as usize)?;
+                (value.tag == 6 && simple_text_format(self.string_raw.get(*pattern as usize)?) == Some(1))
+                    .then_some((pc + 6, 1))
+            });
+            if let Some((call_pc, after)) = site {
+                let len = text.len();
+                let (id, fresh) = self.new_text_argument(text);
+                if fresh { *pending = Some(TemporaryArgument { call_pc, after, id, len, proc: self.exec.current_proc() }); }
+                return Val { tag: 6, data: id };
+            }
+        }
+        Val { tag: 6, data: self.alloc_string(text) }
+    }
+
+    fn can_consume_winset_text(&self, stack: &[Val]) -> bool {
+        let [.., player, control] = stack else { return false };
+        let dispatch = self.exec.text_dispatch.get();
+        let safe_boundary = dispatch == super::refcount::TextDispatch::TickCollector
+            || dispatch == super::refcount::TextDispatch::Ready && !stack.iter().copied().any(counted::tracked);
+        safe_boundary && matches!(player.tag, 0 | 0x0e | 0x29) && (control.tag == 0
+            || control.tag == 6 && (control.data as usize) < self.strings.len() + self.world.dyn_strings.borrow().len())
+    }
+
+    /// The queue takes ownership of a completed string. A target, control
+    /// or pending finalizer that could see intermediate IDs keeps dispatch.
+    fn finish_generated_text(&self, text: String, words: &[u32], pc: &mut usize, budget: &mut u64,
+        fuse: bool, f: &Frame, stack: &mut Vec<Val>, temporary: &mut Option<TemporaryArgument>) {
+        if fuse && words.get(*pc) == Some(&0x10c) && *budget % 16384 != 16383 && self.can_consume_winset_text(stack) {
+            let control = stack.pop().unwrap();
+            let player = stack.pop().unwrap();
+            self.queue_winset(player, control, || text);
+            #[cfg(feature = "vm-counters")]
+            crate::vm_counters::instruction(0x10c);
+            *pc += 1;
+            *budget += 1;
+        } else {
+            stack.push(self.text_operand(text, words, *pc, fuse, f, temporary));
+        }
+    }
+
+    /// Interpolated text, concatenation and ref() often feed an immediate consumer.
+    /// These instructions cannot publish their temporary operand. Compare using
+    /// the canonical ID to preserve DMB duplicates and distinct raw-byte twins.
+    fn push_generated_text(&self, text: String, words: &[u32], pc: &mut usize, budget: &mut u64,
+        pair: bool, f: &mut Frame, stack: &mut Vec<Val>, temporary: &mut Option<TemporaryArgument>) {
+        // A pending small-world release can call Del at the next dispatch boundary.
+        let tail = if pair && self.exec.text_dispatch.get() != super::refcount::TextDispatch::Pending
+            && !self.debug.len && *budget % 16384 < 16381 {
+            words.get(*pc..).unwrap_or_default()
+        } else { &[][..] };
+        // Format without interning its text operand. A ternary often jumps
+        // directly from json_encode(value) to the enclosing interpolation.
+        let (format, jump) = match tail {
+            [0x0f, target, ..] if (*target as usize) > *pc => (words.get(*target as usize..).unwrap_or_default(), true),
+            _ => (tail, false),
+        };
+        if let [0x02, pattern, argc, ..] = format && *argc != 0 && (*argc as usize - 1) <= stack.len()
+            && let Some(pattern) = self.string_raw.get(*pattern as usize)
+            && let Some(count) = simple_text_format(pattern) && count == *argc as usize
+            && stack[stack.len() - (count - 1)..].iter().all(|v| v.tag == 6
+                && (v.data as usize) < self.strings.len() + self.world.dyn_strings.borrow().len())
+            && (format.get(3) != Some(&0x10c) || self.can_consume_winset_text(&stack[..stack.len() - (count - 1)]))
+        {
+            const RAW: Val = Val { tag: 0xfe, data: 0 };
+            stack.push(RAW);
+            let first = stack.len() - count;
+            let out = dm_format_str(pattern, &stack[first..], |v, _, _| {
+                if v == RAW { std::borrow::Cow::Borrowed(text.as_str()) } else { self.string_text(v.data) }
+            }, |_| unreachable!());
+            stack.truncate(first);
+            if jump { *pc = tail[1] as usize; *budget += 1; }
+            #[cfg(feature = "vm-counters")]
+            { if jump { crate::vm_counters::instruction(0x0f); } crate::vm_counters::instruction(0x02); }
+            *pc += 3;
+            *budget += 1;
+            self.finish_generated_text(out, words, pc, budget, true, f, stack, temporary);
+            return;
+        }
+        // copytext(a, ...) + literal + copytext(b, n + 1) occurs in DM's
+        // random sequence mutation. All intervening reads are frame slots.
+        if let [0x60, tag, _, 0x3e, 0x33, crate::bytecode::AM_LOCAL, _, 0x33, crate::bytecode::AM_LOCAL, _,
+                0x50, 1, 0x3e, 0x60, 0, 0, 0x6e, 0x3e, ..] = tail
+            && *tag & 255 == 6 && *budget % 16384 < 16373
+            && let Some((source, _)) = self.frame_operand(f, words, *pc + 5) && source.tag == 6
+            && let Some((index, _)) = self.frame_operand(f, words, *pc + 8) && index.tag == 0x2a
+        {
+            let mut pos = *pc + 1;
+            let literal = decode_value_val(words, &mut pos);
+            let mut joined = text;
+            self.append_text_value(&mut joined, literal);
+            let full = self.string_of(source.data);
+            let span = full.len() as i64;
+            let start = (index.as_f32() + 1.0) as i64;
+            let begin = if start < 0 { (span + start).max(0) } else { start.saturating_sub(1).clamp(0, span) };
+            joined.push_str(&String::from_utf8_lossy(&full.as_bytes()[begin as usize..]));
+            #[cfg(feature = "vm-counters")]
+            for op in [0x60, 0x3e, 0x33, 0x33, 0x50, 0x3e, 0x60, 0x6e, 0x3e] { crate::vm_counters::instruction(op); }
+            *pc += 18;
+            *budget += 9;
+            stack.push(Val { tag: 6, data: self.alloc_string(joined) });
+            return;
+        }
+        let value = match tail {
+            [op @ (0x6d | 0x14d), ..] if *op == 0x14d || !text.contains('\u{fffd}') => {
+                Val::num(if *op == 0x14d { text.chars().count() } else { text.len() } as f32)
+            }
+            [0x5b, ..] if super::textref::parse_text_ref(&text).is_some_and(|(ty, _, _)| ty != 6) => {
+                self.locate_text(&text)
+            }
+            [op @ (0x37 | 0x38), ..] if stack.last().is_none_or(|v| v.tag != 6
+                || (v.data as usize) < self.strings.len() + self.world.dyn_strings.borrow().len()) => {
+                let other = stack.pop().unwrap_or_else(Val::null);
+                let equal = other.tag == 6 && {
+                    let mut pool = self.world.dyn_strings.borrow_mut();
+                    pool.load_dmb(self.strings);
+                    pool.find(self.strings, &text) == Some(other.data)
+                        && self.string_raw.get(other.data as usize).is_none_or(|raw| text_bytes_match(raw, &text))
+                };
+                f.flag = equal == (*op == 0x37);
+                Val::num(u8::from(f.flag) as f32)
+            }
+            [0x60, tag, _, 0x3e, ..] if *tag & 255 == 6 => {
+                let mut pos = *pc + 1;
+                let suffix = decode_value_val(words, &mut pos);
+                let mut joined = text;
+                self.append_text_value(&mut joined, suffix);
+                #[cfg(feature = "vm-counters")]
+                { crate::vm_counters::instruction(0x60); crate::vm_counters::instruction(0x3e); }
+                *pc += 4;
+                *budget += 2;
+                stack.push(self.text_operand(joined, words, *pc, true, f, temporary));
+                return;
+            }
+            [0x3e, ..] if stack.last().is_some_and(|left| left.tag == 6
+                && (left.data as usize) < self.strings.len() + self.world.dyn_strings.borrow().len()) => {
+                let left = stack.pop().unwrap();
+                let mut joined = self.string_of(left.data);
+                joined.push_str(&text);
+                Val { tag: 6, data: self.alloc_string(joined) }
+            }
+            [0x6c, argc, ..] if *argc != 0 && (*argc as usize - 1) <= stack.len()
+                && stack[stack.len() - (*argc as usize - 1)..].iter().all(|v| matches!(v.tag, 0 | 0x2a)
+                    || v.tag == 6 && (v.data as usize) < self.strings.len() + self.world.dyn_strings.borrow().len()) => {
+                let mut joined = String::new();
+                for left in stack.drain(stack.len() - (*argc as usize - 1)..) {
+                    self.append_text_value(&mut joined, left);
+                }
+                joined.push_str(&text);
+                #[cfg(feature = "vm-counters")]
+                crate::vm_counters::instruction(0x6c);
+                *pc += 2;
+                *budget += 1;
+                stack.push(Val { tag: 6, data: self.alloc_string(joined) });
+                return;
+            }
+            [0x50, from, 0x50, to, copy @ (0x6e | 0x14e), ..] if text.is_ascii() => {
+                // PushInt goes through f32 even when the literal does not fit exactly.
+                let len = text.len() as i64;
+                let position = |value: u32| {
+                    let value = (value as i32 as f32) as i64;
+                    if value < 0 { (len + value).max(0) } else { (value - 1).clamp(0, len) }
+                };
+                let start = position(*from) as usize;
+                let end = if *to == 0 { text.len() } else { position(*to) as usize }.max(start);
+                let value = Val { tag: 6, data: self.alloc_string(text[start..end].to_owned()) };
+                #[cfg(feature = "vm-counters")]
+                for instruction in [0x50, 0x50, *copy] { crate::vm_counters::instruction(instruction); }
+                let _ = copy;
+                *pc += 5;
+                *budget += 3;
+                stack.push(value);
+                return;
+            }
+            _ => {
+                self.finish_generated_text(text, words, pc, budget, !tail.is_empty(), f, stack, temporary);
+                return;
+            }
+        };
+        #[cfg(feature = "vm-counters")]
+        crate::vm_counters::instruction(words[*pc]);
+        *budget += 1;
+        *pc += 1;
+        stack.push(value);
+    }
+
     /// Run `words` from `pc`, landing runtime errors on this frame's open `try` blocks.
     pub(crate) fn exec(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>, pc: usize) -> Result<Outcome, String> {
         self.exec_slice(words, f, depth, stack, pc, false)
@@ -462,9 +755,14 @@ impl<'a> Vm<'a> {
         }
         let decoded = self.predecode.instructions(self, f.proc_index, words);
         loop {
-            let out = match decoded {
-                Some(code) => self.exec_body::<true>(words, f, depth, stack, pc, capture, code),
-                None => self.exec_body::<false>(words, f, depth, stack, pc, capture, &[]),
+            // Once the world switches collectors it never goes back. Specializing
+            // here removes the caller-operand guard from its instruction loop.
+            let tick = self.exec.text_dispatch.get() == super::refcount::TextDispatch::TickCollector;
+            let out = match (decoded, tick) {
+                (Some(code), true) => self.exec_body::<true, true>(words, f, depth, stack, pc, capture, code),
+                (None, true) => self.exec_body::<false, true>(words, f, depth, stack, pc, capture, &[]),
+                (Some(code), false) => self.exec_body::<true, false>(words, f, depth, stack, pc, capture, code),
+                (None, false) => self.exec_body::<false, false>(words, f, depth, stack, pc, capture, &[]),
             };
             // Byondapi's extra return after an await is not an error: no origin, no catch.
             let extra = matches!(&out, Err(e) if super::byondapi::is_extra_return(e));
@@ -987,7 +1285,7 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn exec_body<const DECODED: bool>(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>,
+    fn exec_body<const DECODED: bool, const TICK: bool>(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>,
         mut pc: usize, capture: bool, decoded: &[Instruction]) -> Result<Outcome, String> {
         let fields = self.plain_class_fields.sites.get(self, f.proc_index, words);
         let mut budget: u64 = 0;
@@ -1005,6 +1303,7 @@ impl<'a> Vm<'a> {
         let check = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()).filter(|c| c.active());
         let fuse_signals = pair && !cfg!(feature = "vm-counters") && self.native_sample_proc != Some(f.proc_index);
         let signal_dispatch = self.signal_dispatch.as_ref().filter(|s| fuse_signals && s.matches(self, f, words));
+        let mut temporary_argument = None;
         // Where the last compound assignment's variable operand starts: `PushEval`
         // (0x13f) decodes and reads it again when the assignment is used as a value
         // (`y = max(x += 5, 0)`), as dd.exe re-evaluates the previous instruction's operand.
@@ -1022,7 +1321,8 @@ impl<'a> Vm<'a> {
             if budget % 16384 == 0 && self.boot_progress.is_some() {
                 self.boot_progress("bytecode", false, Some(pc));
             }
-            if pair && budget % 16384 != 16383 {
+            while pair && budget % 16384 != 16383
+                && (TICK || self.exec.text_dispatch.get() != super::refcount::TextDispatch::Pending) {
                 // Branches still land on original word offsets. Consume a marker only
                 // when it is actually reached, so a jump past it inherits the old line.
                 let prefix = words[pc];
@@ -1031,21 +1331,55 @@ impl<'a> Vm<'a> {
                         self.note_dbg_line(f, words[pc + 1]);
                         Some(pc + 2)
                     }
-                    0x33 => self.frame_operand(f, words, pc + 1)
-                        .filter(|&(_, next)| next < words.len())
-                        .map(|(value, next)| {
+                    0x33 => {
+                        if let Some((value, next)) = self.frame_operand(f, words, pc + 1) {
                             stack.push(self.live_operand(f, value));
-                            next
-                        }),
+                            Some(next)
+                        } else if TICK && let Some(site) = fields.and_then(|sites| sites.at(words, pc)) {
+                            stack.push(site.read(self, f)?);
+                            Some(site.next)
+                        } else { None }
+                    }
+                    // Tick collection never settles an outer operand stack during
+                    // a member access. The site retains its normal accessor and
+                    // diagnostics, including the generic fallback.
+                    0x34 | 0x35 if TICK => {
+                        if let Some(site) = fields.and_then(|sites| sites.at(words, pc)) {
+                            last_aug_operand = Some(pc + 1);
+                            let value = stack.pop().unwrap_or_else(Val::null);
+                            site.write(self, f, value, depth)?;
+                            if prefix == 0x35 { stack.push(value); }
+                            Some(site.next)
+                        } else { None }
+                    }
+                    0x3e..=0x41 if stack.len() >= 2 => {
+                        let start = stack.len() - 2;
+                        let (a, b) = (stack[start], stack[start + 1]);
+                        if a.tag == 0x2a && b.tag == 0x2a && (prefix != 0x41 || b.as_f32() != 0.0) {
+                            let (x, y) = (a.as_f32(), b.as_f32());
+                            stack[start] = Val::num(match prefix { 0x3e => x + y, 0x3f => x - y, 0x40 => x * y, _ => x / y });
+                            stack.pop();
+                            Some(pc + 1)
+                        } else { None }
+                    }
+                    0x51 => { stack.pop(); Some(pc + 1) }
+                    0x10 | 0x11 if pc + 1 < words.len() => {
+                        Some(if f.flag == (prefix == 0x10) { words[pc + 1] as usize } else { pc + 2 })
+                    }
+                    0x50 if pc + 2 < words.len() => {
+                        stack.push(Val::num(words[pc + 1] as i32 as f32));
+                        Some(pc + 2)
+                    }
                     _ => None,
                 };
-                if let Some(next) = next {
-                    #[cfg(feature = "vm-counters")]
-                    crate::vm_counters::instruction(prefix);
-                    budget += 1;
-                    pc = next;
-                }
+                let Some(next) = next else { break };
+                #[cfg(feature = "vm-counters")]
+                crate::vm_counters::instruction(prefix);
+                budget += 1;
+                pc = next;
+                if pc >= words.len() { break; }
             }
+            if pc >= words.len() { break; }
             #[cfg(feature = "level-check")]
             if let Some(check) = check {
                 check.opcode(f, words, pc, stack);
@@ -1053,6 +1387,14 @@ impl<'a> Vm<'a> {
             let here = pc;
             let instruction = DECODED.then(|| decoded[pc]);
             let op = instruction.map_or_else(|| words[pc], |i| i.opcode);
+            let text_dispatch = self.exec.text_dispatch.get();
+            if !TICK && text_dispatch == super::refcount::TextDispatch::Pending {
+                self.settle_text_dispatch(f, stack);
+            }
+            let _operands = if !TICK && text_dispatch != super::refcount::TextDispatch::TickCollector && !stack.is_empty() {
+                let operands = callback_operands(op, words.get(pc + 1), stack);
+                if operands.is_empty() { None } else { self.save_dispatch_operands(operands) }
+            } else { None };
             #[cfg(feature = "vm-counters")]
             crate::vm_counters::instruction(op);
             #[cfg(feature = "opcode-sampling")]
@@ -1287,13 +1629,9 @@ impl<'a> Vm<'a> {
                         stack.push(Val::null());
                         continue;
                     };
-                    if self
-                        .class_paths
-                        .get(class_id as usize)
-                        .map(|p| p.contains("config_entry"))
-                        .unwrap_or(false)
-                    {
-                        self.created_cfg.set(self.created_cfg.get() + 1);
+                    if let Some(count) = self.created_cfg.get()
+                        && self.class_paths[class_id as usize].contains("config_entry") {
+                        self.created_cfg.set(Some(count + 1));
                     }
                     let constructor = self.find_new_proc(class_id);
                     if let (Some(list), Some(proc)) = (arglist, constructor) {
@@ -1302,9 +1640,10 @@ impl<'a> Vm<'a> {
                     // Class defaults are resolved lazily on field reads. The
                     // new opcode used to copy ~174 entries into every object,
                     // which is what made a TG world grow to several GB.
-                    let tag = class_type_tag(&self.class_paths[class_id as usize]);
+                    let tag = f.world.class_tags[class_id as usize];
                     let type_tag = if tp.tag == 0x3F { 0x3F } else { tag };
-                    let mut fields = vec![(self.type_field, Val { tag: type_tag, data: class_id })];
+                    let mut fields = smallvec::SmallVec::<[(u32, Val); 2]>::new();
+                    fields.push((self.type_field, Val { tag: type_tag, data: class_id }));
                     if tp.tag == 0x3F {
                         let mut defaults = HashMap::new();
                         self.image_defaults(class_id, &mut defaults);
@@ -1331,21 +1670,20 @@ impl<'a> Vm<'a> {
                     if replaced_turf {
                         self.observe_lighting_turf(location);
                     }
-                    let id = if replaced_turf {
-                        if let Some(area) = area { heap.retire_turf_area(location.data, area); }
-                        location.data
-                    } else {
-                        // Heap::alloc queues live objects immediately. Reserve an id so a
-                        // constructor's nested safe point cannot reclaim it before return.
-                        heap.alloc(DELETED_CLASS, &[])
-                    };
                     if let Some(area) = area {
                         fields.push((f.world.loc_id_spatial, area));
                     }
-                    if replaced_turf && let Some(tiles) = self.world.tiles.as_deref() {
-                        crate::engine::level::vertical::retire_air(self, tiles, id);
-                    }
-                    heap.replace(id, class_id, &fields);
+                    let id = if replaced_turf {
+                        let id = location.data;
+                        if let Some(area) = area { heap.retire_turf_area(id, area); }
+                        if let Some(tiles) = self.world.tiles.as_deref() {
+                            crate::engine::level::vertical::retire_air(self, tiles, id);
+                        }
+                        heap.replace(id, class_id, &fields);
+                        id
+                    } else {
+                        heap.alloc_for_constructor(class_id, &fields)
+                    };
                     // This opcode historically claimed the inherited turf loc as an edge.
                     // Other turf loc writes use the heap's untracked map link.
                     if let Some(area) = area {
@@ -1373,10 +1711,10 @@ impl<'a> Vm<'a> {
                             return Err("new depth exceeded".into());
                         }
                         self.call_frame(proc, nargs, depth + 1, obj, f)?;
-                    } else if self.is_image_value(f, obj) {
-                        self.apply_image_args(f, id, &nargs, &named)?;
-                    } else {
-                        if let Some(result) = self.image_builtin_new(obj, &nargs, f) {
+                    } else if f.heap().class_of(id).is_some_and(|class| self.is_image_family(class)) {
+                        if self.is_image_value(f, obj) {
+                            self.apply_image_args(f, id, &nargs, &named)?;
+                        } else if let Some(result) = self.image_builtin_new(obj, &nargs, f) {
                             result?;
                         }
                     }
@@ -1520,7 +1858,21 @@ impl<'a> Vm<'a> {
                     let args = stack.split_off(start);
                     let function = stack.pop().unwrap_or_else(Val::null);
                     let library = stack.pop().unwrap_or_else(Val::null);
-                    match self.call_ext(f, depth, library, function, &args)? {
+                    let temporary = temporary_argument.take().filter(|t: &TemporaryArgument| t.call_pc == here
+                        && args.iter().rev().nth(t.after).is_some_and(|v| v.tag == 6 && v.data == t.id)
+                        && function.tag == 6 && library.tag == 6
+                        && matches!(self.string_of(function.data).as_str(), "file_append" | "dmi_create_png" | "log_write")
+                        && matches!(self.string_of(library.data).rsplit(['/', '\\']).next(),
+                            Some("rust_g" | "rust_g.dll" | "rust_g64.dll" | "librust_g.so")));
+                    if temporary.is_some() { self.exec.private_native_arg.set(true); }
+                    let result = self.call_ext(f, depth, library, function, &args);
+                    let private = temporary.is_some() && self.exec.private_native_arg.replace(false);
+                    let result = result?;
+                    if let (Some(t), super::byondapi::ApiCall::Value(v)) = (temporary, &result)
+                        && !(v.tag == 6 && v.data == t.id) {
+                        self.world.dyn_strings.borrow_mut().release_native_arg(self.strings, t.id, t.len, t.proc, private);
+                    }
+                    match result {
                         super::byondapi::ApiCall::Value(v) => stack.push(v),
                         super::byondapi::ApiCall::Wait(h) => {
                             crate::engine::park::park(self, words, pc, stack, f, h);
@@ -1596,8 +1948,7 @@ impl<'a> Vm<'a> {
                 0x138 => {
                     let v = stack.pop().unwrap_or(Val::null());
                     let out = self.json_encode_val(f, &v);
-                    let id = self.alloc_string(out);
-                    stack.push(Val { tag: 0x06, data: id });
+                    self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 // JSON_STRICT's permissive-grammar counterpart remains incomplete;
                 // comment handling is independent of that bit.
@@ -1751,8 +2102,7 @@ impl<'a> Vm<'a> {
                 }
                 0x148 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    let id = self.alloc_string(self.ref_text(v));
-                    stack.push(Val { tag: 0x06, data: id });
+                    self.push_generated_text(self.ref_text(v), words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 0x14e => {
                     let end = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
@@ -1987,7 +2337,17 @@ impl<'a> Vm<'a> {
                     if let Some(value) = method_receiver {
                         f.set_cache(value);
                     }
+                    let native_site = if op == 0x29 && words.get(pc) == Some(&0x116) && pair
+                        && self.exec.text_dispatch.get() == super::refcount::TextDispatch::TickCollector {
+                        self.world.dyn_strings.borrow_mut().last_join = None;
+                        legacy_argument_site(words, pc)
+                    } else { None };
                     let r = self.invoke(var, argv, f, depth, arglist, None)?;
+                    if let Some((call_pc, after)) = native_site && r.tag == 6
+                        && let Some((frame, id, len, proc)) = self.world.dyn_strings.borrow_mut().last_join.take()
+                        && frame == f as *const Frame as usize && r.data == id {
+                        temporary_argument = Some(TemporaryArgument { call_pc, after, id, len, proc });
+                    }
                     if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -2153,9 +2513,10 @@ impl<'a> Vm<'a> {
                 0x3e | 0x3f | 0x40 | 0x41 | 0x42 | 0x6a => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
-                    if matches!(op, 0x3e..=0x40) && a.tag == 0x2a && b.tag == 0x2a {
+                    if (matches!(op, 0x3e..=0x40) || (op == 0x41 && b.as_f32() != 0.0))
+                        && a.tag == 0x2a && b.tag == 0x2a {
                         let (x, y) = (a.as_f32(), b.as_f32());
-                        stack.push(Val::num(match op { 0x3e => x + y, 0x3f => x - y, _ => x * y }));
+                        stack.push(Val::num(match op { 0x3e => x + y, 0x3f => x - y, 0x40 => x * y, _ => x / y }));
                         continue;
                     }
                     let symbol = match op { 0x3e => "+", 0x3f => "-", 0x40 => "*", 0x41 => "/", 0x42 => "%", _ => "**" };
@@ -3092,7 +3453,7 @@ impl<'a> Vm<'a> {
                     for value in stack.drain(start..) {
                         self.append_text_value(&mut out, value);
                     }
-                    stack.push(Val { tag: 0x06, data: self.alloc_string(out) });
+                    self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 0x60 => {
                     if let Some(Instruction { next, operands: Operands::Constant(value), .. }) = instruction {
@@ -3307,8 +3668,7 @@ impl<'a> Vm<'a> {
                     let e0 = if end == 0 { len } else { boundary(end) } as usize;
                     let e0 = e0.max(s0);
                     let out = String::from_utf8_lossy(&bytes[s0..e0]).into_owned();
-                    let id = self.alloc_string(out);
-                    stack.push(Val { tag: 0x06, data: id });
+                    self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 // splicetext(Text, Start, End, Insert) / splicetext_char(...).
                 0x15f | 0x160 => {
@@ -3386,8 +3746,7 @@ impl<'a> Vm<'a> {
                     // (num2text(1234567) is "1.23457e+06").
                     let v = stack.pop().unwrap_or(Val::null());
                     let text = format_sigfigs(v.as_f32(), 6.0);
-                    let id = self.alloc_string(text);
-                    stack.push(Val { tag: 0x06, data: id });
+                    self.push_generated_text(text, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 0x78 => {
                     let mut k = pc;
@@ -3415,6 +3774,12 @@ impl<'a> Vm<'a> {
                     f.set_aug_operand(Val::null());
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
+                    // A ListGet replaces the augmented operand scratch, even for
+                    // a different list. The result belongs to the operand stack.
+                    if super::refcount::counted::tracked(f.aug_rhs) {
+                        super::refcount::counted::candidate(&f.world.ref_counts, f.aug_rhs);
+                        f.aug_rhs = Val::null();
+                    }
                     self.check_gc_read(f, lst);
                     let proxy = if lst.tag == 0x28 { f.world.vars_proxies.borrow().get(&lst.data).copied() } else { None };
                     if proxy == Some(VarProxy::Global) {
@@ -4776,8 +5141,7 @@ impl<'a> Vm<'a> {
                     let argv = pop_arguments(stack, argc);
                     let pat = self.string_raw.get(pid as usize).map(Vec::as_slice).unwrap_or_default();
                     let out = self.format_in(f, pat, &argv, depth)?;
-                    let id = self.alloc_string(out);
-                    stack.push(Val { tag: 0x06, data: id });
+                    self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 // `f["key"] << value` stores into a savefile rather than
                 // emitting output.
@@ -5088,8 +5452,7 @@ impl<'a> Vm<'a> {
                     } else {
                         "0".to_string()
                     };
-                    let id = self.alloc_string(text);
-                    stack.push(Val { tag: 0x06, data: id });
+                    self.push_generated_text(text, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 0x17c => {
                     let pairs = *words.get(pc).ok_or("missing NewAlist pair count")? as usize;
@@ -5233,13 +5596,7 @@ impl<'a> Vm<'a> {
                     let params = stack.pop().unwrap_or(Val::null());
                     let control = stack.pop().unwrap_or(Val::null());
                     let player = stack.pop().unwrap_or(Val::null());
-                    if let Some(clients) = self.wire_targets(&player) {
-                        self.outbound.borrow_mut().push(Outbound::WinSet {
-                            clients,
-                            control: self.wire_text(control),
-                            params: self.winset_params(params),
-                        });
-                    }
+                    self.queue_winset(player, control, || self.winset_params(params));
                 }
                 // winclone(player, window_name, clone_name): s2c 0x00b1
                 // [template][clone]; the client builds the clone.
@@ -6102,7 +6459,7 @@ impl<'a> Vm<'a> {
     /// lists fill fixed float blocks, and `offset`/`pitch`/`params`/`atom`
     /// set their flag only when given. A non-resource file slot sends no file;
     /// /sound/New, rather than output, caches scalar text/file arguments.
-    fn sound_fields(&self, v: Val) -> Option<super::super::net::messages::SoundFields> {
+    pub(super) fn sound_fields(&self, v: Val) -> Option<super::super::net::messages::SoundFields> {
         use super::super::net::messages::*;
         let var = |name: &str| self.field_by_name(v, name).unwrap_or(Val::null());
         let num = |name: &str| -> f32 {
@@ -6269,7 +6626,14 @@ impl<'a> Vm<'a> {
         });
     }
 
-    fn winset_params(&self, v: Val) -> String {        match v.tag {
+    fn queue_winset(&self, player: Val, control: Val, params: impl FnOnce() -> String) {
+        if let Some(clients) = self.wire_targets(&player) {
+            self.outbound.borrow_mut().push(Outbound::WinSet { clients, control: self.wire_text(control), params: params() });
+        }
+    }
+
+    fn winset_params(&self, v: Val) -> String {
+        match v.tag {
             0x00 => String::new(),
             0x28 => {
                 let lists = self.lists();

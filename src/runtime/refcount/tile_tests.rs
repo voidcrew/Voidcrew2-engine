@@ -83,6 +83,38 @@ fn datum(vm: &Vm) -> Val {
     Val::object(vm.heap().alloc(class as u32, &[]))
 }
 
+#[test]
+fn ephemeral_native_datums_release_after_the_last_owner_and_preserve_queued_sound() {
+    with_large_tiles(|vm, _, _| {
+        let frame = vm.standalone_frame(WORLD, 0);
+        let sound = vm.builtin_datum_new("/sound", &[], &frame).unwrap();
+        let volume = vm.alloc_string("volume".into());
+        vm.heap().set(sound.data, volume, Val::num(37.0));
+        let play = vm.sound_fields(sound).unwrap();
+        let expected = play.volume;
+        vm.outbound.borrow_mut().push(Outbound::Sound { clients: vec![14], sound: play });
+        let icon = Val::object(vm.heap().alloc(vm.class_by_path("/icon").unwrap() as u32, &[]));
+        let sound_ref = vm.ref_text(sound);
+        let icon_ref = vm.ref_text(icon);
+        let holder = vm.lists().create_pinned(vec![sound, icon], false);
+        tick(vm);
+        assert_eq!(vm.locate_text_ref(&sound_ref, false).0, sound);
+        assert_eq!(vm.locate_text_ref(&icon_ref, false).0, icon);
+        vm.lists().kill(holder);
+        let roots = HostRoots::enter(&vm.exec);
+        roots.add(icon);
+        tick(vm);
+        assert!(!vm.heap().exists(sound.data));
+        assert!(vm.heap().exists(icon.data));
+        assert!(matches!(&vm.outbound.borrow()[0], Outbound::Sound { clients, sound }
+            if clients == &[14] && sound.volume == expected));
+        drop(roots);
+        tick(vm);
+        assert_eq!(vm.locate_text_ref(&sound_ref, false).0, Val::null());
+        assert_eq!(vm.locate_text_ref(&icon_ref, false).0, Val::null());
+    });
+}
+
 fn tick(vm: &Vm) {
     vm.now.set(vm.now.get() + 1);
     vm.collect_tick();
@@ -177,6 +209,32 @@ fn tile_field_owns_a_datum_until_class_replacement() {
         tick(vm);
         assert!(!vm.heap().exists(target.data));
         assert!(vm.heap().exists(tile));
+    });
+}
+
+#[test]
+fn image_is_held_by_its_aliased_view_and_queued_client_update() {
+    with_large_tiles(|vm, _, _| {
+        let tile = tile_id(1, 1, 1);
+        let class = vm.world.dir_set.image_class().unwrap();
+        let loc = vm.alloc_string("loc".into());
+        let id = vm.heap().alloc(class, &[(loc, Val::object(tile)), (vm.type_field, Val { tag: 0x3f, data: class })]);
+        let frame = vm.standalone_frame(WORLD, 0);
+        vm.own_installed_underlay(&frame, id, Val::null());
+        let view = vm.heap().own(id, vm.special_list_ids()[1]).unwrap();
+        vm.heap().set(tile, vm.name_id, view);
+        tick(vm);
+        assert!(vm.heap().exists(id));
+        vm.record_image_update(id, Fields::default(), 0);
+        vm.heap().unset(tile, vm.name_id);
+        tick(vm);
+        assert!(vm.heap().exists(id));
+        drop(vm.take_plain_image_events());
+        tick(vm);
+        assert!(!vm.heap().exists(id));
+        assert!(!vm.lists().is_live(view.data));
+        assert!(vm.heap().exists(tile));
+        assert!(vm.world.dir_set.take_attached_images(tile).is_none());
     });
 }
 
@@ -442,7 +500,7 @@ fn queued_and_parked_input_choices_keep_the_original_image_alive() {
 }
 
 #[test]
-fn unannounced_tagged_and_filter_bearing_images_keep_their_previous_lifetimes() {
+fn unowned_image_retires_while_tagged_and_filter_bearing_images_survive() {
     with_large_tiles(|vm, _, _| {
         let f = vm.standalone_frame(WORLD, 0);
         let unannounced = vm.new_image(&f, &[], Val::null()).unwrap();
@@ -457,7 +515,7 @@ fn unannounced_tagged_and_filter_bearing_images_keep_their_previous_lifetimes() 
             vm.released_wire_image(image.data);
         }
         for _ in 0..4 { tick(vm); }
-        assert!(vm.heap().exists(unannounced.data));
+        assert!(!vm.heap().exists(unannounced.data));
         assert!(vm.heap().exists(tagged.data));
         assert!(vm.heap().exists(filtered.data));
     });

@@ -2,6 +2,8 @@
 
 #[macro_use]
 mod vm_counters;
+#[cfg(all(windows, feature = "heap-sites"))]
+mod heap_sites;
 mod engine {
     #[path = "mod.rs"]
     mod systems;
@@ -39,11 +41,15 @@ use metrics::{Stage, Timer};
 use runtime::animate::clear_last_target;
 use runtime::*;
 
-#[cfg(feature = "vm-counters")]
+#[cfg(all(windows, feature = "heap-sites"))]
+#[global_allocator]
+static GLOBAL: heap_sites::Allocator = heap_sites::Allocator;
+
+#[cfg(all(feature = "vm-counters", not(all(windows, feature = "heap-sites"))))]
 #[global_allocator]
 static GLOBAL: vm_counters::allocator::Allocator = vm_counters::allocator::Allocator;
 
-#[cfg(not(feature = "vm-counters"))]
+#[cfg(not(any(feature = "vm-counters", all(windows, feature = "heap-sites"))))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -258,6 +264,7 @@ impl BootStorage {
     fn install(self, world: &mut WorldState, type_field: u32) {
         world.lists().install_boot_positions(self.lists);
         let heap = world.heap();
+        if world.class_tags.len() >= 4096 { heap.set_boot_prefix(); }
         let alloc = |class, fields: &[(u32, Val)]| {
             // Boot fields are counted, but boot objects never had a creation zero-check.
             let id = heap.alloc(DELETED_CLASS, &[]);
@@ -282,7 +289,7 @@ impl BootStorage {
             for (&loc, members) in index.members_iter() {
                 if tiles::is_tile(loc) {
                     let count = members.iter().filter(|&&id| {
-                        matches!(world.class_tags.get(slots[id as usize].class_id as usize), Some(0x08 | 0x09))
+                        matches!(world.class_tags.get(slots.get(id as usize).expect("indexed boot atom").class_id as usize), Some(0x08 | 0x09))
                     }).count();
                     tiles.set_movables(loc, count as u32);
                 }
@@ -2500,6 +2507,8 @@ fn headless_tick(vm: &Vm<'_>, report: &mut Option<metrics::Reporter>) {
 fn main() {
     let mut args = env::args().skip(1);
     let command = args.next();
+    #[cfg(all(windows, feature = "heap-sites"))]
+    heap_sites::configure(command.as_deref());
     if command.as_deref() == Some("load-client") {
         if let Err(error) = load_client::run(args) {
             eprintln!("load-client: {error}");
@@ -4210,7 +4219,6 @@ fn run(door: Option<net::door::Settings>) {
         world_var_ids,
         strings: strings.clone(),
         dyn_strings: Default::default(),
-        intern: Default::default(),
         tick_number: Default::default(),
         client_input_ticks: Default::default(),
         inactivity_id: id_of("inactivity"),
@@ -4277,7 +4285,7 @@ fn run(door: Option<net::door::Settings>) {
         },
         dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
         class_parents,
-        dead_lists: Default::default(),
+        dead_lists: engine::phase::PhaseCell::new(runtime::IdBits::for_heap()),
         assoc_only: Default::default(),
         lent_ids: Default::default(),
         tag_ids: Default::default(),
@@ -4425,7 +4433,7 @@ fn run(door: Option<net::door::Settings>) {
             now: world.tick_number.clone(),
             rng: RefCell::new(MtRand::new(5489)),
             static_string_ids: std::cell::OnceCell::new(),
-            string_cache: RefCell::new(HashMap::new()),
+            string_cache: Default::default(),
             class_index: Default::default(),
             base_dir: base_dir.clone(),
             exec: Rc::new(runtime::exec_ctx::ExecCtx::new()),
@@ -4470,10 +4478,10 @@ fn run(door: Option<net::door::Settings>) {
                 }
                 names
             }).collect()).unwrap_or_default(),
-            class_init_programs: RefCell::new(HashMap::new()),
+            class_init_programs: Default::default(),
             parent_methods: Default::default(),
-            constructors: RefCell::new(HashMap::new()),
-            created_cfg: Cell::new(0),
+            constructors: Default::default(),
+            created_cfg: Cell::new(Some(0)),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };
@@ -4519,7 +4527,7 @@ fn run(door: Option<net::door::Settings>) {
             }
             println!(
                 "DIAG config_entry objects created = {}, typepath keys stored = {}",
-                vm.created_cfg.get(),
+                vm.created_cfg.take().unwrap_or(0),
                 vm.typekey_sets.get()
             );
             if let Some(listen) = listen.as_deref() {
@@ -5154,7 +5162,7 @@ fn run(door: Option<net::door::Settings>) {
             now: world.tick_number.clone(),
             rng: RefCell::new(MtRand::new(5489)),
             static_string_ids: std::cell::OnceCell::new(),
-            string_cache: RefCell::new(HashMap::new()),
+            string_cache: Default::default(),
             class_index: Default::default(),
             base_dir: base_dir.clone(),
             exec: Rc::new(runtime::exec_ctx::ExecCtx::new()),
@@ -5199,10 +5207,10 @@ fn run(door: Option<net::door::Settings>) {
                 }
                 names
             }).collect()).unwrap_or_default(),
-            class_init_programs: RefCell::new(HashMap::new()),
+            class_init_programs: Default::default(),
             parent_methods: Default::default(),
-            constructors: RefCell::new(HashMap::new()),
-            created_cfg: Cell::new(0),
+            constructors: Default::default(),
+            created_cfg: Cell::new(Some(0)),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };

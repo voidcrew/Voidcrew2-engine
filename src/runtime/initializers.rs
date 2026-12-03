@@ -18,7 +18,11 @@ pub(crate) struct Initializer {
 
 impl Vm<'_> {
     fn initializer(&self, class: u32, depth: usize) -> Result<Option<Rc<Initializer>>, String> {
-        if let Some(program) = self.class_init_programs.borrow().get(&class) {
+        let programs = self.class_init_programs.get_or_init(|| {
+            (0..self.class_paths.len()).map(|_| std::cell::OnceCell::new()).collect()
+        });
+        let Some(slot) = programs.get(class as usize) else { return Ok(None); };
+        if let Some(program) = slot.get() {
             return Ok(program.clone());
         }
         if depth >= 128 { return Err("initializer inheritance cycle".into()); }
@@ -56,7 +60,7 @@ impl Vm<'_> {
                 Some(Rc::new(Initializer { proc, segments, code }))
             }
         };
-        self.class_init_programs.borrow_mut().insert(class, program.clone());
+        let _ = slot.set(program.clone());
         Ok(program)
     }
 

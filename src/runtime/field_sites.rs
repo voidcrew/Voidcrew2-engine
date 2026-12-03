@@ -125,6 +125,10 @@ impl FieldSite {
     fn access(&self, vm: &Vm<'_>, receiver: Val) -> Option<(u32, Access)> {
         if receiver.tag != 0x29 { return None; }
         let class = vm.heap().class_of(receiver.data)?;
+        self.class_access(vm, receiver, class).map(|access| (class, access))
+    }
+
+    fn class_access(&self, vm: &Vm<'_>, receiver: Val, class: u32) -> Option<Access> {
         let key = u64::from(vm.world.bindings.generation()) << 32 | u64::from(class);
         let access = match self.plan.get() {
             Some((last, access)) if last == key => access,
@@ -139,7 +143,7 @@ impl FieldSite {
         if vm.world.class_tags.get(class as usize) == Some(&0x20)
             && (vm.is_filter_class(receiver.data, class) || vm.is_savefile(receiver))
         { return None; }
-        Some((class, access))
+        Some(access)
     }
 
     fn resolve(&self, vm: &Vm<'_>, class: u32) -> Access {
@@ -171,15 +175,29 @@ impl FieldSite {
     pub(super) fn read(&self, vm: &Vm<'_>, f: &Frame) -> Result<Val, String> {
         let receiver = self.receiver(vm, f)?;
         let var = Var::Field(self.field);
-        let Some((_, access)) = self.access(vm, receiver) else { return vm.read_var(f, &var); };
+        // For an arena object the same physical row supplies both the class
+        // and its own field. Release the borrow before a generic DM accessor.
+        let resolved = if receiver.tag == 0x29 && !crate::engine::tiles::is_tile(receiver.data) {
+            f.heap().read_object_site(receiver.data, self.field, |class| {
+                let access = self.class_access(vm, receiver, class)?;
+                let site = match access {
+                    Access::Ordinary { member, default, .. } => Some(FieldSlot { member, default, position: &self.position }),
+                    _ => None,
+                };
+                Some((access, site))
+            })
+        } else {
+            self.access(vm, receiver).map(|(_, access)| {
+                let own = if let Access::Ordinary { default, member, .. } = access {
+                    f.heap().site_value(receiver.data, self.field, member, &self.position)
+                        .or(member.and_then(|m| m.default)).or(default)
+                } else { None };
+                (access, own)
+            })
+        };
+        let Some((access, ordinary)) = resolved else { return vm.read_var(f, &var); };
         let out = match access {
-            Access::Ordinary { default, member, .. } => {
-                let inherited = if crate::engine::tiles::is_tile(receiver.data) {
-                    member.and_then(|m| m.default).or(default)
-                } else { member.map_or(default, |m| m.default) };
-                f.heap().site_value(receiver.data, self.field, member, &self.position)
-                    .or(inherited).unwrap_or_else(Val::null)
-            }
+            Access::Ordinary { .. } => ordinary.unwrap_or_else(Val::null),
             Access::Coordinate { axis, tag } => {
                 let (x, y, z) = atom_coords_for_kind(f, receiver.data, tag).unwrap_or_default();
                 Val::num([x, y, z][axis as usize] as f32)

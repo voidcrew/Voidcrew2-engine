@@ -8,7 +8,7 @@ pub(crate) struct FrozenLists<'a> {
     items: FrozenCell<'a, ListRows<Positions>>,
     assoc: FrozenCell<'a, ListRows<Assoc>>,
     alists: &'a HashSet<u32>,
-    dead: &'a [u64],
+    dead: &'a IdBits,
 }
 
 impl WorldState {
@@ -42,11 +42,7 @@ impl FrozenLists<'_> {
     }
 
     pub(crate) fn positions(&self, id: u32) -> Option<&[Val]> {
-        if self
-            .dead
-            .get(id as usize / 64)
-            .is_some_and(|w| w >> (id % 64) & 1 != 0)
-        {
+        if self.dead.contains(id) {
             return None;
         }
         self.items

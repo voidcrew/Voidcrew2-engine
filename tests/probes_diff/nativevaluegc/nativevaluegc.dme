@@ -1,0 +1,3 @@
+#define PROBE "nativevaluegc"
+#include "nativevaluegc.dm"
+#include "../_shared/oracle.dm"

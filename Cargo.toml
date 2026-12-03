@@ -5,12 +5,14 @@ edition = "2024"
 
 [features]
 checked-phase = []
+heap-sites = []
 vm-counters = []
 opcode-sampling = []
 native-sampling = []
 level-check = []
 
 [dependencies]
+hashbrown = { version = "0.17.1", default-features = false }
 smallvec = { version = "1.16", features = ["union"] }
 crc32fast = "1.5.5"
 flate2 = { version = "1.1.11", features = ["zlib-rs"] }

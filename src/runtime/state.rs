@@ -16,7 +16,7 @@ use crate::engine::tiles::{TileMap, is_tile, tile_xyz};
 
 #[path = "heap.rs"]
 pub(crate) mod heap;
-pub(crate) use heap::{ObjectFields as Fields, ObjSlot};
+pub(crate) use heap::{ObjectArena, ObjectFields as Fields, ObjSlot};
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct Val {
@@ -150,7 +150,7 @@ pub(crate) struct WorldState {
     pub(crate) contents: PhaseCell<ContentsIndex>,
     pub(crate) globals: PhaseCell<Vec<Val>>,
     pub(crate) global_vars: GlobalVars,
-    pub(crate) objects: PhaseCell<Vec<ObjSlot>>,
+    pub(crate) objects: PhaseCell<ObjectArena>,
     pub(crate) dmlists: PhaseCell<ListRows<super::lists::Positions>>,
     pub(crate) assoc: PhaseCell<ListRows<Assoc>>,
     pub(crate) control_freak: u16,
@@ -162,8 +162,7 @@ pub(crate) struct WorldState {
     pub(crate) class_list_defaults: Vec<Vec<(u32, u32)>>,
     pub(crate) strings: Rc<Vec<String>>,
     pub(crate) atom_fields: std::cell::OnceCell<Box<[AtomField]>>,
-    pub(crate) dyn_strings: PhaseCell<Vec<String>>,
-    pub(crate) intern: PhaseCell<HashMap<String, u32>>,
+    pub(crate) dyn_strings: PhaseCell<super::strings::StringPool>,
     pub(crate) tick_number: Rc<Cell<u64>>,
     pub(crate) client_input_ticks: RefCell<HashMap<u32, u64>>,
     pub(crate) inactivity_id: u32,
@@ -255,10 +254,10 @@ pub(crate) struct WorldState {
     /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
     pub(crate) dir_set: super::appearance::DirSet,
     /// Lists killed with their owner (`runtime/lists.rs`).
-    pub(crate) dead_lists: PhaseCell<Vec<u64>>,
+    pub(crate) dead_lists: PhaseCell<super::id_pages::IdBits>,
     /// `/list`s whose vector is exactly their assoc keys in insertion order, so a
     /// new assoc key cannot already be an item and needs no linear membership scan.
-    pub(crate) assoc_only: PhaseCell<Vec<u64>>,
+    pub(crate) assoc_only: PhaseCell<super::id_pages::IdBits>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
     pub(crate) tag_ids: std::cell::OnceCell<Vec<u32>>,
@@ -1665,22 +1664,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
 }
 
 pub(crate) fn intern_text(f: &Frame, text: String) -> u32 {
-    let mut map = f.world.intern.borrow_mut();
-    if map.is_empty() {
-        for (i, known) in f.world.strings.iter().enumerate() {
-            map.entry(known.clone()).or_insert(i as u32);
-        }
-    }
-    if let Some(&id) = map.get(&text) {
-        return id;
-    }
-    let base = f.world.strings.len() as u32;
-    let mut dynamic = f.world.dyn_strings.borrow_mut();
-    dynamic.push(text.clone());
-    let id = base + dynamic.len() as u32 - 1;
-    drop(dynamic);
-    map.insert(text, id);
-    id
+    f.world.dyn_strings.borrow_mut().intern(&f.world.strings, text, || f.proc_index, |_, _| true)
 }
 
 /// The two values stored by BYOND's linked `mob.key`/`mob.ckey` vars. Both
@@ -1695,7 +1679,7 @@ pub(crate) fn identity_values(f: &Frame, val: Val) -> (Val, Val) {
     } else {
         val.data
             .checked_sub(f.world.strings.len() as u32)
-            .and_then(|i| f.world.dyn_strings.borrow().get(i as usize).cloned())
+            .and_then(|i| f.world.dyn_strings.borrow().get(i as usize).map(Cow::into_owned))
             .unwrap_or_default()
     };
     if text.is_empty() {
@@ -2440,11 +2424,11 @@ pub(crate) struct Vm<'a> {
     pub(crate) rng: RefCell<super::pure::MtRand>,
     /// Every DMB string-table id spelling each name (the table has duplicates),
     /// built on first use so name lookups don't scan the whole table.
-    pub(crate) static_string_ids: std::cell::OnceCell<HashMap<String, Vec<u32>>>,
+    pub(crate) static_string_ids: std::cell::OnceCell<super::strings::StaticNames>,
     /// Stable reference-counted views of interned strings. Hot builtins such as
     /// `/regex/proc/Find` used to clone the entire subject on every call; TG's
     /// map parser calls it hundreds of times per tick with the same 190 KiB text.
-    pub(crate) string_cache: RefCell<HashMap<u32, Rc<String>>>,
+    pub(crate) string_cache: RefCell<Option<(u32, Rc<String>)>>,
     pub(crate) base_dir: String,
     pub(crate) exec: Rc<super::exec_ctx::ExecCtx>,
     pub(crate) debug: DebugFlags,
@@ -2499,10 +2483,10 @@ pub(crate) struct Vm<'a> {
     pub(crate) lifecycle: super::lifecycle::WorldLifecycle,
     pub(crate) class_inits: Vec<u32>,
     pub(crate) class_init_overrides: Vec<Vec<u32>>,
-    pub(crate) class_init_programs: RefCell<HashMap<u32, Option<Rc<super::initializers::Initializer>>>>,
+    pub(crate) class_init_programs: std::cell::OnceCell<Box<[std::cell::OnceCell<Option<Rc<super::initializers::Initializer>>>]>>,
     /// Per-DMB constructor resolution, including classes with no New proc.
     pub(crate) parent_methods: std::cell::OnceCell<Vec<std::cell::OnceCell<Option<usize>>>>,
-    pub(crate) constructors: RefCell<HashMap<u32, Option<usize>>>,
+    pub(crate) constructors: std::cell::OnceCell<Box<[std::cell::OnceCell<Option<usize>>]>>,
     /// Compiled appearance words from the DMB class table, for wire generation.
     pub(crate) class_flags_rc: Rc<Vec<u32>>,
     pub(crate) genesis_seen: Cell<bool>,
@@ -2512,7 +2496,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) density_id: u32,
     pub(crate) opacity_id: u32,
     pub(crate) view_size: (i32, i32),
-    pub(crate) created_cfg: Cell<u32>,
+    pub(crate) created_cfg: Cell<Option<u32>>,
     pub(crate) typekey_sets: Cell<u32>,
     pub(crate) err_log: RefCell<Vec<String>>,
 }
@@ -2584,10 +2568,10 @@ fn flush_literal(literal: &mut Vec<u8>, out: &mut String) {
     }
 }
 
-pub(crate) fn dm_format_str(
+pub(crate) fn dm_format_str<T: AsRef<str>>(
     pat: &[u8],
     args: &[Val],
-    render: impl Fn(Val, u8, u8) -> String,
+    render: impl Fn(Val, u8, u8) -> T,
     render_ref: impl Fn(Val) -> String,
 ) -> String {
     let mut out = String::new();
@@ -2611,7 +2595,7 @@ pub(crate) fn dm_format_str(
                 1..=4 => {
                     if let Some(v) = args.get(ai) {
                         ai += 1;
-                        out.push_str(&render(*v, code, article));
+                        out.push_str(render(*v, code, article).as_ref());
                         article = 0;
                         last = Some(*v);
                     }
@@ -2788,8 +2772,8 @@ impl Frame {
     /// the value it held so a zero-count candidate can be checked at the next
     /// safe point once the cache stops pointing at it.
     pub(crate) fn set_cache(&self, value: Val) {
-        counted::candidate(&self.world.ref_counts, self.cache.get());
-        self.cache.set(value);
+        let old = self.cache.replace(value);
+        if old != value { counted::candidate(&self.world.ref_counts, old); }
     }
 
     pub(crate) fn push_list(&self, items: Vec<Val>) -> u32 {
@@ -2950,6 +2934,69 @@ pub(super) mod multi_vm_tests {
         test(&mut fixture.vm());
     }
 
+    #[test]
+    fn formatted_winset_owns_its_bytes_and_held_text_keeps_its_id() {
+        let mut fixture = TestFixture::new(&ProbeConfig { dmb_version: 516, tag: "winset text", ..Default::default() });
+        let pattern = fixture.string_raw.len() as u32;
+        let raw = b"command=.update_ping+\xff\x01";
+        fixture.strings.push(String::from_utf8_lossy(raw).into_owned());
+        fixture.string_raw.push(raw.to_vec());
+        let timestamp = 1234.0_f32 / 7.0;
+        let number = super::super::execute::format_sigfigs(timestamp, 32.0);
+        let command = format!("command=.update_ping+{number}");
+        let mut reference_bytes = None;
+        for (debug, small, materialize) in [(true, false, true), (false, true, true), (false, false, false)] {
+            let mut vm = fixture.vm();
+            // The ordinary debug path observes every text operation. The loaded
+            // VM keeps its object releases on tick boundaries.
+            vm.debug.len = debug;
+            if !small { vm.exec.text_dispatch.set(super::super::refcount::TextDispatch::TickCollector); }
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            let mut stack = vec![client, Val::null(), Val::num(timestamp), Val::num(32.0)];
+            let words = [0x56, 0x02, pattern, 1, 0x10c, 0x00];
+            assert!(matches!(vm.exec(&words, &mut frame, 0, &mut stack, 0), Ok(Outcome::Done(_))));
+            let output = std::mem::take(&mut *vm.outbound.borrow_mut());
+            let [Outbound::WinSet { clients, control, params }] = &output[..] else { panic!("one WinSet"); };
+            assert_eq!(clients, &[client.data]);
+            assert!(control.is_empty());
+            assert_eq!(params.as_bytes(), command.as_bytes());
+            if materialize { reference_bytes = Some(params.as_bytes().to_vec()); }
+            else { assert_eq!(Some(params.as_bytes()), reference_bytes.as_deref()); }
+            for text in [&number, &command] {
+                assert_eq!(vm.world.dyn_strings.borrow().find(vm.strings, text).is_some(), materialize);
+            }
+            // Returning the expression gives the caller an ordinary canonical
+            // ID that can be held as a list key or reached through a public ref.
+            let mut stack = vec![Val::num(timestamp), Val::num(32.0)];
+            let Ok(Outcome::Done(held)) = vm.exec(&[0x56, 0x02, pattern, 1, 0x12], &mut frame, 0, &mut stack, 0)
+                else { panic!("returned command"); };
+            assert_eq!(vm.world.dyn_strings.borrow().find(vm.strings, &command), Some(held.data));
+            let saved = vm.ref_text(held);
+            let (ty, slot, _) = super::super::textref::parse_text_ref(&saved).unwrap();
+            assert_eq!(vm.ref_target(ty, slot), held);
+            assert_eq!(vm.string_of(held.data).as_bytes(), command.as_bytes());
+            let mut stack = vec![Val::num(timestamp), Val::num(32.0)];
+            let Ok(Outcome::Done(held_number)) = vm.exec(&[0x56, 0x12], &mut frame, 0, &mut stack, 0)
+                else { panic!("returned number text"); };
+            assert_eq!(vm.world.dyn_strings.borrow().find(vm.strings, &number), Some(held_number.data));
+            assert_eq!(vm.ref_target(6, held_number.data), held_number);
+        }
+
+        // Native code can provide a raw control ID. If it names the row the
+        // numeric conversion is about to allocate, keep the original sequence.
+        let vm = fixture.vm();
+        vm.exec.text_dispatch.set(super::super::refcount::TextDispatch::TickCollector);
+        let next = (vm.strings.len() + vm.world.dyn_strings.borrow().len()) as u32;
+        let mut stack = vec![WORLD, Val { tag: 6, data: next }, Val::num(timestamp), Val::num(32.0)];
+        let mut frame = vm.standalone_frame(Val::null(), 0);
+        assert!(matches!(vm.exec(&[0x56, 0x02, pattern, 1, 0x10c, 0x00], &mut frame, 0, &mut stack, 0), Ok(Outcome::Done(_))));
+        let output = vm.outbound.borrow();
+        let [Outbound::WinSet { control, params, .. }] = &output[..] else { panic!("raw-control WinSet"); };
+        assert_eq!(control, &number);
+        assert_eq!(params, &command);
+    }
+
     /// Minimal VM fixture extended with `"verbs"`, `/mob`, `/client`, one verb
     /// taking `mob in world`, and one verb taking `mob in view()`.
     pub(crate) fn with_world_arg_test_vm(test: impl FnOnce(&mut Vm<'_>, usize, usize)) {
@@ -3084,19 +3131,19 @@ pub(super) mod multi_vm_tests {
             let string_raw = strings.iter().map(|s| s.as_bytes().to_vec()).collect();
             let class_paths: Vec<String> = [
                 "/datum", "/atom", "/atom/movable", "/obj", "/obj/probe", "/turf", "/area",
-                "/image", "/mutable_appearance", "/datum/lighting_object", "/mob",
+                "/image", "/mutable_appearance", "/datum/lighting_object", "/mob", "/sound", "/icon",
             ]
             .into_iter()
             .map(String::from)
             .collect();
             let class_obj_names: Vec<String> = [
                 "datum", "atom", "movable", "obj", "probe", "turf", "area",
-                "image", "mutable_appearance", "lighting_object", "mob",
+                "image", "mutable_appearance", "lighting_object", "mob", "sound", "icon",
             ]
             .into_iter()
             .map(String::from)
             .collect();
-            let class_parents = vec![0xFFFF, 0, 1, 2, 3, 1, 1, 0, 7, 0, 2];
+            let class_parents = vec![0xFFFF, 0, 1, 2, 3, 1, 1, 0, 7, 0, 2, 0, 0];
             let obj_probe_class = 4u32;
 
             // Proc 0: `/proc/run_probe`
@@ -3293,7 +3340,6 @@ pub(super) mod multi_vm_tests {
                 world_var_ids: Vec::new(),
                 strings: Rc::new(self.strings.clone()),
                 dyn_strings: Default::default(),
-                intern: Default::default(),
                 tick_number: Default::default(),
                 client_input_ticks: Default::default(),
                 inactivity_id: id_of("inactivity"),
@@ -3432,7 +3478,7 @@ pub(super) mod multi_vm_tests {
                 now: world.tick_number.clone(),
                 rng: RefCell::new(MtRand::new(5489)),
                 static_string_ids: std::cell::OnceCell::new(),
-                    string_cache: RefCell::new(HashMap::new()),
+                    string_cache: Default::default(),
                 base_dir: String::new(),
                 exec: Rc::new(ExecCtx::new()),
                 debug: DebugFlags::default(),
@@ -3465,16 +3511,16 @@ pub(super) mod multi_vm_tests {
                 lifecycle: Default::default(),
                 class_inits: vec![0xFFFF; class_count],
                 class_init_overrides: vec![Vec::new(); class_count],
-                class_init_programs: RefCell::new(HashMap::new()),
+                class_init_programs: Default::default(),
                 parent_methods: Default::default(),
-                constructors: RefCell::new(HashMap::new()),
+                constructors: Default::default(),
                 class_flags_rc: Rc::new(vec![0; class_count]),
                 genesis_seen: Cell::new(false),
                 plain_class_fields: Default::default(),
                 density_id: id_of("density"),
                 opacity_id: id_of("opacity"),
                 view_size: (15, 15),
-                created_cfg: Cell::new(0),
+                created_cfg: Cell::new(None),
                 typekey_sets: Cell::new(0),
                 err_log: RefCell::new(Vec::new()),
             }
@@ -3568,7 +3614,8 @@ pub(super) mod multi_vm_tests {
             assert_eq!(vm.find_new_proc(6), None);
             assert_eq!(vm.find_new_proc(u32::MAX), None);
         }
-        assert_eq!(vm.constructors.borrow().len(), 4);
+        let cached = vm.constructors.get().unwrap().iter().filter(|slot| slot.get().is_some()).count();
+        assert_eq!(cached, 4);
     }
 
     #[test]

@@ -465,6 +465,16 @@ pub(crate) struct TileMap {
 }
 
 impl TileMap {
+    pub(crate) fn storage_bytes(&self) -> usize {
+        use crate::engine::memory::{map_bytes, vec_bytes};
+        let levels = self.levels.borrow();
+        let images = self.images.borrow();
+        let erased = self.erased.borrow();
+        vec_bytes(&levels) + levels.iter().map(Level::payload_bytes).sum::<usize>()
+            + vec_bytes(&images) + images.iter().map(|row| vec_bytes(&row.values) + map_bytes(&row.aliases)).sum::<usize>()
+            + map_bytes(&erased) + erased.len() * size_of::<[u32; 256]>()
+    }
+
     pub(crate) fn new(
         type_field: u32,
         density: u32,

@@ -24,6 +24,7 @@ pub(crate) struct MethodIndex<'a> {
     static_by_class: Box<[Cell<Option<(usize, StaticCall)>>]>,
     /// Interned name and live receiver class determine virtual dispatch.
     dynamic_calls: Box<[DynamicCall]>,
+    last_destructor: Cell<Option<(usize, Option<usize>)>>,
     world: Option<usize>,
 }
 
@@ -40,6 +41,7 @@ impl<'a> MethodIndex<'a> {
         let classes = paths.iter().map(|path| owners.get(path.as_str()).copied()).collect();
         let count = procs.values().max().map_or(0, |last| last + 1);
         Self { methods, classes, world: owners.get("/world").copied(),
+            last_destructor: Cell::new(None),
             dynamic_calls: vec![Cell::new(None); 1024].into_boxed_slice(),
             static_by_class: vec![Cell::new(None); 4096].into_boxed_slice(),
             static_calls: vec![Cell::new(None); count] }
@@ -229,6 +231,18 @@ impl<'a> Vm<'a> {
         self.class_chain(Some(class)).find_map(|c| methods.lookup(*methods.classes.get(c)?, name))
     }
 
+    /// Deletions often retire a batch of one class. Cache inherited Del as well
+    /// as the native-only case, using this DMB's immutable method index.
+    pub(crate) fn destructor(&self, class: usize) -> Option<usize> {
+        let index = self.method_index.get_or_init(|| MethodIndex::new(self));
+        if let Some((owner, proc)) = index.last_destructor.get() && owner == class {
+            return proc;
+        }
+        let proc = self.class_method(class, "Del");
+        index.last_destructor.set(Some((class, proc)));
+        proc
+    }
+
     pub(super) fn dynamic_method(&self, name_id: u32, class: usize, name: &str) -> Option<usize> {
         let methods = self.method_index.get_or_init(|| MethodIndex::new(self));
         let slot = methods.dynamic_slot(name_id, class);
@@ -382,8 +396,10 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn find_new_proc(&self, class_id: u32) -> Option<usize> {
-        self.class_paths.get(class_id as usize)?;
-        *self.constructors.borrow_mut().entry(class_id).or_insert_with(|| self.resolve_new_proc(class_id))
+        let constructors = self.constructors.get_or_init(|| {
+            (0..self.class_paths.len()).map(|_| std::cell::OnceCell::new()).collect()
+        });
+        *constructors.get(class_id as usize)?.get_or_init(|| self.resolve_new_proc(class_id))
     }
 
     fn resolve_new_proc(&self, class_id: u32) -> Option<usize> {

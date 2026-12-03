@@ -185,6 +185,12 @@ struct Queue {
     running: HashMap<&'static str, usize>,
     limits: HashMap<&'static str, Limits>,
     stop: bool,
+    purge_epoch: u64,
+    purged_workers: usize,
+    purge_started: Option<Instant>,
+    purge_slots_before: usize,
+    purge_slots_after: usize,
+    purge_private_before: Option<u64>,
 }
 struct Pool {
     count: usize,
@@ -199,6 +205,7 @@ impl Pool {
 
     fn worker(&self) {
         let mut q = self.queue.lock().unwrap();
+        let mut purged_epoch = 0;
         loop {
             if q.stop {
                 break;
@@ -234,6 +241,37 @@ impl Pool {
                 work.signal.started.store(true, Ordering::Release);
                 drop(q);
                 self.run(work, true);
+            } else if purged_epoch != q.purge_epoch {
+                // Only collect at an idle boundary, never while a worker owns
+                // a live frozen window, work item, or result producer.
+                purged_epoch = q.purge_epoch;
+                let diagnostic = q.purge_started.is_some();
+                drop(q);
+                let slots_before = diagnostic.then(bridge::allocator::page_slot_capacity);
+                bridge::allocator::collect_thread();
+                let slots_after = diagnostic.then(bridge::allocator::page_slot_capacity);
+                q = self.queue.lock().unwrap();
+                if q.purge_epoch == purged_epoch {
+                    q.purged_workers += 1;
+                    if let (Some(before), Some(after)) = (slots_before, slots_after) {
+                        q.purge_slots_before += before;
+                        q.purge_slots_after += after;
+                    }
+                    if q.purged_workers == self.count && let Some(start) = q.purge_started.take() {
+                        let private_before = q.purge_private_before;
+                        let slots_before = q.purge_slots_before;
+                        let slots_after = q.purge_slots_after;
+                        drop(q);
+                        eprintln!("[allocator-workers] {}", serde_json::json!({
+                            "epoch": purged_epoch, "workers": self.count,
+                            "elapsed_ms": start.elapsed().as_secs_f64() * 1000.,
+                            "private_before": private_before, "private_after": crate::runtime::progress::process_memory().1,
+                            "slot_capacity_before": slots_before, "slot_capacity_after": slots_after,
+                        }));
+                        q = self.queue.lock().unwrap();
+                    }
+                }
+                continue;
             } else {
                 q = self.ready.wait(q).unwrap();
                 continue;
@@ -514,6 +552,18 @@ pub(crate) struct JobSystem {
     log: RefCell<Option<File>>,
 }
 impl JobSystem {
+    pub(crate) fn request_allocator_collection(&self, diagnostic: bool) {
+        if self.threads.is_empty() { return; }
+        let mut queue = self.pool.queue.lock().unwrap();
+        queue.purge_epoch = queue.purge_epoch.wrapping_add(1);
+        queue.purged_workers = 0;
+        queue.purge_slots_before = 0;
+        queue.purge_slots_after = 0;
+        queue.purge_private_before = diagnostic.then(crate::runtime::progress::process_memory).and_then(|m| m.1);
+        queue.purge_started = diagnostic.then(Instant::now);
+        self.pool.ready.notify_all();
+    }
+
     pub(crate) fn new(workers: usize) -> Self {
         let latency = std::env::var("RUSTYOND_JOB_LATENCY").ok().map(|v| {
             v.parse()

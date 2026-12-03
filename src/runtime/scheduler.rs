@@ -704,19 +704,28 @@ impl<'a> Vm<'a> {
         let cache = self.icon_store.decoded.borrow();
         let (cache_entries, cache_bytes, cache_limit, weak_entries) = cache.memory_stats();
         let (rss, private, _) = super::progress::process_memory();
-        let stores = crate::engine::memory::stores(self, server);
+        let stores = crate::engine::memory::stores(self, server, request.is_some());
+        #[cfg(all(windows, feature = "heap-sites"))]
+        let stores = {
+            let mut stores = stores;
+            if request.is_some() && let Some(sites) = crate::heap_sites::snapshot() {
+                stores["heap_sites"] = sites;
+            }
+            stores
+        };
         let detail = serde_json::json!({
             "request": request, "stores": stores,
             "label": label, "tick": self.now.get(), "rss_bytes": rss, "private_bytes": private,
             "object_slots": objects, "live_objects": live_objects, "dead_objects": objects - live_objects,
             "virtual_turfs": virtual_turfs,
-            "object_table_bytes": heap.arena_capacity() * size_of::<ObjSlot>(),
+            "object_table_bytes": heap.arena_bytes(),
             "list_slots": lists, "dead_lists": list_memory.dead, "list_storage_bytes": list_memory.bytes,
             "assoc_entries": list_memory.assoc_entries,
             "assoc_header_bytes": list_memory.assoc_header_bytes,
-            "dynamic_string_bytes": self.world.dyn_strings.borrow().iter().map(String::capacity).sum::<usize>(),
-            "intern_key_bytes": self.world.intern.borrow().keys().map(String::capacity).sum::<usize>(),
+            "dynamic_string_bytes": self.world.dyn_strings.borrow().literal_bytes(),
+            "intern_key_bytes": 0,
             "icon_slots": icon_slots, "unique_pixel_bytes": pixel_bytes, "dynamic_resource_bytes": resource_bytes,
+            "retired_icon_pixels": request.is_some().then(|| self.icon_store.icons.borrow().memory_stats()),
             "decoded_cache_entries": cache_entries, "decoded_cache_bytes": cache_bytes,
             "decoded_cache_limit": cache_limit, "decoded_base_weak_entries": weak_entries,
             "filter_cache_entries": self.world.filters.cache_sizes(),

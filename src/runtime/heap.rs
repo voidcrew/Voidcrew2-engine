@@ -11,6 +11,10 @@ use crate::runtime::DirSet;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+#[path = "heap/arena.rs"]
+mod arena;
+pub(crate) use arena::{ObjectArena, SparseIds};
+
 impl ExecCtx {
     /// A write barrier can run while the arena is borrowed. Source attribution
     /// reads only the interpreter's existing debug stack.
@@ -34,7 +38,7 @@ pub(crate) struct Heap<'a> {
     world: Option<&'a WorldState>,
     bindings: &'a Bindings,
     tiles: Option<&'a TileMap>,
-    objects: &'a PhaseCell<Vec<ObjSlot>>,
+    objects: &'a PhaseCell<ObjectArena>,
     defaults: &'a [Vec<(u32, Val)>],
     tags: &'a [u8],
     appearance: &'a DirSet,
@@ -85,10 +89,10 @@ impl Heap<'_> {
         self.class_of(id).is_some()
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn class_of(&self, id: u32) -> Option<u32> {
         if is_tile(id) { return self.tiles?.class_of(id); }
-        self.allocated_class(id).filter(|&class| class != DELETED_CLASS)
+        self.objects.borrow().get(id as usize).map(|s| s.class_id).filter(|&class| class != DELETED_CLASS)
     }
 
     /// Physical class, including the sentinel on reserved or deleted slots.
@@ -98,7 +102,8 @@ impl Heap<'_> {
             let tiles = self.tiles?;
             return tiles.class_of(id).or_else(|| tiles.erased_stamp(id).map(|_| DELETED_CLASS));
         }
-        self.objects.borrow().get(id as usize).map(|slot| slot.class_id)
+        let arena = self.objects.borrow();
+        ((id as usize) < arena.len()).then(|| arena.get(id as usize).map_or(DELETED_CLASS, |s| s.class_id))
     }
 
     pub(crate) fn kind_of(&self, id: u32) -> u8 {
@@ -122,11 +127,25 @@ impl Heap<'_> {
             let stamp = tiles.created_seq(id);
             return (stamp != 0).then_some(stamp).or_else(|| tiles.erased_stamp(id));
         }
-        self.objects.borrow().get(id as usize).map(|slot| slot.created)
+        self.objects.borrow().serial(id)
+    }
+
+    pub(crate) fn set_boot_prefix(&self) {
+        self.objects.borrow_mut().set_direct_limit(1 << 18);
     }
 
     pub(crate) fn arena_capacity(&self) -> usize {
         self.objects.borrow().capacity()
+    }
+
+    pub(crate) fn compact_field_buffers(&self) -> (usize, usize, usize) {
+        self.objects.borrow_mut().compact_field_buffers()
+    }
+
+    pub(crate) fn arena_index_bytes(&self) -> usize { self.objects.borrow().index_bytes() }
+    pub(crate) fn arena_history_bytes(&self) -> usize { self.objects.borrow().history_bytes() }
+    pub(crate) fn arena_bytes(&self) -> usize {
+        self.arena_capacity() * size_of::<ObjSlot>() + self.arena_index_bytes() + self.arena_history_bytes()
     }
 
     pub(crate) fn arena_len(&self) -> u32 {
@@ -135,7 +154,7 @@ impl Heap<'_> {
 
     pub(crate) fn memory_sample(&self, class_count: usize) -> ObjectMemory {
         let mut stats = ObjectMemory::default();
-        for slot in self.objects.borrow().iter() {
+        for (_, slot) in self.objects.borrow().entries() {
             stats.known_class_objects += usize::from((slot.class_id as usize) < class_count);
             stats.fields += slot.fields.len();
             if slot.class_id == DELETED_CLASS {
@@ -255,9 +274,26 @@ impl Heap<'_> {
     pub(crate) fn site_value(&self, id: u32, field: u32, member: Option<Member>, position: &Cell<usize>) -> Option<Val> {
         if is_tile(id) { return self.tiles?.site_own(id, field, member, position); }
         let arena = self.objects.borrow();
-        let fields = &arena.get(id as usize)?.fields.0;
+        self.slot_site_value(id, arena.get(id as usize)?, field, member, position)
+    }
+
+    /// Resolve a field plan against the same row used to read its value.
+    /// The caller can run a generic accessor after this borrow ends.
+    #[inline]
+    pub(crate) fn read_object_site<'s, T>(&self, id: u32, field: u32,
+        plan: impl FnOnce(u32) -> Option<(T, Option<FieldSlot<'s>>)>) -> Option<(T, Option<Val>)> {
+        let arena = self.objects.borrow();
+        let slot = arena.get(id as usize).filter(|s| s.class_id != DELETED_CLASS)?;
+        let (access, site) = plan(slot.class_id)?;
+        let value = site.and_then(|s| self.slot_site_value(id, slot, field, s.member, s.position)
+            .or(s.member.map_or(s.default, |m| m.default)));
+        Some((access, value))
+    }
+
+    #[inline]
+    fn slot_site_value(&self, id: u32, slot: &ObjSlot, field: u32, member: Option<Member>, position: &Cell<usize>) -> Option<Val> {
         member.and_then(|m| self.bindings.own(id, m))
-            .or_else(|| fields.site_get(member.map_or(field, |m| m.field), position))
+            .or_else(|| slot.fields.0.site_get(member.map_or(field, |m| m.field), position))
     }
 
     fn tag_ids(&self) -> &[u32] {
@@ -267,7 +303,8 @@ impl Heap<'_> {
     }
 
     fn dynamic_tag(&self) -> Option<u32> {
-        self.world?.intern.borrow().get("tag").copied()
+        let world = self.world?;
+        world.dyn_strings.borrow().find(&world.strings, "tag")
     }
 
     fn is_tag(&self, field: u32) -> bool {
@@ -330,7 +367,7 @@ impl Heap<'_> {
             else { world.tagged_tiles.borrow_mut().remove(&id); }
         }
         let spelling = |field: u32| world.strings.get(field as usize).cloned().or_else(||
-            world.dyn_strings.borrow().get((field as usize).checked_sub(world.strings.len())?).cloned());
+            world.dyn_strings.borrow().get((field as usize).checked_sub(world.strings.len())?).map(|text| text.into_owned()));
         let mut index = world.tag_index.borrow_mut();
         if let Some(key) = old.and_then(spelling) {
             if let Some(ids) = index.get_mut(&key) {
@@ -394,7 +431,7 @@ impl Heap<'_> {
     pub(crate) fn allocated_set(&self, id: u32, field: u32, v: Val) -> Option<Val> {
         if is_tile(id) { return self.set(id, field, v); }
         let mut arena = self.objects.borrow_mut();
-        let slot = arena.get_mut(id as usize)?;
+        let slot = arena.detached_mut(id as usize)?;
         if slot.class_id == DELETED_CLASS {
             return slot.fields.0.insert(field, v);
         }
@@ -445,7 +482,9 @@ impl Heap<'_> {
     /// need migration. Existing column values already reside in the right place.
     pub(crate) fn sweep_bindings(&self) {
         let mut scratch = Vec::new();
-        for (id, slot) in self.objects.borrow_mut().iter_mut().enumerate() {
+        let mut arena = self.objects.borrow_mut();
+        for id in 0..arena.len() {
+            let Some(slot) = arena.get_mut(id) else { continue };
             let class = slot.class_id;
             if !self.bindings.class_has(class) { continue; }
             let id = id as u32;
@@ -708,14 +747,61 @@ impl Heap<'_> {
     }
 
     pub(crate) fn alloc(&self, class: u32, fields: &[(u32, Val)]) -> u32 {
+        self.alloc_with_text_kind(class, fields, self.instance_text_kind(class))
+    }
+
+    /// The class table gives the text namespace for every arena object except
+    /// builtin filters, which carry an ordinary datum class and a separate tag.
+    pub(crate) fn instance_text_kind(&self, class: u32) -> u8 {
+        match self.tags.get(class as usize) {
+            Some(0x0a) => 0x01,
+            Some(0x09) => 0x02,
+            Some(0x08) => 0x03,
+            Some(0x0b) => 0x04,
+            _ if class == DELETED_CLASS => 0,
+            _ if class == super::BUILTIN_CLIENT_CLASS || self.appearance.is_client_class(class) => 0x05,
+            _ if self.appearance.is_image_class(class) => 0x0d,
+            _ => 0x21,
+        }
+    }
+
+    fn assign_text_reference(&self, id: u32, kind: u8) {
+        if kind == 0x21 && self.world.is_some_and(|world| world.lent_ids.new_reference(kind, id)) {
+            self.counts.borrow_mut().observe_text_target(Val::object(id));
+        }
+    }
+
+    fn release_text_reference(&self, id: u32, class: u32) {
+        if let Some(world) = self.world && self.instance_text_kind(class) == 0x21 {
+            world.lent_ids.release_reference(0x21, id);
+        }
+        self.counts.borrow_mut().forget_text_target(Val::object(id));
+    }
+
+    pub(crate) fn alloc_with_text_kind(&self, class: u32, fields: &[(u32, Val)], kind: u8) -> u32 {
         vm_count!(object_allocations);
         let mut arena = self.objects.borrow_mut();
         let id = arena.len() as u32;
         assert!(!is_tile(id), "object arena exhausted its id range");
         arena.push(self.new_slot(id, class, fields));
         if class != DELETED_CLASS {
+            self.assign_text_reference(id, kind);
             counted::candidate(self.counts, Val::object(id));
         }
+        id
+    }
+
+    /// Create the final row directly, but leave its zero transition to the new
+    /// opcode after DM initializers and New have returned.
+    pub(crate) fn alloc_for_constructor(&self, class: u32, fields: &[(u32, Val)]) -> u32 {
+        vm_count!(object_allocations);
+        let mut arena = self.objects.borrow_mut();
+        let id = arena.len() as u32;
+        assert!(!is_tile(id), "object arena exhausted its id range");
+        RefCounts::guard_dirty(self.counts, true, id);
+        arena.push(self.new_slot(id, class, fields));
+        self.assign_text_reference(id, self.instance_text_kind(class));
+        self.cleanup_write(id, None);
         id
     }
 
@@ -747,13 +833,17 @@ impl Heap<'_> {
             return;
         }
         RefCounts::guard_dirty(self.counts, true, id);
-        if let Some(slot) = self.objects.borrow_mut().get_mut(id as usize) {
-            if slot.class_id != DELETED_CLASS {
-                self.clear_slot(id, slot);
-            }
-            *slot = self.new_slot(id, class, fields);
-            self.cleanup_write(id, None);
+        let mut arena = self.objects.borrow_mut();
+        if id as usize >= arena.len() { return; }
+        let old_kind = arena.get(id as usize).map_or(0, |slot| self.instance_text_kind(slot.class_id));
+        let new_kind = self.instance_text_kind(class);
+        if let Some(slot) = arena.get_mut(id as usize).filter(|s| s.class_id != DELETED_CLASS) {
+            if old_kind != new_kind { self.release_text_reference(id, slot.class_id); }
+            self.clear_slot(id, slot);
         }
+        arena.assign(id as usize, self.new_slot(id, class, fields));
+        if old_kind != new_kind { self.assign_text_reference(id, new_kind); }
+        self.cleanup_write(id, None);
     }
 
     pub(crate) fn tombstone(&self, id: u32) {
@@ -776,16 +866,16 @@ impl Heap<'_> {
             }
             return;
         }
-        if let Some(slot) = self
-            .objects
-            .borrow_mut()
-            .get_mut(id as usize)
-            .filter(|s| s.class_id != DELETED_CLASS)
-        {
+        let mut arena = self.objects.borrow_mut();
+        if let Some(slot) = arena.get_mut(id as usize).filter(|s| s.class_id != DELETED_CLASS) {
             self.clear_slot(id, slot);
             probe::lifecycle(id, slot.class_id, "<deleted>");
-            slot.class_id = DELETED_CLASS;
-            slot.fields = ObjectFields::default();
+            if self.appearance.is_image_class(slot.class_id) {
+                self.appearance.set_bits(id, Default::default());
+            }
+            self.release_text_reference(id, slot.class_id);
+            arena.remove_row(id as usize);
+            self.counts.borrow_mut().forget_class(id);
         }
     }
 
@@ -810,7 +900,9 @@ impl Heap<'_> {
                 }
             }
         }
-        for (id, slot) in self.objects.borrow_mut().iter_mut().enumerate() {
+        let mut arena = self.objects.borrow_mut();
+        for id in 0..arena.len() {
+            let Some(slot) = arena.get_mut(id) else { continue };
             self.counts.borrow_mut().remember_class(id as u32, slot.class_id);
             if slot.class_id == DELETED_CLASS || slot.fields.0.owner() != u32::MAX {
                 continue;
@@ -1109,6 +1201,28 @@ impl ObjSlot {
 pub(crate) struct ObjectFields(Fields);
 
 impl ObjectFields {
+    /// Repack only buffers with substantial unused capacity at a quiet point.
+    /// Copying the raw values preserves ownership counts, explicit null fields
+    /// and the key order used by compiled field-access hints.
+    fn compact_capacity(&mut self) -> Option<(usize, usize)> {
+        let Fields::Dense { owner, entries } = &mut self.0 else { return None };
+        let len = entries.len();
+        let cap = entries.capacity();
+        let stride = size_of::<(u32, Val)>();
+        if len <= INLINE_FIELDS {
+            let owner = *owner;
+            let mut fields = Fields::from_entries(std::mem::take(entries));
+            fields.assign_owner(owner);
+            self.0 = fields;
+            return Some((len * stride, cap * stride));
+        }
+        if cap - len < 4 || cap - len < cap / 4 { return None; }
+        // A shrink-in-place may keep mimalloc's original size class. Moving
+        // to a right-sized block lets its old page retire after the unload.
+        *entries = entries.to_vec();
+        Some((len * stride, cap.saturating_sub(entries.capacity()) * stride))
+    }
+
     pub(crate) fn extract_bound(&mut self, bindings: &Bindings, class: u32, out: &mut Vec<(u32, Val)>) {
         out.clear();
         out.extend(self.entries().filter(|&(f, _)| bindings.find(class, f).is_some()));
@@ -1156,9 +1270,9 @@ impl ObjectFields {
 }
 
 impl super::ContentsIndex {
-    pub(crate) fn from_objects(objects: &[ObjSlot], loc_field: u32) -> Self {
+    pub(crate) fn from_objects(objects: &ObjectArena, loc_field: u32) -> Self {
         let mut index = Self::default();
-        for (id, slot) in objects.iter().enumerate() {
+        for (id, slot) in objects.entries() {
             if let Some(loc) = slot.fields.get(&loc_field).filter(|loc| loc.tag == 0x29) {
                 index.insert(loc.data, id as u32);
             }
@@ -1208,7 +1322,7 @@ pub(crate) fn with_test_heap(test: impl FnOnce(Heap<'_>, &RefCell<RefCounts>)) {
 
 #[cfg(test)]
 pub(crate) fn with_binding_test_heap(bindings: &Bindings, test: impl FnOnce(Heap<'_>, &RefCell<RefCounts>)) {
-    let objects = PhaseCell::new(Vec::with_capacity(8));
+    let objects = PhaseCell::default();
     let counts = RefCell::default();
     let next_creation = Cell::new(17);
     test(Heap {
@@ -1228,6 +1342,42 @@ pub(crate) fn with_binding_test_heap(bindings: &Bindings, test: impl FnOnce(Heap
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+
+    #[test]
+    fn bounded_boot_rows_survive_deletion_and_tail_compaction() {
+        with_test_heap(|heap, _| {
+            heap.objects.borrow_mut().set_direct_limit(4);
+            let ids: Vec<_> = (0..260).map(|i| heap.alloc(0, &[(3, Val::num(i as f32))])).collect();
+            for &id in &[ids[2], ids[5], ids[258]] { heap.objects.borrow_mut().remove_row(id as usize); }
+            for i in [1, 3, 4, 6, 131, 257, 259] {
+                assert_eq!(heap.own(ids[i], 3), Some(Val::num(i as f32)));
+            }
+            let arena = heap.objects.borrow();
+            let survivors: Vec<_> = arena.entries().map(|(i, _)| i).collect();
+            assert_eq!(survivors, (0..260).filter(|i| ![2, 5, 258].contains(i)).collect::<Vec<_>>());
+        });
+    }
+
+    #[test]
+    fn quiet_compaction_preserves_field_values_owner_and_cached_positions() {
+        let mut entries = Vec::with_capacity(48);
+        entries.extend((0..9).map(|i| (i, if i == 3 { Val::null() } else { Val::object(i + 50) })));
+        let expected = entries.clone();
+        let mut fields = ObjectFields(Fields::Dense { owner: 17, entries });
+        let hint = Cell::new(usize::MAX);
+        assert_eq!(fields.get_at_site(3, &hint), Some(Val::null()));
+        assert!(fields.compact_capacity().unwrap().1 > 0);
+        assert_eq!(fields.entries().collect::<Vec<_>>(), expected);
+        assert_eq!(fields.0.owner(), 17);
+        assert_eq!(fields.get_at_site(3, &hint), Some(Val::null()));
+        for i in 4..9 { fields.0.remove(i); }
+        assert!(fields.compact_capacity().unwrap().1 > 0);
+        assert_eq!(fields.dense_bytes(), 0);
+        assert_eq!(fields.0.owner(), 17);
+        assert_eq!(fields.get_at_site(3, &hint), Some(Val::null()));
+        assert_eq!(fields.compact_capacity(), None);
+    }
+
     #[test]
     fn allocated_tile_fields_and_creation_follow_replacement_and_removal() {
         use crate::engine::tiles::{Proto, tile_id};
@@ -1331,15 +1481,82 @@ mod storage_tests {
             assert_eq!(heap.allocated_created_seq(reserved), Some(0));
             assert_eq!(heap.allocated_created_seq(heap.arena_len()), None);
             assert_eq!(heap.allocated_class(heap.arena_len()), None);
-            assert_eq!(heap.arena_capacity(), 8);
+            assert!(heap.arena_capacity() >= 1);
             heap.replace(id, 0, &[]);
             assert_eq!(heap.allocated_created_seq(id), Some(18));
         });
     }
 
     #[test]
+    fn fresh_constructor_row_is_addressable_before_its_zero_transition() {
+        with_test_heap(|heap, counts| {
+            let before = counts.borrow().candidate_seq();
+            let id = heap.alloc_for_constructor(0, &[(4, Val::num(42.0))]);
+            assert_eq!(heap.class_of(id), Some(0));
+            assert_eq!(heap.own(id, 4), Some(Val::num(42.0)));
+            assert_eq!(counts.borrow().candidate_seq(), before);
+            counted::candidate(counts, Val::object(id));
+            assert!(counts.borrow().candidate_seq() > before);
+        });
+    }
+
+    #[test]
+    fn object_churn_returns_payload_blocks_and_keeps_old_handles_dead() {
+        with_test_heap(|heap, _| {
+            let keeper = heap.alloc(0, &[(4, Val::num(42.0))]);
+            let mut old = Vec::new();
+            for _ in 0..8 {
+                let ids: Vec<_> = (0..4096).map(|_| heap.alloc(0, &[])).collect();
+                let first_serial = heap.created_seq(ids[0]);
+                let last = *ids.last().unwrap();
+                heap.set(last, 4, Val::num(21.0));
+                for &id in &ids[..ids.len() - 1] { heap.tombstone(id); }
+                // Removing the first row moves the tail. Reads and writes must
+                // still reach its original handle, including across blocks.
+                assert_eq!(heap.own(last, 4), Some(Val::num(21.0)));
+                heap.tombstone(last);
+                for &id in &[ids[0], last] {
+                    assert_eq!(heap.allocated_created_seq(id), Some(first_serial + id - ids[0]));
+                    old.push(id);
+                }
+                assert_eq!(heap.own(keeper, 4), Some(Val::num(42.0)));
+                assert!(heap.arena_capacity() <= 512);
+                assert!(heap.arena_history_bytes() < 128);
+            }
+            let fresh = heap.alloc(0, &[(4, Val::num(7.0))]);
+            for stale in old {
+                assert!(!heap.exists(stale));
+                assert_eq!(heap.set(stale, 4, Val::null()), None);
+            }
+            assert_eq!(heap.own(fresh, 4), Some(Val::num(7.0)));
+        });
+    }
+
+    #[test]
+    fn packed_rows_preserve_reserved_ids_replacements_and_detached_tombstones() {
+        with_test_heap(|heap, _| {
+            let a = heap.alloc(0, &[]);
+            let icon = heap.alloc(DELETED_CLASS, &[]);
+            let b = heap.alloc(0, &[]);
+            let c = heap.alloc(0, &[]);
+            heap.replace(b, 0, &[(7, Val::num(1.0))]);
+            let new_b = heap.created_seq(b);
+            heap.tombstone(a);
+            heap.tombstone(b);
+            heap.allocated_set(a, 5, Val::num(8.0));
+            heap.tombstone(c);
+            assert_eq!(heap.allocated_own(a, 5), Some(Val::num(8.0)));
+            assert_eq!(heap.allocated_created_seq(a), Some(17));
+            assert_eq!(heap.allocated_created_seq(icon), Some(0));
+            assert_eq!(heap.allocated_created_seq(c), Some(19));
+            assert_eq!(heap.allocated_created_seq(b), Some(new_b));
+            assert_eq!(heap.allocated_created_seq(c + 1), None);
+        });
+    }
+
+    #[test]
     fn heap_lifecycle_balances_fields_and_preserves_arena_identity() {
-        let arena = PhaseCell::new(Vec::new());
+        let arena = PhaseCell::default();
         let counts = RefCell::new(RefCounts::default());
         let next = Cell::new(17);
         let tags = [0x20, 0x0a, 0x0b, 0x09];

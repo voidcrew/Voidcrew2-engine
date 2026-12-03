@@ -24,6 +24,7 @@ pub(crate) use rows::ListRows;
 pub(crate) type Positions = smallvec::SmallVec<[Val; 2]>;
 
 use super::refcount::RefCounts;
+use super::id_pages::IdBits;
 use super::state::*;
 use super::refcount::counted;
 use crate::engine::probe;
@@ -283,17 +284,18 @@ fn object_rank(class_tag: Option<u8>) -> u8 {
 pub(crate) struct Lists<'a> {
     counts: &'a RefCell<super::refcount::RefCounts>,
     pub(crate) region_profile: Option<&'a super::region_profile::RegionProfile>,
+    text_refs: &'a super::textref::LentIds,
     pub(crate) items: &'a PhaseCell<ListRows<Positions>>,
     pub(crate) assoc: &'a PhaseCell<ListRows<Assoc>>,
     pub(crate) alists: &'a PhaseCell<HashSet<u32>>,
     /// Lists whose owner is gone (a deleted atom's vis lists), one bit per list id:
     /// a held reference to one reads as null, its procs fail as on null, and
     /// `locate()` no longer finds it. A bitset keeps the read-time test to a bit.
-    pub(crate) dead: &'a PhaseCell<Vec<u64>>,
+    pub(crate) dead: &'a PhaseCell<IdBits>,
     /// Lists whose vector is exactly their assoc keys (see `WorldState::assoc_only`).
-    pub(crate) assoc_only: &'a PhaseCell<Vec<u64>>,
+    pub(crate) assoc_only: &'a PhaseCell<IdBits>,
     pub(crate) filters: &'a super::filters::FilterState,
-    pub(crate) objects: &'a PhaseCell<Vec<ObjSlot>>,
+    pub(crate) objects: &'a PhaseCell<ObjectArena>,
     pub(crate) class_tags: &'a [u8],
 }
 
@@ -328,6 +330,10 @@ pub(super) struct ListMemory {
 }
 
 impl Lists<'_> {
+    pub(crate) fn compact_indices(&self) -> [(usize, usize); 2] {
+        [self.items.borrow_mut().compact_index(), self.assoc.borrow_mut().compact_index()]
+    }
+
     /// IDs are append-only. A profiling slice can identify its new temporaries
     /// without keeping a reference to, or iterating, the list arena.
     pub(crate) fn slot_count(&self) -> usize {
@@ -407,6 +413,7 @@ impl Lists<'_> {
             self.assoc.borrow_mut().grow_empty(slots.len());
             id
         };
+        self.bind_text_reference(id, false);
         counted::candidate(self.counts, Val { tag: 0x28, data: id });
         id
     }
@@ -472,12 +479,12 @@ impl Lists<'_> {
         let assoc = self.assoc.borrow();
         ListMemory {
             slots: slots.len(),
-            dead: (0..slots.len()).filter(|&id| self.is_dead(id as u32)).count(),
-            items: slots.iter().map(Positions::len).sum(),
+            dead: self.dead.borrow().len(),
+            items: slots.allocated().map(Positions::len).sum(),
             bytes: slots.header_bytes()
-                + slots.iter().filter(|v| v.spilled()).map(|v| v.capacity() * size_of::<Val>()).sum::<usize>(),
+                + slots.allocated().filter(|v| v.spilled()).map(|v| v.capacity() * size_of::<Val>()).sum::<usize>(),
             assoc_slots: assoc.len(),
-            assoc_entries: assoc.iter().map(Assoc::len).sum(),
+            assoc_entries: assoc.allocated().map(Assoc::len).sum(),
             assoc_header_bytes: assoc.header_bytes(),
         }
     }
@@ -533,10 +540,14 @@ impl Lists<'_> {
     /// Publish the loader's positional data before reference counting begins.
     /// Each list starts with an empty association table and no side-table flags.
     pub(crate) fn install_boot_positions(&self, positions: Vec<Vec<Val>>) {
-        let mut associations = ListRows::default();
+        let large = self.class_tags.len() >= 4096;
+        let mut associations = ListRows::with_boot_prefix(large);
         associations.grow_empty(positions.len());
-        let mut lists = ListRows::default();
-        for items in positions { lists.push(items.into()); }
+        let mut lists = ListRows::with_boot_prefix(large);
+        for (id, items) in positions.into_iter().enumerate() {
+            self.bind_text_reference(id as u32, false);
+            lists.push(items.into());
+        }
         self.items.replace(lists);
         self.assoc.replace(associations);
     }
@@ -588,7 +599,7 @@ impl Lists<'_> {
     }
 
     pub(crate) fn is_dead(&self, id: u32) -> bool {
-        self.dead.borrow().get(id as usize / 64).is_some_and(|word| word >> (id % 64) & 1 != 0)
+        self.dead.borrow().contains(id)
     }
 
     /// The owner of this list went away: empty it and mark it dead.
@@ -606,7 +617,15 @@ impl Lists<'_> {
         if let Some(assoc) = assoc {
             for (key, value) in assoc.iter() { table.remove(key); table.remove(value); }
         }
+        table.forget_text_target(Val { tag: 0x28, data: id });
         self.mark_dead(id);
+    }
+
+    /// Only a collector proof of no aliases can retire the dictionary type
+    /// entry. An explicitly deleted list may still be present in a raw slot.
+    pub(super) fn collect(&self, id: u32) {
+        self.kill(id);
+        self.alists.borrow_mut().remove(&id);
     }
 
     /// A native vis view ceases to exist with its owner even if DM holds a
@@ -614,22 +633,17 @@ impl Lists<'_> {
     /// collector can independently check and free its empty backing storage.
     pub(super) fn expire_empty_view(&self, id: u32) {
         debug_assert_eq!(self.len(id), 0);
+        self.counts.borrow_mut().forget_text_target(Val { tag: 0x28, data: id });
         self.mark_dead(id);
     }
 
     fn mark_dead(&self, id: u32) {
-        let mut dead = self.dead.borrow_mut();
-        let word = id as usize / 64;
-        if dead.len() <= word {
-            dead.resize(word + 1, 0);
-        }
-        dead[word] |= 1 << (id % 64);
+        self.text_refs.release_reference(if self.is_alist(id) { 0x55 } else { 0x0f }, id);
+        self.dead.borrow_mut().insert(id);
     }
 
     fn clear_assoc_only(&self, id: u32) {
-        if let Some(word) = self.assoc_only.borrow_mut().get_mut(id as usize / 64) {
-            *word &= !(1 << (id % 64));
-        }
+        self.assoc_only.borrow_mut().remove(id);
     }
 
     fn ensure(&self, id: u32) {
@@ -671,16 +685,20 @@ impl Lists<'_> {
         } else if assoc_only {
             // Empty, and every later join is either an assoc key or marks this
             // list dirty, so the insert path can skip the membership scan.
-            let mut flags = self.assoc_only.borrow_mut();
-            let word = id as usize / 64;
-            if word >= flags.len() { flags.resize(word + 1, 0); }
-            flags[word] |= 1 << (id % 64);
+            self.assoc_only.borrow_mut().insert(id);
         }
+        self.bind_text_reference(id, alist);
         // A freshly created list has zero references until a slot stores it.
         // Queue it so an unreferenced temporary is reclaimed at the next safe
         // point instead of retaining its items forever.
         counted::candidate(self.counts, Val { tag: 0x28, data: id });
         id
+    }
+
+    fn bind_text_reference(&self, id: u32, alist: bool) {
+        if self.text_refs.new_reference(if alist { 0x55 } else { 0x0f }, id) {
+            self.counts.borrow_mut().observe_text_target(Val { tag: 0x28, data: id });
+        }
     }
 
     /// A list owned by an engine store rather than a DM slot.
@@ -738,7 +756,7 @@ impl Lists<'_> {
             (row.set(akey, key, value), len)
         };
         if old_value.is_none() && !self.is_alist(id) {
-            let pure = self.assoc_only.borrow().get(id as usize / 64).is_some_and(|word| word & (1 << (id % 64)) != 0);
+            let pure = self.assoc_only.borrow().contains(id);
             let mut lists = self.items.borrow_mut();
             if let Some(items) = lists.get_mut(id as usize) {
                 if (pure && items.len() == assoc_len) || !items.iter().any(|item| val_eq(item, &key)) {
@@ -1119,6 +1137,7 @@ impl WorldState {
         Lists {
             counts: &self.ref_counts,
             region_profile: self.region_profile.as_deref(),
+            text_refs: &self.lent_ids,
             items: &self.dmlists,
             assoc: &self.assoc,
             alists: &self.alist_ids,

@@ -136,6 +136,10 @@ impl<'a> Vm<'a> {
         self.client_images.borrow().wire_images.get(&image) == Some(&WireImageState::Released)
     }
 
+    pub(super) fn wire_image_held(&self, image: u32) -> bool {
+        self.client_images.borrow().wire_images.get(&image) == Some(&WireImageState::PublishingOrHeld)
+    }
+
     pub(super) fn forget_wire_image(&self, object: u32) {
         let mut images = self.client_images.borrow_mut();
         if images.wire_images.remove(&object).is_some() {
@@ -201,7 +205,7 @@ impl<'a> Vm<'a> {
         let mut deferred = Vec::new();
         for event in events {
             if keep(&event) {
-                counted::candidate(&self.world.ref_counts, Val::object(event.image()));
+                event.for_each_value(|v| counted::candidate(&self.world.ref_counts, v));
                 kept.push(event);
             } else {
                 deferred.push(event);

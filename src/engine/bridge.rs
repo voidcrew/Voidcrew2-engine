@@ -11,6 +11,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Once;
 
+pub(crate) mod allocator;
+
 pub(crate) const API_LEVEL: u32 = 1;
 pub(crate) const LIBRARY: &str = "rustdream";
 pub(crate) const ENV_NAME: &str = "RUSTDREAM_API";
@@ -335,12 +337,38 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
             max_args: 0,
             call: caps,
         },
+        BridgeEntry {
+            name: "rd_allocator_purge",
+            system: "core",
+            min_args: 0,
+            max_args: 0,
+            call: allocator_purge,
+        },
     ]
 }
 
 fn hello(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     let text = format!("rustdream {} api {API_LEVEL}", env!("CARGO_PKG_VERSION"));
     Ok(BridgeOut::Value(make_text(cx, &text)))
+}
+
+/// Called by the game after a terrain unload has relinquished its footprint.
+fn allocator_purge(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
+    let diagnostic = std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_some();
+    let before = diagnostic.then(crate::runtime::progress::process_memory);
+    let start = std::time::Instant::now();
+    // A bridge call has live interpreter operands. Schedule reference reclamation
+    // for the scheduler's complete root inventory, then return the VM purge time.
+    cx.vm.request_unload_collection();
+    allocator::collect_thread();
+    let ms = start.elapsed().as_secs_f64() * 1000.;
+    if let Some((_, private, _)) = before {
+        eprintln!("[allocator-purge] {}", serde_json::json!({
+            "ms": ms, "private_before": private,
+            "private_after": crate::runtime::progress::process_memory().1,
+        }));
+    }
+    Ok(BridgeOut::Value(make_num(ms)))
 }
 
 fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
@@ -350,6 +378,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         .map(|(name, version)| (name, make_num(f64::from(version))))
         .collect();
     versions.push(("tag_index", Val::num(1.)));
+    versions.push(("allocator_purge", Val::num(1.)));
     if versions.iter().any(|(name, _)| *name == "lighting") {
         versions.push(("light_publish_rects", Val::num(1.)));
         versions.push(("light_ambient_neighbors", Val::num(3.)));

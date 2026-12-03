@@ -18,6 +18,8 @@ mod field_sites;
 mod filters;
 mod generator;
 mod icons;
+mod id_pages;
+pub(crate) use id_pages::IdBits;
 mod initializers;
 mod json;
 mod lifecycle;
@@ -47,6 +49,8 @@ mod state;
 #[cfg(test)]
 pub(crate) use state::multi_vm_tests::{with_test_vm, with_world_arg_test_vm};
 pub(crate) mod statpanel;
+mod string_archive;
+pub(crate) mod strings;
 mod text;
 mod textref;
 pub(crate) mod vision;
