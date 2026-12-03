@@ -480,7 +480,7 @@ impl<'a> Vm<'a> {
                 // frame once these guards have dropped.
                 let _outer_frames: Vec<_> = frames[k + 1..]
                     .iter().rev()
-                    .map(|outer| super::refcount::ActiveFrame::enter(&outer.f))
+                    .map(|outer| super::refcount::ActiveFrame::enter(&self.exec, &outer.f))
                     .collect();
                 self.exec_slice(c.code.words(self), &mut c.f, 0, &mut c.stack, c.pc, true)
             };

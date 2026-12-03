@@ -1777,7 +1777,6 @@ impl<'a> Vm<'a> {
         name: &str,
         argv: &[Val],
     ) -> Option<Result<Val, String>> {
-        let m = self.matrix_components(f, src)?;
         let op = match name {
             "Multiply" => 1,
             "Add" => 2,
@@ -1789,6 +1788,7 @@ impl<'a> Vm<'a> {
             "Interpolate" => 8,
             _ => return None,
         };
+        let m = self.matrix_components(f, src)?;
         // A trailing null is an omitted argument (Scale(2) is Scale(2, null)).
         let mut args: Vec<Val> = argv.to_vec();
         while args.last().is_some_and(|v| v.tag == 0x00) {

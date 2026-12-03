@@ -109,6 +109,16 @@ fn positional_arguments_keep_order_and_left_pad_missing_operands() {
     assert_eq!(pop_arguments(&mut stack, 2), [Val::null(), Val::null()]);
 }
 
+/// Take the short positional argument lists emitted by Call directly from the stack.
+fn pop_frame_args(stack: &mut Vec<Val>, count: usize) -> CallArgs {
+    if count <= 4 && let Some(start) = stack.len().checked_sub(count) {
+        let args = CallArgs::from_slice(&stack[start..]);
+        stack.truncate(start);
+        return args;
+    }
+    pop_arguments(stack, count).into()
+}
+
 /// Map pixels per tile edge (world.icon_size 32).
 const PIXELS_PER_TILE: i32 = 32;
 
@@ -1874,7 +1884,7 @@ impl<'a> Vm<'a> {
                     // A spawned body is its own thread: the spawner's `try` blocks don't cover it.
                     spawned.tries.clear();
                     if delay < 0.0 {
-                        let _caller = super::refcount::ActiveFrame::enter(f);
+                        let _caller = super::refcount::ActiveFrame::enter(&self.exec, f);
                         let suspended = self.exec.suspended.replace(false);
                         let outer_tries = self.exec.open_tries.replace(0);
                         let result = self.exec(words, &mut spawned, depth + 1, &mut Vec::new(), pc);
@@ -1907,16 +1917,21 @@ impl<'a> Vm<'a> {
                     stack.push(Val::num(f32::from(self.is_icon(item))));
                 }
                 0x29 | 0x2a => {
-                    let var = decode_var(words, &mut pc);
+                    let (var, method_receiver) = self.call_operand(f, words, &mut pc);
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     let arglist = (argc == u16::MAX as usize).then(|| stack.pop().unwrap_or_else(Val::null));
-                    let argv = if let Some(list) = arglist {
-                        self.positional_items(list)
+                    let argv = if arglist.is_some() {
+                        CallArgs::from_slice(&[])
                     } else {
-                        pop_arguments(stack, argc)
+                        pop_frame_args(stack, argc)
                     };
-                    let receiver = pending_cache_receiver.then(|| f.cache.get());
+                    let receiver = if let Some(value) = method_receiver {
+                        f.set_cache(value);
+                        Some(value)
+                    } else {
+                        pending_cache_receiver.then(|| f.cache.get())
+                    };
                     pending_cache_receiver = false;
                     let r = self.invoke(var, argv, f, depth, arglist, receiver)?;
                     if self.exec.suspended.get() {
@@ -2032,8 +2047,8 @@ impl<'a> Vm<'a> {
                         pc += 2;
                         (argc, pid)
                     };
-                    let argv = pop_arguments(stack, argc);
-                    let r = self.call_frame(pid, argv, depth + 1, Val::null(), f)?;
+                    let argv = pop_frame_args(stack, argc);
+                    let r = self.call_frame_args(pid, argv, depth + 1, Val::null(), f)?;
                     if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -3940,9 +3955,9 @@ impl<'a> Vm<'a> {
                     let recv = stack.pop().unwrap_or(Val::null());
                     let mut out = Val::null();
                     let mut found = None;
-                    if name.tag == 0x06 && !self.string_of(name.data).starts_with('/') {
+                    if name.tag == 0x06 && !self.string_text(name.data).starts_with('/') {
                         // call(object, "name")(): a virtual call by name on the receiver.
-                        out = self.invoke(Var::DynamicProc(name.data), argv, f, depth, None, Some(recv))?;
+                        out = self.invoke(Var::DynamicProc(name.data), argv.into(), f, depth, None, Some(recv))?;
                         if self.exec.suspended.get() {
                             self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                             return Ok(Outcome::Yielded);
@@ -4045,7 +4060,7 @@ impl<'a> Vm<'a> {
                     }
                     // `call(/proc/p)(arglist(L))`: L's keyed items are named arguments.
                     let r = match found {
-                        Some(i) => self.call_frame(i, self.bind_arglist(i, lst, f)?, depth + 1, Val::null(), f)?,
+                        Some(i) => self.call_frame_args(i, self.bind_frame_args(i, lst, f)?, depth + 1, Val::null(), f)?,
                         None => return Err("bad proc".into()),
                     };
                     if self.exec.suspended.get() {
@@ -4061,11 +4076,10 @@ impl<'a> Vm<'a> {
                     let result = match proc.tag {
                         0x26 => {
                             let pid = proc.data as usize;
-                            self.call_frame(pid, self.bind_arglist(pid, list, f)?, depth + 1, receiver, f)?
+                            self.call_frame_args(pid, self.bind_frame_args(pid, list, f)?, depth + 1, receiver, f)?
                         }
                         0x06 => {
-                            let args = self.positional_items(list);
-                            self.invoke(Var::DynamicProc(proc.data), args, f, depth, Some(list), Some(receiver))?
+                            self.invoke(Var::DynamicProc(proc.data), CallArgs::from_slice(&[]), f, depth, Some(list), Some(receiver))?
                         }
                         _ => return Err("invalid procedure in call()".into()),
                     };
@@ -5663,7 +5677,7 @@ impl<'a> Vm<'a> {
 
     /// The positional storage used by these opcodes excludes virtual contents and alist keys.
     /// An alist can still have positional entries written through the native list API.
-    fn positional_items(&self, list: Val) -> Vec<Val> {
+    pub(super) fn positional_items(&self, list: Val) -> Vec<Val> {
         if list.tag == 0x28 { self.lists().positional_items(list.data) } else { Vec::new() }
     }
 
@@ -6289,6 +6303,14 @@ impl<'a> Vm<'a> {
         })
     }
 
+    pub(super) fn bind_frame_args(&self, pid: usize, list: Val, f: &Frame) -> Result<CallArgs, String> {
+        let lists = f.lists();
+        if list.tag == 0x28 && lists.region_profile.is_none() && !lists.has_associations(list.data) && !lists.is_alist(list.data) {
+            return Ok(lists.with_positions(list.data, CallArgs::from_slice));
+        }
+        self.bind_arglist(pid, list, f).map(CallArgs::from)
+    }
+
     pub(crate) fn bind_arglist(&self, pid: usize, lst: Val, f: &Frame) -> Result<Vec<Val>, String> {
         let mut argv: Vec<Val> = Vec::new();
         if lst.tag == 0x28 {
@@ -6800,6 +6822,20 @@ impl<'a> Vm<'a> {
         if crate::bytecode::is_access_modifier(field) { return None; }
         *pc = next + 1;
         Some((self.live_operand(f, base), Var::Field(field & !0x1000_0000)))
+    }
+
+    /// A method on src, a local or an argument needs no boxed SetCache operand.
+    fn call_operand(&self, f: &Frame, words: &[u32], pc: &mut usize) -> (Var, Option<Val>) {
+        use crate::bytecode::*;
+        if words.get(*pc) == Some(&AM_SET_CACHE) && f.world.region_profile.is_none() && !self.debug.mi
+            && let Some((base, next)) = self.frame_operand(f, words, *pc + 1)
+            && let Some(&kind) = words.get(next)
+            && matches!(kind, AM_STATIC_PROC | AM_STATIC_VERB | AM_DYNAMIC_PROC | AM_DYNAMIC_VERB)
+        {
+            *pc = next;
+            return (decode_var(words, pc), Some(self.live_operand(f, base)));
+        }
+        (decode_var(words, pc), None)
     }
 
     fn read_operand(&self, f: &Frame, words: &[u32], pc: &mut usize) -> Result<Val, String> {

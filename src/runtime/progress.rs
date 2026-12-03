@@ -3,6 +3,40 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+/// Classify the handful of named VM lifecycle hooks once when loading the DMB.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum BootProc {
+    #[default]
+    Other,
+    Genesis,
+    MasterInit,
+    InitSubsystem,
+    ShipLoader,
+    ModularMap,
+    Reservation,
+    Preload,
+}
+
+impl BootProc {
+    pub(crate) fn from_path(path: &str) -> Self {
+        match path {
+            "/world/proc/Genesis" | "/world/Genesis" => Self::Genesis,
+            "/datum/controller/master/Initialize" => Self::MasterInit,
+            "/datum/controller/master/proc/init_subsystem" => Self::InitSubsystem,
+            "/datum/controller/subsystem/shuttle/proc/create_ship_impl" => Self::ShipLoader,
+            "/datum/controller/subsystem/mapping/proc/request_turf_block_reservation" => Self::Reservation,
+            "/datum/map_template/proc/preload_size" => Self::Preload,
+            path if path.starts_with("/obj/modular_map_root/")
+                && (path.ends_with("/New") || path.ends_with("/load_map")) => Self::ModularMap,
+            _ => Self::Other,
+        }
+    }
+
+    pub(super) fn reports_ship(self) -> bool {
+        matches!(self, Self::ShipLoader | Self::ModularMap | Self::Reservation | Self::Preload)
+    }
+}
+
 pub(crate) struct BootProgress {
     started: Instant,
     next_sample: Cell<Instant>,
@@ -121,20 +155,13 @@ impl Vm<'_> {
         }
     }
 
-    fn is_ship_loader(&self, proc: usize) -> bool {
-        self.proc_paths.get(proc).is_some_and(|path| {
-            path == "/datum/controller/subsystem/shuttle/proc/create_ship_impl"
-        })
-    }
-
     pub(crate) fn report_boot_ship(&self, proc: usize, frame: &Frame, result: Option<Val>) {
         if self.boot_progress.is_none() {
             return;
         }
-        if let Some(path) = self.proc_paths.get(proc).filter(|path| {
-            path.starts_with("/obj/modular_map_root/") &&
-                (path.ends_with("/New") || path.ends_with("/load_map"))
-        }) {
+        let kind = self.procs.get(proc).map_or(BootProc::Other, |info| info.boot);
+        if kind == BootProc::ModularMap {
+            let path = &self.proc_paths[proc];
             let loc = frame.heap().allocated_get(frame.src.data, self.world.loc_id_spatial);
             eprintln!("BOOT-SHIP-MARKER {}", json!({
                 "proc": path, "tick": self.now.get(), "id": frame.src.data,
@@ -143,9 +170,7 @@ impl Vm<'_> {
             }));
             return;
         }
-        if self.proc_paths.get(proc).is_some_and(|path| {
-            path == "/datum/controller/subsystem/mapping/proc/request_turf_block_reservation"
-        }) {
+        if kind == BootProc::Reservation {
             eprintln!("BOOT-SHIP-RESERVATION {}", json!({
                 "tick": self.now.get(), "world_time": self.world.time.get(),
                 "stage": if result.is_some() { "return" } else { "entry" },
@@ -154,7 +179,7 @@ impl Vm<'_> {
             }));
             return;
         }
-        if self.proc_paths.get(proc).is_some_and(|path| path == "/datum/map_template/proc/preload_size") {
+        if kind == BootProc::Preload {
             let path = self.render_val(&frame.argument(0));
             if path.starts_with("_maps/voidcrew/ships/") {
                 let bounds = result.filter(|v| v.tag == 0x28).map(|v| {
@@ -169,7 +194,7 @@ impl Vm<'_> {
             }
             return;
         }
-        if !self.is_ship_loader(proc) {
+        if kind != BootProc::ShipLoader {
             return;
         }
         let heap = self.heap();
@@ -208,8 +233,8 @@ impl Vm<'_> {
         }));
     }
 
-    pub(crate) fn diagnose_skip_ship(&self, proc: usize) -> Option<Val> {
-        if self.boot_progress.is_some_and(|p| p.skip_ship) && self.is_ship_loader(proc) {
+    pub(crate) fn diagnose_skip_ship(&self, kind: BootProc) -> Option<Val> {
+        if self.boot_progress.is_some_and(|p| p.skip_ship) && kind == BootProc::ShipLoader {
             self.boot_progress("comparison_skip_ship_loader", true, None);
             return Some(Val::null());
         }
