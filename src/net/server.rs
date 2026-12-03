@@ -4978,6 +4978,18 @@ impl Server {
         // Inside a container the view sync follows the outermost turf instead.
         let Some(pos) = vm_movable_wire_coords(vm, id) else { return };
         let mob_mapped = crate::net::wire::mob_has_map_appearance(vm, id);
+        // A full-cache teleport marks its destination as already sent. Resolve
+        // lazy terrain before either the serial send or its worker snapshot.
+        if self.pending_tiles.any() {
+            for i in 0..self.clients.len() {
+                let c = &self.clients[i];
+                if c.sent_refresh && c.self_mob == Some(id)
+                    && let Some(world) = self.world.as_ref()
+                {
+                    self.resolve_tiles(vm, pos, c.viewport_in(world));
+                }
+            }
+        }
         self.teleport_own_mob(id, pos, mob_mapped);
     }
 

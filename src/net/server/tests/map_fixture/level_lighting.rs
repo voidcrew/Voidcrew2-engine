@@ -268,6 +268,53 @@ fn stacked_level_and_dm_lighting_streams_match_serial() {
 }
 
 #[test]
+fn teleport_publishes_lazy_destination_on_the_first_grid() {
+    for serial in [true, false] {
+        with_lighting_fixture(1, |vm, proto| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            }).unwrap();
+            server.capture_serial = serial;
+            let mut scene = crate::net::wire::capture_world_for_tests();
+            let (w, h, d) = vm.world.tiles.as_ref().unwrap().dims();
+            scene.resize_grid(w, h, d);
+            scene.appids.reserve_boot(0..16);
+            let view = scene.viewport();
+            let (mut client, _peer) = loopback_client();
+            let mob = vm.heap().alloc(3, &[]);
+            client.self_mob = Some(mob);
+            client.key = Some(8271);
+            client.phase = Phase::Active;
+            client.sent_refresh = true;
+            client.send_full_cache(&scene, 6, 2, 1, view);
+            client.out.clear();
+            server.set_world(scene);
+            server.clients.push(client);
+            vm.world.journal_enabled.set(true);
+            replace_stack_cell(vm, &mut server, proto, 1);
+            crate::runtime::set_loc(&vm.standalone_frame(WORLD, 0), mob, Val::object(tile_id(7, 3, 1)));
+            server.begin_map_tick(vm);
+            server.apply_teleport_mutation(vm, mob);
+            server.finish_map_tick(vm);
+            let link = &server.clients[0];
+            let appearances = decoded_appearances(link);
+            let ore = appearances.iter().find(|record| record.icon_state == "ore")
+                .expect("newly visible ore must be defined during the teleport");
+            let world = server.world.as_ref().unwrap();
+            assert_eq!(world.turf_appid(6, 2, 0), ore.id);
+            let mut frames = FrameReader::new();
+            frames.feed(&link.out.to_vec());
+            let grids: Vec<_> = std::iter::from_fn(|| frames.next().unwrap())
+                .filter(|frame| frame.typ == S2C_MAPGRID)
+                .map(|frame| decrypt_body(&frame.payload, link.key.unwrap()).unwrap())
+                .collect();
+            assert_eq!(grids, [world.map_grid_body_with(6, 2, 0, view)]);
+        });
+    }
+}
+
+#[test]
 fn anonymous_receiver_sends_dark_colored_and_transparent_underlays() {
     with_lighting_fixture(1, |vm, _| {
         let mut server = Server::bind(ServerConfig {
