@@ -2495,7 +2495,6 @@ fn main() {
     if world {
         let job_log = env::var_os("RUSTYOND_JOB_LOG").map(std::path::PathBuf::from);
         crash_record::install(job_log.as_deref());
-        crash_record::thread_role("main");
     }
     let door = net::door::Settings::from_args(&env::args().collect::<Vec<_>>()).unwrap_or_else(|error| {
         eprintln!("[net] {error}");
@@ -4514,7 +4513,7 @@ fn run(door: Option<net::door::Settings>) -> (i32, &'static str) {
                     .unwrap_or_default();
                 let Some(mut config) = build_server_config(
                     path, &dmb_map, &args, listen, default_verb_category, login_domain_key, net_limits,
-                ) else { return };
+                ) else { return (1, "invalid server configuration") };
                 let door_verified = door.is_some();
                 config.door = door;
                 // DD fixes the proc id width once, when the DMB loads; the

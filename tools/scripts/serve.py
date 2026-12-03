@@ -18,6 +18,7 @@ connections.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -45,11 +46,43 @@ def listening(port, address):
         return s.connect_ex((address, port)) == 0
 
 
+@contextlib.contextmanager
+def port_lock(pidfile):
+    # The watcher and a new launch can race after the old process signals.
+    # Serialize receipt ownership checks with replacement/removal on Windows.
+    if os.name != "nt":
+        yield
+        return
+    import msvcrt
+    with pidfile.with_suffix(".lock").open("a+b") as lock:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 def start(args):
     if args.max_sec < 0:
         raise SystemExit("--max-sec must be nonnegative")
     STATE.mkdir(exist_ok=True)
     pidfile = STATE / f"{args.port}.json"
+    with port_lock(pidfile):
+        proc, address = launch(args, pidfile)
+    deadline = time.time() + args.wait_sec
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise SystemExit(f"server exited with {proc.returncode}; see {STATE / f'{args.port}.err'}")
+        if listening(args.port, address):
+            print(f"{args.engine} listening on {address}:{args.port} (pid {proc.pid}); logs {STATE}\\{args.port}.out/.err")
+            return
+        time.sleep(0.3)
+    raise SystemExit(f"pid {proc.pid} is running but not listening on {args.port} after {args.wait_sec} s")
+
+
+def launch(args, pidfile):
     if pidfile.exists():
         old = json.loads(pidfile.read_text())
         if alive(old["pid"]):
@@ -73,29 +106,36 @@ def start(args):
     deadline = time.time() + args.max_sec if args.max_sec else None
     pidfile.write_text(json.dumps({"pid": proc.pid, "engine": args.engine, "dmb": str(dmb), "cmd": cmd,
                                    "deadline": deadline}))
-    # A detached watchdog ends the server at --max-sec even if nobody stops it.
-    watchdog = [sys.executable, "-I", str(Path(__file__).resolve()), "watchdog", "--port", str(args.port)]
-    popen(watchdog, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-    deadline = time.time() + args.wait_sec
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            raise SystemExit(f"server exited with {proc.returncode}; see {STATE / f'{args.port}.err'}")
-        if listening(args.port, address):
-            print(f"{args.engine} listening on {address}:{args.port} (pid {proc.pid}); logs {STATE}\\{args.port}.out/.err")
-            return
-        time.sleep(0.3)
-    raise SystemExit(f"pid {proc.pid} is running but not listening on {args.port} after {args.wait_sec} s")
+    # Keep the exact Windows process object alive until its exit code is read.
+    # A killed or fast-failed engine cannot write its own final record.
+    if os.name == "nt":
+        job_log = os.environ.get("RUSTYOND_JOB_LOG")
+        sidecar = (dmb.parent / (job_log or "rustyond.log")).with_suffix(".exit.log") if args.engine == "ours" else None
+        try:
+            start_process_watcher(proc, pidfile, deadline, sidecar, err)
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            pidfile.unlink(missing_ok=True)
+            raise
+    else:
+        watchdog = [sys.executable, "-I", str(Path(__file__).resolve()), "watchdog", "--port", str(args.port)]
+        popen(watchdog, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    return proc, address
 
 
 def stop_port(port):
     pidfile = STATE / f"{port}.json"
-    if not pidfile.exists():
+    if not pidfile.parent.exists():
         return f"{port}: nothing of ours"
-    info = json.loads(pidfile.read_text())
-    if alive(info["pid"]):
-        kill(info["pid"])
-    pidfile.unlink()
-    return f"{port}: stopped {info['engine']} pid {info['pid']}"
+    with port_lock(pidfile):
+        if not pidfile.exists():
+            return f"{port}: nothing of ours"
+        info = json.loads(pidfile.read_text())
+        if alive(info["pid"]):
+            kill(info["pid"])
+        pidfile.unlink()
+        return f"{port}: stopped {info['engine']} pid {info['pid']}"
 
 
 def stop(args):
@@ -126,6 +166,67 @@ def archive(args):
     for source in present:
         shutil.copy2(source, target / source.name)
     print(f"archived {len(present)} server files to {target}")
+
+
+def start_process_watcher(proc, pidfile, deadline, sidecar, err):
+    import _winapi
+
+    # Popen still holds the process, including if it exited during startup.
+    # Inherit just this handle in the watcher. Waiting or enforcing the deadline
+    # remains safe if the port has since been reused by a different server.
+    access = _winapi.SYNCHRONIZE | 0x1000 | 0x0001  # query-limited and terminate
+    handle = _winapi.OpenProcess(access, True, proc.pid)
+    try:
+        si = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+        cmd = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "watch-process",
+               str(handle), str(proc.pid), str(pidfile)]
+        if deadline is not None:
+            cmd.extend(["--deadline", str(deadline)])
+        if sidecar:
+            cmd.extend(["--sidecar", str(sidecar)])
+        return popen(cmd, startupinfo=si, stderr=err, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def watch_process(args):
+    import _winapi
+
+    reason = "process signaled"
+    try:
+        while True:
+            timeout = _winapi.INFINITE if args.deadline is None else min(
+                0xfffffffe, max(0, int((args.deadline - time.time()) * 1000)))
+            result = _winapi.WaitForSingleObject(args.handle, timeout)
+            if result == _winapi.WAIT_OBJECT_0:
+                break
+            if result != _winapi.WAIT_TIMEOUT:
+                raise OSError(f"unexpected process wait result {result}")
+            if time.time() >= args.deadline:
+                try:
+                    _winapi.TerminateProcess(args.handle, 1)
+                    reason = "serve.py wall deadline"
+                except PermissionError:
+                    # The process can exit between the timeout and TerminateProcess.
+                    if _winapi.WaitForSingleObject(args.handle, 0) != _winapi.WAIT_OBJECT_0:
+                        raise
+                _winapi.WaitForSingleObject(args.handle, _winapi.INFINITE)
+                break
+        code = _winapi.GetExitCodeProcess(args.handle)
+        row = (f"[rustyond-supervisor] unix_ms={time.time_ns() // 1000000} pid={args.pid} "
+               f"exit_code={code} hex=0x{code:08x} reason={reason}")
+        print(row, file=sys.stderr, flush=True)
+        if args.sidecar:
+            with args.sidecar.open("a", encoding="utf-8") as f:
+                print(row, file=f)
+    finally:
+        # A new launch may own the port already. Guard against removing its receipt.
+        try:
+            with port_lock(args.pidfile):
+                if args.pidfile.exists() and json.loads(args.pidfile.read_text())["pid"] == args.pid:
+                    args.pidfile.unlink()
+        finally:
+            _winapi.CloseHandle(args.handle)
 
 
 def watchdog(args):
@@ -164,8 +265,15 @@ def main():
     a.add_argument("--out", required=True)
     w = sub.add_parser("watchdog")
     w.add_argument("--port", type=int, required=True)
+    monitor = sub.add_parser("watch-process", help=argparse.SUPPRESS)
+    monitor.add_argument("handle", type=int)
+    monitor.add_argument("pid", type=int)
+    monitor.add_argument("pidfile", type=Path)
+    monitor.add_argument("--deadline", type=float)
+    monitor.add_argument("--sidecar", type=Path)
     args = ap.parse_args()
-    {"start": start, "stop": stop, "status": status, "archive": archive, "watchdog": watchdog}[args.cmd](args)
+    {"start": start, "stop": stop, "status": status, "archive": archive, "watchdog": watchdog,
+     "watch-process": watch_process}[args.cmd](args)
 
 
 if __name__ == "__main__":
