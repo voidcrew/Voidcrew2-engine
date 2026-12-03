@@ -346,7 +346,9 @@ impl Vm<'_> {
         }
         let value = self.filter_parameter(f, &kind, &name, value)?;
         let old = f.heap().set(filter.data, id, value);
-        after_var_write(f, filter.data, id, old != Some(value));
+        if let Some(class) = f.heap().allocated_class(filter.data) {
+            after_var_write(f, filter.data, class, id, old != Some(value));
+        }
         if name == "name" { return Err(format!("filter argument {name} not found\n")); }
         Ok(())
     }
