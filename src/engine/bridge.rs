@@ -43,6 +43,7 @@ type Lookup = Result<&'static BridgeEntry, Rc<str>>;
 pub(crate) struct Bridge {
     enabled: bool,
     test_functions: bool,
+    pub(crate) light_trace: Option<Box<crate::runtime::LightTrace>>,
     longest_test_call: Cell<(&'static str, u64)>,
     last_library: Cell<Option<(u32, bool)>>,
     functions: RefCell<HashMap<u32, Lookup>>,
@@ -50,16 +51,21 @@ pub(crate) struct Bridge {
 
 impl Bridge {
     pub(super) fn from_env() -> Self {
-        Self::new(
+        let mut bridge = Self::new(
             std::env::var("RUSTYOND_BRIDGE").as_deref() != Ok("0"),
             std::env::var("RUSTYOND_BRIDGE_TEST").as_deref() == Ok("1"),
-        )
+        );
+        if bridge.enabled && bridge.test_functions {
+            bridge.light_trace = crate::runtime::LightTrace::from_env().map(Box::new);
+        }
+        bridge
     }
 
     fn new(enabled: bool, test_functions: bool) -> Self {
         Self {
             enabled,
             test_functions,
+            light_trace: None,
             longest_test_call: Cell::new(("", 0)),
             last_library: Cell::new(None),
             functions: RefCell::new(HashMap::new()),
@@ -414,6 +420,9 @@ fn level_sample(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     static START: OnceLock<Instant> = OnceLock::new();
     let ns = START.get_or_init(Instant::now).elapsed().as_nanos() as u64;
     let phase = arg_text(cx, args, 0)?;
+    if let Some(trace) = &cx.vm.engine.bridge.light_trace {
+        trace.marker(cx.vm, &phase);
+    }
     let (rss, private, _) = crate::runtime::progress::process_memory();
     let (ticks, over_50_ms) = super::metrics::take_tick_summary();
     let tiles = cx.vm.world.tiles.as_ref().ok_or("sample requires a tile map")?;

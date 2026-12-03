@@ -21,6 +21,8 @@ mod icons;
 mod initializers;
 mod json;
 mod lifecycle;
+mod light_trace;
+pub(crate) use light_trace::LightTrace;
 mod lists;
 mod movement;
 mod native;

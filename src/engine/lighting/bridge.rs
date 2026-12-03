@@ -183,6 +183,10 @@ fn region(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     registry(cx)
         .borrow_mut()
         .region((x, y, z), x + (w - 1), y + (h - 1), a[5].truthy());
+    if let Some(trace) = &cx.vm.engine.bridge.light_trace {
+        let rect = crate::engine::level::Rect { z: z as u16, x: x as u16, y: y as u16, w: w as u16, h: h as u16 };
+        trace.region(cx.vm, rect, if a[5].truthy() { "receiver_enable" } else { "receiver_disable" });
+    }
     ok()
 }
 fn stack(cx: &BridgeCx, a: &[Val]) -> BridgeResult {

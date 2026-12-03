@@ -6553,7 +6553,15 @@ impl<'a> Vm<'a> {
         }
         // An image a client shows sends 0x0035 when a visual var changes.
         let image_write = self.image_write_watch(f, &var);
+        let holder_write = self.engine.bridge.light_trace.as_deref().and_then(|trace| {
+            let Var::Field(field) = &var else { return None };
+            let owner = field_target(f)? as u32;
+            (trace.watches(owner) && self.string_text(*field) == "lighting_object").then_some((trace, owner))
+        });
         self.assign_resolved(f, var, value, depth)?;
+        if let Some((trace, owner)) = holder_write {
+            trace.event(self, owner, "dm_holder_write", Some(value));
+        }
         if let Some(write) = image_write {
             self.image_write_done(f, write);
         }
@@ -6990,6 +6998,9 @@ impl<'a> Vm<'a> {
         self.set_field_by_name(holder, "affected_turf", tile);
         self.set_field_by_name(holder, "current_underlay", mask);
         self.set_field_by_name(tile, "lighting_object", holder);
+        if let Some(trace) = &self.engine.bridge.light_trace {
+            trace.event(self, turf, "native_holder_create", Some(holder));
+        }
         holder
     }
 

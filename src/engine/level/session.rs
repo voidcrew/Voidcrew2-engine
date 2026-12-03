@@ -385,6 +385,9 @@ pub(super) fn checked_begin(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     }
     let mut session = prepare_release(cx, a)?;
     session.op.checked = true;
+    if let Some(trace) = &cx.vm.engine.bridge.light_trace {
+        trace.region(cx.vm, session.op.rect, "certificate_begin");
+    }
     begin(cx, session)
 }
 fn handle(cx: &BridgeCx, a: &[Val]) -> Result<u32, String> {

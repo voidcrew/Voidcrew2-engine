@@ -4631,7 +4631,7 @@ fn run() {
                         if serve_timing_enabled() && interval > std::time::Duration::from_millis(100) {
                             eprintln!("[serve-interval] tick={} world_time={} interval_us={}", vm.now.get(), vm.world.time.get(), interval.as_micros());
                         }
-                        let _tick = Timer::start(Stage::Tick);
+                        let tick_started = std::time::Instant::now();
                         // dd.exe's tick: sleeping and spawned procs, then the
                         // queued client commands, then `world/Tick`, then map
                         // information goes out. Commands that arrive between
@@ -4697,6 +4697,13 @@ fn run() {
                             eprintln!("[serve-stage] tick={} vm_us={}", vm.now.get(), vm_time.unwrap().as_micros());
                             eprintln!("[serve-stage] tick={} map_hud_us={}", vm.now.get(), map_time.as_micros());
                             eprintln!("[serve-stage] tick={} whole_tick_us={}", vm.now.get(), started.elapsed().as_micros());
+                        }
+                        drop(_tick_work);
+                        let active = tick_started.elapsed();
+                        metrics::record(Stage::Tick, active);
+                        if serve_timing_enabled() && active > std::time::Duration::from_millis(50) {
+                            eprintln!("[serve-overrun] tick={} world_time={} active_us={} map_us={}",
+                                vm.now.get(), vm.world.time.get(), active.as_micros(), map_time.as_micros());
                         }
                     }
                     // A dropped connection runs the DMB's `/client/Del` and the
