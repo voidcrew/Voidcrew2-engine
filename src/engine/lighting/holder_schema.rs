@@ -8,6 +8,7 @@ use crate::runtime::Vm;
 pub(super) fn reviewed(vm: &Vm, class: u32) -> bool {
     if vm.class_paths[class as usize] != "/datum/lighting_object"
         || vm.has_initializer(class) != Ok(false)
+        || vm.class_method(class as usize, "Del").is_some()
         || [
             "lighting_object",
             "affected_turf",
@@ -28,6 +29,7 @@ pub(super) fn reviewed(vm: &Vm, class: u32) -> bool {
         return false;
     };
     if vm.has_initializer(mask as u32) != Ok(false)
+        || vm.class_method(mask, "Del").is_some()
         || vm.find_new_proc(mask as u32).is_some_and(|i| {
             vm.proc_class[i] != mask as u32
                 || vm.parent_proc(i, "New").is_some()
@@ -38,10 +40,24 @@ pub(super) fn reviewed(vm: &Vm, class: u32) -> bool {
     }
     let Some(new) = vm.find_new_proc(class) else {
         // The minimal bridge fixture can use the builtin, no-op lifecycle.
-        return vm.class_method(class as usize, "Destroy").is_none()
-            && vm.class_method(class as usize, "Del").is_none();
+        return vm.class_method(class as usize, "Destroy").is_none();
     };
     if vm.parent_proc(new, "New").is_some() {
+        return false;
+    }
+    // A customized parent destructor may register callbacks or retain the
+    // datum. Preserve that lifecycle even when the leaf override is unchanged.
+    let Some(parent) = vm
+        .class_method(class as usize, "Destroy")
+        .and_then(|i| vm.parent_proc(i, "Destroy"))
+    else {
+        return false;
+    };
+    if vm.proc_paths[parent] != "/datum/proc/Destroy"
+        || vm.previous_proc[parent].is_some()
+        || digest(vm, parent) != Some(0xa8149970)
+        || vm.class_method(mask, "Destroy") != Some(parent)
+    {
         return false;
     }
     [

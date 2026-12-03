@@ -287,8 +287,8 @@ fn drain(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
                 let tile = reg.borrow().tile(p);
                 if owned && reg.borrow().holders.is_planned(turf) {
                     let template = templates.entry(p.2).or_insert_with(||
-                        holder_appearance::Template::read(cx.vm, cx.frame, p.2));
-                    if holders::render(cx, turf, tile.as_ref(), template.as_ref()) {
+                        holders::RenderTemplate::for_level(cx, p.2));
+                    if holders::render(cx, turf, tile.as_ref(), template) {
                         row.push(Val::null());
                         rows.push(api::make_list(cx, &row));
                         continue;

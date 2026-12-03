@@ -21,18 +21,18 @@ pub(super) struct Template {
 }
 
 impl Template {
-    pub(super) fn read(vm: &Vm, frame: &Frame, z: i32) -> Option<Self> {
+    pub(super) fn level_mask(vm: &Vm, z: i32) -> Option<Val> {
         // Statically declared GLOB members live in the compiled globals table.
         let name = "default_lighting_underlays_by_z";
         let table = global(vm, "GLOB")
             .and_then(|glob| vm.field_by_name(glob, name))
             .filter(|v| v.tag == 0x28)
             .or_else(|| global(vm, name).filter(|v| v.tag == 0x28))?;
-        Self::from_mask(
-            vm,
-            frame,
-            vm.lists().index_get(table.data, Val::num(z as f32)),
-        )
+        Some(vm.lists().index_get(table.data, Val::num(z as f32)))
+    }
+
+    pub(super) fn read(vm: &Vm, frame: &Frame, z: i32) -> Option<Self> {
+        Self::from_mask(vm, frame, Self::level_mask(vm, z)?)
     }
 
     pub(super) fn from_mask(vm: &Vm, frame: &Frame, mask: Val) -> Option<Self> {

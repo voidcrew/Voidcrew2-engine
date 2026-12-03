@@ -6,11 +6,13 @@ use super::*;
 use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
 use crate::engine::tiles::{tile_id, tile_xyz};
 use crate::runtime::Val;
+use std::sync::Arc;
 
 struct Planned {
     birth: u32,
     class: u32,
     mask: Installed,
+    template: Arc<Template>,
 }
 
 #[derive(Default)]
@@ -145,6 +147,7 @@ pub(super) fn plan(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     } else {
         None
     };
+    let template = template.map(Arc::new);
     if h.reviewed != Some((class, true)) {
         h.unsupported_class += usize::from(r.w) * usize::from(r.h);
     } else if template.is_none() {
@@ -166,6 +169,10 @@ pub(super) fn plan(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
                 .get(&id)
                 .is_some_and(|old| old.birth == birth && old.class == class)
         {
+            if lights.receivers.set(p, true) {
+                lights.dirty.set(p, true);
+                vm.world.tiles.as_ref().unwrap().band_watch.write(id);
+            }
             accepted += 1;
             continue;
         }
@@ -175,15 +182,18 @@ pub(super) fn plan(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
             && !lights.topology.tiles.contains_key(&p)
             && !lights.holders.holder(vm, id).truthy()
             && vm.world.ref_counts.borrow().vars_memo(id).is_none();
-        let installed = template
-            .as_ref()
-            .filter(|_| eligible)
-            .and_then(|t| Installed::install(vm, id, t));
-        if let Some((mask, changed)) = installed {
-            lights
-                .holders
-                .planned
-                .insert(id, Planned { birth, class, mask });
+        if let Some(template) = template.as_ref().filter(|_| eligible)
+            && let Some((mask, changed)) = Installed::install(vm, id, template)
+        {
+            lights.holders.planned.insert(
+                id,
+                Planned {
+                    birth,
+                    class,
+                    mask,
+                    template: template.clone(),
+                },
+            );
             newly_planned.push(p);
             if changed {
                 visibility.push(Val::object(id));
@@ -220,11 +230,28 @@ fn luminosity_changed(vm: &Vm, id: u32) {
         .light_field_changed(id, 0x0a, vm.alloc_string("luminosity".into()));
 }
 
+pub(super) enum RenderTemplate {
+    Supplied,
+    Level(Template),
+    Unsupported,
+}
+
+impl RenderTemplate {
+    pub(super) fn for_level(cx: &BridgeCx, z: i32) -> Self {
+        match Template::level_mask(cx.vm, z) {
+            None => Self::Supplied,
+            Some(mask) => {
+                Template::from_mask(cx.vm, cx.frame, mask).map_or(Self::Unsupported, Self::Level)
+            }
+        }
+    }
+}
+
 pub(super) fn render(
     cx: &BridgeCx,
     id: u32,
     tile: Option<&TileLight>,
-    template: Option<&Template>,
+    template: &RenderTemplate,
 ) -> bool {
     let vm = cx.vm;
     let reg = vm.world.lighting.get().unwrap();
@@ -244,8 +271,11 @@ pub(super) fn render(
             h.disabled += 1;
             changed
         }
-        (Some(light), Some(t)) => p.mask.render(vm, cx.frame, id, t, light),
-        (Some(_), None) => {
+        (Some(light), RenderTemplate::Level(t)) => p.mask.render(vm, cx.frame, id, t, light),
+        (Some(light), RenderTemplate::Supplied) => {
+            p.mask.render(vm, cx.frame, id, &p.template, light)
+        }
+        (Some(_), RenderTemplate::Unsupported) => {
             // A game changed the per-z prototype to an unsupported appearance.
             drop(lights);
             materialize_holder(vm, id);
@@ -264,12 +294,20 @@ pub(super) fn dm_holder(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     if cx.vm.heap().kind_of(id) != 0x0a {
         return Err("expected a turf".into());
     }
-    // Ordinary holders can predate the first plan.
-    Ok(BridgeOut::Value(
-        cx.vm
-            .field_by_name(a[0], "lighting_object")
-            .unwrap_or_else(Val::null),
-    ))
+    // Ordinary holders can predate the first plan. During a full release the
+    // compiled field ids have already been resolved for this world.
+    if let Some(reg) = cx.vm.world.lighting.get() {
+        let lights = reg.borrow();
+        if !lights.holders.holder_fields.is_empty() {
+            return Ok(BridgeOut::Value(lights.holders.holder(cx.vm, id)));
+        }
+    }
+    let holder = cx
+        .vm
+        .string_ids("lighting_object")
+        .into_iter()
+        .find_map(|f| cx.vm.heap().get(id, f).filter(|v| v.tag != 0));
+    Ok(BridgeOut::Value(holder.unwrap_or_else(Val::null)))
 }
 
 pub(super) fn stats(cx: &BridgeCx, _: &[Val]) -> BridgeResult {

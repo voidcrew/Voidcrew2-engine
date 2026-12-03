@@ -9,6 +9,10 @@
 /area/var/area_has_base_lighting = FALSE
 /turf/var/datum/lighting_object/lighting_object
 /turf/reused
+/turf/proc/read_my_holder()
+    return lighting_object
+/turf/proc/write_my_holder(datum/lighting_object/other)
+    lighting_object = other
 /datum/lighting_object
     var/turf/affected_turf
     var/mutable_appearance/current_underlay
@@ -67,6 +71,8 @@
     check(p["accepted"] == 8 && length(p["rejected"]) == 3, "admission [json_encode(p)]")
     check(length(prior_view) == 0 && !old_vars["lighting_object"], "preexisting aliases")
     check(plan(1,8)["accepted"] == 8 && stats()["accepted"] == 8, "idempotent plan")
+    RD("rd_light_region")(1,2,1,1,1,FALSE)
+    check(plan(2,1)["accepted"] == 1 && RD("rd_light_receiver")(b), "renew pending disable")
     check(!RD("rd_light_dm_holder")(a) && RD("rd_light_receiver")(a), "anonymous receiver")
     var/list/batch = RD("rd_light_drain")(20,TRUE)
     check(length(batch) == 8, "initial render")
@@ -124,6 +130,18 @@
     RD("rd_light_region")(1,13,1,1,1,FALSE)
     RD("rd_light_drain")(20,TRUE)
     check(!retire.lighting_object && retire.luminosity && stats()["anonymous"] == 0, "disabled receiver")
+    // A supplied prototype also works in a world with no per-level mask table.
+    default_lighting_underlays_by_z = null
+    var/turf/local = locate(14,1,1)
+    var/list/explicit = RD("rd_light_receiver_plan")(1,14,1,1,1,/datum/lighting_object,base)
+    check(explicit["accepted"] == 1, "explicit prototype")
+    RD("rd_light_drain")(20, TRUE)
+    check(stats()["anonymous"] == 1 && !RD("rd_light_dm_holder")(local), "private render with supplied prototype")
+    check(local.read_my_holder() && local.read_my_holder() == local.lighting_object, "implicit source read")
+    var/turf/write = locate(13,1,1)
+    RD("rd_light_receiver_plan")(1,13,1,1,1,/datum/lighting_object,base)
+    write.write_my_holder(replacement)
+    check(write.lighting_object == replacement && stats()["anonymous"] == 0, "implicit source assignment")
     world.log << "LIGHTING_HOLDERS stats [json_encode(stats())]"
 
 /world/New()
