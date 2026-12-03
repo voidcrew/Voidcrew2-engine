@@ -1250,6 +1250,11 @@ impl<'a> Vm<'a> {
                     } else {
                         None
                     };
+                    // Raw turf replacement retires the old generation's DM fields. Give an
+                    // opted-in lighting holder the same ownership/lifecycle as an eager one.
+                    if replaced_turf {
+                        self.observe_lighting_turf(location);
+                    }
                     let id = if replaced_turf {
                         // The old bulk clear released all edges, including loc, in field-id order.
                         if area.is_some() {
@@ -6374,6 +6379,9 @@ impl<'a> Vm<'a> {
                 return Err(format!("Cannot modify {}.{}.", self.describe_arg(f, owner), self.string_of(id)));
             }
         }
+        if let Var::Field(id) = var {
+            self.observe_lighting_field(f.cache.get(), id);
+        }
         Ok(var)
     }
 
@@ -6716,6 +6724,38 @@ impl<'a> Vm<'a> {
         self.read_var(f, &decode_var(words, pc))
     }
 
+    /// Called only where DM can observe the receiver's object or appearance identity.
+    /// The map serializer, lighting renderer and cleanup index keep using raw heap reads.
+    fn observe_lighting_field(&self, owner: Val, field: u32) {
+        if owner.tag != 0x29 || !crate::engine::tiles::is_tile(owner.data) || self.world.lighting.get().is_none() {
+            return;
+        }
+        let observed = |name: &str| matches!(name, "lighting_object" | "underlays" | "appearance" | "vars");
+        let observes_holder = self.strings.get(field as usize)
+            .map_or_else(|| observed(&self.string_of(field)), |name| observed(name));
+        if observes_holder {
+            crate::engine::lighting::materialize_holder(self, owner.data);
+        }
+    }
+
+    pub(super) fn observe_lighting_turf(&self, owner: Val) {
+        if owner.tag == 0x29 && crate::engine::tiles::is_tile(owner.data) && self.world.lighting.get().is_some() {
+            crate::engine::lighting::materialize_holder(self, owner.data);
+        }
+    }
+
+    /// Admission checks the exact holder and rules out DM instance initializers. The
+    /// registered receiver and installed appearance already exist. This transfer runs
+    /// without calling DM, yielding or admitting a second observer halfway through.
+    pub(crate) fn allocate_lighting_holder(&self, class: u32, turf: u32, mask: Val) -> Val {
+        let holder = Val::object(self.heap().alloc(class, &[(self.type_field, Val { tag: 0x20, data: class })]));
+        let tile = Val::object(turf);
+        self.set_field_by_name(holder, "affected_turf", tile);
+        self.set_field_by_name(holder, "current_underlay", mask);
+        self.set_field_by_name(tile, "lighting_object", holder);
+        holder
+    }
+
     fn read_member(&self, f: &Frame, base: &Var, member: &Var) -> Result<Val, String> {
         let receiver = self.read_var(f, base)?;
         f.set_cache(receiver);
@@ -6752,6 +6792,7 @@ impl<'a> Vm<'a> {
         }
         if let Var::Field(id) = *var && f.cache.get().tag == 0x29 {
             let receiver = f.cache.get();
+            self.observe_lighting_field(receiver, id);
             let heap = f.heap();
             let mut filter = false;
             if let Some(out) = heap.plain_field_if(receiver.data, id, |class| {

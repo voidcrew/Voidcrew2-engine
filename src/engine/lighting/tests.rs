@@ -545,3 +545,22 @@ fn served_window_lends_published_light_even_when_job_admission_is_full() {
         assert_eq!(*jobs.take_output::<u32>(job).unwrap(), 17);
     });
 }
+
+/// Drive the mask renderer through four displayed states for the connected-map fixture.
+pub(crate) fn test_receiver_looks(vm: &Vm, turf: u32, mut checkpoint: impl FnMut()) {
+    use super::holder_appearance::{Installed, Template};
+    let frame = vm.standalone_frame(WORLD, 0);
+    let class = vm.class_paths.iter().position(|p| p == "/mutable_appearance").unwrap() as u32;
+    let mask = Val::object(vm.heap().alloc(class, &[(vm.alloc_string("plane".into()), N(-7.))]));
+    let template = Template::from_mask(vm, &frame, mask).unwrap();
+    let (mut installed, _) = Installed::install(vm, turf, &template).unwrap();
+    checkpoint();
+    for (lit, colors) in [
+        (true, [[0.25, 0.5, 0.75]; 4]),
+        (true, [[1.; 3]; 4]),
+        (false, [[0.; 3]; 4]),
+    ] {
+        installed.render(vm, &frame, turf, &template, &TileLight { lit, colors });
+        checkpoint();
+    }
+}

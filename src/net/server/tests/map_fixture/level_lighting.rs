@@ -266,3 +266,74 @@ fn stacked_level_and_dm_lighting_streams_match_serial() {
         });
     }
 }
+
+#[test]
+fn anonymous_receiver_sends_dark_colored_and_transparent_underlays() {
+    with_lighting_fixture(1, |vm, _| {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        }).unwrap();
+        let mut scene = crate::net::wire::capture_world_for_tests();
+        let (w, h, d) = vm.world.tiles.as_ref().unwrap().dims();
+        scene.resize_grid(w, h, d);
+        scene.appids.reserve_boot(0..16);
+        let (mut client, _peer) = loopback_client();
+        client.key = Some(5271);
+        client.phase = Phase::Active;
+        client.sent_refresh = true;
+        client.send_full_cache(&scene, 4, 4, 0, scene.viewport());
+        client.out.clear();
+        server.clients.push(client);
+        server.set_world(scene);
+        vm.world.journal_enabled.set(true);
+
+        let turf = tile_id(3, 5, 1);
+        let cell = 4 * u32::from(w) + 2;
+        let mut known = HashMap::new();
+        let mut states = Vec::new();
+        crate::engine::lighting::test_receiver_looks(vm, turf, || {
+            vm.advance_clock();
+            server.begin_map_tick(vm);
+            crate::flush_map_mutations(&mut server, vm, &[]);
+            server.finish_map_tick(vm);
+            let link = &mut server.clients[0];
+            let mut input = FrameReader::new();
+            input.feed(&link.out);
+            let mut target = None;
+            while let Some(packet) = input.next().unwrap() {
+                if !matches!(packet.typ, S2C_APPEARANCE | S2C_CELL_REFRESH) {
+                    continue;
+                }
+                let body = decrypt_body(&packet.payload, link.key.unwrap()).unwrap();
+                if packet.typ == S2C_APPEARANCE {
+                    let look = AppearanceRecord::decode(&body, wide_verb_ids()).unwrap();
+                    known.insert(look.id, look);
+                } else if packet.typ == S2C_CELL_REFRESH && body[..2] == 1u16.to_le_bytes() {
+                    assert_eq!(u32::from_le_bytes(body[2..6].try_into().unwrap()), cell);
+                    target = Some(u32::from_le_bytes(body[6..10].try_into().unwrap()));
+                }
+            }
+            link.out.clear();
+            let parent = &known[&target.expect("targeted cell update")];
+            assert_eq!(parent.underlays.len(), 1);
+            let child = &known[&parent.underlays[0]];
+            assert_eq!(child.vars.plane, -7);
+            states.push((parent.vars.luminosity, child.icon_state.clone(), child.vars.color_matrix));
+            assert!(vm.field_by_name(Val::object(turf), "lighting_object").is_none_or(|v| v.tag == 0));
+        });
+        let matrix = [
+            0.25, 0.5, 0.75, 0.,
+            0.25, 0.5, 0.75, 0.,
+            0.25, 0.5, 0.75, 0.,
+            0.25, 0.5, 0.75, 0.,
+            0., 0., 0., 1.,
+        ];
+        assert_eq!(states, [
+            (0, "lighting_dark".to_owned(), None),
+            (1, String::new(), Some(matrix)),
+            (1, "lighting_transparent".to_owned(), None),
+            (0, "lighting_dark".to_owned(), None),
+        ]);
+    });
+}

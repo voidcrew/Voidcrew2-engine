@@ -852,6 +852,7 @@ impl Vm<'_> {
     /// BYOND's default `datum/Write()`: every saved var that differs from its
     /// initial value, each into the directory of the same name.
     fn default_write(&self, f: &Frame, sf: u32, obj: Val, depth: usize) -> Result<(), String> {
+        self.observe_lighting_turf(obj);
         let Some(class) = f.heap().allocated_class(obj.data) else { return Ok(()) };
         for (id, name) in self.saved_vars(class) {
             let Some(value) = f.heap().own(obj.data, id) else { continue };
@@ -1082,6 +1083,7 @@ impl Vm<'_> {
 
     /// BYOND's default `datum/Read()`: each saved var that has a directory.
     fn default_read(&self, f: &Frame, sf: u32, obj: Val, depth: usize) -> Result<(), String> {
+        self.observe_lighting_turf(obj);
         let Some(class) = f.heap().allocated_class(obj.data) else { return Ok(()) };
         let Some(cursor) = self.cursor(sf) else { return Ok(()) };
         let Some(file) = self.handle_file(sf) else { return Ok(()) };
