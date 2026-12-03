@@ -43,6 +43,12 @@ impl Template {
         if vm.class_paths.get(class as usize)?.as_str() != "/mutable_appearance" {
             return None;
         }
+        // Snapshotting a nested mutable entry could itself read a turf's
+        // appearance. Reject before conversion while the caller owns the registry.
+        let (over, under) = vm.layered_appearances(mask);
+        if !over.is_empty() || !under.is_empty() {
+            return None;
+        }
         let base = vm.read_appearance(frame, mask);
         // The game's mask template contains only scalar properties and an icon.
         // A custom mutable transform, nested underlays, filters or color list
@@ -267,6 +273,12 @@ mod tests {
             let template = Template::from_mask(vm, &frame, Val::object(default)).unwrap();
             let [a, b, aliased] = [1, 2, 3].map(|x| vm.turf_at(x, 1, 1).unwrap());
             let under = template.underlays;
+            let nested = Val {
+                tag: 0x28,
+                data: vm.lists().create(vec![Val::object(a)], false),
+            };
+            vm.heap().set(default, under, nested);
+            assert!(Template::from_mask(vm, &frame, Val::object(default)).is_none());
             let empty = Val {
                 tag: 0x28,
                 data: vm.lists().create(vec![], false),
