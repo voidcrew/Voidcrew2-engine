@@ -317,9 +317,12 @@ impl Control {
         let paths = Arc::clone(&self.paths);
         let elapsed = capture.start.elapsed();
         match thread::Builder::new().name("rustyond-report".into()).spawn(
-            move || match write_report(&output, capture, &paths, elapsed) {
-                Ok(()) => eprintln!("[capture] saved {}", output.display()),
-                Err(error) => eprintln!("[capture] could not save {}: {error}", output.display()),
+            move || {
+                crate::crash_record::thread_role("profile-report");
+                match write_report(&output, capture, &paths, elapsed) {
+                    Ok(()) => eprintln!("[capture] saved {}", output.display()),
+                    Err(error) => eprintln!("[capture] could not save {}: {error}", output.display()),
+                }
             },
         ) {
             Ok(worker) => self.report = Some(worker),

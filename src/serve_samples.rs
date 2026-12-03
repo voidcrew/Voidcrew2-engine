@@ -140,6 +140,7 @@ impl PressureTrace {
         let running = Arc::new(AtomicBool::new(true));
         let monitor = Arc::clone(&running);
         std::thread::Builder::new().name("serve-rss".into()).spawn(move || {
+            crate::crash_record::thread_role("serve-rss");
             const MIB: u64 = 1024 * 1024;
             let mut last_bytes = 0u64;
             while monitor.load(Ordering::Relaxed) {

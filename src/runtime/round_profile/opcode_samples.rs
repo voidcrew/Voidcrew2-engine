@@ -54,6 +54,7 @@ impl Sampler {
         self.stop.store(false, Ordering::Relaxed);
         let (site, stop) = (self.site.clone(), self.stop.clone());
         *self.worker.borrow_mut() = Some(thread::spawn(move || {
+            crate::crash_record::thread_role("opcode-sampler");
             let mut samples = Histogram::new();
             while !stop.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_micros(750));

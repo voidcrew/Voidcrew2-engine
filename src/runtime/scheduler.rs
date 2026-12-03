@@ -373,6 +373,7 @@ impl<'a> Vm<'a> {
     /// Served ticks publish their frozen work at the prepared network pass.
     pub(crate) fn advance_clock(&self) {
         self.now.set(self.now.get() + 1);
+        crate::crash_record::set_tick(self.now.get());
         self.world.time.set(self.world.time.get() + f64::from(self.world.tick_lag.get()));
         #[cfg(native_sampling)]
         super::native_samples::tick(self.world.time.get());
@@ -467,6 +468,7 @@ impl<'a> Vm<'a> {
                 k += 1;
                 continue;
             }
+            let _site = self.exec.track_proc(frames[k].proc);
             let _profile = self.round_profile.as_ref().map(|p| p.enter(self, frames[k].proc, &[], true));
             let mut c = frames[k].clone();
             if let Some(v) = value.take() {

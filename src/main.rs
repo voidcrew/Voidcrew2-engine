@@ -10,6 +10,7 @@ mod engine {
     pub(crate) use systems::*;
     pub(crate) mod tiles;
 }
+mod crash_record;
 mod binary;
 mod bytecode;
 mod commands;
@@ -2504,6 +2505,12 @@ fn headless_tick(vm: &Vm<'_>, report: &mut Option<metrics::Reporter>) {
     vm.advance_tick();
 }
 
+/// Explicit exits skip Rust destructors. Persist the reason before handing control to the OS.
+fn exit_world(code: i32, reason: &str) -> ! {
+    crash_record::record_exit(code, reason);
+    std::process::exit(code)
+}
+
 fn main() {
     let mut args = env::args().skip(1);
     let command = args.next();
@@ -2523,9 +2530,14 @@ fn main() {
         }
         return;
     }
+    let world = command.as_deref().is_some_and(|cmd| cmd != "recipe-preview");
+    if world {
+        let job_log = env::var_os("RUSTYOND_JOB_LOG").map(std::path::PathBuf::from);
+        crash_record::install(job_log.as_deref());
+    }
     let door = net::door::Settings::from_args(&env::args().collect::<Vec<_>>()).unwrap_or_else(|error| {
         eprintln!("[net] {error}");
-        std::process::exit(2);
+        exit_world(2, "invalid door settings");
     });
     // DM global initializers recurse much deeper than the default 8 MiB main
     // thread stack on a full tgstation world. The VM is non-Send, so instead
@@ -2535,11 +2547,12 @@ fn main() {
         .name("rustyond-vm".to_string())
         .stack_size(128 * 1024 * 1024)
         .spawn(move || {
+            crash_record::thread_role("vm");
             let mut restart = RoundRestart::default();
             loop {
                 restart.requested = false;
-                run(door.clone(), &mut restart);
-                if !restart.requested { break; }
+                let outcome = run(door.clone(), &mut restart);
+                if !restart.requested { break outcome; }
                 runtime::byondapi::end_world();
             }
         })
@@ -2547,10 +2560,16 @@ fn main() {
     let joined = worker.join();
     // Library threads still waiting on the world get an error instead of hanging.
     runtime::byondapi::end_world();
-    if let Err(payload) = joined {
+    let (code, reason) = joined.unwrap_or_else(|payload| {
         let msg = net::panic_payload_text(&*payload);
         eprintln!("[rustyond] fatal internal error on VM thread: {msg}");
-        std::process::exit(1);
+        (1, "VM thread panicked")
+    });
+    if world {
+        crash_record::record_exit(code, reason);
+    }
+    if code != 0 {
+        std::process::exit(code);
     }
 }
 
@@ -2560,7 +2579,7 @@ struct RoundRestart {
     links: Option<net::server::RebootLinks>,
 }
 
-fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
+fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &'static str) {
     #[cfg(native_sampling)]
     let _samples = runtime::native_samples::Session::from_env();
     if std::env::args().nth(1).as_deref() == Some("recipe-preview") {
@@ -2568,7 +2587,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
             eprintln!("{error}");
             std::process::exit(1);
         }
-        return;
+        return (0, "recipe preview complete");
     }
     #[cfg(feature = "vm-counters")]
     vm_counters::initialize();
@@ -2580,7 +2599,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         eprintln!("usage: {} <world.dmb> [--listen host:port] [--jobs N] [options]", args[0]);
         eprintln!("       {} planet-preview --help", args[0]);
         eprintln!("       {} load-client --help", args[0]);
-        return;
+        return (0, "usage printed");
     }
     let path = &args[1];
     let workers = args.iter().position(|a| a == "--jobs")
@@ -2593,7 +2612,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("[net] {e}");
-            std::process::exit(2);
+            exit_world(2, "invalid network limits");
         }
     };
     if args.iter().any(|a| a == "--wire-log-secrets") {
@@ -2602,13 +2621,13 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
     let explicit_isbanned_error = if args.iter().any(|a| a == "--isbanned-error") {
         let Some(raw) = option_value(&args, "--isbanned-error") else {
             eprintln!("[net] --isbanned-error requires a value ('deny' or 'allow')");
-            std::process::exit(2);
+            exit_world(2, "missing login policy");
         };
         match lifecycle::IsBannedErrorPolicy::parse(raw) {
             Ok(policy) => Some(policy),
             Err(msg) => {
                 eprintln!("{msg}");
-                std::process::exit(2);
+                exit_world(2, "invalid network configuration");
             }
         }
     } else {
@@ -2618,7 +2637,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
     if let Some(listen_str) = listen.as_deref() {
         let Some(listen_addr) = parse_listen_addr(listen_str) else {
             eprintln!("[net] invalid --listen address {listen_str:?}");
-            std::process::exit(2);
+            exit_world(2, "invalid listen address");
         };
         if let Err(msg) = net::check_public_debug_switches(
             listen_addr,
@@ -2627,7 +2646,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
             allow_debug_on_public,
         ) {
             eprintln!("{msg}");
-            std::process::exit(2);
+            exit_world(2, "invalid network configuration");
         }
     }
     let progress = progress::BootProgress::from_args(&args, started);
@@ -2752,7 +2771,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         for (o, e) in out.iter().take(20) {
             eprintln!("entropy block 0x{:x} = {:.2}", o, e);
         }
-        return;
+        return (0, "entropy report complete");
     }    let h = parse_header(&data);
     println!(
         "gen={} lhs={} rhs={} flags=0x{:08x} large={} base={}",
@@ -2805,7 +2824,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         if found == 0 {
             println!("STRTABLE not found");
         }
-        return;
+        return (0, "string table inspection complete");
     }
 
     if let Some((classes, cend)) = parse_classes(&data, &h, post_str) {
@@ -2892,7 +2911,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
     }
     if lists_off == 0 {
         println!("(pass --lists and --procs offsets to parse tables)");
-        return;
+        return (0, "table inspection complete");
     }
     let mut discovered_strings = None;
     if strings.is_empty() {
@@ -2972,7 +2991,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
     }
     println!("lists={} lists_end=0x{:x}", list_count, lr.p);
     if procs_off == 0 {
-        return;
+        return (0, "list inspection complete");
     }
     let mut pr = Reader::new(&data, procs_off);
     let proc_count = pr.id(h.large);
@@ -3036,6 +3055,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
             ext_byte,
         });
     }
+    crash_record::set_proc_names(proc_paths.clone());
     let procs_end = pr.p;
     println!("procs_end=0x{:x}", procs_end);
 
@@ -3737,7 +3757,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
             if let Some(map) = &tiles {
                 if mw > 1024 || mh > 1024 || mz > 2048 {
                     eprintln!("RUSTYOND_TILES=all: map {mw}x{mh}x{mz} exceeds the tile handle range");
-                    std::process::exit(1);
+                    exit_world(1, "map exceeds tile handle range");
                 }
                 map.resize_xy(mw, mh);
                 map.grow_z(mz, tiles::EMPTY);
@@ -4390,6 +4410,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                 eprintln!("[pidx] {} -> {:?}", key, proc_index.get(key));
             }
         }
+        crash_record::set_tick(0);
         let mut vm = Vm {
             engine: engine::Engine::new(workers), // vc: bridge
             regex_store: RegexStore::new(strings.as_slice()),
@@ -4560,7 +4581,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
             if vm.reboot_pending() {
                 vm.run_world_del();
                 restart.requested = true;
-                return;
+                return (0, "DM world reboot requested");
             }
             if let Some(listen) = listen.as_deref() {
                 // Login creates the first player mob. Use the wire-only fallback until then.
@@ -4584,7 +4605,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                     .unwrap_or_default();
                 let Some(mut config) = build_server_config(
                     path, &dmb_map, &args, listen, default_verb_category, login_domain_key, net_limits,
-                ) else { return };
+                ) else { return (1, "invalid server configuration") };
                 let door_verified = door.is_some();
                 config.door = door;
                 // DD fixes the proc id width once, when the DMB loads; the
@@ -4654,7 +4675,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("[net] cannot bind {addr}: {e}");
-                        return;
+                        return (1, "listen socket bind failed");
                     }
                 };
                 server.set_world(snapshot);
@@ -4693,7 +4714,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                 let has_station_master = door_verified
                     && vm.proc_index.contains_key("/datum/controller/master/Initialize")
                     && engine::level::bridge::global(&vm, "Master").is_some();
-                loop {
+                let outcome = loop {
                     // A listening socket precedes station initialization by many
                     // seconds. Keep reconnecting clients on DD during that gap.
                     if door_waiting && (!has_station_master || vm.master_completed.get().is_some()) {
@@ -4734,7 +4755,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                     drop(network_poll);
                     if let Err(e) = poll_result {
                         eprintln!("[net] fatal server error; stopping serve loop: {e}");
-                        break;
+                        break (1, "fatal server poll error");
                     }
                     for id in server.drain_active_inputs() {
                         if let Some(since) = vm.world.client_input_ticks.borrow_mut().get_mut(&id) {
@@ -4752,10 +4773,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                             flush_outbound(&mut server, &vm);
                             restart.links = Some(server.recycle_links());
                             restart.requested = true;
-                        } else {
-                            lifecycle::shutdown_serve(&vm, &mut server);
+                            break (0, "DM world reboot requested");
                         }
-                        break;
+                        lifecycle::shutdown_serve(&vm, &mut server);
+                        break (0, "DM world shutdown requested");
                     }
                     // DD's tick counter runs on wall time (duplicate-key
                     // resolution reads it).
@@ -5022,13 +5043,13 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                         flush_outbound(&mut server, &vm);
                     }
                     busy += work_started.elapsed();
-                }
+                };
                 if let Some(capture) = capture {
                     capture.shutdown();
                 }
                 input_trace::shutdown();
                 vm.dump_proc_profile();
-                return;
+                return outcome;
             }
             if serve_ticks > 0 || mc_deadline.is_some() {
                 vm.serve = true;
@@ -5038,7 +5059,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                         if vm.reboot_pending() {
                             vm.run_world_del();
                             restart.requested = true;
-                            return;
+                            return (0, "DM world reboot requested");
                         }
                         if let Some(census) = &mut census { census.poll(&vm, None); }
                         vm.log_memory("boot-tick");
@@ -5058,7 +5079,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                         if vm.reboot_pending() {
                             vm.run_world_del();
                             restart.requested = true;
-                            return;
+                            return (0, "DM world reboot requested");
                         }
                         if let Some(census) = &mut census { census.poll(&vm, None); }
                     }
@@ -5122,7 +5143,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                 if let Some(Err(error)) = round_result {
                     eprintln!("ROUND error: {error}");
                     drop(tick_report.take());
-                    std::process::exit(1);
+                    exit_world(1, "round driver failed");
                 }
             }
         } else {
@@ -5152,6 +5173,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
     }
 
     if !exec_seq.is_empty() {
+        crash_record::set_tick(0);
         let vm = Vm {
             engine: engine::Engine::new(workers), // vc: bridge
             regex_store: RegexStore::new(strings.as_slice()),
@@ -5307,13 +5329,14 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
                 if polls >= 1000 || std::time::Instant::now() >= deadline {
                     eprintln!("EXEC sequence did not reach its completion prefix");
                     drop(tick_report.take());
-                    std::process::exit(1);
+                    exit_world(1, "execution sequence timed out");
                 }
                 polls += 1;
                 next = Some(idx);
             }
         }
     }
+    (0, "world execution completed")
 }
 
 

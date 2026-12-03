@@ -206,6 +206,7 @@ impl Reporter {
         let worker = thread::Builder::new()
             .name("tick-hist".into())
             .spawn(move || {
+                crate::crash_record::thread_role("tick-hist");
                 loop {
                     let result = rx.recv_timeout(Duration::from_secs(60));
                     if let Err(e) = write_histograms(&path) {

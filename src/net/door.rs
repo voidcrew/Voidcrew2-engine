@@ -424,6 +424,7 @@ pub(super) fn start(settings: &Settings) -> io::Result<SharedPasses> {
     std::thread::Builder::new()
         .name("door-issuer".into())
         .spawn(move || {
+            crate::crash_record::thread_role("door-issuer");
             while let Some(passes) = weak.upgrade() {
                 match listener.accept() {
                     Ok((stream, peer)) if peer.ip().is_loopback() => {
