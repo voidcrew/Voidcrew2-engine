@@ -4392,6 +4392,9 @@ fn run() {
                         // Preserve the accumulated/saved gap from tick entry even
                         // when DM changed tick_lag during this pass.
                         vm.world.animation_clock_gap.set(animation_clock_gap);
+                        if let Some(started) = vm_started && started.elapsed().as_millis() >= 100 {
+                            eprintln!("[serve-stage] tick={} whole_tick_us={}", vm.now.get(), started.elapsed().as_micros());
+                        }
                     }
                     // A dropped connection runs the DMB's `/client/Del` and the
                     // built-in detach, which calls `mob.Logout()` and leaves the
