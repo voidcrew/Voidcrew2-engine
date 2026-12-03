@@ -698,7 +698,7 @@ struct MapLink {
     /// UI frames the VM emits during client login. DreamSeeker has no skin yet
     /// at that point, so winsets would produce "Element ... not found" and the
     /// browse bodies would be dropped. They are replayed once 0x00af is sent.
-    pending_ui: Vec<Vec<u8>>,
+    pending_ui: Vec<(u16, Vec<u8>)>,
     pending_ui_bytes: usize,
     pending_ui_dropped: usize,
     skin_sent: bool,
@@ -1111,6 +1111,14 @@ impl MapLink {
         encrypted.saturating_add(if encrypted > 65535 { 10 } else { 4 })
     }
 
+    // Browser documents can send Topic callbacks immediately. Keep them in wire
+    // order until the game accepts the client; its constructor can still set
+    // controls and ask the installed skin for a synchronous property.
+    fn hold_ui(&self, typ: u16) -> bool {
+        skin_dependent(typ) && (!self.skin_sent ||
+            (self.phase == Phase::StartingClient && !matches!(typ, S2C_WINSET | S2C_WINGET)))
+    }
+
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
     /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
@@ -1119,11 +1127,15 @@ impl MapLink {
         {
             return;
         }
-        if self.key.is_none() || self.out_overflow { return; }
+        if self.key.is_none() || self.out_overflow {
+            if self.out_overflow && ui_frame(typ) { self.ui_event("drop_queue", typ, plain.len()); }
+            return;
+        }
         let len = Self::encrypted_frame_len(plain.len());
         let needed = self.total_queued_bytes().saturating_add(len);
         if needed > self.out_queue_cap {
-            if !self.skin_sent && skin_dependent(typ) { self.pending_ui_dropped += 1; }
+            if self.hold_ui(typ) { self.pending_ui_dropped += 1; }
+            if ui_frame(typ) { self.ui_event("drop_queue", typ, plain.len()); }
             self.note_out_overflow("frame", needed);
             return;
         }
@@ -1141,10 +1153,10 @@ impl MapLink {
                     super::format_wire_frame_tx(self.addr, typ, &frame, super::wire_log_secrets())
                 );
             }
-            if !self.skin_sent && skin_dependent(typ) {
+            if self.hold_ui(typ) {
                 self.pending_ui_bytes += frame.len();
-                self.pending_ui.push(frame);
-                self.ui_event("held_skin", typ, plain.len());
+                self.pending_ui.push((typ, frame));
+                self.ui_event("held_ui", typ, plain.len());
             } else {
                 self.queue_frame(&frame);
                 if ui_frame(typ) { self.ui_event("queued", typ, plain.len()); }
@@ -1152,16 +1164,23 @@ impl MapLink {
         }
     }
 
-    /// The skin is on the wire now, so release any login UI the VM queued.
-    fn skin_installed(&mut self) {
-        if self.skin_sent {
-            return;
+    fn install_skin(&mut self, config: &ServerConfig) {
+        if !self.skin_sent {
+            if config.skin.is_empty() {
+                self.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
+            } else {
+                self.send(S2C_SKIN_TEXT, &skin_text(&config.skin, &config.hub, Some(skin_hub_flags(&config.hub))));
+            }
+            self.skin_sent = true;
         }
-        self.skin_sent = true;
         self.ui_event("release_skin", S2C_SKIN_TEXT, self.pending_ui_bytes);
-        self.pending_ui_bytes = 0;
-        for frame in std::mem::take(&mut self.pending_ui) {
-            self.queue_frame(&frame);
+        for (typ, frame) in std::mem::take(&mut self.pending_ui) {
+            if self.hold_ui(typ) {
+                self.pending_ui.push((typ, frame));
+            } else {
+                self.pending_ui_bytes -= frame.len();
+                self.queue_frame(&frame);
+            }
         }
     }
 
@@ -2058,7 +2077,7 @@ impl Client {
             }
         }
         if self.map.out.written > before {
-            if self.phase == Phase::Active {
+            if matches!(self.phase, Phase::Active | Phase::StartingClient) {
                 self.ui_event("write", 0, (self.map.out.written - before) as usize);
             }
             let now = Instant::now();
@@ -2119,7 +2138,7 @@ pub struct Server {
     stat_tabs: Vec<(u32, u16, u8, Option<String>)>,
     /// Outstanding s2c winget queries and when each was sent, for the refusal
     /// deadline in `poll`.
-    winget_sent: Vec<(u32, Instant)>,
+    winget_sent: HashMap<u32, (u64, Instant)>,
     /// Decoded `input()`/`alert()` answers waiting for the VM.
     prompt_replies: Vec<PromptReply>,
     /// Parked prompts by id, with the choices the client may ask for.
@@ -2955,7 +2974,7 @@ impl Server {
             commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
             mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id: 1,
-            winget_replies: Vec::new(), winget_sent: Vec::new(), stat_tabs: Vec::new(),
+            winget_replies: Vec::new(), winget_sent: HashMap::new(), stat_tabs: Vec::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             changed_objects: Vec::new(),
             changed_image_children: Vec::new(),
@@ -4416,6 +4435,11 @@ impl Server {
     }
 
     fn purge_link_queues(&mut self, conn_id: u64, client: Option<u32>) {
+        self.winget_sent.retain(|&req, (owner, _)| {
+            if *owner != conn_id { return true; }
+            self.winget_replies.push((req, String::new()));
+            false
+        });
         self.commands.retain(|cmd| cmd.connection() != conn_id);
         self.topics.retain(|t| t.connection != conn_id);
         self.verb_expands.retain(|v| v.connection != conn_id);
@@ -4453,7 +4477,8 @@ impl Server {
     pub fn send_to_clients(&mut self, targets: &[u32], typ: u16, body: &[u8]) {
         for c in &mut self.clients {
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
-                if !self.lifecycle.admitted(c) {
+                if !(self.lifecycle.admitted(c) ||
+                    (c.phase == Phase::StartingClient && !targets.is_empty() && skin_dependent(typ))) {
                     if c.phase == Phase::StartingClient && ui_frame(typ) { c.ui_event("drop_admission", typ, body.len()); }
                     continue;
                 }
@@ -5475,8 +5500,7 @@ impl Server {
         self.catch_up_resource_lists(targets);
         for c in &mut self.clients {
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
-                if !self.lifecycle.admitted(c) {
-                    if c.phase == Phase::StartingClient { c.ui_event("drop_admission", S2C_BROWSE_RSC, body.len()); }
+                if !(self.lifecycle.admitted(c) || (c.phase == Phase::StartingClient && !targets.is_empty())) {
                     continue;
                 }
                 c.send(S2C_BROWSE_RSC, &body);
@@ -5494,7 +5518,7 @@ impl Server {
         let dynamics = &self.dynamic_resources;
         let total = statics.len() + dynamics.len();
         for c in &mut self.clients {
-            let listed = self.lifecycle.admitted(c) || (c.phase == Phase::AwaitingLogin && c.res_listed);
+            let listed = self.lifecycle.admitted(c) || (matches!(c.phase, Phase::AwaitingLogin | Phase::StartingClient) && c.res_listed);
             if !listed || c.res_sent >= total {
                 continue;
             }
@@ -5572,18 +5596,17 @@ impl Server {
     /// that owns the querying `/client` gets the question.
     pub fn send_winget_query(&mut self, client: u32, control: &str, prop: &str, req: u32, flag: u8) {
         let body = winget_query(control, prop, req, flag);
-        let mut delivered = false;
-        for c in &mut self.clients {
-            if c.phase == Phase::Active && c.vm_client == Some(client) {
-                c.send(S2C_WINGET, &body);
-                delivered = true;
-            } else if c.vm_client == Some(client) {
-                c.ui_event("drop_admission", S2C_WINGET, body.len());
+        if let Some(idx) = self.clients.iter().position(|c|
+            c.vm_client == Some(client) && matches!(c.phase, Phase::Active | Phase::StartingClient)) {
+            // A verified game's constructor may synchronously ask about the
+            // skin. Start the client's interface only when it needs that reply.
+            if self.clients[idx].phase == Phase::StartingClient && !self.clients[idx].res_listed {
+                self.send_init_burst(idx);
+                self.send_initial_timing(self.clients[idx].conn_id);
             }
-        }
-        if delivered {
-            self.winget_sent.retain(|&(id, _)| id != req);
-            self.winget_sent.push((req, Instant::now()));
+            let c = &mut self.clients[idx];
+            c.send(S2C_WINGET, &body);
+            self.winget_sent.insert(req, (c.conn_id, Instant::now()));
         } else {
             self.winget_replies.push((req, String::new()));
         }
@@ -5888,8 +5911,8 @@ impl Server {
             client.resume_offers(self.config.client_limits.max_active_transfers);
         }
         let mut expired = Vec::new();
-        self.winget_sent.retain(|&(req, sent)| {
-            if now.duration_since(sent) >= WINGET_TIMEOUT {
+        self.winget_sent.retain(|&req, (_, sent)| {
+            if now.duration_since(*sent) >= WINGET_TIMEOUT {
                 expired.push(req);
                 false
             } else {
@@ -6102,7 +6125,17 @@ impl Server {
             }
             return Err(self.clients[idx].send_quit(QuitReason::CertificateFailed, 0));
         }
-        if matches!(self.clients[idx].phase, Phase::Redirecting { .. } | Phase::DoorHold { .. } | Phase::StartingClient) {
+        if self.clients[idx].phase == Phase::StartingClient {
+            // IsBanned accepted this player. Only the resource loader and replies
+            // to this link's skin queries may run while client/New is parked.
+            if self.clients[idx].res_listed && matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET) {
+                let resources = self.config.resources.len() + self.dynamic_resources.len();
+                self.clients[idx].check_admitted_size(typ, f.payload.len(), &self.config.client_limits, resources)?;
+                return self.receive_command(idx, typ, plain);
+            }
+            return Ok(());
+        }
+        if matches!(self.clients[idx].phase, Phase::Redirecting { .. } | Phase::DoorHold { .. }) {
             return Ok(());
         }
         if self.clients[idx].phase == Phase::AwaitingAdmission {
@@ -6313,10 +6346,9 @@ impl Server {
     /// resource list, then the empty 0x00cd "continue" frame. Stock DreamDaemon
     /// sends these before it expects the client's 0x003c resource declaration.
     fn send_init_burst(&mut self, idx: usize) {
-        // The link is now admitted: switch from the pre-admission frame cap to
-        // the optional wire ceiling plus the per-message client limits.
-        let admitted_limit = self.limits.config().max_admitted_frame_bytes;
-        self.clients[idx].reader.set_max_payload(admitted_limit);
+        if self.clients[idx].phase != Phase::StartingClient {
+            self.clients[idx].reader.set_max_payload(self.limits.config().max_admitted_frame_bytes);
+        }
         {
             let c = &mut self.clients[idx];
             // The skin resource id is handshake metadata: the desktop client
@@ -6425,6 +6457,14 @@ impl Server {
         if self.clients[idx].sent_refresh {
             return;
         }
+        if self.clients[idx].phase == Phase::StartingClient {
+            let c = &mut self.clients[idx];
+            if !c.pending_world {
+                c.pending_world = true;
+                c.install_skin(&self.config);
+            }
+            return;
+        }
         // A production snapshot is centred on each client's own login mob. If
         // the VM has not created that mob yet, wait instead of sending a burst
         // that would park the viewport at the snapshot's fallback position.
@@ -6448,8 +6488,7 @@ impl Server {
             c.send(0x00c8, world::INIT_TILE_SIZE);
             c.send(0x003e, world::INIT_BOUNDS_1);
             c.send(0x008d, world::INIT_EMPTY_8D);
-            c.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
-            c.skin_installed();
+            c.install_skin(&self.config);
             c.send(0x0072, &world_info("Rustyond Test"));
             c.send(S2C_SELFREF, world::INIT_SELF_REF);
             c.send(S2C_APPEARANCE, world::APP_MOB);
@@ -6532,14 +6571,7 @@ impl Server {
         // Stock always declares the skin before world info. An empty body tells
         // DreamSeeker to load its default interface; without it the client
         // creates its windows hidden and never shows the map.
-        if !config.skin.is_empty() {
-            c.send(S2C_SKIN_TEXT, &skin_text(&config.skin, &config.hub, Some(skin_hub_flags(&config.hub))));
-        } else {
-            c.send(S2C_SKIN_TEXT, world::INIT_SKIN_TEXT);
-        }
-        // No-skin fixtures never name controls, but still release any queued UI
-        // so the connection cannot hang with a full pending buffer.
-        c.skin_installed();
+        c.install_skin(&config);
         c.send(0x0072, &world_info(&snapshot.world_name));
         c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
         let named_boot_body = if identity_body.is_none() {
@@ -7005,7 +7037,8 @@ impl Server {
                     // Stock tgui uses a client Topic for window readiness. Match only
                     // these two public markers and never emit the URL or its values.
                     let mut fields = href.trim_start_matches('?').split([';', '&']);
-                    if fields.clone().any(|s| s == "type=ready") && fields.any(|s| s == "window_id=browseroutput") {
+                    if fields.clone().any(|s| s == "tgui=1") && fields.clone().any(|s| s == "type=ready")
+                        && fields.any(|s| s == "window_id=browseroutput") {
                         self.clients[idx].ui_event("chat_ready", typ, body.len());
                     }
                 }
@@ -7035,8 +7068,10 @@ impl Server {
                             super::escape_log_text(&value)
                         );
                     }
-                    self.winget_sent.retain(|&(id, _)| id != req_id);
-                    self.winget_replies.push((req_id, value));
+                    if self.winget_sent.get(&req_id).is_some_and(|&(owner, _)| owner == self.clients[idx].conn_id) {
+                        self.winget_sent.remove(&req_id);
+                        self.winget_replies.push((req_id, value));
+                    }
                 } else if wire_log_enabled() && body.contains(&0) {
                     eprintln!("[net] winget answer with unreadable req id");
                 }
@@ -7383,7 +7418,10 @@ impl Server {
         let c = &mut self.clients[idx];
         let now = Instant::now();
         let (pkt, total, off, body_payload, complete, freed) = {
-            let Some(t) = c.transfers.get_mut(&pull.rid) else { return };
+            let Some(t) = c.transfers.get_mut(&pull.rid) else {
+                c.ui_event("unknown_transfer", C2S_RESOURCE, 0);
+                return;
+            };
             let total = t.total;
             let payload_len = t.payload.len();
             if pull.next_pkt == 0 || pull.next_pkt >= total {
@@ -7866,6 +7904,46 @@ mod tests {
         assert_eq!(server.clients.len(), 1);
         assert_eq!(server.clients[0].conn_id, second.connection);
         assert_eq!(server.clients[0].display_key, "door fixture");
+    }
+
+    #[test]
+    fn door_constructor_gets_its_skin_reply_before_releasing_browser_output() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            door: Some(super::super::door::fixture_settings()),
+            resources: vec![ResourceFile::new("fixture.css", vec![1, 2, 3])],
+            ..ServerConfig::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut peer = MockClient::handshake(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        server.clients[0].phase = Phase::AwaitingAdmission;
+        server.lifecycle.held.insert(conn);
+        assert!(server.begin_client_new(conn));
+        assert!(server.bind_vm_client(conn, 17));
+
+        server.send_browse_rsc(&[17], 0, "fixture.css");
+        server.send_to_clients(&[17], S2C_BROWSE, b"document");
+        server.send_winget_query(17, "mapwindow", "size", 23, 0);
+        assert!(server.take_winget_replies().is_empty());
+        peer.send(&mut server, C2S_PRODUCED, &[]);
+        let initial = peer.read_until(S2C_WINGET);
+        assert!(initial.iter().any(|(kind, _)| *kind == S2C_SKIN_TEXT));
+        assert!(!initial.iter().any(|(kind, _)| matches!(*kind, S2C_BROWSE | S2C_BROWSE_RSC | S2C_WORLDSTATE)));
+        assert!(!server.clients[0].sent_refresh);
+        peer.send(&mut server, S2C_WINGET, &winget_reply("320x240", 23));
+        assert_eq!(server.take_winget_replies(), [(23, "320x240".to_owned())]);
+        assert!(server.lifecycle.held.contains(&conn));
+
+        server.finish_client_new(conn);
+        server.poll(Duration::ZERO).unwrap();
+        let scene = peer.read_until(S2C_WORLDSTATE);
+        let kinds: Vec<_> = scene.iter().map(|(kind, _)| *kind).collect();
+        assert!(kinds.windows(2).any(|p| p == [S2C_BROWSE_RSC, S2C_BROWSE]));
+        assert!(!kinds.contains(&S2C_SKIN_TEXT));
+        assert!(!kinds.contains(&S2C_RESLIST));
+        assert_eq!(server.clients[0].pending_ui_bytes, 0);
+        assert!(server.lifecycle.admitted(&server.clients[0]));
     }
 
     #[test]
