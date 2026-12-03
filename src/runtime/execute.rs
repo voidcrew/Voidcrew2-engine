@@ -116,6 +116,19 @@ fn verb_list(heap: heap::Heap<'_>, object: u32, field: u32, create: impl FnOnce(
 
 #[cfg(test)]
 #[test]
+fn addtext_renders_mixed_stack_values_in_order() {
+    crate::runtime::with_test_vm(|vm| {
+        let mut f = vm.standalone_frame(Val::null(), 0);
+        let values = [Val { tag: 6, data: vm.alloc_string("name".into()) }, Val::null(),
+            Val::num(42.0), Val { tag: 6, data: vm.alloc_string("dynamic ✓".into()) }];
+        let mut stack = values.to_vec();
+        let Ok(Outcome::Done(result)) = vm.exec(&[0x6c, 4, 0x12], &mut f, 0, &mut stack, 0) else { panic!("AddText") };
+        assert_eq!(vm.string_of(result.data), "name42dynamic ✓");
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn numeric_operators_preserve_fractional_values_and_signed_zero() {
     crate::runtime::with_test_vm(|vm| {
         let mut f = vm.standalone_frame(Val::null(), 0);
@@ -2931,10 +2944,9 @@ impl<'a> Vm<'a> {
                     let argc = *words.get(pc).ok_or("missing addtext argument count")? as usize;
                     pc += 1;
                     let start = stack.len().checked_sub(argc).ok_or("missing addtext arguments")?;
-                    let args: Vec<Val> = stack.split_off(start);
                     let mut out = String::new();
-                    for a in &args {
-                        out.push_str(&self.render_val(a));
+                    for value in stack.drain(start..) {
+                        self.append_text_value(&mut out, value);
                     }
                     stack.push(Val { tag: 0x06, data: self.alloc_string(out) });
                 }
@@ -4578,8 +4590,8 @@ impl<'a> Vm<'a> {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     let argv = pop_arguments(stack, argc);
-                    let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
-                    let out = self.format_in(f, &pat, &argv, depth)?;
+                    let pat = self.string_raw.get(pid as usize).map(Vec::as_slice).unwrap_or_default();
+                    let out = self.format_in(f, pat, &argv, depth)?;
                     let id = self.alloc_string(out);
                     stack.push(Val { tag: 0x06, data: id });
                 }
@@ -4643,8 +4655,8 @@ impl<'a> Vm<'a> {
                     pc += 1;
                     let argv = pop_arguments(stack, argc);
                     let target = stack.pop().unwrap_or(Val::null());
-                    let pat = self.string_raw.get(pid as usize).cloned().unwrap_or_default();
-                    let out = self.format_in(f, &pat, &argv, depth)?;
+                    let pat = self.string_raw.get(pid as usize).map(Vec::as_slice).unwrap_or_default();
+                    let out = self.format_in(f, pat, &argv, depth)?;
                     self.output(target, &out)?;
                 }
                 0x71 | 0x72 | 0x73 => {

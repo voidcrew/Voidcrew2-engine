@@ -132,6 +132,17 @@ impl<'a> Vm<'a> {
         v.truthy()
     }
 
+    /// Append interned text directly to a concatenation buffer.
+    pub(super) fn append_text_value(&self, out: &mut String, value: Val) {
+        if value.tag != 0x06 {
+            out.push_str(&self.render_val(&value));
+        } else if let Some(text) = self.strings.get(value.data as usize) {
+            out.push_str(text);
+        } else if let Some(text) = self.world.dyn_strings.borrow().get(value.data as usize - self.strings.len()) {
+            out.push_str(text);
+        }
+    }
+
     pub(crate) fn render_val(&self, v: &Val) -> String {
         match v.tag {
             _ if is_typepath_list_default(*v) => String::new(),
@@ -819,21 +830,10 @@ impl<'a> Vm<'a> {
             return Val::null();
         }
         if a.tag == 0x06 || b.tag == 0x06 {
-            let sa = if a.tag == 0x06 {
-                self.string_of(a.data)
-            } else if a.tag == 0x00 {
-                String::new()
-            } else {
-                self.render_val(&a)
-            };
-            let sb = if b.tag == 0x06 {
-                self.string_of(b.data)
-            } else if b.tag == 0x00 {
-                String::new()
-            } else {
-                self.render_val(&b)
-            };
-            let id = self.alloc_string(format!("{sa}{sb}"));
+            let mut text = String::new();
+            self.append_text_value(&mut text, a);
+            self.append_text_value(&mut text, b);
+            let id = self.alloc_string(text);
             return Val { tag: 0x06, data: id };
         }
         if a.tag == 0x00 && b.tag == 0x00 {
