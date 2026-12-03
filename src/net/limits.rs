@@ -18,6 +18,7 @@ pub const DEFAULT_MAX_PREADMIT_FRAME_BYTES: usize = 4096;
 pub const DEFAULT_MAX_CONN_TESTS_PER_IP: usize = 5;
 pub const DEFAULT_CONN_TEST_WINDOW_SECS: u64 = 60;
 pub const DEFAULT_MAX_TOPIC_QUERY_BYTES: usize = 2048;
+pub const DEFAULT_MAX_TOPIC_KEYS: usize = 64;
 pub const DEFAULT_TOPIC_WARN_LIMIT: usize = 20;
 pub const DEFAULT_TOPIC_BURST_LIMIT: usize = 100;
 pub const DEFAULT_TOPIC_BURST_SECS: u64 = 5;
@@ -89,6 +90,8 @@ pub struct NetLimits {
     pub conn_test_window_secs: u64,
     /// Maximum world Topic (`0x0083`) query length in bytes.
     pub max_topic_query_bytes: usize,
+    /// Maximum number of key strings in the optional World Topic list.
+    pub max_topic_keys: usize,
     /// World Topic warning threshold within `topic_burst_secs`.
     pub topic_warn_limit: usize,
     /// World Topic burst ban threshold within `topic_burst_secs`.
@@ -129,6 +132,7 @@ impl Default for NetLimits {
             max_conn_tests_per_ip: DEFAULT_MAX_CONN_TESTS_PER_IP,
             conn_test_window_secs: DEFAULT_CONN_TEST_WINDOW_SECS,
             max_topic_query_bytes: DEFAULT_MAX_TOPIC_QUERY_BYTES,
+            max_topic_keys: DEFAULT_MAX_TOPIC_KEYS,
             topic_warn_limit: DEFAULT_TOPIC_WARN_LIMIT,
             topic_burst_limit: DEFAULT_TOPIC_BURST_LIMIT,
             topic_burst_secs: DEFAULT_TOPIC_BURST_SECS,
@@ -168,7 +172,7 @@ fn parse_nonneg_u64(flag: &str, value: Option<&str>) -> Result<u64, String> {
 
 impl NetLimits {
     /// Parse `--limit-*` and `--topic-trust` launch options from `args`.
-    /// Unrecognized options are ignored so callers can pass the full `argv`.
+    /// Other option families are ignored so callers can pass the full argv.
     pub fn from_args(args: &[String]) -> Result<Self, String> {
         let mut limits = Self::default();
         let mut i = 0usize;
@@ -221,6 +225,10 @@ impl NetLimits {
                 }
                 "--limit-topic-query-bytes" => {
                     limits.max_topic_query_bytes = parse_pos_usize(flag, next)?;
+                    true
+                }
+                "--limit-topic-keys" => {
+                    limits.max_topic_keys = parse_pos_usize(flag, next)?;
                     true
                 }
                 "--limit-topic-burst" => {
@@ -295,6 +303,7 @@ pub enum AcceptReject {
     PreAdmitTotal,
     PreAdmitPerIp,
     ConnectRate,
+    TrackingCapacity,
 }
 
 impl fmt::Display for AcceptReject {
@@ -304,6 +313,7 @@ impl fmt::Display for AcceptReject {
             Self::PreAdmitTotal => f.write_str("pre-admission link limit reached"),
             Self::PreAdmitPerIp => f.write_str("per-address pre-admission link limit reached"),
             Self::ConnectRate => f.write_str("new-connection rate limit exceeded"),
+            Self::TrackingCapacity => f.write_str("address tracking at capacity"),
         }
     }
 }
@@ -315,6 +325,7 @@ pub struct LimitStats {
     pub rejected_preadmit_total: u64,
     pub rejected_preadmit_per_ip: u64,
     pub rejected_connect_rate: u64,
+    pub rejected_tracking_capacity: u64,
     pub rejected_conn_test_rate: u64,
     pub rejected_topic_ban_login: u64,
     pub rejected_proof_ban: u64,
@@ -323,6 +334,7 @@ pub struct LimitStats {
 
 struct LogGate {
     last_logged: Instant,
+    last_seen: Instant,
     suppressed: u64,
 }
 
@@ -362,21 +374,27 @@ fn prune_deque(deque: &mut VecDeque<Instant>, now: Instant, window: Duration) {
     }
 }
 
+enum WindowDecision {
+    Recorded,
+    RateLimited,
+    AtCapacity,
+}
+
 /// Never displace an unexpired history to make room for another address.
 fn record_hit(
     map: &mut HashMap<IpAddr, VecDeque<Instant>>, ip: IpAddr, now: Instant,
     window: Duration, limit: usize, capacity: usize,
-) -> bool {
+) -> WindowDecision {
     if !map.contains_key(&ip) && map.len() >= capacity {
-        return false;
+        return WindowDecision::AtCapacity;
     }
     let hits = map.entry(ip).or_default();
     prune_deque(hits, now, window);
     if hits.len() >= limit {
-        return false;
+        return WindowDecision::RateLimited;
     }
     hits.push_back(now);
-    true
+    WindowDecision::Recorded
 }
 
 impl LimitTracker {
@@ -433,7 +451,7 @@ impl LimitTracker {
         let log_win = Duration::from_secs(self.config.log_suppress_secs);
         if !log_win.is_zero() {
             self.limit_log_at
-                .retain(|_, gate| now.saturating_duration_since(gate.last_logged) < log_win);
+                .retain(|_, gate| now.saturating_duration_since(gate.last_seen) < log_win);
         }
     }
 
@@ -449,11 +467,11 @@ impl LimitTracker {
     ) -> Result<(), AcceptReject> {
         self.maybe_sweep(now);
         if total_links >= self.config.max_connections {
-            self.stats.rejected_total_links += 1;
+            self.stats.rejected_total_links = self.stats.rejected_total_links.saturating_add(1);
             return Err(AcceptReject::TotalConnections);
         }
         if preadmit_total >= self.config.max_preadmit_total {
-            self.stats.rejected_preadmit_total += 1;
+            self.stats.rejected_preadmit_total = self.stats.rejected_preadmit_total.saturating_add(1);
             return Err(AcceptReject::PreAdmitTotal);
         }
         let ip = normalize_ip(ip);
@@ -461,17 +479,23 @@ impl LimitTracker {
             return Ok(());
         }
         if preadmit_for_ip >= self.config.max_preadmit_per_ip {
-            self.stats.rejected_preadmit_per_ip += 1;
+            self.stats.rejected_preadmit_per_ip = self.stats.rejected_preadmit_per_ip.saturating_add(1);
             return Err(AcceptReject::PreAdmitPerIp);
         }
         let allowed = record_hit(&mut self.connect_hits, ip, now,
             Duration::from_secs(self.config.connect_window_secs),
             self.config.max_connects_per_ip, self.config.max_tracked_ips);
-        if !allowed {
-            self.stats.rejected_connect_rate += 1;
-            return Err(AcceptReject::ConnectRate);
+        match allowed {
+            WindowDecision::Recorded => Ok(()),
+            WindowDecision::RateLimited => {
+                self.stats.rejected_connect_rate = self.stats.rejected_connect_rate.saturating_add(1);
+                Err(AcceptReject::ConnectRate)
+            }
+            WindowDecision::AtCapacity => {
+                self.stats.rejected_tracking_capacity = self.stats.rejected_tracking_capacity.saturating_add(1);
+                Err(AcceptReject::TrackingCapacity)
+            }
         }
-        Ok(())
     }
 
     /// The hub's connection test has a separate per-address budget, including loopback.
@@ -480,10 +504,17 @@ impl LimitTracker {
         let allowed = record_hit(&mut self.conn_test_hits, normalize_ip(ip), now,
             Duration::from_secs(self.config.conn_test_window_secs),
             self.config.max_conn_tests_per_ip, self.config.max_tracked_ips);
-        if !allowed {
-            self.stats.rejected_conn_test_rate += 1;
+        match allowed {
+            WindowDecision::Recorded => true,
+            WindowDecision::RateLimited => {
+                self.stats.rejected_conn_test_rate = self.stats.rejected_conn_test_rate.saturating_add(1);
+                false
+            }
+            WindowDecision::AtCapacity => {
+                self.stats.rejected_tracking_capacity = self.stats.rejected_tracking_capacity.saturating_add(1);
+                false
+            }
         }
-        allowed
     }
 
     /// Refuse proofs during a ban, or when an unknown address cannot be tracked.
@@ -524,18 +555,18 @@ impl LimitTracker {
 
     #[allow(dead_code)]
     pub fn record_proof_ban_refusal(&mut self) {
-        self.stats.rejected_proof_ban += 1;
+        self.stats.rejected_proof_ban = self.stats.rejected_proof_ban.saturating_add(1);
     }
 
     pub fn record_topic_ban_login_refusal(&mut self) {
-        self.stats.rejected_topic_ban_login += 1;
+        self.stats.rejected_topic_ban_login = self.stats.rejected_topic_ban_login.saturating_add(1);
     }
 
     /// Count one accept error. Returns `Some(suppressed_count)` when a log line
     /// should be emitted (the first 5 errors log immediately; after that, at
     /// most one line per second so a sustained `EMFILE` cannot flood stderr).
     pub fn record_accept_error(&mut self, now: Instant) -> Option<u64> {
-        self.stats.accept_errors += 1;
+        self.stats.accept_errors = self.stats.accept_errors.saturating_add(1);
         if self.stats.accept_errors <= 5 {
             self.accept_err_log_at = Some(now);
             let suppressed = std::mem::take(&mut self.accept_err_suppressed);
@@ -564,6 +595,7 @@ impl LimitTracker {
             return Some(0);
         }
         if let Some(gate) = self.limit_log_at.get_mut(&ip) {
+            gate.last_seen = now;
             if now.saturating_duration_since(gate.last_logged) >= interval {
                 let suppressed = gate.suppressed;
                 gate.last_logged = now;
@@ -581,6 +613,7 @@ impl LimitTracker {
             ip,
             LogGate {
                 last_logged: now,
+                last_seen: now,
                 suppressed: 0,
             },
         );
@@ -698,6 +731,8 @@ mod tests {
             tracker.should_log_reject(ip(2), t0 + Duration::from_secs(1)),
             Some(0)
         );
+        // A real rejected accept runs the periodic sweep before the logging gate.
+        let _ = tracker.check_accept(ip(1), 512, 0, 0, t0 + Duration::from_secs(60));
         // After 60 s the first address logs once and reports suppressed count.
         assert_eq!(
             tracker.should_log_reject(ip(1), t0 + Duration::from_secs(60)),
@@ -756,6 +791,16 @@ mod tests {
     }
 
     #[test]
+    fn a_long_configured_proof_ban_uses_elapsed_time() {
+        let mut tracker = LimitTracker::new(NetLimits {
+            max_proof_failures_per_ip: 1, proof_ban_secs: u64::MAX, ..Default::default()
+        });
+        let now = Instant::now();
+        assert!(tracker.record_proof_failure(ip(7), now));
+        assert!(tracker.is_proof_banned(ip(7), now + Duration::from_secs(301)));
+    }
+
+    #[test]
     fn proof_failures_expire_after_one_minute_without_banning() {
         let mut tracker = LimitTracker::new(NetLimits::default());
         let t0 = Instant::now();
@@ -788,7 +833,7 @@ mod tests {
         let now = t0;
         for _ in 1..32 { assert!(tracker.check_accept(ip(1), 0, 0, 0, now).is_ok()); }
         for _ in 1..5 { assert!(tracker.admit_connection_test(ip(1), now)); }
-        assert!(tracker.check_accept(ip(5), 0, 0, 0, now).is_err());
+        assert_eq!(tracker.check_accept(ip(5), 0, 0, 0, now), Err(AcceptReject::TrackingCapacity));
         assert!(tracker.check_accept(ip(1), 0, 0, 0, now).is_err());
         assert!(!tracker.admit_connection_test(ip(1), now));
         assert!(!tracker.admit_connection_test(ip(5), t0));
@@ -867,6 +912,8 @@ mod tests {
             "30",
             "--limit-topic-query-bytes",
             "1024",
+            "--limit-topic-keys",
+            "32",
             "--limit-topic-burst",
             "50",
             "--limit-topic-burst-secs",
@@ -903,6 +950,7 @@ mod tests {
         assert_eq!(limits.max_conn_tests_per_ip, 3);
         assert_eq!(limits.conn_test_window_secs, 30);
         assert_eq!(limits.max_topic_query_bytes, 1024);
+        assert_eq!(limits.max_topic_keys, 32);
         assert_eq!(limits.topic_burst_limit, 50);
         assert_eq!(limits.topic_burst_secs, 4);
         assert_eq!(limits.topic_window_limit, 120);
@@ -920,7 +968,7 @@ mod tests {
             ])
         );
 
-        let none_trust: Vec<String> = ["--topic-trust", "none"]
+        let none_trust: Vec<String> = ["--topic-trust", "127.0.0.1", "--topic-trust", "none"]
             .into_iter()
             .map(String::from)
             .collect();

@@ -83,7 +83,7 @@ pub struct TopicFlood {
 }
 
 enum TopicHistory {
-    Hits(VecDeque<u64>),
+    Hits { times: VecDeque<u64>, last_warning: Option<u64> },
     BannedUntil(u64),
 }
 
@@ -115,7 +115,7 @@ impl TopicFlood {
         let retention = self.window_secs.max(self.burst_secs);
         if now >= self.next_sweep {
             self.history.retain(|_, state| match state {
-                TopicHistory::Hits(q) => q.back().is_some_and(|&t| now.saturating_sub(t) <= retention),
+                TopicHistory::Hits { times, .. } => times.back().is_some_and(|&t| now.saturating_sub(t) <= retention),
                 TopicHistory::BannedUntil(until) => now < *until,
             });
             self.next_sweep = now.saturating_add(1);
@@ -123,12 +123,13 @@ impl TopicFlood {
         if !self.history.contains_key(&ip) && self.history.len() >= self.max_entries {
             return false;
         }
-        let state = self.history.entry(ip).or_insert_with(|| TopicHistory::Hits(VecDeque::new()));
+        let empty = || TopicHistory::Hits { times: VecDeque::new(), last_warning: None };
+        let state = self.history.entry(ip).or_insert_with(empty);
         if let TopicHistory::BannedUntil(until) = state {
             if now < *until { return false; }
-            *state = TopicHistory::Hits(VecDeque::new());
+            *state = empty();
         }
-        let TopicHistory::Hits(q) = state else { unreachable!() };
+        let TopicHistory::Hits { times: q, last_warning } = state else { unreachable!() };
         while q.front().is_some_and(|&t| now.saturating_sub(t) > retention) {
             q.pop_front();
         }
@@ -138,7 +139,8 @@ impl TopicFlood {
             *state = TopicHistory::BannedUntil(now.saturating_add(self.ban_secs));
             return false;
         }
-        if burst == self.warn_limit {
+        if burst == self.warn_limit && last_warning.is_none_or(|t| now.saturating_sub(t) >= 60) {
+            *last_warning = Some(now);
             eprintln!("Possible denial of service attempt from {ip}");
         }
         q.push_back(now);
@@ -179,11 +181,8 @@ impl LinkGate {
         }
     }
 
-    pub(super) fn clear_links(&mut self) {
-        self.held.clear();
-        self.world_topics.clear();
-        self.topic_pending.clear();
-        self.last_input.clear();
+    pub(super) fn admitted(&self, client: &Client) -> bool {
+        client.phase == Phase::Active && !self.held.contains(&client.conn_id)
     }
 }
 
@@ -219,6 +218,7 @@ pub fn world_topic_reply_body(reply: &TopicReply) -> Vec<u8> {
 pub fn parse_world_topic_checked(
     body: &[u8],
     max_query_bytes: usize,
+    max_keys: usize,
 ) -> Result<(u32, String, Option<Vec<String>>), &'static str> {
     let mut pos = 0usize;
     let flags = *body.first().ok_or("malformed world topic")?;
@@ -246,16 +246,16 @@ pub fn parse_world_topic_checked(
 
     let cstr = |pos: &mut usize| -> Option<String> {
         let rest = body.get(*pos..)?;
-        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        let end = rest.iter().position(|&b| b == 0)?;
         let text: String = rest[..end].iter().map(|&b| b as char).collect();
-        *pos += (end + 1).min(rest.len());
+        *pos += end + 1;
         Some(text)
     };
     let mut keys = None;
     if flags & 2 != 0 {
         let count = body.get(pos..pos + 2).ok_or("missing world topic key count")?;
         let n = u16::from_le_bytes([count[0], count[1]]);
-        if n > 64 {
+        if usize::from(n) > max_keys {
             return Err("too many world topic keys");
         }
         pos += 2;
@@ -276,7 +276,8 @@ pub fn parse_world_topic_checked(
 /// Parse a `0x0083` body with the default query length cap (2 KiB).
 #[allow(dead_code)]
 pub fn parse_world_topic(body: &[u8]) -> Option<(u32, String, Option<Vec<String>>)> {
-    parse_world_topic_checked(body, super::super::limits::DEFAULT_MAX_TOPIC_QUERY_BYTES).ok()
+    use super::super::limits::{DEFAULT_MAX_TOPIC_KEYS, DEFAULT_MAX_TOPIC_QUERY_BYTES};
+    parse_world_topic_checked(body, DEFAULT_MAX_TOPIC_QUERY_BYTES, DEFAULT_MAX_TOPIC_KEYS).ok()
 }
 
 /// Only addresses configured in `trusted` (`--topic-trust`, defaulting to
@@ -352,6 +353,19 @@ impl Server {
         true
     }
 
+    /// Release state shared by EOF, socket errors, host refusals, DM kicks and shutdown.
+    pub(super) fn forget_link(&mut self, c: &Client) {
+        if let (Some(world), Some(appid)) = (self.world.as_mut(), c.identity_appid) {
+            world.release_appearance(appid);
+        }
+        self.lifecycle.held.remove(&c.conn_id);
+        self.lifecycle.last_input.remove(&c.conn_id);
+        self.logins.retain(|login| login.connection != c.conn_id);
+        if self.lifecycle.topic_pending.remove(&c.conn_id) {
+            self.lifecycle.world_topics.retain(|topic| topic.connection != c.conn_id);
+        }
+    }
+
     /// End one link after a refusal: queue `frames`, flush, close the socket.
     /// A link that already has a VM `/client` is reported through
     /// `take_closed_clients` so its `/client/Del` runs, unless `report` is
@@ -369,9 +383,7 @@ impl Server {
         }
         let _ = c.flush();
         let _ = c.stream.shutdown(std::net::Shutdown::Both);
-        self.lifecycle.held.remove(&conn);
-        self.lifecycle.last_input.remove(&conn);
-        self.lifecycle.topic_pending.remove(&conn);
+        self.forget_link(&c);
         if report && let Some(object) = c.vm_client {
             self.closed_clients.push(object);
         }
@@ -455,14 +467,13 @@ impl Server {
             self.log_reject(addr, "world topic refused by flood limiter");
             return Err("world topic refused".into());
         }
-        let max_query = self.limits.config().max_topic_query_bytes;
+        let limits = self.limits.config();
         let (port, query, keys) =
-            parse_world_topic_checked(body, max_query).map_err(|reason| {
-                if reason == "world topic query exceeds limit" {
+            parse_world_topic_checked(body, limits.max_topic_query_bytes, limits.max_topic_keys)
+                .map_err(|reason| {
                     self.log_reject(addr, reason);
-                }
-                reason.to_owned()
-            })?;
+                    reason.to_owned()
+                })?;
         let c = &self.clients[idx];
         let ip = peer.to_string();
         let peer_addr = if port == 0 { ip } else { format!("{ip}:{port}") };
@@ -485,9 +496,7 @@ impl Server {
 
     /// World Topic queries since the previous call.
     pub fn take_world_topics(&mut self) -> Vec<WorldTopic> {
-        let mut topics = std::mem::take(&mut self.lifecycle.world_topics);
-        topics.retain(|topic| self.lifecycle.topic_pending.contains(&topic.connection));
-        topics
+        std::mem::take(&mut self.lifecycle.world_topics)
     }
 
     /// Send `world/Topic`'s result back on its link and close the link.
@@ -519,12 +528,11 @@ impl Server {
 
     /// The world is shutting down: flush and close every link.
     pub fn close_all(&mut self) {
-        for mut c in self.clients.drain(..) {
+        for mut c in std::mem::take(&mut self.clients) {
+            self.forget_link(&c);
             let _ = c.flush();
             let _ = c.stream.shutdown(std::net::Shutdown::Both);
         }
-        self.logins.clear();
-        self.lifecycle.clear_links();
     }
 }
 

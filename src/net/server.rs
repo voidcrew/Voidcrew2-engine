@@ -2278,10 +2278,6 @@ impl Server {
         }
     }
 
-    fn is_link_admitted(&self, c: &Client) -> bool {
-        c.phase == Phase::Active && !self.lifecycle.held.contains(&c.conn_id)
-    }
-
     fn accept_next(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
         #[cfg(test)]
         if let Some(err) = self.injected_accept_errors.pop_front() {
@@ -2324,11 +2320,10 @@ impl Server {
         if banned
             && let Some(suppressed) = self.limits.should_log_reject(ip, now)
         {
-            let secs = self.limits.config().proof_ban_secs;
             if suppressed > 0 {
-                eprintln!("[net] {ip} banned for {secs}s after repeated proof failures (+{suppressed} suppressed)");
+                eprintln!("[net] {ip} identity proof refused by failure limiter (+{suppressed} suppressed)");
             } else {
-                eprintln!("[net] {ip} banned for {secs}s after repeated proof failures");
+                eprintln!("[net] {ip} identity proof refused by failure limiter");
             }
         }
         banned
@@ -2619,9 +2614,7 @@ impl Server {
 
     /// Completed logins since the previous poll, for the VM to start.
     pub fn take_logins(&mut self) -> Vec<ClientLogin> {
-        let mut logins = std::mem::take(&mut self.logins);
-        logins.retain(|login| self.lifecycle.last_input.contains_key(&login.connection));
-        logins
+        std::mem::take(&mut self.logins)
     }
 
     /// Bind a freshly created VM `/client` to one live connection.
@@ -3436,13 +3429,7 @@ impl Server {
         // client sees EOF, no message. (s2c 0x001e is the world-reboot frame,
         // which makes DreamSeeker reconnect.)
         let mut client = self.clients.remove(i);
-        // A live identity owns one user count on its interned appid. Mirror the
-        // socket-disconnect path so a DM kick does not pin the body forever.
-        if let Some(world) = self.world.as_mut() {
-            if let Some(appid) = client.identity_appid {
-                world.release_appearance(appid);
-            }
-        }
+        self.forget_link(&client);
         let _ = client.flush();
         let _ = client.stream.shutdown(std::net::Shutdown::Both);
         eprintln!("[net] kicked {} ({:?})", client.addr, client.connected.elapsed());
@@ -3453,7 +3440,7 @@ impl Server {
     /// `/client` objects; an empty slice is a `world` broadcast.
     pub fn send_to_clients(&mut self, targets: &[u32], typ: u16, body: &[u8]) {
         for c in &mut self.clients {
-            if c.phase != Phase::Active {
+            if !self.lifecycle.admitted(c) {
                 continue;
             }
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
@@ -4395,7 +4382,7 @@ impl Server {
     pub fn send_sound(&mut self, targets: &[u32], sound: &SoundFields) {
         self.catch_up_resource_lists(targets);
         for c in &mut self.clients {
-            if c.phase != Phase::Active {
+            if !self.lifecycle.admitted(c) {
                 continue;
             }
             if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
@@ -4414,7 +4401,7 @@ impl Server {
         let offer = file_offer(res_id, data.len(), file_type, name, params);
         let total = file_packet_count(data.len());
         for c in &mut self.clients {
-            if c.phase != Phase::Active {
+            if !self.lifecycle.admitted(c) {
                 continue;
             }
             if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
@@ -4492,7 +4479,7 @@ impl Server {
         let body = browse_rsc(&[(ordinal, name)]);
         self.catch_up_resource_lists(targets);
         for c in &mut self.clients {
-            if c.phase != Phase::Active {
+            if !self.lifecycle.admitted(c) {
                 continue;
             }
             if targets.is_empty() || c.vm_client.is_some_and(|client| targets.contains(&client)) {
@@ -4511,7 +4498,7 @@ impl Server {
         let dynamics = &self.dynamic_resources;
         let total = statics.len() + dynamics.len();
         for c in &mut self.clients {
-            let listed = c.phase == Phase::Active || (c.phase == Phase::AwaitingLogin && c.res_listed);
+            let listed = self.lifecycle.admitted(c) || (c.phase == Phase::AwaitingLogin && c.res_listed);
             if !listed || c.res_sent >= total {
                 continue;
             }
@@ -4742,7 +4729,7 @@ impl Server {
                     let (preadmit_total, by_ip) = occupancy.get_or_insert_with(|| {
                         let mut total = 0usize;
                         let mut by_ip = HashMap::new();
-                        for c in self.clients.iter().filter(|c| !self.is_link_admitted(c)) {
+                        for c in self.clients.iter().filter(|c| !self.lifecycle.admitted(c)) {
                             total += 1;
                             *by_ip.entry(super::limits::normalize_ip(c.addr.ip())).or_insert(0usize) += 1;
                         }
@@ -4784,7 +4771,11 @@ impl Server {
                     if let Some(dir) = &self.capture_dir {
                         match capture::Capture::open(dir, conn_id) {
                             Ok(cap) => c.capture = Some(cap),
-                            Err(e) => eprintln!("[map-capture] link {conn_id} failed to open: {e}"),
+                            Err(e) => {
+                                if let Some(suppressed) = self.limits.record_accept_error(now) {
+                                    eprintln!("[map-capture] link {conn_id} failed to open: {e} (+{suppressed} suppressed)");
+                                }
+                            }
                         }
                     }
                     eprintln!("[net] connect {} id={conn_id}", c.addr);
@@ -4958,8 +4949,7 @@ impl Server {
         let has_world = self.world.is_some();
         for (i, client) in self.clients.iter_mut().enumerate() {
             if !closed.contains(&i)
-                && client.phase == Phase::Active
-                && !self.lifecycle.held.contains(&client.conn_id)
+                && self.lifecycle.admitted(client)
                 && client.last_keepalive.elapsed() >= Duration::from_secs(2)
             {
                 client.last_keepalive = Instant::now();
@@ -4987,20 +4977,10 @@ impl Server {
 
         for i in removal_order(closed) {
             let c = self.clients.remove(i);
-            if let Some(world) = self.world.as_mut() {
-                // A live identity owns one user count on its interned id. Other
-                // clients may still use the same look, so release rather than
-                // removing the body directly.
-                if let Some(appid) = c.identity_appid {
-                    world.release_appearance(appid);
-                }
-            }
+            self.forget_link(&c);
             if let Some(object) = c.vm_client {
                 self.closed_clients.push(object);
             }
-            self.lifecycle.last_input.remove(&c.conn_id);
-            self.lifecycle.held.remove(&c.conn_id);
-            self.lifecycle.topic_pending.remove(&c.conn_id);
             eprintln!("[net] disconnect {} ({:?})", c.addr, c.connected.elapsed());
         }
 
@@ -5066,7 +5046,8 @@ impl Server {
             return Ok(());
         }
 
-        if self.lifecycle.held.contains(&self.clients[idx].conn_id) && typ != C2S_KEEPALIVE {
+        let c = &self.clients[idx];
+        if self.lifecycle.held.contains(&c.conn_id) && (typ != C2S_KEEPALIVE || !c.out.is_empty()) {
             return Ok(());
         }
         self.on_command(idx, typ, &plain)
@@ -5079,8 +5060,8 @@ impl Server {
         let addr = self.clients[idx].addr;
         let now = self.now_instant();
         if !self.limits.admit_connection_test(addr.ip(), now) {
-            self.log_reject(addr, "connection test rate limit exceeded");
-            return "connection test rate limit exceeded".to_owned();
+            self.log_reject(addr, "connection test refused by limiter");
+            return "connection test refused".to_owned();
         }
         let c = &mut self.clients[idx];
         if c.key.is_some() {
@@ -6410,6 +6391,8 @@ mod tests {
             layered_body(0, "kicked look", vec![], vec![])).unwrap();
         assert!(server.world.as_ref().unwrap().appearance_body(appid).is_some());
         assert!(server.disconnect_vm_client(77));
+        assert!(server.take_logins().is_empty(), "a kicked link cannot start a VM login");
+        assert!(!server.lifecycle.last_input.contains_key(&conn));
         assert!(server.world.as_ref().unwrap().appearance_body(appid).is_none());
     }
 
@@ -8522,6 +8505,7 @@ mod tests {
         let login = server.take_logins().pop().unwrap();
         let mut waiting = TcpStream::connect(addr).unwrap();
         assert_peer_closed(&mut server, &mut waiting);
+        server.send_to_clients(&[], S2C_TEXT_OUTPUT, b"broadcast");
         held.send(&mut server, C2S_SYNC_MARKER, b"before");
         assert!(held.nothing_pending());
         assert!(server.admit_login(login.connection));

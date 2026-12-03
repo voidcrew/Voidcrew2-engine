@@ -181,10 +181,6 @@ impl C2sFrameReader {
     pub fn max_payload(&self) -> Option<usize> {
         self.inner.max_payload()
     }
-    pub fn buffered(&self) -> usize {
-        self.inner.buffered()
-    }
-    #[allow(dead_code)]
     pub fn feed(&mut self, chunk: &[u8]) {
         self.inner.feed(chunk);
     }
