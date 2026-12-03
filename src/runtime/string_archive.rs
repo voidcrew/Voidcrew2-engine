@@ -48,13 +48,16 @@ impl Archive {
         index as u32
     }
 
-    pub(super) fn pop_last(&mut self, index: u32) -> usize {
+    pub(super) fn pop_last(&mut self, index: u32) {
         assert_eq!(index as usize + 1, self.rows.len());
         let len = self.rows.pop().unwrap().len;
         if self.next > index as usize { self.next -= 1; } else { self.hot_bytes -= len; }
         if self.cache.get_mut().unwrap().as_ref().is_some_and(|(old, _)| *old == index as usize) { *self.cache.get_mut().unwrap() = None; }
-        len
     }
+
+    pub(super) fn len(&self) -> usize { self.rows.len() }
+
+    pub(super) fn logical_bytes(&self) -> usize { self.rows.iter().map(|row| row.len).sum() }
 
     pub(super) fn hash(&self, index: u32) -> u64 { self.rows[index as usize].hash }
 

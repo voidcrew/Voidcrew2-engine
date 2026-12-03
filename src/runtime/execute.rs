@@ -1331,12 +1331,41 @@ impl<'a> Vm<'a> {
                         self.note_dbg_line(f, words[pc + 1]);
                         Some(pc + 2)
                     }
-                    0x33 => self.frame_operand(f, words, pc + 1)
-                        .filter(|&(_, next)| next < words.len())
-                        .map(|(value, next)| {
+                    0x33 => {
+                        if let Some((value, next)) = self.frame_operand(f, words, pc + 1) {
                             stack.push(self.live_operand(f, value));
-                            next
-                        }),
+                            Some(next)
+                        } else if TICK && let Some(site) = fields.and_then(|sites| sites.at(words, pc)) {
+                            stack.push(site.read(self, f)?);
+                            Some(site.next)
+                        } else { None }
+                    }
+                    // Tick collection never settles an outer operand stack during
+                    // a member access. The site retains its normal accessor and
+                    // diagnostics, including the generic fallback.
+                    0x34 | 0x35 if TICK => {
+                        if let Some(site) = fields.and_then(|sites| sites.at(words, pc)) {
+                            last_aug_operand = Some(pc + 1);
+                            let value = stack.pop().unwrap_or_else(Val::null);
+                            site.write(self, f, value, depth)?;
+                            if prefix == 0x35 { stack.push(value); }
+                            Some(site.next)
+                        } else { None }
+                    }
+                    0x3e..=0x41 if stack.len() >= 2 => {
+                        let start = stack.len() - 2;
+                        let (a, b) = (stack[start], stack[start + 1]);
+                        if a.tag == 0x2a && b.tag == 0x2a && (prefix != 0x41 || b.as_f32() != 0.0) {
+                            let (x, y) = (a.as_f32(), b.as_f32());
+                            stack[start] = Val::num(match prefix { 0x3e => x + y, 0x3f => x - y, 0x40 => x * y, _ => x / y });
+                            stack.pop();
+                            Some(pc + 1)
+                        } else { None }
+                    }
+                    0x51 => { stack.pop(); Some(pc + 1) }
+                    0x10 | 0x11 if pc + 1 < words.len() => {
+                        Some(if f.flag == (prefix == 0x10) { words[pc + 1] as usize } else { pc + 2 })
+                    }
                     0x50 if pc + 2 < words.len() => {
                         stack.push(Val::num(words[pc + 1] as i32 as f32));
                         Some(pc + 2)
@@ -1348,7 +1377,9 @@ impl<'a> Vm<'a> {
                 crate::vm_counters::instruction(prefix);
                 budget += 1;
                 pc = next;
+                if pc >= words.len() { break; }
             }
+            if pc >= words.len() { break; }
             #[cfg(feature = "level-check")]
             if let Some(check) = check {
                 check.opcode(f, words, pc, stack);

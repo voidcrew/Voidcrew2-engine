@@ -137,8 +137,6 @@ struct Storage {
     pages: Vec<String>,
     ends: Vec<u32>,
     large: super::string_archive::Archive,
-    computed_count: usize,
-    literal_bytes: usize,
 }
 
 impl Storage {
@@ -181,13 +179,10 @@ impl Storage {
 
     fn push(&mut self, text: String, recipe: Option<Recipe>, hash: u64) {
         let entry = if let Some(recipe) = recipe {
-            self.computed_count += 1;
             Entry::Computed(recipe)
         } else if text.len() > LARGE {
-            self.literal_bytes += text.len();
             Entry::Large(self.large.push(text, hash))
         } else {
-            self.literal_bytes += text.len();
             let index = self.ends.len();
             if index % PAGE_ROWS == 0 {
                 if let Some(full) = self.pages.last_mut() { full.shrink_to_fit(); }
@@ -231,7 +226,9 @@ impl StringPool {
     pub(crate) fn len(&self) -> usize { self.storage.entries.len() }
     pub(crate) fn index_len(&self) -> usize { self.ids.len() }
     pub(crate) fn index_bytes(&self) -> usize { self.ids.allocation_size() }
-    pub(crate) fn literal_bytes(&self) -> usize { self.storage.literal_bytes }
+    pub(crate) fn literal_bytes(&self) -> usize {
+        self.storage.pages.iter().map(String::len).sum::<usize>() + self.storage.large.logical_bytes()
+    }
     pub(crate) fn nonempty(&self, index: usize) -> bool {
         matches!(self.storage.entries.get(index), Some(Entry::Large(_)))
             || !matches!(self.storage.key(index), None | Some(Key::Literal("")))
@@ -302,15 +299,13 @@ impl StringPool {
         entry.remove();
         let storage = &mut self.storage;
         match storage.entries.pop().unwrap() {
-            Entry::Large(i) => { storage.literal_bytes -= storage.large.pop_last(i); }
+            Entry::Large(i) => { storage.large.pop_last(i); }
             Entry::Small(i) => {
-                let end = storage.ends.pop().unwrap() as usize;
+                storage.ends.pop().unwrap();
                 let begin = if i as usize % PAGE_ROWS == 0 { 0 } else { *storage.ends.last().unwrap() as usize };
-                storage.literal_bytes -= end - begin;
                 if i as usize % PAGE_ROWS == 0 { storage.pages.pop(); } else { storage.pages.last_mut().unwrap().truncate(begin); }
             }
             Entry::Computed(_) => {
-                storage.computed_count -= 1;
                 if let Some(rows) = self.producers.as_mut() { rows.get_mut(&proc).unwrap().computed -= 1; }
             }
         }
@@ -326,7 +321,8 @@ impl StringPool {
     pub(crate) fn memory(&self) -> Value {
         let s = &self.storage;
         let (large_headers, large_buffers, archived, compressed) = s.large.memory();
-        json!({"dynamic_count": self.len(), "computed_count": s.computed_count, "literal_bytes": s.literal_bytes,
+        let computed = s.entries.len() - s.ends.len() - s.large.len();
+        json!({"dynamic_count": self.len(), "computed_count": computed, "literal_bytes": self.literal_bytes(),
             "dynamic_header_bytes": s.entries.capacity() * size_of::<Entry>() + s.ends.capacity() * size_of::<u32>()
                 + s.pages.capacity() * size_of::<String>() + large_headers,
             "dynamic_buffer_bytes": s.pages.iter().map(String::capacity).sum::<usize>() + large_buffers,
@@ -419,6 +415,6 @@ mod tests {
             assert_eq!(pool.find(&[], text), Some(i as u32));
             assert_eq!(pool.get(i).as_deref(), Some(text.as_str()));
         }
-        assert_eq!(pool.storage.computed_count, expected.len() / 3 + 1);
+        assert_eq!(pool.memory()["computed_count"], expected.len() / 3 + 1);
     }
 }
