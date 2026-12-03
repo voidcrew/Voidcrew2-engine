@@ -909,10 +909,10 @@ impl Client {
     }
 
     fn retain_identity_members(&mut self, world: &mut WireWorld, id: u32, body: &[u8]) {
-        // An interned own-mob body already owns its children. A caller may
-        // also supply a private identity body at an existing permanent ID.
-        let children = if world.appearance_body(id) == Some(body) { Vec::new() }
-            else { world.acquire_members(id, body) };
+        if self.identity_appid == Some(id) && self.identity_body.as_deref() == Some(body) { return; }
+        // The link also owns a private copy. A low-level identity publisher
+        // may retire its matching scene body after queuing it on this link.
+        let children = world.acquire_members(id, body);
         for old in std::mem::replace(&mut self.identity_members, children) {
             world.release_after_publication(old);
         }
@@ -9244,6 +9244,28 @@ mod tests {
         world.release_appearance(parent);
         world.finish_overlay_publication();
         assert!(world.appearance_body(pointer).is_none());
+    }
+
+    #[test]
+    fn private_identity_child_survives_the_matching_scene_body() {
+        let mut server = Server::bind(ServerConfig { listen:"127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let (c, _peer) = loopback_client();
+        let conn = c.conn_id;
+        server.clients.push(c);
+        let world = server.world.as_mut().unwrap();
+        let (child,_,_) = world.intern_appearance(layered_body(0,"appearance",vec![],vec![]));
+        let (id,body,_) = world.intern_appearance(layered_body(0,"identity",vec![child],vec![]));
+        let boot_id = world.player.appid;
+        assert!(server.set_player_identity(conn, 900, id, &body));
+        let world = server.world.as_mut().unwrap();
+        world.release_appearance(child);
+        world.release_appearance(id);
+        server.finish_overlay_publication();
+        assert!(server.world.as_ref().unwrap().appearance_body(child).is_some());
+        assert!(server.set_player_identity(conn, 900, boot_id, &layered_body(boot_id,"new",vec![],vec![])));
+        server.finish_overlay_publication();
+        assert!(server.world.as_ref().unwrap().appearance_body(child).is_none());
     }
 
     #[test]

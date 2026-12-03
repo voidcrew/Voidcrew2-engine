@@ -4123,7 +4123,13 @@ impl WireWorld {
 
     pub(super) fn finish_overlay_publication(&mut self) {
         let mut building = std::mem::take(&mut self.overlays.building);
-        for id in building.drain() { self.release_body(id, true); }
+        let mut released_children = Vec::new();
+        for id in building.drain() {
+            if let Some(children) = self.drop_body_owner(id) { released_children.extend(children); }
+        }
+        while let Some(id) = released_children.pop() {
+            if let Some(children) = self.drop_body_owner(id) { released_children.extend(children); }
+        }
         self.overlays.building = building;
     }
 
@@ -4159,19 +4165,16 @@ impl WireWorld {
     /// One atom stopped using `appid`. A dynamic id with no users left is
     /// dropped and may be recycled.
     pub fn release_appearance(&mut self, appid: u32) {
-        self.release_body(appid, false);
+        if let Some(children) = self.drop_body_owner(appid) {
+            for child in children { self.release_after_publication(child); }
+        }
     }
 
-    fn release_body(&mut self, appid: u32, published: bool) {
-        if !self.appids.release(appid) { return; }
+    fn drop_body_owner(&mut self, appid: u32) -> Option<Vec<u32>> {
+        if !self.appids.release(appid) { return None; }
         self.appearances.remove(&appid);
         self.forget_overlay_id(appid);
-        if let Some(children) = self.overlays.members.remove(&appid) {
-            for child in children {
-                if published { self.release_body(child, true); }
-                else { self.release_after_publication(child); }
-            }
-        }
+        self.overlays.members.remove(&appid)
     }
 
     /// Wire (zero-based) coordinates of a flat map cell.
