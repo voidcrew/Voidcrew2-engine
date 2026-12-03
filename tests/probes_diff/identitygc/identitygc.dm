@@ -67,10 +67,10 @@
 
 // All three neighbours are kept alive until the middle one is deleted. The
 // predicted spelling never passes through ref() or locate() before deletion.
-/proc/next_spelling(value)
+/proc/next_spelling(value, offset = 1)
 	var/s = ref(value)
 	var/n = text2num(copytext(s, -7, -1), 16)
-	return "[copytext(s, 1, -7)][num2text(n + 1, 6, 16)]\]"
+	return "[copytext(s, 1, -7)][num2text(n + offset, 6, 16)]\]"
 
 /proc/unexposed_datum(explicit)
 	var/list/keep = new/list(256)
@@ -88,8 +88,11 @@
 	return "[locate(address) == replacement]|[locate(ref(last)) == last]"
 
 /proc/unexposed_list(explicit)
-	var/list/keep = new/list(256)
-	for(var/i in 1 to 256)
+	// The stock driver runs all checks in one world. T11 must exhaust the
+	// numbers released by T8 before predicting its three adjacent slots.
+	var/count = explicit ? 256 : 2048
+	var/list/keep = new/list(count)
+	for(var/i in 1 to count)
 		keep[i] = list(i)
 	var/list/first = list(1)
 	var/list/middle = list(2)
@@ -100,6 +103,11 @@
 	else
 		middle = null
 	var/list/replacement = list(4)
+	if(!explicit)
+		var/list/occupant = locate(address)
+		var/payload = islist(occupant) ? occupant[1] : -1
+		var/consecutive = ref(last) == next_spelling(first, 2)
+		return "[consecutive]|[occupant == replacement]|[payload]|[locate(ref(last)) == last]"
 	return "[locate(address) == replacement]|[locate(ref(last)) == last]"
 
 /proc/t7()
