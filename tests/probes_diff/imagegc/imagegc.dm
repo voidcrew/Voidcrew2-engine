@@ -62,3 +62,26 @@ var/global/list/escaped_image_view
 	var/held = !isnull(locate(address))
 	escaped_image_view = null
 	return "[held]|[isnull(locate(address))]"
+
+/proc/operand_after(operation)
+	var/list/container = list(17)
+	var/obj/anchor = new
+	var/image/I = image(null)
+	var/address = ref(I)
+	anchor.overlays += I
+	I = null
+	switch(operation)
+		if(1)
+			container = list(19)
+		if(2)
+			var/item = container[1]
+			if(item != 17)
+				return -1
+		if(3)
+			var/marker = anchor.name
+			if(marker == "unexpected")
+				return -1
+	return isnull(locate(address))
+
+/proc/t7()
+	return "[operand_after(0)]|[operand_after(1)]|[operand_after(2)]|[operand_after(3)]"
