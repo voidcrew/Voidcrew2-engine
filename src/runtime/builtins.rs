@@ -470,7 +470,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn md5_text(bytes: &[u8]) -> String {
         use md5::{Digest, Md5};
-        Md5::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+        format!("{:x}", Md5::digest(bytes))
     }
 
     /// gradient(item, ..., index), Gradient (0x164): `args` is the argument list. The
@@ -560,7 +560,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn sha1_text(bytes: &[u8]) -> String {
         use sha1::{Digest, Sha1};
-        Sha1::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+        format!("{:x}", Sha1::digest(bytes))
     }
 
     pub(crate) fn flist(&self, value: Val) -> Result<Vec<Val>, String> {

@@ -1401,9 +1401,7 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     let digest = match v.tag {
                         0x06 => Some(Self::md5_text(self.string_of(v.data).as_bytes())),
-                        0x0c => self.icon_store.resource_hash(v.data)
-                            .or_else(|| self.file_bytes(v).map(|bytes| bytes.into_owned()))
-                            .map(|bytes| Self::md5_text(&bytes)),
+                        0x0c => self.icon_store.digest_resource(v.data, Self::md5_text),
                         0x27 | PIXELS => self.file_bytes(v).map(|bytes| Self::md5_text(&bytes)),
                         _ => None,
                     };
@@ -2276,9 +2274,7 @@ impl<'a> Vm<'a> {
                     let v = stack.pop().unwrap_or(Val::null());
                     let digest = match v.tag {
                         0x06 => Some(Self::sha1_text(self.string_of(v.data).as_bytes())),
-                        0x0c => self.icon_store.resource_hash(v.data)
-                            .or_else(|| self.file_bytes(v).map(|bytes| bytes.into_owned()))
-                            .map(|bytes| Self::sha1_text(&bytes)),
+                        0x0c => self.icon_store.digest_resource(v.data, Self::sha1_text),
                         0x27 | PIXELS => self.file_bytes(v).map(|bytes| Self::sha1_text(&bytes)),
                         _ => None,
                     };

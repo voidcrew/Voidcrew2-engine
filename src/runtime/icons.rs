@@ -662,8 +662,15 @@ impl IconStore<'_> {
         self.resource_meta.borrow().get(&id).map(|(len, _)| *len)
     }
 
-    pub(crate) fn resource_hash(&self, id: u32) -> Option<Vec<u8>> {
-        self.resource_meta.borrow().get(&id).map(|(_, hash)| hash.clone())
+    /// Icons hash their logical DDMI reference. Ordinary resources hash the file bytes.
+    pub(crate) fn digest_resource(&self, id: u32, digest: fn(&[u8]) -> String) -> Option<String> {
+        if let Some((_, reference)) = self.resource_meta.borrow().get(&id) {
+            return Some(digest(reference));
+        }
+        if id & DYNAMIC_RESOURCE != 0 {
+            return self.dynamic_bytes(id).map(|bytes| digest(&bytes));
+        }
+        self.resources().ok()?.get(id).map(digest)
     }
 }
 
@@ -2286,6 +2293,16 @@ mod client_ordinal_tests {
         let mut state = State::new(String::new());
         state.tiles.push(vec![colour; 16]);
         Rc::new(Icon { width: 4, height: 4, states: vec![state], ref_state: None })
+    }
+
+    #[test]
+    fn resource_digest_prefers_the_icon_reference_to_the_file() {
+        let store = store();
+        let id = store.cache_resource(String::new(), b"abc".to_vec()).data;
+        assert_eq!(store.digest_resource(id, Vm::md5_text).as_deref(), Some("900150983cd24fb0d6963f7d28e17f72"));
+        store.set_resource_meta(id, 0, Vec::new());
+        assert_eq!(store.digest_resource(id, Vm::sha1_text).as_deref(), Some("da39a3ee5e6b4b0d3255bfef95601890afd80709"));
+        assert!(store.digest_resource(id + 1, Vm::md5_text).is_none());
     }
 
     #[test]
