@@ -158,6 +158,9 @@ pub(crate) struct RefCounts {
     /// In small worlds a published reference can observe a release within the
     /// calling proc. Retain just the live handles whose spelling has escaped.
     text_targets: HashSet<u64>,
+    /// Small-world images waiting on an external alias of a native overlay list.
+    /// An owner installs this entry only after every direct image reference has gone.
+    image_view_waiters: HashMap<u32, u32>,
     text_addresses_used: bool,
     text_zero: Vec<(u8, u32, usize)>,
     /// Zero-count values owned by a frame that is still on the call stack. They
@@ -334,6 +337,14 @@ impl RefCounts {
         if !self.text_targets.is_empty() { self.text_targets.remove(&key(value)); }
     }
 
+    fn release_image_view_alias(&mut self, value: Val) {
+        if value.tag == 0x28 && !self.image_view_waiters.is_empty()
+            && let Some(owner) = self.image_view_waiters.remove(&value.data)
+            && self.objects.is_zero(owner) {
+            self.queue_owner_release(Val::object(owner));
+        }
+    }
+
     fn underflow_class(&self, value: Val) -> &str {
         if value.tag == 0x28 {
             return if self.alists.upgrade().is_some_and(|a| a.try_borrow().is_ok_and(|ids| ids.contains(&value.data))) {
@@ -417,6 +428,7 @@ impl RefCounts {
             return;
         };
         if object { watch_log(value.data, "remove", count); }
+        self.release_image_view_alias(value);
         if count == 0 {
             self.queue_owner_release(value);
         }
@@ -454,6 +466,7 @@ impl RefCounts {
     #[inline]
     fn candidate(&mut self, value: Val) {
         if !counted::tracked(value) { return; }
+        self.release_image_view_alias(value);
         if self.stored_zero(value) { self.queue(value.tag, value.data, self.frame_origin()); }
     }
 
@@ -499,6 +512,7 @@ impl RefCounts {
         self.text_targets = HashSet::new();
         self.text_addresses_used = false;
         self.text_zero = Vec::new();
+        self.image_view_waiters = HashMap::new();
         if let Some(exec) = self.exec.upgrade() {
             exec.text_dispatch.set(TextDispatch::TickCollector);
         }
@@ -778,6 +792,7 @@ pub(crate) fn dropped_local(f: &Frame, old: Val) {
     if !counted::tracked(old) { return; }
     {
         let mut counts = f.world.ref_counts.borrow_mut();
+        counts.release_image_view_alias(old);
         if counts.stored_zero(old) {
             counts.queue_owner_release(old);
         }
@@ -1185,7 +1200,7 @@ impl<'a> Vm<'a> {
                     || (v.tag == 0x29 && (counts.keyed_mobs.contains(&v.data) || counts.soft_dels.contains(&v.data)))
             };
             if v.tag == 0x29 && (matches!(self.heap().kind_of(v.data), 0x08 | 0x09)
-                || (self.uses_tick_collector() && self.is_image_view_owner(v.data))) {
+                || (self.world.ref_counts.borrow().large.is_some() && self.is_image_view_owner(v.data))) {
                 self.check_movable_view_aliases(v, batch, roots);
             }
             if !possible && (v.tag != 0x29 || !self.has_gc_tag(v.data)) {
@@ -1413,6 +1428,25 @@ impl<'a> Vm<'a> {
 
     fn is_image_view_owner(&self, id: u32) -> bool {
         self.heap().class_of(id).is_some_and(|class| self.world.dir_set.is_image_class(class))
+    }
+
+    /// A small world's immediate release is retried when the escaped view's
+    /// local, cache or stored alias departs. The owner's own field and the
+    /// renderer registration together do not keep an image alive.
+    fn small_image_views_hold(&self, id: u32, roots: &HashSet<u64>) -> bool {
+        let [over, under, ..] = self.special_list_ids();
+        let heap = self.heap();
+        let mut counts = self.world.ref_counts.borrow_mut();
+        let mut held = false;
+        for (list, is_under) in self.appearances.borrow().owner_views(id) {
+            let v = Val { tag: 0x28, data: list };
+            let own = heap.own(id, if is_under { under } else { over }) == Some(v);
+            if counts.list(list) > u32::from(own) || roots.contains(&key(v)) {
+                counts.image_view_waiters.insert(list, id);
+                held = true;
+            }
+        }
+        held
     }
 
     /// Called at quiescence only after ruling out both stored and transient
@@ -2505,7 +2539,7 @@ impl<'a> Vm<'a> {
             report("protected on exit");
             return;
         }
-        let candidate_keys: std::collections::HashSet<u64> = candidates
+        let mut candidate_keys: std::collections::HashSet<u64> = candidates
             .iter()
             .map(|&(tag, id, _)| {
                 let value = if tag == 0x29 {
@@ -2516,6 +2550,13 @@ impl<'a> Vm<'a> {
                 key(value)
             })
             .collect();
+        for &(tag, id, _) in &candidates {
+            if tag == 0x29 && self.is_image_view_owner(id) {
+                for (list, _) in self.appearances.borrow().owner_views(id) {
+                    candidate_keys.insert(key(Val { tag: 0x28, data: list }));
+                }
+            }
+        }
         let (d, o, mut root_hits) =
             self.scan_query_roots(
                 f,
@@ -2656,10 +2697,12 @@ impl<'a> Vm<'a> {
             } else {
                 let Some(class) = self.heap().class_of(id) else { continue };
                 let kind = self.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
+                let image_owner = self.world.dir_set.is_image_class(class);
                 if self.world.ref_counts.borrow().is_collapsing(id)
                     || kind == 0x0A
                     || kind == 0x0B
                     || self.class_is_client(class)
+                    || (image_owner && self.small_image_views_hold(id, &root_hits))
                 {
                     continue;
                 }
@@ -2697,6 +2740,7 @@ impl<'a> Vm<'a> {
                     counted::candidate(&self.world.ref_counts, Val::object(id));
                     continue;
                 }
+                if image_owner && self.small_image_views_hold(id, &root_hits) { continue; }
                 let Some(roots) = batch_roots.as_ref() else {
                     self.world.ref_counts.borrow_mut().queue(tag, id, origin);
                     continue;
@@ -2704,6 +2748,7 @@ impl<'a> Vm<'a> {
                 if roots.contains(&key(target)) { continue; }
                 self.guard_release(&mut batch_guard, roots, target);
                 self.world.ref_counts.borrow_mut().finalizing.remove(&id);
+                if image_owner { self.retire_private_movable_views(id); }
                 self.forget_object(id);
                 if stats {
                     SETTLE_KILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
