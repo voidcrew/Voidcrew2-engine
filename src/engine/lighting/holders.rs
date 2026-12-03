@@ -25,6 +25,7 @@ pub(super) struct Holders {
     pub(super) paint: std::sync::OnceLock<super::holder_appearance::PaintFields>,
     holder_fields: Vec<u32>,
     accepted: usize,
+    legacy_installed: usize,
     materialized: usize,
     dropped: usize,
     replaced: usize,
@@ -248,6 +249,7 @@ pub(super) fn terrain_batch(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         return fallback();
     };
     let mut rejected = Vec::new();
+    let mut legacy_installed = 0;
     for id in ids {
         let tile = Val::object(id);
         if ["lighting_corner_NE", "lighting_corner_SE", "lighting_corner_SW", "lighting_corner_NW", "lighting_object"]
@@ -263,9 +265,12 @@ pub(super) fn terrain_batch(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         };
         let mask = installed.materialize_mask(vm, id);
         vm.allocate_lighting_holder(class, id, mask);
+        legacy_installed += 1;
         if changed { luminosity_changed(vm, id); }
     }
+    bridge::registry(cx).borrow_mut().holders.legacy_installed += legacy_installed;
     Ok(BridgeOut::Value(api::make_assoc(cx, &[
+        ("legacy_installed", Val::num(legacy_installed as f32)),
         ("visibility_changed", api::make_list(cx, &[])),
         ("rejected", api::make_list(cx, &rejected)),
     ])))
@@ -482,6 +487,7 @@ pub(super) fn stats(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         cx,
         &[
             ("accepted", Val::num(h.accepted as f32)),
+            ("legacy_installed", Val::num(h.legacy_installed as f32)),
             ("anonymous", Val::num(h.planned.len() as f32)),
             ("materialized", Val::num(h.materialized as f32)),
             ("dropped", Val::num(h.dropped as f32)),

@@ -20,6 +20,7 @@
 /mob/living
 /mob/dead/observer
 /turf
+    var/list/atmos_adjacent_turfs
     var/datum/lighting_object
     var/flags_1 = 0
     var/extra
@@ -185,6 +186,34 @@
     cert = finish(handle)
     require(cert["clean"] && !cert["registration_count"] && !cert["exception_count"], "clean retry")
     require(body.loc == box && ghost.loc == sibling && box.loc == sibling, "sibling preserved")
+    require(released(reset) == 1, "read-only release publication")
+    sync_index()
+    require(RD("rd_region_released")(1, 1, 1, 8, 4, /turf, reset, 0) == -2, "bounded seal falls back without mutation")
+    require(released(reset) == 1, "timed-out seal preserves clean region")
+    var/turf/edge = locate(8, 4, 1)
+    var/turf/neighbor = locate(9, 4, 1)
+    neighbor.atmos_adjacent_turfs = list(edge)
+    require(!released(reset) && (edge in neighbor.atmos_adjacent_turfs), "outside air link must survive a refused seal")
+    neighbor.atmos_adjacent_turfs = null
+    listener._signal_procs = list(a)
+    require(!released(reset), "new outside listener invalidated release")
+    listener._signal_procs = null
+    RD("rd_light_links")(sibling, TRUE, null, a)
+    require(!released(reset), "new incoming light link invalidated release")
+    RD("rd_light_links")(sibling, FALSE, null, null)
+    box.loc = a
+    require(!released(reset), "new occupant invalidated release")
+    box.loc = sibling
+    a.extra = 17
+    require(!released(reset), "new turf field invalidated release")
+
+/proc/released(area/reset)
+    var/status
+    do
+        sync_index()
+        status = RD("rd_region_released")(1, 1, 1, 8, 4, /turf, reset)
+    while(status < 0)
+    return status
 
 /proc/exercise_native()
     var/turf/owned = locate(1,1,1)
