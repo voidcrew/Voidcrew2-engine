@@ -273,8 +273,21 @@ impl Heap<'_> {
         self.slot_site_value(id, arena.get(id as usize)?, field, member, position)
     }
 
+    /// Resolve a field plan against the same row used to read its value.
+    /// The caller can run a generic accessor after this borrow ends.
     #[inline]
-    pub(crate) fn slot_site_value(&self, id: u32, slot: &ObjSlot, field: u32, member: Option<Member>, position: &Cell<usize>) -> Option<Val> {
+    pub(crate) fn read_object_site<'s, T>(&self, id: u32, field: u32,
+        plan: impl FnOnce(u32) -> Option<(T, Option<FieldSlot<'s>>)>) -> Option<(T, Option<Val>)> {
+        let arena = self.objects.borrow();
+        let slot = arena.get(id as usize).filter(|s| s.class_id != DELETED_CLASS)?;
+        let (access, site) = plan(slot.class_id)?;
+        let value = site.and_then(|s| self.slot_site_value(id, slot, field, s.member, s.position)
+            .or(s.member.map_or(s.default, |m| m.default)));
+        Some((access, value))
+    }
+
+    #[inline]
+    fn slot_site_value(&self, id: u32, slot: &ObjSlot, field: u32, member: Option<Member>, position: &Cell<usize>) -> Option<Val> {
         member.and_then(|m| self.bindings.own(id, m))
             .or_else(|| slot.fields.0.site_get(member.map_or(field, |m| m.field), position))
     }

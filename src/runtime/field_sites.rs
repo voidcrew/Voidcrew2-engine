@@ -178,14 +178,13 @@ impl FieldSite {
         // For an arena object the same physical row supplies both the class
         // and its own field. Release the borrow before a generic DM accessor.
         let resolved = if receiver.tag == 0x29 && !crate::engine::tiles::is_tile(receiver.data) {
-            let objects = vm.world.objects.borrow();
-            objects.get(receiver.data as usize).filter(|s| s.class_id != super::state::DELETED_CLASS).and_then(|slot| {
-                let access = self.class_access(vm, receiver, slot.class_id)?;
-                let value = if let Access::Ordinary { member, default, .. } = access {
-                    f.heap().slot_site_value(receiver.data, slot, self.field, member, &self.position)
-                        .or(member.map_or(default, |m| m.default))
-                } else { None };
-                Some((access, value))
+            f.heap().read_object_site(receiver.data, self.field, |class| {
+                let access = self.class_access(vm, receiver, class)?;
+                let site = match access {
+                    Access::Ordinary { member, default, .. } => Some(FieldSlot { member, default, position: &self.position }),
+                    _ => None,
+                };
+                Some((access, site))
             })
         } else {
             self.access(vm, receiver).map(|(_, access)| {
