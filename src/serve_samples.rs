@@ -1,0 +1,107 @@
+//! Optional 30-second windows for connected-world benchmarks.
+use std::cell::Cell;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::json;
+
+use crate::commands::CommandQueue;
+use crate::net::server::Server;
+use crate::runtime::Vm;
+
+thread_local! {
+    static ENABLED: Cell<bool> = const { Cell::new(false) };
+    static IN_SEND: Cell<bool> = const { Cell::new(false) };
+    static SEND: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static SOCKET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// Charge the outermost stage on the VM thread. Map workers count through
+/// their join. Poll sleeps and input dispatch are outside these stages.
+pub(crate) struct SendTimer {
+    start: Instant,
+    socket: bool,
+}
+
+impl SendTimer {
+    pub(crate) fn start(socket: bool) -> Option<Self> {
+        (ENABLED.get() && !IN_SEND.replace(true)).then(|| Self { start: Instant::now(), socket })
+    }
+}
+
+impl Drop for SendTimer {
+    fn drop(&mut self) {
+        let duration = self.start.elapsed();
+        SEND.set(SEND.get() + duration);
+        if self.socket {
+            SOCKET.set(SOCKET.get() + duration);
+        }
+        IN_SEND.set(false);
+    }
+}
+
+pub(crate) struct Window {
+    start: Instant,
+    intervals: Vec<u64>,
+    work: Vec<u64>,
+    sends: Vec<u64>,
+    socket_us: u64,
+}
+
+fn distribution(values: &mut [u64]) -> serde_json::Value {
+    values.sort_unstable();
+    let rank = |percent: usize| values[(values.len() * percent).div_ceil(100) - 1];
+    json!({"p50": rank(50), "p95": rank(95), "p99": rank(99),
+        "max": values.last(), "total": values.iter().sum::<u64>()})
+}
+
+impl Window {
+    pub(crate) fn from_env() -> Option<Self> {
+        if std::env::var_os("RUSTYOND_SERVE_SAMPLES").is_none() { return None; }
+        ENABLED.set(true);
+        Some(Self { start: Instant::now(), intervals: Vec::new(), work: Vec::new(),
+            sends: Vec::new(), socket_us: 0 })
+    }
+
+    pub(crate) fn tick(&mut self, interval: Duration, work: Duration, vm: &Vm<'_>,
+                       server: &Server, commands: &CommandQueue) {
+        self.intervals.push(interval.as_micros() as u64);
+        self.work.push(work.as_micros() as u64);
+        self.sends.push(SEND.replace(Duration::ZERO).as_micros() as u64);
+        self.socket_us += SOCKET.replace(Duration::ZERO).as_micros() as u64;
+        let elapsed = self.start.elapsed();
+        if elapsed < Duration::from_secs(30) { return; }
+        self.start = Instant::now();
+        // The tile store represents its grid separately from arena turfs.
+        let mut objects = [0_u64; 5];
+        let arena = vm.world.objects.borrow();
+        for slot in arena.iter() {
+            let Some(tag) = vm.world.class_tags.get(slot.class_id as usize) else { continue };
+            let index = match tag { 0x08 => 0, 0x09 => 1, 0x0a => 2, 0x0b => 3, _ => 4 };
+            objects[index] += 1;
+        }
+        let virtual_cells = vm.world.tiles.as_ref().map_or(0, |tiles| {
+            let (w, h, d) = tiles.dims();
+            u64::from(w) * u64::from(h) * u64::from(d)
+        });
+        let (connections, queued_bytes) = server.send_queue_size();
+        let runtime_total: u64 = vm.error_sites.borrow().values().map(|s| s.count).sum();
+        let n = self.intervals.len();
+        let row = json!({
+            "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+            "window_s": elapsed.as_secs_f64(), "tick": vm.now.get(), "ticks": n,
+            "interval_us": distribution(&mut self.intervals), "loop_work_us": distribution(&mut self.work),
+            "send_us": distribution(&mut self.sends), "socket_write_us": self.socket_us,
+            "connections": connections, "queued_bytes": queued_bytes, "commands": commands.len(),
+            "pending_tasks": vm.pending.borrow().len(), "runtime_total": runtime_total,
+            "objects": {"mobs": objects[0], "objs": objects[1], "arena_turfs": objects[2], "areas": objects[3],
+                "other_datums": objects[4], "arena_slots": arena.len(), "virtual_cells": virtual_cells,
+                "list_slots": vm.world.dmlists.borrow().len(), "dynamic_strings": vm.world.dyn_strings.borrow().len()},
+            "intervals_sorted_us": self.intervals, "work_sorted_us": self.work, "sends_sorted_us": self.sends,
+        });
+        eprintln!("[serve-sample] {row}");
+        self.intervals.clear();
+        self.work.clear();
+        self.sends.clear();
+        self.socket_us = 0;
+    }
+}

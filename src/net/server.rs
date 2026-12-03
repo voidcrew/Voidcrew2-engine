@@ -1462,6 +1462,7 @@ impl MapLink {
 impl Client {
     /// Flush as much of the output buffer as the socket accepts.
     fn flush(&mut self) -> io::Result<()> {
+        let _send = if self.out.is_empty() { None } else { crate::serve_samples::SendTimer::start(true) };
         while !self.out.is_empty() {
             match self.stream.write(&self.map.out) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closed")),
@@ -2183,6 +2184,10 @@ impl Server {
         Some(serde_json::json!({"cells": w.total_cells(), "objects": w.objects.len(),
             "appearances": w.appearances.len(), "bytes": bytes,
             "manifest_count": self.config.resources.len(), "manifest_bytes": self.config.resources.iter().map(|r| r.data.len()).sum::<usize>()}))
+    }
+
+    pub(crate) fn send_queue_size(&self) -> (usize, usize) {
+        (self.clients.len(), self.clients.iter().map(|c| c.out.len() + c.pending_ui_bytes).sum())
     }
 
     pub fn bind(config: ServerConfig) -> io::Result<Self> {

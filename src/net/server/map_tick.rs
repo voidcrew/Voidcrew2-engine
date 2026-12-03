@@ -168,6 +168,7 @@ impl MapLink {
 
 impl Server {
     pub(crate) fn begin_map_tick(&mut self, vm: &Vm<'_>) {
+        let _send = crate::serve_samples::SendTimer::start(false);
         self.map_checkpoint("tick-start", vm);
         if self.capture_serial {
             // The serial oracle encodes during preparation. Publish lighting

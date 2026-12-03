@@ -11,6 +11,7 @@ mod engine {
 mod binary;
 mod bytecode;
 mod commands;
+mod serve_samples;
 mod latency;
 use engine::metrics;
 use engine::tiles::{self, Proto, TileMap};
@@ -866,6 +867,7 @@ fn sync_client_views(
     resources: &[net::server::ResourceFile],
 ) {
     let _stage = profiler::stage("client views");
+    let _send = serve_samples::SendTimer::start(false);
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
         if let Some(target) = client_view_target(vm, client_id) {
@@ -884,6 +886,7 @@ fn refresh_client_huds(
     resources: &[net::server::ResourceFile],
 ) {
     let _stage = profiler::stage("HUD");
+    let _send = serve_samples::SendTimer::start(false);
     for (connection, client_id) in server.active_vm_clients() {
         server.refresh_client_hud(vm, resources, connection, client_id);
     }
@@ -1587,6 +1590,7 @@ fn dispatch_mouse_ext(
 /// at runtime. Stock DD emits one appearance + clientbind pair per mutation.
 fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
     let _stage = profiler::stage("outbound verb updates");
+    let _send = serve_samples::SendTimer::start(false);
     let updates = vm.take_verb_updates();
     if updates.is_empty() {
         return;
@@ -1630,6 +1634,7 @@ fn flush_map_mutations(
     resources: &[net::server::ResourceFile],
 ) {
     let _stage = profiler::stage("map mutations");
+    let _send = serve_samples::SendTimer::start(false);
     #[cfg(feature = "vm-counters")]
     let _scope = crate::vm_counters::scopes::publication(&vm.exec, vm.now.get());
     let _timer = Timer::start(Stage::MapFlush);
@@ -1677,6 +1682,7 @@ fn publish_outbound(
     mut map_window: bool,
 ) -> std::time::Duration {
     let mut window_time = std::time::Duration::ZERO;
+    let _send = serve_samples::SendTimer::start(false);
     let mut join = |server: &mut net::server::Server| {
         if std::mem::take(&mut map_window) {
             let started = std::time::Instant::now();
@@ -4294,6 +4300,7 @@ fn run() {
                 let mut commands = commands::CommandQueue::default();
                 commands.enable_timing(serve_timing_enabled());
                 let mut capture = profiler::Control::from_env(vm.proc_paths);
+                let mut samples = serve_samples::Window::from_env();
                 let mut previous_poll = std::time::Instant::now();
                 // VM and map-send time since the current tick began, for
                 // `world.cpu` and `world.map_cpu`.
@@ -4358,9 +4365,12 @@ fn run() {
                         // information goes out. Commands that arrive between
                         // ticks run as they come (below).
                         vm.record_tick_cpu(busy, map_busy, last_tick.elapsed());
+                        last_tick = std::time::Instant::now();
+                        if let Some(samples) = &mut samples {
+                            samples.tick(interval, busy, &vm, &server, &commands);
+                        }
                         busy = std::time::Duration::ZERO;
                         map_busy = std::time::Duration::ZERO;
-                        last_tick = std::time::Instant::now();
                         let animation_clock_gap = f64::from(vm.world.tick_lag.get());
                         vm.advance_clock();
                         if profiler::active() {
