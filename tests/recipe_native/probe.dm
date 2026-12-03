@@ -30,6 +30,7 @@ var/global/datum/recipe_mapping/SSmapping = new
 var/global/datum/controller/GLOB
 var/global/datum/controller/SSair
 var/global/images = 0
+var/global/turf/shelf_image
 var/global/ore_tiles = 0
 /turf/base
 /turf/moss
@@ -238,6 +239,8 @@ var/global/list/shaft_cells = list()
                 mismatches++
             if(T.flags_1 & 32)
                 images++
+                if(depth == 2 && !shelf_image)
+                    shelf_image = T
                 if(T.icon_state != row[11] || T.icon_state != "ground-255")
                     mismatches++
             if(istype(T,/turf/open/openspace))
@@ -305,13 +308,17 @@ var/global/list/shaft_cells = list()
     var/replayed = FALSE
     for(var/turf/shaft in shaft_cells)
         var/turf/lower = locate(shaft.x,shaft.y,shaft.z-1)
-        if(!istype(lower,/turf/open/misc/dirt/dry) || !lower.air)
+        if(!istype(lower,/turf/open/misc/dirt/dry))
             continue
+        // This stripe lies on the perimeter. Eager shelf floors need their
+        // ordinary initialization before the upper shaft is placed.
+        if(!lower.air)
+            lower.air = GLOB.planetary_shared_turf_air["N2=20"]
         if(RD("rd_planet_eager_vertical")(job,1,shaft))
             problems += "accepted uninitialized eager shaft"
         shaft.flags_1 |= 32
         shaft.air = lower.air
-        if(RD("rd_planet_eager_vertical")(job,2,shaft) || RD("rd_planet_eager_vertical")(job,2,lower))
+        if(!shelf_image || RD("rd_planet_eager_vertical")(job,2,shaft) || RD("rd_planet_eager_vertical")(job,2,shelf_image))
             problems += "accepted wrong receipt or image"
         if(!RD("rd_planet_eager_vertical")(job,1,shaft) || !(lower in shaft.atmos_adjacent_turfs) || !(shaft in lower.atmos_adjacent_turfs))
             problems += "missing reciprocal eager shaft edge"
