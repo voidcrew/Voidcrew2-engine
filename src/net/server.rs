@@ -6318,6 +6318,7 @@ mod tests {
             door: Some(super::super::door::fixture_settings()),
             ..ServerConfig::default()
         }).unwrap();
+        server.open_door();
         server.set_login_gate(true);
         let addr = server.listener.local_addr().unwrap();
         let peer: SocketAddr = "192.0.2.15:12345".parse().unwrap();
@@ -6379,6 +6380,7 @@ mod tests {
             listen: "127.0.0.1:0".parse().unwrap(), door: Some(settings),
             ..ServerConfig::default()
         }).unwrap();
+        server.open_door();
         server.set_login_gate(true);
         let addr = server.listener.local_addr().unwrap();
         let peer: SocketAddr = "192.0.2.20:1234".parse().unwrap();

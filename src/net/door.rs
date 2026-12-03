@@ -153,12 +153,16 @@ struct Grant {
 }
 
 #[derive(Default)]
-pub(super) struct Passes(HashMap<Pass, Grant>);
+pub(super) struct Passes {
+    pending: HashMap<Pass, Grant>,
+    pub(super) ready: bool,
+}
 
 impl Passes {
     pub(super) fn issue(&mut self, key: &str, peer: IpAddr, now: Instant) -> Option<String> {
         let ckey = crate::runtime::ckey(key);
-        if key.is_empty()
+        if !self.ready
+            || key.is_empty()
             || key.len() > 64
             || !key.is_ascii()
             || key.bytes().any(|b| b.is_ascii_control())
@@ -171,16 +175,16 @@ impl Passes {
             return None;
         }
         let peer = peer.to_canonical();
-        self.0
+        self.pending
             .retain(|_, grant| grant.expires > now && grant.ckey != ckey);
-        if self.0.len() >= MAX_PENDING || self.0.values().filter(|g| g.peer == peer).count() >= 8 {
+        if self.pending.len() >= MAX_PENDING || self.pending.values().filter(|g| g.peer == peer).count() >= 8 {
             return None;
         }
         let pass = random_pass().ok()?;
-        if self.0.contains_key(&pass) {
+        if self.pending.contains_key(&pass) {
             return None;
         }
-        self.0.insert(
+        self.pending.insert(
             pass,
             Grant {
                 key: key.to_owned(),
@@ -193,7 +197,7 @@ impl Passes {
     }
 
     pub(super) fn redeem(&mut self, pass: &Pass, peer: IpAddr, now: Instant) -> Option<String> {
-        let grant = self.0.remove(pass)?;
+        let grant = self.pending.remove(pass)?;
         (grant.peer == peer.to_canonical() && grant.expires > now).then_some(grant.key)
     }
 }
@@ -307,6 +311,10 @@ mod tests {
         let passes = SharedPasses::default();
         let request =
             |proof: &str, ip: &str, key: &str| format!("GET /issue/{proof}/{ip}/{key} HTTP/1.1");
+        // The issuer can be listening throughout a station boot. Keep players
+        // in the stock waiting room until the VM can receive their handoff.
+        assert!(issue_request(&request(&encoded, "192.0.2.1", "fixture"), &secret, &passes).is_none());
+        passes.lock().unwrap().ready = true;
         assert!(issue_request(&request("", "192.0.2.1", "fixture"), &secret, &passes).is_none());
         let mut wrong = secret;
         wrong[31] ^= 1;
@@ -354,6 +362,7 @@ mod tests {
     #[test]
     fn grants_expire_are_process_local_and_bind_the_exact_address() {
         let mut store = Passes::default();
+        store.ready = true;
         let now = Instant::now();
         let peer = "192.0.2.1".parse().unwrap();
         let mut issue = |key| decode_hex(&store.issue(key, peer, now).unwrap()).unwrap();

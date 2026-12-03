@@ -204,6 +204,14 @@ fn unix_seconds() -> u64 {
 }
 
 impl Server {
+    pub(crate) fn open_door(&self) {
+        if let Some(store) = &self.door_passes {
+            if let Ok(mut passes) = store.lock() {
+                passes.ready = true;
+            }
+        }
+    }
+
     /// Hold each login's config/skin/resource frames until the VM has run
     /// `world/IsBanned` and admitted it. The no-VM server leaves this off.
     pub fn set_login_gate(&mut self, on: bool) {

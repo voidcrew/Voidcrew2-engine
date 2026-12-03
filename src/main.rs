@@ -4314,7 +4314,17 @@ fn run(door: Option<net::door::Settings>) {
                 let mut map_busy = std::time::Duration::ZERO;
                 let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
                 let mut last_tick = std::time::Instant::now();
+                let mut door_waiting = door_verified;
+                let has_station_master = door_verified
+                    && vm.proc_index.contains_key("/datum/controller/master/Initialize")
+                    && engine::level::bridge::global(&vm, "Master").is_some();
                 loop {
+                    // A listening socket precedes station initialization by many
+                    // seconds. Keep reconnecting clients on DD during that gap.
+                    if door_waiting && (!has_station_master || vm.master_completed.get().is_some()) {
+                        server.open_door();
+                        door_waiting = false;
+                    }
                     if let Some(capture) = &mut capture {
                         let was_active = profiler::active();
                         capture.poll(vm.now.get());
