@@ -26,8 +26,7 @@ on /mob/player. (b) null without ..(): client/Del runs, no mob, the link ends. (
 own mob, then null: admitted on that mob. (d) ..() then another mob: stays on
 /mob/player. (g) two /client/New definitions: the second runs, and its ..() runs the
 first before the built-in admits the client. rustyond matches. The `mobs=N` count is
-left out of the comparison unless --strict: rustyond has one extra mob from boot (the
-wire snapshot's preview mob, docs/audit/lifecycle.md) and does not garbage-collect an
+left out of the comparison unless --strict: rustyond does not garbage-collect an
 unreferenced mob with no loc (case d's /mob/other), which dd.exe does.
 """
 

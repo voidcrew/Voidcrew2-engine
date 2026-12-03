@@ -289,45 +289,6 @@ impl BootStorage {
     }
 }
 
-fn ensure_listen_player(vm: &Vm<'_>) -> Option<u32> {
-    let mob_id = vm.strings.iter().position(|s| s == "mob").map(|i| i as u32);
-    let from_world = mob_id
-        .map(|id| vm.world.get(id))
-        .filter(|v| matches!(v.tag, 0x08 | 0x0b) && (v.data as usize) < vm.class_paths.len())
-        .map(|v| v.data);
-    let class_id = from_world.or_else(|| {
-        for preferred in ["/mob/player", "/mob/dead/new_player", "/mob"] {
-            if let Some(id) = vm.class_paths.iter().position(|p| p == preferred) {
-                return Some(id as u32);
-            }
-        }
-        vm.class_paths.iter().position(|p| class_type_tag(p) == 0x08).map(|id| id as u32)
-    })?;
-
-    let heap = vm.heap();
-    if let Some(id) = (0..heap.arena_len())
-        .find(|&id| heap.class_of(id) == Some(class_id) && heap.loc_of(id).is_some()) {
-        return Some(id);
-    }
-
-    vm.world.class_defaults.get(class_id as usize)?;
-    // Inherited defaults are resolved from `class_defaults` on read; copying
-    // all ~174 fields into every instance is what made the TG world use
-    // gigabytes of RSS. Keep only the fields this instance actually sets.
-    let tag = vm.world.class_tags.get(class_id as usize).copied().unwrap_or(0x08);
-    let id = heap.alloc(class_id, &[(vm.type_field, Val { tag, data: class_id })]);
-    let object = Val::object(id);
-    if let Err(error) = vm.run_initializers(class_id, object, 0, None) {
-        eprintln!("[net] player initializer error: {error}");
-    }
-    if let Some(new) = vm.find_new_proc(class_id) {
-        if let Err(error) = vm.call(new, Vec::new(), 0, object) {
-            eprintln!("[net] player New error: {error}");
-        }
-    }
-    Some(id)
-}
-
 /// dd.exe reports a rectangular compile-time `world.view` or `world.icon_size`
 /// as `"WxH"` text. The DMB need not intern that text, so the world vars are set
 /// once the VM exists and can allocate it.
@@ -4174,19 +4135,8 @@ fn run() {
                 vm.typekey_sets.get()
             );
             if let Some(listen) = listen.as_deref() {
-                // The wire snapshot still needs one representative mob, but
-                // login now creates a separate real client and mob in the VM.
-                let preview_mob = ensure_listen_player(&vm);
-                if let Some(player_id) = preview_mob {
-                    vm.drain();
-                    let class_path = vm.heap().class_of(player_id)
-                        .and_then(|class| vm.class_paths.get(class as usize))
-                        .cloned()
-                        .unwrap_or_else(|| "?".to_string());
-                    eprintln!("[net] VM snapshot mob object={player_id} class={class_path}");
-                } else {
-                    eprintln!("[net] no /mob class found for VM snapshot");
-                }
+                // Login creates the first player mob. Use the wire-only fallback until then.
+                vm.drain();
                 let client_class = class_paths.iter().position(|path| path == "/client");
                 let override_list = client_class
                     .and_then(|index| layout.as_ref()?.class_list.get(index))
@@ -4262,7 +4212,7 @@ fn run() {
                     vm.icon_store.set_client_ordinal(id, ordinal as u32);
                 }
                 let wire_resources = config.resources.clone();
-                let snapshot = net::wire::from_vm(&vm, &config.resources, preview_mob);
+                let snapshot = net::wire::from_vm(&vm, &config.resources, None);
                 eprintln!(
                     "[net] VM snapshot {}x{}x{} with {} appearances, {} movables, {} areas; player ({},{},{}) appid={}",
                     snapshot.width, snapshot.height, snapshot.depth,

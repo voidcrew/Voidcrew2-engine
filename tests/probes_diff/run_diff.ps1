@@ -690,7 +690,20 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
 
     # --- 3. ours proc map ---
     $procMap = $null
-    if (-not $NoOurs) {
+    $listenRows = $null
+    if (-not $NoOurs -and $name -eq 'unconnected') {
+        $port = if ($OraclePort) { $OraclePort } else { 0 }
+        $so = Join-Path $dir 'ours_log.txt'
+        $se = New-TempName $dir 'ours_err'
+        $argv = @("`"$($cmp.Dmb)`"", '--auto', '--quiet', '--listen', "127.0.0.1:$port")
+        $serve = Invoke-Native -File $oursExe -Argv $argv -WorkDir $dir -StdOut $so -StdErr $se -TimeoutSec $OursTimeoutSec
+        $output = if (-not $serve.TimedOut -and $serve.ExitCode -eq 0) {
+            (Get-Content -LiteralPath $so | Where-Object { $_ -match '^PROBE ' }) -replace '^PROBE ', ''
+        }
+        $listenRows = (ConvertFrom-OracleText ($output -join "`n")).Map
+        Remove-Item -LiteralPath $se
+    }
+    elseif (-not $NoOurs) {
         $procMap = Get-OursProcMap -dmb $cmp.Dmb -dir $dir
         Say "  ours procs     $(($procMap.Keys | Sort-Object) -join ', ')"
     }
@@ -733,6 +746,15 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
         if ($NoOurs) {
             $status = 'ORACLE_ONLY'
             $note = 'runtime skipped'
+        }
+        elseif ($null -ne $listenRows) {
+            if ($listenRows.ContainsKey($key)) {
+                $oursValue = $listenRows[$key]
+                $status = Compare-Values $oracleValue $oursValue
+            } else {
+                $status = 'OURS_NOEXEC'
+                $note = 'listener did not report the check and exit normally'
+            }
         }
         elseif ($specs.ContainsKey($key)) {
             $procNames = @($specs[$key])

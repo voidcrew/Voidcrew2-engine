@@ -2256,7 +2256,7 @@ fn object_area_id(vm: &Vm<'_>, id: u32) -> Option<u32> {
 /// Read the current VM state into a wire-serializable snapshot.
 ///
 /// `preview` is the mob the self record starts from before a client binds its
-/// own (`ensure_listen_player`'s mob). Map mobs are never borrowed for it: a
+/// own. The initial listener uses a wire-only placeholder. Map mobs are never borrowed: a
 /// wandering NPC used as the placeholder disappeared from the map and lent its
 /// look to every connecting client.
 pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) -> WireWorld {
