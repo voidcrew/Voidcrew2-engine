@@ -986,6 +986,8 @@ impl<'a> Vm<'a> {
         // Per-op observers and boot checkpoints need the original dispatch boundary.
         let pair = !capture && !self.debug.profile && !self.debug.profile_ops && !self.debug.mi
             && f.world.region_profile.is_none();
+        let fuse_signals = pair && !cfg!(feature = "vm-counters") && self.native_sample_proc != Some(f.proc_index);
+        let signal_dispatch = self.signal_dispatch.as_ref().filter(|s| fuse_signals && s.matches(self, f, words));
         // A chained call (`obj.method()`) is compiled as `SetVar cache`,
         // `PushCache`, arguments, `PopCache`, `Call static_proc[...]`. Remember the
         // PopCache so the call uses the restored cache as its receiver instead of
@@ -995,6 +997,11 @@ impl<'a> Vm<'a> {
         // (0x13f) decodes and reads it again when the assignment is used as a value
         // (`y = max(x += 5, 0)`), as dd.exe re-evaluates the previous instruction's operand.
         let mut last_aug_operand: Option<usize> = None;
+        if fuse_signals && pc == 0 && let (Some(plan), Some(fields)) = (&self.signal_registration, fields)
+            && let Some(next) = plan.enter(self, f, words, fields, &mut last_aug_operand)?
+        {
+            pc = next;
+        }
         while pc < words.len() {
             budget += 1;
             if capture && budget % 128 == 0 {
@@ -3474,6 +3481,14 @@ impl<'a> Vm<'a> {
                         out = self.mark_inline_from_list(f, lst, out);
                     }
                     self.check_gc_read(f, out);
+                    if here == 0x0b && let Some(dispatch) = signal_dispatch
+                        && dispatch.singleton(self, f, words, out, stack)
+                    {
+                        // Preserve the previous assignment operand for PushEval.
+                        last_aug_operand = Some(0x1f);
+                        pc = 0x28;
+                        continue;
+                    }
                     stack.push(out);
                 }
                 0x7c => {

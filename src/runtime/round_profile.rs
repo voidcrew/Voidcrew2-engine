@@ -231,7 +231,9 @@ impl RoundProfile {
             "list_arg": s.list_arg, "n": n
         })).collect();
         let mut out = self.output.borrow_mut();
-        let row = json!({"phase": counts.phase, "tick": vm.now.get(), "procs": procs, "signals": signals});
+        let row = json!({"phase": counts.phase, "tick": vm.now.get(), "procs": procs, "signals": signals,
+            "signal_fast_total": vm.signal_dispatch.as_ref().map_or(0, |s| s.count()),
+            "registration_fast_total": vm.signal_registration.as_ref().map_or(0, |s| s.count())});
         serde_json::to_writer(&mut *out, &row).expect("write RUSTYOND_ROUND_PROFILE");
         writeln!(out)
             .and_then(|()| out.flush())

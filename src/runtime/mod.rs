@@ -37,6 +37,7 @@ pub(crate) mod round_profile;
 mod savefile;
 mod savefile_vm;
 mod scheduler;
+pub(crate) mod signal_dispatch;
 mod spatial;
 mod state;
 #[cfg(test)]
