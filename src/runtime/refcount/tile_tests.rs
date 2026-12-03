@@ -415,6 +415,33 @@ fn active_and_remembered_animation_targets_survive_last_link_release() {
 }
 
 #[test]
+fn queued_and_parked_input_choices_keep_the_original_image_alive() {
+    with_large_tiles(|vm, _, _| {
+        let f = vm.standalone_frame(WORLD, 0);
+        let image = vm.new_image(&f, &[], Val::null()).unwrap();
+        vm.watch_wire_image(image.data);
+        vm.released_wire_image(image.data);
+        vm.outbound.borrow_mut().push(Outbound::InputPrompt {
+            client: 100, id: 9, title: String::new(), default: String::new(),
+            message: String::new(), mask: 0, filter: 0, filter_kind: 0,
+            choices: vec![("image".into(), 0x0d, image.data, image)],
+        });
+        tick(vm);
+        assert!(vm.heap().exists(image.data));
+        vm.pending.borrow_mut().push(TaskState {
+            frames: vec![], wake: u64::MAX, winget: None,
+            prompt: Some(PromptWait { id: 9, choices: vec![image] }),
+        });
+        vm.outbound.borrow_mut().clear();
+        tick(vm);
+        assert_eq!(vm.ref_target(0x0d, image.data), image);
+        vm.resolve_prompt(9, PromptValue::ListIndex(0));
+        for _ in 0..4 { tick(vm); }
+        assert!(!vm.heap().exists(image.data));
+    });
+}
+
+#[test]
 fn unannounced_tagged_and_filter_bearing_images_keep_their_previous_lifetimes() {
     with_large_tiles(|vm, _, _| {
         let f = vm.standalone_frame(WORLD, 0);
