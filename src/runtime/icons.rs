@@ -321,7 +321,8 @@ struct CachedIcon {
     next: Option<u32>,
 }
 
-// Selection entries hold weak values. Collisions cost a cache hit.
+// A mutation sweeps just one bucket of weak selection hints. Live keys in
+// the same bucket must still share their decoded buffers on the next lookup.
 const PIXEL_CACHE_SLOTS: usize = 2048;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -349,7 +350,7 @@ pub(crate) struct DecodedIcons {
     newest: Option<u32>,
     live_bases: HashMap<u32, Weak<Icon>>,
     insertions: usize,
-    selections: Vec<Option<(ResourceSelection, Weak<Icon>)>>,
+    selections: Vec<Vec<(ResourceSelection, Weak<Icon>)>>,
     selection_hits: u64,
 }
 
@@ -377,10 +378,8 @@ impl DecodedIcons {
     }
 
     fn selection(&mut self, key: ResourceSelection) -> Option<Rc<Icon>> {
-        let (saved_key, pixels) = self.selections.get(key.bucket())?.as_ref()?;
-        if *saved_key != key {
-            return None;
-        }
+        let (_, pixels) = self.selections.get(key.bucket())?.iter()
+            .find(|(saved, _)| *saved == key)?;
         let pixels = pixels.upgrade()?;
         self.selection_hits += 1;
         Some(pixels)
@@ -388,9 +387,11 @@ impl DecodedIcons {
 
     fn remember_selection(&mut self, key: ResourceSelection, pixels: &Rc<Icon>) {
         if self.selections.is_empty() {
-            self.selections.resize_with(PIXEL_CACHE_SLOTS, || None);
+            self.selections.resize_with(PIXEL_CACHE_SLOTS, Vec::new);
         }
-        self.selections[key.bucket()] = Some((key, Rc::downgrade(pixels)));
+        let bucket = &mut self.selections[key.bucket()];
+        bucket.retain(|(saved, weak)| *saved != key && weak.strong_count() != 0);
+        bucket.push((key, Rc::downgrade(pixels)));
     }
 
     fn get(&mut self, id: u32) -> Option<Rc<Icon>> {
@@ -2483,6 +2484,24 @@ mod client_ordinal_tests {
             let c = vm.icon_new(&[resource, idle]).unwrap();
             assert!(Rc::ptr_eq(&vm.icon_pixels(c).unwrap(), &vm.icon_pixels(b).unwrap()));
         });
+    }
+
+    #[test]
+    fn live_resource_selections_survive_bucket_collisions() {
+        let mut cache = DecodedIcons::with_limit(0);
+        let first = ResourceSelection { resource: 1, state_string: 0, moving: None, dir: 0, frame: 1 };
+        let second = (1..).map(|state_string| ResourceSelection { state_string, ..first })
+            .find(|key| key.bucket() == first.bucket()).unwrap();
+        let a = pixels([1; 4]);
+        let b = pixels([2; 4]);
+        cache.remember_selection(first, &a);
+        cache.remember_selection(second, &b);
+        assert!(Rc::ptr_eq(&cache.selection(first).unwrap(), &a));
+        assert!(Rc::ptr_eq(&cache.selection(second).unwrap(), &b));
+        drop(a);
+        cache.remember_selection(second, &b);
+        assert!(cache.selection(first).is_none());
+        assert_eq!(cache.selections[second.bucket()].len(), 1);
     }
 
     #[test]
