@@ -195,6 +195,24 @@ impl Vm<'_> {
             return None;
         }
         match name {
+            // There is no hub connection in this runtime. Invalid players and
+            // guests have no membership. A member identity needs a hub result.
+            "IsSubscribed" => {
+                let player = args.first().copied().unwrap_or_else(Val::null);
+                let key = match player.tag {
+                    6 => self.string_of(player.data),
+                    0x29 => self.field_by_name(player, "key").filter(|v| v.tag == 6)
+                        .map(|v| self.string_of(v.data)).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let normalized = super::ckey(&key);
+                let guest = normalized.strip_prefix("guest")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                let result = if key.is_empty() || guest {
+                    Val::num(0.0)
+                } else { Val::null() };
+                Some(Ok(result))
+            }
             "OpenPort" => {
                 let value = args.first().copied().unwrap_or_else(Val::null);
                 let requested = match value.tag {
