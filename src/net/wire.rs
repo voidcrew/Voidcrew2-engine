@@ -3733,6 +3733,20 @@ impl WireWorld {
         Self::read_level_cell(&self.turf_appids, z as usize, xy).unwrap_or(0xffff)
     }
 
+    /// Initialize a connecting player's map control with the negotiated cache
+    /// dimensions. Every cell is empty and there are no area bindings.
+    pub(super) fn empty_view_grids(&self, view: Viewport) -> (Vec<u8>, Vec<u8>) {
+        let (w, h) = view.cache();
+        let cells = usize::from(w.min(self.width)) * usize::from(h.min(self.height));
+        let mut runs = Writer::new();
+        encode_rle(&mut runs, &vec![0xffff; cells]);
+        let mut areas = runs.into_vec();
+        let mut turfs = vec![0; 6]; // cache origin and level
+        turfs.extend_from_slice(&areas);
+        areas.extend_from_slice(&0u16.to_le_bytes()); // area binding count
+        (turfs, areas)
+    }
+
     /// 0x0061: y-outer/x-inner RLE of turf appearance ids.
     #[cfg(test)]
     pub fn map_grid_body(&self, x: u16, y: u16, z: u16) -> Vec<u8> {

@@ -1963,6 +1963,10 @@ fn publish_outbound(
         if matches!(action, Outbound::Disconnect { .. }) {
             server.map_checkpoint("before-disconnect", vm);
             join(server);
+        } else if let Outbound::WinGet { client, .. } = &action
+            && server.needs_constructor_interface(*client)
+        {
+            join(server);
         }
         deliver_outbound(server, vm, action);
     }
