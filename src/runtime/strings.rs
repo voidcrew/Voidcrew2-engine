@@ -125,6 +125,14 @@ impl Storage {
         self.key(id as usize - dmb.len()).expect("issued string id")
     }
 
+    #[inline]
+    fn matches(&self, dmb: &[String], id: u32, key: Key<'_>, text: &str) -> bool {
+        match dmb.get(id as usize) {
+            Some(existing) => existing == text,
+            None => self.key(id as usize - dmb.len()) == Some(key),
+        }
+    }
+
     fn push(&mut self, text: String, recipe: Option<Recipe>) {
         let entry = if let Some(recipe) = recipe {
             self.computed_count += 1;
@@ -172,6 +180,9 @@ impl StringPool {
     pub(crate) fn index_len(&self) -> usize { self.ids.len() }
     pub(crate) fn index_bytes(&self) -> usize { self.ids.allocation_size() }
     pub(crate) fn literal_bytes(&self) -> usize { self.storage.literal_bytes }
+    pub(crate) fn nonempty(&self, index: usize) -> bool {
+        !matches!(self.storage.key(index), None | Some(Key::Literal("")))
+    }
     pub(crate) fn get(&self, index: usize) -> Option<Cow<'_, str>> {
         Some(match self.storage.key(index)? {
             Key::Literal(text) => Cow::Borrowed(text),
@@ -185,7 +196,7 @@ impl StringPool {
 
     pub(crate) fn find(&self, dmb: &[String], text: &str) -> Option<u32> {
         let key = Key::new(text);
-        self.ids.find(self.hashes.hash_one(key), |&id| self.storage.key_for_id(dmb, id) == key).copied()
+        self.ids.find(self.hashes.hash_one(key), |&id| self.storage.matches(dmb, id, key, text)).copied()
     }
 
     pub(crate) fn load_dmb(&mut self, dmb: &[String]) {
@@ -206,7 +217,7 @@ impl StringPool {
         self.load_dmb(dmb);
         let key = Key::new(&text);
         let hash = self.hashes.hash_one(key);
-        let existing = self.ids.find_mut(hash, |&id| self.storage.key_for_id(dmb, id) == key);
+        let existing = self.ids.find_mut(hash, |&id| self.storage.matches(dmb, id, key, &text));
         if let Some(id) = existing.as_deref() && accepts(*id, &text) { return *id; }
         let recipe = match key { Key::Computed(recipe) => Some(recipe), Key::Literal(_) => None };
         let id = u32::try_from(dmb.len() + self.storage.entries.len()).expect("string id overflow");

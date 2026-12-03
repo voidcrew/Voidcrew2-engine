@@ -123,8 +123,7 @@ impl<'a> Vm<'a> {
             if let Some(text) = self.strings.get(index) {
                 return !text.is_empty();
             }
-            return self.world.dyn_strings.borrow().get(index - self.strings.len())
-                .is_some_and(|text| !text.is_empty());
+            return self.world.dyn_strings.borrow().nonempty(index - self.strings.len());
         }
         // A deleted object's references read as null.
         if v.tag == 0x29 {
