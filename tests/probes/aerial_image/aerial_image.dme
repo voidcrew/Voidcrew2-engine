@@ -1,0 +1,29 @@
+// Engine-only worker, publication and DM icon readback.
+#define RD(name) call_ext("rustdream", "byond:" + name)
+
+/world
+    maxx = 1
+    maxy = 1
+    maxz = 1
+    tick_lag = 1
+
+/world/New()
+    ..()
+    spawn(0)
+        var/job = RD("rd_aerial_submit")(2, 2, list("#ff0000#00ff0080", "#0000ff#ffffff"))
+        var/status = job && RD("rd_job_wait")(job)
+        while(job && status < 2)
+            sleep(world.tick_lag)
+            status = RD("rd_job_poll")(job)
+        if(!job || status != 2)
+            world.log << "AERIAL FAIL worker [status]"
+            return
+        var/resource = RD("rd_aerial_resource")(job)
+        RD("rd_job_free")(job)
+        var/mutable_appearance/look = new
+        look.icon = resource
+        var/icon/frame = icon(look.icon)
+        if(frame.Width() == 2 && frame.Height() == 2 && frame.GetPixel(1,1) == "#0000ff" && frame.GetPixel(1,2) == "#ff0000" && frame.GetPixel(2,2) == "#00ff0080")
+            world.log << "AERIAL PASS"
+        else
+            world.log << "AERIAL FAIL readback [frame.Width()]x[frame.Height()] [frame.GetPixel(1,1)] [frame.GetPixel(1,2)] [frame.GetPixel(2,2)]"
