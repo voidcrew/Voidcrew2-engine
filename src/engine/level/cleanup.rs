@@ -223,6 +223,28 @@ pub(crate) fn obligations(
     Ok(flags)
 }
 
+pub(in super::super) fn trace_obligation(vm: &Vm, index: &Index, id: u32, flags: u32, newly_skipped: bool) {
+    let map = vm.world.tiles.as_ref().unwrap();
+    let mut fields = Vec::new();
+    map.stored_fields(id, &mut fields);
+    let details: Vec<_> = fields.into_iter().filter_map(|(field, value)| {
+        let reason = index.schema().value(vm, field, value);
+        (reason != 0).then(|| (vm.string_of(field), reason, value.tag, value.data))
+    }).take(16).collect();
+    let (x, y, z) = tile_xyz(id);
+    let mut registrations = Vec::new();
+    index.visit(vm, Rect { x, y, z, w: 1, h: 1 }, |_, owner, field, flag| {
+        if registrations.len() < 16 { registrations.push((owner, vm.string_of(field), flag)); }
+    });
+    let occupants: Vec<_> = vm.world.contents.borrow().get(id).iter().take(16)
+        .map(|&o| (o, vm.heap().class_of(o).and_then(|n| vm.class_paths.get(n as usize)))).collect();
+    eprintln!("RELEASE-WRITER {}", serde_json::json!({
+        "event": "checked_obligation", "world_time": vm.world.time.get(), "xyz": (x, y, z),
+        "flags": flags, "caused_skip": newly_skipped, "fields": details,
+        "occupants": occupants, "registrations": registrations, "birth": map.created_seq(id),
+    }));
+}
+
 fn serial(cx: &BridgeCx, id: u32) -> Val {
     api::make_text(cx, &format!("{:08x}", cx.vm.heap().created_seq(id)))
 }
@@ -397,6 +419,9 @@ pub(super) fn certificate(
     let flags = &mut census.flags;
     for &i in &op.modified {
         *flags.entry(op.rect.id(i)).or_default() |= WRITTEN;
+    }
+    if let Some(trace) = &vm.engine.bridge.light_trace {
+        trace.certificate(vm, op.rect, flags);
     }
     const LIMIT: usize = 64;
     let mut rows = Vec::new();

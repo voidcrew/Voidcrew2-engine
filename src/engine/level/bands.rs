@@ -468,6 +468,7 @@ impl Install {
 
 #[derive(Default)]
 pub(crate) struct Watch {
+    pub(crate) trace: std::cell::OnceCell<std::rc::Rc<crate::runtime::LightTrace>>,
     checked: std::cell::Cell<bool>,
     rect: std::cell::Cell<Option<Rect>>,
     muted: std::cell::Cell<bool>,
@@ -479,6 +480,7 @@ impl Watch {
     pub(crate) fn checked(&self) -> bool {
         self.checked.get() && self.active()
     }
+    #[track_caller]
     pub(crate) fn checked_region(&self, z: i32, x: i32, y: i32, w: i32, h: i32) {
         let Some(rect) = self
             .rect
@@ -496,7 +498,16 @@ impl Watch {
             ..y.saturating_add(h)
                 .min(i32::from(rect.y) + i32::from(rect.h))
         {
-            dirty.extend((left..right).map(|col| tile_id(col as u16, row as u16, rect.z)));
+            let ids = (left..right).map(|col| tile_id(col as u16, row as u16, rect.z));
+            if let Some(trace) = self.trace.get() {
+                for id in ids {
+                    if dirty.insert(id) {
+                        trace.write(id, "first_checked_region_write", None, None, true);
+                    }
+                }
+            } else {
+                dirty.extend(ids);
+            }
         }
     }
     pub(crate) fn was_resized(&self) -> bool {
@@ -505,9 +516,22 @@ impl Watch {
     pub fn active(&self) -> bool {
         self.rect.get().is_some() && !self.muted.get()
     }
+    #[track_caller]
     pub fn write(&self, id: u32) {
-        if !self.muted.get() && self.rect.get().is_some_and(|r| r.contains(id)) {
-            self.dirty.borrow_mut().insert(id);
+        self.write_field(id, None, None);
+    }
+
+    #[track_caller]
+    pub(crate) fn write_field(&self, id: u32, field: Option<u32>, value: Option<Val>) {
+        let in_watch = !self.muted.get() && self.rect.get().is_some_and(|r| r.contains(id));
+        let inserted = in_watch && self.dirty.borrow_mut().insert(id);
+        if let Some(trace) = self.trace.get() {
+            let first = inserted && self.checked.get();
+            let event = if first { "first_checked_write" }
+                else if in_watch { "already_watched_or_unchecked" }
+                else if self.muted.get() { "band_muted_write" }
+                else { "ordinary_write" };
+            trace.write(id, event, field, value, first);
         }
     }
     pub fn resize(&self) {
@@ -665,10 +689,15 @@ impl Operation {
             let i = self.rect.offset(id);
             if i >= self.cursor {
                 if self.skipped.insert(i) {
+                    if self.checked && let Some(trace) = tiles.band_watch.trace.get() {
+                        trace.write(id, "first_cursor_skip", None, Some(Val::num(self.cursor as f32)), false);
+                    }
                     conflicts.push(id);
                 }
-            } else {
-                self.modified.insert(i);
+            } else if self.modified.insert(i) && self.checked
+                && let Some(trace) = tiles.band_watch.trace.get()
+            {
+                trace.write(id, "first_write_behind_cursor", None, Some(Val::num(self.cursor as f32)), false);
             }
         }
         conflicts
@@ -715,8 +744,12 @@ impl Operation {
         if self.checked {
             let sub = self.span(self.cursor, last);
             let index = vm.engine.bands.cleanup.borrow();
-            for id in bridge::cleanup::obligations(vm, sub, &index, false)?.into_keys() {
-                if self.skipped.insert(self.rect.offset(id)) {
+            for (id, flags) in bridge::cleanup::obligations(vm, sub, &index, false)? {
+                let newly_skipped = self.skipped.insert(self.rect.offset(id));
+                if let Some(trace) = &vm.engine.bridge.light_trace && trace.sample_obligation(id) {
+                    bridge::cleanup::trace_obligation(vm, &index, id, flags, newly_skipped);
+                }
+                if newly_skipped {
                     conflicts.push(id);
                 }
             }
