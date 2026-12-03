@@ -402,16 +402,21 @@ impl Link {
                 let control = r.cstr().ok_or("short winget control")?;
                 let prop = r.cstr().ok_or("short winget property")?;
                 let id = r.u32le().ok_or("short winget id")?;
-                let value = match prop {
-                    b"dpi" => "96",
-                    b"size" => "800x600",
-                    b"is-visible" => "true",
-                    b"type"
-                        if control == b"asset_cache_browser" || control.starts_with(b"tgui") =>
-                    {
-                        "BROWSER"
+                let flag = r.u8().ok_or("short winget flag")?;
+                let value = if flag == 1 || prop == b"type" {
+                    match control {
+                        b"asset_cache_browser" | b"browseroutput" | b"statbrowser" => "BROWSER",
+                        b"tgui_say" => "MAIN",
+                        name if name.starts_with(b"tgui-window-") => "MAIN",
+                        _ => "",
                     }
-                    _ => "",
+                } else {
+                    match prop {
+                        b"dpi" => "96",
+                        b"size" => "800x600",
+                        b"is-visible" => "true",
+                        _ => "",
+                    }
                 };
                 self.send(S2C_WINGET, &winget_reply(value, id))?;
             }
@@ -426,7 +431,26 @@ impl Link {
             S2C_BROWSE => {
                 let html = r.cstr().unwrap_or_default();
                 let params = r.cstr().unwrap_or_default();
-                if r.u8() == Some(0) && html.windows(13).any(|s| s == b"tgui:windowId") {
+                if r.u8() != Some(0) {
+                    return Ok(());
+                }
+                if params == b"window=asset_cache_browser&file=asset_cache_send_verify.htm" {
+                    // The browse queue is FIFO. Only acknowledge the exact
+                    // receipt sent by browse_queue_flush after its assets.
+                    let job = html
+                        .strip_prefix(
+                            b"<script>window.location.href='byond://?asset_cache_confirm_arrival=",
+                        )
+                        .and_then(|rest| rest.strip_suffix(b"'</script>"))
+                        .and_then(|s| std::str::from_utf8(s).ok())
+                        .and_then(|s| s.parse::<u32>().ok());
+                    if let Some(job) = job {
+                        self.send(
+                            C2S_TOPIC,
+                            &topic(&format!("?asset_cache_confirm_arrival={job}")),
+                        )?;
+                    }
+                } else if html.windows(13).any(|s| s == b"tgui:windowId") {
                     let params = String::from_utf8_lossy(params);
                     if let Some(id) = params.split(';').find_map(|s| s.strip_prefix("window=")) {
                         self.window_event(id, "ready")?;
