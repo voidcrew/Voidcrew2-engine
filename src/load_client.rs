@@ -205,6 +205,8 @@ impl Traffic {
 struct Stats {
     rx: Traffic,
     tx: Traffic,
+    compared_appearances: u64,
+    repeated_appearances: u64,
     ready: bool,
     rtts: u64,
     rtt_sum_ms: f64,
@@ -219,6 +221,8 @@ impl Stats {
     fn add(&mut self, s: &Self) {
         self.rx.add(&s.rx);
         self.tx.add(&s.tx);
+        self.compared_appearances += s.compared_appearances;
+        self.repeated_appearances += s.repeated_appearances;
         self.rtts += s.rtts;
         self.rtt_sum_ms += s.rtt_sum_ms;
         self.rtt_max_ms = self.rtt_max_ms.max(s.rtt_max_ms);
@@ -236,15 +240,17 @@ impl Stats {
     fn insert(&self, value: &mut Value, details: bool) {
         value["rx_bytes"] = self.rx.bytes.into();
         value["tx_bytes"] = self.tx.bytes.into();
+        value["sampled_appearances"] = self.compared_appearances.into();
+        value["identical_appearance_repeats"] = self.repeated_appearances.into();
         value["actions"] = self.actions.into();
         value["rtt_count"] = self.rtts.into();
         value["rtt_mean_ms"] = (self.rtts > 0)
             .then(|| self.rtt_sum_ms / self.rtts as f64)
             .into();
         value["rtt_max_ms"] = (self.rtts > 0).then_some(self.rtt_max_ms).into();
+        value["rx_by_kind"] = self.rx.by_kind();
+        value["tx_by_kind"] = self.tx.by_kind();
         if details {
-            value["rx_by_kind"] = self.rx.by_kind();
-            value["tx_by_kind"] = self.tx.by_kind();
             value["action_attempts"] = json!(self.attempted);
             value["action_frames_sent"] = json!(self.sent);
             value["actions_without_target"] = json!(self.unavailable);
@@ -279,6 +285,9 @@ struct Link {
     // The desktop is fixed at 800x600. Voidcrew moves a four-pixel split
     // handle to fit the map and then asks for the map pane's new width.
     map_width: u16,
+    // One representative client compares consecutive definitions of the same
+    // id, without copying the world's entire appearance cache for each link.
+    appearance_bodies: Option<BTreeMap<u32, Vec<u8>>>,
 }
 
 impl Link {
@@ -316,6 +325,7 @@ impl Link {
             action: 0,
             position: [None, None],
             map_width: 500,
+            appearance_bodies: (id == 1).then(BTreeMap::new),
         })
     }
 
@@ -340,6 +350,22 @@ impl Link {
 
     fn receive(&mut self, frame: Frame, now: Instant, stats: &mut Stats) -> Result<(), String> {
         let typ = frame.typ;
+        if typ == S2C_APPEARANCE {
+            if let Some(seen) = &mut self.appearance_bodies {
+                let body = decrypt_body(&frame.payload, self.key)
+                    .map_err(|_| "appearance checksum".to_owned())?;
+                if let Some(id) = body.get(..4) {
+                    let id = u32::from_le_bytes(id.try_into().unwrap());
+                    stats.compared_appearances += 1;
+                    if seen.get(&id) == Some(&body) {
+                        stats.repeated_appearances += 1;
+                    } else {
+                        seen.insert(id, body);
+                    }
+                }
+            }
+            return Ok(());
+        }
         if typ == S2C_QUIT {
             let body = if self.logged_in {
                 decrypt_body(&frame.payload, self.key).unwrap_or_default()
@@ -559,7 +585,9 @@ impl Link {
         if !stats.ready && now.duration_since(self.started) >= Duration::from_secs(180) {
             return Err("did not receive player binding within 180s".into());
         }
-        if self.logged_in && now >= self.next_health {
+        // The VM admission gate accepts gameplay frames after player binding.
+        // A marker sent with the login can be discarded before its first echo.
+        if stats.ready && now >= self.next_health {
             self.send(C2S_KEEPALIVE, &[])?;
             if let Some((_, sent)) = self.marker {
                 if now.duration_since(sent) > Duration::from_secs(120) {

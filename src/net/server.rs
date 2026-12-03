@@ -2737,6 +2737,10 @@ impl Server {
             + w.appids.memory_bytes() + w.refs.memory_bytes();
         Some(serde_json::json!({"cells": w.total_cells(), "objects": w.objects.len(),
             "appearances": w.appearances.len(), "bytes": bytes,
+            "images": self.images.census(), "animations": self.animations.census(),
+            "allocator": w.appids.census(),
+            "overlay_looks": w.layered_appids.len(), "incomplete_overlay_looks": w.layered_missed.len(),
+            "visual_appids": w.visual_appids.len(), "vis_objects": self.vis_objects.len(),
             "manifest_count": self.config.resources.len(), "manifest_bytes": self.config.resources.iter().map(|r| r.data.len()).sum::<usize>()}))
     }
 
@@ -2903,6 +2907,7 @@ impl Server {
     /// as `0x00d8` (`super::vis`). Call after `flush_object_deltas`, so the item records
     /// are already on the wire.
     pub fn flush_vis_contents(&mut self, vm: &Vm<'_>) {
+        let _wire = crate::serve_samples::WireStage::Visibility.time();
         let Some(world) = self.world.as_ref() else { return };
         let mut changed = std::mem::take(&mut self.prepared_vis_dirty);
         changed.extend(vm.take_vis_dirty());
@@ -3418,6 +3423,7 @@ impl Server {
         self.images.held.retain(|conn, _| live.contains(conn));
         let purged = self.images.held.len() != before;
         if let Some(world) = self.world.as_mut() {
+            let _wire = crate::serve_samples::WireStage::StaleImageLooks.time();
             self.images.release_stale_add_appearances(world);
         }
         let fresh: Vec<(u64, u32)> = ready.iter()
@@ -3520,7 +3526,10 @@ impl Server {
             PendingImageFrame { order, conn, frame, children, retracted }
         }).collect();
         self.images.held = held;
-        self.images.release_unheld(world, |object| vm.is_image_object(object));
+        {
+            let _wire = crate::serve_samples::WireStage::UnheldImages.time();
+            self.images.release_unheld(world, |object| vm.is_image_object(object));
+        }
         for &(_, conn, client) in &ready {
             if touched.contains(&conn) {
                 self.images.check_in_step(conn, &client_image_objects(vm, client));
@@ -3631,6 +3640,7 @@ impl Server {
 
     fn flush_images_and_selected_animations(&mut self, vm: &Vm<'_>, images_only: bool) {
         let _pressure = crate::serve_samples::Phase::Images.enter();
+        let _wire = crate::serve_samples::WireStage::Images.time();
         let config = Arc::clone(&self.config);
         let plain = vm.take_plain_image_events();
         let animate_images = vm.take_animate_image_events();
@@ -3639,7 +3649,9 @@ impl Server {
         let update_frames = self.record_animate_image_updates(vm, &config.resources, animate_images);
         let animations = if images_only { vm.take_image_animations() } else { vm.take_animations() };
         let animation_phase = crate::serve_samples::Phase::Animations.enter();
+        let animation_timer = crate::serve_samples::WireStage::Animations.time();
         self.send_animations(vm, animations, &update_frames);
+        drop(animation_timer);
         drop(animation_phase);
         self.flush_image_frames();
         let desired = self.world.as_ref()
@@ -4936,6 +4948,7 @@ impl Server {
         // them in the order their animate() calls ran.
         let mut outgoing: Vec<(u64, u32, AnimFrame)> = Vec::new();
         if let Some(world) = self.world.as_mut() {
+            let _wire = crate::serve_samples::WireStage::RetiredAnimations.time();
             self.animations.prune(world, now);
         }
         for input in inputs {

@@ -158,6 +158,12 @@ pub struct AnimCache {
 }
 
 impl AnimCache {
+    pub(super) fn census(&self) -> serde_json::Value {
+        serde_json::json!({"objects": self.objects.len(),
+            "active_steps": self.objects.values().map(|s| s.len()).sum::<usize>(),
+            "retired_steps": self.retired.len()})
+    }
+
     pub(super) fn snapshot(&self) -> PagedMap<u32, Arc<Vec<CachedAnimStep>>> { self.objects.clone() }
 
     pub fn take(&mut self, object: u32) -> Vec<CachedAnimStep> {

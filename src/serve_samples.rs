@@ -15,7 +15,45 @@ thread_local! {
     static IN_SEND: Cell<bool> = const { Cell::new(false) };
     static SEND: Cell<Duration> = const { Cell::new(Duration::ZERO) };
     static SOCKET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static WIRE_STAGES: Cell<[Duration; WireStage::COUNT]> =
+        const { Cell::new([Duration::ZERO; WireStage::COUNT]) };
     static PRESSURE_ENABLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Inclusive wall times on the game thread. A map-worker interval includes
+/// the join, and the three cache timers can be nested inside HUD/outbound.
+#[derive(Clone, Copy)]
+pub(crate) enum WireStage {
+    StaleImageLooks, UnheldImages, RetiredAnimations, Hud, Views, Mutations,
+    Visibility, Images, Animations, Prepare, Workers, Verbs, Outbound,
+}
+
+impl WireStage {
+    const COUNT: usize = Self::Outbound as usize + 1;
+
+    pub(crate) fn time(self) -> Option<WireStageTimer> {
+        ENABLED.get().then(|| WireStageTimer(self, Instant::now()))
+    }
+
+    fn take() -> serde_json::Value {
+        let names = ["stale_image_looks", "unheld_images", "retired_animations",
+            "hud", "views", "mutations", "visibility", "images", "animations",
+            "map_prepare", "map_workers", "verbs", "outbound"];
+        let times = WIRE_STAGES.replace([Duration::ZERO; Self::COUNT]);
+        names.into_iter().zip(times).map(|(name, time)| {
+            (name.to_owned(), json!(time.as_micros() as u64))
+        }).collect::<serde_json::Map<_, _>>().into()
+    }
+}
+
+pub(crate) struct WireStageTimer(WireStage, Instant);
+
+impl Drop for WireStageTimer {
+    fn drop(&mut self) {
+        let mut times = WIRE_STAGES.get();
+        times[self.0 as usize] += self.1.elapsed();
+        WIRE_STAGES.set(times);
+    }
 }
 
 /// Record the stage active *during* a short RSS spike, including a pass that
@@ -183,6 +221,7 @@ impl Window {
             .map(|bits| u64::from(bits.count_ones()))
             .sum();
         let (icons, pixels, resources) = vm.icon_store.retained_bytes();
+        let (decoded_entries, decoded_bytes, decoded_limit, _) = vm.icon_store.decoded.borrow().memory_stats();
         let fields = heap.memory_sample(vm.class_paths.len());
         let storage = json!({
             "arena_bytes": heap.arena_capacity() * size_of::<crate::runtime::ObjSlot>(),
@@ -200,11 +239,13 @@ impl Window {
             "send_us": distribution(&mut self.sends), "socket_write_us": self.socket_us,
             "connections": connections, "queued_bytes": queued_bytes, "commands": commands.len(),
             "pending_tasks": vm.pending.borrow().len(), "runtime_total": runtime_total, "runtime_sites": runtime_sites,
-            "storage": storage,
+            "storage": storage, "wire_stage_us": WireStage::take(),
             "objects": {"mobs": objects[0], "objs": objects[1], "arena_turfs": objects[2], "areas": objects[3],
                 "other_datums": objects[4], "arena_slots": slots, "virtual_cells": virtual_cells,
                 "list_slots": lists.slot_count(), "dead_lists": dead_lists, "dynamic_strings": vm.world.dyn_strings.borrow().len(),
-                "icons": icons, "decoded_pixel_bytes": pixels, "dynamic_resource_bytes": resources},
+                "icons": icons, "decoded_pixel_bytes": pixels, "dynamic_resource_bytes": resources,
+                "decoded_cache_entries": decoded_entries, "decoded_cache_bytes": decoded_bytes,
+                "decoded_cache_limit": decoded_limit},
             "intervals_sorted_us": self.intervals, "work_sorted_us": self.work, "sends_sorted_us": self.sends,
         });
         eprintln!("[serve-sample] {row}");

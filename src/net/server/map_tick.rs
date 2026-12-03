@@ -207,6 +207,7 @@ impl MapLink {
 
 impl Server {
     pub(crate) fn begin_map_tick(&mut self, vm: &Vm<'_>) {
+        let _wire = crate::serve_samples::WireStage::Prepare.time();
         let _send = crate::serve_samples::SendTimer::start(false);
         self.map_checkpoint("tick-start", vm);
         if self.capture_serial {
@@ -236,6 +237,7 @@ impl Server {
     }
 
     pub(crate) fn finish_map_tick(&mut self, vm: &Vm<'_>) {
+        let _wire = crate::serve_samples::WireStage::Workers.time();
         if self.capture_serial {
             return;
         }

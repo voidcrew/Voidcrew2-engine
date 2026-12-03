@@ -904,6 +904,7 @@ fn sync_client_views(
 ) {
     let _stage = profiler::stage("client views");
     let _pressure = serve_samples::Phase::Views.enter();
+    let _wire = serve_samples::WireStage::Views.time();
     let _send = serve_samples::SendTimer::start(false);
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
@@ -924,6 +925,7 @@ fn refresh_client_huds(
 ) {
     let _stage = profiler::stage("HUD");
     let _pressure = serve_samples::Phase::Hud.enter();
+    let _wire = serve_samples::WireStage::Hud.time();
     let _send = serve_samples::SendTimer::start(false);
     for (connection, client_id) in server.active_vm_clients() {
         server.refresh_client_hud(vm, resources, connection, client_id);
@@ -1807,6 +1809,7 @@ fn dispatch_mouse_ext(
 /// at runtime. Stock DD emits one appearance + clientbind pair per mutation.
 fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
     let _stage = profiler::stage("outbound verb updates");
+    let _wire = serve_samples::WireStage::Verbs.time();
     let _send = serve_samples::SendTimer::start(false);
     let updates = vm.take_verb_updates();
     if updates.is_empty() {
@@ -1852,6 +1855,7 @@ fn flush_map_mutations(
 ) {
     let _stage = profiler::stage("map mutations");
     let _pressure = serve_samples::Phase::Mutations.enter();
+    let _wire = serve_samples::WireStage::Mutations.time();
     let _send = serve_samples::SendTimer::start(false);
     #[cfg(feature = "vm-counters")]
     let _scope = crate::vm_counters::scopes::publication(&vm.exec, vm.now.get());
@@ -1900,6 +1904,7 @@ fn publish_outbound(
     mut map_window: bool,
 ) -> std::time::Duration {
     let mut window_time = std::time::Duration::ZERO;
+    let _wire = serve_samples::WireStage::Outbound.time();
     let _send = serve_samples::SendTimer::start(false);
     let mut join = |server: &mut net::server::Server| {
         if std::mem::take(&mut map_window) {

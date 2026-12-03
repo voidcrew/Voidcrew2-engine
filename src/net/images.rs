@@ -224,6 +224,11 @@ pub struct ImageCache {
 }
 
 impl ImageCache {
+    pub(super) fn census(&self) -> serde_json::Value {
+        serde_json::json!({"ids": self.ids.len(), "looks": self.appearances.len(),
+            "held": self.held.values().map(|h| h.images.len()).sum::<usize>()})
+    }
+
     fn image_id(&mut self, object: u32) -> u32 {
         if let Some(&id) = self.ids.get(&object) {
             return id;

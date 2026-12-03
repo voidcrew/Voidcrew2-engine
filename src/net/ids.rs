@@ -215,6 +215,11 @@ pub struct AppidAllocator {
 }
 
 impl AppidAllocator {
+    pub(super) fn census(&self) -> serde_json::Value {
+        serde_json::json!({"dynamic": self.users.len(), "reserved": self.reserved.len(),
+            "free": self.free.len(), "interned": self.intern.len()})
+    }
+
     pub(crate) fn memory_bytes(&self) -> usize {
         use crate::engine::memory::{map_bytes, vec_bytes};
         (self.reserved.capacity() + self.free.len()) * size_of::<u32>() + map_bytes(&self.users)
