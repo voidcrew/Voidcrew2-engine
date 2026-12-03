@@ -106,6 +106,15 @@ impl Index {
         vm.world.ref_counts.borrow_mut().cleanup = Some(self.journal.clone());
     }
 
+    fn update_dims(&mut self, dims: (u16, u16, u16)) {
+        // Appended planes follow the unvisited suffix in the same linear order.
+        // Existing owners and their aliases still receive normal journal writes.
+        if dims.0 != self.dims.0 || dims.1 != self.dims.1 || dims.2 < self.dims.2 {
+            self.cells = 0;
+        }
+        self.dims = dims;
+    }
+
     pub(in super::super) fn sync(&mut self, vm: &Vm) -> Result<bool, String> {
         if vm.world.ref_counts.borrow().cleanup.is_none() {
             self.init(vm);
@@ -116,10 +125,7 @@ impl Index {
             .as_deref()
             .ok_or("cleanup requires tile storage")?;
         let dims = tiles.dims();
-        if self.dims != dims {
-            self.dims = dims;
-            self.cells = 0;
-        }
+        self.update_dims(dims);
         let (w, h, d) = dims;
         let plane = usize::from(w) * usize::from(h);
         let star = global(vm, "starlight");
@@ -133,10 +139,14 @@ impl Index {
                 return Ok(false);
             }
             if let Some(mut scan) = self.scan.take() {
-                if !self.step(vm, &mut scan) {
+                let (done, touched_edges) = self.step(vm, &mut scan);
+                if !done {
                     self.scan = Some(scan);
                 } else if !scan.refs.targets.is_empty() || !scan.refs.lists.is_empty() {
                     self.by_owner.insert(scan.owner, scan.refs);
+                }
+                if touched_edges && start.elapsed() >= Duration::from_millis(2) {
+                    return Ok(false);
                 }
                 continue;
             }
@@ -229,11 +239,13 @@ impl Index {
     // Readers are admitted only when the current scan and mutation journal
     // are both drained. Removing old edges and publishing new ones can thus
     // be sliced even for singleton elements with thousands of targets.
-    fn step(&mut self, vm: &Vm, scan: &mut Scan) -> bool {
+    // (finished, touched edges or a physical page). Empty owners can share
+    // the outer clock check, while large list/edge scans check every batch.
+    fn step(&mut self, vm: &Vm, scan: &mut Scan) -> (bool, bool) {
         let owner = scan.owner;
         let mut journal = self.journal.changes.borrow_mut();
         let watch = &vm.world.tiles.as_ref().unwrap().band_watch;
-        for _ in 0..128 {
+        for edge in 0..32 {
             if let Some(list) = scan.old.lists.pop_first() {
                 let owners = journal.lists.get_mut(&list).unwrap();
                 owners.remove(&owner);
@@ -273,12 +285,12 @@ impl Index {
                     scan.pages.push((list, f, flag, cursor));
                 }
                 // Charge a physical list page as a full unit of work.
-                return false;
+                return (false, true);
             } else {
-                return true;
+                return (true, edge != 0);
             }
         }
-        false
+        (false, true)
     }
 
     pub(in super::super) fn visit(
@@ -302,5 +314,54 @@ impl Index {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appended_planes_keep_partial_sweep_and_queued_old_owner_edits() {
+        let mut index = Index::default();
+        index.update_dims((10, 12, 3));
+        index.cells = 205;
+        let owner = Some(tile_id(5, 4, 1));
+        index.journal.changes.borrow_mut().pending.insert(owner);
+        index.update_dims((10, 12, 6));
+        assert_eq!(index.cells, 205);
+        assert!(index.journal.changes.borrow().pending.contains(&owner));
+        index.cells = 720;
+        index.update_dims((10, 12, 7));
+        assert_eq!(index.cells, 720);
+        index.update_dims((10, 12, 6));
+        assert_eq!(index.cells, 0);
+        index.cells = 205;
+        index.update_dims((12, 10, 6));
+        assert_eq!(index.cells, 0);
+    }
+
+    #[test]
+    fn long_registration_list_yields_then_applies_aliased_write_across_z_growth() {
+        crate::engine::lighting::with_lighting_fixture(1, |vm, proto| {
+            let tiles = vm.world.tiles.as_ref().unwrap();
+            let owner = tile_id(1, 1, 1);
+            let field = vm.alloc_string("_listen_lookup".into());
+            let old = Val::object(tile_id(2, 2, 2));
+            let list = vm.lists().create(vec![old; 256], false);
+            vm.heap().set(owner, field, Val { tag: 0x28, data: list });
+            let mut index = Index::default();
+            while !index.sync(vm).unwrap() {}
+            assert!(index.by_tile.contains_key(&old.data));
+            let old_cells = index.cells;
+            tiles.grow_z(3, proto);
+            let new = Val::object(tile_id(2, 2, 3));
+            vm.lists().cut(list, 0..256);
+            vm.lists().append(list, &[new], &[]);
+            while !index.sync(vm).unwrap() {}
+            assert_eq!(index.cells, old_cells / 2 * 3);
+            assert!(!index.by_tile.contains_key(&old.data));
+            assert!(index.by_tile[&new.data].contains(&(Some(owner), field, LISTENER)));
+        });
     }
 }
