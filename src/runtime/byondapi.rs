@@ -47,7 +47,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
 /// byondapi.h `CByondValue`: a 1-byte type, padding and a 4-byte ref or float.
@@ -132,6 +132,9 @@ struct QueueInner {
 
 struct ByondApiQueue {
     inner: Mutex<QueueInner>,
+    /// Includes workers publishing an opaque job and jobs awaiting dispatch.
+    /// The collector can test this without taking the worker mutex.
+    opaque_jobs: AtomicUsize,
     dmb_version: AtomicU32,
 }
 
@@ -143,28 +146,32 @@ impl ByondApiQueue {
                 ended: false,
                 pending_awaits: HashSet::new(),
             }),
+            opaque_jobs: AtomicUsize::new(0),
             dmb_version: AtomicU32::new(dmb_version),
         }
     }
 
     fn push(&self, job: Job) {
+        self.opaque_jobs.fetch_add(1, Ordering::AcqRel);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.ended {
+        if inner.ended {
+            self.opaque_jobs.fetch_sub(1, Ordering::Release);
+        } else {
             inner.jobs.push(job);
         }
     }
 
     fn take_jobs(&self) -> Vec<Job> {
-        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).jobs)
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let jobs = std::mem::take(&mut inner.jobs);
+        if !jobs.is_empty() { self.opaque_jobs.fetch_sub(jobs.len(), Ordering::Release); }
+        jobs
     }
 
     fn is_empty(&self) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).jobs.is_empty()
     }
 
-    fn try_is_empty(&self) -> Option<bool> {
-        Some(self.inner.try_lock().ok()?.jobs.is_empty())
-    }
 
     fn is_ended(&self) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).ended
@@ -185,6 +192,7 @@ impl ByondApiQueue {
     fn end(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ended = true;
+        self.opaque_jobs.fetch_sub(inner.jobs.len(), Ordering::Release);
         inner.jobs.clear();
         inner.pending_awaits.clear();
     }
@@ -285,7 +293,7 @@ impl ByondApiState {
     pub(crate) fn try_native_roots(&self, exec: &ExecCtx, mut visit: impl FnMut(Val)) -> Option<()> {
         if self.active.get() {
             let queue = self.queue.try_borrow().ok()?;
-            if !queue.try_is_empty()? {
+            if queue.opaque_jobs.load(Ordering::Acquire) != 0 {
                 return None;
             }
         }
@@ -2093,6 +2101,20 @@ mod tests {
         for (ty, tag) in [(0x01u8, 0x29u8), (0x02, 0x29), (0x21, 0x29), (0x0F, 0x28), (0x06, 0x06), (0x2A, 0x2A), (0x20, 0x20)] {
             assert_eq!(from_c(CByondValue { ty, junk: [0; 3], data: 7 }), Val { tag, data: 7 });
         }
+    }
+
+    #[test]
+    fn opaque_jobs_remain_visible_until_drained_or_cancelled() {
+        let queue = ByondApiQueue::new(516);
+        queue.push(Box::new(|_| {}));
+        queue.push(Box::new(|_| {}));
+        assert_eq!(queue.opaque_jobs.load(Ordering::Acquire), 2);
+        assert_eq!(queue.take_jobs().len(), 2);
+        assert_eq!(queue.opaque_jobs.load(Ordering::Acquire), 0);
+        queue.push(Box::new(|_| {}));
+        queue.end();
+        queue.push(Box::new(|_| {}));
+        assert_eq!(queue.opaque_jobs.load(Ordering::Acquire), 0);
     }
 
     #[test]

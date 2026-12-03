@@ -270,9 +270,13 @@ impl Heap<'_> {
     pub(crate) fn site_value(&self, id: u32, field: u32, member: Option<Member>, position: &Cell<usize>) -> Option<Val> {
         if is_tile(id) { return self.tiles?.site_own(id, field, member, position); }
         let arena = self.objects.borrow();
-        let fields = &arena.get(id as usize)?.fields.0;
+        self.slot_site_value(id, arena.get(id as usize)?, field, member, position)
+    }
+
+    #[inline]
+    pub(crate) fn slot_site_value(&self, id: u32, slot: &ObjSlot, field: u32, member: Option<Member>, position: &Cell<usize>) -> Option<Val> {
         member.and_then(|m| self.bindings.own(id, m))
-            .or_else(|| fields.site_get(member.map_or(field, |m| m.field), position))
+            .or_else(|| slot.fields.0.site_get(member.map_or(field, |m| m.field), position))
     }
 
     fn tag_ids(&self) -> &[u32] {
@@ -767,6 +771,20 @@ impl Heap<'_> {
             self.assign_text_reference(id, kind);
             counted::candidate(self.counts, Val::object(id));
         }
+        id
+    }
+
+    /// Create the final row directly, but leave its zero transition to the new
+    /// opcode after DM initializers and New have returned.
+    pub(crate) fn alloc_for_constructor(&self, class: u32, fields: &[(u32, Val)]) -> u32 {
+        vm_count!(object_allocations);
+        let mut arena = self.objects.borrow_mut();
+        let id = arena.len() as u32;
+        assert!(!is_tile(id), "object arena exhausted its id range");
+        RefCounts::guard_dirty(self.counts, true, id);
+        arena.push(self.new_slot(id, class, fields));
+        self.assign_text_reference(id, self.instance_text_kind(class));
+        self.cleanup_write(id, None);
         id
     }
 
@@ -1434,6 +1452,19 @@ mod storage_tests {
             assert!(heap.arena_capacity() >= 1);
             heap.replace(id, 0, &[]);
             assert_eq!(heap.allocated_created_seq(id), Some(18));
+        });
+    }
+
+    #[test]
+    fn fresh_constructor_row_is_addressable_before_its_zero_transition() {
+        with_test_heap(|heap, counts| {
+            let before = counts.borrow().candidate_seq();
+            let id = heap.alloc_for_constructor(0, &[(4, Val::num(42.0))]);
+            assert_eq!(heap.class_of(id), Some(0));
+            assert_eq!(heap.own(id, 4), Some(Val::num(42.0)));
+            assert_eq!(counts.borrow().candidate_seq(), before);
+            counted::candidate(counts, Val::object(id));
+            assert!(counts.borrow().candidate_seq() > before);
         });
     }
 

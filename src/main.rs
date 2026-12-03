@@ -4427,7 +4427,7 @@ fn run(door: Option<net::door::Settings>) {
             class_init_programs: RefCell::new(HashMap::new()),
             parent_methods: Default::default(),
             constructors: Default::default(),
-            created_cfg: Cell::new(0),
+            created_cfg: Cell::new(Some(0)),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };
@@ -4473,7 +4473,7 @@ fn run(door: Option<net::door::Settings>) {
             }
             println!(
                 "DIAG config_entry objects created = {}, typepath keys stored = {}",
-                vm.created_cfg.get(),
+                vm.created_cfg.take().unwrap_or(0),
                 vm.typekey_sets.get()
             );
             if let Some(listen) = listen.as_deref() {
@@ -5150,7 +5150,7 @@ fn run(door: Option<net::door::Settings>) {
             class_init_programs: RefCell::new(HashMap::new()),
             parent_methods: Default::default(),
             constructors: Default::default(),
-            created_cfg: Cell::new(0),
+            created_cfg: Cell::new(Some(0)),
             typekey_sets: Cell::new(0),
             err_log: RefCell::new(Vec::new()),
         };

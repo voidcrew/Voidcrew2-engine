@@ -101,6 +101,18 @@ impl Counters {
 mod tests {
     use super::*;
     #[test]
+    fn counts_cross_the_direct_prefix_without_aliasing_or_leaking_pages() {
+        let mut counts = Counters::default();
+        let last = (DIRECT - 1) as u32;
+        for id in [last, last + 1, last + 1] { counts.increment(id); }
+        assert_eq!(counts.decrement(last), Some(0));
+        assert_eq!(counts.decrement(last + 1), Some(1));
+        assert_eq!(counts.decrement(last + 1), Some(0));
+        assert!(counts.is_zero(last) && counts.is_zero(last + 1));
+        assert_eq!(counts.len(), DIRECT + 1);
+    }
+
+    #[test]
     fn crossing_the_inline_limit_in_both_directions_keeps_the_exact_count() {
         let mut counts = Counters::default();
         assert_eq!(counts.decrement(301), None);

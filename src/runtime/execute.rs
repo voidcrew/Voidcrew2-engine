@@ -1594,13 +1594,9 @@ impl<'a> Vm<'a> {
                         stack.push(Val::null());
                         continue;
                     };
-                    if self
-                        .class_paths
-                        .get(class_id as usize)
-                        .map(|p| p.contains("config_entry"))
-                        .unwrap_or(false)
-                    {
-                        self.created_cfg.set(self.created_cfg.get() + 1);
+                    if let Some(count) = self.created_cfg.get()
+                        && self.class_paths[class_id as usize].contains("config_entry") {
+                        self.created_cfg.set(Some(count + 1));
                     }
                     let constructor = self.find_new_proc(class_id);
                     if let (Some(list), Some(proc)) = (arglist, constructor) {
@@ -1609,9 +1605,10 @@ impl<'a> Vm<'a> {
                     // Class defaults are resolved lazily on field reads. The
                     // new opcode used to copy ~174 entries into every object,
                     // which is what made a TG world grow to several GB.
-                    let tag = class_type_tag(&self.class_paths[class_id as usize]);
+                    let tag = f.world.class_tags[class_id as usize];
                     let type_tag = if tp.tag == 0x3F { 0x3F } else { tag };
-                    let mut fields = vec![(self.type_field, Val { tag: type_tag, data: class_id })];
+                    let mut fields = smallvec::SmallVec::<[(u32, Val); 2]>::new();
+                    fields.push((self.type_field, Val { tag: type_tag, data: class_id }));
                     if tp.tag == 0x3F {
                         let mut defaults = HashMap::new();
                         self.image_defaults(class_id, &mut defaults);
@@ -1638,21 +1635,20 @@ impl<'a> Vm<'a> {
                     if replaced_turf {
                         self.observe_lighting_turf(location);
                     }
-                    let id = if replaced_turf {
-                        if let Some(area) = area { heap.retire_turf_area(location.data, area); }
-                        location.data
-                    } else {
-                        // Heap::alloc queues live objects immediately. Reserve an id so a
-                        // constructor's nested safe point cannot reclaim it before return.
-                        heap.alloc(DELETED_CLASS, &[])
-                    };
                     if let Some(area) = area {
                         fields.push((f.world.loc_id_spatial, area));
                     }
-                    if replaced_turf && let Some(tiles) = self.world.tiles.as_deref() {
-                        crate::engine::level::vertical::retire_air(self, tiles, id);
-                    }
-                    heap.replace(id, class_id, &fields);
+                    let id = if replaced_turf {
+                        let id = location.data;
+                        if let Some(area) = area { heap.retire_turf_area(id, area); }
+                        if let Some(tiles) = self.world.tiles.as_deref() {
+                            crate::engine::level::vertical::retire_air(self, tiles, id);
+                        }
+                        heap.replace(id, class_id, &fields);
+                        id
+                    } else {
+                        heap.alloc_for_constructor(class_id, &fields)
+                    };
                     // This opcode historically claimed the inherited turf loc as an edge.
                     // Other turf loc writes use the heap's untracked map link.
                     if let Some(area) = area {
@@ -1680,10 +1676,10 @@ impl<'a> Vm<'a> {
                             return Err("new depth exceeded".into());
                         }
                         self.call_frame(proc, nargs, depth + 1, obj, f)?;
-                    } else if self.is_image_value(f, obj) {
-                        self.apply_image_args(f, id, &nargs, &named)?;
-                    } else {
-                        if let Some(result) = self.image_builtin_new(obj, &nargs, f) {
+                    } else if f.heap().class_of(id).is_some_and(|class| self.is_image_family(class)) {
+                        if self.is_image_value(f, obj) {
+                            self.apply_image_args(f, id, &nargs, &named)?;
+                        } else if let Some(result) = self.image_builtin_new(obj, &nargs, f) {
                             result?;
                         }
                     }

@@ -2471,7 +2471,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) density_id: u32,
     pub(crate) opacity_id: u32,
     pub(crate) view_size: (i32, i32),
-    pub(crate) created_cfg: Cell<u32>,
+    pub(crate) created_cfg: Cell<Option<u32>>,
     pub(crate) typekey_sets: Cell<u32>,
     pub(crate) err_log: RefCell<Vec<String>>,
 }
@@ -3489,7 +3489,7 @@ pub(super) mod multi_vm_tests {
                 density_id: id_of("density"),
                 opacity_id: id_of("opacity"),
                 view_size: (15, 15),
-                created_cfg: Cell::new(0),
+                created_cfg: Cell::new(None),
                 typekey_sets: Cell::new(0),
                 err_log: RefCell::new(Vec::new()),
             }

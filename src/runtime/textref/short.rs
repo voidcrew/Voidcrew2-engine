@@ -34,13 +34,44 @@ impl RecentPage {
     }
 }
 
+// A short-lived datum often reuses a low public number many times. Keep
+// that bounded prefix directly addressable in both directions.
+#[derive(Default)]
+struct SlotOwners {
+    low: Vec<u32>,
+    high: SparseIds,
+}
+
+impl SlotOwners {
+    const LIMIT: usize = 4096;
+
+    #[inline]
+    fn get(&self, slot: usize) -> Option<u32> {
+        if slot >= Self::LIMIT { return self.high.get(slot); }
+        self.low.get(slot).copied().filter(|&owner| owner != UNBOUND)
+    }
+
+    fn set(&mut self, slot: usize, owner: u32) {
+        if slot >= Self::LIMIT { self.high.set(slot, owner); return; }
+        if self.low.len() <= slot { self.low.resize(slot + 1, UNBOUND); }
+        self.low[slot] = owner;
+    }
+
+    fn clear(&mut self, slot: usize) {
+        if slot >= Self::LIMIT { self.high.take(slot); }
+        else { self.low[slot] = UNBOUND; }
+    }
+
+    fn bytes(&self) -> usize { self.low.capacity() * size_of::<u32>() + self.high.bytes() }
+}
+
 #[derive(Default)]
 pub(super) struct ShortSlots {
     direct: IdBits,
     exposed: IdBits,
     recent: RecentPage,
     by_handle: HashTable<u32>, // stores only slots; by_slot owns the handle used for equality
-    by_slot: SparseIds,
+    by_slot: SlotOwners,
     free: Vec<u32>,
     // The first possible never-issued slot when the natural handle exceeds 24 bits.
     next: u32,
@@ -140,7 +171,7 @@ impl ShortSlots {
                 .ok().map(|entry| entry.remove().0)
         };
         let slot = if let Some(slot) = remapped {
-            self.by_slot.take(slot as usize);
+            self.by_slot.clear(slot as usize);
             slot
         } else if handle <= MAX_TEXT_SLOT && self.direct.contains(handle) {
             self.direct.remove(handle);
