@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::sync::Mutex;
 use std::io::{Read, Write};
 
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
@@ -25,7 +25,7 @@ pub(super) struct Archive {
     rows: Vec<Row>,
     next: usize,
     hot_bytes: usize,
-    cache: RefCell<Option<(usize, String)>>,
+    cache: Mutex<Option<(usize, String)>>,
 }
 
 impl Archive {
@@ -48,6 +48,14 @@ impl Archive {
         index as u32
     }
 
+    pub(super) fn pop_last(&mut self, index: u32) -> usize {
+        assert_eq!(index as usize + 1, self.rows.len());
+        let len = self.rows.pop().unwrap().len;
+        if self.next > index as usize { self.next -= 1; } else { self.hot_bytes -= len; }
+        if self.cache.get_mut().unwrap().as_ref().is_some_and(|(old, _)| *old == index as usize) { *self.cache.get_mut().unwrap() = None; }
+        len
+    }
+
     pub(super) fn hash(&self, index: u32) -> u64 { self.rows[index as usize].hash }
 
     pub(super) fn get(&self, index: u32) -> Cow<'_, str> {
@@ -55,7 +63,7 @@ impl Archive {
         match &row.bytes {
             Bytes::Plain(text) => Cow::Borrowed(text),
             Bytes::Deflated(bytes) => {
-                let mut cache = self.cache.borrow_mut();
+                let mut cache = self.cache.lock().unwrap();
                 if let Some((old, text)) = cache.as_ref() && *old == index as usize {
                     return Cow::Owned(text.clone());
                 }
@@ -72,7 +80,7 @@ impl Archive {
     }
 
     pub(super) fn memory(&self) -> (usize, usize, usize, usize) {
-        let mut buffers = self.cache.borrow().as_ref().map_or(0, |(_, text)| text.capacity());
+        let mut buffers = self.cache.lock().unwrap().as_ref().map_or(0, |(_, text)| text.capacity());
         let mut archived = 0;
         let mut compressed = 0;
         for row in &self.rows {

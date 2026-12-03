@@ -374,6 +374,13 @@ impl<'a> Vm<'a> {
         text
     }
 
+    /// Only a newly issued independent spelling can relinquish its last row.
+    pub(super) fn new_text_argument(&self, text: String) -> (u32, bool) {
+        let next = self.strings.len() + self.world.dyn_strings.borrow().len();
+        let id = self.alloc_string(text);
+        (id, id as usize == next && self.world.dyn_strings.borrow().last_insert_had_no_alias)
+    }
+
     pub(crate) fn alloc_string(&self, s: String) -> u32 {
         self.world.dyn_strings.borrow_mut().intern(self.strings, s, self.exec.current_proc(),
             |id, text| self.string_raw.get(id as usize).is_none_or(|raw| text_bytes_match(raw, text)))
@@ -1305,7 +1312,13 @@ impl<'a> Vm<'a> {
             "Join" => {
                 let arg = |i: usize| argv.get(i).copied().unwrap_or_else(Val::null);
                 let out = self.join_list(f, id, arg(0), arg(1), arg(2));
-                Ok(Val { tag: 0x06, data: self.alloc_string(out) })
+                let len = out.len();
+                if len < 128 { return Ok(Val { tag: 6, data: self.alloc_string(out) }); }
+                let (id, fresh) = self.new_text_argument(out);
+                if fresh {
+                    self.world.dyn_strings.borrow_mut().last_join = Some((f as *const Frame as usize, id, len, self.exec.current_proc()));
+                }
+                Ok(Val { tag: 6, data: id })
             }
             "Add" => {
                 // dd.exe: a list argument adds its items and carries their values.

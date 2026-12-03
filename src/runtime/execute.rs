@@ -143,6 +143,34 @@ fn callback_operands<'s>(op: u32, operand: Option<&u32>, stack: &'s [Val]) -> &'
     }
 }
 
+#[derive(Clone, Copy)]
+struct TemporaryArgument { call_pc: usize, after: usize, id: u32, len: usize, proc: usize }
+
+/// Between creation and the external call, permit only pushes of static text.
+fn legacy_argument_site(words: &[u32], mut pc: usize) -> Option<(usize, usize)> {
+    let mut after = 0;
+    while let Some([0x60, tag, _, ..]) = words.get(pc..) {
+        if *tag & 255 != 6 { return None; }
+        pc += 3;
+        after += 1;
+    }
+    matches!(words.get(pc..), Some([0x116, argc, ..]) if after < *argc as usize).then_some((pc, after))
+}
+
+/// Ordinary literal bytes and plain text insertions have no DM callbacks or
+/// article/ref side effects. More complex format codes use the interpreter.
+fn simple_text_format(pattern: &[u8]) -> Option<usize> {
+    let mut count = 0;
+    let mut bytes = pattern.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte == 0xff {
+            if !matches!(bytes.next(), Some(1 | 2)) { return None; }
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
 /// Map pixels per tile edge (world.icon_size 32).
 const PIXELS_PER_TILE: i32 = 32;
 
@@ -220,6 +248,28 @@ fn temporary_text_is_consumed_before_it_reaches_the_pool() {
         let mut stack = vec![obj];
         let Ok(Outcome::Done(escaped)) = vm.exec(&[0x148, 0x12], &mut f, 0, &mut stack, 0) else { panic!("escaping text"); };
         assert_eq!(vm.world.dyn_strings.borrow().find(vm.strings, &raw), Some(escaped.data));
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn transient_copytext_fragments_reach_only_the_final_spelling() {
+    use crate::bytecode::AM_LOCAL;
+    crate::runtime::with_test_vm(|vm| {
+        let mut f = vm.standalone_frame(Val::null(), 0);
+        let dna = Val { tag: 6, data: vm.alloc_string("TACGAT".into()) };
+        let marker = vm.alloc_string("X".into());
+        f.locals = vec![dna, Val::num(3.0)];
+        let literal_tag = ((marker >> 16) << 8) | 6;
+        let words = [0x6e, 0x60, literal_tag, marker & 0xffff, 0x3e, 0x33, AM_LOCAL, 0,
+            0x33, AM_LOCAL, 1, 0x50, 1, 0x3e, 0x60, 0, 0, 0x6e, 0x3e, 0x12];
+        let mut stack = vec![dna, Val::num(1.0), Val::num(3.0)];
+        let Ok(Outcome::Done(value)) = vm.exec(&words, &mut f, 0, &mut stack, 0) else { panic!("copytext"); };
+        assert_eq!(vm.string_of(value.data), "TAXGAT");
+        let pool = vm.world.dyn_strings.borrow();
+        for fragment in ["TA", "TAX", "GAT"] { assert_eq!(pool.find(vm.strings, fragment), None); }
+        assert_eq!(simple_text_format(b"\"\xff\x02\":\xff\x01"), Some(2));
+        assert_eq!(simple_text_format(b"\xff\x04"), None);
     });
 }
 
@@ -477,16 +527,86 @@ impl<'a> Vm<'a> {
             "screen_len": screen.map(|list| self.lists().len(list.data))})
     }
 
+    fn text_operand(&self, text: String, words: &[u32], pc: usize, enabled: bool, f: &Frame,
+        pending: &mut Option<TemporaryArgument>) -> Val {
+        if enabled && text.len() >= 128 && self.exec.text_dispatch.get() == super::refcount::TextDispatch::TickCollector {
+            let site = legacy_argument_site(words, pc).or_else(|| {
+                // file_append(json + LF, "[directory]/filename") leaves the
+                // first operand on the stack while formatting a scalar path.
+                let [0x33, crate::bytecode::AM_GLOBAL, global, 0x02, pattern, 1, 0x116, 2, ..] = words.get(pc..)? else { return None };
+                let value = *f.world.globals.borrow().get(*global as usize)?;
+                (value.tag == 6 && simple_text_format(self.string_raw.get(*pattern as usize)?) == Some(1))
+                    .then_some((pc + 6, 1))
+            });
+            if let Some((call_pc, after)) = site {
+                let len = text.len();
+                let (id, fresh) = self.new_text_argument(text);
+                if fresh { *pending = Some(TemporaryArgument { call_pc, after, id, len, proc: self.exec.current_proc() }); }
+                return Val { tag: 6, data: id };
+            }
+        }
+        Val { tag: 6, data: self.alloc_string(text) }
+    }
+
     /// Interpolated text, concatenation and ref() often feed an immediate consumer.
     /// These instructions cannot publish their temporary operand. Compare using
     /// the canonical ID to preserve DMB duplicates and distinct raw-byte twins.
     fn push_generated_text(&self, text: String, words: &[u32], pc: &mut usize, budget: &mut u64,
-        pair: bool, f: &mut Frame, stack: &mut Vec<Val>) {
+        pair: bool, f: &mut Frame, stack: &mut Vec<Val>, temporary: &mut Option<TemporaryArgument>) {
         // A pending small-world release can call Del at the next dispatch boundary.
         let tail = if pair && self.exec.text_dispatch.get() != super::refcount::TextDispatch::Pending
             && !self.debug.len && *budget % 16384 < 16381 {
             words.get(*pc..).unwrap_or_default()
         } else { &[][..] };
+        // Format without interning its text operand. A ternary often jumps
+        // directly from json_encode(value) to the enclosing interpolation.
+        let (format, jump) = match tail {
+            [0x0f, target, ..] if (*target as usize) > *pc => (words.get(*target as usize..).unwrap_or_default(), true),
+            _ => (tail, false),
+        };
+        if let [0x02, pattern, argc, ..] = format && *argc != 0 && (*argc as usize - 1) <= stack.len()
+            && let Some(pattern) = self.string_raw.get(*pattern as usize)
+            && let Some(count) = simple_text_format(pattern) && count == *argc as usize
+            && stack[stack.len() - (count - 1)..].iter().all(|v| v.tag == 6)
+        {
+            const RAW: Val = Val { tag: 0xfe, data: 0 };
+            stack.push(RAW);
+            let args = pop_arguments(stack, count);
+            let out = dm_format_str(pattern, &args, |v, _, _| {
+                if v == RAW { text.clone() } else { self.string_of(v.data) }
+            }, |_| unreachable!());
+            if jump { *pc = tail[1] as usize; *budget += 1; }
+            #[cfg(feature = "vm-counters")]
+            { if jump { crate::vm_counters::instruction(0x0f); } crate::vm_counters::instruction(0x02); }
+            *pc += 3;
+            *budget += 1;
+            stack.push(Val { tag: 6, data: self.alloc_string(out) });
+            return;
+        }
+        // copytext(a, ...) + literal + copytext(b, n + 1) occurs in DM's
+        // random sequence mutation. All intervening reads are frame slots.
+        if let [0x60, tag, _, 0x3e, 0x33, crate::bytecode::AM_LOCAL, _, 0x33, crate::bytecode::AM_LOCAL, _,
+                0x50, 1, 0x3e, 0x60, 0, 0, 0x6e, 0x3e, ..] = tail
+            && *tag & 255 == 6 && *budget % 16384 < 16373
+            && let Some((source, _)) = self.frame_operand(f, words, *pc + 5) && source.tag == 6
+            && let Some((index, _)) = self.frame_operand(f, words, *pc + 8) && index.tag == 0x2a
+        {
+            let mut pos = *pc + 1;
+            let literal = decode_value_val(words, &mut pos);
+            let mut joined = text;
+            self.append_text_value(&mut joined, literal);
+            let full = self.string_of(source.data);
+            let span = full.len() as i64;
+            let start = (index.as_f32() + 1.0) as i64;
+            let begin = if start < 0 { (span + start).max(0) } else { start.saturating_sub(1).clamp(0, span) };
+            joined.push_str(&String::from_utf8_lossy(&full.as_bytes()[begin as usize..]));
+            #[cfg(feature = "vm-counters")]
+            for op in [0x60, 0x3e, 0x33, 0x33, 0x50, 0x3e, 0x60, 0x6e, 0x3e] { crate::vm_counters::instruction(op); }
+            *pc += 18;
+            *budget += 9;
+            stack.push(Val { tag: 6, data: self.alloc_string(joined) });
+            return;
+        }
         let value = match tail {
             [op @ (0x6d | 0x14d), ..] if *op == 0x14d || !text.contains('\u{fffd}') => {
                 Val::num(if *op == 0x14d { text.chars().count() } else { text.len() } as f32)
@@ -505,6 +625,18 @@ impl<'a> Vm<'a> {
                 };
                 f.flag = equal == (*op == 0x37);
                 Val::num(u8::from(f.flag) as f32)
+            }
+            [0x60, tag, _, 0x3e, ..] if *tag & 255 == 6 => {
+                let mut pos = *pc + 1;
+                let suffix = decode_value_val(words, &mut pos);
+                let mut joined = text;
+                self.append_text_value(&mut joined, suffix);
+                #[cfg(feature = "vm-counters")]
+                { crate::vm_counters::instruction(0x60); crate::vm_counters::instruction(0x3e); }
+                *pc += 4;
+                *budget += 2;
+                stack.push(self.text_operand(joined, words, *pc, true, f, temporary));
+                return;
             }
             [0x3e, ..] if stack.last().is_some_and(|left| left.tag == 6
                 && (left.data as usize) < self.strings.len() + self.world.dyn_strings.borrow().len()) => {
@@ -547,7 +679,7 @@ impl<'a> Vm<'a> {
                 return;
             }
             _ => {
-                stack.push(Val { tag: 6, data: self.alloc_string(text) });
+                stack.push(self.text_operand(text, words, *pc, !tail.is_empty(), f, temporary));
                 return;
             }
         };
@@ -1141,6 +1273,7 @@ impl<'a> Vm<'a> {
         // `PushCache`, arguments, `PopCache`, `Call static_proc[...]`. Remember the
         // PopCache so the call uses the restored cache as its receiver instead of
         // falling back to `src` when the proc's owner matches the caller's owner.
+        let mut temporary_argument = None;
         let mut pending_cache_receiver = false;
         // Where the last compound assignment's variable operand starts: `PushEval`
         // (0x13f) decodes and reads it again when the assignment is used as a value
@@ -1669,7 +1802,19 @@ impl<'a> Vm<'a> {
                     let args = stack.split_off(start);
                     let function = stack.pop().unwrap_or_else(Val::null);
                     let library = stack.pop().unwrap_or_else(Val::null);
-                    match self.call_ext(f, depth, library, function, &args)? {
+                    let temporary = temporary_argument.take().filter(|t: &TemporaryArgument| t.call_pc == here
+                        && args.iter().rev().nth(t.after).is_some_and(|v| v.tag == 6 && v.data == t.id)
+                        && function.tag == 6 && library.tag == 6
+                        && matches!(self.string_of(function.data).as_str(), "file_append" | "dmi_create_png" | "log_write")
+                        && matches!(self.string_of(library.data).rsplit(['/', '\\']).next(),
+                            Some("rust_g" | "rust_g.dll" | "rust_g64.dll" | "librust_g.so")));
+                    let epoch = temporary.map(|_| self.world.dyn_strings.borrow().native_api_epoch.load(std::sync::atomic::Ordering::Relaxed));
+                    let result = self.call_ext(f, depth, library, function, &args)?;
+                    if let (Some(t), Some(epoch), super::byondapi::ApiCall::Value(v)) = (temporary, epoch, &result)
+                        && !(v.tag == 6 && v.data == t.id) {
+                        self.world.dyn_strings.borrow_mut().release_native_arg(self.strings, t.id, t.len, t.proc, epoch);
+                    }
+                    match result {
                         super::byondapi::ApiCall::Value(v) => stack.push(v),
                         super::byondapi::ApiCall::Wait(h) => {
                             crate::engine::park::park(self, words, pc, stack, f, h);
@@ -1745,8 +1890,7 @@ impl<'a> Vm<'a> {
                 0x138 => {
                     let v = stack.pop().unwrap_or(Val::null());
                     let out = self.json_encode_val(f, &v);
-                    let id = self.alloc_string(out);
-                    stack.push(Val { tag: 0x06, data: id });
+                    self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 // JSON_STRICT's permissive-grammar counterpart remains incomplete;
                 // comment handling is independent of that bit.
@@ -1901,7 +2045,7 @@ impl<'a> Vm<'a> {
                 }
                 0x148 => {
                     let v = stack.pop().unwrap_or(Val::null());
-                    self.push_generated_text(self.ref_text(v), words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack);
+                    self.push_generated_text(self.ref_text(v), words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 0x14e => {
                     let end = stack.pop().unwrap_or(Val::null()).as_f32() as i64;
@@ -2140,7 +2284,17 @@ impl<'a> Vm<'a> {
                         pending_cache_receiver.then(|| f.cache.get())
                     };
                     pending_cache_receiver = false;
+                    let native_site = if op == 0x29 && words.get(pc) == Some(&0x116) && pair
+                        && self.exec.text_dispatch.get() == super::refcount::TextDispatch::TickCollector {
+                        self.world.dyn_strings.borrow_mut().last_join = None;
+                        legacy_argument_site(words, pc)
+                    } else { None };
                     let r = self.invoke(var, argv, f, depth, arglist, receiver)?;
+                    if let Some((call_pc, after)) = native_site && r.tag == 6
+                        && let Some((frame, id, len, proc)) = self.world.dyn_strings.borrow_mut().last_join.take()
+                        && frame == f as *const Frame as usize && r.data == id {
+                        temporary_argument = Some(TemporaryArgument { call_pc, after, id, len, proc });
+                    }
                     if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
                         return Ok(Outcome::Yielded);
@@ -3245,7 +3399,7 @@ impl<'a> Vm<'a> {
                     for value in stack.drain(start..) {
                         self.append_text_value(&mut out, value);
                     }
-                    self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack);
+                    self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 0x60 => {
                     if let Some(Instruction { next, operands: Operands::Constant(value), .. }) = instruction {
@@ -3460,8 +3614,7 @@ impl<'a> Vm<'a> {
                     let e0 = if end == 0 { len } else { boundary(end) } as usize;
                     let e0 = e0.max(s0);
                     let out = String::from_utf8_lossy(&bytes[s0..e0]).into_owned();
-                    let id = self.alloc_string(out);
-                    stack.push(Val { tag: 0x06, data: id });
+                    self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 // splicetext(Text, Start, End, Insert) / splicetext_char(...).
                 0x15f | 0x160 => {
@@ -4927,7 +5080,7 @@ impl<'a> Vm<'a> {
                     let argv = pop_arguments(stack, argc);
                     let pat = self.string_raw.get(pid as usize).map(Vec::as_slice).unwrap_or_default();
                     let out = self.format_in(f, pat, &argv, depth)?;
-                    self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack);
+                    self.push_generated_text(out, words, &mut pc, &mut budget, pair && _operands.is_none(), f, stack, &mut temporary_argument);
                 }
                 // `f["key"] << value` stores into a savefile rather than
                 // emitting output.

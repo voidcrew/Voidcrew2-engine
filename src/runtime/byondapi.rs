@@ -478,6 +478,11 @@ fn api_with_await_hint<R: Send + 'static>(
     await_hint: Option<u32>,
     op: impl FnOnce(&Vm, &Ctx) -> Result<R, ApiError> + Send + 'static,
 ) -> Option<R> {
+    let op = move |vm: &Vm, cx: &Ctx| {
+        // Even an ID-only native callback may publish a guessed string ID.
+        vm.world.dyn_strings.borrow().native_api_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        op(vm, cx)
+    };
     if on_vm_thread() {
         let Some(cx) = current() else {
             // Outside any call_ext() (a library callback, say): run now with a fresh
