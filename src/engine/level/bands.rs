@@ -253,7 +253,8 @@ impl Install {
         for c in &mut data.cells {
             let class = data.classes[c.class as usize];
             let eager = c.image != 0
-                && (plane.is_none()
+                && (tiles.vertical.get(class).is_some_and(vertical::Vertical::transparent)
+                    || plane.is_none()
                     || !eligible[c.look as usize]
                     || ((stacked || lit[c.area as usize]) && tiles.image_version(c.image) < 3));
             let mut index = c.look;
@@ -1051,6 +1052,11 @@ impl Install {
                         data: list,
                     },
                 );
+            }
+        }
+        if self.plane.is_some_and(|p| p.stacked()) && tiles.vertical.active() {
+            for id in sub.ids() {
+                vertical::replaced(vm, tiles, id);
             }
         }
     }
