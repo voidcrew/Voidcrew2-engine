@@ -3040,7 +3040,9 @@ impl Server {
             if !self.lifecycle.admitted(&client) || client.vm_client.is_none() { continue; }
             client.send(WORLD_REBOOT, &[]);
             if client.flush().is_err() { continue; }
-            let mut next = Client::new(client.stream, client.map.addr, client.map.conn_id, client.show_popup_menus);
+            let mut next = Client::new(client.stream, client.map.addr, client.map.conn_id, &self.config);
+            // The link keeps the menu setting its client already has until the next world changes it.
+            next.show_popup_menus = client.show_popup_menus;
             next.reader = client.reader;
             next.door_pass = client.door_pass;
             next.map.out = client.map.out;
