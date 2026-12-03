@@ -277,13 +277,29 @@ pub(super) fn sync(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     )))
 }
 
-pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, String> {
+#[derive(Default)]
+pub(super) struct Census {
+    next_row: u16,
+    flags: Flags,
+}
+
+/// Keep the release watch open across census slices. Writes to previously
+/// visited cells, lighting changes and cross-coordinate registrations all enter
+/// the same journal as writes during replacement. Finish syncs it before sealing.
+pub(super) fn certificate(
+    cx: &BridgeCx,
+    op: &bands::Operation,
+    census: &mut Census,
+    max_rows: u16,
+) -> Result<Option<Val>, String> {
     let vm = cx.vm;
     let tiles = op.rect.check(vm)?;
     let index = vm.engine.bands.cleanup.borrow();
-    let mut flags = obligations(vm, op.rect, &index, false)?;
+    let height = max_rows.min(op.rect.h - census.next_row);
+    let strip = Rect { y: op.rect.y + census.next_row, h: height, ..op.rect };
+    let mut flags = obligations(vm, strip, &index, false)?;
     vm.world
-        .light_cleanup_cells(op.rect, true, |id, source, receiver| {
+        .light_cleanup_cells(strip, true, |id, source, receiver| {
             *flags.entry(id).or_default() |= if source {
                 EMITTER
             } else if receiver {
@@ -292,7 +308,9 @@ pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, S
                 SHAFT
             };
         });
-    for (i, id) in op.rect.ids().enumerate() {
+    let first = usize::from(census.next_row) * usize::from(op.rect.w);
+    for (offset, id) in strip.ids().enumerate() {
+        let i = first + offset;
         let mut reason = 0;
         if tiles.class_of(id) != Some(op.proto.class) {
             reason |= PROTOTYPE;
@@ -302,9 +320,6 @@ pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, S
         }
         if op.births.serial(i) != Some(tiles.created_seq(id)) {
             reason |= GENERATION;
-        }
-        if op.modified.contains(&i) {
-            reason |= WRITTEN;
         }
         if index.schema().init.iter().any(|&f| {
             vm.heap()
@@ -316,6 +331,17 @@ pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, S
         if reason != 0 {
             *flags.entry(id).or_default() |= reason;
         }
+    }
+    census.flags.extend(flags);
+    census.next_row += height;
+    if census.next_row < op.rect.h {
+        return Ok(None);
+    }
+    // A write behind either cursor invalidates the receipt, even if it put
+    // the same value back. Include writes since the first verification slice.
+    let flags = &mut census.flags;
+    for &i in &op.modified {
+        *flags.entry(op.rect.id(i)).or_default() |= WRITTEN;
     }
     const LIMIT: usize = 64;
     let mut rows = Vec::new();
@@ -335,7 +361,7 @@ pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, S
     let plane_links = vm.world.light_plane_registered(op.rect);
     let coords =
         |items: &BTreeSet<usize>| object_list(cx, items.iter().map(|&i| op.rect.id(i)).collect());
-    Ok(api::make_assoc(
+    Ok(Some(api::make_assoc(
         cx,
         &[
             (
@@ -358,7 +384,7 @@ pub(super) fn certificate(cx: &BridgeCx, op: &bands::Operation) -> Result<Val, S
             ("written_behind", coords(&op.modified)),
             ("conflicts", coords(&op.skipped)),
         ],
-    ))
+    )))
 }
 
 fn registration_rows(cx: &BridgeCx, index: &Index, r: Rect, offset: usize) -> (usize, Val) {

@@ -1,7 +1,7 @@
 //! Single-level seedRuins. Coordinates are local to the tenant footprint.
 use super::bridge::{class, record, uint};
 use super::spec::{
-    NO_RUINS, TypeId,
+    CLASSIC_SURFACE_AREA, NO_RUINS, TypeId,
     emit::{Grid, Random, Rect},
 };
 use crate::engine::bridge::{self as api, BridgeCx};
@@ -181,8 +181,9 @@ pub(super) fn plan(
     if pool.entries.is_empty() {
         return Ok(placed);
     }
-    let mut budget = pool.budget;
-    let mut minerals = pool.minerals;
+    let area_scale = (grid.level.turf.len() as f32 / CLASSIC_SURFACE_AREA as f32).max(1.);
+    let mut budget = pool.budget * area_scale;
+    let mut minerals = pool.minerals * area_scale;
     let mut available = Vec::new();
     let mut forced = VecDeque::new();
     for (i, c) in pool

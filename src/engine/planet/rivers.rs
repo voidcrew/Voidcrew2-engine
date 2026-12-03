@@ -22,6 +22,60 @@ fn heading(cell: usize, target: usize, width: usize) -> usize {
         .unwrap()
 }
 
+// One eligible headwater or junction per patch of roughly one ordinary node's
+// catchment. Empty patches (eg. a filtered biome) contribute no nodes.
+fn wide_network(
+    eligible: &[usize],
+    w: usize,
+    h: usize,
+    count: u8,
+    rng: &mut Random,
+) -> Vec<(usize, usize)> {
+    let spacing = (CLASSIC_SURFACE_AREA as f64 / f64::from(count)).sqrt();
+    let nx = ((w as f64 / spacing).round() as usize).max(1);
+    let ny = ((h as f64 / spacing).round() as usize).max(1);
+    let mut patches = vec![(0u64, 0usize); nx * ny];
+    for &c in eligible {
+        let patch = &mut patches[(c / w * ny / h) * nx + c % w * nx / w];
+        patch.0 += 1;
+        if rng.below(patch.0) == 0 {
+            patch.1 = c;
+        }
+    }
+    let nodes: Vec<_> = patches
+        .into_iter()
+        .filter(|p| p.0 != 0)
+        .map(|p| p.1)
+        .collect();
+    let Some(&start) = nodes.first() else {
+        return Vec::new();
+    };
+    // Join each patch to the closest available branch (Euclidean minimum
+    // spanning tree). Random long chords would multiply channel length as
+    // well as node density when the planet gets wider.
+    let mut nearest = vec![(u64::MAX, start); nodes.len()];
+    let mut joined = vec![false; nodes.len()];
+    let mut current = 0;
+    let mut edges = Vec::with_capacity(nodes.len() - 1);
+    loop {
+        joined[current] = true;
+        let from = nodes[current];
+        let mut next = None;
+        for (i, &to) in nodes.iter().enumerate().filter(|(i, _)| !joined[*i]) {
+            let dx = (from % w).abs_diff(to % w) as u64;
+            let dy = (from / w).abs_diff(to / w) as u64;
+            nearest[i] = nearest[i].min((dx * dx + dy * dy, from));
+            if next.is_none_or(|n: usize| nearest[i] < nearest[n]) {
+                next = Some(i);
+            }
+        }
+        let Some(i) = next else { break };
+        edges.push((nearest[i].1, nodes[i]));
+        current = i;
+    }
+    edges
+}
+
 struct River<'a> {
     spec: &'a RiverSpec,
     allowed_biomes: Vec<bool>,
@@ -119,22 +173,55 @@ pub(super) fn carve(
     if eligible.is_empty() {
         return Ok(());
     }
-    // Only invalid locations are removed in DM: several nodes can coincide.
-    let nodes: Vec<_> = (0..spec.node_count)
-        .map(|_| eligible[river.rng.below(eligible.len() as u64) as usize])
-        .collect();
-    for (i, &node) in nodes.iter().enumerate() {
+    let wide = grid.level.turf.len() > CLASSIC_SURFACE_AREA;
+    if wide {
+        let edges = wide_network(
+            &eligible,
+            w,
+            usize::from(grid.level.height),
+            spec.node_count,
+            &mut river.rng,
+        );
+        for (node, target) in edges {
+            river.walk(grid, node, target, true, cx)?;
+        }
+    } else {
+        // Only invalid locations are removed in DM: several nodes can coincide.
+        let nodes: Vec<_> = (0..spec.node_count)
+            .map(|_| eligible[river.rng.below(eligible.len() as u64) as usize])
+            .collect();
+        for (i, &node) in nodes.iter().enumerate() {
+            let other = river.rng.below((nodes.len() - 1) as u64) as usize;
+            river.walk(
+                grid,
+                node,
+                nodes[other + usize::from(other >= i)],
+                false,
+                cx,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+impl River<'_> {
+    fn walk(
+        &mut self,
+        grid: &mut Grid,
+        mut cell: usize,
+        target: usize,
+        wide: bool,
+        cx: &dyn GenCx,
+    ) -> Result<(), String> {
         check_cancelled(cx)?;
-        let other = river.rng.below((nodes.len() - 1) as u64) as usize;
-        let target = nodes[other + usize::from(other >= i)];
-        let mut cell = node;
-        if !river.allows(grid, cell) {
-            continue;
+        if !self.allows(grid, cell) {
+            return Ok(());
         }
-        river.paint(grid, cell, spec.turf_type);
+        self.paint(grid, cell, self.spec.turf_type);
         if cell == target {
-            continue;
+            return Ok(());
         }
+        let w = usize::from(grid.level.width);
         let mut dir = heading(cell, target, w);
         let mut detour = false;
         for step in 0..grid.level.turf.len() {
@@ -144,15 +231,26 @@ pub(super) fn carve(
             if cell == target {
                 break;
             }
-            let aim = heading(cell, target, w);
+            let mut aim = heading(cell, target, w);
+            // Walk the actual slope between wide junctions. Always stepping
+            // diagonally until one coordinate matches produces 45-degree elbows.
+            if wide && aim % 2 == 1 {
+                let dx = (cell % w).abs_diff(target % w);
+                let dy = (cell / w).abs_diff(target / w);
+                if self.rng.below(dx.max(dy) as u64) >= dx.min(dy) as u64 {
+                    let (x, y) = COMPASS[aim];
+                    let cardinal = if dx > dy { (x, 0) } else { (0, y) };
+                    aim = COMPASS.iter().position(|&dir| dir == cardinal).unwrap();
+                }
+            }
             if detour {
-                if river.rng.chance(20.) {
+                if self.rng.chance(20.) {
                     detour = false;
                     dir = aim;
                 }
-            } else if river.rng.chance(spec.detour_chance) {
+            } else if self.rng.chance(self.spec.detour_chance) {
                 detour = true;
-                dir = (dir + if river.rng.chance(50.) { 1 } else { 7 }) % 8;
+                dir = (dir + if self.rng.chance(50.) { 1 } else { 7 }) % 8;
             } else {
                 dir = aim;
             }
@@ -164,7 +262,7 @@ pub(super) fn carve(
                     grid.step(cell, COMPASS[aim]).unwrap() // both endpoints inside
                 }
             };
-            if !river.allows(grid, cell) {
+            if !self.allows(grid, cell) {
                 if cell == target {
                     break;
                 }
@@ -173,9 +271,9 @@ pub(super) fn carve(
                 cell = grid.step(cell, COMPASS[dir]).unwrap();
                 continue;
             }
-            river.paint(grid, cell, spec.turf_type);
-            river.spread(grid, cell, spec.spread_chance);
+            self.paint(grid, cell, self.spec.turf_type);
+            self.spread(grid, cell, self.spec.spread_chance);
         }
+        Ok(())
     }
-    Ok(())
 }

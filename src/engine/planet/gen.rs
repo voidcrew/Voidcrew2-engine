@@ -153,6 +153,7 @@ pub(crate) fn generate(
         params.height,
         spec.perlin_zoom,
         params.seed,
+        usize::from(params.width) * usize::from(params.height) > CLASSIC_SURFACE_AREA,
         cx,
     )?;
     cx.set_progress(15);

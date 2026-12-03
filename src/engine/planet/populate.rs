@@ -221,7 +221,7 @@ pub(super) fn plan(
         if c % 1024 == 0 {
             check_cancelled(cx)?;
         }
-        if !grid.ruins[c] && grid.landings.get(c) != Some(&true) {
+        if !grid.ruins[c] && grid.landings.get(c) != Some(&true) && grid.berth.get(c) != Some(&true) {
             area_cells[usize::from(area)].push(c);
         }
     }

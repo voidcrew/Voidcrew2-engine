@@ -13,6 +13,7 @@ mod decode;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Scene {
     pub levels: Vec<Level>,
+    pub worker_hash: u64,
     pub stage_ms: BTreeMap<String, f64>,
     pub effective_seed: u64,
 }
@@ -103,12 +104,21 @@ pub(crate) fn generate(
     }
     let start = Instant::now();
     let mut paths = decode::Paths::new(appearances);
-    let spec = paths.decode(&planet["spec"])?;
+    let mut spec = paths.decode(&planet["spec"])?;
     let levels: u8 = decode::integer(&planet["levels"], "levels")?;
     if !(1..=3).contains(&levels) {
         return Err("classic planets allow one to three levels".into());
     }
     let docks = decode::docks(&planet["docks"])?;
+    spec.wide_docks = docks
+        .iter()
+        .map(|s| emit::Rect {
+            x: s.x,
+            y: s.y,
+            width: s.width,
+            height: s.height,
+        })
+        .collect();
     let mut params = GenParams {
         seed,
         width: size,
@@ -151,6 +161,7 @@ pub(crate) fn generate(
     cx.record_stage("resolve_scene", scene_started.elapsed());
     Ok(Scene {
         levels,
+        worker_hash: output.hash,
         stage_ms: cx.stages.into_inner().unwrap(),
         effective_seed: params.seed,
     })
