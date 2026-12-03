@@ -187,6 +187,8 @@ impl Window {
             "assoc_header_bytes": lists.assoc.borrow().header_bytes(),
             "refcounts": vm.world.ref_counts.borrow().memory_stats(),
             "scene": server.scene_memory(),
+            "strings": vm.world.dyn_strings.borrow().memory(),
+            "string_producers": vm.world.dyn_strings.borrow().producers(vm.proc_paths),
         });
         let n = self.intervals.len();
         let row = json!({

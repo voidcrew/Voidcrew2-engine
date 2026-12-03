@@ -867,7 +867,7 @@ impl<'a> Vm<'a> {
         // Runtime strings are interned (`alloc_string`), so a name has at most
         // one dynamic id, and only when the DMB table doesn't spell it.
         let base = self.strings.len() as u32;
-        self.world.intern.borrow().get(name).copied().filter(|&id| id >= base)
+        self.world.dyn_strings.borrow().find(self.strings, name).filter(|&id| id >= base)
     }
 
     pub(crate) fn string_ids(&self, name: &str) -> Vec<u32> {

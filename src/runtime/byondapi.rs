@@ -618,18 +618,9 @@ impl<'a> Vm<'a> {
     }
 
     fn find_string_id(&self, s: &str) -> Option<u32> {
-        {
-            let mut map = self.world.intern.borrow_mut();
-            if map.is_empty() {
-                for (i, t) in self.strings.iter().enumerate() {
-                    map.entry(t.clone()).or_insert(i as u32);
-                }
-            }
-            if let Some(&id) = map.get(s) {
-                return Some(id);
-            }
-        }
-        None
+        let mut pool = self.world.dyn_strings.borrow_mut();
+        pool.load_dmb(self.strings);
+        pool.find(self.strings, s)
     }
 
     /// Byond_ToString: dd.exe prints integers up to 2^24 in full (1e7 is "10000000")

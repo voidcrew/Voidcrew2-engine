@@ -256,7 +256,7 @@ fn frozen_workers_match_serial_world_checksum() {
             assert_eq!(read.lists().positions(dead), None);
             assert!(read.classes().var_names(proto.class).any(|id| id == name));
             assert_eq!(read.classes().parents[4], 3);
-            assert_eq!(read.string(name), Some("name"));
+            assert_eq!(read.string(name).as_deref(), Some("name"));
             assert_eq!(read.find_string("frozen fixture"), Some(label.data));
             assert_eq!(read.find_string("absent fixture"), None);
 
@@ -315,7 +315,7 @@ fn frozen_window_rejects_live_borrows_and_recovers_from_unwind() {
             assert_eq!(read.globals().len(), 4);
             assert_eq!(read.find_string("name"), Some(vm.name_id));
         });
-        assert!(vm.world.intern.borrow().is_empty());
+        assert!(vm.world.dyn_strings.borrow().index_len() == 0);
         assert!(
             catch_unwind(AssertUnwindSafe(
                 || world.freeze(|_, _| panic!("worker failure"))

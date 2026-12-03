@@ -1,0 +1,294 @@
+//! Stable string IDs shared with DM and native extensions. The lookup index
+//! stores only IDs. DMB spellings stay in the DMB, and common computed texts
+//! can be represented exactly by their numeric payload.
+use std::borrow::Cow;
+use std::collections::{HashMap, hash_map::RandomState};
+use std::hash::BuildHasher;
+
+use hashbrown::HashTable;
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Recipe {
+    Reference(u32),
+    Decimal(i32),
+    Rgb(u32),
+    Rgba(u32),
+}
+
+impl Recipe {
+    fn parse(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        match bytes.first()? {
+            b'[' => {
+                let digits = text.strip_prefix("[0x")?.strip_suffix(']')?;
+                if digits.is_empty() || digits.len() > 8 || digits.len() > 1 && digits.starts_with('0') {
+                    return None;
+                }
+                lower_hex(digits).map(Self::Reference)
+            }
+            b'#' => match bytes.len() {
+                7 => lower_hex(&text[1..]).map(Self::Rgb),
+                9 => lower_hex(&text[1..]).map(Self::Rgba),
+                _ => None,
+            },
+            b'-' | b'0'..=b'9' => {
+                let digits = text.strip_prefix('-').unwrap_or(text);
+                if digits.is_empty() || digits.len() > 10 || text == "-0"
+                    || digits.len() > 1 && digits.starts_with('0') || !digits.as_bytes()[0].is_ascii_digit() {
+                    return None;
+                }
+                text.parse().ok().map(Self::Decimal)
+            }
+            _ => None,
+        }
+    }
+
+    fn render(self) -> String {
+        match self {
+            Self::Reference(value) => format!("[0x{value:x}]"),
+            Self::Decimal(value) => value.to_string(),
+            Self::Rgb(value) => format!("#{value:06x}"),
+            Self::Rgba(value) => format!("#{value:08x}"),
+        }
+    }
+}
+
+fn lower_hex(digits: &str) -> Option<u32> {
+    digits.bytes().try_fold(0u32, |value, byte| {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => return None,
+        };
+        Some((value << 4) | u32::from(digit))
+    })
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Key<'a> {
+    Literal(&'a str),
+    Computed(Recipe),
+}
+
+impl<'a> Key<'a> {
+    fn new(text: &'a str) -> Self {
+        Recipe::parse(text).map_or(Self::Literal(text), Self::Computed)
+    }
+}
+
+/// An equality-only view used when scanning for structural field names. A
+/// generated spelling should never allocate a temporary string for this scan.
+pub(crate) struct Spelling<'a>(Key<'a>);
+
+impl PartialEq<&str> for Spelling<'_> {
+    fn eq(&self, other: &&str) -> bool { self.0 == Key::new(other) }
+}
+
+#[derive(Clone, Copy)]
+enum Entry {
+    Small(u32),
+    Large(u32),
+    Computed(Recipe),
+}
+
+const PAGE_ROWS: usize = 256;
+const LARGE: usize = 4096;
+
+#[derive(Default)]
+struct Storage {
+    entries: Vec<Entry>,
+    // Each page holds at most 256 * 4096 bytes, so end offsets fit in u32.
+    pages: Vec<String>,
+    ends: Vec<u32>,
+    large: Vec<Box<str>>,
+    computed_count: usize,
+    literal_bytes: usize,
+}
+
+impl Storage {
+    fn key(&self, index: usize) -> Option<Key<'_>> {
+        match *self.entries.get(index)? {
+            Entry::Computed(recipe) => Some(Key::Computed(recipe)),
+            Entry::Large(i) => Some(Key::Literal(&self.large[i as usize])),
+            Entry::Small(i) => {
+                let i = i as usize;
+                let start = if i % PAGE_ROWS == 0 { 0 } else { self.ends[i - 1] };
+                let end = self.ends[i];
+                Some(Key::Literal(&self.pages[i / PAGE_ROWS][start as usize..end as usize]))
+            }
+        }
+    }
+
+    fn key_for_id<'a>(&'a self, dmb: &'a [String], id: u32) -> Key<'a> {
+        if let Some(text) = dmb.get(id as usize) { return Key::new(text); }
+        self.key(id as usize - dmb.len()).expect("issued string id")
+    }
+
+    fn push(&mut self, text: String, recipe: Option<Recipe>) {
+        let entry = if let Some(recipe) = recipe {
+            self.computed_count += 1;
+            Entry::Computed(recipe)
+        } else if text.len() > LARGE {
+            self.literal_bytes += text.len();
+            let index = self.large.len() as u32;
+            self.large.push(text.into_boxed_str());
+            Entry::Large(index)
+        } else {
+            self.literal_bytes += text.len();
+            let index = self.ends.len();
+            if index % PAGE_ROWS == 0 {
+                if let Some(full) = self.pages.last_mut() { full.shrink_to_fit(); }
+                self.pages.push(text);
+            } else {
+                self.pages.last_mut().unwrap().push_str(&text);
+            }
+            self.ends.push(self.pages.last().unwrap().len() as u32);
+            Entry::Small(index as u32)
+        };
+        self.entries.push(entry);
+    }
+}
+
+pub(crate) struct StringPool {
+    storage: Storage,
+    ids: HashTable<u32>,
+    hashes: RandomState,
+    producers: Option<HashMap<usize, Producer>>,
+}
+
+#[derive(Default)]
+struct Producer { count: u64, bytes: u64, computed: u64 }
+
+impl Default for StringPool {
+    fn default() -> Self {
+        Self { storage: Default::default(), ids: HashTable::new(), hashes: RandomState::new(),
+            producers: std::env::var_os("RUSTYOND_STRING_PRODUCERS").map(|_| HashMap::new()) }
+    }
+}
+
+impl StringPool {
+    pub(crate) fn len(&self) -> usize { self.storage.entries.len() }
+    pub(crate) fn index_len(&self) -> usize { self.ids.len() }
+    pub(crate) fn index_bytes(&self) -> usize { self.ids.allocation_size() }
+    pub(crate) fn literal_bytes(&self) -> usize { self.storage.literal_bytes }
+    pub(crate) fn get(&self, index: usize) -> Option<Cow<'_, str>> {
+        Some(match self.storage.key(index)? {
+            Key::Literal(text) => Cow::Borrowed(text),
+            Key::Computed(recipe) => Cow::Owned(recipe.render()),
+        })
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Spelling<'_>> {
+        (0..self.len()).map(|id| Spelling(self.storage.key(id).unwrap()))
+    }
+
+    pub(crate) fn find(&self, dmb: &[String], text: &str) -> Option<u32> {
+        let key = Key::new(text);
+        self.ids.find(self.hashes.hash_one(key), |&id| self.storage.key_for_id(dmb, id) == key).copied()
+    }
+
+    pub(crate) fn load_dmb(&mut self, dmb: &[String]) {
+        if !self.ids.is_empty() { return; }
+        self.ids.reserve(dmb.len(), |_| unreachable!());
+        for (i, text) in dmb.iter().enumerate() {
+            let key = Key::new(text);
+            let hash = self.hashes.hash_one(key);
+            if self.ids.find(hash, |&id| dmb[id as usize] == *text).is_none() {
+                self.ids.insert_unique(hash, i as u32, |&id| self.hashes.hash_one(Key::new(&dmb[id as usize])));
+            }
+        }
+    }
+
+    /// Decoded static text with different raw bytes can have a dynamic twin.
+    /// The first static ID wins until the caller explicitly requests the twin.
+    pub(crate) fn intern(&mut self, dmb: &[String], text: String, proc: usize, accepts: impl FnOnce(u32, &str) -> bool) -> u32 {
+        self.load_dmb(dmb);
+        let key = Key::new(&text);
+        let hash = self.hashes.hash_one(key);
+        let existing = self.ids.find_mut(hash, |&id| self.storage.key_for_id(dmb, id) == key);
+        if let Some(id) = existing.as_deref() && accepts(*id, &text) { return *id; }
+        let recipe = match key { Key::Computed(recipe) => Some(recipe), Key::Literal(_) => None };
+        let id = u32::try_from(dmb.len() + self.storage.entries.len()).expect("string id overflow");
+        if let Some(producers) = self.producers.as_mut() {
+            let row = producers.entry(proc).or_default();
+            row.count += 1;
+            row.bytes += text.len() as u64;
+            row.computed += u64::from(recipe.is_some());
+        }
+        self.storage.push(text, recipe);
+        if let Some(old) = existing {
+            *old = id;
+        } else {
+            self.ids.insert_unique(hash, id, |&old| self.hashes.hash_one(self.storage.key_for_id(dmb, old)));
+        }
+        vm_count!(string_intern_misses);
+        id
+    }
+
+    pub(crate) fn memory(&self) -> Value {
+        let s = &self.storage;
+        json!({"dynamic_count": self.len(), "computed_count": s.computed_count, "literal_bytes": s.literal_bytes,
+            "dynamic_header_bytes": s.entries.capacity() * size_of::<Entry>() + s.ends.capacity() * size_of::<u32>()
+                + s.pages.capacity() * size_of::<String>() + s.large.capacity() * size_of::<Box<str>>(),
+            "dynamic_buffer_bytes": s.pages.iter().map(String::capacity).sum::<usize>() + s.large.iter().map(|s| s.len()).sum::<usize>(),
+            "intern_count": self.index_len(), "intern_table_bytes": self.index_bytes()})
+    }
+
+    pub(crate) fn producers(&self, paths: &[String]) -> Option<Value> {
+        let mut rows: Vec<_> = self.producers.as_ref()?.iter().collect();
+        // Preserve the full small proc table so two snapshots can be subtracted,
+        // including producers which only became hot during the interval.
+        rows.sort_unstable_by_key(|&(proc, n)| (std::cmp::Reverse(n.count), *proc));
+        Some(Value::Array(rows.into_iter().map(|(proc, n)| json!({"proc": paths.get(*proc).map(String::as_str).unwrap_or("<native>"),
+            "id": proc, "strings": n.count, "utf8_bytes": n.bytes, "computed": n.computed})).collect()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_text_preserves_byte_spelling_id_and_static_precedence() {
+        let dmb = vec!["[0x1]".into(), "[0x1]".into()];
+        let mut pool = StringPool::default();
+        for (text, computed) in [
+            ("[0x7fffffff]", true), ("[0xffffffff]", true), ("0", true), ("-2147483648", true),
+            ("#0012ab", true), ("#000000ff", true), ("-0", false), ("+1", false),
+            ("[0x000]", false), ("[0xA]", false), ("[0x123456789]", false), ("#AB0000", false),
+            ("#ééé", false), ("-01", false), ("-+1", false), ("--1", false), ("", false),
+        ] {
+            let id = pool.intern(&dmb, text.into(), 0, |_, _| true);
+            let index = id as usize - dmb.len();
+            assert_eq!(pool.get(index).as_deref(), Some(text));
+            assert_eq!(matches!(pool.storage.key(index), Some(Key::Computed(_))), computed);
+            assert_eq!(pool.find(&dmb, text), Some(id));
+            assert_eq!(pool.intern(&dmb, text.into(), 1, |_, _| true), id);
+        }
+        assert_eq!(pool.intern(&dmb, "[0x1]".into(), 0, |_, _| true), 0);
+        let twin = pool.intern(&dmb, "[0x1]".into(), 0, |_, _| false);
+        assert_eq!(pool.find(&dmb, "[0x1]"), Some(twin));
+        assert_eq!(pool.get(twin as usize - dmb.len()).as_deref(), Some("[0x1]"));
+    }
+
+    #[test]
+    fn literals_survive_page_boundaries_rehash_and_oversized_strings() {
+        let mut pool = StringPool::default();
+        let mut expected = Vec::new();
+        for i in 0..(PAGE_ROWS * 5) {
+            let value = match i % 3 {
+                0 => format!("name {i}"),
+                1 => format!("[0x{i:x}]"),
+                _ => format!("{} {i}", "é".repeat(LARGE / 2)),
+            };
+            assert_eq!(pool.intern(&[], value.clone(), 0, |_, _| true) as usize, i);
+            expected.push(value);
+        }
+        for (i, text) in expected.iter().enumerate() {
+            assert_eq!(pool.find(&[], text), Some(i as u32));
+            assert_eq!(pool.get(i).as_deref(), Some(text.as_str()));
+        }
+        assert_eq!(pool.storage.computed_count, expected.len() / 3 + 1);
+    }
+}

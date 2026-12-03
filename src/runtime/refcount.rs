@@ -1177,8 +1177,8 @@ impl<'a> Vm<'a> {
         }
         let ids = self.world.tag_ids.get().map_or(&[][..], Vec::as_slice);
         let value = if ids.is_empty() {
-            let Ok(intern) = self.world.intern.try_borrow() else { return true };
-            intern.get("tag").and_then(|field| self.heap().get(id, *field))
+            let Ok(intern) = self.world.dyn_strings.try_borrow() else { return true };
+            intern.find(self.strings, "tag").and_then(|field| self.heap().get(id, field))
         } else {
             ids.iter().find_map(|&field| self.heap().get(id, field))
         };

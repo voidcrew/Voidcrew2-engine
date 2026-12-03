@@ -128,8 +128,14 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
         zero_objects += usize::from(heap.class_of(id).is_some() && counts.object(id) == 0);
     }
     let strings = vm.world.dyn_strings.borrow();
-    let intern = vm.world.intern.borrow();
     let string_cache = vm.string_cache.borrow();
+    let mut string_stats = strings.memory();
+    string_stats["static_count"] = json!(vm.strings.len());
+    string_stats["static_bytes"] = json!(size_of_val(vm.strings) + vm.strings.iter().map(String::capacity).sum::<usize>());
+    string_stats["cached_count"] = json!(usize::from(string_cache.is_some()));
+    string_stats["cached_bytes"] = json!(string_cache.as_ref().map_or(0, |(_, text)|
+        text.capacity() + size_of::<String>() + 2 * size_of::<usize>()));
+    string_stats["producers"] = json!(strings.producers(vm.proc_paths));
     let pending = vm.pending.borrow();
     let grid = vm.world.grid.borrow();
     let journal = vm.world.mutations.borrow();
@@ -151,12 +157,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
                   "dead_bitmap_bytes": dead.bytes(),
                   "assoc_only_count": vm.world.assoc_only.borrow().len(),
                   "assoc_only_bytes": vm.world.assoc_only.borrow().bytes()},
-        "strings": {"static_count": vm.strings.len(),
-                    "static_bytes": size_of_val(vm.strings) + vm.strings.iter().map(String::capacity).sum::<usize>(),
-                    "dynamic_count": strings.len(), "dynamic_header_bytes": vec_bytes(&strings),
-                    "intern_count": intern.len(), "intern_table_bytes": map_bytes(&intern),
-                    "cached_count": string_cache.len(), "cached_bytes": map_bytes(&string_cache)
-                       + string_cache.values().map(|s| s.capacity() + size_of::<String>() + 2 * size_of::<usize>()).sum::<usize>()},
+        "strings": string_stats,
         "appearances": vm.appearances.borrow().memory_stats(),
         "resources": {"dynamic_count": vm.icon_store.dynamic.borrow().len(),
                       "archive": vm.icon_store.resources.get().and_then(|r| r.as_ref().ok()).map(|r| r.memory_stats())},

@@ -56,8 +56,7 @@ pub(crate) struct WorldRead<'a> {
     classes: ClassTables<'a>,
     tag_index: &'a HashMap<String, std::collections::BTreeSet<u32>>,
     static_text: &'a [String],
-    dynamic_text: &'a [String],
-    intern: &'a HashMap<String, u32>,
+    dynamic_text: &'a crate::runtime::strings::StringPool,
     dimensions: Coords,
     turfs: &'a [u32],
     coordinates: &'a HashMap<u32, Coords>,
@@ -89,7 +88,6 @@ impl World {
             let grid = world.grid.reserve(token);
             let contents = world.contents.reserve(token);
             let strings = world.dyn_strings.reserve(token);
-            let intern = world.intern.reserve(token);
             let proxies = world.vars_proxies.reserve(token);
             let grid = grid.read(token);
             let contents = contents.read(token);
@@ -118,7 +116,6 @@ impl World {
                                 tag_index: &world.tag_index.borrow(),
                                 static_text: &world.strings,
                                 dynamic_text: strings.read(token),
-                                intern: intern.read(token),
                                 dimensions: grid.dimensions,
                                 turfs: &grid.turfs,
                                 coordinates: &grid.positions.arena,
@@ -459,22 +456,17 @@ impl WorldRead<'_> {
         self.token.check();
         self.static_text
     }
-    pub(crate) fn string(&self, id: u32) -> Option<&str> {
+    pub(crate) fn string(&self, id: u32) -> Option<std::borrow::Cow<'_, str>> {
         self.token.check();
         let i = id as usize;
-        self.static_text
-            .get(i)
-            .or_else(|| {
-                self.dynamic_text
-                    .get(i.checked_sub(self.static_text.len())?)
-            })
-            .map(String::as_str)
+        self.static_text.get(i).map(|text| std::borrow::Cow::Borrowed(text.as_str()))
+            .or_else(|| self.dynamic_text.get(i.checked_sub(self.static_text.len())?))
     }
     /// All static IDs for a spelling, including duplicate entries in a DMB.
     /// A dynamic-only spelling has one ID. No static-name index is initialized.
     pub(crate) fn string_ids<'r>(&'r self, text: &'r str) -> impl Iterator<Item = u32> + 'r {
         self.token.check();
-        let existing = self.intern.get(text).copied().filter(|&id| {
+        let existing = self.dynamic_text.find(self.static_text, text).filter(|&id| {
             id as usize >= self.static_text.len() && !self.static_text.iter().any(|s| s == text)
         });
         self.static_text
@@ -493,7 +485,7 @@ impl WorldRead<'_> {
     /// Existing decoded text IDs only. Cold DMB lookup preserves first-match order.
     pub(crate) fn find_string(&self, text: &str) -> Option<u32> {
         self.token.check();
-        self.intern.get(text).copied().or_else(|| {
+        self.dynamic_text.find(self.static_text, text).or_else(|| {
             self.static_text
                 .iter()
                 .position(|s| s == text)

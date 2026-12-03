@@ -144,7 +144,7 @@ impl<'a> Vm<'a> {
         } else if let Some(text) = self.strings.get(value.data as usize) {
             out.push_str(text);
         } else if let Some(text) = self.world.dyn_strings.borrow().get(value.data as usize - self.strings.len()) {
-            out.push_str(text);
+            out.push_str(&text);
         }
     }
 
@@ -350,7 +350,7 @@ impl<'a> Vm<'a> {
         let base = self.strings.len() as u32;
         if id >= base {
             if let Some(s) = self.world.dyn_strings.borrow().get((id - base) as usize) {
-                return s.clone();
+                return s.into_owned();
             }
         }
         String::new()
@@ -360,42 +360,24 @@ impl<'a> Vm<'a> {
     /// clones only an `Rc` pointer after the first lookup, so callers can hold the
     /// text across mutations without copying the whole string.
     pub(crate) fn string_rc(&self, id: u32) -> std::rc::Rc<String> {
-        if let Some(text) = self.string_cache.borrow().get(&id) {
+        if let Some((cached, text)) = self.string_cache.borrow().as_ref() && *cached == id {
             return text.clone();
         }
-        let owned = if let Some(text) = self.strings.get(id as usize) {
+        let text = if let Some(text) = self.strings.get(id as usize) {
             text.clone()
+        } else if let Some(text) = self.world.dyn_strings.borrow().get(id as usize - self.strings.len()) {
+            text.into_owned()
         } else {
-            let base = self.strings.len() as u32;
-            self.world.dyn_strings.borrow().get(id.wrapping_sub(base) as usize)
-                .cloned()
-                .unwrap_or_default()
+            return Default::default();
         };
-        let text = std::rc::Rc::new(owned);
-        self.string_cache.borrow_mut().insert(id, text.clone());
+        let text = std::rc::Rc::new(text);
+        self.string_cache.replace(Some((id, text.clone())));
         text
     }
 
     pub(crate) fn alloc_string(&self, s: String) -> u32 {
-        let mut map = self.world.intern.borrow_mut();
-        if map.is_empty() {
-            for (i, t) in self.strings.iter().enumerate() {
-                map.entry(t.clone()).or_insert(i as u32);
-            }
-        }
-        if let Some(&id) = map.get(&s)
-            && self.string_raw.get(id as usize).is_none_or(|raw| text_bytes_match(raw, &s))
-        {
-            return id;
-        }
-        let base = self.strings.len() as u32;
-        let mut d = self.world.dyn_strings.borrow_mut();
-        d.push(s.clone());
-        vm_count!(string_intern_misses);
-        let id = base + (d.len() as u32 - 1);
-        drop(d);
-        map.insert(s, id);
-        id
+        self.world.dyn_strings.borrow_mut().intern(self.strings, s, self.exec.current_proc(),
+            |id, text| self.string_raw.get(id as usize).is_none_or(|raw| text_bytes_match(raw, text)))
     }
 
     pub(crate) fn resolve_path(&self, rel: &str) -> std::path::PathBuf {

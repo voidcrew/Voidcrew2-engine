@@ -159,8 +159,7 @@ pub(crate) struct WorldState {
     pub(crate) class_list_defaults: Vec<Vec<(u32, u32)>>,
     pub(crate) strings: Rc<Vec<String>>,
     pub(crate) atom_fields: std::cell::OnceCell<Box<[AtomField]>>,
-    pub(crate) dyn_strings: PhaseCell<Vec<String>>,
-    pub(crate) intern: PhaseCell<HashMap<String, u32>>,
+    pub(crate) dyn_strings: PhaseCell<super::strings::StringPool>,
     pub(crate) key_ids: Vec<u32>,
     pub(crate) ckey_ids: Vec<u32>,
     /// Interned string id of `len`, the only built-in var a list carries.
@@ -1605,22 +1604,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
 }
 
 pub(crate) fn intern_text(f: &Frame, text: String) -> u32 {
-    let mut map = f.world.intern.borrow_mut();
-    if map.is_empty() {
-        for (i, known) in f.world.strings.iter().enumerate() {
-            map.entry(known.clone()).or_insert(i as u32);
-        }
-    }
-    if let Some(&id) = map.get(&text) {
-        return id;
-    }
-    let base = f.world.strings.len() as u32;
-    let mut dynamic = f.world.dyn_strings.borrow_mut();
-    dynamic.push(text.clone());
-    let id = base + dynamic.len() as u32 - 1;
-    drop(dynamic);
-    map.insert(text, id);
-    id
+    f.world.dyn_strings.borrow_mut().intern(&f.world.strings, text, f.proc_index, |_, _| true)
 }
 
 /// The two values stored by BYOND's linked `mob.key`/`mob.ckey` vars. Both
@@ -1635,7 +1619,7 @@ pub(crate) fn identity_values(f: &Frame, val: Val) -> (Val, Val) {
     } else {
         val.data
             .checked_sub(f.world.strings.len() as u32)
-            .and_then(|i| f.world.dyn_strings.borrow().get(i as usize).cloned())
+            .and_then(|i| f.world.dyn_strings.borrow().get(i as usize).map(Cow::into_owned))
             .unwrap_or_default()
     };
     if text.is_empty() {
@@ -2375,7 +2359,7 @@ pub(crate) struct Vm<'a> {
     /// Stable reference-counted views of interned strings. Hot builtins such as
     /// `/regex/proc/Find` used to clone the entire subject on every call; TG's
     /// map parser calls it hundreds of times per tick with the same 190 KiB text.
-    pub(crate) string_cache: RefCell<HashMap<u32, Rc<String>>>,
+    pub(crate) string_cache: RefCell<Option<(u32, Rc<String>)>>,
     pub(crate) base_dir: String,
     pub(crate) exec: Rc<super::exec_ctx::ExecCtx>,
     pub(crate) debug: DebugFlags,
@@ -3146,7 +3130,6 @@ pub(super) mod multi_vm_tests {
                 world_var_ids: Vec::new(),
                 strings: Rc::new(self.strings.clone()),
                 dyn_strings: Default::default(),
-                intern: Default::default(),
                 key_ids: vec![id_of("key")],
                 ckey_ids: vec![id_of("ckey")],
                 len_id: id_of("len"),
@@ -3281,7 +3264,7 @@ pub(super) mod multi_vm_tests {
                 now: Cell::new(0),
                 rng: RefCell::new(MtRand::new(5489)),
                 static_string_ids: std::cell::OnceCell::new(),
-                    string_cache: RefCell::new(HashMap::new()),
+                    string_cache: Default::default(),
                 base_dir: String::new(),
                 exec: Rc::new(ExecCtx::new()),
                 debug: DebugFlags::default(),

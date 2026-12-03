@@ -273,7 +273,8 @@ impl Heap<'_> {
     }
 
     fn dynamic_tag(&self) -> Option<u32> {
-        self.world?.intern.borrow().get("tag").copied()
+        let world = self.world?;
+        world.dyn_strings.borrow().find(&world.strings, "tag")
     }
 
     fn is_tag(&self, field: u32) -> bool {
@@ -334,7 +335,7 @@ impl Heap<'_> {
             else { world.tagged_tiles.borrow_mut().remove(&id); }
         }
         let spelling = |field: u32| world.strings.get(field as usize).cloned().or_else(||
-            world.dyn_strings.borrow().get((field as usize).checked_sub(world.strings.len())?).cloned());
+            world.dyn_strings.borrow().get((field as usize).checked_sub(world.strings.len())?).map(|text| text.into_owned()));
         let mut index = world.tag_index.borrow_mut();
         if let Some(key) = old.and_then(spelling) {
             if let Some(ids) = index.get_mut(&key) {
