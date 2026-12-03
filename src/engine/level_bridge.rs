@@ -22,6 +22,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { max_args: 3, ..entry("rd_level_band", 2, band) },
         entry("rd_level_finish", 1, finish),
         BridgeEntry { max_args: 3, ..entry("rd_level_cancel", 1, cancel) },
+        entry("rd_region_pristine", 7, pristine),
         entry("rd_region_contents", 5, contents),
         BridgeEntry { max_args: 6, ..entry("rd_region_obligations", 5, cleanup::query) },
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
@@ -75,6 +76,13 @@ fn hash(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         cx,
         &format!("{:016x}", world_hash(cx.vm, r.z, r.x, r.y, r.w, r.h)),
     )))
+}
+fn pristine(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let r = rect(cx, a)?;
+    let proto = Proto { class: api::arg_class(cx, a, 5)?, area: area(cx, a[6])? };
+    let matches = tiles(cx)?.matches_pristine(r, proto)
+        && !cx.vm.world.contents.borrow().vis.owners().any(|id| r.contains(id));
+    Ok(BridgeOut::Value(Val::num(f32::from(matches))))
 }
 fn contents(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let r = rect(cx, a)?;

@@ -98,8 +98,8 @@ pub(crate) fn generate(
     size: u16,
     band: u8,
 ) -> Result<Scene, String> {
-    if !(1..=0xff_ffff).contains(&seed) || !(1..=255).contains(&size) || band > 2 {
-        return Err("expected a seed in 1..=16777215, size in 1..=255, and band in 0..=2".into());
+    if !(1..=0xff_ffff).contains(&seed) || !(1..=510).contains(&size) || band > 2 {
+        return Err("expected a seed in 1..=16777215, size in 1..=510, and band in 0..=2".into());
     }
     let start = Instant::now();
     let mut paths = decode::Paths::new(appearances);

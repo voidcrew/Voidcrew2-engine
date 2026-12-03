@@ -8,7 +8,7 @@ Draw a Voidcrew planet from an exported generator catalog and the game's DMI spr
   --game DIR         Game checkout containing tgstation.dme and icons (default: current checkout)
   --settings FILE    Generator catalog (default: GAME/tools/planet_preview/settings.json)
   --seed N           First seed, 1..16777215 (default: 1)
-  --size N           Square footprint, 123..255 tiles (default: exported size)
+  --size N           Square footprint, 123..510 tiles (default: exported size)
   --scale N          Pixels per tile, 1..32 (default: 8)
   --band NAME        green, yellow or red (default: green)
   --out DIR          Output directory (default: planet-preview)
@@ -68,7 +68,7 @@ impl Options {
                 "--settings" => o.settings = Some(value()?.into()),
                 "--out" => o.out = value()?.into(),
                 "--seed" => o.seed = bounded(&value()?, &key, 1, 0xffffff)?,
-                "--size" => o.size = Some(bounded(&value()?, &key, 123, 255)? as u16),
+                "--size" => o.size = Some(bounded(&value()?, &key, 123, 510)? as u16),
                 "--scale" => o.scale = bounded(&value()?, &key, 1, 32)? as usize,
                 "--seeds" => o.seeds = Some(bounded(&value()?, &key, 1, 64)? as usize),
                 "--band" => {
