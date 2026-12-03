@@ -18,6 +18,7 @@ pub(crate) mod phase;
 pub(crate) mod planet;
 pub(crate) mod probe;
 pub(crate) mod random;
+pub(crate) mod recipe;
 pub(crate) mod template;
 pub(crate) mod vars;
 pub(crate) mod world_read;
