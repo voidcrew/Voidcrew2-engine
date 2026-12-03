@@ -175,10 +175,11 @@ pub(crate) struct Checker {
     generation: Cell<u64>,
     registration_epoch: Cell<u64>,
     changed: RefCell<HashMap<u32, u64>>,
-    bindings: Vec<Option<u32>>,
+    bindings: Vec<Option<usize>>,
+    owner_fields: [Vec<u32>; 4],
     subsystems: Vec<bool>,
     membership_fields: HashSet<u32>,
-    flags: Option<u32>,
+    flags: Vec<u32>,
     membership_lists: RefCell<HashSet<u32>>,
     units: RefCell<Vec<Unit>>,
     private_count: Cell<usize>,
@@ -188,7 +189,14 @@ pub(crate) struct Checker {
 
 impl Checker {
     pub(super) fn new(classes: &[String], strings: &[String]) -> Self {
-        let key = |name: &str| strings.iter().position(|s| s == name).map(|i| i as u32);
+        let keys = |name: &str| {
+            strings
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| *s == name)
+                .map(|(i, _)| i as u32)
+                .collect::<Vec<_>>()
+        };
         let under = |path: &str, base: &str| {
             path == base
                 || path
@@ -196,30 +204,26 @@ impl Checker {
                     .is_some_and(|suffix| suffix.starts_with('/'))
         };
         let families = [
-            ("/datum/ai_controller", key("pawn")),
-            ("/datum/move_loop", key("moving")),
-            ("/datum/thrownthing", key("thrownthing")),
-            ("/datum/pathfind", key("start")),
+            ("/datum/ai_controller", "pawn"),
+            ("/datum/move_loop", "moving"),
+            ("/datum/thrownthing", "thrownthing"),
+            ("/datum/pathfind", "start"),
         ];
         Self {
             bindings: classes
                 .iter()
-                .map(|p| {
-                    families
-                        .iter()
-                        .find(|(base, _)| under(p, base))
-                        .and_then(|(_, field)| *field)
-                })
+                .map(|p| families.iter().position(|(base, _)| under(p, base)))
                 .collect(),
+            owner_fields: families.map(|(_, name)| keys(name)),
             subsystems: classes
                 .iter()
                 .map(|p| under(p, "/datum/controller/subsystem"))
                 .collect(),
             membership_fields: ["processing", "active_pathing", "processing_controllers"]
                 .into_iter()
-                .filter_map(key)
+                .flat_map(keys)
                 .collect(),
-            flags: key("datum_flags"),
+            flags: keys("datum_flags"),
             active: Cell::new(false),
             generation: Default::default(),
             registration_epoch: Default::default(),
@@ -292,9 +296,15 @@ impl Checker {
         }
         if field == loc {
             self.changed(id, "location_changed");
-        } else if self.bindings.get(class as usize) == Some(&Some(field)) {
+        } else if self
+            .bindings
+            .get(class as usize)
+            .copied()
+            .flatten()
+            .is_some_and(|family| self.owner_fields[family].contains(&field))
+        {
             self.changed(id, "datum_binding_changed");
-        } else if Some(field) == self.flags {
+        } else if self.flags.contains(&field) {
             // START_PROCESSING/STOP_PROCESSING write DF_ISPROCESSING.
             let mask = |v: Val| (v.as_f32() as i32) & 4;
             if old.map_or(0, mask) != mask(value) {
@@ -345,16 +355,19 @@ impl Checker {
                 Some(0x08 | 0x09) => id = heap.loc_of(id).ok_or("unlocated_atom")?,
                 Some(0x0b) => return Err("area_may_span_levels"),
                 _ => {
-                    let field = self
+                    let family = self
                         .bindings
                         .get(class as usize)
                         .copied()
                         .flatten()
                         .ok_or("unbound_datum")?;
-                    let atom = heap
-                        .get(id, field)
-                        .filter(|v| v.tag == 0x29)
-                        .ok_or("unbound_datum")?;
+                    let mut values = self.owner_fields[family]
+                        .iter()
+                        .filter_map(|&field| heap.get(id, field));
+                    let atom = values.next().filter(|v| v.tag == 0x29).ok_or("unbound_datum")?;
+                    if values.any(|value| value != atom) {
+                        return Err("ambiguous_datum_binding");
+                    }
                     if !matches!(heap.kind_of(atom.data), 0x08..=0x0a) {
                         return Err("unbound_datum");
                     }
