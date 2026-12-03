@@ -4923,9 +4923,15 @@ impl Server {
         let redirect = if login.topic.is_empty() { link(door) } else { link(&format!("{door}?retry=1")) };
         if let Some(pass) = pass {
             // The retained marker lives as long as the link, even past the issue TTL.
+            // Only a second presentation from the address the pass was issued to is in
+            // doubt: either link could be the real player, so neither is kept. From any
+            // other address the pass could never have been redeemed. That presenter is
+            // refused below and the admitted link is left alone; otherwise anyone who once
+            // read a spent pass off the wire could end that session from anywhere.
+            let presenter = self.clients[idx].addr.ip().to_canonical();
             let mut duplicate = false;
             for other in &mut self.clients {
-                if other.door_pass == Some(pass) {
+                if other.door_pass == Some(pass) && other.addr.ip().to_canonical() == presenter {
                     if !matches!(other.phase, Phase::Redirecting { .. }) {
                         other.redirect_to_door(&redirect);
                         other.phase = Phase::Redirecting { deadline: Instant::now() };
@@ -6351,22 +6357,24 @@ mod tests {
         assert!(server.admit_login(login.connection));
         assert!(server.bind_vm_client(login.connection, 17));
 
-        // A fresh pass for the same identity follows WP-89's incumbent-wins rule.
-        let fresh = issue(&server);
-        let _new = MockClient::handshake(&mut server, addr);
-        server.clients[2].map.addr = peer;
-        server.on_door_login(2, credential(fresh));
-        server.clients[2].phase = Phase::DoorHold { ready: Instant::now() };
-        server.poll(Duration::ZERO).unwrap();
-        let new = server.take_logins().pop().unwrap();
-        assert!(!server.resolve_duplicate_key(new.connection).keep_new);
-        assert!(server.clients.iter().any(|c| c.conn_id == login.connection && c.phase == Phase::Active));
-
-        // Even a second presentation from a different address revokes the first link.
-        let _reused = MockClient::handshake(&mut server, addr);
-        server.on_door_login(2, credential(pass));
-        assert!(matches!(server.clients[1].phase, Phase::Redirecting { .. }));
+        // The same pass again from another address can never have been redeemed there. It
+        // is refused and the admitted link is not touched: a spent pass read off the wire
+        // must not let a stranger end the session from somewhere else.
+        let _stranger = MockClient::handshake(&mut server, addr);
+        server.on_door_login(2, credential(pass.clone()));
         assert!(matches!(server.clients[2].phase, Phase::Redirecting { .. }));
+        assert_eq!(server.clients[1].phase, Phase::Active);
+        assert_eq!(server.clients[1].vm_client, Some(17));
+        assert!(server.take_closed_clients().is_empty());
+        assert!(server.take_logins().is_empty());
+
+        // From the address the pass was issued to, the two links cannot be told apart:
+        // neither is kept.
+        let _reused = MockClient::handshake(&mut server, addr);
+        server.clients[3].map.addr = peer;
+        server.on_door_login(3, credential(pass));
+        assert!(matches!(server.clients[1].phase, Phase::Redirecting { .. }));
+        assert!(matches!(server.clients[3].phase, Phase::Redirecting { .. }));
         assert!(!server.login_ready_for_vm(login.connection));
         server.poll(Duration::ZERO).unwrap();
         assert_eq!(server.take_closed_clients(), vec![17]);
