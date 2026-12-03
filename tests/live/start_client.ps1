@@ -28,7 +28,13 @@ function Start-Client($request) {
     }
     if ($request.url -notmatch '^byond://[^"\s]+$') { throw 'Invalid DreamSeeker URL' }
     $exe=Join-Path $request.bin 'dreamseeker.exe'
-    return [DesktopDriver]::Launch($request.desktop,('"{0}" {1}' -f $exe,$request.url),$request.cwd)
+    $id = [DesktopDriver]::Launch($request.desktop,('"{0}" {1}' -f $exe,$request.url),$request.cwd)
+    # Keep the launching desktop handle alive until the child attaches its GUI.
+    $child = Get-Process -Id $id -ErrorAction SilentlyContinue
+    if ($child) {
+        try { $null = $child.WaitForInputIdle(3000) } catch [InvalidOperationException] {}
+    }
+    return $id
 }
 
 $user=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
