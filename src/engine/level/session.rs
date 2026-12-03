@@ -114,6 +114,7 @@ impl Receipt {
 
 #[derive(Default)]
 pub(crate) struct Sessions {
+    pub(crate) cleanup: std::cell::RefCell<cleanup::Index>,
     next: std::cell::Cell<u32>,
     current: std::cell::RefCell<Option<(u32, Session)>>,
 }
@@ -277,6 +278,14 @@ pub(super) fn commit_begin(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
 pub(super) fn release_begin(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     begin(cx, prepare_release(cx, a)?)
 }
+pub(super) fn checked_begin(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    if !cx.vm.engine.bands.cleanup.borrow_mut().sync(cx.vm)? {
+        return Ok(BridgeOut::Value(Val::null()));
+    }
+    let mut session = prepare_release(cx, a)?;
+    session.op.checked = true;
+    begin(cx, session)
+}
 fn handle(cx: &BridgeCx, a: &[Val]) -> Result<u32, String> {
     let n = u32::try_from(api::arg_int(cx, a, 0)?).map_err(|_| "invalid band handle")?;
     if cx
@@ -310,8 +319,16 @@ pub(super) fn band(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     if let Some((job, _)) = session.source {
         cx.vm.engine.jobs.status(job)?;
     }
+    if session.op.checked && !cx.vm.engine.bands.cleanup.borrow_mut().sync(cx.vm)? {
+        return Ok(cleanup::pending(cx));
+    }
+    let rows = if session.op.checked {
+        rows.min(4096 / session.op.rect.w)
+    } else {
+        rows
+    };
     let conflicts = session.advance(cx, rows, budget)?;
-    Ok(BridgeOut::Value(api::make_assoc(
+    let result = api::make_assoc(
         cx,
         &[
             ("cursor", Val::num(session.op.cursor as f32)),
@@ -322,7 +339,30 @@ pub(super) fn band(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
             ),
             ("conflicts", object_list(cx, conflicts)),
         ],
-    )))
+    );
+    if session.op.checked {
+        set(cx, result, "ready", Val::num(1.));
+        set(
+            cx,
+            result,
+            "written_behind",
+            object_list(
+                cx,
+                session
+                    .op
+                    .modified
+                    .iter()
+                    .map(|&i| session.op.rect.id(i))
+                    .collect(),
+            ),
+        );
+    }
+    Ok(BridgeOut::Value(result))
+}
+fn set(cx: &BridgeCx, list: Val, name: &str, value: Val) {
+    cx.vm
+        .lists()
+        .set(list.data, api::make_text(cx, name), value);
 }
 pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     handle(cx, a)?;
@@ -334,13 +374,29 @@ pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     if let Some((job, _)) = session.source {
         cx.vm.engine.jobs.status(job)?;
     }
+    let checked = if session.op.checked {
+        if !cx.vm.engine.bands.cleanup.borrow_mut().sync(cx.vm)? {
+            return Ok(cleanup::pending(cx));
+        }
+        let op = &mut current.as_mut().unwrap().1.op;
+        let tiles = op.rect.check(cx.vm)?;
+        op.changes(tiles);
+        Some(cleanup::certificate(cx, op)?)
+    } else {
+        None
+    };
     let (_, mut session) = current.take().unwrap();
     drop(current);
     session.op.close(cx.vm);
     if let Some((job, _)) = session.source {
         cx.vm.engine.jobs.unhold_level(job, cx.vm.now.get());
     }
-    session.publish(cx)
+    let result = session.publish(cx)?;
+    if let (Some(cert), BridgeOut::Value(list)) = (checked, &result) {
+        set(cx, *list, "ready", Val::num(1.));
+        set(cx, *list, "certificate", cert);
+    }
+    Ok(result)
 }
 pub(super) fn cancel(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     handle(cx, a)?;

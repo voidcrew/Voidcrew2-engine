@@ -56,9 +56,52 @@ pub(super) struct Topology {
     // whether a particular reservation tile has a vertical neighbour.
     pub levels: HashMap<i32, (bool, i32, i32)>,
     pub tiles: HashMap<Coords, Links>,
+    pub incoming: HashMap<Coords, usize>,
 }
 
 impl Topology {
+    fn count(incoming: &mut HashMap<Coords, usize>, row: Links, add: bool) {
+        for target in [row.above, row.below].into_iter().flatten() {
+            if add {
+                *incoming.entry(target).or_default() += 1;
+            } else {
+                let n = incoming.get_mut(&target).expect("indexed light link");
+                *n -= 1;
+                if *n == 0 {
+                    incoming.remove(&target);
+                }
+            }
+        }
+    }
+    pub(super) fn set_links(&mut self, p: Coords, row: Option<Links>) -> bool {
+        let old = self.tiles.get(&p).copied();
+        if old == row {
+            return false;
+        }
+        if let Some(old) = old {
+            Self::count(&mut self.incoming, old, false);
+        }
+        if let Some(row) = row {
+            self.tiles.insert(p, row);
+            Self::count(&mut self.incoming, row, true);
+        } else {
+            self.tiles.remove(&p);
+        }
+        true
+    }
+    pub(super) fn retain_links(&mut self, mut keep: impl FnMut(Coords, &mut Links) -> bool) {
+        self.tiles.retain(|&p, row| {
+            let old = *row;
+            let retain = keep(p, row);
+            if !retain || old != *row {
+                Self::count(&mut self.incoming, old, false);
+                if retain {
+                    Self::count(&mut self.incoming, *row, true);
+                }
+            }
+            retain
+        });
+    }
     fn links(&self, p: Coords) -> Links {
         self.tiles.get(&p).copied().unwrap_or_else(|| {
             let (_, below, above) = self.levels.get(&p.2).copied().unwrap_or_default();

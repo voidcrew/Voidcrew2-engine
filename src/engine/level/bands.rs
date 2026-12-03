@@ -441,6 +441,7 @@ impl Install {
 
 #[derive(Default)]
 pub(crate) struct Watch {
+    checked: std::cell::Cell<bool>,
     rect: std::cell::Cell<Option<Rect>>,
     muted: std::cell::Cell<bool>,
     resized: std::cell::Cell<bool>,
@@ -448,6 +449,32 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
+    pub(crate) fn checked(&self) -> bool {
+        self.checked.get() && self.active()
+    }
+    pub(crate) fn checked_region(&self, z: i32, x: i32, y: i32, w: i32, h: i32) {
+        let Some(rect) = self
+            .rect
+            .get()
+            .filter(|r| self.checked() && i32::from(r.z) == z)
+        else {
+            return;
+        };
+        let mut dirty = self.dirty.borrow_mut();
+        let left = x.max(i32::from(rect.x));
+        let right = x
+            .saturating_add(w)
+            .min(i32::from(rect.x) + i32::from(rect.w));
+        for row in y.max(i32::from(rect.y))
+            ..y.saturating_add(h)
+                .min(i32::from(rect.y) + i32::from(rect.h))
+        {
+            dirty.extend((left..right).map(|col| tile_id(col as u16, row as u16, rect.z)));
+        }
+    }
+    pub(crate) fn was_resized(&self) -> bool {
+        self.resized.get()
+    }
     pub fn active(&self) -> bool {
         self.rect.get().is_some() && !self.muted.get()
     }
@@ -481,10 +508,11 @@ pub(crate) struct Operation {
     pub cursor: usize,
     pub install: Option<Install>,
     pub births: Births,
-    proto: Proto,
+    pub(super) proto: Proto,
+    pub(super) checked: bool,
     previous: BTreeSet<u32>,
-    skipped: BTreeSet<usize>,
-    modified: BTreeSet<usize>,
+    pub(super) skipped: BTreeSet<usize>,
+    pub(super) modified: BTreeSet<usize>,
     watched: bool,
     pub ms: f64,
     before: usize,
@@ -499,6 +527,7 @@ impl Operation {
             rect,
             proto,
             before: tiles.level_bytes(rect.z),
+            checked: false,
             cursor: 0,
             install: None,
             births: Births::default(),
@@ -535,6 +564,7 @@ impl Operation {
             rect,
             proto,
             before: 0,
+            checked: false,
             cursor: 0,
             install: Some(install),
             births: Births::default(),
@@ -557,7 +587,7 @@ impl Operation {
         // register through a previously allocated list, including a nested signal list.
         let mut watched = HashMap::<u32, Vec<u32>>::new();
         let fields = vm.string_ids("_listen_lookup");
-        if !fields.is_empty() {
+        if !self.checked && !fields.is_empty() {
             let owners = tiles.listener_owners(self.rect, &fields);
             for id in owners {
                 let mut pending: Vec<_> = fields
@@ -581,6 +611,7 @@ impl Operation {
             vm.world.ref_counts.borrow_mut().band_lists = Some((watched, watch.clone()));
         }
         watch.rect.set(Some(self.rect));
+        watch.checked.set(self.checked);
         watch.resized.set(false);
         self.watched = true;
         Ok(())
@@ -598,7 +629,7 @@ impl Operation {
         usize::from(self.rect.w) * usize::from(self.rect.h)
     }
 
-    fn changes(&mut self, tiles: &TileMap) -> Vec<u32> {
+    pub(super) fn changes(&mut self, tiles: &TileMap) -> Vec<u32> {
         if !self.watched {
             return vec![];
         }
@@ -637,13 +668,22 @@ impl Operation {
         {
             return Err("destination area deleted during commit".into());
         }
-        let conflicts = self.changes(tiles);
+        let mut conflicts = self.changes(tiles);
         if self.cursor == self.total() {
             return Ok(conflicts);
         }
         let _mute = Mute::new(&tiles.band_watch, self.watched);
         let width = usize::from(self.rect.w);
         let last = (self.cursor + usize::from(max_rows) * width).min(self.total());
+        if self.checked {
+            let sub = self.span(self.cursor, last);
+            let index = vm.engine.bands.cleanup.borrow();
+            for id in bridge::cleanup::obligations(vm, sub, &index, false)?.into_keys() {
+                if self.skipped.insert(self.rect.offset(id)) {
+                    conflicts.push(id);
+                }
+            }
+        }
         while self.cursor < last {
             let i = self.cursor;
             if self.skipped.contains(&i) {

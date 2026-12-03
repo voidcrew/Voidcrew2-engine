@@ -17,10 +17,13 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_level_release", 7, release_rect),
         BridgeEntry { max_args: 8, ..entry("rd_level_commit_begin", 6, commit_begin) },
         entry("rd_level_release_begin", 7, release_begin),
+        entry("rd_level_release_checked_begin", 7, session::checked_begin),
+        entry("rd_cleanup_sync", 0, cleanup::sync),
         BridgeEntry { max_args: 3, ..entry("rd_level_band", 2, band) },
         entry("rd_level_finish", 1, finish),
         BridgeEntry { max_args: 3, ..entry("rd_level_cancel", 1, cancel) },
         entry("rd_region_contents", 5, contents),
+        BridgeEntry { max_args: 6, ..entry("rd_region_obligations", 5, cleanup::query) },
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
         entry("rd_area_turfs", 2, area_members),
         entry("rd_area_turf_count", 2, area_count),
@@ -105,6 +108,8 @@ fn area_count(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
 }
 #[path = "level/session.rs"]
 mod session;
+#[path = "level/cleanup.rs"]
+pub(crate) mod cleanup;
 pub(crate) use session::Sessions;
 use session::{band,cancel,commit,commit_begin,finish,release_begin,release_rect};
 

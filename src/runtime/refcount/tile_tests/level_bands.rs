@@ -103,6 +103,162 @@ fn target(vm: &Vm, job: Val, depth: u16, z: u16, area: u32, other: u32) -> Vec<V
     ]
 }
 
+fn ready(vm: &Vm, name: &str, args: &[Val]) -> Val {
+    for _ in 0..100 {
+        let receipt = call(vm, name, args).unwrap();
+        if field(vm, receipt, "ready").truthy() {
+            return receipt;
+        }
+    }
+    panic!("{name} never became ready");
+}
+
+#[test]
+fn checked_release_pages_large_incoming_tables_and_bounds_exception_samples() {
+    with_tiles(|vm, _, proto| {
+        let source = datum(vm);
+        let signal = vm.alloc_string("_signal_procs".into());
+        let list = Val {
+            tag: 0x28,
+            data: vm.lists().create(Vec::new(), false),
+        };
+        vm.heap().set(source.data, signal, list);
+        let args = [1., 1., 1., 19., 9.].map(Val::num);
+        let targets: Vec<_> = (0..150)
+            .map(|i| Val::object(tile_id(1 + i % 19, 1 + i / 19, 1)))
+            .collect();
+        for &t in &targets {
+            vm.lists().set(list.data, t, Val::num(1.));
+        }
+        let first = ready(vm, "rd_region_obligations", &args);
+        assert_eq!(field(vm, first, "registration_count"), Val::num(150.));
+        assert_eq!(vm.lists().len(field(vm, first, "registrations").data), 64);
+        let mut page = args.to_vec();
+        page.push(Val::num(128.));
+        let last = ready(vm, "rd_region_obligations", &page);
+        let named: Vec<_> = vm
+            .lists()
+            .items(field(vm, last, "registrations").data)
+            .into_iter()
+            .map(|row| vm.lists().items(row.data)[0])
+            .collect();
+        assert_eq!(named, targets[128..]);
+        let mut begin = args.to_vec();
+        begin.extend([
+            Val {
+                tag: 10,
+                data: proto.class,
+            },
+            Val::object(proto.area),
+        ]);
+        let h = call(vm, "rd_level_release_checked_begin", &begin).unwrap();
+        ready(vm, "rd_level_band", &[h, Val::num(9.)]);
+        let result = ready(vm, "rd_level_finish", &[h]);
+        let cert = field(vm, result, "certificate");
+        assert_eq!(field(vm, cert, "exception_count"), Val::num(150.));
+        assert_eq!(vm.lists().len(field(vm, cert, "exceptions").data), 64);
+        vm.heap().unset(source.data, signal);
+        let cleared = ready(vm, "rd_region_obligations", &args);
+        assert_eq!(field(vm, cleared, "registration_count"), Val::num(0.));
+    });
+}
+
+#[test]
+fn release_certifies_incoming_tables_and_final_writes_before_reuse() {
+    with_tiles(|vm, tiles, proto| {
+        let t = |x, y| Val::object(tile_id(x, y, 1));
+        let make_list = |items: Vec<Val>| Val {
+            tag: 0x28,
+            data: vm.lists().create(items, false),
+        };
+        let args = [1., 1., 1., 8., 4.].map(Val::num);
+        let mut release = args.to_vec();
+        release.extend([
+            Val {
+                tag: 10,
+                data: proto.class,
+            },
+            Val::object(proto.area),
+        ]);
+        let signal = vm.alloc_string("_signal_procs".into());
+        let listener = datum(vm);
+        let inner = make_list(vec![]);
+        let tables = make_list(vec![inner]);
+        vm.heap().set(listener.data, signal, tables);
+        let holder = vm.alloc_string("lighting_object".into());
+        let other = vm.alloc_string("future_datum".into());
+        vm.heap().set(t(3, 2).data, holder, datum(vm));
+        vm.heap().set(t(4, 2).data, other, datum(vm));
+        vm.heap().set(t(6, 1).data, vm.name_id, Val::num(17.));
+        let row_tiles = |r| {
+            vm.lists()
+                .items(field(vm, r, "rows").data)
+                .into_iter()
+                .map(|v| vm.lists().items(v.data))
+                .collect::<Vec<_>>()
+        };
+        let q = ready(vm, "rd_region_obligations", &args);
+        let rows = row_tiles(q);
+        assert_eq!(
+            rows.iter().map(|r| (r[0], r[1])).collect::<Vec<_>>(),
+            [(t(3, 2), Val::num(1.)), (t(4, 2), Val::num(512.))]
+        );
+        assert_eq!(
+            vm.string_of(rows[0][2].data),
+            format!("{:08x}", tiles.created_seq(t(3, 2).data))
+        );
+        vm.heap().unset(t(3, 2).data, holder);
+        vm.heap().unset(t(4, 2).data, other);
+
+        let h = call(vm, "rd_level_release_checked_begin", &release).unwrap();
+        ready(vm, "rd_level_band", &[h, Val::num(1.)]);
+        // A receiver on another heap datum edits an existing aliased table.
+        vm.lists().set(inner.data, t(2, 1), Val::num(7.));
+        vm.lists().set(inner.data, t(3, 3), Val::num(8.));
+        vm.heap().set(t(4, 1).data, other, Val::num(13.));
+        tiles.set_class(t(5, 1).data, proto.class);
+        let frame = vm.standalone_frame(WORLD, 0);
+        let box_id = vm.heap().alloc(3, &[]);
+        let mob = vm.heap().alloc(4, &[]); // Nested movable. The DM fixture uses a living mob.
+        set_loc(&frame, box_id, t(7, 4));
+        set_loc(&frame, mob, Val::object(box_id));
+        let b = ready(vm, "rd_level_band", &[h, Val::num(4.)]);
+        assert!(vm.lists().contains(field(vm, b, "conflicts").data, t(7, 4)));
+        assert!(vm.lists().contains(field(vm, b, "conflicts").data, t(3, 3)));
+        let q = ready(vm, "rd_region_obligations", &args);
+        let rows = row_tiles(q);
+        let occupied = rows.iter().find(|row| row[0] == t(7, 4)).unwrap();
+        assert_eq!(vm.lists().items(occupied[3].data), [Val::object(box_id)]);
+        // Between the final band and finish a living entrant moves to an
+        // already released tile. It and the containing box must both survive.
+        set_loc(&frame, mob, t(1, 1));
+        let r = ready(vm, "rd_level_finish", &[h]);
+        let cert = field(vm, r, "certificate");
+        assert!(!field(vm, cert, "clean").truthy());
+        let behind = field(vm, cert, "written_behind");
+        for x in [1, 2, 4, 5] {
+            assert!(vm.lists().contains(behind.data, t(x, 1)));
+        }
+        assert_eq!(field(vm, cert, "registration_count"), Val::num(2.));
+        for row in vm.lists().items(field(vm, cert, "registrations").data) {
+            let v = vm.lists().items(row.data);
+            assert_eq!(v[1], listener);
+            assert_eq!(vm.string_of(v[2].data), "_signal_procs");
+        }
+        assert_eq!(vm.heap().loc_of(mob), Some(t(1, 1).data));
+        vm.lists().cut(inner.data, 0..2);
+        set_loc(&frame, mob, Val::null());
+        set_loc(&frame, box_id, Val::null());
+        let h = call(vm, "rd_level_release_checked_begin", &release).unwrap();
+        ready(vm, "rd_level_band", &[h, Val::num(4.)]);
+        let r = ready(vm, "rd_level_finish", &[h]);
+        let cert = field(vm, r, "certificate");
+        assert!(field(vm, cert, "clean").truthy());
+        assert_eq!(field(vm, cert, "checked"), Val::num(32.));
+        assert_eq!(field(vm, cert, "exception_count"), Val::num(0.));
+    });
+}
+
 #[test]
 fn pending_writes_originate_from_fields_columns_aliases_and_movables() {
     with_tiles(|vm, tiles, proto| {

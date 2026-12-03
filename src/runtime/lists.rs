@@ -35,6 +35,12 @@ pub(crate) struct AKey {
     ord: u32,
 }
 
+#[derive(Default)]
+pub(crate) struct ListCursor {
+    position: usize,
+    after: Option<AKey>,
+}
+
 /// Most BYOND association maps hold one or two entries (signal tables, component
 /// fields, icon smoothing caches). A `BTreeMap` allocates a whole node for even a
 /// single entry, which dominated the VM's boot-time RSS. Dedicated one- and
@@ -472,6 +478,48 @@ impl Lists<'_> {
     /// This read never materializes tree keys or records a DM list-profile event.
     pub(crate) fn with_positions<R>(&self, id: u32, read: impl FnOnce(&[Val]) -> R) -> R {
         read(self.items.borrow().get(id as usize).map(Vec::as_slice).unwrap_or_default())
+    }
+
+    /// Visit physical positions and both sides of associations in bounded
+    /// slices. A caller that interleaves writes must journal them and rescan.
+    pub(crate) fn reference_page(
+        &self,
+        id: u32,
+        cursor: &mut ListCursor,
+        mut visit: impl FnMut(Val),
+    ) -> bool {
+        const PAGE: usize = 64;
+        let more = self.with_positions(id, |items| {
+            let end = (cursor.position + PAGE).min(items.len());
+            for &v in &items[cursor.position.min(end)..end] {
+                visit(v);
+            }
+            cursor.position = end;
+            end < items.len()
+        });
+        if more {
+            return false;
+        }
+        let rows = self.assoc.borrow();
+        let Some(tree) = rows.get(id as usize) else {
+            return true;
+        };
+        if let AssocStorage::Large(map) = tree.storage() {
+            use std::ops::Bound::{Excluded, Unbounded};
+            let start = cursor.after.map_or(Unbounded, Excluded);
+            let mut it = map.range((start, Unbounded));
+            for (&key, &(k, v)) in it.by_ref().take(PAGE) {
+                visit(k);
+                visit(v);
+                cursor.after = Some(key);
+            }
+            return it.next().is_none();
+        }
+        for (k, v) in tree.iter() {
+            visit(k);
+            visit(v);
+        }
+        true
     }
 
     /// Publish the loader's positional data before reference counting begins.

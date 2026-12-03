@@ -370,6 +370,7 @@ impl Heap<'_> {
 
     #[inline]
     fn set_live_field(&self, id: u32, slot: &mut ObjSlot, field: u32, v: Val) -> Option<Val> {
+        self.cleanup_write(id, Some(field));
         let tag = self.is_tag(field);
         let previous = tag.then(|| self.slot_tag(id, slot)).flatten();
         let old = if let Some(m) = self.bindings.member(slot.class_id, field) {
@@ -382,6 +383,12 @@ impl Heap<'_> {
         self.replace_edge(id, slot.class_id, field, old, Some(v));
         if tag { self.change_tag(id, previous, self.slot_tag(id, slot)); }
         old
+    }
+
+    fn cleanup_write(&self, id: u32, field: Option<u32>) {
+        if let Some(journal) = &self.counts.borrow().cleanup {
+            journal.object_write(id, field);
+        }
     }
 
     fn store_bound(&self, id: u32, fields: &mut ObjectFields, m: Member, v: Val) -> Option<Val> {
@@ -409,6 +416,7 @@ impl Heap<'_> {
                 // This edge already belongs to the slot. A duplicate alias
                 // displaced in the sweep relinquishes exactly one owner.
                 if let Some(old) = self.store_bound(id, &mut slot.fields, m, v) {
+                    self.cleanup_write(id, Some(m.field));
                     RefCounts::guard_dirty(self.counts, true, id);
                     self.replace_edge(id, class, m.field, Some(old), None);
                 }
@@ -473,6 +481,7 @@ impl Heap<'_> {
         let old = if let Some(m) = self.bindings.member(slot.class_id, field) {
             self.bindings.take(id, m).or_else(|| slot.fields.0.remove(m.field))
         } else { slot.fields.0.remove(field) }?;
+        self.cleanup_write(id, Some(field));
         probe::field(id, slot.class_id, field);
         RefCounts::guard_dirty(self.counts, true, id);
         self.replace_edge(id, slot.class_id, field, Some(old), None);
@@ -550,6 +559,7 @@ impl Heap<'_> {
     }
 
     fn clear_slot(&self, id: u32, slot: &mut ObjSlot) {
+        self.cleanup_write(id, None);
         self.change_tag(id, self.slot_tag(id, slot), None);
         self.counts.borrow_mut().clear_vars_memo(id);
         self.bindings.clear(id, slot.class_id, |field, v| self.replace_edge(id, slot.class_id, field, Some(v), None));
@@ -663,6 +673,7 @@ impl Heap<'_> {
                 self.clear_slot(id, slot);
             }
             *slot = self.new_slot(id, class, fields);
+            self.cleanup_write(id, None);
         }
     }
 

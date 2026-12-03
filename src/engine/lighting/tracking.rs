@@ -44,7 +44,7 @@ impl Lighting {
             }
             z <= d
         });
-        self.topology.tiles.retain(|&p, links| {
+        self.topology.retain_links(|p, links| {
             links.above = links.above.filter(|p| inside(*p));
             links.below = links.below.filter(|p| inside(*p));
             inside(p)
@@ -94,7 +94,7 @@ impl Lighting {
         }
         // Sever incoming reservation links even when the source is outside
         // the released slot. Its footprint watched the destination page.
-        self.topology.tiles.retain(|&p, links| {
+        self.topology.retain_links(|p, links| {
             links.above = links.above.filter(|q| !inside(*q));
             links.below = links.below.filter(|q| !inside(*q));
             !inside(p)
@@ -124,6 +124,51 @@ impl Lighting {
 }
 
 impl WorldState {
+    pub(crate) fn light_plane_registered(&self, rect: Rect) -> bool {
+        let (w, h, _) = self.grid.borrow().dimensions;
+        if (rect.x, rect.y, i32::from(rect.w), i32::from(rect.h)) != (1, 1, w, h) {
+            return false;
+        }
+        let z = i32::from(rect.z);
+        self.lighting.get().is_some_and(|reg| {
+            reg.borrow()
+                .topology
+                .levels
+                .iter()
+                .any(|(&level, &(enabled, below, above))| {
+                    (level == z && (enabled || below != 0 || above != 0))
+                        || below == z
+                        || above == z
+                })
+        })
+    }
+    pub(crate) fn light_cleanup_cells(
+        &self,
+        rect: Rect,
+        receivers: bool,
+        mut visit: impl FnMut(u32, bool, bool),
+    ) {
+        let Some(reg) = self.lighting.get() else {
+            return;
+        };
+        let lights = reg.borrow();
+        for y in rect.y..rect.y + rect.h {
+            let first = crate::engine::tiles::tile_id(rect.x, y, rect.z);
+            for (&id, _) in lights.sources.range(first..=first + u32::from(rect.w - 1)) {
+                visit(id, true, false);
+            }
+        }
+        for id in rect.ids() {
+            let (x, y, z) = crate::engine::tiles::tile_xyz(id);
+            let p = (i32::from(x), i32::from(y), i32::from(z));
+            if lights.topology.tiles.contains_key(&p) || lights.topology.incoming.contains_key(&p) {
+                visit(id, false, false);
+            }
+            if receivers && lights.receivers.has(p) {
+                visit(id, false, true);
+            }
+        }
+    }
     pub(crate) fn light_release(&self, r: Rect) {
         if let Some(reg) = self.lighting.get() {
             let mut lights = reg.borrow_mut();
@@ -160,7 +205,7 @@ impl WorldState {
             lights.remove(id);
             lights.invalidate_turf(self, id);
             if let Some(p) = self.grid.borrow().positions.coords(id) {
-                lights.topology.tiles.remove(&p);
+                lights.topology.set_links(p, None);
                 if lights.receivers.has(p) {
                     lights.dirty.set(p, true);
                 }

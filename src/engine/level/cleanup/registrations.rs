@@ -1,0 +1,306 @@
+//! Reverse lookup from coordinate to DM-owned registration tables. The initial
+//! sweep is resumable. Afterwards only mutated owners and aliased lists need
+//! rereading. Nothing here owns a VM reference or calls into DM.
+use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+type Owner = Option<u32>; // None is the global starlight table.
+type Edge = (Owner, u32, u32); // owner, field, reason
+
+#[derive(Default)]
+struct Changes {
+    pending: BTreeSet<Owner>,
+    lists: HashMap<u32, BTreeSet<Owner>>,
+    special: BTreeSet<u32>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Journal {
+    changes: Rc<RefCell<Changes>>,
+    tile_fields: Rc<BTreeSet<u32>>,
+}
+impl Journal {
+    pub(crate) fn list_write(&self, id: u32) {
+        let mut c = self.changes.borrow_mut();
+        let Changes { pending, lists, .. } = &mut *c;
+        if let Some(owners) = lists.get(&id) {
+            pending.extend(owners);
+        }
+    }
+    pub(crate) fn object_write(&self, id: u32, field: Option<u32>) {
+        let mut c = self.changes.borrow_mut();
+        if field.is_none_or(|f| self.tile_fields.contains(&f)) || c.special.contains(&id) {
+            c.pending.insert(Some(id));
+        }
+    }
+    pub(crate) fn tile_field(&self, id: u32, field: u32) {
+        if self.tile_fields.contains(&field) {
+            self.changes.borrow_mut().pending.insert(Some(id));
+        }
+    }
+}
+
+#[derive(Default)]
+struct References {
+    lists: BTreeSet<u32>,
+    targets: BTreeSet<(u32, u32, u32)>,
+    birth: u32,
+}
+
+#[derive(Default)]
+struct Scan {
+    owner: Owner,
+    old: References,
+    refs: References,
+    values: Vec<(Val, u32, u32)>,
+    pages: Vec<(u32, u32, u32, crate::runtime::ListCursor)>,
+    seen: BTreeSet<(u32, u32)>,
+}
+impl Scan {
+    fn push(&mut self, v: Val, field: u32, flag: u32) {
+        if v.tag == 0x28 || (v.tag == 0x29 && is_tile(v.data)) {
+            self.values.push((v, field, flag));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Index {
+    scan: Option<Scan>,
+    schema: Option<Schema>,
+    journal: Journal,
+    roots: BTreeMap<u32, u32>,
+    special_classes: HashMap<u32, u32>,
+    by_owner: HashMap<Owner, References>,
+    by_tile: BTreeMap<u32, BTreeSet<Edge>>,
+    objects: u32,
+    cells: usize,
+    dims: (u16, u16, u16),
+    star: Option<Val>,
+    star_field: u32,
+}
+
+impl Index {
+    pub(super) fn schema(&self) -> &Schema {
+        self.schema.as_ref().unwrap()
+    }
+
+    fn init(&mut self, vm: &Vm) {
+        *self = Self::default();
+        self.schema = Some(Schema::new(vm));
+        self.star_field = names(vm, "starlight")[0];
+        for (name, flag) in [
+            ("_listen_lookup", LISTENER),
+            ("_signal_procs", LISTENER),
+            ("_datum_components", COMPONENT),
+            ("active_turfs", ATMOS),
+            ("starlight", STAR),
+        ] {
+            for f in names(vm, name) {
+                self.roots.insert(f, flag);
+            }
+        }
+        self.journal.tile_fields = Rc::new(self.roots.keys().copied().collect());
+        vm.world.ref_counts.borrow_mut().cleanup = Some(self.journal.clone());
+    }
+
+    pub(in super::super) fn sync(&mut self, vm: &Vm) -> Result<bool, String> {
+        if vm.world.ref_counts.borrow().cleanup.is_none() {
+            self.init(vm);
+        }
+        let tiles = vm
+            .world
+            .tiles
+            .as_deref()
+            .ok_or("cleanup requires tile storage")?;
+        let dims = tiles.dims();
+        if self.dims != dims {
+            self.dims = dims;
+            self.cells = 0;
+        }
+        let (w, h, d) = dims;
+        let plane = usize::from(w) * usize::from(h);
+        let star = global(vm, "starlight");
+        if self.star != star {
+            self.star = star;
+            self.journal.changes.borrow_mut().pending.insert(None);
+        }
+        let start = Instant::now();
+        for unit in 0..4096 {
+            if unit % 32 == 0 && unit != 0 && start.elapsed() >= Duration::from_millis(2) {
+                return Ok(false);
+            }
+            if let Some(mut scan) = self.scan.take() {
+                if !self.step(vm, &mut scan) {
+                    self.scan = Some(scan);
+                } else if !scan.refs.targets.is_empty() || !scan.refs.lists.is_empty() {
+                    self.by_owner.insert(scan.owner, scan.refs);
+                }
+                continue;
+            }
+            let owner = if self.objects < vm.heap().arena_len() {
+                self.objects += 1;
+                Some(self.objects - 1)
+            } else if self.cells < plane * usize::from(d) {
+                let i = self.cells;
+                self.cells += 1;
+                Some(tile_id(
+                    (i % usize::from(w)) as u16 + 1,
+                    ((i % plane) / usize::from(w)) as u16 + 1,
+                    (i / plane) as u16 + 1,
+                ))
+            } else if let Some(owner) = self.journal.changes.borrow_mut().pending.pop_first() {
+                owner
+            } else {
+                return Ok(true);
+            };
+            self.scan = Some(self.start_owner(vm, owner));
+        }
+        Ok(false)
+    }
+
+    fn start_owner(&mut self, vm: &Vm, owner: Owner) -> Scan {
+        let mut scan = Scan {
+            owner,
+            old: self.by_owner.remove(&owner).unwrap_or_default(),
+            ..Default::default()
+        };
+        let Some(id) = owner else {
+            if let Some(value) = self.star {
+                scan.push(value, self.star_field, STAR);
+            }
+            return scan;
+        };
+        let Some(class) = vm.heap().class_of(id) else {
+            self.journal.changes.borrow_mut().special.remove(&id);
+            return scan;
+        };
+        scan.refs.birth = vm.heap().created_seq(id);
+        let special = *self.special_classes.entry(class).or_insert_with(|| {
+            let mut c = class as usize;
+            while let Some(path) = vm.class_paths.get(c) {
+                match path.as_str() {
+                    "/datum/component" | "/datum/element" => return COMPONENT,
+                    "/datum/excited_group" => return ATMOS,
+                    _ => (),
+                }
+                let parent = vm.world.class_parents.get(c).copied().unwrap_or(u32::MAX) as usize;
+                if parent == c {
+                    break;
+                }
+                c = parent;
+            }
+            0
+        });
+        if special != 0 {
+            self.journal.changes.borrow_mut().special.insert(id);
+            let mut roots = Vec::new();
+            vm.heap().own_fields(id, &mut roots);
+            for (f, v) in roots {
+                scan.push(v, f, self.roots.get(&f).copied().unwrap_or(special));
+            }
+            for &(f, v) in vm
+                .world
+                .class_defaults
+                .get(class as usize)
+                .into_iter()
+                .flatten()
+            {
+                if matches!(v.tag, 0x28 | 0x29) && vm.heap().own(id, f).is_none() {
+                    scan.push(v, f, self.roots.get(&f).copied().unwrap_or(special));
+                }
+            }
+        } else {
+            self.journal.changes.borrow_mut().special.remove(&id);
+            for (&f, &flag) in &self.roots {
+                if let Some(v) = vm.heap().get(id, f) {
+                    if is_tile(id) && v.truthy() && (v.tag != 0x28 || vm.lists().len(v.data) != 0) {
+                        scan.push(Val::object(id), f, flag);
+                    }
+                    scan.push(v, f, flag);
+                }
+            }
+        }
+        scan
+    }
+
+    // Readers are admitted only when the current scan and mutation journal
+    // are both drained. Removing old edges and publishing new ones can thus
+    // be sliced even for singleton elements with thousands of targets.
+    fn step(&mut self, vm: &Vm, scan: &mut Scan) -> bool {
+        let owner = scan.owner;
+        let mut journal = self.journal.changes.borrow_mut();
+        let watch = &vm.world.tiles.as_ref().unwrap().band_watch;
+        for _ in 0..128 {
+            if let Some(list) = scan.old.lists.pop_first() {
+                let owners = journal.lists.get_mut(&list).unwrap();
+                owners.remove(&owner);
+                if owners.is_empty() {
+                    journal.lists.remove(&list);
+                }
+            } else if let Some((tile, f, flag)) = scan.old.targets.pop_first() {
+                if watch.checked() {
+                    watch.write(tile);
+                }
+                let edges = self.by_tile.get_mut(&tile).unwrap();
+                edges.remove(&(owner, f, flag));
+                if edges.is_empty() {
+                    self.by_tile.remove(&tile);
+                }
+            } else if let Some((v, f, flag)) = scan.values.pop() {
+                if v.tag == 0x29 {
+                    if scan.refs.targets.insert((v.data, f, flag)) {
+                        self.by_tile
+                            .entry(v.data)
+                            .or_default()
+                            .insert((owner, f, flag));
+                        if watch.checked() {
+                            watch.write(v.data);
+                        }
+                    }
+                } else if scan.seen.insert((v.data, f)) {
+                    scan.refs.lists.insert(v.data);
+                    journal.lists.entry(v.data).or_default().insert(owner);
+                    scan.pages.push((v.data, f, flag, Default::default()));
+                }
+            } else if let Some((list, f, flag, mut cursor)) = scan.pages.pop() {
+                let done = vm
+                    .lists()
+                    .reference_page(list, &mut cursor, |v| scan.push(v, f, flag));
+                if !done {
+                    scan.pages.push((list, f, flag, cursor));
+                }
+                // Charge a physical list page as a full unit of work.
+                return false;
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(in super::super) fn visit(
+        &self,
+        vm: &Vm,
+        rect: Rect,
+        mut f: impl FnMut(u32, Owner, u32, u32),
+    ) {
+        for y in rect.y..rect.y + rect.h {
+            let first = tile_id(rect.x, y, rect.z);
+            for (&tile, edges) in self.by_tile.range(first..=first + u32::from(rect.w - 1)) {
+                for &(owner, field, flag) in edges {
+                    // A raw replacement invalidates the old owner's tables,
+                    // including one on a sibling plane between index slices.
+                    if owner
+                        .is_some_and(|id| vm.heap().created_seq(id) != self.by_owner[&owner].birth)
+                    {
+                        continue;
+                    }
+                    f(tile, owner, field, flag);
+                }
+            }
+        }
+    }
+}

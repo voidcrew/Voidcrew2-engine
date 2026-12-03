@@ -1,0 +1,134 @@
+#define RD(name) call_ext("rustdream", "byond:" + name)
+
+/world
+    maxx = 9
+    maxy = 5
+    maxz = 1
+    sleep_offline = FALSE
+
+/datum
+    var/list/_signal_procs
+    var/list/_listen_lookup
+    var/list/_datum_components
+/datum/element/vent
+    var/list/attachment_cache
+/datum/component/test
+    var/datum/parent
+/mob/living
+/mob/dead/observer
+/turf
+    var/datum/lighting_object
+    var/flags_1 = 0
+    var/extra
+/turf/changed
+
+/proc/require(value, message)
+    if(!value)
+        world.log << "LEVEL_CLEANUP assertion failed [message]"
+        throw EXCEPTION(message)
+
+/proc/sync_index()
+    while(!RD("rd_cleanup_sync")())
+        sleep(world.tick_lag)
+
+/proc/finish(handle)
+    var/list/result
+    do
+        sync_index()
+        result = RD("rd_level_finish")(handle)
+    while(!result["ready"])
+    return result["certificate"]
+
+/proc/band(handle, rows)
+    var/list/result
+    do
+        sync_index()
+        result = RD("rd_level_band")(handle, rows)
+    while(!result["ready"])
+    return result
+
+/proc/query()
+    var/list/result
+    do
+        sync_index()
+        result = RD("rd_region_obligations")(1, 1, 1, 8, 4)
+    while(!result["ready"])
+    return result
+
+/proc/begin_release(area/reset_area)
+    sync_index()
+    return RD("rd_level_release_checked_begin")(1, 1, 1, 8, 4, /turf, reset_area)
+
+/world/New()
+    ..()
+    spawn(0)
+        try
+            exercise()
+            world.log << "LEVEL_CLEANUP PASS"
+        catch(var/exception/e)
+            world.log << "LEVEL_CLEANUP FAIL [e.file]:[e.line] [e.desc]"
+        del(world)
+
+/proc/exercise()
+    var/list/caps = RD("rd_caps")()
+    require(caps["level_cleanup"] == 1, "capability")
+    var/turf/a = locate(1,1,1)
+    var/turf/b = locate(2,2,1)
+    var/turf/c = locate(3,3,1)
+    var/turf/sibling = locate(9,5,1)
+    var/area/reset = a.loc
+    var/datum/element/vent/listener = new
+    var/datum/component/test/part = new
+    var/list/nested = alist()
+    listener._signal_procs = list(nested)
+    var/list/loop = list()
+    loop += list(loop)
+    listener.attachment_cache = loop
+    var/obj/box = new(sibling)
+    var/mob/living/body = new(box)
+    var/mob/dead/observer/ghost = new(sibling)
+    var/datum/light = new
+    b.lighting_object = light
+    b.extra = 42
+    var/list/check = query()
+    var/list/rows = check["rows"]
+    require(length(rows) == 1 && rows[1][1] == b && rows[1][2] == 1, "holder only [json_encode(rows)]")
+    require(length(rows[1][3]) == 8, "exact generation")
+    b.lighting_object = null
+    var/handle = begin_release(reset)
+    band(handle, 1)
+    nested[a] = "pre_change_turf"
+    loop += c
+    part.parent = b
+    box.loc = c
+    var/turf/replaced = locate(4,1,1)
+    new /turf/changed(replaced)
+    var/list/last = band(handle, 4)
+    require(c in last["conflicts"], "ahead occupant")
+    require(a in last["written_behind"], "behind listener")
+    ghost.loc = a
+    var/list/cert = finish(handle)
+    require(!cert["clean"] && cert["checked"] == 32, "unclean release")
+    require(cert["registration_count"] == 3, "external registrations")
+    var/list/named = list()
+    for(var/list/registration in cert["registrations"])
+        named += registration[3]
+    require(("_signal_procs" in named) && ("parent" in named) && ("attachment_cache" in named), "registration names")
+    require(ghost.loc == a && body.loc == box && box.loc == c, "nested and direct occupants preserved")
+    check = query()
+    var/found = FALSE
+    for(var/list/row in check["rows"])
+        if(row[1] == c)
+            var/list/members = row[4]
+            found = length(members) == 1 && members[1] == box
+    require(found, "direct occupancy")
+    ghost.loc = sibling
+    box.loc = sibling
+    listener._signal_procs = null
+    listener.attachment_cache = null
+    part.parent = null
+    handle = begin_release(reset)
+    band(handle, 4)
+    cert = finish(handle)
+    require(cert["clean"] && !cert["registration_count"] && !cert["exception_count"], "clean retry")
+    require(body.loc == box && ghost.loc == sibling && box.loc == sibling, "sibling preserved")

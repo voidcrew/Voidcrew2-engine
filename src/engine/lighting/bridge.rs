@@ -108,6 +108,7 @@ fn apply(lights: &mut Lighting, (id, src): (u32, Option<Source>)) {
 }
 fn set(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let row = source(cx, a)?;
+    watch_source(cx, row.0);
     apply(&mut registry(cx).borrow_mut(), row);
     ok()
 }
@@ -119,14 +120,24 @@ fn batch(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let count = rows.len();
     let mut lights = registry(cx).borrow_mut();
     for row in rows {
+        watch_source(cx, row.0);
         apply(&mut lights, row);
     }
     Ok(BridgeOut::Value(Val::num(count as f32)))
 }
 fn remove(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let id = atom(cx, a)?;
+    watch_source(cx, id);
     cx.vm.world.light_deleted(id);
     ok()
+}
+
+fn watch_source(cx: &BridgeCx, id: u32) {
+    if let Some(tiles) = cx.vm.world.tiles.as_ref()
+        && tiles.band_watch.checked()
+    {
+        tiles.band_watch.write(id);
+    }
 }
 
 fn region(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
@@ -148,6 +159,9 @@ fn region(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     {
         return Err("receiver rectangle outside map".into());
     }
+    if let Some(tiles) = cx.vm.world.tiles.as_ref() {
+        tiles.band_watch.checked_region(z, x, y, w, h);
+    }
     registry(cx)
         .borrow_mut()
         .region((x, y, z), x + (w - 1), y + (h - 1), a[5].truthy());
@@ -166,6 +180,16 @@ fn stack(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     }
     let mut lights = registry(cx).borrow_mut();
     if lights.topology.levels.get(&z).copied().unwrap_or_default() != links {
+        if let Some(tiles) = cx.vm.world.tiles.as_ref()
+            && tiles.band_watch.checked()
+        {
+            let old = lights.topology.levels.get(&z).copied().unwrap_or_default();
+            for level in [z, old.1, old.2, links.1, links.2] {
+                tiles
+                    .band_watch
+                    .checked_region(level, 1, 1, i32::MAX, i32::MAX);
+            }
+        }
         lights.topology.levels.insert(z, links);
         lights.invalidate_all();
     }
@@ -186,7 +210,18 @@ fn links(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         above: dest(3)?,
     };
     let mut lights = registry(cx).borrow_mut();
-    if lights.topology.tiles.insert(p, row) != Some(row) {
+    let old = lights.topology.tiles.get(&p).copied().unwrap_or_default();
+    if lights.topology.set_links(p, Some(row)) {
+        if let Some(tiles) = cx.vm.world.tiles.as_ref()
+            && tiles.band_watch.checked()
+        {
+            for (x, y, z) in [Some(p), old.above, old.below, row.above, row.below]
+                .into_iter()
+                .flatten()
+            {
+                tiles.band_watch.checked_region(z, x, y, 1, 1);
+            }
+        }
         lights.invalidate(page(p));
     }
     ok()
