@@ -33,6 +33,14 @@ pub(crate) struct Member {
     pub(crate) default: Option<Val>,
 }
 
+/// A resolved class field and the last observed offset in sparse instance storage.
+#[derive(Clone, Copy)]
+pub(crate) struct FieldSlot<'a> {
+    pub(crate) member: Option<Member>,
+    pub(crate) default: Option<Val>,
+    pub(crate) position: &'a Cell<usize>,
+}
+
 #[derive(Clone, Default)]
 struct Class {
     aliases: Vec<(u32, usize)>,
@@ -61,12 +69,15 @@ impl Schema {
 
 #[derive(Default)]
 pub(crate) struct Bindings {
+    generation: Cell<u32>,
     flags: OnceCell<Box<[Cell<bool>]>>,
     schema: PhaseCell<Schema>,
     data: PhaseCell<Vec<Column>>,
 }
 
 impl Bindings {
+    pub(crate) fn generation(&self) -> u32 { self.generation.get() }
+
     pub(crate) fn active(&self) -> bool {
         self.flags.get().is_some()
     }
@@ -174,6 +185,7 @@ impl Bindings {
             columns.push(Column::new(kind));
         }
         self.schema.replace(schema);
+        self.generation.set(self.generation.get().checked_add(1).expect("binding generation overflow"));
     }
 }
 
@@ -615,8 +627,13 @@ mod tests {
             let id = heap.alloc(0, &[]);
             let target = heap.alloc(0, &[]);
             heap.set(id, 55, Val::object(target));
+            let generation = bindings.generation();
             bindings.install(schema(ColKind::Val, Val::num(20.0)), 1);
             heap.sweep_bindings();
+            assert_ne!(generation, bindings.generation());
+            let position = Cell::new(0);
+            let member = bindings.member(0, 55);
+            assert_eq!(heap.site_value(id, 55, member, &position), Some(Val::object(target)));
             assert!(bindings.member(u32::MAX, 5).is_none());
             assert!(bindings.member(0, 54).is_none());
             assert_eq!(bindings.member(0, 55).unwrap().field, 5);

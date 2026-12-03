@@ -151,7 +151,7 @@ pub(crate) struct WorldState {
     pub(crate) globals: PhaseCell<Vec<Val>>,
     pub(crate) global_vars: GlobalVars,
     pub(crate) objects: PhaseCell<Vec<ObjSlot>>,
-    pub(crate) dmlists: PhaseCell<ListRows<Vec<Val>>>,
+    pub(crate) dmlists: PhaseCell<ListRows<super::lists::Positions>>,
     pub(crate) assoc: PhaseCell<ListRows<Assoc>>,
     pub(crate) class_defaults: Vec<Vec<(u32, Val)>>,
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
@@ -1179,7 +1179,10 @@ pub(crate) fn atom_turf(f: &Frame, id: u32) -> Option<u32> {
 
 /// Coordinates exposed by atom.x/y/z. Nested movables read zero in these fields.
 pub(crate) fn atom_coords(f: &Frame, id: u32) -> Option<(i32, i32, i32)> {
-    let tag = object_tag(f, id);
+    atom_coords_for_kind(f, id, object_tag(f, id))
+}
+
+pub(super) fn atom_coords_for_kind(f: &Frame, id: u32, tag: u8) -> Option<(i32, i32, i32)> {
     if tag == 0x0B {
         if let Some(tiles) = &f.world.tiles {
             let (x,y,z) = tile_xyz(tiles.first_in_area(id)?);
@@ -1361,6 +1364,25 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
     value
 }
 
+/// Areas have a pinned live view. Other atoms return a fresh snapshot in contents order.
+pub(super) fn atom_contents(f: &Frame, object: u32, kind: u8) -> Val {
+    let id = if kind == 0x0b {
+        let existing = f.world.contents.borrow().area_views.get(&object).copied();
+        existing.unwrap_or_else(|| {
+            let id = f.push_list(Vec::new());
+            let mut contents = f.world.contents.borrow_mut();
+            contents.area_views.insert(object, id);
+            contents.view_areas.insert(id, object);
+            f.world.ref_counts.borrow_mut().pin_list(id);
+            id
+        })
+    } else {
+        let items = f.world.contents.borrow().get(object).iter().copied().map(Val::object).collect();
+        f.push_list(items)
+    };
+    Val { tag: 0x28, data: id }
+}
+
 fn get_var_inner(f: &Frame, v: &Var) -> Val {
     match v {
         Var::Arg(n) => f.argument(*n),
@@ -1480,31 +1502,9 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 }
                 return f.world.get(*id);
             }
-            if *id == f.world.contents_id && let Some(receiver) = field_target(f)
-                && object_tag(f, receiver as u32) == 0x0b
-            {
-                let area = receiver as u32;
-                let list = f.world.contents.borrow().area_views.get(&area).copied();
-                let id = list.unwrap_or_else(|| {
-                    let id = f.push_list(Vec::new());
-                    let mut contents = f.world.contents.borrow_mut();
-                    contents.area_views.insert(area, id);
-                    contents.view_areas.insert(id, area);
-                    // The view lives in the contents index, not in a DM slot;
-                    // without a pin its creation candidate would collapse it.
-                    f.world.ref_counts.borrow_mut().pin_list(id);
-                    id
-                });
-                return Val { tag: 0x28, data: id };
-            }
-            // A turf, obj or mob's contents are what the contents index holds (dd.exe:
-            // `new /obj(T)` shows up in T.contents). Returned as a snapshot list, so
-            // adding to or removing from it does not move anything yet.
-            if *id == f.world.contents_id && let Some(receiver) = field_target(f)
-                && matches!(object_tag(f, receiver as u32), 0x08 | 0x09 | 0x0A)
-            {
-                let items: Vec<Val> = f.world.contents.borrow().get(receiver as u32).iter().copied().map(Val::object).collect();
-                return Val { tag: 0x28, data: f.push_list(items) };
+            if *id == f.world.contents_id && let Some(object) = field_target(f) {
+                let kind = object_tag(f, object as u32);
+                if matches!(kind, 0x08..=0x0b) { return atom_contents(f, object as u32, kind); }
             }
             // `.len` is the built-in length var of a list (real BYOND: 516 accepts
             // `L.len` reads and `L.len = n` resizes the list).
@@ -1750,6 +1750,76 @@ fn is_visual_field(f: &Frame, id: u32) -> bool {
     )
 }
 
+/// The bytecode field cache and dynamic writes share coercion, observers and barriers.
+pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, val: Val,
+    site: Option<crate::engine::vars::FieldSlot<'_>>) {
+    let heap = f.heap();
+    let kind = f.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
+    if id == f.world.loc_id_spatial && matches!(kind, 0x08 | 0x09) {
+        set_loc(f, object, val);
+        return;
+    }
+    if kind == 0x08 && (f.world.key_ids.contains(&id) || f.world.ckey_ids.contains(&id)) {
+        let (key, ckey) = identity_values(f, val);
+        heap.set_mob_identity(&f.world.key_ids, &f.world.ckey_ids, object, key, ckey);
+        return;
+    }
+    let mut val = val;
+    // `dir` on an obj/mob ignores a zero/unchanged byte for ordinary
+    // writes; animate()'s appearance-setter path (two or more vars, or
+    // RELATIVE) uses the signed byte and clears the dir-valid bit on zero.
+    let is_dir = f.world.dir_set.is_dir(id);
+    if is_dir && matches!(kind, 0x08 | 0x09) {
+        let raw = if val.tag == 0x2A {
+            let x = val.as_f32();
+            if x.is_nan() { 0.0 } else { x.trunc() }
+        } else {
+            0.0
+        };
+        if super::animate::in_appearance_write() {
+            let byte = raw.clamp(-127.0, 127.0);
+            if byte == 0.0 {
+                f.world.dir_set.set_dir_valid(object, false);
+                if f.world.journal_enabled.get() {
+                    f.world.note_mutation(MapMutation::Visual(object));
+                }
+                return;
+            }
+            f.world.dir_set.set_dir_valid(object, true);
+            val = Val::num(byte);
+        } else {
+            let byte = raw.clamp(0.0, 255.0);
+            if byte == 0.0 || heap.get(object, id) == Some(Val::num(byte)) {
+                return;
+            }
+            val = Val::num(byte);
+        }
+    }
+    let is_atom = matches!(kind, 0x08..=0x0b);
+    let val = if is_atom { coerce_atom_var(f, id, val) } else { val };
+    // Insertion already found the previous own value. Only an absent
+    // entry needs the class row to recover the old effective value.
+    let old = match site {
+        Some(slot) => heap.set_with_slot(object, id, val, Some(slot)).or(slot.default),
+        None => heap.set(object, id, val).or_else(||
+            class_default_value(&f.world.class_defaults, &f.world.class_tags, class, id)),
+    };
+    if is_dir {
+        f.world.dir_set.note_write(object, class, kind, old, val);
+    }
+    if is_atom && old != Some(val)
+        && (f.world.journal_enabled.get()
+            || (is_tile(object) && f.world.tiles.as_ref().is_some_and(|tiles| tiles.has_installed_looks())))
+        && is_visual_field(f, id)
+    {
+        f.world.note_mutation(MapMutation::Visual(object));
+    }
+    if is_atom && old != Some(val) {
+        f.world.light_field_changed(object, kind, id);
+    }
+    super::filters::after_var_write(f, object, id, old != Some(val));
+}
+
 pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
     if let Some(p) = &f.world.region_profile { p.var(f, &v, val, true); }
     match v {
@@ -1852,68 +1922,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 let object = o as u32;
                 let heap = f.heap();
                 let Some(class) = heap.class_of(object) else { return };
-                let kind = f.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
-                if id == f.world.loc_id_spatial && matches!(kind, 0x08 | 0x09) {
-                    set_loc(f, object, val);
-                    return;
-                }
-                if kind == 0x08 && (f.world.key_ids.contains(&id) || f.world.ckey_ids.contains(&id)) {
-                    let (key, ckey) = identity_values(f, val);
-                    heap.set_mob_identity(&f.world.key_ids, &f.world.ckey_ids, object, key, ckey);
-                    return;
-                }
-                let mut val = val;
-                // `dir` on an obj/mob ignores a zero/unchanged byte for ordinary
-                // writes; animate()'s appearance-setter path (two or more vars, or
-                // RELATIVE) uses the signed byte and clears the dir-valid bit on zero.
-                let is_dir = f.world.dir_set.is_dir(id);
-                if is_dir && matches!(kind, 0x08 | 0x09) {
-                    let raw = if val.tag == 0x2A {
-                        let x = val.as_f32();
-                        if x.is_nan() { 0.0 } else { x.trunc() }
-                    } else {
-                        0.0
-                    };
-                    if super::animate::in_appearance_write() {
-                        let byte = raw.clamp(-127.0, 127.0);
-                        if byte == 0.0 {
-                            f.world.dir_set.set_dir_valid(o as u32, false);
-                            if f.world.journal_enabled.get() {
-                                f.world.note_mutation(MapMutation::Visual(o as u32));
-                            }
-                            return;
-                        }
-                        f.world.dir_set.set_dir_valid(o as u32, true);
-                        val = Val::num(byte);
-                    } else {
-                        let byte = raw.clamp(0.0, 255.0);
-                        if byte == 0.0 || heap.get(object, id) == Some(Val::num(byte)) {
-                            return;
-                        }
-                        val = Val::num(byte);
-                    }
-                }
-                let is_atom = matches!(kind, 0x08..=0x0b);
-                let val = if is_atom { coerce_atom_var(f, id, val) } else { val };
-                // Insertion already found the previous own value. Only an absent
-                // entry needs the class row to recover the old effective value.
-                let old = heap.set(object, id, val).or_else(|| {
-                    class_default_value(&f.world.class_defaults, &f.world.class_tags, class, id)
-                });
-                if is_dir {
-                    f.world.dir_set.note_write(object, class, kind, old, val);
-                }
-                if is_atom && old != Some(val)
-                    && (f.world.journal_enabled.get()
-                        || (is_tile(object) && f.world.tiles.as_ref().is_some_and(|tiles| tiles.has_installed_looks())))
-                    && is_visual_field(f, id)
-                {
-                    f.world.note_mutation(MapMutation::Visual(o as u32));
-                }
-                if is_atom && old != Some(val) {
-                    f.world.light_field_changed(object, kind, id);
-                }
-                super::filters::after_var_write(f, object, id, old != Some(val));
+                set_object_field(f, object, class, id, val, None);
             }
         }
         Var::Global(n) => {

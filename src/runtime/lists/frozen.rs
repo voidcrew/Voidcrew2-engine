@@ -5,7 +5,7 @@ use crate::engine::phase::{FrozenCell, FrozenToken};
 
 pub(crate) struct FrozenLists<'a> {
     token: &'a FrozenToken,
-    items: FrozenCell<'a, ListRows<Vec<Val>>>,
+    items: FrozenCell<'a, ListRows<Positions>>,
     assoc: FrozenCell<'a, ListRows<Assoc>>,
     alists: &'a HashSet<u32>,
     dead: &'a [u64],
@@ -52,7 +52,7 @@ impl FrozenLists<'_> {
         self.items
             .read(self.token)
             .get(id as usize)
-            .map(Vec::as_slice)
+            .map(Positions::as_slice)
     }
 
     pub(crate) fn associations(&self, id: u32) -> Option<AssocIter<'_>> {

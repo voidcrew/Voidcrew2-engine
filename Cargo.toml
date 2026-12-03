@@ -8,6 +8,7 @@ checked-phase = []
 vm-counters = []
 
 [dependencies]
+smallvec = { version = "1.16", features = ["union"] }
 crc32fast = "1.5.5"
 flate2 = { version = "1.1.11", features = ["zlib-rs"] }
 fancy-regex = "0.20.2"

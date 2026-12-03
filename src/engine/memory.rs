@@ -115,7 +115,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
         if counts.list(id as u32) != 0 || counts.is_pinned(id as u32)
             || dead.get(id / 64).is_some_and(|bits| bits >> (id % 64) & 1 != 0) { continue; }
         zero_lists += 1;
-        zero_items += vec_bytes(list);
+        if list.spilled() { zero_items += list.capacity() * size_of::<crate::runtime::Val>(); }
         zero_assoc += assoc.get(id).map_or(0, |a| a.heap_bytes());
         // Garbage subsystem queue entries have [time, datum, destroy-time].
         if matches!(list.as_slice(), [time, datum, duration] if time.tag == 0x2a && datum.tag == 0x29 && duration.tag == 0x2a) {
@@ -140,7 +140,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>) -> Value {
                     "live_field_bytes": objects.live_field_bytes, "dead_field_bytes": objects.dead_field_bytes,
                     "fields": objects.fields},
         "lists": {"empty": lists.iter().filter(|v| v.is_empty()).count(),
-                  "items": lists.iter().map(Vec::len).sum::<usize>(), "header_bytes": lists.header_bytes(),
+                  "items": lists.iter().map(|v| v.len()).sum::<usize>(), "header_bytes": lists.header_bytes(),
                   "assoc_nonempty": assoc.iter().filter(|a| !a.is_empty()).count(),
                   "assoc_heap_bytes": assoc.iter().map(|a| a.heap_bytes()).sum::<usize>(),
                   "dead_bitmap_bytes": vec_bytes(&vm.world.dead_lists.borrow()),

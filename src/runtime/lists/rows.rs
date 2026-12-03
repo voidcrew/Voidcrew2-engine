@@ -104,8 +104,8 @@ impl<T: Default> ListRows<T> {
     }
 }
 
-impl ListRows<Vec<super::Val>> {
-    pub(crate) fn push(&mut self, items: Vec<super::Val>) {
+impl ListRows<super::Positions> {
+    pub(crate) fn push(&mut self, items: super::Positions) {
         let id = self.len;
         self.grow_empty(id + 1);
         if !items.is_empty() { self[id] = items; }

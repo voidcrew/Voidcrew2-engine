@@ -11,6 +11,7 @@ use std::rc::Rc;
 /// Compiled field declarations and defaults are immutable for the life of a VM.
 #[derive(Default)]
 pub(crate) struct PlainFieldCache {
+    sites: super::field_sites::Procedures,
     rows: std::cell::OnceCell<Vec<std::cell::OnceCell<std::collections::HashSet<u32>>>>,
     recent: std::cell::OnceCell<Box<[std::cell::Cell<Option<FieldDefault>>]>>,
 }
@@ -980,7 +981,11 @@ impl<'a> Vm<'a> {
 
     fn exec_body<const DECODED: bool>(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>,
         mut pc: usize, capture: bool, decoded: &[Instruction]) -> Result<Outcome, String> {
+        let fields = self.plain_class_fields.sites.get(self, f.proc_index, words);
         let mut budget: u64 = 0;
+        // Per-op observers and boot checkpoints need the original dispatch boundary.
+        let pair = !capture && !self.debug.profile && !self.debug.profile_ops && !self.debug.mi
+            && f.world.region_profile.is_none();
         // A chained call (`obj.method()`) is compiled as `SetVar cache`,
         // `PushCache`, arguments, `PopCache`, `Call static_proc[...]`. Remember the
         // PopCache so the call uses the restored cache as its receiver instead of
@@ -997,6 +1002,31 @@ impl<'a> Vm<'a> {
             }
             if budget % 16384 == 0 && self.boot_progress.is_some() {
                 self.boot_progress("bytecode", false, Some(pc));
+            }
+            if pair && budget % 16384 != 16383 {
+                // Branches still land on original word offsets. Consume a marker only
+                // when it is actually reached, so a jump past it inherits the old line.
+                let prefix = words[pc];
+                let next = match prefix {
+                    0x85 if pc + 2 < words.len() => {
+                        self.note_dbg_line(f, words[pc + 1]);
+                        Some(pc + 2)
+                    }
+                    0x33 => self.frame_operand(f, words, pc + 1)
+                        .filter(|&(_, next)| next < words.len())
+                        .map(|(value, next)| {
+                            pending_cache_receiver = false;
+                            stack.push(self.live_operand(f, value));
+                            next
+                        }),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    #[cfg(feature = "vm-counters")]
+                    crate::vm_counters::instruction(prefix);
+                    budget += 1;
+                    pc = next;
+                }
             }
             let here = pc;
             let instruction = DECODED.then(|| decoded[pc]);
@@ -1383,6 +1413,15 @@ impl<'a> Vm<'a> {
                 0x0d => {
                     let v = stack.pop().unwrap_or(Val::null());
                     f.flag = self.truthy(&v);
+                    if pair && budget % 16384 != 16383
+                        && let Some(&jump @ (0x10 | 0x11)) = words.get(pc)
+                        && let Some(&target) = words.get(pc + 1)
+                    {
+                        #[cfg(feature = "vm-counters")]
+                        crate::vm_counters::instruction(jump);
+                        budget += 1;
+                        pc = if f.flag == (jump == 0x10) { target as usize } else { pc + 2 };
+                    }
                 }
                 0x0da => {
                     let seed = stack.pop().unwrap_or(Val::null());
@@ -1805,8 +1844,12 @@ impl<'a> Vm<'a> {
                 0x1a => {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
-                    let items = pop_arguments(stack, argc);
-                    let id = f.push_list(items);
+                    let items = if let Some(start) = stack.len().checked_sub(argc) {
+                        let items = super::lists::Positions::from_slice(&stack[start..]);
+                        stack.truncate(start);
+                        items
+                    } else { pop_arguments(stack, argc).into() };
+                    let id = f.lists().create_positions(items, false);
                     stack.push(Val { tag: 0x28, data: id });
                 }
                 0x21 => {
@@ -2056,6 +2099,11 @@ impl<'a> Vm<'a> {
                     stack.push(r);
                 }
                 0x33 => {
+                    if let Some(site) = fields.and_then(|sites| sites.at(words, here)) {
+                        pc = site.next;
+                        stack.push(site.read(self, f)?);
+                        continue;
+                    }
                     let v = match instruction {
                         Some(Instruction { operands: Operands::Variable(slot), next, .. }) => {
                             pc = next as usize;
@@ -2072,6 +2120,12 @@ impl<'a> Vm<'a> {
                 0x34 | 0x35 => {
                     last_aug_operand = Some(pc);
                     let v = stack.pop().unwrap_or(Val::null());
+                    if let Some(site) = fields.and_then(|sites| sites.at(words, here)) {
+                        pc = site.next;
+                        site.write(self, f, v, depth)?;
+                        if op == 0x35 { stack.push(v); }
+                        continue;
+                    }
                     let var = if let Some(Instruction { next, operands: Operands::Variable(slot), .. }) = instruction {
                         pc = next as usize;
                         slot.var()
@@ -6744,7 +6798,7 @@ impl<'a> Vm<'a> {
         "dir", "loc", "fps", "tick_lag", "color",
     ];
 
-    fn is_plain_field(&self, class_id: u32, field: u32) -> bool {
+    pub(super) fn is_plain_field(&self, class_id: u32, field: u32) -> bool {
         let class = class_id as usize;
         let rows = self.plain_class_fields.rows.get_or_init(|| {
             let count = self.world.class_var_order.len().max(self.world.class_defaults.len());
@@ -6803,7 +6857,7 @@ impl<'a> Vm<'a> {
     }
 
     #[inline]
-    fn live_operand(&self, f: &Frame, value: Val) -> Val {
+    pub(super) fn live_operand(&self, f: &Frame, value: Val) -> Val {
         self.check_gc_read(f, value);
         if value.tag == 0x28 && f.lists().is_dead(value.data) { Val::null() } else { value }
     }
