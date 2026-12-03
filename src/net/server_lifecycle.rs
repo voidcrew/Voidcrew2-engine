@@ -401,6 +401,9 @@ impl Server {
             return Err(format!("world topic from {peer} dropped (banned for this session)"));
         }
         let (port, query, keys) = parse_world_topic(body).ok_or("malformed world topic")?;
+        // `Keys` is whatever names the sender wrote, on a link that never logs in. Nothing
+        // here can check them, so a world that gates its logins is not handed them.
+        let keys = if self.config.strict_login() { None } else { keys };
         let c = &self.clients[idx];
         let ip = peer.to_string();
         let addr = if port == 0 { ip } else { format!("{ip}:{port}") };
@@ -551,6 +554,38 @@ mod tests {
         let mut buf = [0u8; 9];
         peer.read_exact(&mut buf).unwrap();
         assert_eq!(buf, [0x00, 0x83, 0x00, 0x05, 0x2a, 0, 0, 0x40, 0x40]);
+    }
+
+    #[test]
+    fn a_gated_world_is_not_handed_the_key_names_a_topic_sender_claims() {
+        for (door, expected) in [(false, Some(vec!["Claimed Fixture".to_owned()])), (true, None)] {
+            let config = ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                door: door.then(crate::net::door::fixture_settings),
+                ..ServerConfig::default()
+            };
+            let mut server = Server::bind(config).unwrap();
+            let addr = server.local_addr().unwrap();
+            let mut peer = TcpStream::connect(addr).unwrap();
+            // Flag 2: the sender lists the keys it says it speaks for.
+            let mut body = vec![2u8];
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(b"?status\0");
+            body.extend_from_slice(&1u16.to_le_bytes());
+            body.extend_from_slice(b"Claimed Fixture\0");
+            peer.write_all(&encode_frame(WORLD_TOPIC, &body).unwrap()).unwrap();
+            let mut topics = Vec::new();
+            for _ in 0..50 {
+                server.poll(Duration::from_millis(5)).unwrap();
+                topics = server.take_world_topics();
+                if !topics.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(topics.len(), 1, "door={door}");
+            assert_eq!(topics[0].query, "status");
+            assert_eq!(topics[0].keys, expected, "door={door}");
+        }
     }
 
     #[test]
