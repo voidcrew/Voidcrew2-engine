@@ -1,3 +1,6 @@
+// Kept out of the standard differential pass. Stock DreamDaemon stores an APP ban in the user's own
+// BYOND cfg/ban.txt and does not drop it in the same run, so its answer alternates from one run to the
+// next and every run edits a file outside the repository. Run it by hand, and remove the entry after.
 /world
 	hub = "Rustyond.WorldConfigProbe"
 
