@@ -297,7 +297,7 @@ pub(crate) struct Lists<'a> {
     pub(crate) class_tags: &'a [u8],
 }
 
-fn equality_key(v: Val) -> Option<(u8, u32)> {
+pub(super) fn equality_key(v: Val) -> Option<(u8, u32)> {
     match v.tag {
         0 => Some((0, 0)),
         0x2A if v.as_f32().is_nan() => None,
@@ -1013,10 +1013,16 @@ impl Lists<'_> {
         if values.is_empty() {
             return;
         }
+        let present = (items.len() >= 64 && values.len() >= 64)
+            .then(|| items.iter().copied().filter_map(equality_key).collect::<HashSet<_>>());
         self.ensure(id);
         let mut assoc = self.assoc.borrow_mut();
         for &(key, value) in values {
-            if items.iter().any(|item| val_eq(item, &key)) {
+            let included = match &present {
+                Some(set) => equality_key(key).is_some_and(|k| set.contains(&k)),
+                None => items.iter().any(|item| val_eq(item, &key)),
+            };
+            if included {
                 let akey = self.key(key);
                 let old = assoc[id as usize].get(akey);
                 if old.is_none() {
@@ -1197,6 +1203,49 @@ mod tests {
                     expected.iter().map(|v| (v.tag, v.data)).collect::<Vec<_>>());
             }
         }
+    }
+
+    #[test]
+    fn large_union_and_intersection_keep_order_multiplicity_and_left_values() {
+        crate::runtime::with_test_vm(|vm| {
+            let frame = vm.standalone_frame(Val::null(), 0);
+            let lists = frame.lists();
+            let key = |n| Val { tag: 6, data: n };
+            let zeroes = [Val::num(-0.0), Val::num(0.0)];
+            let nan = Val::num(f32::NAN);
+            let left_items: Vec<_> = (0..96).map(key).chain([key(80), Val::null(), zeroes[0], nan]).collect();
+            let right_items: Vec<_> = (32..128).rev().map(key)
+                .chain([key(80), key(80), Val { tag: 0, data: 2 }, zeroes[1], nan, nan]).collect();
+            let list = |items: Vec<Val>| Val { tag: 0x28, data: lists.create(items, false) };
+            let left = list(left_items.clone());
+            let right = list(right_items.clone());
+            for n in 0..96 { lists.set(left.data, key(n), Val::num(1.)); }
+            for n in 32..128 { lists.set(right.data, key(n), Val::num(2.)); }
+
+            for op in ["|", "&"] {
+                let result = vm.list_bitwise(&frame, op, left, right);
+                let mut expected = Vec::new();
+                if op == "|" {
+                    expected.extend_from_slice(&left_items);
+                    for item in &right_items {
+                        if !expected.iter().any(|v| val_eq(v, item)) { expected.push(*item); }
+                    }
+                } else {
+                    let mut pool = right_items.clone();
+                    for item in &left_items {
+                        if let Some(position) = pool.iter().position(|v| val_eq(v, item)) {
+                            pool.remove(position);
+                            expected.push(*item);
+                        }
+                    }
+                }
+                let actual = lists.items(result.data);
+                let bits = |v: &Val| (v.tag, v.data);
+                assert_eq!(actual.iter().map(bits).collect::<Vec<_>>(), expected.iter().map(bits).collect::<Vec<_>>());
+                assert_eq!(lists.get(result.data, key(80)), Some(Val::num(1.)));
+                assert_eq!(lists.get(result.data, key(120)), (op == "|").then(|| Val::num(2.)));
+            }
+        });
     }
 
     #[test]
