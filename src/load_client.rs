@@ -276,6 +276,9 @@ struct Link {
     // The initial world-state gives both zero-based axes. A step or teleport
     // updates the axes that changed; each axis precedes its window-tile offset.
     position: [Option<u16>; 2],
+    // The desktop is fixed at 800x600. Voidcrew moves a four-pixel split
+    // handle to fit the map and then asks for the map pane's new width.
+    map_width: u16,
 }
 
 impl Link {
@@ -312,6 +315,7 @@ impl Link {
             next_action: now,
             action: 0,
             position: [None, None],
+            map_width: 500,
         })
     }
 
@@ -356,6 +360,7 @@ impl Link {
                 | S2C_SYNC_MARKER
                 | C2S_SYNC_MARKER
                 | S2C_WINGET
+                | S2C_WINSET
                 | S2C_MEASURE_TEXT
                 | S2C_BROWSE
                 | S2C_OUTPUT
@@ -398,27 +403,29 @@ impl Link {
                     self.marker = None;
                 }
             }
+            S2C_WINSET => {
+                let control = r.cstr().ok_or("short winset control")?;
+                let props = r.cstr().ok_or("short winset properties")?;
+                if control == b"mainwindow.split" {
+                    for prop in String::from_utf8_lossy(props).split(';') {
+                        if let Some(pct) = prop
+                            .strip_prefix("splitter=")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|n| n.is_finite())
+                        {
+                            self.map_width =
+                                ((800.0 * pct / 100.0).round() - 4.0).clamp(0.0, 796.0) as u16;
+                        }
+                    }
+                }
+            }
             S2C_WINGET => {
                 let control = r.cstr().ok_or("short winget control")?;
                 let prop = r.cstr().ok_or("short winget property")?;
                 let id = r.u32le().ok_or("short winget id")?;
                 let flag = r.u8().ok_or("short winget flag")?;
-                let value = if flag == 1 || prop == b"type" {
-                    match control {
-                        b"asset_cache_browser" | b"browseroutput" | b"statbrowser" => "BROWSER",
-                        b"tgui_say" => "MAIN",
-                        name if name.starts_with(b"tgui-window-") => "MAIN",
-                        _ => "",
-                    }
-                } else {
-                    match prop {
-                        b"dpi" => "96",
-                        b"size" => "800x600",
-                        b"is-visible" => "true",
-                        _ => "",
-                    }
-                };
-                self.send(S2C_WINGET, &winget_reply(value, id))?;
+                let value = self.winget_value(control, prop, flag);
+                self.send(S2C_WINGET, &winget_reply(&value, id))?;
             }
             S2C_MEASURE_TEXT => {
                 let id = body.last_chunk::<4>().ok_or("short MeasureText")?;
@@ -488,6 +495,38 @@ impl Link {
             )?;
         }
         Ok(())
+    }
+
+    fn winget_value(&self, controls: &[u8], prop: &[u8], flag: u8) -> String {
+        let value = |control: &[u8]| -> String {
+            if flag == 1 || prop == b"type" {
+                match control {
+                    b"asset_cache_browser" | b"browseroutput" | b"statbrowser" => "BROWSER",
+                    b"tgui_say" => "MAIN",
+                    name if name.starts_with(b"tgui-window-") => "MAIN",
+                    _ => "",
+                }
+                .into()
+            } else {
+                match prop {
+                    b"dpi" => "96".into(),
+                    b"size" if control == b"mapwindow" => format!("{}x600", self.map_width),
+                    b"size" => "800x600".into(),
+                    b"is-visible" => "true".into(),
+                    _ => String::new(),
+                }
+            }
+        };
+        if !controls.contains(&b';') {
+            return value(controls);
+        }
+        let prop = String::from_utf8_lossy(prop);
+        controls
+            .split(|&b| b == b';')
+            .filter(|ctl| !ctl.is_empty())
+            .map(|ctl| format!("{}.{}={}", String::from_utf8_lossy(ctl), prop, value(ctl)))
+            .collect::<Vec<_>>()
+            .join(";")
     }
 
     fn poll(
@@ -751,6 +790,57 @@ mod tests {
     use super::*;
     use crate::net::server::{Server, ServerConfig};
     use std::collections::HashSet;
+
+    #[test]
+    fn fit_viewport_reads_both_control_sizes_and_resizes_the_map() {
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let started = Instant::now();
+        let (_, login) = guest_login("rdload001");
+        let mut link = Link::connect(server.local_addr().unwrap(), 1, login, started).unwrap();
+        let mut stats = Stats::default();
+        let mut scratch = [0; 4096];
+        let script = [Action::Idle(Duration::from_secs(60))];
+        let mut pump = |server: &mut Server, stats: &mut Stats| {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "winget deadline exceeded"
+            );
+            link.poll(Instant::now(), stats, &script, &mut scratch)
+                .unwrap();
+            server.poll(Duration::from_millis(1)).unwrap();
+        };
+        while !stats.ready {
+            pump(&mut server, &mut stats);
+        }
+        let login = server.take_logins().pop().unwrap();
+        server.bind_vm_client(login.connection, 1);
+        server.send_winget_query(1, "mainwindow.split;mapwindow", "size", 101, 0);
+        server.send_to_clients(
+            &[1],
+            S2C_WINSET,
+            &winset("mainwindow.split", "splitter=60.5"),
+        );
+        server.send_winget_query(1, "mapwindow", "size", 102, 0);
+        let mut replies = vec![];
+        while replies.len() < 2 {
+            pump(&mut server, &mut stats);
+            replies.extend(server.take_winget_replies());
+        }
+        assert_eq!(
+            replies,
+            [
+                (
+                    101,
+                    "mainwindow.split.size=800x600;mapwindow.size=500x600".into()
+                ),
+                (102, "480x600".into())
+            ]
+        );
+    }
 
     #[test]
     fn script_uses_the_servers_input_shapes() {
