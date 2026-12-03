@@ -3166,6 +3166,9 @@ impl Server {
             for (c, required) in self.clients.iter_mut().zip(requirements) {
                 if !c.sent_refresh { continue; }
                 let batch = batch.clone();
+                if !required.turfs.is_empty() {
+                    c.note_area_bindings();
+                }
                 c.publish(move |link| {
                     let (state, records, recycled, scene) = &*batch;
                     link.publish_vis(scene, state, records, recycled, required);

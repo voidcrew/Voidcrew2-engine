@@ -346,6 +346,12 @@ fn shaft_publishes_the_remote_turf_before_the_holder_link() {
             }));
             server.begin_map_tick(vm);
             server.flush_vis_contents(vm);
+            // Change the area's binding after the remote cell publishes it
+            // for the first time. The preparing thread still has the old link.
+            let world = server.world.as_ref().unwrap();
+            let area = world.turf_area_index_at_cell(lower_cell as usize).unwrap();
+            let area_appid = world.area_appids.get(area).unwrap();
+            server.map_journal.area(&mut server.clients, &world.appearances, area, area_appid);
             server.finish_map_tick(vm);
             let link = &server.clients[0];
             let ore = decoded_appearances(link).into_iter().find(|r| r.icon_state == "ore")
@@ -354,6 +360,7 @@ fn shaft_publishes_the_remote_turf_before_the_holder_link() {
             frames.feed(&link.out.to_vec());
             let mut lower_seen = false;
             let mut holder_seen = false;
+            let mut area_seen = false;
             let holder = vis::turf_record(6, 2, 1, server.world.as_ref().unwrap().turf_appid(6, 2, 1),
                 vec![VisItem { kind: VIS_TURF, value: lower_cell }]);
             while let Some(frame) = frames.next().unwrap() {
@@ -366,9 +373,13 @@ fn shaft_publishes_the_remote_turf_before_the_holder_link() {
                     assert!(lower_seen);
                     assert_eq!(body, vis::cell_refresh_bodies(std::slice::from_ref(&holder))[0]);
                     holder_seen = true;
+                } else if frame.typ == S2C_CELL_REFRESH && body[..2] == 0u16.to_le_bytes() {
+                    assert!(holder_seen);
+                    assert_eq!(body, WireWorld::cell_refresh_bodies(&[], &[(area, area_appid)])[0]);
+                    area_seen = true;
                 }
             }
-            assert!(holder_seen);
+            assert!(holder_seen && area_seen);
             server.clients[0].out.clear();
             server.begin_map_tick(vm);
             server.flush_vis_contents(vm);
