@@ -6382,10 +6382,26 @@ impl<'a> Vm<'a> {
             };
             return if inside { found } else { Val::null() };
         }
-        if !matches!(kind.tag, 0x08..=0x0b | 0x20) {
-            return Val::null();
-        }
         let heap = f.heap();
+        let search_class = match kind.tag {
+            0x08..=0x0b | 0x20 => Some(kind.data),
+            0x29 if container != WORLD => heap.class_of(kind.data),
+            _ => None,
+        };
+        let Some(search_class) = search_class else {
+            let Val { tag: 0x28, data } = container else { return Val::null() };
+            let entries = f.list_items(data);
+            // Native lists match other lists of the same kind, independently of their contents.
+            let alist_type = kind.tag == 0x59
+                && self.class_paths.get(kind.data as usize).is_some_and(|path| path == "/alist");
+            if kind.tag == 0x28 || alist_type {
+                let alist = alist_type || f.lists().is_alist(kind.data);
+                return entries.into_iter().find(|entry| {
+                    entry.tag == 0x28 && f.lists().is_alist(entry.data) == alist
+                }).unwrap_or_else(Val::null);
+            }
+            return entries.into_iter().find(|entry| val_eq(entry, &kind)).unwrap_or_else(Val::null);
+        };
         let matches_type = |value: &Val| {
             // A list may contain a type path itself. Return that original list entry.
             let mut class = match value.tag {
@@ -6394,7 +6410,7 @@ impl<'a> Vm<'a> {
                 _ => return false,
             };
             for _ in 0..64 {
-                if class == kind.data {
+                if class == search_class {
                     return true;
                 }
                 let Some(&parent) = self.world.class_parents.get(class as usize) else { break };
