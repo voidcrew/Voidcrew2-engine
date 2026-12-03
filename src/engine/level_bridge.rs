@@ -124,8 +124,14 @@ const WALLS: &[&str] = &[
     "/turf/closed/mineral/random/high_chance/volcanic/voidcrew",
     "/turf/closed/mineral/random/snow",
 ];
-/// Legacy constructor set, also used as a conservative shortcut for already initialized air endpoints.
+/// The air-finishing path receives a class path without a VM argument.
 pub(crate) fn reviewed(path: &str) -> bool {
+    let world = crate::runtime::exec_ctx::ExecCtx::current_world();
+    world.as_ref().and_then(|w| w.tiles.as_deref())
+        .map_or_else(|| legacy_reviewed(path), |tiles| tiles.certified.reviewed(path))
+}
+
+pub(super) fn legacy_reviewed(path: &str) -> bool {
     REVIEWED.contains(&path) || BANKS.contains(&path) || WALLS.contains(&path)
 }
 pub(super) fn legacy_emitting(path: &str, state: &str) -> bool {
@@ -222,7 +228,7 @@ pub(crate) fn resolve_planet_images(
     tile: &mut crate::engine::planet::spec::TileClass,
 ) -> Result<(), String> {
     let path = &vm.class_paths[class as usize];
-    if !vm.engine.certified.reviewed(path) {
+    if !vm.world.tiles.as_deref().map_or_else(|| legacy_reviewed(path), |tiles| tiles.certified.reviewed(path)) {
         tile.image = 0;
         for (image, _) in &mut tile.icon_variants {
             *image = 0;
@@ -312,7 +318,7 @@ pub(super) fn current_air(vm: &Vm, tiles: &TileMap, key: LookKey) -> bool {
             .find_map(|f| tiles.image_value(key.image, f))
     };
     let path = &vm.class_paths[key.class as usize];
-    if !vm.engine.certified.reviewed(path) { return false; }
+    if !tiles.certified.reviewed(path) { return false; }
     if mineral(path) { return true; }
     let Some(gas) =
         from_row("initial_gas_mix").or_else(|| class_field(vm, key.class, "initial_gas_mix"))
@@ -325,7 +331,7 @@ pub(super) fn source_obligation(vm: &Vm, tiles: &TileMap, look: LookKey) -> bool
     let path = vm.class_paths[look.class as usize].as_str();
     vm.string_ids("icon_state").into_iter().find_map(|field| tiles.image_value(look.image, field))
         .or_else(|| class_field(vm, look.class, "icon_state"))
-        .is_some_and(|v| v.tag == 6 && vm.engine.certified.emitting(path, &vm.string_of(v.data)))
+        .is_some_and(|v| v.tag == 6 && tiles.certified.emitting(path, &vm.string_of(v.data)))
 }
 pub(crate) fn mineral(path: &str) -> bool {
     path == "/turf/closed/mineral" || path.starts_with("/turf/closed/mineral/")
@@ -341,7 +347,8 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let class = api::arg_class(cx, a, 0)?;
     let path = vm.class_paths[class as usize].as_str();
     let wall = mineral(path);
-    if !vm.engine.certified.reviewed(path) {
+    let registry = &tiles(cx)?.certified;
+    if !registry.reviewed(path) {
         return Err("class is not a reviewed direct turf".into());
     }
     let mut row = BTreeMap::new();
@@ -364,19 +371,17 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     {
         return Err("image has no INITIALIZED_1".into());
     }
-    if let Some(state) = row
+    let state = row
         .get("icon_state")
         .copied()
-        .or_else(|| class_field(vm, class, "icon_state"))
-    {
-        let allowed = match state.tag {
-            0 => vm.engine.certified.permits_null(path),
-            0x06 => vm.engine.certified.reviewed_state(path, &vm.string_of(state.data)),
-            _ => false,
-        };
-        if !allowed {
-            return Err("icon_state outside the reviewed image domain".into());
-        }
+        .or_else(|| class_field(vm, class, "icon_state")).unwrap_or_else(Val::null);
+    let allowed = match state.tag {
+        0 => registry.permits_null(path),
+        0x06 => registry.reviewed_state(path, &vm.string_of(state.data)),
+        _ => false,
+    };
+    if !allowed {
+        return Err("icon_state outside the reviewed image domain".into());
     }
     for name in ["smoothing_groups", "canSmoothWith"] {
         if let Some(signature) = class_field(vm, class, name).filter(|v| v.truthy()) {
@@ -388,7 +393,7 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     }
     let version = match row.remove("version") {
         Some(v) if v == Val::num(3.) => 3,
-        None if REVIEWED.contains(&path) => 2,
+        None if registry.is_legacy() && REVIEWED.contains(&path) => 2,
         None => 3,
         _ => return Err("unsupported image version".into()),
     };

@@ -22,11 +22,15 @@ enum Evidence {
 pub(crate) struct Registry(RefCell<Option<BTreeMap<String, Declaration>>>);
 
 impl Registry {
+    pub(super) fn is_legacy(&self) -> bool {
+        self.0.borrow().is_none()
+    }
+
     pub(super) fn reviewed(&self, path: &str) -> bool {
-        self.0
-            .borrow()
-            .as_ref()
-            .map_or_else(|| super::bridge::reviewed(path), |m| m.contains_key(path))
+        self.0.borrow().as_ref().map_or_else(
+            || super::bridge::legacy_reviewed(path),
+            |m| m.contains_key(path),
+        )
     }
 
     pub(super) fn reviewed_state(&self, path: &str, state: &str) -> bool {
@@ -310,25 +314,24 @@ pub(super) fn certify(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         return Ok(BridgeOut::Value(api::make_text(cx, "expected a turf path")));
     }
     let path = &cx.vm.class_paths[class as usize];
-    let registry = &cx.vm.engine.certified;
+    let tiles = cx
+        .vm
+        .world
+        .tiles
+        .as_deref()
+        .ok_or("certification requires RUSTYOND_TILES=all")?;
+    let registry = &tiles.certified;
     let already_declared = registry
         .0
         .borrow()
         .as_ref()
         .is_some_and(|m| m.contains_key(path));
-    let claim = if !already_declared
-        && cx
-            .vm
-            .world
-            .tiles
-            .as_deref()
-            .is_some_and(|tiles| !tiles.class_images(class).is_empty())
-    {
+    let claim = if !already_declared && !tiles.class_images(class).is_empty() {
         Err("declare class before registering its image rows".into())
     } else {
         parse(cx, class, args[1])
     };
-    let result = cx.vm.engine.certified.record(path, claim);
+    let result = registry.record(path, claim);
     Ok(BridgeOut::Value(match result {
         Ok(()) => Val::num(1.),
         Err(reason) => api::make_text(cx, &format!("{path}: {reason}")),

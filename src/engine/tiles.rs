@@ -388,6 +388,7 @@ impl ImageRow {
 }
 
 pub(crate) struct TileMap {
+    pub(crate) certified: super::level::certify::Registry,
     pub(crate) bindings: Rc<Bindings>,
     pub(crate) listener_fields: Vec<u32>,
     pub(crate) band_watch: Rc<crate::engine::level::bands::Watch>,
@@ -419,6 +420,7 @@ impl TileMap {
         next_creation: Rc<Counter<u32>>,
     ) -> Self {
         Self {
+            certified: Default::default(),
             band_watch: Default::default(),
             images: PhaseCell::default(),
             has_installed_looks: Counter::new(false),
