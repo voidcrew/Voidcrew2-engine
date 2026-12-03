@@ -78,7 +78,7 @@
 
 /proc/exercise()
     var/list/caps = RD("rd_caps")()
-    require(caps["level_cleanup"] == 1, "capability")
+    require(caps["level_cleanup"] >= 2, "sliced certificate capability")
     var/turf/a = locate(1,1,1)
     var/turf/b = locate(2,2,1)
     var/turf/c = locate(3,3,1)
@@ -188,3 +188,15 @@
     band(handle, 4)
     cert = finish(handle)
     require(cert["clean"], "native resources released")
+    handle = begin_release(owned.loc)
+    band(handle, 4)
+    sync_index()
+    var/list/partial = RD("rd_level_finish")(handle, 1)
+    require(partial["verifying"] && !partial["ready"], "census paused after one row")
+    // A remote registration and an edit on an already verified row must both
+    // invalidate publication. The subsequent unsliced finish resumes this handle.
+    group.turf_list = list(owned)
+    passive.flags_1 = 32
+    cert = finish(handle)
+    require(!cert["clean"] && cert["checked"] == 32, "late changes rejected")
+    require((owned in cert["written_behind"]) && (passive in cert["written_behind"]) && cert["registration_count"] == 1, "late local and foreign changes observed")

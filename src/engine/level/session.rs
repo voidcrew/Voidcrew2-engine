@@ -134,6 +134,7 @@ impl Sessions {
 }
 struct Session {
     receipt: Option<Receipt>,
+    census: cleanup::Census,
     op: bands::Operation,
     source: Option<(JobHandle, usize)>,
     convert_ms: Option<f64>,
@@ -231,6 +232,7 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
         source: Some((job, index)),
         convert_ms,
         receipt: Some(Receipt::new(cx)),
+        census: cleanup::Census::default(),
     })
 }
 fn prepare_release(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
@@ -247,6 +249,7 @@ fn prepare_release(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
         source: None,
         convert_ms: None,
         receipt: None,
+        census: cleanup::Census::default(),
     })
 }
 
@@ -366,6 +369,10 @@ fn set(cx: &BridgeCx, list: Val, name: &str, value: Val) {
 }
 pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     handle(cx, a)?;
+    let max_rows = if a.len() == 2 { word(cx, a, 1)? } else { u16::MAX };
+    if max_rows == 0 {
+        return Err("certificate row count must be positive".into());
+    }
     let mut current = cx.vm.engine.bands.current.borrow_mut();
     let (_, session) = current.as_ref().unwrap();
     if session.op.cursor != session.op.total() {
@@ -378,10 +385,16 @@ pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         if !cx.vm.engine.bands.cleanup.borrow_mut().sync(cx.vm)? {
             return Ok(cleanup::pending(cx));
         }
-        let op = &mut current.as_mut().unwrap().1.op;
+        let session = &mut current.as_mut().unwrap().1;
+        let op = &mut session.op;
         let tiles = op.rect.check(cx.vm)?;
         op.changes(tiles);
-        Some(cleanup::certificate(cx, op)?)
+        let Some(cert) = cleanup::certificate(cx, op, &mut session.census, max_rows)? else {
+            return Ok(BridgeOut::Value(api::make_assoc(cx, &[
+                ("ready", Val::num(0.)), ("verifying", Val::num(1.)),
+            ])));
+        };
+        Some(cert)
     } else {
         None
     };
