@@ -155,12 +155,8 @@ pub(super) fn publish_rects(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     }
     // The cursor tracks all unacknowledged receiver, area and displayed-color
     // changes. Intersect once so overlapping rectangles cannot duplicate rows.
-    let mut scope = TileSet::default();
-    for r in rects {
-        scope.rectangle((r.left, r.bottom, r.z), r.right, r.top, true, |_, _| {});
-    }
     let mut dirty = Vec::new();
-    for (key, requested) in scope.0 {
+    for (key, requested) in union(rects).0 {
         if let Some(pending) = lights.dirty.0.get(&key) {
             let mask = Mask(std::array::from_fn(|i| pending.0[i] & requested.0[i]));
             dirty.extend(mask.indices().map(|i| position(key, i)));
@@ -173,4 +169,54 @@ pub(super) fn publish_rects(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         lights.dirty.set(p, false);
     }
     Ok(BridgeOut::Value(rows))
+}
+
+fn union(rects: [Bounds; 2]) -> TileSet {
+    let mut scope = TileSet::default();
+    for r in rects {
+        scope.rectangle((r.left, r.bottom, r.z), r.right, r.top, true, |_, _| {});
+    }
+    scope
+}
+
+/// Test observer. Compute the ordinary *full* generation on the inputs at the
+/// fence, before installing a mask can feed a new luminosity into the next cast.
+/// Keep the results private so all normal pending work and cursor rows survive.
+pub(super) fn reference_rects(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let scope = union([Bounds::read(cx, a[0])?, Bounds::read(cx, a[1])?]);
+    let lights = cx.vm.world.lighting.get().map(RefCell::borrow);
+    let mut updated = BTreeMap::new();
+    if let Some(lights) = lights.as_deref().filter(|state| !state.pending.is_empty()) {
+        let ids: Vec<_> = lights.pending.iter().copied().collect();
+        let generation = cx
+            .vm
+            .engine
+            .jobs
+            .with_frozen_world(cx.vm.world.shared(), |world, workers| {
+                lights.compute(world, workers, &ids)
+            });
+        for (key, page, _) in generation.pages {
+            updated.insert(key, page);
+        }
+    }
+    let mut rows = Vec::new();
+    for (key, mask) in scope.0 {
+        for i in mask.indices() {
+            let p = position(key, i);
+            let Some(id) = cx.vm.turf_at(p.0, p.1, p.2) else {
+                continue;
+            };
+            let mut row = vec![Val::object(id)];
+            if let Some(lights) = lights.as_deref().filter(|state| state.receivers.has(p)) {
+                let raw = corners(p).map(|c| match updated.get(&page(c)) {
+                    Some(Some(next)) => next.sums[slot(c)],
+                    Some(None) => [0.; 3],
+                    None => lights.raw(c),
+                });
+                super::bridge::append_colors(&mut row, TileLight::from_corners(raw));
+            }
+            rows.push(api::make_list(cx, &row));
+        }
+    }
+    Ok(BridgeOut::Value(api::make_list(cx, &rows)))
 }

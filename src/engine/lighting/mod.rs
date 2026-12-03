@@ -174,6 +174,16 @@ struct TileLight {
     lit: bool,
 }
 
+impl TileLight {
+    fn from_corners(raw: [Rgb; 4]) -> Self {
+        let displayed = raw.map(display);
+        Self {
+            colors: displayed.map(|c| c.0),
+            lit: displayed.iter().any(|c| c.1),
+        }
+    }
+}
+
 struct CornerPage {
     sources: BTreeSet<u32>,
     sums: Box<[Rgb; CELLS]>,
@@ -239,11 +249,7 @@ impl Lighting {
         if !self.receivers.has(p) {
             return None;
         }
-        let caches = corners(p).map(|c| display(self.raw(c)));
-        Some(TileLight {
-            colors: caches.map(|c| c.0),
-            lit: caches.iter().any(|c| c.1),
-        })
+        Some(TileLight::from_corners(corners(p).map(|c| self.raw(c))))
     }
     fn lum(&self, p: Coords, min: f32, max: f32, dynamic: f32) -> Result<f32, String> {
         if !self.receivers.has(p) {

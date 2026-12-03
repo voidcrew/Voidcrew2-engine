@@ -569,6 +569,12 @@ fn bordered_transfer_matches_the_full_generation_and_preserves_the_far_cursor() 
                 (z == 2 && (2..=8).contains(&x) && (2..=5).contains(&y))
                     || (z == 1 && (11..=15).contains(&x) && (2..=7).contains(&y))
             };
+            let cx = api::BridgeCx { vm, frame: &f, depth: 0, func: "rd_test_light_reference_rects" };
+            let api::BridgeOut::Value(snapshot) = publication::reference_rects(&cx, &bounds).unwrap() else {
+                panic!("full reference parked the caller")
+            };
+            let snapshot: BTreeMap<_, _> = rows(snapshot).into_iter().collect();
+            assert_eq!(snapshot.len(), 7 * 4 + 5 * 6);
             let (local, outside) = if scoped {
                 let invalid = rect([1., 11., 2., 100., 7.]);
                 assert!(call(vm, "rd_light_publish_rects", &[bounds[0], invalid]).is_err());
@@ -602,6 +608,7 @@ fn bordered_transfer_matches_the_full_generation_and_preserves_the_far_cursor() 
                             } else {
                                 vm.lists().items(c.data)
                             };
+                            assert_eq!(&rgb, &snapshot[&(x,y,z)]);
                             reads.push((rgb, lights("rd_light_lum", &[p])));
                         }
                     }

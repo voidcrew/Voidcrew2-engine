@@ -34,6 +34,9 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
     ENTRIES
 }
 
+pub(crate) const RECT_REFERENCE: BridgeEntry =
+    entry("rd_test_light_reference_rects", 2, 2, publication::reference_rects);
+
 pub(super) fn registry<'a>(cx: &'a BridgeCx) -> &'a RefCell<Lighting> {
     cx.vm
         .world
@@ -261,7 +264,7 @@ fn lum(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     Ok(BridgeOut::Value(Val::num(result)))
 }
 
-fn append_colors(row: &mut Vec<Val>, tile: TileLight) {
+pub(super) fn append_colors(row: &mut Vec<Val>, tile: TileLight) {
     row.push(Val::num(u8::from(tile.lit) as f32));
     row.extend(tile.colors.into_iter().flatten().map(Val::num));
 }
