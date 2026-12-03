@@ -325,7 +325,7 @@ pub struct EyeRef {
 }
 
 /// The eye/vision values a `0x0007` frame carries.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct EyeState {
     pub eye_flags: u32,
     pub see_in_dark: u8,
@@ -346,6 +346,26 @@ pub struct EyeState {
     /// A turf eye has a map cell rather than a movable record. Preserve its
     /// coordinates for the map publisher when it chooses the self-record look.
     pub turf_eye: Option<(u16, u16, u16)>,
+}
+
+// Map captures include this text in their per-link cache checkpoints. Preserve
+// existing checkpoints for ordinary eyes and expose the projected cell for turf eyes.
+impl std::fmt::Debug for EyeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut state = f.debug_struct("EyeState");
+        state.field("eye_flags", &self.eye_flags)
+            .field("see_in_dark", &self.see_in_dark)
+            .field("see_invisible", &self.see_invisible)
+            .field("sight", &self.sight)
+            .field("view_mode", &self.view_mode)
+            .field("glide_size", &self.glide_size)
+            .field("pixel", &self.pixel)
+            .field("eye_ref", &self.eye_ref);
+        if let Some(cell) = self.turf_eye {
+            state.field("turf_eye", &cell);
+        }
+        state.finish()
+    }
 }
 
 impl PartialEq for EyeState {

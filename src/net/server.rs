@@ -7718,6 +7718,7 @@ mod tests {
         let view = c.view.as_mut().unwrap();
         view.eye = 123;
         view.eye_state.turf_eye = Some((5, 5, 0));
+        assert!(c.cache_state().contains("turf_eye: (5, 5, 0)"));
         let eye = c.self_appearance_appid(server.world.as_ref(), 900, 2);
         assert_eq!(eye, 2, "the chart cell supplies the look when the player is elsewhere");
         let (record, mode) = c.take_self_record(server.world.as_ref(), 900, 123);
