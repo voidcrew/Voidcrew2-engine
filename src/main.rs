@@ -663,6 +663,7 @@ fn run_commands(
     let started = serve_timing_enabled().then(std::time::Instant::now);
     let count = ready.len();
     let execution = profiler::stage("command execution");
+    let _pressure = serve_samples::Phase::Vm.enter();
     for command in ready {
         let received = command.received_at();
         let connection = command.connection();
@@ -868,6 +869,7 @@ fn sync_client_views(
     resources: &[net::server::ResourceFile],
 ) {
     let _stage = profiler::stage("client views");
+    let _pressure = serve_samples::Phase::Views.enter();
     let _send = serve_samples::SendTimer::start(false);
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
@@ -887,6 +889,7 @@ fn refresh_client_huds(
     resources: &[net::server::ResourceFile],
 ) {
     let _stage = profiler::stage("HUD");
+    let _pressure = serve_samples::Phase::Hud.enter();
     let _send = serve_samples::SendTimer::start(false);
     for (connection, client_id) in server.active_vm_clients() {
         server.refresh_client_hud(vm, resources, connection, client_id);
@@ -1635,6 +1638,7 @@ fn flush_map_mutations(
     resources: &[net::server::ResourceFile],
 ) {
     let _stage = profiler::stage("map mutations");
+    let _pressure = serve_samples::Phase::Mutations.enter();
     let _send = serve_samples::SendTimer::start(false);
     #[cfg(feature = "vm-counters")]
     let _scope = crate::vm_counters::scopes::publication(&vm.exec, vm.now.get());
@@ -1687,6 +1691,7 @@ fn publish_outbound(
     let mut join = |server: &mut net::server::Server| {
         if std::mem::take(&mut map_window) {
             let started = std::time::Instant::now();
+            let _pressure = serve_samples::Phase::MapWorkers.enter();
             server.finish_map_tick(vm);
             window_time = started.elapsed();
         }
@@ -2241,6 +2246,7 @@ mod client_category_tests {
 }
 
 fn measured_drain(vm: &Vm<'_>) {
+    let _pressure = serve_samples::Phase::Vm.enter();
     let _timer = Timer::start(Stage::Drain);
     vm.drain();
 }
@@ -4401,11 +4407,13 @@ fn run() {
                         run_commands(&vm, &mut server, &wire_resources, ready);
                         clear_last_target(&vm.world);
                         let world_work = profiler::stage("world tick and client Stat");
+                        let vm_phase = serve_samples::Phase::Vm.enter();
                         vm.world_tick();
                         // DD's per-tick client update runs the due `client/Stat`
                         // cycles, for links that are fully connected.
                         vm.set_stat_ready(server.stat_ready_clients());
                         vm.run_stat_cycles();
+                        drop(vm_phase);
                         drop(world_work);
                         let vm_time = vm_started.map(|started| started.elapsed());
                         if let Some(census) = &mut census { census.poll(&vm, Some(&server)); }

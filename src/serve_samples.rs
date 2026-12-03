@@ -1,5 +1,7 @@
 //! Optional 30-second windows for connected-world benchmarks.
 use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
@@ -13,6 +15,60 @@ thread_local! {
     static IN_SEND: Cell<bool> = const { Cell::new(false) };
     static SEND: Cell<Duration> = const { Cell::new(Duration::ZERO) };
     static SOCKET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static PRESSURE_ENABLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Record the stage active *during* a short RSS spike, including a pass that
+/// the external supervisor stops before the next completed tick.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Phase { Vm = 1, Hud, Mutations, Views, Images, Animations, MapWorkers }
+static ACTIVE_PHASE: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) struct PhaseGuard(u8);
+impl Phase {
+    pub(crate) fn enter(self) -> Option<PhaseGuard> {
+        PRESSURE_ENABLED.get().then(|| PhaseGuard(ACTIVE_PHASE.swap(self as u8, Ordering::Relaxed)))
+    }
+}
+impl Drop for PhaseGuard {
+    fn drop(&mut self) { ACTIVE_PHASE.store(self.0, Ordering::Relaxed); }
+}
+
+struct PressureTrace(Arc<AtomicBool>);
+impl PressureTrace {
+    fn from_env() -> Option<Self> {
+        if std::env::var_os("RUSTYOND_SERVE_PRESSURE").is_none() { return None; }
+        let running = Arc::new(AtomicBool::new(true));
+        let monitor = Arc::clone(&running);
+        std::thread::Builder::new().name("serve-rss".into()).spawn(move || {
+            const MIB: u64 = 1024 * 1024;
+            let mut last_bytes = 0u64;
+            while monitor.load(Ordering::Relaxed) {
+                let phase = ACTIVE_PHASE.load(Ordering::Relaxed);
+                if let (Some(rss), private, _) = crate::runtime::progress::process_memory() {
+                    if rss < 3072 * MIB {
+                        last_bytes = 0;
+                    } else if rss.abs_diff(last_bytes) >= 128 * MIB {
+                        let stage = ["other","vm","hud","map_mutations","views","images","animations","map_workers"][usize::from(phase)];
+                        let row = json!({"unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+                                         "phase":stage,"rss_bytes":rss,"private_bytes":private});
+                        eprintln!("[serve-pressure] {row}");
+                        last_bytes = rss;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }).ok()?;
+        PRESSURE_ENABLED.set(true);
+        Some(Self(running))
+    }
+}
+impl Drop for PressureTrace {
+    fn drop(&mut self) {
+        PRESSURE_ENABLED.set(false);
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Charge the outermost stage on the VM thread. Map workers count through
@@ -43,6 +99,7 @@ impl Drop for SendTimer {
 }
 
 pub(crate) struct Window {
+    _pressure: Option<PressureTrace>,
     start: Instant,
     intervals: Vec<u64>,
     work: Vec<u64>,
@@ -64,6 +121,7 @@ impl Window {
         }
         ENABLED.set(true);
         Some(Self {
+            _pressure: PressureTrace::from_env(),
             start: Instant::now(),
             intervals: Vec::new(),
             work: Vec::new(),
