@@ -18,6 +18,11 @@
     var/list/atmos_adjacent_turfs
     var/baseturfs
     var/initial_gas_mix
+/turf/open
+    var/can_atmos_pass = 1
+/datum/recipe_mapping
+    var/list/multiz_levels = list(list(1,0),list(1,1),list(0,1))
+var/global/datum/recipe_mapping/SSmapping = new
 /datum/controller
     var/list/planetary_shared_turf_air = list()
     var/list/planetary = list()
@@ -129,7 +134,7 @@ var/global/list/shaft_cells = list()
     var/list/p = palette()
     var/list/lv = levels()
     var/list/caps = RD("rd_caps")()
-    if(caps["recipe"] != 1 || !caps["recipe_ordered_air"])
+    if(caps["recipe"] != 1 || !caps["recipe_ordered_air"] || caps["level_vertical"] < 2)
         start_error = "recipe capability"
         return
     for(var/i in 1 to 5)
@@ -155,6 +160,7 @@ var/global/list/shaft_cells = list()
     if(length(errors))
         start_error = "valid document rejected [json_encode(errors)]"
         return
+    RD("rd_class_vertical")(/turf/open/openspace/spring,"open")
     var/id = RD("rd_recipe_define")(doc,p,lv,null)
     if(!isnum(id) || id < 1 || id != RD("rd_recipe_define")(fixture(),palette(),levels(),null))
         start_error = "definition handle [id]"
@@ -196,7 +202,7 @@ var/global/list/shaft_cells = list()
             else
                 problems += "unknown area key [key]"
     var/handle
-    if(depth == 2)
+    if(depth == 1 || depth == 2)
         handle = RD("rd_level_commit_begin")(job,depth,z,2,3,install_areas,/turf/base,base_area,list("ordinary_air"=1))
     else
         handle = RD("rd_level_commit_begin")(job,depth,z,2,3,install_areas,/turf/base,base_area)
@@ -294,6 +300,29 @@ var/global/list/shaft_cells = list()
             problems += "count for [kind]"
     if(!ore_tiles || !images || counts["eager"] + images != cells || counts["objects"] != 2 || counts["connectors"] != 1 || counts["mobs"] != 2)
         problems += "missing rows"
+    // The band installed eager shafts before their air was initialized. Replay
+    // one authored placement and check both endpoints and a stale same-type ref.
+    var/replayed = FALSE
+    for(var/turf/shaft in shaft_cells)
+        var/turf/lower = locate(shaft.x,shaft.y,shaft.z-1)
+        if(!istype(lower,/turf/open/misc/dirt/dry) || !lower.air)
+            continue
+        if(RD("rd_planet_eager_vertical")(job,1,shaft))
+            problems += "accepted uninitialized eager shaft"
+        shaft.flags_1 |= 32
+        shaft.air = lower.air
+        if(RD("rd_planet_eager_vertical")(job,2,shaft) || RD("rd_planet_eager_vertical")(job,2,lower))
+            problems += "accepted wrong receipt or image"
+        if(!RD("rd_planet_eager_vertical")(job,1,shaft) || !(lower in shaft.atmos_adjacent_turfs) || !(shaft in lower.atmos_adjacent_turfs))
+            problems += "missing reciprocal eager shaft edge"
+        new /turf/open/openspace/spring(shaft)
+        shaft.flags_1 |= 32
+        if(RD("rd_planet_eager_vertical")(job,1,shaft) || (shaft in lower.atmos_adjacent_turfs))
+            problems += "accepted stale eager shaft"
+        replayed = TRUE
+        break
+    if(!replayed)
+        problems += "missing eager vertical fixture"
     // The checked release leaves openspace for DM cleanup. Retire these eager shafts first.
     var/shafts = length(shaft_cells)
     for(var/turf/T in shaft_cells)

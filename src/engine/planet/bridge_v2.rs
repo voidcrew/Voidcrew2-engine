@@ -908,6 +908,26 @@ pub(super) fn image_current(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     })
 }
 
+/// Publish the constructor's downward gas boundary after ordinary eager
+/// initialization reaches this coordinate in the recipe's authored order.
+pub(super) fn eager_vertical(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let handle = job(cx, args[0])?;
+    let depth = (uint(args[1], "depth", 1, u16::MAX.into())? - 1) as usize;
+    let turf = args[2];
+    let tiles = cx.vm.world.tiles.as_deref().ok_or("eager vertical publication requires tiles")?;
+    let current = cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        turf.tag == 0x29 && out.recipe.is_some() && out.levels.get(depth).is_some_and(|level| {
+            level.installed.borrow().as_ref().is_some_and(|c| {
+                c.ordinary_air && c.current(tiles, &level.level.data, turf.data).is_some()
+                    && tiles.installed_image(turf.data) == 0
+            })
+        })
+    })?;
+    let replayed = current && cx.vm.field_by_name(turf, "flags_1").is_some_and(|v| v.as_f32() as u32 & 32 != 0)
+        && crate::engine::level::vertical::eager_down(cx.vm, tiles, turf.data);
+    Ok(BridgeOut::Value(Val::num(if replayed { 1. } else { 0. })))
+}
+
 pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let handle = job(cx, args[0])?;
     let name = api::arg_text(cx, args, 1)?;
