@@ -55,6 +55,8 @@ fn grammar_scope_offsets_and_edges() {
         ("not 1 + 2 * 3 == 8 and 9 % 4 == 1 or 0", 1.),
         ("10 - 3 - 2", 5.),
         ("-2 * (3 + 4) / 0", 0.),
+        ("rand() == rand(0)", 1.),
+        ("run(1,0,1,9)", 9.),
         ("height[shift,1]", 6.),
         ("height[-2,0]", 0.),
         ("lower.kind[1,0] == ice and lower.kind[1,0] in wet", 1.),

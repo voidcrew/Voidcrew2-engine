@@ -345,7 +345,9 @@ impl<'a, 's> Parser<'a, 's> {
                     .ok_or_else(|| format!("unknown layer '{s}.{key}'"))?
             }
         } else {
-            if self.peek() != "[" && let Some(i) = self.scope.locals.iter().rposition(|x| *x == s) {
+            if self.peek() != "["
+                && let Some(i) = self.scope.locals.iter().rposition(|x| *x == s)
+            {
                 return self.push(Op::Local(i));
             }
             if let Ok(i) = index(&self.n.params, s, "param") {
@@ -469,6 +471,23 @@ impl<'a, 's> Parser<'a, 's> {
         if !(min..=max).contains(&ids.len()) {
             return Err(format!("wrong argument count for '{s}'"));
         }
+        if matches!(f, All | Any) {
+            let integer = |i: Id| match self.expr.ops[i] {
+                Op::Number(n) => Some(n as i32),
+                Op::Neg(child) => match self.expr.ops[child] {
+                    Op::Number(n) => Some(-n as i32),
+                    _ => None,
+                },
+                _ => None,
+            };
+            for (lo, hi) in [(ids[0], ids[2]), (ids[1], ids[3])] {
+                if let (Some(lo), Some(hi)) = (integer(lo), integer(hi)) {
+                    if !(0..9).contains(&(i64::from(hi) - i64::from(lo))) {
+                        return Err(format!("'{s}' box must be ordered and at most 9 by 9"));
+                    }
+                }
+            }
+        }
         let start = self.expr.args.len();
         self.expr.args.extend(ids);
         self.push(Op::Call(f, start..self.expr.args.len()))
@@ -502,8 +521,17 @@ impl Expr {
         Ok(p.expr)
     }
     pub fn is_stage_condition(&self) -> bool {
-        self.ops.iter().all(|op|matches!(op,Op::Var(Var::Band)|Op::Count(_)|Op::Param(_)|Op::Number(_)|Op::Neg(_)|Op::Not(_)|Op::Binary(..)) ||
-            matches!(op,Op::Call(f,_) if !matches!(f,Fun::All|Fun::Any|Fun::Run|Fun::Rand|Fun::Hash)))
+        self.ops.iter().all(|op| match op {
+            Op::Var(Var::Band)
+            | Op::Count(_)
+            | Op::Param(_)
+            | Op::Number(_)
+            | Op::Neg(_)
+            | Op::Not(_)
+            | Op::Binary(..) => true,
+            Op::Call(f, _) => !matches!(f, Fun::All | Fun::Any | Fun::Run | Fun::Rand | Fun::Hash),
+            _ => false,
+        })
     }
     pub fn eval(&self, cell: &Cell) -> f32 {
         self.at(self.root, cell)
@@ -644,6 +672,9 @@ impl Expr {
                     Rand | Hash => {
                         let cell = (u64::from(c.y as u32) << 32) | u64::from(c.x as u32);
                         let mut stream = random::stream(e.stream, if *f == Rand { 0 } else { 1 });
+                        if *f == Rand && ids.is_empty() {
+                            stream = random::stream(stream, 0);
+                        }
                         for &id in ids {
                             stream = random::stream(stream, u64::from(ev(id).to_bits()));
                         }
@@ -671,7 +702,7 @@ impl Expr {
                     }
                     Run => {
                         let (dx, dy) = (a(0) as i32, a(1) as i32);
-                        let max = (a(3) as u32).min(u32::from(e.w.max(e.h)));
+                        let max = a(3) as u32;
                         let mut pos = *c;
                         let mut n = 0;
                         while n < max {
