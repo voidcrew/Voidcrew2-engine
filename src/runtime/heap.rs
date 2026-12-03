@@ -635,6 +635,8 @@ impl Heap<'_> {
     }
 
     pub(crate) fn replace(&self, id: u32, class: u32, fields: &[(u32, Val)]) {
+        #[cfg(feature = "vm-counters")]
+        let _scope = crate::vm_counters::scopes::native("heap replace");
         if is_tile(id) {
             if let Some(tiles) = self.tiles {
                 if let Some(old_class) = tiles.class_of(id) {

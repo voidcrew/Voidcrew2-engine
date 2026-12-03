@@ -16,6 +16,9 @@ macro_rules! vm_count {
 pub(crate) mod allocator;
 
 #[cfg(feature = "vm-counters")]
+pub(crate) mod scopes;
+
+#[cfg(feature = "vm-counters")]
 pub(crate) use measured::*;
 
 #[cfg(feature = "vm-counters")]

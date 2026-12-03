@@ -3823,6 +3823,8 @@ impl WireWorld {
     /// same appearance, or allocate a recyclable one. Returns `(id, body,
     /// recycled)`; `recycled` means the id was bound to another body before.
     pub fn intern_appearance(&mut self, mut body: Vec<u8>) -> (u32, Vec<u8>, bool) {
+        #[cfg(feature = "vm-counters")]
+        let _scope = crate::vm_counters::scopes::native("wire intern");
         if body.len() >= 4 {
             if let Some(id) = self.appids.lookup(&body[4..]) {
                 self.appids.acquire(id);

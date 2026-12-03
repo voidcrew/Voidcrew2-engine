@@ -793,6 +793,8 @@ fn cell_rank(dimensions: (i32, i32, i32), coords: (i32, i32, i32)) -> usize {
 }
 
 pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
+    #[cfg(feature = "vm-counters")]
+    let _scope = crate::vm_counters::scopes::native("set_loc");
     let loc = if loc.tag == 0x29 && matches!(object_tag(f, loc.data), 0x08..=0x0b) {
         loc
     } else {
@@ -829,6 +831,8 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
             f.heap().set(id, f.world.loc_id_spatial, loc);
         }
         if !is_tile(id) {
+            #[cfg(feature = "vm-counters")]
+            let _scope = crate::vm_counters::scopes::native("contents index");
             let mut contents = f.world.contents.borrow_mut();
             if let Some(previous) = previous { contents.remove(previous, id); }
             if let Some(next) = next_data { contents.insert(next, id); }

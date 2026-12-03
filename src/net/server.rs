@@ -2037,6 +2037,8 @@ fn map_body(
     recycled: &mut Vec<u32>,
 ) -> Option<Vec<u8>> {
     let missed = vm.icon_store.missed_ordinals();
+    #[cfg(feature = "vm-counters")]
+    let _scope = crate::vm_counters::scopes::native("wire map body");
     let body = map_body_snapshot(vm, resources, world, object, appid, recycled);
     if vm.icon_store.missed_ordinals() != missed {
         vm.world.note_mutation(MapMutation::Visual(object));

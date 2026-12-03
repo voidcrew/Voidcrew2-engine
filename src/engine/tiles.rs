@@ -619,6 +619,8 @@ impl TileMap {
         (stamp != 0).then_some(stamp)
     }
     pub(crate) fn set_area(&self, id: u32, area: u32) {
+        #[cfg(feature = "vm-counters")]
+        let _scope = crate::vm_counters::scopes::native("tile area membership");
         self.band_watch.write(id);
         let Some(zi) = self.level(id) else { return };
         let mut levels = self.levels.borrow_mut();
