@@ -341,15 +341,21 @@ impl Vm<'_> {
         selected.into_iter().map(|(object, by_call)| {
             let steps = match r.objects.get_mut(&object) {
                 Some(anim) => {
-                    let steps = anim.steps.clone();
-                    for step in &mut anim.steps {
+                    let mut end = anim.steps.first().map_or(0.0, |step| step.end);
+                    anim.steps.iter_mut().map(|step| {
+                        if step.is_head() { end = step.end; }
+                        // Appending or ending a loop can revise the head after an
+                        // intermediate step was recorded. Its endpoints must
+                        // survive through the last iteration of the whole chain.
+                        let mut published = step.clone();
+                        published.end = end;
                         release_step(&self.world.ref_counts, step);
                         step.from = None;
                         step.to = None;
                         step.from_filters = None;
                         step.to_filters = None;
-                    }
-                    steps
+                        published
+                    }).collect()
                 }
                 None => Vec::new(),
             };
@@ -647,9 +653,8 @@ impl Vm<'_> {
                 if head.loops > 0 {
                     head.end = head.start + f64::from(head.loops) * f64::from(head.duration);
                 }
-                // Every step in the sequence keeps the head's expiry and tag, so
-                // the net layer can retain all of their looks until it has
-                // finished. The sequence id is deliberately not copied: DD's
+                // The head owns the current expiry. The net layer reads it
+                // for all steps on publication. The sequence id is not copied: DD's
                 // appended nodes keep their own stale id.
                 step.end = head.end;
                 if step.command.is_some() {
@@ -1036,6 +1041,27 @@ mod tests {
             call_id: 1,
             continued: false,
         }
+    }
+
+    #[test]
+    fn published_endpoints_use_the_current_end_of_each_sequence() {
+        crate::runtime::with_test_vm(|vm| {
+            let id = vm.heap().alloc(0, &[]);
+            let created = vm.heap().created_seq(id);
+            // The middle step was recorded before the sequence was lengthened.
+            // The second chain has since ended what used to be an infinite loop.
+            let steps = vec![
+                step(0, 0, 0.0, 24.0), step(0, 0, 0.0, 6.0), step(0, 0, 0.0, 24.0),
+                step(ANIMATION_PARALLEL, 3, 0.0, 30.0), step(0, 3, 0.0, -1.0),
+            ];
+            let mut registry = vm.world.animations.inner.borrow_mut();
+            registry.objects.insert(id, ObjAnim { created, steps });
+            registry.mark(id, true);
+            drop(registry);
+            let updates = vm.take_animations();
+            let ends: Vec<_> = updates[0].steps.iter().map(|step| step.end).collect();
+            assert_eq!(ends, [24.0, 24.0, 24.0, 30.0, 30.0]);
+        });
     }
 
     #[test]
