@@ -85,3 +85,14 @@ var/global/list/escaped_image_view
 
 /proc/t7()
 	return "[operand_after(0)]|[operand_after(1)]|[operand_after(2)]|[operand_after(3)]"
+
+/proc/t8()
+	var/datum/index = new
+	var/datum/item = new
+	var/list/source = list()
+	source[index] = item
+	var/before_index = refcount(index)
+	var/before_item = refcount(item)
+	var/before_list = refcount(source)
+	var/datum/result = source[index]
+	return "[refcount(index) - before_index]|[refcount(item) - before_item]|[refcount(source) - before_list]|[result == item]"
