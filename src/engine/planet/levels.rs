@@ -177,6 +177,7 @@ fn connect(
     spec: &PlanetSpecV2,
     settings: &LevelSpec,
     cx: &dyn GenCx,
+    exterior: bool,
 ) -> Result<(), String> {
     let root = grid
         .landings
@@ -200,7 +201,7 @@ fn connect(
             let Some(next) = grid.step(c, dir) else {
                 continue;
             };
-            if grid.ruins[next] {
+            if grid.ruins[next] && (exterior || cost[next] != 0) {
                 continue;
             }
             let d = dist[c] + cost[next];
@@ -215,34 +216,6 @@ fn connect(
             }
         }
     }
-    // Attach protected dry rooms as leaves of the exterior tree. An exterior
-    // route must survive a later stamp that closes the entire footprint.
-    for c in 0..n {
-        if !grid.ruins[c] || cost[c] != 0 {
-            continue;
-        }
-        if let Some(outside) = CARDINAL
-            .into_iter()
-            .filter_map(|dir| grid.step(c, dir))
-            .filter(|&s| !grid.ruins[s] && dist[s] != u32::MAX)
-            .min_by_key(|&s| dist[s])
-        {
-            parent[c] = outside;
-            queue.push_back(c);
-        }
-    }
-    while let Some(c) = queue.pop_front() {
-        if visits % 1024 == 0 {
-            check_cancelled(cx)?;
-        }
-        visits += 1;
-        for next in CARDINAL.into_iter().filter_map(|dir| grid.step(c, dir)) {
-            if grid.ruins[next] && cost[next] == 0 && parent[next] == usize::MAX {
-                parent[next] = c;
-                queue.push_back(next);
-            }
-        }
-    }
     // Keep the union of paths to all original open cells, including river pockets.
     let mut needed = vec![false; n];
     needed[root] = true;
@@ -250,7 +223,7 @@ fn connect(
         if start % 1024 == 0 {
             check_cancelled(cx)?;
         }
-        if grid.class(start).dense {
+        if grid.class(start).dense || (exterior && grid.ruins[start]) {
             continue;
         }
         let mut c = start;
@@ -283,6 +256,42 @@ fn connect(
         }
     }
     Ok(())
+}
+
+// Keep the previous corridors for seeds whose exterior already survives a
+// stamp. A wet pocket need only have a walkable route, but every dry floor
+// must also be reachable without crossing a river.
+fn exterior_connected(grid: &Grid, cx: &dyn GenCx) -> Result<bool, String> {
+    let root = grid
+        .landings
+        .iter()
+        .position(|&b| b)
+        .ok_or("level has no landing")?;
+    for dry_only in [true, false] {
+        let pass =
+            |i: usize| !grid.ruins[i] && !grid.class(i).dense && (!dry_only || !grid.river[i]);
+        let mut seen = vec![false; grid.ruins.len()];
+        let mut queue = vec![root];
+        seen[root] = true;
+        let mut head = 0;
+        while head < queue.len() {
+            if head % 1024 == 0 {
+                check_cancelled(cx)?;
+            }
+            let c = queue[head];
+            head += 1;
+            for n in CARDINAL.into_iter().filter_map(|d| grid.step(c, d)) {
+                if !seen[n] && pass(n) {
+                    seen[n] = true;
+                    queue.push(n);
+                }
+            }
+        }
+        if (0..seen.len()).any(|i| !seen[i] && pass(i)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(super) fn generate_stack(
@@ -353,7 +362,10 @@ pub(super) fn generate_stack(
         let emit::PreparedGrid {
             grid, placements, ..
         } = &mut *prepared;
-        connect(grid, spec, &spec.level_specs[i], inner)?;
+        connect(grid, spec, &spec.level_specs[i], inner, false)?;
+        if grid.ruins.iter().any(|&reserved| reserved) && !exterior_connected(grid, inner)? {
+            connect(grid, spec, &spec.level_specs[i], inner, true)?;
+        }
         let mut plans = populate::plan(grid, spec, &params[i], inner)?;
         plans.ruins = std::mem::take(placements);
         plans.links.clone_from(&links[i]);

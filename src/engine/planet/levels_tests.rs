@@ -182,9 +182,9 @@ fn relocates_provisional_footprints_and_reports_fixed_enclosures() {
         let mut grid = make();
         grid.reserve(0, &fixed).unwrap();
         let base = grid.flags.clone();
+        let assess = Runner::new(1);
         let reason =
-            ruins::topology::repair(&mut grid, &base, &fixed, &mut [], seed, &Runner::new(1))
-                .unwrap_err();
+            ruins::topology::repair(&mut grid, &base, &fixed, &mut [], seed, &assess).unwrap_err();
         for detail in [
             "seed=410001",
             "depth=0",
@@ -194,6 +194,22 @@ fn relocates_provisional_footprints_and_reports_fixed_enclosures() {
         ] {
             assert!(reason.contains(detail), "{reason}");
         }
+        // The same masked grid has the same initial flood. Cancel at the
+        // next poll, when the last rectangle is movable and its search begins.
+        fixed.pop();
+        let mut grid = make();
+        grid.reserve(0, &fixed).unwrap();
+        let base = grid.flags.clone();
+        grid.reserve(0, &[proposed]).unwrap();
+        placements[0].rect = proposed;
+        let cancel = Runner {
+            stop_poll: assess.polls.load(Ordering::Relaxed),
+            ..Runner::new(1)
+        };
+        let error =
+            ruins::topology::repair(&mut grid, &base, &fixed, &mut placements, seed, &cancel)
+                .unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
     }
 }
 

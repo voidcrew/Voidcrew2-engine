@@ -894,6 +894,27 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 /// Probe-only independent readback of the immutable, pre-install worker rows.
 /// The DM probe compares actual turf vars/areas and classes at every coordinate.
 pub(crate) const WORKER_ROWS: BridgeEntry = entry("rd_test_planet_rows", 3, worker_rows);
+/// Compact readback for independently flooding every encoded depth in a probe.
+pub(crate) const PASSABILITY: BridgeEntry = entry("rd_test_planet_passability", 2, |cx, args| {
+    let handle = job(cx, args[0])?;
+    let depth = uint(args[1], "depth", 1, 3)? as usize - 1;
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        let data = &out.levels.get(depth).ok_or("missing depth")?.level.data;
+        let wet = &data
+            .columns
+            .iter()
+            .find(|col| col.name == "planet_river")
+            .unwrap()
+            .bytes;
+        let cells: String = data
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| char::from(b'0' + (c.flags & 1) + 2 * ((wet[i / 8] >> (i % 8)) & 1)))
+            .collect();
+        Ok(BridgeOut::Value(api::make_text(cx, &cells)))
+    })?
+});
 fn worker_rows(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let job = job(cx, args[0])?;
     let start = uint(args[1], "offset", 0, u32::MAX)? as usize;

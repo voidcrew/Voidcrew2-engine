@@ -1,10 +1,12 @@
 use super::*;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 struct Runner {
     workers: usize,
     progress: AtomicU8,
     stop: u8,
+    polls: AtomicUsize,
+    stop_poll: usize,
 }
 impl Runner {
     fn new(workers: usize) -> Self {
@@ -12,12 +14,15 @@ impl Runner {
             workers,
             progress: AtomicU8::new(0),
             stop: 101,
+            polls: AtomicUsize::new(0),
+            stop_poll: usize::MAX,
         }
     }
 }
 impl GenCx for Runner {
     fn cancelled(&self) -> bool {
         self.progress.load(Ordering::Relaxed) >= self.stop
+            || self.polls.fetch_add(1, Ordering::Relaxed) >= self.stop_poll
     }
     fn seed(&self) -> u64 {
         0
