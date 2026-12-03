@@ -2427,7 +2427,7 @@ impl<'a> Vm<'a> {
                         let count = self.world.ref_counts.borrow().list(id);
                         eprintln!(
                             "[refcount-guard] saved list id={id} count={count} items={} edge={edge}",
-                            self.world.dmlists.borrow().get(id as usize).map_or(0, Vec::len)
+                            self.world.dmlists.borrow().get(id as usize).map_or(0, |v| v.len())
                         );
                     }
                 }
@@ -2445,7 +2445,7 @@ impl<'a> Vm<'a> {
                     });
                     eprintln!(
                         "[refcount-collapse] list id={id} items={} preview={preview:?}",
-                        lists.get(id as usize).map_or(0, Vec::len)
+                        lists.get(id as usize).map_or(0, |v| v.len())
                     );
                 }
                 self.guard_release(&mut batch_guard, roots, target);
@@ -2601,7 +2601,7 @@ impl<'a> Vm<'a> {
                             .map_or("?", String::as_str);
                         ("object", class.to_string())
                     } else {
-                        ("list", self.world.dmlists.borrow().get(target.data as usize).map_or(0, Vec::len).to_string())
+                        ("list", self.world.dmlists.borrow().get(target.data as usize).map_or(0, |v| v.len()).to_string())
                     };
                     eprintln!(
                         "[refcount-audit] tag=0x{:02x} id={} {kind}={detail} table={} walk={} delta={}",

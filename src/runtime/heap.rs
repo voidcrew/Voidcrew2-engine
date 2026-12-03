@@ -3,7 +3,7 @@
 use super::{DELETED_CLASS, Frame, Val, Vm, WorldState, class_default_value};
 use crate::engine::probe;
 use crate::engine::phase::PhaseCell;
-use crate::engine::vars::{Bindings, Member};
+use crate::engine::vars::{Bindings, FieldSlot, Member};
 use crate::runtime::exec_ctx::ExecCtx;
 use crate::runtime::refcount::{RefCounts, counted};
 use crate::engine::tiles::{TileMap, is_tile};
@@ -239,6 +239,16 @@ impl Heap<'_> {
         Some(slot.fields.get(&field).copied().unwrap_or(compiled))
     }
 
+    /// The binding schema was resolved at this site. The instance supplies the
+    /// value on every read, including explicit nulls and map-image overrides.
+    pub(crate) fn site_value(&self, id: u32, field: u32, member: Option<Member>, position: &Cell<usize>) -> Option<Val> {
+        if is_tile(id) { return self.tiles?.site_own(id, field, member, position); }
+        let arena = self.objects.borrow();
+        let fields = &arena.get(id as usize)?.fields.0;
+        member.and_then(|m| self.bindings.own(id, m))
+            .or_else(|| fields.site_get(member.map_or(field, |m| m.field), position))
+    }
+
     fn tag_ids(&self) -> &[u32] {
         let Some(world) = self.world else { return &[] };
         world.tag_ids.get_or_init(|| world.strings.iter().enumerate()
@@ -345,12 +355,16 @@ impl Heap<'_> {
 
     #[inline]
     pub(crate) fn set(&self, id: u32, field: u32, v: Val) -> Option<Val> {
+        self.set_with_slot(id, field, v, None)
+    }
+
+    pub(crate) fn set_with_slot(&self, id: u32, field: u32, v: Val, cached: Option<FieldSlot<'_>>) -> Option<Val> {
         if is_tile(id) {
             let tiles = self.tiles?;
             if field == self.loc { return self.set_untracked(id, field, v); }
             if field == tiles.type_field { return self.own(id, field); }
             probe::field(id, tiles.class_of(id)?, field);
-            if !self.is_tag(field) { return tiles.set_own(id, field, v) }
+            if !self.is_tag(field) { return tiles.set_own_with_slot(id, field, v, cached) }
             let old = self.tile_tag(id);
             let previous = tiles.set_own(id, field, v);
             self.change_tag(id,old,self.tile_tag(id));
@@ -360,7 +374,7 @@ impl Heap<'_> {
         let slot = arena
             .get_mut(id as usize)
             .filter(|s| s.class_id != DELETED_CLASS)?;
-        self.set_live_field(id, slot, field, v)
+        self.set_live_field(id, slot, field, v, cached)
     }
 
     /// Deleted slots can hold detached values. They own no counted references.
@@ -371,18 +385,20 @@ impl Heap<'_> {
         if slot.class_id == DELETED_CLASS {
             return slot.fields.0.insert(field, v);
         }
-        self.set_live_field(id, slot, field, v)
+        self.set_live_field(id, slot, field, v, None)
     }
 
     #[inline]
-    fn set_live_field(&self, id: u32, slot: &mut ObjSlot, field: u32, v: Val) -> Option<Val> {
+    fn set_live_field(&self, id: u32, slot: &mut ObjSlot, field: u32, v: Val,
+        cached: Option<FieldSlot<'_>>) -> Option<Val> {
+        let member = cached.map_or_else(|| self.bindings.member(slot.class_id, field), |s| s.member);
         self.cleanup_write(id, Some(field));
         let tag = self.is_tag(field);
         let previous = tag.then(|| self.slot_tag(id, slot)).flatten();
-        let old = if let Some(m) = self.bindings.member(slot.class_id, field) {
+        let old = if let Some(m) = member {
             self.store_bound(id, &mut slot.fields, m, v)
         } else {
-            slot.fields.0.insert(field, v)
+            slot.fields.0.insert_hint(field, v, cached.map(|s| s.position))
         };
         probe::field(id, slot.class_id, field);
         RefCounts::guard_dirty(self.counts, true, id);
@@ -864,6 +880,33 @@ impl Fields {
         }
     }
 
+    /// Instances of the same class may override different fields. Verify the
+    /// predicted slot or insertion gap against the live sorted keys. Insertion,
+    /// removal and spilling inline fields require no global invalidation.
+    #[inline]
+    fn position<T>(row: &[T], id: u32, hint: Option<&Cell<usize>>, key: impl Fn(&T) -> u32) -> Result<usize, usize> {
+        if let Some(hint) = hint {
+            let at = hint.get().min(row.len());
+            let next = row.get(at).map(&key);
+            if next == Some(id) { return Ok(at); }
+            if next.is_none_or(|n| n > id) && (at == 0 || key(&row[at - 1]) < id) {
+                return Err(at);
+            }
+        }
+        let at = row.binary_search_by_key(&id, key);
+        if let Some(hint) = hint { hint.set(at.unwrap_or_else(|i| i)); }
+        at
+    }
+
+    fn site_get(&self, id: u32, hint: &Cell<usize>) -> Option<Val> {
+        match self {
+            Fields::Inline { ids, values, len, .. } =>
+                Self::position(&ids[..*len as usize], id, Some(hint), |k| *k).ok().map(|i| values[i]),
+            Fields::Dense { entries, .. } =>
+                Self::position(entries, id, Some(hint), |e| e.0).ok().map(|i| entries[i].1),
+        }
+    }
+
     fn assign_owner(&mut self, id: u32) {
         match self {
             Fields::Inline { owner, .. } | Fields::Dense { owner, .. } => *owner = id,
@@ -871,6 +914,10 @@ impl Fields {
     }
 
     fn insert(&mut self, id: u32, value: Val) -> Option<Val> {
+        self.insert_hint(id, value, None)
+    }
+
+    fn insert_hint(&mut self, id: u32, value: Val, hint: Option<&Cell<usize>>) -> Option<Val> {
         match self {
             Fields::Inline {
                 owner,
@@ -879,7 +926,7 @@ impl Fields {
                 len,
             } => {
                 let used = *len as usize;
-                let at = match Self::inline_pos(ids, used, id) {
+                let at = match Self::position(&ids[..used], id, hint, |k| *k) {
                     Ok(at) => return Some(std::mem::replace(&mut values[at], value)),
                     Err(at) => at,
                 };
@@ -903,7 +950,7 @@ impl Fields {
                 None
             }
             Fields::Dense { entries, .. } => {
-                match entries.binary_search_by_key(&id, |(key, _)| *key) {
+                match Self::position(entries, id, hint, |e| e.0) {
                     Ok(i) => Some(std::mem::replace(&mut entries[i].1, value)),
                     Err(i) => {
                         entries.insert(i, (id, value));
@@ -1036,6 +1083,14 @@ impl ObjectFields {
 
     pub(crate) fn get(&self, field: &u32) -> Option<&Val> {
         self.0.get(field)
+    }
+
+    pub(crate) fn insert_at_site(&mut self, field: u32, value: Val, hint: Option<&Cell<usize>>) -> Option<Val> {
+        self.0.insert_hint(field, value, hint)
+    }
+
+    pub(crate) fn get_at_site(&self, field: u32, position: &Cell<usize>) -> Option<Val> {
+        self.0.site_get(field, position)
     }
 
     pub(crate) fn len(&self) -> usize {

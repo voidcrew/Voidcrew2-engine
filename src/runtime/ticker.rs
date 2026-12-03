@@ -233,7 +233,7 @@ impl<'a> Vm<'a> {
             src_kind::USR_GROUP => self
                 .field_by_name(usr, "group")
                 .filter(|v| v.tag == 0x28)
-                .and_then(|l| self.world.dmlists.borrow().get(l.data as usize).cloned())
+                .map(|l| f.lists().positional_items(l.data))
                 .unwrap_or_default(),
             src_kind::WORLD => return None,
             _ => Vec::new(),

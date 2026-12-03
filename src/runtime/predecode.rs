@@ -1,6 +1,6 @@
 //! Hot DMB procedures retain a fixed-width operand record at each original word PC.
 //! Branches, parked continuations, profiling and diagnostics keep using word offsets.
-use super::state::{Val, Var, Vm, decode_value_val};
+use super::state::{Frame, Val, Var, Vm, decode_value_val};
 use crate::bytecode::*;
 use std::cell::{Cell, OnceCell};
 
@@ -17,7 +17,7 @@ pub(super) enum Slot {
 }
 
 impl Slot {
-    fn decode(words: &[u32], pc: &mut usize) -> Option<Self> {
+    pub(super) fn decode(words: &[u32], pc: &mut usize) -> Option<Self> {
         let token = *words.get(*pc)?;
         *pc += 1;
         Some(match token {
@@ -33,6 +33,16 @@ impl Slot {
             field if !is_access_modifier(field) => Self::Field(field & !0x1000_0000),
             _ => return None,
         })
+    }
+
+    pub(super) fn read(self, vm: &Vm<'_>, f: &Frame) -> Result<Val, String> {
+        let value = match self {
+            Self::Src => f.src, Self::Usr => f.usr, Self::Dot => f.dot, Self::Cache => f.cache.get(),
+            Self::Local(i) => f.locals.get(i as usize).copied().unwrap_or_else(Val::null),
+            Self::Arg(i) => f.argument(i as usize),
+            Self::Global(_) | Self::Field(_) => return vm.read_var(f, &self.var()),
+        };
+        Ok(vm.live_operand(f, value))
     }
 
     pub(super) fn var(self) -> Var {

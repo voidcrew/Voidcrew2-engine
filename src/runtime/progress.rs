@@ -140,7 +140,7 @@ impl Vm<'_> {
                 "object_slots": heap.arena_len(),
                 "live_objects": objects.known_class_objects,
                 "object_fields": objects.fields,
-                "lists": lists.len(), "list_elements": lists.iter().map(Vec::len).sum::<usize>(),
+                "lists": lists.len(), "list_elements": lists.iter().map(|v| v.len()).sum::<usize>(),
                 "assoc_entries": assoc.iter().map(crate::runtime::Assoc::len).sum::<usize>(),
                 "interned_string_bytes": self.world.intern.borrow().keys().map(String::len).sum::<usize>(),
                 "dynamic_string_bytes": self.world.dyn_strings.borrow().iter().map(String::len).sum::<usize>(),

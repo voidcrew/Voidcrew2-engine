@@ -8,7 +8,7 @@ use crate::runtime::{
 use std::cell::{Cell as Counter, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use crate::engine::vars::{Bindings, Member};
+use crate::engine::vars::{Bindings, FieldSlot, Member};
 
 mod frozen;
 pub(crate) use frozen::{FrozenTiles, TileInfo};
@@ -660,6 +660,20 @@ impl TileMap {
             .or_else(|| level.fields.get(&id)?.get(&stored_field).copied())
             .or_else(|| self.image_value(cell.image, field))
     }
+    /// Read the current tile through the field site's resolved column or sparse position.
+    pub(crate) fn site_own(&self, id: u32, field: u32, member: Option<Member>, position: &Counter<usize>) -> Option<Val> {
+        let levels = self.levels.borrow();
+        let level = levels.get(self.level(id)?)?;
+        let cell = level.cell(id);
+        if cell.flags & F_OWN == 0 { return self.image_value(cell.image, field); }
+        let canonical = self.image_field(cell.image, field);
+        // Image aliases are per installed image and can change without a class change.
+        let member = if canonical == field { member } else { self.bindings.member(level.class(id), canonical) };
+        member.and_then(|m| self.bindings.own(id, m))
+            .or_else(|| level.fields.get(&id)?.get_at_site(member.map_or(canonical, |m| m.field), position))
+            .or_else(|| self.image_value(cell.image, canonical))
+    }
+
     /// A physical override, excluding image values and packed entries.
     pub(crate) fn raw_own(&self, id: u32, field: u32) -> Option<Val> {
         let levels = self.levels.borrow();
@@ -675,6 +689,10 @@ impl TileMap {
         }
     }
     pub(crate) fn set_own(&self, id: u32, field: u32, v: Val) -> Option<Val> {
+        self.set_own_with_slot(id, field, v, None)
+    }
+
+    pub(crate) fn set_own_with_slot(&self, id: u32, field: u32, v: Val, cached: Option<FieldSlot<'_>>) -> Option<Val> {
         let zi = self.level(id)?;
         let mut levels = self.levels.borrow_mut();
         let level = levels.get_mut(zi)?;
@@ -683,11 +701,14 @@ impl TileMap {
         if class == DELETED_CLASS {
             return None;
         }
-        let field = self.image_field(cell.image, field);
-        let old = if let Some(m) = self.bindings.member(class, field) {
+        let canonical = self.image_field(cell.image, field);
+        let cached = cached.filter(|_| canonical == field);
+        let field = canonical;
+        let member = cached.map_or_else(|| self.bindings.member(class, field), |s| s.member);
+        let old = if let Some(m) = member {
             self.write_bound(level, id, m, v, true).unwrap()
         } else {
-            let old = level.fields.entry(id).or_default().insert_detached(field, v);
+            let old = level.fields.entry(id).or_default().insert_at_site(field, v, cached.map(|s| s.position));
             self.replace_reference(id, old, Some(v));
             self.note_write(level, id, field, v);
             old

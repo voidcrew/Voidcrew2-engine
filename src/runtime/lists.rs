@@ -20,6 +20,8 @@ mod frozen;
 pub(crate) use frozen::FrozenLists;
 mod rows;
 pub(crate) use rows::ListRows;
+/// A two-argument DM list fits in the space of a Vec header on 64-bit targets.
+pub(crate) type Positions = smallvec::SmallVec<[Val; 2]>;
 
 use super::refcount::RefCounts;
 use super::state::*;
@@ -281,7 +283,7 @@ fn object_rank(class_tag: Option<u8>) -> u8 {
 pub(crate) struct Lists<'a> {
     counts: &'a RefCell<super::refcount::RefCounts>,
     pub(crate) region_profile: Option<&'a super::region_profile::RegionProfile>,
-    pub(crate) items: &'a PhaseCell<ListRows<Vec<Val>>>,
+    pub(crate) items: &'a PhaseCell<ListRows<Positions>>,
     pub(crate) assoc: &'a PhaseCell<ListRows<Assoc>>,
     pub(crate) alists: &'a PhaseCell<HashSet<u32>>,
     /// Lists whose owner is gone (a deleted atom's vis lists), one bit per list id:
@@ -351,7 +353,7 @@ impl Lists<'_> {
         self.dirty(id);
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
             at = at.min(list.len());
-            list.splice(at..at, items.iter().copied());
+            list.insert_from_slice(at, items);
         }
         for &value in items {
             counted::track_add(self.counts, value);
@@ -376,7 +378,7 @@ impl Lists<'_> {
         let (kept, removed): (Vec<Val>, Vec<Val>) = items.iter().partition(|v| !matches(v));
         self.dirty(id);
         if let Some(list) = self.items.borrow_mut().get_mut(id as usize) {
-            *list = kept;
+            *list = kept.into();
         }
         for &value in &removed {
             counted::track_remove(self.counts, value);
@@ -395,7 +397,7 @@ impl Lists<'_> {
             for &item in &items {
                 counted::track_add(self.counts, item);
             }
-            slots.push(items);
+            slots.push(items.into());
             self.assoc.borrow_mut().grow_empty(slots.len());
             id
         };
@@ -429,7 +431,7 @@ impl Lists<'_> {
         let mut slots = self.items.borrow_mut();
         let Some(items) = slots.get_mut(list as usize) else { return 0 };
         let before = items.len();
-        items.retain(|&v| v != item);
+        items.retain(|v| *v != item);
         before - items.len()
     }
 
@@ -455,7 +457,7 @@ impl Lists<'_> {
             counted::track_add(self.counts, value);
         }
         if let Some(slot) = slots.get_mut(id as usize) {
-            *slot = captures;
+            *slot = captures.into();
         }
     }
 
@@ -465,9 +467,9 @@ impl Lists<'_> {
         ListMemory {
             slots: slots.len(),
             dead: (0..slots.len()).filter(|&id| self.is_dead(id as u32)).count(),
-            items: slots.iter().map(Vec::len).sum(),
+            items: slots.iter().map(Positions::len).sum(),
             bytes: slots.header_bytes()
-                + slots.iter().map(crate::engine::memory::vec_bytes).sum::<usize>(),
+                + slots.iter().filter(|v| v.spilled()).map(|v| v.capacity() * size_of::<Val>()).sum::<usize>(),
             assoc_slots: assoc.len(),
             assoc_entries: assoc.iter().map(Assoc::len).sum(),
             assoc_header_bytes: assoc.header_bytes(),
@@ -477,7 +479,7 @@ impl Lists<'_> {
     /// Inspect the physical positions used by the wire encoding, including for an alist.
     /// This read never materializes tree keys or records a DM list-profile event.
     pub(crate) fn with_positions<R>(&self, id: u32, read: impl FnOnce(&[Val]) -> R) -> R {
-        read(self.items.borrow().get(id as usize).map(Vec::as_slice).unwrap_or_default())
+        read(self.items.borrow().get(id as usize).map(Positions::as_slice).unwrap_or_default())
     }
 
     /// Visit physical positions and both sides of associations in bounded
@@ -528,7 +530,7 @@ impl Lists<'_> {
         let mut associations = ListRows::default();
         associations.grow_empty(positions.len());
         let mut lists = ListRows::default();
-        for items in positions { lists.push(items); }
+        for items in positions { lists.push(items.into()); }
         self.items.replace(lists);
         self.assoc.replace(associations);
     }
@@ -640,6 +642,10 @@ impl Lists<'_> {
 
     /// A new, empty `/list` (or `/alist`) with these items.
     pub(crate) fn create(&self, items: Vec<Val>, alist: bool) -> u32 {
+        self.create_positions(items.into(), alist)
+    }
+
+    pub(super) fn create_positions(&self, items: Positions, alist: bool) -> u32 {
         vm_count!(list_allocations);
         let assoc_only = !alist && items.is_empty();
         let id = {
@@ -685,7 +691,7 @@ impl Lists<'_> {
                 .map(|a| a.iter().map(|(key, _)| key).collect())
                 .unwrap_or_default();
         }
-        self.items.borrow().get(id as usize).cloned().unwrap_or_default()
+        self.positional_items(id)
     }
 
     pub(crate) fn len(&self, id: u32) -> usize {
@@ -694,7 +700,7 @@ impl Lists<'_> {
         if self.is_alist(id) {
             return self.assoc.borrow().get(id as usize).map_or(0, Assoc::len);
         }
-        self.items.borrow().get(id as usize).map_or(0, Vec::len)
+        self.items.borrow().get(id as usize).map_or(0, Positions::len)
     }
 
     /// `L[key]` for a non-positional key.
@@ -859,7 +865,7 @@ impl Lists<'_> {
         self.dirty(id);
         let gone: Vec<Val> = {
             let lists = self.items.borrow();
-            let old = lists.get(id as usize).map(Vec::as_slice).unwrap_or(&[]);
+            let old = lists.get(id as usize).map(Positions::as_slice).unwrap_or(&[]);
             for &item in old {
                 counted::track_remove(self.counts, item);
             }
@@ -869,7 +875,7 @@ impl Lists<'_> {
             lists.get(id as usize).map(|old| disappeared_keys(old, &items)).unwrap_or_default()
         };
         if let Some(slot) = self.items.borrow_mut().get_mut(id as usize) {
-            *slot = items;
+            *slot = items.into();
         }
         self.forget(id, &gone);
     }
@@ -980,7 +986,7 @@ impl Lists<'_> {
     pub(crate) fn resize(&self, id: u32, len: usize) {
         if let Some(p) = self.region_profile { p.list(id, true, "list.resize"); }
         self.dirty(id);
-        let current = self.items.borrow().get(id as usize).map_or(0, Vec::len);
+        let current = self.items.borrow().get(id as usize).map_or(0, Positions::len);
         if len < current {
             self.cut(id, len..current);
         } else if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
@@ -1059,7 +1065,7 @@ impl Lists<'_> {
         } else {
             let items: Vec<Val> = {
                 let lists = self.items.borrow();
-                let all = lists.get(id as usize).map_or(&[][..], Vec::as_slice);
+                let all = lists.get(id as usize).map_or(&[][..], Positions::as_slice);
                 match &range {
                     Some(r) => all[r.start.min(all.len())..r.end.min(all.len())].to_vec(),
                     None => all.to_vec(),
@@ -1120,6 +1126,25 @@ impl Vm<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn short_positional_rows_survive_spilling_and_remain_independent() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let lists = vm.lists();
+            let pair = [Val::num(1.0), Val::num(2.0)];
+            let id = lists.create_positions(Positions::from_slice(&pair), false);
+            assert!(!lists.items.borrow()[id as usize].spilled());
+            let copy = lists.copy(id, None);
+            lists.append(id, &[Val::num(3.0)], &[]);
+            assert!(lists.items.borrow()[id as usize].spilled());
+            lists.set_at(id, 0, Val::null());
+            assert_eq!(lists.positional_items(copy), pair);
+            assert_eq!(lists.index_get(id, Val::num(1.0)), Val::null());
+            assert_eq!(lists.index_get(id, Val::num(3.0)), Val::num(3.0));
+            assert_eq!(lists.len(id), 3);
+        });
+    }
+
     use super::*;
 
     #[test]
