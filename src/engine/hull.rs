@@ -1,6 +1,7 @@
 //! The synchronous physical part of Voidcrew's v1 shuttle contract. Every row
 //! finishes before a callback can observe the next row. The VM still owns
 //! ChangeTurf, gas mixtures, signals, custom movement and post-move hooks.
+mod air;
 mod timing;
 mod turf;
 
@@ -14,13 +15,22 @@ const CONTENTS: u8 = 4;
 const ON_MOVE: &str = "onShuttleMove";
 
 pub(super) fn entries() -> &'static [BridgeEntry] {
-    &[BridgeEntry {
-        name: "rd_hull_transfer",
-        system: "hull_transfer",
-        min_args: 8,
-        max_args: 8,
-        call: transfer,
-    }]
+    &[
+        BridgeEntry {
+            name: "rd_hull_transfer",
+            system: "hull_transfer",
+            min_args: 8,
+            max_args: 8,
+            call: transfer,
+        },
+        BridgeEntry {
+            name: "rd_hull_prune_air",
+            system: "hull_transfer",
+            min_args: 3,
+            max_args: 3,
+            call: air::prune,
+        },
+    ]
 }
 
 struct Row {
@@ -294,13 +304,12 @@ impl Transfer<'_, '_> {
             return Err("shuttle turf lacks its baseturf skipover".into());
         }
         let yes = Val::num(1.);
-        let no = Val::num(0.);
         let flags = Val::num(if r.flags & AREA != 0 { 256. } else { 0. });
         self.copy_on_top(r, depth, flags)?;
         self.write(r.to, "blocks_air", yes)?;
-        self.call(r.to, "air_update_turf", &[yes, no])?;
+        self.update_blocked_air(r.to, Val::num(0.))?;
         self.write(r.from, "blocks_air", yes)?;
-        self.call(r.from, "air_update_turf", &[yes, yes])?;
+        self.update_blocked_air(r.from, yes)?;
         if self.vm.istype_value(self.caller, r.to, self.open) {
             if self.is_base(
                 r.to,
