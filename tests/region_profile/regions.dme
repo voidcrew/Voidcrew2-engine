@@ -27,6 +27,21 @@
 /obj/list_writer/proc/process(list/queue)
 	queue += 10
 
+#ifdef ALL_WRITES_FIXTURE
+var/global/shared_score = 0
+
+/datum/ai_controller
+	var/obj/pawn
+	var/plans = 0
+
+/datum/ai_controller/proc/SelectBehaviors(obj/other)
+	plans++
+	pawn.score = shared_score
+	other.score++
+	shared_score = 1
+	shared_score = 2
+#endif
+
 /datum/controller/subsystem/example/proc/fire()
 	var/turf/home = locate(1,1,1)
 	var/obj/local_worker/local = new(home)
@@ -39,6 +54,11 @@
 	reader.process(other_site)
 	writer.process(other_z)
 	lister.process(bookkeeping)
+#ifdef ALL_WRITES_FIXTURE
+	var/datum/ai_controller/ai = new
+	ai.pawn = local
+	ai.SelectBehaviors(other_z)
+#endif
 
 /world/New()
 	..()

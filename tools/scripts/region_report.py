@@ -19,8 +19,9 @@ def read_trace(path):
     sites, markers, rects, ticks = {}, {}, [], {}
     units = defaultdict(list)
     with path.open(encoding="utf-8") as stream:
-        if stream.readline().rstrip() != "REGION\t1":
-            raise ValueError("expected REGION v1 trace")
+        header = stream.readline().rstrip()
+        if header not in ("REGION\t1", "REGION\t2"):
+            raise ValueError("expected REGION v1 or v2 trace")
         for line in stream:
             tag, *row = line.rstrip("\r\n").split("\t")
             if tag == "T":
@@ -30,6 +31,12 @@ def read_trace(path):
                 ticks[int(tick)] = float(wt), int(busy)
             elif tag == "U":
                 tick, ss, kind, proc, z, site, ns, *faults = row
+                if header == "REGION\t2":
+                    if len(faults) != 7:
+                        raise ValueError("invalid REGION v2 unit")
+                    # This report reproduces the historical partition and first-
+                    # fault statistics. level_report.py uses the extra fields.
+                    faults = faults[:4]
                 if len(faults) != 4:
                     raise ValueError("expected four first-fault site IDs")
                 units[int(tick)].append((ss, kind, proc, int(z), int(site), int(ns), *map(int, faults)))
@@ -183,6 +190,7 @@ def main():
         for name, (tick, wt) in markers.items()
     )
     lines = ["# Region profile measurements", "",
+             "This first-fault report uses the historical read policy (global reads permitted). For v2 global-read classification, all level writes and repair forecasts, use level_report.py.", "",
              f"{len(ticks):,} tick records, world.time {min(v[0] for v in ticks.values()):g}–{max(v[0] for v in ticks.values()):g} ds. Registered {len(rects)} rectangles. {marker_summary} Excluded {len(missing)} ticks without a closing tick record.", "",
              "The denominator is active scheduler drain and world.Tick wall time, plus any independently measured DM work outside those calls. Sleeping between ticks is excluded. Parent time excludes nested units. The serial residual includes scheduler and profiling overhead.", "",
              "The strict model assigns mapped clean work to workers. The snapshot model also admits mapped read-only units. Regionless units, writes and the residual stay serial. For each tick, the optimistic parallel phase takes the larger of total eligible time divided by N and the largest eligible region. The bound divides total observed time by the sum of serial and parallel phases across ticks. It assumes free snapshots, barriers, and fault prediction.", ""]

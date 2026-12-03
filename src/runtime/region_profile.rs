@@ -2,8 +2,8 @@
 //! are numeric labels: they never root a DM object or call back into the VM.
 use super::exec_ctx::ExecCtx;
 use super::state::*;
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::time::{Duration, Instant};
@@ -20,6 +20,8 @@ enum Kind {
     Other,
     Fire,
     Object,
+    // Work on behalf of a particular atom, e.g. a path search's starting turf.
+    Subject(&'static str),
     Callback,
     Client,
     Begin,
@@ -27,8 +29,33 @@ enum Kind {
     Rect,
 }
 
-fn kind(path: &str) -> Kind {
+fn kind(path: &str, detailed: bool) -> Kind {
     let name = path.rsplit('/').next().unwrap_or("");
+    if detailed {
+        // These are the actual per-element calls made by the subsystem loops.
+        // The datum's fields are still shared; this only chooses the task's home.
+        match name {
+            "process" | "SelectBehaviors" | "planning_failed"
+                if path.starts_with("/datum/ai_controller/") =>
+            {
+                return Kind::Subject("pawn");
+            }
+            "process" if path.starts_with("/datum/move_loop/") => return Kind::Subject("moving"),
+            "tick" if path.starts_with("/datum/thrownthing/") => {
+                return Kind::Subject("thrownthing");
+            }
+            "search_step" | "finished" | "early_exit" if path.starts_with("/datum/pathfind/") => {
+                return Kind::Subject("start");
+            }
+            "process_cell"
+            | "process_atmos"
+            | "process_exposure"
+            | "super_conduct"
+            | "high_pressure_movements"
+            | "immediate_calculate_adjacent_turfs" => return Kind::Object,
+            _ => {}
+        }
+    }
     match name {
         "fire" if path.starts_with("/datum/controller/subsystem/") => Kind::Fire,
         "process" | "Life" => Kind::Object,
@@ -39,14 +66,14 @@ fn kind(path: &str) -> Kind {
     }
 }
 
-#[derive(Clone, Copy, Default, Hash, Eq, PartialEq)]
+#[derive(Clone, Copy, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 struct Position {
     proc: usize,
     file: u32,
     line: u32,
 }
 
-#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+#[derive(Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd)]
 struct Fault {
     pos: Position,
     // Receiver class or reserved label; var is an interned field name.
@@ -77,6 +104,11 @@ struct Unit {
     since: Instant,
     // First foreign read and first global/foreign write for each partition.
     faults: [Option<Fault>; 4],
+    global_read: Option<Fault>,
+    // Sorted keys keep site ID assignment independent of randomized map iteration.
+    level_writes: BTreeMap<Fault, u64>,
+    phase: u64,
+    first_new_list: usize,
 }
 
 #[derive(Default)]
@@ -89,6 +121,9 @@ pub(super) struct RegionExec {
 
 pub(crate) struct RegionProfile {
     enabled: Cell<bool>,
+    all_writes: bool,
+    next_phase: Cell<u64>,
+    global_names: OnceCell<HashMap<usize, u32>>,
     kinds: Vec<Kind>,
     rects: RefCell<Vec<[i32; 6]>>,
     owners: RefCell<HashMap<u32, Owner>>,
@@ -110,6 +145,7 @@ impl RegionProfile {
         let path = std::env::var_os("RUSTYOND_REGION_PROFILE")?;
         let begin = std::env::var("RUSTYOND_REGION_BEGIN").ok();
         let end = std::env::var("RUSTYOND_REGION_END").ok();
+        let all_writes = std::env::var("RUSTYOND_REGION_ALL_WRITES").as_deref() == Ok("1");
         let kinds = paths
             .iter()
             .map(|p| {
@@ -120,14 +156,17 @@ impl RegionProfile {
                 } else if p == "/proc/rdprof_region_rect" {
                     Kind::Rect
                 } else {
-                    kind(p)
+                    kind(p, all_writes)
                 }
             })
             .collect();
         let mut out = BufWriter::new(File::create(path).expect("open RUSTYOND_REGION_PROFILE"));
-        writeln!(out, "REGION\t1").unwrap();
+        writeln!(out, "REGION\t{}", if all_writes { 2 } else { 1 }).unwrap();
         Some(Box::new(Self {
             enabled: Cell::new(begin.is_none()),
+            all_writes,
+            next_phase: Cell::new(1),
+            global_names: OnceCell::new(),
             kinds,
             rects: Default::default(),
             owners: Default::default(),
@@ -144,11 +183,16 @@ impl RegionProfile {
         }
         let id = value.data;
         let area = object_tag(f, id) == 0x0b;
+        // Multi-level areas have only a representative coordinate. It does
+        // not establish exclusive ownership of their vars or contents.
+        if self.all_writes && area {
+            return Region::default();
+        }
         let Some(turf) = (if area { Some(id) } else { atom_turf(f, id) }) else {
             return Region::default();
         };
         let grid = f.world.grid.borrow();
-        let Some(&(x, y, z)) = grid.positions.get(&turf) else {
+        let Some((x, y, z)) = grid.positions.coords(turf) else {
             return Region::default();
         };
         let rects = self.rects.borrow();
@@ -172,9 +216,6 @@ impl RegionProfile {
         let mut units = exec.region.units.borrow_mut();
         let Some(unit) = units.last_mut() else { return };
         let global = owner.region.z == 0;
-        if global && !write {
-            return;
-        }
         let fault = Fault {
             pos: exec.region.pos.get(),
             owner: owner.class,
@@ -182,9 +223,18 @@ impl RegionProfile {
             op,
             global,
         };
+        if global && !write {
+            if self.all_writes {
+                unit.global_read.get_or_insert(fault);
+            }
+            return;
+        }
         let i = usize::from(write);
         if global || owner.region.z != unit.home.z {
             unit.faults[i].get_or_insert(fault);
+            if self.all_writes && write {
+                *unit.level_writes.entry(fault).or_default() += 1;
+            }
         }
         if global || owner.region != unit.home {
             unit.faults[i + 2].get_or_insert(fault);
@@ -216,16 +266,22 @@ impl RegionProfile {
         }
         let (receiver, member) = match *var {
             Var::Field(id) if f.cache.get().tag != 0 => (f.cache.get(), id),
+            // A bare field in set_var/get_var resolves through field_target
+            // to src when there is no cached receiver. Explicit null member
+            // accesses are rejected by read_on_receiver/write_receiver first.
+            Var::Field(id) if self.all_writes && f.src.tag == 0x29 => (f.src, id),
             Var::Global(slot) => {
-                if !write && value.tag != 0x28 {
+                if !self.all_writes && !write && value.tag != 0x28 {
                     return;
                 }
-                let name = f
-                    .world.global_vars
-                    .entries
-                    .iter()
-                    .find(|e| e.1 == slot)
-                    .map_or(NO_NAME, |e| e.0);
+                let names = self.global_names.get_or_init(|| {
+                    let mut names = HashMap::new();
+                    for &(name, slot, _) in &f.world.global_vars.entries {
+                        names.entry(slot).or_insert(name);
+                    }
+                    names
+                });
+                let name = names.get(&slot).copied().unwrap_or(NO_NAME);
                 (Val::null(), name)
             }
             Var::CacheIndex if f.cache.get().tag == 0x28 => {
@@ -301,10 +357,30 @@ impl RegionProfile {
     }
 
     pub(crate) fn list(&self, id: u32, write: bool, op: &'static str) {
-        if self.enabled.get()
-            && let Some(owner) = self.owners.borrow().get(&id).copied()
-        {
+        if !self.enabled.get() {
+            return;
+        }
+        if let Some(owner) = self.owners.borrow().get(&id).copied() {
             self.charge(owner, write, op);
+        } else if self.all_writes
+            && ExecCtx::current()
+                .region
+                .units
+                .borrow()
+                .last()
+                .is_some_and(|unit| (id as usize) < unit.first_new_list)
+        {
+            // A pre-existing list passed in by an alias has no proof of local
+            // ownership. Only unbound temporaries created in this slice get a pass.
+            self.charge(
+                Owner {
+                    region: Region::default(),
+                    class: SHARED,
+                    var: NO_NAME,
+                },
+                write,
+                op,
+            );
         }
     }
 
@@ -321,8 +397,12 @@ impl RegionProfile {
         let parent = units.last();
         let split = match kind {
             Kind::Fire => parent.is_none_or(|p| p.kind != Kind::Fire || p.src != f.src),
-            Kind::Object | Kind::Callback => parent
-                .is_none_or(|p| !matches!(p.kind, Kind::Object | Kind::Callback | Kind::Client)),
+            Kind::Object | Kind::Subject(_) | Kind::Callback => parent.is_none_or(|p| {
+                !matches!(
+                    p.kind,
+                    Kind::Object | Kind::Subject(_) | Kind::Callback | Kind::Client
+                )
+            }),
             Kind::Client => parent.is_none_or(|p| p.kind != Kind::Client),
             _ => parent.is_none(),
         };
@@ -333,6 +413,13 @@ impl RegionProfile {
             f.heap().allocated_class(f.src.data)
         } else {
             parent.and_then(|p| p.subsystem)
+        };
+        let phase = if kind == Kind::Fire && self.all_writes {
+            let phase = self.next_phase.get();
+            self.next_phase.set(phase + 1);
+            phase
+        } else {
+            parent.map_or(0, |unit| unit.phase)
         };
         let home = match kind {
             Kind::Callback => self.region(
@@ -348,6 +435,9 @@ impl RegionProfile {
                 }
             }
             Kind::Object => self.region(f, f.src),
+            Kind::Subject(field) => {
+                self.region(f, vm.field_by_name(f.src, field).unwrap_or_else(Val::null))
+            }
             _ => Region::default(),
         };
         let now = Instant::now();
@@ -363,6 +453,14 @@ impl RegionProfile {
             since: now,
             time: Duration::ZERO,
             faults: [None; 4],
+            global_read: None,
+            level_writes: BTreeMap::new(),
+            phase,
+            first_new_list: if self.all_writes {
+                f.lists().slot_count()
+            } else {
+                0
+            },
         });
         true
     }
@@ -468,16 +566,27 @@ impl RegionProfile {
         if self.enabled.get() {
             unit.time += unit.since.elapsed();
             let ids = unit.faults.map(|f| self.site_id(vm, f));
+            let global_read = self.site_id(vm, unit.global_read);
+            let writes: Vec<_> = unit
+                .level_writes
+                .into_iter()
+                .map(|(fault, count)| (self.site_id(vm, Some(fault)), count))
+                .collect();
             let (tick, _) = self.tick.get();
             let ss = unit
                 .subsystem
                 .and_then(|id| vm.class_paths.get(id as usize))
                 .map_or("-", String::as_str);
             let proc = vm.proc_paths.get(unit.proc).map_or("?", String::as_str);
-            writeln!(
-                self.out.borrow_mut(),
+            let mut out = self.out.borrow_mut();
+            write!(
+                out,
                 "U\t{tick}\t{ss}\t{:?}\t{proc}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                unit.kind,
+                if matches!(unit.kind, Kind::Subject(_)) {
+                    Kind::Object
+                } else {
+                    unit.kind
+                },
                 unit.home.z,
                 unit.home.site,
                 unit.time.as_nanos(),
@@ -487,6 +596,17 @@ impl RegionProfile {
                 ids[3]
             )
             .unwrap();
+            if self.all_writes {
+                write!(out, "\t{global_read}\t").unwrap();
+                for (i, (id, count)) in writes.iter().enumerate() {
+                    if i != 0 {
+                        write!(out, ",").unwrap();
+                    }
+                    write!(out, "{id}:{count}").unwrap();
+                }
+                write!(out, "\t{}", unit.phase).unwrap();
+            }
+            writeln!(out).unwrap();
         }
         if let Some(parent) = units.last_mut() {
             parent.since = Instant::now();

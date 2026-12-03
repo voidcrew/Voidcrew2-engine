@@ -328,6 +328,12 @@ pub(super) struct ListMemory {
 }
 
 impl Lists<'_> {
+    /// IDs are append-only. A profiling slice can identify its new temporaries
+    /// without keeping a reference to, or iterating, the list arena.
+    pub(super) fn slot_count(&self) -> usize {
+        self.items.borrow().len()
+    }
+
     /// Includes slots invalidated by del(list). Native TestRef and list2params
     /// check the allocated range before applying their own rules.
     pub(super) fn has_slot(&self, id: u32) -> bool {

@@ -1,0 +1,107 @@
+#define DEBUG
+#define RD(name) call_ext("rustdream", "byond:" + name)
+#define AI_BEHAVIOR_REQUIRE_MOVEMENT (1<<0)
+
+/world
+	maxx = 2
+	maxy = 1
+	maxz = 2
+	turf = /turf
+	area = /area
+	sleep_offline = FALSE
+
+var/global/getter_calls = 0
+var/global/admitted = 0
+var/global/rejected = 0
+
+/datum/ai_behavior
+	var/action_cooldown = 1
+	var/behavior_flags = 0
+
+/datum/ai_behavior/proc/get_cooldown(datum/ai_controller/cooldown_for)
+	return action_cooldown
+
+/datum/ai_behavior/random/get_cooldown(datum/ai_controller/cooldown_for)
+	getter_calls++
+	return rand(1, 10)
+
+/datum/ai_controller
+	var/atom/movable/pawn
+	var/list/current_behaviors = list()
+	var/list/behavior_cooldowns = list()
+
+/datum/ai_controller/New(turf/home, datum/ai_behavior/behavior)
+	..()
+	pawn = new /obj(home)
+	if(behavior)
+		current_behaviors[behavior] = TRUE
+		behavior_cooldowns[behavior] = world.time + 100
+
+/proc/require(value, label)
+	if(!value)
+		throw EXCEPTION(label)
+
+/proc/check_wait(datum/ai_controller/controller, expected, label)
+	var/result = RD("rd_ai_waiting")(controller, 0.1)
+	require(isnum(result) && result == expected, "[label] expected [expected], got [result]")
+	if(expected)
+		admitted++
+	else
+		rejected++
+
+/proc/exercise()
+	var/list/caps = RD("rd_caps")()
+	require(caps["level_ai"] == 1, "missing capability")
+	var/datum/ai_behavior/ordinary = new
+	var/datum/ai_behavior/random/randomized = new
+	var/turf/first_z = locate(1,1,1)
+	var/turf/second_z = locate(1,1,2)
+	var/datum/ai_controller/first = new(first_z, ordinary)
+	var/datum/ai_controller/second = new(second_z, ordinary)
+	var/datum/ai_controller/empty = new(second_z)
+	var/datum/ai_controller/dynamic = new(first_z, randomized)
+
+	check_wait(first, FALSE, "no prediction yet")
+	var/list/processing = list(first, second, empty, first, dynamic, null, 42)
+	require(RD("rd_ai_plan")(processing) == 3, "expected three distinct hints")
+	var/list/planned = RD("rd_ai_waiting_stats")()
+	require(planned["batches"] == 1 && planned["level_batches"] == 2, "one batch across two levels")
+	require(planned["planned_controllers"] == 5 && planned["predicted_waiting"] == 4, "duplicate and non-controller handling")
+	check_wait(first, TRUE, "future deadline on first level")
+	check_wait(second, TRUE, "future deadline on second level")
+	check_wait(empty, TRUE, "empty behavior list")
+	check_wait(dynamic, FALSE, "overridden getter in snapshot")
+
+	first.pawn.loc = second_z
+	check_wait(first, FALSE, "changed pawn level")
+	ordinary.behavior_flags = AI_BEHAVIOR_REQUIRE_MOVEMENT
+	check_wait(second, FALSE, "movement flag changed after planning")
+	ordinary.behavior_flags = 0
+	second.current_behaviors[randomized] = TRUE
+	second.behavior_cooldowns[randomized] = world.time + 100
+	check_wait(second, FALSE, "overridden getter added to planned list")
+	second.current_behaviors -= randomized
+	second.behavior_cooldowns[ordinary] = world.time
+	check_wait(second, FALSE, "deadline equals current time")
+	second.behavior_cooldowns[ordinary] = world.time + world.tick_lag
+	require(RD("rd_ai_plan")(list(second)) == 1, "replan future deadline")
+	check_wait(empty, FALSE, "replanning removed prior hint")
+	sleep(2 * world.tick_lag)
+	check_wait(second, FALSE, "deadline elapsed between planning and dispatch")
+	require(RD("rd_ai_plan")(list()) == 0, "empty processing list")
+	require(getter_calls == 0, "bridge invoked the randomized DM getter")
+
+	var/list/stats = RD("rd_ai_waiting_stats")()
+	require(stats["accepted"] == admitted && stats["fallback"] == rejected, "live dispatch counters")
+	require(stats["attempted"] == admitted + rejected, "attempt counter")
+	world.log << "LEVEL_AI STATS [json_encode(stats)]"
+
+/world/New()
+	..()
+	spawn(0)
+		try
+			exercise()
+			world.log << "LEVEL_AI PASS"
+		catch(var/exception/error)
+			world.log << "LEVEL_AI FAIL [error.file]:[error.line] [error.desc]"
+		del(world)
