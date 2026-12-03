@@ -16,6 +16,29 @@
 
 /datum/probe_base/child
 
+/datum/probe_base/proc/Initialize()
+    return 1
+
+/datum/probe_base/child/Initialize()
+    return 1 + ..()
+
+/datum/probe_base/child/grandchild/Initialize()
+    return 1 + ..()
+
+/datum/probe_base/child/grandchild/leaf/Initialize()
+    return 1 + ..()
+
+// Same short-circuit expression as the game's SEND_SIGNAL macro.
+#define PROBE_SIGNAL(target, key) (!target.listeners?[key] ? 0 : target.deliver(key, list(target)))
+/datum/probe_base
+    var/list/listeners
+
+/datum/probe_base/proc/deliver(key, list/arguments)
+    return arguments.len
+
+/proc/probe_signal(datum/probe_base/target)
+    return PROBE_SIGNAL(target, "test")
+
 /proc/record(label, started, n, result)
     var/us = (world.tick_usage - started) * world.tick_lag * 1000
     world.log << "[label] n=[n] total_us=[us] us_per_op=[us / n] checksum=[result]"
@@ -91,3 +114,49 @@
         var/matrix/m = matrix()
         sum += m.a
     record("matrix_new", start, 2048, sum)
+    var/datum/probe_base/child/grandchild/leaf/leaf = new
+    var/datum/probe_base/base = new
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to REPS)
+        sum += i
+    record("numeric_dispatch_add", start, REPS, sum)
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to REPS)
+        sum += istype(leaf, /datum/probe_base)
+    record("istype_ancestor", start, REPS, sum)
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to REPS)
+        sum += base.Initialize()
+    record("initialize_base", start, REPS, sum)
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to REPS)
+        sum += leaf.Initialize()
+    record("initialize_three_parents", start, REPS, sum)
+    for(var/state in 1 to 3)
+        if(state == 2)
+            base.listeners = list()
+        if(state == 3)
+            base.listeners["test"] = 1
+        sum = 0
+        start = world.tick_usage
+        for(var/i in 1 to REPS)
+            sum += probe_signal(base)
+        record("signal_case_[state]", start, REPS, sum)
+    var/prefix = "tile"
+    var/suffix = "-state"
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to REPS)
+        sum += length(addtext(prefix, suffix, suffix))
+    record("addtext_three", start, REPS, sum)
+    sum = 0
+    start = world.tick_usage
+    for(var/i in 1 to REPS)
+        var/list/reference = keys
+        sum += reference.len == 512
+        reference = null
+    record("list_local_reference", start, REPS, sum)
