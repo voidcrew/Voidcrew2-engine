@@ -33,6 +33,7 @@ pub(super) fn level_stats(
             .collect::<Vec<_>>()
     };
     json!({
+        "worker_hash":format!("{:016x}",scene.worker_hash),
         "planet": options.planet, "seed":seed, "band":options.band_name(), "depth":depth,
         "width":level.width,"height":level.height,"pixels_per_tile":options.scale,
         "coordinates":"zero-based from southwest; depth 1 is the surface",
