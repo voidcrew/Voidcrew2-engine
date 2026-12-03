@@ -80,6 +80,8 @@ var/global/connection_count = 0
 			// Give the live client time to complete its own reconnect before
 			// exercising the separate closed-socket case.
 			sleep(200)
+			if(!src || !mob || mob.client != src || fexists("return-drop.txt"))
+				return
 			text2file("drop [visit]", "return-events.txt")
 			text2file("1", "return-drop.txt")
 			mob.key = null
