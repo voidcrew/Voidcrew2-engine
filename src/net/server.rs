@@ -3919,7 +3919,7 @@ impl Server {
         connection: u64,
         client_id: u32,
     ) -> bool {
-        self.refresh_hud_with_fingerprint(vm, resources, connection, client_id, None)
+        self.refresh_hud_with_fingerprint(vm, resources, connection, client_id, None, &HashMap::new())
     }
 
     pub(crate) fn refresh_client_huds(&mut self, vm: &Vm<'_>, resources: &[ResourceFile]) {
@@ -3929,10 +3929,19 @@ impl Server {
         // HUD traces time each individual digest and retain that measurement.
         let parallel = clients.len() > 1 && !self.capture_serial && self.world.is_some()
             && !crate::net::trace("hud");
-        let mut fingerprints = parallel.then(|| super::wire::hud_fingerprints(vm, &clients, &self.link_workers))
-            .unwrap_or_default().into_iter();
+        let fingerprints = parallel.then(|| super::wire::hud_fingerprints(vm, &clients, &self.link_workers))
+            .unwrap_or_default();
+        // active_vm_clients walks links in this same order. A missing frozen
+        // fingerprint retains the ordinary live lookup and publication path.
+        let active = self.clients.iter().filter(|c| c.phase == Phase::Active && c.vm_client.is_some());
+        let dirty = active.zip(&fingerprints).filter_map(|(c, &fp)| {
+            let fp = fp?;
+            (c.hud.is_none() || c.hud_fingerprint != Some(fp)).then_some(c.vm_client?)
+        });
+        let fields = super::wire::prepare_hud_fields(vm, dirty, &self.link_workers);
+        let mut fingerprints = fingerprints.into_iter();
         for (conn, client) in clients {
-            self.refresh_hud_with_fingerprint(vm, resources, conn, client, fingerprints.next().flatten());
+            self.refresh_hud_with_fingerprint(vm, resources, conn, client, fingerprints.next().flatten(), &fields);
         }
     }
 
@@ -3943,6 +3952,7 @@ impl Server {
         connection: u64,
         client_id: u32,
         prepared: Option<u64>,
+        fields: &HashMap<u32, super::wire::PreparedAppearanceFields>,
     ) -> bool {
         let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
             return false;
@@ -3964,7 +3974,7 @@ impl Server {
         let previous = self.clients[idx].hud.as_deref();
         let missed = vm.icon_store.missed_ordinals();
         let built = Instant::now();
-        let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous);
+        let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous, fields);
         self.clients[idx].publish(|link| link.vis_full = true);
         if let Some(spent) = fingerprinted {
             hud_timing(spent, Some(built.elapsed()));

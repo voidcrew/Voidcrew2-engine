@@ -5,6 +5,10 @@
 //! captured minimal-world bodies in `world.rs` are kept only as appearance
 //! templates and as regression fixtures; no world content is replayed here.
 
+mod field_plan;
+pub(crate) use field_plan::AppearanceFieldSchema;
+pub(super) use field_plan::{AppearanceFieldPlan, PreparedAppearanceFields, PreparedAppearanceSource};
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::appearance::{
@@ -868,6 +872,8 @@ impl OverlaySink for LiveOverlays<'_> {
 pub(super) trait AppearanceSource<'a> {
     fn vm(&self) -> &Vm<'a>;
 
+    fn prepared(&self, _id: u32) -> Option<&PreparedAppearanceFields> { None }
+
     fn recorded(&self, _id: u32) -> Option<&crate::runtime::Fields> { None }
 
     fn named_own(&self, id: u32, ids: &[u32], skip_null: bool) -> Option<Val> {
@@ -967,6 +973,9 @@ fn non_null(value: Val) -> Option<Val> {
 /// (notably TG plane masters' `blend_mode` and `color` matrices).
 fn own_field<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str) -> Option<Val> {
     let vm = source.vm();
+    if let Some(value) = source.prepared(id).and_then(|row| row.own(name)) {
+        return value.and_then(non_null);
+    }
     let ids = field_ids(vm, name);
     source.named_own(id, &ids, false).and_then(non_null)
 }
@@ -989,6 +998,9 @@ fn alias_default(row: &[(u32, Val)], ids: &[u32], keep_null: bool) -> Option<Val
 }
 
 fn field_any_ex<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, honor_null_own: bool) -> Option<Val> {
+    if let Some(value) = source.prepared(id).and_then(|row| row.field(name, honor_null_own)) {
+        return value;
+    }
     let vm = source.vm();
     let ids = field_ids(vm, name);
     if ids.is_empty() { return None; }
@@ -1002,29 +1014,35 @@ fn field_any_ex<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, hon
 fn cached_default(vm: &Vm<'_>, class: u32, ids: &[u32], keep_null: bool, compiled_only: bool) -> Option<Val> {
     let key = (class, *ids.first()?, keep_null, compiled_only);
     if let Some(value) = vm.wire_defaults.borrow().get(&key) { return *value; }
-    let mut class_id = class;
-    let mut result = None;
+    let result = find_wire_default(&vm.world.class_defaults, &vm.dmb_defaults, &vm.world.class_parents,
+        class, ids, keep_null, compiled_only);
+    vm.wire_defaults.borrow_mut().insert(key, result);
+    result
+}
+
+fn find_wire_default(
+    live: &[Vec<(u32, Val)>], compiled: &[Vec<(u32, Val)>], parents: &[u32], mut class_id: u32,
+    ids: &[u32], keep_null: bool, compiled_only: bool,
+) -> Option<Val> {
+    if ids.is_empty() { return None; }
     for _ in 0..64 {
-        if !compiled_only && let Some(row) = vm.world.class_defaults.get(class_id as usize)
+        if !compiled_only && let Some(row) = live.get(class_id as usize)
             && let Some(value) = alias_default(row, ids, keep_null) {
-            result = Some(value);
-            break;
+            return Some(value);
         }
         // Compile-time DMB defaults are a separate map: applying them to the
         // runtime broke TG initialization, but the wire still needs values such
         // as `screen_loc` that failed to materialize on the live instance.
-        if let Some(defaults) = vm.dmb_defaults.get(class_id as usize) {
+        if let Some(defaults) = compiled.get(class_id as usize) {
             if let Some(value) = alias_default(defaults, ids, keep_null) {
-                result = Some(value);
-                break;
+                return Some(value);
             }
         }
-        let Some(parent) = vm.world.class_parents.get(class_id as usize).copied()
+        let Some(parent) = parents.get(class_id as usize).copied()
             .filter(|&parent| parent != 0xFFFF) else { break };
         class_id = parent;
     }
-    vm.wire_defaults.borrow_mut().insert(key, result);
-    result
+    None
 }
 
 /// Own field or inherited class default. A null own field is ignored so a
@@ -2150,15 +2168,15 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// Build one live `/client/screen` entry. Stock DD keeps a fresh appid for
     /// each appearance change; the `0x0076` version is the atom's inview key and
     /// is supplied by the caller so it stays with the atom for its lifetime.
-    fn register_hud(&mut self, object_id: u32, sink: &mut dyn OverlaySink) -> Option<(u32, u8, u32)> {
+    fn register_hud(&mut self, object_id: u32, fields: Option<&PreparedAppearanceFields>, sink: &mut dyn OverlaySink) -> Option<(u32, u8, u32)> {
         let class_id = object_class_id(self.vm, object_id)?;
         let tag = self.vm.world.class_tags.get(class_id as usize).copied().unwrap_or(0x20);
         let kind = visual_kind(self.vm, class_id, tag);
-        let icon = self.icon_ordinal(field_any(self.vm, object_id, "icon"));
+        let source = PreparedAppearanceSource { source: self.vm, object: object_id, fields };
+        let icon = self.icon_ordinal(field_any(&source, object_id, "icon"));
 
         let existing = self.by_object.get(&object_id).copied();
-        let (vm, resources) = (self.vm, self.resources);
-        let mut body = atom_record_body(vm, resources, object_id, existing.unwrap_or(0), AtomRole::Screen, sink)?;
+        let mut body = atom_record_body(&source, self.resources, object_id, existing.unwrap_or(0), AtomRole::Screen, sink)?;
         // The body starts with its u32 id; a changed one takes a fresh id.
         let unchanged = existing.and_then(|old| self.old_bodies.get(&old))
             .is_some_and(|old| old.get(4..) == body.get(4..));
@@ -3251,10 +3269,11 @@ pub(super) fn screen_appearance_body<'a>(
 /// screen atoms the next appearance ids after the scene it has published.
 /// `alloc_ref(object, wire_kind)` returns the atom's table ref and generation
 /// key; the `0x0076` version is that key.
-pub fn hud_from_vm_with(
+fn hud_from_vm_with(
     vm: &Vm<'_>,
     resources: &[ResourceFile],
-    client_id: u32,
+    objects: &[u32],
+    fields: &HashMap<u32, PreparedAppearanceFields>,
     previous: Option<&WireHud>,
     appid_base: u32,
     alloc_ref: &mut dyn FnMut(u32, u8) -> (u32, u16),
@@ -3296,12 +3315,9 @@ pub fn hud_from_vm_with(
         layered_passing: HashMap::new(),
         provisional_reuses: 0,
     };
-    let Some(objects) = screen_objects(vm, client_id) else {
-        return WireHud::default();
-    };
     let mut placements = Vec::with_capacity(objects.len());
-    for object_id in objects {
-        if let Some((appid, kind, icon)) = builder.register_hud(object_id, sink) {
+    for &object_id in objects {
+        if let Some((appid, kind, icon)) = builder.register_hud(object_id, fields.get(&object_id), sink) {
             let (ref_id, key) = alloc_ref(object_id, kind);
             // Stock's `0x0076` version is the same generation key published in
             // boot `0x0008` for that inview record.
@@ -3335,6 +3351,27 @@ pub fn hud_fingerprint(vm: &Vm<'_>, client_id: u32) -> Option<u64> {
 
 fn screen_list(vm: &Vm<'_>, client_id: u32) -> Option<u32> {
     vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28).map(|v| v.data)
+}
+
+/// Prepare fields only for HUDs whose screen digest changed. Shared objects
+/// need one row for the whole flush. Workers never intern icons or wire IDs.
+pub(super) fn prepare_hud_fields(
+    vm: &Vm<'_>, dirty_clients: impl Iterator<Item = u32>, workers: &crate::engine::jobs::LinkWorkers,
+) -> HashMap<u32, PreparedAppearanceFields> {
+    let objects: HashSet<u32> = dirty_clients.flat_map(|client| screen_objects(vm, client).unwrap_or_default()).collect();
+    if objects.is_empty() { return HashMap::new(); }
+    let objects: Vec<_> = objects.into_iter().collect();
+    let plan = AppearanceFieldPlan::new(vm);
+    let batches: Vec<_> = objects.chunks(16).map(|_| std::sync::OnceLock::new()).collect();
+    let jobs = &vm.engine.jobs;
+    jobs.with_frozen_world(vm.world.shared(), |world, _| {
+        jobs.run_link_jobs(workers, batches.len(), |i| {
+            let batch: Vec<_> = objects[i * 16..].iter().take(16)
+                .filter_map(|&id| Some((id, plan.prepare(world, id, None)?))).collect();
+            assert!(batches[i].set(batch).is_ok(), "one result per HUD batch");
+        });
+    });
+    batches.into_iter().flat_map(|batch| batch.into_inner().expect("joined HUD preparation")).collect()
 }
 
 /// Resolve DM names before reservation. Each worker writes a distinct result
@@ -4522,19 +4559,22 @@ impl WireWorld {
     /// refs from the same per-table ref allocator as map movables, so a screen
     /// obj can never share a ref with a map obj. Also returns the overlay ids
     /// interning recycled, which every connection must take again.
-    pub fn hud_from_vm(
+    pub(super) fn hud_from_vm(
         &mut self,
         vm: &Vm<'_>,
         resources: &[ResourceFile],
         client_id: u32,
         previous: Option<&WireHud>,
+        fields: &HashMap<u32, PreparedAppearanceFields>,
     ) -> (WireHud, Vec<u32>) {
         // Overlay and underlay members first: they draw dynamic ids, which must
         // not land in the run the screen atoms take next.
         let mut live = LiveOverlays::new(self);
-        for object in screen_objects(vm, client_id).unwrap_or_default() {
+        let objects = screen_objects(vm, client_id).unwrap_or_default();
+        for &object in &objects {
+            let source = PreparedAppearanceSource { source: vm, object, fields: fields.get(&object) };
             for field in POINTER_FIELDS {
-                if let Some(value) = field_any_live(vm, object, field) {
+                if let Some(value) = field_any_live(&source, object, field) {
                     cursor_pointer(vm, resources, value, &mut live);
                 }
             }
@@ -4544,7 +4584,7 @@ impl WireWorld {
         let appid_base = self.next_appid();
         let refs = &mut self.refs;
         let mut sink = InternedOverlays(&self.layered_appids, &passing);
-        let hud = hud_from_vm_with(vm, resources, client_id, previous, appid_base, &mut |object, kind| {
+        let hud = hud_from_vm_with(vm, resources, &objects, fields, previous, appid_base, &mut |object, kind| {
             refs.ensure(Table::for_wire_kind(kind), object)
         }, &mut sink);
         (hud, recycled)
