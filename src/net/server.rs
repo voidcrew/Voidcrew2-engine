@@ -4265,15 +4265,22 @@ impl Server {
         let plain = vm.take_plain_image_events();
         let animate_images = vm.take_animate_image_events();
         let dirty = self.image_dirty_connections(&plain, &animate_images);
+        let refresh_span = crate::slow_tick::span("images_refresh");
         self.refresh_client_images_events(vm, &config.resources, plain);
+        drop(refresh_span);
+        let update_span = crate::slow_tick::span("images_animate_updates");
         let update_frames = self.record_animate_image_updates(vm, &config.resources, animate_images);
+        drop(update_span);
         let animations = if images_only { vm.take_image_animations() } else { vm.take_animations() };
         let animation_phase = crate::serve_samples::Phase::Animations.enter();
         let animation_timer = crate::serve_samples::WireStage::Animations.time();
         self.send_animations(vm, animations, &update_frames);
         drop(animation_timer);
         drop(animation_phase);
+        let frames_span = crate::slow_tick::span("image_frames");
         self.flush_image_frames();
+        drop(frames_span);
+        let children_span = crate::slow_tick::span("image_publication_children");
         if let Some(world) = self.world.as_mut() {
             self.images.finish_publication(world, vm.take_deleted_wire_images(), |object| vm.released_wire_image(object));
         }
@@ -4285,6 +4292,7 @@ impl Server {
         // was republished earlier in this pass can finally carry its new look.
         self.flush_image_child_deltas();
         if let Some(world) = &mut self.world { self.image_child_looks.finish(world, &desired); }
+        drop(children_span);
         self.send_map_table_refresh(dirty);
     }
 
@@ -5521,6 +5529,7 @@ impl Server {
         let now = vm.world.time.get();
         let send_time = now;
         let config = Arc::clone(&self.config);
+        let prepare_span = crate::slow_tick::span("anim_prepare_looks");
         let prepared = self.prepare_recorded_looks(vm, updates.iter().flat_map(|update| {
             let object = update.object;
             update.steps.iter().flat_map(move |step| {
@@ -5532,6 +5541,8 @@ impl Server {
                 })
             })
         }));
+        drop(prepare_span);
+        let bodies_span = crate::slow_tick::span("anim_step_bodies");
         let mut inputs = Vec::with_capacity(updates.len());
         // Overlay ids interning recycled while step bodies were built.
         let mut fresh = Vec::new();
@@ -5599,6 +5610,8 @@ impl Server {
         for id in fresh {
             self.invalidate_appid(id);
         }
+        drop(bodies_span);
+        let _frames_span = crate::slow_tick::span("anim_frames");
         self.send_animation_frames_with(inputs, send_time, now, image_updates);
     }
 
