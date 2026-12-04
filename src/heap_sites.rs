@@ -29,11 +29,14 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> isize;
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn K32GetModuleInformation(process: isize, module: *mut c_void, info: *mut ModuleInfo, size: u32) -> i32;
+    fn GetLastError() -> u32;
 }
 #[link(name = "dbghelp")]
 unsafe extern "system" {
     fn SymInitializeW(process: isize, search_path: *const u16, invade: i32) -> i32;
     fn SymFromAddrW(process: isize, address: u64, displacement: *mut u64, symbol: *mut SymbolInfo) -> i32;
+    fn SymSetOptions(options: u32) -> u32;
+    fn SymGetSearchPathW(process: isize, path: *mut u16, len: u32) -> i32;
 }
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -346,6 +349,7 @@ impl Report {
         out["bands"] = Value::Array(bands);
         out["stacks"] = Value::Array(stacks);
         out["large_blocks"] = json!({"min_requested_bytes": LARGE_BLOCK, "stacks": large});
+        if names { out["symbol_status"] = symbol_status(); }
         out["tail"] = tail;
         out
     }
@@ -384,10 +388,38 @@ fn symbols_wanted() -> bool { std::env::var_os("RUSTYOND_HEAP_SITES_SYMBOLS").is
 /// from the PDB path recorded in the executable. Needs a build with debug info
 /// (for example `debug = "line-tables-only"` in the release profile); without a
 /// matching PDB each frame comes back as its RVA.
+static SYMBOL_INIT_ERROR: AtomicUsize = AtomicUsize::new(0);
+static SYMBOL_FIRST_ERROR: AtomicUsize = AtomicUsize::new(0);
+static SYMBOL_HITS: AtomicUsize = AtomicUsize::new(0);
+
+/// DbgHelp state for the report: whether it initialized, the first lookup
+/// error (Win32 code), the search path it used and how many frames resolved.
+fn symbol_status() -> Value {
+    let process = unsafe { GetCurrentProcess() };
+    let mut path = vec![0u16; 2048];
+    let ok = unsafe { SymGetSearchPathW(process, path.as_mut_ptr(), path.len() as u32) } != 0;
+    let len = path.iter().position(|&c| c == 0).unwrap_or(0);
+    json!({"init_error": SYMBOL_INIT_ERROR.load(Relaxed), "first_lookup_error": SYMBOL_FIRST_ERROR.load(Relaxed),
+        "resolved_frames": SYMBOL_HITS.load(Relaxed),
+        "search_path": ok.then(|| String::from_utf16_lossy(&path[..len]))})
+}
+
 fn symbolize(image: &Image, rvas: &[u32]) -> Vec<String> {
     static READY: OnceLock<bool> = OnceLock::new();
     let process = unsafe { GetCurrentProcess() };
-    let ready = *READY.get_or_init(|| unsafe { SymInitializeW(process, ptr::null(), 1) } != 0);
+    let ready = *READY.get_or_init(|| unsafe {
+        // UNDNAME | DEFERRED_LOADS | FAIL_CRITICAL_ERRORS | NO_PROMPTS: never a dialog.
+        SymSetOptions(0x2 | 0x4 | 0x200 | 0x80000);
+        // Search the executable's folder, then `RUSTYOND_HEAP_SITES_PDB_DIR`, then
+        // the PDB path recorded in the executable (DbgHelp's own fallback).
+        let mut dirs: Vec<String> = Vec::new();
+        if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.display().to_string())) { dirs.push(dir); }
+        if let Some(dir) = std::env::var_os("RUSTYOND_HEAP_SITES_PDB_DIR") { dirs.push(dir.to_string_lossy().into_owned()); }
+        let wide: Vec<u16> = dirs.join(";").encode_utf16().chain([0]).collect();
+        let ok = SymInitializeW(process, if dirs.is_empty() { ptr::null() } else { wide.as_ptr() }, 1) != 0;
+        if !ok { SYMBOL_INIT_ERROR.store(GetLastError() as usize, Relaxed); }
+        ok
+    });
     rvas.iter().map(|&rva| {
         if !ready { return format!("+{rva:#x}"); }
         let mut info: SymbolInfo = unsafe { std::mem::zeroed() };
@@ -395,7 +427,11 @@ fn symbolize(image: &Image, rvas: &[u32]) -> Vec<String> {
         info.max_name_len = 255;
         let mut displacement = 0u64;
         let ok = unsafe { SymFromAddrW(process, (image.base + rva as usize) as u64, &mut displacement, &mut info) };
-        if ok == 0 { return format!("+{rva:#x}"); }
+        if ok == 0 {
+            let _ = SYMBOL_FIRST_ERROR.compare_exchange(0, unsafe { GetLastError() } as usize, Relaxed, Relaxed);
+            return format!("+{rva:#x}");
+        }
+        SYMBOL_HITS.fetch_add(1, Relaxed);
         let len = (info.name_len as usize).min(255);
         format!("{}+{displacement:#x}", String::from_utf16_lossy(&info.name[..len]))
     }).collect()
@@ -422,5 +458,18 @@ mod tests {
         // An address outside any loaded module cannot resolve: the RVA is kept.
         let names = symbolize(&sites.image, &[0x10]);
         assert_eq!(names, ["+0x10"]);
+        // The failure is reported with its Win32 code and the search path used.
+        let status = symbol_status();
+        assert_eq!(status["init_error"], 0, "{status}");
+        assert_ne!(status["first_lookup_error"], 0, "{status}");
+        assert!(status["search_path"].as_str().is_some_and(|p| !p.is_empty()), "{status}");
+        // A real function of this executable resolves to a name.
+        let base = unsafe { GetModuleHandleW(ptr::null()) } as usize;
+        let here = symbol_status as usize;
+        if let Ok(rva) = u32::try_from(here - base) {
+            let image = Image { name: "self".into(), base, end: base + (rva as usize) + 1 };
+            let name = symbolize(&image, &[rva]).remove(0);
+            eprintln!("symbol of symbol_status: {name}");
+        }
     }
 }
