@@ -1636,11 +1636,16 @@ impl MapLink {
         for o in &updates {
             self.ensure_appid(world, o.appid);
         }
+        let (appearance_only, full): (Vec<_>, Vec<_>) = updates.iter().partition(|o| {
+            let current = Held::of(o);
+            self.held.get(&(Table::for_kind(o.kind), o.reference)).is_some_and(|old|
+                current == Held { appid: current.appid, ..*old })
+        });
         for o in &updates {
             self.hold(Table::for_kind(o.kind), o);
         }
-        let refs: Vec<&WireObject> = updates.iter().collect();
-        self.send_frames(WireWorld::object_frames(&refs));
+        self.send_frames(WireWorld::object_frames(&full));
+        self.send_frames(WireWorld::appearance_updates(&appearance_only));
     }
 
     /// Publish a visual change on an atom that is visible only because a
