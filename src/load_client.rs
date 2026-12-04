@@ -34,10 +34,14 @@ Scripts repeat. One command per line. # begins a comment on its own line:
   wait-picture MARKER       (wait for a server picture marker, --clients 1 --picture required)
   pull-first-packet NAME    (read the first packet of the last matching file offer into the picture receipt)
   quit                      (send the native voluntary quit and observe the server's close reason)
+  raw TYPE [BODY]           (one message, type and body in hex; a probe aid)
   speak TEXT   open   close    (Voidcrew connected-player benchmark actions)
   idle SECONDS (fractional seconds allowed)
 The client assumes a warm resource cache and models a fixed-size skin. Ready means the
 server sent the player's self reference. Checking page scripts or rendered chat requires a real browser.";
+
+/// Length of the native move command body that stock dd.exe accepts without an underflow.
+const WALK_BODY_LEN: usize = 10;
 
 enum Action {
     Send(&'static str, u16, Vec<u8>),
@@ -121,7 +125,12 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
                     _ => return Err(invalid()),
                 };
                 if verb == "walk" {
-                    Action::Send("walk", C2S_INPUT, vec![0, 0, dir])
+                    // dd.exe 516.1689 reads a 10-byte move body: shorter bodies log
+                    // "Network message underflow (2,N)", and a 3-byte body never moves.
+                    // The direction is byte 2; the trailing bytes are left zero.
+                    let mut body = vec![0; WALK_BODY_LEN];
+                    body[2] = dir;
+                    Action::Send("walk", C2S_INPUT, body)
                 } else {
                     Action::Send(
                         "turn",
@@ -173,6 +182,21 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
                 };
                 if name.is_empty() { return Err(invalid()); }
                 Action::ClickScreen(x, y, name.to_owned())
+            }
+            "raw" => {
+                // Probe aid: one message of hex type and hex body, e.g. `raw 0002 000003`.
+                let (typ, body) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+                let typ = u16::from_str_radix(typ, 16).map_err(|_| invalid())?;
+                let body = body.trim();
+                if body.len() % 2 != 0 || body.len() > 512 {
+                    return Err(invalid());
+                }
+                let body = (0..body.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&body[i..i + 2], 16))
+                    .collect::<Result<Vec<u8>, _>>()
+                    .map_err(|_| invalid())?;
+                Action::Send("raw", typ, body)
             }
             "wait-picture" if !arg.is_empty() => Action::WaitPicture(arg.to_owned()),
             "pull-first-packet" if !arg.is_empty() => Action::PullFirstPacket(arg.to_owned()),
@@ -992,11 +1016,21 @@ mod tests {
     }
 
     #[test]
+    fn raw_script_line_sends_hex_type_and_body() {
+        let script = parse_script("raw 0081 3f6100\nraw 0016").unwrap();
+        assert!(matches!(&script[0], Action::Send("raw", 0x0081, body) if body == b"?a\0"));
+        assert!(matches!(&script[1], Action::Send("raw", 0x0016, body) if body.is_empty()));
+        assert!(parse_script("raw 0081 3f6").is_err());
+        assert!(parse_script("raw zz 00").is_err());
+    }
+
+    #[test]
     fn script_uses_the_servers_input_shapes() {
         let script = parse_script("# comment\nwalk east\nclick 1 -1\nidle 0.1\nspeak hello & goodbye\nturn west\nopen\nclose").unwrap();
         let Action::Send("walk", C2S_INPUT, bytes) = &script[0] else {
             panic!("expected walk")
         };
+        assert_eq!(bytes.len(), WALK_BODY_LEN);
         assert!(matches!(
             parse_input(bytes, true),
             Some(InputCommand::Move { dir: DIR_EAST })
