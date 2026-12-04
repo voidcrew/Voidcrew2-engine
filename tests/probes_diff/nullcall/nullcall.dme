@@ -82,6 +82,30 @@
 /proc/nullcall_null_by_name()
 	return nullcall_try(null, "hello")
 
+
+/proc/nullcall_invalid_selector(receiver, selector, use_arglist)
+	try
+		if(use_arglist)
+			var/list/arguments = list()
+			return "ok:[call(receiver, selector)(arglist(arguments))]"
+		return "ok:[call(receiver, selector)()]"
+	catch(var/exception/error)
+		return replacetext(error.name, "\n", "\\n")
+
+/proc/nullcall_invalid_selectors()
+	var/list/results = list()
+	var/datum/nullcall_probe/target = new
+	for(var/arglist_form in 0 to 1)
+		results += nullcall_invalid_selector(/proc/nullcall_invalid_selectors, target, arglist_form)
+		results += nullcall_invalid_selector(target, 4, arglist_form)
+		results += nullcall_invalid_selector(list(3), /datum/nullcall_probe, arglist_form)
+		results += nullcall_invalid_selector(/datum/nullcall_probe, null, arglist_form)
+		results += nullcall_invalid_selector(/alist, null, arglist_form)
+		results += nullcall_invalid_selector(/vector, null, arglist_form)
+		results += nullcall_invalid_selector(null, "", arglist_form)
+		results += nullcall_invalid_selector(target, /datum/nullcall_probe/proc/hello, arglist_form)
+	return results.Join("|")
+
 /world/New()
 	var/out = ""
 	out += "nullcall_null_dot=[nullcall_null_dot()]\n"
@@ -97,4 +121,5 @@
 	out += "nullcall_unknown_list=[nullcall_unknown_list()]\n"
 	out += "nullcall_unknown_world=[nullcall_unknown_world()]\n"
 	out += "nullcall_null_by_name=[nullcall_null_by_name()]\n"
+	out += "nullcall_invalid_selectors=[nullcall_invalid_selectors()]\n"
 	text2file(out, "oracle_nullcall.txt")
