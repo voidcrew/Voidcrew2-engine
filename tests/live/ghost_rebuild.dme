@@ -2,6 +2,13 @@
 // shared appearance allocator has produced more than 65,535 distinct looks.
 // Define GHOST_SPRITE and supply Voidcrew's screen_ghost.dmi to use its artwork.
 #include "ghost_rebuild.dmf"
+#ifdef GHOST_SPRITE
+#define FIXTURE_ICON 'screen_ghost.dmi'
+#define FIXTURE_STATE "floor_change_v"
+#else
+#define FIXTURE_ICON 'runtimeicon_mask.dmi'
+#define FIXTURE_STATE "right_leg"
+#endif
 
 /world
 	name = "HUD rebuild fixture"
@@ -11,16 +18,21 @@
 	view = 5
 	fps = 20
 	mob = /mob/observer
+	turf = /turf/backdrop
+
+// A physical click outside the control must still reach DM. This lies below
+// every tested relay plane, including the lowest at -155.
+/turf/backdrop
+	icon = FIXTURE_ICON
+	icon_state = FIXTURE_STATE
+	plane = -300
+	alpha = 16
+	mouse_opacity = 2
 
 /atom/movable/floor_control
 	name = "change floor"
-#ifdef GHOST_SPRITE
-	icon = 'screen_ghost.dmi'
-	icon_state = "floor_change_v"
-#else
-	icon = 'runtimeicon_mask.dmi'
-	icon_state = "right_leg"
-#endif
+	icon = FIXTURE_ICON
+	icon_state = FIXTURE_STATE
 	plane = 35
 	layer = 3
 	screen_loc = "SOUTH: 6, CENTER+4:7"
@@ -40,7 +52,10 @@
 	var/list/modifiers = params2list(params)
 	var/up = text2num(modifiers["icon-y"]) > 16
 	var/turf/destination = locate(player.x, player.y, player.z + (up ? 1 : -1))
-	text2file(json_encode(list("hit" = generation, "current" = (src == player.control), "from_z" = player.z, "to_z" = destination?.z, "icon_x" = modifiers["icon-x"], "icon_y" = modifiers["icon-y"])), "hud_events.ndjson")
+	text2file(json_encode(list("hit" = generation, "current" = (src == player.control), "from_z" = player.z, "to_z" = destination?.z, "phase" = player.phase, "icon_x" = modifiers["icon-x"], "icon_y" = modifiers["icon-y"])), "hud_events.ndjson")
+	if(player.phase == "preflight")
+		player.preflight_hit = TRUE
+		return
 	if(destination)
 		player.loc = destination
 		player.show_to()
@@ -52,12 +67,16 @@
 	screen_loc = "CENTER"
 	plane = 35
 	appearance_flags = PLANE_MASTER | NO_CLIENT_COLOR
+	blend_mode = BLEND_OVERLAY
 	render_target = "*fixture HUD"
 
 /atom/movable/hud_relay
 	name = "HUD relay"
-	screen_loc = "CENTER"
+	// generate_relay_to() places the full plane texture at the viewport origin.
+	screen_loc = "1,1"
 	plane = 45
+	layer = 1535
+	blend_mode = BLEND_OVERLAY
 	appearance_flags = PASS_MOUSE | NO_CLIENT_COLOR | KEEP_TOGETHER
 	render_source = "*fixture HUD"
 
@@ -74,6 +93,8 @@
 	var/atom/movable/floor_control/control
 	var/atom/movable/hud_plane/master
 	var/atom/movable/hud_relay/relay
+	var/phase = "tour"
+	var/preflight_hit = FALSE
 
 /mob/observer/proc/show_to()
 	for(var/item in client.screen)
@@ -109,6 +130,14 @@
 		tour()
 
 /mob/observer/proc/tour()
+	if(fexists("native_hud.txt"))
+		phase = "preflight"
+		text2file(json_encode(list("phase" = phase)), "hud_events.ndjson")
+		for(var/i in 1 to 120)
+			if(preflight_hit)
+				break
+			sleep(1)
+		phase = "tour"
 	checkpoint("before")
 	var/step_number = 0
 	for(var/deck in list(2, 1, 2, 3))
@@ -144,4 +173,14 @@
 	checkpoint("replacement")
 	loc = locate(x, y, 2)
 	show_to()
+	phase = "ready"
 	checkpoint("ready")
+	// Optional native diagnostic if the physical relay hit missed. The driver
+	// can test the very same object directly at a fixed center position.
+	if(fexists("native_hud.txt"))
+		sleep(100)
+		if(z == 2)
+			phase = "direct"
+			client.screen -= list(master, relay)
+			control.screen_loc = "CENTER"
+			checkpoint("direct")
