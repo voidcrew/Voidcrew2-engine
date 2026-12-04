@@ -382,7 +382,7 @@ pub fn opcode(op: u32) -> Option<(&'static str, &'static [OpKind])> {
         0x177 => Some(("AugFloatMod", &[OpKind::Variable])),
         0x178 => Some(("RefCount", &[])),
         0x179 => Some(("LoadExt", &[])),
-        0x17a => Some(("CallExtLoaded", &[OpKind::Opaque, OpKind::Opaque])),
+        0x17a => Some(("CallExtLoaded", &[OpKind::U32])),
         0x17b => Some(("CallExtLoadedArgList", &[])),
         0x17c => Some(("NewAlist", &[OpKind::U32])),
         0x17d => Some(("Spaceship", &[])),

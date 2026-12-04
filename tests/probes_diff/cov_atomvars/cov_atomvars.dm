@@ -120,3 +120,13 @@
 	del(o2)
 	var/r3 = isnull(I.loc)
 	return "[r1]|[r2]|[r3]"
+
+// @cov ref:/atom/var/appearance ref:/datum/var/vars
+/proc/t8()
+	var/obj/cov_av_item/a = new(locate(2, 5, 1))
+	a.name = "via_vars"
+	a.alpha = 111
+	var/obj/cov_av_item/b = new(locate(3, 5, 1))
+	var/app = a.vars["appearance"]
+	b.vars["appearance"] = app
+	return "nonnull=[!isnull(app)]|[b.name]|[b.alpha]"

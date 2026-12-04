@@ -1,3 +1,0 @@
-#define PROBE "gap_operators"
-#include "gap_operators.dm"
-#include "../../_shared/oracle.dm"

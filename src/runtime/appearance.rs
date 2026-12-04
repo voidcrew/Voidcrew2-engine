@@ -583,17 +583,26 @@ impl<'a> Vm<'a> {
             };
             owned.push((id, v));
         }
-        let lighting_kind = f.world.lighting.get().map(|_| f.heap().kind_of(target))
+        let target_kind = f.heap().kind_of(target);
+        let lighting_kind = f.world.lighting.get().map(|_| target_kind)
             .filter(|kind| matches!(kind, 0x08..=0x0b));
+        let mut visual_changed = false;
         for (id, value) in owned {
             let old = f.heap().set(target, id, value);
-            if old != Some(value) && let Some(kind) = lighting_kind {
-                f.world.light_field_changed(target, kind, id);
+            if old != Some(value) {
+                visual_changed = true;
+                if let Some(kind) = lighting_kind {
+                    f.world.light_field_changed(target, kind, id);
+                }
             }
         }
         if with_mutable_extras {
             let bits = self.appearance_bits(source);
             self.world.dir_set.set_bits(target, bits);
+            visual_changed = true;
+        }
+        if visual_changed && matches!(target_kind, 0x08..=0x0b) {
+            f.world.note_mutation(MapMutation::Visual(target));
         }
     }
 
@@ -1485,5 +1494,24 @@ mod view_tests {
         store.detach_view(11);
         assert_eq!(store.owner_views(7).count(), 0);
         assert_eq!(store.owner_views(9).collect::<Vec<_>>(), [(23, true)]);
+    }
+
+    #[test]
+    fn writing_atom_appearance_queues_visual_mutation() {
+        use super::super::{state::{MapMutation, Val}, with_test_vm};
+        with_test_vm(|vm| {
+            let src = Val::object(vm.heap().alloc(4, &[]));
+            let dst = Val::object(vm.heap().alloc(4, &[]));
+            let alpha = vm.alloc_string("alpha".into());
+            vm.heap().set(src.data, alpha, Val::num(111.0));
+            let frame = vm.standalone_frame(dst, 0);
+            vm.world.journal_enabled.set(true);
+            vm.world.mutations.borrow_mut().clear();
+            let app = vm.read_appearance(&frame, src);
+            vm.write_appearance(&frame, dst.data, app);
+            assert_eq!(vm.heap().get(dst.data, alpha), Some(Val::num(111.0)));
+            let mutations = vm.world.mutations.borrow();
+            assert!(mutations.iter().any(|m| *m == MapMutation::Visual(dst.data)));
+        });
     }
 }

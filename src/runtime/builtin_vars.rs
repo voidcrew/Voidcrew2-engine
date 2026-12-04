@@ -30,6 +30,8 @@ pub(super) fn is_rule_var(name: &str) -> bool {
             | "computer_id" | "connection" | "loc" | "x" | "y" | "z" | "screen_loc" | "locs"
             | "mouse_pointer_icon" | "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer"
             | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "show_popup_menus" | "control_freak" | "show_verb_panel"
+            | "tag" | "view" | "cache_lifespan"
+            | "bound_width" | "bound_height" | "bound_x" | "bound_y" | "step_x" | "step_y"
     )
 }
 
@@ -160,11 +162,40 @@ impl Vm<'_> {
             APPEARANCE => {
                 return Err(format!("Static appearances are not modifiable. (Attempted to assign appearance.{name}.)"));
             }
+            0x28 if owner != WORLD_CONTENTS && id == f.world.len_id
+                && (f.world.vars_proxies.borrow().contains_key(&owner.data)
+                    || f.world.args_lists.borrow().contains(owner.data)) =>
+            {
+                return Err("special list may not be cut".into());
+            }
             0x28 if owner != WORLD_CONTENTS && id == f.world.len_id && f.lists().is_alist(owner.data) => {
                 if value.as_f32() != 0.0 {
                     return Err("length of strict associative list can only be set to 0".into());
                 }
                 f.lists().clear(owner.data);
+                return Ok(true);
+            }
+            0x28 if owner != WORLD_CONTENTS && id == f.world.len_id
+                && f.world.contents.borrow().atom_of_view(owner.data).is_some() =>
+            {
+                let (atom, kind) = f.world.contents.borrow().atom_of_view(owner.data).unwrap();
+                let items = f.list_items(owner.data);
+                let target = value.as_f32();
+                if value.tag != 0x2A || !target.is_finite() || target < 0.0 || target as usize > items.len() {
+                    return Err("list index out of bounds".into());
+                }
+                for item in &items[target as usize..] {
+                    if item.tag != 0x29 {
+                        continue;
+                    }
+                    if kind == 0x0b {
+                        if object_tag(f, item.data) == 0x0a {
+                            set_loc(f, item.data, Val::null());
+                        }
+                    } else if object_loc(f, item.data) == Some(atom) {
+                        set_loc(f, item.data, Val::null());
+                    }
+                }
                 return Ok(true);
             }
             VEC_TAG if id == f.world.len_id => {
@@ -242,6 +273,13 @@ impl Vm<'_> {
         }
         let tag = object_tag(f, owner.data);
         match name {
+            "tag" if value.tag == 0x06 && self.string_of(value.data).is_empty() => {
+                if let Some(class) = class {
+                    let mut frame = self.standalone_frame(owner, 0);
+                    set_object_field(&mut frame, owner.data, class, id, Val::null(), None);
+                }
+                Ok(true)
+            }
             "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer" if matches!(tag, 0x08..=0x0b) => {
                 let normalized = self.normalize_pointer(f, value);
                 if normalized == value { return Ok(false); }
@@ -255,6 +293,37 @@ impl Vm<'_> {
                     return Err("bad gender".into());
                 }
                 Ok(false)
+            }
+            "bound_width" | "bound_height" | "bound_x" | "bound_y" | "step_x" | "step_y" if matches!(tag, 0x08 | 0x09) => {
+                if let Some(class) = class {
+                    let mut frame = self.standalone_frame(owner, 0);
+                    set_object_field(&mut frame, owner.data, class, id, value, None);
+                    sync_extra_locs(&frame, owner.data);
+                }
+                Ok(true)
+            }
+            "x" | "y" | "z" if matches!(tag, 0x08 | 0x09) => {
+                // Writing x/y/z on a movable relocates it to locate(x, y, z).
+                // When the movable is not currently on a turf (nullspace or inside
+                // another atom), untouched axes default to 1; non-numeric or
+                // out-of-bounds coordinates move it to null.
+                let (mut x, mut y, mut z) = object_loc(f, owner.data)
+                    .and_then(|loc| f.world.grid.borrow().positions.coords(loc))
+                    .unwrap_or((1, 1, 1));
+                let coord = if value.tag == 0x2A {
+                    let n = value.as_f32();
+                    if n.is_finite() { n.trunc() as i32 } else { 0 }
+                } else {
+                    0
+                };
+                match name {
+                    "x" => x = coord,
+                    "y" => y = coord,
+                    _ => z = coord,
+                }
+                let dest = self.turf_at(x, y, z).map_or_else(Val::null, Val::object);
+                set_loc(f, owner.data, dest);
+                Ok(true)
             }
             "contents" if tag == 0x0b => {
                 self.replace_area_contents(f, owner, value)?;
@@ -305,6 +374,43 @@ impl Vm<'_> {
             set_loc(f, member.data, owner);
         }
         Ok(())
+    }
+
+    pub(super) fn add_atom_contents(&self, f: &Frame, owner: u32, value: Val) -> Result<(), String> {
+        let incoming: Vec<Val> = if value.tag == 0x28 {
+            f.list_keys(value.data)
+        } else {
+            vec![value]
+        };
+        let associative = value.tag == 0x28 && f.lists().has_associations(value.data);
+        for member in incoming {
+            if member.tag != 0x29 || !matches!(object_tag(f, member.data), 0x08 | 0x09)
+                || (associative && f.lists().get(value.data, member).is_some())
+            {
+                return Err("cannot append to list".into());
+            }
+            set_loc(f, member.data, Val::object(owner));
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_atom_contents(&self, f: &Frame, owner: u32, value: Val) -> usize {
+        let targets: Vec<Val> = if value.tag == 0x28 {
+            f.list_keys(value.data)
+        } else {
+            vec![value]
+        };
+        let mut removed = 0;
+        for member in targets {
+            if member.tag == 0x29
+                && matches!(object_tag(f, member.data), 0x08 | 0x09)
+                && object_loc(f, member.data) == Some(owner)
+            {
+                set_loc(f, member.data, Val::null());
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// `A.contents = value`: everything in value moves into A, everything else in

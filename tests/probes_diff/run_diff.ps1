@@ -93,6 +93,9 @@ $seqSpecs = @{
     'concurrentverbs' = @{
         't1' = @('start_wait', 'run_alongside', 't1')
     }
+    'cov_worldvars' = @{
+        't12' = @('cov_wv_tick_step', 'cov_wv_tick_step', 't12')
+    }
     'staticreceiver' = @{
         't9' = @('t9', 'read_resumed')
         't10' = @('t10', 'read_spawned')

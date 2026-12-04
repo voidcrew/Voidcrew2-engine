@@ -59,6 +59,7 @@ impl Vm<'_> {
         let info = self.procs.get(reference.proc).ok_or("bad proc")?;
         let text = |id| Val { tag: 0x06, data: id };
         Ok(match self.string_of(field).as_str() {
+            "type" => self.world.callee_type(),
             "name" => text(info.name),
             "desc" => text(info.desc),
             "category" => text(info.verb_cat),

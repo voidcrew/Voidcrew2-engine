@@ -1,0 +1,3 @@
+#define PROBE "cov_shiftops"
+#include "cov_shiftops.dm"
+#include "../_shared/oracle.dm"

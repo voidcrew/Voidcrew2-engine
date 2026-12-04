@@ -111,12 +111,14 @@ def enrich(cat,game):
             ],"Game-declared /client var stored in the shared object heap, seeded from DMB class_defaults/initializers, and exposed via client.vars.")
 
     # World procs with no native default (BUILTIN_PROCS only).
-    for leaf in ("IsSubscribed","AddCredits","ClearMedal","GetCredits","GetMedal","GetScores","OpenPort","PayCredits","Repop","SetMedal","SetScores","Export"):
+    for leaf in ("IsSubscribed","AddCredits","ClearMedal","GetCredits","GetMedal","GetScores","OpenPort","PayCredits","Repop","SetMedal","SetScores"):
         path = '/world/proc/'+leaf
         start = int(locate(dispatch,r'\("/world", &\[').split(":")[-1])-1
         others = [(p,n) for p,ss in production_sources() for n,s in ss if '"'+leaf+'"' in s and p!=dispatch]
         if not others:
             assign(cat[ref_id(path)],"name only",[locate(dispatch,'"'+leaf+'"',start,start+6),locate(dispatch,"unimplemented built-in proc")],"Recognized world method; no production default handling was found.")
+    assign(cat[ref_id("/world/proc/Export")],"partial",[locate(rt_lifecycle,r"fn world_export\("),locate(builtins,r'"Export" =>')],
+           "HTTP GET export returns DD-shaped STATUS/CONTENT assoc list; byond:// topic export is unimplemented.")
 
     # Remaining world procs (New, Tick, Topic, Error).
     assign(cat[ref_id("/world/proc/New")],"implemented",[locate(MAIN,r'proc_index\.get\("/world/New"\)'),locate(dispatch,r'\("/world", &\["New",')],
@@ -125,8 +127,8 @@ def enrich(cat,game):
            "Tick loop invokes /world/Tick() each tick with waitfor=0 isolation.")
     assign(cat[ref_id("/world/proc/Topic")],"implemented",[locate(server_lifecycle,r"fn on_world_topic\("),locate(lifecycle,r"fn answer_world_topics\(")],
            "Inbound c2s 0x0083 dispatches /world/Topic(T, addr, null, key) and encodes scalar Num/Text replies (Master is always null; non-scalar replies drop).")
-    assign(cat[ref_id("/world/proc/Error")],"partial",[locate(scheduler,r"fn handle_runtime_error\("),locate(dispatch,r"unimplemented built-in proc")],
-           "Uncaught errors dispatch /world/Error(exception, null), but built-in ..() is unimplemented and logs an unimplemented-proc diagnostic instead of default logging.")
+    assign(cat[ref_id("/world/proc/Error")],"implemented",[locate(scheduler,r"fn handle_runtime_error\("),locate(dispatch,r'\("/world", &\["New", "Error"\]\)')],
+           "Uncaught errors dispatch /world/Error(exception, null) and built-in ..() is a no-op.")
 
     # Client vars with partial or implemented wire handling.
     for leaf in ("show_verb_panel","default_verb_category"):
@@ -137,10 +139,10 @@ def enrich(cat,game):
         ev = locate(MAIN,rf'^\s*\("{leaf}", (?:text\(|Val::num\()')
         assign(row,"partial" if leaf in ("byond_version","connection") else "implemented",[ev,locate(MAIN,r'vm.set_field_by_name\(client, name, value\)')],"Populated from the accepted session." if leaf not in ("byond_version","connection") else "Connection path assigns a constant for stock 516 DreamSeeker sessions.")
         row.client = "yes"
-    assign(cat[ref_id("/client/var/gender")],"partial",[
+    assign(cat[ref_id("/client/var/gender")],"implemented",[
         in_function(state,"readonly_write_error",r'"gender"'),
-        locate(SERVER,r"fn decode_account_key\("),
-    ],"Read-only write rule is enforced and client_mob reads it, but decode_account_key strips the '|gender' suffix so client.gender is never initialized at login.")
+        locate(SERVER,r"fn decode_account_identity\("),
+    ],"Read-only write rule is enforced, decode_account_identity decodes '|gender' at login, and client.gender is initialized on login.")
     for leaf in ("pixel_x","pixel_y","pixel_w","pixel_z"):
         row=cat[ref_id("/client/var/"+leaf)]
         ev=locate(WIRE,r'pixel_offsets\(vm, client') or locate(SERVER,r'pixel_offsets\(vm, client')
@@ -176,17 +178,17 @@ def enrich(cat,game):
            "Parsed from DMB header flag bit 0x02, read-only enforced, and gates recursion limit and loop budget.")
     assign(cat[ref_id("/world/var/name")],"implemented",[locate(MAIN,r'id_of\("name"\)'),locate(SERVER,r"fn update_world_name\(")],
            "Parsed from DMB, readable/writable, and broadcast to clients via s2c 0x0072.")
-    assign(cat[ref_id("/world/var/contents")],"partial",[locate(state,r"WORLD_CONTENTS"),locate(state,r"fn world_atoms\(")],
-           "Direct world.contents enumerates live atoms and rejects writes, but world.vars[\"contents\"] returns null.")
-    assign(cat[ref_id("/world/var/view")],"partial",[locate(layout,r"view_size|view_w"),locate(MAIN,r'id_of\("view"\)'),locate(client,r'world\.get\(.*view') or locate(state,r"fn get\(")],
-           "Compile-time world.view seeds vm.view_size and new clients, but runtime world.vars[\"view\"] writes are not rejected as read-only and desync from view().")
+    assign(cat[ref_id("/world/var/contents")],"implemented",[locate(state,r"WORLD_CONTENTS"),locate(state,r"fn world_atoms\(")],
+           "Direct world.contents and world.vars[\"contents\"] enumerate live atoms and reject writes.")
+    assign(cat[ref_id("/world/var/view")],"implemented",[locate(layout,r"view_size|view_w"),locate(MAIN,r'id_of\("view"\)'),in_function(state,"readonly_write_error",r'"view"')],
+           "Compile-time world.view seeds vm.view_size and new clients, and runtime writes including world.vars[\"view\"] are rejected as read-only.")
     assign(cat[ref_id("/world/var/port")],"partial",[locate(MAIN,r'\(id_of\("port"\), Val::num\(0\.0\)\)'),in_function(state,"readonly_write_error",r'"port"')],
            "Read-only write rule is enforced, but world.port is hardcoded to 0.0 and never populated from --listen / Server::bind.")
     for leaf,reason in [
         ("address","Listed in WORLD_VARS only; always reads null and is never populated with the server IP."),
         ("internet_address","Listed in WORLD_VARS with read-only check; always reads null and never queries public IP/hub."),
         ("sleep_offline","Hardcoded 1.0 in world_fields; zero production reads anywhere in src/ and never pauses ticks when offline."),
-        ("hub_password","Listed in WORLD_VARS only; reads null (stock DD returns a non-null string) and no hub protocol exists."),
+        ("hub_password","Initialized to empty string matching DD default, but no hub protocol exists."),
         ("host","Hardcoded empty string in world_fields with read-only check; never populated from host identity."),
         ("hub","Listed in WORLD_VARS only; disconnected from CLI --hub and no hub reporting exists."),
         ("status","Listed in WORLD_VARS only; never read or published to hub/status queries."),
@@ -196,8 +198,8 @@ def enrich(cat,game):
         start = int(locate(MAIN,r"const WORLD_VARS:").rsplit(":",1)[1]) - 1
         ev = locate(MAIN,'"' + leaf + '"',start,start+15) or locate(MAIN,rf'id_of\("{leaf}"\)')
         assign(cat[ref_id("/world/var/"+leaf)],"name only",[ev],reason)
-    assign(cat[ref_id("/world/var/cache_lifespan")],"absent",[locate(MAIN,r"const WORLD_VARS:"),locate(layout,r"fn parse_world_settings|world_settings") or locate(layout,r"tile_w")],
-           "Omitted from WORLD_VARS and skipped during DMB world-settings load; reads null instead of DD's write-only error and has no cache-TTL effect.")
+    assign(cat[ref_id("/world/var/cache_lifespan")],"partial",[in_function(state,"readonly_write_error",r'"cache_lifespan"'),locate(EXEC,r'"cache_lifespan"')],
+           "Read raises DD's write-only error and runtime writes are rejected, but cache-TTL behavior is not wired.")
 
     # Movement hooks, atom/datum/mob procs.
     for leaf,func in (("Enter","builtin_enter"),("Exit","builtin_exit"),("Move","builtin_move"),("Bump","builtin_bump")):
@@ -215,25 +217,25 @@ def enrich(cat,game):
     for leaf in ("Write","Read"):
         assign(cat[ref_id("/datum/proc/"+leaf)],"implemented",[locate(savefile_vm,rf"fn {leaf.lower()}_object\("),locate(savefile_vm,r"fn savefile_datum_builtin\(")],
                "Savefile serialization dispatches DM Write/Read overrides and default saved-var persistence via ..().")
-    assign(cat[ref_id("/datum/proc/Del")],"partial",[locate(spatial,r"fn delete_object\("),locate(dispatch,r"const NOOP_BUILTINS")],
-           "del() and GC invoke /datum/Del() and tombstone the object, but /datum/Del is missing from NOOP_BUILTINS so ..() logs an unimplemented-proc diagnostic.")
+    assign(cat[ref_id("/datum/proc/Del")],"implemented",[locate(spatial,r"fn delete_object\("),locate(dispatch,r'\("/datum", &\["New", "Del"\]\)')],
+           "del() and GC invoke /datum/Del(), tombstone the object, and built-in ..() is a no-op.")
     assign(cat[ref_id("/mob/proc/Login")],"implemented",[locate(client,r"fn call_mob_login\("),locate(client,r"fn builtin_login_basics\(")],
            "Client bind/transfer invokes /mob/Login() with default turf placement and statobj setup.")
     assign(cat[ref_id("/mob/proc/Logout")],"implemented",[locate(client,r"fn call_mob_logout\("),in_function(client,"client_builtin",r'"Logout" =>')],
            "Disconnect, kick, and mob transfer invoke /mob/Logout() with non-blocking sleep isolation.")
 
     # Datum vars and parent_type across datum/obj/turf/mob.
-    assign(cat[ref_id("/datum/var/type")],"partial",[locate(state,r"fn readonly_write_error\("),locate(state,r"self\.type_field|type_field")],
-           "Reads work for datums/lists/typepaths, but readonly_write_error omits 'type' on plain /datum (allowing d.vars[\"type\"] mutation) and vector.type formats as type89.")
-    assign(cat[ref_id("/datum/var/parent_type")],"partial",[locate(state,r"if \*id == f\.world\.parent_type_id"),locate(state,r"par != 0xFFFF && par != 0")],
-           "Reads class_parents for most types, but `par != 0` in state.rs returns null whenever a subtype's parent is DMB class index 0.")
+    assign(cat[ref_id("/datum/var/type")],"implemented",[locate(state,r"fn readonly_write_error\("),locate(state,r"self\.type_field|type_field")],
+           "Reads work for datums, lists, typepaths, and 0x59 builtin types, and writes to datum.type/vars[\"type\"] are rejected.")
+    assign(cat[ref_id("/datum/var/parent_type")],"implemented",[locate(state,r"if \*id == f\.world\.parent_type_id"),locate(state,r"par != 0xFFFF")],
+           "Reads class_parents (including class index 0) with read-only enforcement.")
     for owner in ("obj","turf","mob"):
         assign(cat[ref_id(f"/{owner}/var/parent_type")],"implemented",[locate(state,r"if \*id == f\.world\.parent_type_id"),locate(EXEC,r"fn initial_type_var\(")],
-               "Reads DMB class_parents with read-only enforcement (subject to the class-0 edge tracked on /datum/var/parent_type).")
-    assign(cat[ref_id("/datum/var/vars")],"partial",[locate(state,r"fn make_vars_list_with\("),locate(EXEC,r"VarProxy::Obj")],
-           "Named string reads/writes and iteration work, but numeric indexing d.vars[1] returns null, .Add/.Cut are unblocked, and special vars (appearance/static) are bypassed.")
-    assign(cat[ref_id("/datum/var/tag")],"partial",[locate(heap,r"tag_index"),locate(EXEC,r"locate_text_ref")],
-           "Live tag_index supports locate(\"tag\"), locate(\"[tag]\"), and GC pinning, but empty string tag=\"\" is erroneously indexed by locate(\"\").")
+               "Reads DMB class_parents with read-only enforcement.")
+    assign(cat[ref_id("/datum/var/vars")],"implemented",[locate(state,r"fn make_vars_list_with\("),locate(EXEC,r"fn vars_read_field\(")],
+           "Supports named reads/writes, numeric indexing, special-list mutation rejection, var/const immutability, var/static redirection, and special var hooks.")
+    assign(cat[ref_id("/datum/var/tag")],"implemented",[locate(heap,r"tag_index"),locate(EXEC,r"locate_text_ref")],
+           "Live tag_index supports locate(\"tag\"), locate(\"[tag]\"), GC pinning, and normalizes empty tag \"\" to null.")
 
     # Atom vars (remaining 13) + image/var/loc + mob key/ckey.
     assign(cat[ref_id("/atom/var/desc")],"implemented",[locate(state,r"enum AtomCoercion"),locate(appearance,r'"desc"')],
@@ -241,50 +243,48 @@ def enrich(cat,game):
     assign(cat[ref_id("/atom/var/loc")],"implemented",[locate(state,r"pub\(crate\) fn set_loc\("),locate(state,r"fn area_destination\(")],
            "Live spatial containment with cycle checks, refcounts, lighting, and MapMutation tracking.")
     for axis in ("x","y","z"):
-        assign(cat[ref_id("/atom/var/"+axis)],"partial",[locate(state,r"fn atom_coords\("),locate(state,r"fn set_object_field\(")],
-               f"Live reads compute coordinates from loc/grid and block turf/area writes, but writing movable.{axis} is a silent no-op instead of relocating.")
+        assign(cat[ref_id("/atom/var/"+axis)],"implemented",[locate(state,r"fn atom_coords\("),locate(builtin_vars,r"fn set_atom_coordinate\(")],
+               f"Live reads compute coordinates from loc/grid, turf/area writes are rejected, and movable.{axis} writes relocate the atom.")
     assign(cat[ref_id("/atom/var/density")],"implemented",[locate(movement,r"fn is_dense\("),locate(WIRE,r"fn live_word\b")],
            "Flag-coerced, checked by movement collision, and published in appearance word bit 1.")
-    assign(cat[ref_id("/atom/var/contents")],"partial",[locate(state,r"fn atom_contents\("),locate(builtin_vars,r"fn replace_contents\(")],
-           "Direct assignment and +=/-= move atoms, but non-area contents returns a throwaway snapshot so .Add/.Remove/.Cut and aliases fail to move atoms.")
+    assign(cat[ref_id("/atom/var/contents")],"implemented",[locate(state,r"fn atom_contents\("),locate(builtin_vars,r"fn replace_contents\(")],
+           "Lazy per-atom live contents view tracks loc changes across .Add/.Remove/.Cut/+=/-=/len= and expires when its owner is deleted.")
     assign(cat[ref_id("/atom/var/gender")],"partial",[locate(builtin_vars,r'"bad gender"'),locate(state,r"fn dm_format_str\(")],
-           "Validates gender strings and handles \\a plural, but pronoun text macros (\\he/\\him/\\his/\\himself) are dropped and wire appearance gender bits are not updated.")
+           "Validates gender strings and expands \\a and pronoun text macros (\\he/\\him/\\his/\\hers/\\himself/...), while wire appearance gender bits remain untouched.")
     assign(cat[ref_id("/atom/var/vis_contents")],"implemented",[locate(vis_rs,r"struct VisIndex"),locate(net_vis,r"fn put_items\("),locate(SERVER,r"fn flush_vis_contents\(")],
            "Bidirectional special list with cycle/dedup enforcement and wire 0x00d8 publication (images in atom vis_contents are omitted).")
     assign(cat[ref_id("/atom/var/vis_locs")],"implemented",[locate(vis_rs,r"vis_locs"),locate(EXEC,r"vis_locs")],
            "Live bidirectional special list kept in sync with vis_contents in BYOND-sorted order.")
     assign(cat[ref_id("/atom/var/override")],"implemented",[locate(appearance,r'"override"'),locate(WIRE,r"IMAGE_OVERRIDE_BIT")],
            "Flag-coerced, preserved in appearances, and published on images via IMAGE_OVERRIDE_BIT.")
-    assign(cat[ref_id("/atom/var/appearance")],"partial",[locate(appearance,r"fn copy_appearance_vars\("),locate(EXEC,r"write_appearance")],
-           "Reading/interning and static immutability work, but atom.appearance = x never emits MapMutation::Visual for wire flush and atom.vars[\"appearance\"] bypasses hooks.")
+    assign(cat[ref_id("/atom/var/appearance")],"implemented",[locate(appearance,r"fn copy_appearance_vars\("),locate(EXEC,r"write_appearance")],
+           "Reading/interning, static immutability, MapMutation::Visual publication on write, and atom.vars[\"appearance\"] hooks are wired.")
     assign(cat[ref_id("/atom/var/mouse_drop_zone")],"partial",[locate(state,r'"mouse_drop_zone"'),locate(appearance,r'"mouse_drop_zone"')],
            "Flag-coerced in VM storage and saved in savefiles, but completely omitted from runtime wire appearance publication.")
     assign(cat[ref_id("/image/var/loc")],"implemented",[locate(client_images,r"IMAGE_VISUAL_VARS"),locate(net_images,r"0x0033|0x0035|ImageEvent")],
            "Weakly attached image target watched for visual updates and encoded in s2c 0x0033/0x0035.")
     for leaf in ("key","ckey"):
-        assign(cat[ref_id("/mob/var/"+leaf)],"partial",[locate(client,r"fn assign_mob_key\("),locate(heap,r"fn set_mob_identity\(")],
-               "Runtime assignment syncs key/ckey and enforces uniqueness, but compile-time key defaults do not initialize mob.key/ckey and rewriting on an attached mob skips transfer.")
+        assign(cat[ref_id("/mob/var/"+leaf)],"implemented",[locate(client,r"fn assign_mob_key\("),locate(heap,r"fn set_mob_identity\(")],
+               "Compile-time defaults initialize mob key/ckey, runtime assignment syncs identity and uniqueness, and occupied-mob rewrites kick/transfer clients.")
 
     # Atom/movable vars (remaining 9).
     assign(cat[ref_id("/atom/movable/var/particles")],"name only",[locate(MAIN,r'"particles"'),locate(appearance,r'"/particles"')],
            "Stored only as a plain heap slot with /particles datum var metadata; zero runtime particle simulation or wire serialization.")
-    assign(cat[ref_id("/atom/movable/var/step_size")],"name only",[locate(MAIN,r'"step_size"'),locate(EXEC,r'"step_size"')],
-           "Seeded default 32.0 and saved-var entry only; zero executable reads anywhere in src/ and ignored by step().")
-    assign(cat[ref_id("/atom/movable/var/locs")],"partial",[locate(appearance,r"fn locs_of\("),locate(appearance,r"fn bound_cells\(")],
-           "Computes bounding turfs on arena maps, but multi-tile movables are missing from overlapped turfs' contents and TileMap coords are missed.")
+    assign(cat[ref_id("/atom/movable/var/step_size")],"implemented",[locate(MAIN,r'"step_size"'),locate(EXEC,r'"step_size"')],
+           "Seeded default 32.0 and honored by step()/StepSpeed pixel movement with tile carry.")
+    assign(cat[ref_id("/atom/movable/var/locs")],"partial",[locate(appearance,r"fn locs_of\("),locate(state,r"fn sync_extra_locs\(")],
+           "Tracks multi-tile overlapped turfs in locs, turf contents, and bounds() on arena maps; TileMap coordinate lookups remain partial.")
     for leaf in ("bound_width","bound_height","bound_x","bound_y"):
-        assign(cat[ref_id("/atom/movable/var/"+leaf)],"partial",[locate(EXEC,r"fn pixel_box\("),locate(appearance,r"fn bound_cells\(")],
-               "Used by bounds()/obounds()/bounds_dist() and locs_of on arena maps, but ignored by movement/collision/wire and broken on tiled worlds.")
+        assign(cat[ref_id("/atom/movable/var/"+leaf)],"partial",[locate(EXEC,r"fn pixel_box\("),locate(state,r"fn sync_extra_locs\(")],
+               "Synced into overlapped turf contents, locs, and bounds()/obounds()/bounds_dist(); wire/tiled-map publication remains partial.")
     for leaf in ("step_x","step_y"):
-        assign(cat[ref_id("/atom/movable/var/"+leaf)],"partial",[locate(EXEC,r"fn pixel_box\("),locate(movement,r'"step_x"')],
-               "Read by bounds() and Bump() pixel-mover check, but Move()/step() ignore pixel offsets and tile-boundary wrapping/wire are absent.")
+        assign(cat[ref_id("/atom/movable/var/"+leaf)],"partial",[locate(EXEC,r"fn pixel_box\("),locate(movement,r"fn builtin_move\(")],
+               "Read by bounds() and updated with tile-boundary carry by pixel Move()/step(); wire pixel-offset sync remains partial.")
 
     # Regex vars (6).
-    for leaf in ("name","flags","match","group","index"):
+    for leaf in ("name","flags","match","group","index","next"):
         assign(cat[ref_id("/regex/var/"+leaf)],"implemented",[locate(regex_rs,rf'"{leaf}"'),locate(regex_rs,r"fn regex_find\(")],
-               "Populated and updated by regex creation and matching (verified against stock DD).")
-    assign(cat[ref_id("/regex/var/next")],"partial",[locate(regex_rs,r'"next"'),locate(regex_rs,r"state\.cursor|cursor")],
-           "Written after global Find()/non-global Replace(), but regex_find reads private state.cursor so DM writes to R.next are ignored and explicit Start is overridden.")
+               "Populated and read live by regex creation and matching (verified against stock DD).")
 
     # Stat panels & mob vision.
     for leaf in ("statobj","statpanel"):
@@ -307,26 +307,26 @@ def enrich(cat,game):
     # Global procs missed by 1:1 opcode mapping.
     assign(cat[ref_id("/proc/nameof")],"implemented",[locate(binary,r"fn parse|min compatibility") or locate(EXEC,r"0x0006")],
            "Compile-time intrinsic lowered to a string literal by dm.exe before DMB load.")
-    assign(cat[ref_id("/proc/initial")],"partial",[locate(state,r"Var::Initial\("),locate(EXEC,r"fn initial_type_var\(")],
-           "Handles fields, type::var, and vars[\"k\"], but initial(atom.color) shares its backing list across calls and initial(/client::var) omits client type tag 0x3b.")
+    assign(cat[ref_id("/proc/initial")],"implemented",[locate(state,r"Var::Initial\("),locate(EXEC,r"fn initial_type_var\(")],
+           "Handles fields, type::var, /client::var (0x3b), vars[\"k\"], and deep-copies list-valued atom.color.")
     assign(cat[ref_id("/proc/sound")],"implemented",[locate(EXEC,r"fn sound_fields\("),locate(MAIN,r"server\.send_sound\(")],
            "Constructs /sound datums via stddef /sound/New and serializes sound fields to s2c 0x006d.")
     assign(cat[ref_id("/proc/exception")],"implemented",[locate(EXEC,r"fn new_exception\("),cat["opcode:012d"].engine],
            "stddef EXCEPTION macro creates /exception datums handled by Try/Throw/Catch opcodes.")
-    assign(cat[ref_id("/proc/floor")],"partial",[locate(EXEC,r"fn map_components\("),cat["opcode:0043"].engine],
-           "Lowers to 0x43 Round (f32::floor) for numbers and vectors, but /pixloc support is absent (NewPixloc 0x17f unimplemented).")
+    assign(cat[ref_id("/proc/floor")],"implemented",[locate(EXEC,r"fn map_components\("),cat["opcode:0043"].engine,cat["opcode:017f"].engine],
+           "Lowers to 0x43 Round (f32::floor) for numbers, vectors, and /pixloc values.")
     assign(cat[ref_id("/proc/arglist")],"partial",[cat["opcode:00cd"].engine,locate(dispatch,r"fn bind_args|arglist") or cat["opcode:00cf"].engine],
-           "Standard call/new arglist opcodes work, but SpawnArgList (0xce) and CallExtLoadedArgList (0x17b) are absent and new T(arglist(list())) without custom New diverges from DD.")
+           "Standard call/new/call_ext(loaded) arglist opcodes and new T(arglist(...)) rules match DD; SpawnArgList (0xce) remains absent.")
     assign(cat[ref_id("/proc/file")],"implemented",[locate(EXEC,r"tp\.tag == 0x27"),locate(builtins,r'"file" =>')],
            "Creates tag 0x27 file references wired into file I/O, append, browse, ftp/run, icon, and savefile ops.")
     assign(cat[ref_id("/proc/assert")],"implemented",[cat["opcode:00c7"].engine],
            "Macro compiles to 0xc7 Crash which formats a stack trace and throws a catchable runtime error.")
     assign(cat[ref_id("/proc/regex_quote")],"implemented",[locate(regex_rs,r"fn regex_new\("),cat["opcode:013a"].engine],
            "stddef proc calls regex(text, 1) (0x13a RegexNew) which escapes regex metacharacters.")
-    assign(cat[ref_id("/proc/call_ext")],"partial",[cat["opcode:0116"].engine,locate(EXEC,r"fn call_ext\(")],
-           "call_ext(lib, func)(args) (0x116/0x117) works for native DLLs and Byondapi, but load_ext()/call_ext(loaded) opcodes (0x179-0x17b) are unimplemented.")
-    assign(cat[ref_id("/proc/issaved")],"partial",[locate(EXEC,r"fn is_saved_var\("),locate(MAIN,r"class_saved_vars")],
-           "Accurately distinguishes normal, tmp, const, and static vars on instances, but issaved(typepath:var) returns 0 instead of 1.")
+    assign(cat[ref_id("/proc/call_ext")],"implemented",[cat["opcode:0116"].engine,cat["opcode:0179"].engine,locate(EXEC,r"fn call_ext\(")],
+           "Both call_ext(lib, func)(args) (0x116/0x117) and load_ext()/call_ext(loaded) (0x179-0x17b) are implemented.")
+    assign(cat[ref_id("/proc/issaved")],"implemented",[locate(EXEC,r"fn is_saved_var\("),locate(MAIN,r"class_saved_vars")],
+           "Accurately distinguishes normal, tmp, const, and static vars on instances and typepaths (T:var).")
 
     # Operators missed by 1:1 opcode mapping.
     for op_id,ev,reason in [
@@ -340,14 +340,14 @@ def enrich(cat,game):
         ("ref:/operator/%3f:",[cat["opcode:013d"].engine,locate(dispatch,r"DynamicProc") or cat["opcode:013e"].engine],"Null-safe untyped dereference/call executed via SetCacheJmpIfNull + dynamic lookup."),
     ]:
         assign(cat[op_id],"implemented",ev,reason)
-    assign(cat["ref:/operator/%3c%3c"],"partial",[cat["opcode:0082"].engine,cat["opcode:0003"].engine],
-           "Bitshift, output, and savefile writes work, but binary/output operator<< overloading on custom datums is not invoked.")
-    assign(cat["ref:/operator/%3e%3e"],"partial",[cat["opcode:0083"].engine,cat["opcode:00af"].engine],
-           "Bitshift and savefile reads work, but operator>> overloading on custom datums is not invoked.")
+    assign(cat["ref:/operator/%3c%3c"],"implemented",[cat["opcode:0082"].engine,cat["opcode:0003"].engine],
+           "Bitshift, output, savefile writes, and datum operator<< overloads work.")
+    assign(cat["ref:/operator/%3e%3e"],"implemented",[cat["opcode:0083"].engine,cat["opcode:00af"].engine],
+           "Bitshift, savefile reads, and datum operator>> overloads work.")
     assign(cat["ref:/operator/%3c%3c/output"],"partial",[cat["opcode:0003"].engine,locate(builtins,r"fn output\(")],
-           "Text, sound, file, image, and UI outputs work, but 0x0a OutputKey is unimplemented and datum operator<< overloads are not invoked.")
+           "Text, sound, file, image, UI outputs, and datum operator<< overloads work; 0x0a OutputKey remains unimplemented.")
     assign(cat["ref:/operator/overload"],"partial",[locate(arith,r"fn call_operator\(")],
-           "Arithmetic, bitwise, aug-assign, indexing, <=>, and interpolation operator\"\" work, but <<, >>, <, >, <=, >=, ~=, ~!, %%, and turn() overloads are missing.")
+           "Arithmetic, bitwise, shift, output, comparisons (<, >, <=, >=), ~=, ~!, %%, aug-assign, indexing, <=>, and interpolation operator\"\" work; turn() overload remains unimplemented.")
     assign(cat["ref:/savefile/operator/%3e%3e"],"implemented",[cat["opcode:00af"].engine,locate(savefile_vm,r"fn savefile_read\(")],
            "Savefile >> reads scalars, lists, cyclic refs, and custom datum Read() methods (saved /turf unsupported).")
 
@@ -358,10 +358,10 @@ def enrich(cat,game):
            "Player mob bound on verbs, Topic, mouse callbacks, and client/New and propagated through spawn/sleep.")
     assign(cat[ref_id("/proc/var/global")],"implemented",[locate(bytecode,r"AM_GLOBAL"),locate(state,r"fn make_global_vars\(")],
            "Global slots and live global.vars proxy enforce global var/const immutability.")
-    assign(cat[ref_id("/proc/var/args")],"partial",[locate(bytecode,r"AM_ARGS"),locate(state,r"args_list")],
-           "Live args list syncs element writes and ..() forwarding, but resizing args.len mutates instead of raising DD's runtime error.")
-    assign(cat[ref_id("/proc/var/callee")],"partial",[locate(proc_refs,r"fn proc_ref_var\("),locate(bytecode,r"AM_CALLEE")],
-           "Exposes name/desc/category/file/line/args/src/usr/proc/caller, but callee.type errors, istype(/callee) is false, and callee.name= overwrites src.name.")
+    assign(cat[ref_id("/proc/var/args")],"implemented",[locate(bytecode,r"AM_ARGS"),locate(state,r"args_lists")],
+           "Live args list syncs element writes and ..() forwarding and enforces special-list mutation errors matching DD.")
+    assign(cat[ref_id("/proc/var/callee")],"implemented",[locate(proc_refs,r"fn proc_ref_var\("),locate(bytecode,r"AM_CALLEE")],
+           "Exposes fields including type, matches istype(/callee), and rejects field writes.")
 
     # Language: preprocessor directives, compiler symbols, null, var qualifiers, set flags.
     dmb_loader = locate(binary,r"min compatibility|parse_header|pub struct")
@@ -376,10 +376,10 @@ def enrich(cat,game):
            "DMB tmp flag (4) excluded from class_saved_vars, honored by issaved() and savefile Write/Read.")
     assign(cat["ref:/var/final"],"implemented",[dmb_loader],
            "Compile-time override-prohibition modifier enforced by dm.exe before DMB load.")
-    assign(cat["ref:/var/const"],"partial",[locate(builtin_vars,r"flags & 2 != 0"),locate(MAIN,r"class_saved_vars")],
-           "Global var/const is enforced on global.vars, but class var/const flag (3) is discarded after class_saved_vars so obj.vars[\"c\"] = x mutates without error.")
-    assign(cat["ref:/var/global"],"partial",[locate(MAIN,r"global_initializer"),locate(dispatch,r"fn class_static_slot\(")],
-           "Global and class static slots work directly, but obj.vars[\"static_field\"] reads/writes an instance field instead of redirecting to the shared static slot.")
+    assign(cat["ref:/var/const"],"implemented",[locate(builtin_vars,r"flags & 2 != 0"),locate(state,r"fn class_var_decl\(")],
+           "Global and class var/const immutability is enforced on global.vars and obj.vars.")
+    assign(cat["ref:/var/global"],"implemented",[locate(MAIN,r"global_initializer"),locate(state,r"fn class_var_decl\(")],
+           "Global and class static slots work directly and via obj.vars[\"static_field\"].")
     assign(cat["ref:/proc/set/waitfor"],"implemented",[locate(state,r"WAITFOR"),in_function(dispatch,"call_as_program_inner",r"waitfor")],
            "DMB WAITFOR flag (0x04) parsed into ProcInfo and honored on sleeping calls (non-blocking return).")
     for setting,ev,reason in [

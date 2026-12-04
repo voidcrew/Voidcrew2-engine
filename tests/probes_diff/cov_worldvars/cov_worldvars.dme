@@ -1,4 +1,3 @@
 #define PROBE "cov_worldvars"
 #include "cov_worldvars.dm"
 #include "cov_worldvars.dmm"
-#include "../_shared/oracle.dm"

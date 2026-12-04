@@ -1,4 +1,0 @@
-#define PROBE "gap_atomvars"
-#include "gap_atomvars.dm"
-#include "gap_atomvars.dmm"
-#include "../../_shared/oracle.dm"

@@ -62,7 +62,7 @@ fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             && lists.is_live(v.data)
             && !lists.is_alist(v.data)
             && v != crate::runtime::WORLD_CONTENTS
-            && f.world.contents.borrow().area_of_view(v.data).is_none()
+            && f.world.contents.borrow().atom_of_view(v.data).is_none()
             && !f.world.vars_proxies.borrow().contains_key(&v.data)
     };
     if ![*sources, *destinations, *moved].into_iter().all(ordinary)

@@ -184,6 +184,9 @@ pub(super) struct LoginCredential {
     /// Account name decoded from a mode-0 member record. This is the key DD
     /// uses before hub certification; it is not authenticated.
     pub(super) account_key: Option<String>,
+    /// Normalized BYOND gender from the `|gender` suffix of a mode-0 member
+    /// record (`"neuter"`, `"male"`, `"female"`, `"plural"`).
+    pub(super) account_gender: String,
 }
 
 /// The fixed Tfm key applied to mode-0 account records before the world-domain
@@ -215,10 +218,19 @@ fn tfm_decode(data: &mut [u8], key: &[u8]) {
     }
 }
 
-/// Decode the account name from a mode-0 login record without hub help. The
+fn normalize_login_gender(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("male") => "male".to_owned(),
+        Some("female") => "female".to_owned(),
+        Some("plural") => "plural".to_owned(),
+        _ => "neuter".to_owned(),
+    }
+}
+
+/// Decode `(key, gender)` from a mode-0 login record without hub help. The
 /// clock-skew words are deliberately not enforced: they belong to DD's hub
 /// challenge path, and a display-only key must survive an offline server.
-pub(super) fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
+fn decode_account_identity(record: &[u8], domain_key: &[u8]) -> Option<(String, String)> {
     let mut plain = record.to_vec();
     tfm_decode(&mut plain, LOGIN_TFM_KEY);
     tfm_decode(&mut plain, domain_key);
@@ -244,14 +256,21 @@ pub(super) fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<Str
     let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
     let raw = std::str::from_utf8(&name[..end]).ok()?;
     // DD splits at `|` (the gender suffix) before storing ClientLink.key.
-    let key = raw.split('|').next().unwrap_or("");
+    let mut parts = raw.split('|');
+    let key = parts.next().unwrap_or("");
     if key.is_empty() || key.len() >= 0x1f
         || super::log_limit::has_disallowed_key_chars(key)
         || !key.bytes().any(|b| b.is_ascii_alphanumeric())
     {
         return None;
     }
-    Some(key.to_owned())
+    let gender = normalize_login_gender(parts.next());
+    Some((key.to_owned(), gender))
+}
+
+#[cfg(test)]
+pub(super) fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
+    decode_account_identity(record, domain_key).map(|(key, _)| key)
 }
 
 /// Parse a login body the way DD's key handler does: a cstring (the connect
@@ -288,15 +307,16 @@ pub(super) fn parse_login(body: &[u8], domain_key: &[u8]) -> LoginCredential {
     // Mode 0 carries a BYOND account record; 0xff is a Steam/guest record and
     // has no account name to display.
     let record = len.checked_sub(tail_len).and_then(|end| body.get(cursor..end));
-    let (guest_record, account_key) = match record.and_then(|r| r.split_first()) {
-        Some((0xff, _)) => (true, None),
-        Some((0, data)) => match decode_account_key(data, domain_key) {
-            Some(name) if name.eq_ignore_ascii_case("Guest") => (true, None),
-            name => (false, name),
+    let (guest_record, account_key, account_gender) = match record.and_then(|r| r.split_first()) {
+        Some((0xff, _)) => (true, None, "neuter".to_owned()),
+        Some((0, data)) => match decode_account_identity(data, domain_key) {
+            Some((name, _)) if name.eq_ignore_ascii_case("Guest") => (true, None, "neuter".to_owned()),
+            Some((name, gender)) => (false, Some(name), gender),
+            None => (false, None, "neuter".to_owned()),
         },
-        _ => (false, None),
+        _ => (false, None, "neuter".to_owned()),
     };
-    LoginCredential { topic, computer_id, guest_check, guest_record, account_key }
+    LoginCredential { topic, computer_id, guest_check, guest_record, account_key, account_gender }
 }
 
 #[derive(Clone, Debug)]
@@ -415,6 +435,8 @@ pub struct ClientLogin {
     pub connection: u64,
     /// `client.key`: the account key, or `Guest-<computer id>` for a guest.
     pub key: String,
+    /// `client.gender`: normalized from the login credential (`"neuter"` by default).
+    pub gender: String,
     pub addr: SocketAddr,
     pub version: u32,
     pub build: u32,
@@ -839,6 +861,8 @@ struct MapLink {
     client_rate: u8,
     /// The key DS uses as the mob's display name in `0x0026`.
     display_key: String,
+    /// Normalized BYOND account gender from the login record.
+    gender: String,
     computer_id: String,
     client_version: u32,
     build: u32,
@@ -1037,6 +1061,7 @@ impl MapLink {
             login_topic: String::new(),
             client_rate: 0,
             display_key: String::new(),
+            gender: "neuter".to_owned(),
             computer_id: String::new(),
             client_version: 0,
             build: 0,
@@ -1936,7 +1961,7 @@ impl MapLink {
 impl Client {
     fn login_event(&self) -> ClientLogin {
         ClientLogin {
-            connection: self.conn_id, key: self.display_key.clone(), addr: self.addr,
+            connection: self.conn_id, key: self.display_key.clone(), gender: self.gender.clone(), addr: self.addr,
             version: self.client_version, build: self.build, computer_id: self.computer_id.clone(), topic: self.login_topic.clone(),
         }
     }
@@ -6496,6 +6521,7 @@ impl Server {
                     let client = &mut self.clients[idx];
                     client.door_pass = Some(pass);
                     client.display_key = key;
+                    client.gender = login.account_gender;
                     client.computer_id = login.computer_id.to_string();
                     client.phase = Phase::DoorHold { ready: now + Duration::from_secs(1) };
                     client.door_check_deadline = Some(now + DOOR_GAME_CHECK_LIMIT);
@@ -6556,6 +6582,7 @@ impl Server {
             // as-is but never certified by the hub, so it is display-only.
             c.display_key = login.account_key.clone()
                 .unwrap_or_else(|| format!("Guest-{}", c.computer_id));
+            c.gender = login.account_gender;
             if !login.guest_check && login.account_key.is_none() {
                 // DD refuses a *guest* key record whose check word is missing
                 // or wrong (reason 6); a member record skips the check. Keep
@@ -8137,7 +8164,8 @@ mod tests {
         body[41] = 0x1a;
         let login = parse_login(&body, &[]);
         assert_eq!(login, LoginCredential {
-            topic: String::new(), computer_id: cid, guest_check: true, guest_record: false, account_key: None,
+            topic: String::new(), computer_id: cid, guest_check: true, guest_record: false,
+            account_key: None, account_gender: "neuter".to_owned(),
         });
 
         // The leading cstring is TopicData with one `?`/`#` dropped, never a key.
@@ -8180,6 +8208,7 @@ mod tests {
         let credential = |topic| LoginCredential {
             topic, computer_id: 5, guest_check: false, guest_record: false,
             account_key: Some("Untrusted Fixture".into()),
+            account_gender: "neuter".to_owned(),
         };
 
         let _direct = MockClient::handshake(&mut server, addr);
@@ -8245,7 +8274,7 @@ mod tests {
             server.clients[idx].map.addr = peer;
             server.on_door_login(idx, LoginCredential {
                 topic: format!("rd={pass}"), computer_id: 5, guest_check: false, guest_record: false,
-                account_key: None,
+                account_key: None, account_gender: "neuter".to_owned(),
             });
             server.clients[idx].phase = Phase::DoorHold { ready: Instant::now() };
             server.poll(Duration::ZERO).unwrap();
@@ -8436,6 +8465,7 @@ mod tests {
         server.clients[0].map.addr = peer;
         let credential = |topic| LoginCredential {
             topic, computer_id: 1, guest_check: false, guest_record: false, account_key: None,
+            account_gender: "neuter".to_owned(),
         };
         server.on_door_login(0, credential(String::new()));
         assert!(!server.is_proof_banned(peer.ip()));
@@ -8570,12 +8600,15 @@ mod tests {
                     \x00\x00\x00\x00\x00";
         let login = parse_login(body, &[]);
         assert_eq!(login.account_key.as_deref(), Some("Astelyth"));
+        assert_eq!(login.account_gender, "female");
         let mut broken = *body;
         broken[2] ^= 1;
-        assert_eq!(parse_login(&broken, &[]).account_key, None);
+        let bad = parse_login(&broken, &[]);
+        assert_eq!(bad.account_key, None);
+        assert_eq!(bad.account_gender, "neuter");
     }
 
-    fn example_member_record() -> Vec<u8> {
+    fn example_member_record_named(name: &[u8]) -> Vec<u8> {
         // Inverse of tfm_decode, for building a client-side record in the test.
         fn tfm_encode(data: &mut [u8], key: &[u8]) {
             if key.is_empty() {
@@ -8591,7 +8624,6 @@ mod tests {
                 key_idx = if key_idx + 1 < key.len() { key_idx + 1 } else { 0 };
             }
         }
-        let name = b"Bob";
         let mut record = vec![0u8; name.len() + 1 + 7];
         record[0] = (name.len() + 1) as u8;
         record[1..1 + name.len()].copy_from_slice(name);
@@ -8603,8 +8635,29 @@ mod tests {
         let mut body = vec![0, 0]; // empty TopicData, mode 0
         body.extend_from_slice(&record);
         body.extend_from_slice(&[0; 6]); // six-byte tail with discriminator 0
-
         body
+    }
+
+    fn example_member_record() -> Vec<u8> {
+        example_member_record_named(b"Bob")
+    }
+
+    #[test]
+    fn member_credential_preserves_and_normalizes_gender_suffix() {
+        let key = login_domain_key(b"tg.example");
+        for (raw, expected) in [
+            (&b"Bob|male"[..], "male"),
+            (&b"Bob|FEMALE"[..], "female"),
+            (&b"Bob|plural"[..], "plural"),
+            (&b"Bob|neuter"[..], "neuter"),
+            (&b"Bob"[..], "neuter"),
+            (&b"Bob|unknown"[..], "neuter"),
+        ] {
+            let body = example_member_record_named(raw);
+            let login = parse_login(&body, &key);
+            assert_eq!(login.account_key.as_deref(), Some("Bob"));
+            assert_eq!(login.account_gender, expected);
+        }
     }
 
     #[test]

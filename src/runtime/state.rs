@@ -37,6 +37,42 @@ pub(crate) fn typepath_list_default(prototype: u32) -> Val {
     Val { tag: 0x3E, data: prototype }
 }
 
+impl WorldState {
+    pub(crate) fn vector_type(&self) -> Val {
+        Val { tag: 0x59, data: self.vector_class.unwrap_or(12) }
+    }
+
+    pub(crate) fn alist_type(&self) -> Val {
+        Val { tag: 0x59, data: self.alist_class.unwrap_or(10) }
+    }
+
+    pub(crate) fn callee_type(&self) -> Val {
+        Val { tag: 0x59, data: self.callee_class.unwrap_or(15) }
+    }
+
+    pub(crate) fn pixloc_type(&self) -> Val {
+        Val { tag: 0x59, data: self.pixloc_class.unwrap_or(11) }
+    }
+
+    pub(crate) fn turf_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let grid = self.grid.borrow();
+        let (w, h, d) = grid.dimensions;
+        if x < 1 || y < 1 || z < 1 || x > w || y > h || z > d {
+            return None;
+        }
+        if let Some(tiles) = &self.tiles {
+            let id = crate::engine::tiles::tile_id(x as u16, y as u16, z as u16);
+            return tiles.class_of(id).map(|_| id);
+        }
+        let idx =
+            ((z - 1) as usize * h as usize + (y - 1) as usize) * w as usize + (x - 1) as usize;
+        grid.turfs
+            .get(idx)
+            .copied()
+            .filter(|&id| id != u32::MAX)
+    }
+}
+
 pub(crate) fn is_typepath_list_default(v: Val) -> bool {
     v.tag == 0x3E
 }
@@ -158,6 +194,14 @@ pub(crate) struct WorldState {
     pub(crate) show_verb_panel: bool,
     pub(crate) preload_rsc: u8,
     pub(crate) class_defaults: Vec<Vec<(u32, Val)>>,
+    pub(crate) mob_default_keys: Vec<Option<(Val, Val)>>,
+    pub(crate) multitile_classes: Vec<bool>,
+    pub(crate) bound_x_id: u32,
+    pub(crate) bound_y_id: u32,
+    pub(crate) bound_width_id: u32,
+    pub(crate) bound_height_id: u32,
+    pub(crate) step_x_id: u32,
+    pub(crate) step_y_id: u32,
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
     /// read must return a non-list sentinel, not the first element.
     pub(crate) class_list_defaults: Vec<Vec<(u32, u32)>>,
@@ -183,6 +227,10 @@ pub(crate) struct WorldState {
     pub(crate) z_id: u32,
     pub(crate) size_id: u32,
     pub(crate) vectors: PhaseCell<Vec<Vector>>,
+    pub(crate) pixlocs: PhaseCell<Vec<Pixloc>>,
+    pub(crate) pixloc_id: u32,
+    /// `(library, function)` pairs registered by `load_ext()`.
+    pub(crate) loaded_ext: RefCell<Vec<(String, String)>>,
     pub(crate) loc_id_spatial: u32,
     pub(crate) density_id: u32,
     pub(crate) vars_id: u32,
@@ -256,12 +304,19 @@ pub(crate) struct WorldState {
     /// the net loop can interleave messages from separate queues.
     pub(crate) next_vm_order: Cell<u64>,
     /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
+    pub(crate) alist_class: Option<u32>,
+    pub(crate) vector_class: Option<u32>,
+    pub(crate) callee_class: Option<u32>,
+    pub(crate) pixloc_class: Option<u32>,
+    pub(crate) client_class: Option<u32>,
     pub(crate) dir_set: super::appearance::DirSet,
     /// Lists killed with their owner (`runtime/lists.rs`).
     pub(crate) dead_lists: PhaseCell<super::id_pages::IdBits>,
     /// `/list`s whose vector is exactly their assoc keys in insertion order, so a
     /// new assoc key cannot already be an item and needs no linear membership scan.
     pub(crate) assoc_only: PhaseCell<super::id_pages::IdBits>,
+    /// Lists created by realizing a frame's `args` special list.
+    pub(crate) args_lists: PhaseCell<super::id_pages::IdBits>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
     pub(crate) tag_ids: std::cell::OnceCell<Vec<u32>>,
@@ -620,6 +675,17 @@ pub(crate) enum VarProxy {
 }
 
 pub(crate) const VEC_TAG: u8 = 0x2b;
+/// Runtime handle returned by `load_ext(library, function)` and consumed by `call_ext(handle)`.
+pub(crate) const EXT_FN_TAG: u8 = 0x5B;
+/// Runtime value tag for `/pixloc` (index into `WorldState::pixlocs`).
+pub(crate) const PIXLOC_TAG: u8 = 0x5C;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Pixloc {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) z: i32,
+}
 /// A compiled prototype reference, distinct from the VM's live object handles.
 pub(crate) const PROTOTYPE_TAG: u8 = 0x73;
 /// The typepath values dm.exe pushes for `/list`, `/alist` and `/vector`.
@@ -890,6 +956,62 @@ fn area_destination(f: &Frame, mover: u32, area: u32) -> Option<u32> {
         .map(|(_, turf)| turf)
 }
 
+pub(crate) fn sync_extra_locs(f: &Frame, id: u32) {
+    let loc = object_loc(f, id);
+    let anchor = loc.filter(|&l| object_tag(f, l) == 0x0a);
+    let Some(anchor) = anchor else {
+        if !f.world.contents.borrow().extra_locs.is_empty() {
+            f.world.contents.borrow_mut().clear_extra_locs(id);
+        }
+        return;
+    };
+    let heap = f.heap();
+    let Some(class) = heap.class_of(id) else { return };
+    let w = &f.world;
+    let is_mt_class = w.multitile_classes.get(class as usize).copied().unwrap_or(false);
+    let has_existing = f.world.contents.borrow().has_extra_locs(id);
+    if !is_mt_class
+        && !has_existing
+        && (w.bound_width_id == 0xFFFF || heap.own(id, w.bound_width_id).is_none())
+        && (w.bound_height_id == 0xFFFF || heap.own(id, w.bound_height_id).is_none())
+        && (w.bound_x_id == 0xFFFF || heap.own(id, w.bound_x_id).is_none())
+        && (w.bound_y_id == 0xFFFF || heap.own(id, w.bound_y_id).is_none())
+        && (w.step_x_id == 0xFFFF || heap.own(id, w.step_x_id).is_none())
+        && (w.step_y_id == 0xFFFF || heap.own(id, w.step_y_id).is_none())
+    {
+        return;
+    }
+    let Some(pos) = w.grid.borrow().positions.coords(anchor) else { return };
+    let dims = w.grid.borrow().dimensions;
+    let num = |name: &str, default: f32| {
+        let fid = match name {
+            "bound_x" => w.bound_x_id,
+            "bound_y" => w.bound_y_id,
+            "bound_width" => w.bound_width_id,
+            "bound_height" => w.bound_height_id,
+            "step_x" => w.step_x_id,
+            "step_y" => w.step_y_id,
+            _ => 0xFFFF,
+        };
+        if fid == 0xFFFF {
+            return default;
+        }
+        heap.get(id, fid)
+            .filter(|v| v.tag == 0x2A)
+            .map_or(default, |v| v.as_f32())
+    };
+    let size = (w.tile_w, w.tile_h);
+    let mut extra = Vec::new();
+    for (x, y, z) in super::appearance::bound_cells(pos, size, dims, num) {
+        if let Some(turf) = w.turf_at(x, y, z)
+            && turf != anchor
+        {
+            extra.push(turf);
+        }
+    }
+    f.world.contents.borrow_mut().set_extra_locs(id, extra);
+}
+
 pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     #[cfg(feature = "vm-counters")]
     let _scope = crate::vm_counters::scopes::native("set_loc");
@@ -944,6 +1066,9 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
                 if next_data.is_some() { counted::track_add(&f.world.ref_counts, Val::object(id)); }
             }
         }
+    }
+    if matches!(kind, Some(0x08 | 0x09)) {
+        sync_extra_locs(f, id);
     }
     if is_turf && previous_data != next_data {
         if let Some(reg) = f.world.lighting.get() {
@@ -1154,7 +1279,13 @@ fn vars_value_inner(f: &Frame, proxy: VarProxy, name: u32) -> Val {
                 .and_then(|i| f.world.globals.borrow().get(f.world.global_vars.entries[i].1).copied()).unwrap_or_else(Val::null);
             if value.tag == 0x52 { make_global_vars(f) } else { value }
         }
-        VarProxy::World => f.world.get(name),
+        VarProxy::World => {
+            if name == f.world.contents_id {
+                WORLD_CONTENTS
+            } else {
+                f.world.get(name)
+            }
+        }
         VarProxy::Obj(oid) => {
             let cid = match f.heap().class_of(oid) {
                 Some(class) => class as usize,
@@ -1320,6 +1451,7 @@ impl Frame {
     pub(crate) fn argument_list(&self) -> Val {
         let id = self.args_list.get().unwrap_or_else(|| {
             let id = self.push_list(self.args.as_ref().clone());
+            self.world.args_lists.borrow_mut().insert(id);
             self.args_list.set(Some(id));
             id
         });
@@ -1345,16 +1477,20 @@ impl Frame {
             return self.world_atoms().collect();
         }
         let contents = self.world.contents.borrow();
-        if let Some(area) = contents.area_of_view(id) {
-            return contents.area_items(self, area).map(Val::object).collect();
+        if let Some((owner, kind)) = contents.atom_of_view(id) {
+            return if kind == 0x0b {
+                contents.area_items(self, owner).map(Val::object).collect()
+            } else {
+                contents.atom_items(owner).map(Val::object).collect()
+            };
         }
         self.lists().positional_items(id)
     }
 
     /// Inspect the positional sequence without cloning ordinary list storage.
-    /// World and area views have no backing vector.
+    /// World and atom contents views have no backing vector.
     pub(crate) fn with_list_positions<R>(&self, id: u32, visit: impl FnOnce(&[Val]) -> R) -> R {
-        if id == WORLD_CONTENTS.data || self.world.contents.borrow().area_of_view(id).is_some() {
+        if id == WORLD_CONTENTS.data || self.world.contents.borrow().atom_of_view(id).is_some() {
             visit(&self.list_items(id))
         } else {
             self.lists().with_positions(id, visit)
@@ -1375,21 +1511,31 @@ impl Frame {
         if object_tag(self, id) == 0x0b {
             return contents.area_items(self, id).map(Val::object).collect();
         }
-        contents.get(id).iter().copied().map(Val::object).collect()
+        contents.atom_items(id).map(Val::object).collect()
     }
 
-    pub(crate) fn area_contents_len(&self, list: u32) -> Option<usize> {
+    pub(crate) fn atom_contents_len(&self, list: u32) -> Option<usize> {
         let contents = self.world.contents.borrow();
-        let area = contents.area_of_view(list)?;
-        Some(contents.area_items(self, area).count())
+        let (owner, kind) = contents.atom_of_view(list)?;
+        Some(if kind == 0x0b {
+            contents.area_items(self, owner).count()
+        } else {
+            contents.atom_items_len(owner)
+        })
     }
 
-    pub(crate) fn area_contents_index(&self, list: u32, key: Val) -> Option<Val> {
+    pub(crate) fn atom_contents_index(&self, list: u32, key: Val) -> Option<Val> {
         let contents = self.world.contents.borrow();
-        let area = contents.area_of_view(list)?;
+        let (owner, kind) = contents.atom_of_view(list)?;
         let index = key.as_f32() as usize;
-        Some(index.checked_sub(1).and_then(|index| contents.area_items(self, area).nth(index))
-            .map_or_else(Val::null, Val::object))
+        let found = index.checked_sub(1).and_then(|i| {
+            if kind == 0x0b {
+                contents.area_items(self, owner).nth(i)
+            } else {
+                contents.atom_items(owner).nth(i)
+            }
+        });
+        Some(found.map_or_else(Val::null, Val::object))
     }
 
     pub(crate) fn world_contents_len(&self) -> usize {
@@ -1412,22 +1558,25 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
     value
 }
 
-/// Areas have a pinned live view. Other atoms return a fresh snapshot in contents order.
+/// Every atom has one live contents view, created lazily on first read and
+/// expired when the atom is deleted.
 pub(super) fn atom_contents(f: &Frame, object: u32, kind: u8) -> Val {
-    let id = if kind == 0x0b {
-        let existing = f.world.contents.borrow().area_views.get(&object).copied();
-        existing.unwrap_or_else(|| {
-            let id = f.push_list(Vec::new());
+    let existing = f.world.contents.borrow().atom_views.get(&object).copied();
+    let id = existing.unwrap_or_else(|| {
+        let id = f.push_list(Vec::new());
+        {
             let mut contents = f.world.contents.borrow_mut();
-            contents.area_views.insert(object, id);
-            contents.view_areas.insert(id, object);
+            contents.atom_views.insert(object, id);
+            contents.view_atoms.insert(id, (object, kind));
+        }
+        if kind == 0x0b {
             f.world.ref_counts.borrow_mut().pin_list(id);
-            id
-        })
-    } else {
-        let items = f.world.contents.borrow().get(object).iter().copied().map(Val::object).collect();
-        f.push_list(items)
-    };
+        } else {
+            counted::track_add(&f.world.ref_counts, Val { tag: 0x28, data: id });
+            super::refcount::RefCounts::guard_dirty(&f.world.ref_counts, true, object);
+        }
+        id
+    });
     Val { tag: 0x28, data: id }
 }
 
@@ -1448,13 +1597,16 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 return f.world_contents_index(key);
             }
             if lst.tag == 0x28 {
-                if let Some(value) = f.area_contents_index(lst.data, key) {
+                if let Some(value) = f.atom_contents_index(lst.data, key) {
                     return value;
                 }
                 let proxy_opt = f.world.vars_proxies.borrow().get(&lst.data).copied();
                 if let Some(proxy) = proxy_opt {
                     if key.tag == 0x06 {
                         return vars_value(f, proxy, key.data);
+                    }
+                    if key.tag == 0x2a {
+                        return f.lists().index_get(lst.data, key);
                     }
                     return Val::null();
                 }
@@ -1470,6 +1622,8 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     f.heap().class_of(subject.data).map(|class| class as usize)
                 } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
                     Some(subject.data as usize)
+                } else if subject.tag == CLIENT_BUILTIN_VARS_TAG {
+                    f.world.client_class.map(|class| class as usize)
                 } else {
                     None
                 };
@@ -1517,6 +1671,57 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             {
                 return receiver;
             }
+            if receiver.tag == PIXLOC_TAG {
+                let pix = f.world.pixlocs.borrow();
+                if let Some(&p) = pix.get(receiver.data as usize) {
+                    let tw = f32::from(f.world.tile_w).max(1.0);
+                    let th = f32::from(f.world.tile_h).max(1.0);
+                    if *id == f.world.x_id { return Val::num(p.x); }
+                    if *id == f.world.y_id { return Val::num(p.y); }
+                    if *id == f.world.z_id { return Val::num(p.z as f32); }
+                    if *id == f.world.step_x_id { return Val::num((p.x - 1.0).rem_euclid(tw)); }
+                    if *id == f.world.step_y_id { return Val::num((p.y - 1.0).rem_euclid(th)); }
+                    if *id == f.world.loc_id_spatial {
+                        let tx = (p.x - 1.0).div_euclid(tw) as i32 + 1;
+                        let ty = (p.y - 1.0).div_euclid(th) as i32 + 1;
+                        return f.world.turf_at(tx, ty, p.z).map_or_else(Val::null, Val::object);
+                    }
+                    if f.world.strings.get(*id as usize).is_some_and(|s| s == "type") {
+                        return f.world.pixloc_type();
+                    }
+                }
+                return Val::null();
+            }
+            if *id == f.world.pixloc_id && receiver.tag == 0x29 {
+                let kind = f.heap().kind_of(receiver.data);
+                if matches!(kind, 0x08..=0x0A) {
+                    if let Some(turf) = atom_turf(f, receiver.data)
+                        && let Some((tx, ty, tz)) = f.world.grid.borrow().positions.coords(turf)
+                    {
+                        let tw = f32::from(f.world.tile_w).max(1.0);
+                        let th = f32::from(f.world.tile_h).max(1.0);
+                        let (sx, sy) = if matches!(kind, 0x08 | 0x09) {
+                            let sx = if f.world.step_x_id != 0xFFFF {
+                                f.heap().get(receiver.data, f.world.step_x_id).filter(|v| v.tag == 0x2A).map_or(0.0, |v| v.as_f32())
+                            } else { 0.0 };
+                            let sy = if f.world.step_y_id != 0xFFFF {
+                                f.heap().get(receiver.data, f.world.step_y_id).filter(|v| v.tag == 0x2A).map_or(0.0, |v| v.as_f32())
+                            } else { 0.0 };
+                            (sx, sy)
+                        } else { (0.0, 0.0) };
+                        let p = Pixloc {
+                            x: (tx - 1) as f32 * tw + 1.0 + sx,
+                            y: (ty - 1) as f32 * th + 1.0 + sy,
+                            z: tz,
+                        };
+                        let mut pix = f.world.pixlocs.borrow_mut();
+                        let idx = pix.len() as u32;
+                        pix.push(p);
+                        return Val { tag: PIXLOC_TAG, data: idx };
+                    }
+                    return Val::null();
+                }
+            }
             if receiver.tag == VEC_TAG {
                 let vecs = f.world.vectors.borrow();
                 if let Some(vec) = vecs.get(receiver.data as usize) {
@@ -1542,7 +1747,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                         return Val::num(f32::from(vec.dim));
                     }
                     if f.world.strings.get(*id as usize).is_some_and(|s| s == "type") {
-                        return VECTOR_TYPE;
+                        return f.world.vector_type();
                     }
                 }
                 return Val::null();
@@ -1552,7 +1757,11 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 && *id != f.world.len_id
                 && f.world.strings.get(*id as usize).is_some_and(|s| s == "type")
             {
-                return if f.world.alist_ids.borrow().contains(&receiver.data) { ALIST_TYPE } else { LIST_TYPE };
+                return if f.world.alist_ids.borrow().contains(&receiver.data) {
+                    f.world.alist_type()
+                } else {
+                    LIST_TYPE
+                };
             }
             if *id == f.world.vars_id {
                 return make_vars_list(f);
@@ -1580,7 +1789,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 };
                 if let Some(cid) = cid {
                     let par = *f.world.class_parents.get(cid).unwrap_or(&0xFFFF);
-                    if par != 0xFFFF && par != 0 {
+                    if par != 0xFFFF && (par as usize) < f.world.class_tags.len() {
                         let tag = *f.world.class_tags.get(par as usize).unwrap_or(&0x20);
                         return Val {
                             tag,
@@ -1618,7 +1827,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     if lst == WORLD_CONTENTS {
                         return Val::num(f.world_contents_len() as f32);
                     }
-                    if let Some(count) = f.area_contents_len(lst.data) {
+                    if let Some(count) = f.atom_contents_len(lst.data) {
                         return Val::num(count as f32);
                     }
                     return Val::num(f.lists().len(lst.data) as f32);
@@ -1629,17 +1838,23 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             // this, field_target() falls back to `src`, so TG's `mask.icon_state`
             // loop silently reads the hairstyle datum's state instead of the
             // /datum/hair_mask path's state.
-            if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+            if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | CLIENT_BUILTIN_VARS_TAG) {
+                let cid = if receiver.tag == CLIENT_BUILTIN_VARS_TAG {
+                    let Some(c) = f.world.client_class else { return Val::null() };
+                    c
+                } else {
+                    receiver.data
+                };
                 if f.world.strings.get(*id as usize).is_some_and(|s| s == "type") {
                     return receiver;
                 }
-                if let Some(sentinel) = class_list_default(f, receiver.data, *id) {
+                if let Some(sentinel) = class_list_default(f, cid, *id) {
                     return sentinel;
                 }
                 if let Some(value) = class_default_value(
                     f.world.class_defaults.as_slice(),
                     f.world.class_tags.as_slice(),
-                    receiver.data,
+                    cid,
                     *id,
                 ) {
                     return value;
@@ -1704,7 +1919,7 @@ pub(crate) fn readonly_write_error(f: &Frame, owner: Val, name: &str, is_client:
             | "executor" | "byond_version" | "system_type" | "timeofday" | "internet_address"
             | "host" | "icon_size" | "map_format" | "reachable" | "byond_build" | "timezone"
             | "movement_mode" => Some(format!("Cannot write to world.{name}.")),
-            "tick_usage" | "map_cpu" => Some(format!("undefined variable world/var/{name}")),
+            "tick_usage" | "map_cpu" | "view" | "cache_lifespan" => Some(format!("undefined variable world/var/{name}")),
             _ => None,
         };
     }
@@ -1732,6 +1947,9 @@ pub(crate) fn readonly_write_error(f: &Frame, owner: Val, name: &str, is_client:
     };
     if atom {
         return Some(format!("Cannot write to atom.{name}."));
+    }
+    if name == "type" {
+        return Some("Cannot write to datum.type.".to_owned());
     }
     (tag == 0x08 && name == "group").then(|| "Cannot write to mob.group.".to_owned())
 }
@@ -2065,8 +2283,12 @@ pub(crate) struct BuiltinType {
 pub(crate) struct ContentsIndex {
     pub(crate) tiles: Option<Rc<TileMap>>,
     members: HashMap<u32, Vec<u32>>,
-    area_views: HashMap<u32, u32>,
-    view_areas: HashMap<u32, u32>,
+    /// Multi-tile movables overhanging non-anchor turfs (never refcount-tracked).
+    extra_locs: HashMap<u32, Vec<u32>>,
+    extra_members: HashMap<u32, Vec<u32>>,
+    atom_views: HashMap<u32, u32>,
+    view_atoms: HashMap<u32, (u32, u8)>,
+    pub(super) expired_views: std::collections::HashSet<u32>,
     /// `vis_contents` / `vis_locs` relations (`super::vis`).
     pub(crate) vis: super::vis::VisIndex,
 }
@@ -2078,7 +2300,7 @@ impl ContentsIndex {
 
     pub(crate) fn membership(&self) -> &HashMap<u32, Vec<u32>> { &self.members }
 
-    pub(crate) fn area_views_by_list(&self) -> &HashMap<u32, u32> { &self.view_areas }
+    pub(crate) fn atom_views_by_list(&self) -> &HashMap<u32, (u32, u8)> { &self.view_atoms }
 
     pub(crate) fn members_iter(&self) -> impl Iterator<Item = (&u32, &Vec<u32>)> {
         self.members.iter()
@@ -2097,8 +2319,88 @@ impl ContentsIndex {
         self.members.get(&loc).map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn extra_get(&self, loc: u32) -> &[u32] {
+        if self.extra_members.is_empty() {
+            return &[];
+        }
+        self.extra_members.get(&loc).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn has_extra_locs(&self, movable: u32) -> bool {
+        !self.extra_locs.is_empty() && self.extra_locs.contains_key(&movable)
+    }
+
+    pub(crate) fn set_extra_locs(&mut self, movable: u32, extra: Vec<u32>) {
+        if extra.is_empty() && !self.extra_locs.contains_key(&movable) {
+            return;
+        }
+        if let Some(old) = self.extra_locs.remove(&movable) {
+            for turf in old {
+                if let std::collections::hash_map::Entry::Occupied(mut entry) = self.extra_members.entry(turf) {
+                    let ids = entry.get_mut();
+                    if let Some(pos) = ids.iter().position(|&item| item == movable) {
+                        ids.remove(pos);
+                    }
+                    if ids.is_empty() {
+                        entry.remove();
+                    }
+                }
+            }
+        }
+        if !extra.is_empty() {
+            for &turf in &extra {
+                self.extra_members.entry(turf).or_default().push(movable);
+            }
+            self.extra_locs.insert(movable, extra);
+        }
+    }
+
+    pub(crate) fn clear_extra_locs(&mut self, movable: u32) {
+        self.set_extra_locs(movable, Vec::new());
+    }
+
+    pub(crate) fn atom_items(&self, owner: u32) -> impl Iterator<Item = u32> + '_ {
+        self.get(owner).iter().copied().chain(self.extra_get(owner).iter().copied())
+    }
+
+    pub(crate) fn atom_items_len(&self, owner: u32) -> usize {
+        self.get(owner).len() + self.extra_get(owner).len()
+    }
+
+    pub(crate) fn atom_of_view(&self, list: u32) -> Option<(u32, u8)> {
+        self.view_atoms.get(&list).copied()
+    }
+
     pub(crate) fn area_of_view(&self, list: u32) -> Option<u32> {
-        self.view_areas.get(&list).copied()
+        self.view_atoms.get(&list).and_then(|&(owner, kind)| (kind == 0x0b).then_some(owner))
+    }
+
+    pub(crate) fn contents_view(&self, owner: u32) -> Option<u32> {
+        self.atom_views.get(&owner).copied()
+    }
+
+    pub(crate) fn atom_view_owners(&self) -> impl Iterator<Item = u32> + '_ {
+        self.atom_views.keys().copied()
+    }
+
+    pub(crate) fn is_live_view(&self, list: u32) -> bool {
+        self.vis.view(list).is_some() || self.view_atoms.contains_key(&list)
+    }
+
+    pub(crate) fn is_expired_view(&self, list: u32) -> bool {
+        self.vis.expired.contains(&list) || self.expired_views.contains(&list)
+    }
+
+    pub(crate) fn clear_expired_view(&mut self, list: u32) {
+        self.vis.expired.remove(&list);
+        self.expired_views.remove(&list);
+    }
+
+    pub(crate) fn forget_view(&mut self, owner: u32) -> Option<u32> {
+        let list = self.atom_views.remove(&owner)?;
+        self.view_atoms.remove(&list);
+        self.expired_views.insert(list);
+        Some(list)
     }
 
     pub(crate) fn area_items<'a>(&'a self, f: &'a Frame, area: u32) -> impl Iterator<Item = u32> + 'a {
@@ -2578,7 +2880,18 @@ pub(crate) fn dm_format_str<T: AsRef<str>>(
     args: &[Val],
     render: impl Fn(Val, u8, u8) -> T,
     render_ref: impl Fn(Val) -> String,
+    render_gender: impl Fn(Val) -> Option<u8>,
 ) -> String {
+    const PRONOUNS: [[&str; 4]; 8] = [
+        ["it", "he", "she", "they"],                 // 0x0a: \he, \she
+        ["It", "He", "She", "They"],                 // 0x0b: \He, \She
+        ["its", "his", "her", "their"],              // 0x0c: \his
+        ["Its", "His", "Her", "Their"],              // 0x0d: \His
+        ["its", "his", "hers", "theirs"],            // 0x0e: \hers
+        ["Its", "His", "Hers", "Theirs"],            // 0x0f: \Hers
+        ["it", "him", "her", "them"],                // 0x10: \him
+        ["itself", "himself", "herself", "themselves"], // 0x11: \himself, \herself
+    ];
     let mut out = String::new();
     let mut literal = Vec::new();
     let mut ai = 0usize;
@@ -2586,6 +2899,9 @@ pub(crate) fn dm_format_str<T: AsRef<str>>(
     let mut article = 0;
     // The last value inserted, for `\s`.
     let mut last: Option<Val> = None;
+    // Gender index (0=neuter, 1=male, 2=female, 3=plural) of the most recent
+    // interpolated atom or client, for pronoun macros (`0x0a..=0x11`).
+    let mut subject_gender: Option<u8> = None;
     while i < pat.len() {
         let b = pat[i];
         if b == 0xFF {
@@ -2603,6 +2919,11 @@ pub(crate) fn dm_format_str<T: AsRef<str>>(
                         out.push_str(render(*v, code, article).as_ref());
                         article = 0;
                         last = Some(*v);
+                        if v.tag == 0x29
+                            && let Some(g) = render_gender(*v)
+                        {
+                            subject_gender = Some(g);
+                        }
                     }
                 }
                 // `[n]\th`: the value itself, as an integer, plus its ordinal
@@ -2616,6 +2937,11 @@ pub(crate) fn dm_format_str<T: AsRef<str>>(
                     }
                 }
                 6..=9 => article = code,
+                0x0a..=0x11 => {
+                    if let Some(g) = subject_gender {
+                        out.push_str(PRONOUNS[(code - 0x0a) as usize][g as usize]);
+                    }
+                }
                 // `\s`: "s" unless the last value was the number 1.
                 0x14 => {
                     if !last.is_some_and(|v| v.tag == 0x2A && v.as_f32() == 1.0) {
@@ -3128,6 +3454,7 @@ pub(super) mod multi_vm_tests {
                 "parent_type", "transform", "time", "timeofday", "realtime", "tick_lag",
                 "tick_usage", "fps", "log", "maxx", "maxy", "maxz", "blur", "glow",
                 cfg.tag, "second_glow", "inactivity", "control_freak", "preload_rsc", "show_verb_panel",
+                "bound_x", "bound_y", "bound_width", "bound_height", "step_x", "step_y", "pixloc",
             ]
             .into_iter()
             .map(String::from)
@@ -3337,6 +3664,14 @@ pub(super) mod multi_vm_tests {
                 globals: PhaseCell::new(vec![Val::null(); 4]),
                 global_vars: GlobalVars { entries: Vec::new(), list: Cell::new(None) },
                 class_defaults,
+                mob_default_keys: Vec::new(),
+                multitile_classes: Vec::new(),
+                bound_x_id: id_of("bound_x"),
+                bound_y_id: id_of("bound_y"),
+                bound_width_id: id_of("bound_width"),
+                bound_height_id: id_of("bound_height"),
+                step_x_id: id_of("step_x"),
+                step_y_id: id_of("step_y"),
                 class_list_defaults: vec![Vec::new(); class_count],
                 class_parents: self.class_parents.clone(),
                 class_tags,
@@ -3360,6 +3695,9 @@ pub(super) mod multi_vm_tests {
                 z_id: id_of("z"),
                 size_id: id_of("size"),
                 vectors: Default::default(),
+                pixlocs: Default::default(),
+                pixloc_id: id_of("pixloc"),
+                loaded_ext: Default::default(),
                 loc_id_spatial: id_of("loc"),
                 density_id: id_of("density"),
                 vars_id: id_of("vars"),
@@ -3408,6 +3746,11 @@ pub(super) mod multi_vm_tests {
                 animations: Default::default(),
                 byondapi: byondapi::ByondApiState::new(self.dmb_version, epoch),
                 next_vm_order: Cell::new(1),
+                alist_class: self.class_paths.iter().position(|p| p == "/alist").map(|i| i as u32),
+                vector_class: self.class_paths.iter().position(|p| p == "/vector").map(|i| i as u32),
+                callee_class: self.class_paths.iter().position(|p| p == "/callee").map(|i| i as u32),
+                pixloc_class: self.class_paths.iter().position(|p| p == "/pixloc").map(|i| i as u32),
+                client_class: self.class_paths.iter().position(|p| p == "/client").map(|i| i as u32),
                 dir_set: super::super::appearance::DirSet::new(
                     id_of("dir"),
                     &self.class_paths,
@@ -3415,6 +3758,7 @@ pub(super) mod multi_vm_tests {
                 ),
                 dead_lists: Default::default(),
                 assoc_only: Default::default(),
+                args_lists: Default::default(),
                 lent_ids: Default::default(),
                 tag_ids: Default::default(),
                 tag_index: Default::default(),

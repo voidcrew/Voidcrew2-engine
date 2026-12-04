@@ -90,7 +90,7 @@ impl<'a> Vm<'a> {
             return Err("invalid list2params list".into());
         }
         let lists = f.lists();
-        let items = lists.items(value.data);
+        let items = f.list_keys(value.data);
         let mut encoded = Vec::with_capacity(items.len());
         let encode = |value: &Val| {
             let mut out = String::new();
@@ -179,7 +179,7 @@ impl<'a> Vm<'a> {
                     None => "vector(0,0)".to_string(),
                 }
             }
-            0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3F => self
+            0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3F | 0x59 => self
                 .class_paths
                 .get(v.data as usize)
                 .cloned()
@@ -206,8 +206,28 @@ impl<'a> Vm<'a> {
                 Err(e) => { *error.borrow_mut() = Some(e); return String::new(); }
             };
             self.render_interpolation_named(value, code, article, name)
-        }, |v| self.ref_text(v));
+        }, |v| self.ref_text(v), |v| self.pronoun_gender(v));
         match error.into_inner() { Some(e) => Err(e), None => Ok(out) }
+    }
+
+    fn pronoun_gender(&self, value: Val) -> Option<u8> {
+        if value.tag != 0x29 {
+            return None;
+        }
+        let class = self.heap().allocated_class(value.data)?;
+        let is_atom = matches!(self.world.class_tags.get(class as usize), Some(0x08..=0x0B));
+        if !is_atom && !self.class_is_client(class) {
+            return None;
+        }
+        let gender = self.field_by_name(value, "gender")
+            .filter(|v| v.tag == 0x06)
+            .map(|v| self.string_of(v.data));
+        Some(match gender.as_deref() {
+            Some("male") => 1,
+            Some("female") => 2,
+            Some("plural") => 3,
+            _ => 0,
+        })
     }
 
     fn render_interpolation_named(&self, value: Val, code: u8, article: u8, converted: Option<Val>) -> String {
@@ -664,7 +684,7 @@ impl<'a> Vm<'a> {
             if lists.is_alist(a.data) {
                 lists.alist_merge(a.data, b, true);
             } else if b.tag == 0x28 {
-                let (items, values) = (lists.items(b.data), lists.values_of(b.data));
+                let (items, values) = (f.list_keys(b.data), lists.values_of(b.data));
                 lists.append(a.data, &items, &values);
             } else {
                 // `L += null` appends a null (dd.exe).
@@ -680,13 +700,17 @@ impl<'a> Vm<'a> {
 
     /// `list -= value` removes the last copy of each item in place, with its value.
     pub(crate) fn dm_sub_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
-        let is_area_contents = a.tag == 0x28 && f.world.contents.borrow().area_of_view(a.data).is_some();
-        if is_area_contents {
-            let rm = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
-            for turf in rm {
-                if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0A {
-                    set_loc(f, turf.data, Val::null());
+        let atom_view = (a.tag == 0x28).then(|| f.world.contents.borrow().atom_of_view(a.data)).flatten();
+        if let Some((owner, kind)) = atom_view {
+            if kind == 0x0b {
+                let rm = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
+                for turf in rm {
+                    if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0A {
+                        set_loc(f, turf.data, Val::null());
+                    }
                 }
+            } else {
+                self.remove_atom_contents(f, owner, b);
             }
             return a;
         }
@@ -799,7 +823,7 @@ impl<'a> Vm<'a> {
                 return a;
             }
             let (more, values) = if b.tag == 0x28 {
-                (lists.items(b.data), lists.values_of(b.data))
+                (f.list_keys(b.data), lists.values_of(b.data))
             } else {
                 (vec![b], Vec::new())
             };
@@ -818,13 +842,28 @@ impl<'a> Vm<'a> {
     /// `L + x`: a new list with L's items, then x's (a list's items and values).
     pub(crate) fn dm_add(&self, f: &Frame, a: Val, b: Val) -> Val {
         if a.tag == 0x28 {
-            let id = f.lists().copy(a.data, None);
+            let id = if a == WORLD_CONTENTS
+                || f.atom_contents_len(a.data).is_some()
+                || f.world.vars_proxies.borrow().contains_key(&a.data)
+            {
+                f.push_list(f.list_items(a.data))
+            } else {
+                f.lists().copy(a.data, None)
+            };
             self.dm_add_inplace(f, Val { tag: 0x28, data: id }, b);
             return Val { tag: 0x28, data: id };
         }
         if b.tag == 0x28 {
             if a.tag == 0x00 {
-                return Val { tag: 0x28, data: f.lists().copy(b.data, None) };
+                let id = if b == WORLD_CONTENTS
+                    || f.atom_contents_len(b.data).is_some()
+                    || f.world.vars_proxies.borrow().contains_key(&b.data)
+                {
+                    f.push_list(f.list_items(b.data))
+                } else {
+                    f.lists().copy(b.data, None)
+                };
+                return Val { tag: 0x28, data: id };
             }
             return Val::null();
         }
@@ -917,7 +956,7 @@ impl<'a> Vm<'a> {
                     let n = if a0 == WORLD_CONTENTS {
                         f.world_contents_len()
                     } else if a0.tag == 0x28 {
-                        f.area_contents_len(a0.data).unwrap_or_else(|| f.lists().len(a0.data))
+                        f.atom_contents_len(a0.data).unwrap_or_else(|| f.lists().len(a0.data))
                     } else if a0.tag == 0x06 {
                         self.string_of(a0.data).len()
                     } else if matches!(a0.tag, 0x0c | 0x27) {
@@ -1212,33 +1251,113 @@ impl<'a> Vm<'a> {
                 _ => return Err(format!("{name} cannot modify world.contents")),
             }
         }
+        if f.world.vars_proxies.borrow().contains_key(&id) || f.world.args_lists.borrow().contains(id) {
+            match name {
+                "Join" | "Find" | "Copy" => {}
+                "Add" | "Insert" => return Err("cannot append to list".into()),
+                "Remove" | "RemoveAll" => return Err("cannot remove from list".into()),
+                "Cut" | "Splice" => return Err("special list may not be cut".into()),
+                "Swap" => return Err("swap not allowed for this list".into()),
+                _ => return Err(format!("{name} cannot modify special list")),
+            }
+        }
         if let Some(result) = self.vis_list_method(name, id, argv)? {
             return Ok(result);
         }
-        let area = f.world.contents.borrow().area_of_view(id);
-        if let Some(area) = area {
+        let atom_view = f.world.contents.borrow().atom_of_view(id);
+        if let Some((owner, kind)) = atom_view {
             match name {
                 "Join" | "Find" | "Copy" => {}
                 "Add" => {
                     for arg in argv {
-                        self.add_area_contents(f, area, *arg)?;
-                    }
-                    return Ok(Val::null());
-                }
-                "Remove" | "RemoveAll" => {
-                    let members: Vec<Val> = if name == "RemoveAll" || argv.is_empty() {
-                        f.world.contents.borrow().area_items(f, area).map(Val::object).collect()
-                    } else {
-                        argv.iter().copied().collect()
-                    };
-                    for turf in members {
-                        if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0A {
-                            set_loc(f, turf.data, Val::null());
+                        if kind == 0x0b {
+                            self.add_area_contents(f, owner, *arg)?;
+                        } else {
+                            self.add_atom_contents(f, owner, *arg)?;
                         }
                     }
                     return Ok(Val::null());
                 }
-                _ => return Err(format!("unsupported area.contents method {name}")),
+                "Insert" => {
+                    if argv.len() < 2 {
+                        return Err("not enough arguments".into());
+                    }
+                    let len = f.atom_contents_len(id).unwrap_or(0);
+                    let idx = argv.first().map(|v| v.as_f32()).unwrap_or(1.0) as i64;
+                    if idx > len as i64 + 1 {
+                        return Err("list index out of bounds".into());
+                    }
+                    let mut at = if idx < 1 { len } else { idx as usize - 1 };
+                    for arg in argv.get(1..).unwrap_or(&[]) {
+                        let count = if arg.tag == 0x28 { f.list_keys(arg.data).len() } else { 1 };
+                        if kind == 0x0b {
+                            self.add_area_contents(f, owner, *arg)?;
+                        } else {
+                            self.add_atom_contents(f, owner, *arg)?;
+                        }
+                        at += count;
+                    }
+                    return Ok(Val::num((at + 1) as f32));
+                }
+                "Remove" | "RemoveAll" => {
+                    if kind == 0x0b {
+                        let members: Vec<Val> = if name == "RemoveAll" || argv.is_empty() {
+                            f.world.contents.borrow().area_items(f, owner).map(Val::object).collect()
+                        } else {
+                            argv.iter().copied().collect()
+                        };
+                        for turf in members {
+                            if turf.tag == 0x29 && object_tag(f, turf.data) == 0x0A {
+                                set_loc(f, turf.data, Val::null());
+                            }
+                        }
+                        return Ok(Val::null());
+                    }
+                    let mut removed = 0usize;
+                    for arg in argv {
+                        removed += self.remove_atom_contents(f, owner, *arg);
+                    }
+                    // dd.exe's contents.Remove returns 0 after detaching the atom.
+                    return Ok(if name == "Remove" {
+                        Val::num(0.0)
+                    } else {
+                        Val::num(removed as f32)
+                    });
+                }
+                "Cut" | "Splice" => {
+                    let items = f.list_items(id);
+                    let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
+                    let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
+                    let (s0, e0) = if name == "Splice" && argv.len() >= 3 {
+                        splice_range(start, end, items.len())
+                    } else {
+                        list_range(start, end, items.len())?
+                    };
+                    for item in &items[s0..e0] {
+                        if item.tag != 0x29 {
+                            continue;
+                        }
+                        if kind == 0x0b {
+                            if object_tag(f, item.data) == 0x0A {
+                                set_loc(f, item.data, Val::null());
+                            }
+                        } else if object_loc(f, item.data) == Some(owner) {
+                            set_loc(f, item.data, Val::null());
+                        }
+                    }
+                    if name == "Splice" {
+                        for arg in argv.get(2..).unwrap_or(&[]) {
+                            if kind == 0x0b {
+                                self.add_area_contents(f, owner, *arg)?;
+                            } else {
+                                self.add_atom_contents(f, owner, *arg)?;
+                            }
+                        }
+                    }
+                    return Ok(Val::null());
+                }
+                "Swap" => return Err("swap not allowed for this list".into()),
+                _ => return Err(format!("unsupported atom.contents method {name}")),
             }
         }
         let lists = f.lists();
@@ -1265,7 +1384,7 @@ impl<'a> Vm<'a> {
                     if alist {
                         lists.alist_merge(id, *v, true);
                     } else if v.tag == 0x28 {
-                        let (more, values) = (lists.items(v.data), lists.values_of(v.data));
+                        let (more, values) = (f.list_keys(v.data), lists.values_of(v.data));
                         lists.append(id, &more, &values);
                     } else {
                         lists.append(id, &[*v], &[]);
@@ -1338,7 +1457,7 @@ impl<'a> Vm<'a> {
             "Copy" | "Cut" => {
                 let start = argv.first().map(|v| v.as_f32()).unwrap_or(1.0);
                 let end = argv.get(1).map(|v| v.as_f32()).unwrap_or(0.0);
-                let view = (id == WORLD_CONTENTS.data || area.is_some()).then(|| f.list_keys(id));
+                let view = (id == WORLD_CONTENTS.data || atom_view.is_some()).then(|| f.list_keys(id));
                 let len = view.as_ref().map_or_else(|| lists.len(id), Vec::len);
                 let (s0, e0) = list_range(start, end, len)?;
                 if alist {

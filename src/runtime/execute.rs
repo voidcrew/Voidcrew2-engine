@@ -2,6 +2,7 @@
 
 use super::icons::PIXELS;
 use super::predecode::{Instruction, Operands};
+use super::proc_refs::PROC_REF;
 use super::refcount::counted;
 use super::state::*;
 use std::cell::RefCell;
@@ -602,7 +603,7 @@ impl<'a> Vm<'a> {
             let first = stack.len() - count;
             let out = dm_format_str(pattern, &stack[first..], |v, _, _| {
                 if v == RAW { std::borrow::Cow::Borrowed(text.as_str()) } else { self.string_text(v.data) }
-            }, |_| unreachable!());
+            }, |_| unreachable!(), |_| None);
             stack.truncate(first);
             if jump { *pc = tail[1] as usize; *budget += 1; }
             #[cfg(feature = "vm-counters")]
@@ -1029,12 +1030,14 @@ impl<'a> Vm<'a> {
     /// istype(v, ty) for a type value `ty`.
     pub(crate) fn istype_value(&self, f: &Frame, v: Val, ty: Val) -> bool {
         if ty.tag == 0x59 {
-            // /vector and /alist share the tag; the class says which.
-            if self.class_paths.get(ty.data as usize).is_some_and(|p| p == "/alist") {
-                v.tag == 0x28 && f.lists().is_alist(v.data)
-            } else {
-                v.tag == VEC_TAG
-            }
+            // /vector, /alist, /callee, and /pixloc share tag 0x59; the class path says which.
+            return match self.class_paths.get(ty.data as usize).map(String::as_str) {
+                Some("/alist") => v.tag == 0x28 && f.lists().is_alist(v.data),
+                Some("/vector") => v.tag == VEC_TAG,
+                Some("/callee") => v.tag == PROC_REF,
+                Some("/pixloc") => v.tag == PIXLOC_TAG,
+                _ => false,
+            };
         } else if ty.tag == 0x28 {
             // `/list` type, as pushed for istype(x, /list) and for the implicit
             // form istype(L) on a `var/list/L`. Only list values match, as in
@@ -1053,11 +1056,67 @@ impl<'a> Vm<'a> {
     /// round(), ceil(), trunc() and fract(): numbers (null and other values as 0) and
     /// each component of a vector.
     fn map_components(&self, v: Val, op: fn(f32) -> f32) -> Val {
+        if v.tag == PIXLOC_TAG {
+            let p = self.world.pixlocs.borrow().get(v.data as usize).copied();
+            if let Some(p) = p {
+                let next = Pixloc { x: op(p.x), y: op(p.y), z: p.z };
+                let mut pix = self.world.pixlocs.borrow_mut();
+                let idx = pix.len() as u32;
+                pix.push(next);
+                return Val { tag: PIXLOC_TAG, data: idx };
+            }
+            return Val::null();
+        }
         if let Some(vec) = vector_of(self, v) {
             return push_vector(self, vec.dim, [op(vec.x), op(vec.y), op(vec.z)]);
         }
         let x = if v.tag == 0x06 { 0.0 } else { v.as_f32() };
         Val::num(op(x))
+    }
+
+    fn make_pixloc(&self, f: &Frame, args: &[Val]) -> Result<Val, String> {
+        let tw = f32::from(f.world.tile_w).max(1.0);
+        let th = f32::from(f.world.tile_h).max(1.0);
+        let num = |i: usize| args.get(i).filter(|v| v.tag == 0x2A).map_or(0.0, |v| v.as_f32());
+        let first = args.first().copied().unwrap_or_else(Val::null);
+        let p = match first.tag {
+            0x29 => {
+                let Some(turf) = atom_turf(f, first.data) else { return Ok(Val::null()) };
+                let Some((tx, ty, tz)) = f.world.grid.borrow().positions.coords(turf) else { return Ok(Val::null()) };
+                let kind = object_tag(f, first.data);
+                let (base_sx, base_sy) = if matches!(kind, 0x08 | 0x09) {
+                    let sx = if f.world.step_x_id != 0xFFFF {
+                        f.heap().get(first.data, f.world.step_x_id).filter(|v| v.tag == 0x2A).map_or(0.0, |v| v.as_f32())
+                    } else { 0.0 };
+                    let sy = if f.world.step_y_id != 0xFFFF {
+                        f.heap().get(first.data, f.world.step_y_id).filter(|v| v.tag == 0x2A).map_or(0.0, |v| v.as_f32())
+                    } else { 0.0 };
+                    (sx, sy)
+                } else { (0.0, 0.0) };
+                Pixloc {
+                    x: (tx - 1) as f32 * tw + 1.0 + base_sx + num(1),
+                    y: (ty - 1) as f32 * th + 1.0 + base_sy + num(2),
+                    z: tz,
+                }
+            }
+            PIXLOC_TAG => {
+                let Some(base) = f.world.pixlocs.borrow().get(first.data as usize).copied() else { return Ok(Val::null()) };
+                Pixloc { x: base.x + num(1), y: base.y + num(2), z: base.z }
+            }
+            0x2A => {
+                let z = args.get(2).filter(|v| v.tag == 0x2A).map_or(1, |v| v.as_f32() as i32);
+                let maxz = f.world.grid.borrow().dimensions.2 as i32;
+                if z < 1 || z > maxz {
+                    return Err(format!("z={z} is out of bounds in pixloc()"));
+                }
+                Pixloc { x: first.as_f32(), y: num(1), z }
+            }
+            _ => return Ok(Val::null()),
+        };
+        let mut pix = f.world.pixlocs.borrow_mut();
+        let idx = pix.len() as u32;
+        pix.push(p);
+        Ok(Val { tag: PIXLOC_TAG, data: idx })
     }
 
     /// `x ** 2` / `x ** -1`, compiled as their own opcodes: a datum's operator**(exp),
@@ -1441,42 +1500,46 @@ impl<'a> Vm<'a> {
                 0x01 | 0xcf => {
                     let arglist = (op == 0xcf).then(|| stack.pop().unwrap_or_else(Val::null));
                     let mut named: Vec<(String, Val)> = Vec::new();
-                    let mut nargs = if let Some(list) = arglist.filter(|v| v.tag == 0x28) {
-                        // `new T(a = 1)` arrives as an assoc list whose *numeric*
-                        // keys are positional slots (1-based) and whose string
-                        // keys are named parameters. Both halves matter: reading
-                        // only the positional part lost `volume = 40`, and
-                        // reading only the keys turned the parameter *names*
-                        // into argument values.
-                        let mut positional: Vec<(usize, Val)> = Vec::new();
-                        for (key, value) in f.lists().values_of(list.data) {
-                            match key.tag {
-                                0x2a if key.as_f32() >= 1.0 => {
-                                    positional.push((key.as_f32() as usize, value));
+                    let mut nargs = if let Some(raw_arglist) = arglist {
+                        if raw_arglist.tag == 0x28 {
+                            // `new T(a = 1)` arrives as an assoc list whose *numeric*
+                            // keys are positional slots (1-based) and whose string
+                            // keys are named parameters. Both halves matter: reading
+                            // only the positional part lost `volume = 40`, and
+                            // reading only the keys turned the parameter *names*
+                            // into argument values.
+                            let mut positional: Vec<(usize, Val)> = Vec::new();
+                            for (key, value) in f.lists().values_of(raw_arglist.data) {
+                                match key.tag {
+                                    0x2a if key.as_f32() >= 1.0 => {
+                                        positional.push((key.as_f32() as usize, value));
+                                    }
+                                    0x06 => named.push((self.string_of(key.data), value)),
+                                    _ => {}
                                 }
-                                0x06 => named.push((self.string_of(key.data), value)),
-                                _ => {}
                             }
-                        }
-                        if positional.is_empty() {
-                            // `new T(arglist(L))` passes a plain list: its unkeyed
-                            // items are positional. A keyed item is a named
-                            // argument, not a value (`sound(volume = 40)` has no
-                            // file; probe soundargs T3).
-                            let lists = f.lists();
-                            lists.items(list.data).into_iter()
-                                .filter(|item| lists.get(list.data, *item).is_none())
-                                .collect()
+                            if positional.is_empty() {
+                                // `new T(arglist(L))` passes a plain list: its unkeyed
+                                // items are positional. A keyed item is a named
+                                // argument, not a value (`sound(volume = 40)` has no
+                                // file; probe soundargs T3).
+                                let lists = f.lists();
+                                f.list_keys(raw_arglist.data).into_iter()
+                                    .filter(|item| lists.get(raw_arglist.data, *item).is_none())
+                                    .collect()
+                            } else {
+                                positional.sort_by_key(|(slot, _)| *slot);
+                                let mut args = Vec::new();
+                                for (slot, value) in positional {
+                                    while args.len() + 1 < slot {
+                                        args.push(Val::null());
+                                    }
+                                    args.push(value);
+                                }
+                                args
+                            }
                         } else {
-                            positional.sort_by_key(|(slot, _)| *slot);
-                            let mut args = Vec::new();
-                            for (slot, value) in positional {
-                                while args.len() + 1 < slot {
-                                    args.push(Val::null());
-                                }
-                                args.push(value);
-                            }
-                            args
+                            Vec::new()
                         }
                     } else {
                         let argc = *words.get(pc).ok_or("missing constructor argument count")? as usize;
@@ -1489,6 +1552,12 @@ impl<'a> Vm<'a> {
                         tp = kind;
                         Some(init)
                     } else { None };
+                    if tp.tag == 0x59
+                        && self.class_paths.get(tp.data as usize).is_some_and(|p| p == "/pixloc")
+                    {
+                        stack.push(self.make_pixloc(f, &nargs)?);
+                        continue;
+                    }
                     if tp.tag == 0x28 {
                         // `new /list(a, b, ...)` nests one list per dimension. Each size is
                         // truncated; a negative or non-number size is 0 (dd.exe).
@@ -1585,7 +1654,7 @@ impl<'a> Vm<'a> {
                             // stddef's /sound/New copies scalar files into the resource
                             // cache, but deliberately preserves a file list as supplied.
                             if path == "/sound" && let Some(&proc) = self.proc_index.get("/sound/New") {
-                                if let Some(list) = arglist {
+                                if let Some(list) = arglist.filter(|v| v.tag == 0x28) {
                                     nargs = self.bind_arglist(proc, list, f)?;
                                 }
                                 self.call_frame(proc, nargs, depth + 1, builtin, f)?;
@@ -1641,13 +1710,25 @@ impl<'a> Vm<'a> {
                         self.created_cfg.set(Some(count + 1));
                     }
                     let constructor = self.find_new_proc(class_id);
-                    if let (Some(list), Some(proc)) = (arglist, constructor) {
+                    let tag = f.world.class_tags[class_id as usize];
+                    if op == 0xcf
+                        && constructor.is_none()
+                        && !matches!(tag, 0x08..=0x0b)
+                        && tp.tag != 0x3F
+                        && !self.is_image_family(class_id)
+                        && !matches!(
+                            self.class_paths.get(class_id as usize).map(String::as_str),
+                            Some("/icon" | "/matrix" | "/regex" | "/generator" | "/database" | "/database/query" | "/savefile" | "/sound" | "/exception")
+                        )
+                    {
+                        return Err("illegal use of list2args() or named parameters".into());
+                    }
+                    if let (Some(list), Some(proc)) = (arglist.filter(|v| v.tag == 0x28), constructor) {
                         nargs = self.bind_arglist(proc, list, f)?;
                     }
                     // Class defaults are resolved lazily on field reads. The
                     // new opcode used to copy ~174 entries into every object,
                     // which is what made a TG world grow to several GB.
-                    let tag = f.world.class_tags[class_id as usize];
                     let type_tag = if tp.tag == 0x3F { 0x3F } else { tag };
                     let mut fields = smallvec::SmallVec::<[(u32, Val); 2]>::new();
                     fields.push((self.type_field, Val { tag: type_tag, data: class_id }));
@@ -1708,6 +1789,9 @@ impl<'a> Vm<'a> {
                     }
                     if matches!(tag, 0x08 | 0x09) {
                         set_loc(f, id, location);
+                    }
+                    if tag == 0x08 {
+                        self.claim_mob_default_key(f, obj, class_id, depth)?;
                     }
                     self.run_initializers(class_id, obj, depth, Some(f))?;
                     if let Some(init) = prototype_init.filter(|&init| init != 0xFFFF && init != u32::MAX) {
@@ -2027,7 +2111,11 @@ impl<'a> Vm<'a> {
                 0x140 | 0x141 => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
-                    let eq = self.equivalent(f, a, b);
+                    let eq = if let Some(r) = self.call_operator(f, a, "~=", b, depth)? {
+                        self.truthy(&r)
+                    } else {
+                        self.equivalent(f, a, b)
+                    };
                     let t = if op == 0x140 { eq } else { !eq };
                     f.flag = t;
                     stack.push(Val::num(if t { 1.0 } else { 0.0 }));
@@ -2521,7 +2609,7 @@ impl<'a> Vm<'a> {
                         continue;
                     }
                     if op == 0x3f && a.tag == 0x28 {
-                        let id = if f.world.vars_proxies.borrow().contains_key(&a.data) || f.area_contents_len(a.data).is_some()
+                        let id = if f.world.vars_proxies.borrow().contains_key(&a.data) || f.atom_contents_len(a.data).is_some()
                             || a == WORLD_CONTENTS
                         {
                             f.push_list(f.list_items(a.data))
@@ -2690,6 +2778,10 @@ impl<'a> Vm<'a> {
                 0x176 => {
                     let b = stack.pop().unwrap_or_else(Val::null);
                     let a = stack.pop().unwrap_or_else(Val::null);
+                    if let Some(r) = self.call_operator(f, a, "%%", b, depth)? {
+                        stack.push(r);
+                        continue;
+                    }
                     if let Some(rule) = self.arith_rule("%%", a, b) {
                         if let Some(error) = self.arith_error(f, "%%", a, b, &rule) {
                             return Err(error);
@@ -3137,9 +3229,11 @@ impl<'a> Vm<'a> {
                 // change a tile move.
                 0x86..=0x8f | 0x11e..=0x127 => {
                     let base = if op >= 0x11e { op - 0x11e + 0x86 } else { op };
-                    if op >= 0x11e {
-                        stack.pop();
-                    }
+                    let speed_arg = if op >= 0x11e {
+                        stack.pop().unwrap_or_else(Val::null)
+                    } else {
+                        Val::null()
+                    };
                     let is_walk = base >= 0x8b;
                     let lag = if is_walk { stack.pop().unwrap_or_else(Val::null) } else { Val::null() };
                     let kind = if is_walk { base - 5 } else { base };
@@ -3164,10 +3258,54 @@ impl<'a> Vm<'a> {
                     if from.tag != 0x29 || !matches!(object_tag(f, from.data), 0x08 | 0x09) {
                         continue;
                     }
-                    let Some((dest, dir)) = self.step_destination(f, from, kind, target, extra) else { continue };
+                    let tw = i32::from(f.world.tile_w).max(1);
+                    let th = i32::from(f.world.tile_h).max(1);
+                    let cur_sx = if f.world.step_x_id != 0xFFFF {
+                        f.heap().get(from.data, f.world.step_x_id).filter(|v| v.tag == 0x2A).map_or(0, |v| v.as_f32() as i32)
+                    } else { 0 };
+                    let cur_sy = if f.world.step_y_id != 0xFFFF {
+                        f.heap().get(from.data, f.world.step_y_id).filter(|v| v.tag == 0x2A).map_or(0, |v| v.as_f32() as i32)
+                    } else { 0 };
+                    let step_dist = if speed_arg.tag == 0x2A && speed_arg.as_f32() > 0.0 {
+                        speed_arg.as_f32() as i32
+                    } else {
+                        self.field_by_name(from, "step_size")
+                            .filter(|v| v.tag == 0x2A && v.as_f32() > 0.0)
+                            .map_or(tw, |v| v.as_f32() as i32)
+                    };
+                    let move_args = if cur_sx != 0 || cur_sy != 0 || step_dist != tw {
+                        let Some(anchor) = atom_turf(f, from.data) else { continue };
+                        let Some((tx, ty, tz)) = f.world.grid.borrow().positions.coords(anchor) else { continue };
+                        let dir_i32 = if kind == 0x86 {
+                            target.as_f32() as i32
+                        } else if let Some((_, d)) = self.step_destination(f, from, kind, target, extra) {
+                            d as i32
+                        } else {
+                            continue;
+                        };
+                        let (dx, dy, dz) = dir_delta(dir_i32);
+                        if dx == 0 && dy == 0 && dz == 0 {
+                            continue;
+                        }
+                        let new_sx = cur_sx + dx * step_dist;
+                        let new_sy = cur_sy + dy * step_dist;
+                        let tx2 = tx + new_sx.div_euclid(tw);
+                        let ty2 = ty + new_sy.div_euclid(th);
+                        let tz2 = tz + dz;
+                        let Some(dest) = self.turf_at(tx2, ty2, tz2) else { continue };
+                        vec![
+                            Val::object(dest),
+                            Val::num(dir_i32 as f32),
+                            Val::num(new_sx.rem_euclid(tw) as f32),
+                            Val::num(new_sy.rem_euclid(th) as f32),
+                        ]
+                    } else {
+                        let Some((dest, dir)) = self.step_destination(f, from, kind, target, extra) else { continue };
+                        vec![dest, Val::num(dir)]
+                    };
                     // Moves go through the Move proc, so overrides and the built-in
                     // Enter/Exit/Cross checks all run (checked against dd.exe).
-                    let moved = self.call_hook(from, "Move", vec![dest, Val::num(dir)], f, depth)?;
+                    let moved = self.call_hook(from, "Move", move_args, f, depth)?;
                     if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Discard);
                         return Ok(Outcome::Yielded);
@@ -3588,7 +3726,7 @@ impl<'a> Vm<'a> {
                     let n = match v.tag {
                         0x28 if v == WORLD_CONTENTS => f.world_contents_len(),
                         0x28 => {
-                            if let Some(count) = f.area_contents_len(v.data) {
+                            if let Some(count) = f.atom_contents_len(v.data) {
                                 stack.push(Val::num(count as f32));
                                 continue;
                             }
@@ -3762,7 +3900,7 @@ impl<'a> Vm<'a> {
                     } else if lst == WORLD_CONTENTS {
                         out = f.world_contents_index(idx);
                     } else if lst.tag == 0x28 {
-                        if let Some(value) = f.area_contents_index(lst.data, idx) {
+                        if let Some(value) = f.atom_contents_index(lst.data, idx) {
                             self.check_gc_read(f, value);
                             stack.push(value);
                             continue;
@@ -3772,17 +3910,9 @@ impl<'a> Vm<'a> {
                         }
                         if let Some(proxy) = proxy {
                             if idx.tag == 0x06 {
-                                if let VarProxy::Obj(owner) = proxy {
-                                    let cache = f.cache.replace(Val::object(owner));
-                                    self.ensure_vis_field(f, idx.data);
-                                    f.set_cache(cache);
-                                }
-                                out = match proxy {
-                                    VarProxy::Obj(owner) if idx.data == f.world.parent_type_id => self
-                                        .root_parented_datum(f, owner)
-                                        .unwrap_or_else(|| vars_value(f, proxy, idx.data)),
-                                    _ => vars_value(f, proxy, idx.data),
-                                };
+                                out = self.vars_read_field(f, proxy, idx.data)?;
+                            } else if idx.tag == 0x2a {
+                                out = f.lists().index_get(lst.data, idx);
                             }
                         } else {
                             out = f.lists().index_get(lst.data, idx);
@@ -3845,7 +3975,9 @@ impl<'a> Vm<'a> {
                     if self.call_operator_args(f, lst, "[]=", &[idx, value], depth)?.is_some() {
                         continue;
                     }
-                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some() {
+                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some()
+                        || (lst.tag == 0x28 && f.world.contents.borrow().atom_of_view(lst.data).is_some())
+                    {
                         return Err("cannot write to indexed value in this type of list".into());
                     }
                     if lst.tag == 0x06 {
@@ -3870,35 +4002,11 @@ impl<'a> Vm<'a> {
                         let proxy_opt = f.world.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
-                                if let Some(p) = &f.world.region_profile { p.proxy(f, proxy, idx.data, value, true); }
-                                // `A.vars["filters"] = x` is the same var write as
-                                // `A.filters = x`, including scalar-filter and null
-                                // normalisation. It bypasses `assign`, so do it here.
-                                if let VarProxy::Obj(owner) = proxy
-                                    && idx.data == self.filters_id()
-                                    && (value.tag == 0x00 || value.tag == 0x28 || self.is_filter(value))
-                                {
-                                    let list = self.filters_list_for(f, owner, value);
-                                    vars_set(f, proxy, idx.data, list);
-                                    continue;
-                                }
-                                let handled = match proxy {
-                                    VarProxy::Obj(owner) => self
-                                        .assign_player_field(f, owner, idx.data, value, depth)?,
-                                    VarProxy::World | VarProxy::Global => false,
-                                };
-                                // `A.vars["icon"] = I` keeps a cache file of I,
-                                // as `A.icon = I` does.
-                                let value = match proxy {
-                                    VarProxy::Obj(owner) if idx.data == self.icon_field
-                                        && matches!(value.tag, PIXELS | 0x29 | 0x0c)
-                                        && self.has_appearance_var(f, Val::object(owner)) =>
-                                        self.appearance_icon(value),
-                                    _ => value,
-                                };
-                                if !handled && !self.builtin_vars_write(f, proxy, idx.data, value)? {
-                                    vars_set(f, proxy, idx.data, value);
-                                }
+                                self.vars_write_field(f, proxy, idx.data, value, depth)?;
+                            } else if idx.tag == 0x2a {
+                                return Err("cannot write to indexed value in this type of list".into());
+                            } else {
+                                return Err("bad index".into());
                             }
                         } else {
                             f.lists().index_set(lst.data, idx, value);
@@ -4077,6 +4185,10 @@ impl<'a> Vm<'a> {
                 0x82 => {
                     let bv = stack.pop().unwrap_or(Val::null());
                     let av = stack.pop().unwrap_or(Val::null());
+                    if let Some(r) = self.call_operator(f, av, "<<", bv, depth)? {
+                        stack.push(r);
+                        continue;
+                    }
                     if let Some(rule) = self.arith_rule("<<", av, bv) {
                         if let Some(error) = self.arith_error(f, "<<", av, bv, &rule) {
                             return Err(error);
@@ -4091,6 +4203,10 @@ impl<'a> Vm<'a> {
                 0x83 => {
                     let bv = stack.pop().unwrap_or(Val::null());
                     let av = stack.pop().unwrap_or(Val::null());
+                    if let Some(r) = self.call_operator(f, av, ">>", bv, depth)? {
+                        stack.push(r);
+                        continue;
+                    }
                     if let Some(rule) = self.arith_rule(">>", av, bv) {
                         if let Some(error) = self.arith_error(f, ">>", av, bv, &rule) {
                             return Err(error);
@@ -4732,6 +4848,17 @@ impl<'a> Vm<'a> {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
                     if op >= 0x39 {
+                        let sym = match op {
+                            0x39 => "<",
+                            0x3a => ">",
+                            0x3b => "<=",
+                            _ => ">=",
+                        };
+                        if let Some(r) = self.call_operator(f, a, sym, b, depth)? {
+                            f.flag = self.truthy(&r);
+                            stack.push(r);
+                            continue;
+                        }
                         use super::arith::Compare;
                         match super::arith::compare_rule(a, b) {
                             Some(Compare::Left) => {
@@ -4818,20 +4945,42 @@ impl<'a> Vm<'a> {
                     }
                     self.ensure_overlay_list(f, &var);
                     let a = get_var(f, &var);
-                    if matches!(op, 0x45 | 0x46) && a.tag == 0x28 {
-                        let area = f.world.contents.borrow().area_of_view(a.data);
-                        if let Some(area) = area {
-                            if op == 0x45 {
-                                self.add_area_contents(f, area, b)?;
-                            } else {
+                    if matches!(op, 0x45 | 0x46 | 0x4a | 0x4b | 0x4c)
+                        && a.tag == 0x28
+                        && (f.world.vars_proxies.borrow().contains_key(&a.data)
+                            || f.world.args_lists.borrow().contains(a.data))
+                    {
+                        return Err(match op {
+                            0x45 | 0x4b => "cannot append to list".into(),
+                            _ => "cannot remove from list".into(),
+                        });
+                    }
+                    if matches!(op, 0x45 | 0x46 | 0x4b) && a.tag == 0x28 {
+                        let view = f.world.contents.borrow().atom_of_view(a.data);
+                        if let Some((owner, kind)) = view {
+                            if op == 0x46 {
                                 self.dm_sub_inplace(f, a, b);
+                            } else if kind == 0x0b {
+                                self.add_area_contents(f, owner, b)?;
+                            } else {
+                                self.add_atom_contents(f, owner, b)?;
                             }
-                            // The saved view and the direct field address the same area.
+                            // The saved view and the direct field address the same atom.
                             // Storing the view back would replace and replay its contents.
                             continue;
                         }
                     }
                     // `overlays += x` / `|=` / `-=` convert x to appearances (dd.exe).
+                    if matches!(op, 0x45 | 0x46 | 0x4a | 0x4b | 0x4c)
+                        && a.tag == 0x28
+                        && (f.world.vars_proxies.borrow().contains_key(&a.data)
+                            || f.world.args_lists.borrow().contains(a.data))
+                    {
+                        return Err(match op {
+                            0x45 | 0x4b => "cannot append to list".into(),
+                            _ => "cannot remove from list".into(),
+                        });
+                    }
                     if matches!(op, 0x45 | 0x46 | 0x4b) && a.tag == 0x28 {
                         let edit = if op == 0x46 {
                             super::appearance::OverlayOp::Remove
@@ -5115,6 +5264,10 @@ impl<'a> Vm<'a> {
                         self.savefile_output(f, target.data, value, depth)?;
                         continue;
                     }
+                    // Datum `operator<<` overload intercepts output form (`b << v`).
+                    if target.tag == 0x29 && self.call_operator(f, target, "<<", value, depth)?.is_some() {
+                        continue;
+                    }
                     // `target << sound(...)` plays a sound; it is not text.
                     // Rendering the value here produced the literal "/sound" in
                     // chat, because the built-in datum stringifies to its path.
@@ -5162,6 +5315,11 @@ impl<'a> Vm<'a> {
                     let target = stack.pop().unwrap_or(Val::null());
                     let pat = self.string_raw.get(pid as usize).map(Vec::as_slice).unwrap_or_default();
                     let out = self.format_in(f, pat, &argv, depth)?;
+                    if self.has_operator(target, "<<") {
+                        let arg = Val { tag: 0x06, data: self.alloc_string(out) };
+                        self.call_operator(f, target, "<<", arg, depth)?;
+                        continue;
+                    }
                     self.output(target, &out)?;
                 }
                 0x71 | 0x72 | 0x73 => {
@@ -5941,6 +6099,65 @@ impl<'a> Vm<'a> {
                         }
                     }
                 }
+                // `load_ext(lib, func)`: resolve and cache an external function handle.
+                0x17f => {
+                    let argc = *words.get(pc).unwrap_or(&0) as usize;
+                    pc += 1;
+                    let args = pop_arguments(stack, argc);
+                    stack.push(self.make_pixloc(f, &args)?);
+                }
+                0x179 => {
+                    let function = stack.pop().unwrap_or_else(Val::null);
+                    let library = stack.pop().unwrap_or_else(Val::null);
+                    let lib = self.render_val(&library);
+                    let func = self.render_val(&function);
+                    let symbol = super::byondapi::parse_function(&func).map_or(func.as_str(), |(name, _)| name);
+                    if !super::native::shimmed_library(&lib) {
+                        if let Err(err) = super::native::resolve(&self.base_dir, &lib, symbol) {
+                            super::native::warn_once(&lib, &func, &err);
+                            return Err(super::native::missing_procedure_error());
+                        }
+                    }
+                    let mut table = f.world.loaded_ext.borrow_mut();
+                    let idx = table.iter().position(|(l, fn_name)| l == &lib && fn_name == &func).unwrap_or_else(|| {
+                        let i = table.len();
+                        table.push((lib, func));
+                        i
+                    });
+                    stack.push(Val { tag: EXT_FN_TAG, data: idx as u32 });
+                }
+                // `call_ext(loaded)(args...)` and `call_ext(loaded)(arglist(L))`.
+                0x17a | 0x17b => {
+                    let args = if op == 0x17a {
+                        let argc = *words.get(pc).unwrap_or(&0) as usize;
+                        pc += 1;
+                        let start = stack.len().checked_sub(argc).ok_or("missing external call arguments")?;
+                        stack.split_off(start)
+                    } else {
+                        let list = stack.pop().unwrap_or_else(Val::null);
+                        if list.tag == 0x28 { f.list_items(list.data) } else { Vec::new() }
+                    };
+                    let handle = stack.pop().unwrap_or_else(Val::null);
+                    let pair = (handle.tag == EXT_FN_TAG)
+                        .then(|| f.world.loaded_ext.borrow().get(handle.data as usize).cloned())
+                        .flatten();
+                    let Some((lib, func)) = pair else {
+                        return Err(format!("{} is not an external function", self.describe_arg(f, handle)));
+                    };
+                    let library = Val { tag: 0x06, data: self.alloc_string(lib) };
+                    let function = Val { tag: 0x06, data: self.alloc_string(func) };
+                    match self.call_ext(f, depth, library, function, &args)? {
+                        super::byondapi::ApiCall::Value(v) => stack.push(v),
+                        super::byondapi::ApiCall::Wait(h) => {
+                            crate::engine::park::park(self, words, pc, stack, f, h);
+                            return Ok(Outcome::Yielded);
+                        }
+                        super::byondapi::ApiCall::Await(id) => {
+                            self.byondapi_park(words, pc, stack, f, id);
+                            return Ok(Outcome::Yielded);
+                        }
+                    }
+                }
                 // `A := B`: A's operator:=(B) when A is a datum that has one, keeping A
                 // (or the non-null result); otherwise a plain assignment.
                 0x15a => {
@@ -6115,7 +6332,17 @@ impl<'a> Vm<'a> {
     /// The positional storage used by these opcodes excludes virtual contents and alist keys.
     /// An alist can still have positional entries written through the native list API.
     pub(super) fn positional_items(&self, list: Val) -> Vec<Val> {
-        if list.tag == 0x28 { self.lists().positional_items(list.data) } else { Vec::new() }
+        if list.tag != 0x28 {
+            return Vec::new();
+        }
+        let contents = self.world.contents.borrow();
+        if let Some((owner, kind)) = contents.atom_of_view(list.data)
+            && kind != 0x0b
+        {
+            return contents.atom_items(owner).map(Val::object).collect();
+        }
+        drop(contents);
+        self.lists().positional_items(list.data)
     }
 
     /// Resolve a DM output target to VM object ids of `/client` instances.
@@ -6288,6 +6515,7 @@ impl<'a> Vm<'a> {
         let (tx0, tx1) = (query.x0.div_euclid(sx), (query.x1 - 1).div_euclid(sx) + 2);
         let (ty0, ty1) = (query.y0.div_euclid(sy), (query.y1 - 1).div_euclid(sy) + 2);
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 let Some(turf) = self.turf_at(tx, ty, z) else { continue };
@@ -6295,12 +6523,14 @@ impl<'a> Vm<'a> {
                 if turf_box.overlaps(&query) && Some(turf) != skip {
                     out.push(Val::object(turf));
                 }
-                let members: Vec<u32> = f.world.contents.borrow().get(turf).to_vec();
+                let members: Vec<u32> = f.world.contents.borrow().atom_items(turf).collect();
                 for item in members {
                     if Some(item) == skip || !matches!(object_tag(f, item), 0x08 | 0x09) {
                         continue;
                     }
-                    if self.pixel_box(f, Val::object(item)).is_some_and(|(b, _)| b.overlaps(&query)) {
+                    if self.pixel_box(f, Val::object(item)).is_some_and(|(b, _)| b.overlaps(&query))
+                        && seen.insert(item)
+                    {
                         out.push(Val::object(item));
                     }
                 }
@@ -6889,8 +7119,13 @@ impl<'a> Vm<'a> {
 
     fn write_receiver(&self, f: &Frame, owner: Val, member: &Var) -> Result<(), String> {
         f.set_cache(owner);
-        if let Var::Field(id) = *member && matches!(owner.tag, 0x00 | 0x06 | 0x2A) {
-            return Err(format!("Cannot modify {}.{}.", self.describe_arg(f, owner), self.string_of(id)));
+        if let Var::Field(id) = *member {
+            if matches!(owner.tag, 0x00 | 0x06 | 0x2A) {
+                return Err(format!("Cannot modify {}.{}.", self.describe_arg(f, owner), self.string_of(id)));
+            }
+            if owner.tag == PROC_REF {
+                return Err(format!("Cannot write to callee.{}.", self.string_of(id)));
+            }
         }
         Ok(())
     }
@@ -7036,6 +7271,9 @@ impl<'a> Vm<'a> {
                 return Err(if key.tag == 0x2a { "cannot write to indexed value in this type of list" } else { "bad index" }.into());
             }
             self.check_list_index(f)?;
+            if f.world.contents.borrow().atom_of_view(receiver.data).is_some() {
+                return Err("cannot write to indexed value in this type of list".into());
+            }
             self.overlay_index_write(receiver)?;
         }
         if matches!(var, Var::Field(id) if id == f.world.len_id)
@@ -7053,6 +7291,9 @@ impl<'a> Vm<'a> {
         }
         // `P.x = 1` through a typepath value (dd.exe: "Cannot modify /obj/item.x.").
         let cache = f.cache.get();
+        if let Var::Field(id) = var && cache.tag == PROC_REF {
+            return Err(format!("Cannot write to callee.{}.", self.string_of(id)));
+        }
         if let Var::Field(id) = var
             && matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20)
             && let Some(path) = self.class_paths.get(cache.data as usize)
@@ -7127,18 +7368,23 @@ impl<'a> Vm<'a> {
         {
             return Ok(());
         }
-        // `M.vars["key"] = value` reaches `set_var` through the vars proxy; run
-        // the same player-linkage path so `.vars` writes behave like `M.key`.
+        // `A.vars["key"] = value` reaches `assign_resolved` through Var::CacheIndex;
+        // dispatch through the same field-write hook path as ListSet.
         if matches!(var, Var::CacheIndex) {
             let list = f.cache.get();
             let proxy = f.world.vars_proxies.borrow().get(&list.data).copied();
             if list.tag == 0x28
-                && let Some(VarProxy::Obj(owner)) = proxy
+                && let Some(proxy) = proxy
             {
                 let key = f.cache_key.get();
-                if key.tag == 0x06 && self.assign_player_field(f, owner, key.data, value, depth)? {
+                if key.tag == 0x06 {
+                    self.vars_write_field(f, proxy, key.data, value, depth)?;
                     return Ok(());
                 }
+                if key.tag == 0x2a {
+                    return Err("cannot write to indexed value in this type of list".into());
+                }
+                return Err("bad index".into());
             }
         }
         if let Var::Field(id) = var
@@ -7193,9 +7439,16 @@ impl<'a> Vm<'a> {
         };
         let saved = field.is_some_and(|id| {
             let receiver = f.cache.get();
-            if receiver.tag != 0x29 { return false; }
-            let Some(class) = f.heap().allocated_class(receiver.data) else { return false };
-            let class = class as usize;
+            let class = if receiver.tag == 0x29 {
+                f.heap().allocated_class(receiver.data).map(|c| c as usize)
+            } else if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+                Some(receiver.data as usize)
+            } else if receiver.tag == CLIENT_BUILTIN_VARS_TAG {
+                f.world.client_class.map(|c| c as usize)
+            } else {
+                None
+            };
+            let Some(class) = class else { return false };
             if f.world.class_var_order.get(class).is_some_and(|vars| vars.contains(&id)) {
                 return self.class_saved_vars.get(class).is_some_and(|vars| vars.contains(&id));
             }
@@ -7220,7 +7473,7 @@ impl<'a> Vm<'a> {
     const NON_PLAIN_FIELD_NAMES: &'static [&'static str] = &[
         "len", "vars", "type", "parent_type", "contents", "x", "y", "z", "size",
         "appearance", "transform", "icon", "overlays", "underlays", "verbs", "filters",
-        "vis_flags", "vis_contents", "vis_locs", "group", "locs", "key", "ckey", "tag",
+        "vis_flags", "vis_contents", "vis_locs", "group", "locs", "key", "ckey", "tag", "pixloc",
         "dir", "loc", "fps", "tick_lag", "color",
     ];
 
@@ -7556,6 +7809,9 @@ impl<'a> Vm<'a> {
                     _ => {}
                 }
             }
+            if cache == WORLD && self.string_of(id) == "cache_lifespan" {
+                return Err("Cannot read from world.cache_lifespan.".into());
+            }
             if cache.tag == super::appearance::APPEARANCE {
                 return Ok(self.appearance_field_owned(f, cache, id));
             }
@@ -7564,6 +7820,31 @@ impl<'a> Vm<'a> {
                 if self.has_appearance_var(f, owner) {
                     return Ok(self.read_appearance(f, owner));
                 }
+            }
+        }
+        if matches!(var, Var::CacheIndex) {
+            let list = f.cache.get();
+            let key = f.cache_key.get();
+            if list.tag == 0x28 && key.tag == 0x06
+                && let Some(proxy) = f.world.vars_proxies.borrow().get(&list.data).copied()
+            {
+                let mut out = self.vars_read_field(f, proxy, key.data)?;
+                if let VarProxy::Obj(owner) = proxy
+                    && key.data == self.transform_id
+                    && self.has_appearance_var(f, Val::object(owner))
+                {
+                    if out.tag == 0 {
+                        out = Val::object(self.shared_transform.get());
+                    }
+                    if let Some(copy) = self.copy_matrix_value(f, out) {
+                        out = copy;
+                    }
+                }
+                self.check_gc_read(f, out);
+                if out.tag == 0x28 && f.lists().is_dead(out.data) {
+                    return Ok(Val::null());
+                }
+                return Ok(out);
             }
         }
         let field_id = match var {
@@ -7636,13 +7917,178 @@ impl<'a> Vm<'a> {
         // atom's (and its class's) value alone (dd.exe, compiledbuiltins T15). dd.exe
         // refuses writes into a run-time colour matrix list; rustyond copies that too.
         if out.tag == 0x28
-            && let Var::Field(id) = *var
+            && !is_typepath_list_default(out)
+            && let Some(id) = field_id
             && self.strings.get(id as usize).is_some_and(|s| s == "color")
-            && f.cache.get().tag == 0x29
+            && (f.cache.get().tag == 0x29 || matches!(var, Var::Initial(_)))
         {
             return Ok(Val { tag: 0x28, data: f.lists().copy(out.data, None) });
         }
         Ok(out)
+    }
+
+    pub(super) fn vars_read_field(&self, f: &Frame, proxy: VarProxy, name: u32) -> Result<Val, String> {
+        match proxy {
+            VarProxy::Obj(owner) => {
+                let target = Val::object(owner);
+                if let Some(class) = f.heap().class_of(owner) {
+                    let field_name = self.string_of(name);
+                    if let Some((_, slot, flag)) = self.class_var_decl(class as usize, &field_name)
+                        && (flag == 1 || (flag & 2) != 0)
+                        && let Some(&val) = f.world.globals.borrow().get(slot)
+                    {
+                        return Ok(val);
+                    }
+                }
+                if name == self.appearance_id() && self.has_appearance_var(f, target) {
+                    return Ok(self.read_appearance(f, target));
+                }
+                if self.is_savefile(target)
+                    && let Some(v) = self.savefile_var(f, owner, name)
+                {
+                    return Ok(v);
+                }
+                let cache = f.cache.replace(target);
+                self.ensure_vis_field(f, name);
+                self.ensure_overlay_list(f, &Var::Field(name));
+                f.set_cache(cache);
+                let out = if name == f.world.parent_type_id {
+                    self.root_parented_datum(f, owner)
+                        .unwrap_or_else(|| vars_value(f, proxy, name))
+                } else {
+                    vars_value(f, proxy, name)
+                };
+                if out.tag == 0x28
+                    && self.strings.get(name as usize).is_some_and(|s| s == "color")
+                {
+                    return Ok(Val { tag: 0x28, data: f.lists().copy(out.data, None) });
+                }
+                Ok(out)
+            }
+            VarProxy::World => {
+                if self.string_of(name) == "cache_lifespan" {
+                    return Err("Cannot read from world.cache_lifespan.".into());
+                }
+                Ok(vars_value(f, proxy, name))
+            }
+            VarProxy::Global => Ok(vars_value(f, proxy, name)),
+        }
+    }
+
+    pub(super) fn vars_write_field(
+        &self,
+        f: &mut Frame,
+        proxy: VarProxy,
+        name: u32,
+        value: Val,
+        depth: usize,
+    ) -> Result<(), String> {
+        if let Some(p) = &f.world.region_profile {
+            p.proxy(f, proxy, name, value, true);
+        }
+        match proxy {
+            VarProxy::Global => {
+                self.global_index_write(f, Val { tag: 0x06, data: name }, value)
+            }
+            VarProxy::World => {
+                if !self.builtin_vars_write(f, proxy, name, value)? {
+                    vars_set(f, proxy, name, value);
+                }
+                Ok(())
+            }
+            VarProxy::Obj(owner) => {
+                let target = Val::object(owner);
+                if let Some(class) = f.heap().class_of(owner) {
+                    let field_name = self.string_of(name);
+                    if let Some((owner_class, slot, flag)) = self.class_var_decl(class as usize, &field_name) {
+                        if flag & 2 != 0 {
+                            let path = self.class_paths.get(owner_class).map_or("", String::as_str);
+                            return Err(format!("Cannot write to {path}/var/const/{field_name}"));
+                        }
+                        if flag == 1 {
+                            let mut globals = f.world.globals.borrow_mut();
+                            if let Some(cell) = globals.get_mut(slot) {
+                                let old = *cell;
+                                *cell = value;
+                                drop(globals);
+                                super::refcount::counted::track_replace(&f.world.ref_counts, Some(old), Some(value));
+                                super::refcount::RefCounts::guard_dirty_global(&f.world.ref_counts, slot);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                let field_var = Var::Field(name);
+                // Match direct `A.var = value` hooks: vis, read-only/builtin,
+                // appearance, transform, icon, overlays, filters, client images,
+                // player linkage, and savefiles.
+                let saved_cache = f.cache.replace(target);
+                let vis_res = self.vis_assign(f, &field_var, value);
+                f.set_cache(saved_cache);
+                let value = match vis_res? {
+                    super::vis::VisWrite::Pass => value,
+                    super::vis::VisWrite::Done => return Ok(()),
+                    super::vis::VisWrite::Store(normalized) => {
+                        vars_set(f, proxy, name, normalized);
+                        return Ok(());
+                    }
+                };
+                if self.builtin_vars_write(f, proxy, name, value)? {
+                    return Ok(());
+                }
+                if name == self.appearance_id() && self.has_appearance_var(f, target) {
+                    self.write_appearance(f, owner, value);
+                    return Ok(());
+                }
+                let value = if name == self.transform_id && self.has_appearance_var(f, target) {
+                    if value.tag == 0 || (value.tag == 0x2a && value.as_f32() == 0.0) {
+                        Val::object(self.shared_transform.get())
+                    } else {
+                        self.matrix_components(f, value)
+                            .and_then(|m| self.new_matrix(f, m))
+                            .unwrap_or(value)
+                    }
+                } else {
+                    value
+                };
+                let value = if name == self.icon_field
+                    && matches!(value.tag, PIXELS | 0x29 | 0x0c)
+                    && self.has_appearance_var(f, target)
+                {
+                    self.appearance_icon(value)
+                } else {
+                    value
+                };
+                let saved_cache = f.cache.replace(target);
+                let overlay_list = self.overlay_assign(f, &field_var, value);
+                f.set_cache(saved_cache);
+                if let Some(list) = overlay_list {
+                    vars_set(f, proxy, name, list);
+                    return Ok(());
+                }
+                if name == self.filters_id()
+                    && (value.tag == 0x00 || value.tag == 0x28 || self.is_filter(value))
+                {
+                    let list = self.filters_list_for(f, owner, value);
+                    vars_set(f, proxy, name, list);
+                    return Ok(());
+                }
+                if let Some(list) = self.client_images_field(f, owner, name) {
+                    return self.assign_client_images(f, list, value);
+                }
+                if self.assign_player_field(f, owner, name, value, depth)? {
+                    return Ok(());
+                }
+                if self.any_savefile()
+                    && self.is_savefile(target)
+                    && self.savefile_set_var(owner, name, value)
+                {
+                    return Ok(());
+                }
+                vars_set(f, proxy, name, value);
+                Ok(())
+            }
+        }
     }
 
     /// `x.parent_type` of an instance of a built-in datum class the DMB parents to the
@@ -7656,7 +8102,7 @@ impl<'a> Vm<'a> {
             return None;
         }
         let parent = *self.world.class_parents.get(class)?;
-        if !(parent == 0 || parent == 0xFFFF) {
+        if parent != 0xFFFF && (parent as usize) < self.class_paths.len() {
             return None;
         }
         let datum = self.class_paths.iter().position(|p| p == "/datum")?;
@@ -7700,6 +8146,8 @@ impl<'a> Vm<'a> {
             f.heap().allocated_class(subject.data).map(|class| class as usize)
         } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
             Some(subject.data as usize)
+        } else if subject.tag == CLIENT_BUILTIN_VARS_TAG {
+            f.world.client_class.map(|class| class as usize)
         } else {
             None
         };
@@ -7747,13 +8195,18 @@ fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
     if lst.tag != 0x28 || idx.tag != 0x2a || lst == WORLD_CONTENTS {
         return Ok(());
     }
-    if f.world.vars_proxies.borrow().contains_key(&lst.data)
-        || f.lists().is_alist(lst.data)
-        || f.world.contents.borrow().area_of_view(lst.data).is_some()
-    {
+    if f.lists().is_alist(lst.data) {
         return Ok(());
     }
-    let len = f.lists().len(lst.data);
+    let atom_view = f.world.contents.borrow().atom_of_view(lst.data);
+    let len = if let Some((owner, kind)) = atom_view {
+        if kind == 0x0b {
+            return Ok(());
+        }
+        f.world.contents.borrow().atom_items_len(owner)
+    } else {
+        f.lists().len(lst.data)
+    };
     let i = idx.as_f32();
     if !(i >= 1.0) || i as usize > len {
         return Err("list index out of bounds".into());

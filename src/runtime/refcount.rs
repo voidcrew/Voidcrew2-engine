@@ -1019,6 +1019,9 @@ impl Walk<'_, '_> {
                 if contents.vis.locs_list(id as u32) == Some(target.data) {
                     return Some(format!("object id={id} vis_locs view"));
                 }
+                if contents.contents_view(id as u32) == Some(target.data) {
+                    return Some(format!("object id={id} contents view"));
+                }
             }
             for &(field, value) in &fields {
                 if value == target {
@@ -1125,7 +1128,11 @@ impl Walk<'_, '_> {
                 if kind == 0x0B {
                     count(v);
                 }
-                for list in [contents.vis.contents_list(v.data), contents.vis.locs_list(v.data)]
+                for list in [
+                    contents.vis.contents_list(v.data),
+                    contents.vis.locs_list(v.data),
+                    contents.contents_view(v.data),
+                ]
                     .into_iter().flatten()
                 {
                     let view = Val { tag: 0x28, data: list };
@@ -1206,10 +1213,10 @@ impl<'a> Vm<'a> {
                     && counts.vars_memo(v.data).is_some_and(|view| {
                         view.tag == 0x28 && self.world.vars_proxies.borrow().get(&view.data) == Some(&VarProxy::Obj(v.data))
                             && counts.edges.one_incoming_edge(view) && !direct(view)
-                            && !counts.is_pinned(view.data) && self.world.contents.borrow().vis.view(view.data).is_none()
+                            && !counts.is_pinned(view.data) && !self.world.contents.borrow().is_live_view(view.data)
                     });
                 (counts.edges.might_hold(v) && !isolated_pair) || direct(v)
-                    || (v.tag == 0x28 && (counts.is_pinned(v.data) || self.world.contents.borrow().vis.view(v.data).is_some()))
+                    || (v.tag == 0x28 && (counts.is_pinned(v.data) || self.world.contents.borrow().is_live_view(v.data)))
                     || (v.tag == 0x29 && (counts.keyed_mobs.contains(&v.data) || counts.soft_dels.contains(&v.data)))
             };
             if v.tag == 0x29 && (matches!(self.heap().kind_of(v.data), 0x08 | 0x09)
@@ -1381,11 +1388,12 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn ordinary_list(&self, id: u32) -> bool {
         self.lists().is_live(id) && !self.world.ref_counts.borrow().is_pinned(id)
-            && self.world.contents.borrow().vis.view(id).is_none() && !self.world.vars_proxies.borrow().contains_key(&id)
+            && !self.world.contents.borrow().is_live_view(id) && !self.world.vars_proxies.borrow().contains_key(&id)
     }
 
     pub(super) fn list_has_mutation_protocol(&self, id: u32) -> bool {
-        self.world.contents.borrow().vis.view(id).is_some() || self.overlay_list_owner(id).is_some()
+        self.world.contents.borrow().is_live_view(id) || self.world.args_lists.borrow().contains(id)
+            || self.overlay_list_owner(id).is_some()
             || self.client_image_list_owner(id).is_some() || self.client_screen_owner(id).is_some()
             || self.verb_list_owners.borrow().contains_key(&id)
             || self.known_filter_list_owner(Val { tag: 0x28, data: id }).is_some()
@@ -1969,6 +1977,7 @@ impl<'a> Vm<'a> {
         let contents = self.world.contents.borrow();
         owners.extend(contents.members_iter().map(|(&id, _)| id).filter(|&id| is_tile(id)));
         owners.extend(contents.vis.owners().filter(|&id| is_tile(id)));
+        owners.extend(contents.atom_view_owners().filter(|&id| is_tile(id)));
         owners.extend(memos.keys().copied().filter(|&id| is_tile(id)));
     }
 
@@ -2525,7 +2534,7 @@ impl<'a> Vm<'a> {
                 continue;
             }
             if tag == 0x28 {
-                if id == u32::MAX || (self.lists().is_dead(id) && !self.world.contents.borrow().vis.expired.contains(&id))
+                if id == u32::MAX || (self.lists().is_dead(id) && !self.world.contents.borrow().is_expired_view(id))
                     || self.world.ref_counts.borrow().is_pinned(id) {
                     continue;
                 }
@@ -2709,7 +2718,7 @@ impl<'a> Vm<'a> {
                 continue;
             }
             if tag == 0x28 {
-                if id == u32::MAX || (self.lists().is_dead(id) && !self.world.contents.borrow().vis.expired.contains(&id))
+                if id == u32::MAX || (self.lists().is_dead(id) && !self.world.contents.borrow().is_expired_view(id))
                     || self.world.ref_counts.borrow().is_pinned(id) {
                     continue;
                 }
@@ -2729,7 +2738,7 @@ impl<'a> Vm<'a> {
                 if matches!(self.world.vars_proxies.borrow().get(&id), Some(VarProxy::Obj(owner)) if is_tile(*owner)) {
                     self.world.vars_proxies.borrow_mut().remove(&id);
                 }
-                self.world.contents.borrow_mut().vis.expired.remove(&id);
+                self.world.contents.borrow_mut().clear_expired_view(id);
                 self.lists().collect(id);
                 if stats {
                     SETTLE_KILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -258,7 +258,7 @@ fn closest(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             .world
             .contents
             .borrow()
-            .area_of_view(list.data)
+            .atom_of_view(list.data)
             .is_some()
     {
         return state.decline();

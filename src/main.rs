@@ -368,6 +368,7 @@ fn start_client(
         // is_banned_from() miss the connected client and hit the SQL fallback.
         ("ckey", text(&runtime::ckey(&login.key))),
         ("key", text(&login.key)),
+        ("gender", text(&login.gender)),
         ("connection", text("seeker")),
         ("address", text(&login.addr.ip().to_string())),
         ("computer_id", text(&login.computer_id)),
@@ -4199,6 +4200,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
     if tile_w != tile_h {
         world_text_fields.push((icon_size_id, format!("{tile_w}x{tile_h}")));
     }
+    let hub_password_id = id_of("hub_password");
+    if hub_password_id != 0xFFFF {
+        world_text_fields.push((hub_password_id, String::new()));
+    }
     let mut world_fields = HashMap::from([
         (id_of("name"), Val { tag: 0x06, data: world_name }),
         (id_of("hub"), layout.as_ref().and_then(|l| l.world_hub)
@@ -4250,6 +4255,14 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         globals,
         global_vars,
         class_defaults: defaults,
+        mob_default_keys: Vec::new(),
+        multitile_classes: Vec::new(),
+        bound_x_id: id_of("bound_x"),
+        bound_y_id: id_of("bound_y"),
+        bound_width_id: id_of("bound_width"),
+        bound_height_id: id_of("bound_height"),
+        step_x_id: id_of("step_x"),
+        step_y_id: id_of("step_y"),
         control_freak,
         show_verb_panel,
         preload_rsc,
@@ -4275,6 +4288,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         z_id,
         size_id,
         vectors: Default::default(),
+        pixlocs: Default::default(),
+        pixloc_id: id_of("pixloc"),
+        loaded_ext: Default::default(),
         loc_id_spatial,
         density_id,
         vars_id,
@@ -4326,10 +4342,16 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
             map_cpu_id: strings.iter().position(|s| s == "map_cpu").map_or(u32::MAX, |i| i as u32),
             ..Default::default()
         },
+        alist_class: class_paths.iter().position(|p| p == "/alist").map(|i| i as u32),
+        vector_class: class_paths.iter().position(|p| p == "/vector").map(|i| i as u32),
+        callee_class: class_paths.iter().position(|p| p == "/callee").map(|i| i as u32),
+        pixloc_class: class_paths.iter().position(|p| p == "/pixloc").map(|i| i as u32),
+        client_class: class_paths.iter().position(|p| p == "/client").map(|i| i as u32),
         dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
         class_parents,
         dead_lists: engine::phase::PhaseCell::new(runtime::IdBits::for_heap()),
         assoc_only: Default::default(),
+        args_lists: Default::default(),
         lent_ids: Default::default(),
         tag_ids: Default::default(),
         tag_index: Default::default(),
@@ -4337,6 +4359,76 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         tag_defaults: Default::default(),
         ref_counts,
     };
+    if let Some(l) = &layout {
+        let mut mob_default_keys = vec![None; l.class_list.len()];
+        for i in 0..l.class_list.len() {
+            if !class_paths.get(i).is_some_and(|p| class_type_tag(p) == 0x08) {
+                continue;
+            }
+            let mut key_sid = None;
+            let mut ci = i;
+            for _ in 0..64 {
+                if let Some(k) = l.mob_keys.get(ci).copied().flatten() {
+                    key_sid = Some(k);
+                    break;
+                }
+                let p = l.class_list[ci].parent;
+                if p != 0xFFFF && (p as usize) < l.class_list.len() {
+                    ci = p as usize;
+                } else {
+                    break;
+                }
+            }
+            let Some(key_sid) = key_sid else { continue };
+            let Some(raw_key) = world.strings.get(key_sid as usize).filter(|s| !s.is_empty()) else { continue };
+            let key_val = Val { tag: 0x06, data: key_sid };
+            let ckey_str = runtime::ckey(raw_key);
+            let ckey_val = if ckey_str.is_empty() {
+                Val::null()
+            } else {
+                let id = world.dyn_strings.borrow_mut().intern(&world.strings, ckey_str, || usize::MAX, |_, _| true);
+                Val { tag: 0x06, data: id }
+            };
+            mob_default_keys[i] = Some((key_val, ckey_val));
+            if let Some(defs) = world.class_defaults.get_mut(i) {
+                for &fid in &world.key_ids {
+                    if let Some((_, v)) = defs.iter_mut().find(|(k, _)| *k == fid) {
+                        *v = key_val;
+                    } else {
+                        defs.push((fid, key_val));
+                    }
+                }
+                for &fid in &world.ckey_ids {
+                    if let Some((_, v)) = defs.iter_mut().find(|(k, _)| *k == fid) {
+                        *v = ckey_val;
+                    } else {
+                        defs.push((fid, ckey_val));
+                    }
+                }
+                defs.sort_unstable_by_key(|(k, _)| *k);
+            }
+        }
+        world.mob_default_keys = mob_default_keys;
+        let tw = f32::from(world.tile_w);
+        let th = f32::from(world.tile_h);
+        world.multitile_classes = (0..world.class_defaults.len()).map(|ci| {
+            if !matches!(world.class_tags.get(ci).copied(), Some(0x08 | 0x09)) {
+                return false;
+            }
+            let get = |fid: u32, def: f32| {
+                if fid == 0xFFFF { return def; }
+                world.class_defaults[ci].iter().find(|&&(k, _)| k == fid)
+                    .filter(|&&(_, v)| v.tag == 0x2A)
+                    .map_or(def, |&(_, v)| v.as_f32())
+            };
+            get(world.bound_width_id, tw) != tw
+                || get(world.bound_height_id, th) != th
+                || get(world.bound_x_id, 0.0) != 0.0
+                || get(world.bound_y_id, 0.0) != 0.0
+                || get(world.step_x_id, 0.0) != 0.0
+                || get(world.step_y_id, 0.0) != 0.0
+        }).collect();
+    }
     if exec_idx != usize::MAX || boot || !exec_seq.is_empty() {
         boot_storage.install(&mut world, type_field);
     }

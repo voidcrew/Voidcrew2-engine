@@ -51,3 +51,24 @@
 	var/regex/r = regex("a(\\w)")
 	var/res = r.Replace("xay", /proc/cov_rx_cb)
 	return "[res]|idx=[r.index]|next=[r.next]"
+
+// @cov ref:/regex/var/next
+/proc/t7()
+	var/regex/r = regex("\\d+", "g")
+	var/p1 = r.Find("a11b222c")
+	r.next = 1
+	var/p2 = r.Find("a11b222c")
+	var/p3 = r.Find("a11b222c", 1)
+	return "p1=[p1]|after_reset=[p2]|explicit_start=[p3]"
+
+// @cov ref:/regex/var/next
+/proc/t8()
+	var/regex/r = regex("x", "g")
+	r.Find("xx..x")
+	r.next = 4
+	var/forward = r.Find("xx..x")
+	r.next = null
+	var/rewind = r.Find("xx..x")
+	r.next = 5
+	var/new_text = r.Find("xx")
+	return "[forward]|[rewind]|[new_text]"

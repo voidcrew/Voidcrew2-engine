@@ -1,3 +1,0 @@
-#define PROBE "gap_globalprocs"
-#include "gap_globalprocs.dm"
-#include "../../_shared/oracle.dm"

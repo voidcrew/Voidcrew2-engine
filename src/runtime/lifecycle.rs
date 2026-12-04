@@ -256,8 +256,51 @@ impl Vm<'_> {
                     .map(|v| self.string_of(v.data)).unwrap_or_default();
                 Some(self.config_ban(&arg(0), &arg(1), &arg(2)))
             }
+            "Export" => Some(Ok(self.world_export(f, args))),
             _ => None,
         }
+    }
+
+    /// Built-in `world.Export(Addr, File, Persist, Clients, Method)`.
+    /// For `http://` / `https://` URLs, DD returns an assoc list with at least
+    /// `"STATUS"` and `"CONTENT"` (on connection error: `"STATUS" = "0 (null)"`,
+    /// `"CONTENT" = ""`). For `byond://` or invalid addresses, returns `null`.
+    fn world_export(&self, f: &Frame, args: &[Val]) -> Val {
+        let addr = match args.first().copied().unwrap_or_else(Val::null) {
+            Val { tag: 0x06, data } => self.string_of(data),
+            _ => return Val::null(),
+        };
+        let lower = addr.to_ascii_lowercase();
+        let is_http = lower.starts_with("http://");
+        let is_https = lower.starts_with("https://");
+        if !is_http && !is_https {
+            return Val::null();
+        }
+        let method = args
+            .get(4)
+            .filter(|v| v.tag == 0x06)
+            .map(|v| self.string_of(v.data))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "GET".to_owned());
+        let list_id = f.lists().create(Vec::new(), false);
+        let set_entry = |k: &str, v: &str| {
+            let kv = Val { tag: 0x06, data: self.alloc_string(k.to_owned()) };
+            let vv = Val { tag: 0x06, data: self.alloc_string(v.to_owned()) };
+            f.lists().index_set(list_id, kv, vv);
+        };
+        if is_http
+            && let Some((status, headers, body)) = http_get_raw(&addr[7..], &method)
+        {
+            set_entry("STATUS", &status);
+            for (k, v) in headers {
+                set_entry(&k, &v);
+            }
+            set_entry("CONTENT", &body);
+        } else {
+            set_entry("STATUS", "0 (null)");
+            set_entry("CONTENT", "");
+        }
+        Val { tag: 0x28, data: list_id }
     }
 
     /// The verdict for a `world/IsBanned` result (`decide_ban`).
@@ -273,6 +316,55 @@ impl Vm<'_> {
         let list = (result.tag == 0x28).then_some(&entry as &dyn Fn(&str) -> BanEntry);
         decide_ban(self.truthy(&result), list)
     }
+}
+
+fn http_get_raw(rest: &str, method: &str) -> Option<(String, Vec<(String, String)>, String)> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (h, p.parse::<u16>().ok()?),
+        _ => (authority, 80),
+    };
+    // Only this machine. The engine never contacts BYOND or any other outside host: a remote
+    // address is not even resolved, and the call fails the way an unreachable server does.
+    let ip: std::net::IpAddr = if host.eq_ignore_ascii_case("localhost") {
+        std::net::Ipv4Addr::LOCALHOST.into()
+    } else {
+        host.trim_start_matches('[').trim_end_matches(']').parse().ok()?
+    };
+    if !ip.is_loopback() {
+        return None;
+    }
+    let addr = std::net::SocketAddr::new(ip, port);
+    let timeout = Duration::from_millis(500);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!("{method} {path} HTTP/1.0\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    if buf.is_empty() {
+        return None;
+    }
+    let sep = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&buf[..sep]);
+    let body = String::from_utf8_lossy(&buf[sep + 4..]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next()?;
+    let status = status_line.split_once(' ').map_or("0 (null)", |(_, s)| s).to_owned();
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+        }
+    }
+    Some((status, headers, body))
 }
 
 #[cfg(test)]
