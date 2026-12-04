@@ -161,6 +161,10 @@ fn object_stats() -> bool {
     *ON.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_OBJECT_STATS").is_ok_and(|v| v == "1"))
 }
 
+/// Appearance entries added to the cache per warm step (the deadline is checked
+/// between steps). 1024 took up to 81 ms in one step during init.
+const WARM_APPEARANCE_BATCH: usize = 64;
+
 /// Ticks between the starts of two warm passes over the list rows.
 const WARM_PASS_GAP_TICKS: u64 = 20;
 
@@ -644,7 +648,7 @@ impl Vm<'_> {
         let deadline = start + std::time::Duration::from_micros(budget);
         let statics = self.strings.len() as u32;
         // Each stage makes progress when it runs (at least 63 classes, 1024
-        // appearance entries or one list slice), so a tiny budget still finishes.
+        // appearance entries per batch or one list slice), so a tiny budget still finishes.
         let mut worked = false;
         let ms_since = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
         {
@@ -659,7 +663,7 @@ impl Vm<'_> {
             if cached && state.class_default_values.is_some() {
                 let store = self.appearances.borrow();
                 while state.appearance_cache.upto < store.entries.len() && (!worked || std::time::Instant::now() < deadline) {
-                    state.appearance_cache.extend_some(statics, &store.entries, 1024);
+                    state.appearance_cache.extend_some(statics, &store.entries, WARM_APPEARANCE_BATCH);
                     worked = true;
                 }
             }
@@ -1478,6 +1482,9 @@ mod tests {
                 assert!(s.class_default_values.is_some(), "class defaults built before the scan");
                 assert_eq!(s.appearance_cache.upto, vm.appearances.borrow().entries.len(), "appearance cache built");
                 assert!(s.warm.list_rows >= 3000);
+                let mut batch = AppearanceCache::default();
+                batch.extend_some(vm.strings.len() as u32, &vm.appearances.borrow().entries, WARM_APPEARANCE_BATCH);
+                assert_eq!(batch.upto, WARM_APPEARANCE_BATCH, "one warm step adds a bounded batch");
                 let r = s.warm.report(s.appearance_cache.upto);
                 for k in ["max_defaults_ms", "max_appearances_ms", "max_list_slice_ms", "max_list_freeze_wait_ms"] {
                     assert!(r[k].as_f64().is_some_and(|v| v >= 0.0), "warm report {k}");
