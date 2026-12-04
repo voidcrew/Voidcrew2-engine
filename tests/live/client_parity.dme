@@ -1,0 +1,128 @@
+// Application messages only. The fixture reports fixed synthetic values.
+#include "popup_clicks.dmf"
+
+/world
+    maxx = 3
+    maxy = 3
+    maxz = 1
+    fps = 10
+    view = 1
+
+/obj/emitter
+    name = "particle fixture"
+    icon = 'runtimeicon_mask.dmi'
+
+/particles/test
+    width = 37
+    height = 42
+    count = 9
+    spawning = 2
+    lifespan = 11
+    icon = 'runtimeicon_mask.dmi'
+    icon_state = "right_leg"
+    position = generator("box", list(-1,-2,-3), list(3,4,5))
+    color = "#334455"
+
+/client/proc/stage(label, value)
+    text2file(json_encode(list("stage" = label, "value" = value)), "feature_values.ndjson")
+    src << output("RD_PICTURE [label]", "rdpicture")
+    sleep(1) // Let both send queues publish the marker before the mutation.
+
+/mob/Login()
+    ..()
+    loc = locate(2,2,1)
+    winclone(client, "mapwindow", "earlywindow")
+    winshow(client, "earlywindow", 0)
+    spawn(15)
+        client.exercise()
+
+/client/proc/exercise()
+    var/obj/emitter/e = new(mob.loc)
+    stage("begin", null)
+    for(var/i in 1 to 120)
+        if(fexists("fixture-observer.ready"))
+            break
+        sleep(1)
+    sleep(4)
+    stage("particle-attach", null)
+    var/particles/test/p = new
+    e.particles = p
+    sleep(4)
+    stage("particle-edit", null)
+    p.spawning = 4
+    p.fade = 6
+    sleep(4)
+    stage("particle-keep", null)
+    sleep(4)
+    stage("particle-all", null)
+    p.bound1 = list(-1,-2,-3)
+    p.bound2 = list(4,5,6)
+    p.gravity = list(1,2,3)
+    p.transform = matrix(1,2,3,4,5,6)
+    p.gradient = list(0,"#123456",1,"#89abcd","loop")
+    p.grow = list(0.1,0.2)
+    p.fadein = 3
+    p.icon_state = list("right_leg"=2, "other"=1)
+    p.velocity = generator("sphere", 0, 3)
+    p.friction = 0.9
+    p.drift = list(2,3)
+    p.scale = list(1,2)
+    p.rotation = 30
+    p.spin = generator("num", -2, 3)
+    p.color_change = 0.25
+    sleep(4)
+    stage("particle-clear", null)
+    e.particles = null
+    sleep(4)
+    stage("browse", null)
+    src << browse('client_parity/page.html', "window=fixture;size=180x90")
+    sleep(6)
+    stage("output", null)
+    src << output('client_parity/note.txt', "rdpicture")
+    sleep(6)
+    stage("clear", null)
+    src << output(null, "rdpicture")
+    sleep(4)
+    stage("winset", null)
+    winset(src, "mapwindow", list("title" = "A+B&C=D;E", "tag" = null))
+    sleep(4)
+    stage("title", winget(src, "mapwindow", "title"))
+    stage("early-clone", list(winexists(src, "earlywindow"), winget(src, "earlywindow", "is-visible")))
+    stage("clone-wire", null)
+    winclone(src, "mapwindow", "latewindow")
+    winshow(src, "latewindow", 0)
+    sleep(3)
+    stage("clone-read", list(winexists(src, "latewindow"), winget(src, "latewindow", "is-visible")))
+    stage("drop", null)
+    e.mouse_drop_zone = 0
+    sleep(4)
+    e.mouse_drop_zone = 1
+    sleep(4)
+    stage("dir", null)
+    dir = EAST
+    sleep(4)
+    stage("color", null)
+    color = "#88aaff"
+    sleep(4)
+    stage("local-vars", list(isnull(world.hub), isnull(world.status), world.game_state, istext(world.hub_password), length(world.hub_password), lowertext(world.hub_password) == md5("")))
+    world.status = "fixture status"
+    stage("status-set", world.vars["status"])
+    world.vars["status"] = null
+    stage("status-clear", isnull(world.status))
+    stage("preload", null)
+    var/preloaded = Export("##action=load_rsc", 'client_features/silence.wav')
+    sleep(4)
+    stage("preload-return", preloaded)
+    spawn(2)
+        text2file("ready", "fixture-heartbeat.txt")
+    var/list/reply = world.Export("http://127.0.0.1:[world.port + 2]/fixture")
+    stage("http", reply ? list(reply["STATUS"], file2text(reply["CONTENT"]), fexists("fixture-heartbeat.txt")) : null)
+    var/list/failed = world.Export("http://127.0.0.1:[world.port + 3]/fixture")
+    stage("http-failure", failed ? list(failed["STATUS"], isnull(failed["CONTENT"]), length(failed)) : null)
+    stage("world-topic", world.Export("byond://127.0.0.1:[world.port]?fixture-ping"))
+    stage("done", null)
+
+/world/Topic(T)
+    if(T == "fixture-ping")
+        return "fixture-pong"
+    return null

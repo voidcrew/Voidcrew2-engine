@@ -393,6 +393,7 @@ impl Link {
             if let Some(seen) = &mut self.appearance_bodies {
                 let body = decrypt_body(&frame.payload, self.key)
                     .map_err(|_| "appearance checksum".to_owned())?;
+                if let Some(picture) = &mut self.picture { picture.observe_fixture(typ, &body); }
                 if let Some(id) = body.get(..4) {
                     let id = u32::from_le_bytes(id.try_into().unwrap());
                     stats.compared_appearances += 1;
@@ -417,7 +418,8 @@ impl Link {
         // Payload is opaque for counted map, sound and interface messages.
         // Decrypt only the handful that drive link and window state.
         let picture_frame = self.picture.is_some() && Picture::handles(typ);
-        if !picture_frame
+        let fixture_frame = self.picture.as_ref().is_some_and(|p| p.observes_fixture(typ));
+        if !picture_frame && !fixture_frame
             && !matches!(
                 typ,
                 S2C_HANDSHAKE
@@ -441,6 +443,24 @@ impl Link {
             .map_err(|_| format!("checksum for 0x{typ:04x}"))?;
         if picture_frame && let Some(picture) = &mut self.picture {
             picture.apply(typ, &body);
+        }
+        if fixture_frame && let Some(picture) = &mut self.picture {
+            picture.observe_fixture(typ, &body);
+            if typ == S2C_RESOURCE {
+                // The miniature has three single-packet files. Exercise its pull and completion separately.
+                let mut file = Reader::new(&body);
+                if let (Some(rid), Some(request), Some(packet), Some(2)) =
+                    (file.u32le(), file.u32le(), file.u32le(), file.u32le()) {
+                    if packet == 0 {
+                        self.send(C2S_RESOURCE, &Writer::new().u32le(rid).u32le(request).u8(0).u32le(1).finish())?;
+                    } else if packet == 1 {
+                        self.send(C2S_RESOURCE, &Writer::new().u32le(rid).u32le(request).u8(1).finish())?;
+                        if request != u32::MAX {
+                            self.send(C2S_FILE_RESULT, &Writer::new().u32le(request).u8(1).u8(0).finish())?;
+                        }
+                    }
+                }
+            }
         }
         let mut r = Reader::new(&body);
         match typ {
@@ -711,7 +731,7 @@ impl Link {
                 }
                 Action::PullFirstPacket(name) => {
                     if let Some(id) = self.picture.as_ref().and_then(|p| p.offered_file(name)) {
-                        let body = Writer::new().u32le(id).u32le(u32::MAX).u8(1).finish();
+                        let body = Writer::new().u32le(id).u32le(u32::MAX).u8(0).u32le(1).finish();
                         self.queue(C2S_RESOURCE, &body, Some("pull-first-packet"))?;
                     } else {
                         *stats.unavailable.entry("pull-first-packet").or_default() += 1;
