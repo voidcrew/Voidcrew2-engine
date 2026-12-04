@@ -54,6 +54,7 @@ pub(crate) struct LevelResult {
     pub biome: Vec<u16>,
 }
 
+#[cfg(test)]
 pub(crate) struct PlanetResult {
     pub levels: Vec<LevelResult>,
     pub hash: u64,

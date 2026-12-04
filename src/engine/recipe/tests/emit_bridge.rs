@@ -1685,3 +1685,32 @@ fn stored_parse_v2_path_hashes_lava_big_and_snow_deep() {
         });
     }
 }
+
+#[test]
+fn planet_define_rejects_retired_v1_spec() {
+    let mut v1: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/lava_big.v2.json")).unwrap();
+    v1["v"] = serde_json::json!(1);
+    let mut all_paths = BTreeSet::new();
+    collect_class_paths(&v1, &mut all_paths);
+    let class_defs = ordered_class_defs(&all_paths);
+    let class_refs: Vec<(&str, &str)> = class_defs
+        .iter()
+        .map(|(p, parent)| (p.as_str(), parent.as_str()))
+        .collect();
+    crate::with_custom_classes_vm(&class_refs, &[], |vm| {
+        let frame = vm.standalone_frame(Val::null(), 0);
+        let cx = BridgeCx {
+            vm,
+            frame: &frame,
+            depth: 0,
+            func: "rd_planet_define",
+        };
+        let v1_val = build_v2_spec_val(&cx, &v1);
+        let err = planet::parse_v2(&cx, v1_val).err().expect("v1 spec must be rejected");
+        assert!(
+            err.contains("planet spec version must be an integer in 2..=2"),
+            "unexpected error for v1 spec: {err}"
+        );
+    });
+}

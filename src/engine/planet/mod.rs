@@ -1,6 +1,5 @@
 //! Stage-one terrain generation in planet-local coordinates.
 
-mod apply;
 pub(crate) mod bridge;
 pub(crate) mod caves;
 mod commit;

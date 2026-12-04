@@ -1,5 +1,4 @@
 //! VM-facing planet definitions. Workers receive only owned data and class ids.
-use super::r#gen;
 use super::spec::*;
 use crate::engine::bridge::{self as api, BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
 use crate::engine::jobs::{JobHandle, JobSpec, JobStatus};
@@ -14,27 +13,9 @@ pub(crate) mod v2;
 pub(crate) use v2::WORKER_ROWS;
 
 #[derive(Default)]
-pub(crate) struct Registry(RefCell<Vec<(Recipe, u64)>>);
+pub(crate) struct Registry(RefCell<Vec<(Arc<PlanetSpecV2>, u64)>>);
 
-#[derive(Clone)]
-enum Recipe {
-    Terrain(Arc<Definition>),
-    Full(Arc<PlanetSpecV2>),
-}
-
-pub(super) struct Definition {
-    pub spec: PlanetSpec,
-}
-
-pub(super) struct Output {
-    pub definition: Arc<Definition>,
-    pub planet: PlanetResult,
-    pub counts: BTreeMap<TypeId, usize>,
-    pub biomes: BTreeSet<TypeId>,
-    cave_tiles: usize,
-}
-
-// Every field in the v1 records is required, including an explicitly null deadline.
+// Every field in the record is required, including an explicitly null deadline.
 pub(crate) fn record<const N: usize>(
     cx: &BridgeCx,
     value: Val,
@@ -97,7 +78,7 @@ fn weights(cx: &BridgeCx, list: Val) -> Result<Vec<(TypeId, u32)>, String> {
         .collect()
 }
 
-fn decode_spec(cx: &BridgeCx, value: Val) -> Result<(Recipe, u64), String> {
+fn decode_spec(cx: &BridgeCx, value: Val) -> Result<(Arc<PlanetSpecV2>, u64), String> {
     let (
         [
             v,
@@ -131,12 +112,7 @@ fn decode_spec(cx: &BridgeCx, value: Val) -> Result<(Recipe, u64), String> {
         ],
         v2::OPTIONS,
     )?;
-    let v = uint(v, "planet spec version", 1, 2)?;
-    if v == 1
-        && let Some(name) = extra.keys().next()
-    {
-        return Err(format!("unknown spec key '{name}' for version 1"));
-    }
+    let v = uint(v, "planet spec version", 2, 2)?;
     let name = api::arg_text(cx, &[name], 0).map_err(|_| "name must be text")?;
     let shares = |list, name| -> Result<Vec<f32>, String> {
         api::list_items(cx, list)?
@@ -150,9 +126,8 @@ fn decode_spec(cx: &BridgeCx, value: Val) -> Result<(Recipe, u64), String> {
     let mut populations = BTreeMap::new();
     let mut parents = BTreeMap::new();
     for entry in api::list_items(cx, biome_list)? {
-        let keys = if v == 2 { decode::BIOME_POP_KEYS } else { &[] };
         let ([key, open, closed], options) =
-            record_with_options(cx, entry, ["key", "open", "closed"], keys)?;
+            record_with_options(cx, entry, ["key", "open", "closed"], decode::BIOME_POP_KEYS)?;
         let key = class(cx, key, 0x20, "biome")?;
         let i = u16::try_from(biomes.len()).map_err(|_| "too many biomes")?;
         if indices.insert(key, i).is_some() {
@@ -202,23 +177,13 @@ fn decode_spec(cx: &BridgeCx, value: Val) -> Result<(Recipe, u64), String> {
         caves: matrix(caves, "caves")?,
         biomes,
     };
-    let (recipe, fingerprint) = if v == 2 {
-        let full = v2::parse(cx, spec, extra, populations, parents)?;
-        (Recipe::Full(Arc::new(full)), v2::fingerprint(cx, value)?)
-    } else {
-        r#gen::validate(&spec)?;
-        let fingerprint = terrain_fingerprint(&spec);
-        (Recipe::Terrain(Arc::new(Definition { spec })), fingerprint)
-    };
-    Ok((recipe, fingerprint))
+    let full = v2::parse(cx, spec, extra, populations, parents)?;
+    Ok((Arc::new(full), v2::fingerprint(cx, value)?))
 }
 
 #[cfg(test)]
 pub(crate) fn parse_v2(cx: &BridgeCx, value: Val) -> Result<Arc<PlanetSpecV2>, String> {
-    match decode_spec(cx, value)? {
-        (Recipe::Full(spec), _) => Ok(spec),
-        (Recipe::Terrain(_), _) => Err("expected version 2 planet spec".into()),
-    }
+    Ok(decode_spec(cx, value)?.0)
 }
 
 fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
@@ -229,41 +194,6 @@ fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     }
     registry.push((recipe, fingerprint));
     Ok(BridgeOut::Value(Val::num(registry.len() as f32)))
-}
-
-fn terrain_fingerprint(spec: &PlanetSpec) -> u64 {
-    let mut hash = DefaultHasher::new();
-    (
-        spec.v,
-        &spec.name,
-        spec.mountain_height.to_bits(),
-        spec.perlin_zoom.to_bits(),
-    )
-        .hash(&mut hash);
-    for row in [
-        &spec.heat_shares,
-        &spec.cave_heat_shares,
-        &spec.humidity_shares,
-    ] {
-        for n in row {
-            n.to_bits().hash(&mut hash);
-        }
-    }
-    (
-        &spec.overworld,
-        &spec.caves,
-        [
-            spec.ca.initial_closed_chance,
-            spec.ca.iterations,
-            spec.ca.birth_limit,
-            spec.ca.death_limit,
-        ],
-    )
-        .hash(&mut hash);
-    for b in &spec.biomes {
-        (b.key, &b.open, &b.closed).hash(&mut hash);
-    }
-    hash.finish()
 }
 
 fn submit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
@@ -277,13 +207,11 @@ fn submit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .get(id as usize - 1)
         .cloned()
         .ok_or_else(|| format!("unknown planet type handle {id}"))?;
-    let full = matches!(recipe, Recipe::Full(_));
-    let optional = if full { &["levels"][..] } else { &[] };
     let ([seed, w, h, band, deadline], extra) = record_with_options(
         cx,
         args[1],
         ["seed", "width", "height", "band", "deadline"],
-        optional,
+        &["levels"],
     )?;
     let p = GenParams {
         levels: extra
@@ -313,42 +241,16 @@ fn submit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         latency_ticks: None,
         bytes_hint: usize::from(p.width)
             .saturating_mul(usize::from(p.height))
-            .saturating_mul(if full { 112 } else { 7 })
+            .saturating_mul(112)
             .saturating_mul(usize::from(p.levels)),
-        run: Box::new(move |cx| {
-            let definition = match recipe {
-                Recipe::Full(spec) => return v2::generate(&spec, &p, cx),
-                Recipe::Terrain(definition) => definition,
-            };
-            let planet = r#gen::generate(&definition.spec, &p, cx)?;
-            let level = &planet.levels[0];
-            let mut counts = BTreeMap::new();
-            for &t in &level.turf {
-                *counts.entry(t).or_default() += 1;
-            }
-            let biomes = level
-                .biome
-                .iter()
-                .map(|&i| definition.spec.biomes[usize::from(i)].key)
-                .collect();
-            let cave_tiles = level.area.iter().filter(|&&a| a == AREA_CAVE).count();
-            Ok(Box::new(Output {
-                definition,
-                planet,
-                counts,
-                biomes,
-                cave_tiles,
-            }))
-        }),
+        run: Box::new(move |cx| v2::generate(&recipe, &p, cx)),
     };
     let handle = cx
         .vm
         .engine
         .jobs
         .submit_traced(now, spec, input.finish(), |any| {
-            any.downcast_ref::<Output>()
-                .map(|out| out.planet.hash)
-                .or_else(|| any.downcast_ref::<v2::Output>().map(|out| out.hash))
+            any.downcast_ref::<v2::Output>().map(|out| out.hash)
         });
     Ok(BridgeOut::Value(Val::num(handle.map_or(0, |h| h.0) as f32)))
 }
@@ -363,73 +265,18 @@ pub(crate) fn job(cx: &BridgeCx, value: Val) -> Result<JobHandle, String> {
 
 fn info(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let h = job(cx, args[0])?;
-    if let Ok(value) = cx
-        .vm
+    cx.vm
         .engine
         .jobs
         .with_output(h, |out: &v2::Output| out.info(cx))
-    {
-        return Ok(value);
-    }
-    cx.vm.engine.jobs.with_output(h, |out: &Output| {
-        let level = &out.planet.levels[0];
-        let turfs: Vec<_> = out
-            .counts
-            .keys()
-            .map(|&data| Val { tag: 0x0a, data })
-            .collect();
-        let biomes: Vec<_> = out
-            .biomes
-            .iter()
-            .map(|&data| Val { tag: 0x20, data })
-            .collect();
-        BridgeOut::Value(api::make_assoc(
-            cx,
-            &[
-                ("width", Val::num(f32::from(level.width))),
-                ("height", Val::num(f32::from(level.height))),
-                ("levels", Val::num(1.)),
-                ("tiles", Val::num(level.turf.len() as f32)),
-                ("cave_tiles", Val::num(out.cave_tiles as f32)),
-                ("turf_types", api::make_list(cx, &turfs)),
-                ("biomes", api::make_list(cx, &biomes)),
-                (
-                    "hash",
-                    api::make_text(cx, &format!("{:016x}", out.planet.hash)),
-                ),
-                (
-                    "gen_ms",
-                    api::make_num(out.planet.gen_micros as f64 / 1000.),
-                ),
-            ],
-        ))
-    })
 }
 
 fn dump(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let h = job(cx, args[0])?;
-    if let Ok(value) = cx
-        .vm
+    cx.vm
         .engine
         .jobs
         .with_output(h, |out: &v2::Output| out.dump(cx))
-    {
-        return Ok(value);
-    }
-    cx.vm.engine.jobs.with_output(h, |out: &Output| {
-        let mut rows: Vec<_> = out
-            .counts
-            .iter()
-            .map(|(&id, n)| (&cx.vm.class_paths[id as usize], n))
-            .collect();
-        rows.sort_unstable();
-        let text = rows
-            .into_iter()
-            .map(|(path, n)| format!("{path}\t{n}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        BridgeOut::Value(api::make_text(cx, &text))
-    })
 }
 
 const fn entry(name: &'static str, args: u8, call: api::BridgeFn) -> BridgeEntry {
@@ -448,9 +295,31 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
         entry("rd_planet_image_current", 3, v2::image_current),
         entry("rd_planet_eager_vertical", 3, v2::eager_vertical),
         entry("rd_planet_info", 1, info),
-        entry("rd_planet_apply", 7, super::apply::apply),
         entry("rd_planet_dump", 1, dump),
         entry("rd_planet_take", 3, v2::take),
     ];
     ENTRIES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_v1_apply_entry_is_absent() {
+        let names: Vec<&str> = bridge_entries().iter().map(|e| e.name).collect();
+        assert!(!names.contains(&"rd_planet_apply"));
+        assert_eq!(
+            names,
+            [
+                "rd_planet_define",
+                "rd_planet_submit",
+                "rd_planet_image_current",
+                "rd_planet_eager_vertical",
+                "rd_planet_info",
+                "rd_planet_dump",
+                "rd_planet_take",
+            ]
+        );
+    }
 }
