@@ -267,7 +267,8 @@ pub(crate) fn uses(vm: &Vm, system: &str) -> bool {
         .map(|e| e.name)
         .collect();
     let named = |s: &str| names.contains(s.strip_prefix("byond:").unwrap_or(s));
-    vm.strings.iter().any(|s| named(s)) || names.iter().any(|n| !vm.string_ids(n).is_empty())
+    vm.strings.iter().any(|s| named(s))
+        || names.iter().any(|n| !vm.string_ids(n).is_empty() || !vm.string_ids(&format!("byond:{n}")).is_empty())
 }
 
 /// Every check in `checks` must pass; the first failures become the reason.
