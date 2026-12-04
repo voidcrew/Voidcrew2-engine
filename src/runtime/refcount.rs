@@ -69,6 +69,11 @@ fn collector_mode() -> CollectorMode {
     })
 }
 
+/// Reference count underflows seen by this process (each one is printed when it happens).
+pub(crate) fn underflows() -> u64 {
+    UNDERFLOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn large_threshold() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| std::env::var("RUSTYOND_TEST_GC_THRESHOLD")

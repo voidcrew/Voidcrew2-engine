@@ -4643,6 +4643,17 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         let _execution = vm.exec.bind_world(&vm.world);
         vm.world.byondapi.set_vm(&vm);
         vm.rebuild_ref_counts();
+        // vc: one boot report of native paths that check the game's shape (engine::report).
+        {
+            let rows = engine::report::audit(&vm);
+            let mut report = vm.engine.report.borrow_mut();
+            report.table |= boot;
+            let failures = report.boot(rows);
+            drop(report);
+            if !failures.is_empty() {
+                engine::report::fail(&failures);
+            }
+        }
         initialize_world_fields(&vm, &world_text_fields, id_of("params"), option_value(&args, "-params"));
         vm.lenient = lenient;
         vm.trace_queue_at(&queue_trace);
@@ -5248,6 +5259,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 }
                 let errs = vm.err_log.borrow();
                 vm.print_boot_audit();
+                eprintln!("{}", vm.engine.report.borrow().summary(runtime::refcount::underflows())); // vc: engine::report
                 println!("SERVE: {} errors captured over {} ticks", errs.len(), vm.now.get());
                 let mut seen = std::collections::HashSet::new();
                 let mut shown = 0;

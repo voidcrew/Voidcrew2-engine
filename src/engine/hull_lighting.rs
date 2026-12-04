@@ -122,6 +122,15 @@ fn holders(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     Ok(BridgeOut::Value(make_list(cx, &selected)))
 }
 
+/// Boot rows for `engine::report`: `needs_update` reads as false when it is missing.
+pub(crate) fn boot_rows(vm: &Vm, off: Option<String>) -> Vec<(String, super::report::State, String)> {
+    use super::report::{all, declares, row};
+    vec![row(vm, "hull_lighting", "hull_lighting", off, || {
+        all(["/datum/light_source", "/datum/lighting_corner", "/datum/lighting_object"]
+            .map(|c| declares(vm, c, "needs_update")))
+    })]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

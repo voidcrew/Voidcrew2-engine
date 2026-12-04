@@ -21,9 +21,17 @@ pub(super) fn paint_holder(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     }
     let Some(turf) = vm.field_by_name(holder, "affected_turf").filter(|v| v.tag == 0x29) else { return fallback() };
     let Some(p) = vm.world.grid.borrow().positions.coords(turf.data) else { return fallback() };
-    if vm.field_by_name(turf, "lighting_object") != Some(holder)
-        || !heap.class_of(turf.data).and_then(|c| vm.class_method(c as usize, "rd_light_colors"))
-            .is_some_and(|i| vm.proc_paths[i] == "/turf/proc/rd_light_colors" && vm.previous_proc[i].is_none()) {
+    if vm.field_by_name(turf, "lighting_object") != Some(holder) {
+        return fallback();
+    }
+    let class = heap.class_of(turf.data);
+    if !class.and_then(|c| vm.class_method(c as usize, "rd_light_colors"))
+        .is_some_and(|i| vm.proc_paths[i] == "/turf/proc/rd_light_colors" && vm.previous_proc[i].is_none()) {
+        if let Some(c) = class {
+            crate::engine::report::fallback(vm, "lighting.publication", u64::from(c), || {
+                format!("{} does not use /turf/proc/rd_light_colors", vm.class_paths[c as usize])
+            });
+        }
         return fallback();
     }
     let (tile, fields) = {

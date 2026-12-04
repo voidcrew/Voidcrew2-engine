@@ -21,6 +21,7 @@ pub(crate) mod random;
 pub(crate) mod recipe;
 #[path = "recipe/bridge.rs"]
 pub(crate) mod recipe_bridge;
+pub(crate) mod report;
 pub(crate) mod template;
 pub(crate) mod vars;
 pub(crate) mod world_read;
@@ -39,6 +40,8 @@ pub(crate) struct Engine {
     pub(crate) bridge: bridge::Bridge,
     pub(crate) light_neighbors: std::cell::OnceCell<lighting::NeighborFields>,
     pub(crate) probe: probe::Probe,
+    /// Native paths that declined or switched off, and why (`report`).
+    pub(crate) report: std::cell::RefCell<report::Report>,
 }
 
 impl Engine {
@@ -55,6 +58,7 @@ impl Engine {
             bridge: bridge::Bridge::from_env(),
             light_neighbors: Default::default(),
             probe: probe::Probe::default(),
+            report: Default::default(),
         }
     }
 }
