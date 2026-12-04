@@ -257,13 +257,17 @@ pub(crate) fn declares(vm: &Vm, class_path: &str, name: &str) -> Result<(), Stri
     }
 }
 
-/// The game names at least one bridge entry of `system` (DM calls them by name).
+/// The game names at least one bridge entry of `system`. DM calls them through
+/// `call_ext(lib, "byond:" + name)`, which the compiler folds into one string.
 pub(crate) fn uses(vm: &Vm, system: &str) -> bool {
-    super::SYSTEMS
+    let names: HashSet<&str> = super::SYSTEMS
         .iter()
         .filter(|s| s.name == system)
         .flat_map(|s| (s.entries)().iter())
-        .any(|e| !vm.string_ids(e.name).is_empty())
+        .map(|e| e.name)
+        .collect();
+    let named = |s: &str| names.contains(s.strip_prefix("byond:").unwrap_or(s));
+    vm.strings.iter().any(|s| named(s)) || names.iter().any(|n| !vm.string_ids(n).is_empty())
 }
 
 /// Every check in `checks` must pass; the first failures become the reason.
@@ -390,7 +394,7 @@ mod tests {
             // The fixture is not the game: nothing it lacks counts as a game change.
             assert!(rows.iter().all(|r| r.1 != State::Off(Cause::Game)), "{rows:?}");
             // Once the DMB names the path's bridge entry, a missing var name is a game change.
-            vm.alloc_string("rd_light_receiver_plan".into());
+            vm.alloc_string("byond:rd_light_receiver_plan".into());
             let rows = audit(vm);
             let holders = find(&rows, "lighting.holders");
             assert_eq!(holders.1, State::Off(Cause::Game), "{holders:?}");

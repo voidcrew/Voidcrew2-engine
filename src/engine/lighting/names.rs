@@ -24,14 +24,15 @@ pub(crate) const HOLDER_SCHEMA_STRINGS: [&str; 5] =
     [HOLDER, HOLDER_TURF, HOLDER_MASK, "underlays", "luminosity"];
 
 /// Where the game declares each name. Built-ins (`opacity`, `luminosity`,
-/// `invisibility`, `dir`, `underlays`, `appearance`, `vars`) are checked on /atom.
+/// `invisibility`, `dir`, `underlays`, `appearance`) are checked on /turf, whose
+/// built-in var list the engine keeps; /atom itself has no object kind.
 pub(crate) const DECLARED: [(&str, &str); 11] = [
-    ("/atom", "opacity"),
-    ("/atom", "luminosity"),
-    ("/atom", "invisibility"),
-    ("/atom", "dir"),
-    ("/atom", "underlays"),
-    ("/atom", "appearance"),
+    ("/turf", "opacity"),
+    ("/turf", "luminosity"),
+    ("/turf", "invisibility"),
+    ("/turf", "dir"),
+    ("/turf", "underlays"),
+    ("/turf", "appearance"),
     ("/atom", "flags_1"),
     ("/turf", "directional_opacity"),
     ("/turf", HOLDER),
