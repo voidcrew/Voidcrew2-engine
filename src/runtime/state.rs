@@ -166,6 +166,9 @@ pub(crate) struct WorldState {
     pub(crate) dyn_strings: PhaseCell<super::strings::StringPool>,
     pub(crate) tick_number: Rc<Cell<u64>>,
     pub(crate) client_input_ticks: RefCell<HashMap<u32, u64>>,
+    /// Current screen list ID to its first connected owner. Rebuilt after a
+    /// client joins, leaves, or writes a screen field (including through vars).
+    pub(crate) screen_owners: RefCell<Option<HashMap<u32, u32>>>,
     pub(crate) inactivity_id: u32,
     pub(crate) key_ids: Vec<u32>,
     pub(crate) ckey_ids: Vec<u32>,
@@ -2397,6 +2400,7 @@ pub(crate) struct Vm<'a> {
     /// DMB has ~386k strings and HUD generation asks for the same ~20 names for
     /// every screen atom, so rescanning the table per read dominates refreshes.
     pub(crate) wire_field_ids: RefCell<HashMap<String, Rc<[u32]>>>,
+    pub(crate) wire_resource_ordinals: Option<crate::net::wire::StaticResourceOrdinals>,
     /// Immutable class-chain results keyed by class, first alias id and lookup policy.
     pub(crate) wire_defaults: RefCell<HashMap<(u32, u32, bool, bool), Option<Val>>>,
     /// Client-bound output/browse/winset/winget messages waiting for the net loop.
@@ -3344,6 +3348,7 @@ pub(super) mod multi_vm_tests {
                 dyn_strings: Default::default(),
                 tick_number: Default::default(),
                 client_input_ticks: Default::default(),
+                screen_owners: Default::default(),
                 inactivity_id: id_of("inactivity"),
                 key_ids: vec![id_of("key")],
                 ckey_ids: vec![id_of("ckey")],
@@ -3466,6 +3471,7 @@ pub(super) mod multi_vm_tests {
                 dmb_defaults: Rc::new(vec![Vec::new(); class_count]),
                 pending: RefCell::new(Default::default()),
                 wire_field_ids: RefCell::new(HashMap::new()),
+                wire_resource_ordinals: None,
                 predecode: Default::default(),
                 wire_defaults: RefCell::default(),
                 outbound: RefCell::new(Vec::new()),

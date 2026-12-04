@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::Once;
 
 pub(crate) mod allocator;
+mod screens;
 
 pub(crate) const API_LEVEL: u32 = 1;
 pub(crate) const LIBRARY: &str = "rustdream";
@@ -49,6 +50,7 @@ pub(crate) struct Bridge {
     longest_test_call: Cell<(&'static str, u64)>,
     last_library: Cell<Option<(u32, bool)>>,
     functions: RefCell<HashMap<u32, Lookup>>,
+    screen_classes: RefCell<Option<([u32; 2], Vec<bool>)>>,
 }
 
 impl Bridge {
@@ -71,6 +73,7 @@ impl Bridge {
             longest_test_call: Cell::new(("", 0)),
             last_library: Cell::new(None),
             functions: RefCell::new(HashMap::new()),
+            screen_classes: RefCell::new(None),
         }
     }
 
@@ -344,6 +347,13 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
             max_args: 0,
             call: allocator_purge,
         },
+        BridgeEntry {
+            name: "rd_screen_objects",
+            system: "core",
+            min_args: 3,
+            max_args: 3,
+            call: screens::objects,
+        },
     ]
 }
 
@@ -379,6 +389,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         .collect();
     versions.push(("tag_index", Val::num(1.)));
     versions.push(("allocator_purge", Val::num(1.)));
+    versions.push(("screen_objects", Val::num(1.)));
     if versions.iter().any(|(name, _)| *name == "lighting") {
         versions.push(("light_publish_rects", Val::num(1.)));
         versions.push(("light_ambient_neighbors", Val::num(3.)));

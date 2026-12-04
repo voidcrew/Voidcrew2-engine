@@ -715,7 +715,7 @@ struct Builder<'a, 'b> {
     by_object: HashMap<u32, u32>,
     /// Last body sent for each appid, so a changed appearance gets a new appid
     /// the way stock DD does instead of reusing the old one.
-    old_bodies: HashMap<u32, Vec<u8>>,
+    old_bodies: HashMap<u32, &'a [u8]>,
     by_key: HashMap<VisualKey, u32>,
     /// Appids whose `0x0026` is already on the wire. Invisible objects still
     /// consume an id, but stock does not send their appearance body.
@@ -1857,6 +1857,42 @@ fn template(kind: u8, dir: u8) -> &'static [u8] {
     }
 }
 
+/// Ordinals in the immutable manifest used by the server's appearance writers.
+pub(crate) struct StaticResourceOrdinals {
+    files: std::sync::Arc<[ResourceFile]>,
+    first: HashMap<u32, u32>,
+}
+
+impl StaticResourceOrdinals {
+    pub(crate) fn new(files: std::sync::Arc<[ResourceFile]>) -> Self {
+        let mut first = HashMap::with_capacity(files.len());
+        for (i, file) in files.iter().enumerate() {
+            first.entry(file.id).or_insert(i as u32);
+        }
+        Self { files, first }
+    }
+}
+
+fn static_resource_ordinal(index: Option<&StaticResourceOrdinals>, files: &[ResourceFile], id: u32) -> Option<u32> {
+    if let Some(index) = index && std::ptr::eq(index.files.as_ref(), files) {
+        return index.first.get(&id).copied();
+    }
+    files.iter().position(|file| file.id == id).map(|i| i as u32)
+}
+
+#[cfg(test)]
+#[test]
+fn static_ordinals_follow_the_supplied_manifest_and_its_first_duplicate() {
+    let a = ResourceFile::new("a", vec![1]);
+    let b = ResourceFile::new("b", vec![2]);
+    let files = std::sync::Arc::from(vec![a.clone(), b.clone(), a.clone()]);
+    let index = StaticResourceOrdinals::new(files);
+    assert_eq!(static_resource_ordinal(Some(&index), &index.files, a.id), Some(0));
+    assert_eq!(static_resource_ordinal(Some(&index), &index.files, b.id), Some(1));
+    assert_eq!(static_resource_ordinal(Some(&index), &index.files[1..], a.id), Some(1));
+    assert_eq!(static_resource_ordinal(Some(&index), &[], b.id), None);
+}
+
 /// Resolve a VM icon value to the ordinal a `0x0026` body carries. A
 /// run-time icon (a dynamic cache entry) has one once the server declared it
 /// (`Server::declare_vm_resources`); before that it is queued for the next
@@ -1873,7 +1909,7 @@ fn icon_ordinal(vm: &Vm<'_>, resources: &[ResourceFile], value: Option<Val>) -> 
     let Some((crc, _)) = vm.icon_store.resources().ok().and_then(|r| r.cache_key(value.data)) else {
         return 0xffff;
     };
-    resources.iter().position(|r| r.id == crc).map_or(0xffff, |i| i as u32)
+    static_resource_ordinal(vm.wire_resource_ordinals.as_ref(), resources, crc).unwrap_or(0xffff)
 }
 
 impl<'a, 'b> Builder<'a, 'b> {
@@ -3217,7 +3253,7 @@ pub fn hud_from_vm_with(
     let mut next_appid = appid_base;
     if let Some(previous) = previous {
         for (appid, body) in &previous.appearances {
-            old_bodies.insert(*appid, body.clone());
+            old_bodies.insert(*appid, body.as_slice());
             sent_appids.insert(*appid);
             next_appid = next_appid.max(appid.saturating_add(1));
         }

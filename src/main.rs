@@ -382,6 +382,7 @@ fn start_client(
         eprintln!("[door] VM identity match={matched}");
     }
     vm.vm_clients.borrow_mut().push(client_id);
+    vm.world.screen_owners.borrow_mut().take();
     // BYOND hands `/client/New` the existing world mob with this key as `usr`,
     // so a reconnect can tell it is reusing an old mob.
     let usr = vm.login_mob_hint(client);
@@ -713,7 +714,10 @@ fn run_commands(
         }
     }
     drop(execution);
-    measured_drain(vm);
+    {
+        let _tail = serve_samples::WireStage::CommandDrain.time();
+        measured_drain(vm);
+    }
     if let Some(started) = started {
         eprintln!("[serve-stage] commands={count} elapsed_us={}", started.elapsed().as_micros());
     }
@@ -2490,6 +2494,7 @@ mod client_category_tests {
 
 fn measured_drain(vm: &Vm<'_>) {
     let _pressure = serve_samples::Phase::Vm.enter();
+    let _wire = serve_samples::WireStage::VmDrain.time();
     let _timer = Timer::start(Stage::Drain);
     vm.drain();
 }
@@ -4258,6 +4263,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         dyn_strings: Default::default(),
         tick_number: Default::default(),
         client_input_ticks: Default::default(),
+        screen_owners: Default::default(),
         inactivity_id: id_of("inactivity"),
         key_ids,
         ckey_ids,
@@ -4457,6 +4463,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
             dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(runtime::TaskQueue::default()),
             wire_field_ids: RefCell::new(HashMap::new()),
+            wire_resource_ordinals: None,
             predecode: Default::default(),
             wire_defaults: RefCell::default(),
             outbound: RefCell::new(Vec::new()),
@@ -4663,8 +4670,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         });
                     vm.icon_store.set_client_ordinal(id, ordinal as u32);
                 }
-                let wire_resources = config.resources.clone();
-                let snapshot = net::wire::from_vm(&vm, &config.resources, None);
+                let wire_resources: std::sync::Arc<[_]> = config.resources.clone().into();
+                vm.wire_resource_ordinals = Some(net::wire::StaticResourceOrdinals::new(wire_resources.clone()));
+                let snapshot = net::wire::from_vm(&vm, &wire_resources, None);
                 eprintln!(
                     "[net] VM snapshot {}x{}x{} with {} appearances, {} movables, {} areas; player ({},{},{}) appid={}",
                     snapshot.width, snapshot.height, snapshot.depth,
@@ -4824,7 +4832,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         clear_last_target(&vm.world);
                         let world_work = profiler::stage("world tick and client Stat");
                         let vm_phase = serve_samples::Phase::Vm.enter();
-                        vm.world_tick();
+                        {
+                            let _timer = serve_samples::WireStage::WorldTick.time();
+                            vm.world_tick();
+                        }
                         // DD's per-tick client update runs the due `client/Stat`
                         // cycles, for links that are fully connected.
                         vm.set_stat_ready(server.stat_ready_clients());
@@ -5220,6 +5231,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
             dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(runtime::TaskQueue::default()),
             wire_field_ids: RefCell::new(HashMap::new()),
+            wire_resource_ordinals: None,
             predecode: Default::default(),
             wire_defaults: RefCell::default(),
             outbound: RefCell::new(Vec::new()),
