@@ -258,9 +258,37 @@ impl ImageCache {
         let looks: HashSet<_> = self.held.values().flat_map(|h| h.images.iter().map(|i| i.appid))
             .chain(self.pending_looks.iter().copied()).collect();
         serde_json::json!({"ids": self.ids.len(), "looks": looks.len(),
+            "identity_capacity_bytes": crate::engine::memory::map_bytes(&self.ids)
+                + crate::engine::memory::vec_bytes(&self.free_ids) + crate::engine::memory::vec_bytes(&self.new_identities),
+            "deleted_waiting_for_links": self.ids.values().filter(|i| i.deleted).count(),
+            "link_record_bytes": self.held.values().map(|h| {
+                crate::engine::memory::vec_bytes(&h.images) + crate::engine::memory::vec_bytes(&h.pending)
+                    + h.images.iter().chain(&h.pending).map(|i| crate::engine::memory::vec_bytes(&i.vis)).sum::<usize>()
+            }).sum::<usize>(),
             "ids_without_links": self.ids.values().filter(|i| i.holders == 0).count(),
             "free_ids": self.free_ids.len(),
             "held": self.held.values().map(|h| h.images.len()).sum::<usize>()})
+    }
+
+    /// Marginal counts can overlap. A stored reference, an active animation
+    /// and a pending zero check describe different aspects of one identity.
+    pub(super) fn unlinked_holders(&self, vm: &Vm<'_>) -> serde_json::Value {
+        let heap = vm.heap();
+        let counts = vm.world.ref_counts.borrow();
+        let mut classes = std::collections::BTreeMap::<&str, [usize; 5]>::new();
+        for (&id, identity) in &self.ids {
+            if identity.holders != 0 { continue; }
+            let class = heap.class_of(id).and_then(|class| vm.class_paths.get(class as usize))
+                .map_or("<gone>", String::as_str);
+            let row = classes.entry(class).or_default();
+            row[0] += 1;
+            row[1] += usize::from(counts.object(id) != 0);
+            row[2] += usize::from(vm.world.animations.has_steps(id));
+            row[3] += usize::from(counts.tick_pending_object(id));
+            row[4] += usize::from(identity.deleted);
+        }
+        serde_json::json!({"columns": ["unlinked", "stored_ref", "active_animation", "queued_zero", "deleted"],
+            "by_class": classes})
     }
 
     fn image_id(&mut self, object: u32) -> u32 {

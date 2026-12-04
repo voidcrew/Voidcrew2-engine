@@ -168,6 +168,18 @@ impl AnimRegistry {
         Some(())
     }
 
+    pub(crate) fn has_steps(&self, id: u32) -> bool {
+        self.inner.borrow().objects.get(&id).is_some_and(|anim| !anim.steps.is_empty())
+    }
+
+    pub(crate) fn step_bytes(&self) -> usize {
+        let registry = self.inner.borrow();
+        crate::engine::memory::map_bytes(&registry.objects) + registry.objects.values().map(|anim| {
+            crate::engine::memory::vec_bytes(&anim.steps)
+                + anim.steps.iter().filter_map(|s| s.command.as_ref()).map(String::capacity).sum::<usize>()
+        }).sum::<usize>()
+    }
+
     pub(crate) fn clear_last_target(&self) {
         self.inner.borrow_mut().last = None;
     }
@@ -296,6 +308,19 @@ impl Vm<'_> {
         let result = self.animate_apply(f, parsed, depth);
         f.set_cache(saved_cache);
         result
+    }
+
+    /// A removed object cannot replay its chain. Notify the wire cache on its
+    /// next publication so already published endpoints get their normal grace.
+    pub(crate) fn forget_animation_target(&self, id: u32) {
+        let mut registry = self.world.animations.inner.borrow_mut();
+        if registry.last.is_some_and(|(target, _)| target.owner == id || target.write == id) {
+            registry.last = None;
+        }
+        if let Some(mut anim) = registry.objects.remove(&id) {
+            clear_steps(&self.world.ref_counts, &mut anim.steps);
+            registry.dirty.insert(id, false);
+        }
     }
 
     /// Opcode 0x129: `animate(object)` stops every animation on the object.
@@ -710,6 +735,9 @@ impl Vm<'_> {
         } else {
             remove_sequences(&self.world.ref_counts, &mut anim.steps, |head| head.tag == tag);
         }
+        if anim.steps.is_empty() {
+            r.objects.remove(&owner);
+        }
         r.mark(owner, true);
     }
 
@@ -1060,6 +1088,30 @@ mod tests {
             call_id: 1,
             continued: false,
         }
+    }
+
+    #[test]
+    fn deleting_an_animated_container_retires_child_and_parent_in_the_next_publication() {
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(WORLD, 0);
+            let parent = vm.heap().alloc(3, &[]);
+            let child = vm.heap().alloc(3, &[]);
+            set_loc(&f, child, Val::object(parent));
+            let mut registry = vm.world.animations.inner.borrow_mut();
+            for id in [parent, child] {
+                registry.objects.insert(id, ObjAnim {
+                    created: vm.creation_of(id), steps: vec![step(0, 0, 0.0, -1.0)],
+                });
+                registry.mark(id, true);
+            }
+            registry.last = Some((Target { write: child, owner: child }, vm.creation_of(child)));
+            drop(registry);
+            vm.delete_movable(&f, parent);
+            let updates = vm.take_animations();
+            assert_eq!(updates.len(), 2);
+            assert!(updates.iter().all(|u| u.steps.is_empty() && !u.by_call));
+            assert!(vm.world.animations.inner.borrow().last.is_none());
+        });
     }
 
     #[test]

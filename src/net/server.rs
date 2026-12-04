@@ -3003,9 +3003,22 @@ impl Server {
             + w.appids.memory_bytes() + w.refs.memory_bytes() + w.overlay_owner_bytes()
             + self.clients.iter().map(|c| map_bytes(&c.hud_members) + c.hud_members.values().map(vec_bytes).sum::<usize>()
                 + vec_bytes(&c.identity_members)).sum::<usize>();
+        // Per-link retained capacity, including the caches that can grow as a
+        // client moves. Shared scene versions and in-flight worker plans are excluded.
+        let link_bytes: usize = self.clients.iter().map(|c| {
+            c.out.buf.capacity() + vec_bytes(&c.pending_ui) + c.pending_ui.iter().map(vec_bytes).sum::<usize>()
+                + map_bytes(&c.hud_members) + c.hud_members.values().map(vec_bytes).sum::<usize>()
+                + vec_bytes(&c.identity_members) + map_bytes(&c.held) + map_bytes(&c.held_by_object)
+                + map_bytes(&c.image_children) + map_bytes(&c.hud_by_ref) + map_bytes(&c.hud_by_object)
+                + vec_bytes(&c.anim_pending) + map_bytes(&c.vis_sent)
+                + (c.sent_appids.capacity() + c.areas_bound.capacity() + c.declared_ordinals.capacity()
+                    + c.anim_delivered.capacity() + c.vis_required.capacity() + c.vis_touched.capacity()) * size_of::<u32>()
+        }).sum();
         Some(serde_json::json!({"cells": w.total_cells(), "objects": w.objects.len(),
             "appearances": w.appearances.len(), "bytes": bytes,
+            "links": self.clients.len(), "link_capacity_bytes": link_bytes,
             "images": self.images.census(), "animations": self.animations.census(vm),
+            "unlinked_image_holders": self.images.unlinked_holders(vm),
             "allocator": w.appids.census(),
             "overlay_looks": w.layered_appids.len(), "incomplete_overlay_looks": w.layered_missed.len(),
             "visual_appids": w.visual_appids.len(), "vis_objects": self.vis_objects.len(),
