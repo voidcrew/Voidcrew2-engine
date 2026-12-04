@@ -302,3 +302,20 @@ fn empty_and_single_job_tick_dispatch() {
         println!("one empty dispatch {empty:?}, one trivial window {trivial:?} (one pool worker)");
     });
 }
+
+#[test]
+fn closing_a_window_and_dropping_the_pool_survive_a_poisoned_queue_lock() {
+    let jobs = JobSystem::new(0);
+    let pool = jobs.pool.clone();
+    let poisoner = pool.clone();
+    let _ = std::thread::spawn(move || {
+        let _held = poisoner.queue.lock().unwrap();
+        panic!("poison the job queue on purpose");
+    })
+    .join();
+    assert!(pool.queue.is_poisoned());
+    // Both run in Drop; before, each unwrap panicked here and a panic in Drop
+    // during an unwind aborts the process.
+    drop(WindowPriority(&pool));
+    drop(jobs);
+}

@@ -2040,8 +2040,8 @@ impl AtomField {
                 | "mouse_drag_pointer" | "mouse_drop_pointer" | "icon_w" | "icon_z" | "vis_flags"
                 | "infra_luminosity" | "screen_loc" | "filters" | "overlays" | "underlays"
         );
-        let input = matches!(name, "opacity" | "directional_opacity" | "luminosity" | "invisibility" | "flags_1" | "dir");
-        let holder = matches!(name, "lighting_object" | "underlays" | "appearance" | "vars");
+        let input = crate::engine::lighting::names::is_light_input(name);
+        let holder = crate::engine::lighting::names::is_holder_read(name);
         let effects = (u8::from(visual) * Self::VISUAL)
             | (u8::from(input) * Self::LIGHT_INPUT)
             | (u8::from(holder) * Self::HOLDER)

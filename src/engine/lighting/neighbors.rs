@@ -36,7 +36,7 @@ impl NeighborFields {
             static_lighting: vm.string_ids("static_lighting"),
             alpha: vm.string_ids("base_lighting_alpha"),
             base_color: vm.string_ids("base_lighting_color"),
-            holder: vm.string_ids("lighting_object"),
+            holder: vm.string_ids(super::names::HOLDER),
             light_on: vm.string_ids("light_on"),
             range: vm.string_ids("light_range"),
             power: vm.string_ids("light_power"),
@@ -49,9 +49,15 @@ impl NeighborFields {
 
     fn methods(&self, vm: &Vm, class: u32) -> Methods {
         *self.classes[class as usize].get_or_init(|| {
-            let standard = |name: &str, path: &str| {
-                vm.class_method(class as usize, name)
-                    .is_some_and(|p| vm.proc_paths[p] == path && vm.previous_proc[p].is_none())
+            let standard = |name: &str, path: &str| match vm.class_method(class as usize, name) {
+                Some(p) if vm.proc_paths[p] == path && vm.previous_proc[p].is_none() => true,
+                Some(p) => {
+                    crate::engine::report::fallback(vm, "lighting.ambient_neighbors", u64::from(class), || {
+                        format!("{} uses {} for {name}", vm.class_paths[class as usize], vm.proc_paths[p])
+                    });
+                    false
+                }
+                None => false,
             };
             let enable_ambient =
                 standard("enable_ambient_bleed", "/turf/proc/enable_ambient_bleed");

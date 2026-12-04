@@ -274,6 +274,24 @@ fn values(vm: &Vm, col: &ColumnData, kind: ColKind, n: usize) -> Result<Vec<Val>
         .collect()
 }
 
+/// Boot rows for `engine::report`: the game vars the level code reads by name with
+/// a default that would hide a rename (a missing `turf_flags` reads as an ordinary turf).
+pub(crate) fn boot_rows(vm: &Vm, off: Option<String>) -> Vec<(String, super::report::State, String)> {
+    use super::report::{all, declares, row};
+    vec![row(vm, "level.game_vars", "level", off, || {
+        all([
+            declares(vm, "/turf", "turf_flags"),
+            declares(vm, "/turf", "flags_1"),
+            declares(vm, "/turf", "smoothing_flags"),
+            declares(vm, "/turf", "base_icon_state"),
+            declares(vm, "/turf", "can_atmos_pass"),
+            declares(vm, "/turf", "initial_gas_mix"),
+            declares(vm, "/turf", "blocks_air"),
+            declares(vm, "/turf/open", "air"),
+        ])
+    })]
+}
+
 pub(crate) fn reciprocal(mask: u8, other: u8, direction: usize) -> bool {
     mask & (1 << direction) != 0 && other & (1 << (direction ^ 1)) != 0
 }

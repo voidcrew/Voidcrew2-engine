@@ -161,7 +161,7 @@ impl FieldSite {
             if id == vm.world.loc_id_spatial { return Access::Location(tag); }
             if id == vm.type_field { return Access::Type; }
         }
-        if vm.strings.get(id as usize).is_some_and(|s| s == "lighting_object") || !vm.is_plain_field(class, id) {
+        if vm.strings.get(id as usize).is_some_and(|s| s == crate::engine::lighting::names::HOLDER) || !vm.is_plain_field(class, id) {
             return Access::Generic;
         }
         Access::Ordinary {

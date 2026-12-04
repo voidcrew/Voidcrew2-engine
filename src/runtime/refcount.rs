@@ -69,6 +69,17 @@ fn collector_mode() -> CollectorMode {
     })
 }
 
+/// Reference count underflows seen by this process (each one is printed when it happens).
+pub(crate) fn underflows() -> u64 {
+    UNDERFLOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(test))]
+fn strict_underflow() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| std::env::var("RUSTYOND_STRICT_GAME").as_deref() == Ok("1"))
+}
+
 fn large_threshold() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| std::env::var("RUSTYOND_TEST_GC_THRESHOLD")
@@ -84,7 +95,7 @@ fn collapse_debug() -> bool {
 }
 
 pub(super) fn reclamation_allowed(allocated: usize) -> bool {
-    allocated < 200_000 || collector_mode() != CollectorMode::Off || collapse_debug()
+    allocated < large_threshold() || collector_mode() != CollectorMode::Off || collapse_debug()
 }
 
 /// Keep the diagnostic opt-out for immediate small-world proc-exit settling.
@@ -432,8 +443,18 @@ impl RefCounts {
             let class = self.underflow_class(value);
             let message = format!("[rustyond] reference count underflow {kind} id={} class={class}", value.data);
             if collector_mode() == CollectorMode::Guard { panic!("{message}"); }
-            eprintln!("{message}");
-            return;
+            // An underflow means a store site skipped its barrier. Tests and strict
+            // runs fail on it; a normal run prints it and counts it (end-of-run line).
+            #[cfg(test)]
+            panic!("{message}");
+            #[cfg(not(test))]
+            {
+                eprintln!("{message}");
+                if strict_underflow() {
+                    crate::engine::report::fail(&[format!("[rustyond] strict game check failed: {message}")]);
+                }
+                return;
+            }
         };
         if object { watch_log(value.data, "remove", count); }
         self.release_view_alias(value);
@@ -3070,7 +3091,7 @@ impl<'a> Vm<'a> {
         // Small worlds keep immediate proc-exit semantics.
         let threshold = exit_settle_threshold();
         if threshold == 0 || (collector_mode() == CollectorMode::Off
-            && self.heap().arena_len() as usize + self.world.dmlists.borrow().len() >= 200_000
+            && self.heap().arena_len() as usize + self.world.dmlists.borrow().len() >= large_threshold()
             && self.world.ref_counts.borrow().zero.len() < threshold) {
             return;
         }
@@ -3111,6 +3132,29 @@ mod tests {
                 assert_eq!(hits.contains(&key(stacked)), set.contains(&key(stacked)));
             }
         });
+    }
+
+    #[test]
+    fn every_half_of_the_collector_switch_reads_one_threshold() {
+        // RUSTYOND_TEST_GC_THRESHOLD must move both halves: the tick collector's entry
+        // and the legacy policy's reclamation and exit-settle cut-offs.
+        let source = include_str!("refcount.rs");
+        let literal = ["200", "_000"].concat();
+        assert_eq!(source.matches(&literal).count(), 1, "only large_threshold() may spell the default");
+        assert!(reclamation_allowed(large_threshold().saturating_sub(1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "reference count underflow object id=4")]
+    fn an_underflow_fails_a_test_and_is_counted() {
+        let before = underflows();
+        let table = RefCell::new(RefCounts::default());
+        let edge = Val::object(4);
+        counted::track_add(&table, edge);
+        counted::track_remove(&table, edge);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| counted::track_remove(&table, edge)));
+        assert!(underflows() > before);
+        std::panic::resume_unwind(result.expect_err("a second release must underflow"));
     }
 
     #[test]

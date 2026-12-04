@@ -46,7 +46,7 @@ impl Holders {
     fn review(&mut self, vm: &Vm, class: u32) -> bool {
         if self.reviewed.is_none_or(|(c, _)| c != class) {
             self.reviewed = Some((class, super::holder_schema::reviewed(vm, class)));
-            self.holder_fields = vm.string_ids("lighting_object");
+            self.holder_fields = vm.string_ids(super::names::HOLDER);
         }
         self.reviewed == Some((class, true))
     }
@@ -202,12 +202,19 @@ pub(super) fn terrain_batch(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
                 "rd_dirty_overlay_cell",
             ]
             .iter()
-            .all(|name| {
-                vm.class_method(kind as usize, name).is_some_and(|i| {
+            .into_iter()
+            .find(|name| {
+                !vm.class_method(kind as usize, name).is_some_and(|i| {
                     vm.proc_paths[i] == format!("/turf/proc/{name}")
                         && vm.previous_proc[i].is_none()
                 })
             })
+            .map(|name| {
+                crate::engine::report::fallback(vm, "lighting.terrain_batch", u64::from(kind), || {
+                    format!("{} overrides {name}", vm.class_paths[kind as usize])
+                });
+            })
+            .is_none()
         }) {
             return fallback();
         }
@@ -252,7 +259,7 @@ pub(super) fn terrain_batch(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let mut legacy_installed = 0;
     for id in ids {
         let tile = Val::object(id);
-        if ["lighting_corner_NE", "lighting_corner_SE", "lighting_corner_SW", "lighting_corner_NW", "lighting_object"]
+        if ["lighting_corner_NE", "lighting_corner_SE", "lighting_corner_SW", "lighting_corner_NW", super::names::HOLDER]
             .iter().any(|s| vm.field_by_name(tile, s).is_some_and(|v| v.truthy()))
             || vm.world.ref_counts.borrow().vars_memo(id).is_some()
         {
@@ -302,8 +309,18 @@ fn plan_ids(
     let template = template.map(Arc::new);
     if h.reviewed != Some((class, true)) {
         h.unsupported_class += count;
+        if available(vm) {
+            crate::engine::report::switch_off(vm, "lighting.holders", crate::engine::report::Cause::Game, || {
+                super::holder_schema::check(vm, class).err().unwrap_or_default()
+            });
+        }
     } else if template.is_none() {
         h.unsupported_template += count;
+        if available(vm) {
+            crate::engine::report::fallback(vm, "lighting.holders", u64::from(z), || {
+                format!("no readable holder template on z {z}")
+            });
+        }
     }
     let mut rejected = Vec::new();
     let mut visibility = Vec::new();
@@ -435,6 +452,10 @@ pub(super) fn render(
         (Some(_), RenderTemplate::Unsupported) => {
             // A game changed the per-z prototype to an unsupported appearance.
             drop(lights);
+            let z = tile_xyz(id).2;
+            crate::engine::report::fallback(vm, "lighting.holders", u64::from(z), || {
+                format!("unsupported per-z holder prototype on z {z}")
+            });
             materialize_holder(vm, id);
             return false;
         }
@@ -497,7 +518,7 @@ pub(super) fn dm_holder(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     }
     let holder = cx
         .vm
-        .string_ids("lighting_object")
+        .string_ids(super::names::HOLDER)
         .into_iter()
         .find_map(|f| cx.vm.heap().get(id, f).filter(|v| v.tag != 0));
     Ok(BridgeOut::Value(holder.unwrap_or_else(Val::null)))

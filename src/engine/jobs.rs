@@ -168,10 +168,12 @@ impl Drop for LoanGuard<'_> {
     fn drop(&mut self) {
         // Revoke before any fallible queue operation, including during unwind.
         *self.loan.0.write().unwrap_or_else(|e| e.into_inner()) = None;
+        // A Drop must not panic: a poisoned lock still guards a consistent queue
+        // (every writer leaves it whole), so take it rather than abort the process.
         self.pool
             .queue
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .helpers(self.lane)
             .retain(|x| !Arc::ptr_eq(x, &self.loan));
     }
@@ -944,7 +946,7 @@ impl Drop for JobSystem {
             j.signal.cancel.store(true, Ordering::Release);
         }
         {
-            let mut q = self.pool.queue.lock().unwrap();
+            let mut q = self.pool.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.stop = true;
             q.jobs.clear();
             self.pool.ready.notify_all();

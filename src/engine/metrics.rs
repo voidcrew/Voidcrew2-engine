@@ -126,7 +126,8 @@ impl Histogram {
 static HISTOGRAMS: Mutex<[Histogram; STAGES.len()]> = Mutex::new([Histogram::EMPTY; STAGES.len()]);
 
 pub(crate) fn record(stage: Stage, d: Duration) {
-    HISTOGRAMS.lock().unwrap()[stage as usize].add(d);
+    // Called from Timer::drop: a poisoned lock must not turn an unwind into an abort.
+    HISTOGRAMS.lock().unwrap_or_else(|e| e.into_inner())[stage as usize].add(d);
 }
 
 pub(crate) fn snapshot() -> Vec<(&'static str, f64)> {

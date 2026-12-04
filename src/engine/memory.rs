@@ -147,9 +147,9 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> V
     let holder_class = id_of("/datum/lighting_object");
     let lighting_subsystem = id_of("/datum/controller/subsystem/lighting");
     let names = |name| if requested { vm.string_ids(name) } else { Vec::new() };
-    let affected_turf = names("affected_turf");
-    let lighting_object = names("lighting_object");
-    let underlay = names("current_underlay");
+    let affected_turf = names(crate::engine::lighting::names::HOLDER_TURF);
+    let lighting_object = names(crate::engine::lighting::names::HOLDER);
+    let underlay = names(crate::engine::lighting::names::HOLDER_MASK);
     let queue = names("objects_queue");
     // Use raw fields here. Ordinary DM reads of turf.lighting_object can
     // materialize a renderer-owned holder and change the census itself.
@@ -205,6 +205,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> V
     let contents = vm.world.contents.borrow();
     json!({
         "allocator": allocator_stats(),
+        "refcount_underflows": crate::runtime::refcount::underflows(),
         "zero_stored_counts": {"live_objects": zero_objects, "live_unpinned_lists": zero_lists,
             "list_item_bytes": zero_items, "assoc_heap_bytes": zero_assoc, "gc_shape_lists": zero_gc_entries},
         "objects": {"slot_bytes": size_of::<crate::runtime::ObjSlot>(), "capacity": heap.arena_capacity(),

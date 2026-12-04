@@ -242,9 +242,16 @@ impl Transfer<'_, '_> {
     }
 
     fn is_base(&self, obj: Val, name: &'static str, path: &str) -> bool {
-        self.method(obj, name).is_some_and(|idx| {
+        let base = self.method(obj, name).is_some_and(|idx| {
             self.vm.proc_paths[idx] == path && self.vm.previous_proc[idx].is_none()
-        })
+        });
+        if !base && let Some(class) = self.vm.dispatch_classes(obj) {
+            let key = (class as u64) << 32 | u64::from(crc32fast::hash(name.as_bytes()));
+            super::report::fallback(self.vm, "hull_transfer", key, || {
+                format!("{} does not use {path}", self.vm.class_paths.get(class).map_or("?", String::as_str))
+            });
+        }
+        base
     }
 
     fn call(&self, obj: Val, name: &'static str, args: &[Val]) -> Result<Val, String> {
@@ -466,6 +473,26 @@ impl Transfer<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Boot rows for `engine::report`: the base procs hull transfer replaces natively.
+pub(crate) fn boot_rows(vm: &Vm, off: Option<String>) -> Vec<(String, super::report::State, String)> {
+    use super::report::{all, row, standard};
+    vec![row(vm, "hull_transfer", "hull_transfer", off, || {
+        all([
+            standard(vm, "/turf", ON_MOVE, "/turf/proc/onShuttleMove"),
+            standard(vm, "/area", ON_MOVE, "/area/proc/onShuttleMove"),
+            standard(vm, "/atom/movable", ON_MOVE, "/atom/movable/proc/onShuttleMove"),
+            standard(vm, "/atom/movable", "abstract_move", "/atom/movable/proc/abstract_move"),
+            standard(vm, "/turf", "change_area", "/turf/proc/change_area"),
+            standard(vm, "/turf", "CopyOnTop", "/turf/proc/CopyOnTop"),
+            standard(vm, "/turf", "copyTurf", "/turf/proc/copyTurf"),
+            standard(vm, "/turf", "air_update_turf", "/turf/air_update_turf"),
+            standard(vm, "/turf", "immediate_calculate_adjacent_turfs", "/turf/proc/immediate_calculate_adjacent_turfs"),
+            standard(vm, "/turf/open", "copy_air_with_tile", "/turf/open/proc/copy_air_with_tile"),
+            standard(vm, "/turf/open", "can_atmos_pass", "/turf/open/can_atmos_pass"),
+        ])
+    })]
 }
 
 #[cfg(test)]

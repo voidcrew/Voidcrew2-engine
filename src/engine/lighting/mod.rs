@@ -13,6 +13,7 @@ pub(crate) mod bridge;
 mod publication;
 mod holder_appearance;
 mod holder_schema;
+pub(crate) mod names;
 mod holders;
 pub(crate) use holders::{materialize_holder, release_obligations};
 pub(crate) use holders::available as holders_available;
@@ -24,6 +25,43 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::{call as test_light_call, fixture as with_lighting_fixture, test_receiver_looks};
 mod tracking;
+
+/// Boot rows for `engine::report`: what each lighting shortcut needs from the game.
+pub(crate) fn boot_rows(vm: &Vm, off: Option<String>) -> Vec<(String, crate::engine::report::State, String)> {
+    use crate::engine::report::{all, class, declares, row, standard};
+    let holders_off = off.clone().or_else(|| {
+        (std::env::var("RUSTYOND_RENDERER_OWNED_HOLDERS").as_deref() == Ok("0"))
+            .then(|| "RUSTYOND_RENDERER_OWNED_HOLDERS=0".to_string())
+    });
+    let turf = |name: &str| standard(vm, "/turf", name, &format!("/turf/proc/{name}"));
+    vec![
+        row(vm, "lighting.holders", "lighting", holders_off, || {
+            holder_schema::check(vm, class(vm, "/datum/lighting_object")? as u32)
+        }),
+        row(vm, "lighting.terrain_batch", "lighting", off.clone(), || {
+            // The batch reads these by name and treats a missing one as "no flag".
+            all(["rd_wants_light_receiver", "skips_lighting_object", "rd_dirty_overlay_cell"].map(turf).into_iter()
+                .chain(["flags_1", "space_lit", "rd_explicit_light_links", "turf_flags", "_status_traits", "light_range"]
+                    .map(|v| declares(vm, "/turf", v)))
+                .chain(["static_lighting", "ambient_lighting", "base_lighting_alpha"].map(|v| declares(vm, "/area", v))))
+        }),
+        row(vm, "lighting.ambient_neighbors", "lighting", off.clone(), || {
+            all([
+                turf("enable_ambient_bleed"),
+                turf("update_ambient_bleed"),
+                turf("ambient_bleed_area"),
+                turf("disable_ambient_bleed"),
+                turf("rd_light_receiver"),
+                standard(vm, "/turf/open/space", "enable_starlight", "/turf/open/space/proc/enable_starlight"),
+            ])
+        }),
+        row(vm, "lighting.publication", "lighting", off.clone(), || turf("rd_light_colors")),
+        // The interpreter watches these by name (names.rs); a rename would leave turfs dark silently.
+        row(vm, "lighting.var_names", "lighting", off, || {
+            all(names::DECLARED.map(|(class, var)| crate::engine::report::declares(vm, class, var)))
+        }),
+    ]
+}
 
 use source::{Effect, Fields, Source, Topology};
 pub(crate) type Registry = OnceCell<RefCell<Lighting>>;

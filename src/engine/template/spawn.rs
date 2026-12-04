@@ -175,6 +175,9 @@ fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let registry = &cx.vm.engine.templates.entries;
     if !registry.borrow().contains_key(&id) {
         let def = compile(cx, id, &path);
+        if let Err(why) = &def {
+            crate::engine::report::fallback(cx.vm, "ruin_templates", u64::from(id), || format!("{path}: {why}"));
+        }
         registry.borrow_mut().insert(id, (path.clone(), def));
     }
     let entries = registry.borrow();
@@ -186,6 +189,20 @@ fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         Ok(s) => api::make_list(cx, &s.areas),
         Err(e) => api::make_text(cx, e),
     }))
+}
+
+/// Boot row for `engine::report`.
+pub(crate) fn boot_rows(
+    vm: &crate::runtime::Vm,
+    off: Option<String>,
+) -> Vec<(String, crate::engine::report::State, String)> {
+    use crate::engine::report::{all, class, row};
+    vec![row(vm, "ruin_templates", "ruin", off, || {
+        let base = class(vm, "/datum/map_template")?;
+        all(["load", "update_blacklist"].map(|m| {
+            vm.class_method(base, m).map(|_| ()).ok_or_else(|| format!("missing proc /datum/map_template/{m}"))
+        }))
+    })]
 }
 
 fn constant(cx: &BridgeCx, c: &Constant) -> Val {

@@ -113,13 +113,22 @@ fn holders(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         if tile.tag == 0x29 {
             super::lighting::materialize_holder(cx.vm, tile.data);
         }
-        let holder = field(cx.vm, tile, "lighting_object");
+        let holder = field(cx.vm, tile, crate::engine::lighting::names::HOLDER);
         if dirty(cx.vm, holder) {
             selected.push(holder);
         }
     }
     // Holders are an ordinary sequence. Two turfs can point to the same datum.
     Ok(BridgeOut::Value(make_list(cx, &selected)))
+}
+
+/// Boot rows for `engine::report`: `needs_update` reads as false when it is missing.
+pub(crate) fn boot_rows(vm: &Vm, off: Option<String>) -> Vec<(String, super::report::State, String)> {
+    use super::report::{all, declares, row};
+    vec![row(vm, "hull_lighting", "hull_lighting", off, || {
+        all(["/datum/light_source", "/datum/lighting_corner", "/datum/lighting_object"]
+            .map(|c| declares(vm, c, "needs_update")))
+    })]
 }
 
 #[cfg(test)]
@@ -173,8 +182,8 @@ mod tests {
             }
             assert_eq!(read("rd_hull_light_corners", &[tiles]), [fresh, corner]);
             // A corner callback dirties a holder shared by both tiles.
-            vm.set_field_by_name(a, "lighting_object", holder);
-            vm.set_field_by_name(b, "lighting_object", holder);
+            vm.set_field_by_name(a, crate::engine::lighting::names::HOLDER, holder);
+            vm.set_field_by_name(b, crate::engine::lighting::names::HOLDER, holder);
             vm.set_field_by_name(holder, "needs_update", Val::num(1.));
             assert_eq!(read("rd_hull_light_holders", &[tiles]), [holder, holder]);
         });

@@ -88,25 +88,44 @@ struct Schema {
     astar: u32,
 }
 
-fn bind(vm: &Vm) -> Option<Schema> {
-    let class = |path| {
+/// Border types the search treats as directional blockers. A missing one is
+/// passable, so the boot report checks every one of them.
+const BORDERS: [&str; 4] = [
+    "/obj/structure/window",
+    "/obj/machinery/door/window",
+    "/obj/structure/railing",
+    "/obj/machinery/door/firedoor/border_only",
+];
+
+/// Boot rows for `engine::report`.
+pub(crate) fn boot_rows(vm: &Vm, off: Option<String>) -> Vec<(String, super::report::State, String)> {
+    use super::report::{all, class, row, standard};
+    vec![row(vm, "level_path", "level_path", off, || {
+        all(bind(vm).err().map(Err).into_iter()
+            .chain(BORDERS.map(|b| class(vm, b).map(|_| ())))
+            .chain([
+                standard(vm, "/turf", "LinkBlockedWithAccess", "/turf/proc/LinkBlockedWithAccess"),
+                standard(vm, "/turf", "is_blocked_turf", "/turf/proc/is_blocked_turf"),
+            ]))
+    })]
+}
+
+fn bind(vm: &Vm) -> Result<Schema, String> {
+    let class = |path: &str| {
         vm.class_paths
             .iter()
             .position(|p| p == path)
             .map(|c| c as u32)
+            .ok_or_else(|| format!("missing type {path}"))
     };
-    let field = |name| match vm.string_ids(name).as_slice() {
-        [f] => Some(*f),
-        _ => None,
+    let field = |name: &str| match vm.string_ids(name).as_slice() {
+        [f] => Ok(*f),
+        [] => Err(format!("missing var {name}")),
+        _ => Err(format!("var name {name} is not one unique string")),
     };
-    let borders: Vec<_> = [
-        "/obj/structure/window",
-        "/obj/machinery/door/window",
-        "/obj/structure/railing",
-        "/obj/machinery/door/firedoor/border_only",
-    ]
+    let borders: Vec<_> = BORDERS
     .into_iter()
-    .filter_map(class)
+    .filter_map(|b| class(b).ok())
     .map(|id| id as usize)
     .collect();
     let ordinary = |c, name: &str, path: &str| {
@@ -141,7 +160,7 @@ fn bind(vm: &Vm) -> Option<Schema> {
             _ => {}
         }
     }
-    Some(Schema {
+    Ok(Schema {
         jps: class("/datum/pathfind/jps")?,
         heap: class("/datum/heap")?,
         node: class("/datum/jps_node")?,
@@ -162,7 +181,8 @@ fn bind(vm: &Vm) -> Option<Schema> {
         found: field("found_turfs")?,
         heap_list: field("L")?,
         comparator: field("cmp")?,
-        weight_compare: *vm.proc_index.get("/proc/HeapPathWeightCompare")? as u32,
+        weight_compare: *vm.proc_index.get("/proc/HeapPathWeightCompare")
+            .ok_or("missing proc /proc/HeapPathWeightCompare")? as u32,
         tile: field("tile")?,
         node_goal: field("node_goal")?,
         density: vm.density_id,
@@ -363,7 +383,9 @@ fn prepare(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let mut batch = state.batch.borrow_mut();
     batch.pending.clear();
     batch.fires += 1;
-    let Some(schema) = state.schema.get_or_init(|| bind(vm)).as_ref() else {
+    let Some(schema) = state.schema.get_or_init(|| {
+        bind(vm).map_err(|why| super::report::switch_off(vm, "level_path", super::report::Cause::Game, || why)).ok()
+    }).as_ref() else {
         return Ok(BridgeOut::Value(Val::null()));
     };
     let caller = std::thread::current().id();

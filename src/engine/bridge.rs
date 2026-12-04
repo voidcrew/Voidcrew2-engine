@@ -44,7 +44,7 @@ pub(crate) struct BridgeEntry {
 type Lookup = Result<&'static BridgeEntry, Rc<str>>;
 
 pub(crate) struct Bridge {
-    enabled: bool,
+    pub(crate) enabled: bool,
     test_functions: bool,
     pub(crate) light_trace: Option<Rc<crate::runtime::LightTrace>>,
     longest_test_call: Cell<(&'static str, u64)>,

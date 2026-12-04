@@ -19,11 +19,19 @@ pub(super) fn paint_holder(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         || vm.lists().is_alist(defaults.data) {
         return fallback();
     }
-    let Some(turf) = vm.field_by_name(holder, "affected_turf").filter(|v| v.tag == 0x29) else { return fallback() };
+    let Some(turf) = vm.field_by_name(holder, super::names::HOLDER_TURF).filter(|v| v.tag == 0x29) else { return fallback() };
     let Some(p) = vm.world.grid.borrow().positions.coords(turf.data) else { return fallback() };
-    if vm.field_by_name(turf, "lighting_object") != Some(holder)
-        || !heap.class_of(turf.data).and_then(|c| vm.class_method(c as usize, "rd_light_colors"))
-            .is_some_and(|i| vm.proc_paths[i] == "/turf/proc/rd_light_colors" && vm.previous_proc[i].is_none()) {
+    if vm.field_by_name(turf, super::names::HOLDER) != Some(holder) {
+        return fallback();
+    }
+    let class = heap.class_of(turf.data);
+    if !class.and_then(|c| vm.class_method(c as usize, "rd_light_colors"))
+        .is_some_and(|i| vm.proc_paths[i] == "/turf/proc/rd_light_colors" && vm.previous_proc[i].is_none()) {
+        if let Some(c) = class {
+            crate::engine::report::fallback(vm, "lighting.publication", u64::from(c), || {
+                format!("{} does not use /turf/proc/rd_light_colors", vm.class_paths[c as usize])
+            });
+        }
         return fallback();
     }
     let (tile, fields) = {
@@ -34,7 +42,7 @@ pub(super) fn paint_holder(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let mut frame = vm.standalone_frame(turf, cx.depth);
     let default = vm.lists().index_get(defaults.data, Val::num(p.2 as f32));
     let Some(plane) = fields.template_plane(vm, &frame, default) else { return fallback() };
-    let Some(mask) = vm.field_by_name(holder, "current_underlay") else { return fallback() };
+    let Some(mask) = vm.field_by_name(holder, super::names::HOLDER_MASK) else { return fallback() };
     if !fields.paint(vm, &mut frame, cx.depth, turf.data, mask, plane, &tile)? { return fallback() }
     Ok(BridgeOut::Value(Val::num(if tile.lit { 2. } else { 1. })))
 }
@@ -55,9 +63,9 @@ impl HolderPainter {
         let key = |name| cx.vm.alloc_string(String::from(name));
         Some(Self {
             class,
-            holder: key("lighting_object"),
-            affected: key("affected_turf"),
-            current: key("current_underlay"),
+            holder: key(super::names::HOLDER),
+            affected: key(super::names::HOLDER_TURF),
+            current: key(super::names::HOLDER_MASK),
             frame: cx.vm.standalone_frame(WORLD, 0),
         })
     }

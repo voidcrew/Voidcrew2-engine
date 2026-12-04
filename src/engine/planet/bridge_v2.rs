@@ -971,7 +971,7 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let max = uint(args[2], "max", 0, u32::MAX)? as usize;
     if name == "lighting" || name == "lighting_unregistered" {
         let tiles = cx.vm.world.tiles.as_deref().ok_or("lighting requires tiles")?;
-        let holder = cx.vm.alloc_string("lighting_object".into());
+        let holder = cx.vm.alloc_string(crate::engine::lighting::names::HOLDER.into());
         let registry = (name == "lighting_unregistered")
             .then(|| cx.vm.world.lighting.get().map(|r| r.borrow()))
             .flatten();
