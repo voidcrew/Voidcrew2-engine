@@ -167,6 +167,29 @@ impl Vm<'_> {
                 f.lists().clear(owner.data);
                 return Ok(true);
             }
+            0x28 if owner != WORLD_CONTENTS && id == f.world.len_id
+                && f.world.contents.borrow().atom_of_view(owner.data).is_some() =>
+            {
+                let (atom, kind) = f.world.contents.borrow().atom_of_view(owner.data).unwrap();
+                let items = f.list_items(owner.data);
+                let target = value.as_f32();
+                if value.tag != 0x2A || !target.is_finite() || target < 0.0 || target as usize > items.len() {
+                    return Err("list index out of bounds".into());
+                }
+                for item in &items[target as usize..] {
+                    if item.tag != 0x29 {
+                        continue;
+                    }
+                    if kind == 0x0b {
+                        if object_tag(f, item.data) == 0x0a {
+                            set_loc(f, item.data, Val::null());
+                        }
+                    } else if object_loc(f, item.data) == Some(atom) {
+                        set_loc(f, item.data, Val::null());
+                    }
+                }
+                return Ok(true);
+            }
             VEC_TAG if id == f.world.len_id => {
                 let n = value.as_f32();
                 if value.tag != 0x2A || (n != 2.0 && n != 3.0) {
@@ -328,6 +351,43 @@ impl Vm<'_> {
             set_loc(f, member.data, owner);
         }
         Ok(())
+    }
+
+    pub(super) fn add_atom_contents(&self, f: &Frame, owner: u32, value: Val) -> Result<(), String> {
+        let incoming: Vec<Val> = if value.tag == 0x28 {
+            f.list_keys(value.data)
+        } else {
+            vec![value]
+        };
+        let associative = value.tag == 0x28 && f.lists().has_associations(value.data);
+        for member in incoming {
+            if member.tag != 0x29 || !matches!(object_tag(f, member.data), 0x08 | 0x09)
+                || (associative && f.lists().get(value.data, member).is_some())
+            {
+                return Err("cannot append to list".into());
+            }
+            set_loc(f, member.data, Val::object(owner));
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_atom_contents(&self, f: &Frame, owner: u32, value: Val) -> usize {
+        let targets: Vec<Val> = if value.tag == 0x28 {
+            f.list_keys(value.data)
+        } else {
+            vec![value]
+        };
+        let mut removed = 0;
+        for member in targets {
+            if member.tag == 0x29
+                && matches!(object_tag(f, member.data), 0x08 | 0x09)
+                && object_loc(f, member.data) == Some(owner)
+            {
+                set_loc(f, member.data, Val::null());
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// `A.contents = value`: everything in value moves into A, everything else in

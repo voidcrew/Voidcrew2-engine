@@ -292,7 +292,7 @@ mod tests {
             assert_eq!(loc.read(vm, &frame), Ok(owner));
             frame.src = owner;
             let view = contents.read(vm, &frame).unwrap();
-            assert_eq!(frame.lists().positional_items(view.data), [child]);
+            assert_eq!(frame.list_items(view.data), [child]);
             contents.write(vm, &mut frame, Val::null(), 0).unwrap();
             assert!(vm.heap().loc_of(child.data).is_none());
             assert_eq!(contents.write(vm, &mut frame, Val::num(1.0), 0), Err("cannot append to list".into()));

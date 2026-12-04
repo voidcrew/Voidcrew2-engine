@@ -1342,16 +1342,20 @@ impl Frame {
             return self.world_atoms().collect();
         }
         let contents = self.world.contents.borrow();
-        if let Some(area) = contents.area_of_view(id) {
-            return contents.area_items(self, area).map(Val::object).collect();
+        if let Some((owner, kind)) = contents.atom_of_view(id) {
+            return if kind == 0x0b {
+                contents.area_items(self, owner).map(Val::object).collect()
+            } else {
+                contents.atom_items(owner).map(Val::object).collect()
+            };
         }
         self.lists().positional_items(id)
     }
 
     /// Inspect the positional sequence without cloning ordinary list storage.
-    /// World and area views have no backing vector.
+    /// World and atom contents views have no backing vector.
     pub(crate) fn with_list_positions<R>(&self, id: u32, visit: impl FnOnce(&[Val]) -> R) -> R {
-        if id == WORLD_CONTENTS.data || self.world.contents.borrow().area_of_view(id).is_some() {
+        if id == WORLD_CONTENTS.data || self.world.contents.borrow().atom_of_view(id).is_some() {
             visit(&self.list_items(id))
         } else {
             self.lists().with_positions(id, visit)
@@ -1375,18 +1379,28 @@ impl Frame {
         contents.get(id).iter().copied().map(Val::object).collect()
     }
 
-    pub(crate) fn area_contents_len(&self, list: u32) -> Option<usize> {
+    pub(crate) fn atom_contents_len(&self, list: u32) -> Option<usize> {
         let contents = self.world.contents.borrow();
-        let area = contents.area_of_view(list)?;
-        Some(contents.area_items(self, area).count())
+        let (owner, kind) = contents.atom_of_view(list)?;
+        Some(if kind == 0x0b {
+            contents.area_items(self, owner).count()
+        } else {
+            contents.atom_items_len(owner)
+        })
     }
 
-    pub(crate) fn area_contents_index(&self, list: u32, key: Val) -> Option<Val> {
+    pub(crate) fn atom_contents_index(&self, list: u32, key: Val) -> Option<Val> {
         let contents = self.world.contents.borrow();
-        let area = contents.area_of_view(list)?;
+        let (owner, kind) = contents.atom_of_view(list)?;
         let index = key.as_f32() as usize;
-        Some(index.checked_sub(1).and_then(|index| contents.area_items(self, area).nth(index))
-            .map_or_else(Val::null, Val::object))
+        let found = index.checked_sub(1).and_then(|i| {
+            if kind == 0x0b {
+                contents.area_items(self, owner).nth(i)
+            } else {
+                contents.atom_items(owner).nth(i)
+            }
+        });
+        Some(found.map_or_else(Val::null, Val::object))
     }
 
     pub(crate) fn world_contents_len(&self) -> usize {
@@ -1409,22 +1423,25 @@ pub(crate) fn get_var(f: &Frame, v: &Var) -> Val {
     value
 }
 
-/// Areas have a pinned live view. Other atoms return a fresh snapshot in contents order.
+/// Every atom has one live contents view, created lazily on first read and
+/// expired when the atom is deleted.
 pub(super) fn atom_contents(f: &Frame, object: u32, kind: u8) -> Val {
-    let id = if kind == 0x0b {
-        let existing = f.world.contents.borrow().area_views.get(&object).copied();
-        existing.unwrap_or_else(|| {
-            let id = f.push_list(Vec::new());
+    let existing = f.world.contents.borrow().atom_views.get(&object).copied();
+    let id = existing.unwrap_or_else(|| {
+        let id = f.push_list(Vec::new());
+        {
             let mut contents = f.world.contents.borrow_mut();
-            contents.area_views.insert(object, id);
-            contents.view_areas.insert(id, object);
+            contents.atom_views.insert(object, id);
+            contents.view_atoms.insert(id, (object, kind));
+        }
+        if kind == 0x0b {
             f.world.ref_counts.borrow_mut().pin_list(id);
-            id
-        })
-    } else {
-        let items = f.world.contents.borrow().get(object).iter().copied().map(Val::object).collect();
-        f.push_list(items)
-    };
+        } else {
+            counted::track_add(&f.world.ref_counts, Val { tag: 0x28, data: id });
+            super::refcount::RefCounts::guard_dirty(&f.world.ref_counts, true, object);
+        }
+        id
+    });
     Val { tag: 0x28, data: id }
 }
 
@@ -1445,7 +1462,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 return f.world_contents_index(key);
             }
             if lst.tag == 0x28 {
-                if let Some(value) = f.area_contents_index(lst.data, key) {
+                if let Some(value) = f.atom_contents_index(lst.data, key) {
                     return value;
                 }
                 let proxy_opt = f.world.vars_proxies.borrow().get(&lst.data).copied();
@@ -1615,7 +1632,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     if lst == WORLD_CONTENTS {
                         return Val::num(f.world_contents_len() as f32);
                     }
-                    if let Some(count) = f.area_contents_len(lst.data) {
+                    if let Some(count) = f.atom_contents_len(lst.data) {
                         return Val::num(count as f32);
                     }
                     return Val::num(f.lists().len(lst.data) as f32);
@@ -2062,8 +2079,9 @@ pub(crate) struct BuiltinType {
 pub(crate) struct ContentsIndex {
     pub(crate) tiles: Option<Rc<TileMap>>,
     members: HashMap<u32, Vec<u32>>,
-    area_views: HashMap<u32, u32>,
-    view_areas: HashMap<u32, u32>,
+    atom_views: HashMap<u32, u32>,
+    view_atoms: HashMap<u32, (u32, u8)>,
+    pub(super) expired_views: HashSet<u32>,
     /// `vis_contents` / `vis_locs` relations (`super::vis`).
     pub(crate) vis: super::vis::VisIndex,
 }
@@ -2074,8 +2092,6 @@ impl ContentsIndex {
     }
 
     pub(crate) fn membership(&self) -> &HashMap<u32, Vec<u32>> { &self.members }
-
-    pub(crate) fn area_views_by_list(&self) -> &HashMap<u32, u32> { &self.view_areas }
 
     pub(crate) fn members_iter(&self) -> impl Iterator<Item = (&u32, &Vec<u32>)> {
         self.members.iter()
@@ -2094,8 +2110,48 @@ impl ContentsIndex {
         self.members.get(&loc).map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn atom_items(&self, owner: u32) -> impl Iterator<Item = u32> + '_ {
+        self.get(owner).iter().copied()
+    }
+
+    pub(crate) fn atom_items_len(&self, owner: u32) -> usize {
+        self.get(owner).len()
+    }
+
+    pub(crate) fn atom_of_view(&self, list: u32) -> Option<(u32, u8)> {
+        self.view_atoms.get(&list).copied()
+    }
+
     pub(crate) fn area_of_view(&self, list: u32) -> Option<u32> {
-        self.view_areas.get(&list).copied()
+        self.view_atoms.get(&list).and_then(|&(owner, kind)| (kind == 0x0b).then_some(owner))
+    }
+
+    pub(crate) fn contents_view(&self, owner: u32) -> Option<u32> {
+        self.atom_views.get(&owner).copied()
+    }
+
+    pub(crate) fn atom_view_owners(&self) -> impl Iterator<Item = u32> + '_ {
+        self.atom_views.keys().copied()
+    }
+
+    pub(crate) fn is_live_view(&self, list: u32) -> bool {
+        self.vis.view(list).is_some() || self.view_atoms.contains_key(&list)
+    }
+
+    pub(crate) fn is_expired_view(&self, list: u32) -> bool {
+        self.vis.expired.contains(&list) || self.expired_views.contains(&list)
+    }
+
+    pub(crate) fn clear_expired_view(&mut self, list: u32) {
+        self.vis.expired.remove(&list);
+        self.expired_views.remove(&list);
+    }
+
+    pub(crate) fn forget_view(&mut self, owner: u32) -> Option<u32> {
+        let list = self.atom_views.remove(&owner)?;
+        self.view_atoms.remove(&list);
+        self.expired_views.insert(list);
+        Some(list)
     }
 
     pub(crate) fn area_items<'a>(&'a self, f: &'a Frame, area: u32) -> impl Iterator<Item = u32> + 'a {

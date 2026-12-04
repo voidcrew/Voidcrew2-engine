@@ -10,22 +10,6 @@
 	name = "hero"
 	gender = MALE
 
-// @cov ref:/atom/var/contents
-// @note turf.contents.Add / alias / identity (live special list vs snapshot)
-/proc/t2()
-	var/turf/t = locate(2, 4, 1)
-	var/obj/gap_av_item/a = new
-	var/obj/gap_av_item/b = new
-	t.contents.Add(a)
-	var/after_add = (a.loc == t)
-	var/list/alias = t.contents
-	alias += b
-	var/after_alias = (b.loc == t)
-	var/same = (t.contents == t.contents)
-	t.contents.Remove(a)
-	var/after_rem = isnull(a.loc)
-	return "add=[after_add]|alias=[after_alias]|same=[same]|rem=[after_rem]"
-
 // @cov ref:/atom/var/gender
 // @note pronoun text macros (\he \his \himself) dropped by dm_format_str
 /proc/t3()

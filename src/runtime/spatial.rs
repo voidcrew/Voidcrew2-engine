@@ -543,10 +543,18 @@ impl Vm<'_> {
         self.world.ref_counts.borrow_mut().forget_finalizer(id);
         self.world.filters.forget_object(id);
         self.vis_forget(id);
+        self.contents_view_forget(id);
         self.regex_store.remove(id);
         self.database_store.forget(id);
         self.builtin_types.borrow_mut().remove(&id);
         self.savefiles.borrow_mut().remove(&id);
+    }
+
+    pub(crate) fn contents_view_forget(&self, id: u32) {
+        let Some(view) = self.world.contents.borrow_mut().forget_view(id) else { return };
+        self.lists().expire_empty_view(view);
+        super::refcount::counted::track_remove(&self.world.ref_counts, Val { tag: 0x28, data: view });
+        super::refcount::RefCounts::guard_dirty(&self.world.ref_counts, true, id);
     }
 
     pub(crate) fn delete_movable(&self, f: &Frame, id: u32) {
@@ -556,6 +564,7 @@ impl Vm<'_> {
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.world.contents.borrow().get(id));
             self.vis_forget(id);
+            self.contents_view_forget(id);
             self.image_loc_deleted(f, id);
             set_loc(f, id, Val::null());
             f.heap().tombstone(id);

@@ -2521,7 +2521,7 @@ impl<'a> Vm<'a> {
                         continue;
                     }
                     if op == 0x3f && a.tag == 0x28 {
-                        let id = if f.world.vars_proxies.borrow().contains_key(&a.data) || f.area_contents_len(a.data).is_some()
+                        let id = if f.world.vars_proxies.borrow().contains_key(&a.data) || f.atom_contents_len(a.data).is_some()
                             || a == WORLD_CONTENTS
                         {
                             f.push_list(f.list_items(a.data))
@@ -3588,7 +3588,7 @@ impl<'a> Vm<'a> {
                     let n = match v.tag {
                         0x28 if v == WORLD_CONTENTS => f.world_contents_len(),
                         0x28 => {
-                            if let Some(count) = f.area_contents_len(v.data) {
+                            if let Some(count) = f.atom_contents_len(v.data) {
                                 stack.push(Val::num(count as f32));
                                 continue;
                             }
@@ -3762,7 +3762,7 @@ impl<'a> Vm<'a> {
                     } else if lst == WORLD_CONTENTS {
                         out = f.world_contents_index(idx);
                     } else if lst.tag == 0x28 {
-                        if let Some(value) = f.area_contents_index(lst.data, idx) {
+                        if let Some(value) = f.atom_contents_index(lst.data, idx) {
                             self.check_gc_read(f, value);
                             stack.push(value);
                             continue;
@@ -3845,7 +3845,9 @@ impl<'a> Vm<'a> {
                     if self.call_operator_args(f, lst, "[]=", &[idx, value], depth)?.is_some() {
                         continue;
                     }
-                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some() {
+                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some()
+                        || (lst.tag == 0x28 && f.world.contents.borrow().atom_of_view(lst.data).is_some())
+                    {
                         return Err("cannot write to indexed value in this type of list".into());
                     }
                     if lst.tag == 0x06 {
@@ -4818,15 +4820,17 @@ impl<'a> Vm<'a> {
                     }
                     self.ensure_overlay_list(f, &var);
                     let a = get_var(f, &var);
-                    if matches!(op, 0x45 | 0x46) && a.tag == 0x28 {
-                        let area = f.world.contents.borrow().area_of_view(a.data);
-                        if let Some(area) = area {
-                            if op == 0x45 {
-                                self.add_area_contents(f, area, b)?;
-                            } else {
+                    if matches!(op, 0x45 | 0x46 | 0x4b) && a.tag == 0x28 {
+                        let view = f.world.contents.borrow().atom_of_view(a.data);
+                        if let Some((owner, kind)) = view {
+                            if op == 0x46 {
                                 self.dm_sub_inplace(f, a, b);
+                            } else if kind == 0x0b {
+                                self.add_area_contents(f, owner, b)?;
+                            } else {
+                                self.add_atom_contents(f, owner, b)?;
                             }
-                            // The saved view and the direct field address the same area.
+                            // The saved view and the direct field address the same atom.
                             // Storing the view back would replace and replay its contents.
                             continue;
                         }
@@ -6115,7 +6119,17 @@ impl<'a> Vm<'a> {
     /// The positional storage used by these opcodes excludes virtual contents and alist keys.
     /// An alist can still have positional entries written through the native list API.
     pub(super) fn positional_items(&self, list: Val) -> Vec<Val> {
-        if list.tag == 0x28 { self.lists().positional_items(list.data) } else { Vec::new() }
+        if list.tag != 0x28 {
+            return Vec::new();
+        }
+        let contents = self.world.contents.borrow();
+        if let Some((owner, kind)) = contents.atom_of_view(list.data)
+            && kind != 0x0b
+        {
+            return contents.atom_items(owner).map(Val::object).collect();
+        }
+        drop(contents);
+        self.lists().positional_items(list.data)
     }
 
     /// Resolve a DM output target to VM object ids of `/client` instances.
@@ -7036,6 +7050,9 @@ impl<'a> Vm<'a> {
                 return Err(if key.tag == 0x2a { "cannot write to indexed value in this type of list" } else { "bad index" }.into());
             }
             self.check_list_index(f)?;
+            if f.world.contents.borrow().atom_of_view(receiver.data).is_some() {
+                return Err("cannot write to indexed value in this type of list".into());
+            }
             self.overlay_index_write(receiver)?;
         }
         if matches!(var, Var::Field(id) if id == f.world.len_id)
@@ -7749,11 +7766,17 @@ fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
     }
     if f.world.vars_proxies.borrow().contains_key(&lst.data)
         || f.lists().is_alist(lst.data)
-        || f.world.contents.borrow().area_of_view(lst.data).is_some()
     {
         return Ok(());
     }
-    let len = f.lists().len(lst.data);
+    let len = if let Some((owner, kind)) = f.world.contents.borrow().atom_of_view(lst.data) {
+        if kind == 0x0b {
+            return Ok(());
+        }
+        f.world.contents.borrow().atom_items_len(owner)
+    } else {
+        f.lists().len(lst.data)
+    };
     let i = idx.as_f32();
     if !(i >= 1.0) || i as usize > len {
         return Err("list index out of bounds".into());

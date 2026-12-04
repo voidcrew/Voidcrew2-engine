@@ -1,0 +1,7 @@
+#define PROBE "cov_contents"
+/world
+	maxx = 5
+	maxy = 5
+	maxz = 2
+#include "cov_contents.dm"
+#include "../_shared/oracle.dm"
