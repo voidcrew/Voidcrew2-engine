@@ -944,6 +944,29 @@ mod tag_default_tests {
     }
 
     #[test]
+    fn list_form_winset_escapes_like_list2params_and_keeps_null_keys_bare() {
+        crate::runtime::with_test_vm(|vm| {
+            let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.into()) };
+            let lists = vm.lists();
+            let list = lists.create(Vec::new(), false);
+            lists.set(list, text("title"), text("A+B&C=D;E"));
+            lists.set(list, text("tag"), Val::null());
+            lists.set(list, text("parent"), text(""));
+            lists.set(list, text("browser-options"), text("+devtools"));
+            assert_eq!(
+                vm.winset_text(&vm.standalone_frame(WORLD, 0), Val { tag: 0x28, data: list }).unwrap(),
+                "title=A%2bB%26C%3dD%3bE&tag&parent=&browser-options=%2bdevtools",
+            );
+            // tests/live/client_parity.dme sends the first two entries: stock's
+            // frame carried 27 bytes of params for them.
+            assert_eq!("title=A%2bB%26C%3dD%3bE&tag".len(), 27);
+            // Text is already in the caller's own encoding and passes through.
+            assert_eq!(vm.winset_text(&vm.standalone_frame(WORLD, 0), text("title=A+B;tag")).unwrap(), "title=A+B;tag");
+            assert_eq!(vm.winset_text(&vm.standalone_frame(WORLD, 0), Val::null()).unwrap(), "");
+        });
+    }
+
+    #[test]
     fn output_clears_a_control_and_shows_a_file_as_its_contents() {
         crate::runtime::with_test_vm(|vm| {
             let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.into()) };

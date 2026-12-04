@@ -5547,7 +5547,8 @@ impl<'a> Vm<'a> {
                     let params = stack.pop().unwrap_or(Val::null());
                     let control = stack.pop().unwrap_or(Val::null());
                     let player = stack.pop().unwrap_or(Val::null());
-                    self.queue_winset(player, control, || self.winset_params(params));
+                    let params = self.winset_text(f, params)?;
+                    self.queue_winset(player, control, || params);
                 }
                 // winclone(player, window_name, clone_name): s2c 0x00b1
                 // [template][clone]; the client builds the clone.
@@ -6521,7 +6522,7 @@ impl<'a> Vm<'a> {
         let params = var("params");
         s.params = match params.tag {
             0x06 => Some(self.string_of(params.data)),
-            0x28 => Some(self.winset_params(params)),
+            0x28 => Some(self.sound_params(params)),
             _ => None,
         };
         s.atom = self.flick_target(var("atom"));
@@ -6604,21 +6605,31 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn winset_params(&self, v: Val) -> String {
+    pub(super) fn winset_text(&self, f: &Frame, value: Val) -> Result<String, String> {
+        if value.tag == 0x28 {
+            return self.list_to_params(f, value).map(|s| self.string_of(s.data));
+        }
+        Ok(self.wire_text(value))
+    }
+
+    /// Sound parameters use unescaped key/value strings.
+    fn sound_params(&self, v: Val) -> String {
         match v.tag {
             0x00 => String::new(),
             0x28 => {
                 let lists = self.lists();
+                let escape = |value: &Val| self.render_val(value);
                 let mut parts = Vec::new();
                 for item in lists.items(v.data) {
-                    let key = self.render_val(&item);
-                    if key.is_empty() {
+                    let mut part = escape(&item);
+                    if part.is_empty() {
                         continue;
                     }
-                    match lists.get(v.data, item).filter(|value| value.tag != 0x00) {
-                        Some(value) => parts.push(format!("{key}={}", self.render_val(&value))),
-                        None => parts.push(key),
+                    if let Some(value) = lists.get(v.data, item).filter(|value| value.tag != 0x00) {
+                        part.push('=');
+                        part.push_str(&escape(&value));
                     }
+                    parts.push(part);
                 }
                 parts.join(";")
             }
