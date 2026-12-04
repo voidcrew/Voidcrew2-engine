@@ -106,7 +106,8 @@ impl<'a> WindowPriority<'a> {
 
 impl Drop for WindowPriority<'_> {
     fn drop(&mut self) {
-        self.0.queue.lock().unwrap().window_open = false;
+        // Never panic in Drop: a poisoned queue lock is taken as is (see LoanGuard).
+        self.0.queue.lock().unwrap_or_else(|e| e.into_inner()).window_open = false;
         self.0.ready.notify_all();
     }
 }

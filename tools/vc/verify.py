@@ -91,13 +91,18 @@ class Verifier:
         self.table.append([check, base, candidate, verdict])
 
     def unit(self):
-        log = self.run("unit", "cargo", ["cargo", "test", "--release", "--offline", "--locked"])
-        stats = re.findall(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored",
-                           log.read_text(encoding="utf-8", errors="replace"))
-        if not stats or not sum(int(n) for n, _ in stats):
-            raise RuntimeError("cargo produced no passing test counts")
-        self.result("Release tests", "-", f"{sum(int(n) for n, _ in stats)} passed, "
-                    f"{sum(int(n) for _, n in stats)} ignored")
+        # The second pass enables the thread-phase checks (phase.rs), which are compiled
+        # out of a normal build.
+        for name, label, extra in (("unit", "Release tests", []),
+                                   ("unit-checked-phase", "Release tests, checked-phase", ["--features", "checked-phase"])):
+            start = time.monotonic()
+            log = self.run(name, "cargo", ["cargo", "test", "--release", "--offline", "--locked", *extra])
+            stats = re.findall(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored",
+                               log.read_text(encoding="utf-8", errors="replace"))
+            if not stats or not sum(int(n) for n, _ in stats):
+                raise RuntimeError(f"cargo produced no passing test counts ({name})")
+            self.result(label, "-", f"{sum(int(n) for n, _ in stats)} passed, "
+                        f"{sum(int(n) for _, n in stats)} ignored, {time.monotonic() - start:.0f} s")
 
     def suite(self, *args):
         return [*PS, PROBES / "run_diff.ps1", "-Jobs", "1", "-Quiet", *args]
