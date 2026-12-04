@@ -1,0 +1,56 @@
+// Compile a second copy with -DNO_LOOP_CHECKS. Compare the queued observation
+// in each case on stock and the candidate, and count warnings at the same sites.
+/world
+	fps = 20
+	sleep_offline = FALSE
+#ifdef NO_LOOP_CHECKS
+	loop_checks = 0
+#endif
+
+var/global/progress
+var/global/seen
+
+/proc/pause_child(delay)
+	sleep(delay)
+
+/proc/foreground(mode)
+	for(var/i = 0; i < 700000; ++i)
+		;
+	switch(mode)
+		if(1)
+			sleep(0)
+		if(2)
+			sleep(world.tick_lag)
+		if(3)
+			pause_child(world.tick_lag)
+		if(4)
+			pause_child(0)
+		if(5)
+			pause_child(-1)
+	progress = 0
+	seen = -1
+	spawn(0)
+		seen = progress
+	for(progress = 0; progress < 1100000; ++progress)
+		;
+	text2file("mode=[mode] seen=[seen] done=[progress]", "census.txt")
+	sleep(world.tick_lag)
+
+/proc/background()
+	set background = 1
+	progress = 0
+	seen = -1
+	spawn(0)
+		seen = progress
+	for(progress = 0; progress < 3000000; ++progress)
+		;
+	text2file("background_parked=[seen >= 0 && seen < progress] done=[progress]", "census.txt")
+
+/world/New()
+	..()
+	spawn(0)
+		for(var/i = 0; i <= 5; ++i)
+			foreground(i)
+		background()
+		text2file("done", "census.txt")
+		shutdown()
