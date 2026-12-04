@@ -125,3 +125,10 @@
 	catch(var/exception/e3)
 		bad_handle = 1
 	return "err=[err]|ld=[ld_err]|bad=[bad_handle]"
+
+// @cov ref:/proc/floor ref:/pixloc
+/proc/t12()
+	var/pixloc/p = new /pixloc(10.7, 20.9, 1)
+	var/pixloc/fp = floor(p)
+	var/pixloc/p2 = pixloc(10.7, 20.9, 1)
+	return "[fp.x],[fp.y],[fp.z]|[fp.step_x],[fp.step_y]|[p2.x],[p2.y]|[istype(p, /pixloc)]|[p.type]"

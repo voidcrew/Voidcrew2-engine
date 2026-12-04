@@ -50,6 +50,10 @@ impl WorldState {
         Val { tag: 0x59, data: self.callee_class.unwrap_or(15) }
     }
 
+    pub(crate) fn pixloc_type(&self) -> Val {
+        Val { tag: 0x59, data: self.pixloc_class.unwrap_or(11) }
+    }
+
     pub(crate) fn turf_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         let grid = self.grid.borrow();
         let (w, h, d) = grid.dimensions;
@@ -220,6 +224,8 @@ pub(crate) struct WorldState {
     pub(crate) z_id: u32,
     pub(crate) size_id: u32,
     pub(crate) vectors: PhaseCell<Vec<Vector>>,
+    pub(crate) pixlocs: PhaseCell<Vec<Pixloc>>,
+    pub(crate) pixloc_id: u32,
     /// `(library, function)` pairs registered by `load_ext()`.
     pub(crate) loaded_ext: RefCell<Vec<(String, String)>>,
     pub(crate) loc_id_spatial: u32,
@@ -668,6 +674,15 @@ pub(crate) enum VarProxy {
 pub(crate) const VEC_TAG: u8 = 0x2b;
 /// Runtime handle returned by `load_ext(library, function)` and consumed by `call_ext(handle)`.
 pub(crate) const EXT_FN_TAG: u8 = 0x5B;
+/// Runtime value tag for `/pixloc` (index into `WorldState::pixlocs`).
+pub(crate) const PIXLOC_TAG: u8 = 0x5C;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Pixloc {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) z: i32,
+}
 /// A compiled prototype reference, distinct from the VM's live object handles.
 pub(crate) const PROTOTYPE_TAG: u8 = 0x73;
 /// The typepath values dm.exe pushes for `/list`, `/alist` and `/vector`.
@@ -1652,6 +1667,57 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 && f.world.strings.get(*id as usize).is_some_and(|s| s == "type")
             {
                 return receiver;
+            }
+            if receiver.tag == PIXLOC_TAG {
+                let pix = f.world.pixlocs.borrow();
+                if let Some(&p) = pix.get(receiver.data as usize) {
+                    let tw = f32::from(f.world.tile_w).max(1.0);
+                    let th = f32::from(f.world.tile_h).max(1.0);
+                    if *id == f.world.x_id { return Val::num(p.x); }
+                    if *id == f.world.y_id { return Val::num(p.y); }
+                    if *id == f.world.z_id { return Val::num(p.z as f32); }
+                    if *id == f.world.step_x_id { return Val::num((p.x - 1.0).rem_euclid(tw)); }
+                    if *id == f.world.step_y_id { return Val::num((p.y - 1.0).rem_euclid(th)); }
+                    if *id == f.world.loc_id_spatial {
+                        let tx = (p.x - 1.0).div_euclid(tw) as i32 + 1;
+                        let ty = (p.y - 1.0).div_euclid(th) as i32 + 1;
+                        return f.world.turf_at(tx, ty, p.z).map_or_else(Val::null, Val::object);
+                    }
+                    if f.world.strings.get(*id as usize).is_some_and(|s| s == "type") {
+                        return f.world.pixloc_type();
+                    }
+                }
+                return Val::null();
+            }
+            if *id == f.world.pixloc_id && receiver.tag == 0x29 {
+                let kind = f.heap().kind_of(receiver.data);
+                if matches!(kind, 0x08..=0x0A) {
+                    if let Some(turf) = atom_turf(f, receiver.data)
+                        && let Some((tx, ty, tz)) = f.world.grid.borrow().positions.coords(turf)
+                    {
+                        let tw = f32::from(f.world.tile_w).max(1.0);
+                        let th = f32::from(f.world.tile_h).max(1.0);
+                        let (sx, sy) = if matches!(kind, 0x08 | 0x09) {
+                            let sx = if f.world.step_x_id != 0xFFFF {
+                                f.heap().get(receiver.data, f.world.step_x_id).filter(|v| v.tag == 0x2A).map_or(0.0, |v| v.as_f32())
+                            } else { 0.0 };
+                            let sy = if f.world.step_y_id != 0xFFFF {
+                                f.heap().get(receiver.data, f.world.step_y_id).filter(|v| v.tag == 0x2A).map_or(0.0, |v| v.as_f32())
+                            } else { 0.0 };
+                            (sx, sy)
+                        } else { (0.0, 0.0) };
+                        let p = Pixloc {
+                            x: (tx - 1) as f32 * tw + 1.0 + sx,
+                            y: (ty - 1) as f32 * th + 1.0 + sy,
+                            z: tz,
+                        };
+                        let mut pix = f.world.pixlocs.borrow_mut();
+                        let idx = pix.len() as u32;
+                        pix.push(p);
+                        return Val { tag: PIXLOC_TAG, data: idx };
+                    }
+                    return Val::null();
+                }
             }
             if receiver.tag == VEC_TAG {
                 let vecs = f.world.vectors.borrow();
@@ -3623,6 +3689,8 @@ pub(super) mod multi_vm_tests {
                 z_id: id_of("z"),
                 size_id: id_of("size"),
                 vectors: Default::default(),
+                pixlocs: Default::default(),
+                pixloc_id: id_of("pixloc"),
                 loaded_ext: Default::default(),
                 loc_id_spatial: id_of("loc"),
                 density_id: id_of("density"),

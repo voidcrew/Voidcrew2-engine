@@ -4262,6 +4262,8 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         z_id,
         size_id,
         vectors: Default::default(),
+        pixlocs: Default::default(),
+        pixloc_id: id_of("pixloc"),
         loaded_ext: Default::default(),
         loc_id_spatial,
         density_id,

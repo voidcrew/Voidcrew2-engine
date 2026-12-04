@@ -313,8 +313,8 @@ def enrich(cat,game):
            "Constructs /sound datums via stddef /sound/New and serializes sound fields to s2c 0x006d.")
     assign(cat[ref_id("/proc/exception")],"implemented",[locate(EXEC,r"fn new_exception\("),cat["opcode:012d"].engine],
            "stddef EXCEPTION macro creates /exception datums handled by Try/Throw/Catch opcodes.")
-    assign(cat[ref_id("/proc/floor")],"partial",[locate(EXEC,r"fn map_components\("),cat["opcode:0043"].engine],
-           "Lowers to 0x43 Round (f32::floor) for numbers and vectors, but /pixloc support is absent (NewPixloc 0x17f unimplemented).")
+    assign(cat[ref_id("/proc/floor")],"implemented",[locate(EXEC,r"fn map_components\("),cat["opcode:0043"].engine,cat["opcode:017f"].engine],
+           "Lowers to 0x43 Round (f32::floor) for numbers, vectors, and /pixloc values.")
     assign(cat[ref_id("/proc/arglist")],"partial",[cat["opcode:00cd"].engine,locate(dispatch,r"fn bind_args|arglist") or cat["opcode:00cf"].engine],
            "Standard call/new arglist opcodes work, but SpawnArgList (0xce) and CallExtLoadedArgList (0x17b) are absent and new T(arglist(list())) without custom New diverges from DD.")
     assign(cat[ref_id("/proc/file")],"implemented",[locate(EXEC,r"tp\.tag == 0x27"),locate(builtins,r'"file" =>')],

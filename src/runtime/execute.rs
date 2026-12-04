@@ -1034,6 +1034,7 @@ impl<'a> Vm<'a> {
                 Some("/alist") => v.tag == 0x28 && f.lists().is_alist(v.data),
                 Some("/vector") => v.tag == VEC_TAG,
                 Some("/callee") => v.tag == PROC_REF,
+                Some("/pixloc") => v.tag == PIXLOC_TAG,
                 _ => false,
             };
         } else if ty.tag == 0x28 {
@@ -1054,11 +1055,63 @@ impl<'a> Vm<'a> {
     /// round(), ceil(), trunc() and fract(): numbers (null and other values as 0) and
     /// each component of a vector.
     fn map_components(&self, v: Val, op: fn(f32) -> f32) -> Val {
+        if v.tag == PIXLOC_TAG {
+            let p = self.world.pixlocs.borrow().get(v.data as usize).copied();
+            if let Some(p) = p {
+                let next = Pixloc { x: op(p.x), y: op(p.y), z: p.z };
+                let mut pix = self.world.pixlocs.borrow_mut();
+                let idx = pix.len() as u32;
+                pix.push(next);
+                return Val { tag: PIXLOC_TAG, data: idx };
+            }
+            return Val::null();
+        }
         if let Some(vec) = vector_of(self, v) {
             return push_vector(self, vec.dim, [op(vec.x), op(vec.y), op(vec.z)]);
         }
         let x = if v.tag == 0x06 { 0.0 } else { v.as_f32() };
         Val::num(op(x))
+    }
+
+    fn make_pixloc(&self, f: &Frame, args: &[Val]) -> Val {
+        let tw = f32::from(f.world.tile_w).max(1.0);
+        let th = f32::from(f.world.tile_h).max(1.0);
+        let num = |i: usize| args.get(i).filter(|v| v.tag == 0x2A).map_or(0.0, |v| v.as_f32());
+        let first = args.first().copied().unwrap_or_else(Val::null);
+        let p = match first.tag {
+            0x29 => {
+                let Some(turf) = atom_turf(f, first.data) else { return Val::null() };
+                let Some((tx, ty, tz)) = f.world.grid.borrow().positions.coords(turf) else { return Val::null() };
+                let kind = object_tag(f, first.data);
+                let (base_sx, base_sy) = if matches!(kind, 0x08 | 0x09) {
+                    let sx = if f.world.step_x_id != 0xFFFF {
+                        f.heap().get(first.data, f.world.step_x_id).filter(|v| v.tag == 0x2A).map_or(0.0, |v| v.as_f32())
+                    } else { 0.0 };
+                    let sy = if f.world.step_y_id != 0xFFFF {
+                        f.heap().get(first.data, f.world.step_y_id).filter(|v| v.tag == 0x2A).map_or(0.0, |v| v.as_f32())
+                    } else { 0.0 };
+                    (sx, sy)
+                } else { (0.0, 0.0) };
+                Pixloc {
+                    x: (tx - 1) as f32 * tw + 1.0 + base_sx + num(1),
+                    y: (ty - 1) as f32 * th + 1.0 + base_sy + num(2),
+                    z: tz,
+                }
+            }
+            PIXLOC_TAG => {
+                let Some(base) = f.world.pixlocs.borrow().get(first.data as usize).copied() else { return Val::null() };
+                Pixloc { x: base.x + num(1), y: base.y + num(2), z: base.z }
+            }
+            0x2A => {
+                let z = args.get(2).filter(|v| v.tag == 0x2A).map_or(1, |v| v.as_f32() as i32);
+                Pixloc { x: first.as_f32(), y: num(1), z }
+            }
+            _ => return Val::null(),
+        };
+        let mut pix = f.world.pixlocs.borrow_mut();
+        let idx = pix.len() as u32;
+        pix.push(p);
+        Val { tag: PIXLOC_TAG, data: idx }
     }
 
     /// `x ** 2` / `x ** -1`, compiled as their own opcodes: a datum's operator**(exp),
@@ -1494,6 +1547,12 @@ impl<'a> Vm<'a> {
                         tp = kind;
                         Some(init)
                     } else { None };
+                    if tp.tag == 0x59
+                        && self.class_paths.get(tp.data as usize).is_some_and(|p| p == "/pixloc")
+                    {
+                        stack.push(self.make_pixloc(f, &nargs));
+                        continue;
+                    }
                     if tp.tag == 0x28 {
                         // `new /list(a, b, ...)` nests one list per dimension. Each size is
                         // truncated; a negative or non-number size is 0 (dd.exe).
@@ -6036,6 +6095,12 @@ impl<'a> Vm<'a> {
                     }
                 }
                 // `load_ext(lib, func)`: resolve and cache an external function handle.
+                0x17f => {
+                    let argc = *words.get(pc).unwrap_or(&0) as usize;
+                    pc += 1;
+                    let args = pop_arguments(stack, argc);
+                    stack.push(self.make_pixloc(f, &args));
+                }
                 0x179 => {
                     let function = stack.pop().unwrap_or_else(Val::null);
                     let library = stack.pop().unwrap_or_else(Val::null);
@@ -7403,7 +7468,7 @@ impl<'a> Vm<'a> {
     const NON_PLAIN_FIELD_NAMES: &'static [&'static str] = &[
         "len", "vars", "type", "parent_type", "contents", "x", "y", "z", "size",
         "appearance", "transform", "icon", "overlays", "underlays", "verbs", "filters",
-        "vis_flags", "vis_contents", "vis_locs", "group", "locs", "key", "ckey", "tag",
+        "vis_flags", "vis_contents", "vis_locs", "group", "locs", "key", "ckey", "tag", "pixloc",
         "dir", "loc", "fps", "tick_lag", "color",
     ];
 
