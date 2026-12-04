@@ -3266,14 +3266,19 @@ impl<'a> Vm<'a> {
                     let cur_sy = if f.world.step_y_id != 0xFFFF {
                         f.heap().get(from.data, f.world.step_y_id).filter(|v| v.tag == 0x2A).map_or(0, |v| v.as_f32() as i32)
                     } else { 0 };
-                    let step_dist = if speed_arg.tag == 0x2A && speed_arg.as_f32() > 0.0 {
+                    let own_step = self.field_by_name(from, "step_size")
+                        .filter(|v| v.tag == 0x2A && v.as_f32() > 0.0)
+                        .map_or(tw, |v| v.as_f32() as i32);
+                    // A mover whose step is one whole tile and that sits on a tile boundary moves by
+                    // tiles, and DD ignores Speed for it: `step(M, NORTH, 4)` and `step(M, NORTH, 64)`
+                    // both move one tile. Speed replaces step_size only for a pixel mover.
+                    let pixel_mover = cur_sx != 0 || cur_sy != 0 || own_step != tw;
+                    let step_dist = if pixel_mover && speed_arg.tag == 0x2A && speed_arg.as_f32() > 0.0 {
                         speed_arg.as_f32() as i32
                     } else {
-                        self.field_by_name(from, "step_size")
-                            .filter(|v| v.tag == 0x2A && v.as_f32() > 0.0)
-                            .map_or(tw, |v| v.as_f32() as i32)
+                        own_step
                     };
-                    let move_args = if cur_sx != 0 || cur_sy != 0 || step_dist != tw {
+                    let move_args = if pixel_mover {
                         let Some(anchor) = atom_turf(f, from.data) else { continue };
                         let Some((tx, ty, tz)) = f.world.grid.borrow().positions.coords(anchor) else { continue };
                         let dir_i32 = if kind == 0x86 {

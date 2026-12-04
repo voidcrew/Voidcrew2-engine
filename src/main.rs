@@ -3507,7 +3507,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 // vis_flags exists on movables and turfs, not areas (builtinwrites T17).
                 let vis_flags: &[(&str, f32)] = if is_area { &[] } else { &[("vis_flags", 0.0)] };
                 let maptext_size = [("maptext_width", f32::from(l.tile_w)), ("maptext_height", f32::from(l.tile_h))];
-                for (name, value) in engine_num_defaults.iter().chain(movable_defaults).chain(mob_defaults)
+                // DD seeds step_size from world.icon_size: a mover in a 16-pixel world steps 16.
+                let tile_step = [("step_size", f32::from(l.tile_w))];
+                let tile_step = if movable_defaults.is_empty() { &tile_step[..0] } else { &tile_step[..] };
+                for (name, value) in tile_step.iter().chain(engine_num_defaults).chain(movable_defaults).chain(mob_defaults)
                     .chain(vis_flags).chain(&maptext_size)
                 {
                     let id = id_of(name);
