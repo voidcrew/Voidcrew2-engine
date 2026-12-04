@@ -108,6 +108,19 @@ impl<T: Default> ListRows<T> {
         self.direct.iter().flatten().chain(self.blocks.iter().flat_map(|b| b.values.iter()))
     }
 
+    /// Physical row count: the direct prefix slots, then the dense block rows.
+    /// With `physical`, lets a scan visit stored rows without walking every
+    /// issued ID through the index.
+    pub(crate) fn physical_len(&self) -> usize { self.direct.len() + self.row_count }
+
+    /// Physical row `i` (see `physical_len`); `None` for an empty prefix slot.
+    #[inline]
+    pub(crate) fn physical(&self, i: usize) -> Option<&T> {
+        if let Some(slot) = self.direct.get(i) { return slot.as_ref(); }
+        let row = i - self.direct.len();
+        (row < self.row_count).then(|| &self.blocks[row / ROWS_PER_BLOCK].values[row % ROWS_PER_BLOCK])
+    }
+
     pub(crate) fn header_bytes(&self) -> usize {
         self.direct.capacity() * size_of::<Option<T>>() + self.index.bytes() + self.blocks.capacity() * size_of::<Block<T>>()
             + self.blocks.len() * ROWS_PER_BLOCK * (size_of::<T>() + size_of::<u32>())

@@ -96,6 +96,25 @@ fn scan_threads() -> usize {
         .unwrap_or_else(|_| panic!("invalid RUSTYOND_VALUE_GC_THREADS={v} (a thread count)"))))
 }
 
+/// `RUSTYOND_VALUE_GC_ROWS=1`: the parallel mark walks list storage by
+/// physical row (items, then associations) instead of every issued list ID
+/// through the index. Same holders as the serial mark. Default off.
+fn list_rows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_ROWS").is_ok_and(|v| v == "1" || v == "on"))
+}
+
+/// `RUSTYOND_VALUE_GC_SWEEP_SLICE_US=<us>`: string release and page
+/// compaction leave the scan's pause and run at the following scheduler
+/// boundaries, at most this many microseconds each. A row is released only if
+/// it is still condemned (not read or made again since the scan). Unset or 0:
+/// the sweep runs inside the pause.
+fn sweep_slice_us() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_SWEEP_SLICE_US").ok().map_or(0, |v| v.parse()
+        .unwrap_or_else(|_| panic!("invalid RUSTYOND_VALUE_GC_SWEEP_SLICE_US={v} (microseconds)"))))
+}
+
 fn every_tick() -> bool {
     static TICK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TICK.get_or_init(|| std::env::var("RUSTYOND_TEST_VALUE_GC").is_ok_and(|v| v == "tick"))
@@ -236,6 +255,34 @@ pub(crate) struct ScanState {
     guard_totals: [u64; 2],
     /// Distinct string, appearance and pixloc values in class defaults.
     class_default_values: Option<std::rc::Rc<Vec<Val>>>,
+    /// Deferred sweep (`sweep_slice_us`): rows to release, then compaction.
+    sweep: DeferredSweep,
+    /// Tests: the slice budget instead of the environment switch.
+    slice_us: Option<u64>,
+}
+
+#[derive(Default)]
+struct DeferredSweep {
+    rows: Vec<u32>,
+    compact: bool,
+    slices: u64,
+    max_slice_ms: f64,
+    total_ms: f64,
+    released: u64,
+    released_bytes: u64,
+    kept: u64,
+    evacuated_pages: u64,
+    evacuated_bytes: u64,
+    dropped: u64,
+}
+
+impl DeferredSweep {
+    fn report(&self) -> Value {
+        json!({"slices": self.slices, "max_slice_ms": self.max_slice_ms, "total_ms": self.total_ms,
+            "released": self.released, "released_bytes": self.released_bytes, "kept_read_or_remade": self.kept,
+            "evacuated_pages": self.evacuated_pages, "evacuated_bytes": self.evacuated_bytes,
+            "unfinished_rows_dropped": self.dropped})
+    }
 }
 
 /// Holder kinds, for the per-holder value counts.
@@ -310,9 +357,7 @@ impl Vm<'_> {
             if every_tick() { state.last_tick != Some(now) }
             else { unloads.saturating_sub(state.last_unloads) >= interval() }
         };
-        if !due { return; }
-        if self.exec.current_frame.get() != 0 || self.exec.active.try_borrow().map_or(true, |a| !a.is_empty())
-            || self.exec.call_stack.try_borrow().map_or(true, |c| !c.is_empty()) { return; }
+        if !due || !self.value_scan_quiet() { return; }
         match self.scan_values() {
             Ok(report) => {
                 eprintln!("[value-gc] {report}");
@@ -331,6 +376,65 @@ impl Vm<'_> {
         }
     }
 
+    fn value_scan_quiet(&self) -> bool {
+        self.exec.current_frame.get() == 0 && self.exec.active.try_borrow().is_ok_and(|a| a.is_empty())
+            && self.exec.call_stack.try_borrow().is_ok_and(|c| c.is_empty())
+    }
+
+    /// One slice of a deferred sweep (`RUSTYOND_VALUE_GC_SWEEP_SLICE_US`), at a
+    /// quiet scheduler boundary other than the scan's own: release rows that
+    /// are still condemned, then compact sparse pages, within the time budget.
+    pub(crate) fn value_sweep_step(&self) {
+        let budget = { let s = self.value_scan.borrow(); s.slice_us.unwrap_or_else(sweep_slice_us) };
+        if budget == 0 { return; }
+        {
+            let state = self.value_scan.borrow();
+            if (state.sweep.rows.is_empty() && !state.sweep.compact) || state.last_tick == Some(self.now.get()) { return; }
+        }
+        if !self.value_scan_quiet() { return; }
+        let start = std::time::Instant::now();
+        let budget = std::time::Duration::from_micros(budget);
+        let mut state = self.value_scan.borrow_mut();
+        let sweep = &mut state.sweep;
+        let mut pool = self.world.dyn_strings.borrow_mut();
+        let dmb = self.strings;
+        let mut changed = false;
+        let mut n = 0u32;
+        while let Some(&index) = sweep.rows.last() {
+            n += 1;
+            if n % 64 == 0 && start.elapsed() >= budget { break; }
+            sweep.rows.pop();
+            let index = index as usize;
+            // A read or an intern hit since the scan cleared the bit: keep the row.
+            let condemned = pool.guard.as_ref().is_some_and(|g| g.still(index));
+            if !condemned { sweep.kept += 1; continue; }
+            if let Some(bytes) = pool.release(dmb, index) {
+                // Released rows leave the condemned set, as in the in-pause sweep.
+                if let Some(g) = pool.guard.as_ref() { g.take(index); }
+                sweep.released += 1;
+                sweep.released_bytes += bytes as u64;
+                changed = true;
+            }
+        }
+        if sweep.rows.is_empty() && sweep.compact && start.elapsed() < budget {
+            // Compaction in steps of 256 KiB copied until the budget runs out.
+            loop {
+                let (pages, copied) = pool.compact(256 << 10);
+                sweep.evacuated_pages += pages as u64;
+                sweep.evacuated_bytes += copied as u64;
+                changed |= pages > 0;
+                if pages == 0 { sweep.compact = false; break; }
+                if start.elapsed() >= budget { break; }
+            }
+        }
+        drop(pool);
+        if changed { self.string_cache.replace(None); }
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        sweep.slices += 1;
+        sweep.total_ms += ms;
+        sweep.max_slice_ms = sweep.max_slice_ms.max(ms);
+    }
+
     fn scan_values(&self) -> Result<Value, &'static str> {
         let (m, mark, holders, transient) = self.mark_values()?;
         Ok(self.scan_report(&m, mark, holders, transient))
@@ -344,6 +448,12 @@ impl Vm<'_> {
     /// `mark_values` with the parallel step on `threads` own threads (0: the job pool).
     #[allow(clippy::type_complexity)]
     pub(crate) fn mark_values_on(&self, threads: usize) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
+        self.mark_values_with(threads, list_rows())
+    }
+
+    /// `mark_values_on` with the list layout chosen (`rows`: physical rows).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn mark_values_with(&self, threads: usize, rows: bool) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
         let start = std::time::Instant::now();
         let statics = self.strings.len() as u32;
         let strings_len = self.world.dyn_strings.borrow().len();
@@ -389,7 +499,7 @@ impl Vm<'_> {
         if serial() {
             self.mark_holders_serial(&mut m);
         } else {
-            self.mark_holders_parallel(&mut m, threads);
+            self.mark_holders_parallel(&mut m, threads, rows);
             if check() {
                 let mut serial_marks = m.empty_like();
                 self.mark_holders_serial(&mut serial_marks);
@@ -440,11 +550,15 @@ impl Vm<'_> {
     /// The same holders as `mark_holders_serial`, read through a frozen world
     /// by the job pool: arena slots (deleted ones too, which keep detached
     /// values), lists, then tile slots, in chunks with atomic bit sets.
-    fn mark_holders_parallel(&self, m: &mut Marks, threads: usize) {
+    fn mark_holders_parallel(&self, m: &mut Marks, threads: usize, rows: bool) {
         let atomic = |bits: &Bits| bits.0.iter().map(|&w| AtomicU64::new(w)).collect::<Vec<_>>();
         let (strings, appearances, pixlocs) = (atomic(&m.strings[0]), atomic(&m.appearances[0]), atomic(&m.pixlocs));
         let statics = m.statics;
         let counts = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]; // objects+tiles, lists, names
+        // Lists: rows (or IDs) visited, values in rows holding no string,
+        // appearance or pixloc, and rows holding one.
+        let list_stats = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+        let mut layout = (0usize, 0usize, 0usize);
         let set = |words: &[AtomicU64], i: usize| -> bool {
             let Some(w) = words.get(i / 64) else { return false };
             let bit = 1u64 << (i % 64);
@@ -458,21 +572,25 @@ impl Vm<'_> {
         self.engine.jobs.with_frozen_world(self.world.shared(), |read, cx| {
             frozen_at = window.elapsed().as_secs_f64() * 1e3;
             let objects = read.arena_len();
-            let lists = read.lists().len();
-            let tiles_start = objects + lists;
+            // ID layout: every issued list ID. Row layout: item rows, then association rows.
+            let (item_rows, assoc_rows) = if rows { read.lists().physical_rows() } else { (read.lists().len(), 0) };
+            let tiles_start = objects + item_rows + assoc_rows;
             let len = tiles_start + read.tile_slots();
+            layout = (item_rows, assoc_rows, len);
             let body = |range: std::ops::Range<usize>| {
                 let chunk_start = std::time::Instant::now();
                 let kind = if range.start < objects { 0 } else if range.start < tiles_start { 1 } else { 2 };
                 let mut found = Vec::new();
                 let (mut values, mut list_values, mut names) = (0u64, 0u64, 0u64);
-                let mut value = |v: Val, n: &mut u64| {
+                let (mut list_units, mut plain_values, mut marked_rows) = (0u64, 0u64, 0u64);
+                // Returns whether the value is of a marked kind.
+                let mut value = |v: Val, n: &mut u64| -> bool {
                     *n += 1;
                     match v.tag {
-                        0x06 | 0x0d | 0x27 => { if let Some(i) = v.data.checked_sub(statics) { set(&strings, i as usize); } }
-                        APPEARANCE => if set(&appearances, v.data as usize) { found.push(v.data); },
-                        PIXLOC_TAG => { set(&pixlocs, v.data as usize); }
-                        _ => {}
+                        0x06 | 0x0d | 0x27 => { if let Some(i) = v.data.checked_sub(statics) { set(&strings, i as usize); } true }
+                        APPEARANCE => { if set(&appearances, v.data as usize) { found.push(v.data); } true }
+                        PIXLOC_TAG => { set(&pixlocs, v.data as usize); true }
+                        _ => false,
                     }
                 };
                 for index in range {
@@ -483,12 +601,25 @@ impl Vm<'_> {
                     if index < objects {
                         read.allocated_arena_fields(index as u32, &mut field_value);
                     } else if index < tiles_start {
-                        let id = (index - objects) as u32;
                         let l = read.lists();
-                        for &v in l.positions(id).unwrap_or_default() { value(v, &mut list_values); }
-                        if let Some(assoc) = l.associations(id) {
-                            for (k, v) in assoc { value(k, &mut list_values); value(v, &mut list_values); }
+                        let before = list_values;
+                        let mut any = false;
+                        let unit = index - objects;
+                        if !rows {
+                            let id = unit as u32;
+                            for &v in l.positions(id).unwrap_or_default() { any |= value(v, &mut list_values); }
+                            if let Some(assoc) = l.associations(id) {
+                                for (k, v) in assoc { any |= value(k, &mut list_values); any |= value(v, &mut list_values); }
+                            }
+                        } else if unit < item_rows {
+                            for &v in l.physical_positions(unit) { any |= value(v, &mut list_values); }
+                        } else {
+                            for (k, v) in l.physical_associations(unit - item_rows) {
+                                any |= value(k, &mut list_values); any |= value(v, &mut list_values);
+                            }
                         }
+                        list_units += 1;
+                        if any { marked_rows += 1; } else { plain_values += list_values - before; }
                     } else if let Some(id) = read.tile_slot(index - tiles_start) {
                         read.own_fields(id, &mut field_value);
                     }
@@ -496,6 +627,11 @@ impl Vm<'_> {
                 counts[0].fetch_add(values, Relaxed);
                 counts[1].fetch_add(list_values, Relaxed);
                 counts[2].fetch_add(names, Relaxed);
+                if list_units != 0 {
+                    list_stats[0].fetch_add(list_units, Relaxed);
+                    list_stats[1].fetch_add(plain_values, Relaxed);
+                    list_stats[2].fetch_add(marked_rows, Relaxed);
+                }
                 if !found.is_empty() { new_apps.lock().unwrap().extend(found); }
                 busy_ns[kind].fetch_add(chunk_start.elapsed().as_nanos() as u64, Relaxed);
                 helpers.lock().unwrap().insert(std::thread::current().id());
@@ -524,6 +660,13 @@ impl Vm<'_> {
             m.phases.push((name, ns.load(Relaxed) as f64 / 1e6));
         }
         m.phases.push(("parallel_threads", helpers.into_inner().unwrap().len() as f64));
+        m.phases.push(("list_layout_rows", if rows { 1.0 } else { 0.0 }));
+        m.phases.push(("list_units", list_stats[0].load(Relaxed) as f64));
+        m.phases.push(("list_item_rows", layout.0 as f64));
+        m.phases.push(("list_assoc_rows", layout.1 as f64));
+        m.phases.push(("list_values_in_plain_units", list_stats[1].load(Relaxed) as f64));
+        m.phases.push(("list_units_with_marked_kind", list_stats[2].load(Relaxed) as f64));
+        m.phases.push(("parallel_units", layout.2 as f64));
         let back = |words: Vec<AtomicU64>| Bits(words.into_iter().map(AtomicU64::into_inner).collect());
         m.strings[0] = back(strings);
         m.appearances[0] = back(appearances);
@@ -617,7 +760,23 @@ impl Vm<'_> {
                 state.guard_totals[0] += r["rescued"].as_u64().unwrap_or(0);
                 state.guard_totals[1] += r["revived"].as_u64().unwrap_or(0);
             }
-            if reclaiming {
+            if reclaiming && state.slice_us.unwrap_or_else(sweep_slice_us) > 0 {
+                // Deferred: queue the rows to release; the new guard (built
+                // from `unheld`, which still holds them) watches them for reads
+                // until a later slice releases them.
+                let sweep = &mut state.sweep;
+                sweep.dropped += sweep.rows.len() as u64;
+                sweep.rows.clear();
+                if let Some(previous) = &previous {
+                    for i in 0..checked {
+                        if unheld.get(i) && previous.still(i) && !pool.is_pinned(i) { sweep.rows.push(i as u32); }
+                    }
+                }
+                sweep.rows.reverse(); // popped from the end: lowest index first
+                sweep.compact = true;
+                reclaim = json!({"queued": sweep.rows.len(), "sweep_ms": sweep_start.elapsed().as_secs_f64() * 1e3,
+                    "deferred_sweep": sweep.report(), "totals": pool.reclaim_stats()});
+            } else if reclaiming {
                 let dmb = self.strings;
                 let (mut released, mut bytes) = (0u64, 0u64);
                 if let Some(previous) = &previous {
@@ -704,6 +863,87 @@ mod tests {
             let (m, ..) = vm.mark_values().unwrap();
             let again = vm.scan_report(&m, Default::default(), Default::default(), Default::default());
             assert!(again["strings"]["would_release"][0].as_u64().unwrap() >= 1, "unheld twice counts as releasable");
+        });
+    }
+
+    #[test]
+    fn list_row_layout_marks_exactly_what_the_id_layout_and_serial_mark_find() {
+        with_test_vm(|vm| {
+            let mut held = Vec::new();
+            let mut killed = Vec::new();
+            // Enough lists to span several storage blocks; some die, which
+            // swaps the last physical row into the hole.
+            for n in 0..3000u32 {
+                let (t, i) = text(vm, &format!("wp202 rows: item {n}"));
+                let list = match n % 3 {
+                    0 => vm.lists().create(vec![t, Val::num(n as f32)], false),
+                    1 => vm.lists().create((0..5).map(|x| Val::num(x as f32)).chain([t]).collect(), false),
+                    _ => { let l = vm.lists().create(vec![], false); vm.lists().set_assoc(l, Val::num(n as f32), t); l }
+                };
+                if n % 7 == 0 { vm.lists().kill(list); killed.push(i); } else { held.push(i); }
+            }
+            // A number-only list is visited and counted as plain.
+            vm.lists().create((0..4).map(|x| Val::num(x as f32)).collect(), false);
+            let (by_id, ..) = vm.mark_values_with(0, false).expect("quiescent");
+            let (by_row, ..) = vm.mark_values_with(0, true).expect("quiescent");
+            let (own, ..) = vm.mark_values_with(3, true).expect("quiescent");
+            let mut serial = by_row.empty_like();
+            vm.mark_holders_serial(&mut serial);
+            for i in &held { assert!(by_row.strings[0].get(*i), "row layout missed held text {i}"); }
+            for i in &killed { assert!(!by_row.strings[0].get(*i), "a killed list's text {i} stays marked"); }
+            assert_eq!(by_row.strings[0].0, by_id.strings[0].0, "row and id layouts differ");
+            assert_eq!(own.strings[0].0, by_row.strings[0].0, "own threads differ");
+            for (a, b) in by_row.strings[0].0.iter().zip(&serial.strings[0].0) { assert_eq!(a & b, *b, "serial mark not covered"); }
+            let phase = |m: &Marks, name: &str| m.phases.iter().find(|(k, _)| *k == name).map(|(_, v)| *v).unwrap();
+            assert_eq!(phase(&by_row, "list_layout_rows"), 1.0);
+            assert!(phase(&by_row, "list_values_in_plain_units") >= 4.0, "number-only rows counted as plain");
+            assert!(phase(&by_row, "list_units") < phase(&by_id, "list_units") * 2.0 + 1.0);
+        });
+    }
+
+    #[test]
+    fn deferred_sweep_releases_after_the_pause_and_keeps_rows_read_since_the_scan() {
+        with_test_vm(|vm| {
+            let pool = std::mem::take(&mut *vm.world.dyn_strings.borrow_mut());
+            *vm.world.dyn_strings.borrow_mut() = pool.with_reclaim(true);
+            vm.value_scan.borrow_mut().slice_us = Some(10_000_000);
+            let statics = vm.strings.len() as u32;
+            let made = |s: &str| {
+                vm.exec.cur_proc.set(0);
+                let id = vm.alloc_string(s.into());
+                vm.exec.cur_proc.set(usize::MAX);
+                id
+            };
+            let held = made("wp202 deferred: held");
+            let dropped = made("wp202 deferred: dropped");
+            let read_later = made("wp202 deferred: read after the scan");
+            let remade = made("wp202 deferred: made again after the scan");
+            vm.world.globals.borrow_mut()[0] = Val { tag: 0x06, data: held };
+            let scan = || { let (m, ..) = vm.mark_values().unwrap(); vm.scan_report(&m, Default::default(), Default::default(), Default::default()) };
+            scan();
+            let second = scan();
+            assert!(second["reclaim"]["queued"].as_u64().unwrap() >= 3, "{second}");
+            let index = |id: u32| (id - statics) as usize;
+            for id in [dropped, read_later, remade] {
+                assert!(!vm.world.dyn_strings.borrow().is_free(index(id)), "released inside the pause");
+            }
+            assert_eq!(vm.string_of(read_later), "wp202 deferred: read after the scan");
+            assert_eq!(made("wp202 deferred: made again after the scan"), remade);
+            vm.value_sweep_step();
+            let pool = vm.world.dyn_strings.borrow();
+            assert!(pool.is_free(index(dropped)), "a still condemned row is released by the slice");
+            for id in [held, read_later, remade] { assert!(!pool.is_free(index(id)), "{id} released"); }
+            assert_eq!(pool.find(vm.strings, "wp202 deferred: dropped"), None);
+            drop(pool);
+            let state = vm.value_scan.borrow();
+            assert!(state.sweep.rows.is_empty() && !state.sweep.compact, "one large slice finishes the queue");
+            assert_eq!(state.sweep.kept, 2);
+            assert!(state.sweep.released >= 1 && state.sweep.slices == 1);
+            drop(state);
+            // The next scan does not count the released row as condemned or unheld.
+            let third = scan();
+            assert_eq!(third["reclaim"]["totals"]["late_reads"], 0);
+            assert_eq!(vm.world.dyn_strings.borrow().reclaim_stats()["late_reads"], 0);
         });
     }
 

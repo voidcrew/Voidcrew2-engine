@@ -51,6 +51,22 @@ impl FrozenLists<'_> {
             .map(Positions::as_slice)
     }
 
+    /// Physical item and association row counts. A killed list's rows are
+    /// taken, so physical rows hold only live lists' values.
+    pub(crate) fn physical_rows(&self) -> (usize, usize) {
+        (self.items.read(self.token).physical_len(), self.assoc.read(self.token).physical_len())
+    }
+
+    #[inline]
+    pub(crate) fn physical_positions(&self, row: usize) -> &[Val] {
+        self.items.read(self.token).physical(row).map_or(&[], Positions::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn physical_associations(&self, row: usize) -> AssocIter<'_> {
+        self.assoc.read(self.token).physical(row).map_or(AssocIter::Empty, Assoc::iter)
+    }
+
     pub(crate) fn associations(&self, id: u32) -> Option<AssocIter<'_>> {
         self.positions(id)?;
         Some(
