@@ -367,6 +367,7 @@ fn start_client(
         // is_banned_from() miss the connected client and hit the SQL fallback.
         ("ckey", text(&runtime::ckey(&login.key))),
         ("key", text(&login.key)),
+        ("gender", text(&login.gender)),
         ("connection", text("seeker")),
         ("address", text(&login.addr.ip().to_string())),
         ("computer_id", text(&login.computer_id)),

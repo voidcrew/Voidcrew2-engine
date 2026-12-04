@@ -206,8 +206,28 @@ impl<'a> Vm<'a> {
                 Err(e) => { *error.borrow_mut() = Some(e); return String::new(); }
             };
             self.render_interpolation_named(value, code, article, name)
-        }, |v| self.ref_text(v));
+        }, |v| self.ref_text(v), |v| self.pronoun_gender(v));
         match error.into_inner() { Some(e) => Err(e), None => Ok(out) }
+    }
+
+    fn pronoun_gender(&self, value: Val) -> Option<u8> {
+        if value.tag != 0x29 {
+            return None;
+        }
+        let class = self.heap().allocated_class(value.data)?;
+        let is_atom = matches!(self.world.class_tags.get(class as usize), Some(0x08..=0x0B));
+        if !is_atom && !self.class_is_client(class) {
+            return None;
+        }
+        let gender = self.field_by_name(value, "gender")
+            .filter(|v| v.tag == 0x06)
+            .map(|v| self.string_of(v.data));
+        Some(match gender.as_deref() {
+            Some("male") => 1,
+            Some("female") => 2,
+            Some("plural") => 3,
+            _ => 0,
+        })
     }
 
     fn render_interpolation_named(&self, value: Val, code: u8, article: u8, converted: Option<Val>) -> String {

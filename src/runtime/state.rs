@@ -2678,7 +2678,18 @@ pub(crate) fn dm_format_str<T: AsRef<str>>(
     args: &[Val],
     render: impl Fn(Val, u8, u8) -> T,
     render_ref: impl Fn(Val) -> String,
+    render_gender: impl Fn(Val) -> Option<u8>,
 ) -> String {
+    const PRONOUNS: [[&str; 4]; 8] = [
+        ["it", "he", "she", "they"],                 // 0x0a: \he, \she
+        ["It", "He", "She", "They"],                 // 0x0b: \He, \She
+        ["its", "his", "her", "their"],              // 0x0c: \his
+        ["Its", "His", "Her", "Their"],              // 0x0d: \His
+        ["its", "his", "hers", "theirs"],            // 0x0e: \hers
+        ["Its", "His", "Hers", "Theirs"],            // 0x0f: \Hers
+        ["it", "him", "her", "them"],                // 0x10: \him
+        ["itself", "himself", "herself", "themselves"], // 0x11: \himself, \herself
+    ];
     let mut out = String::new();
     let mut literal = Vec::new();
     let mut ai = 0usize;
@@ -2686,6 +2697,9 @@ pub(crate) fn dm_format_str<T: AsRef<str>>(
     let mut article = 0;
     // The last value inserted, for `\s`.
     let mut last: Option<Val> = None;
+    // Gender index (0=neuter, 1=male, 2=female, 3=plural) of the most recent
+    // interpolated atom or client, for pronoun macros (`0x0a..=0x11`).
+    let mut subject_gender: Option<u8> = None;
     while i < pat.len() {
         let b = pat[i];
         if b == 0xFF {
@@ -2703,6 +2717,11 @@ pub(crate) fn dm_format_str<T: AsRef<str>>(
                         out.push_str(render(*v, code, article).as_ref());
                         article = 0;
                         last = Some(*v);
+                        if v.tag == 0x29
+                            && let Some(g) = render_gender(*v)
+                        {
+                            subject_gender = Some(g);
+                        }
                     }
                 }
                 // `[n]\th`: the value itself, as an integer, plus its ordinal
@@ -2716,6 +2735,11 @@ pub(crate) fn dm_format_str<T: AsRef<str>>(
                     }
                 }
                 6..=9 => article = code,
+                0x0a..=0x11 => {
+                    if let Some(g) = subject_gender {
+                        out.push_str(PRONOUNS[(code - 0x0a) as usize][g as usize]);
+                    }
+                }
                 // `\s`: "s" unless the last value was the number 1.
                 0x14 => {
                     if !last.is_some_and(|v| v.tag == 0x2A && v.as_f32() == 1.0) {

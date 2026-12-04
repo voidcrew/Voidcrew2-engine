@@ -602,7 +602,7 @@ impl<'a> Vm<'a> {
             let first = stack.len() - count;
             let out = dm_format_str(pattern, &stack[first..], |v, _, _| {
                 if v == RAW { std::borrow::Cow::Borrowed(text.as_str()) } else { self.string_text(v.data) }
-            }, |_| unreachable!());
+            }, |_| unreachable!(), |_| None);
             stack.truncate(first);
             if jump { *pc = tail[1] as usize; *budget += 1; }
             #[cfg(feature = "vm-counters")]

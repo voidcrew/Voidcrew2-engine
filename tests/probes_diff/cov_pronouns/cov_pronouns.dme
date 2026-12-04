@@ -1,0 +1,3 @@
+#define PROBE "cov_pronouns"
+#include "cov_pronouns.dm"
+#include "../_shared/oracle.dm"
