@@ -351,13 +351,20 @@ struct Warm {
     slices: u64,
     total_ms: f64,
     max_slice_ms: f64,
+    max_slice_tick: u64,
+    /// Longest step of each stage: class defaults, appearance cache, list slice, and
+    /// the wait for the job pool to freeze inside a list slice.
+    max_stage_ms: [f64; 4],
 }
 
 impl Warm {
     fn report(&self, upto: usize) -> Value {
         json!({"slices": self.slices, "total_ms": self.total_ms, "max_slice_ms": self.max_slice_ms,
             "class_default_rows": self.defaults_cursor, "appearance_cache_upto": upto,
-            "list_passes": self.list_passes, "list_rows_visited": self.list_rows, "list_slice_rows": self.list_slice_rows})
+            "list_passes": self.list_passes, "list_rows_visited": self.list_rows, "list_slice_rows": self.list_slice_rows,
+            "max_slice_tick": self.max_slice_tick, "max_defaults_ms": self.max_stage_ms[0],
+            "max_appearances_ms": self.max_stage_ms[1], "max_list_slice_ms": self.max_stage_ms[2],
+            "max_list_freeze_wait_ms": self.max_stage_ms[3]})
     }
 }
 
@@ -639,12 +646,16 @@ impl Vm<'_> {
         // Each stage makes progress when it runs (at least 63 classes, 1024
         // appearance entries or one list slice), so a tiny budget still finishes.
         let mut worked = false;
+        let ms_since = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
         {
             let mut state = self.value_scan.borrow_mut();
             if state.class_default_values.is_none() {
                 self.class_defaults_step(&mut state, Some(deadline));
                 worked = true;
+                let ms = ms_since(start);
+                state.warm.max_stage_ms[0] = state.warm.max_stage_ms[0].max(ms);
             }
+            let stage = std::time::Instant::now();
             if cached && state.class_default_values.is_some() {
                 let store = self.appearances.borrow();
                 while state.appearance_cache.upto < store.entries.len() && (!worked || std::time::Instant::now() < deadline) {
@@ -652,6 +663,8 @@ impl Vm<'_> {
                     worked = true;
                 }
             }
+            let ms = ms_since(stage);
+            state.warm.max_stage_ms[1] = state.warm.max_stage_ms[1].max(ms);
         }
         let lists_due = {
             let s = self.value_scan.borrow();
@@ -659,10 +672,15 @@ impl Vm<'_> {
                 && s.warm.list_pass_started.is_none_or(|t| s.warm.list_cursor > 0 || now >= t + WARM_PASS_GAP_TICKS)
         };
         if lists_due && (!worked || std::time::Instant::now() < deadline) {
+            let stage = std::time::Instant::now();
             self.warm_list_rows(walk, now, budget);
+            let ms = ms_since(stage);
+            let mut state = self.value_scan.borrow_mut();
+            state.warm.max_stage_ms[2] = state.warm.max_stage_ms[2].max(ms);
         }
         let ms = start.elapsed().as_secs_f64() * 1e3;
         let mut state = self.value_scan.borrow_mut();
+        if ms > state.warm.max_slice_ms { state.warm.max_slice_tick = now; }
         state.warm.slices += 1;
         state.warm.total_ms += ms;
         state.warm.max_slice_ms = state.warm.max_slice_ms.max(ms);
@@ -687,7 +705,10 @@ impl Vm<'_> {
         };
         let mut end_out = cursor;
         let mut total_out = 0;
+        let mut frozen_ms = 0.0;
+        let window = std::time::Instant::now();
         self.engine.jobs.with_frozen_world(self.world.shared(), |read, cx| {
+            frozen_ms = window.elapsed().as_secs_f64() * 1e3;
             let (item_rows, assoc_rows) = read.lists().physical_rows();
             let total = item_rows + assoc_rows;
             let start = cursor.min(total);
@@ -722,6 +743,7 @@ impl Vm<'_> {
         let took_us = started.elapsed().as_micros() as u64;
         let mut state = self.value_scan.borrow_mut();
         let w = &mut state.warm;
+        w.max_stage_ms[3] = w.max_stage_ms[3].max(frozen_ms);
         w.list_rows += (end_out - cursor.min(end_out)) as u64;
         if end_out >= total_out { w.list_cursor = 0; w.list_passes += 1; } else { w.list_cursor = end_out; }
         // Aim each slice at about the budget.
@@ -1456,6 +1478,10 @@ mod tests {
                 assert!(s.class_default_values.is_some(), "class defaults built before the scan");
                 assert_eq!(s.appearance_cache.upto, vm.appearances.borrow().entries.len(), "appearance cache built");
                 assert!(s.warm.list_rows >= 3000);
+                let r = s.warm.report(s.appearance_cache.upto);
+                for k in ["max_defaults_ms", "max_appearances_ms", "max_list_slice_ms", "max_list_freeze_wait_ms"] {
+                    assert!(r[k].as_f64().is_some_and(|v| v >= 0.0), "warm report {k}");
+                }
             }
             // Text written into a warmed clean row afterwards is still found.
             let (late, i_late) = text(vm, "wp202 warm: written after the warm pass");
