@@ -1008,16 +1008,6 @@ fn classic_definition_decode_and_generate_derives_vm_classes_scans_smoothing_and
       "levels": ["surface"],
       "params": {"mountain_height": 0.5, "mob_chance_mult": [1, 1.3, 1.6], "mob_upgrade": [0, 20, 40]},
       "kinds": {"surface": "turfs"},
-      "layers": {
-        "fields": ["heat", "humidity", "height"],
-        "masks": ["cave", "closed"],
-        "tags": {
-          "heat_band": {"levels": ["surface"], "values": ["a", "b", "c", "d", "e", "f"]},
-          "cave_band": {"levels": ["surface"], "values": ["a", "b", "c", "d"]},
-          "humid_band": {"levels": ["surface"], "values": ["a", "b", "c", "d", "e"]},
-          "biome": {"levels": ["surface"], "values": "biomes"}
-        }
-      },
       "areas": {"surface": "/area/planet/surface", "cave": "/area/planet/cave"},
       "biomes": {
         "surface": {
@@ -1037,29 +1027,30 @@ fn classic_definition_decode_and_generate_derives_vm_classes_scans_smoothing_and
         }
       },
       "stages": [
-        {"stage": "classic_climate", "level": "surface", "zoom": 25, "out": {"heat": "heat", "humidity": "humidity", "height": "height"}},
-        {"stage": "automaton", "level": "surface", "out": "closed", "fill": 45, "iterations": 10, "birth": 4, "death": 3},
-        {"stage": "fields", "level": "surface", "set": [["cave", "height > mountain_height"]]},
-        {"stage": "bands", "level": "surface", "out": "heat_band", "field": "heat", "shares": [20, 20, 20, 5, 15, 20]},
-        {"stage": "bands", "level": "surface", "out": "cave_band", "field": "heat", "shares": [25, 25, 25, 25]},
-        {"stage": "bands", "level": "surface", "out": "humid_band", "field": "humidity", "shares": [20, 20, 20, 20, 20]},
-        {"stage": "biome", "level": "surface", "out": "biome", "rules": [
-          {"when": "cave", "rows": "cave_band", "cols": "humid_band", "table": [
-            ["cave","cave","cave","cave","cave"],
-            ["cave","cave","cave","cave","cave"],
-            ["cave","cave","cave","cave","cave"],
-            ["cave","cave","cave","cave","cave"]
-          ]},
-          {"rows": "heat_band", "cols": "humid_band", "table": [
+        {
+          "stage": "terrain",
+          "level": "surface",
+          "zoom": 25,
+          "mountain_height": "mountain_height",
+          "heat_shares": [20, 20, 20, 5, 15, 20],
+          "cave_heat_shares": [25, 25, 25, 25],
+          "humidity_shares": [20, 20, 20, 20, 20],
+          "ca": {"fill": 45, "iterations": 10, "birth": 4, "death": 3},
+          "overworld": [
             ["surface","surface","surface","surface","surface"],
             ["surface","surface","surface","surface","surface"],
             ["surface","surface","surface","surface","surface"],
             ["surface","surface","surface","surface","surface"],
             ["surface","surface","surface","surface","surface"],
             ["surface","surface","surface","surface","surface"]
-          ]}
-        ]},
-        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave"},
+          ],
+          "caves": [
+            ["cave","cave","cave","cave","cave"],
+            ["cave","cave","cave","cave","cave"],
+            ["cave","cave","cave","cave","cave"],
+            ["cave","cave","cave","cave","cave"]
+          ]
+        },
         {"stage": "ore", "level": "surface", "chance": [25, 25, 25], "profile": {"/obj/item/ore/iron": [10, 10, 10]}, "spread": {"/obj/item/ore/iron": 15}, "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special", 4]]}}},
         {"stage": "dock_strip", "level": "surface", "rows": 4},
         {"stage": "rivers", "level": "surface", "turf": "/turf/open/lava", "nodes": 4, "spread": 25, "loss": 11, "detour": 20},
@@ -1139,6 +1130,107 @@ fn classic_definition_decode_and_generate_derives_vm_classes_scans_smoothing_and
         let out = boxed.downcast_ref::<Output>().unwrap();
         assert_eq!(out.hash, old.hash);
         assert!(out.generated_levels()[0].scan_states.iter().any(|s| s == "rock_Iron"));
+
+        // Skipped ore (`when: 0`) must not contribute to context or special_ore.
+        let skipped_ore_doc = Node::json(&doc_json.replace(
+            r#"{"stage": "ore","#,
+            r#"{"stage": "ore", "when": 0,"#,
+        ))
+        .unwrap();
+        let skipped_def = Arc::new(Definition::decode(&cx, &skipped_ore_doc, &args, 0).unwrap());
+        let skipped_ctx = skipped_def.recipe.classic.as_ref().unwrap();
+        assert!(skipped_ctx.spec.ore.walls.is_empty());
+        let skipped_out = skipped_def
+            .generate(32, 32, 1, &Inputs::default(), &NoCx(1042))
+            .unwrap();
+        let skipped_out = skipped_out.downcast_ref::<Output>().unwrap();
+        assert!(skipped_out.special_ore().is_empty());
+
+        // Band-gated ore (`when: "band == 2"`) must report empty special_ore on band 0
+        // and populated special_ore on band 2.
+        let gated_ore_doc = Node::json(&doc_json.replace(
+            r#"{"stage": "ore","#,
+            r#"{"stage": "ore", "when": "band == 2","#,
+        ))
+        .unwrap();
+        let gated_def = Arc::new(Definition::decode(&cx, &gated_ore_doc, &args, 0).unwrap());
+        let b0 = gated_def
+            .generate(32, 32, 0, &Inputs::default(), &NoCx(1042))
+            .unwrap();
+        assert!(b0.downcast_ref::<Output>().unwrap().special_ore().is_empty());
+        let b2 = gated_def
+            .generate(32, 32, 2, &Inputs::default(), &NoCx(1042))
+            .unwrap();
+        assert!(
+            b2.downcast_ref::<Output>()
+                .unwrap()
+                .special_ore()
+                .contains(&vm_cid(&cx, "/turf/closed/special"))
+        );
+
+        // Conflicting tile_classes across levels must be rejected instead of first-level-wins.
+        let stack_doc_json = r#"{
+          "recipe": 1,
+          "name": "/datum/planet/vm_conflict_classes",
+          "sizes": {"min": 16, "max": 128},
+          "levels": ["surface", "caverns"],
+          "kinds": {"surface": "turfs", "caverns": "turfs"},
+          "areas": {"surface": "/area/planet/surface", "cave": "/area/planet/cave"},
+          "biomes": {
+            "surface": {"key": "/datum/biome/surface", "open": [["/turf/open/floor", 1]]},
+            "cave": {"key": "/datum/biome/cave", "open": [["/turf/open/floor", 1]], "closed": [["/turf/closed/rock", 1]]}
+          },
+          "stages": [
+            {"stage": "terrain", "level": "surface", "zoom": 25, "mountain_height": 0.5,
+             "heat_shares": [20,20,20,5,15,20], "cave_heat_shares": [25,25,25,25], "humidity_shares": [20,20,20,20,20],
+             "ca": {"fill": 45, "iterations": 4, "birth": 4, "death": 3},
+             "overworld": [["surface","surface","surface","surface","surface"],["surface","surface","surface","surface","surface"],["surface","surface","surface","surface","surface"],["surface","surface","surface","surface","surface"],["surface","surface","surface","surface","surface"],["surface","surface","surface","surface","surface"]],
+             "caves": [["cave","cave","cave","cave","cave"],["cave","cave","cave","cave","cave"],["cave","cave","cave","cave","cave"],["cave","cave","cave","cave","cave"]]},
+            {"stage": "terrain", "level": "caverns", "zoom": 25, "mountain_height": 0.5,
+             "heat_shares": [20,20,20,5,15,20], "cave_heat_shares": [25,25,25,25], "humidity_shares": [20,20,20,20,20],
+             "ca": {"fill": 50, "iterations": 4, "birth": 4, "death": 3},
+             "caves": [["cave","cave","cave","cave","cave"],["cave","cave","cave","cave","cave"],["cave","cave","cave","cave","cave"],["cave","cave","cave","cave","cave"]],
+             "cave_only": 1}
+          ]
+        }"#;
+        let stack_doc = Node::json(stack_doc_json).unwrap();
+        let mut alt_classes = v2["tile_classes"].clone();
+        alt_classes["/turf/open/floor"]["gas"] = serde_json::json!("co2=99");
+        let conflict_levels = crate::engine::bridge::make_assoc(
+            &cx,
+            &[
+                (
+                    "surface",
+                    crate::engine::bridge::make_assoc(
+                        &cx,
+                        &[
+                            ("air", crate::engine::bridge::make_text(&cx, "o2=21")),
+                            ("baseturf", vm_cval(&cx, "/turf/open/floor")),
+                            ("classes", build_tile_classes_assoc(&cx, &v2["tile_classes"])),
+                        ],
+                    ),
+                ),
+                (
+                    "caverns",
+                    crate::engine::bridge::make_assoc(
+                        &cx,
+                        &[
+                            ("air", crate::engine::bridge::make_text(&cx, "co2=99")),
+                            ("baseturf", vm_cval(&cx, "/turf/open/floor")),
+                            ("classes", build_tile_classes_assoc(&cx, &alt_classes)),
+                        ],
+                    ),
+                ),
+            ],
+        );
+        let conflict_args = [Val::null(), args[1], conflict_levels, Val::null()];
+        let conflict_err = Definition::decode(&cx, &stack_doc, &conflict_args, 0)
+            .err()
+            .expect("conflicting per-level tile_classes must be rejected");
+        assert!(
+            conflict_err.contains("conflicting tile class definition"),
+            "unexpected error: {conflict_err}"
+        );
     });
 }
 

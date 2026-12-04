@@ -533,6 +533,9 @@ impl Expr {
             _ => false,
         })
     }
+    pub fn is_static_condition(&self) -> bool {
+        self.is_stage_condition() && !self.ops.iter().any(|op| matches!(op, Op::Count(_)))
+    }
     pub fn eval(&self, cell: &Cell) -> f32 {
         self.at(self.root, cell)
     }

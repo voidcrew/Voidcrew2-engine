@@ -1,5 +1,5 @@
 //! Surface-first stacks. Plan both ends before population, smoothing or encoding.
-use super::super::{GenCx, check_cancelled, noise};
+use super::super::{GenCx, check_cancelled, r#gen, noise};
 use super::emit::{self, CARDINAL, Grid, PlanetResultV2, Random, Rect};
 use super::*;
 use crate::engine::jobs::NoCx;
@@ -52,7 +52,8 @@ pub(crate) fn defaults(terrain: &PlanetSpec) -> [LevelSpec; 3] {
 }
 
 impl LevelSpec {
-    pub(crate) fn validate(&self, spec: &PlanetSpecV2) -> Result<(), String> {
+    pub(crate) fn validate<'a>(&self, spec: impl Into<ClassicView<'a>>) -> Result<(), String> {
+        let spec = spec.into();
         if self.initial_closed_chance > 100
             || !(1..=64).contains(&self.links_down)
             || self.link_spacing == 0
@@ -61,7 +62,7 @@ impl LevelSpec {
         }
         if let Some(id) = self.landing_turf
             && (spec.tile_classes.get(&id).is_none_or(|t| t.dense)
-                || spec.rivers.as_ref().is_some_and(|r| r.turf_type == id))
+                || spec.rivers.is_some_and(|r| r.turf_type == id))
         {
             return Err(
                 "landing_turf needs a non-dense tile_classes entry distinct from the river turf"
@@ -111,22 +112,23 @@ fn dry(grid: &Grid, c: usize) -> bool {
     !grid.class(c).dense && !grid.river[c]
 }
 
-pub(crate) fn excavate(
+pub(crate) fn excavate<'a>(
     grid: &mut Grid,
     c: usize,
-    spec: &PlanetSpecV2,
+    spec: impl Into<ClassicView<'a>>,
     settings: &LevelSpec,
     landing: bool,
 ) -> Result<(), String> {
+    let spec = spec.into();
     let custom = landing.then_some(settings.landing_turf).flatten();
     if custom.is_none() && dry(grid, c) {
         return Ok(());
     }
-    let biome = &spec.terrain.biomes[usize::from(grid.level.biome[c])];
+    let biome = &spec.biomes[usize::from(grid.level.biome[c])];
     let floor = custom
         .or_else(|| {
             biome.open.iter().map(|t| t.0).find(|&id| {
-                !grid.dense_type(id) && !spec.rivers.as_ref().is_some_and(|r| r.turf_type == id)
+                !grid.dense_type(id) && !spec.rivers.is_some_and(|r| r.turf_type == id)
             })
         })
         .or(settings.landing_turf)
@@ -192,13 +194,14 @@ pub(crate) fn choose_sites(
 /// each wall or wet cell one. Materialize only branches needed by existing
 /// open space. Attach river pockets and provide dry routes between landings and
 /// dry rooms. Each parent chain is marked and carved at most once.
-pub(crate) fn connect(
+pub(crate) fn connect<'a>(
     grid: &mut Grid,
-    spec: &PlanetSpecV2,
+    spec: impl Into<ClassicView<'a>>,
     settings: &LevelSpec,
     cx: &dyn GenCx,
     exterior: bool,
 ) -> Result<(), String> {
+    let spec = spec.into();
     let root = grid
         .landings
         .iter()
@@ -314,13 +317,14 @@ pub(crate) fn exterior_connected(grid: &Grid, cx: &dyn GenCx) -> Result<bool, St
     Ok(true)
 }
 
-pub(crate) fn place_links(
+pub(crate) fn place_links<'a>(
     grids: &mut [&mut Grid],
-    spec: &PlanetSpecV2,
+    spec: impl Into<ClassicView<'a>>,
     level_specs: &[LevelSpec; 3],
     seed: u64,
     cx: &dyn GenCx,
 ) -> Result<Vec<Vec<(u32, Option<TypeId>)>>, String> {
+    let spec = spec.into();
     let n = grids.len();
     for grid in grids.iter_mut() {
         grid.prepare_landings(spec);
@@ -342,12 +346,13 @@ pub(crate) fn place_links(
     Ok(links)
 }
 
-pub(crate) fn connect_level(
+pub(crate) fn connect_level<'a>(
     grid: &mut Grid,
-    spec: &PlanetSpecV2,
+    spec: impl Into<ClassicView<'a>>,
     settings: &LevelSpec,
     cx: &dyn GenCx,
 ) -> Result<(), String> {
+    let spec = spec.into();
     connect(grid, spec, settings, cx, false)?;
     if grid.ruins.iter().any(|&reserved| reserved) && !exterior_connected(grid, cx)? {
         connect(grid, spec, settings, cx, true)?;
@@ -355,14 +360,16 @@ pub(crate) fn connect_level(
     Ok(())
 }
 
-pub(crate) fn link_and_connect(
+pub(crate) fn link_and_connect<'a>(
     grids: &mut [Option<Grid>],
-    spec: &PlanetSpecV2,
+    spec: impl Into<ClassicView<'a>>,
     level_specs: &[LevelSpec; 3],
     seed: u64,
     cx: &dyn GenCx,
 ) -> Result<Vec<Vec<(u32, Option<TypeId>)>>, String> {
+    let spec = spec.into();
     let n = grids.len();
+    let links_started = Instant::now();
     let links = {
         let mut refs: Vec<&mut Grid> = grids
             .iter_mut()
@@ -370,13 +377,18 @@ pub(crate) fn link_and_connect(
             .collect::<Result<_, _>>()?;
         place_links(&mut refs, spec, level_specs, seed, cx)?
     };
+    cx.set_progress(60);
+    cx.record_stage("level_links", links_started.elapsed());
     let mut slots: Vec<Mutex<Grid>> = grids
         .iter_mut()
         .map(|slot| Mutex::new(slot.take().unwrap()))
         .collect();
     let connected = by_level(cx, n, |i, inner| {
         let mut g = slots[i].lock().unwrap();
-        connect_level(&mut g, spec, &level_specs[i], inner)
+        let corridors_started = Instant::now();
+        connect_level(&mut g, spec, &level_specs[i], inner)?;
+        inner.record_stage("corridors", corridors_started.elapsed());
+        Ok(())
     });
     for (dst, slot) in grids.iter_mut().zip(slots.drain(..)) {
         *dst = Some(slot.into_inner().unwrap());
@@ -419,14 +431,12 @@ pub(super) fn generate_stack(
             ..p.clone()
         })
         .collect();
-    let mut grids = by_level(cx, n, |i, inner| {
+    let prepared = by_level(cx, n, |i, inner| {
         let settings = &spec.level_specs[i];
-        let mut terrain = spec.terrain.clone();
+        let mut terrain = r#gen::TerrainConfig::from_spec(&spec.terrain);
         terrain.ca.initial_closed_chance = settings.initial_closed_chance;
-        if settings.cave_only && !terrain.caves.is_empty() {
-            terrain.overworld.clear();
-        }
-        let mut prepared = emit::prepare_grid(
+        terrain.cave_only = settings.cave_only;
+        emit::prepare_grid(
             spec,
             &terrain,
             &params[i],
@@ -435,31 +445,25 @@ pub(super) fn generate_stack(
             (i == 0).then_some(ruins),
             settings.rivers,
             true,
-        )?;
-        // Overworld-only definitions still have a floor to generate underground.
-        if settings.cave_only {
-            prepared.grid.level.area.fill(AREA_CAVE);
-        }
-        Ok(prepared)
+        )
     })?;
-    let ruin_plan_micros = grids[0].ruin_plan_micros;
+    let ruin_plan_micros = prepared[0].ruin_plan_micros;
     cx.set_progress(55);
-    let links_started = Instant::now();
-    let links = {
-        let mut refs: Vec<&mut Grid> = grids.iter_mut().map(|p| &mut p.grid).collect();
-        place_links(&mut refs, spec, &spec.level_specs, p.seed, cx)?
-    };
-    cx.set_progress(60);
-    cx.record_stage("level_links", links_started.elapsed());
-    let grids: Vec<_> = grids.into_iter().map(Mutex::new).collect();
+    let mut grid_slots: Vec<Option<Grid>> = Vec::with_capacity(n);
+    let mut placements_by_level = Vec::with_capacity(n);
+    for p in prepared {
+        grid_slots.push(Some(p.grid));
+        placements_by_level.push(p.placements);
+    }
+    let links = link_and_connect(&mut grid_slots, spec, &spec.level_specs, p.seed, cx)?;
+    let slots: Vec<_> = grid_slots
+        .into_iter()
+        .zip(placements_by_level)
+        .map(|(grid, placements)| Mutex::new((grid.unwrap(), placements)))
+        .collect();
     let levels = by_level(cx, n, |i, inner| {
-        let mut prepared = grids[i].lock().unwrap();
-        let emit::PreparedGrid {
-            grid, placements, ..
-        } = &mut *prepared;
-        let corridors_started = Instant::now();
-        connect_level(grid, spec, &spec.level_specs[i], inner)?;
-        inner.record_stage("corridors", corridors_started.elapsed());
+        let mut guard = slots[i].lock().unwrap();
+        let (grid, placements) = &mut *guard;
         let population_started = Instant::now();
         let mut plans = populate::plan(grid, spec, &params[i], inner)?;
         inner.record_stage("population", population_started.elapsed());

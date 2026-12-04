@@ -17,16 +17,6 @@ pub(super) const OPTIONS: &[&str] = &[
     "smooth_areas",
     "level_specs",
 ];
-pub(super) const BIOME_OPTIONS: &[&str] = &[
-    "flora",
-    "features",
-    "mobs",
-    "dangerous",
-    "megafauna",
-    "flora_chance",
-    "feature_chance",
-    "mob_chance",
-];
 
 fn array<const N: usize>(cx: &BridgeCx, value: Val, name: &str) -> Result<[Val; N], String> {
     api::list_items(cx, value)?
@@ -48,17 +38,6 @@ fn word(value: Val, name: &str) -> Result<u16, String> {
 
 fn boolean(value: Val, name: &str) -> Result<bool, String> {
     Ok(uint(value, name, 0, 1)? == 1)
-}
-
-fn weighted<T>(
-    cx: &BridgeCx,
-    value: Val,
-    mut decode: impl FnMut(Val) -> Result<T, String>,
-) -> Result<Weighted<T>, String> {
-    api::assoc_items(cx, value)?
-        .into_iter()
-        .map(|(k, v)| Ok((decode(k)?, uint(v, "weight", 1, u32::MAX)?)))
-        .collect()
 }
 
 /// Includes the class itself. Use compiled parent_type links, since DM permits reparenting.
@@ -113,95 +92,84 @@ fn spawn(
     Ok(spawn_from_id(cx, id, parents))
 }
 
+pub(crate) struct VmSpecReader<'a, 'v, 'f>(pub(crate) &'a BridgeCx<'v, 'f>);
+
+impl decode::SpecReader for VmSpecReader<'_, '_, '_> {
+    type Value = Val;
+
+    fn is_null(&self, v: Val) -> bool {
+        v.tag == 0
+    }
+
+    fn text(&mut self, v: Val, key: &str) -> Result<String, String> {
+        text(self.0, v, key)
+    }
+
+    fn number(&mut self, v: Val, key: &str) -> Result<f32, String> {
+        number(v, key)
+    }
+
+    fn uint(&mut self, v: Val, key: &str, min: u32, max: u32) -> Result<u32, String> {
+        uint(v, key, min, max)
+    }
+
+    fn flag(&mut self, v: Val, key: &str) -> Result<bool, String> {
+        boolean(v, key)
+    }
+
+    fn list(&mut self, v: Val, _key: &str) -> Result<Vec<Val>, String> {
+        api::list_items(self.0, v)
+    }
+
+    fn fields(
+        &mut self,
+        v: Val,
+        required: &[&str],
+        optional: &[&str],
+    ) -> Result<BTreeMap<String, Val>, String> {
+        let allowed = [required, optional].concat();
+        let fields: BTreeMap<String, Val> = api::spec_fields(self.0, v, &allowed)?
+            .into_iter()
+            .collect();
+        for &name in required {
+            if !fields.contains_key(name) {
+                return Err(format!("missing key '{name}'"));
+            }
+        }
+        Ok(fields)
+    }
+
+    fn entries(&mut self, v: Val, _key: &str) -> Result<Vec<(Val, Val)>, String> {
+        api::assoc_items(self.0, v)
+    }
+
+    fn class(&mut self, v: Val, tag: u8, what: &str) -> Result<TypeId, String> {
+        class(self.0, v, tag, what)
+    }
+
+    fn spawn(
+        &mut self,
+        v: Val,
+        parents: &mut BTreeMap<TypeId, Vec<TypeId>>,
+    ) -> Result<Spawn, String> {
+        spawn(self.0, v, parents)
+    }
+
+    fn ore_pick(&mut self, v: Val) -> Result<OrePick, String> {
+        if v.tag == 0x0a {
+            class(self.0, v, 0x0a, "special turf").map(OrePick::SpecialTurf)
+        } else {
+            class(self.0, v, 0x09, "ore object").map(OrePick::Mineral)
+        }
+    }
+}
+
 pub(super) fn population(
     cx: &BridgeCx,
     options: Fields,
     parents: &mut BTreeMap<TypeId, Vec<TypeId>>,
 ) -> Result<BiomePopulation, String> {
-    let mut p = BiomePopulation::default();
-    for (key, value) in options {
-        let mut spawns = |v| weighted(cx, v, |k| spawn(cx, k, parents));
-        match key.as_str() {
-            "flora" => p.flora = spawns(value)?,
-            "features" => p.features = spawns(value)?,
-            "mobs" => p.mobs = spawns(value)?,
-            "dangerous" => p.dangerous = spawns(value)?,
-            "megafauna" => p.megafauna = weighted(cx, value, |k| class(cx, k, 0x08, "mob"))?,
-            "flora_chance" => p.flora_chance = number(value, &key)?,
-            "feature_chance" => p.feature_chance = number(value, &key)?,
-            "mob_chance" => p.mob_chance = number(value, &key)?,
-            _ => unreachable!("biome options validated"),
-        }
-    }
-    Ok(p)
-}
-
-fn ore(cx: &BridgeCx, value: Val) -> Result<OreSpec, String> {
-    let mut ore = OreSpec::default();
-    let [walls, minerals] = record(cx, value, ["walls", "minerals"])?;
-    for (k, v) in api::assoc_items(cx, minerals)? {
-        let id = class(cx, k, 0x09, "ore object")?;
-        let [chance, state] = record(cx, v, ["spread_chance", "scan_state"])?;
-        ore.minerals.insert(
-            id,
-            Mineral {
-                spread_chance: byte(chance, "spread_chance")?,
-                scan_state: text(cx, state, "scan_state")?,
-            },
-        );
-    }
-    for (k, v) in api::assoc_items(cx, walls)? {
-        let id = class(cx, k, 0x0a, "rock turf")?;
-        let mut profiles = std::array::from_fn(|_| OreProfile::default());
-        for (p, row) in profiles
-            .iter_mut()
-            .zip(array::<3>(cx, v, "ore wall profiles")?)
-        {
-            let [chance, choices] = record(cx, row, ["chance", "choices"])?;
-            p.chance = byte(chance, "ore chance")?;
-            p.choices = weighted(cx, choices, |k| {
-                if k.tag == 0x0a {
-                    class(cx, k, 0x0a, "special turf").map(OrePick::SpecialTurf)
-                } else {
-                    class(cx, k, 0x09, "ore object").map(OrePick::Mineral)
-                }
-            })?;
-        }
-        ore.walls.insert(id, profiles);
-    }
-    Ok(ore)
-}
-
-fn rivers(cx: &BridgeCx, value: Val) -> Result<RiverSpec, String> {
-    let ([turf, nodes, chance, loss, detour], options) = record_with_options(
-        cx,
-        value,
-        [
-            "turf_type",
-            "node_count",
-            "spread_chance",
-            "spread_loss",
-            "detour_chance",
-        ],
-        &["biomes"],
-    )?;
-    let biomes = match options.get("biomes") {
-        Some(&v) if v.tag != 0 => Some(
-            api::list_items(cx, v)?
-                .into_iter()
-                .map(|k| class(cx, k, 0x20, "biome"))
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        _ => None,
-    };
-    Ok(RiverSpec {
-        turf_type: class(cx, turf, 0x0a, "river turf")?,
-        node_count: byte(nodes, "node_count")?,
-        spread_chance: number(chance, "spread_chance")?,
-        spread_loss: number(loss, "spread_loss")?,
-        detour_chance: number(detour, "detour_chance")?,
-        biomes,
-    })
+    decode::decode_population(&mut VmSpecReader(cx), options, parents)
 }
 
 fn groups(cx: &BridgeCx, value: Val) -> Result<Vec<i32>, String> {
@@ -274,78 +242,6 @@ pub(crate) fn tile_class(cx: &BridgeCx, id: TypeId, value: Val) -> Result<TileCl
     Ok(tile)
 }
 
-fn band(cx: &BridgeCx, band: &mut ZoneBand, value: Val) -> Result<(), String> {
-    for (key, v) in api::spec_fields(
-        cx,
-        value,
-        &[
-            "mob_chance_mult",
-            "mob_upgrade_prob",
-            "spawner_budget",
-            "anomaly_budget",
-            "megafauna_allowed",
-            "anomalies",
-        ],
-    )? {
-        match key.as_str() {
-            "mob_chance_mult" => band.mob_chance_mult = number(v, &key)?,
-            "mob_upgrade_prob" => band.mob_upgrade_prob = number(v, &key)?,
-            "spawner_budget" => band.spawner_budget = word(v, &key)?,
-            "anomaly_budget" => band.anomaly_budget = word(v, &key)?,
-            "megafauna_allowed" => band.megafauna_allowed = boolean(v, &key)?,
-            "anomalies" => {
-                band.anomalies = weighted(cx, v, |k| class(cx, k, 0x09, "anomaly object"))?
-            }
-            _ => unreachable!("band options validated"),
-        }
-    }
-    Ok(())
-}
-
-fn level_specs(cx: &BridgeCx, spec: &mut PlanetSpecV2, value: Val) -> Result<(), String> {
-    let rows = api::list_items(cx, value)?;
-    if rows.len() > spec.level_specs.len() {
-        return Err("level_specs accepts at most three surface-first records".into());
-    }
-    for (settings, row) in spec.level_specs.iter_mut().zip(rows) {
-        let fields = api::spec_fields(
-            cx,
-            row,
-            &[
-                "cave_only",
-                "initial_closed_chance",
-                "rivers",
-                "dock_strip_rows",
-                "landing_turf",
-                "links_down",
-                "link_spacing",
-                "link_type",
-            ],
-        )?;
-        for (key, v) in fields {
-            match key.as_str() {
-                "cave_only" => settings.cave_only = boolean(v, &key)?,
-                "initial_closed_chance" => {
-                    settings.initial_closed_chance = uint(v, &key, 0, 100)? as u8
-                }
-                "rivers" => settings.rivers = boolean(v, &key)?,
-                "dock_strip_rows" => settings.dock_strip_rows = Some(word(v, &key)?),
-                "links_down" => settings.links_down = uint(v, &key, 1, 64)? as u8,
-                "link_spacing" => settings.link_spacing = uint(v, &key, 1, u16::MAX.into())? as u16,
-                "landing_turf" if v.tag != 0 => {
-                    settings.landing_turf = Some(class(cx, v, 0x0a, "landing turf")?)
-                }
-                "link_type" if v.tag != 0 => {
-                    settings.link_type = Some(class(cx, v, 0x09, "link object")?)
-                }
-                "landing_turf" | "link_type" => (),
-                _ => unreachable!("validated level_specs key"),
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn parse(
     cx: &BridgeCx,
     terrain: PlanetSpec,
@@ -356,12 +252,15 @@ pub(super) fn parse(
     let mut spec = PlanetSpecV2::new(terrain)?;
     spec.population = population;
     spec.structure_parents = parents;
+    let mut reader = VmSpecReader(cx);
     for (key, v) in options {
         match key.as_str() {
-            "level_specs" => level_specs(cx, &mut spec, v)?,
-            "ore" => spec.ore = ore(cx, v)?,
+            "level_specs" => decode::decode_level_specs(&mut reader, &mut spec.level_specs, v)?,
+            "ore" => spec.ore = decode::decode_ore_v2(&mut reader, v)?,
             "ruins" => spec.ruins = super::super::ruins::decode(cx, v)?,
-            "rivers" if v.tag != 0 => spec.rivers = Some(rivers(cx, v)?),
+            "rivers" if v.tag != 0 => {
+                spec.rivers = Some(decode::decode_rivers(&mut reader, v, decode::RiverKeys::V2, &[])?)
+            }
             "rivers" => (),
             "tile_classes" => {
                 for (path, properties) in api::assoc_items(cx, v)? {
@@ -370,40 +269,10 @@ pub(super) fn parse(
                         .insert(id, tile_class(cx, id, properties)?);
                 }
             }
-            "bands" => {
-                for (b, row) in spec.bands.iter_mut().zip(array::<3>(cx, v, "bands")?) {
-                    band(cx, b, row)?;
-                }
-            }
+            "bands" => decode::decode_bands_v2(&mut reader, &mut spec.bands, v)?,
             "dock_strip_rows" => spec.dock_strip_rows = word(v, &key)?,
-            "wide_docks" => {
-                for row in api::list_items(cx, v)? {
-                    let ([x, y, w, h], _) =
-                        record_with_options(cx, row, ["x", "y", "width", "height"], &["name"])?;
-                    spec.wide_docks.push(emit::Rect {
-                        x: word(x, "dock x")?,
-                        y: word(y, "dock y")?,
-                        width: word(w, "dock width")?,
-                        height: word(h, "dock height")?,
-                    });
-                }
-            }
-            "smooth_areas" => {
-                for (areas, row) in
-                    spec.smooth_areas
-                        .iter_mut()
-                        .zip(array::<2>(cx, v, "smooth_areas")?)
-                {
-                    if row.tag != 0 {
-                        *areas = Some(
-                            api::list_items(cx, row)?
-                                .into_iter()
-                                .map(|a| uint(a, "area key", 0, 1).map(|i| i as u8))
-                                .collect::<Result<Vec<_>, _>>()?,
-                        );
-                    }
-                }
-            }
+            "wide_docks" => spec.wide_docks = decode::decode_berths(&mut reader, v, true, 0)?,
+            "smooth_areas" => spec.smooth_areas = decode::decode_smooth_areas(&mut reader, v)?,
             _ => unreachable!("planet options validated"),
         }
     }
@@ -959,7 +828,7 @@ pub(super) fn eager_vertical(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let turf = args[2];
     let tiles = cx.vm.world.tiles.as_deref().ok_or("eager vertical publication requires tiles")?;
     let current = cx.vm.engine.jobs.with_output(handle, |out: &Output| {
-        turf.tag == 0x29 && out.recipe.is_some() && out.levels.get(depth).is_some_and(|level| {
+        turf.tag == 0x29 && out.is_authored_recipe() && out.levels.get(depth).is_some_and(|level| {
             level.installed.borrow().as_ref().is_some_and(|c| {
                 c.ordinary_air && c.current(tiles, &level.level.data, turf.data).is_some()
                     && tiles.installed_image(turf.data) == 0

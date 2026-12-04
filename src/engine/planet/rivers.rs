@@ -142,13 +142,14 @@ impl River<'_> {
     }
 }
 
-pub(crate) fn carve(
+pub(crate) fn carve<'a>(
     grid: &mut Grid,
-    planet: &PlanetSpecV2,
+    planet: impl Into<ClassicView<'a>>,
     spec: &RiverSpec,
     seed: u64,
     cx: &dyn GenCx,
 ) -> Result<(), String> {
+    let planet = planet.into();
     let w = usize::from(grid.level.width);
     if w < 2 || grid.level.height < 2 {
         return Ok(());
@@ -157,7 +158,6 @@ pub(crate) fn carve(
         spec,
         rng: Random::new(seed, 11),
         allowed_biomes: planet
-            .terrain
             .biomes
             .iter()
             .map(|b| spec.biomes.as_ref().is_none_or(|ids| ids.contains(&b.key)))

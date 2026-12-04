@@ -12,24 +12,6 @@ impl CaveMask {
         self.cells[(y + 1) * self.pitch + x + 1] != 0
     }
 
-    pub(crate) fn write_mask(
-        &self,
-        width: u16,
-        height: u16,
-        dst: &mut [u8],
-        cx: &dyn GenCx,
-    ) -> Result<(), String> {
-        let w = usize::from(width);
-        let h = usize::from(height);
-        for y in 0..h {
-            check_cancelled(cx)?;
-            for x in 0..w {
-                dst[y * w + x] = u8::from(self.closed(x, y));
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn build(
         width: u16,
         height: u16,

@@ -452,10 +452,20 @@ impl Definition {
             });
         }
         if is_classic {
-            let mut merged_classes = BTreeMap::new();
-            for lv in &levels {
+            let mut merged_classes: BTreeMap<u32, super::planet::spec::TileClass> = BTreeMap::new();
+            for (depth, lv) in levels.iter().enumerate() {
                 for (&id, cls) in &lv.classes {
-                    merged_classes.entry(id).or_insert_with(|| cls.clone());
+                    if let Some(prev) = merged_classes.get(&id) {
+                        if prev != cls {
+                            return Err(format!(
+                                "levels.{}.classes.{}: conflicting tile class definition across levels",
+                                recipe.names.levels[depth],
+                                cx.vm.class_paths[id as usize]
+                            ));
+                        }
+                    } else {
+                        merged_classes.insert(id, cls.clone());
+                    }
                 }
             }
             let mut mineral_scans = BTreeMap::new();
@@ -543,9 +553,8 @@ impl Definition {
                 .classic
                 .as_ref()
                 .ok_or("missing classic recipe context")?;
-            let (levels, hash, ruin_plan_micros) =
-                super::recipe::stage::classic::encode_classic(&mut out.layers, ctx, seed, cx)?;
-            let special_ore = ctx.spec.ore.special_turfs(band);
+            let (levels, hash, ruin_plan_micros, special_ore) =
+                super::recipe::stage::classic::encode_classic(&mut out.layers, ctx, seed, band, cx)?;
             let details = Details {
                 definition: self.clone(),
                 meta: vec![],

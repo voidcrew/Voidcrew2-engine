@@ -299,7 +299,9 @@ impl Fixture {
                     let classic_res = emit::generate(&self.spec, &params, &NoCx(seed));
                     let recipe_res = run::generate(&recipe, size, size, band, &NoCx(seed))
                         .map_err(|e| e.to_string())
-                        .and_then(|mut out| encode_classic(&mut out.layers, ctx, seed, &NoCx(seed)));
+                        .and_then(|mut out| {
+                            encode_classic(&mut out.layers, ctx, seed, band, &NoCx(seed))
+                        });
                     match (classic_res, recipe_res) {
                         (Err(ec), Err(er)) => panic!(
                             "{}: both classic ({ec}) and recipe ({er}) failed at size={size} band={band} seed={seed}",
@@ -313,7 +315,7 @@ impl Fixture {
                             "{}: classic succeeded but recipe failed ({er}) at size={size} band={band} seed={seed}",
                             self.name
                         ),
-                        (Ok(classic), Ok((levels, hash, _))) => {
+                        (Ok(classic), Ok((levels, hash, _, _))) => {
                             assert_eq!(
                                 classic.levels.len(),
                                 levels.len(),
@@ -386,8 +388,8 @@ impl Fixture {
                 run: Box::new(move |cx| {
                     let mut out =
                         run::generate(&r, size, size, 1, cx).map_err(|e| e.to_string())?;
-                    let (_, hash, _) =
-                        encode_classic(&mut out.layers, r.classic.as_ref().unwrap(), seed, cx)?;
+                    let (_, hash, _, _) =
+                        encode_classic(&mut out.layers, r.classic.as_ref().unwrap(), seed, 1, cx)?;
                     tx.send(hash).unwrap();
                     Ok(Box::new(()))
                 }),
@@ -581,8 +583,8 @@ fn landing_turf_classic_recipe_matches_planet_define() {
     let landing_id = fixture.paths[custom_landing].1;
     let recipe = fixture.build_recipe();
     let mut out = run::generate(&recipe, 123, 123, 1, &NoCx(1042)).unwrap();
-    let (levels, _, _) =
-        encode_classic(&mut out.layers, recipe.classic.as_ref().unwrap(), 1042, &NoCx(1042))
+    let (levels, _, _, _) =
+        encode_classic(&mut out.layers, recipe.classic.as_ref().unwrap(), 1042, 1, &NoCx(1042))
             .unwrap();
     assert!(!levels[0].plans.links.is_empty());
     for &(cell, _) in &levels[0].plans.links {
@@ -623,8 +625,8 @@ fn river_biome_filter_classic_recipe_matches_planet_define() {
     let allowed_ids: BTreeSet<TypeId> = allowed.iter().map(|&p| fixture.paths[p].1).collect();
     let recipe = fixture.build_recipe();
     let mut out = run::generate(&recipe, 123, 123, 1, &NoCx(1042)).unwrap();
-    let (levels, _, _) =
-        encode_classic(&mut out.layers, recipe.classic.as_ref().unwrap(), 1042, &NoCx(1042))
+    let (levels, _, _, _) =
+        encode_classic(&mut out.layers, recipe.classic.as_ref().unwrap(), 1042, 1, &NoCx(1042))
             .unwrap();
     let lv = &levels[0];
     let river_bits = &lv
@@ -732,35 +734,28 @@ fn explicit_ore_choices_and_scan_override_matches_planet_define() {
       "sizes": {"min": 16, "max": 64},
       "levels": ["surface"],
       "kinds": {"surface": "turfs"},
-      "layers": {
-        "fields": ["heat", "humidity", "height"],
-        "masks": ["cave", "closed"],
-        "tags": {
-          "cave_band": {"levels": ["surface"], "values": ["a", "b", "c", "d"]},
-          "humid_band": {"levels": ["surface"], "values": ["a", "b", "c", "d", "e"]},
-          "biome": {"levels": ["surface"], "values": "biomes"}
-        }
-      },
       "areas": {"surface": "/area/surface", "cave": "/area/cave"},
       "biomes": {
         "surface": {"key": "/datum/biome/surface", "open": [["/turf/open/floor", 1]]},
         "cave": {"key": "/datum/biome/cave", "open": [["/turf/open/floor", 1]], "closed": [["/turf/closed/rock", 1]]}
       },
       "stages": [
-        {"stage": "classic_climate", "level": "surface", "zoom": 25, "out": {"heat": "heat", "humidity": "humidity", "height": "height"}},
-        {"stage": "automaton", "level": "surface", "out": "closed", "fill": 65, "iterations": 4, "birth": 4, "death": 3},
-        {"stage": "fields", "level": "surface", "set": [["cave", 1]]},
-        {"stage": "bands", "level": "surface", "out": "cave_band", "field": "heat", "shares": [25, 25, 25, 25]},
-        {"stage": "bands", "level": "surface", "out": "humid_band", "field": "humidity", "shares": [20, 20, 20, 20, 20]},
-        {"stage": "biome", "level": "surface", "out": "biome", "rules": [
-          {"rows": "cave_band", "cols": "humid_band", "table": [
+        {
+          "stage": "terrain",
+          "level": "surface",
+          "zoom": 25,
+          "mountain_height": 0.0,
+          "heat_shares": [20, 20, 20, 5, 15, 20],
+          "cave_heat_shares": [25, 25, 25, 25],
+          "humidity_shares": [20, 20, 20, 20, 20],
+          "ca": {"fill": 65, "iterations": 4, "birth": 4, "death": 3},
+          "caves": [
             ["cave","cave","cave","cave","cave"],
             ["cave","cave","cave","cave","cave"],
             ["cave","cave","cave","cave","cave"],
             ["cave","cave","cave","cave","cave"]
-          ]}
-        ]},
-        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave"},
+          ]
+        },
         {"stage": "ore", "level": "surface", "chance": [20, 25, 30],
          "profile": {"/obj/ore/iron": [5, 6, 8]},
          "spread": {"/obj/ore/iron": 15},
@@ -859,6 +854,12 @@ fn minimal_classic_env() -> (
     (paths, classes, scans)
 }
 
+fn terrain_stage_json(lv: &str) -> String {
+    format!(
+        r#"{{"stage": "terrain", "level": "{lv}", "zoom": 25, "mountain_height": 0.5, "heat_shares": [20, 20, 20, 5, 15, 20], "cave_heat_shares": [25, 25, 25, 25], "humidity_shares": [20, 20, 20, 20, 20], "ca": {{"fill": 45, "iterations": 4, "birth": 4, "death": 3}}, "overworld": [["surface","surface","surface","surface","surface"],["surface","surface","surface","surface","surface"],["surface","surface","surface","surface","surface"],["surface","surface","surface","surface","surface"],["surface","surface","surface","surface","surface"],["surface","surface","surface","surface","surface"]], "caves": [["cave","cave","cave","cave","cave"],["cave","cave","cave","cave","cave"],["cave","cave","cave","cave","cave"],["cave","cave","cave","cave","cave"]]}}"#
+    )
+}
+
 fn minimal_classic_doc(levels: &str, extra_stages: &str) -> String {
     let levels_arr: serde_json::Value = serde_json::from_str(levels).unwrap();
     let names: Vec<&str> = levels_arr
@@ -874,11 +875,7 @@ fn minimal_classic_doc(levels: &str, extra_stages: &str) -> String {
         .join(", ");
     let base_stages = names
         .iter()
-        .map(|lv| {
-            format!(
-                r#"{{"stage": "terrain", "level": "{lv}", "biome": "biome", "closed": "closed", "cave": "cave"}}"#
-            )
-        })
+        .map(|lv| terrain_stage_json(lv))
         .collect::<Vec<_>>()
         .join(", ");
     let sep = if extra_stages.is_empty() { "" } else { ", " };
@@ -890,10 +887,6 @@ fn minimal_classic_doc(levels: &str, extra_stages: &str) -> String {
       "levels": {levels},
       "params": {{"mob_chance_mult": [1, 1.3, 1.6], "mob_upgrade": [0, 20, 40]}},
       "kinds": {{{kinds}}},
-      "layers": {{
-        "masks": ["cave", "closed"],
-        "tags": {{"biome": {{"levels": {levels}, "values": "biomes"}}}}
-      }},
       "areas": {{"surface": "/area/surface", "cave": "/area/cave"}},
       "biomes": {{
         "surface": {{"key": "/datum/biome/surface", "open": [["/turf/open/floor", 1]]}},
@@ -1032,117 +1025,222 @@ fn zero_size_ruin_template_and_berth_rejected_at_definition() {
 }
 
 #[test]
-fn p4_terrain_requires_biomes_section_and_biomes_tag() {
+fn p4_terrain_requires_biomes_section_and_known_biome_names() {
     let (paths, classes, scans) = minimal_classic_env();
 
-    let doc_no_biomes = r#"{
+    let terrain = terrain_stage_json("surface");
+    let doc_no_biomes = format!(
+        r#"{{
       "recipe": 1,
       "name": "/datum/planet/test",
-      "sizes": {"min": 16, "max": 64},
+      "sizes": {{"min": 16, "max": 64}},
       "levels": ["surface"],
-      "kinds": {"surface": "turfs"},
-      "layers": {
-        "masks": ["cave", "closed"],
-        "tags": {"biome": {"levels": ["surface"], "values": ["a", "b"]}}
-      },
-      "areas": {"surface": "/area/surface", "cave": "/area/cave"},
-      "stages": [
-        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave"}
-      ]
-    }"#;
-    let err = try_decode_classic(doc_no_biomes, &paths, classes.clone(), scans.clone())
+      "kinds": {{"surface": "turfs"}},
+      "areas": {{"surface": "/area/surface", "cave": "/area/cave"}},
+      "stages": [{terrain}]
+    }}"#
+    );
+    let err = try_decode_classic(&doc_no_biomes, &paths, classes.clone(), scans.clone())
         .err()
         .expect("terrain without biomes section must be rejected");
-    assert!(err.contains("values: \"biomes\""), "unexpected error: {err}");
+    assert!(
+        err.contains("non-empty biomes section is required"),
+        "unexpected error: {err}"
+    );
 
-    for tag_values in [r#"["surface", "cave", "extra"]"#, r#"["cave", "surface"]"#] {
-        let doc_custom_tag = format!(
-            r#"{{
-          "recipe": 1,
-          "name": "/datum/planet/test",
-          "sizes": {{"min": 16, "max": 64}},
-          "levels": ["surface"],
-          "kinds": {{"surface": "turfs"}},
-          "layers": {{
-            "masks": ["cave", "closed"],
-            "tags": {{"biome": {{"levels": ["surface"], "values": {tag_values}}}}}
-          }},
-          "areas": {{"surface": "/area/surface", "cave": "/area/cave"}},
-          "biomes": {{
-            "surface": {{"key": "/datum/biome/surface", "open": [["/turf/open/floor", 1]]}},
-            "cave": {{"key": "/datum/biome/cave", "open": [["/turf/open/floor", 1]], "closed": [["/turf/closed/rock", 1]]}}
-          }},
-          "stages": [
-            {{"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave"}}
-          ]
-        }}"#
-        );
-        let err = try_decode_classic(&doc_custom_tag, &paths, classes.clone(), scans.clone())
-            .err()
-            .unwrap_or_else(|| panic!("expected explicit tag values {tag_values} to be rejected"));
-        assert!(err.contains("values: \"biomes\""), "unexpected error: {err}");
-    }
-
-    let doc_empty_biomes = r#"{
+    let bad_terrain = terrain.replacen(r#"["surface","surface""#, r#"["extra","surface""#, 1);
+    let doc_unknown_biome = format!(
+        r#"{{
       "recipe": 1,
       "name": "/datum/planet/test",
-      "sizes": {"min": 16, "max": 64},
+      "sizes": {{"min": 16, "max": 64}},
       "levels": ["surface"],
-      "kinds": {"surface": "turfs"},
-      "layers": {
-        "masks": ["cave", "closed"],
-        "tags": {"biome": {"levels": ["surface"], "values": "biomes"}}
-      },
-      "areas": {"surface": "/area/surface", "cave": "/area/cave"},
-      "biomes": {},
-      "stages": [
-        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave"}
-      ]
-    }"#;
-    assert!(try_decode_classic(doc_empty_biomes, &paths, classes, scans).is_err());
+      "kinds": {{"surface": "turfs"}},
+      "areas": {{"surface": "/area/surface", "cave": "/area/cave"}},
+      "biomes": {{
+        "surface": {{"key": "/datum/biome/surface", "open": [["/turf/open/floor", 1]]}},
+        "cave": {{"key": "/datum/biome/cave", "open": [["/turf/open/floor", 1]], "closed": [["/turf/closed/rock", 1]]}}
+      }},
+      "stages": [{bad_terrain}]
+    }}"#
+    );
+    let err = try_decode_classic(&doc_unknown_biome, &paths, classes.clone(), scans.clone())
+        .err()
+        .expect("unknown biome in terrain matrix must be rejected");
+    assert!(err.contains("unknown biome 'extra'"), "unexpected error: {err}");
+
+    let doc_empty_biomes = format!(
+        r#"{{
+      "recipe": 1,
+      "name": "/datum/planet/test",
+      "sizes": {{"min": 16, "max": 64}},
+      "levels": ["surface"],
+      "kinds": {{"surface": "turfs"}},
+      "areas": {{"surface": "/area/surface", "cave": "/area/cave"}},
+      "biomes": {{}},
+      "stages": [{terrain}]
+    }}"#
+    );
+    let err = try_decode_classic(&doc_empty_biomes, &paths, classes, scans)
+        .err()
+        .expect("empty biomes section must be rejected");
+    assert!(
+        err.contains("non-empty biomes section is required"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
-fn p6_ruins_and_level_links_after_fauna_appear_in_encoded_plans() {
+fn p6_and_stage_order_duplicates_and_when_false_enforced() {
     let (paths, classes, scans) = minimal_classic_env();
     let fauna_for = |lv: &str| {
         format!(
             r#"{{"stage": "fauna", "level": "{lv}", "mode": "classic", "chance": "mob_chance_mult", "upgrade": {{"chance": "mob_upgrade"}}, "megafauna": {{"bands": [1, 2]}}, "spawners": {{"budget": [3, 3, 3]}}, "anomalies": {{"budget": [1, 2, 3], "list": []}}}}"#
         )
     };
+    let camp_ruins = r#"{"stage": "ruins", "level": "surface", "budget": 20, "mineral_budget": 0, "templates": [{"type": "/datum/ruin/camp", "id": "camp", "width": 4, "height": 4, "cost": 5, "mineral_cost": 0, "weight": 10, "duplicates": 0, "forced": 1, "unpickable": 0, "exclude": [], "linked": []}]}"#;
+    let links_stage = r#"{"stage": "level_links", "levels": [{"level": "surface", "links_down": 2, "link_spacing": 6, "link_type": "/obj/structure/stairs"}, {"level": "caverns", "links_down": 2, "link_spacing": 6}]}"#;
+    let rivers_stage = r#"{"stage": "rivers", "level": "surface", "turf": "/turf/open/lava", "nodes": 4, "spread": 25, "loss": 11, "detour": 20}"#;
 
-    let doc_ruins = minimal_classic_doc(
-        r#"["surface"]"#,
-        &format!(
-            r#"{},
-               {{"stage": "ruins", "level": "surface", "budget": 20, "mineral_budget": 0, "templates": [{{"type": "/datum/ruin/camp", "id": "camp", "width": 4, "height": 4, "cost": 5, "mineral_cost": 0, "weight": 10, "duplicates": 0, "forced": 1, "unpickable": 0, "exclude": [], "linked": []}}]}}"#,
-            fauna_for("surface")
-        ),
-    );
-    let recipe = try_decode_classic(&doc_ruins, &paths, classes.clone(), scans.clone()).unwrap();
+    // Without fauna, ruins and level_links still appear in encoded plans (P6).
+    let doc_ruins_only = minimal_classic_doc(r#"["surface"]"#, camp_ruins);
+    let recipe = try_decode_classic(&doc_ruins_only, &paths, classes.clone(), scans.clone()).unwrap();
     let mut out = run::generate(&recipe, 64, 64, 1, &NoCx(1042)).unwrap();
-    let (levels, _, _) =
-        encode_classic(&mut out.layers, recipe.classic.as_ref().unwrap(), 1042, &NoCx(1042))
+    let (levels, _, _, _) =
+        encode_classic(&mut out.layers, recipe.classic.as_ref().unwrap(), 1042, 1, &NoCx(1042))
             .unwrap();
     assert_eq!(levels[0].plans.ruins.len(), 1);
     assert_eq!(levels[0].plans.ruins[0].kind, 300);
 
-    let doc_links = minimal_classic_doc(
-        r#"["surface", "caverns"]"#,
-        &format!(
-            r#"{}, {},
-               {{"stage": "level_links", "levels": [{{"level": "surface", "links_down": 2, "link_spacing": 6, "link_type": "/obj/structure/stairs"}}, {{"level": "caverns", "links_down": 2, "link_spacing": 6}}]}}"#,
-            fauna_for("surface"),
-            fauna_for("caverns")
-        ),
-    );
-    let recipe = try_decode_classic(&doc_links, &paths, classes, scans).unwrap();
+    let doc_links_only = minimal_classic_doc(r#"["surface", "caverns"]"#, links_stage);
+    let recipe = try_decode_classic(&doc_links_only, &paths, classes.clone(), scans.clone()).unwrap();
     let mut out = run::generate(&recipe, 32, 32, 1, &NoCx(1042)).unwrap();
-    let (levels, _, _) =
-        encode_classic(&mut out.layers, recipe.classic.as_ref().unwrap(), 1042, &NoCx(1042))
+    let (levels, _, _, _) =
+        encode_classic(&mut out.layers, recipe.classic.as_ref().unwrap(), 1042, 1, &NoCx(1042))
             .unwrap();
     assert_eq!(levels[0].plans.links.len(), 2);
     assert!(levels[0].plans.links.iter().all(|&(_, kind)| kind == Some(201)));
+
+    // Out-of-order stages must be rejected at definition time.
+    let err = try_decode_classic(
+        &minimal_classic_doc(r#"["surface"]"#, &format!("{}, {camp_ruins}", fauna_for("surface"))),
+        &paths,
+        classes.clone(),
+        scans.clone(),
+    )
+    .err()
+    .expect("ruins after fauna must be rejected");
+    assert!(err.contains("out of order"), "unexpected error: {err}");
+
+    let err = try_decode_classic(
+        &minimal_classic_doc(r#"["surface"]"#, &format!("{}, {rivers_stage}", fauna_for("surface"))),
+        &paths,
+        classes.clone(),
+        scans.clone(),
+    )
+    .err()
+    .expect("rivers after fauna must be rejected");
+    assert!(err.contains("out of order"), "unexpected error: {err}");
+
+    let err = try_decode_classic(
+        &minimal_classic_doc(
+            r#"["surface", "caverns"]"#,
+            &format!("{}, {}, {links_stage}", fauna_for("surface"), fauna_for("caverns")),
+        ),
+        &paths,
+        classes.clone(),
+        scans.clone(),
+    )
+    .err()
+    .expect("level_links after fauna must be rejected");
+    assert!(err.contains("must precede fauna"), "unexpected error: {err}");
+
+    let err = try_decode_classic(
+        &minimal_classic_doc(
+            r#"["surface"]"#,
+            &format!("{rivers_stage}, {camp_ruins}"),
+        ),
+        &paths,
+        classes.clone(),
+        scans.clone(),
+    )
+    .err()
+    .expect("ruins after rivers must be rejected");
+    assert!(err.contains("out of order"), "unexpected error: {err}");
+
+    let err = try_decode_classic(
+        &minimal_classic_doc(
+            r#"["surface", "caverns"]"#,
+            &format!("{links_stage}, {rivers_stage}"),
+        ),
+        &paths,
+        classes.clone(),
+        scans.clone(),
+    )
+    .err()
+    .expect("rivers after level_links must be rejected");
+    assert!(err.contains("must precede level_links"), "unexpected error: {err}");
+
+    // Repeated identical level_links and repeated ruins on one level must be rejected.
+    let err = try_decode_classic(
+        &minimal_classic_doc(
+            r#"["surface", "caverns"]"#,
+            &format!("{links_stage}, {links_stage}"),
+        ),
+        &paths,
+        classes.clone(),
+        scans.clone(),
+    )
+    .err()
+    .expect("duplicate level_links must be rejected");
+    assert!(err.contains("duplicate level_links"), "unexpected error: {err}");
+
+    let err = try_decode_classic(
+        &minimal_classic_doc(
+            r#"["surface"]"#,
+            &format!("{camp_ruins}, {camp_ruins}"),
+        ),
+        &paths,
+        classes.clone(),
+        scans.clone(),
+    )
+    .err()
+    .expect("duplicate ruins on one level must be rejected");
+    assert!(err.contains("duplicate ruins"), "unexpected error: {err}");
+
+    // Skipped (`when: 0`) ore and rivers stages must not contribute to ClassicContext or output.
+    let skipped_stages = r#"{"stage": "ore", "when": 0, "level": "surface", "chance": [25, 25, 25], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 15}, "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special_a", 4]]}}}, {"stage": "rivers", "when": 0, "level": "surface", "turf": "/turf/open/lava", "nodes": 4, "spread": 25, "loss": 11, "detour": 20}"#;
+    let recipe = try_decode_classic(
+        &minimal_classic_doc(r#"["surface"]"#, skipped_stages),
+        &paths,
+        classes.clone(),
+        scans.clone(),
+    )
+    .unwrap();
+    let ctx = recipe.classic.as_ref().unwrap();
+    assert!(ctx.spec.ore.walls.is_empty());
+    assert!(ctx.spec.rivers.is_none());
+    let mut out = run::generate(&recipe, 32, 32, 1, &NoCx(1042)).unwrap();
+    let (_, _, _, special_ore) =
+        encode_classic(&mut out.layers, ctx, 1042, 1, &NoCx(1042)).unwrap();
+    assert!(special_ore.is_empty());
+
+    // Band-gated ore (`when: "band == 2"`) reports empty special_ore on band 0, non-empty on band 2.
+    let gated_ore = r#"{"stage": "ore", "when": "band == 2", "level": "surface", "chance": [25, 25, 25], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 15}, "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special_a", 4]]}}}"#;
+    let recipe = try_decode_classic(
+        &minimal_classic_doc(r#"["surface"]"#, gated_ore),
+        &paths,
+        classes,
+        scans,
+    )
+    .unwrap();
+    let ctx = recipe.classic.as_ref().unwrap();
+    let mut out0 = run::generate(&recipe, 32, 32, 0, &NoCx(1042)).unwrap();
+    let (_, _, _, special0) = encode_classic(&mut out0.layers, ctx, 1042, 0, &NoCx(1042)).unwrap();
+    assert!(special0.is_empty());
+    let mut out2 = run::generate(&recipe, 32, 32, 2, &NoCx(1042)).unwrap();
+    let (_, _, _, special2) = encode_classic(&mut out2.layers, ctx, 1042, 2, &NoCx(1042)).unwrap();
+    assert!(special2.contains(&104));
 }
 
 #[test]
@@ -1161,8 +1259,8 @@ fn fix7_ignored_classic_keys_and_noop_scatter_rejected() {
 
     // 2. terrain.areas must be rejected.
     let doc_terrain_areas = minimal_classic_doc(r#"["surface"]"#, "").replace(
-        r#""cave": "cave"}"#,
-        r#""cave": "cave", "areas": {"surface": "surface", "cave": "cave"}}"#,
+        r#""zoom": 25,"#,
+        r#""zoom": 25, "areas": {"surface": "surface", "cave": "cave"},"#,
     );
     assert!(
         try_decode_classic(&doc_terrain_areas, &paths, classes.clone(), scans.clone()).is_err(),
@@ -1191,8 +1289,13 @@ fn fix7_ignored_classic_keys_and_noop_scatter_rejected() {
         "dock_strip.berths[].name must be rejected"
     );
 
-    // 5. ruins.{theme, tries, margin} must be rejected.
-    for extra in [r#""theme": "classic", "#, r#""tries": 100, "#, r#""margin": 22, "#] {
+    // 5. ruins.{theme, tries, margin, repair} must be rejected.
+    for extra in [
+        r#""theme": "classic", "#,
+        r#""tries": 100, "#,
+        r#""margin": 22, "#,
+        r#""repair": 1, "#,
+    ] {
         let stage = format!(
             r#"{{"stage": "ruins", "level": "surface", {extra}"budget": 10, "mineral_budget": 0}}"#
         );
