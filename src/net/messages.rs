@@ -1858,6 +1858,10 @@ mod tests {
         assert_eq!(p.prop, "style");
         assert_eq!(p.req_id, 7);
         assert_eq!(p.flag, 1);
+        // Stock sends ordinary property requests ending immediately after the id.
+        let ordinary = parse_winget(&q[..q.len() - 1]).unwrap();
+        assert_eq!((ordinary.req_id, ordinary.flag), (7, 0));
+        assert!(parse_winget(&q[..q.len() - 2]).is_none());
         let r = winget_reply(r"a\b", 7);
         assert_eq!(r, b"a\\\\b\0\x07\0\0\0");
         let r = winget_reply("\u{fffd}\u{16}Air Alarm", 8);

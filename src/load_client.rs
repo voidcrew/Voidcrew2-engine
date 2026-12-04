@@ -537,12 +537,9 @@ impl Link {
                 }
             }
             S2C_WINGET => {
-                let control = r.cstr().ok_or("short winget control")?;
-                let prop = r.cstr().ok_or("short winget property")?;
-                let id = r.u32le().ok_or("short winget id")?;
-                let flag = r.u8().ok_or("short winget flag")?;
-                let value = self.winget_value(control, prop, flag);
-                self.send(S2C_WINGET, &winget_reply(&value, id))?;
+                let query = parse_winget(&body).ok_or("short winget request")?;
+                let value = self.winget_value(query.control.as_bytes(), query.prop.as_bytes(), query.flag);
+                self.send(S2C_WINGET, &winget_reply(&value, query.req_id))?;
             }
             S2C_SOUND_QUERY => {
                 let id = r.u32le().ok_or("short SoundQuery request")?;
