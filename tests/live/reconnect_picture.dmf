@@ -1,0 +1,18 @@
+window "main"
+    elem "main"
+        type = MAIN
+        title = "Reconnect picture"
+        size = 260x225
+        is-default = true
+    elem "mapwindow"
+        type = MAP
+        pos = 0,0
+        size = 160x160
+        zoom = 1
+        is-default = true
+    elem "returnbutton"
+        type = BUTTON
+        pos = 10,183
+        size = 180x30
+        text = "Fixture reconnect"
+        command = ".reconnect"

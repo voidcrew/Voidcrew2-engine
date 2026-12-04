@@ -6154,24 +6154,24 @@ impl Server {
             self.winget_replies.push((req, String::new()));
         }
 
-        // 2c. A client that asked for the world while its mob had no turf gets
-        //     the burst after `BURST_WAIT` anyway (fallback view), so login
-        //     never hangs on a mob in nullspace or one the VM never places.
-        let overdue: Vec<usize> = self.clients.iter().enumerate()
-            .filter(|(i, c)| !panicked.contains(i) && c.pending_world && !c.sent_refresh
-                && c.world_requested.is_some_and(|t| t.elapsed() >= BURST_WAIT))
+        // A constructor can yield before binding its mob. The map worker
+        // stages the resumed VM's view; publish it here after the worker joins.
+        // Keep the bounded fallback for a VM that never provides a target.
+        let ready: Vec<usize> = self.clients.iter().enumerate()
+            .filter(|(i, c)| !panicked.contains(i) && c.phase == Phase::Active
+                && c.pending_world && !c.sent_refresh
+                && (c.player_ready || c.world_requested.is_some_and(|t| t.elapsed() >= BURST_WAIT)))
             .map(|(i, _)| i)
             .collect();
-        for i in overdue {
-            let addr = self.clients[i].addr;
-            self.log_peer_event(addr, "mob_not_placed", || format!("[net] {addr} mob not placed after {BURST_WAIT:?}; sending the world anyway"));
-            self.clients[i].player_ready = true;
-            if let Some(world) = self.world.as_ref() {
-                let (x, y, z) = (world.player.x, world.player.y, world.player.z);
+        for i in ready {
+            if !self.clients[i].player_ready {
+                let addr = self.clients[i].addr;
+                self.log_peer_event(addr, "mob_not_placed", || format!("[net] {addr} mob not placed after {BURST_WAIT:?}; sending the world anyway"));
                 let c = &mut self.clients[i];
-                c.player_x = x;
-                c.player_y = y;
-                c.player_z = z;
+                c.player_ready = true;
+                if let Some(world) = &self.world {
+                    (c.player_x, c.player_y, c.player_z) = (world.player.x, world.player.y, world.player.z);
+                }
             }
             self.send_world_burst(i);
         }
@@ -9308,6 +9308,79 @@ mod tests {
             quiet
         }
     }
+
+    #[derive(Clone, Copy)]
+    enum ReturnPath { Quit, Duplicate, Reboot }
+
+    fn assert_returned_map(path: ReturnPath) {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
+        let mut server = Server::bind(config.clone()).unwrap();
+        let scene = || {
+            let mut map = crate::net::wire::capture_world_for_tests();
+            map.appearances.insert(3, world::APP_OBSTACLE.to_vec().into());
+            map
+        };
+        server.set_world(scene());
+        let addr = server.local_addr().unwrap();
+        server.set_tick(1);
+        let mut peer = MockClient::login(&mut server, addr);
+        let old = server.take_logins().pop().unwrap().connection;
+        let target = ViewTarget { mob: 900, eye: 900, pos: Some((8, 5, 0)), dir: 2,
+            view: (3, 3), eye_perspective: false, mob_mapped: true };
+        assert!(server.bind_vm_client(old, 11));
+        assert!(server.bind_target(old, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        let first = peer.read_until(S2C_STAT_PANEL);
+        match path {
+            ReturnPath::Quit => {
+                peer.send(&mut server, C2S_QUIT, &[]);
+                assert_eq!(peer.read_until(S2C_QUIT).last().unwrap().1, [0, 0]);
+                peer = MockClient::login(&mut server, addr);
+            }
+            ReturnPath::Duplicate => {
+                server.set_tick(10);
+                let new = MockClient::login(&mut server, addr);
+                let conn = server.clients.last().unwrap().conn_id;
+                assert_eq!(server.resolve_duplicate_key(conn).ended_clients, [11]);
+                peer = new;
+            }
+            ReturnPath::Reboot => {
+                let links = server.recycle_links();
+                peer.read_until(WORLD_REBOOT);
+                server = Server::bind_round(config, Some(links), None).unwrap();
+                server.set_world(scene());
+                peer.send(&mut server, WORLD_REBOOT, &[]);
+            }
+        }
+        let conn = server.take_logins().pop().unwrap().connection;
+        assert!(server.bind_vm_client(conn, 12));
+        assert!(server.clients[0].pending_world && !server.clients[0].sent_refresh);
+        // The constructor yielded before binding. Its first valid target now
+        // arrives through the ordinary map tick, without a move or a timeout.
+        crate::runtime::with_test_vm(|vm| {
+            server.begin_map_tick(vm);
+            server.resync_view(vm, conn, target);
+            server.finish_map_tick(vm);
+        });
+        server.poll(Duration::ZERO).unwrap();
+        assert!(server.clients[0].sent_refresh, "late mob binding must release the first grid");
+        let second = peer.read_until(S2C_STAT_PANEL);
+        for kind in [S2C_APPEARANCE, S2C_SELFREF, S2C_MAPGRID, S2C_TURFGRID, S2C_INVIEW, S2C_WORLDSTATE] {
+            let bodies = |frames: &[(u16, Vec<u8>)]| frames.iter().filter(|f| f.0 == kind)
+                .map(|f| f.1.clone()).collect::<Vec<_>>();
+            assert!(!bodies(&first).is_empty(), "first login must publish {kind:#06x}");
+            assert_eq!(bodies(&first), bodies(&second), "cold publication of {kind:#06x}");
+        }
+    }
+
+    #[test]
+    fn quit_return_publishes_the_stationary_mobs_map() { assert_returned_map(ReturnPath::Quit); }
+
+    #[test]
+    fn duplicate_login_publishes_the_stationary_mobs_map() { assert_returned_map(ReturnPath::Duplicate); }
+
+    #[test]
+    fn recycled_link_publishes_the_new_worlds_map() { assert_returned_map(ReturnPath::Reboot); }
 
     #[test]
     fn two_clients_get_their_own_self_records_and_see_each_other() {
