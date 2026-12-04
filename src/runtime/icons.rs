@@ -2596,6 +2596,34 @@ mod client_ordinal_tests {
     }
 
     #[test]
+    fn discarded_and_returned_icon_opcode_results_have_different_lifetimes() {
+        use crate::bytecode::AM_LOCAL;
+        use crate::runtime::state::{Outcome, WORLD};
+        crate::runtime::with_test_vm(|vm| {
+            let mut f = vm.standalone_frame(WORLD, 0);
+            let base = vm.store_icon(pixels([1; 4]));
+            let other = vm.store_icon(pixels([2; 4]));
+            f.locals.push(base);
+            for (op, argc, args) in [
+                (0x106, 2, vec![base, other]),
+                (0x110, 4, vec![base, Val::null(), Val::null(), Val::null(), Val::null()]),
+            ] {
+                let before = vm.icon_store.icons.borrow().len();
+                for _ in 0..8 {
+                    vm.exec(&[op, argc, AM_LOCAL, 0, 0x51, 0], &mut f, 0, &mut args.clone(), 0).unwrap();
+                    assert_eq!(f.locals[0], base);
+                    assert_eq!(vm.icon_store.icons.borrow().len(), before);
+                }
+                let out = vm.exec(&[op, argc, AM_LOCAL, 0, 0x12], &mut f, 0, &mut args.clone(), 0).unwrap();
+                let Outcome::Done(result) = out else { panic!("expected return") };
+                assert_ne!(result, base);
+                assert_eq!(vm.icon_pixels(result).unwrap(), vm.icon_pixels(base).unwrap());
+                assert_eq!(vm.icon_store.icons.borrow().len(), before + 1);
+            }
+        });
+    }
+
+    #[test]
     fn pixel_accounting_counts_shared_and_cache_only_allocations_once() {
         let store = store();
         let shared = pixels([1; 4]);

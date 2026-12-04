@@ -2950,14 +2950,23 @@ impl<'a> Vm<'a> {
                     let count = count + usize::from(op == 0x110);
                     let start = stack.len().checked_sub(count).ok_or("missing icon arguments")?;
                     let args = stack.split_off(start);
+                    let start = self.icon_store.icons.borrow().len();
                     let transformed = if op == 0x106 {
                         self.insert_icon(&args)?
                     } else {
                         self.map_icon_colors(&args)?
                     };
                     let base = args.first().copied().unwrap_or_else(Val::null);
-                    self.assign(f, var, self.icon_in_place(base, transformed), depth)?;
-                    stack.push(transformed);
+                    // stddef's Insert and MapColors discard the result after the write.
+                    // Only that continuation makes the fresh result slot private.
+                    if words.get(pc) == Some(&0x51) {
+                        let assigned = self.icon_in_place_since(base, transformed, start);
+                        self.assign(f, var, assigned, depth)?;
+                        stack.push(Val::null());
+                    } else {
+                        self.assign(f, var, self.icon_in_place(base, transformed), depth)?;
+                        stack.push(transformed);
+                    }
                 }
                 0xe3 | 0x111 | 0x112 => {
                     let temporary_start = self.icon_store.icons.borrow().len();
