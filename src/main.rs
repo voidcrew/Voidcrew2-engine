@@ -77,6 +77,34 @@ fn option_values<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
     out
 }
 
+/// A bad start-up option: one clear line and exit code 2, never a panic.
+fn bad_option(message: impl std::fmt::Display) -> ! {
+    eprintln!("[rustyond] {message}");
+    exit_world(2, "invalid command line");
+}
+
+/// The value after `name`, if `name` is given; a missing value is a start-up error.
+fn required_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let i = args.iter().position(|a| a == name)?;
+    match args.get(i + 1) {
+        Some(value) => Some(value.as_str()),
+        None => bad_option(format_args!("{name} requires a value")),
+    }
+}
+
+/// Parses the value after `name`, if given; a missing or malformed value is a start-up error.
+fn parsed_value<T>(args: &[String], name: &str, what: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    required_value(args, name).map(|raw| parse(raw).unwrap_or_else(|| bad_option(format_args!("{name} requires {what}, got {raw:?}"))))
+}
+
+fn hex(raw: &str) -> Option<usize> {
+    usize::from_str_radix(raw.trim_start_matches("0x"), 16).ok()
+}
+
+fn numbers<T: std::str::FromStr>(raw: &str) -> Vec<T> {
+    raw.split(',').filter_map(|t| t.trim().parse().ok()).collect()
+}
+
 fn option_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter()
         .position(|a| a == name)
@@ -2618,10 +2646,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         return (0, "usage printed");
     }
     let path = &args[1];
-    let workers = args.iter().position(|a| a == "--jobs")
-        .map(|i| args.get(i+1).expect("--jobs requires a worker count").clone())
+    let workers = required_value(&args, "--jobs").map(str::to_string)
         .or_else(|| env::var("RUSTYOND_JOBS").ok())
-        .map(|s| s.parse::<usize>().expect("job worker count must be a nonnegative integer"))
+        .map(|s| s.parse::<usize>().unwrap_or_else(|_| bad_option(format_args!("job worker count must be a nonnegative integer, got {s:?}"))))
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1)));
     let listen = option_value(&args, "--listen").map(str::to_string);
     let net_limits = match net::limits::NetLimits::from_args(&args) {
@@ -2666,36 +2693,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         }
     }
     let progress = progress::BootProgress::from_args(&args, started);
-    let mut lists_off: usize = args
-        .iter()
-        .position(|a| a == "--lists")
-        .map(|i| usize::from_str_radix(args[i + 1].trim_start_matches("0x"), 16).unwrap())
-        .unwrap_or(0);
-    let mut procs_off: usize = args
-        .iter()
-        .position(|a| a == "--procs")
-        .map(|i| usize::from_str_radix(args[i + 1].trim_start_matches("0x"), 16).unwrap())
-        .unwrap_or(0);
-    let arg_floats: Vec<f32> = args
-        .iter()
-        .position(|a| a == "--args")
-        .map(|i| {
-            args[i + 1]
-                .split(',')
-                .filter_map(|t| t.trim().parse::<f32>().ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    let exec_seq: Vec<usize> = args
-        .iter()
-        .position(|a| a == "--exec-seq")
-        .map(|i| {
-            args[i + 1]
-                .split(',')
-                .filter_map(|t| t.trim().parse::<usize>().ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut lists_off: usize = parsed_value(&args, "--lists", "a hex offset", hex).unwrap_or(0);
+    let mut procs_off: usize = parsed_value(&args, "--procs", "a hex offset", hex).unwrap_or(0);
+    let arg_floats: Vec<f32> = required_value(&args, "--args").map(numbers).unwrap_or_default();
+    let exec_seq: Vec<usize> = required_value(&args, "--exec-seq").map(numbers).unwrap_or_default();
     runtime::security::configure(&args);
     // A live server should not spend its first seconds printing the entire DMB
     // disassembly. DMB inspection tools still get the dump unless `--quiet` or
@@ -2711,42 +2712,26 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         .position(|a| a == "--serve")
         .and_then(|i| args.get(i + 1).and_then(|s| s.parse().ok()))
         .unwrap_or(0);
-    let mc_deadline = args.iter().position(|a| a == "--until-mc").map(|i| {
-        args.get(i + 1).and_then(|n| n.parse::<u64>().ok()).filter(|&n| n > 0)
-            .expect("--until-mc requires a positive tick limit")
-    });
-    assert!(mc_deadline.is_none() || boot, "--until-mc requires --boot");
-    let queue_trace: Vec<u64> = args.iter().position(|a| a == "--audit-queue").map(|i| {
-        args.get(i + 1).expect("--audit-queue requires a comma-separated tick list")
-            .split(',').map(|tick| tick.parse().expect("invalid --audit-queue tick")).collect()
+    let positive = |n: &str| n.parse::<u64>().ok().filter(|&n| n > 0);
+    let mc_deadline = parsed_value(&args, "--until-mc", "a positive tick limit", positive);
+    let queue_trace: Vec<u64> = parsed_value(&args, "--audit-queue", "a comma-separated tick list", |raw| {
+        raw.split(',').map(|tick| tick.parse().ok()).collect()
     }).unwrap_or_default();
-    assert!(queue_trace.is_empty() || boot, "--audit-queue requires --boot");
-    let headless_round = args.iter().position(|a| a == "--headless-round").map(|i| {
-        args.get(i + 1).and_then(|n| n.parse::<u64>().ok()).filter(|&n| n > 0)
-            .expect("--headless-round requires a positive setup tick limit")
-    });
-    let round_sim = args.iter().position(|a| a == "--round-sim").map(|i| {
-        args.get(i + 1).and_then(|n| n.parse::<u64>().ok())
-            .expect("--round-sim requires a tick count")
-    });
-    assert!(headless_round.is_none() || mc_deadline.is_some(), "--headless-round requires --until-mc");
-    assert!(round_sim.is_none() || headless_round.is_some(), "--round-sim requires --headless-round");
+    let headless_round = parsed_value(&args, "--headless-round", "a positive setup tick limit", positive);
+    let round_sim = parsed_value(&args, "--round-sim", "a tick count", |n| n.parse::<u64>().ok());
+    for (given, needs, option, requirement) in [
+        (mc_deadline.is_some(), boot, "--until-mc", "--boot"),
+        (!queue_trace.is_empty(), boot, "--audit-queue", "--boot"),
+        (headless_round.is_some(), mc_deadline.is_some(), "--headless-round", "--until-mc"),
+        (round_sim.is_some(), headless_round.is_some(), "--round-sim", "--headless-round"),
+    ] {
+        if given && !needs {
+            bad_option(format_args!("{option} requires {requirement}"));
+        }
+    }
     let lenient = args.iter().any(|a| a == "--lenient");
-    let disasm_idx: Vec<usize> = args
-        .iter()
-        .position(|a| a == "--disasm")
-        .map(|i| {
-            args[i + 1]
-                .split(',')
-                .filter_map(|x| x.trim().parse().ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    let exec_idx: usize = args
-        .iter()
-        .position(|a| a == "--exec")
-        .and_then(|i| args[i + 1].parse().ok())
-        .unwrap_or(usize::MAX);
+    let disasm_idx: Vec<usize> = required_value(&args, "--disasm").map(numbers).unwrap_or_default();
+    let exec_idx: usize = required_value(&args, "--exec").and_then(|raw| raw.parse().ok()).unwrap_or(usize::MAX);
 
     if let Some(p) = &progress { p.report("read_dmb", true, || serde_json::Value::Null); }
     // DMB archives are immutable inputs. Keeping the file mapped avoids a private
@@ -2874,7 +2859,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
     let opt = |name: &str| -> usize {
         args.iter()
             .position(|a| a == name)
-            .and_then(|i| usize::from_str_radix(args[i + 1].trim_start_matches("0x"), 16).ok())
+            .and_then(|i| args.get(i + 1).and_then(|raw| hex(raw)))
             .unwrap_or(0)
     };
     let strings_off = opt("--strings");
