@@ -2127,7 +2127,7 @@ pub(crate) struct ContentsIndex {
     members: HashMap<u32, Vec<u32>>,
     atom_views: HashMap<u32, u32>,
     view_atoms: HashMap<u32, (u32, u8)>,
-    pub(super) expired_views: HashSet<u32>,
+    pub(super) expired_views: std::collections::HashSet<u32>,
     /// `vis_contents` / `vis_locs` relations (`super::vis`).
     pub(crate) vis: super::vis::VisIndex,
 }
@@ -2138,6 +2138,8 @@ impl ContentsIndex {
     }
 
     pub(crate) fn membership(&self) -> &HashMap<u32, Vec<u32>> { &self.members }
+
+    pub(crate) fn atom_views_by_list(&self) -> &HashMap<u32, (u32, u8)> { &self.view_atoms }
 
     pub(crate) fn members_iter(&self) -> impl Iterator<Item = (&u32, &Vec<u32>)> {
         self.members.iter()

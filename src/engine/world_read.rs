@@ -61,7 +61,7 @@ pub(crate) struct WorldRead<'a> {
     turfs: &'a [u32],
     coordinates: &'a HashMap<u32, Coords>,
     members: &'a HashMap<u32, Vec<u32>>,
-    area_views: &'a HashMap<u32, u32>,
+    atom_views: &'a HashMap<u32, (u32, u8)>,
     vis: &'a VisIndex,
     proxies: &'a HashMap<u32, VarProxy>,
     world_vars: &'a [u32],
@@ -121,7 +121,7 @@ impl World {
                                 coordinates: &grid.positions.arena,
                                 members: contents.membership(),
                                 vis: &contents.vis,
-                                area_views: contents.area_views_by_list(),
+                                atom_views: contents.atom_views_by_list(),
                                 proxies: proxies.read(token),
                                 world_vars: &world.world_var_ids,
                                 initial_fields: &world.initial_fields,
@@ -454,7 +454,7 @@ impl WorldRead<'_> {
 
     pub(crate) fn area_of_view(&self, list: u32) -> Option<u32> {
         self.token.check();
-        self.area_views.get(&list).copied()
+        self.atom_views.get(&list).and_then(|&(owner, kind)| (kind == 0x0b).then_some(owner))
     }
     pub(crate) fn visual_members(&self, object: u32, side: VisSide) -> &[Val] {
         self.token.check();

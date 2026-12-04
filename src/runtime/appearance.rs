@@ -1505,12 +1505,13 @@ mod view_tests {
             let alpha = vm.alloc_string("alpha".into());
             vm.heap().set(src.data, alpha, Val::num(111.0));
             let frame = vm.standalone_frame(dst, 0);
-            let _ = vm.world.take_mutations();
+            vm.world.journal_enabled.set(true);
+            vm.world.mutations.borrow_mut().clear();
             let app = vm.read_appearance(&frame, src);
             vm.write_appearance(&frame, dst.data, app);
             assert_eq!(vm.heap().get(dst.data, alpha), Some(Val::num(111.0)));
-            let mutations = vm.world.take_mutations();
-            assert!(mutations.iter().any(|m| matches!(m, MapMutation::Visual(id) if *id == dst.data)));
+            let mutations = vm.world.mutations.borrow();
+            assert!(mutations.iter().any(|m| *m == MapMutation::Visual(dst.data)));
         });
     }
 }
