@@ -163,6 +163,15 @@ pub(crate) struct WorldState {
     pub(crate) class_list_defaults: Vec<Vec<(u32, u32)>>,
     pub(crate) strings: Rc<Vec<String>>,
     pub(crate) atom_fields: std::cell::OnceCell<Box<[AtomField]>>,
+    /// Movables whose `particles` var was last assigned an object. The net layer
+    /// reads each one's current value, so a stale id only costs one lookup.
+    pub(crate) particle_holders: RefCell<std::collections::BTreeSet<u32>>,
+    /// Counts writes that can change what a client is shown for `atom.particles`:
+    /// the var itself and any var of a `/particles` datum.
+    pub(crate) particles_epoch: Cell<u64>,
+    /// Per class: is it `/particles` or a subtype. Filled by the net layer the
+    /// first time it publishes particles; until then every datum write counts.
+    pub(crate) particle_classes: std::cell::OnceCell<Box<[bool]>>,
     pub(crate) dyn_strings: PhaseCell<super::strings::StringPool>,
     pub(crate) tick_number: Rc<Cell<u64>>,
     pub(crate) client_input_ticks: RefCell<HashMap<u32, u64>>,
@@ -1755,6 +1764,7 @@ impl AtomField {
     const VISUAL: u8 = 1;
     const LIGHT_INPUT: u8 = 2;
     pub(super) const HOLDER: u8 = 4;
+    const PARTICLES: u8 = 8;
 
     fn new(name: &str) -> Self {
         use AtomCoercion::*;
@@ -1783,7 +1793,8 @@ impl AtomField {
         let holder = matches!(name, "lighting_object" | "underlays" | "appearance" | "vars");
         let effects = (u8::from(visual) * Self::VISUAL)
             | (u8::from(input) * Self::LIGHT_INPUT)
-            | (u8::from(holder) * Self::HOLDER);
+            | (u8::from(holder) * Self::HOLDER)
+            | (u8::from(name == "particles") * Self::PARTICLES);
         Self { coercion, effects }
     }
 
@@ -1816,6 +1827,17 @@ impl WorldState {
     pub(super) fn atom_field(&self, id: u32) -> Option<AtomField> {
         self.atom_fields.get_or_init(|| self.strings.iter().map(|s| AtomField::new(s)).collect())
             .get(id as usize).copied()
+    }
+
+    /// Whether a var write on an object of `class` may be a `/particles` edit.
+    /// Unknown until the net layer has filled the class table.
+    fn is_particles_class(&self, class: u32) -> bool {
+        self.particle_classes.get()
+            .is_none_or(|classes| classes.get(class as usize).copied().unwrap_or(false))
+    }
+
+    fn note_particles_write(&self) {
+        self.particles_epoch.set(self.particles_epoch.get().wrapping_add(1));
     }
 }
 
@@ -1876,6 +1898,16 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
     };
     if is_dir {
         f.world.dir_set.note_write(object, class, kind, old, val);
+    }
+    if matches!(kind, 0x08 | 0x09) && field.is_some_and(|f| f.has(AtomField::PARTICLES)) {
+        if val.tag == 0x29 {
+            f.world.particle_holders.borrow_mut().insert(object);
+        } else {
+            f.world.particle_holders.borrow_mut().remove(&object);
+        }
+        f.world.note_particles_write();
+    } else if !is_atom && f.world.is_particles_class(class) {
+        f.world.note_particles_write();
     }
     if old != Some(val) && field.is_some_and(|f| f.has(AtomField::VISUAL))
         && (f.world.journal_enabled.get()
@@ -3373,6 +3405,9 @@ pub(super) mod multi_vm_tests {
                 lighting: Default::default(),
                 has_planned_light_holders: Cell::new(false),
                 atom_fields: Default::default(),
+                particle_holders: Default::default(),
+                particles_epoch: Cell::new(0),
+                particle_classes: Default::default(),
                 journal_enabled: Cell::new(false),
                 time: Cell::new(0.0),
                 animation_clock_gap: Cell::new(0.0),

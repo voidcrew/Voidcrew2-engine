@@ -780,6 +780,71 @@ impl MapLink {
         self.anim_delivered.insert(object);
     }
 
+    /// The record this connection holds for `object`, as array ten of a record
+    /// frame names it: a screen object by the key of its `0x0008` record, the
+    /// own mob by its `0x0007` record, anything else by the record it holds.
+    fn particle_record(&self, object: u32) -> Option<(Table, u32, u16)> {
+        if let Some(p) = self.hud_by_object.get(&object) {
+            return Some((Table::for_wire_kind(p.kind), p.ref_id, p.key));
+        }
+        if self.self_mob == Some(object) {
+            return Some((Table::Mob, self.self_rec.reference, self.self_rec.key));
+        }
+        let &(table, reference) = self.held_by_object.get(&object)?;
+        Some((table, reference, self.held.get(&(table, reference))?.key))
+    }
+
+    /// Bring the particles this connection was sent in line with `defs` (VM
+    /// object id to its current `/particles` definition).
+    ///
+    /// A record the connection holds gets its definition once, the whole
+    /// definition again when it changes, and particle id `0xffff` when the
+    /// atom stops having one. A record the connection lost took its emitter
+    /// with it on the client, so nothing is sent for it; when the record comes
+    /// back (under any key) it gets the definition again.
+    pub(super) fn publish_particles(&mut self, defs: &ParticleDefs) {
+        use crate::net::wire::particles::{frames, Record};
+        if !self.sent_refresh {
+            return;
+        }
+        let mut out: Vec<(Table, Record)> = Vec::new();
+        let sent = std::mem::take(&mut self.particles_sent);
+        for (object, (record, old)) in sent {
+            if self.particle_record(object) != Some(record) {
+                continue;
+            }
+            if defs.contains_key(&object) {
+                self.particles_sent.insert(object, (record, old));
+            } else {
+                let (table, reference, key) = record;
+                out.push((table, Record { reference, key, definition: None }));
+            }
+        }
+        for (&object, definition) in defs {
+            let Some(record) = self.particle_record(object) else {
+                continue;
+            };
+            let previous = self.particles_sent.get(&object).map(|(_, old)| old.clone());
+            if previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, definition) || **old == **definition) {
+                continue;
+            }
+            let (table, reference, key) = record;
+            out.push((table, Record { reference, key, definition: Some(definition.clone()) }));
+            self.particles_sent.insert(object, (record, definition.clone()));
+        }
+        if out.is_empty() {
+            return;
+        }
+        for table in [Table::Obj, Table::Mob] {
+            let records: Vec<Record> = out
+                .iter()
+                .filter(|(t, _)| *t == table)
+                .map(|(_, record)| record.clone())
+                .collect();
+            self.send_frames(frames(table, &records));
+        }
+    }
+
     pub(super) fn flick(&mut self, world: Option<&WireWorld>, object: u32, kind: u8, effect: &FlickIcon) {
         let mut target_kind = kind;
         let mut ref_id = object;

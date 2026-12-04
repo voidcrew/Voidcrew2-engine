@@ -544,4 +544,41 @@ mod tests {
         assert!(!serial.out.is_empty());
         assert_eq!(staged.out.to_vec(), serial.out.to_vec());
     }
+
+    #[test]
+    fn staged_particles_match_the_serial_stream() {
+        use crate::net::wire::particles::{Definition, Fixed, Value};
+        let addr = "127.0.0.1:29680".parse().unwrap();
+        let mut serial = MapLink::new(addr, 1);
+        let mut staged = MapLink::new(addr, 1);
+        let object = |id: u32, reference: u32| WireObject {
+            pixel: [0; 4], object_id: id, appid: 3, x: 1, y: 1, z: 0, dir: 2, kind: 0x09, reference, key: 1,
+        };
+        for link in [&mut serial, &mut staged] {
+            link.key = Some(1234);
+            link.sent_refresh = true;
+            for n in 0..3u32 {
+                link.hold(Table::Obj, &object(100 + n, 1 + n));
+            }
+        }
+        let define = |id: u32, spawning: f32| Arc::new(Definition::new(
+            id, &Fixed { spawning, ..Fixed::default() }, &[(0x145, Value::Num(11.0))],
+        ).unwrap());
+        // Attach three, edit one and clear one, then clear the rest.
+        let passes: Vec<ParticleDefs> = vec![
+            (100..103u32).map(|id| (id, define(id, 1.0))).collect(),
+            [(100u32, define(100, 2.0)), (102u32, define(102, 1.0))].into_iter().collect(),
+            ParticleDefs::new(),
+        ];
+        staged.begin_map();
+        for defs in passes {
+            let defs = Arc::new(defs);
+            serial.publish_particles(&defs);
+            staged.publish(move |link| link.publish_particles(&defs));
+        }
+        let plan = staged.plan.take().unwrap();
+        plan.apply(&mut staged, &[]);
+        assert!(!serial.out.is_empty());
+        assert_eq!(staged.out.to_vec(), serial.out.to_vec());
+    }
 }

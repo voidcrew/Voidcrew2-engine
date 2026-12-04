@@ -16,7 +16,7 @@ pub(crate) mod exec_ctx;
 mod execute;
 mod field_sites;
 mod filters;
-mod generator;
+pub(crate) mod generator;
 mod icons;
 mod id_pages;
 pub(crate) use id_pages::IdBits;

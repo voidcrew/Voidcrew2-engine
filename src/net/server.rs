@@ -852,7 +852,16 @@ struct MapLink {
     vis_full: bool,
     /// The map cache the last `sync_vis` saw; a different one rechecks every holder.
     vis_cache_seen: Option<(u16, u16, u16, u16, u16)>,
+    /// The particles this connection was last sent, per movable (`publish_particles`).
+    /// Ordered, so serial and staged publication write the same bytes.
+    particles_sent: std::collections::BTreeMap<u32, SentParticles>,
 }
+
+/// Movable object id to the `/particles` definition it shows.
+type ParticleDefs = std::collections::BTreeMap<u32, Arc<super::wire::particles::Definition>>;
+
+/// The table record (`table`, ref, key) a link was sent particles for, and what it was sent.
+type SentParticles = ((Table, u32, u16), Arc<super::wire::particles::Definition>);
 
 /// What a connection was last told about one map record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1045,6 +1054,7 @@ impl MapLink {
             vis_touched: HashSet::new(),
             vis_full: true,
             vis_cache_seen: None,
+            particles_sent: Default::default(),
         }
     }
 
@@ -1479,6 +1489,8 @@ impl MapLink {
         if old != Some((table, o.reference)) || old_key != Some(held.key) {
             self.vis_touched.insert(o.object_id);
             self.vis_sent.remove(&o.object_id);
+            // The client's new atom starts without particles.
+            self.particles_sent.remove(&o.object_id);
         }
     }
 
@@ -1492,6 +1504,7 @@ impl MapLink {
         self.vis_sent.clear();
         self.vis_touched.clear();
         self.vis_full = true;
+        self.particles_sent.clear();
     }
 
     fn unhold(&mut self, object: u32) -> Option<(Table, u32, u16)> {
@@ -1500,6 +1513,7 @@ impl MapLink {
         self.image_children.remove(&object);
         self.vis_touched.insert(object);
         self.vis_sent.remove(&object);
+        self.particles_sent.remove(&object);
         let held = self.held.remove(&(table, reference))?;
         Some((table, reference, held.key))
     }
@@ -2268,6 +2282,12 @@ pub struct Server {
     vis_scanned: bool,
     vis_objects: HashMap<u32, WireObject>,
     vis_dirty: HashSet<u32>,
+    /// What each movable's `particles` currently is on the wire (`flush_particles`).
+    particles: Arc<ParticleDefs>,
+    /// The VM's particle write count `particles` was built at.
+    particles_seen: Option<u64>,
+    /// A link may still hold a definition: publish once more after the last one goes.
+    particles_live: bool,
     pending_tiles: super::wire::PendingTiles,
     /// Dispatched commands whose response flush has not happened yet.
     pending_latency: HashMap<u64, Vec<(Instant, &'static str, Option<crate::input_trace::CommandTrace>)>>,
@@ -3125,6 +3145,9 @@ impl Server {
             vis_scanned: false,
             vis_objects: HashMap::new(),
             vis_dirty: HashSet::new(),
+            particles: Default::default(),
+            particles_seen: None,
+            particles_live: false,
             pending_tiles: Default::default(),
             animations: Default::default(),
             pending_latency: HashMap::new(),
@@ -3323,6 +3346,61 @@ impl Server {
             }
         }
         if !staged { self.vis.changed.clear(); }
+    }
+
+    /// Bring every connection's particles in line with the VM. Stock sends a
+    /// movable's `/particles` datum in array ten of its record frame when it is
+    /// attached, again in full when one of its vars changes, and as particle id
+    /// `0xffff` when the var is cleared (`super::wire::particles`). Call after
+    /// `flush_object_deltas` and `flush_vis_contents`, so a record that came
+    /// into view on this pass is already on the wire.
+    pub fn flush_particles(&mut self, vm: &Vm<'_>) {
+        let epoch = vm.world.particles_epoch.get();
+        if self.particles_seen != Some(epoch) {
+            self.particles_seen = Some(epoch);
+            vm.world.particle_classes.get_or_init(|| {
+                vm.class_paths.iter().map(|path| super::wire::particles::is_particles_path(path)).collect()
+            });
+            let missed = vm.icon_store.missed_ordinals();
+            let holders: Vec<u32> = vm.world.particle_holders.borrow().iter().copied().collect();
+            let mut defs = ParticleDefs::new();
+            let mut by_datum: HashMap<u32, Option<Arc<super::wire::particles::Definition>>> = HashMap::new();
+            for holder in holders {
+                let datum = match live_object_kind(vm, holder) {
+                    Some(0x08 | 0x09) => vm.field_by_name(Val::object(holder), "particles").filter(|v| v.tag == 0x29),
+                    _ => None,
+                };
+                // The id may belong to a deleted atom, or to a new one that reuses it.
+                let Some(datum) = datum else {
+                    vm.world.particle_holders.borrow_mut().remove(&holder);
+                    continue;
+                };
+                let definition = by_datum.entry(datum.data).or_insert_with(|| {
+                    super::wire::particles::definition(vm, &self.config.resources, datum.data).map(Arc::new)
+                });
+                let Some(definition) = definition else { continue };
+                // Keep the old allocation for an unchanged definition: links compare it by pointer first.
+                let definition = match self.particles.get(&holder) {
+                    Some(old) if **old == **definition => old.clone(),
+                    _ => definition.clone(),
+                };
+                defs.insert(holder, definition);
+            }
+            if vm.icon_store.missed_ordinals() != missed {
+                // A run-time icon had no ordinal yet: build again after the next declaration.
+                self.particles_seen = None;
+            }
+            self.particles = Arc::new(defs);
+        }
+        if self.particles.is_empty() && !self.particles_live {
+            return;
+        }
+        self.particles_live = !self.particles.is_empty();
+        for c in &mut self.clients {
+            if !c.sent_refresh { continue; }
+            let defs = self.particles.clone();
+            c.publish(move |link| link.publish_particles(&defs));
+        }
     }
 
     /// Install the initial VM-derived wire scene. Live updates patch this scene
@@ -9072,6 +9150,95 @@ mod tests {
         c.unhold(100);
         assert!(flush(&mut c, &mut state, vec![(100, None)]).is_empty());
         assert!(state.holders.is_empty() && state.by_item.is_empty() && c.vis_sent.is_empty());
+    }
+
+    /// Every plain frame a link has queued so far.
+    fn plain_frames(link: &MapLink) -> Vec<(u16, Vec<u8>)> {
+        let mut reader = FrameReader::new();
+        reader.feed(&link.out.to_vec());
+        let mut frames = Vec::new();
+        while let Some(frame) = reader.next().unwrap() {
+            frames.push((frame.typ, decrypt_body(&frame.payload, link.key.unwrap()).unwrap()));
+        }
+        frames
+    }
+
+    /// Drives `MapLink::publish_particles` the way `flush_particles` does, without a VM.
+    #[test]
+    fn particle_records_follow_definitions_and_held_records() {
+        use super::super::wire::particles::{frames, Definition, Fixed, Record, Value};
+        let mut c = MapLink::new("127.0.0.1:29680".parse().unwrap(), 1);
+        c.key = Some(1234);
+        c.sent_refresh = true;
+        let define = |id: u32, spawning: f32, fade: Option<f32>| {
+            let mut values = vec![(0x145u16, Value::Num(11.0))];
+            values.extend(fade.map(|n| (0x146u16, Value::Num(n))));
+            Arc::new(Definition::new(id, &Fixed { spawning, ..Fixed::default() }, &values).unwrap())
+        };
+        let mut seen = 0;
+        let mut publish = |c: &mut MapLink, defs: &[(u32, &Arc<Definition>)]| {
+            let defs: ParticleDefs = defs.iter().map(|&(object, d)| (object, d.clone())).collect();
+            c.publish_particles(&defs);
+            let all = plain_frames(c);
+            let fresh = all[seen..].to_vec();
+            seen = all.len();
+            fresh
+        };
+        let set = |reference: u32, key: u16, new: &Arc<Definition>| {
+            frames(Table::Obj, &[Record { reference, key, definition: Some(new.clone()) }])
+        };
+
+        let a = define(12, 2.0, None);
+        // The link holds no record for the atom: nothing is said about it.
+        assert!(publish(&mut c, &[(100, &a)]).is_empty());
+        // Its record arrives: the whole definition, in the obj table's frame.
+        c.hold(Table::Obj, &vis_obj(100, 5, 1));
+        let first = publish(&mut c, &[(100, &a)]);
+        assert_eq!(first, set(5, 1, &a));
+        assert_eq!(first[0].0, S2C_INVIEW);
+        // Unchanged, as the same allocation or as an equal one: nothing.
+        assert!(publish(&mut c, &[(100, &a)]).is_empty());
+        assert!(publish(&mut c, &[(100, &define(12, 2.0, None))]).is_empty());
+        // A changed var: the whole definition again.
+        let b = define(12, 4.0, Some(6.0));
+        assert_eq!(publish(&mut c, &[(100, &b)]), set(5, 1, &b));
+        // Stock omits a null value when resending the definition.
+        let back = publish(&mut c, &[(100, &a)]);
+        assert_eq!(back, set(5, 1, &a));
+        assert_eq!(back, first);
+        // The record under a new key is a new atom on the client: everything
+        // again, and nothing to set back.
+        c.hold(Table::Obj, &vis_obj(100, 5, 2));
+        assert_eq!(publish(&mut c, &[(100, &a)]), set(5, 2, &a));
+        // The own mob is named by its 0x0007 record.
+        c.self_mob = Some(200);
+        c.self_rec = SelfRec { reference: 9, key: 3 };
+        let m = define(13, 1.0, None);
+        assert_eq!(publish(&mut c, &[(100, &a), (200, &m)]), frames(Table::Mob, &[
+            Record { reference: 9, key: 3, definition: Some(m.clone()) },
+        ]));
+        // `particles = null`: particle id 0xffff for that record only.
+        let mut clear = Writer::new();
+        clear.u8(1).raw(&[0; 9]).u8(1).u32le(5).u16le(2).u32le(0xffff).u8(0);
+        assert_eq!(publish(&mut c, &[(200, &m)]), vec![(S2C_INVIEW, clear.into_vec())]);
+        // A record the client dropped took its particles with it: nothing to clear.
+        assert_eq!(publish(&mut c, &[(100, &a), (200, &m)]), set(5, 2, &a));
+        c.unhold(100);
+        assert!(publish(&mut c, &[(200, &m)]).is_empty());
+        // A world resend forgets what was sent; the records that come back get
+        // their particles again, objs before mobs.
+        c.reset_records();
+        c.hold(Table::Obj, &vis_obj(100, 5, 2));
+        let again = publish(&mut c, &[(100, &a), (200, &m)]);
+        assert_eq!(again.len(), 2);
+        assert_eq!(again[0], set(5, 2, &a)[0]);
+        assert_eq!(again[1].0, S2C_WORLDSTATE);
+        // Nothing is sent before the world burst.
+        let mut early = MapLink::new("127.0.0.1:29680".parse().unwrap(), 2);
+        early.key = Some(1234);
+        early.hold(Table::Obj, &vis_obj(100, 5, 1));
+        early.publish_particles(&[(100, a.clone())].into_iter().collect());
+        assert!(early.out.is_empty());
     }
 
     #[test]

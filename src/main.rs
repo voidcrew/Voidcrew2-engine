@@ -1858,6 +1858,7 @@ fn flush_map_mutations(
     }
     server.flush_object_deltas();
     server.flush_vis_contents(vm);
+    server.flush_particles(vm);
     server.clear_key_moves();
     server.map_checkpoint("map-mutations", vm);
 }
@@ -4263,6 +4264,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         lighting: Default::default(),
         has_planned_light_holders: Cell::new(false),
         atom_fields: Default::default(),
+        particle_holders: Default::default(),
+        particles_epoch: Cell::new(0),
+        particle_classes: Default::default(),
         journal_enabled: Cell::new(false),
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),

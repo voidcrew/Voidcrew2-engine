@@ -19,6 +19,9 @@ use super::world;
 use crate::format::MobVision;
 use crate::runtime::{class_default_value, text_macro_bytes, AppearanceBits, Val, Vm, APPEARANCE};
 
+#[path = "particles.rs"]
+pub(super) mod particles;
+
 pub const DIR_NORTH: u8 = 1;
 pub const DIR_SOUTH: u8 = 2;
 pub const DIR_EAST: u8 = 4;
