@@ -30,7 +30,7 @@ fn wire_log() -> bool {
 
 impl<'a> Vm<'a> {
     /// The interpreter saves the caller's frame once the native call returns.
-    fn park_client_query(&self) -> u32 {
+    pub(super) fn park_native_query(&self) -> u32 {
         let req = self.winget_next.get().wrapping_add(1);
         self.winget_next.set(req);
         self.pending.borrow_mut().push(TaskState {
@@ -288,7 +288,7 @@ impl<'a> Vm<'a> {
                     if !self.vm_clients.borrow().contains(&src.data) {
                         return Some(Ok(Val::null()));
                     }
-                    let req = self.park_client_query();
+                    let req = self.park_native_query();
                     self.outbound.borrow_mut().push(Outbound::SoundQuery { client: src.data, req });
                     return Some(Ok(Val::null()));
                 }
@@ -308,7 +308,7 @@ impl<'a> Vm<'a> {
                     let style = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
                     let width = argv.get(2).map_or(0.0, Val::as_f32)
                         .clamp(0.0, f32::from(u16::MAX)) as u16;
-                    let req = self.park_client_query();
+                    let req = self.park_native_query();
                     self.outbound.borrow_mut().push(Outbound::MeasureText {
                         client: src.data, text, style, width, req,
                     });

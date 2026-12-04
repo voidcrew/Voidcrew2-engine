@@ -437,9 +437,11 @@ impl<'a> Vm<'a> {
     /// Resume a suspended call chain from the innermost frame outward. `frames[0]` is the
     /// deepest proc; each finishing frame's value is delivered to its caller's continuation.
     pub(crate) fn resume_chain(&self, frames: Vec<Cont>) {
-        let mut frames = frames;
+        self.resume_chain_return(frames, None);
+    }
+
+    pub(super) fn resume_chain_return(&self, mut frames: Vec<Cont>, mut value: Option<Val>) {
         let hook = frames.last().and_then(|c| c.hook);
-        let mut value: Option<Val> = None;
         let mut hook_error: Option<String> = None;
         let mut k = 0;
         // Reinstate suspended callers once for this awake interval. Pop in stack
@@ -608,6 +610,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn drain(&self) {
         let _region_time = self.world.region_profile.as_ref().map(|p| p.envelope());
         let _stage = crate::profiler::stage("VM drain");
+        self.finish_exports();
         self.finish_headless_shutdown();
         self.byondapi_pump();
         self.engine.jobs.pump(self);

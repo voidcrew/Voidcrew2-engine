@@ -27,6 +27,7 @@ pub(crate) struct WorldLifecycle {
     /// The network serve loop ends the world itself (it closes links first).
     serve_loop: Cell<bool>,
     next_hook: Cell<u32>,
+    exports: RefCell<Vec<(u32, std::thread::JoinHandle<Option<super::export::ResultBody>>)>>,
     /// Engine calls that slept and have since returned: (hook id, result).
     hook_results: RefCell<std::collections::VecDeque<(u32, Val, Option<String>)>>,
 }
@@ -235,6 +236,7 @@ impl Vm<'_> {
                 Some(Ok(Val::num(result.map_or(0, |addr| addr.port()) as f32)))
             }
             "GetConfig" | "SetConfig" => self.builtin_call(name, src, args, f),
+            "Export" => Some(Ok(self.world_export(args))),
             "Profile" => Some(Ok(self.world_profile(f, args))),
             // Default action: shut the world down.
             "Del" => {
@@ -273,6 +275,63 @@ impl Vm<'_> {
         let list = (result.tag == 0x28).then_some(&entry as &dyn Fn(&str) -> BanEntry);
         decide_ban(self.truthy(&result), list)
     }
+
+    /// Park the calling chain while a worker handles an allowed HTTP GET or local Topic.
+    fn world_export(&self, args: &[Val]) -> Val {
+        let Some(url) = args.first().filter(|v| v.tag == 0x06).map(|v| self.string_of(v.data)) else {
+            return Val::null();
+        };
+        if args.iter().skip(1).any(|v| v.tag != 0) {
+            return Val::null();
+        }
+        let allowed = std::env::var("RUSTYOND_EXPORT_HTTP_ENDPOINTS").unwrap_or_default();
+        let Some(target) = super::export::Request::parse(&url, &allowed) else { return Val::null() };
+        let mut exports = self.lifecycle.exports.borrow_mut();
+        if exports.len() >= 8 { return Val::null(); }
+        let port = self.lifecycle.port.get().and_then(|p| p.local_addr().ok()).map_or(0, |a| a.port());
+        let Ok(worker) = std::thread::Builder::new().name("world-export".into())
+            .spawn(move || target.fetch(port)) else { return Val::null() };
+        let id = self.park_native_query();
+        exports.push((id, worker));
+        Val::null()
+    }
+
+    pub(super) fn finish_exports(&self) {
+        let completed: Vec<_> = self.lifecycle.exports.borrow_mut()
+            .extract_if(.., |(_, worker)| worker.is_finished()).collect();
+        for (id, worker) in completed {
+            let pos = self.pending.borrow().iter().position(|task|
+                task.prompt.as_ref().is_some_and(|p| p.id == id));
+            let Some(pos) = pos else { continue };
+            let task = self.pending.borrow_mut().remove(pos);
+            use super::export::ResultBody;
+            let result = match worker.join().ok().flatten() {
+                Some(ResultBody::Http(reply)) => self.export_list(reply),
+                Some(ResultBody::Number(n)) => Val::num(n),
+                Some(ResultBody::Text(s)) => Val { tag: 6, data: self.alloc_string(s) },
+                None => Val::null(),
+            };
+            self.resume_chain_return(task.frames, Some(result));
+        }
+    }
+
+    /// The list DM gets from `world.Export()`: `"STATUS"`, each header under
+    /// its upper-case name, and `"CONTENT"` as a cache file `file2text()` reads.
+    /// `CONTENT` is set last, so a header of that name cannot replace the body.
+    fn export_list(&self, reply: super::export::Reply) -> Val {
+        let lists = self.lists();
+        let text = |t: &str| Val { tag: 0x06, data: self.alloc_string(t.to_owned()) };
+        let id = lists.create(Vec::new(), false);
+        lists.set(id, text("STATUS"), text(&reply.status));
+        for (name, value) in &reply.headers {
+            lists.set(id, text(name), text(value));
+        }
+        let content = if reply.content.is_empty() { Val::null() } else {
+            self.icon_store.cache_file_resource("export".to_owned(), reply.content)
+        };
+        lists.set(id, text("CONTENT"), content);
+        Val { tag: 0x28, data: id }
+    }
 }
 
 #[cfg(test)]
@@ -310,6 +369,51 @@ mod tests {
                 vm.world.set(id, v);
                 assert_eq!(vm.world.get(id), Val::num(expected));
             }
+        });
+    }
+
+    #[test]
+    fn world_export_is_null_for_every_address_that_is_not_local_http() {
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(WORLD, 0);
+            // None of these opens a socket: BYOND's member pages, another
+            // world's topic port, a remote host, no address.
+            for url in [
+                "http://byond.com/members/somebody?format=text",
+                "byond://192.0.2.1:1234?ping",
+                "http://192.168.1.10/Bridge",
+                "",
+            ] {
+                let arg = Val { tag: 0x06, data: vm.alloc_string(url.to_owned()) };
+                assert_eq!(vm.world_builtin("Export", WORLD, &[arg], &f), Some(Ok(Val::null())), "{url:?}");
+            }
+            assert_eq!(vm.world_builtin("Export", WORLD, &[], &f), Some(Ok(Val::null())));
+            assert_eq!(vm.world_builtin("Export", WORLD, &[Val::num(1.0)], &f), Some(Ok(Val::null())));
+        });
+    }
+
+    #[test]
+    fn export_list_holds_status_headers_and_a_readable_content_file() {
+        crate::runtime::with_test_vm(|vm| {
+            let list = vm.export_list(crate::runtime::export::Reply {
+                status: "200 OK".to_owned(),
+                headers: vec![
+                    ("CONTENT-TYPE".to_owned(), "application/json".to_owned()),
+                    ("CONTENT".to_owned(), "not the body".to_owned()),
+                ],
+                content: b"{\"a\":1}".to_vec(),
+            });
+            assert_eq!(list.tag, 0x28);
+            let get = |key: &str| {
+                let key = Val { tag: 0x06, data: vm.alloc_string(key.to_owned()) };
+                vm.lists().get(list.data, key)
+            };
+            let text = |value: Option<Val>| value.filter(|v| v.tag == 0x06).map(|v| vm.string_of(v.data));
+            assert_eq!(text(get("STATUS")).as_deref(), Some("200 OK"));
+            assert_eq!(text(get("CONTENT-TYPE")).as_deref(), Some("application/json"));
+            let content = get("CONTENT").unwrap();
+            assert_eq!(content.tag, 0x0c);
+            assert_eq!(vm.file_bytes(content).as_deref(), Some(&b"{\"a\":1}"[..]));
         });
     }
 
