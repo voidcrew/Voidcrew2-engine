@@ -554,7 +554,7 @@ impl Recipe {
                 } else if kind == "check" {
                     Action::Check(Check::decode(stage, &names, true)?)
                 } else {
-                    Action::Stage(stage::decode(kind, stage, &names)?)
+                    Action::Stage(stage::decode_at(kind, stage, &names, i)?)
                 };
                 let classic_stage = matches!(
                     kind,
@@ -568,9 +568,8 @@ impl Recipe {
                         | "ruins"
                         | "rivers"
                         | "level_links"
-                ) || (kind == "scatter" && stage.get("rolls").is_some())
-                    || (kind == "fauna"
-                        && stage.get("mode").and_then(|v| v.text().ok()) == Some("classic"));
+                ) || (kind == "fauna"
+                    && stage.get("mode").and_then(|v| v.text().ok()) == Some("classic"));
                 if game_palette.is_some() && !classic_stage {
                     validate_plan_palette(stage, kind, &has)?;
                 }

@@ -152,6 +152,7 @@ pub(crate) struct Names {
     pub field_count: usize,
     pub mask_count: usize,
     pub tag_values: Vec<Vec<String>>,
+    pub biome_tags: BTreeSet<LayerId>,
     pub sets: BTreeMap<String, Vec<(Level, Kind)>>,
     pub params: Vec<String>,
     pub defaults: Vec<[f32; 3]>,
@@ -379,7 +380,8 @@ impl Names {
             if let Some(tags) = layers.get("tags") {
                 for (s, row) in tags.entries()? {
                     row.keys(&["levels", "values"])?;
-                    let values = if row.req("values")?.text() == Ok("biomes") {
+                    let is_biomes = row.req("values")?.text() == Ok("biomes");
+                    let values = if is_biomes {
                         root.req("biomes")?
                             .entries()?
                             .map(|(k, _)| k.clone())
@@ -392,7 +394,11 @@ impl Names {
                     }
                     for lv in strings(row.req("levels")?, 256)? {
                         let l = n.level(&lv)?;
-                        n.add_grid(Some(l), s, Grid::Tag(n.tag_values.len()))?;
+                        let id = n.tag_values.len();
+                        n.add_grid(Some(l), s, Grid::Tag(id))?;
+                        if is_biomes {
+                            n.biome_tags.insert(id);
+                        }
                         n.tag_values.push(values.clone());
                     }
                 }

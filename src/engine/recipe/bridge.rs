@@ -349,9 +349,8 @@ impl Definition {
                     pad_names.insert(pad.named("name")?.to_owned());
                 }
             }
-            let is_classic_stage = (kind == "scatter" && stage.get("rolls").is_some())
-                || (kind == "fauna"
-                    && stage.get("mode").and_then(|v| v.text().ok()) == Some("classic"));
+            let is_classic_stage = kind == "fauna"
+                && stage.get("mode").and_then(|v| v.text().ok()) == Some("classic");
             if !is_classic_stage
                 && matches!(
                     kind,
@@ -546,17 +545,7 @@ impl Definition {
                 .ok_or("missing classic recipe context")?;
             let (levels, hash, ruin_plan_micros) =
                 super::recipe::stage::classic::encode_classic(&mut out.layers, ctx, seed, cx)?;
-            let special_ore = ctx
-                .spec
-                .ore
-                .walls
-                .values()
-                .flat_map(|profiles| &profiles[usize::from(band)].choices)
-                .filter_map(|&(pick, _)| match pick {
-                    super::planet::spec::OrePick::SpecialTurf(id) => Some(id),
-                    _ => None,
-                })
-                .collect();
+            let special_ore = ctx.spec.ore.special_turfs(band);
             let details = Details {
                 definition: self.clone(),
                 meta: vec![],

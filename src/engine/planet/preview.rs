@@ -1,6 +1,6 @@
 //! Offline classic-planet adapter. Painting consumes only the resolved scene below.
 //! Coordinates are zero-based from the southwest corner; levels are surface first.
-use super::spec::{AREA_CAVE, GenParams, OrePick, PlanetSpecV2, TypeId, emit};
+use super::spec::{AREA_CAVE, GenParams, PlanetSpecV2, TypeId, emit};
 use crate::engine::jobs::{GenCx, NoCx};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-mod decode;
+pub(crate) mod decode;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Scene {
@@ -190,16 +190,7 @@ fn scene_level(
     let minerals = column("mineralType")?;
     let rivers = column("planet_river")?;
     let plans = &generated.plans;
-    let special_ores: BTreeSet<_> = spec
-        .ore
-        .walls
-        .values()
-        .flat_map(|profiles| &profiles[usize::from(band)].choices)
-        .filter_map(|&(choice, _)| match choice {
-            OrePick::SpecialTurf(id) => Some(id),
-            _ => None,
-        })
-        .collect();
+    let special_ores = spec.ore.special_turfs(band);
     let mut ore_ids = generated.mineral_types.clone();
     let mut special_indices = BTreeMap::new();
     for id in special_ores {

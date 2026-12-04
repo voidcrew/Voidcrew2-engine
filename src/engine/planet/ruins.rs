@@ -8,6 +8,7 @@ use crate::engine::bridge::{self as api, BridgeCx};
 use crate::engine::jobs::GenCx;
 use crate::runtime::Val;
 use std::collections::{BTreeSet, VecDeque};
+use std::time::Instant;
 
 pub(crate) mod topology;
 
@@ -40,6 +41,44 @@ pub(crate) struct Placement {
     pub rect: Rect,
 }
 
+pub(crate) fn validate_entries(entries: &[Candidate]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for c in entries {
+        if !seen.insert(c.kind) {
+            return Err("duplicate ruin template type".into());
+        }
+        if c.width == 0 {
+            return Err("ruin width must be an integer in 1..=65535".into());
+        }
+        if c.height == 0 {
+            return Err("ruin height must be an integer in 1..=65535".into());
+        }
+        if !(c.cost >= 0. && c.cost.is_finite()
+            && c.minerals >= 0. && c.minerals.is_finite()
+            && c.weight >= 0. && c.weight.is_finite())
+        {
+            return Err("negative or nonfinite ruin parameter".into());
+        }
+    }
+    if entries
+        .iter()
+        .flat_map(|c| &c.linked)
+        .any(|t| !seen.contains(t))
+    {
+        return Err("linked template missing from the single-level pool".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_pool(pool: &Pool) -> Result<(), String> {
+    if !(pool.budget >= 0. && pool.budget.is_finite()
+        && pool.minerals >= 0. && pool.minerals.is_finite())
+    {
+        return Err("negative or nonfinite ruin parameter".into());
+    }
+    validate_entries(&pool.entries)
+}
+
 pub(super) fn decode(cx: &BridgeCx, value: Val) -> Result<Pool, String> {
     let [budget, minerals, rows] = record(cx, value, ["budget", "mineral_budget", "templates"])?;
     let number = |v: Val| {
@@ -57,7 +96,6 @@ pub(super) fn decode(cx: &BridgeCx, value: Val) -> Result<Pool, String> {
             .collect::<Result<Vec<_>, String>>()
     };
     let mut entries = Vec::new();
-    let mut seen = BTreeSet::new();
     for row in api::list_items(cx, rows)? {
         let [
             kind,
@@ -91,9 +129,6 @@ pub(super) fn decode(cx: &BridgeCx, value: Val) -> Result<Pool, String> {
             ],
         )?;
         let kind = class(cx, kind, 0x20, "ruin")?;
-        if !seen.insert(kind) {
-            return Err("duplicate ruin template type".into());
-        }
         entries.push(Candidate {
             kind,
             group: api::arg_text(cx, &[group], 0)?,
@@ -109,18 +144,13 @@ pub(super) fn decode(cx: &BridgeCx, value: Val) -> Result<Pool, String> {
             linked: types(links)?,
         });
     }
-    if entries
-        .iter()
-        .flat_map(|c| &c.linked)
-        .any(|t| !seen.contains(t))
-    {
-        return Err("linked template missing from the single-level pool".into());
-    }
-    Ok(Pool {
+    let pool = Pool {
         budget: number(budget)?,
         minerals: number(minerals)?,
         entries,
-    })
+    };
+    validate_pool(&pool)?;
+    Ok(pool)
 }
 
 // One summed-area table per changed mask. A rejected 70x50 sample costs four reads.
@@ -253,6 +283,23 @@ pub(crate) fn plan(
         }
     }
     Ok(placed)
+}
+
+pub(crate) fn plan_with_repair(
+    pool: &Pool,
+    grid: &mut Grid,
+    fixed: &[Rect],
+    seed: u64,
+    repair: bool,
+    cx: &dyn GenCx,
+) -> Result<(Vec<Placement>, u64), String> {
+    let start = Instant::now();
+    let original_flags = repair.then(|| grid.flags.clone());
+    let mut placements = plan(pool, grid, seed, cx)?;
+    if let Some(flags) = original_flags {
+        topology::repair(grid, &flags, fixed, &mut placements, seed, cx)?;
+    }
+    Ok((placements, start.elapsed().as_micros() as u64))
 }
 
 #[cfg(test)]

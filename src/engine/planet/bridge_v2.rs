@@ -580,16 +580,7 @@ pub(super) fn generate(
     cx: &dyn GenCx,
 ) -> Result<JobOutput, String> {
     let result = emit::generate(spec, p, cx)?;
-    let special_ore = spec
-        .ore
-        .walls
-        .values()
-        .flat_map(|profiles| &profiles[usize::from(p.band)].choices)
-        .filter_map(|&(pick, _)| match pick {
-            OrePick::SpecialTurf(id) => Some(id),
-            _ => None,
-        })
-        .collect();
+    let special_ore = spec.ore.special_turfs(p.band);
     Ok(Box::new(Output::from_generated(
         result.levels,
         result.hash,
@@ -685,6 +676,21 @@ impl Output {
         self.levels
             .first()
             .is_some_and(|l| l.level.plans.recipe.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generated_levels(&self) -> Vec<&emit::GeneratedLevel> {
+        self.levels.iter().map(|l| &l.level).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn special_ore(&self) -> &BTreeSet<TypeId> {
+        &self.special_ore
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_authored(&self) -> bool {
+        self.is_authored_recipe()
     }
 
     pub(crate) fn from_generated(

@@ -72,14 +72,14 @@ fn numbers(value: &Value, name: &str) -> Result<Vec<f32>> {
         .collect()
 }
 
-pub(super) struct Paths<'a> {
+pub(crate) struct Paths<'a> {
     appearances: &'a Value,
     ids: HashMap<String, TypeId>,
     names: Vec<String>,
 }
 
 impl<'a> Paths<'a> {
-    pub(super) fn new(appearances: &'a Value) -> Self {
+    pub(crate) fn new(appearances: &'a Value) -> Self {
         Self {
             appearances,
             ids: HashMap::new(),
@@ -87,8 +87,16 @@ impl<'a> Paths<'a> {
         }
     }
 
-    pub(super) fn name(&self, id: TypeId) -> &str {
+    pub(crate) fn name(&self, id: TypeId) -> &str {
         &self.names[id as usize]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_paths(&self) -> impl Iterator<Item = (&str, TypeId)> {
+        self.names
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.as_str(), i as TypeId))
     }
 
     fn intern(&mut self, path: &str) -> Result<TypeId> {
@@ -294,7 +302,7 @@ impl<'a> Paths<'a> {
         })
     }
 
-    pub(super) fn decode(&mut self, input: &Value) -> Result<PlanetSpecV2> {
+    pub(crate) fn decode(&mut self, input: &Value) -> Result<PlanetSpecV2> {
         let mut indices = HashMap::new();
         let mut biomes = Vec::new();
         let mut population = BTreeMap::new();
