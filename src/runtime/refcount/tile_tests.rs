@@ -213,7 +213,7 @@ fn tile_field_owns_a_datum_until_class_replacement() {
 }
 
 #[test]
-fn image_is_held_by_its_aliased_view_and_queued_client_update() {
+fn image_is_held_by_its_aliased_view_until_the_alias_drops() {
     with_large_tiles(|vm, _, _| {
         let tile = tile_id(1, 1, 1);
         let class = vm.world.dir_set.image_class().unwrap();
@@ -228,7 +228,7 @@ fn image_is_held_by_its_aliased_view_and_queued_client_update() {
         vm.record_image_update(id, Fields::default(), 0);
         vm.heap().unset(tile, vm.name_id);
         tick(vm);
-        assert!(vm.heap().exists(id));
+        assert!(!vm.heap().exists(id));
         drop(vm.take_plain_image_events());
         tick(vm);
         assert!(!vm.heap().exists(id));
@@ -354,7 +354,7 @@ fn registered_image_owns_one_reference_across_install_override_and_release() {
 }
 
 #[test]
-fn published_image_waits_for_list_aliases_wire_release_and_queued_targets() {
+fn published_image_survives_its_dm_owners_and_notifies_the_wire_on_death() {
     with_large_tiles(|vm, _, _| {
         let f = vm.standalone_frame(WORLD, 0);
         let image = vm.new_image(&f, &[], Val::null()).unwrap();
@@ -367,27 +367,14 @@ fn published_image_waits_for_list_aliases_wire_release_and_queued_targets() {
         drop(vm.take_plain_image_events());
         tick(vm);
         assert_eq!(vm.ref_target(0x0d, image.data), image);
+        vm.heap().set(tile, vm.name_id, image);
         assert!(vm.client_images_remove(&f, list, image));
         drop(vm.take_plain_image_events());
-        tick(vm);
-        assert!(vm.heap().exists(image.data), "the wire can still hold a queued deletion");
-
-        vm.released_wire_image(image.data);
-        vm.watch_wire_image(image.data);
-        tick(vm);
-        assert!(vm.heap().exists(image.data), "a fresh create revokes the previous release");
         vm.released_wire_image(image.data);
         vm.client_images_add(&f, list, image).unwrap();
+        vm.watch_wire_image(image.data);
         assert!(vm.client_images_remove(&f, list, image));
-        tick(vm);
-        assert!(vm.heap().exists(image.data), "replay still needs the add/remove target");
-        drop(vm.take_plain_image_events());
         vm.record_image_update(image.data, vm.fields_of(image.data), 8);
-        tick(vm);
-        assert!(vm.heap().exists(image.data), "the deferred animated update names the image");
-        drop(vm.take_animate_image_events());
-
-        vm.heap().set(tile, vm.name_id, image);
         tick(vm);
         assert_eq!(vm.ref_target(0x0d, image.data), image, "a DM holder can still re-add it");
         vm.heap().unset(tile, vm.name_id);
@@ -432,6 +419,9 @@ fn released_image_preserves_overlay_and_vars_aliases_and_retires_its_vis_view() 
         assert!(vm.heap().exists(image.data), "the alias to a replaced overlay still targets the owner");
         assert_eq!(vm.overlay_list_owner(old_view.data), Some((image.data, false)));
         vm.heap().unset(tiles[0], vm.name_id);
+        tick(vm);
+        assert!(vm.heap().exists(image.data), "the stored vis_contents alias holds its owner");
+        vm.heap().unset(tiles[2], vm.name_id);
         for _ in 0..4 { tick(vm); }
         assert!(!vm.heap().exists(image.data));
         assert!(vm.overlay_list_owner(old_view.data).is_none());
@@ -443,7 +433,7 @@ fn released_image_preserves_overlay_and_vars_aliases_and_retires_its_vis_view() 
 }
 
 #[test]
-fn active_and_remembered_animation_targets_survive_last_link_release() {
+fn only_the_remembered_animation_operand_holds_an_unlinked_image() {
     with_large_tiles(|vm, _, _| {
         let mut f = vm.standalone_frame(WORLD, 0);
         let start = |f: &mut Frame| {
@@ -456,15 +446,15 @@ fn active_and_remembered_animation_targets_survive_last_link_release() {
             image
         };
         let active = start(&mut f);
-        vm.world.animations.clear_last_target();
+        super::super::animate::clear_last_target(&vm.world);
         tick(vm);
-        assert!(vm.heap().exists(active.data), "the active chain owns the image");
+        assert!(!vm.heap().exists(active.data));
+        assert!(!vm.world.animations.has_steps(active.data));
         let remembered = start(&mut f);
         vm.null_animate_op(&mut f, remembered).unwrap();
         tick(vm);
         assert!(vm.heap().exists(remembered.data), "an implicit continuation still names its target");
-        vm.null_animate_op(&mut f, active).unwrap();
-        vm.world.animations.clear_last_target();
+        super::super::animate::clear_last_target(&vm.world);
         drop(vm.take_animate_image_events());
         for _ in 0..4 { tick(vm); }
         assert!(!vm.heap().exists(active.data));
@@ -500,7 +490,7 @@ fn queued_and_parked_input_choices_keep_the_original_image_alive() {
 }
 
 #[test]
-fn unowned_image_retires_while_tagged_and_filter_bearing_images_survive() {
+fn a_tag_holds_an_unowned_image_and_a_private_filters_list_expires() {
     with_large_tiles(|vm, _, _| {
         let f = vm.standalone_frame(WORLD, 0);
         let unannounced = vm.new_image(&f, &[], Val::null()).unwrap();
@@ -517,7 +507,7 @@ fn unowned_image_retires_while_tagged_and_filter_bearing_images_survive() {
         for _ in 0..4 { tick(vm); }
         assert!(!vm.heap().exists(unannounced.data));
         assert!(vm.heap().exists(tagged.data));
-        assert!(vm.heap().exists(filtered.data));
+        assert!(!vm.heap().exists(filtered.data));
     });
 }
 

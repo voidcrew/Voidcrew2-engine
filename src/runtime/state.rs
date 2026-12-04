@@ -308,6 +308,8 @@ pub(crate) struct WorldState {
     pub(crate) filter_epoch: Cell<u64>,
     /// Per-world filter owners, detached proxies, interned ids and list caches (`runtime/filters.rs`).
     pub(crate) filters: super::filters::FilterState,
+    /// Movables examined by the last DM spatial query, before display filtering.
+    pub(crate) range_members: RefCell<Vec<u32>>,
     /// Per-world `animate()` step lists and remembered target (`runtime/animate.rs`).
     pub(crate) animations: super::animate::AnimRegistry,
     /// Per-world Byondapi reference tables, awaits and cross-thread queue (`runtime/byondapi.rs`).
@@ -3846,6 +3848,7 @@ pub(super) mod multi_vm_tests {
                 next_object_creation: Rc::new(Cell::new(1)),
                 filter_epoch: Cell::new(epoch),
                 filters: Default::default(),
+                range_members: Default::default(),
                 animations: Default::default(),
                 byondapi: byondapi::ByondApiState::new(self.dmb_version, epoch),
                 next_vm_order: Cell::new(1),
@@ -4002,7 +4005,7 @@ pub(super) mod multi_vm_tests {
     }
 
     #[test]
-    fn last_wire_release_runs_image_del_and_respects_its_parent_call() {
+    fn watched_image_runs_del_when_its_last_dm_reference_goes() {
         for call_parent in [false, true] {
             let mut fixture = TestFixture::new(&ProbeConfig { tag: "image finalization", ..Default::default() });
             let class = fixture.class_paths.iter().position(|p| p == "/image").unwrap() as u32;
@@ -4020,9 +4023,6 @@ pub(super) mod multi_vm_tests {
             let frame = vm.standalone_frame(WORLD, 0);
             let image = vm.new_image(&frame, &[], Val::null()).unwrap();
             vm.watch_wire_image(image.data);
-            vm.settle_zero_queue_on_exit(&frame, Val::null());
-            assert!(vm.heap().exists(image.data));
-            vm.released_wire_image(image.data);
             vm.settle_zero_queue_on_exit(&frame, Val::null());
             assert_eq!(vm.world.globals.borrow()[0], Val::num(7.0));
             assert_eq!(vm.heap().exists(image.data), !call_parent);

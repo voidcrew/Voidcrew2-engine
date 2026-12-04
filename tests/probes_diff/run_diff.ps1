@@ -671,7 +671,7 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
             StdErr = (Get-Text (Join-Path $dir 'dd_stderr.txt'))
         }
         Say "  oracle reused  $oracleFile"
-    } elseif ($OfflineOracle) {
+    } elseif ($OfflineOracle -or ($env:RUSTYOND_READONLY_CONFIG_ORACLE -eq '1' -and $name -eq 'worldconfigapp')) {
         $table.Add([pscustomobject]@{
             Probe = $name; Check = '<oracle-cache>'; Status = 'CACHE_MISS'; Oracle = ''; Ours = ''
             Note = 'No matching cached oracle; DreamDaemon was not started'
@@ -704,11 +704,12 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
     # --- 3. ours proc map ---
     $procMap = $null
     $listenRows = $null
-    if (-not $NoOurs -and $name -eq 'unconnected') {
+    if (-not $NoOurs -and $name -in @('unconnected', 'animationgc', 'appearanceowners')) {
         $port = if ($OraclePort) { $OraclePort } else { 0 }
         $so = Join-Path $dir 'ours_log.txt'
         $se = New-TempName $dir 'ours_err'
-        $argv = @("`"$($cmp.Dmb)`"", '--auto', '--quiet', '--listen', "127.0.0.1:$port")
+        $listenerRss = if ($ProbeRssMiB -gt 0) { $ProbeRssMiB } else { 1024 }
+        $argv = @("`"$($cmp.Dmb)`"", '--auto', '--quiet', '--listen', "127.0.0.1:$port", '--boot-max-rss-mib', "$listenerRss", '--boot-wall-limit', "$OursTimeoutSec")
         $serve = Invoke-Native -File $oursExe -Argv $argv -WorkDir $dir -StdOut $so -StdErr $se -TimeoutSec $OursTimeoutSec
         $output = if (-not $serve.TimedOut -and $serve.ExitCode -eq 0) {
             (Get-Content -LiteralPath $so | Where-Object { $_ -match '^PROBE ' }) -replace '^PROBE ', ''

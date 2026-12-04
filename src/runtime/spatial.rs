@@ -439,6 +439,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn block_coords(&self, a: Coords, b: Coords) -> Vec<Val> {
+        self.clear_range_members();
         let (w, h, d) = self.world.grid.borrow().dimensions;
         let mut out = Vec::new();
         for z in a.2.min(b.2).max(1)..=a.2.max(b.2).min(d) {
@@ -463,6 +464,7 @@ impl Vm<'_> {
         {
             return self.block_coords(a, b);
         }
+        self.clear_range_members();
         Vec::new()
     }
 
@@ -518,7 +520,15 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        if matches!(self.heap().kind_of(id), 0x08 | 0x09) && self.world.ref_counts.borrow().object(id) != 0 {
+            let mut members = self.world.range_members.borrow_mut();
+            if let Some(at) = members.iter().position(|&member| member == id) {
+                members.swap_remove(at);
+                self.world.ref_counts.borrow_mut().remove(Val::object(id));
+            }
+        }
         self.forget_animation_target(id);
+        self.forget_owned_filters(id);
         if !self.lifecycle.walks.borrow().is_empty() {
             self.lifecycle.walks.borrow_mut().retain(|&mover, walk| mover != id && walk.target != Val::object(id));
         }

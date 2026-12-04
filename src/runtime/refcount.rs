@@ -166,7 +166,7 @@ pub(crate) struct RefCounts {
     text_targets: HashSet<u64>,
     /// Small-world images waiting on an external alias of a native overlay list.
     /// An owner installs this entry only after every direct image reference has gone.
-    image_view_waiters: HashMap<u32, u32>,
+    view_waiters: HashMap<u32, u32>,
     text_addresses_used: bool,
     text_zero: Vec<(u8, u32, usize)>,
     /// Zero-count values owned by a frame that is still on the call stack. They
@@ -345,9 +345,9 @@ impl RefCounts {
         if !self.text_targets.is_empty() { self.text_targets.remove(&key(value)); }
     }
 
-    fn release_image_view_alias(&mut self, value: Val) {
-        if value.tag == 0x28 && !self.image_view_waiters.is_empty()
-            && let Some(owner) = self.image_view_waiters.remove(&value.data)
+    fn release_view_alias(&mut self, value: Val) {
+        if value.tag == 0x28 && !self.view_waiters.is_empty()
+            && let Some(owner) = self.view_waiters.remove(&value.data)
             && self.objects.is_zero(owner) {
             self.queue_owner_release(Val::object(owner));
         }
@@ -436,7 +436,7 @@ impl RefCounts {
             return;
         };
         if object { watch_log(value.data, "remove", count); }
-        self.release_image_view_alias(value);
+        self.release_view_alias(value);
         if count == 0 {
             self.queue_owner_release(value);
         }
@@ -474,7 +474,7 @@ impl RefCounts {
     #[inline]
     fn candidate(&mut self, value: Val) {
         if !counted::tracked(value) { return; }
-        self.release_image_view_alias(value);
+        self.release_view_alias(value);
         if self.stored_zero(value) { self.queue(value.tag, value.data, self.frame_origin()); }
     }
 
@@ -520,7 +520,7 @@ impl RefCounts {
         self.text_targets = HashSet::new();
         self.text_addresses_used = false;
         self.text_zero = Vec::new();
-        self.image_view_waiters = HashMap::new();
+        self.view_waiters = HashMap::new();
         if let Some(exec) = self.exec.upgrade() {
             exec.text_dispatch.set(TextDispatch::TickCollector);
         }
@@ -720,6 +720,7 @@ impl Vm<'_> {
         // references. Reads fall back to them instead of copying into each
         // instance, so they must be counted once here.
         self.for_each_class_default_value(add);
+        for &id in self.world.range_members.borrow().iter() { add(Val::object(id)); }
         self.appearances.borrow().for_each_value(add);
         for id in 0..heap.arena_len() {
             let Some(class) = heap.class_of(id) else { continue };
@@ -806,7 +807,7 @@ pub(crate) fn dropped_local(f: &Frame, old: Val) {
     if !counted::tracked(old) { return; }
     {
         let mut counts = f.world.ref_counts.borrow_mut();
-        counts.release_image_view_alias(old);
+        counts.release_view_alias(old);
         if counts.stored_zero(old) {
             counts.queue_owner_release(old);
         }
@@ -1196,6 +1197,7 @@ impl<'a> Vm<'a> {
                 let mut direct = HashSet::new();
                 let mut add = |v| { if counted::tracked(v) { direct.insert(key(v)); } };
                 for &client in self.vm_clients.borrow().iter() { add(Val::object(client)); }
+                for &id in self.world.range_members.borrow().iter() { add(Val::object(id)); }
                 self.world.animations.for_each_value(&mut add);
                 self.world.ref_counts.borrow_mut().refresh_edges(self);
                 ReleaseGuard { direct, walk: None }
@@ -1221,8 +1223,7 @@ impl<'a> Vm<'a> {
                     || (v.tag == 0x29 && (counts.keyed_mobs.contains(&v.data) || counts.soft_dels.contains(&v.data)))
             };
             if v.tag == 0x29 && (matches!(self.heap().kind_of(v.data), 0x08 | 0x09)
-                || (self.is_image_view_owner(v.data)
-                    && (self.world.ref_counts.borrow().large.is_some() || self.wire_image_released(v.data)))) {
+                || self.is_image_view_owner(v.data)) {
                 self.check_movable_view_aliases(v, batch, roots);
             }
             if !possible && (v.tag != 0x29 || !self.has_gc_tag(v.data)) {
@@ -1245,22 +1246,18 @@ impl<'a> Vm<'a> {
     /// than the owning field, then walk with just this owner's view pins removed.
     fn check_movable_view_aliases(&self, owner: Val, batch: &ReleaseGuard, roots: &HashSet<u64>) {
         let heap = self.heap();
-        let [over, under, _, filters, ..] = self.special_list_ids();
+        let [over, under, ..] = self.special_list_ids();
         let mut views = Vec::new();
         let mut suspect = Vec::new();
-        let mut check = |list: u32, field: u32, pin: bool| {
+        for (list, is_under) in self.appearances.borrow().owner_views(owner.data) {
             let v = Val { tag: 0x28, data: list };
-            if pin { views.push(list); }
+            views.push(list);
+            let field = if is_under { under } else { over };
             let own = u32::from(heap.own(owner.data, field) == Some(v));
             if self.world.ref_counts.borrow().edges.has_external_edge(v, own)
                 || roots.contains(&key(v)) || batch.direct.contains(&key(v)) {
                 suspect.push(v);
             }
-        };
-        // A vis view expires with its owner even when DM still holds the view.
-        if let Some(v) = heap.own(owner.data, filters).filter(|v| v.tag == 0x28) { check(v.data, filters, false); }
-        for (id, is_under) in self.appearances.borrow().owner_views(owner.data) {
-            check(id, if is_under { under } else { over }, true);
         }
         if !suspect.is_empty() {
             let walk = self.guard_walk(roots, &views);
@@ -1400,15 +1397,6 @@ impl<'a> Vm<'a> {
             || self.known_filter_list_owner(Val { tag: 0x28, data: id }).is_some()
     }
 
-    fn native_image_holds(&self, id: u32) -> bool {
-        if self.wire_image_held(id) { return true; }
-        // Filter proxies can retain their owner through a raw native ID.
-        // With the last link released, Del follows the normal finalizer path.
-        let filters = self.special_list_ids()[3];
-        self.heap().own(id, filters).is_some()
-            || self.heap().get(id, filters).is_some_and(|v| v.tag != 0)
-    }
-
     fn datum_can_finalize(&self, id: u32, class: u32) -> bool {
         let path = self.class_paths.get(class as usize).map(String::as_str).unwrap_or("");
         let ordinary = path == "/datum" || path.starts_with("/datum/");
@@ -1416,7 +1404,7 @@ impl<'a> Vm<'a> {
         // shared default transforms, which have an uncounted reserved ID range.
         let matrix = path == "/matrix" && !(self.shared_transform.get()..self.shared_transform_end).contains(&id)
             && id != self.shared_transform.get();
-        if self.has_gc_tag(id) || (self.world.dir_set.is_image_class(class) && self.native_image_holds(id)) { return false; }
+        if self.has_gc_tag(id) { return false; }
         match self.heap().kind_of(id) {
             _ if self.world.dir_set.is_mutable_class(class) => self.heap().loc_of(id).is_none(),
             // Image.loc is a weak, one-way attachment. Client images lists hold
@@ -1441,24 +1429,18 @@ impl<'a> Vm<'a> {
             && !self.vm_clients.borrow().contains(&id)
     }
 
-    fn movable_views_hold(&self, id: u32, roots: &HashSet<u64>) -> bool {
-        let [over, under, _, filters, ..] = self.special_list_ids();
+    /// Internal references to the backing list consist of its field and, for
+    /// vis_contents, the visibility index. An external alias owns the receiver.
+    fn for_each_owner_view(&self, id: u32, mut visit: impl FnMut(u32, u32)) {
+        let [over, under, _, _, vis, ..] = self.special_list_ids();
         let heap = self.heap();
-        let counts = self.world.ref_counts.borrow();
-        let external = |list, field| {
-            let v = Val { tag: 0x28, data: list };
-            let internal = u32::from(heap.own(id, field) == Some(v));
-            counts.list(list) != internal || roots.contains(&key(v))
-        };
-        // Visibility views depend on their owner and expire with it, even
-        // when aliased. Filter proxies and overlay views remain conservative.
-        if let Some(v) = heap.own(id, filters).filter(|v| v.tag == 0x28)
-            && (self.lists().len(v.data) != 0 || counts.is_pinned(v.data) || external(v.data, filters))
-        { return true; }
-        // An overlay registration pins the list independently of its DM count.
-        // Check replaced views as well as the currently stored field.
-        self.appearances.borrow().owner_views(id)
-            .any(|(list, is_under)| external(list, if is_under { under } else { over }))
+        let owns = |list, field| u32::from(heap.own(id, field) == Some(Val { tag: 0x28, data: list }));
+        for (list, is_under) in self.appearances.borrow().owner_views(id) {
+            visit(list, owns(list, if is_under { under } else { over }));
+        }
+        if let Some(list) = self.world.contents.borrow().vis.contents_list(id) {
+            visit(list, 1 + owns(list, vis));
+        }
     }
 
     fn is_image_view_owner(&self, id: u32) -> bool {
@@ -1468,19 +1450,16 @@ impl<'a> Vm<'a> {
     /// A small world's immediate release is retried when the escaped view's
     /// local, cache or stored alias departs. The owner's own field and the
     /// renderer registration together do not keep an image alive.
-    fn small_image_views_hold(&self, id: u32, roots: &HashSet<u64>) -> bool {
-        let [over, under, ..] = self.special_list_ids();
-        let heap = self.heap();
+    fn movable_views_hold(&self, id: u32, roots: &HashSet<u64>) -> bool {
         let mut counts = self.world.ref_counts.borrow_mut();
         let mut held = false;
-        for (list, is_under) in self.appearances.borrow().owner_views(id) {
+        self.for_each_owner_view(id, |list, internal| {
             let v = Val { tag: 0x28, data: list };
-            let own = heap.own(id, if is_under { under } else { over }) == Some(v);
-            if counts.list(list) > u32::from(own) || roots.contains(&key(v)) {
-                counts.image_view_waiters.insert(list, id);
+            if counts.list(list) > internal || roots.contains(&key(v)) {
+                if counts.large.is_none() { counts.view_waiters.insert(list, id); }
                 held = true;
             }
-        }
+        });
         held
     }
 
@@ -1584,6 +1563,36 @@ impl<'a> Vm<'a> {
             }
         });
         Some(roots)
+    }
+
+    /// A text address is weak. At a lookup in tick mode, a newly allocated
+    /// appearance or matrix cannot occur on an older caller's hidden operand stack.
+    /// Inspect the current operands and all native roots before retiring its row.
+    pub(super) fn observe_appearance_lifetime(&self, f: &Frame, stack: &[Val], target: Val, container: Val) -> Val {
+        if target.tag != 0x29 || is_tile(target.data) { return target; }
+        {
+            let counts = self.world.ref_counts.borrow();
+            if !counts.tick_pending_object(target.data) || counts.object(target.data) != 0
+                || counts.finalizing.contains(&target.data) || counts.soft_dels.contains(&target.data) {
+                return target;
+            }
+        }
+        let Some(class) = self.heap().class_of(target.data) else { return Val::null() };
+        let mutable = self.world.dir_set.is_mutable_class(class);
+        let matrix = self.is_matrix_value(f, target) && !self.is_shared_transform(target.data);
+        if !(mutable || matrix) || !self.datum_can_finalize(target.data, class)
+            || self.exec.current_frame.get() != f as *const Frame as usize
+            || (target.data < self.exec.first_frame_object.get() && !self.exec.active.borrow().is_empty())
+            || self.class_method(class as usize, "Del").is_some() {
+            return target;
+        }
+        let Some(roots) = self.frame_inventory(f, stack, container) else { return target };
+        if roots.contains(&key(target)) || self.vars_view_holds(target.data, &roots) { return target; }
+        self.guard_release(&mut None, &roots, target);
+        if mutable { self.retire_private_movable_views(target.data); }
+        self.forget_datum(target.data, class);
+        self.heap().tombstone(target.data);
+        Val::null()
     }
 
     fn run_released_finalizers(&self, f: &Frame, returned: Val) {
@@ -1966,6 +1975,7 @@ impl<'a> Vm<'a> {
     /// maintained table on the normal path; the walker must seed them too or it
     /// cannot see global-only owners.
     fn for_each_audit_root_value(&self, direct_frame: &Frame, mut visit: impl FnMut(Val)) {
+        for &id in self.world.range_members.borrow().iter() { visit(Val::object(id)); }
         for &value in self.world.globals.borrow().iter() {
             visit(value);
         }
@@ -2016,6 +2026,7 @@ impl<'a> Vm<'a> {
             walk.reach(value);
         }
         self.for_each_class_default_value(|value| walk.reach(value));
+        for &id in self.world.range_members.borrow().iter() { walk.reach(Val::object(id)); }
         // Interned appearances and vis indexes own lists outside any DM slot.
         for id in self.world.ref_counts.borrow().pinned_lists() {
             if !ignore_pins.contains(&id) { walk.reach(Val { tag: 0x28, data: id }); }
@@ -2097,6 +2108,9 @@ impl<'a> Vm<'a> {
 
     /// Where a root-held value lives. Diagnostic only.
     fn root_source(&self, target: Val) -> Option<String> {
+        if target.tag == 0x29 && self.world.range_members.borrow().contains(&target.data) {
+            return Some("last DM spatial query".into());
+        }
         if target.tag == 0x28 && self.world.ref_counts.borrow().is_pinned(target.data) {
             return Some("pinned native appearance/vis list".into());
         }
@@ -2186,6 +2200,77 @@ impl<'a> Vm<'a> {
             }
         }
         None
+    }
+
+    /// Requested unload census. Count physical edges separately from the named
+    /// fields that reach them through a list. A shared list can have several names.
+    pub(crate) fn appearance_owner_census(&self) -> serde_json::Value {
+        use std::collections::BTreeMap;
+        type Totals = [u64; 3];
+        let heap = self.heap();
+        let kinds: Vec<_> = self.class_paths.iter().enumerate().map(|(class, path)| {
+            if self.world.dir_set.is_mutable_class(class as u32) { Some(0) }
+            else if self.world.dir_set.is_image_class(class as u32) { Some(1) }
+            else if path == "/matrix" { Some(2) }
+            else { None }
+        }).collect();
+        let kind = |v: Val| {
+            if v.tag != 0x29 || is_tile(v.data) { return None; }
+            kinds.get(heap.class_of(v.data)? as usize).copied().flatten()
+        };
+        let unit = |i: usize| { let mut a = [0; 3]; a[i] = 1; a };
+        let add = |a: &mut Totals, b: Totals| { for (x, y) in a.iter_mut().zip(b) { *x += y; } };
+        let lists = self.world.dmlists.borrow();
+        let assoc = self.world.assoc.borrow();
+        let mut list_members = HashMap::new();
+        let mut physical = BTreeMap::<String, Totals>::new();
+        let mut named_lists = BTreeMap::<String, Totals>::new();
+        let mut contents = [0; 3];
+        for (id, items) in lists.iter().enumerate() {
+            let mut members = [0; 3];
+            for &v in items { if let Some(i) = kind(v) { members[i] += 1; } }
+            if let Some(tree) = assoc.get(id) {
+                for (k, v) in tree.iter() {
+                    if let Some(i) = kind(k) { members[i] += 1; }
+                    if let Some(i) = kind(v) { members[i] += 1; }
+                }
+            }
+            if members != [0; 3] { add(&mut contents, members); list_members.insert(id as u32, members); }
+        }
+        physical.insert("list members".into(), contents);
+        let mut record = |value: Val, label: &dyn Fn() -> String| {
+            if let Some(i) = kind(value) { add(physical.entry(label()).or_default(), unit(i)); }
+            if value.tag == 0x28 && let Some(members) = list_members.get(&value.data) {
+                add(named_lists.entry(label()).or_default(), *members);
+            }
+        };
+        let mut tiles = HashSet::new();
+        self.tile_root_owners(&self.world.ref_counts.borrow().vars_memos, &mut tiles);
+        let mut fields = Vec::new();
+        for id in (0..heap.arena_len()).chain(tiles) {
+            let Some(class) = heap.class_of(id) else { continue };
+            heap.strong_fields(id, class, &mut fields);
+            for &(field, value) in &fields {
+                record(value, &|| format!("{}.{}", self.class_paths.get(class as usize)
+                    .map_or("<native>", String::as_str), self.string_of(field)));
+            }
+        }
+        for fields in &self.appearances.borrow().entries {
+            for (field, value) in fields.entries() {
+                record(value, &|| format!("interned appearance.{}", self.string_of(field)));
+            }
+        }
+        for &(field, slot, _) in &self.world.global_vars.entries {
+            if let Some(&v) = self.world.globals.borrow().get(slot) {
+                record(v, &|| format!("global.{}", self.string_of(field)));
+            }
+        }
+        self.for_each_class_default_value(|v| record(v, &|| "class default".into()));
+        if let Some(tiles) = &self.world.tiles {
+            tiles.visit_image_values(0, |_, v| record(v, &|| "registered tile image".into()));
+        }
+        serde_json::json!({"columns": ["mutable_appearance", "image", "matrix"],
+            "direct_edges": physical, "through_one_list": named_lists})
     }
 
     /// Print every stored reference to `target`, with the holder's own table
@@ -2601,10 +2686,10 @@ impl<'a> Vm<'a> {
             })
             .collect();
         for &(tag, id, _) in &candidates {
-            if tag == 0x29 && self.is_image_view_owner(id) {
-                for (list, _) in self.appearances.borrow().owner_views(id) {
+            if tag == 0x29 && (self.is_image_view_owner(id) || matches!(self.heap().kind_of(id), 0x08 | 0x09)) {
+                self.for_each_owner_view(id, |list, _| {
                     candidate_keys.insert(key(Val { tag: 0x28, data: list }));
-                }
+                });
             }
         }
         let (d, o, mut root_hits) =
@@ -2748,11 +2833,12 @@ impl<'a> Vm<'a> {
                 let Some(class) = self.heap().class_of(id) else { continue };
                 let kind = self.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
                 let image_owner = self.world.dir_set.is_image_class(class);
+                let view_owner = image_owner || matches!(kind, 0x08 | 0x09);
                 if self.world.ref_counts.borrow().is_collapsing(id)
                     || kind == 0x0A
                     || kind == 0x0B
                     || self.class_is_client(class)
-                    || (image_owner && (self.native_image_holds(id) || self.small_image_views_hold(id, &root_hits)))
+                    || (view_owner && self.movable_views_hold(id, &root_hits))
                 {
                     continue;
                 }
@@ -2790,7 +2876,7 @@ impl<'a> Vm<'a> {
                     counted::candidate(&self.world.ref_counts, Val::object(id));
                     continue;
                 }
-                if image_owner && (self.native_image_holds(id) || self.small_image_views_hold(id, &root_hits)) { continue; }
+                if view_owner && self.movable_views_hold(id, &root_hits) { continue; }
                 let Some(roots) = batch_roots.as_ref() else {
                     self.world.ref_counts.borrow_mut().queue(tag, id, origin);
                     continue;
@@ -2798,7 +2884,7 @@ impl<'a> Vm<'a> {
                 if roots.contains(&key(target)) { continue; }
                 self.guard_release(&mut batch_guard, roots, target);
                 self.world.ref_counts.borrow_mut().finalizing.remove(&id);
-                if image_owner { self.retire_private_movable_views(id); }
+                if view_owner { self.retire_private_movable_views(id); }
                 self.forget_datum(id, class);
                 if stats {
                     SETTLE_KILLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

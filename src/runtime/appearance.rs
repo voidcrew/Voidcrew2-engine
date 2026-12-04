@@ -46,6 +46,8 @@ use std::rc::Rc;
 
 /// Value tag for an immutable appearance (index into `Vm::appearances`).
 pub(crate) const APPEARANCE: u8 = 0x3A;
+/// Private field value in an interned look. DM reads materialize an independent matrix.
+pub(crate) const FROZEN_TRANSFORM: u8 = 0xFC;
 
 const FLOAT_LAYER: f32 = -1.0;
 const FLOAT_PLANE: f32 = -32767.0;
@@ -345,6 +347,8 @@ struct OverlayView {
 #[derive(Default)]
 pub(crate) struct AppearanceStore {
     pub(crate) entries: Vec<Fields>,
+    transforms: Vec<[f32; 6]>,
+    transform_ids: HashMap<[u32; 6], u32>,
     index: HashMap<Vec<(u32, u8, u32)>, u32>,
     /// Replacing an overlay list can leave an older view in DM code. Keep
     /// every registration for the owner until its last view is unaliased.
@@ -358,6 +362,16 @@ pub(crate) struct AppearanceStore {
 }
 
 impl AppearanceStore {
+    fn freeze_transform(&mut self, components: [f32; 6]) -> Val {
+        let bits = components.map(f32::to_bits);
+        let slot = self.transform_ids.entry(bits).or_insert_with(|| {
+            let next = self.transforms.len() as u32;
+            self.transforms.push(components);
+            next
+        });
+        Val { tag: FROZEN_TRANSFORM, data: *slot }
+    }
+
     pub(super) fn owner_views(&self, owner: u32) -> impl Iterator<Item = (u32, bool)> + '_ {
         std::iter::successors(self.latest_view.get(&owner).copied(), |id| self.special[id].previous)
             .map(|id| (id, self.special[&id].under))
@@ -397,9 +411,10 @@ impl AppearanceStore {
         use crate::engine::memory::{field_bytes, map_bytes, vec_bytes};
         let bytes = vec_bytes(&self.entries) + self.entries.iter().map(field_bytes).sum::<usize>()
             + map_bytes(&self.index) + self.index.keys().map(vec_bytes).sum::<usize>()
+            + vec_bytes(&self.transforms) + map_bytes(&self.transform_ids)
             + map_bytes(&self.special) + map_bytes(&self.latest_view)
             + vec_bytes(&self.field_scratch) + vec_bytes(&self.converting);
-        serde_json::json!({"entries": self.entries.len(), "overlay_lists": self.special.len(), "bytes": bytes})
+        serde_json::json!({"entries": self.entries.len(), "overlay_lists": self.special.len(), "distinct_transforms": self.transforms.len(), "bytes": bytes})
     }
 
     /// Requested census only. A registered view can be current, replaced or
@@ -721,16 +736,17 @@ impl<'a> Vm<'a> {
                 stored.push((id, v));
                 continue;
             }
-            if id == ids.transform && v.tag == 0x29
-                && let Some(m) = self.matrix_components(f, v)
+            if id == ids.transform
+                && let Some(m) = if v.tag == FROZEN_TRANSFORM {
+                    self.appearances.borrow().transforms.get(v.data as usize).copied()
+                } else { self.matrix_components(f, v) }
             {
                 if m == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
                     continue;
                 }
                 key.push((id, 0x29, 6));
                 key.extend(m.iter().map(|c| (u32::MAX, 0x2A, c.to_bits())));
-                // The appearance keeps its own matrix: editing `v` later must
-                // not change it.
+                // Store the component values, independently of the DM matrix's lifetime.
                 matrices.push((stored.len(), m));
                 stored.push((id, v));
                 continue;
@@ -760,12 +776,8 @@ impl<'a> Vm<'a> {
             }
             stored[at].1 = Val { tag: 0x28, data: self.lists().create(items, false) };
         }
-        for (at, m) in matrices {
-            if let Some(copy) = self.new_matrix(f, m) {
-                stored[at].1 = copy;
-            }
-        }
         let mut store = self.appearances.borrow_mut();
+        for (at, m) in matrices { stored[at].1 = store.freeze_transform(m); }
         let id = store.entries.len() as u32;
         for &(_, value) in &stored {
             super::refcount::counted::track_add(&self.world.ref_counts, value);
@@ -817,6 +829,12 @@ impl<'a> Vm<'a> {
         }
     }
 
+    pub(crate) fn appearance_transform(&self, value: Val) -> Option<[f32; 6]> {
+        let store = self.appearances.borrow();
+        let field = store.entries.get(value.data as usize)?.get(&self.transform_id)?;
+        (field.tag == FROZEN_TRANSFORM).then(|| store.transforms[field.data as usize])
+    }
+
     /// A var read on an appearance value. A list var gives a fresh copy, so the
     /// interned appearance cannot be edited through it.
     pub(crate) fn appearance_field(&self, value: Val, id: u32) -> Val {
@@ -824,6 +842,10 @@ impl<'a> Vm<'a> {
         let own = self.appearances.borrow().entries.get(value.data as usize)
             .and_then(|m| m.get(&id).copied());
         match own {
+            Some(v) if v.tag == FROZEN_TRANSFORM => {
+                let m = self.appearances.borrow().transforms[v.data as usize];
+                self.new_matrix(&self.standalone_frame(super::WORLD, 0), m).unwrap_or_else(Val::null)
+            }
             Some(v) if v.tag == 0x28 => Val { tag: 0x28, data: self.lists().copy(v.data, None) },
             Some(v) => v,
             None if ids.lists.contains(&id) => Val { tag: 0x28, data: self.lists().create(Vec::new(), false) },
@@ -835,6 +857,9 @@ impl<'a> Vm<'a> {
     /// is mutable, so the caller gets its own copy; the omitted default transform
     /// becomes a fresh identity matrix (dd.exe, imagevars T11/T15).
     pub(crate) fn appearance_field_owned(&self, f: &Frame, value: Val, id: u32) -> Val {
+        if id == self.transform_id && let Some(m) = self.appearance_transform(value) {
+            return self.new_matrix(f, m).unwrap_or_else(Val::null);
+        }
         let v = self.appearance_field(value, id);
         if id == self.transform_id {
             return self.copy_matrix_value(f, v).unwrap_or(v);
@@ -1182,6 +1207,9 @@ impl<'a> Vm<'a> {
         let missing = current.is_none_or(|v| v.tag == 0);
         if missing {
             let list = f.push_list(Vec::new());
+            if id == filters {
+                self.note_filter_list(Val { tag: 0x28, data: list }, owner as u32);
+            }
             f.heap().set(owner as u32, id, Val { tag: 0x28, data: list });
             return;
         }

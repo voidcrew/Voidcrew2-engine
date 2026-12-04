@@ -1227,6 +1227,9 @@ impl<'a> Vm<'a> {
         if f.lists().is_dead(id) {
             return Err(format!("Cannot execute null.{name}()."));
         }
+        if name == "Cut" && self.known_filter_list_owner(Val { tag: 0x28, data: id }).is_some() {
+            return Err("special list may not be cut".into());
+        }
         if self.client_image_list_owner(id).is_some()
             && let Some(result) = self.client_images_method(name, id, argv, f)
         {
@@ -1673,7 +1676,7 @@ pub(crate) fn list_range(start: f32, end: f32, len: usize) -> Result<(usize, usi
 impl<'a> Vm<'a> {
     /// Whether a value is a `/matrix` datum, from either the DMB class table or
     /// the built-in type record used by `matrix()` and `new /matrix`.
-    fn is_matrix_value(&self, f: &Frame, v: Val) -> bool {
+    pub(super) fn is_matrix_value(&self, f: &Frame, v: Val) -> bool {
         if v.tag != 0x29 {
             return false;
         }
@@ -1691,7 +1694,7 @@ impl<'a> Vm<'a> {
     /// first. This only guards a matrix proc that is still called on a shared
     /// stored value through an internal path.
     pub(crate) fn is_shared_transform(&self, id: u32) -> bool {
-        (self.shared_transform.get()..self.shared_transform_end.max(self.shared_transform.get() + 1)).contains(&id)
+        id == self.shared_transform.get() || (self.shared_transform.get()..self.shared_transform_end).contains(&id)
     }
 
     /// BYOND materialises a fresh `/matrix` when a transform is read: the omitted

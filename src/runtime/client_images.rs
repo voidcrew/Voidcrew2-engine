@@ -45,16 +45,9 @@ pub(crate) enum ImageEvent {
 }
 
 impl ImageEvent {
-    fn image(&self) -> u32 {
-        match *self {
-            Self::Add { image, .. } | Self::Remove { image, .. } | Self::Update { image, .. } => image,
-        }
-    }
-
-    /// The target and field values in a queued look. They are native-owned snapshots, not DM
-    /// slots, so they keep a value alive until the net layer sends the frame.
+    /// The fields of a queued look remain readable until publication. The
+    /// target is an identity. Membership in client.images owns the image.
     pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
-        visit(Val::object(self.image()));
         match self {
             ImageEvent::Add { fields, .. } | ImageEvent::Update { fields, .. } => {
                 for (_, value) in fields.entries() {
@@ -130,14 +123,6 @@ impl<'a> Vm<'a> {
             *state = WireImageState::Released;
             counted::candidate(&self.world.ref_counts, Val::object(image));
         }
-    }
-
-    pub(super) fn wire_image_released(&self, image: u32) -> bool {
-        self.client_images.borrow().wire_images.get(&image) == Some(&WireImageState::Released)
-    }
-
-    pub(super) fn wire_image_held(&self, image: u32) -> bool {
-        self.client_images.borrow().wire_images.get(&image) == Some(&WireImageState::PublishingOrHeld)
     }
 
     pub(super) fn forget_wire_image(&self, object: u32) {

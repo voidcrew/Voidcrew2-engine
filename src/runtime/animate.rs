@@ -156,15 +156,13 @@ impl AnimRegistry {
         }
     }
 
-    // vc: roots. Step field values have maintained counts. The remembered target
-    // and owners are raw IDs, including when the target is a filter.
+    // Only the implicit continuation operand holds the target. A filter
+    // continuation names the filter itself. The step index is weak.
     pub(crate) fn try_owner_roots(&self, mut visit: impl FnMut(Val)) -> Option<()> {
         let r = self.inner.try_borrow().ok()?;
         if let Some((target, _)) = r.last {
             visit(Val::object(target.write));
-            visit(Val::object(target.owner));
         }
-        for &id in r.objects.keys() { visit(Val::object(id)); }
         Some(())
     }
 
@@ -180,9 +178,6 @@ impl AnimRegistry {
         }).sum::<usize>()
     }
 
-    pub(crate) fn clear_last_target(&self) {
-        self.inner.borrow_mut().last = None;
-    }
 }
 
 fn release_step(counts: &RefCell<super::refcount::RefCounts>, step: &AnimStep) {
@@ -249,7 +244,9 @@ pub(crate) fn in_animate_write() -> bool {
 /// target does not survive into the next map-send phase. Sleep/spawn do not
 /// save or restore it.
 pub(crate) fn clear_last_target(world: &WorldState) {
-    world.animations.clear_last_target();
+    if let Some((old, _)) = world.animations.inner.borrow_mut().last.take() {
+        super::refcount::counted::candidate(&world.ref_counts, Val::object(old.write));
+    }
 }
 
 fn debug_enabled() -> bool {
@@ -314,8 +311,10 @@ impl Vm<'_> {
     /// next publication so already published endpoints get their normal grace.
     pub(crate) fn forget_animation_target(&self, id: u32) {
         let mut registry = self.world.animations.inner.borrow_mut();
-        if registry.last.is_some_and(|(target, _)| target.owner == id || target.write == id) {
-            registry.last = None;
+        if registry.last.is_some_and(|(target, _)| target.owner == id || target.write == id)
+            && let Some((target, _)) = registry.last.take()
+            && target.write != id {
+            super::refcount::counted::candidate(&self.world.ref_counts, Val::object(target.write));
         }
         if let Some(mut anim) = registry.objects.remove(&id) {
             clear_steps(&self.world.ref_counts, &mut anim.steps);
@@ -606,7 +605,10 @@ impl Vm<'_> {
         let call_id = self.world.next_vm_order();
         {
             let mut r = self.world.animations.inner.borrow_mut();
-            r.last = Some((target, creation));
+            if let Some((old, _)) = r.last.replace((target, creation))
+                && old.write != target.write {
+                super::refcount::counted::candidate(&self.world.ref_counts, Val::object(old.write));
+            }
             r.calls = r.calls.wrapping_add(1);
         }
         let filter_step = target.write != target.owner;
