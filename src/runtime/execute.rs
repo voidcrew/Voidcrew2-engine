@@ -5540,13 +5540,7 @@ impl<'a> Vm<'a> {
                     let control = stack.pop().unwrap_or(Val::null());
                     let text = stack.pop().unwrap_or(Val::null());
                     let target = stack.pop().unwrap_or(Val::null());
-                    if let Some(clients) = self.wire_targets(&target) {
-                        self.outbound.borrow_mut().push(Outbound::WinOutput {
-                            clients,
-                            text: self.wire_text(text),
-                            control: self.wire_text(control),
-                        });
-                    }
+                    self.queue_output(target, text, control);
                 }
                 // winset(player, control, params); stack is player, control, params.
                 0x10c => {
@@ -6386,19 +6380,40 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// `browse` body: a file value renders as its contents, not its path.
-    fn browse_body(&self, v: Val) -> String {
-        match v.tag {
-            0x00 => String::new(),
-            0x27 => self.file_bytes(v)
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default(),
-            _ => self.render_val(&v),
+    fn queue_control_file(&self, clients: Vec<u32>, file: Val, action: &str, field: &str, option: Val) {
+        let mut params = format!("##action={action}");
+        if option.tag != 0 {
+            params.push_str(&format!(";{field}={}", super::text::params_escape(&self.wire_text(option))));
         }
+        self.queue_file_send(clients, file, None, params);
     }
 
-    /// `winset` params: a string passes through; a list encodes as `key=value;...`
-    /// with valueless keys kept bare, as stock winset(list) does.
+    /// `target << output(msg, control)`.
+    ///
+    /// - A null `msg` with a control empties that control: stock sends `0x00b4`
+    ///   with the control's name and no `0x00a7`.
+    /// - A file with no control is the statement `target << file`.
+    /// - A file with a control is shown there as its contents, like `browse`.
+    pub(super) fn queue_output(&self, target: Val, msg: Val, control: Val) {
+        use super::super::net::messages::{window_clear, S2C_WINDOW_CLEAR};
+        let Some(clients) = self.wire_targets(&target) else { return };
+        if matches!(msg.tag, 0x0c | 0x27) {
+            if control.tag == 0 {
+                self.output_file(target, msg);
+            } else {
+                self.queue_control_file(clients, msg, "output_file", "window", control);
+            }
+            return;
+        }
+        let control = self.wire_text(control);
+        let action = if msg.tag == 0x00 && !control.is_empty() {
+            Outbound::Frame { clients, typ: S2C_WINDOW_CLEAR, body: window_clear(&control) }
+        } else {
+            Outbound::WinOutput { clients, text: self.wire_text(msg), control }
+        };
+        self.outbound.borrow_mut().push(action);
+    }
+
     /// True when this value is a built-in `/sound` datum.
     fn is_sound_datum(&self, v: Val) -> bool {
         if v.tag != 0x29 {
@@ -6611,11 +6626,15 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn queue_browse(&self, target: Val, body: Val, options: Val) {
+    pub(super) fn queue_browse(&self, target: Val, body: Val, options: Val) {
         if let Some(clients) = self.wire_targets(&target) {
+            if matches!(body.tag, 0x0c | 0x27) {
+                self.queue_control_file(clients, body, "browse_file", "options", options);
+                return;
+            }
             self.outbound.borrow_mut().push(Outbound::Browse {
                 clients,
-                body: self.browse_body(body),
+                body: self.wire_text(body),
                 options: self.wire_text(options),
                 close: body.tag == 0x00,
             });

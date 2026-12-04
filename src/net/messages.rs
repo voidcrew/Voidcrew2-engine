@@ -780,6 +780,16 @@ pub fn winshow(window: &str, show: bool) -> Vec<u8> {
     w.finish()
 }
 
+/// s2c 0x00b4 `[control\0]`: `target << output(null, control)` empties the
+/// control. Stock sent this frame, 10 bytes of body, for
+/// `output(null, "rdpicture")` and no `0x00a7`.
+pub const S2C_WINDOW_CLEAR: u16 = 0x00b4;
+pub fn window_clear(control: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.cstr_wire(control);
+    w.finish()
+}
+
 /// Bytes per 0x009f data packet of a whole-file transfer (DD's FileSender).
 pub const FILE_PACKET: usize = 0x7fe00;
 

@@ -84,6 +84,25 @@ pub(crate) fn url_encode(input: &str, full_url: bool) -> String {
     out
 }
 
+/// One key or value of `list2params()`: a space becomes `+`, ASCII letters,
+/// digits, `-`, `_` and `.` stay, and every other byte is `%xx` in lower case.
+pub(crate) fn params_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in strip_text_markers(text).bytes() {
+        match byte {
+            b' ' => out.push('+'),
+            b'\n' => out.push_str("%0d%0a"),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(char::from(byte)),
+            _ => {
+                out.push('%');
+                out.push(char::from_digit(u32::from(byte) >> 4, 16).unwrap_or('0'));
+                out.push(char::from_digit(u32::from(byte) & 0xf, 16).unwrap_or('0'));
+            }
+        }
+    }
+    out
+}
+
 /// `url_decode()`. `+` is a space and `%XX` is one byte; a malformed escape is
 /// left as written rather than dropped.
 pub(crate) fn url_decode(input: &str) -> String {

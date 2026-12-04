@@ -944,6 +944,36 @@ mod tag_default_tests {
     }
 
     #[test]
+    fn output_clears_a_control_and_shows_a_file_as_its_contents() {
+        crate::runtime::with_test_vm(|vm| {
+            let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.into()) };
+            let page = vm.icon_store.cache_file_resource("page.html".into(), b"<b>fixture</b>".to_vec());
+            assert_eq!(page.tag, 0x0c);
+            vm.queue_browse(WORLD, page, text("window=a;size=180x90"));
+            vm.queue_output(WORLD, page, text("rdpicture"));
+            // output(null, ctl) is the clear frame, not an empty line.
+            vm.queue_output(WORLD, Val::null(), text("rdpicture"));
+            // Ordinary text, and a null with no control, are as before.
+            vm.queue_output(WORLD, text("hello"), text("rdpicture"));
+            vm.queue_output(WORLD, Val::null(), Val::null());
+            let sent = vm.take_outbound();
+            assert_eq!(sent.len(), 5);
+            for (action, expected) in sent.iter().zip([
+                "##action=browse_file;options=window%3da%3bsize%3d180x90",
+                "##action=output_file;window=rdpicture",
+            ]) {
+                assert!(matches!(action, Outbound::FileSend { params, name, data, .. }
+                    if params == expected && name == "page.html" && data == b"<b>fixture</b>"));
+            }
+            assert!(matches!(&sent[2], Outbound::Frame { typ: 0x00b4, body, .. } if body == b"rdpicture\0"));
+            assert!(matches!(&sent[3], Outbound::WinOutput { text, control, .. }
+                if text == "hello" && control == "rdpicture"));
+            assert!(matches!(&sent[4], Outbound::WinOutput { text, control, .. }
+                if text.is_empty() && control.is_empty()));
+        });
+    }
+
+    #[test]
     fn native_allow_upload_returns_one_for_small_and_large_files() {
         crate::runtime::with_test_vm(|vm| {
             let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
