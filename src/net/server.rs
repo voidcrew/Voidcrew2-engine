@@ -105,6 +105,7 @@ fn wire_log_enabled() -> bool {
 
 mod capture;
 mod ui_trace;
+mod link_trace;
 pub use ui_trace::topic_result;
 mod intake;
 mod map_link;
@@ -721,6 +722,7 @@ impl std::ops::DerefMut for Client {
 struct MapLink {
     require_hub_cert: bool,
     capture: Option<capture::Capture>,
+    trace: Option<Box<link_trace::LinkTrace>>,
     plan: Option<MapPlan>,
     conn_id: u64,
     addr: SocketAddr,
@@ -1008,6 +1010,7 @@ impl MapLink {
         Self {
             require_hub_cert: false,
             capture: None,
+            trace: None,
             plan: None,
             conn_id,
             addr,
@@ -1208,6 +1211,10 @@ impl MapLink {
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
     /// the interface itself has been installed, matching DD's login ordering.
     fn send(&mut self, typ: u16, plain: &[u8]) {
+        self.send_with_resource_size(typ, plain, None);
+    }
+
+    fn send_with_resource_size(&mut self, typ: u16, plain: &[u8], resource_size: Option<usize>) {
         if matches!(self.phase, Phase::Quitting { .. }) { return; }
         if matches!(self.phase, Phase::AwaitingCertificate { .. } | Phase::AwaitingAdmission | Phase::DoorHold { .. } | Phase::Redirecting { .. })
             && !matches!(typ, S2C_QUIT | lifecycle::S2C_HOST_TEXT | S2C_CONNECTION_TEST)
@@ -1231,7 +1238,7 @@ impl MapLink {
         if let Some(plan) = &mut self.plan {
             plan.reserved_frames += len;
             let body = plain.to_vec();
-            return self.publish(move |link| link.send(typ, &body));
+            return self.publish(move |link| link.send_with_resource_size(typ, &body, resource_size));
         }
         let Some(key) = self.key else { return };
         let body = encrypt_body(plain, key);
@@ -1247,8 +1254,12 @@ impl MapLink {
                 self.pending_ui.push(frame);
                 self.ui_event("held_ui", typ, plain.len());
                 self.browser_event("held", typ, plain);
+                if let Some(trace) = &mut self.trace { trace.frame(typ, plain, resource_size, None); }
             } else {
                 self.queue_frame(&frame);
+                if !self.out_overflow && let Some(trace) = &mut self.trace {
+                    trace.frame(typ, plain, resource_size, Some(self.out.written + self.out.len() as u64));
+                }
                 if ui_frame(typ) { self.ui_event("queued", typ, plain.len()); }
                 self.browser_event("queued", typ, plain);
             }
@@ -1266,6 +1277,10 @@ impl MapLink {
             } else {
                 self.pending_ui_bytes -= frame.len();
                 self.queue_frame(&frame);
+                if !self.out_overflow && let Some(trace) = &mut self.trace
+                    && let Ok(Some((typ, _, _))) = super::frame::peek_frame_header(&frame) {
+                    trace.release(typ, self.out.written + self.out.len() as u64);
+                }
                 if ui_events() && let Ok(Some((kind, _, _))) = super::frame::peek_frame_header(&frame)
                     && matches!(kind, S2C_BROWSE | S2C_BROWSE_RSC | S2C_OUTPUT) {
                     eprintln!("[ui-release] link={} kind={kind} end={}", self.conn_id, self.queued_write_end());
@@ -2185,6 +2200,10 @@ impl Client {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closed")),
                 Ok(n) => {
                     self.map.out.consume(n);
+                    if let Some(trace) = &mut self.map.trace {
+                        let after = self.map.out.written;
+                        trace.written(after - n as u64, after);
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -2233,6 +2252,7 @@ pub(crate) struct RebootLinks {
 pub struct Server {
     door_passes: Option<super::door::SharedPasses>,
     capture_dir: Option<std::path::PathBuf>,
+    link_trace_dir: Option<std::path::PathBuf>,
     capture_serial: bool,
     link_workers: crate::engine::jobs::LinkWorkers,
     map_journal: MapJournal,
@@ -2265,7 +2285,7 @@ pub struct Server {
     stat_tabs: Vec<(u32, u16, u8, Option<String>)>,
     /// Outstanding s2c winget queries and when each was sent, for the refusal
     /// deadline in `poll`.
-    winget_sent: HashMap<u32, (u64, Instant)>,
+    winget_sent: HashMap<u32, (u64, Instant, Option<String>)>,
     /// Decoded `input()`/`alert()` answers waiting for the VM.
     prompt_replies: Vec<PromptReply>,
     // An Export result belongs to the connection, request and resource that received its offer.
@@ -3120,6 +3140,8 @@ impl Server {
             next.reader = client.reader;
             next.door_pass = client.door_pass;
             next.map.out = client.map.out;
+            next.map.trace = client.map.trace;
+            if let Some(trace) = &mut next.map.trace { trace.reset_world(); }
             next.map.phase = Phase::AwaitingRebootAck;
             next.map.key = client.map.key;
             next.map.seq = client.map.seq;
@@ -3163,6 +3185,10 @@ impl Server {
             }
         };
         let capture_serial = std::env::var_os("RUSTYOND_MAP_CAPTURE_SERIAL").is_some();
+        let link_trace_dir = link_trace::directory().unwrap_or_else(|error| {
+            eprintln!("[link-trace] disabled: {error}");
+            None
+        });
         let topic_trust = super::limits::effective_topic_trust(
             config.listen.ip(),
             config.limits.topic_trust.as_deref(),
@@ -3170,7 +3196,7 @@ impl Server {
         Ok(Self {
             resource_ordinals,
             map_journal: MapJournal::default(),
-            door_passes, capture_dir, capture_serial, link_workers: Default::default(),
+            door_passes, capture_dir, link_trace_dir, capture_serial, link_workers: Default::default(),
             listener, config: Arc::new(config), clients, world: None,
             commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
@@ -4752,7 +4778,7 @@ impl Server {
             self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
             false
         });
-        self.winget_sent.retain(|&req, (owner, _)| {
+        self.winget_sent.retain(|&req, (owner, _, _)| {
             if *owner != conn_id { return true; }
             self.winget_replies.push((req, String::new()));
             false
@@ -5861,19 +5887,19 @@ impl Server {
     pub fn send_browse_rsc(&mut self, targets: &[u32], ordinal: u32, name: &str) {
         let body = browse_rsc(&[(ordinal, name)]);
         self.catch_up_resource_lists(targets);
-        let file = if ui_events() {
-            self.config.resources.iter().chain(&self.dynamic_resources).nth(ordinal as usize)
-        } else { None };
+        let index = ordinal as usize;
+        let file = self.config.resources.get(index)
+            .or_else(|| self.dynamic_resources.get(index.checked_sub(self.config.resources.len())?));
         for c in &mut self.clients {
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
-                if let Some(file) = file {
+                if ui_events() && let Some(file) = file {
                     eprintln!("[ui-asset] link={} ordinal={ordinal} size={}", c.conn_id, file.data.len());
                 }
                 if !(self.lifecycle.admitted(c) || (c.phase == Phase::StartingClient && !targets.is_empty())) {
                     c.browser_event("refused", S2C_BROWSE_RSC, &body);
                     continue;
                 }
-                c.send(S2C_BROWSE_RSC, &body);
+                c.send_with_resource_size(S2C_BROWSE_RSC, &body, file.map(|f| f.data.len()));
             }
         }
     }
@@ -5994,7 +6020,8 @@ impl Server {
             }
             let c = &mut self.clients[idx];
             c.send(S2C_WINGET, &body);
-            self.winget_sent.insert(req, (c.conn_id, Instant::now()));
+            let names = self.link_trace_dir.as_ref().map(|_| link_trace::controls(control.as_bytes()));
+            self.winget_sent.insert(req, (c.conn_id, Instant::now(), names));
         } else {
             self.winget_replies.push((req, String::new()));
         }
@@ -6204,6 +6231,12 @@ impl Server {
                     let conn_id = self.next_conn_id;
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
                     let mut c = Client::new(s, addr, conn_id, &self.config);
+                    if let Some(dir) = &self.link_trace_dir {
+                        match link_trace::LinkTrace::open(dir, conn_id) {
+                            Ok(trace) => c.trace = Some(Box::new(trace)),
+                            Err(error) => eprintln!("[link-trace] could not open link {conn_id}: {error}"),
+                        }
+                    }
                     c.require_hub_cert = self.config.strict_login();
                     c.map.connected = now;
                     c.reader
@@ -6310,7 +6343,7 @@ impl Server {
             client.resume_offers(self.config.client_limits.max_active_transfers);
         }
         let mut expired = Vec::new();
-        self.winget_sent.retain(|&req, (_, sent)| {
+        self.winget_sent.retain(|&req, (_, sent, _)| {
             if now.duration_since(*sent) >= WINGET_TIMEOUT {
                 expired.push(req);
                 false
@@ -6540,6 +6573,10 @@ impl Server {
         }
         if typ == C2S_TOPIC && (self.clients[idx].phase != Phase::Active || self.lifecycle.held.contains(&self.clients[idx].conn_id)) {
             self.clients[idx].ui_event("topic_before_admission", typ, plain.len());
+            if let Some(trace) = &mut self.clients[idx].trace
+                && let Some(href) = parse_topic_href(&plain, self.config.client_limits.max_topic_bytes) {
+                trace.topic(&href, true);
+            }
         }
         if self.clients[idx].phase == Phase::StartingClient {
             // IsBanned accepted this player. Only the resource loader and replies
@@ -6915,6 +6952,7 @@ impl Server {
             let c = &mut self.clients[idx];
             if !c.pending_world {
                 c.pending_world = true;
+                c.trace_world("world_placeholder");
                 // DreamSeeker services its named controls after entering the
                 // world window. Give it a blank viewport until the game accepts
                 // this client. It must not see the live map, HUD or player yet.
@@ -6966,6 +7004,7 @@ impl Server {
             c.player_dir = world::DIR_SOUTH;
             c.player_ready = true;
             c.pending_world = false;
+            c.trace_world("world_burst_begin");
             c.send(0x0037, world::INIT_CONFIG_EXT);
             c.send(0x00c8, world::INIT_TILE_SIZE);
             c.send(0x003e, world::INIT_BOUNDS_1);
@@ -6986,6 +7025,7 @@ impl Server {
             c.send(S2C_INVIEW, world::INVIEW_OBSTACLE);
             c.send(S2C_WORLDSTATE, world::WORLDSTATE_INIT);
             c.send(S2C_STAT_PANEL, world::STAT_INITIAL);
+            c.trace_world("world_burst_end");
             c.last_keepalive = Instant::now();
             return;
         }
@@ -7035,6 +7075,7 @@ impl Server {
         c.sent_refresh = true;
         c.pending_world = false;
         c.world_requested = None;
+        c.trace_world("world_burst_begin");
         c.vm_bound = true;
         c.player_x = x;
         c.player_y = y;
@@ -7136,6 +7177,7 @@ impl Server {
         // One line per connection: the point from which the client has the map,
         // which tests wait for before sending input (tests/live).
         let addr = c.addr;
+        c.trace_world("world_burst_end");
         for line in self.conn_log.event(addr, "world_burst", Instant::now(), || format!("[net] world burst sent to {addr}")) {
             eprintln!("{line}");
         }
@@ -7554,6 +7596,7 @@ impl Server {
                     });
                     return Ok(());
                 };
+                if let Some(trace) = &mut self.clients[idx].trace { trace.topic(&href, false); }
                 if ui_events() {
                     // Stock tgui uses a client Topic for window readiness. Match only
                     // these two public markers and never emit the URL or its values.
@@ -7589,8 +7632,12 @@ impl Server {
                             super::escape_log_text(&value)
                         );
                     }
-                    if self.winget_sent.get(&req_id).is_some_and(|&(owner, _)| owner == self.clients[idx].conn_id) {
-                        self.winget_sent.remove(&req_id);
+                    if self.winget_sent.get(&req_id).is_some_and(|(owner, _, _)| *owner == self.clients[idx].conn_id) {
+                        let (_, _, names) = self.winget_sent.remove(&req_id).unwrap();
+                        if let (Some(trace), Some(names)) = (&mut self.clients[idx].trace, names) {
+                            let bytes = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+                            trace.line("winget_reply", &format!("control={names} request={req_id} bytes={bytes}"));
+                        }
                         self.winget_replies.push((req_id, value));
                     }
                 } else if wire_log_enabled() && body.contains(&0) {
