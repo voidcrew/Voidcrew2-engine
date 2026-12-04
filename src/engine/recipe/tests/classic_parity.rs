@@ -36,6 +36,9 @@ const EXPORT_LAVA_SIDECAR: &str = include_str!("recipes/classic/lava.sidecar.jso
 const EXPORT_LAVA_BIG_V2: &str = include_str!("recipes/classic/lava_big.v2.json");
 const EXPORT_LAVA_BIG_RECIPE: &str = include_str!("recipes/classic/lava_big.recipe.json");
 const EXPORT_LAVA_BIG_SIDECAR: &str = include_str!("recipes/classic/lava_big.sidecar.json");
+const EXPORT_SNOW_V2: &str = include_str!("recipes/classic/snow.v2.json");
+const EXPORT_SNOW_RECIPE: &str = include_str!("recipes/classic/snow.recipe.json");
+const EXPORT_SNOW_SIDECAR: &str = include_str!("recipes/classic/snow.sidecar.json");
 const EXPORT_SNOW_BIG_V2: &str = include_str!("recipes/classic/snow_big.v2.json");
 const EXPORT_SNOW_BIG_RECIPE: &str = include_str!("recipes/classic/snow_big.recipe.json");
 const EXPORT_SNOW_BIG_SIDECAR: &str = include_str!("recipes/classic/snow_big.sidecar.json");
@@ -725,6 +728,20 @@ fn lava_fixture() -> Fixture {
     f
 }
 
+fn snow_single_fixture() -> Fixture {
+    let f = Fixture::from_exported_triple(
+        "snow",
+        EXPORT_SNOW_V2,
+        EXPORT_SNOW_RECIPE,
+        EXPORT_SNOW_SIDECAR,
+    );
+    assert_eq!(f.levels, 1);
+    assert_eq!(f.spec.terrain.biomes.len(), 13);
+    assert_eq!(f.spec.ruins.entries.len(), 14);
+    assert!(f.spec.wide_docks.is_empty());
+    f
+}
+
 fn snow_fixture() -> Fixture {
     let f = Fixture::from_exported_triple(
         "snow_big",
@@ -794,7 +811,13 @@ fn wasteland_fixture() -> Fixture {
 
 #[test]
 fn single_level_ruins_classic_recipe_matches_planet_define() {
-    lava_single_ruins_fixture().verify(&[123, 255], SEEDS_FAST, false);
+    lava_single_ruins_fixture().verify(&[123, 255, 510], SEEDS_FAST, false);
+}
+
+#[test]
+#[ignore]
+fn proof_lava_single_20x3() {
+    lava_single_ruins_fixture().verify(&[123, 255, 510], SEEDS_FULL, true);
 }
 
 #[test]
@@ -809,15 +832,24 @@ fn proof_lava_20x3() {
 }
 
 #[test]
+fn snow_single_classic_recipe_matches_planet_define() {
+    snow_single_fixture().verify(&[123, 255, 510], SEEDS_FAST, false);
+}
+
+#[test]
+#[ignore]
+fn proof_snow_single_20x3() {
+    snow_single_fixture().verify(&[123, 255, 510], SEEDS_FULL, true);
+}
+
+#[test]
 fn snow_classic_recipe_matches_planet_define() {
     snow_fixture().verify(&[123, 255, 510], SEEDS_FAST, false);
 }
 
 #[test]
 fn snow_deep_classic_recipe_matches_planet_define() {
-    // Stacks are never wide: the game adapter sets sizes.max = 255 (PLANET_FULL_SIZE)
-    // and prepare_wide_berths returns false when levels > 1.
-    snow_deep_fixture().verify(&[123, 255], SEEDS_FAST, false);
+    snow_deep_fixture().verify(&[123, 255, 510], SEEDS_FAST, false);
 }
 
 #[test]
@@ -829,41 +861,40 @@ fn proof_snow_20x3() {
 #[test]
 #[ignore]
 fn proof_snow_deep_20x3() {
-    snow_deep_fixture().verify(&[123, 255], SEEDS_FULL, true);
+    snow_deep_fixture().verify(&[123, 255, 510], SEEDS_FULL, true);
 }
 
 #[test]
 fn beach_classic_recipe_matches_planet_define() {
-    // Non-big planets export sizes.max = 255 from planet_classic_recipe.dm.
-    beach_fixture().verify(&[123, 255], SEEDS_FAST, false);
+    beach_fixture().verify(&[123, 255, 510], SEEDS_FAST, false);
 }
 
 #[test]
 #[ignore]
 fn proof_beach_20x3() {
-    beach_fixture().verify(&[123, 255], SEEDS_FULL, true);
+    beach_fixture().verify(&[123, 255, 510], SEEDS_FULL, true);
 }
 
 #[test]
 fn jungle_classic_recipe_matches_planet_define() {
-    jungle_fixture().verify(&[123, 255], SEEDS_FAST, false);
+    jungle_fixture().verify(&[123, 255, 510], SEEDS_FAST, false);
 }
 
 #[test]
 #[ignore]
 fn proof_jungle_20x3() {
-    jungle_fixture().verify(&[123, 255], SEEDS_FULL, true);
+    jungle_fixture().verify(&[123, 255, 510], SEEDS_FULL, true);
 }
 
 #[test]
 fn wasteland_classic_recipe_matches_planet_define() {
-    wasteland_fixture().verify(&[123, 255], SEEDS_FAST, false);
+    wasteland_fixture().verify(&[123, 255, 510], SEEDS_FAST, false);
 }
 
 #[test]
 #[ignore]
 fn proof_wasteland_20x3() {
-    wasteland_fixture().verify(&[123, 255], SEEDS_FULL, true);
+    wasteland_fixture().verify(&[123, 255, 510], SEEDS_FULL, true);
 }
 
 #[test]
@@ -2281,6 +2312,15 @@ const STORED_OLD_ROUTE_PATH_HASHES: &[(&str, u16, u8, u64, u64)] = &[
     ("lava_big", 510, 0, 1042, 0x512534cbe5c2ae32),
     ("lava_big", 510, 1, 1042, 0x9c5e478de132f54b),
     ("lava_big", 510, 2, 1042, 0xdbee1e0d5d567abc),
+    ("snow", 123, 0, 1042, 0x16209da2fb3ea9ae),
+    ("snow", 123, 1, 1042, 0x3c38d3a7a5753255),
+    ("snow", 123, 2, 1042, 0x51fc69ba7d61e9fc),
+    ("snow", 255, 0, 1042, 0x7cca9206d55e5a90),
+    ("snow", 255, 1, 1042, 0x865d187a0a246c3d),
+    ("snow", 255, 2, 1042, 0x216570f9c1d2def2),
+    ("snow", 510, 0, 1042, 0xd01625bcb78b6b87),
+    ("snow", 510, 1, 1042, 0x3215759a3833bdb3),
+    ("snow", 510, 2, 1042, 0x6e5bb754b85e5238),
     ("snow_big", 123, 0, 1042, 0x16209da2fb3ea9ae),
     ("snow_big", 123, 1, 1042, 0x3c38d3a7a5753255),
     ("snow_big", 123, 2, 1042, 0x51fc69ba7d61e9fc),
@@ -2329,10 +2369,11 @@ const STORED_OLD_ROUTE_PATH_HASHES: &[(&str, u16, u8, u64, u64)] = &[
 ];
 
 #[test]
-fn stored_old_route_path_hashes_all_seven_committed_pairs() {
+fn stored_old_route_path_hashes_all_committed_pairs() {
     let fixtures: BTreeMap<&str, (Fixture, LoadedClassic)> = [
         lava_single_ruins_fixture(),
         lava_fixture(),
+        snow_single_fixture(),
         snow_fixture(),
         snow_deep_fixture(),
         beach_fixture(),
@@ -2346,7 +2387,7 @@ fn stored_old_route_path_hashes_all_seven_committed_pairs() {
     })
     .collect();
 
-    assert_eq!(STORED_OLD_ROUTE_PATH_HASHES.len(), 7 * 3 * 3);
+    assert_eq!(STORED_OLD_ROUTE_PATH_HASHES.len(), 8 * 3 * 3);
     for &(name, size, band, seed, expected) in STORED_OLD_ROUTE_PATH_HASHES {
         let (f, loaded) = &fixtures[name];
         let old_path_of = |id: TypeId| -> &str { f.old_path_of(id) };
