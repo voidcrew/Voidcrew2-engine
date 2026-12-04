@@ -1151,7 +1151,13 @@ fn vars_value_inner(f: &Frame, proxy: VarProxy, name: u32) -> Val {
                 .and_then(|i| f.world.globals.borrow().get(f.world.global_vars.entries[i].1).copied()).unwrap_or_else(Val::null);
             if value.tag == 0x52 { make_global_vars(f) } else { value }
         }
-        VarProxy::World => f.world.get(name),
+        VarProxy::World => {
+            if name == f.world.contents_id {
+                WORLD_CONTENTS
+            } else {
+                f.world.get(name)
+            }
+        }
         VarProxy::Obj(oid) => {
             let cid = match f.heap().class_of(oid) {
                 Some(class) => class as usize,
@@ -1469,6 +1475,9 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 if let Some(proxy) = proxy_opt {
                     if key.tag == 0x06 {
                         return vars_value(f, proxy, key.data);
+                    }
+                    if key.tag == 0x2a {
+                        return f.lists().index_get(lst.data, key);
                     }
                     return Val::null();
                 }

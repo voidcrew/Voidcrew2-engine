@@ -33,29 +33,6 @@
 	var/datum/gap_dv_b/d = new
 	return "[d.parent_type]"
 
-// @cov ref:/datum/var/vars
-// @note numeric index d.vars[1] returns null
-/proc/t4()
-	var/datum/gap_dv_plain/d = new
-	var/v1 = d.vars[1]
-	return "[isnull(v1) ? "null" : "ok"]|[v1 in d.vars]"
-
-// @cov ref:/datum/var/vars
-// @note d.vars.Add / .Cut do not raise special-list mutation errors
-/proc/t5()
-	var/datum/gap_dv_plain/d = new
-	var/e_add = 0
-	var/e_cut = 0
-	try
-		d.vars.Add("bogus")
-	catch(var/exception/e1)
-		e_add = 1
-	try
-		d.vars.Cut()
-	catch(var/exception/e2)
-		e_cut = 1
-	return "add=[e_add]|cut=[e_cut]"
-
 // @cov ref:/datum/var/tag
 // @note empty string tag "" incorrectly indexed by locate("")
 /proc/t6()

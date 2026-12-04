@@ -134,3 +134,45 @@ var/global/cov_dv_log = ""
 	var/datum/cov_dv_a/d = new
 	var/datum/cov_dv_plain/p = new
 	return "[d.Topic("k=v", list("k" = "v"))]|[isnull(p.Topic("a=1", list("a" = "1")))]"
+
+// @cov ref:/datum/var/vars
+/proc/t8()
+	var/datum/cov_dv_plain/d = new
+	var/v1 = d.vars[1]
+	var/oob = 0
+	try
+		var/tmp = d.vars[999]
+		oob = !isnull(tmp)
+	catch(var/exception/e1)
+		oob = 1
+	var/w1 = 0
+	try
+		d.vars[1] = "z"
+	catch(var/exception/e2)
+		w1 = 1
+	return "[isnull(v1) ? "null" : "ok"]|[v1 in d.vars]|oob=[oob]|w1=[w1]"
+
+// @cov ref:/datum/var/vars
+/proc/t9()
+	var/datum/cov_dv_plain/d = new
+	var/e_add = 0
+	var/e_cut = 0
+	var/e_rem = 0
+	var/e_len = 0
+	try
+		d.vars.Add("bogus")
+	catch(var/exception/e1)
+		e_add = 1
+	try
+		d.vars.Cut()
+	catch(var/exception/e2)
+		e_cut = 1
+	try
+		d.vars.Remove("a")
+	catch(var/exception/e3)
+		e_rem = 1
+	try
+		d.vars.len = 0
+	catch(var/exception/e4)
+		e_len = 1
+	return "add=[e_add]|cut=[e_cut]|rem=[e_rem]|len=[e_len]"

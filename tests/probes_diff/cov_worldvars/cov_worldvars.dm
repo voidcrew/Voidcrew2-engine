@@ -81,3 +81,8 @@ world
 // @cov ref:/world/var/sleep_offline ref:/world/var/hub ref:/world/var/status ref:/world/var/game_state
 /proc/t5()
 	return "so=[world.sleep_offline]|hub=[isnull(world.hub)]|st=[isnull(world.status)]|gs=[world.game_state]"
+
+// @cov ref:/world/var/contents
+/proc/t6()
+	var/c = world.vars["contents"]
+	return "islist=[islist(c)]|nonnull=[!isnull(c)]|same=[c == world.contents]"

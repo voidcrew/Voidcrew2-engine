@@ -238,3 +238,22 @@ var/global/cov_wait_log = ""
 	var/datum/cov_op_box/b = new __IMPLIED_TYPE__()
 	res += "|[b.type]|line=[__LINE__ > 0]|file=[findtext(__FILE__, "cov_operators") > 0]|proc=[__PROC__]|ver=[DM_VERSION >= 515]|bld=[DM_BUILD > 0]"
 	return res
+
+// @cov ref:/var/const
+/proc/t17()
+	var/datum/cov_op_box/b = new
+	var/c_err = 0
+	try
+		b.vars["c"] = 99
+	catch(var/exception/e)
+		c_err = 1
+	return "c_err=[c_err]|val=[b.c]|via=[b.vars["c"]]"
+
+// @cov ref:/var/global ref:/datum/var/vars
+/proc/t18()
+	var/datum/cov_op_box/b1 = new
+	var/datum/cov_op_box/b2 = new
+	b1.s = 200
+	var/via_vars = b2.vars["s"]
+	b1.vars["s"] = 300
+	return "via=[via_vars]|b1=[b1.s]|b2=[b2.s]"

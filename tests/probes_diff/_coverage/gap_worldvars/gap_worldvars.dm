@@ -37,12 +37,6 @@ var/global/gap_wv_err_parent = 0
 	var/obj/gap_wv_marker/m = null
 	m.name = "x"
 
-// @cov ref:/world/var/contents
-// @note world.vars["contents"] returns null instead of world.contents
-/proc/t1()
-	var/c = world.vars["contents"]
-	return "islist=[islist(c)]|nonnull=[!isnull(c)]"
-
 // @cov ref:/world/var/view
 // @note world.vars["view"] accepts runtime write without updating view()
 /proc/t2()

@@ -207,9 +207,9 @@ impl<'a> Vm<'a> {
         }).take(64)
     }
 
-    /// Look up a class-static member's live global slot in the loaded DMB.
-    /// An ordinary declaration on a nearer class shadows its parent's static.
-    pub(crate) fn class_static_slot(&self, class: usize, name: &str) -> Option<usize> {
+    /// Look up a class var declaration's owning class, DMB global slot, and flags
+    /// (`1` = static/global, `3` = const, `4` = tmp). Nearest class wins.
+    pub(crate) fn class_var_decl(&self, class: usize, name: &str) -> Option<(usize, usize, u32)> {
         for owner in self.class_chain(Some(class)) {
             let table = *self.world.class_var_lists.get(owner)?;
             if table == 0xffff { continue }
@@ -218,11 +218,17 @@ impl<'a> Vm<'a> {
                 let slot = pair[0] as usize;
                 let field = self.var_names.get(slot).and_then(|&id| self.strings.get(id as usize));
                 if field.is_some_and(|s| s == name) {
-                    return (pair[1] == 1).then_some(slot);
+                    return Some((owner, slot, pair[1]));
                 }
             }
         }
         None
+    }
+
+    /// Look up a class-static member's live global slot in the loaded DMB.
+    /// An ordinary declaration on a nearer class shadows its parent's static.
+    pub(crate) fn class_static_slot(&self, class: usize, name: &str) -> Option<usize> {
+        self.class_var_decl(class, name).and_then(|(_, slot, flag)| (flag == 1).then_some(slot))
     }
 
     /// The proc or verb `name` (underscored) that `class` resolves, nearest class first.

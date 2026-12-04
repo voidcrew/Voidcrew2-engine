@@ -3773,6 +3773,8 @@ impl<'a> Vm<'a> {
                         if let Some(proxy) = proxy {
                             if idx.tag == 0x06 {
                                 out = self.vars_read_field(f, proxy, idx.data)?;
+                            } else if idx.tag == 0x2a {
+                                out = f.lists().index_get(lst.data, idx);
                             }
                         } else {
                             out = f.lists().index_get(lst.data, idx);
@@ -3863,6 +3865,10 @@ impl<'a> Vm<'a> {
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
                                 self.vars_write_field(f, proxy, idx.data, value, depth)?;
+                            } else if idx.tag == 0x2a {
+                                return Err("cannot write to indexed value in this type of list".into());
+                            } else {
+                                return Err("bad index".into());
                             }
                         } else {
                             f.lists().index_set(lst.data, idx, value);
@@ -4782,6 +4788,15 @@ impl<'a> Vm<'a> {
                     }
                     self.ensure_overlay_list(f, &var);
                     let a = get_var(f, &var);
+                    if matches!(op, 0x45 | 0x46 | 0x4a | 0x4b | 0x4c)
+                        && a.tag == 0x28
+                        && f.world.vars_proxies.borrow().contains_key(&a.data)
+                    {
+                        return Err(match op {
+                            0x45 | 0x4b => "cannot append to list".into(),
+                            _ => "cannot remove from list".into(),
+                        });
+                    }
                     if matches!(op, 0x45 | 0x46 | 0x4b) && a.tag == 0x28 {
                         let view = f.world.contents.borrow().atom_of_view(a.data);
                         if let Some((owner, kind)) = view {
@@ -4798,6 +4813,15 @@ impl<'a> Vm<'a> {
                         }
                     }
                     // `overlays += x` / `|=` / `-=` convert x to appearances (dd.exe).
+                    if matches!(op, 0x45 | 0x46 | 0x4a | 0x4b | 0x4c)
+                        && a.tag == 0x28
+                        && f.world.vars_proxies.borrow().contains_key(&a.data)
+                    {
+                        return Err(match op {
+                            0x45 | 0x4b => "cannot append to list".into(),
+                            _ => "cannot remove from list".into(),
+                        });
+                    }
                     if matches!(op, 0x45 | 0x46 | 0x4b) && a.tag == 0x28 {
                         let edit = if op == 0x46 {
                             super::appearance::OverlayOp::Remove
@@ -7119,6 +7143,10 @@ impl<'a> Vm<'a> {
                     self.vars_write_field(f, proxy, key.data, value, depth)?;
                     return Ok(());
                 }
+                if key.tag == 0x2a {
+                    return Err("cannot write to indexed value in this type of list".into());
+                }
+                return Err("bad index".into());
             }
         }
         if let Var::Field(id) = var
@@ -7654,6 +7682,15 @@ impl<'a> Vm<'a> {
         match proxy {
             VarProxy::Obj(owner) => {
                 let target = Val::object(owner);
+                if let Some(class) = f.heap().class_of(owner) {
+                    let field_name = self.string_of(name);
+                    if let Some((_, slot, flag)) = self.class_var_decl(class as usize, &field_name)
+                        && (flag == 1 || (flag & 2) != 0)
+                        && let Some(&val) = f.world.globals.borrow().get(slot)
+                    {
+                        return Ok(val);
+                    }
+                }
                 if name == self.appearance_id() && self.has_appearance_var(f, target) {
                     return Ok(self.read_appearance(f, target));
                 }
@@ -7706,6 +7743,26 @@ impl<'a> Vm<'a> {
             }
             VarProxy::Obj(owner) => {
                 let target = Val::object(owner);
+                if let Some(class) = f.heap().class_of(owner) {
+                    let field_name = self.string_of(name);
+                    if let Some((owner_class, slot, flag)) = self.class_var_decl(class as usize, &field_name) {
+                        if flag & 2 != 0 {
+                            let path = self.class_paths.get(owner_class).map_or("", String::as_str);
+                            return Err(format!("Cannot write to {path}/var/const/{field_name}"));
+                        }
+                        if flag == 1 {
+                            let mut globals = f.world.globals.borrow_mut();
+                            if let Some(cell) = globals.get_mut(slot) {
+                                let old = *cell;
+                                *cell = value;
+                                drop(globals);
+                                super::refcount::counted::track_replace(&f.world.ref_counts, Some(old), Some(value));
+                                super::refcount::RefCounts::guard_dirty_global(&f.world.ref_counts, slot);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
                 let field_var = Var::Field(name);
                 // Match direct `A.var = value` hooks: vis, read-only/builtin,
                 // appearance, transform, icon, overlays, filters, client images,
@@ -7881,9 +7938,7 @@ fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
     if lst.tag != 0x28 || idx.tag != 0x2a || lst == WORLD_CONTENTS {
         return Ok(());
     }
-    if f.world.vars_proxies.borrow().contains_key(&lst.data)
-        || f.lists().is_alist(lst.data)
-    {
+    if f.lists().is_alist(lst.data) {
         return Ok(());
     }
     let len = if let Some((owner, kind)) = f.world.contents.borrow().atom_of_view(lst.data) {

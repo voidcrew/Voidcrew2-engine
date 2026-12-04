@@ -160,6 +160,11 @@ impl Vm<'_> {
             APPEARANCE => {
                 return Err(format!("Static appearances are not modifiable. (Attempted to assign appearance.{name}.)"));
             }
+            0x28 if owner != WORLD_CONTENTS && id == f.world.len_id
+                && f.world.vars_proxies.borrow().contains_key(&owner.data) =>
+            {
+                return Err("special list may not be cut".into());
+            }
             0x28 if owner != WORLD_CONTENTS && id == f.world.len_id && f.lists().is_alist(owner.data) => {
                 if value.as_f32() != 0.0 {
                     return Err("length of strict associative list can only be set to 0".into());

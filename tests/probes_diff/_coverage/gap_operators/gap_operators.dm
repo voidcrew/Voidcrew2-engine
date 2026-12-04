@@ -63,27 +63,6 @@
 	var/datum/gap_op_box/b = new
 	return "[b < 10]|[b ~= 6]|[b %% 2]"
 
-// @cov ref:/var/const
-// @note class var/const write via obj.vars["c"] not blocked
-/proc/t4()
-	var/datum/gap_op_box/b = new
-	var/c_err = 0
-	try
-		b.vars["c"] = 99
-	catch(var/exception/e)
-		c_err = 1
-	return "c_err=[c_err]|val=[b.c]"
-
-// @cov ref:/var/global ref:/datum/var/vars
-// @note class var/static read/write via obj.vars["s"] bypasses shared static slot
-/proc/t5()
-	var/datum/gap_op_box/b1 = new
-	var/datum/gap_op_box/b2 = new
-	b1.s = 200
-	var/via_vars = b2.vars["s"]
-	b1.vars["s"] = 300
-	return "via=[via_vars]|b1=[b1.s]|b2=[b2.s]"
-
 // @cov ref:/proc/var/callee
 // @note callee.type missing, istype(/callee) false, callee.name= overwrites src.name
 /proc/t6()

@@ -1227,6 +1227,16 @@ impl<'a> Vm<'a> {
                 _ => return Err(format!("{name} cannot modify world.contents")),
             }
         }
+        if f.world.vars_proxies.borrow().contains_key(&id) {
+            match name {
+                "Join" | "Find" | "Copy" => {}
+                "Add" | "Insert" => return Err("cannot append to list".into()),
+                "Remove" | "RemoveAll" => return Err("cannot remove from list".into()),
+                "Cut" | "Splice" => return Err("special list may not be cut".into()),
+                "Swap" => return Err("swap not allowed for this list".into()),
+                _ => return Err(format!("{name} cannot modify vars")),
+            }
+        }
         if let Some(result) = self.vis_list_method(name, id, argv)? {
             return Ok(result);
         }
