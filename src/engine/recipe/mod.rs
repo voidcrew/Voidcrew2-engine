@@ -9,6 +9,9 @@ pub(crate) mod seam;
 pub(crate) mod stage;
 
 #[cfg(test)]
+pub(crate) mod sidecar;
+
+#[cfg(test)]
 #[path = "tests/core_expr.rs"]
 mod core_expr;
 

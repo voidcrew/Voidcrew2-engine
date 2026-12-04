@@ -292,6 +292,15 @@ fn stage_bands(when: Option<&Expr>, names: &Names) -> [bool; 3] {
     std::array::from_fn(|b| eval_scalar(expr, names, b as u8) != 0.)
 }
 
+fn always_active(when: Option<&Expr>, names: &Names) -> bool {
+    let Some(expr) = when else {
+        return true;
+    };
+    expr.is_static_condition()
+        && !expr.uses_params()
+        && (0..3u8).all(|b| eval_scalar(expr, names, b) != 0.)
+}
+
 fn compile_scalar_expr(raw: &Node, names: &Names, field: &str) -> Result<Expr, String> {
     let expr = expression(
         raw,
@@ -744,6 +753,12 @@ impl ClassicContext {
         mineral_scans: BTreeMap<TypeId, String>,
         classify_spawn: &mut dyn FnMut(TypeId, &mut BTreeMap<TypeId, Vec<TypeId>>) -> Spawn,
     ) -> Result<Self, String> {
+        let level_count = recipe.names.levels.len();
+        if !(1..=3).contains(&level_count) {
+            return Err(format!(
+                "classic recipes support 1 to 3 levels, got {level_count}"
+            ));
+        }
         let mut biomes = Vec::with_capacity(recipe.classic_biomes.len());
         let mut biome_keys = BTreeMap::new();
         let mut biome_indices = BTreeMap::new();
@@ -824,13 +839,32 @@ impl ClassicContext {
         let mut reader = ClassicDocReader::resolved(paths, &biome_keys);
 
         for (i, stage) in doc.items("stages")?.iter().enumerate() {
+            let kind = stage.named("stage")?;
+            let is_classic_stage = matches!(
+                kind,
+                "terrain" | "ore" | "rivers" | "ruins" | "dock_strip" | "level_links"
+            ) || (kind == "fauna"
+                && stage.get("mode").and_then(|v| v.text().ok()) == Some("classic"));
+            if !is_classic_stage {
+                return Err(format!(
+                    "stage {} ({kind}): non-classic stage is not allowed in a classic recipe",
+                    i + 1
+                ));
+            }
+            if matches!(kind, "terrain" | "level_links" | "fauna")
+                && !always_active(recipe.stages[i].when.as_ref(), &recipe.names)
+            {
+                return Err(format!(
+                    "stage {} ({kind}): {kind} stage must be active in every band",
+                    i + 1
+                ));
+            }
             // A stage whose `when` is statically false across all bands never runs
             // and must not contribute to the classic context.
             let active_bands = stage_bands(recipe.stages[i].when.as_ref(), &recipe.names);
             if !active_bands.iter().any(|&a| a) {
                 continue;
             }
-            let kind = stage.named("stage")?;
             match kind {
                 "terrain" => {
                     let lv = usize::from(req_level(stage, &recipe.names)?);
@@ -888,6 +922,14 @@ impl ClassicContext {
                 }
                 "ruins" => {
                     let lv = usize::from(req_level(stage, &recipe.names)?);
+                    if lv != 0 {
+                        return Err(format!(
+                            "stage {} (ruins): ruins stage is only allowed on surface level '{}', not '{}'",
+                            i + 1,
+                            recipe.names.levels[0],
+                            recipe.names.levels[lv]
+                        ));
+                    }
                     let entries = match stage.get("templates") {
                         Some(rows) => spec_decode::decode_ruin_entries(&mut reader, DocVal::Node(rows))
                             .map_err(|e| format!("stage {} (ruins): {e}", i + 1))?,
@@ -1014,7 +1056,28 @@ impl ClassicContext {
                         kind,
                     )?;
                 }
-                _ => (),
+                _ => unreachable!("non-classic stages rejected above"),
+            }
+        }
+        for (lv, &p) in phase.iter().enumerate() {
+            if p == 0 {
+                return Err(format!(
+                    "level '{}': missing terrain stage",
+                    recipe.names.levels[lv]
+                ));
+            }
+        }
+        if level_count > 1 && !seen_links {
+            return Err(format!(
+                "classic stack with {level_count} levels requires a level_links stage"
+            ));
+        }
+        for (lv, &p) in phase.iter().enumerate() {
+            if p < 7 {
+                return Err(format!(
+                    "level '{}': missing classic fauna stage",
+                    recipe.names.levels[lv]
+                ));
             }
         }
         if let Some(ore) = first_ore {
@@ -1484,6 +1547,13 @@ pub(crate) fn decode(
                 "templates",
             ])?;
             let level = req_level(b, n)?;
+            if level != 0 {
+                return Err(format!(
+                    "ruins stage is only allowed on surface level '{}', not '{}'",
+                    n.levels[0],
+                    n.levels[usize::from(level)]
+                ));
+            }
             let scope = Scope {
                 level: None,
                 locals: &[],

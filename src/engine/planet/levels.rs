@@ -416,6 +416,21 @@ pub(crate) fn stack_hash(
     Ok(hash)
 }
 
+#[cfg(test)]
+pub(crate) fn stack_hash_by_path<'a, L: std::borrow::Borrow<emit::GeneratedLevel>>(
+    levels: &[L],
+    path_of: &(dyn Fn(TypeId) -> &'a str + 'a),
+) -> u64 {
+    if levels.len() == 1 {
+        return emit::hash_level_by_path(levels[0].borrow(), path_of);
+    }
+    let mut hash = noise::stream(levels.len() as u64, 90);
+    for level in levels {
+        hash = noise::stream(hash, emit::hash_level_by_path(level.borrow(), path_of));
+    }
+    hash
+}
+
 pub(super) fn generate_stack(
     spec: &PlanetSpecV2,
     p: &GenParams,

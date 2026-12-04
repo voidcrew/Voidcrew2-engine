@@ -86,7 +86,7 @@ impl Perimeter<'_> {
     pub(crate) fn look(&self, data: &LevelData, i: usize) -> Option<(u8, String)> {
         let w = usize::from(data.width);
         let (x, y) = ((i % w) as i32, (i / w) as i32);
-        let class = &self.interior[&data.classes[usize::from(data.cells[i].class)]];
+        let class = self.interior.get(&data.classes[usize::from(data.cells[i].class)])?;
         let junction = smooth::junction_for(class, |(dx, dy)| self.neighbor(data, x + dx, y + dy))?;
         let state = smooth::icon_state(
             class,
@@ -154,5 +154,33 @@ mod tests {
         // N matches the physical border, E the wall, and NE their shared corner.
         assert_eq!(perimeter.look(&data, 0), Some((21, "loam-21".into())));
         assert_eq!(perimeter.look(&data, 1), Some((0, String::new())));
+    }
+
+    #[test]
+    fn look_returns_none_when_interior_class_missing() {
+        let classes = BTreeMap::new();
+        let tile = Cell {
+            class: 0,
+            area: 0,
+            image: 7,
+            look: 0,
+            flags: 0,
+        };
+        let data = LevelData {
+            width: 1,
+            height: 1,
+            classes: vec![99],
+            area_keys: vec![0],
+            looks: vec![],
+            cells: vec![tile],
+            columns: vec![],
+        };
+        let perimeter = Perimeter {
+            interior: &classes,
+            exterior: BTreeMap::new(),
+            ring: vec![None; 8],
+            image_multiz: false,
+        };
+        assert_eq!(perimeter.look(&data, 0), None);
     }
 }

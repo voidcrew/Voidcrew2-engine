@@ -774,7 +774,9 @@ pub(crate) fn prepare_level(cx: &BridgeCx, job: JobHandle, index: usize, z: u16,
         let selected = out.levels.get(index).ok_or("missing planet job level")?;
         let start = std::time::Instant::now();
         let (perimeter, ordinary_air) = options.map(|opts| {
-            let details = out.recipe.as_ref().ok_or("authored commit options require a recipe job")?;
+            let details = out.recipe.as_ref()
+                .filter(|_| out.is_authored_recipe())
+                .ok_or("authored commit options require a recipe job")?;
             details.commit_options(cx, index, &selected.level.data, opts)
         }).transpose()?.unwrap_or((None, false));
         let (data, columns) = selected.prepared.resolve(cx, &selected.level, perimeter.as_ref())?;

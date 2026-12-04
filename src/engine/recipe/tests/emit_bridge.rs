@@ -679,6 +679,53 @@ fn build_v2_spec_val(
     make_assoc(cx, &top)
 }
 
+fn build_recipe_args_from_sidecar(
+    cx: &crate::engine::bridge::BridgeCx<'_, '_>,
+    recipe: &serde_json::Value,
+    sidecar: &serde_json::Value,
+) -> [crate::runtime::Val; 4] {
+    use crate::engine::bridge::{make_assoc, make_text};
+    use crate::runtime::Val;
+
+    let palette_pairs: Vec<(&str, Val)> = sidecar["palette"]
+        .as_object()
+        .expect("sidecar.palette object")
+        .keys()
+        .map(|p| (p.as_str(), vm_cval(cx, p)))
+        .collect();
+    let palette_val = make_assoc(cx, &palette_pairs);
+
+    let levels_map = sidecar["levels"]
+        .as_object()
+        .expect("sidecar.levels object");
+    let level_entries: Vec<(&str, Val)> = recipe["levels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|lv| {
+            let name = lv.as_str().unwrap();
+            let row = levels_map
+                .get(name)
+                .unwrap_or_else(|| panic!("sidecar.levels missing '{name}'"));
+            let air = row["air"]
+                .as_str()
+                .map_or_else(Val::null, |g| make_text(cx, g));
+            let baseturf = vm_cval(cx, row["baseturf"].as_str().expect("sidecar baseturf"));
+            let table = make_assoc(
+                cx,
+                &[
+                    ("air", air),
+                    ("baseturf", baseturf),
+                    ("classes", build_tile_classes_assoc(cx, &row["classes"])),
+                ],
+            );
+            (name, table)
+        })
+        .collect();
+    let levels_val = make_assoc(cx, &level_entries);
+    [Val::null(), palette_val, levels_val, Val::null()]
+}
+
 fn build_recipe_args(
     cx: &crate::engine::bridge::BridgeCx<'_, '_>,
     v2: &serde_json::Value,
@@ -729,6 +776,7 @@ fn verify_vm_bridge_pair(
     label: &str,
     v2: &serde_json::Value,
     recipe: &serde_json::Value,
+    sidecar: Option<&serde_json::Value>,
     extra_defaults: &[(&str, &str, crate::runtime::TestClassDefault<'_>)],
     runs: &[(u16, u8, u64)],
 ) {
@@ -742,6 +790,9 @@ fn verify_vm_bridge_pair(
     let mut all_paths = BTreeSet::new();
     collect_class_paths(v2, &mut all_paths);
     collect_class_paths(recipe, &mut all_paths);
+    if let Some(sc) = sidecar {
+        collect_class_paths(sc, &mut all_paths);
+    }
     for (cls, _, val) in extra_defaults {
         collect_class_paths(&serde_json::Value::String((*cls).into()), &mut all_paths);
         if let TestClassDefault::ClassPath(_, target) = val {
@@ -754,10 +805,18 @@ fn verify_vm_bridge_pair(
         .map(|(p, parent)| (p.as_str(), parent.as_str()))
         .collect();
 
-    // Populate VM mineral scan_state defaults from the real planet definition so
-    // Definition::decode can derive scan_state directly from VM class_defaults.
+    // Populate VM mineral scan_state defaults from the exported sidecar (when provided)
+    // or synthetic v2 fixture so Definition::decode derives scan_state from VM class_defaults.
     let mut owned_scans: Vec<(String, String)> = Vec::new();
-    if let Some(minerals) = v2.get("ore").and_then(|o| o.get("minerals")).and_then(|m| m.as_object()) {
+    if let Some(sc) = sidecar {
+        if let Some(scans) = sc.get("mineral_scans").and_then(|m| m.as_object()) {
+            for (path, state) in scans {
+                if let Some(s) = state.as_str() {
+                    owned_scans.push((path.clone(), s.to_owned()));
+                }
+            }
+        }
+    } else if let Some(minerals) = v2.get("ore").and_then(|o| o.get("minerals")).and_then(|m| m.as_object()) {
         for (path, info) in minerals {
             if let Some(state) = info.get("scan_state").and_then(|s| s.as_str()) {
                 owned_scans.push((path.clone(), state.to_owned()));
@@ -793,9 +852,12 @@ fn verify_vm_bridge_pair(
         let old_spec = planet::parse_v2(&cx, v2_val)
             .unwrap_or_else(|e| panic!("{label}: bridge_v2::parse failed: {e}"));
 
-        // New side: decode recipe JSON + fresh VM palette/levels through Definition::decode.
+        // New side: decode recipe JSON + sidecar-backed VM palette/levels through Definition::decode.
         let doc = Node::json(&recipe.to_string()).unwrap();
-        let args = build_recipe_args(&cx, v2, recipe, &all_paths);
+        let args = match sidecar {
+            Some(sc) => build_recipe_args_from_sidecar(&cx, recipe, sc),
+            None => build_recipe_args(&cx, v2, recipe, &all_paths),
+        };
         let def = Arc::new(
             Definition::decode(&cx, &doc, &args, 0)
                 .unwrap_or_else(|e| panic!("{label}: Definition::decode failed: {e}")),
@@ -1147,7 +1209,7 @@ fn classic_definition_decode_and_generate_derives_vm_classes_scans_smoothing_and
         "area_limited_icon_smoothing",
         TestClassDefault::ClassPath(11, "/area/planet/surface"),
     )];
-    verify_vm_bridge_pair("toy", &v2, &recipe, &extra_defaults, &[(32, 1, 1042)]);
+    verify_vm_bridge_pair("toy", &v2, &recipe, None, &extra_defaults, &[(32, 1, 1042)]);
 
     // Also verify Definition::decode rejects invalid classic stages through the real entry point.
     let mut all_paths = BTreeSet::new();
@@ -1179,7 +1241,10 @@ fn classic_definition_decode_and_generate_derives_vm_classes_scans_smoothing_and
         let bad_err = Definition::decode(&cx, &bad_doc, &args, 0)
             .err()
             .expect("Definition::decode must reject rivers.loss = 0");
-        assert!(bad_err.contains("loss"), "unexpected error: {bad_err}");
+        assert!(
+            bad_err.contains("loss: expected value in 10..=100"),
+            "unexpected error: {bad_err}"
+        );
 
         // Confirm old side parses via bridge_v2::parse with matching tile_classes/scan_state/smooth_areas.
         let v2_val = build_v2_spec_val(&cx, &v2);
@@ -1322,10 +1387,13 @@ fn vm_bridge_parity_real_single_level_lava_big() {
         serde_json::from_str(include_str!("recipes/classic/lava_big.v2.json")).unwrap();
     let recipe: serde_json::Value =
         serde_json::from_str(include_str!("recipes/classic/lava_big.recipe.json")).unwrap();
+    let sidecar: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/lava_big.sidecar.json")).unwrap();
     verify_vm_bridge_pair(
         "lava_big",
         &v2,
         &recipe,
+        Some(&sidecar),
         &[],
         &[(123, 1, 1042), (255, 2, 2718), (510, 1, 1042)],
     );
@@ -1349,6 +1417,7 @@ fn vm_bridge_parity_real_single_level_lava_big() {
         "lava_big_vm_derived_scans_and_smooth",
         &v2_smooth,
         &recipe_vm_scans,
+        Some(&sidecar),
         &extra_defaults,
         &[(123, 1, 1042)],
     );
@@ -1360,11 +1429,259 @@ fn vm_bridge_parity_real_three_level_snow_deep() {
         serde_json::from_str(include_str!("recipes/classic/snow_deep.v2.json")).unwrap();
     let recipe: serde_json::Value =
         serde_json::from_str(include_str!("recipes/classic/snow_deep.recipe.json")).unwrap();
+    let sidecar: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/snow_deep.sidecar.json")).unwrap();
     verify_vm_bridge_pair(
         "snow_deep",
         &v2,
         &recipe,
+        Some(&sidecar),
         &[],
-        &[(123, 1, 1042), (255, 2, 2718)],
+        &[(123, 1, 1042), (255, 2, 2718), (510, 1, 1042)],
     );
+}
+
+#[test]
+fn classic_recipe_job_refuses_authored_commit_options() {
+    use crate::engine::{
+        bridge::{BridgeCx, make_assoc, make_list},
+        jobs::{JobSpec, JobStatus},
+        recipe::input::Inputs,
+    };
+    use crate::runtime::{TestClassDefault, Val, with_custom_classes_vm};
+
+    let recipe: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/lava_big.recipe.json")).unwrap();
+    let sidecar: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/lava_big.sidecar.json")).unwrap();
+    let mut all_paths = BTreeSet::new();
+    collect_class_paths(&recipe, &mut all_paths);
+    collect_class_paths(&sidecar, &mut all_paths);
+    let class_defs = ordered_class_defs(&all_paths);
+    let class_refs: Vec<(&str, &str)> = class_defs
+        .iter()
+        .map(|(p, parent)| (p.as_str(), parent.as_str()))
+        .collect();
+    let defaults: [(&str, &str, TestClassDefault<'_>); 0] = [];
+    with_custom_classes_vm(&class_refs, &defaults, |vm| {
+        let frame = vm.standalone_frame(Val::null(), 0);
+        let cx = BridgeCx {
+            vm,
+            frame: &frame,
+            depth: 0,
+            func: "rd_level_commit_begin",
+        };
+        let doc = Node::json(&recipe.to_string()).unwrap();
+        let args = build_recipe_args_from_sidecar(&cx, &recipe, &sidecar);
+        let def = Arc::new(Definition::decode(&cx, &doc, &args, 0).unwrap());
+        let def_clone = def.clone();
+        let handle = vm
+            .engine
+            .jobs
+            .submit(
+                0,
+                JobSpec {
+                    system: "recipe",
+                    seed: 1042,
+                    deadline_tick: None,
+                    latency_ticks: None,
+                    bytes_hint: 0,
+                    run: Box::new(move |gcx| {
+                        def_clone.generate(123, 123, 1, &Inputs::default(), gcx)
+                    }),
+                },
+            )
+            .expect("submit classic recipe job");
+        while vm.engine.jobs.status(handle).unwrap() != JobStatus::Done {
+            vm.engine.jobs.pump(vm);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Passing authored commit options (ordinary_air or a perimeter ring) on a
+        // classic recipe job must be refused just like the old v2 route, preventing
+        // any reach into perimeter.rs:89.
+        let air_opts = make_assoc(&cx, &[("ordinary_air", Val::num(1.))]);
+        let err = planet::v2::prepare_level(&cx, handle, 0, 1, 1, 1, &[], Some(air_opts))
+            .err()
+            .expect("classic job must refuse ordinary_air commit options");
+        assert_eq!(err, "authored commit options require a recipe job");
+
+        let ring_len = 2 * (123 + 123) + 4;
+        let ring = make_list(&cx, &vec![Val::null(); ring_len]);
+        let classes = make_assoc(&cx, &[]);
+        let perim_opts = make_assoc(
+            &cx,
+            &[
+                ("ring", ring),
+                ("classes", classes),
+                ("image_multiz", Val::num(1.)),
+            ],
+        );
+        let err = planet::v2::prepare_level(&cx, handle, 0, 1, 1, 1, &[], Some(perim_opts))
+            .err()
+            .expect("classic job must refuse perimeter commit options");
+        assert_eq!(err, "authored commit options require a recipe job");
+    });
+}
+
+// Stored old-route path-canonical hashes captured through the production VM decoder
+// (`planet::parse_v2` + `planet_emit::generate`) for real `lava_big` and 3-level `snow_deep`
+// across sizes 123, 255, 510 and bands 0..=2, plus the non-null smooth_areas variant.
+// Every shared `(planet, size, band, seed)` matches `STORED_OLD_ROUTE_PATH_HASHES`
+// from `PreviewPaths::decode` bit-for-bit, proving VM class-id independence.
+const STORED_PARSE_V2_LAVA_BIG: &[(u16, u8, u64, u64)] = &[
+    (123, 0, 1042, 0xe58de3b45129d872),
+    (123, 1, 1042, 0x83c9edc54c2316a7),
+    (123, 2, 1042, 0x23b77b3be789ceb1),
+    (255, 0, 1042, 0x89011ccc6aa013d6),
+    (255, 1, 1042, 0x996b34783232faed),
+    (255, 2, 1042, 0x17b91be3b6ed481e),
+    (510, 0, 1042, 0x512534cbe5c2ae32),
+    (510, 1, 1042, 0x9c5e478de132f54b),
+    (510, 2, 1042, 0xdbee1e0d5d567abc),
+    (255, 2, 2718, 0x4927ad9b0fa3b957),
+];
+
+const STORED_PARSE_V2_SNOW_DEEP: &[(u16, u8, u64, u64)] = &[
+    (123, 0, 1042, 0x36cce2be3f2608f2),
+    (123, 1, 1042, 0xa17aefdcd00316e8),
+    (123, 2, 1042, 0x03dc04ce0c155897),
+    (255, 0, 1042, 0x66e48ef3567a67af),
+    (255, 1, 1042, 0x66f7b4d6d43a7102),
+    (255, 2, 1042, 0x8613f84999991e58),
+    (510, 0, 1042, 0xbffc6208aee4aeac),
+    (510, 1, 1042, 0x5de7d9749baa9f06),
+    (510, 2, 1042, 0x0353fca2060ae36b),
+    (255, 2, 2718, 0xa67cdc3fa0bb6609),
+];
+
+const STORED_PARSE_V2_LAVA_BIG_SMOOTH: &[(u16, u8, u64, u64)] = &[
+    (123, 1, 1042, 0x4b47c9f071154cb8),
+];
+
+#[test]
+fn stored_parse_v2_path_hashes_lava_big_and_snow_deep() {
+    use crate::engine::{
+        bridge::BridgeCx,
+        planet::spec::{GenParams, emit as planet_emit, levels::stack_hash_by_path},
+        recipe::input::Inputs,
+    };
+    use crate::runtime::{TestClassDefault, Val, with_custom_classes_vm};
+
+    let lava_v2: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/lava_big.v2.json")).unwrap();
+    let lava_rec: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/lava_big.recipe.json")).unwrap();
+    let lava_sc: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/lava_big.sidecar.json")).unwrap();
+    let snow_v2: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/snow_deep.v2.json")).unwrap();
+    let snow_rec: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/snow_deep.recipe.json")).unwrap();
+    let snow_sc: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/snow_deep.sidecar.json")).unwrap();
+    let mut lava_v2_smooth = lava_v2.clone();
+    lava_v2_smooth["smooth_areas"] = serde_json::json!([[0], null]);
+    let mut lava_rec_vm_scans = lava_rec.clone();
+    for stage in lava_rec_vm_scans["stages"].as_array_mut().unwrap() {
+        if stage["stage"] == "ore" {
+            stage.as_object_mut().unwrap().remove("scan_state");
+        }
+    }
+
+    let cases: [(&str, serde_json::Value, serde_json::Value, serde_json::Value, Vec<(&str, &str, TestClassDefault<'_>)>, &[(u16, u8, u64, u64)]); 3] = [
+        ("lava_big", lava_v2, lava_rec, lava_sc.clone(), vec![], STORED_PARSE_V2_LAVA_BIG),
+        ("snow_deep", snow_v2, snow_rec, snow_sc, vec![], STORED_PARSE_V2_SNOW_DEEP),
+        (
+            "lava_big_vm_derived_scans_and_smooth",
+            lava_v2_smooth,
+            lava_rec_vm_scans,
+            lava_sc,
+            vec![(
+                "/area/overmap_encounter/planetoid/lava",
+                "area_limited_icon_smoothing",
+                TestClassDefault::ClassPath(11, "/area/overmap_encounter/planetoid/lava"),
+            )],
+            STORED_PARSE_V2_LAVA_BIG_SMOOTH,
+        ),
+    ];
+
+    for (label, v2, recipe, sidecar, extra_defaults, expected_rows) in cases {
+        let mut all_paths = BTreeSet::new();
+        collect_class_paths(&v2, &mut all_paths);
+        collect_class_paths(&recipe, &mut all_paths);
+        collect_class_paths(&sidecar, &mut all_paths);
+        let class_defs = ordered_class_defs(&all_paths);
+        let class_refs: Vec<(&str, &str)> = class_defs
+            .iter()
+            .map(|(p, parent)| (p.as_str(), parent.as_str()))
+            .collect();
+        let mut owned_scans: Vec<(String, String)> = Vec::new();
+        if let Some(scans) = sidecar.get("mineral_scans").and_then(|m| m.as_object()) {
+            for (path, state) in scans {
+                if let Some(s) = state.as_str() {
+                    owned_scans.push((path.clone(), s.to_owned()));
+                }
+            }
+        }
+        let mut defaults: Vec<(&str, &str, TestClassDefault<'_>)> = owned_scans
+            .iter()
+            .map(|(p, s)| (p.as_str(), "scan_state", TestClassDefault::Text(s.as_str())))
+            .collect();
+        for (cls, field, val) in &extra_defaults {
+            defaults.push((
+                *cls,
+                *field,
+                match val {
+                    TestClassDefault::Text(s) => TestClassDefault::Text(s),
+                    TestClassDefault::ClassPath(tag, t) => TestClassDefault::ClassPath(*tag, t),
+                },
+            ));
+        }
+        let levels = recipe["levels"].as_array().unwrap().len() as u8;
+        with_custom_classes_vm(&class_refs, &defaults, |vm| {
+            let frame = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx {
+                vm,
+                frame: &frame,
+                depth: 0,
+                func: "rd_planet_define",
+            };
+            let v2_val = build_v2_spec_val(&cx, &v2);
+            let old_spec = planet::parse_v2(&cx, v2_val)
+                .unwrap_or_else(|e| panic!("{label}: parse_v2 failed: {e}"));
+            let doc = Node::json(&recipe.to_string()).unwrap();
+            let args = build_recipe_args_from_sidecar(&cx, &recipe, &sidecar);
+            let def = Arc::new(
+                Definition::decode(&cx, &doc, &args, 0)
+                    .unwrap_or_else(|e| panic!("{label}: Definition::decode failed: {e}")),
+            );
+            let path_of = |id: u32| -> &str { cx.vm.class_paths[id as usize].as_str() };
+            for &(size, band, seed, expected) in expected_rows {
+                let params = GenParams {
+                    levels,
+                    seed,
+                    width: size,
+                    height: size,
+                    band,
+                };
+                let old = planet_emit::generate(&old_spec, &params, &NoCx(seed))
+                    .unwrap_or_else(|e| panic!("{label} ({size} b{band} s{seed}): parse_v2 generate failed: {e}"));
+                let old_ph = stack_hash_by_path(&old.levels, &path_of);
+                assert_eq!(
+                    old_ph, expected,
+                    "{label} ({size} b{band} s{seed}): parse_v2 path hash drifted: got {old_ph:#018x}, expected {expected:#018x}"
+                );
+                let boxed = def
+                    .generate(size, size, band, &Inputs::default(), &NoCx(seed))
+                    .unwrap_or_else(|e| panic!("{label} ({size} b{band} s{seed}): recipe generate failed: {e}"));
+                let out = boxed.downcast_ref::<Output>().unwrap();
+                let rec_ph = stack_hash_by_path(&out.generated_levels(), &path_of);
+                assert_eq!(
+                    rec_ph, expected,
+                    "{label} ({size} b{band} s{seed}): recipe VM path hash drifted: got {rec_ph:#018x}, expected {expected:#018x}"
+                );
+            }
+        });
+    }
 }
