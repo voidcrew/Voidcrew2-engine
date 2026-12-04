@@ -2491,6 +2491,7 @@ mod client_category_tests {
 
 fn measured_drain(vm: &Vm<'_>) {
     let _pressure = serve_samples::Phase::Vm.enter();
+    let _wire = serve_samples::WireStage::VmDrain.time();
     let _timer = Timer::start(Stage::Drain);
     vm.drain();
 }
@@ -4826,7 +4827,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         clear_last_target(&vm.world);
                         let world_work = profiler::stage("world tick and client Stat");
                         let vm_phase = serve_samples::Phase::Vm.enter();
-                        vm.world_tick();
+                        {
+                            let _timer = serve_samples::WireStage::WorldTick.time();
+                            vm.world_tick();
+                        }
                         // DD's per-tick client update runs the due `client/Stat`
                         // cycles, for links that are fully connected.
                         vm.set_stat_ready(server.stat_ready_clients());

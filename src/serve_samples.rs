@@ -84,11 +84,11 @@ impl Drop for WorkerCpu {
 pub(crate) enum WireStage {
     StaleImageLooks, UnheldImages, RetiredAnimations, Hud, Views, Mutations,
     Visibility, Images, Animations, Prepare, Workers, Verbs, Outbound,
-    CommandDispatch, TopicDispatch, ClientStat, ClientLogin,
+    CommandDispatch, TopicDispatch, ClientStat, ClientLogin, VmDrain, WorldTick, JobCollection,
 }
 
 impl WireStage {
-    const COUNT: usize = Self::ClientLogin as usize + 1;
+    const COUNT: usize = Self::JobCollection as usize + 1;
 
     pub(crate) fn time(self) -> Option<WireStageTimer> {
         ENABLED.get().then(|| WireStageTimer(self, Instant::now()))
@@ -98,7 +98,8 @@ impl WireStage {
         let names = ["stale_image_looks", "unheld_images", "retired_animations",
             "hud", "views", "mutations", "visibility", "images", "animations",
             "map_prepare", "map_workers", "verbs", "outbound",
-            "dm_command_dispatch", "dm_topic_dispatch", "dm_client_stat", "dm_client_login"];
+            "dm_command_dispatch", "dm_topic_dispatch", "dm_client_stat", "dm_client_login",
+            "vm_drain", "world_tick", "job_collection"];
         let times = WIRE_STAGES.replace([Duration::ZERO; Self::COUNT]);
         names.into_iter().zip(times).map(|(name, time)| {
             (name.to_owned(), json!(time.as_micros() as u64))
@@ -307,6 +308,7 @@ impl Window {
             "connections": connections, "queued_bytes": queued_bytes, "commands": commands.len(),
             "pending_tasks": vm.pending.borrow().len(), "runtime_total": runtime_total, "runtime_sites": runtime_sites,
             "storage": storage, "wire_stage_us": WireStage::take(),
+            "jobs": vm.engine.jobs.stats().into_iter().collect::<std::collections::BTreeMap<_, _>>(),
             "pixel_activity": vm.icon_store.pixel_activity(),
             "objects": {"mobs": objects[0], "objs": objects[1], "arena_turfs": objects[2], "areas": objects[3],
                 "other_datums": objects[4], "arena_slots": slots, "virtual_cells": virtual_cells,

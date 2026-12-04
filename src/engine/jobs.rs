@@ -911,6 +911,7 @@ impl JobSystem {
         if self.pool.next_pump.load(Ordering::Acquire) > now {
             return;
         }
+        let _timer = crate::serve_samples::WireStage::JobCollection.time();
         for event in self.collect(now) {
             let (h, status) = (event.handle, event.status);
             self.log(event);
