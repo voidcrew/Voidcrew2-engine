@@ -3510,7 +3510,7 @@ impl Server {
             && matches!(c.phase, Phase::StartingClient | Phase::Active))?;
         let world = self.world.as_mut()?;
         let mut sink = LiveOverlays::new(world);
-        let body = super::wire::client_appearance_body(vm, &self.config.resources, verbs, cursor, &mut sink)?;
+        let body = super::wire::client_appearance_body(vm, &self.config.resources, object, verbs, cursor, &mut sink)?;
         let mut stale = sink.recycled;
         let (id, _, recycled) = world.intern_appearance(body);
         if recycled { stale.push(id); }
@@ -3529,6 +3529,23 @@ impl Server {
             });
         }
         Some(id)
+    }
+
+    /// `client.color` changed. The colour rides on the client's own appearance,
+    /// so stock sends that appearance and its bind again, then an empty
+    /// `0x0007`, which makes the client draw its map with the new colour.
+    /// Nothing is sent when the appearance comes out the same.
+    pub fn refresh_client_color(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u16], cursor: Val) {
+        let before = self.clients.iter().find(|c| c.vm_client == Some(object)).and_then(|c| c.desktop_appid);
+        let Some(id) = self.refresh_client_appearance(vm, object, verbs, cursor) else { return };
+        if before == Some(id) {
+            return;
+        }
+        if let Some(c) = self.clients.iter_mut()
+            .find(|c| c.vm_client == Some(object) && c.phase == Phase::Active && c.sent_refresh)
+        {
+            c.send(S2C_WORLDSTATE, &EMPTY_TABLE_BODY);
+        }
     }
 
     /// Bound address, useful when `config.listen` uses port 0.
@@ -10190,6 +10207,49 @@ mod tests {
             assert_ne!(id, clear);
             assert!(server.clients[1].out.to_vec().is_empty());
             assert!(server.clients[1].desktop_appid.is_none());
+        });
+    }
+
+    /// `client.color` rides on the client's own appearance. Stock sent a 56
+    /// byte `0x0026`, the bind and an empty `0x0007` for `"#88aaff"`.
+    #[test]
+    fn client_color_rebinds_the_client_appearance_and_refreshes_the_view() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let client = vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]);
+            // Name the var before the first appearance is built.
+            vm.set_field_by_name(Val::object(client), "color", Val::null());
+            let (mut link, _peer) = loopback_client();
+            link.phase = Phase::Active;
+            link.key = Some(321);
+            link.sent_refresh = true;
+            link.vm_client = Some(client);
+            server.clients.push(link);
+            let plain = server.refresh_client_appearance(vm, client, &[], Val::null()).unwrap();
+            let before = plain_frames(&server.clients[0]).len();
+            // No colour yet: the appearance comes out the same and nothing is sent.
+            server.refresh_client_color(vm, client, &[], Val::null());
+            assert_eq!(plain_frames(&server.clients[0]).len(), before);
+            // client.color = "#88aaff"
+            let color = Val { tag: 0x06, data: vm.alloc_string("#88aaff".into()) };
+            vm.set_field_by_name(Val::object(client), "color", color);
+            server.refresh_client_color(vm, client, &[], Val::null());
+            let frames = plain_frames(&server.clients[0]);
+            let sent = &frames[before..];
+            assert_eq!(
+                sent.iter().map(|frame| frame.0).collect::<Vec<_>>(),
+                vec![S2C_APPEARANCE, S2C_CLIENTBIND, S2C_WORLDSTATE],
+            );
+            let record = AppearanceRecord::decode(&sent[0].1, false).unwrap();
+            assert_eq!(record.vars.color, [0x88, 0xaa, 0xff, 0xff]);
+            assert_ne!(record.id, plain);
+            assert_eq!(sent[0].1.len(), 56);
+            assert_eq!(sent[1].1, WireWorld::clientbind_body(record.id));
+            assert_eq!(sent[2].1, EMPTY_TABLE_BODY.to_vec());
+            // The same colour again: nothing more.
+            server.refresh_client_color(vm, client, &[], Val::null());
+            assert_eq!(plain_frames(&server.clients[0]).len(), frames.len());
         });
     }
 

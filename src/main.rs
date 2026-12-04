@@ -1926,6 +1926,9 @@ fn publish_outbound(
                 Outbound::MousePointer { client, value } => {
                     eprintln!("[out] mouse pointer={value:?} target={client}");
                 }
+                Outbound::ClientColor { client } => {
+                    eprintln!("[out] client color target={client}");
+                }
                 Outbound::PopupMenus { client, enabled } => {
                     eprintln!("[out] popup menus enabled={enabled} target={client}");
                 }
@@ -2117,6 +2120,12 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         Outbound::MousePointer { client, value } => {
             let verbs = net::wire::live_verb_ids(vm, Val::object(client));
             server.refresh_client_appearance(vm, client, &verbs, value);
+        }
+        Outbound::ClientColor { client } => {
+            let object = Val::object(client);
+            let verbs = net::wire::live_verb_ids(vm, object);
+            let cursor = vm.field_by_name(object, "mouse_pointer_icon").unwrap_or_else(Val::null);
+            server.refresh_client_color(vm, client, &verbs, cursor);
         }
         Outbound::PopupMenus { client, enabled } => server.set_popup_menus(client, enabled),
         Outbound::VerbPanel { client, enabled } => server.set_verb_panel(client, enabled),

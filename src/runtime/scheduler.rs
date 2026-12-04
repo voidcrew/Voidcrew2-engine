@@ -764,6 +764,7 @@ impl<'a> Vm<'a> {
                     let Some(body) = crate::net::messages::client_dir(dir) else { continue };
                     Outbound::Frame { clients: vec![client], typ: crate::net::messages::S2C_CLIENT_DIR, body }
                 }
+                ClientDraw::Color => Outbound::ClientColor { client },
             };
             self.outbound.borrow_mut().push(action);
         }

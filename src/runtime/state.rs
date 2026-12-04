@@ -1850,9 +1850,11 @@ impl WorldState {
     }
 
     /// A var of a client changed value. Only `dir` and `color` are queued.
-    fn note_client_write(&self, client: u32, _id: u32, is_dir: bool) {
+    fn note_client_write(&self, client: u32, id: u32, is_dir: bool) {
         let draw = if is_dir {
             ClientDraw::Dir
+        } else if self.strings.get(id as usize).is_some_and(|name| name == "color") {
+            ClientDraw::Color
         } else {
             return;
         };
@@ -1868,6 +1870,8 @@ impl WorldState {
 pub(crate) enum ClientDraw {
     /// `client.dir`: which way the map is turned.
     Dir,
+    /// `client.color`: the colour or matrix over the whole map.
+    Color,
 }
 
 /// The bytecode field cache and dynamic writes share coercion, observers and barriers.
@@ -2354,6 +2358,8 @@ pub(crate) enum Outbound {
     /// `winset(player, control, params)` (0x10c).
     WinSet { clients: Vec<u32>, control: String, params: String },
     MousePointer { client: u32, value: Val },
+    /// `client.color` changed: the client's own appearance carries it.
+    ClientColor { client: u32 },
     PopupMenus { client: u32, enabled: bool },
     VerbPanel { client: u32, enabled: bool },
     ControlFreak { client: u32, value: u16 },
@@ -3192,6 +3198,7 @@ pub(super) mod multi_vm_tests {
                 "parent_type", "transform", "time", "timeofday", "realtime", "tick_lag",
                 "tick_usage", "fps", "log", "maxx", "maxy", "maxz", "blur", "glow",
                 cfg.tag, "second_glow", "inactivity", "control_freak", "preload_rsc", "show_verb_panel",
+                "color",
             ]
             .into_iter()
             .map(String::from)

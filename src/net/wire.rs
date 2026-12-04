@@ -3068,13 +3068,26 @@ fn own_mob_word(base: u32, moved: bool) -> u32 {
 
 /// Stock binds a /client appearance containing its current verb list and
 /// mouse_pointer_icon in the first cursor slot, including the null default.
+/// `client.color` rides on it the way an atom's colour rides on the atom's
+/// appearance: a plain colour in the colour var, a matrix in the matrix var.
+/// Stock's frame for `client.color = "#88aaff"` on a client with no verbs
+/// carries 56 bytes, this record with the four colour bytes.
 pub(super) fn client_appearance_body(
-    vm: &Vm<'_>, resources: &[ResourceFile], verbs: &[u16], cursor: Val, sink: &mut dyn OverlaySink,
+    vm: &Vm<'_>, resources: &[ResourceFile], client: u32, verbs: &[u16], cursor: Val, sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(world::APP_CLIENT)?;
     record.id = 0;
     record.verbs = verbs.iter().map(|&v| u32::from(v)).collect();
     record.pointers[0] = cursor_pointer(vm, resources, cursor, sink);
+    let rgba = color_any(vm, client);
+    match color_value_own(vm, client, rgba) {
+        Some(ColorValue::Matrix(matrix)) => {
+            record.vars.color = [255, 255, 255, rgba[3]];
+            record.vars.color_matrix = Some(matrix);
+        }
+        Some(ColorValue::Plain(plain)) => record.vars.color = plain,
+        None => record.vars.color = rgba,
+    }
     Some(live_record_body(vm, &record))
 }
 

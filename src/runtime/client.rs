@@ -1019,6 +1019,17 @@ mod tag_default_tests {
     }
 
     #[test]
+    fn color_write_queues_a_private_appearance_refresh() {
+        crate::runtime::with_test_vm(|vm| {
+            let client = vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]);
+            let mut frame = vm.standalone_frame(Val::object(client), 0);
+            let value = Val { tag: 6, data: vm.alloc_string("#88aaff".into()) };
+            set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, vm.string_ids("color")[0], value, None);
+            assert!(matches!(vm.take_outbound().as_slice(), [Outbound::ClientColor { client: target }] if *target == client));
+        });
+    }
+
+    #[test]
     fn native_allow_upload_returns_one_for_small_and_large_files() {
         crate::runtime::with_test_vm(|vm| {
             let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
