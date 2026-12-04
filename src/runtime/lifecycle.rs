@@ -320,7 +320,7 @@ impl Vm<'_> {
 
 fn http_get_raw(rest: &str, method: &str) -> Option<(String, Vec<(String, String)>, String)> {
     use std::io::{Read, Write};
-    use std::net::{TcpStream, ToSocketAddrs};
+    use std::net::TcpStream;
     use std::time::Duration;
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -330,7 +330,17 @@ fn http_get_raw(rest: &str, method: &str) -> Option<(String, Vec<(String, String
         Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (h, p.parse::<u16>().ok()?),
         _ => (authority, 80),
     };
-    let addr = (host, port).to_socket_addrs().ok()?.next()?;
+    // Only this machine. The engine never contacts BYOND or any other outside host: a remote
+    // address is not even resolved, and the call fails the way an unreachable server does.
+    let ip: std::net::IpAddr = if host.eq_ignore_ascii_case("localhost") {
+        std::net::Ipv4Addr::LOCALHOST.into()
+    } else {
+        host.trim_start_matches('[').trim_end_matches(']').parse().ok()?
+    };
+    if !ip.is_loopback() {
+        return None;
+    }
+    let addr = std::net::SocketAddr::new(ip, port);
     let timeout = Duration::from_millis(500);
     let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
