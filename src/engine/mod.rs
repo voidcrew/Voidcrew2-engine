@@ -2,7 +2,6 @@
 
 pub(crate) mod bridge;
 pub(crate) mod error_codes;
-mod air;
 mod ai_sense;
 mod level_path;
 mod census;
@@ -30,7 +29,6 @@ pub(crate) mod world_read;
 use bridge::BridgeEntry;
 
 pub(crate) struct Engine {
-    air: air::Air,
     ai_sense: ai_sense::State,
     level_path: level_path::State,
     pub(crate) bands: level::bridge::Sessions,
@@ -48,7 +46,6 @@ pub(crate) struct Engine {
 impl Engine {
     pub(crate) fn new(workers: usize) -> Self {
         Self {
-            air: Default::default(),
             ai_sense: Default::default(),
             level_path: Default::default(),
             bands: Default::default(),
@@ -72,10 +69,6 @@ struct System {
 
 // Register an implemented system here to expose its functions and capability together.
 const SYSTEMS: &[System] = &[System {
-    name: "air",
-    version: 1,
-    entries: air::entries,
-}, System {
     name: "level_path",
     version: 1,
     entries: level_path::entries,
