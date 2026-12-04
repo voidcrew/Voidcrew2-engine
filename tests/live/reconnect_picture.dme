@@ -1,0 +1,117 @@
+// Exercise a constructor which yields before the returning mob is attached.
+// A fresh world has no light or visible turfs at the boot camera.
+#include "reconnect_picture.dmf"
+
+/world
+    name = "Reconnect picture"
+    maxx = 24
+    maxy = 24
+    maxz = 2
+    view = 2
+    fps = 10
+    turf = /turf/dark
+    mob = /mob/player
+
+/turf/dark
+    name = "empty fallback"
+
+/turf/deck
+    name = "lit deck"
+    icon = 'runtimeicon_mask.dmi'
+    icon_state = "right_leg"
+    plane = 0
+
+/obj/lamp
+    name = "deck light"
+    icon = 'runtimeicon_mask.dmi'
+    icon_state = "right_leg"
+    plane = 0
+    luminosity = 3
+
+/obj/master
+    name = "deck plane"
+    appearance_flags = PLANE_MASTER
+    plane = 0
+    screen_loc = "CENTER"
+    render_target = "*deck"
+
+/obj/relay
+    name = "deck relay"
+    plane = 1
+    screen_loc = "CENTER"
+    render_source = "*deck"
+
+/obj/badge
+    name = "station badge"
+    plane = 2
+    icon = 'runtimeicon_mask.dmi'
+    icon_state = "right_leg"
+    screen_loc = "1,1"
+
+/world/New()
+    ..()
+    for(var/x in 13 to 20)
+        for(var/y in 13 to 20)
+            new /turf/deck(locate(x,y,2))
+    new /obj/lamp(locate(16,17,2))
+
+/mob/player
+    name = "station body"
+    icon = 'runtimeicon_mask.dmi'
+    icon_state = "right_leg"
+    var/visits = 0
+    var/list/panel
+
+/mob/player/Login()
+    visits++
+    if(visits == 1)
+        loc = locate(16,16,2)
+    name = "station body"
+    if(!panel)
+        panel = list(new /obj/master, new /obj/relay, new /obj/badge)
+    client.screen += panel
+    client.eye = src
+    if(fexists("ghost.txt"))
+        name = "station ghost"
+        invisibility = 50
+        see_invisible = 50
+    if(fexists("lobby.txt"))
+        name = "lobby viewer"
+        invisibility = 101
+        client.eye = locate(17,16,2)
+        client.perspective = EYE_PERSPECTIVE
+
+/client
+    var/visit
+    var/moves = 0
+
+/client/New()
+    visit = text2num(file2text("visits.txt")) + 1
+    fdel("visits.txt")
+    text2file("[visit]", "visits.txt")
+    if(visit > 1)
+        sleep(3)
+    . = ..()
+    var/mob/player/p = mob
+    text2file("join [visit] [p.visits] [p.x] [p.y] [p.z]", "events.txt")
+    spawn(4)
+        checkpoint("early")
+        sleep(110)
+        checkpoint("still")
+        if(visit == 1 && fexists("reboot.txt"))
+            world.Reboot()
+
+/client/Move(loc, dir)
+    . = ..()
+    if(.)
+        moves++
+        spawn(3)
+            checkpoint("moved")
+
+/client/proc/checkpoint(stage)
+    var/mob/player/p = mob
+    if(!p || p.client != src)
+        return
+    var/label = "[stage]-[visit]"
+    text2file("[label] [p.x] [p.y] [p.z] [p.visits] [moves] [screen.len]", "events.txt")
+    src << output("RD_PICTURE [label]", "rdpicture")

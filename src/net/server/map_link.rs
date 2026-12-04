@@ -214,6 +214,9 @@ impl MapLink {
             .as_ref()
             .map_or(false, |sent| sent.viewport() != viewport);
         if !self.sent_refresh {
+            // New may have yielded before assigning client.mob. A later VM
+            // view sync has now resolved its turf and staged the actual eye.
+            self.player_ready = true;
             return true;
         }
         // A turn in place is not a viewport change. Matching DD, the new

@@ -33,6 +33,7 @@ Scripts repeat. One command per line. # begins a comment on its own line:
   click-screen [ICON-X] ICON-Y NAME  (left click a named HUD object, default X 24; requires --clients 1 --picture)
   wait-picture MARKER       (wait for a server picture marker, --clients 1 --picture required)
   pull-first-packet NAME    (read the first packet of the last matching file offer into the picture receipt)
+  quit                      (send the native voluntary quit and observe the server's close reason)
   speak TEXT   open   close    (Voidcrew connected-player benchmark actions)
   idle SECONDS (fractional seconds allowed)
 The client treats static resources as cached and acknowledges tgui windows without rendering.";
@@ -109,6 +110,7 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
         let invalid = || format!("invalid script line {}: {line:?}", i + 1);
         let action = match verb {
             "idle" => Action::Idle(seconds(arg, 43200.0)?),
+            "quit" if arg.is_empty() => Action::Send("quit", C2S_QUIT, Vec::new()),
             "walk" | "turn" => {
                 let dir = match arg {
                     "north" => DIR_NORTH,
