@@ -122,6 +122,19 @@ impl<'a> Vm<'a> {
     /// `A <op> B` through a datum's own `operator<op>` proc (`symbol` is e.g. "|" or
     /// "|="): `Some(result)` when A's type defines one. Built-in datums (/matrix,
     /// /icon, /sound, ...) keep their built-in arithmetic.
+    pub(crate) fn has_operator(&self, a: Val, symbol: &str) -> bool {
+        if a.tag != 0x29 || self.builtin_types.borrow().contains_key(&a.data) {
+            return false;
+        }
+        let Some(class) = self.heap().class_of(a.data) else {
+            return false;
+        };
+        if self.class_paths.get(class as usize).is_some_and(|p| p == "/icon" || p == "/matrix" || p == "/sound") {
+            return false;
+        }
+        self.class_method(class as usize, &format!("operator{symbol}")).is_some()
+    }
+
     pub(crate) fn call_operator(&self, f: &Frame, a: Val, symbol: &str, b: Val, depth: usize) -> Result<Option<Val>, String> {
         self.call_operator_args(f, a, symbol, &[b], depth)
     }

@@ -2043,7 +2043,11 @@ impl<'a> Vm<'a> {
                 0x140 | 0x141 => {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
-                    let eq = self.equivalent(f, a, b);
+                    let eq = if let Some(r) = self.call_operator(f, a, "~=", b, depth)? {
+                        self.truthy(&r)
+                    } else {
+                        self.equivalent(f, a, b)
+                    };
                     let t = if op == 0x140 { eq } else { !eq };
                     f.flag = t;
                     stack.push(Val::num(if t { 1.0 } else { 0.0 }));
@@ -2706,6 +2710,10 @@ impl<'a> Vm<'a> {
                 0x176 => {
                     let b = stack.pop().unwrap_or_else(Val::null);
                     let a = stack.pop().unwrap_or_else(Val::null);
+                    if let Some(r) = self.call_operator(f, a, "%%", b, depth)? {
+                        stack.push(r);
+                        continue;
+                    }
                     if let Some(rule) = self.arith_rule("%%", a, b) {
                         if let Some(error) = self.arith_error(f, "%%", a, b, &rule) {
                             return Err(error);
@@ -4063,6 +4071,10 @@ impl<'a> Vm<'a> {
                 0x82 => {
                     let bv = stack.pop().unwrap_or(Val::null());
                     let av = stack.pop().unwrap_or(Val::null());
+                    if let Some(r) = self.call_operator(f, av, "<<", bv, depth)? {
+                        stack.push(r);
+                        continue;
+                    }
                     if let Some(rule) = self.arith_rule("<<", av, bv) {
                         if let Some(error) = self.arith_error(f, "<<", av, bv, &rule) {
                             return Err(error);
@@ -4077,6 +4089,10 @@ impl<'a> Vm<'a> {
                 0x83 => {
                     let bv = stack.pop().unwrap_or(Val::null());
                     let av = stack.pop().unwrap_or(Val::null());
+                    if let Some(r) = self.call_operator(f, av, ">>", bv, depth)? {
+                        stack.push(r);
+                        continue;
+                    }
                     if let Some(rule) = self.arith_rule(">>", av, bv) {
                         if let Some(error) = self.arith_error(f, ">>", av, bv, &rule) {
                             return Err(error);
@@ -4718,6 +4734,17 @@ impl<'a> Vm<'a> {
                     let b = stack.pop().unwrap_or(Val::null());
                     let a = stack.pop().unwrap_or(Val::null());
                     if op >= 0x39 {
+                        let sym = match op {
+                            0x39 => "<",
+                            0x3a => ">",
+                            0x3b => "<=",
+                            _ => ">=",
+                        };
+                        if let Some(r) = self.call_operator(f, a, sym, b, depth)? {
+                            f.flag = self.truthy(&r);
+                            stack.push(r);
+                            continue;
+                        }
                         use super::arith::Compare;
                         match super::arith::compare_rule(a, b) {
                             Some(Compare::Left) => {
@@ -5123,6 +5150,10 @@ impl<'a> Vm<'a> {
                         self.savefile_output(f, target.data, value, depth)?;
                         continue;
                     }
+                    // Datum `operator<<` overload intercepts output form (`b << v`).
+                    if target.tag == 0x29 && self.call_operator(f, target, "<<", value, depth)?.is_some() {
+                        continue;
+                    }
                     // `target << sound(...)` plays a sound; it is not text.
                     // Rendering the value here produced the literal "/sound" in
                     // chat, because the built-in datum stringifies to its path.
@@ -5170,6 +5201,11 @@ impl<'a> Vm<'a> {
                     let target = stack.pop().unwrap_or(Val::null());
                     let pat = self.string_raw.get(pid as usize).map(Vec::as_slice).unwrap_or_default();
                     let out = self.format_in(f, pat, &argv, depth)?;
+                    if self.has_operator(target, "<<") {
+                        let arg = Val { tag: 0x06, data: self.alloc_string(out) };
+                        self.call_operator(f, target, "<<", arg, depth)?;
+                        continue;
+                    }
                     self.output(target, &out)?;
                 }
                 0x71 | 0x72 | 0x73 => {
