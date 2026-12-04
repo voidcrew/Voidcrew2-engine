@@ -1956,3 +1956,345 @@ fn jungle_classic_recipe_matches_planet_define() {
 fn proof_jungle_20x3() {
     jungle_fixture().verify(&[123, 255, 510], SEEDS_FULL, true);
 }
+
+fn wasteland_fixture() -> Fixture {
+    let dust = 100u32;
+    let rust_floor = 101;
+    let waste_floor = 102;
+    let dry_dirt = 103;
+    let nuke_sand = 104;
+    let rubble_floor = 105;
+    let tunnel_floor = 106;
+    let rock_waste = 107;
+    let gibtonite_w = 108;
+    let telecrystal_w = 109;
+    let rust_wall = 110;
+    let r_rust_wall = 111;
+
+    let area_waste = 120u32;
+    let area_cave = 121;
+
+    let b_ruins = 140u32;
+    let b_plains = 141;
+    let b_waste = 142;
+    let b_forest = 143;
+    let b_nuclear = 144;
+    let b_cave_w = 145;
+    let b_cave_moss = 146;
+    let b_cave_rubble = 147;
+
+    let scrap = 150u32;
+    let barrel = 151;
+    let ladder = 152;
+    let waste_mob = 153;
+    let spawner_waste = 154;
+
+    let ruin_a = 180u32;
+    let ruin_b = 181;
+
+    let mut paths = BTreeMap::from([
+        ("/turf/open/misc/dust".into(), (10u8, dust)),
+        ("/turf/open/floor/plating/rust".into(), (10, rust_floor)),
+        ("/turf/open/misc/wasteland".into(), (10, waste_floor)),
+        ("/turf/open/misc/dirt/dry".into(), (10, dry_dirt)),
+        ("/turf/open/misc/asteroid/sand/lit/nuclear".into(), (10, nuke_sand)),
+        ("/turf/open/floor/plating/rubble".into(), (10, rubble_floor)),
+        ("/turf/open/floor/plating/tunnel".into(), (10, tunnel_floor)),
+        ("/turf/closed/mineral/random/high_chance/wasteland".into(), (10, rock_waste)),
+        ("/turf/closed/mineral/gibtonite/wasteland".into(), (10, gibtonite_w)),
+        ("/turf/closed/mineral/telecrystal/wasteland".into(), (10, telecrystal_w)),
+        ("/turf/closed/wall/rust".into(), (10, rust_wall)),
+        ("/turf/closed/wall/r_wall/rust".into(), (10, r_rust_wall)),
+        ("/area/overmap_encounter/planetoid/wasteland".into(), (11, area_waste)),
+        ("/area/overmap_encounter/planetoid/cave".into(), (11, area_cave)),
+        ("/datum/biome/ruins".into(), (32, b_ruins)),
+        ("/datum/biome/wasteland/plains".into(), (32, b_plains)),
+        ("/datum/biome/wasteland".into(), (32, b_waste)),
+        ("/datum/biome/wasteland/forest".into(), (32, b_forest)),
+        ("/datum/biome/nuclear".into(), (32, b_nuclear)),
+        ("/datum/biome/cave/wasteland".into(), (32, b_cave_w)),
+        ("/datum/biome/cave/mossy_stone".into(), (32, b_cave_moss)),
+        ("/datum/biome/cave/rubble".into(), (32, b_cave_rubble)),
+        ("/obj/structure/flora/junk".into(), (9, scrap)),
+        ("/obj/structure/reagent_dispensers/fueltank".into(), (9, barrel)),
+        ("/obj/structure/ladder/cave".into(), (9, ladder)),
+        ("/obj/effect/spawner/random/wasteland_mob".into(), (9, waste_mob)),
+        ("/obj/structure/spawner/planetary/wasteland".into(), (9, spawner_waste)),
+        ("/datum/map_template/ruin/wasteland/bunker".into(), (32, ruin_a)),
+        ("/datum/map_template/ruin/wasteland/depot".into(), (32, ruin_b)),
+    ]);
+    let mut mineral_scans = BTreeMap::new();
+    let (minerals, anomalies) = common_ore_and_anomalies(&mut paths, &mut mineral_scans);
+
+    let mut tile_classes = BTreeMap::new();
+    for floor in [dust, rust_floor, waste_floor, dry_dirt, nuke_sand, rubble_floor, tunnel_floor] {
+        tile_classes.insert(
+            floor,
+            TileClass {
+                gas: Some("o2=20;n2=80;TEMP=305".into()),
+                base_icon_state: "wasteland".into(),
+                image: 1,
+                ancestors: vec![floor],
+                ..Default::default()
+            },
+        );
+    }
+    for rock in [rock_waste, gibtonite_w, telecrystal_w] {
+        tile_classes.insert(
+            rock,
+            TileClass {
+                dense: true,
+                opaque: true,
+                mineral_floor: Some(waste_floor),
+                mineral_amount: 3,
+                smoothing_flags: 1,
+                smoothing_groups: vec![1],
+                can_smooth_with: vec![1],
+                base_icon_state: "rock".into(),
+                image: 4,
+                ancestors: vec![rock],
+                ..Default::default()
+            },
+        );
+    }
+    // Non-ore dense walls must stay untouched by the ore stage.
+    for wall in [rust_wall, r_rust_wall] {
+        tile_classes.insert(
+            wall,
+            TileClass {
+                dense: true,
+                opaque: true,
+                smoothing_flags: 1,
+                smoothing_groups: vec![3],
+                can_smooth_with: vec![3],
+                base_icon_state: "rustwall".into(),
+                image: 6,
+                ancestors: vec![wall],
+                ..Default::default()
+            },
+        );
+    }
+
+    let band_weights: [[u32; 3]; 9] = [
+        [110, 80, 50], [40, 40, 36], [16, 20, 24], [16, 20, 24],
+        [8, 16, 24], [5, 12, 20], [2, 6, 12], [2, 4, 8], [1, 2, 2],
+    ];
+    let chances = [8u8, 12, 16];
+    let waste_profiles: [OreProfile; 3] = std::array::from_fn(|b| OreProfile {
+        chance: chances[b],
+        choices: vec![
+            (OrePick::Mineral(200), band_weights[0][b]),
+            (OrePick::Mineral(201), band_weights[1][b]),
+            (OrePick::Mineral(202), band_weights[2][b]),
+            (OrePick::Mineral(203), band_weights[3][b]),
+            (OrePick::Mineral(204), band_weights[4][b]),
+            (OrePick::Mineral(205), band_weights[5][b]),
+            (OrePick::Mineral(206), band_weights[6][b]),
+            (OrePick::Mineral(207), band_weights[7][b]),
+            (OrePick::Mineral(208), band_weights[8][b]),
+            (OrePick::SpecialTurf(gibtonite_w), 4),
+            (OrePick::SpecialTurf(telecrystal_w), 6),
+        ],
+    });
+    let mut walls = BTreeMap::new();
+    walls.insert(rock_waste, waste_profiles);
+
+    let terrain = PlanetSpec {
+        v: 2,
+        name: "/datum/planet/wasteland".into(),
+        mountain_height: 0.5,
+        perlin_zoom: 65.,
+        heat_shares: vec![20., 20., 20., 5., 15., 20.],
+        cave_heat_shares: vec![25., 25., 25., 25.],
+        humidity_shares: vec![20., 20., 20., 20., 20.],
+        ca: CaParams { initial_closed_chance: 45, iterations: 20, birth_limit: 4, death_limit: 3 },
+        biomes: vec![
+            BiomeSpec { key: b_ruins, open: vec![(dust, 2), (rust_floor, 1)], closed: vec![] },
+            BiomeSpec { key: b_plains, open: vec![(waste_floor, 3), (dry_dirt, 1)], closed: vec![] },
+            BiomeSpec { key: b_waste, open: vec![(waste_floor, 1)], closed: vec![] },
+            BiomeSpec { key: b_forest, open: vec![(dry_dirt, 2), (waste_floor, 1)], closed: vec![] },
+            BiomeSpec { key: b_nuclear, open: vec![(nuke_sand, 1)], closed: vec![] },
+            BiomeSpec { key: b_cave_w, open: vec![(dry_dirt, 1)], closed: vec![(rock_waste, 1)] },
+            BiomeSpec { key: b_cave_moss, open: vec![(tunnel_floor, 1)], closed: vec![(rock_waste, 3), (rust_wall, 2)] },
+            BiomeSpec { key: b_cave_rubble, open: vec![(rubble_floor, 1)], closed: vec![(rust_wall, 2), (r_rust_wall, 1)] },
+        ],
+        overworld: vec![
+            vec![0, 1, 2, 2, 1],
+            vec![2, 2, 3, 0, 1],
+            vec![2, 2, 3, 1, 4],
+            vec![4, 3, 3, 1, 2],
+            vec![2, 3, 2, 4, 2],
+            vec![2, 3, 2, 4, 4],
+        ],
+        caves: vec![
+            vec![5, 5, 6, 7, 7],
+            vec![5, 5, 7, 7, 7],
+            vec![7, 5, 5, 7, 6],
+            vec![5, 5, 7, 6, 7],
+        ],
+    };
+
+    let mut spec = PlanetSpecV2::new(terrain).unwrap();
+    spec.ore = OreSpec { walls, minerals };
+    spec.tile_classes = tile_classes;
+    spec.dock_strip_rows = 54;
+    spec.rivers = None;
+    spec.ruins = Pool {
+        budget: 30.,
+        minerals: 15.,
+        entries: vec![
+            Candidate {
+                kind: ruin_a, group: "bunker".into(), width: 14, height: 14, cost: 12., minerals: 0.,
+                weight: 10., duplicates: false, forced: true, unpickable: false, exclude: vec![], linked: vec![],
+            },
+            Candidate {
+                kind: ruin_b, group: "depot".into(), width: 10, height: 10, cost: 8., minerals: 4.,
+                weight: 8., duplicates: true, forced: false, unpickable: false, exclude: vec![], linked: vec![],
+            },
+        ],
+    };
+    spec.structure_parents = BTreeMap::from([
+        (scrap, vec![scrap]), (barrel, vec![barrel]), (ladder, vec![ladder]),
+        (waste_mob, vec![waste_mob]), (spawner_waste, vec![spawner_waste]),
+    ]);
+    let pop = BiomePopulation {
+        flora: vec![(Spawn::Structure(scrap), 18)],
+        features: vec![(Spawn::Structure(barrel), 30), (Spawn::Ladder(ladder), 5)],
+        mobs: vec![(Spawn::Type(waste_mob), 40), (Spawn::Spawner(spawner_waste), 2)],
+        dangerous: vec![(Spawn::Spawner(spawner_waste), 1)],
+        megafauna: vec![],
+        flora_chance: 3., feature_chance: 2., mob_chance: 3.,
+    };
+    for &bk in &[b_ruins, b_plains, b_waste, b_forest, b_nuclear, b_cave_w, b_cave_moss, b_cave_rubble] {
+        spec.population.insert(bk, pop.clone());
+    }
+    spec.bands = std::array::from_fn(|i| ZoneBand {
+        mob_chance_mult: [1., 1.3, 1.6][i],
+        mob_upgrade_prob: [0., 20., 40.][i],
+        spawner_budget: 3,
+        anomaly_budget: 1 + i as u16,
+        megafauna_allowed: i != 0,
+        anomalies: anomalies.clone(),
+    });
+    spec.level_specs = levels::defaults(&spec.terrain);
+
+    let doc_json = r#"{
+      "recipe": 1,
+      "name": "/datum/planet/wasteland",
+      "sizes": {"min": 123, "max": 510},
+      "levels": ["surface"],
+      "params": {"mountain_height": 0.5, "mob_chance_mult": [1, 1.3, 1.6], "mob_upgrade": [0, 20, 40], "ruin_budget": 30},
+      "kinds": {"surface": "turfs"},
+      "layers": {
+        "fields": ["heat", "humidity", "height"],
+        "masks": ["cave", "closed"],
+        "tags": {
+          "heat_band":  {"levels": ["surface"], "values": ["coldest", "cold", "warm", "temperate", "hot", "hottest"]},
+          "cave_band":  {"levels": ["surface"], "values": ["coldest_cave", "cold_cave", "warm_cave", "hot_cave"]},
+          "humid_band": {"levels": ["surface"], "values": ["lowest", "low", "medium", "high", "highest"]},
+          "biome":      {"levels": ["surface"], "values": "biomes"}
+        }
+      },
+      "areas": {"surface": "/area/overmap_encounter/planetoid/wasteland", "cave": "/area/overmap_encounter/planetoid/cave"},
+      "biomes": {
+        "ruins": {
+          "key": "/datum/biome/ruins",
+          "open": [["/turf/open/misc/dust", 2], ["/turf/open/floor/plating/rust", 1]],
+          "flora": {"chance": 3, "list": [["/obj/structure/flora/junk", 18]]},
+          "features": {"chance": 2, "list": [["/obj/structure/reagent_dispensers/fueltank", 30], ["/obj/structure/ladder/cave", 5]]},
+          "mobs": {"chance": 3, "list": [["/obj/effect/spawner/random/wasteland_mob", 40], ["/obj/structure/spawner/planetary/wasteland", 2]]},
+          "dangerous": [["/obj/structure/spawner/planetary/wasteland", 1]]
+        },
+        "plains":   {"key": "/datum/biome/wasteland/plains", "inherit": "ruins", "open": [["/turf/open/misc/wasteland", 3], ["/turf/open/misc/dirt/dry", 1]]},
+        "waste":    {"key": "/datum/biome/wasteland", "inherit": "ruins", "open": [["/turf/open/misc/wasteland", 1]]},
+        "forest":   {"key": "/datum/biome/wasteland/forest", "inherit": "ruins", "open": [["/turf/open/misc/dirt/dry", 2], ["/turf/open/misc/wasteland", 1]]},
+        "nuclear":  {"key": "/datum/biome/nuclear", "inherit": "ruins", "open": [["/turf/open/misc/asteroid/sand/lit/nuclear", 1]]},
+        "cave_w":   {"key": "/datum/biome/cave/wasteland", "inherit": "ruins", "open": [["/turf/open/misc/dirt/dry", 1]], "closed": [["/turf/closed/mineral/random/high_chance/wasteland", 1]]},
+        "cave_m":   {"key": "/datum/biome/cave/mossy_stone", "inherit": "ruins", "open": [["/turf/open/floor/plating/tunnel", 1]], "closed": [["/turf/closed/mineral/random/high_chance/wasteland", 3], ["/turf/closed/wall/rust", 2]]},
+        "cave_r":   {"key": "/datum/biome/cave/rubble", "inherit": "ruins", "open": [["/turf/open/floor/plating/rubble", 1]], "closed": [["/turf/closed/wall/rust", 2], ["/turf/closed/wall/r_wall/rust", 1]]}
+      },
+      "stages": [
+        {"stage": "classic_climate", "level": "surface", "zoom": 65, "out": {"heat": "heat", "humidity": "humidity", "height": "height"}},
+        {"stage": "automaton", "level": "surface", "out": "closed", "fill": 45, "iterations": 20, "birth": 4, "death": 3},
+        {"stage": "fields", "level": "surface", "set": [["cave", "height > mountain_height"]]},
+        {"stage": "bands", "level": "surface", "out": "heat_band", "field": "heat", "shares": [20, 20, 20, 5, 15, 20]},
+        {"stage": "bands", "level": "surface", "out": "cave_band", "field": "heat", "shares": [25, 25, 25, 25]},
+        {"stage": "bands", "level": "surface", "out": "humid_band", "field": "humidity", "shares": [20, 20, 20, 20, 20]},
+        {"stage": "biome", "level": "surface", "out": "biome", "rules": [
+          {"when": "cave", "rows": "cave_band", "cols": "humid_band", "table": [
+            ["cave_w","cave_w","cave_m","cave_r","cave_r"],
+            ["cave_w","cave_w","cave_r","cave_r","cave_r"],
+            ["cave_r","cave_w","cave_w","cave_r","cave_m"],
+            ["cave_w","cave_w","cave_r","cave_m","cave_r"]
+          ]},
+          {"rows": "heat_band", "cols": "humid_band", "table": [
+            ["ruins","plains","waste","waste","plains"],
+            ["waste","waste","forest","ruins","plains"],
+            ["waste","waste","forest","plains","nuclear"],
+            ["nuclear","forest","forest","plains","waste"],
+            ["waste","forest","waste","nuclear","waste"],
+            ["waste","forest","waste","nuclear","nuclear"]
+          ]}
+        ]},
+        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {"surface": "surface", "cave": "cave"}},
+        {"stage": "ore", "level": "surface", "chance": [8, 12, 16],
+         "profile": {
+           "/obj/item/stack/ore/iron": [110, 80, 50], "/obj/item/stack/ore/plasma": [40, 40, 36],
+           "/obj/item/stack/ore/silver": [16, 20, 24], "/obj/item/stack/ore/titanium": [16, 20, 24],
+           "/obj/item/stack/ore/gold": [8, 16, 24], "/obj/item/stack/ore/uranium": [5, 12, 20],
+           "/obj/item/stack/ore/diamond": [2, 6, 12], "/obj/item/stack/ore/bluespace_crystal": [2, 4, 8],
+           "/obj/item/stack/ore/bananium": [1, 2, 2]
+         },
+         "spread": {"/obj/item/stack/ore/iron": 20, "/obj/item/stack/ore/plasma": 8, "/obj/item/stack/ore/silver": 5, "/obj/item/stack/ore/gold": 5, "/obj/item/stack/ore/titanium": 5, "/obj/item/stack/ore/uranium": 5},
+         "amount": [1, 3],
+         "walls": {"/turf/closed/mineral/random/high_chance/wasteland": {"specials": [["/turf/closed/mineral/gibtonite/wasteland", 4], ["/turf/closed/mineral/telecrystal/wasteland", 6]]}}},
+        {"stage": "dock_strip", "level": "surface", "rows": 54},
+        {"stage": "ruins", "level": "surface", "theme": "wasteland", "budget": "ruin_budget", "mineral_budget": 15, "tries": 100, "margin": 22, "templates": [
+          {"type": "/datum/map_template/ruin/wasteland/bunker", "id": "bunker", "width": 14, "height": 14, "cost": 12, "mineral_cost": 0, "weight": 10, "duplicates": 0, "forced": 1, "unpickable": 0, "exclude": [], "linked": []},
+          {"type": "/datum/map_template/ruin/wasteland/depot", "id": "depot", "width": 10, "height": 10, "cost": 8, "mineral_cost": 4, "weight": 8, "duplicates": 1, "forced": 0, "unpickable": 0, "exclude": [], "linked": []}
+        ]},
+        {"stage": "scatter", "level": "surface", "order": "scan", "where": "not river and kind in biome.open",
+         "rolls": [
+           {"chance": "biome.flora.chance", "pick": "biome.flora.list", "as": "object"},
+           {"chance": "biome.features.chance", "pick": "biome.features.list", "as": "object", "unique_within": 7, "never": ["/obj/structure/ladder"], "hand_over": {"parent": "/obj/structure/spawner", "to": "spawners"}}
+         ]},
+        {"stage": "fauna", "level": "surface", "mode": "classic", "where": "not river and kind in biome.open and not placed",
+         "chance": "biome.mobs.chance * mob_chance_mult", "pick": "biome.mobs.list",
+         "upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"},
+         "megafauna": {"marker": "megafauna", "bands": [1, 2], "rerolls": 10, "pick": "biome.megafauna", "max": 1},
+         "spawners": {"parent": "/obj/structure/spawner", "budget": [3, 3, 3], "spacing": 24},
+         "anomalies": {"budget": [1, 2, 3], "spacing": 20, "tries": 400, "list": [
+           ["/obj/effect/anomaly/flux/planetary", 25], ["/obj/effect/anomaly/grav/planetary", 25],
+           ["/obj/effect/anomaly/hallucination/planetary", 25], ["/obj/effect/anomaly/pyro/planetary", 25],
+           ["/obj/effect/anomaly/bioscrambler/planetary", 12], ["/obj/effect/anomaly/ectoplasm/planetary", 12],
+           ["/obj/effect/anomaly/dimensional/planetary", 12], ["/obj/effect/anomaly/bluespace/planetary", 5],
+           ["/obj/effect/anomaly/bhole/planetary", 5]
+         ]},
+         "avoid": "no_ruin"}
+      ]
+    }"#
+    .into();
+
+    Fixture {
+        name: "wasteland",
+        spec,
+        doc_json,
+        paths,
+        mineral_scans,
+        ladders: vec![ladder],
+        spawners: vec![spawner_waste],
+        structures: vec![scrap, barrel],
+        levels: 1,
+    }
+}
+
+#[test]
+fn wasteland_classic_recipe_matches_planet_define() {
+    wasteland_fixture().verify(&[123, 255, 510], SEEDS_FAST, false);
+}
+
+#[test]
+#[ignore]
+fn proof_wasteland_20x3() {
+    wasteland_fixture().verify(&[123, 255, 510], SEEDS_FULL, true);
+}
