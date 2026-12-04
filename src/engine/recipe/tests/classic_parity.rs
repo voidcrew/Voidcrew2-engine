@@ -1,6 +1,7 @@
 use super::{
     doc::{Node, Recipe},
     run,
+    sidecar::LoadedClassic,
     stage::classic::{ClassicContext, encode_classic},
 };
 use crate::engine::{
@@ -12,6 +13,7 @@ use crate::engine::{
             NO_LAVA_GEN, NO_RUINS, OrePick, OreProfile, OreSpec, PlanetSpec, PlanetSpecV2, Spawn,
             TileClass, TypeId, ZoneBand,
             emit::{self, GeneratedLevel},
+            levels::stack_hash_by_path,
         },
     },
 };
@@ -26,22 +28,29 @@ const SEEDS_FULL: &[u64] = &[
     104729, 250007, 500009, 777777, 1234567, 16777215,
 ];
 
-// Matched (rd_spec(2), rd_classic_recipe_spec()) pairs exported from the same
-// live Voidcrew run (with ruins and wide_docks present).
+// Matched (rd_spec(2), rd_classic_recipe_spec(), rd_classic_recipe_sidecar()) triples
+// exported from the same live Voidcrew run (with ruins and wide_docks present).
 const EXPORT_LAVA_V2: &str = include_str!("recipes/classic/lava.v2.json");
 const EXPORT_LAVA_RECIPE: &str = include_str!("recipes/classic/lava.recipe.json");
+const EXPORT_LAVA_SIDECAR: &str = include_str!("recipes/classic/lava.sidecar.json");
 const EXPORT_LAVA_BIG_V2: &str = include_str!("recipes/classic/lava_big.v2.json");
 const EXPORT_LAVA_BIG_RECIPE: &str = include_str!("recipes/classic/lava_big.recipe.json");
+const EXPORT_LAVA_BIG_SIDECAR: &str = include_str!("recipes/classic/lava_big.sidecar.json");
 const EXPORT_SNOW_BIG_V2: &str = include_str!("recipes/classic/snow_big.v2.json");
 const EXPORT_SNOW_BIG_RECIPE: &str = include_str!("recipes/classic/snow_big.recipe.json");
+const EXPORT_SNOW_BIG_SIDECAR: &str = include_str!("recipes/classic/snow_big.sidecar.json");
 const EXPORT_SNOW_DEEP_V2: &str = include_str!("recipes/classic/snow_deep.v2.json");
 const EXPORT_SNOW_DEEP_RECIPE: &str = include_str!("recipes/classic/snow_deep.recipe.json");
+const EXPORT_SNOW_DEEP_SIDECAR: &str = include_str!("recipes/classic/snow_deep.sidecar.json");
 const EXPORT_BEACH_V2: &str = include_str!("recipes/classic/beach.v2.json");
 const EXPORT_BEACH_RECIPE: &str = include_str!("recipes/classic/beach.recipe.json");
+const EXPORT_BEACH_SIDECAR: &str = include_str!("recipes/classic/beach.sidecar.json");
 const EXPORT_JUNGLE_V2: &str = include_str!("recipes/classic/jungle.v2.json");
 const EXPORT_JUNGLE_RECIPE: &str = include_str!("recipes/classic/jungle.recipe.json");
+const EXPORT_JUNGLE_SIDECAR: &str = include_str!("recipes/classic/jungle.sidecar.json");
 const EXPORT_WASTELAND_V2: &str = include_str!("recipes/classic/wasteland.v2.json");
 const EXPORT_WASTELAND_RECIPE: &str = include_str!("recipes/classic/wasteland.recipe.json");
+const EXPORT_WASTELAND_SIDECAR: &str = include_str!("recipes/classic/wasteland.sidecar.json");
 
 fn count_river_cells(lv: &GeneratedLevel) -> usize {
     lv.data
@@ -120,6 +129,165 @@ fn verify_wide_berths(lv: &GeneratedLevel, docks: &[emit::Rect], label: &str) ->
     checked
 }
 
+fn diff_level_by_path<'a>(
+    expected: &GeneratedLevel,
+    actual: &GeneratedLevel,
+    exp_path: &(dyn Fn(TypeId) -> &'a str + 'a),
+    act_path: &(dyn Fn(TypeId) -> &'a str + 'a),
+) -> Option<String> {
+    if expected.data.width != actual.data.width || expected.data.height != actual.data.height {
+        return Some(format!(
+            "size differs: expected {}x{}, got {}x{}",
+            expected.data.width, expected.data.height, actual.data.width, actual.data.height
+        ));
+    }
+    let exp_classes: Vec<&str> = expected.data.classes.iter().map(|&id| exp_path(id)).collect();
+    let act_classes: Vec<&str> = actual.data.classes.iter().map(|&id| act_path(id)).collect();
+    if exp_classes != act_classes {
+        return Some(format!(
+            "classes palette differs: expected {:?}, got {:?}",
+            exp_classes, act_classes
+        ));
+    }
+    if expected.data.area_keys != actual.data.area_keys {
+        return Some(format!(
+            "area_keys differs: expected {:?}, got {:?}",
+            expected.data.area_keys, actual.data.area_keys
+        ));
+    }
+    let exp_looks: Vec<_> = expected
+        .data
+        .looks
+        .iter()
+        .map(|l| (exp_path(l.class), l.image, l.junction, l.variant))
+        .collect();
+    let act_looks: Vec<_> = actual
+        .data
+        .looks
+        .iter()
+        .map(|l| (act_path(l.class), l.image, l.junction, l.variant))
+        .collect();
+    if exp_looks != act_looks {
+        return Some(format!(
+            "looks palette differs ({} vs {})",
+            exp_looks.len(),
+            act_looks.len()
+        ));
+    }
+    let w = usize::from(expected.data.width);
+    for (i, (a, b)) in expected
+        .data
+        .cells
+        .iter()
+        .zip(&actual.data.cells)
+        .enumerate()
+    {
+        if a != b {
+            return Some(format!(
+                "first differing cell at ({},{}) [idx {i}]: expected {:?}, got {:?}",
+                i % w,
+                i / w,
+                a,
+                b
+            ));
+        }
+    }
+    if expected.data.columns.len() != actual.data.columns.len() {
+        return Some(format!(
+            "column count differs ({} vs {})",
+            expected.data.columns.len(),
+            actual.data.columns.len()
+        ));
+    }
+    for (a, b) in expected.data.columns.iter().zip(&actual.data.columns) {
+        if a != b {
+            return Some(format!(
+                "column '{}' differs (len {} vs {})",
+                a.name,
+                a.bytes.len(),
+                b.bytes.len()
+            ));
+        }
+    }
+    let map_ids = |ids: &[TypeId], f: &(dyn Fn(TypeId) -> &'a str + 'a)| -> Vec<&'a str> {
+        ids.iter().map(|&id| f(id)).collect()
+    };
+    if map_ids(&expected.biome_keys, exp_path) != map_ids(&actual.biome_keys, act_path) {
+        return Some("biome_keys differ".into());
+    }
+    if map_ids(&expected.mineral_types, exp_path) != map_ids(&actual.mineral_types, act_path) {
+        return Some("mineral_types differ".into());
+    }
+    if map_ids(&expected.mineral_floors, exp_path) != map_ids(&actual.mineral_floors, act_path) {
+        return Some("mineral_floors differ".into());
+    }
+    if expected.gas_strings != actual.gas_strings
+        || expected.scan_states != actual.scan_states
+        || expected.icon_states != actual.icon_states
+        || expected.junction_classes != actual.junction_classes
+        || expected.image_candidates != actual.image_candidates
+    {
+        return Some("metadata palettes (gas/scan/icon/junction/image_candidates) differ".into());
+    }
+    let map_pairs = |rows: &[(u32, TypeId)], f: &(dyn Fn(TypeId) -> &'a str + 'a)| -> Vec<(u32, &'a str)> {
+        rows.iter().map(|&(cell, id)| (cell, f(id))).collect()
+    };
+    for (label, a, b) in [
+        ("objects", &expected.plans.objects, &actual.plans.objects),
+        ("mobs", &expected.plans.mobs, &actual.plans.mobs),
+        ("spawners", &expected.plans.spawners, &actual.plans.spawners),
+        ("megafauna", &expected.plans.megafauna, &actual.plans.megafauna),
+        ("anomalies", &expected.plans.anomalies, &actual.plans.anomalies),
+        ("eager", &expected.plans.eager, &actual.plans.eager),
+    ] {
+        if map_pairs(a, exp_path) != map_pairs(b, act_path) {
+            return Some(format!("plan '{label}' differs ({} vs {})", a.len(), b.len()));
+        }
+    }
+    if expected.plans.bleed != actual.plans.bleed {
+        return Some("plans.bleed differs".into());
+    }
+    let exp_ruins: Vec<_> = expected
+        .plans
+        .ruins
+        .iter()
+        .map(|p| (exp_path(p.kind), p.rect))
+        .collect();
+    let act_ruins: Vec<_> = actual
+        .plans
+        .ruins
+        .iter()
+        .map(|p| (act_path(p.kind), p.rect))
+        .collect();
+    if exp_ruins != act_ruins {
+        return Some(format!(
+            "plans.ruins differs ({} vs {})",
+            exp_ruins.len(),
+            act_ruins.len()
+        ));
+    }
+    let exp_links: Vec<_> = expected
+        .plans
+        .links
+        .iter()
+        .map(|&(c, k)| (c, k.map(exp_path)))
+        .collect();
+    let act_links: Vec<_> = actual
+        .plans
+        .links
+        .iter()
+        .map(|&(c, k)| (c, k.map(act_path)))
+        .collect();
+    if exp_links != act_links {
+        return Some(format!(
+            "plans.links differs ({} vs {})",
+            exp_links.len(),
+            act_links.len()
+        ));
+    }
+    None
+}
+
 fn describe_diff(expected: &GeneratedLevel, actual: &GeneratedLevel) -> String {
     if expected.data.width != actual.data.width || expected.data.height != actual.data.height {
         return format!(
@@ -193,20 +361,6 @@ fn describe_diff(expected: &GeneratedLevel, actual: &GeneratedLevel) -> String {
     "other GeneratedLevel metadata differs".into()
 }
 
-fn path_tag(path: &str) -> u8 {
-    if path == "/mob" || path.starts_with("/mob/") {
-        8
-    } else if path == "/obj" || path.starts_with("/obj/") {
-        9
-    } else if path == "/turf" || path.starts_with("/turf/") {
-        10
-    } else if path == "/area" || path.starts_with("/area/") {
-        11
-    } else {
-        32
-    }
-}
-
 fn lexical_ancestors(path: &str) -> Vec<String> {
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let mut out = Vec::with_capacity(parts.len() + 3);
@@ -264,14 +418,18 @@ pub(super) struct Fixture {
     pub name: &'static str,
     pub spec: PlanetSpecV2,
     pub doc_json: String,
-    pub paths: BTreeMap<String, (u8, TypeId)>,
-    pub mineral_scans: BTreeMap<TypeId, String>,
+    pub sidecar_json: String,
     pub id_to_path: BTreeMap<TypeId, String>,
     pub levels: u8,
 }
 
 impl Fixture {
-    fn from_exported_pair(name: &'static str, v2_json: &str, recipe_json: &str) -> Self {
+    fn from_exported_triple(
+        name: &'static str,
+        v2_json: &str,
+        recipe_json: &str,
+        sidecar_json: &str,
+    ) -> Self {
         let v2: Value = serde_json::from_str(v2_json).expect("valid exported v2 planet JSON");
         let recipe_val: Value =
             serde_json::from_str(recipe_json).expect("valid exported classic recipe JSON");
@@ -285,84 +443,39 @@ impl Fixture {
             .decode(&v2)
             .unwrap_or_else(|e| panic!("{name}: preview decode failed: {e}"));
 
-        let mut paths = BTreeMap::new();
         let mut id_to_path = BTreeMap::new();
-        let mut next_id = 0u32;
         for (p, id) in preview_paths.all_paths() {
-            paths.insert(p.to_owned(), (path_tag(p), id));
             id_to_path.insert(id, p.to_owned());
-            next_id = next_id.max(id + 1);
         }
-        // Ensure recipe-only paths (areas, sentinel base paths) exist in palette too.
-        let mut extra = BTreeSet::new();
-        collect_paths(&recipe_val, &mut extra);
-        for p in extra {
-            if !paths.contains_key(&p) {
-                let id = next_id;
-                next_id += 1;
-                paths.insert(p.clone(), (path_tag(&p), id));
-                id_to_path.insert(id, p);
-            }
-        }
-        let mineral_scans = spec
-            .ore
-            .minerals
-            .iter()
-            .map(|(&id, m)| (id, m.scan_state.clone()))
-            .collect();
 
         Self {
             name,
             spec,
             doc_json: recipe_json.to_owned(),
-            paths,
-            mineral_scans,
+            sidecar_json: sidecar_json.to_owned(),
             id_to_path,
             levels,
         }
     }
 
-    fn build_recipe(&self) -> Arc<Recipe> {
-        let doc = Node::json(&self.doc_json).expect("valid classic recipe JSON");
-        let palette_keys: Vec<String> = self.paths.keys().cloned().collect();
-        let mut recipe = Recipe::decode_with(&doc, Some(&palette_keys), &[])
-            .unwrap_or_else(|e| panic!("{}: Recipe::decode_with failed: {e}", self.name));
-        let mut classify = |id: TypeId, parents: &mut BTreeMap<TypeId, Vec<TypeId>>| -> Spawn {
-            let chain = self
-                .spec
-                .structure_parents
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| vec![id]);
-            let spawn = chain
-                .iter()
-                .find_map(|parent| match self.id_to_path.get(parent).map(String::as_str) {
-                    Some("/obj/structure/ladder") => Some(Spawn::Ladder(id)),
-                    Some("/obj/structure/spawner") => Some(Spawn::Spawner(id)),
-                    Some("/obj/structure") => Some(Spawn::Structure(id)),
-                    _ => None,
-                })
-                .unwrap_or(Spawn::Type(id));
-            parents.insert(id, chain);
-            spawn
-        };
-        let ctx = ClassicContext::build(
-            &doc,
-            &recipe,
-            &self.paths,
-            self.spec.tile_classes.clone(),
-            self.spec.smooth_areas.clone(),
-            self.mineral_scans.clone(),
-            &mut classify,
-        )
-        .unwrap_or_else(|e| panic!("{}: ClassicContext::build failed: {e}", self.name));
-        recipe.classic = Some(Arc::new(ctx));
-        Arc::new(recipe)
+    fn old_path_of(&self, id: TypeId) -> &str {
+        self.id_to_path
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or_else(|| panic!("{}: unmapped old-route TypeId {id}", self.name))
+    }
+
+    fn build_recipe(&self) -> LoadedClassic {
+        LoadedClassic::from_sidecar(&self.doc_json, &self.sidecar_json)
+            .unwrap_or_else(|e| panic!("{}: LoadedClassic::from_sidecar failed: {e}", self.name))
     }
 
     fn verify(&self, sizes: &[u16], seeds: &[u64], verbose: bool) {
-        let recipe = self.build_recipe();
+        let loaded = self.build_recipe();
+        let recipe = &loaded.recipe;
         let ctx = recipe.classic.as_ref().unwrap();
+        let old_path_of = |id: TypeId| -> &str { self.old_path_of(id) };
+        let rec_path_of = |id: TypeId| -> &str { loaded.path_of(id) };
         let mut passed = 0usize;
         for &size in sizes {
             for band in 0..=2u8 {
@@ -376,7 +489,7 @@ impl Fixture {
                         band,
                     };
                     let classic_res = emit::generate(&self.spec, &params, &NoCx(seed));
-                    let recipe_res = run::generate(&recipe, size, size, band, &NoCx(seed))
+                    let recipe_res = run::generate(recipe, size, size, band, &NoCx(seed))
                         .map_err(|e| e.to_string())
                         .and_then(|mut out| {
                             encode_classic(&mut out.layers, ctx, seed, band, &NoCx(seed))
@@ -394,33 +507,44 @@ impl Fixture {
                             "{}: classic succeeded but recipe failed ({er}) at size={size} band={band} seed={seed}",
                             self.name
                         ),
-                        (Ok(classic), Ok((levels, hash, _, special_ore))) => {
+                        (Ok(classic), Ok((levels, _, _, special_ore))) => {
                             assert_eq!(
                                 classic.levels.len(),
                                 levels.len(),
                                 "{}: level count mismatch at size={size} band={band} seed={seed}",
                                 self.name
                             );
+                            let old_special: BTreeSet<&str> = self
+                                .spec
+                                .ore
+                                .special_turfs(band)
+                                .into_iter()
+                                .map(&old_path_of)
+                                .collect();
+                            let rec_special: BTreeSet<&str> =
+                                special_ore.iter().copied().map(&rec_path_of).collect();
                             assert_eq!(
-                                special_ore,
-                                self.spec.ore.special_turfs(band),
+                                rec_special, old_special,
                                 "{}: special_ore mismatch at size={size} band={band} seed={seed}",
                                 self.name
                             );
                             for (d, (exp, got)) in classic.levels.iter().zip(&levels).enumerate() {
-                                if exp != got {
+                                if let Some(msg) =
+                                    diff_level_by_path(exp, got, &old_path_of, &rec_path_of)
+                                {
                                     panic!(
-                                        "{}: byte mismatch at size={size} band={band} seed={seed} depth={}: {}",
+                                        "{}: path-level mismatch at size={size} band={band} seed={seed} depth={}: {msg}",
                                         self.name,
-                                        d + 1,
-                                        describe_diff(exp, got)
+                                        d + 1
                                     );
                                 }
                             }
+                            let old_ph = stack_hash_by_path(&classic.levels, &old_path_of);
+                            let rec_ph = stack_hash_by_path(&levels, &rec_path_of);
                             assert_eq!(
-                                classic.hash, hash,
-                                "{}: hash mismatch at size={size} band={band} seed={seed}: classic={:016x} recipe={:016x}",
-                                self.name, classic.hash, hash
+                                old_ph, rec_ph,
+                                "{}: path hash mismatch at size={size} band={band} seed={seed}: classic={old_ph:016x} recipe={rec_ph:016x}",
+                                self.name
                             );
                             // Assert each declared feature actually took effect (no vacuous passes).
                             let ruins_placed = levels[0].plans.ruins.len();
@@ -436,7 +560,7 @@ impl Fixture {
                                     lv.data.cells.iter().map(|c| lv.data.classes[usize::from(c.class)])
                                 })
                                 .filter(|id| {
-                                    self.spec.ore.walls.contains_key(id) || special_ore.contains(id)
+                                    ctx.spec.ore.walls.contains_key(id) || special_ore.contains(id)
                                 })
                                 .count();
                             if !self.spec.ruins.entries.is_empty()
@@ -491,13 +615,13 @@ impl Fixture {
                             passed += 1;
                             if verbose {
                                 println!(
-                                    "PASS planet={} levels={} size={} band={} seed={} hash={:016x} ruins={} rivers={} ore={} objects={} mobs={} links={}",
+                                    "PASS planet={} levels={} size={} band={} seed={} path_hash={:016x} ruins={} rivers={} ore={} objects={} mobs={} links={}",
                                     self.name,
                                     self.levels,
                                     size,
                                     band,
                                     seed,
-                                    hash,
+                                    rec_ph,
                                     ruins_placed,
                                     river_cells,
                                     ore_cells,
@@ -521,7 +645,7 @@ impl Fixture {
         // Confirm worker-pool determinism matches single-threaded NoCx on first seed/size.
         let size = sizes[0];
         let seed = seeds[0];
-        let expected = emit::generate(
+        let expected_old = emit::generate(
             &self.spec,
             &GenParams {
                 levels: self.levels,
@@ -532,11 +656,12 @@ impl Fixture {
             },
             &NoCx(seed),
         )
-        .expect("pooled reference seed generates cleanly")
-        .hash;
+        .expect("pooled reference seed generates cleanly");
+        let expected_ph = stack_hash_by_path(&expected_old.levels, &old_path_of);
         let pool = JobSystem::new(4);
         let (tx, rx) = mpsc::channel();
         let r = recipe.clone();
+        let id_to_path = loaded.id_to_path.clone();
         pool.submit(
             0,
             JobSpec {
@@ -548,16 +673,17 @@ impl Fixture {
                 run: Box::new(move |cx| {
                     let mut out =
                         run::generate(&r, size, size, 1, cx).map_err(|e| e.to_string())?;
-                    let (_, hash, _, _) =
+                    let (levels, _, _, _) =
                         encode_classic(&mut out.layers, r.classic.as_ref().unwrap(), seed, 1, cx)?;
-                    tx.send(hash).unwrap();
+                    let p_of = |id: TypeId| -> &str { id_to_path[&id].as_str() };
+                    tx.send(stack_hash_by_path(&levels, &p_of)).unwrap();
                     Ok(Box::new(()))
                 }),
             },
         )
         .unwrap();
         let pooled = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert_eq!(expected, pooled, "{}: pooled hash diverged", self.name);
+        assert_eq!(expected_ph, pooled, "{}: pooled path hash diverged", self.name);
         if verbose {
             println!(
                 "SUMMARY planet={} levels={} sizes={:?} bands=0..=2 seeds={} total_checks={} ALL_EQUAL",
@@ -572,7 +698,12 @@ impl Fixture {
 }
 
 fn lava_single_ruins_fixture() -> Fixture {
-    let f = Fixture::from_exported_pair("lava", EXPORT_LAVA_V2, EXPORT_LAVA_RECIPE);
+    let f = Fixture::from_exported_triple(
+        "lava",
+        EXPORT_LAVA_V2,
+        EXPORT_LAVA_RECIPE,
+        EXPORT_LAVA_SIDECAR,
+    );
     assert_eq!(f.levels, 1);
     assert_eq!(f.spec.terrain.biomes.len(), 2);
     assert_eq!(f.spec.ruins.entries.len(), 44);
@@ -581,7 +712,12 @@ fn lava_single_ruins_fixture() -> Fixture {
 }
 
 fn lava_fixture() -> Fixture {
-    let f = Fixture::from_exported_pair("lava_big", EXPORT_LAVA_BIG_V2, EXPORT_LAVA_BIG_RECIPE);
+    let f = Fixture::from_exported_triple(
+        "lava_big",
+        EXPORT_LAVA_BIG_V2,
+        EXPORT_LAVA_BIG_RECIPE,
+        EXPORT_LAVA_BIG_SIDECAR,
+    );
     assert_eq!(f.levels, 1);
     assert_eq!(f.spec.terrain.biomes.len(), 2);
     assert_eq!(f.spec.ruins.entries.len(), 44);
@@ -590,7 +726,12 @@ fn lava_fixture() -> Fixture {
 }
 
 fn snow_fixture() -> Fixture {
-    let f = Fixture::from_exported_pair("snow_big", EXPORT_SNOW_BIG_V2, EXPORT_SNOW_BIG_RECIPE);
+    let f = Fixture::from_exported_triple(
+        "snow_big",
+        EXPORT_SNOW_BIG_V2,
+        EXPORT_SNOW_BIG_RECIPE,
+        EXPORT_SNOW_BIG_SIDECAR,
+    );
     assert_eq!(f.levels, 1);
     assert_eq!(f.spec.terrain.biomes.len(), 13);
     assert_eq!(f.spec.ruins.entries.len(), 14);
@@ -599,7 +740,12 @@ fn snow_fixture() -> Fixture {
 }
 
 fn snow_deep_fixture() -> Fixture {
-    let f = Fixture::from_exported_pair("snow_deep", EXPORT_SNOW_DEEP_V2, EXPORT_SNOW_DEEP_RECIPE);
+    let f = Fixture::from_exported_triple(
+        "snow_deep",
+        EXPORT_SNOW_DEEP_V2,
+        EXPORT_SNOW_DEEP_RECIPE,
+        EXPORT_SNOW_DEEP_SIDECAR,
+    );
     assert_eq!(f.levels, 3);
     assert_eq!(f.spec.terrain.biomes.len(), 13);
     assert_eq!(f.spec.ruins.entries.len(), 14);
@@ -608,7 +754,12 @@ fn snow_deep_fixture() -> Fixture {
 }
 
 fn beach_fixture() -> Fixture {
-    let f = Fixture::from_exported_pair("beach", EXPORT_BEACH_V2, EXPORT_BEACH_RECIPE);
+    let f = Fixture::from_exported_triple(
+        "beach",
+        EXPORT_BEACH_V2,
+        EXPORT_BEACH_RECIPE,
+        EXPORT_BEACH_SIDECAR,
+    );
     assert_eq!(f.levels, 1);
     assert_eq!(f.spec.terrain.biomes.len(), 10);
     assert_eq!(f.spec.ruins.entries.len(), 6);
@@ -616,7 +767,12 @@ fn beach_fixture() -> Fixture {
 }
 
 fn jungle_fixture() -> Fixture {
-    let f = Fixture::from_exported_pair("jungle", EXPORT_JUNGLE_V2, EXPORT_JUNGLE_RECIPE);
+    let f = Fixture::from_exported_triple(
+        "jungle",
+        EXPORT_JUNGLE_V2,
+        EXPORT_JUNGLE_RECIPE,
+        EXPORT_JUNGLE_SIDECAR,
+    );
     assert_eq!(f.levels, 1);
     assert_eq!(f.spec.terrain.biomes.len(), 10);
     assert_eq!(f.spec.ruins.entries.len(), 23);
@@ -624,7 +780,12 @@ fn jungle_fixture() -> Fixture {
 }
 
 fn wasteland_fixture() -> Fixture {
-    let f = Fixture::from_exported_pair("wasteland", EXPORT_WASTELAND_V2, EXPORT_WASTELAND_RECIPE);
+    let f = Fixture::from_exported_triple(
+        "wasteland",
+        EXPORT_WASTELAND_V2,
+        EXPORT_WASTELAND_RECIPE,
+        EXPORT_WASTELAND_SIDECAR,
+    );
     assert_eq!(f.levels, 1);
     assert_eq!(f.spec.terrain.biomes.len(), 8);
     assert_eq!(f.spec.ruins.entries.len(), 49);
@@ -709,16 +870,32 @@ fn proof_wasteland_20x3() {
 fn landing_turf_classic_recipe_matches_planet_define() {
     let mut v2: Value = serde_json::from_str(EXPORT_SNOW_DEEP_V2).unwrap();
     let mut rec: Value = serde_json::from_str(EXPORT_SNOW_DEEP_RECIPE).unwrap();
+    let mut sc: Value = serde_json::from_str(EXPORT_SNOW_DEEP_SIDECAR).unwrap();
     let custom_landing = "/turf/open/floor/plating/landing_pad";
-    v2["tile_classes"].as_object_mut().unwrap().insert(
-        custom_landing.into(),
-        json!({
-            "dense": 0, "opaque": 0, "gas": "o2=21", "turf_flags": 0,
-            "indestructible_floor": 0, "smoothing_flags": 0,
-            "smoothing_groups": [], "can_smooth_with": [],
-            "base_icon_state": "landing", "image": 0, "icon_variants": []
-        }),
-    );
+    let landing_cls = json!({
+        "dense": 0, "opaque": 0, "gas": "o2=21", "turf_flags": 0,
+        "indestructible_floor": 0, "smoothing_flags": 0,
+        "smoothing_groups": [], "can_smooth_with": [],
+        "base_icon_state": "landing", "image": 0, "icon_variants": []
+    });
+    v2["tile_classes"]
+        .as_object_mut()
+        .unwrap()
+        .insert(custom_landing.into(), landing_cls.clone());
+    sc["palette"]
+        .as_object_mut()
+        .unwrap()
+        .insert(custom_landing.into(), json!("turf"));
+    sc["ancestors"]
+        .as_object_mut()
+        .unwrap()
+        .insert(custom_landing.into(), json!(lexical_ancestors(custom_landing)));
+    for (_, lv) in sc["levels"].as_object_mut().unwrap().iter_mut() {
+        lv["classes"]
+            .as_object_mut()
+            .unwrap()
+            .insert(custom_landing.into(), landing_cls.clone());
+    }
     for row in v2["level_specs"].as_array_mut().unwrap() {
         row.as_object_mut()
             .unwrap()
@@ -736,13 +913,14 @@ fn landing_turf_classic_recipe_matches_planet_define() {
 
     let v2_str = serde_json::to_string(&v2).unwrap();
     let rec_str = serde_json::to_string(&rec).unwrap();
-    let fixture = Fixture::from_exported_pair("snow_landing_turf", &v2_str, &rec_str);
+    let sc_str = serde_json::to_string(&sc).unwrap();
+    let fixture = Fixture::from_exported_triple("snow_landing_turf", &v2_str, &rec_str, &sc_str);
     fixture.verify(&[123], SEEDS_FAST, false);
 
     // Confirm custom landing_turf was actually placed at the link coordinates.
-    let landing_id = fixture.paths[custom_landing].1;
-    let recipe = fixture.build_recipe();
-    let mut out = run::generate(&recipe, 123, 123, 1, &NoCx(1042)).unwrap();
+    let loaded = fixture.build_recipe();
+    let recipe = &loaded.recipe;
+    let mut out = run::generate(recipe, 123, 123, 1, &NoCx(1042)).unwrap();
     let (levels, _, _, _) =
         encode_classic(&mut out.layers, recipe.classic.as_ref().unwrap(), 1042, 1, &NoCx(1042))
             .unwrap();
@@ -750,7 +928,7 @@ fn landing_turf_classic_recipe_matches_planet_define() {
     for &(cell, _) in &levels[0].plans.links {
         for lv in &levels[..2] {
             let class_idx = usize::from(lv.data.cells[cell as usize].class);
-            assert_eq!(lv.data.classes[class_idx], landing_id);
+            assert_eq!(loaded.path_of(lv.data.classes[class_idx]), custom_landing);
         }
     }
 }
@@ -778,13 +956,18 @@ fn river_biome_filter_classic_recipe_matches_planet_define() {
     }
     let v2_str = serde_json::to_string(&v2).unwrap();
     let rec_str = serde_json::to_string(&rec).unwrap();
-    let fixture = Fixture::from_exported_pair("snow_river_filter", &v2_str, &rec_str);
+    let fixture = Fixture::from_exported_triple(
+        "snow_river_filter",
+        &v2_str,
+        &rec_str,
+        EXPORT_SNOW_BIG_SIDECAR,
+    );
     fixture.verify(&[123], SEEDS_FAST, false);
 
     // Confirm rivers actually carved and every river cell belongs to an allowed biome.
-    let allowed_ids: BTreeSet<TypeId> = allowed.iter().map(|&p| fixture.paths[p].1).collect();
-    let recipe = fixture.build_recipe();
-    let mut out = run::generate(&recipe, 123, 123, 1, &NoCx(1042)).unwrap();
+    let loaded = fixture.build_recipe();
+    let recipe = &loaded.recipe;
+    let mut out = run::generate(recipe, 123, 123, 1, &NoCx(1042)).unwrap();
     let (levels, _, _, _) =
         encode_classic(&mut out.layers, recipe.classic.as_ref().unwrap(), 1042, 1, &NoCx(1042))
             .unwrap();
@@ -807,10 +990,10 @@ fn river_biome_filter_classic_recipe_matches_planet_define() {
     for (c, &b_idx) in biome_col.iter().enumerate() {
         if river_bits[c / 8] & (1 << (c % 8)) != 0 {
             river_count += 1;
-            let b_key = lv.biome_keys[usize::from(b_idx)];
+            let b_path = loaded.path_of(lv.biome_keys[usize::from(b_idx)]);
             assert!(
-                allowed_ids.contains(&b_key),
-                "river cell {c} carved outside allowed biomes"
+                allowed.contains(&b_path),
+                "river cell {c} carved outside allowed biomes: {b_path}"
             );
         }
     }
@@ -819,7 +1002,7 @@ fn river_biome_filter_classic_recipe_matches_planet_define() {
 
 #[test]
 fn explicit_ore_choices_and_scan_override_matches_planet_define() {
-    let (paths, classes, scans) = minimal_classic_env();
+    let (paths, classes, _scans) = minimal_classic_env();
     let floor = paths["/turf/open/floor"].1;
     let rock = paths["/turf/closed/rock"].1;
     let special_a = paths["/turf/closed/special_a"].1;
@@ -939,12 +1122,63 @@ fn explicit_ore_choices_and_scan_override_matches_planet_define() {
 
     let id_to_path: BTreeMap<TypeId, String> =
         paths.iter().map(|(k, &(_, id))| (id, k.clone())).collect();
+    let sidecar_json = json!({
+        "sidecar": 1,
+        "name": "/datum/planet/ore_choices",
+        "palette": {
+            "/area/surface": "area",
+            "/area/cave": "area",
+            "/datum/biome/surface": "datum",
+            "/datum/biome/cave": "datum",
+            "/turf/open/floor": "turf",
+            "/turf/closed/rock": "turf",
+            "/turf/closed/special_a": "turf",
+            "/obj/ore/iron": "obj"
+        },
+        "levels": {
+            "surface": {
+                "air": null,
+                "baseturf": "/turf/open/floor",
+                "classes": {
+                    "/turf/open/floor": {
+                        "dense": 0, "opaque": 0, "gas": null, "turf_flags": 0,
+                        "indestructible_floor": 0, "smoothing_flags": 0,
+                        "smoothing_groups": [], "can_smooth_with": [],
+                        "base_icon_state": "", "image": 0, "icon_variants": []
+                    },
+                    "/turf/closed/rock": {
+                        "dense": 1, "opaque": 1, "gas": null, "turf_flags": 0,
+                        "mineral_floor": "/turf/open/floor", "mineral_amount": 0,
+                        "indestructible_floor": 0, "smoothing_flags": 0,
+                        "smoothing_groups": [], "can_smooth_with": [],
+                        "base_icon_state": "", "image": 0, "icon_variants": []
+                    },
+                    "/turf/closed/special_a": {
+                        "dense": 1, "opaque": 1, "gas": null, "turf_flags": 0,
+                        "mineral_floor": "/turf/open/floor", "mineral_amount": 0,
+                        "indestructible_floor": 0, "smoothing_flags": 0,
+                        "smoothing_groups": [], "can_smooth_with": [],
+                        "base_icon_state": "", "image": 0, "icon_variants": []
+                    }
+                }
+            }
+        },
+        "smooth_areas": [null, null],
+        "area_smooth_filters": [null, null],
+        "mineral_scans": { "/obj/ore/iron": "rock_Iron" },
+        "spawn_classes": {},
+        "ancestors": {
+            "/turf/open/floor": lexical_ancestors("/turf/open/floor"),
+            "/turf/closed/rock": lexical_ancestors("/turf/closed/rock"),
+            "/turf/closed/special_a": lexical_ancestors("/turf/closed/special_a")
+        }
+    })
+    .to_string();
     let fixture = Fixture {
         name: "ore_choices",
         spec,
         doc_json: doc_json.into(),
-        paths,
-        mineral_scans: scans,
+        sidecar_json,
         id_to_path,
         levels: 1,
     };
@@ -2096,9 +2330,7 @@ const STORED_OLD_ROUTE_PATH_HASHES: &[(&str, u16, u8, u64, u64)] = &[
 
 #[test]
 fn stored_old_route_path_hashes_all_seven_committed_pairs() {
-    use crate::engine::planet::spec::levels::stack_hash_by_path;
-
-    let fixtures: BTreeMap<&str, (Fixture, Arc<Recipe>)> = [
+    let fixtures: BTreeMap<&str, (Fixture, LoadedClassic)> = [
         lava_single_ruins_fixture(),
         lava_fixture(),
         snow_fixture(),
@@ -2109,20 +2341,16 @@ fn stored_old_route_path_hashes_all_seven_committed_pairs() {
     ]
     .into_iter()
     .map(|f| {
-        let r = f.build_recipe();
-        (f.name, (f, r))
+        let loaded = f.build_recipe();
+        (f.name, (f, loaded))
     })
     .collect();
 
     assert_eq!(STORED_OLD_ROUTE_PATH_HASHES.len(), 7 * 3 * 3);
     for &(name, size, band, seed, expected) in STORED_OLD_ROUTE_PATH_HASHES {
-        let (f, recipe) = &fixtures[name];
-        let path_of = |id: TypeId| -> &str {
-            f.id_to_path
-                .get(&id)
-                .map(String::as_str)
-                .unwrap_or_else(|| panic!("{name}: unmapped TypeId {id}"))
-        };
+        let (f, loaded) = &fixtures[name];
+        let old_path_of = |id: TypeId| -> &str { f.old_path_of(id) };
+        let rec_path_of = |id: TypeId| -> &str { loaded.path_of(id) };
         let params = GenParams {
             levels: f.levels,
             seed,
@@ -2132,7 +2360,7 @@ fn stored_old_route_path_hashes_all_seven_committed_pairs() {
         };
         let old = emit::generate(&f.spec, &params, &NoCx(seed))
             .unwrap_or_else(|e| panic!("{name} ({size} b{band} s{seed}): old route failed: {e}"));
-        let old_ph = stack_hash_by_path(&old.levels, &path_of);
+        let old_ph = stack_hash_by_path(&old.levels, &old_path_of);
         assert_eq!(
             old_ph, expected,
             "{name} ({size} b{band} s{seed}): old-route path hash drifted: got {old_ph:#018x}, expected {expected:#018x}"
@@ -2147,17 +2375,46 @@ fn stored_old_route_path_hashes_all_seven_committed_pairs() {
                 "{name} ({size} b{band} s{seed}): expected non-zero stack links"
             );
         }
-        if size <= recipe.sizes.1 {
-            let ctx = recipe.classic.as_ref().unwrap();
-            let mut out = run::generate(recipe, size, size, band, &NoCx(seed))
-                .unwrap_or_else(|e| panic!("{name} ({size} b{band} s{seed}): recipe failed: {e}"));
-            let (rec_levels, _, _, _) =
-                encode_classic(&mut out.layers, ctx, seed, band, &NoCx(seed)).unwrap();
-            let rec_ph = stack_hash_by_path(&rec_levels, &path_of);
-            assert_eq!(
-                rec_ph, expected,
-                "{name} ({size} b{band} s{seed}): recipe path hash drifted: got {rec_ph:#018x}, expected {expected:#018x}"
-            );
-        }
+        // Standalone sidecar recipe route (zero .v2.json input) must match every size 123/255/510.
+        let ctx = loaded.recipe.classic.as_ref().unwrap();
+        let mut out = run::generate(&loaded.recipe, size, size, band, &NoCx(seed))
+            .unwrap_or_else(|e| panic!("{name} ({size} b{band} s{seed}): recipe failed: {e}"));
+        let (rec_levels, _, _, _) =
+            encode_classic(&mut out.layers, ctx, seed, band, &NoCx(seed)).unwrap();
+        let rec_ph = stack_hash_by_path(&rec_levels, &rec_path_of);
+        assert_eq!(
+            rec_ph, expected,
+            "{name} ({size} b{band} s{seed}): sidecar recipe path hash drifted: got {rec_ph:#018x}, expected {expected:#018x}"
+        );
     }
+}
+
+#[test]
+fn sidecar_standalone_rejects_bad_version_and_conflicting_level_classes() {
+    let mut bad_ver: Value = serde_json::from_str(EXPORT_LAVA_SIDECAR).unwrap();
+    bad_ver["sidecar"] = json!(2);
+    let err = LoadedClassic::from_sidecar(EXPORT_LAVA_RECIPE, &bad_ver.to_string())
+        .err()
+        .expect("unsupported sidecar version must be rejected");
+    assert!(
+        err.contains("unsupported sidecar version 2"),
+        "unexpected error: {err}"
+    );
+
+    let mut conflict: Value = serde_json::from_str(EXPORT_SNOW_DEEP_SIDECAR).unwrap();
+    let first_turf = conflict["levels"]["caverns"]["classes"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    conflict["levels"]["caverns"]["classes"][&first_turf]["gas"] = json!("co2=99");
+    let err = LoadedClassic::from_sidecar(EXPORT_SNOW_DEEP_RECIPE, &conflict.to_string())
+        .err()
+        .expect("conflicting per-level sidecar tile_classes must be rejected");
+    assert!(
+        err.contains("conflicting tile class definition across levels"),
+        "unexpected error: {err}"
+    );
 }
