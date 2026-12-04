@@ -124,6 +124,10 @@ impl<'a> Vm<'a> {
         if slice.left > 1 {
             return false;
         }
+        if !slice.background && self.world.ticker.loop_budget == u32::MAX {
+            slice.left = u32::MAX;
+            return false;
+        }
         if slice.background {
             if slice.deadline.is_some_and(|d| std::time::Instant::now() < d) {
                 slice.left = LoopSlice::BACKGROUND_SLICE;
@@ -553,7 +557,7 @@ mod tests {
     #[test]
     fn a_loop_park_keeps_its_tick_across_resumes() {
         let parked = LoopSlice { parked_tick: Some(7), ..LoopSlice::background_now() };
-        let resumed = parked.resumed();
+        let resumed = parked.resumed(LOOP_BUDGET);
         assert_eq!(resumed.parked_tick, Some(7));
         assert_eq!(resumed.left, LoopSlice::BACKGROUND_SLICE);
         assert!(resumed.background);

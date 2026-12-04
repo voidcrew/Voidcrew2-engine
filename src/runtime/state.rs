@@ -347,10 +347,10 @@ impl LoopSlice {
         }
     }
 
-    /// A background frame resuming: a fresh slice and deadline, keeping the
-    /// tick it last parked in.
-    pub(crate) fn resumed(self) -> Self {
-        Self { parked_tick: self.parked_tick, ..Self::background_now() }
+    /// A suspended frame gets its full budget again on return. A background
+    /// frame also starts a new deadline and remembers its last budget park.
+    pub(crate) fn resumed(self, budget: u32) -> Self {
+        Self { parked_tick: self.parked_tick, ..Self::new(self.background, budget) }
     }
 }
 

@@ -1,0 +1,186 @@
+// Exercise the same guest HUD on both servers, including a rebuild after the
+// shared appearance allocator has produced more than 65,535 distinct looks.
+// Define GHOST_SPRITE and supply Voidcrew's screen_ghost.dmi to use its artwork.
+#include "ghost_rebuild.dmf"
+#ifdef GHOST_SPRITE
+#define FIXTURE_ICON 'screen_ghost.dmi'
+#define FIXTURE_STATE "floor_change_v"
+#else
+#define FIXTURE_ICON 'runtimeicon_mask.dmi'
+#define FIXTURE_STATE "right_leg"
+#endif
+
+/world
+	name = "HUD rebuild fixture"
+	maxx = 15
+	maxy = 15
+	maxz = 3
+	view = 5
+	fps = 20
+	mob = /mob/observer
+	turf = /turf/backdrop
+
+// A physical click outside the control must still reach DM. This lies below
+// every tested relay plane, including the lowest at -155.
+/turf/backdrop
+	icon = FIXTURE_ICON
+	icon_state = FIXTURE_STATE
+	plane = -300
+	alpha = 16
+	mouse_opacity = 2
+
+/atom/movable/floor_control
+	name = "change floor"
+	icon = FIXTURE_ICON
+	icon_state = FIXTURE_STATE
+	plane = 35
+	layer = 3
+	screen_loc = "SOUTH: 6, CENTER+4:7"
+	var/static/next_generation = 0
+	var/generation
+
+/atom/movable/floor_control/New()
+	..()
+	generation = ++next_generation
+
+/atom/movable/floor_control/Del()
+	text2file(json_encode(list("deleted" = generation)), "hud_events.ndjson")
+	return ..()
+
+/atom/movable/floor_control/Click(location, control, params)
+	var/mob/observer/player = usr
+	var/list/modifiers = params2list(params)
+	var/up = text2num(modifiers["icon-y"]) > 16
+	var/turf/destination = locate(player.x, player.y, player.z + (up ? 1 : -1))
+	text2file(json_encode(list("hit" = generation, "current" = (src == player.control), "from_z" = player.z, "to_z" = destination?.z, "phase" = player.phase, "icon_x" = modifiers["icon-x"], "icon_y" = modifiers["icon-y"])), "hud_events.ndjson")
+	if(player.phase == "preflight")
+		player.preflight_hit = TRUE
+		return
+	if(destination)
+		player.loc = destination
+		player.show_to()
+		spawn(2)
+			player.capture("clicked")
+
+/atom/movable/hud_plane
+	name = "HUD plane"
+	screen_loc = "CENTER"
+	plane = 35
+	appearance_flags = PLANE_MASTER | NO_CLIENT_COLOR
+	blend_mode = BLEND_OVERLAY
+	render_target = "*fixture HUD"
+
+/atom/movable/hud_relay
+	name = "HUD relay"
+	// generate_relay_to() places the full plane texture at the viewport origin.
+	screen_loc = "1,1"
+	plane = 45
+	layer = 1535
+	blend_mode = BLEND_OVERLAY
+	appearance_flags = PASS_MOUSE | NO_CLIENT_COLOR | KEEP_TOGETHER
+	render_source = "*fixture HUD"
+
+/atom/movable/swatch
+	mouse_opacity = 0
+	screen_loc = "1,1"
+
+/client/Click(atom/target, location, control, params)
+	var/list/m = params2list(params)
+	text2file(json_encode(list("target_type" = "[target?.type]", "screen_loc" = m["screen-loc"], "icon_x" = m["icon-x"], "icon_y" = m["icon-y"])), "hud_events.ndjson")
+	return ..()
+
+/mob/observer
+	var/atom/movable/floor_control/control
+	var/atom/movable/hud_plane/master
+	var/atom/movable/hud_relay/relay
+	var/phase = "tour"
+	var/preflight_hit = FALSE
+
+/mob/observer/proc/show_to()
+	for(var/item in client.screen)
+		client.screen -= item
+	relay.plane = 45 - (3 - z) * 100
+	client.screen += list(control, master, relay)
+	// The ghost HUD adds its static inventory again after the parent show_hud.
+	client.screen += control
+
+/mob/observer/proc/capture(marker)
+	var/list/members = list()
+	for(var/atom/movable/item in client.screen)
+		if(istype(item, /atom/movable/swatch))
+			continue
+		members += list(list("name" = item.name, "ref" = "\ref[item]", "plane" = item.plane, "layer" = item.layer, "screen_loc" = item.screen_loc, "alpha" = item.alpha, "invisibility" = item.invisibility, "icon_state" = item.icon_state, "render_source" = item.render_source, "render_target" = item.render_target))
+	text2file(json_encode(list("marker" = marker, "z" = z, "generation" = control.generation, "ref" = "\ref[control]", "count" = client.screen.len, "screen" = members)), "hud_events.ndjson")
+	client << output("RD_PICTURE [marker]", "rdpicture")
+
+/mob/observer/proc/checkpoint(marker)
+	sleep(2)
+	capture(marker)
+	// Leave the state intact until the marker has crossed the map-send phase.
+	sleep(2)
+
+/mob/observer/Login()
+	..()
+	loc = locate(8, 8, 3)
+	control = new
+	master = new
+	relay = new
+	show_to()
+	spawn(3)
+		tour()
+
+/mob/observer/proc/tour()
+	if(fexists("native_hud.txt"))
+		phase = "preflight"
+		text2file(json_encode(list("phase" = phase)), "hud_events.ndjson")
+		for(var/i in 1 to 120)
+			if(preflight_hit)
+				break
+			sleep(1)
+		phase = "tour"
+	checkpoint("before")
+	var/step_number = 0
+	for(var/deck in list(2, 1, 2, 3))
+		loc = locate(x, y, deck)
+		show_to()
+		step_number++
+		checkpoint("move[step_number]")
+	client.screen -= control
+	checkpoint("removed")
+	show_to()
+	checkpoint("restored")
+
+	// Keep the number of live objects low and every HUD delta below the record
+	// length limit. Each publication changes 512 distinct appearances.
+	var/list/swatches = list()
+	for(var/i in 1 to 512)
+		var/atom/movable/swatch/s = new
+		s.name = "swatch [i]"
+		swatches += s
+	client.screen += swatches
+	for(var/revision in 1 to 136)
+		for(var/atom/movable/swatch/s in swatches)
+			s.pixel_x = revision
+		sleep(1)
+		if(revision == 125 || revision == 135)
+			capture("churn[revision]")
+	client.screen -= swatches
+	checkpoint("after_churn")
+	var/atom/movable/floor_control/previous = control
+	control = new
+	del(previous)
+	show_to()
+	checkpoint("replacement")
+	loc = locate(x, y, 2)
+	show_to()
+	phase = "ready"
+	checkpoint("ready")
+	// Optional native diagnostic if the physical relay hit missed. The driver
+	// can test the very same object directly at a fixed center position.
+	if(fexists("native_hud.txt"))
+		sleep(100)
+		if(z == 2)
+			phase = "direct"
+			client.screen -= list(master, relay)
+			control.screen_loc = "CENTER"
+			checkpoint("direct")

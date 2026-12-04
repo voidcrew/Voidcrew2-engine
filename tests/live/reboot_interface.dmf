@@ -1,0 +1,38 @@
+window "mainwindow"
+	elem "mainwindow"
+		type=MAIN
+		title="Round interface fixture"
+		size=640x224
+		is-default=true
+	elem "split"
+		type=CHILD
+		pos=0,0
+		size=640x224
+		left="mapwindow"
+		right="output_browser"
+		is-vert=true
+		splitter=35
+
+window "mapwindow"
+	elem "mapwindow"
+		type=MAIN
+		is-pane=true
+		size=224x224
+	elem "map"
+		type=MAP
+		is-default=true
+		size=224x224
+		zoom=1
+
+window "output_browser"
+	elem "output_browser"
+		type=MAIN
+		is-pane=true
+		size=400x224
+	elem "browseroutput"
+		type=BROWSER
+		size=400x224
+	elem "output"
+		type=OUTPUT
+		size=400x224
+		is-visible=false

@@ -489,10 +489,9 @@ impl<'a> Vm<'a> {
             self.exec.call_stack.borrow_mut().push(c.proc);
             self.exec.trace.borrow_mut().push(super::errors::TraceFrame::of(c.proc, &c.f));
             self.exec.suspended.set(false);
-            // A background frame gets a fresh slice and deadline each time it resumes.
-            if c.f.loop_slice.background {
-                c.f.loop_slice = c.f.loop_slice.resumed();
-            }
+            // Stock refills every returning frame, including the caller of a
+            // sleeping proc. A call that returned synchronously never comes here.
+            c.f.loop_slice = c.f.loop_slice.resumed(self.world.ticker.loop_budget);
             // Suspended outer frames' `try` blocks still cover this frame's callees.
             let outer_tries: usize = frames[k + 1..].iter().map(|o| o.f.tries.len()).sum();
             let saved_tries = self.exec.open_tries.replace(outer_tries);

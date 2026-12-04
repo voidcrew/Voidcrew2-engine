@@ -1,0 +1,98 @@
+// A real client proves each round independently by selecting a turf and HUD
+// object, mounting the browser panel, and displaying a per-round chat message.
+#include "reboot_interface.dmf"
+
+/world
+	name = "Round interface fixture"
+	maxx = 9
+	maxy = 9
+	maxz = 1
+	view = 3
+	fps = 10
+	mob = /mob/participant
+	turf = /turf/deck
+
+var/global/visit
+
+/proc/mark(event)
+	text2file("[visit] [event]", "interface-events.txt")
+
+/world/New()
+	..()
+	visit = fexists("first-round.txt") ? 2 : 1
+	mark("world")
+
+/turf/deck
+	icon = 'runtimeicon_mask.dmi'
+	icon_state = "right_leg"
+	mouse_opacity = 2
+
+/turf/deck/Click()
+	mark("map [x] [y]")
+
+/obj/badge
+	icon = 'runtimeicon_mask.dmi'
+	icon_state = "right_leg"
+	mouse_opacity = 2
+	plane = 20
+	layer = 5
+
+/obj/badge/Click()
+	mark("hud")
+
+/mob/participant/Login()
+	. = ..()
+	loc = locate(visit == 1 ? 5 : 6, 5, 1)
+	var/obj/badge/badge = new
+	badge.screen_loc = visit == 1 ? "CENTER+1,CENTER" : "CENTER-1,CENTER"
+	client.screen += badge
+	mark("login")
+
+/client/New()
+	. = ..()
+	spawn(3)
+		var/list/sizes = params2list(winget(src, "mainwindow.split;mapwindow", "size"))
+		mark("size [!!sizes["mapwindow.size"]] [!!sizes["mainwindow.split.size"]]")
+		if(sizes["mapwindow.size"] && sizes["mainwindow.split.size"])
+			load_panel()
+	if(visit == 1)
+		spawn(0)
+			while(!fexists("restart-request.txt"))
+				sleep(1)
+			// The game's server maintenance subsystem notifies its panel
+			// before the new world's browser controls are initialized.
+			src << output(url_encode(json_encode(list("type" = "roundrestart", "payload" = null))), "browseroutput:update")
+			sleep(world.tick_lag)
+			mark("reboot")
+			text2file("1", "first-round.txt")
+			world.Reboot()
+
+/client/proc/load_panel()
+	var/html = file2text("panel.html")
+	if(!html)
+		mark("missing panel")
+		return
+	src << browse_rsc('tgui-panel.bundle.js', "tgui-panel.bundle.js")
+	src << browse_rsc('tgui-panel.bundle.css', "tgui-panel.bundle.css")
+	src << browse(replacetextEx(html, "ROUNDNUMBER", "[visit]"), "window=browseroutput;file=browseroutput.html;auto_format=0")
+	mark("browse")
+
+/client/Topic(href, list/href_list)
+	if(href_list["tgui"] != "1" || href_list["window_id"] != "browseroutput")
+		return
+	if(href_list["type"] == "fixture/chat/[visit]")
+		mark("rendered chat")
+		return
+	switch(href_list["type"])
+		if("ready")
+			mark("ready")
+			var/list/config = list("config" = list("client" = list("ckey" = "fixture"), "window" = list("fancy" = 0, "locked" = 0)))
+			src << output(url_encode(json_encode(list("type" = "update", "payload" = config))), "browseroutput:update")
+		if("fixture/mounted")
+			mark("mounted")
+			var/list/content = list("type" = "system", "text" = "Native round [visit] chat")
+			var/payload = json_encode(list("sequence" = 0, "content" = content))
+			var/message = url_encode(json_encode(list("type" = "chat/message", "payload" = payload)))
+			src << output(message, "browseroutput:update")
+		if("log")
+			mark("browser log")

@@ -3040,6 +3040,7 @@ impl Server {
             if !self.lifecycle.admitted(&client) || client.vm_client.is_none() { continue; }
             client.send(WORLD_REBOOT, &[]);
             if client.flush().is_err() { continue; }
+            client.ui_event("world_reboot_sent", WORLD_REBOOT, 0);
             let mut next = Client::new(client.stream, client.map.addr, client.map.conn_id, &self.config);
             // The link keeps the menu setting its client already has until the next world changes it.
             next.show_popup_menus = client.show_popup_menus;
@@ -6337,6 +6338,8 @@ impl Server {
         let key = self.clients[idx].key.ok_or("no session key")?;
         let plain = decrypt_body(&f.payload, key).map_err(|_| "bad body checksum".to_string())?;
         if self.clients[idx].phase == Phase::AwaitingRebootAck {
+            // Track the lifecycle without recording any message bodies.
+            self.clients[idx].ui_event("world_reboot_wait", typ, 0);
             if typ == WORLD_REBOOT {
                 self.refuse_if_topic_banned(idx)?;
                 let phase = if self.config.strict_login() { Phase::AwaitingAdmission } else { Phase::Active };
