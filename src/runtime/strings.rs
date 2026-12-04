@@ -683,7 +683,8 @@ mod tests {
 
     #[test]
     fn released_external_operands_return_their_space_without_moving_other_ids() {
-        let mut pool = StringPool { measure_releases: true, ..StringPool::default() };
+        // The newest-id fast path of the reclaim-off pool (reclaim is on by default).
+        let mut pool = StringPool { measure_releases: true, ..StringPool::default() }.with_reclaim(false);
         let dmb = vec!["unchanged".to_owned()];
         let live = pool.intern(&dmb, "held".into(), || 7, |_, _| true);
         for text in ["another row".to_owned(), "large text".repeat(1024), "345".to_owned()] {

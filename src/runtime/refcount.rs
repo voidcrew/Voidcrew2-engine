@@ -1744,6 +1744,7 @@ impl<'a> Vm<'a> {
         self.collect_tick_objects();
         self.value_scan_if_due();
         self.value_sweep_step();
+        self.value_warm_step();
     }
 
     fn collect_tick_objects(&self) {

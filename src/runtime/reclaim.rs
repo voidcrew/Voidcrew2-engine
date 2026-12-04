@@ -61,14 +61,14 @@ pub(crate) fn string_page_bytes() -> usize {
     })
 }
 
-/// Free unheld strings (design step 3): `RUSTYOND_STRING_RECLAIM=on`, default
-/// off. Runs the scan on the same schedule as `RUSTYOND_VALUE_GC` (observe
+/// Free unheld strings (design step 3): on by default, `RUSTYOND_STRING_RECLAIM=off`
+/// turns it off. Runs the scan on the same schedule as `RUSTYOND_VALUE_GC` (observe
 /// unless that switch says guard, in which case released ids are never reissued).
 pub(crate) fn string_reclaim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("RUSTYOND_STRING_RECLAIM").as_deref() {
-        Ok("on") => true,
-        Ok("off") | Err(_) => false,
+        Ok("on") | Err(_) => true,
+        Ok("off") => false,
         Ok(other) => panic!("invalid RUSTYOND_STRING_RECLAIM={other} (off, on)"),
     })
 }
@@ -115,15 +115,15 @@ pub(crate) enum ListWalk {
     SkipClean,
 }
 
-/// `RUSTYOND_VALUE_GC_ROWS=1` (rows) or `=skip` (rows, skipping plain rows).
-/// Default off (IDs).
+/// `RUSTYOND_VALUE_GC_ROWS`: `clean` (the default: rows, skipping plain and
+/// clean rows), `skip` (skipping plain rows), `1` (every row), `0`/`off` (IDs).
 fn list_walk() -> ListWalk {
     static WALK: std::sync::OnceLock<ListWalk> = std::sync::OnceLock::new();
     *WALK.get_or_init(|| match std::env::var("RUSTYOND_VALUE_GC_ROWS").as_deref() {
-        Err(_) | Ok("0") | Ok("off") => ListWalk::Ids,
+        Ok("0") | Ok("off") => ListWalk::Ids,
         Ok("1") | Ok("on") => ListWalk::Rows,
         Ok("skip") => ListWalk::SkipPlain,
-        Ok("clean") => ListWalk::SkipClean,
+        Err(_) | Ok("clean") => ListWalk::SkipClean,
         Ok(other) => panic!("invalid RUSTYOND_VALUE_GC_ROWS={other} (off, 1, skip, clean)"),
     })
 }
@@ -131,13 +131,42 @@ fn list_walk() -> ListWalk {
 /// `RUSTYOND_VALUE_GC_SWEEP_SLICE_US=<us>`: string release and page
 /// compaction leave the scan's pause and run at the following scheduler
 /// boundaries, at most this many microseconds each. A row is released only if
-/// it is still condemned (not read or made again since the scan). Unset or 0:
-/// the sweep runs inside the pause.
+/// it is still condemned (not read or made again since the scan). Default 1000;
+/// 0: the sweep runs inside the pause.
 fn sweep_slice_us() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_SWEEP_SLICE_US").ok().map_or(0, |v| v.parse()
+    *N.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_SWEEP_SLICE_US").ok().map_or(1000, |v| v.parse()
         .unwrap_or_else(|_| panic!("invalid RUSTYOND_VALUE_GC_SWEEP_SLICE_US={v} (microseconds)"))))
 }
+
+/// Warm-up before the first scan of a round, when `RUSTYOND_VALUE_GC_APPEARANCES=cached`
+/// or `RUSTYOND_VALUE_GC_ROWS=skip|clean` is on: at quiet scheduler boundaries
+/// without a scan, at most this many microseconds each, build what that first
+/// scan would otherwise build inside its pause (the class-default values, the
+/// appearance cache, the list rows' plain and clean bits).
+/// `RUSTYOND_VALUE_GC_WARM_US=<us>`, default 1000; 0 turns it off. It does
+/// nothing unless one of those switches is on.
+fn warm_slice_us() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_WARM_US").ok().map_or(1000, |v| v.parse()
+        .unwrap_or_else(|_| panic!("invalid RUSTYOND_VALUE_GC_WARM_US={v} (microseconds)"))))
+}
+
+/// `RUSTYOND_VALUE_GC_OBJECT_STATS=1`: measurement only. Each scan counts the
+/// object slots and tiles that hold no string, appearance or pixloc (field
+/// names included), and, from a fingerprint of their fields kept per slot,
+/// those unchanged since the previous scan. Default off.
+fn object_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_OBJECT_STATS").is_ok_and(|v| v == "1"))
+}
+
+/// Appearance entries added to the cache per warm step (the deadline is checked
+/// between steps). 1024 took up to 81 ms in one step during init.
+const WARM_APPEARANCE_BATCH: usize = 64;
+
+/// Ticks between the starts of two warm passes over the list rows.
+const WARM_PASS_GAP_TICKS: u64 = 20;
 
 /// `RUSTYOND_VALUE_GC_APPEARANCES=cached`: appearance entries are immutable
 /// and never freed, so the strings and pixlocs they name are collected once per
@@ -145,12 +174,12 @@ fn sweep_slice_us() -> u64 {
 /// the scan marks the cache as a table holder instead of walking every entry
 /// and closing over the live ones. Release decisions are the same; the report
 /// then counts text held only by appearances as `table_only` and does not
-/// follow nested appearances. Default off.
+/// follow nested appearances. On by default; `=walk` turns it off.
 fn cached_appearances() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("RUSTYOND_VALUE_GC_APPEARANCES").as_deref() {
-        Ok("cached") => true,
-        Ok("walk") | Err(_) => false,
+        Ok("cached") | Err(_) => true,
+        Ok("walk") => false,
         Ok(other) => panic!("invalid RUSTYOND_VALUE_GC_APPEARANCES={other} (walk, cached)"),
     })
 }
@@ -303,6 +332,44 @@ pub(crate) struct ScanState {
     clean_table: Option<std::sync::Arc<super::lists::CleanTable>>,
     /// `cached_appearances`: what entries below `upto` name.
     appearance_cache: AppearanceCache,
+    /// Warm-up before the first scan (`warm_slice_us`).
+    warm: Warm,
+    /// Tests: the warm budget instead of the environment switch.
+    warm_us: Option<u64>,
+    /// `object_stats`: field fingerprints per object slot and per tile slot.
+    fingerprints: [Vec<AtomicU64>; 2],
+    test_object_stats: bool,
+}
+
+#[derive(Default)]
+struct Warm {
+    /// Class-default rows read so far and the distinct values they hold.
+    defaults_cursor: usize,
+    defaults_seen: std::collections::HashSet<(u8, u32)>,
+    /// Next physical list row of the current pass, and where the pass started.
+    list_cursor: usize,
+    list_pass_started: Option<u64>,
+    list_slice_rows: usize,
+    list_passes: u64,
+    list_rows: u64,
+    slices: u64,
+    total_ms: f64,
+    max_slice_ms: f64,
+    max_slice_tick: u64,
+    /// Longest step of each stage: class defaults, appearance cache, list slice, and
+    /// the wait for the job pool to freeze inside a list slice.
+    max_stage_ms: [f64; 4],
+}
+
+impl Warm {
+    fn report(&self, upto: usize) -> Value {
+        json!({"slices": self.slices, "total_ms": self.total_ms, "max_slice_ms": self.max_slice_ms,
+            "class_default_rows": self.defaults_cursor, "appearance_cache_upto": upto,
+            "list_passes": self.list_passes, "list_rows_visited": self.list_rows, "list_slice_rows": self.list_slice_rows,
+            "max_slice_tick": self.max_slice_tick, "max_defaults_ms": self.max_stage_ms[0],
+            "max_appearances_ms": self.max_stage_ms[1], "max_list_slice_ms": self.max_stage_ms[2],
+            "max_list_freeze_wait_ms": self.max_stage_ms[3]})
+    }
 }
 
 #[derive(Default)]
@@ -321,8 +388,14 @@ impl AppearanceCache {
     }
 
     fn extend(&mut self, statics: u32, entries: &[super::state::Fields]) {
+        self.extend_some(statics, entries, usize::MAX);
+    }
+
+    /// `extend` by at most `max` entries.
+    fn extend_some(&mut self, statics: u32, entries: &[super::state::Fields], max: usize) {
         if entries.len() < self.upto { *self = Self::default(); }
-        for fields in &entries[self.upto..] {
+        let end = entries.len().min(self.upto.saturating_add(max));
+        for fields in &entries[self.upto..end] {
             for (field, v) in fields.entries() {
                 if let Some(i) = field.checked_sub(statics) { Self::set(&mut self.strings, i as usize); self.names += 1; }
                 self.values += 1;
@@ -333,7 +406,7 @@ impl AppearanceCache {
                 }
             }
         }
-        self.upto = entries.len();
+        self.upto = end;
     }
 
     fn mark(&self, m: &mut Marks) {
@@ -516,6 +589,172 @@ impl Vm<'_> {
         sweep.max_slice_ms = sweep.max_slice_ms.max(ms);
     }
 
+    /// Collect class-default values from the warm cursor on, until `deadline`
+    /// (checked every 64 classes) or the end; at the end the set is final.
+    /// Class defaults never change once the world runs.
+    fn class_defaults_step(&self, state: &mut ScanState, deadline: Option<std::time::Instant>) {
+        if state.class_default_values.is_some() { return; }
+        let rows = &self.world.class_defaults;
+        let warm = &mut state.warm;
+        let mut n = 0u32;
+        while let Some(row) = rows.get(warm.defaults_cursor) {
+            n += 1;
+            if n % 64 == 0 && deadline.is_some_and(|d| std::time::Instant::now() >= d) { return; }
+            for &(_, v) in row {
+                if matches!(v.tag, 0x06 | 0x0d | 0x27 | APPEARANCE | PIXLOC_TAG) { warm.defaults_seen.insert((v.tag, v.data)); }
+            }
+            warm.defaults_cursor += 1;
+        }
+        let seen = std::mem::take(&mut warm.defaults_seen);
+        state.class_default_values = Some(std::rc::Rc::new(seen.into_iter().map(|(tag, data)| Val { tag, data }).collect()));
+    }
+
+    /// The clean table, its counts sized for `strings` dynamic strings.
+    fn sized_clean_table(&self, statics: u32, strings: usize) -> std::sync::Arc<super::lists::CleanTable> {
+        let table = self.value_scan.borrow_mut().clean_table
+            .get_or_insert_with(|| std::sync::Arc::new(super::lists::CleanTable::new(statics))).clone();
+        let n = strings.div_ceil(64) * 64;
+        let mut counts = table.counts.write().unwrap_or_else(|e| e.into_inner());
+        if counts.len() < n { counts.resize_with(n, Default::default); }
+        drop(counts);
+        table
+    }
+
+    /// One warm-up slice (`warm_slice_us`) at a quiet boundary without a scan
+    /// or a sweep slice: class defaults, then the appearance cache, then (only
+    /// before the round's first scan) a part of a pass over the list rows that
+    /// sets their plain and clean bits exactly as a scan would, keeping no marks.
+    pub(crate) fn value_warm_step(&self) {
+        if mode() == Mode::Off && !string_reclaim() { return; }
+        self.warm_step_with(list_walk(), cached_appearances());
+    }
+
+    fn warm_step_with(&self, walk: ListWalk, cached: bool) {
+        let skip = matches!(walk, ListWalk::SkipPlain | ListWalk::SkipClean);
+        if !cached && !skip { return; }
+        let now = self.now.get();
+        let budget = {
+            let s = self.value_scan.borrow();
+            let budget = s.warm_us.unwrap_or_else(warm_slice_us);
+            if budget == 0 || s.last_tick == Some(now) || !s.sweep.rows.is_empty() || s.sweep.compact { return; }
+            let lists_due = skip && s.cycles == 0
+                && s.warm.list_pass_started.is_none_or(|t| s.warm.list_cursor > 0 || now >= t + WARM_PASS_GAP_TICKS);
+            if s.class_default_values.is_some() && !lists_due
+                && (!cached || s.appearance_cache.upto >= self.appearances.borrow().entries.len()) { return; }
+            budget
+        };
+        if !self.value_scan_quiet() { return; }
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_micros(budget);
+        let statics = self.strings.len() as u32;
+        // Each stage makes progress when it runs (at least 63 classes, 1024
+        // appearance entries per batch or one list slice), so a tiny budget still finishes.
+        let mut worked = false;
+        let ms_since = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        {
+            let mut state = self.value_scan.borrow_mut();
+            if state.class_default_values.is_none() {
+                self.class_defaults_step(&mut state, Some(deadline));
+                worked = true;
+                let ms = ms_since(start);
+                state.warm.max_stage_ms[0] = state.warm.max_stage_ms[0].max(ms);
+            }
+            let stage = std::time::Instant::now();
+            if cached && state.class_default_values.is_some() {
+                let store = self.appearances.borrow();
+                while state.appearance_cache.upto < store.entries.len() && (!worked || std::time::Instant::now() < deadline) {
+                    state.appearance_cache.extend_some(statics, &store.entries, WARM_APPEARANCE_BATCH);
+                    worked = true;
+                }
+            }
+            let ms = ms_since(stage);
+            state.warm.max_stage_ms[1] = state.warm.max_stage_ms[1].max(ms);
+        }
+        let lists_due = {
+            let s = self.value_scan.borrow();
+            skip && s.cycles == 0 && s.class_default_values.is_some()
+                && s.warm.list_pass_started.is_none_or(|t| s.warm.list_cursor > 0 || now >= t + WARM_PASS_GAP_TICKS)
+        };
+        if lists_due && (!worked || std::time::Instant::now() < deadline) {
+            let stage = std::time::Instant::now();
+            self.warm_list_rows(walk, now, budget);
+            let ms = ms_since(stage);
+            let mut state = self.value_scan.borrow_mut();
+            state.warm.max_stage_ms[2] = state.warm.max_stage_ms[2].max(ms);
+        }
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        let mut state = self.value_scan.borrow_mut();
+        if ms > state.warm.max_slice_ms { state.warm.max_slice_tick = now; }
+        state.warm.slices += 1;
+        state.warm.total_ms += ms;
+        state.warm.max_slice_ms = state.warm.max_slice_ms.max(ms);
+    }
+
+    /// Visit the next physical list rows of the warm pass in a frozen window:
+    /// a row the scan would find holding no marked value becomes plain, a row
+    /// holding only text becomes clean (`SkipClean`), rows already plain or
+    /// clean are passed over. The slice size adapts to the time budget.
+    fn warm_list_rows(&self, walk: ListWalk, now: u64, budget_us: u64) {
+        let started = std::time::Instant::now();
+        let statics = self.strings.len() as u32;
+        let strings = self.world.dyn_strings.borrow().len();
+        let clean_table = (walk == ListWalk::SkipClean).then(|| self.sized_clean_table(statics, strings));
+        self.lists().prepare_plain_rows(clean_table.as_ref());
+        let (cursor, slice) = {
+            let mut state = self.value_scan.borrow_mut();
+            let w = &mut state.warm;
+            if w.list_cursor == 0 { w.list_pass_started = Some(now); }
+            if w.list_slice_rows == 0 { w.list_slice_rows = 65_536; }
+            (w.list_cursor, w.list_slice_rows)
+        };
+        let mut end_out = cursor;
+        let mut total_out = 0;
+        let mut frozen_ms = 0.0;
+        let window = std::time::Instant::now();
+        self.engine.jobs.with_frozen_world(self.world.shared(), |read, cx| {
+            frozen_ms = window.elapsed().as_secs_f64() * 1e3;
+            let (item_rows, assoc_rows) = read.lists().physical_rows();
+            let total = item_rows + assoc_rows;
+            let start = cursor.min(total);
+            let end = (start + slice).min(total);
+            (end_out, total_out) = (end, total);
+            cx.par_for(end - start, 4096, |_, range, _| {
+                let counts = clean_table.as_ref().map(|t| t.counts.read().unwrap_or_else(|e| e.into_inner()));
+                let l = read.lists();
+                for unit in range {
+                    let unit = unit + start;
+                    let (assoc, row) = if unit < item_rows { (false, unit) } else { (true, unit - item_rows) };
+                    if l.physical_plain(assoc, row) { continue; }
+                    if counts.is_some() && l.physical_clean(assoc, row) { continue; }
+                    // The scan's tests: any text, appearance or pixloc is a marked
+                    // value; only rows whose marked values are all text become clean.
+                    let (mut any, mut not_text) = (false, false);
+                    let mut see = |v: Val| match v.tag {
+                        0x06 | 0x0d | 0x27 => any = true,
+                        APPEARANCE | PIXLOC_TAG => { any = true; not_text = true; }
+                        _ => {}
+                    };
+                    if assoc {
+                        for (k, v) in l.physical_associations(row) { see(k); see(v); }
+                    } else {
+                        for &v in l.physical_positions(row) { see(v); }
+                    }
+                    if !any { l.set_physical_plain(assoc, row); }
+                    else if !not_text && let Some(c) = &counts { l.set_physical_clean(assoc, row, c); }
+                }
+            });
+        });
+        let took_us = started.elapsed().as_micros() as u64;
+        let mut state = self.value_scan.borrow_mut();
+        let w = &mut state.warm;
+        w.max_stage_ms[3] = w.max_stage_ms[3].max(frozen_ms);
+        w.list_rows += (end_out - cursor.min(end_out)) as u64;
+        if end_out >= total_out { w.list_cursor = 0; w.list_passes += 1; } else { w.list_cursor = end_out; }
+        // Aim each slice at about the budget.
+        if took_us > budget_us { w.list_slice_rows = (w.list_slice_rows / 2).max(4096); }
+        else if took_us < budget_us / 2 { w.list_slice_rows = (w.list_slice_rows * 2).min(1 << 20); }
+    }
+
     fn scan_values(&self) -> Result<Value, &'static str> {
         let (m, mark, holders, transient) = self.mark_values()?;
         Ok(self.scan_report(&m, mark, holders, transient))
@@ -570,13 +809,11 @@ impl Vm<'_> {
         // so the distinct values they hold are collected once.
         for &v in self.world.globals.borrow().iter() { m.value(v, 0, 1); }
         phase(&mut m, "globals");
-        let defaults = self.value_scan.borrow_mut().class_default_values.get_or_insert_with(|| {
-            let mut seen = std::collections::HashSet::new();
-            self.for_each_class_default_value(|v| if matches!(v.tag, 0x06 | 0x0d | 0x27 | APPEARANCE | PIXLOC_TAG) {
-                seen.insert((v.tag, v.data));
-            });
-            std::rc::Rc::new(seen.into_iter().map(|(tag, data)| Val { tag, data }).collect())
-        }).clone();
+        let defaults = {
+            let mut state = self.value_scan.borrow_mut();
+            self.class_defaults_step(&mut state, None);
+            state.class_default_values.clone().unwrap_or_default()
+        };
         for v in defaults.iter() { m.value(*v, 0, 2); }
         phase(&mut m, "class_defaults");
         // 3-4. Every object row and tile (field names and values) and every list
@@ -649,15 +886,7 @@ impl Vm<'_> {
     fn mark_holders_parallel(&self, m: &mut Marks, threads: usize, walk: ListWalk) {
         let rows = walk != ListWalk::Ids;
         let skip = matches!(walk, ListWalk::SkipPlain | ListWalk::SkipClean);
-        let clean_table = (walk == ListWalk::SkipClean).then(|| {
-            let table = self.value_scan.borrow_mut().clean_table
-                .get_or_insert_with(|| std::sync::Arc::new(super::lists::CleanTable::new(m.statics))).clone();
-            let n = m.strings[0].0.len() * 64;
-            let mut counts = table.counts.write().unwrap_or_else(|e| e.into_inner());
-            if counts.len() < n { counts.resize_with(n, Default::default); }
-            drop(counts);
-            table
-        });
+        let clean_table = (walk == ListWalk::SkipClean).then(|| self.sized_clean_table(m.statics, m.strings[0].0.len() * 64));
         if skip {
             self.lists().prepare_plain_rows(clean_table.as_ref());
         }
@@ -681,9 +910,19 @@ impl Vm<'_> {
         let helpers = Mutex::new(std::collections::HashSet::new());
         let window = std::time::Instant::now();
         let mut frozen_at = 0.0;
+        let stats = object_stats() || self.value_scan.borrow().test_object_stats;
+        let mut prints = if stats { std::mem::take(&mut self.value_scan.borrow_mut().fingerprints) } else { Default::default() };
+        // Objects then tiles: slots, slots holding a marked value, unchanged
+        // plain slots, unchanged marked slots, values in plain slots.
+        let slot_stats: [[AtomicU64; 5]; 2] = Default::default();
         self.engine.jobs.with_frozen_world(self.world.shared(), |read, cx| {
             frozen_at = window.elapsed().as_secs_f64() * 1e3;
             let objects = read.arena_len();
+            if stats {
+                prints[0].resize_with(objects as usize, Default::default);
+                prints[1].resize_with(read.tile_slots(), Default::default);
+            }
+            let prints = &prints;
             // ID layout: every issued list ID. Row layout: item rows, then association rows.
             let (item_rows, assoc_rows) = if rows { read.lists().physical_rows() } else { (read.lists().len(), 0) };
             let tiles_start = objects + item_rows + assoc_rows;
@@ -710,13 +949,29 @@ impl Vm<'_> {
                         _ => false,
                     }
                 };
+                let mut slot_counts = [[0u64; 5]; 2];
                 for index in range {
+                    let (mut slot_any, mut print, mut slot_values) = (false, 0xcbf2_9ce4_8422_2325u64, 0u64);
                     let mut field_value = |field: u32, v: Val| {
-                        if let Some(i) = field.checked_sub(statics) { names += 1; set(&strings, i as usize); }
-                        value(v, &mut values);
+                        if let Some(i) = field.checked_sub(statics) { names += 1; set(&strings, i as usize); slot_any = true; }
+                        slot_any |= value(v, &mut values);
+                        if stats {
+                            slot_values += 1;
+                            for word in [field as u64, v.tag as u64, v.data as u64] {
+                                print = (print ^ word).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
+                            }
+                        }
+                    };
+                    let mut note = |kind: usize, slot: usize, any: bool, print: u64, n: u64| {
+                        let Some(cell) = prints[kind].get(slot) else { return };
+                        let unchanged = cell.swap(print, Relaxed) == print;
+                        let c = &mut slot_counts[kind];
+                        c[0] += 1;
+                        if any { c[1] += 1; if unchanged { c[3] += 1; } } else { c[4] += n; if unchanged { c[2] += 1; } }
                     };
                     if index < objects {
-                        read.allocated_arena_fields(index as u32, &mut field_value);
+                        let live = read.allocated_arena_fields(index as u32, &mut field_value).is_some();
+                        if stats && live { note(0, index, slot_any, print, slot_values); }
                     } else if index < tiles_start {
                         let l = read.lists();
                         let before = list_values;
@@ -749,6 +1004,12 @@ impl Vm<'_> {
                         if any { marked_rows += 1; } else { plain_values += list_values - before; }
                     } else if let Some(id) = read.tile_slot(index - tiles_start) {
                         read.own_fields(id, &mut field_value);
+                        if stats { note(1, index - tiles_start, slot_any, print, slot_values); }
+                    }
+                }
+                if stats {
+                    for (kind, c) in slot_counts.iter().enumerate() {
+                        for (n, total) in c.iter().zip(&slot_stats[kind]) { if *n != 0 { total.fetch_add(*n, Relaxed); } }
                     }
                 }
                 counts[0].fetch_add(values, Relaxed);
@@ -785,6 +1046,15 @@ impl Vm<'_> {
             }
         });
         m.phases.push(("parallel_freeze_wait", frozen_at));
+        if stats {
+            self.value_scan.borrow_mut().fingerprints = prints;
+            const NAMES: [[&str; 5]; 2] = [
+                ["stats_objects_slots", "stats_objects_marked", "stats_objects_unchanged_plain", "stats_objects_unchanged_marked", "stats_objects_values_in_plain"],
+                ["stats_tiles_slots", "stats_tiles_marked", "stats_tiles_unchanged_plain", "stats_tiles_unchanged_marked", "stats_tiles_values_in_plain"]];
+            for (names, c) in NAMES.iter().zip(&slot_stats) {
+                for (name, n) in names.iter().zip(c) { m.phases.push((*name, n.load(Relaxed) as f64)); }
+            }
+        }
         for (name, ns) in [("parallel_objects_cpu", &busy_ns[0]), ("parallel_lists_cpu", &busy_ns[1]), ("parallel_tiles_cpu", &busy_ns[2]),
             ("parallel_assoc_rows_cpu", &busy_ns[3])] {
             m.phases.push((name, ns.load(Relaxed) as f64 / 1e6));
@@ -947,6 +1217,7 @@ impl Vm<'_> {
         json!({
             "cycle": state.cycles, "mode": format!("{:?}", mode()).to_lowercase(), "tick": self.now.get(),
             "unloads": self.world.ref_counts.borrow().completed_unloads,
+            "warm": state.warm.report(state.appearance_cache.upto),
             "pause_ms": {"mark": mark.as_secs_f64() * 1e3, "transient": transient.as_secs_f64() * 1e3,
                 "holders": holders.as_secs_f64() * 1e3, "report": report_start.elapsed().as_secs_f64() * 1e3,
                 "phases": m.phases.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>()},
@@ -1150,6 +1421,108 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_clean_rows_sliced_sweep_and_cached_appearances_are_on_by_default() {
+        let unset = |k: &str| std::env::var_os(k).is_none();
+        if unset("RUSTYOND_STRING_RECLAIM") { assert!(string_reclaim()); }
+        if unset("RUSTYOND_VALUE_GC_ROWS") { assert_eq!(list_walk(), ListWalk::SkipClean); }
+        if unset("RUSTYOND_VALUE_GC_SWEEP_SLICE_US") { assert_eq!(sweep_slice_us(), 1000); }
+        if unset("RUSTYOND_VALUE_GC_APPEARANCES") { assert!(cached_appearances()); }
+        if unset("RUSTYOND_VALUE_GC_WARM_US") { assert_eq!(warm_slice_us(), 1000); }
+    }
+
+    #[test]
+    fn object_stats_count_plain_slots_and_slots_unchanged_since_the_last_scan() {
+        with_test_vm(|vm| {
+            let phase = |m: &Marks, name: &str| m.phases.iter().find(|(k, _)| *k == name).map(|(_, v)| *v).unwrap();
+            vm.value_scan.borrow_mut().test_object_stats = true;
+            let name = vm.alloc_name("wp202_stats_field");
+            let class = crate::runtime::BUILTIN_CLIENT_CLASS;
+            let (t, _) = text(vm, "wp202 stats: text");
+            let with_text = vm.heap().alloc(class, &[(name, t)]);
+            // A dynamic field name is a marked value too, so the plain object has no own fields.
+            let plain = vm.heap().alloc(class, &[]);
+            let first = vm.mark_values_with(0, ListWalk::Ids).unwrap().0;
+            let base = |m: &Marks, k: &str| phase(m, k);
+            assert!(base(&first, "stats_objects_slots") >= 2.0);
+            assert!(base(&first, "stats_objects_marked") >= 1.0);
+            assert_eq!(base(&first, "stats_objects_unchanged_plain") + base(&first, "stats_objects_unchanged_marked"), 0.0,
+                "nothing is unchanged on the first scan");
+            let second = vm.mark_values_with(0, ListWalk::Ids).unwrap().0;
+            let (plain_2, marked_2) = (base(&second, "stats_objects_unchanged_plain"), base(&second, "stats_objects_unchanged_marked"));
+            assert!(plain_2 >= 1.0 && marked_2 >= 1.0, "both objects unchanged");
+            assert_eq!(base(&second, "stats_objects_slots"), plain_2 + marked_2, "every slot unchanged");
+            vm.heap().set(plain, name, Val::num(3.));
+            vm.heap().set(with_text, name, text(vm, "wp202 stats: other text").0);
+            let third = vm.mark_values_with(0, ListWalk::Ids).unwrap().0;
+            assert_eq!(base(&third, "stats_objects_unchanged_plain"), plain_2 - 1.0, "a written plain slot changed (now marked)");
+            assert_eq!(base(&third, "stats_objects_unchanged_marked"), marked_2 - 1.0, "a written marked slot changed");
+        });
+    }
+
+    #[test]
+    fn warm_up_builds_the_first_scans_caches_and_row_bits_in_slices_with_the_same_marks() {
+        with_test_vm(|vm| {
+            let phase = |m: &Marks, name: &str| m.phases.iter().find(|(k, _)| *k == name).map(|(_, v)| *v).unwrap();
+            let name = vm.alloc_name("wp202_warm_field");
+            let mut ids = Vec::new();
+            for n in 0..3000u32 {
+                let (t, i) = text(vm, &format!("wp202 warm: {n}"));
+                let list = if n % 2 == 0 { vm.lists().create(vec![t, Val::num(1.)], false) } else {
+                    let l = vm.lists().create(vec![], false); vm.lists().set_assoc(l, t, Val::num(n as f32)); l };
+                ids.push((list, i));
+            }
+            for n in 0..2000u32 {
+                let (t, _) = text(vm, &format!("wp202 warm appearance: {n}"));
+                vm.appearances.borrow_mut().entries.push(vec![(name, t)].into());
+            }
+            let app_id = vm.appearances.borrow().entries.len() as u32 - 1;
+            vm.lists().create(vec![Val { tag: APPEARANCE, data: app_id }, text(vm, "wp202 warm: beside an appearance").0], false);
+            vm.lists().create(vec![Val::num(3.)], false); // plain
+            // A budget of 1 us: every step stops early and resumes where it stopped.
+            vm.value_scan.borrow_mut().warm_us = Some(1);
+            let mut steps = 0;
+            while vm.value_scan.borrow().warm.list_passes == 0 {
+                vm.warm_step_with(ListWalk::SkipClean, true);
+                steps += 1;
+                assert!(steps < 100_000, "warm-up never finished a pass");
+            }
+            {
+                let s = vm.value_scan.borrow();
+                assert!(steps > 1 && s.warm.slices as usize == steps, "the work was split over slices");
+                assert!(s.class_default_values.is_some(), "class defaults built before the scan");
+                assert_eq!(s.appearance_cache.upto, vm.appearances.borrow().entries.len(), "appearance cache built");
+                assert!(s.warm.list_rows >= 3000);
+                let mut batch = AppearanceCache::default();
+                batch.extend_some(vm.strings.len() as u32, &vm.appearances.borrow().entries, WARM_APPEARANCE_BATCH);
+                assert_eq!(batch.upto, WARM_APPEARANCE_BATCH, "one warm step adds a bounded batch");
+                let r = s.warm.report(s.appearance_cache.upto);
+                for k in ["max_defaults_ms", "max_appearances_ms", "max_list_slice_ms", "max_list_freeze_wait_ms"] {
+                    assert!(r[k].as_f64().is_some_and(|v| v >= 0.0), "warm report {k}");
+                }
+            }
+            // Text written into a warmed clean row afterwards is still found.
+            let (late, i_late) = text(vm, "wp202 warm: written after the warm pass");
+            vm.lists().insert_items(ids[40].0, 0, &[late]);
+            vm.lists().replace_items(ids[10].0, vec![Val::num(5.)]);
+            let (first, ..) = vm.mark_values_full(0, ListWalk::SkipClean, true).unwrap();
+            assert!(phase(&first, "list_rows_skipped_clean") >= 2990.0, "the first scan skips the warmed rows");
+            assert!(phase(&first, "list_rows_skipped_plain") >= 1.0);
+            let (walk, ..) = vm.mark_values_full(0, ListWalk::Rows, false).unwrap();
+            let union = |m: &Marks| m.strings[0].0.iter().zip(&m.strings[1].0).map(|(a, b)| a | b).collect::<Vec<_>>();
+            assert_eq!(union(&first), union(&walk), "same kept strings as a full walk");
+            assert_eq!(first.strings[0].0, {
+                let (rows, ..) = vm.mark_values_full(0, ListWalk::Rows, true).unwrap(); rows.strings[0].0.clone() }, "same live strings");
+            assert!(first.appearances[0].get(app_id as usize), "appearance in a list row stays marked");
+            assert!(first.strings[0].get(i_late) && first.strings[0].get(ids[40].1) && !first.strings[0].get(ids[10].1));
+            // After the first scan the list passes stop.
+            vm.value_scan.borrow_mut().cycles = 1;
+            let rows = vm.value_scan.borrow().warm.list_rows;
+            vm.warm_step_with(ListWalk::SkipClean, true);
+            assert_eq!(vm.value_scan.borrow().warm.list_rows, rows);
+        });
+    }
+
+    #[test]
     fn deferred_sweep_releases_after_the_pause_and_keeps_rows_read_since_the_scan() {
         with_test_vm(|vm| {
             let pool = std::mem::take(&mut *vm.world.dyn_strings.borrow_mut());
@@ -1200,6 +1573,7 @@ mod tests {
         with_test_vm(|vm| {
             let pool = std::mem::take(&mut *vm.world.dyn_strings.borrow_mut());
             *vm.world.dyn_strings.borrow_mut() = pool.with_reclaim(true);
+            vm.value_scan.borrow_mut().slice_us = Some(0); // the sweep inside the pause
             let statics = vm.strings.len() as u32;
             // Made inside a DM proc, so collectable (no proc means native, pinned).
             let made = |s: &str| {

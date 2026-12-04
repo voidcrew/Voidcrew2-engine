@@ -329,7 +329,7 @@ impl Report {
             let mut row = totals.json();
             let len = stack.0.iter().position(|&rva| rva == 0).unwrap_or(FRAMES);
             row["rvas"] = json!(&stack.0[..len]);
-            if names && i < SYMBOL_STACKS { row["symbols"] = json!(symbolize(image, &stack.0[..len])); }
+            if names && i < symbol_stacks() { row["symbols"] = json!(symbolize(image, &stack.0[..len])); }
             row
         };
         let stacks: Vec<_> = self.rows.iter().enumerate().map(row_json).collect();
@@ -374,6 +374,11 @@ pub(crate) fn snapshot() -> Option<Value> {
 const LARGE_BLOCK: usize = 1 << 20;
 /// Stacks per list that get names with `RUSTYOND_HEAP_SITES_SYMBOLS`.
 const SYMBOL_STACKS: usize = 64;
+
+/// Stacks named per report: `RUSTYOND_HEAP_SITES_SYMBOL_STACKS=<n>`, default 64.
+fn symbol_stacks() -> usize {
+    std::env::var("RUSTYOND_HEAP_SITES_SYMBOL_STACKS").ok().and_then(|v| v.parse().ok()).unwrap_or(SYMBOL_STACKS)
+}
 
 #[repr(C)]
 struct SymbolInfo {
