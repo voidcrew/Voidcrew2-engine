@@ -288,6 +288,8 @@ impl WorldRead<'_> {
 
     /// Positions of an already stored list (including an inherited shared
     /// default). Missing lazy overlays, verbs, filters and group read empty.
+    /// Only the frozen-read tests use it since level path left the main line.
+    #[cfg(test)]
     pub(crate) fn list_field(&self, id: u32, field: u32) -> &[Val] {
         self.field(id, field)
             .filter(|v| v.tag == 0x28)

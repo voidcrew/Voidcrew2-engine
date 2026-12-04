@@ -52,7 +52,7 @@ def role(name, location):
         return "Hashing / lookup"
     if source == "vision" or any(x in n for x in ("::vision::", "view_or_range", "enumerate_view",
                                                    "visible_turfs", "::range_items", "::view_items")): return "View / range"
-    if any(x in n for x in ("::pathfinder", "::level_path", "::pathing", "find_path", "astar")): return "Pathfinding"
+    if any(x in n for x in ("::pathfinder", "::pathing", "find_path", "astar")): return "Pathfinding"
     if any(x in n for x in ("::locate", "::loc_index", "::tile_at", "::turf_at")): return "Locate / spatial lookup"
     if any(x in n for x in ("::lists::", "::assoc::", "::list_", "::push_list", "::dmlist")): return "List operations"
     if any(x in n for x in ("runtime::text", "::string", "::str::", "intern_string", "::alloc_string", "::string_of")):
