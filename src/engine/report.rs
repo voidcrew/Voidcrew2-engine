@@ -402,6 +402,20 @@ mod tests {
     }
 
     #[test]
+    fn strict_mode_turns_a_changed_game_into_a_boot_failure_naming_the_feature() {
+        crate::engine::lighting::with_lighting_fixture(0, |vm, _| {
+            // The fixture "game" calls lighting but lacks a holder var name: a game change.
+            vm.alloc_string("rd_light_receiver_plan".into());
+            let failures = report(true).boot(audit(vm));
+            assert!(
+                failures.iter().any(|f| f.starts_with("[rustyond] strict game check failed: lighting.holders: ")),
+                "{failures:?}"
+            );
+            assert!(report(false).boot(audit(vm)).is_empty());
+        });
+    }
+
+    #[test]
     fn a_later_switch_off_is_recorded_once() {
         let mut r = report(false);
         r.switch_off("lighting.holders", Cause::Game, || "class changed".into());
