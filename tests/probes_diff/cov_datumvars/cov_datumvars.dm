@@ -1,9 +1,7 @@
 var/global/cov_dv_log = ""
 
-// Declare a spacer type first so /datum/cov_dv_a is not class index 0
-// (the class-0 parent_type bug is isolated in _coverage/gap_datumvars).
-/datum/cov_dv_spacer
-
+// Declare /datum/cov_dv_a first so it takes DMB class index 0, exercising
+// parent_type resolution when a parent lives at class index 0.
 /datum/cov_dv_a
 	var/x = 10
 	var/tmp/tx = 20
@@ -15,6 +13,7 @@ var/global/cov_dv_log = ""
 
 	Del()
 		cov_dv_log += "Del([x]);"
+		..()
 
 	Write(savefile/F)
 		..()
@@ -176,3 +175,16 @@ var/global/cov_dv_log = ""
 	catch(var/exception/e4)
 		e_len = 1
 	return "add=[e_add]|cut=[e_cut]|rem=[e_rem]|len=[e_len]"
+
+// @cov ref:/datum/var/type ref:/datum/var/tag
+/proc/t10()
+	var/vector/V = vector(1, 2)
+	var/alist/A = alist()
+	var/datum/cov_dv_plain/d = new
+	var/type_err = 0
+	try
+		d.vars["type"] = /datum/cov_dv_a
+	catch(var/exception/e)
+		type_err = 1
+	d.tag = ""
+	return "[V.type]|[A.type]|err=[type_err]|type=[d.type]|empty=[isnull(locate(""))]|tagnull=[isnull(d.tag)]"

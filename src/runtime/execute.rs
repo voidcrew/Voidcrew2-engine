@@ -7847,7 +7847,7 @@ impl<'a> Vm<'a> {
             return None;
         }
         let parent = *self.world.class_parents.get(class)?;
-        if !(parent == 0 || parent == 0xFFFF) {
+        if parent != 0xFFFF && (parent as usize) < self.class_paths.len() {
             return None;
         }
         let datum = self.class_paths.iter().position(|p| p == "/datum")?;

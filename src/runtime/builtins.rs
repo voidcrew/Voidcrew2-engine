@@ -179,7 +179,7 @@ impl<'a> Vm<'a> {
                     None => "vector(0,0)".to_string(),
                 }
             }
-            0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3F => self
+            0x08 | 0x09 | 0x0A | 0x0B | 0x20 | 0x3F | 0x59 => self
                 .class_paths
                 .get(v.data as usize)
                 .cloned()

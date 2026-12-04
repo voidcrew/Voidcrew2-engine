@@ -165,7 +165,7 @@ const BUILTIN_PROCS: &[(&str, &[&str])] = &[
 
 /// Built-ins whose default does nothing and returns null, so falling through is exact.
 const NOOP_BUILTINS: &[(&str, &[&str])] = &[
-    ("/datum", &["New", "Topic"]),
+    ("/datum", &["New", "Del", "Topic"]),
     ("/atom", &[
         "Click", "DblClick", "MouseDown", "MouseDrag", "MouseDrop", "MouseEntered", "MouseExited",
         "MouseMove", "MouseUp", "MouseWheel", "Entered", "Exited", "Crossed", "Uncrossed", "Stat",

@@ -4300,6 +4300,11 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
             map_cpu_id: strings.iter().position(|s| s == "map_cpu").map_or(u32::MAX, |i| i as u32),
             ..Default::default()
         },
+        alist_class: class_paths.iter().position(|p| p == "/alist").map(|i| i as u32),
+        vector_class: class_paths.iter().position(|p| p == "/vector").map(|i| i as u32),
+        callee_class: class_paths.iter().position(|p| p == "/callee").map(|i| i as u32),
+        pixloc_class: class_paths.iter().position(|p| p == "/pixloc").map(|i| i as u32),
+        client_class: class_paths.iter().position(|p| p == "/client").map(|i| i as u32),
         dir_set: DirSet::new(id_of("dir"), &class_paths, &class_parents),
         class_parents,
         dead_lists: engine::phase::PhaseCell::new(runtime::IdBits::for_heap()),

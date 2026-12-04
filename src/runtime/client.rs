@@ -76,6 +76,9 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn locate_by_tag(&self, tag: &str) -> Val {
+        if tag.is_empty() {
+            return Val::null();
+        }
         self.world.tag_index.borrow().get(tag).and_then(|ids| ids.first()).copied()
             .map_or_else(Val::null, Val::object)
     }

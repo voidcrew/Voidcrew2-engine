@@ -37,6 +37,20 @@ pub(crate) fn typepath_list_default(prototype: u32) -> Val {
     Val { tag: 0x3E, data: prototype }
 }
 
+impl WorldState {
+    pub(crate) fn vector_type(&self) -> Val {
+        Val { tag: 0x59, data: self.vector_class.unwrap_or(12) }
+    }
+
+    pub(crate) fn alist_type(&self) -> Val {
+        Val { tag: 0x59, data: self.alist_class.unwrap_or(10) }
+    }
+
+    pub(crate) fn callee_type(&self) -> Val {
+        Val { tag: 0x59, data: self.callee_class.unwrap_or(15) }
+    }
+}
+
 pub(crate) fn is_typepath_list_default(v: Val) -> bool {
     v.tag == 0x3E
 }
@@ -253,6 +267,11 @@ pub(crate) struct WorldState {
     /// the net loop can interleave messages from separate queues.
     pub(crate) next_vm_order: Cell<u64>,
     /// dd.exe's per-object "dir set" appearance bit (runtime/appearance.rs).
+    pub(crate) alist_class: Option<u32>,
+    pub(crate) vector_class: Option<u32>,
+    pub(crate) callee_class: Option<u32>,
+    pub(crate) pixloc_class: Option<u32>,
+    pub(crate) client_class: Option<u32>,
     pub(crate) dir_set: super::appearance::DirSet,
     /// Lists killed with their owner (`runtime/lists.rs`).
     pub(crate) dead_lists: PhaseCell<super::id_pages::IdBits>,
@@ -1565,7 +1584,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                         return Val::num(f32::from(vec.dim));
                     }
                     if f.world.strings.get(*id as usize).is_some_and(|s| s == "type") {
-                        return VECTOR_TYPE;
+                        return f.world.vector_type();
                     }
                 }
                 return Val::null();
@@ -1575,7 +1594,11 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 && *id != f.world.len_id
                 && f.world.strings.get(*id as usize).is_some_and(|s| s == "type")
             {
-                return if f.world.alist_ids.borrow().contains(&receiver.data) { ALIST_TYPE } else { LIST_TYPE };
+                return if f.world.alist_ids.borrow().contains(&receiver.data) {
+                    f.world.alist_type()
+                } else {
+                    LIST_TYPE
+                };
             }
             if *id == f.world.vars_id {
                 return make_vars_list(f);
@@ -1603,7 +1626,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 };
                 if let Some(cid) = cid {
                     let par = *f.world.class_parents.get(cid).unwrap_or(&0xFFFF);
-                    if par != 0xFFFF && par != 0 {
+                    if par != 0xFFFF && (par as usize) < f.world.class_tags.len() {
                         let tag = *f.world.class_tags.get(par as usize).unwrap_or(&0x20);
                         return Val {
                             tag,
@@ -1755,6 +1778,9 @@ pub(crate) fn readonly_write_error(f: &Frame, owner: Val, name: &str, is_client:
     };
     if atom {
         return Some(format!("Cannot write to atom.{name}."));
+    }
+    if name == "type" {
+        return Some("Cannot write to datum.type.".to_owned());
     }
     (tag == 0x08 && name == "group").then(|| "Cannot write to mob.group.".to_owned())
 }
@@ -3468,6 +3494,11 @@ pub(super) mod multi_vm_tests {
                 animations: Default::default(),
                 byondapi: byondapi::ByondApiState::new(self.dmb_version, epoch),
                 next_vm_order: Cell::new(1),
+                alist_class: self.class_paths.iter().position(|p| p == "/alist").map(|i| i as u32),
+                vector_class: self.class_paths.iter().position(|p| p == "/vector").map(|i| i as u32),
+                callee_class: self.class_paths.iter().position(|p| p == "/callee").map(|i| i as u32),
+                pixloc_class: self.class_paths.iter().position(|p| p == "/pixloc").map(|i| i as u32),
+                client_class: self.class_paths.iter().position(|p| p == "/client").map(|i| i as u32),
                 dir_set: super::super::appearance::DirSet::new(
                     id_of("dir"),
                     &self.class_paths,

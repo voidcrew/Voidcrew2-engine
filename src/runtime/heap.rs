@@ -362,21 +362,24 @@ impl Heap<'_> {
     fn change_tag(&self, id: u32, old: Option<u32>, new: Option<u32>) {
         if old == new { return }
         let world = self.world.unwrap();
+        let spelling = |field: u32| world.strings.get(field as usize).cloned().or_else(||
+            world.dyn_strings.borrow().get((field as usize).checked_sub(world.strings.len())?).map(|text| text.into_owned()))
+            .filter(|k| !k.is_empty());
+        let old_key = old.and_then(spelling);
+        let new_key = new.and_then(spelling);
         if is_tile(id) {
-            if new.is_some() { world.tagged_tiles.borrow_mut().insert(id); }
+            if new_key.is_some() { world.tagged_tiles.borrow_mut().insert(id); }
             else { world.tagged_tiles.borrow_mut().remove(&id); }
         }
-        let spelling = |field: u32| world.strings.get(field as usize).cloned().or_else(||
-            world.dyn_strings.borrow().get((field as usize).checked_sub(world.strings.len())?).map(|text| text.into_owned()));
         let mut index = world.tag_index.borrow_mut();
-        if let Some(key) = old.and_then(spelling) {
+        if let Some(key) = old_key {
             if let Some(ids) = index.get_mut(&key) {
                 ids.remove(&id);
                 if ids.is_empty() { index.remove(&key); }
             }
             counted::candidate(self.counts, Val::object(id));
         }
-        if let Some(key) = new.and_then(spelling) {
+        if let Some(key) = new_key {
             index.entry(key).or_default().insert(id);
         }
     }

@@ -30,6 +30,7 @@ pub(super) fn is_rule_var(name: &str) -> bool {
             | "computer_id" | "connection" | "loc" | "x" | "y" | "z" | "screen_loc" | "locs"
             | "mouse_pointer_icon" | "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer"
             | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "show_popup_menus" | "control_freak" | "show_verb_panel"
+            | "tag"
     )
 }
 
@@ -270,6 +271,13 @@ impl Vm<'_> {
         }
         let tag = object_tag(f, owner.data);
         match name {
+            "tag" if value.tag == 0x06 && self.string_of(value.data).is_empty() => {
+                if let Some(class) = class {
+                    let mut frame = self.standalone_frame(owner, 0);
+                    set_object_field(&mut frame, owner.data, class, id, Val::null(), None);
+                }
+                Ok(true)
+            }
             "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer" if matches!(tag, 0x08..=0x0b) => {
                 let normalized = self.normalize_pointer(f, value);
                 if normalized == value { return Ok(false); }
