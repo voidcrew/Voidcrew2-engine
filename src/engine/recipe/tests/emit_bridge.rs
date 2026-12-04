@@ -1451,3 +1451,162 @@ fn classic_recipe_job_refuses_authored_commit_options() {
         assert_eq!(err, "authored commit options require a recipe job");
     });
 }
+
+// Stored old-route path-canonical hashes captured through the production VM decoder
+// (`planet::parse_v2` + `planet_emit::generate`) for real `lava_big` and 3-level `snow_deep`
+// across sizes 123, 255, 510 and bands 0..=2, plus the non-null smooth_areas variant.
+// Every shared `(planet, size, band, seed)` matches `STORED_OLD_ROUTE_PATH_HASHES`
+// from `PreviewPaths::decode` bit-for-bit, proving VM class-id independence.
+const STORED_PARSE_V2_LAVA_BIG: &[(u16, u8, u64, u64)] = &[
+    (123, 0, 1042, 0xe58de3b45129d872),
+    (123, 1, 1042, 0x83c9edc54c2316a7),
+    (123, 2, 1042, 0x23b77b3be789ceb1),
+    (255, 0, 1042, 0x89011ccc6aa013d6),
+    (255, 1, 1042, 0x996b34783232faed),
+    (255, 2, 1042, 0x17b91be3b6ed481e),
+    (510, 0, 1042, 0x512534cbe5c2ae32),
+    (510, 1, 1042, 0x9c5e478de132f54b),
+    (510, 2, 1042, 0xdbee1e0d5d567abc),
+    (255, 2, 2718, 0x4927ad9b0fa3b957),
+];
+
+const STORED_PARSE_V2_SNOW_DEEP: &[(u16, u8, u64, u64)] = &[
+    (123, 0, 1042, 0x36cce2be3f2608f2),
+    (123, 1, 1042, 0xa17aefdcd00316e8),
+    (123, 2, 1042, 0x03dc04ce0c155897),
+    (255, 0, 1042, 0x66e48ef3567a67af),
+    (255, 1, 1042, 0x66f7b4d6d43a7102),
+    (255, 2, 1042, 0x8613f84999991e58),
+    (510, 0, 1042, 0xbffc6208aee4aeac),
+    (510, 1, 1042, 0x5de7d9749baa9f06),
+    (510, 2, 1042, 0x0353fca2060ae36b),
+    (255, 2, 2718, 0xa67cdc3fa0bb6609),
+];
+
+const STORED_PARSE_V2_LAVA_BIG_SMOOTH: &[(u16, u8, u64, u64)] = &[
+    (123, 1, 1042, 0x4b47c9f071154cb8),
+];
+
+#[test]
+fn stored_parse_v2_path_hashes_lava_big_and_snow_deep() {
+    use crate::engine::{
+        bridge::BridgeCx,
+        planet::spec::{GenParams, emit as planet_emit, levels::stack_hash_by_path},
+        recipe::input::Inputs,
+    };
+    use crate::runtime::{TestClassDefault, Val, with_custom_classes_vm};
+
+    let lava_v2: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/lava_big.v2.json")).unwrap();
+    let lava_rec: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/lava_big.recipe.json")).unwrap();
+    let snow_v2: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/snow_deep.v2.json")).unwrap();
+    let snow_rec: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/snow_deep.recipe.json")).unwrap();
+    let mut lava_v2_smooth = lava_v2.clone();
+    lava_v2_smooth["smooth_areas"] = serde_json::json!([[0], null]);
+    let mut lava_rec_vm_scans = lava_rec.clone();
+    for stage in lava_rec_vm_scans["stages"].as_array_mut().unwrap() {
+        if stage["stage"] == "ore" {
+            stage.as_object_mut().unwrap().remove("scan_state");
+        }
+    }
+
+    let cases: [(&str, serde_json::Value, serde_json::Value, Vec<(&str, &str, TestClassDefault<'_>)>, &[(u16, u8, u64, u64)]); 3] = [
+        ("lava_big", lava_v2, lava_rec, vec![], STORED_PARSE_V2_LAVA_BIG),
+        ("snow_deep", snow_v2, snow_rec, vec![], STORED_PARSE_V2_SNOW_DEEP),
+        (
+            "lava_big_vm_derived_scans_and_smooth",
+            lava_v2_smooth,
+            lava_rec_vm_scans,
+            vec![(
+                "/area/overmap_encounter/planetoid/lava",
+                "area_limited_icon_smoothing",
+                TestClassDefault::ClassPath(11, "/area/overmap_encounter/planetoid/lava"),
+            )],
+            STORED_PARSE_V2_LAVA_BIG_SMOOTH,
+        ),
+    ];
+
+    for (label, v2, recipe, extra_defaults, expected_rows) in cases {
+        let mut all_paths = BTreeSet::new();
+        collect_class_paths(&v2, &mut all_paths);
+        collect_class_paths(&recipe, &mut all_paths);
+        let class_defs = ordered_class_defs(&all_paths);
+        let class_refs: Vec<(&str, &str)> = class_defs
+            .iter()
+            .map(|(p, parent)| (p.as_str(), parent.as_str()))
+            .collect();
+        let mut owned_scans: Vec<(String, String)> = Vec::new();
+        if let Some(minerals) = v2.get("ore").and_then(|o| o.get("minerals")).and_then(|m| m.as_object()) {
+            for (path, info) in minerals {
+                if let Some(state) = info.get("scan_state").and_then(|s| s.as_str()) {
+                    owned_scans.push((path.clone(), state.to_owned()));
+                }
+            }
+        }
+        let mut defaults: Vec<(&str, &str, TestClassDefault<'_>)> = owned_scans
+            .iter()
+            .map(|(p, s)| (p.as_str(), "scan_state", TestClassDefault::Text(s.as_str())))
+            .collect();
+        for (cls, field, val) in &extra_defaults {
+            defaults.push((
+                *cls,
+                *field,
+                match val {
+                    TestClassDefault::Text(s) => TestClassDefault::Text(s),
+                    TestClassDefault::ClassPath(tag, t) => TestClassDefault::ClassPath(*tag, t),
+                },
+            ));
+        }
+        let levels = recipe["levels"].as_array().unwrap().len() as u8;
+        let max_recipe_size = recipe["sizes"]["max"].as_u64().unwrap() as u16;
+        with_custom_classes_vm(&class_refs, &defaults, |vm| {
+            let frame = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx {
+                vm,
+                frame: &frame,
+                depth: 0,
+                func: "rd_planet_define",
+            };
+            let v2_val = build_v2_spec_val(&cx, &v2);
+            let old_spec = planet::parse_v2(&cx, v2_val)
+                .unwrap_or_else(|e| panic!("{label}: parse_v2 failed: {e}"));
+            let doc = Node::json(&recipe.to_string()).unwrap();
+            let args = build_recipe_args(&cx, &v2, &recipe, &all_paths);
+            let def = Arc::new(
+                Definition::decode(&cx, &doc, &args, 0)
+                    .unwrap_or_else(|e| panic!("{label}: Definition::decode failed: {e}")),
+            );
+            let path_of = |id: u32| -> &str { cx.vm.class_paths[id as usize].as_str() };
+            for &(size, band, seed, expected) in expected_rows {
+                let params = GenParams {
+                    levels,
+                    seed,
+                    width: size,
+                    height: size,
+                    band,
+                };
+                let old = planet_emit::generate(&old_spec, &params, &NoCx(seed))
+                    .unwrap_or_else(|e| panic!("{label} ({size} b{band} s{seed}): parse_v2 generate failed: {e}"));
+                let old_ph = stack_hash_by_path(&old.levels, &path_of);
+                assert_eq!(
+                    old_ph, expected,
+                    "{label} ({size} b{band} s{seed}): parse_v2 path hash drifted: got {old_ph:#018x}, expected {expected:#018x}"
+                );
+                if size <= max_recipe_size {
+                    let boxed = def
+                        .generate(size, size, band, &Inputs::default(), &NoCx(seed))
+                        .unwrap_or_else(|e| panic!("{label} ({size} b{band} s{seed}): recipe generate failed: {e}"));
+                    let out = boxed.downcast_ref::<Output>().unwrap();
+                    let rec_ph = stack_hash_by_path(&out.generated_levels(), &path_of);
+                    assert_eq!(
+                        rec_ph, expected,
+                        "{label} ({size} b{band} s{seed}): recipe VM path hash drifted: got {rec_ph:#018x}, expected {expected:#018x}"
+                    );
+                }
+            }
+        });
+    }
+}

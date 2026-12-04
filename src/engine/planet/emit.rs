@@ -691,6 +691,111 @@ pub(crate) fn hash_level(level: &GeneratedLevel) -> u64 {
     h.0
 }
 
+/// Path-canonical FNV-1a-64 digest of a `GeneratedLevel`: identical field coverage to
+/// `hash_level`, except every `TypeId` is hashed by its DM path string so stored golden
+/// values stay completely independent of `PreviewPaths` or VM class-id interning order.
+#[cfg(test)]
+pub(crate) fn hash_level_by_path<'a>(
+    level: &GeneratedLevel,
+    path_of: &(dyn Fn(TypeId) -> &'a str + 'a),
+) -> u64 {
+    struct Hash(u64);
+    impl Hash {
+        fn bytes(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        fn list<T>(&mut self, slice: &[T], mut write: impl FnMut(&mut Self, &T)) {
+            self.bytes(&(slice.len() as u64).to_le_bytes());
+            for item in slice {
+                write(self, item);
+            }
+        }
+        fn blob(&mut self, bytes: &[u8]) {
+            self.bytes(&(bytes.len() as u64).to_le_bytes());
+            self.bytes(bytes);
+        }
+        fn ids(&mut self, ids: &[u32]) {
+            self.list(ids, |h, id| h.bytes(&id.to_le_bytes()));
+        }
+        fn paths<'a>(&mut self, ids: &[TypeId], path_of: &(dyn Fn(TypeId) -> &'a str + 'a)) {
+            self.list(ids, |h, &id| h.blob(path_of(id).as_bytes()));
+        }
+        fn strings(&mut self, strings: &[String]) {
+            self.list(strings, |h, s| h.blob(s.as_bytes()));
+        }
+    }
+    let mut h = Hash(0xcbf2_9ce4_8422_2325);
+    let d = &level.data;
+    h.bytes(b"planet-v2-path");
+    h.bytes(&d.width.to_le_bytes());
+    h.bytes(&d.height.to_le_bytes());
+    h.paths(&d.classes, path_of);
+    h.blob(&d.area_keys);
+    h.list(&d.looks, |h, l| {
+        h.blob(path_of(l.class).as_bytes());
+        h.bytes(&l.image.to_le_bytes());
+        h.bytes(&[l.junction]);
+        h.bytes(&l.variant.to_le_bytes());
+    });
+    h.list(&d.cells, |h, c| {
+        for index in [c.class, c.area, c.image, c.look] {
+            h.bytes(&index.to_le_bytes());
+        }
+        h.bytes(&[c.flags]);
+    });
+    h.list(&d.columns, |h, c| {
+        h.blob(c.name.as_bytes());
+        h.blob(&c.bytes);
+    });
+    h.paths(&level.biome_keys, path_of);
+    h.strings(&level.gas_strings);
+    h.paths(&level.mineral_types, path_of);
+    h.strings(&level.scan_states);
+    h.paths(&level.mineral_floors, path_of);
+    h.strings(&level.icon_states);
+    if let Some(applies) = &level.junction_classes {
+        h.bytes(b"junction-classes");
+        h.list(applies, |h, enabled| h.bytes(&[u8::from(*enabled)]));
+    }
+    let p = &level.plans;
+    for plan in [
+        &p.objects,
+        &p.mobs,
+        &p.spawners,
+        &p.megafauna,
+        &p.anomalies,
+        &p.eager,
+    ] {
+        h.list(plan, |h, (cell, id)| {
+            h.bytes(&cell.to_le_bytes());
+            h.blob(path_of(*id).as_bytes());
+        });
+    }
+    h.ids(&p.bleed);
+    if !p.ruins.is_empty() {
+        h.bytes(b"ruins");
+        h.list(&p.ruins, |h, p| {
+            h.blob(path_of(p.kind).as_bytes());
+            for n in [p.rect.x, p.rect.y, p.rect.width, p.rect.height] {
+                h.bytes(&n.to_le_bytes());
+            }
+        });
+    }
+    if !p.links.is_empty() {
+        h.bytes(b"links");
+        h.list(&p.links, |h, (cell, kind)| {
+            h.bytes(&cell.to_le_bytes());
+            h.bytes(&[u8::from(kind.is_some())]);
+            if let Some(id) = kind {
+                h.blob(path_of(*id).as_bytes());
+            }
+        });
+    }
+    h.0
+}
+
 #[cfg(test)]
 #[path = "stage2_tests.rs"]
 mod tests;

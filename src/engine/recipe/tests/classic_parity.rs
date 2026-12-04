@@ -2023,3 +2023,141 @@ fn rev195c_section35_duplicates_ore_before_terrain_and_band_gated_rivers() {
         describe_diff(&old2.levels[0], &rec2[0])
     );
 }
+
+// Stored old-route path-canonical hashes (captured from PreviewPaths::decode + emit::generate)
+// across all seven committed game-adapter pairs at sizes 123, 255, 510 and bands 0..=2.
+// Because `stack_hash_by_path` hashes every TypeId by its DM path string, these values remain
+// reproducible after PreviewPaths / .v2.json are removed in Step 4c and match VM `parse_v2`.
+const STORED_OLD_ROUTE_PATH_HASHES: &[(&str, u16, u8, u64, u64)] = &[
+    ("lava", 123, 0, 1042, 0xe58de3b45129d872),
+    ("lava", 123, 1, 1042, 0x83c9edc54c2316a7),
+    ("lava", 123, 2, 1042, 0x23b77b3be789ceb1),
+    ("lava", 255, 0, 1042, 0x89011ccc6aa013d6),
+    ("lava", 255, 1, 1042, 0x996b34783232faed),
+    ("lava", 255, 2, 1042, 0x17b91be3b6ed481e),
+    ("lava", 510, 0, 1042, 0xdff7414253d74119),
+    ("lava", 510, 1, 1042, 0xfc1367c92a56c565),
+    ("lava", 510, 2, 1042, 0xbc5b87e1abdb4064),
+    ("lava_big", 123, 0, 1042, 0xe58de3b45129d872),
+    ("lava_big", 123, 1, 1042, 0x83c9edc54c2316a7),
+    ("lava_big", 123, 2, 1042, 0x23b77b3be789ceb1),
+    ("lava_big", 255, 0, 1042, 0x89011ccc6aa013d6),
+    ("lava_big", 255, 1, 1042, 0x996b34783232faed),
+    ("lava_big", 255, 2, 1042, 0x17b91be3b6ed481e),
+    ("lava_big", 510, 0, 1042, 0x512534cbe5c2ae32),
+    ("lava_big", 510, 1, 1042, 0x9c5e478de132f54b),
+    ("lava_big", 510, 2, 1042, 0xdbee1e0d5d567abc),
+    ("snow_big", 123, 0, 1042, 0x16209da2fb3ea9ae),
+    ("snow_big", 123, 1, 1042, 0x3c38d3a7a5753255),
+    ("snow_big", 123, 2, 1042, 0x51fc69ba7d61e9fc),
+    ("snow_big", 255, 0, 1042, 0x7cca9206d55e5a90),
+    ("snow_big", 255, 1, 1042, 0x865d187a0a246c3d),
+    ("snow_big", 255, 2, 1042, 0x216570f9c1d2def2),
+    ("snow_big", 510, 0, 1042, 0x36c24a807dc1bea7),
+    ("snow_big", 510, 1, 1042, 0x4c32e7e3c8bafbaa),
+    ("snow_big", 510, 2, 1042, 0x46c3d0a9d341b080),
+    ("snow_deep", 123, 0, 1042, 0x36cce2be3f2608f2),
+    ("snow_deep", 123, 1, 1042, 0xa17aefdcd00316e8),
+    ("snow_deep", 123, 2, 1042, 0x03dc04ce0c155897),
+    ("snow_deep", 255, 0, 1042, 0x66e48ef3567a67af),
+    ("snow_deep", 255, 1, 1042, 0x66f7b4d6d43a7102),
+    ("snow_deep", 255, 2, 1042, 0x8613f84999991e58),
+    ("snow_deep", 510, 0, 1042, 0xbffc6208aee4aeac),
+    ("snow_deep", 510, 1, 1042, 0x5de7d9749baa9f06),
+    ("snow_deep", 510, 2, 1042, 0x0353fca2060ae36b),
+    ("beach", 123, 0, 1042, 0xa9124f8dd875a5df),
+    ("beach", 123, 1, 1042, 0x150d5b15d3aa13da),
+    ("beach", 123, 2, 1042, 0x5b12d226525431be),
+    ("beach", 255, 0, 1042, 0x8ec654b037030d4b),
+    ("beach", 255, 1, 1042, 0x11f44cf4e310ad0f),
+    ("beach", 255, 2, 1042, 0x10bf8a79bdf906f7),
+    ("beach", 510, 0, 1042, 0x7cf35b081b481d1b),
+    ("beach", 510, 1, 1042, 0x0c8ce16f79345b87),
+    ("beach", 510, 2, 1042, 0x9abe1a1b59b2e2db),
+    ("jungle", 123, 0, 1042, 0xfc8c331fab321cc2),
+    ("jungle", 123, 1, 1042, 0xc9df6c525bcfc16d),
+    ("jungle", 123, 2, 1042, 0xae92cf9161aa9546),
+    ("jungle", 255, 0, 1042, 0xc759985533cae713),
+    ("jungle", 255, 1, 1042, 0xba539f0520bb1710),
+    ("jungle", 255, 2, 1042, 0xd876932c013bc483),
+    ("jungle", 510, 0, 1042, 0x75935374479e6680),
+    ("jungle", 510, 1, 1042, 0xec70e269ee4f7c25),
+    ("jungle", 510, 2, 1042, 0xc7a4a47d658d467d),
+    ("wasteland", 123, 0, 1042, 0x1faf842ea35d6a76),
+    ("wasteland", 123, 1, 1042, 0x09e037cbae939f23),
+    ("wasteland", 123, 2, 1042, 0xb5f9b517932bb2cb),
+    ("wasteland", 255, 0, 1042, 0x94c4ddd7f12dde19),
+    ("wasteland", 255, 1, 1042, 0x1e01321b089200ce),
+    ("wasteland", 255, 2, 1042, 0xcfe18c315a52af49),
+    ("wasteland", 510, 0, 1042, 0x852aee1f33f9c4e6),
+    ("wasteland", 510, 1, 1042, 0x10ac43f0a111ca7b),
+    ("wasteland", 510, 2, 1042, 0x11cbc94b9be27cb0),
+];
+
+#[test]
+fn stored_old_route_path_hashes_all_seven_committed_pairs() {
+    use crate::engine::planet::spec::levels::stack_hash_by_path;
+
+    let fixtures: BTreeMap<&str, (Fixture, Arc<Recipe>)> = [
+        lava_single_ruins_fixture(),
+        lava_fixture(),
+        snow_fixture(),
+        snow_deep_fixture(),
+        beach_fixture(),
+        jungle_fixture(),
+        wasteland_fixture(),
+    ]
+    .into_iter()
+    .map(|f| {
+        let r = f.build_recipe();
+        (f.name, (f, r))
+    })
+    .collect();
+
+    assert_eq!(STORED_OLD_ROUTE_PATH_HASHES.len(), 7 * 3 * 3);
+    for &(name, size, band, seed, expected) in STORED_OLD_ROUTE_PATH_HASHES {
+        let (f, recipe) = &fixtures[name];
+        let path_of = |id: TypeId| -> &str {
+            f.id_to_path
+                .get(&id)
+                .map(String::as_str)
+                .unwrap_or_else(|| panic!("{name}: unmapped TypeId {id}"))
+        };
+        let params = GenParams {
+            levels: f.levels,
+            seed,
+            width: size,
+            height: size,
+            band,
+        };
+        let old = emit::generate(&f.spec, &params, &NoCx(seed))
+            .unwrap_or_else(|e| panic!("{name} ({size} b{band} s{seed}): old route failed: {e}"));
+        let old_ph = stack_hash_by_path(&old.levels, &path_of);
+        assert_eq!(
+            old_ph, expected,
+            "{name} ({size} b{band} s{seed}): old-route path hash drifted: got {old_ph:#018x}, expected {expected:#018x}"
+        );
+        assert!(
+            !old.levels[0].plans.ruins.is_empty(),
+            "{name} ({size} b{band} s{seed}): expected non-zero ruins"
+        );
+        if f.levels > 1 {
+            assert!(
+                !old.levels[0].plans.links.is_empty(),
+                "{name} ({size} b{band} s{seed}): expected non-zero stack links"
+            );
+        }
+        if size <= recipe.sizes.1 {
+            let ctx = recipe.classic.as_ref().unwrap();
+            let mut out = run::generate(recipe, size, size, band, &NoCx(seed))
+                .unwrap_or_else(|e| panic!("{name} ({size} b{band} s{seed}): recipe failed: {e}"));
+            let (rec_levels, _, _, _) =
+                encode_classic(&mut out.layers, ctx, seed, band, &NoCx(seed)).unwrap();
+            let rec_ph = stack_hash_by_path(&rec_levels, &path_of);
+            assert_eq!(
+                rec_ph, expected,
+                "{name} ({size} b{band} s{seed}): recipe path hash drifted: got {rec_ph:#018x}, expected {expected:#018x}"
+            );
+        }
+    }
+}
