@@ -208,6 +208,11 @@ pub(crate) fn fail(messages: &[String]) -> ! {
     std::process::exit(3)
 }
 
+/// Prints the end-of-run line: what is on, partial and off, and the refcount underflows.
+pub(crate) fn end_of_run(vm: &Vm) {
+    eprintln!("{}", vm.engine.report.borrow().summary(crate::runtime::refcount::underflows()));
+}
+
 /// Records a per-type fallback through the VM's registry.
 pub(crate) fn fallback(vm: &Vm, feature: &str, key: u64, reason: impl FnOnce() -> String) {
     vm.engine.report.borrow_mut().fallback(feature, key, reason);

@@ -4882,6 +4882,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         pending_logins.forget(conn);
                     }
                     if vm.shutdown_pending() {
+                        engine::report::end_of_run(&vm); // vc: engine::report
                         if vm.reboot_pending() {
                             vm.run_world_del();
                             flush_outbound(&mut server, &vm);
@@ -5244,7 +5245,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 }
                 let errs = vm.err_log.borrow();
                 vm.print_boot_audit();
-                eprintln!("{}", vm.engine.report.borrow().summary(runtime::refcount::underflows())); // vc: engine::report
+                engine::report::end_of_run(&vm); // vc: engine::report
                 println!("SERVE: {} errors captured over {} ticks", errs.len(), vm.now.get());
                 let mut seen = std::collections::HashSet::new();
                 let mut shown = 0;

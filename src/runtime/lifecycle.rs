@@ -149,6 +149,7 @@ impl Vm<'_> {
             return;
         }
         self.run_world_del();
+        crate::engine::report::end_of_run(self); // vc: engine::report
         // process::exit skips destructors: close the databases first.
         if let Some(profile) = &self.round_profile { profile.finish(self); }
         self.database_store.close_all();
