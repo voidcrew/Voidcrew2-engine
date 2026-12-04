@@ -1189,35 +1189,35 @@ fn eye_number(vm: &Vm<'_>, id: u32, name: &str, fallback: f32) -> f32 {
     effective_eye_number(own, &eye_values(vm, id, name), fallback)
 }
 
-/// Bits DD reserves in the wire appearance word but does not expose as a DM
-/// `appearance_flags` value. Small-ID DMBs use `0x86`. Large-ID DMBs have no
-/// global reservation: their wire word is the compiled class/DM value, and a
-/// reserve here would add a bit stock only reports when the DMB actually has it.
+/// Fallback for the boot player when the snapshot has no live class record.
 fn reserved_flags(vm: &Vm<'_>) -> u32 {
     if vm.large_ids { 0 } else { 0x86 }
 }
 
-/// Appearance flags combine: a mob inherits base bits from `/atom/movable`
-/// and its class chain, while DD also keeps the built-in `/mob` bits. Taking
-/// only the largest candidate would drop those lower bits.
+/// The eye descriptor carries the eye atom's packed appearance word. Each DMB
+/// prototype already contains its inherited defaults, including explicit
+/// clears. DM appearance_flags live at bit 21, outside the low atom flags.
 fn eye_flags(vm: &Vm<'_>, id: u32) -> u32 {
-    let mut flags = eye_values(vm, id, "appearance_flags")
-        .into_iter()
-        .fold(0u32, |flags, value| flags | value as u32);
-    let reserved = reserved_flags(vm);
-    let Some(mut class_id) = object_class_id(vm, id) else { return flags | reserved };
-    // In large-ID DMBs the class word's lowest seven bits carry animation bits
-    // that DD does not put in the `0x0007` appearance word. Bit 0x80 is a real
-    // compiled appearance bit and must survive. Small-ID worlds expose the full
-    // class word.
-    let class_mask = if vm.large_ids { !0x7f } else { !0 };
-    for _ in 0..64 {
-        flags |= vm.class_flags_rc.get(class_id as usize).copied().unwrap_or(0) & class_mask;
-        let Some(parent) = vm.world.class_parents.get(class_id as usize).copied()
-            .filter(|&parent| parent != 0xFFFF) else { break };
-        class_id = parent;
+    let base = object_class_id(vm, id)
+        .and_then(|class| vm.class_flags_rc.get(class as usize).copied())
+        .unwrap_or_else(|| reserved_flags(vm));
+    let mut word = live_word(vm, id, base);
+    if let Some(invisibility) = own_number(vm, id, "invisibility") {
+        word = (word & !0x04) | (u32::from(clamp_i8(invisibility) == 0) << 2);
     }
-    flags | reserved
+    if let Some(luminosity) = own_number(vm, id, "luminosity") {
+        word = (word & !0x38) | ((luminosity.clamp(0.0, 7.0) as u32) << 3);
+    }
+    if let Some(gender) = own_field(vm, id, "gender").filter(|v| v.tag == 0x06) {
+        let bits = match vm.string_of(gender.data).as_str() {
+            "male" => 1,
+            "female" => 2,
+            "plural" => 3,
+            _ => 0,
+        };
+        word = (word & !0xc0) | (bits << 6);
+    }
+    word
 }
 
 /// Effective eye/vision values read from one live VM atom. DD takes
@@ -4495,13 +4495,9 @@ impl WireWorld {
         if flags & 0x04 != 0 {
             w.u16le(y).u16le(eye.1);
         }
-        // A compact teleport still carries the eye block, so eye perspective
-        // must not fall back to kind 1 (byond-re 101e4d00). The teleport eye
-        // block keeps sight enabled even when the live mob's appearance flags
-        // omit that bit.
-        let mut teleport_state = *state;
-        teleport_state.eye_flags |= 0x80;
-        self.write_eye_descriptor(&mut w, &teleport_state, mob, eye_atom, x, y);
+        // A compact teleport carries the same typed eye and current appearance
+        // word as an ordinary update (byond-re 101e4d00).
+        self.write_eye_descriptor(&mut w, state, mob, eye_atom, x, y);
         if let Some((ox, oy)) = origin {
             if flags & 0x08 != 0 {
                 w.u16le(ox);
@@ -5271,6 +5267,29 @@ mod tests {
             assert_eq!(super::live_word(vm, set, 0x104), 0x4);
             // Not set on the instance: the compiled class word stands.
             assert_eq!(super::live_word(vm, unset, 0x104), 0x104);
+        });
+    }
+
+    #[test]
+    fn eye_uses_its_concrete_prototype_and_runtime_packed_fields() {
+        crate::runtime::with_test_vm(|vm| {
+            // The same large-ID game DMB has different low bits for its lobby
+            // eye and its seated body. A parent's density/opacity cannot leak in.
+            vm.class_flags_rc = std::rc::Rc::new(vec![0xffff, 0x6030_4800, 0x6430_4946]);
+            let lobby = vm.heap().alloc(1, &[]);
+            let body = vm.heap().alloc(2, &[]);
+            let gender = vm.alloc_string("gender".into());
+            let flags = vm.alloc_string("appearance_flags".into());
+            let invis = vm.alloc_string("invisibility".into());
+            let light = vm.alloc_string("luminosity".into());
+            let female = vm.alloc_string("female".into());
+            assert_eq!(eye_flags(vm, lobby), 0x6030_4800);
+            vm.heap().set(body, gender, Val { tag: 0x06, data: female });
+            assert_eq!(eye_flags(vm, body), 0x6430_4986);
+            vm.heap().set(body, flags, Val::num(1.0));
+            vm.heap().set(body, invis, Val::num(60.0));
+            vm.heap().set(body, light, Val::num(1.0));
+            assert_eq!(eye_flags(vm, body), 0x0030_498a);
         });
     }
 
@@ -6190,7 +6209,7 @@ mod tests {
         let world = capture_world();
         let view = world.viewport();
         let state = EyeState {
-            eye_flags: 0x6030_4b81,
+            eye_flags: 0x6030_4b01,
             view_mode: 3,
             glide_size: 8.0,
             ..world.eye_state()
@@ -6201,7 +6220,7 @@ mod tests {
             &VisionDelta::default(), SelfRecordMode::Full, 0x14, 0x14,
         );
         assert_eq!(body[0], 0x03);
-        assert_eq!(&body[7..11], &0x6030_4b81u32.to_le_bytes());
+        assert_eq!(&body[7..11], &0x6030_4b01u32.to_le_bytes());
         assert_eq!(&body[19..23], &32.0f32.to_le_bytes());
         assert_eq!(body[27], 0, "new array begins after the eye descriptor");
         assert_eq!(body[28], 1);
