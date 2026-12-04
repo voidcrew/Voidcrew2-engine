@@ -2983,7 +2983,7 @@ impl<'a> Vm<'a> {
                     let a = stack.pop().unwrap_or(Val::null());
                     let outer = matches!(op, 0x1c | 0x1e | 0xad);
                     let visible = matches!(op, 0x1b..=0x1e);
-                    let items = self.range_items(f, a, b, outer, visible)?;
+                    let items = self.dm_range_items(f, a, b, outer, visible)?;
                     if let Some(p) = &f.world.region_profile { for &v in &items { p.object(f, v, false, "view/range"); } }
                     let id = f.push_list(items);
                     stack.push(Val { tag: 0x28, data: id });
@@ -3019,6 +3019,7 @@ impl<'a> Vm<'a> {
                     let depth = stack.pop().unwrap_or(Val::null());
                     let outer = matches!(op, 0xe6 | 0xe8);
                     let hearers = matches!(op, 0xe7 | 0xe8);
+                    self.clear_range_members();
                     let mobs = self.viewers_of(f, depth, center, outer, hearers)?;
                     if let Some(p) = &f.world.region_profile { for &v in &mobs { p.object(f, v, false, "viewers/hearers"); } }
                     let id = f.push_list(mobs);
@@ -3419,11 +3420,12 @@ impl<'a> Vm<'a> {
                         }
                         7 | 8 | 13 | 14 => {
                             let a = stack.pop().unwrap_or(Val::null());
-                            items = self.range_items(f, a, top, matches!(kind, 8 | 14), matches!(kind, 7 | 8))?;
+                            items = self.dm_range_items(f, a, top, matches!(kind, 8 | 14), matches!(kind, 7 | 8))?;
                         }
                         // viewers, oviewers, hearers, ohearers (centre on top, as 0xe5..0xe8).
                         15..=18 => {
                             let a = stack.pop().unwrap_or(Val::null());
+                            self.clear_range_members();
                             items = self.viewers_of(f, a, top, matches!(kind, 16 | 18), matches!(kind, 17 | 18))?;
                         }
                         19 => {

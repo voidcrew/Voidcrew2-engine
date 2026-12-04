@@ -439,6 +439,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn block_coords(&self, a: Coords, b: Coords) -> Vec<Val> {
+        self.clear_range_members();
         let (w, h, d) = self.world.grid.borrow().dimensions;
         let mut out = Vec::new();
         for z in a.2.min(b.2).max(1)..=a.2.max(b.2).min(d) {
@@ -452,7 +453,6 @@ impl Vm<'_> {
     }
 
     pub(crate) fn block_items(&self, f: &Frame, a: Val, b: Val) -> Vec<Val> {
-        self.clear_range_members();
         if a.tag == 0x29
             && b.tag == 0x29
             && object_tag(f, a.data) == 0x0A
@@ -464,6 +464,7 @@ impl Vm<'_> {
         {
             return self.block_coords(a, b);
         }
+        self.clear_range_members();
         Vec::new()
     }
 

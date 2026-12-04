@@ -1197,6 +1197,7 @@ impl<'a> Vm<'a> {
                 let mut direct = HashSet::new();
                 let mut add = |v| { if counted::tracked(v) { direct.insert(key(v)); } };
                 for &client in self.vm_clients.borrow().iter() { add(Val::object(client)); }
+                for &id in self.world.range_members.borrow().iter() { add(Val::object(id)); }
                 self.world.animations.for_each_value(&mut add);
                 self.world.ref_counts.borrow_mut().refresh_edges(self);
                 ReleaseGuard { direct, walk: None }
@@ -2107,6 +2108,9 @@ impl<'a> Vm<'a> {
 
     /// Where a root-held value lives. Diagnostic only.
     fn root_source(&self, target: Val) -> Option<String> {
+        if target.tag == 0x29 && self.world.range_members.borrow().contains(&target.data) {
+            return Some("last DM spatial query".into());
+        }
         if target.tag == 0x28 && self.world.ref_counts.borrow().is_pinned(target.data) {
             return Some("pinned native appearance/vis list".into());
         }
