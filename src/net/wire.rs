@@ -5800,7 +5800,7 @@ mod tests {
             let client = vm.heap().alloc(0, &[(screen, Val { tag: 0x28, data: items })]);
             let mut world = capture_world();
             world.reserve_appids([0xfffd]);
-            let (hud, _) = world.hud_from_vm(vm, &[], client, None);
+            let (hud, _) = world.hud_from_vm(vm, &[], client, None, &HashMap::new());
             assert_eq!(hud.placements.len(), 2);
             for (entry, id) in hud.placements.iter().zip([0xfffe_u32, 0x10000]) {
                 assert_eq!(entry.appid, id);
