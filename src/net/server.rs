@@ -588,6 +588,7 @@ impl TransferPayload {
 }
 
 struct Transfer {
+    request: u32,
     total: u32,
     payload: TransferPayload,
     /// Bytes per data packet: `RES_CHUNK` for load_rsc bundles,
@@ -619,6 +620,7 @@ impl Transfer {
         let words = data_packets.div_ceil(64);
         Self {
             total,
+            request: u32::MAX,
             held_file_bytes: if counts_against_queue { payload.len() } else { 0 },
             payload,
             chunk,
@@ -2241,6 +2243,8 @@ pub struct Server {
     winget_sent: HashMap<u32, (u64, Instant)>,
     /// Decoded `input()`/`alert()` answers waiting for the VM.
     prompt_replies: Vec<PromptReply>,
+    // An Export result belongs to the connection, request and resource that received its offer.
+    file_requests: HashMap<(u64, u32), (u32, u32, Instant)>,
     /// Parked prompts by id, with the choices the client may ask for.
     prompts: HashMap<u32, PromptRegistration>,
     /// Sound query id -> the VM client asked for its playing channels.
@@ -3133,6 +3137,7 @@ impl Server {
             world_args: Vec::new(),
             mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id,
             winget_replies: Vec::new(), winget_sent: HashMap::new(), stat_tabs: Vec::new(),
+            file_requests: HashMap::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             sound_queries: HashMap::new(), sound_files: HashMap::new(),
             changed_objects: Vec::new(),
@@ -3646,6 +3651,11 @@ impl Server {
 
     /// `input()`/`alert()` answers decoded since the previous poll.
     pub fn take_prompt_replies(&mut self) -> Vec<PromptReply> {
+        self.file_requests.retain(|_, &mut (_, id, last)| {
+            if last.elapsed() < Duration::from_secs(60) { return true; }
+            self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+            false
+        });
         std::mem::take(&mut self.prompt_replies)
     }
 
@@ -4697,6 +4707,11 @@ impl Server {
     }
 
     fn purge_link_queues(&mut self, conn_id: u64, client: Option<u32>) {
+        self.file_requests.retain(|&(owner, _), &mut (_, id, _)| {
+            if owner != conn_id { return true; }
+            self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+            false
+        });
         self.winget_sent.retain(|&req, (owner, _)| {
             if *owner != conn_id { return true; }
             self.winget_replies.push((req, String::new()));
@@ -5693,8 +5708,8 @@ impl Server {
 
     /// A whole-file push (`ftp`, `run`, `<< file`): the 0x009f offer now, the
     /// data packets as the client pulls them, like DD's FileSender.
-    pub fn send_file(&mut self, targets: &[u32], res_id: u32, file_type: u8, name: &str, params: &str, data: Vec<u8>) {
-        let offer = file_offer(res_id, data.len(), file_type, name, params);
+    pub fn send_file(&mut self, targets: &[u32], res_id: u32, file_type: u8, name: &str, params: &str, data: Vec<u8>, completion: Option<u32>) {
+        let mut delivered = false;
         let total = file_packet_count(data.len());
         let len = data.len();
         let packets: Vec<_> = data.chunks(FILE_PACKET).map(|chunk| Some(Arc::<[u8]>::from(chunk))).collect();
@@ -5711,18 +5726,29 @@ impl Server {
             if !c.limits_applied {
                 c.apply_limits(&limits);
             }
+            let request = if let Some(id) = completion {
+                let Some(request) = (0..u32::MAX).find(|req| !self.file_requests.contains_key(&(c.conn_id, *req))) else { continue };
+                self.file_requests.insert((c.conn_id, request), (res_id, id, now));
+                delivered = true;
+                request
+            } else { u32::MAX };
+            let offer = file_offer(res_id, request, len, file_type, name, params);
             if total > 1 {
-                let transfer = Transfer::new(
+                let mut transfer = Transfer::new(
                     total,
                     TransferPayload::File { packets: packets.clone(), len },
                     FILE_PACKET,
                     true,
                     now,
                 );
+                transfer.request = request;
                 c.offer_transfer(res_id, transfer, offer.clone(), limits.max_active_transfers);
             } else {
                 c.send(S2C_RESOURCE, &offer);
             }
+        }
+        if let Some(id) = completion.filter(|_| !delivered) {
+            self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
         }
     }
 
@@ -7366,9 +7392,32 @@ impl Server {
                 let ords = parse_res_declare_bounded(body, total_resources);
                 self.answer_declaration(idx, &ords);
             }
+            C2S_FILE_RESULT => {
+                if let Some(reply) = parse_file_result(body) {
+                    let key = (self.clients[idx].conn_id, reply.id);
+                    if let Some((_, id, _)) = self.file_requests.remove(&key) {
+                        self.prompt_replies.push(PromptReply { id, answer: reply.answer });
+                    }
+                }
+            }
             C2S_RESOURCE => {
                 if let Some(pull) = parse_resource_pull(body) {
                     self.answer_pull(idx, &pull);
+                } else if body.len() == 9 && matches!(body[8], 1 | 2) {
+                    let c = &mut self.clients[idx];
+                    let rid = le32(body).unwrap();
+                    let request = le32(&body[4..]).unwrap();
+                    if c.transfers.get(&rid).is_some_and(|t| t.request == request) {
+                        let transfer = c.transfers.remove(&rid).unwrap();
+                        let retained = c.pushed_transfer_bytes - transfer.held_file_bytes;
+                        c.set_pushed_transfer_bytes(retained);
+                        c.resume_offers(self.config.client_limits.max_active_transfers);
+                    }
+                    let key = (c.conn_id, request);
+                    if body[8] == 2 && self.file_requests.get(&key).is_some_and(|&(expected, _, _)| expected == rid) {
+                        let (_, id, _) = self.file_requests.remove(&key).unwrap();
+                        self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Num(0.) });
+                    }
                 }
             }
             C2S_VERB_REQUEST => {
@@ -7870,7 +7919,7 @@ impl Server {
             };
             let total = t.total;
             let payload_len = t.payload.len();
-            if pull.next_pkt == 0 || pull.next_pkt >= total {
+            if t.request != pull.request || pull.next_pkt == 0 || pull.next_pkt >= total {
                 return;
             }
             let pkt = pull.next_pkt;
@@ -7910,7 +7959,10 @@ impl Server {
             t.last_activity = now;
             t.last_packet_len = body_payload.len();
         }
-        let body = make_data(pull.rid, pkt, total, off as u32, &body_payload);
+        if let Some((_, _, last)) = self.file_requests.get_mut(&(c.conn_id, pull.request)) {
+            *last = now;
+        }
+        let body = make_data(pull.rid, pull.request, pkt, total, off as u32, &body_payload);
         c.send(S2C_RESOURCE, &body);
         let write_end = c.queued_write_end();
         if let Some(t) = c.transfers.get_mut(&pull.rid) { t.write_end = write_end; }
@@ -11542,6 +11594,25 @@ mod tests {
     }
 
     #[test]
+    fn file_export_completes_on_its_own_client_result() {
+        let mut server = Server::bind(ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let _peer = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        server.file_requests.insert((conn + 1, 0), (123, 41, Instant::now()));
+        server.file_requests.insert((conn, 0), (123, 42, Instant::now()));
+        let cached = Writer::new().u32le(123).u32le(0).u8(1).finish();
+        server.on_command(0, C2S_RESOURCE, &cached).unwrap();
+        assert!(server.take_prompt_replies().is_empty());
+        let done = Writer::new().u32le(0).u8(1).u8(0).finish();
+        server.on_command(0, C2S_FILE_RESULT, &done).unwrap();
+        let replies = server.take_prompt_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!((replies[0].id, &replies[0].answer), (42, &PromptAnswer::Num(1.)));
+        assert!(server.file_requests.contains_key(&(conn + 1, 0)));
+    }
+
+    #[test]
     fn pushed_packets_release_their_charge_and_same_id_offers_wait() {
         let mut server = Server::bind(ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -11554,8 +11625,8 @@ mod tests {
         c.vm_client = Some(7);
         c.key = Some(42);
         server.clients.push(c);
-        server.send_file(&[7], 12, 0, "a", "", vec![3; 2 * FILE_PACKET]);
-        server.send_file(&[7], 12, 0, "b", "", vec![4; 8]);
+        server.send_file(&[7], 12, 0, "a", "", vec![3; 2 * FILE_PACKET], None);
+        server.send_file(&[7], 12, 0, "b", "", vec![4; 8], None);
         assert_eq!(server.clients[0].waiting_offers.len(), 1);
         for pkt in [2, 1] {
             server.clients[0].out.clear();
@@ -11939,7 +12010,7 @@ mod tests {
         let _peer = MockClient::login(&mut server, addr);
         server.clients[0].vm_client = Some(42);
         server.clients[0].skin_sent = true;
-        server.send_file(&[42], 0x9999, 0, "notes.txt", "##action=ftp", vec![0x61; 4096]);
+        server.send_file(&[42], 0x9999, 0, "notes.txt", "##action=ftp", vec![0x61; 4096], None);
         assert_eq!(server.clients[0].transfers.len(), 1);
         assert_eq!(server.clients[0].pushed_transfer_bytes, 4096);
         server.clients[0].transfers.get_mut(&0x9999).unwrap().last_activity =
@@ -11989,7 +12060,7 @@ mod tests {
         assert!(!server2.clients[0].out_overflow);
 
         // Pushing a 16 KiB file pushes combined total past 32 KiB -> overflow + link ended.
-        server2.send_file(&[99], 0xaaaa, 0, "big.bin", "##action=ftp", vec![0xab; 16 * 1024]);
+        server2.send_file(&[99], 0xaaaa, 0, "big.bin", "##action=ftp", vec![0xab; 16 * 1024], None);
         assert!(server2.clients[0].out_overflow);
         assert!(server2.clients[0].transfers.is_empty());
         assert!(server2.clients[0].total_queued_bytes() <= 32 * 1024);

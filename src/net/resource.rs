@@ -341,9 +341,9 @@ impl BundleStream {
 }
 
 /// 0x009f DATA packet (packet >= 1), with the already-enciphered payload.
-pub fn make_data(rid: u32, pkt: u32, total: u32, offset: u32, payload: &[u8]) -> Vec<u8> {
+pub fn make_data(rid: u32, request: u32, pkt: u32, total: u32, offset: u32, payload: &[u8]) -> Vec<u8> {
     let mut w = Writer::with_capacity(20 + payload.len());
-    w.u32le(rid).u32le(0xffff_ffff).u32le(pkt).u32le(total).u32le(offset);
+    w.u32le(rid).u32le(request).u32le(pkt).u32le(total).u32le(offset);
     w.raw(payload);
     w.finish()
 }

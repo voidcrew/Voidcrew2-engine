@@ -269,6 +269,21 @@ impl<'a> Vm<'a> {
                 "AllowUpload" => return Some(Ok(Val::num(1.0))),
                 // The built-in `client/Stat()` calls `statobj.Stat()`.
                 "Stat" => return Some(self.client_builtin_stat(src, f, depth)),
+                "Export" => {
+                    if let [action, file, ..] = argv
+                        && action.tag == 0x06 && self.string_of(action.data) == "##action=load_rsc"
+                        && matches!(file.tag, 0x0c | 0x27)
+                    {
+                        let queued = self.queue_file_send(vec![src.data], *file, None, "##action=load_rsc".into());
+                        if queued {
+                            let req = self.park_native_query();
+                            if let Some(Outbound::FileSend { completion, .. }) = self.outbound.borrow_mut().last_mut() {
+                                *completion = Some(req);
+                            }
+                        }
+                    }
+                    return Some(Ok(Val::null()));
+                }
                 "SoundQuery" => {
                     if !self.vm_clients.borrow().contains(&src.data) {
                         return Some(Ok(Val::null()));
@@ -1026,6 +1041,20 @@ mod tag_default_tests {
             let value = Val { tag: 6, data: vm.alloc_string("#88aaff".into()) };
             set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, vm.string_ids("color")[0], value, None);
             assert!(matches!(vm.take_outbound().as_slice(), [Outbound::ClientColor { client: target }] if *target == client));
+        });
+    }
+
+    #[test]
+    fn client_export_preloads_the_supplied_compiled_file() {
+        crate::runtime::with_test_vm(|vm| {
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let action = Val { tag: 6, data: vm.alloc_string("##action=load_rsc".into()) };
+            let sound = vm.icon_store.cache_file_resource("fixture.wav".into(), vec![1, 2, 3]);
+            let frame = vm.standalone_frame(client, 0);
+            assert_eq!(vm.client_builtin("Export", client, &[action, sound], &frame, 0), Some(Ok(Val::null())));
+            assert!(vm.exec.suspended.get());
+            assert!(matches!(vm.take_outbound().as_slice(), [Outbound::FileSend { clients, params, data, completion: Some(_), .. }]
+                if clients == &[client.data] && params == "##action=load_rsc" && data == &[1, 2, 3]));
         });
     }
 

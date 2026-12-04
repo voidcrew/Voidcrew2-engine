@@ -2430,7 +2430,7 @@ pub(crate) enum Outbound {
     /// A whole-file push (`ftp()`, `run()`, `target << file`): a 0x009f
     /// offer carrying `params` (`##action=...`), then the bytes as the
     /// client pulls them.
-    FileSend { clients: Vec<u32>, res_id: u32, file_type: u8, name: String, params: String, data: Vec<u8> },
+    FileSend { clients: Vec<u32>, completion: Option<u32>, res_id: u32, file_type: u8, name: String, params: String, data: Vec<u8> },
 }
 
 /// The fields `0x006d` carries. Mirrors Fugue's decoder:

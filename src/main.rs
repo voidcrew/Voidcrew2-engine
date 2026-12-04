@@ -2129,8 +2129,8 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         }
         Outbound::PopupMenus { client, enabled } => server.set_popup_menus(client, enabled),
         Outbound::VerbPanel { client, enabled } => server.set_verb_panel(client, enabled),
-        Outbound::FileSend { clients, res_id, file_type, name, params, data } => {
-            server.send_file(&clients, res_id, file_type, &name, &params, data);
+        Outbound::FileSend { clients, completion, res_id, file_type, name, params, data } => {
+            server.send_file(&clients, res_id, file_type, &name, &params, data, completion);
         }
         Outbound::Disconnect { client } => {
             server.disconnect_vm_client(client);

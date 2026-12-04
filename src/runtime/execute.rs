@@ -6571,7 +6571,7 @@ impl<'a> Vm<'a> {
     /// (output_file): DD's FileSender push. The display name is the file
     /// part of `name` when given, else of the file's own name; the type byte
     /// is the cache entry's (here: by that name's extension).
-    fn queue_file_send(&self, clients: Vec<u32>, file: Val, name: Option<String>, params: String) {
+    pub(super) fn queue_file_send(&self, clients: Vec<u32>, file: Val, name: Option<String>, params: String) -> bool {
         use super::super::net::messages::{file_name_type, file_push_blocked};
         use super::super::net::resource::res_id;
         let own = match file.tag {
@@ -6582,21 +6582,23 @@ impl<'a> Vm<'a> {
         let base = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string();
         let display = name.filter(|n| !n.is_empty()).map(|n| base(&n)).unwrap_or_else(|| base(&own));
         if file_push_blocked(&display) || file_push_blocked(&own) {
-            return;
+            return false;
         }
         let Some(data) = self.file_bytes(file).map(|b| b.to_vec()) else {
             eprintln!("[file] {} is not readable; nothing sent", self.render_val(&file));
-            return;
+            return false;
         };
         let file_type = file_name_type(&own);
         self.outbound.borrow_mut().push(Outbound::FileSend {
             clients,
+            completion: None,
             res_id: res_id(&data),
             file_type,
             name: display,
             params,
             data,
         });
+        true
     }
 
     fn queue_winset(&self, player: Val, control: Val, params: impl FnOnce() -> String) {
