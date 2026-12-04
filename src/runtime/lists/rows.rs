@@ -2,7 +2,9 @@
 //! An empty or released ID reads the shared empty value. The page is allocated
 //! on the first write and dropped when its last physical row is released.
 use std::ops::{Index, IndexMut};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, RwLock};
+use crate::runtime::state::Val;
 mod index;
 use index::{EMPTY, RowIndex};
 
@@ -37,6 +39,44 @@ pub(crate) struct ListRows<T> {
     /// `block_plain` by dense row.
     direct_plain: PlainBits,
     block_plain: PlainBits,
+    /// Value scan (`RUSTYOND_VALUE_GC_ROWS=clean`): rows that held text when
+    /// scanned and are not handed out mutably since. The text they hold is
+    /// counted in the shared `CleanTable`; the first `get_mut` or `take` of
+    /// such a row takes its text back out of the counts.
+    direct_clean: PlainBits,
+    block_clean: PlainBits,
+    clean: Option<CleanHook<T>>,
+}
+
+/// Per dynamic string: how many values in clean rows name it. A string with a
+/// non-zero count is held.
+pub(crate) struct CleanTable {
+    pub(crate) statics: u32,
+    pub(crate) counts: RwLock<Vec<AtomicU32>>,
+}
+
+impl CleanTable {
+    pub(crate) fn new(statics: u32) -> Self { Self { statics, counts: RwLock::new(Vec::new()) } }
+
+    #[inline]
+    pub(crate) fn index(&self, v: Val) -> Option<usize> {
+        matches!(v.tag, 0x06 | 0x0d | 0x27).then(|| v.data.checked_sub(self.statics)).flatten().map(|i| i as usize)
+    }
+}
+
+struct CleanHook<T> {
+    table: Arc<CleanTable>,
+    values: fn(&T, &mut dyn FnMut(Val)),
+}
+
+impl<T> CleanHook<T> {
+    fn forget(&self, row: &T) {
+        let counts = self.table.counts.read().unwrap_or_else(|e| e.into_inner());
+        (self.values)(row, &mut |v| if let Some(c) = self.table.index(v).and_then(|i| counts.get(i)) {
+            let before = c.fetch_sub(1, Relaxed);
+            debug_assert!(before > 0, "clean text count underflow");
+        });
+    }
 }
 
 /// One bit per row, set by scan workers through a shared reference.
@@ -84,6 +124,10 @@ impl<T: Default> ListRows<T> {
         if id < self.direct_limit {
             if id >= self.direct.len() { self.direct.resize_with(id + 1, || None); }
             self.direct_plain.clear(id);
+            if self.direct_clean.get(id) {
+                self.direct_clean.clear(id);
+                if let (Some(hook), Some(row)) = (&self.clean, &self.direct[id]) { hook.forget(row); }
+            }
             return Some(self.direct[id].get_or_insert_with(T::default));
         }
         let new = u32::try_from(self.row_count).expect("physical list row overflow");
@@ -97,18 +141,35 @@ impl<T: Default> ListRows<T> {
             self.row_count += 1;
         }
         self.block_plain.clear(row);
+        if self.block_clean.get(row) {
+            self.block_clean.clear(row);
+            if let Some(hook) = &self.clean { hook.forget(&self.blocks[row / ROWS_PER_BLOCK].values[row % ROWS_PER_BLOCK]); }
+        }
         Some(&mut self.blocks[row / ROWS_PER_BLOCK].values[row % ROWS_PER_BLOCK])
     }
 
     pub(crate) fn take(&mut self, id: usize) -> Option<T> {
-        if id < self.direct_limit { self.direct_plain.clear(id); return self.direct.get_mut(id)?.take(); }
+        if id < self.direct_limit {
+            self.direct_plain.clear(id);
+            if self.direct_clean.get(id) {
+                self.direct_clean.clear(id);
+                if let (Some(hook), Some(Some(row))) = (&self.clean, self.direct.get(id)) { hook.forget(row); }
+            }
+            return self.direct.get_mut(id)?.take();
+        }
         let row = self.index.take(id)? as usize;
+        if self.block_clean.get(row) {
+            self.block_clean.clear(row);
+            if let Some(hook) = &self.clean { hook.forget(&self.blocks[row / ROWS_PER_BLOCK].values[row % ROWS_PER_BLOCK]); }
+        }
         self.row_count -= 1;
         let last = self.row_count;
-        // The last row moves into the hole with its bit.
-        let moved = self.block_plain.get(last);
-        self.block_plain.clear(last);
-        self.block_plain.put(row, moved && row != last);
+        // The last row moves into the hole with its bits.
+        for bits in [&mut self.block_plain, &mut self.block_clean] {
+            let moved = bits.get(last);
+            bits.clear(last);
+            bits.put(row, moved && row != last);
+        }
         let block = &mut self.blocks[last / ROWS_PER_BLOCK];
         let owner = block.owners.pop().unwrap() as usize;
         let tail = block.values.pop().unwrap();
@@ -156,8 +217,31 @@ impl<T: Default> ListRows<T> {
 
     /// Size the plain bits for every current physical row.
     pub(crate) fn prepare_plain(&mut self) {
-        if self.direct.len() > 0 { self.direct_plain.grow(self.direct.len() - 1); }
-        if self.row_count > 0 { self.block_plain.grow(self.row_count - 1); }
+        if !self.direct.is_empty() { self.direct_plain.grow(self.direct.len() - 1); self.direct_clean.grow(self.direct.len() - 1); }
+        if self.row_count > 0 { self.block_plain.grow(self.row_count - 1); self.block_clean.grow(self.row_count - 1); }
+    }
+
+    /// Count clean rows' text in `table` (installed once; `values` lists a row's values).
+    pub(crate) fn use_clean_table(&mut self, table: &Arc<CleanTable>, values: fn(&T, &mut dyn FnMut(Val))) {
+        if self.clean.as_ref().is_some_and(|h| Arc::ptr_eq(&h.table, table)) { return; }
+        assert!(self.direct_clean.0.iter().chain(&self.block_clean.0).all(|w| w.load(Relaxed) == 0),
+            "clean rows counted in another table");
+        self.clean = Some(CleanHook { table: table.clone(), values });
+    }
+
+    /// Physical row `i` held text when scanned and is unchanged since.
+    #[inline]
+    pub(crate) fn physical_clean(&self, i: usize) -> bool {
+        match i.checked_sub(self.direct.len()) { None => self.direct_clean.get(i), Some(row) => self.block_clean.get(row) }
+    }
+
+    /// Count physical row `i`'s text in the clean table (`counts` is its read
+    /// guard) and mark it clean. Scan workers only, inside a frozen window.
+    #[inline]
+    pub(crate) fn set_physical_clean(&self, i: usize, counts: &[AtomicU32]) {
+        let (Some(hook), Some(row)) = (&self.clean, self.physical(i)) else { return };
+        (hook.values)(row, &mut |v| if let Some(c) = hook.table.index(v).and_then(|i| counts.get(i)) { c.fetch_add(1, Relaxed); });
+        match i.checked_sub(self.direct.len()) { None => self.direct_clean.set(i), Some(row) => self.block_clean.set(row) }
     }
 
     /// Physical row `i` (see `physical_len`); `None` for an empty prefix slot.

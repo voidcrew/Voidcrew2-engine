@@ -79,6 +79,16 @@ impl FrozenLists<'_> {
         if assoc { self.assoc.read(self.token).set_physical_plain(row) } else { self.items.read(self.token).set_physical_plain(row) }
     }
 
+    #[inline]
+    pub(crate) fn physical_clean(&self, assoc: bool, row: usize) -> bool {
+        if assoc { self.assoc.read(self.token).physical_clean(row) } else { self.items.read(self.token).physical_clean(row) }
+    }
+
+    #[inline]
+    pub(crate) fn set_physical_clean(&self, assoc: bool, row: usize, counts: &[std::sync::atomic::AtomicU32]) {
+        if assoc { self.assoc.read(self.token).set_physical_clean(row, counts) } else { self.items.read(self.token).set_physical_clean(row, counts) }
+    }
+
     pub(crate) fn associations(&self, id: u32) -> Option<AssocIter<'_>> {
         self.positions(id)?;
         Some(

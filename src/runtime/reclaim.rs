@@ -107,6 +107,13 @@ pub(crate) enum ListWalk {
     /// earlier scan and not handed out mutably since (`ListRows` clears the bit
     /// on every `get_mut`, so on every write).
     SkipPlain,
+    /// `SkipPlain`, and also skip rows that held text when scanned and are not
+    /// handed out mutably since: their text is counted per string in a
+    /// `CleanTable`, and the first `get_mut` or `take` of such a row takes it
+    /// back out. A string with a non-zero count is held. Appearances and
+    /// pixlocs in skipped rows are then not marked (report only: neither is
+    /// freed; appearance text stays held through the appearance entries).
+    SkipClean,
 }
 
 /// `RUSTYOND_VALUE_GC_ROWS=1` (rows) or `=skip` (rows, skipping plain rows).
@@ -117,7 +124,8 @@ fn list_walk() -> ListWalk {
         Err(_) | Ok("0") | Ok("off") => ListWalk::Ids,
         Ok("1") | Ok("on") => ListWalk::Rows,
         Ok("skip") => ListWalk::SkipPlain,
-        Ok(other) => panic!("invalid RUSTYOND_VALUE_GC_ROWS={other} (off, 1, skip)"),
+        Ok("clean") => ListWalk::SkipClean,
+        Ok(other) => panic!("invalid RUSTYOND_VALUE_GC_ROWS={other} (off, 1, skip, clean)"),
     })
 }
 
@@ -292,6 +300,8 @@ pub(crate) struct ScanState {
     sweep: DeferredSweep,
     /// Tests: the slice budget instead of the environment switch.
     slice_us: Option<u64>,
+    /// `ListWalk::SkipClean`: text counts of clean list rows.
+    clean_table: Option<std::sync::Arc<super::lists::CleanTable>>,
     /// `cached_appearances`: what entries below `upto` name.
     appearance_cache: AppearanceCache,
 }
@@ -639,11 +649,21 @@ impl Vm<'_> {
     /// values), lists, then tile slots, in chunks with atomic bit sets.
     fn mark_holders_parallel(&self, m: &mut Marks, threads: usize, walk: ListWalk) {
         let rows = walk != ListWalk::Ids;
-        let skip = walk == ListWalk::SkipPlain;
+        let skip = matches!(walk, ListWalk::SkipPlain | ListWalk::SkipClean);
+        let clean_table = (walk == ListWalk::SkipClean).then(|| {
+            let table = self.value_scan.borrow_mut().clean_table
+                .get_or_insert_with(|| std::sync::Arc::new(super::lists::CleanTable::new(m.statics))).clone();
+            let n = m.strings[0].0.len() * 64;
+            let mut counts = table.counts.write().unwrap_or_else(|e| e.into_inner());
+            if counts.len() < n { counts.resize_with(n, Default::default); }
+            drop(counts);
+            table
+        });
         if skip {
-            self.lists().prepare_plain_rows();
+            self.lists().prepare_plain_rows(clean_table.as_ref());
         }
         let skipped = AtomicU64::new(0);
+        let skipped_clean = AtomicU64::new(0);
         let atomic = |bits: &Bits| bits.0.iter().map(|&w| AtomicU64::new(w)).collect::<Vec<_>>();
         let (strings, appearances, pixlocs) = (atomic(&m.strings[0]), atomic(&m.appearances[0]), atomic(&m.pixlocs));
         let statics = m.statics;
@@ -658,7 +678,7 @@ impl Vm<'_> {
             w.load(Relaxed) & bit == 0 && w.fetch_or(bit, Relaxed) & bit == 0
         };
         let new_apps = Mutex::new(Vec::new());
-        let busy_ns = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]; // objects, lists, tiles
+        let busy_ns = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]; // objects, lists (items), tiles, association rows
         let helpers = Mutex::new(std::collections::HashSet::new());
         let window = std::time::Instant::now();
         let mut frozen_at = 0.0;
@@ -672,7 +692,10 @@ impl Vm<'_> {
             layout = (item_rows, assoc_rows, len);
             let body = |range: std::ops::Range<usize>| {
                 let chunk_start = std::time::Instant::now();
-                let kind = if range.start < objects { 0 } else if range.start < tiles_start { 1 } else { 2 };
+                let kind = if range.start < objects { 0 } else if range.start < objects + item_rows || !rows { 1 }
+                    else if range.start < tiles_start { 3 } else { 2 };
+                let counts_guard = clean_table.as_ref().map(|t| t.counts.read().unwrap_or_else(|e| e.into_inner()));
+                let mut clean_here = 0u64;
                 let mut found = Vec::new();
                 let (mut values, mut list_values, mut names) = (0u64, 0u64, 0u64);
                 let (mut list_units, mut plain_values, mut marked_rows) = (0u64, 0u64, 0u64);
@@ -708,6 +731,7 @@ impl Vm<'_> {
                         } else {
                             let (assoc, row) = if unit < item_rows { (false, unit) } else { (true, unit - item_rows) };
                             if skip && l.physical_plain(assoc, row) { skipped_here += 1; continue; }
+                            if counts_guard.is_some() && l.physical_clean(assoc, row) { clean_here += 1; continue; }
                             if assoc {
                                 for (k, v) in l.physical_associations(row) {
                                     any |= value(k, &mut list_values); any |= value(v, &mut list_values);
@@ -716,6 +740,7 @@ impl Vm<'_> {
                                 for &v in l.physical_positions(row) { any |= value(v, &mut list_values); }
                             }
                             if skip && !any { l.set_physical_plain(assoc, row); }
+                            if any && let Some(c) = &counts_guard { l.set_physical_clean(assoc, row, c); }
                         }
                         list_units += 1;
                         if any { marked_rows += 1; } else { plain_values += list_values - before; }
@@ -727,6 +752,7 @@ impl Vm<'_> {
                 counts[1].fetch_add(list_values, Relaxed);
                 counts[2].fetch_add(names, Relaxed);
                 if skipped_here != 0 { skipped.fetch_add(skipped_here, Relaxed); }
+                if clean_here != 0 { skipped_clean.fetch_add(clean_here, Relaxed); }
                 if list_units != 0 {
                     list_stats[0].fetch_add(list_units, Relaxed);
                     list_stats[1].fetch_add(plain_values, Relaxed);
@@ -756,12 +782,14 @@ impl Vm<'_> {
             }
         });
         m.phases.push(("parallel_freeze_wait", frozen_at));
-        for (name, ns) in [("parallel_objects_cpu", &busy_ns[0]), ("parallel_lists_cpu", &busy_ns[1]), ("parallel_tiles_cpu", &busy_ns[2])] {
+        for (name, ns) in [("parallel_objects_cpu", &busy_ns[0]), ("parallel_lists_cpu", &busy_ns[1]), ("parallel_tiles_cpu", &busy_ns[2]),
+            ("parallel_assoc_rows_cpu", &busy_ns[3])] {
             m.phases.push((name, ns.load(Relaxed) as f64 / 1e6));
         }
         m.phases.push(("parallel_threads", helpers.into_inner().unwrap().len() as f64));
-        m.phases.push(("list_layout_rows", match walk { ListWalk::Ids => 0.0, ListWalk::Rows => 1.0, ListWalk::SkipPlain => 2.0 }));
+        m.phases.push(("list_layout_rows", match walk { ListWalk::Ids => 0.0, ListWalk::Rows => 1.0, ListWalk::SkipPlain => 2.0, ListWalk::SkipClean => 3.0 }));
         m.phases.push(("list_rows_skipped_plain", skipped.load(Relaxed) as f64));
+        m.phases.push(("list_rows_skipped_clean", skipped_clean.load(Relaxed) as f64));
         m.phases.push(("list_units", list_stats[0].load(Relaxed) as f64));
         m.phases.push(("list_item_rows", layout.0 as f64));
         m.phases.push(("list_assoc_rows", layout.1 as f64));
@@ -770,6 +798,17 @@ impl Vm<'_> {
         m.phases.push(("parallel_units", layout.2 as f64));
         let back = |words: Vec<AtomicU64>| Bits(words.into_iter().map(AtomicU64::into_inner).collect());
         m.strings[0] = back(strings);
+        if let Some(table) = &clean_table {
+            // Text in clean rows: every string with a non-zero count is held.
+            let start = std::time::Instant::now();
+            let clean_counts = table.counts.read().unwrap_or_else(|e| e.into_inner());
+            let mut held = 0u64;
+            for (i, c) in clean_counts.iter().enumerate() {
+                if c.load(Relaxed) != 0 { held += 1; m.strings[0].set(i); }
+            }
+            m.phases.push(("clean_counted_strings", held as f64));
+            m.phases.push(("clean_counts_ms", start.elapsed().as_secs_f64() * 1e3));
+        }
         m.appearances[0] = back(appearances);
         m.pixlocs = back(pixlocs);
         m.work.extend(new_apps.into_inner().unwrap());
@@ -999,6 +1038,46 @@ mod tests {
             assert_eq!(phase(&by_row, "list_layout_rows"), 1.0);
             assert!(phase(&by_row, "list_values_in_plain_units") >= 4.0, "number-only rows counted as plain");
             assert!(phase(&by_row, "list_units") < phase(&by_id, "list_units") * 2.0 + 1.0);
+        });
+    }
+
+    #[test]
+    fn clean_list_rows_are_counted_once_and_give_their_text_back_when_written_or_killed() {
+        with_test_vm(|vm| {
+            let phase = |m: &Marks, name: &str| m.phases.iter().find(|(k, _)| *k == name).map(|(_, v)| *v).unwrap();
+            let mut ids = Vec::new();
+            for n in 0..3000u32 {
+                let (t, i) = text(vm, &format!("wp202 clean: {n}"));
+                let list = if n % 2 == 0 { vm.lists().create(vec![t, Val::num(1.)], false) } else {
+                    let l = vm.lists().create(vec![], false); vm.lists().set_assoc(l, t, Val::num(n as f32)); l };
+                ids.push((list, i));
+            }
+            let shared = text(vm, "wp202 clean: in two lists");
+            let a = vm.lists().create(vec![shared.0], false);
+            let b = vm.lists().create(vec![shared.0], false);
+            let scan = |walk| vm.mark_values_with(0, walk).unwrap().0;
+            let first = scan(ListWalk::SkipClean);
+            assert_eq!(phase(&first, "list_rows_skipped_clean"), 0.0);
+            let second = scan(ListWalk::SkipClean);
+            assert!(phase(&second, "list_rows_skipped_clean") >= 3000.0, "clean text rows skipped on the next scan");
+            for (_, i) in &ids { assert!(second.strings[0].get(*i), "text in a clean row {i} not held"); }
+            assert_eq!(second.strings[0].0, scan(ListWalk::Rows).strings[0].0);
+            // Overwrite one, kill one (its row is swapped with the last), clear an association list.
+            let (gone_write, gone_kill, gone_assoc) = (ids[10], ids[20], ids[31]);
+            vm.lists().replace_items(gone_write.0, vec![Val::num(5.)]);
+            vm.lists().kill(gone_kill.0);
+            vm.lists().clear(gone_assoc.0);
+            vm.lists().kill(a); // the shared text is still in b
+            let (late, i_late) = text(vm, "wp202 clean: written into a clean row");
+            vm.lists().insert_items(ids[40].0, 0, &[late]);
+            let third = scan(ListWalk::SkipClean);
+            for (_, i) in [gone_write, gone_kill, gone_assoc] { assert!(!third.strings[0].get(i), "text {i} still counted after its row let go"); }
+            assert!(third.strings[0].get(shared.1) && third.strings[0].get(i_late) && third.strings[0].get(ids[40].1));
+            assert_eq!(third.strings[0].0, scan(ListWalk::Rows).strings[0].0, "counts give exactly the full walk's marks");
+            vm.lists().kill(b);
+            let fourth = scan(ListWalk::SkipClean);
+            assert!(!fourth.strings[0].get(shared.1), "text of the last clean holder is let go");
+            assert_eq!(fourth.strings[0].0, scan(ListWalk::Rows).strings[0].0);
         });
     }
 
