@@ -115,6 +115,22 @@ fn sweep_slice_us() -> u64 {
         .unwrap_or_else(|_| panic!("invalid RUSTYOND_VALUE_GC_SWEEP_SLICE_US={v} (microseconds)"))))
 }
 
+/// `RUSTYOND_VALUE_GC_APPEARANCES=cached`: appearance entries are immutable
+/// and never freed, so the strings and pixlocs they name are collected once per
+/// entry into a cache that each scan extends by the entries added since, and
+/// the scan marks the cache as a table holder instead of walking every entry
+/// and closing over the live ones. Release decisions are the same; the report
+/// then counts text held only by appearances as `table_only` and does not
+/// follow nested appearances. Default off.
+fn cached_appearances() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("RUSTYOND_VALUE_GC_APPEARANCES").as_deref() {
+        Ok("cached") => true,
+        Ok("walk") | Err(_) => false,
+        Ok(other) => panic!("invalid RUSTYOND_VALUE_GC_APPEARANCES={other} (walk, cached)"),
+    })
+}
+
 fn every_tick() -> bool {
     static TICK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TICK.get_or_init(|| std::env::var("RUSTYOND_TEST_VALUE_GC").is_ok_and(|v| v == "tick"))
@@ -259,6 +275,45 @@ pub(crate) struct ScanState {
     sweep: DeferredSweep,
     /// Tests: the slice budget instead of the environment switch.
     slice_us: Option<u64>,
+    /// `cached_appearances`: what entries below `upto` name.
+    appearance_cache: AppearanceCache,
+}
+
+#[derive(Default)]
+struct AppearanceCache {
+    upto: usize,
+    strings: Vec<u64>, // by dynamic string index
+    pixlocs: Vec<u64>,
+    names: usize,
+    values: u64,
+}
+
+impl AppearanceCache {
+    fn set(words: &mut Vec<u64>, i: usize) {
+        if words.len() <= i / 64 { words.resize(i / 64 + 1, 0); }
+        words[i / 64] |= 1 << (i % 64);
+    }
+
+    fn extend(&mut self, statics: u32, entries: &[super::state::Fields]) {
+        if entries.len() < self.upto { *self = Self::default(); }
+        for fields in &entries[self.upto..] {
+            for (field, v) in fields.entries() {
+                if let Some(i) = field.checked_sub(statics) { Self::set(&mut self.strings, i as usize); self.names += 1; }
+                self.values += 1;
+                match v.tag {
+                    0x06 | 0x0d | 0x27 => if let Some(i) = v.data.checked_sub(statics) { Self::set(&mut self.strings, i as usize); },
+                    PIXLOC_TAG => Self::set(&mut self.pixlocs, v.data as usize),
+                    _ => {}
+                }
+            }
+        }
+        self.upto = entries.len();
+    }
+
+    fn mark(&self, m: &mut Marks) {
+        for (w, c) in m.strings[1].0.iter_mut().zip(&self.strings) { *w |= c; }
+        for (w, c) in m.pixlocs.0.iter_mut().zip(&self.pixlocs) { *w |= c; }
+    }
 }
 
 #[derive(Default)]
@@ -454,6 +509,11 @@ impl Vm<'_> {
     /// `mark_values_on` with the list layout chosen (`rows`: physical rows).
     #[allow(clippy::type_complexity)]
     pub(crate) fn mark_values_with(&self, threads: usize, rows: bool) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
+        self.mark_values_full(threads, rows, cached_appearances())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn mark_values_full(&self, threads: usize, rows: bool, cached: bool) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
         let start = std::time::Instant::now();
         let statics = self.strings.len() as u32;
         let strings_len = self.world.dyn_strings.borrow().len();
@@ -513,6 +573,15 @@ impl Vm<'_> {
         let holders = start.elapsed();
         // 6. Close over appearances named by a live holder.
         let store = self.appearances.borrow();
+        if cached {
+            // 6-7 for appearances: the per-entry cache, extended by new entries.
+            m.work.clear();
+            let mut state = self.value_scan.borrow_mut();
+            let cache = &mut state.appearance_cache;
+            cache.extend(statics, &store.entries);
+            cache.mark(&mut m);
+            m.values[7] = cache.values;
+        }
         while let Some(id) = m.work.pop() {
             if let Some(fields) = store.entries.get(id as usize) {
                 for (field, v) in fields.entries() { m.name(field, 0); m.value(v, 0, 6); }
@@ -521,6 +590,7 @@ impl Vm<'_> {
         phase(&mut m, "appearance_closure");
         // 7. Tables that never free: unnamed appearance entries, tile image rows, wire caches.
         for (id, fields) in store.entries.iter().enumerate() {
+            if cached { break; }
             if m.appearances[0].get(id) { continue; }
             for (field, v) in fields.entries() { m.name(field, 1); m.value(v, 1, 7); }
         }
@@ -898,6 +968,31 @@ mod tests {
             assert_eq!(phase(&by_row, "list_layout_rows"), 1.0);
             assert!(phase(&by_row, "list_values_in_plain_units") >= 4.0, "number-only rows counted as plain");
             assert!(phase(&by_row, "list_units") < phase(&by_id, "list_units") * 2.0 + 1.0);
+        });
+    }
+
+    #[test]
+    fn cached_appearance_marks_keep_the_same_text_as_walking_every_entry() {
+        with_test_vm(|vm| {
+            let name = vm.alloc_name("wp202_cache_field");
+            let mut push = |s: &str| {
+                let (t, i) = text(vm, s);
+                vm.appearances.borrow_mut().entries.push(vec![(name, t)].into());
+                i
+            };
+            let first = push("wp202 cache: first entry");
+            let (m_walk, ..) = vm.mark_values_full(0, false, false).unwrap();
+            let (m_cache, ..) = vm.mark_values_full(0, false, true).unwrap();
+            let second = push("wp202 cache: added after the cache was built");
+            let (m_walk2, ..) = vm.mark_values_full(0, false, false).unwrap();
+            let (m_cache2, ..) = vm.mark_values_full(0, false, true).unwrap();
+            let union = |m: &Marks| m.strings[0].0.iter().zip(&m.strings[1].0).map(|(a, b)| a | b).collect::<Vec<_>>();
+            assert_eq!(union(&m_walk), union(&m_cache), "same kept set");
+            assert_eq!(union(&m_walk2), union(&m_cache2), "same kept set after a new entry");
+            for (m, i) in [(&m_cache, first), (&m_cache2, first), (&m_cache2, second)] {
+                assert!(m.strings[1].get(i), "entry text {i} is a table holder");
+            }
+            assert_eq!(vm.value_scan.borrow().appearance_cache.upto, vm.appearances.borrow().entries.len());
         });
     }
 
