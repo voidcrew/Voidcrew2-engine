@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 enum Slot {
     Decoded(Rc<Icon>),
     Packed(Rc<Packed>),
+    Resource(u32),
 }
 
 struct Packed {
@@ -56,6 +57,13 @@ impl PixelSlots {
     pub(crate) fn len(&self) -> usize { self.slots.len() }
     pub(super) fn push(&mut self, icon: Rc<Icon>) { self.slots.push(Slot::Decoded(icon)); }
 
+    pub(super) fn resource(&self, id: u32) -> Option<u32> {
+        match self.slots.get(id as usize)? {
+            Slot::Resource(resource) => Some(*resource),
+            _ => None,
+        }
+    }
+
     pub(super) fn get(&mut self, id: u32) -> Option<Rc<Icon>> {
         self.get_mut(id).map(|icon| Rc::clone(icon))
     }
@@ -67,7 +75,7 @@ impl PixelSlots {
             *slot = Slot::Decoded(packed.restore());
             self.restored += 1;
         }
-        let Slot::Decoded(icon) = slot else { unreachable!() };
+        let Slot::Decoded(icon) = slot else { return None };
         Some(icon)
     }
 
@@ -83,8 +91,13 @@ impl PixelSlots {
     }
 
     pub(super) fn retire(&mut self, id: u32) {
-        if let Some(Slot::Decoded(icon)) = self.slots.get(id as usize)
-            && Rc::strong_count(icon) == 1 && self.retired.insert(id, true).is_none() {
+        let Some(slot) = self.slots.get_mut(id as usize) else { return };
+        let Slot::Decoded(icon) = slot else { return };
+        if let Some(super::IconSource::Resource(resource)) = icon.original {
+            // The archive (including dynamic resources) is immutable. A lent raw
+            // handle can reload exactly this icon, even after the LRU evicts it.
+            *slot = Slot::Resource(resource);
+        } else if Rc::strong_count(icon) == 1 && self.retired.insert(id, true).is_none() {
             self.pending.push_back(id);
         }
     }
@@ -103,7 +116,8 @@ impl PixelSlots {
                 if seen.insert(Rc::as_ptr(packed)) { bytes += packed.bytes.len(); }
             }
         }
-        serde_json::json!({"packed_slots": count, "packed_pixel_bytes": bytes,
+        serde_json::json!({"resource_slots": self.slots.iter().filter(|s| matches!(s, Slot::Resource(_))).count(),
+            "packed_slots": count, "packed_pixel_bytes": bytes,
             "pending": self.retired.values().filter(|v| **v).count(), "pack_operations": self.packed, "restores": self.restored})
     }
 

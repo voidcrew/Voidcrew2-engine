@@ -609,7 +609,21 @@ impl IconStore<'_> {
     }
 
     fn get_pixels(&self, id: u32) -> Option<Rc<Icon>> {
-        self.icons.borrow_mut().get(id)
+        let mut slots = self.icons.borrow_mut();
+        if let Some(resource) = slots.resource(id) {
+            return self.decode_resource(resource).ok().flatten();
+        }
+        slots.get(id)
+    }
+
+    fn decode_resource(&self, id: u32) -> Result<Option<Rc<Icon>>, String> {
+        if let Some(icon) = self.decoded.borrow_mut().get(id) { return Ok(Some(icon)); }
+        let Some(bytes) = self.resource(id) else { return Ok(None) };
+        let mut icon = Icon::decode(&bytes)?;
+        icon.original = Some(IconSource::Resource(id));
+        let icon = Rc::new(icon);
+        self.decoded.borrow_mut().insert(id, Rc::clone(&icon));
+        Ok(Some(icon))
     }
 
     pub(crate) fn retained_bytes(&self) -> (usize, usize, usize) {
@@ -1517,17 +1531,8 @@ impl Vm<'_> {
         // decoded base icon; the returned Rc is copy-on-write for every mutating
         // icon proc, so sharing is not visible to DM.
         if value.tag == 0x0c {
-            if let Some(icon) = self.icon_store.decoded.borrow_mut().get(value.data) {
-                return Ok(icon);
-            }
-            let bytes = self
-                .file_bytes(value)
-                .ok_or_else(|| format!("cannot read icon resource {}", self.render_val(&value)))?;
-            let mut icon = Icon::decode(&bytes)?;
-            icon.original = Some(IconSource::Resource(value.data));
-            let icon = Rc::new(icon);
-            self.icon_store.decoded.borrow_mut().insert(value.data, Rc::clone(&icon));
-            return Ok(icon);
+            return self.icon_store.decode_resource(value.data)?
+                .ok_or_else(|| format!("cannot read icon resource {}", self.render_val(&value)));
         }
         if matches!(value.tag, 0x06 | 0x27) {
             let bytes = self
@@ -2136,8 +2141,13 @@ impl Vm<'_> {
     pub(crate) fn appearance_icon(&self, value: Val) -> Val {
         let value = if let Some(slot) = self.icon_slot(value) {
             let mut icons = self.icon_store.icons.borrow_mut();
-            let Some(pixels) = icons.get_mut(slot) else { return value };
-            self.icon_store.pixel_resource(pixels)
+            if let Some(resource) = icons.resource(slot) {
+                let Ok(Some(mut pixels)) = self.icon_store.decode_resource(resource) else { return value };
+                self.icon_store.pixel_resource(&mut pixels)
+            } else {
+                let Some(pixels) = icons.get_mut(slot) else { return value };
+                self.icon_store.pixel_resource(pixels)
+            }
         } else if value.tag == 0x29 && self.is_icon(value) {
             let Ok(mut pixels) = self.icon_pixels(value) else { return value };
             self.icon_store.pixel_resource(&mut pixels)
@@ -2617,7 +2627,7 @@ mod client_ordinal_tests {
                 let out = vm.exec(&[op, argc, AM_LOCAL, 0, 0x12], &mut f, 0, &mut args.clone(), 0).unwrap();
                 let Outcome::Done(result) = out else { panic!("expected return") };
                 assert_ne!(result, base);
-                assert_eq!(vm.icon_pixels(result).unwrap(), vm.icon_pixels(base).unwrap());
+                assert!(vm.icon_pixels(result).unwrap() == vm.icon_pixels(base).unwrap());
                 assert_eq!(vm.icon_store.icons.borrow().len(), before + 1);
             }
         });
@@ -2631,6 +2641,25 @@ mod client_ordinal_tests {
         store.decoded.borrow_mut().insert(1, shared);
         store.decoded.borrow_mut().insert(2, pixels([2; 4]));
         assert_eq!(store.retained_bytes(), (2, 128, 0));
+    }
+
+    #[test]
+    fn retired_resource_handles_reload_after_eviction_and_mutate_independently() {
+        let store = store();
+        let resource = store.cache_resource(String::new(), pixels([8; 4]).file_bytes());
+        let base = store.decode_resource(resource.data).unwrap().unwrap();
+        let original = Rc::downgrade(&base);
+        let reference = base.ref_bytes();
+        for _ in 0..2 { store.icons.borrow_mut().push(Rc::clone(&base)); }
+        drop(base);
+        for id in 0..2 { store.icons.borrow_mut().retire(id); }
+        store.decoded.borrow_mut().remove(resource.data);
+        assert!(original.upgrade().is_none());
+        assert_eq!(store.get_pixels(0).unwrap().ref_bytes(), reference);
+        store.icons.borrow_mut().push(pixels([9; 4]));
+        store.replace_pixels(0, 2, Some(2));
+        assert_eq!(store.get_pixels(0).unwrap().states[0].tiles[0][0], [9; 4]);
+        assert_eq!(store.get_pixels(1).unwrap().ref_bytes(), reference);
     }
 
     #[test]
