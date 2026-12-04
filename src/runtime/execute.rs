@@ -3772,17 +3772,7 @@ impl<'a> Vm<'a> {
                         }
                         if let Some(proxy) = proxy {
                             if idx.tag == 0x06 {
-                                if let VarProxy::Obj(owner) = proxy {
-                                    let cache = f.cache.replace(Val::object(owner));
-                                    self.ensure_vis_field(f, idx.data);
-                                    f.set_cache(cache);
-                                }
-                                out = match proxy {
-                                    VarProxy::Obj(owner) if idx.data == f.world.parent_type_id => self
-                                        .root_parented_datum(f, owner)
-                                        .unwrap_or_else(|| vars_value(f, proxy, idx.data)),
-                                    _ => vars_value(f, proxy, idx.data),
-                                };
+                                out = self.vars_read_field(f, proxy, idx.data)?;
                             }
                         } else {
                             out = f.lists().index_get(lst.data, idx);
@@ -3872,35 +3862,7 @@ impl<'a> Vm<'a> {
                         let proxy_opt = f.world.vars_proxies.borrow().get(&lst.data).copied();
                         if let Some(proxy) = proxy_opt {
                             if idx.tag == 0x06 {
-                                if let Some(p) = &f.world.region_profile { p.proxy(f, proxy, idx.data, value, true); }
-                                // `A.vars["filters"] = x` is the same var write as
-                                // `A.filters = x`, including scalar-filter and null
-                                // normalisation. It bypasses `assign`, so do it here.
-                                if let VarProxy::Obj(owner) = proxy
-                                    && idx.data == self.filters_id()
-                                    && (value.tag == 0x00 || value.tag == 0x28 || self.is_filter(value))
-                                {
-                                    let list = self.filters_list_for(f, owner, value);
-                                    vars_set(f, proxy, idx.data, list);
-                                    continue;
-                                }
-                                let handled = match proxy {
-                                    VarProxy::Obj(owner) => self
-                                        .assign_player_field(f, owner, idx.data, value, depth)?,
-                                    VarProxy::World | VarProxy::Global => false,
-                                };
-                                // `A.vars["icon"] = I` keeps a cache file of I,
-                                // as `A.icon = I` does.
-                                let value = match proxy {
-                                    VarProxy::Obj(owner) if idx.data == self.icon_field
-                                        && matches!(value.tag, PIXELS | 0x29 | 0x0c)
-                                        && self.has_appearance_var(f, Val::object(owner)) =>
-                                        self.appearance_icon(value),
-                                    _ => value,
-                                };
-                                if !handled && !self.builtin_vars_write(f, proxy, idx.data, value)? {
-                                    vars_set(f, proxy, idx.data, value);
-                                }
+                                self.vars_write_field(f, proxy, idx.data, value, depth)?;
                             }
                         } else {
                             f.lists().index_set(lst.data, idx, value);
@@ -7144,16 +7106,17 @@ impl<'a> Vm<'a> {
         {
             return Ok(());
         }
-        // `M.vars["key"] = value` reaches `set_var` through the vars proxy; run
-        // the same player-linkage path so `.vars` writes behave like `M.key`.
+        // `A.vars["key"] = value` reaches `assign_resolved` through Var::CacheIndex;
+        // dispatch through the same field-write hook path as ListSet.
         if matches!(var, Var::CacheIndex) {
             let list = f.cache.get();
             let proxy = f.world.vars_proxies.borrow().get(&list.data).copied();
             if list.tag == 0x28
-                && let Some(VarProxy::Obj(owner)) = proxy
+                && let Some(proxy) = proxy
             {
                 let key = f.cache_key.get();
-                if key.tag == 0x06 && self.assign_player_field(f, owner, key.data, value, depth)? {
+                if key.tag == 0x06 {
+                    self.vars_write_field(f, proxy, key.data, value, depth)?;
                     return Ok(());
                 }
             }
@@ -7583,6 +7546,31 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+        if matches!(var, Var::CacheIndex) {
+            let list = f.cache.get();
+            let key = f.cache_key.get();
+            if list.tag == 0x28 && key.tag == 0x06
+                && let Some(proxy) = f.world.vars_proxies.borrow().get(&list.data).copied()
+            {
+                let mut out = self.vars_read_field(f, proxy, key.data)?;
+                if let VarProxy::Obj(owner) = proxy
+                    && key.data == self.transform_id
+                    && self.has_appearance_var(f, Val::object(owner))
+                {
+                    if out.tag == 0 {
+                        out = Val::object(self.shared_transform.get());
+                    }
+                    if let Some(copy) = self.copy_matrix_value(f, out) {
+                        out = copy;
+                    }
+                }
+                self.check_gc_read(f, out);
+                if out.tag == 0x28 && f.lists().is_dead(out.data) {
+                    return Ok(Val::null());
+                }
+                return Ok(out);
+            }
+        }
         let field_id = match var {
             Var::Field(id) => Some(*id),
             Var::Initial(inner) => match &**inner {
@@ -7660,6 +7648,135 @@ impl<'a> Vm<'a> {
             return Ok(Val { tag: 0x28, data: f.lists().copy(out.data, None) });
         }
         Ok(out)
+    }
+
+    pub(super) fn vars_read_field(&self, f: &Frame, proxy: VarProxy, name: u32) -> Result<Val, String> {
+        match proxy {
+            VarProxy::Obj(owner) => {
+                let target = Val::object(owner);
+                if name == self.appearance_id() && self.has_appearance_var(f, target) {
+                    return Ok(self.read_appearance(f, target));
+                }
+                if self.is_savefile(target)
+                    && let Some(v) = self.savefile_var(f, owner, name)
+                {
+                    return Ok(v);
+                }
+                let cache = f.cache.replace(target);
+                self.ensure_vis_field(f, name);
+                self.ensure_overlay_list(f, &Var::Field(name));
+                f.set_cache(cache);
+                let out = if name == f.world.parent_type_id {
+                    self.root_parented_datum(f, owner)
+                        .unwrap_or_else(|| vars_value(f, proxy, name))
+                } else {
+                    vars_value(f, proxy, name)
+                };
+                if out.tag == 0x28
+                    && self.strings.get(name as usize).is_some_and(|s| s == "color")
+                {
+                    return Ok(Val { tag: 0x28, data: f.lists().copy(out.data, None) });
+                }
+                Ok(out)
+            }
+            VarProxy::World | VarProxy::Global => Ok(vars_value(f, proxy, name)),
+        }
+    }
+
+    pub(super) fn vars_write_field(
+        &self,
+        f: &mut Frame,
+        proxy: VarProxy,
+        name: u32,
+        value: Val,
+        depth: usize,
+    ) -> Result<(), String> {
+        if let Some(p) = &f.world.region_profile {
+            p.proxy(f, proxy, name, value, true);
+        }
+        match proxy {
+            VarProxy::Global => {
+                self.global_index_write(f, Val { tag: 0x06, data: name }, value)
+            }
+            VarProxy::World => {
+                if !self.builtin_vars_write(f, proxy, name, value)? {
+                    vars_set(f, proxy, name, value);
+                }
+                Ok(())
+            }
+            VarProxy::Obj(owner) => {
+                let target = Val::object(owner);
+                let field_var = Var::Field(name);
+                // Match direct `A.var = value` hooks: vis, read-only/builtin,
+                // appearance, transform, icon, overlays, filters, client images,
+                // player linkage, and savefiles.
+                let saved_cache = f.cache.replace(target);
+                let vis_res = self.vis_assign(f, &field_var, value);
+                f.set_cache(saved_cache);
+                let value = match vis_res? {
+                    super::vis::VisWrite::Pass => value,
+                    super::vis::VisWrite::Done => return Ok(()),
+                    super::vis::VisWrite::Store(normalized) => {
+                        vars_set(f, proxy, name, normalized);
+                        return Ok(());
+                    }
+                };
+                if self.builtin_vars_write(f, proxy, name, value)? {
+                    return Ok(());
+                }
+                if name == self.appearance_id() && self.has_appearance_var(f, target) {
+                    self.write_appearance(f, owner, value);
+                    return Ok(());
+                }
+                let value = if name == self.transform_id && self.has_appearance_var(f, target) {
+                    if value.tag == 0 || (value.tag == 0x2a && value.as_f32() == 0.0) {
+                        Val::object(self.shared_transform.get())
+                    } else {
+                        self.matrix_components(f, value)
+                            .and_then(|m| self.new_matrix(f, m))
+                            .unwrap_or(value)
+                    }
+                } else {
+                    value
+                };
+                let value = if name == self.icon_field
+                    && matches!(value.tag, PIXELS | 0x29 | 0x0c)
+                    && self.has_appearance_var(f, target)
+                {
+                    self.appearance_icon(value)
+                } else {
+                    value
+                };
+                let saved_cache = f.cache.replace(target);
+                let overlay_list = self.overlay_assign(f, &field_var, value);
+                f.set_cache(saved_cache);
+                if let Some(list) = overlay_list {
+                    vars_set(f, proxy, name, list);
+                    return Ok(());
+                }
+                if name == self.filters_id()
+                    && (value.tag == 0x00 || value.tag == 0x28 || self.is_filter(value))
+                {
+                    let list = self.filters_list_for(f, owner, value);
+                    vars_set(f, proxy, name, list);
+                    return Ok(());
+                }
+                if let Some(list) = self.client_images_field(f, owner, name) {
+                    return self.assign_client_images(f, list, value);
+                }
+                if self.assign_player_field(f, owner, name, value, depth)? {
+                    return Ok(());
+                }
+                if self.any_savefile()
+                    && self.is_savefile(target)
+                    && self.savefile_set_var(owner, name, value)
+                {
+                    return Ok(());
+                }
+                vars_set(f, proxy, name, value);
+                Ok(())
+            }
+        }
     }
 
     /// `x.parent_type` of an instance of a built-in datum class the DMB parents to the
