@@ -85,10 +85,11 @@ pub(crate) enum WireStage {
     StaleImageLooks, UnheldImages, RetiredAnimations, Hud, Views, Mutations,
     Visibility, Images, Animations, Prepare, Workers, Verbs, Outbound,
     CommandDispatch, TopicDispatch, ClientStat, ClientLogin, VmDrain, WorldTick, JobCollection,
+    CommandDrain, TickCollector,
 }
 
 impl WireStage {
-    const COUNT: usize = Self::JobCollection as usize + 1;
+    const COUNT: usize = Self::TickCollector as usize + 1;
 
     pub(crate) fn time(self) -> Option<WireStageTimer> {
         ENABLED.get().then(|| WireStageTimer(self, Instant::now()))
@@ -99,7 +100,7 @@ impl WireStage {
             "hud", "views", "mutations", "visibility", "images", "animations",
             "map_prepare", "map_workers", "verbs", "outbound",
             "dm_command_dispatch", "dm_topic_dispatch", "dm_client_stat", "dm_client_login",
-            "vm_drain", "world_tick", "job_collection"];
+            "vm_drain", "world_tick", "job_collection", "command_drain", "tick_collector"];
         let times = WIRE_STAGES.replace([Duration::ZERO; Self::COUNT]);
         names.into_iter().zip(times).map(|(name, time)| {
             (name.to_owned(), json!(time.as_micros() as u64))

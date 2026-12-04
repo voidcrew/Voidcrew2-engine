@@ -714,7 +714,10 @@ fn run_commands(
         }
     }
     drop(execution);
-    measured_drain(vm);
+    {
+        let _tail = serve_samples::WireStage::CommandDrain.time();
+        measured_drain(vm);
+    }
     if let Some(started) = started {
         eprintln!("[serve-stage] commands={count} elapsed_us={}", started.elapsed().as_micros());
     }

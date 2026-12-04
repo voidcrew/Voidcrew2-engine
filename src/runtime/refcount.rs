@@ -1694,6 +1694,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn collect_tick(&self) {
+        let _timer = crate::serve_samples::WireStage::TickCollector.time();
         let now = self.now.get();
         if now == 0 || self.world.ref_counts.borrow().collected_tick == Some(now) { return; }
         if !self.uses_tick_collector() {
