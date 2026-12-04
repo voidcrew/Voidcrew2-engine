@@ -4226,6 +4226,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         globals,
         global_vars,
         class_defaults: defaults,
+        mob_default_keys: Vec::new(),
         control_freak,
         show_verb_panel,
         preload_rsc,
@@ -4318,6 +4319,57 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         tag_defaults: Default::default(),
         ref_counts,
     };
+    if let Some(l) = &layout {
+        let mut mob_default_keys = vec![None; l.class_list.len()];
+        for i in 0..l.class_list.len() {
+            if !class_paths.get(i).is_some_and(|p| class_type_tag(p) == 0x08) {
+                continue;
+            }
+            let mut key_sid = None;
+            let mut ci = i;
+            for _ in 0..64 {
+                if let Some(k) = l.mob_keys.get(ci).copied().flatten() {
+                    key_sid = Some(k);
+                    break;
+                }
+                let p = l.class_list[ci].parent;
+                if p != 0xFFFF && (p as usize) < l.class_list.len() {
+                    ci = p as usize;
+                } else {
+                    break;
+                }
+            }
+            let Some(key_sid) = key_sid else { continue };
+            let Some(raw_key) = world.strings.get(key_sid as usize).filter(|s| !s.is_empty()) else { continue };
+            let key_val = Val { tag: 0x06, data: key_sid };
+            let ckey_str = runtime::ckey(raw_key);
+            let ckey_val = if ckey_str.is_empty() {
+                Val::null()
+            } else {
+                let id = world.dyn_strings.borrow_mut().intern(&world.strings, ckey_str, || usize::MAX, |_, _| true);
+                Val { tag: 0x06, data: id }
+            };
+            mob_default_keys[i] = Some((key_val, ckey_val));
+            if let Some(defs) = world.class_defaults.get_mut(i) {
+                for &fid in &world.key_ids {
+                    if let Some((_, v)) = defs.iter_mut().find(|(k, _)| *k == fid) {
+                        *v = key_val;
+                    } else {
+                        defs.push((fid, key_val));
+                    }
+                }
+                for &fid in &world.ckey_ids {
+                    if let Some((_, v)) = defs.iter_mut().find(|(k, _)| *k == fid) {
+                        *v = ckey_val;
+                    } else {
+                        defs.push((fid, ckey_val));
+                    }
+                }
+                defs.sort_unstable_by_key(|(k, _)| *k);
+            }
+        }
+        world.mob_default_keys = mob_default_keys;
+    }
     if exec_idx != usize::MAX || boot || !exec_seq.is_empty() {
         boot_storage.install(&mut world, type_field);
     }

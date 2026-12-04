@@ -1294,12 +1294,21 @@ impl Heap<'_> {
         ckey: Val,
     ) {
         if ckey.tag == 0x06 {
+            let text_of = |sid: u32| -> Option<String> {
+                let world = self.world?;
+                world.strings.get(sid as usize).cloned().or_else(|| {
+                    world.dyn_strings.borrow().get((sid as usize).checked_sub(world.strings.len())?).map(|t| t.into_owned())
+                })
+            };
+            let target_text = text_of(ckey.data);
             self.for_each(&mut |id, class| {
                 if id != mob
                     && self.tags.get(class as usize) == Some(&0x08)
-                    && ckey_ids
-                        .iter()
-                        .any(|&field| self.own(id, field) == Some(ckey))
+                    && ckey_ids.iter().any(|&field| {
+                        self.own(id, field).is_some_and(|v| {
+                            v == ckey || (v.tag == 0x06 && target_text.is_some() && text_of(v.data) == target_text)
+                        })
+                    })
                 {
                     for &field in key_ids.iter().chain(ckey_ids) {
                         self.set(id, field, Val::null());

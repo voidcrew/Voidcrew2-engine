@@ -1725,6 +1725,9 @@ impl<'a> Vm<'a> {
                     if matches!(tag, 0x08 | 0x09) {
                         set_loc(f, id, location);
                     }
+                    if tag == 0x08 {
+                        self.claim_mob_default_key(f, obj, class_id, depth)?;
+                    }
                     self.run_initializers(class_id, obj, depth, Some(f))?;
                     if let Some(init) = prototype_init.filter(|&init| init != 0xFFFF && init != u32::MAX) {
                         self.call_frame(init as usize, Vec::new(), depth + 1, obj, f)?;

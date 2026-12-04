@@ -172,6 +172,7 @@ pub(crate) struct WorldState {
     pub(crate) show_verb_panel: bool,
     pub(crate) preload_rsc: u8,
     pub(crate) class_defaults: Vec<Vec<(u32, Val)>>,
+    pub(crate) mob_default_keys: Vec<Option<(Val, Val)>>,
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
     /// read must return a non-list sentinel, not the first element.
     pub(crate) class_list_defaults: Vec<Vec<(u32, u32)>>,
@@ -3461,6 +3462,7 @@ pub(super) mod multi_vm_tests {
                 globals: PhaseCell::new(vec![Val::null(); 4]),
                 global_vars: GlobalVars { entries: Vec::new(), list: Cell::new(None) },
                 class_defaults,
+                mob_default_keys: Vec::new(),
                 class_list_defaults: vec![Vec::new(); class_count],
                 class_parents: self.class_parents.clone(),
                 class_tags,

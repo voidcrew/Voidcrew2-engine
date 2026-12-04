@@ -348,6 +348,7 @@ pub(crate) struct Layout {
     /// Extended sight/see_in_dark/see_invisible values, indexed by class id.
     /// Only classes with DMB mob-type entries are present.
     pub(crate) mob_vision: Vec<Option<MobVision>>,
+    pub(crate) mob_keys: Vec<Option<u32>>,
     pub(crate) strings: usize,
     pub(crate) string_count: usize,
     pub(crate) lists: usize,
@@ -436,10 +437,16 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
     }
     let mut mob_classes = Vec::with_capacity(mobtype_count);
     let mut mob_vision = vec![None; class_list.len()];
+    let mut mob_keys = vec![None; class_list.len()];
     for _ in 0..mobtype_count {
         let clazz = r.id(h.large);
         mob_classes.push(clazz);
-        r.id(h.large); // key
+        let key_str = r.id(h.large);
+        if key_str != 0xFFFF && key_str != u32::MAX
+            && let Some(entry) = mob_keys.get_mut(clazz as usize)
+        {
+            *entry = Some(key_str);
+        }
         // DD: a byte; with bit 7 set a u32 sight word (its bit 7 cleared) and the
         // see_in_dark and see_invisible bytes follow. Without it see_in_dark is 2
         // and see_invisible is bit 1 of the byte (dd.exe: `sight = 2` reads
@@ -616,6 +623,7 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         mobtype_count,
         mob_classes,
         mob_vision,
+        mob_keys,
         strings,
         string_count,
         lists,

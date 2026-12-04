@@ -537,28 +537,60 @@ impl<'a> Vm<'a> {
             return Ok(true);
         }
         if self.world.key_ids.contains(&field) || self.world.ckey_ids.contains(&field) {
-            self.assign_mob_key(f, mob, value, depth)?;
+            let is_ckey = self.world.ckey_ids.contains(&field);
+            self.assign_mob_key(f, mob, value, is_ckey, depth)?;
             return Ok(true);
         }
         Ok(false)
     }
 
-    /// `mob.key = value` / `mob.ckey = value`: store the linked pair, then move
-    /// the matching player's client onto this mob. An empty value kicks a
-    /// client already attached here (dd.exe: the client reference goes null on
-    /// the next statement and `Logout()` is not called).
-    fn assign_mob_key(&self, f: &mut Frame, mob: Val, value: Val, depth: usize) -> Result<(), String> {
-        let (key, ckey) = identity_values(f, value);
-        let attached = self.mob_client(mob);
-        if let Some(client) = attached
-            && ckey.tag != 0x06
-        {
-            self.kick_client(mob, client);
+    pub(crate) fn claim_mob_default_key(&self, f: &mut Frame, mob: Val, class: u32, depth: usize) -> Result<(), String> {
+        let Some((key, ckey)) = f.world.mob_default_keys.get(class as usize).copied().flatten() else {
             return Ok(());
+        };
+        self.store_mob_identity(mob, key, ckey);
+        if ckey.tag == 0x06
+            && let Some(client) = self.client_by_ckey(ckey)
+        {
+            self.transfer_client(f, client, mob, key, ckey, depth)?;
+        }
+        Ok(())
+    }
+
+    /// `mob.key = value` / `mob.ckey = value`: store the linked pair, then move
+    /// the matching player's client onto this mob. An empty value or a rewrite
+    /// to a different ckey kicks a client already attached here, then connects
+    /// any matching client.
+    fn assign_mob_key(&self, f: &mut Frame, mob: Val, value: Val, is_ckey: bool, depth: usize) -> Result<(), String> {
+        let (mut key, ckey) = identity_values(f, value);
+        let same_ckey = |a: Val, b: Val| {
+            a.tag == 0x06 && b.tag == 0x06
+                && (a.data == b.data || self.string_of(a.data) == self.string_of(b.data))
+        };
+        // Writing `mob.ckey = existing_ckey` preserves the mob's display `key`.
+        if is_ckey && ckey.tag == 0x06 {
+            let current_ckey = self.field_by_name(mob, "ckey").unwrap_or_else(Val::null);
+            if same_ckey(current_ckey, ckey)
+                && let Some(current_key) = self.field_by_name(mob, "key").filter(|v| v.tag == 0x06)
+            {
+                key = current_key;
+            }
+        }
+        let attached = self.mob_client(mob);
+        if let Some(client) = attached {
+            if ckey.tag != 0x06 {
+                self.kick_client(mob, client);
+                return Ok(());
+            }
+            let client_ckey = self.field_by_name(client, "ckey").unwrap_or_else(Val::null);
+            if same_ckey(client_ckey, ckey) {
+                self.store_mob_identity(mob, key, ckey);
+                return Ok(());
+            }
+            self.kick_client(mob, client);
         }
         self.store_mob_identity(mob, key, ckey);
-        if attached.is_none()
-            && ckey.tag == 0x06
+        if ckey.tag == 0x06
             && let Some(client) = self.client_by_ckey(ckey)
         {
             self.transfer_client(f, client, mob, key, ckey, depth)?;
@@ -877,6 +909,10 @@ impl<'a> Vm<'a> {
             (self.world.loc_id_spatial, Val::null()),
         ]);
         let object = Val::object(id);
+        let mut frame = self.standalone_frame(object, depth);
+        if let Err(error) = self.claim_mob_default_key(&mut frame, object, class, depth) {
+            return Some(Err(error));
+        }
         if let Err(error) = self.run_initializers(class, object, depth, None) {
             return Some(Err(error));
         }
@@ -999,5 +1035,41 @@ mod tag_default_tests {
         let value = Val { tag: 0x06, data: 22 };
         own.insert(99, value);
         assert_eq!(cached_tag_value(0, &[99], &cached, |id| own.get(&id).copied()), Some(value));
+    }
+
+    #[test]
+    fn rewriting_key_on_occupied_mob_kicks_old_client_and_transfers_matching_client() {
+        crate::runtime::with_test_vm(|vm| {
+            let mob_class = vm.class_paths.iter().position(|p| p == "/mob").unwrap() as u32;
+            let mob_a = Val::object(vm.heap().alloc(mob_class, &[]));
+            let mob_b = Val::object(vm.heap().alloc(mob_class, &[]));
+            let client_a = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let client_b = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
+            vm.set_field_by_name(client_a, "key", text("Alice Smith"));
+            vm.set_field_by_name(client_a, "ckey", text("alicesmith"));
+            vm.set_field_by_name(client_b, "key", text("Bob Jones"));
+            vm.set_field_by_name(client_b, "ckey", text("bobjones"));
+            vm.vm_clients.borrow_mut().extend([client_a.data, client_b.data]);
+
+            let mut frame = vm.standalone_frame(mob_a, 0);
+            vm.assign_mob_key(&mut frame, mob_a, text("Alice Smith"), false, 0).unwrap();
+            vm.assign_mob_key(&mut frame, mob_b, text("Bob Jones"), false, 0).unwrap();
+            assert_eq!(vm.mob_client(mob_a), Some(client_a));
+            assert_eq!(vm.mob_client(mob_b), Some(client_b));
+
+            // Rewriting ckey to the same ckey keeps client_a and preserves display key.
+            vm.assign_mob_key(&mut frame, mob_a, text("alicesmith"), true, 0).unwrap();
+            assert_eq!(vm.mob_client(mob_a), Some(client_a));
+            assert_eq!(vm.field_by_name(mob_a, "key").map(|v| vm.string_of(v.data)), Some("Alice Smith".into()));
+
+            // Rewriting key on occupied mob_a to Bob kicks client_a and moves client_b onto mob_a.
+            vm.assign_mob_key(&mut frame, mob_a, text("Bob Jones"), false, 0).unwrap();
+            assert!(!vm.heap().exists(client_a.data));
+            assert_eq!(vm.mob_client(mob_a), Some(client_b));
+            assert_eq!(vm.field_by_name(client_b, "mob"), Some(mob_a));
+            assert_eq!(vm.field_by_name(mob_a, "key").map(|v| vm.string_of(v.data)), Some("Bob Jones".into()));
+            assert_eq!(vm.field_by_name(mob_b, "client"), Some(Val::null()));
+        });
     }
 }
