@@ -190,17 +190,29 @@ impl AnimCache {
         let mut overdue = 0;
         let mut long_future = 0;
         let mut invalid = 0;
+        let mut bytes = self.objects.memory_bytes() + self.retired.capacity() * size_of::<RetiredEndpoints>();
+        let mut classes = std::collections::BTreeMap::<&str, [usize; 3]>::new();
+        let heap = vm.heap();
         for (&object, steps) in self.objects.entries() {
+            let class = heap.class_of(object).and_then(|id| vm.class_paths.get(id as usize))
+                .map_or("<gone>", String::as_str);
+            let row = classes.entry(class).or_default();
+            row[0] += 1;
+            row[1] += steps.len();
+            bytes += crate::engine::memory::vec_bytes(steps);
             if vm.is_image_object(object) { image_steps += steps.len(); }
             for step in steps.iter() {
+                bytes += step.step.command.as_ref().map_or(0, String::capacity);
                 let end = step.retain_until;
                 if !end.is_finite() { invalid += 1; }
-                else if end < 0.0 { indefinite += 1; }
+                else if end < 0.0 { indefinite += 1; row[2] += 1; }
                 else if end < now - 3.5 { overdue += 1; }
                 else if end > now + 600.0 { long_future += 1; }
             }
         }
         serde_json::json!({"objects": self.objects.len(),
+            "step_capacity_bytes": bytes, "by_class": classes,
+            "class_columns": ["targets", "steps", "indefinite_steps"],
             "active_steps": self.objects.values().map(|s| s.len()).sum::<usize>(),
             "image_steps": image_steps, "indefinite_steps": indefinite, "overdue_steps": overdue,
             "end_over_60s_ahead_steps": long_future, "nonfinite_end_steps": invalid,

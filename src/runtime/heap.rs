@@ -177,6 +177,13 @@ impl Heap<'_> {
         (0..self.arena_len()).chain(self.tiles.into_iter().flat_map(TileMap::ids))
     }
 
+    /// Visit physical live rows for read-only diagnostics without traversing every issued handle.
+    pub(crate) fn visit_live_rows(&self, mut visit: impl FnMut(u32, u32)) {
+        for (id, slot) in self.objects.borrow().entries() {
+            if slot.class_id != DELETED_CLASS { visit(id as u32, slot.class_id); }
+        }
+    }
+
     /// Release each borrow before calling user code: a callback can change a later slot.
     pub(crate) fn for_each(&self, f: &mut dyn FnMut(u32, u32)) {
         for id in self.ids() {

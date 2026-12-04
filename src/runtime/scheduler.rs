@@ -682,15 +682,20 @@ impl<'a> Vm<'a> {
         let mut fields = 0;
         let mut live_objects = 0usize;
         let mut virtual_turfs = 0usize;
-        heap.for_each(&mut |id, class| {
+        heap.visit_live_rows(|id, class| {
             fields += heap.own_len(id);
             *by_class.entry(class as usize).or_insert(0) += 1;
-            if crate::engine::tiles::is_tile(id) {
-                virtual_turfs += 1;
-            } else {
-                live_objects += 1;
-            }
+            live_objects += 1;
         });
+        if let Some(tiles) = &self.world.tiles {
+            for id in tiles.ids() {
+                if let Some(class) = tiles.class_of(id) {
+                    fields += heap.own_len(id);
+                    *by_class.entry(class as usize).or_insert(0) += 1;
+                    virtual_turfs += 1;
+                }
+            }
+        }
         let mut top: Vec<(usize, usize)> = by_class.into_iter().collect();
         top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         let top_text: String = top
@@ -733,6 +738,7 @@ impl<'a> Vm<'a> {
             "dynamic_string_bytes": self.world.dyn_strings.borrow().literal_bytes(),
             "intern_key_bytes": 0,
             "icon_slots": icon_slots, "unique_pixel_bytes": pixel_bytes, "dynamic_resource_bytes": resource_bytes,
+            "pixel_activity": self.icon_store.pixel_activity(),
             "retired_icon_pixels": request.is_some().then(|| self.icon_store.icons.borrow().memory_stats()),
             "decoded_cache_entries": cache_entries, "decoded_cache_bytes": cache_bytes,
             "decoded_cache_limit": cache_limit, "decoded_base_weak_entries": weak_entries,

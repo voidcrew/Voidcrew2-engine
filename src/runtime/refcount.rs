@@ -180,6 +180,7 @@ pub(crate) struct RefCounts {
     large: Option<Pending>,
     collected_tick: Option<u64>,
     unload: Option<UnloadCollection>,
+    pub(crate) completed_unloads: u64,
     last_deferred: Option<u64>,
     reported_limits: HashSet<&'static str>,
     deferred_ticks: usize,
@@ -1399,14 +1400,13 @@ impl<'a> Vm<'a> {
             || self.known_filter_list_owner(Val { tag: 0x28, data: id }).is_some()
     }
 
-    fn native_image_holds(&self, id: u32, class: u32) -> bool {
+    fn native_image_holds(&self, id: u32) -> bool {
         if self.wire_image_held(id) { return true; }
-        // Filter proxies can retain their owner through a raw native ID. A
-        // published image with a custom destructor follows its existing lifecycle.
+        // Filter proxies can retain their owner through a raw native ID.
+        // With the last link released, Del follows the normal finalizer path.
         let filters = self.special_list_ids()[3];
         self.heap().own(id, filters).is_some()
             || self.heap().get(id, filters).is_some_and(|v| v.tag != 0)
-            || (self.wire_image_released(id) && self.class_method(class as usize, "Del").is_some())
     }
 
     fn datum_can_finalize(&self, id: u32, class: u32) -> bool {
@@ -1416,7 +1416,7 @@ impl<'a> Vm<'a> {
         // shared default transforms, which have an uncounted reserved ID range.
         let matrix = path == "/matrix" && !(self.shared_transform.get()..self.shared_transform_end).contains(&id)
             && id != self.shared_transform.get();
-        if self.has_gc_tag(id) || (self.world.dir_set.is_image_class(class) && self.native_image_holds(id, class)) { return false; }
+        if self.has_gc_tag(id) || (self.world.dir_set.is_image_class(class) && self.native_image_holds(id)) { return false; }
         match self.heap().kind_of(id) {
             _ if self.world.dir_set.is_mutable_class(class) => self.heap().loc_of(id).is_none(),
             // Image.loc is a weak, one-way attachment. Client images lists hold
@@ -1683,6 +1683,7 @@ impl<'a> Vm<'a> {
     fn finish_unload_collection(&self) {
         let mut counts = self.world.ref_counts.borrow_mut();
         let Some(unload) = counts.unload.take() else { return };
+        counts.completed_unloads += 1;
         let pending = counts.large.as_ref().map_or(0, |p| p.len);
         drop(counts);
         let diagnostic = unload.diagnostic;
@@ -2751,7 +2752,7 @@ impl<'a> Vm<'a> {
                     || kind == 0x0A
                     || kind == 0x0B
                     || self.class_is_client(class)
-                    || (image_owner && (self.native_image_holds(id, class) || self.small_image_views_hold(id, &root_hits)))
+                    || (image_owner && (self.native_image_holds(id) || self.small_image_views_hold(id, &root_hits)))
                 {
                     continue;
                 }
@@ -2789,7 +2790,7 @@ impl<'a> Vm<'a> {
                     counted::candidate(&self.world.ref_counts, Val::object(id));
                     continue;
                 }
-                if image_owner && (self.native_image_holds(id, class) || self.small_image_views_hold(id, &root_hits)) { continue; }
+                if image_owner && (self.native_image_holds(id) || self.small_image_views_hold(id, &root_hits)) { continue; }
                 let Some(roots) = batch_roots.as_ref() else {
                     self.world.ref_counts.borrow_mut().queue(tag, id, origin);
                     continue;

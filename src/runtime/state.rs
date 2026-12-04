@@ -4002,6 +4002,35 @@ pub(super) mod multi_vm_tests {
     }
 
     #[test]
+    fn last_wire_release_runs_image_del_and_respects_its_parent_call() {
+        for call_parent in [false, true] {
+            let mut fixture = TestFixture::new(&ProbeConfig { tag: "image finalization", ..Default::default() });
+            let class = fixture.class_paths.iter().position(|p| p == "/image").unwrap() as u32;
+            fixture.proc_index.insert("/image/Del".into(), 1);
+            fixture.proc_paths[1] = "/image/Del".into();
+            fixture.proc_class[1] = class;
+            fixture.proc_suffix[1] = "/Del".into();
+            // The override records its call, then optionally calls the native Del.
+            fixture.lists[1] = vec![0x50, 7, 0x34, AM_GLOBAL, 0];
+            if call_parent { fixture.lists[1].push(0x2c); }
+            fixture.lists[1].push(0);
+            let vm = fixture.vm();
+            let _binding = vm.exec.bind_world(&vm.world);
+            vm.rebuild_ref_counts();
+            let frame = vm.standalone_frame(WORLD, 0);
+            let image = vm.new_image(&frame, &[], Val::null()).unwrap();
+            vm.watch_wire_image(image.data);
+            vm.settle_zero_queue_on_exit(&frame, Val::null());
+            assert!(vm.heap().exists(image.data));
+            vm.released_wire_image(image.data);
+            vm.settle_zero_queue_on_exit(&frame, Val::null());
+            assert_eq!(vm.world.globals.borrow()[0], Val::num(7.0));
+            assert_eq!(vm.heap().exists(image.data), !call_parent);
+            assert_eq!(vm.take_deleted_wire_images(), if call_parent { vec![image.data] } else { vec![] });
+        }
+    }
+
+    #[test]
     fn class_id_dispatch_preserves_inheritance_and_world_namespace() {
         let mut fixture = TestFixture::new(&ProbeConfig { tag: "methods", ..Default::default() });
         fixture.proc_index.extend([

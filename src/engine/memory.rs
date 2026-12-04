@@ -17,18 +17,35 @@ pub(crate) fn field_bytes(fields: &Fields) -> usize {
 }
 
 pub(crate) struct Census {
-    path: PathBuf,
+    path: Option<PathBuf>,
     previous: Vec<u8>,
+    unload_interval: u64,
+    last_unload: u64,
 }
 
 impl Census {
     pub(crate) fn from_env() -> Option<Self> {
-        let path = std::env::var_os("RUSTYOND_MEM_REQUEST")?;
-        Some(Self { path: path.into(), previous: Vec::new() })
+        let path = std::env::var_os("RUSTYOND_MEM_REQUEST").map(PathBuf::from);
+        let unload_interval = std::env::var("RUSTYOND_MEM_UNLOAD_INTERVAL").ok()
+            .map_or(0, |s| s.parse().expect("invalid RUSTYOND_MEM_UNLOAD_INTERVAL"));
+        (path.is_some() || unload_interval != 0).then_some(Self {
+            path, previous: Vec::new(), unload_interval, last_unload: 0,
+        })
     }
 
     pub(crate) fn poll(&mut self, vm: &Vm<'_>, server: Option<&Server>) {
-        let Ok(bytes) = std::fs::read(&self.path) else { return };
+        if self.unload_interval != 0 {
+            let unload = vm.world.ref_counts.borrow().completed_unloads;
+            if unload < self.last_unload { self.last_unload = 0; }
+            if unload - self.last_unload >= self.unload_interval {
+                self.last_unload = unload;
+                let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default().as_millis() as u64;
+                vm.memory_sample("post-unload", Some(json!({ "unload": unload, "unix_ms": unix_ms })), server);
+            }
+        }
+        let Some(path) = &self.path else { return };
+        let Ok(bytes) = std::fs::read(path) else { return };
         if bytes == self.previous { return; }
         let Ok(request) = serde_json::from_slice::<Value>(&bytes) else { return };
         self.previous = bytes;
@@ -141,11 +158,10 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> V
     let mut queued_holders = std::collections::HashSet::new();
     let grid = vm.world.grid.borrow();
     // Coordinate turfs are rooted by the grid and have no arena reference counter.
-    for id in 0..heap.arena_len() {
-        let Some(class) = heap.class_of(id) else { continue };
+    heap.visit_live_rows(|id, class| {
         let zero = counts.object(id) == 0;
         zero_objects += usize::from(zero);
-        if !requested { continue; }
+        if !requested { return; }
         let row = &mut class_counts[(class as usize).min(vm.class_paths.len())];
         row[0] += 1;
         if Some(class) == holder_class {
@@ -169,7 +185,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> V
             row[2] += u32::from(counts.tick_pending_object(id));
             row[3] += u32::from(heap.loc_of(id).is_some());
         }
-    }
+    });
     let by_class: std::collections::BTreeMap<_, _> = class_counts.into_iter().enumerate()
         .filter(|(_, row)| row[0] != 0)
         .map(|(class, row)| (vm.class_paths.get(class).map_or("<native>", String::as_str), row)).collect();
@@ -207,6 +223,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> V
         "text_refs": vm.world.lent_ids.memory_stats(),
         "appearances": vm.appearances.borrow().memory_stats(),
         "object_lifetimes": requested.then(|| json!({"columns": ["live", "zero_stored", "queued_zero", "zero_with_loc"], "by_class": by_class})),
+        "vm_animation_step_bytes": vm.world.animations.step_bytes(),
         "overlay_lifetimes": requested.then(|| vm.appearances.borrow().overlay_census(vm)),
         "lighting_holder_lifetimes": requested.then(|| json!({"columns": ["live", "reciprocal_turf", "live_mutable_underlay", "zero_stored", "queued_zero"],
             "by_affected_z": holder_z, "unlocated_z": 0, "distinct_in_objects_queue": queued_holders.len()})),

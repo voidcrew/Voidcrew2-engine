@@ -518,6 +518,7 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        self.forget_animation_target(id);
         if !self.lifecycle.walks.borrow().is_empty() {
             self.lifecycle.walks.borrow_mut().retain(|&mover, walk| mover != id && walk.target != Val::object(id));
         }
@@ -544,13 +545,11 @@ impl Vm<'_> {
     }
 
     pub(crate) fn delete_movable(&self, f: &Frame, id: u32) {
-        self.forget_object(id);
         f.world.note_mutation(MapMutation::Deleted(id));
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.world.contents.borrow().get(id));
-            self.vis_forget(id);
-            self.contents_view_forget(id);
+            self.forget_object(id);
             self.image_loc_deleted(f, id);
             set_loc(f, id, Val::null());
             f.heap().tombstone(id);
