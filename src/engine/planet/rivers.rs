@@ -142,7 +142,7 @@ impl River<'_> {
     }
 }
 
-pub(super) fn carve(
+pub(crate) fn carve(
     grid: &mut Grid,
     planet: &PlanetSpecV2,
     spec: &RiverSpec,

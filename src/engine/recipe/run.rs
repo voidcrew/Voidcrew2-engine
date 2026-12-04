@@ -239,11 +239,14 @@ pub(crate) fn generate_with_inputs(
             });
         }
         let mut l = Layers::new(&r.names, w, h);
+        if let Some(ctx) = &r.classic {
+            l.set_classic_ctx(ctx.clone());
+        }
         let result = attempt(r, &mut l, &e, inputs, cx, &mut report);
         report.counts(r, &l);
         match result {
             Ok(()) => {
-                let hash = l.hash();
+                let hash = if l.classic().is_some() { 0 } else { l.hash() };
                 report.gen_ms = start.elapsed().as_secs_f64() * 1000.;
                 cx.set_progress(100);
                 return Ok(Output {

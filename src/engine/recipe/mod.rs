@@ -16,6 +16,10 @@ mod core_expr;
 #[path = "tests/core_pipeline.rs"]
 mod core_pipeline;
 
+#[cfg(test)]
+#[path = "tests/classic_parity.rs"]
+mod classic_parity;
+
 use std::sync::Arc;
 
 /// A bridge definition key can include the document, levels, palette and game

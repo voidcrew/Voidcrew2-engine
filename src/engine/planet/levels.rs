@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::time::Instant;
 
+#[derive(Clone)]
 pub(crate) struct LevelSpec {
     pub cave_only: bool,
     pub initial_closed_chance: u8,
@@ -21,7 +22,7 @@ pub(crate) struct LevelSpec {
     pub link_type: Option<TypeId>,
 }
 
-pub(super) fn defaults(terrain: &PlanetSpec) -> [LevelSpec; 3] {
+pub(crate) fn defaults(terrain: &PlanetSpec) -> [LevelSpec; 3] {
     std::array::from_fn(|depth| LevelSpec {
         cave_only: depth > 0,
         initial_closed_chance: (terrain.ca.initial_closed_chance + 5 * depth as u8).min(100),
@@ -74,7 +75,7 @@ impl GenCx for LayerCx<'_> {
     }
 }
 
-fn by_level<T: Send>(
+pub(crate) fn by_level<T: Send>(
     cx: &dyn GenCx,
     n: usize,
     run: impl Fn(usize, &dyn GenCx) -> Result<T, String> + Sync,
@@ -94,7 +95,7 @@ fn dry(grid: &Grid, c: usize) -> bool {
     !grid.class(c).dense && !grid.river[c]
 }
 
-fn excavate(
+pub(crate) fn excavate(
     grid: &mut Grid,
     c: usize,
     spec: &PlanetSpecV2,
@@ -121,7 +122,7 @@ fn excavate(
 
 /// Shuffle within each preference class. Preserve existing dry ground on both
 /// ends when possible, avoiding the dock and an existing middle-level landing.
-fn choose_sites(
+pub(crate) fn choose_sites(
     upper: &Grid,
     lower: &Grid,
     settings: &LevelSpec,
@@ -175,7 +176,7 @@ fn choose_sites(
 /// each wall or wet cell one. Materialize only branches needed by existing
 /// open space. Attach river pockets and provide dry routes between landings and
 /// dry rooms. Each parent chain is marked and carved at most once.
-fn connect(
+pub(crate) fn connect(
     grid: &mut Grid,
     spec: &PlanetSpecV2,
     settings: &LevelSpec,
@@ -264,7 +265,7 @@ fn connect(
 // Keep the previous corridors for seeds whose exterior already survives a
 // stamp. A wet pocket need only have a walkable route, but every dry floor
 // must also be reachable without crossing a river.
-fn exterior_connected(grid: &Grid, cx: &dyn GenCx) -> Result<bool, String> {
+pub(crate) fn exterior_connected(grid: &Grid, cx: &dyn GenCx) -> Result<bool, String> {
     let root = grid
         .landings
         .iter()

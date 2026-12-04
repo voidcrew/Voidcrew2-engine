@@ -41,7 +41,7 @@ pub(crate) struct LevelData {
     pub columns: Vec<ColumnData>,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Plans {
     /// Recipe placements carry constructor arguments and per-instance fields.
     pub recipe: Option<crate::engine::recipe_bridge::emit::Placements>,
@@ -93,7 +93,8 @@ pub(crate) struct Rect {
     pub height: u16,
 }
 
-pub(in super::super) struct Grid {
+#[derive(Clone, Debug)]
+pub(crate) struct Grid {
     pub level: LevelResult,
     classes: BTreeMap<TypeId, TileClass>,
     pub ruins: Vec<bool>,
@@ -107,7 +108,7 @@ pub(in super::super) struct Grid {
 }
 
 impl Grid {
-    fn new(level: LevelResult, spec: &PlanetSpecV2) -> Self {
+    pub(crate) fn new(level: LevelResult, spec: &PlanetSpecV2) -> Self {
         let mut classes = spec.tile_classes.clone();
         for biome in &spec.terrain.biomes {
             for &(id, _) in &biome.closed {
@@ -163,7 +164,7 @@ impl Grid {
     }
 
     /// A wall-only roll can still need a biome floor to excavate a landing.
-    pub(super) fn prepare_landings(&mut self, spec: &PlanetSpecV2) {
+    pub(crate) fn prepare_landings(&mut self, spec: &PlanetSpecV2) {
         self.landings.resize(self.level.turf.len(), false);
         for biome in &spec.terrain.biomes {
             for &(id, _) in &biome.open {
@@ -196,7 +197,7 @@ impl Grid {
         self.flags[c] = to.turf_flags | (self.flags[c] & NO_RUINS);
     }
 
-    fn prepare_berths(&mut self, spec: &PlanetSpecV2) -> Result<(), String> {
+    pub(crate) fn prepare_berths(&mut self, spec: &PlanetSpecV2) -> Result<(), String> {
         if spec.wide_docks.is_empty() {
             return Ok(());
         }
@@ -228,7 +229,7 @@ impl Grid {
         Ok(())
     }
 
-    pub(in super::super) fn reserve(
+    pub(crate) fn reserve(
         &mut self,
         rows: u16,
         ruins: &[Rect],
@@ -443,7 +444,7 @@ impl<T: Ord + Copy> Palette<T> {
     }
 }
 
-pub(super) fn encode(
+pub(crate) fn encode(
     grid: &Grid,
     spec: &PlanetSpecV2,
     seed: u64,

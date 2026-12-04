@@ -168,7 +168,7 @@ fn repack(
     Ok(false)
 }
 
-pub(in super::super) fn repair(
+pub(crate) fn repair(
     grid: &mut Grid,
     base: &[u32],
     fixed: &[Rect],
