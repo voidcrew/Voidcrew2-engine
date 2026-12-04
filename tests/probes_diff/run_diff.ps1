@@ -704,7 +704,7 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
     # --- 3. ours proc map ---
     $procMap = $null
     $listenRows = $null
-    if (-not $NoOurs -and $name -eq 'unconnected') {
+    if (-not $NoOurs -and $name -in @('unconnected', 'animationgc')) {
         $port = if ($OraclePort) { $OraclePort } else { 0 }
         $so = Join-Path $dir 'ours_log.txt'
         $se = New-TempName $dir 'ours_err'

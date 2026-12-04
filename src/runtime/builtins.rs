@@ -1227,6 +1227,9 @@ impl<'a> Vm<'a> {
         if f.lists().is_dead(id) {
             return Err(format!("Cannot execute null.{name}()."));
         }
+        if name == "Cut" && self.known_filter_list_owner(Val { tag: 0x28, data: id }).is_some() {
+            return Err("special list may not be cut".into());
+        }
         if self.client_image_list_owner(id).is_some()
             && let Some(result) = self.client_images_method(name, id, argv, f)
         {

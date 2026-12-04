@@ -519,6 +519,7 @@ impl Vm<'_> {
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
         self.forget_animation_target(id);
+        self.forget_owned_filters(id);
         if !self.lifecycle.walks.borrow().is_empty() {
             self.lifecycle.walks.borrow_mut().retain(|&mover, walk| mover != id && walk.target != Val::object(id));
         }

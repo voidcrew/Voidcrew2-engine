@@ -1,0 +1,260 @@
+// Run inside a ticking world so both engines cross the scheduler's actual
+// animation cleanup boundary. Each test records its own weak text reference.
+/world
+	tick_lag = 1
+	maxx = 3
+	maxy = 1
+	maxz = 1
+
+var/finalized = 0
+var/list/results = list()
+/obj/watched/Del()
+	finalized++
+	return ..()
+
+/proc/alive(address)
+	return !isnull(locate(address))
+
+/proc/row(n, value)
+	var/line = "T[n]=[value]"
+	world.log << "PROBE [line]"
+	results += line
+
+/proc/lifetime(n, make_image, duration, loops)
+	var/target
+	if(make_image)
+		target = image(null)
+	else
+		target = new /obj/watched
+	var/address = "\ref[target]"
+	animate(target, alpha = 0, time = duration, loop = loops)
+	animate(alpha = 255, time = duration)
+	var/before = finalized
+	target = null
+	var/immediate = alive(address)
+	sleep(1)
+	var/next_tick = alive(address)
+	sleep(1)
+	row(n, "[immediate]|[next_tick]|[alive(address)]|[finalized-before]")
+
+/proc/replaced()
+	var/obj/watched/O = new
+	var/obj/other = new
+	var/address = "\ref[O]"
+	animate(O, alpha = 0, time = 80, loop = -1)
+	O = null
+	var/first = alive(address)
+	animate(other, alpha = 1, time = 80)
+	row(5, "[first]|[alive(address)]")
+
+/proc/animate_filter(obj/O)
+	O.filters += filter(type="wave", size=1)
+	animate(O.filters[1], offset=1, time=80, loop=-1)
+	animate(offset=0, time=80)
+
+/proc/filters()
+	var/obj/watched/O = new
+	animate_filter(O)
+	var/address = "\ref[O]"
+	var/before = finalized
+	O = null
+	row(6, "[alive(address)]|[finalized-before]")
+
+/proc/visible_target()
+	var/mob/viewer = new(locate(1,1,1))
+	var/obj/watched/O = new(locate(2,1,1))
+	var/address = "\ref[O]"
+	var/visible = can_see(viewer, O)
+	animate(O, alpha=0, time=80, loop=-1)
+	O = null
+	sleep(2)
+	var/on_map = alive(address)
+	O = locate(address)
+	if(O)
+		unlocate(O)
+	var/after_move = isnull(O.loc)
+	O = null
+	return list(visible, on_map, address, after_move)
+
+/proc/check_visibility()
+	var/list/observation = visible_target()
+	sleep(10)
+	row(7, "[observation[1]]|[observation[2]]|[observation[4]]|[alive(observation[3])]")
+
+/proc/can_see(mob/viewer, obj/O)
+	return O in view(2, viewer)
+
+/proc/unlocate(obj/O)
+	O.loc = null
+
+/proc/cut_filters()
+	var/obj/O = new
+	try
+		O.filters.Cut()
+	catch(var/exception/e)
+		return e.name
+	return "cut"
+
+/proc/map_target(duration, loops, animate_it)
+	var/obj/watched/O = new(locate(2,1,1))
+	if(animate_it)
+		animate(O, alpha=10, time=duration, loop=loops)
+		animate(alpha=255, time=duration)
+	return "\ref[O]"
+
+/proc/drop_map_targets(list/addresses)
+	for(var/address in addresses)
+		var/obj/O = locate(address)
+		O.loc = null
+
+/proc/map_lifetimes()
+	var/list/addresses = list(map_target(0,0,0), map_target(3,1,1), map_target(3,-1,1), map_target(8,-1,1))
+	sleep(2)
+	drop_map_targets(addresses)
+	var/list/gone = list(-1,-1,-1,-1)
+	for(var/t in 0 to 19)
+		for(var/i in 1 to 4)
+			if(gone[i] == -1 && !alive(addresses[i]))
+				gone[i] = t
+		sleep(1)
+	row(20, jointext(gone,"|"))
+
+/proc/seen_target(mob/M, use_view, chained)
+	var/obj/watched/O = new(locate(2,1,1))
+	if(use_view && !can_see(M,O))
+		return null
+	animate(O, alpha=0, time=80, loop=-1)
+	if(chained)
+		animate(alpha=255, time=80)
+	return "\ref[O]"
+
+/proc/compare_seen()
+	var/mob/M = new(locate(1,1,1))
+	var/list/A = list(seen_target(M,0,0), seen_target(M,0,1), seen_target(M,1,0), seen_target(M,1,1))
+	sleep(2)
+	drop_map_targets(A)
+	sleep(2)
+	row(21, "[alive(A[1])]|[alive(A[2])]|[alive(A[3])]|[alive(A[4])]")
+
+/proc/appearance_copy()
+	var/obj/holder = new
+	var/image/I = image(null, holder, "mark")
+	var/address = "\ref[I]"
+	holder.overlays += I
+	animate(I, alpha=0, time=80, loop=-1)
+	I = null
+	sleep(2)
+	var/gone = !alive(address)
+	var/image/look = holder.overlays[1]
+	row(8, "[gone]|[look.icon_state]")
+
+/proc/vis_members()
+	var/obj/parent = new
+	var/obj/watched/child = new
+	var/address = "\ref[child]"
+	parent.vis_contents += child
+	animate(child, alpha=0, time=80, loop=-1)
+	child = null
+	sleep(2)
+	var/held = alive(address)
+	parent.vis_contents.Cut()
+	row(9, "[held]|[alive(address)]")
+
+/proc/mutable()
+	var/mutable_appearance/M = new
+	var/address = "\ref[M]"
+	M = null
+	row(10, alive(address))
+
+/proc/attached_view(obj/O, which)
+	O.filters += filter(type="wave", size=3)
+	if(which)
+		return O.filters[1]
+	return O.filters
+
+/proc/held_filter()
+	var/obj/O = new
+	var/F = attached_view(O, 1)
+	var/address = "\ref[O]"
+	var/valid = !isnull(F)
+	O = null
+	var/held = alive(address)
+	F = null
+	row(11, "[valid]|[held]|[alive(address)]")
+
+/proc/filter_view()
+	var/obj/O = new
+	var/list/L = attached_view(O, 0)
+	var/address = "\ref[O]"
+	O = null
+	var/held = alive(address)
+	var/items = "[isnull(L)]|[islist(L)]|[length(L)]"
+	L = null
+	row(12, "[held]|[items]|[alive(address)]")
+
+var/global/list/saved_vis
+var/global/list/boot_vis
+var/global/list/tick_vis
+var/global/boot_address
+var/global/tick_address
+/proc/save_empty(boot)
+	var/obj/O = new
+	if(boot)
+		boot_address = ref(O)
+		boot_vis = O.vis_contents
+	else
+		tick_address = ref(O)
+		tick_vis = O.vis_contents
+
+/proc/save_vis(mode)
+	var/O
+	if(mode == 4)
+		O = image(null)
+	else
+		O = new /obj
+	var/obj/child = new
+	if(mode != 1)
+		O:vis_contents += child
+	if(mode == 2)
+		O:vis_contents.Cut()
+	if(mode != 3)
+		saved_vis = O:vis_contents
+	return list("\ref[O]", "\ref[child]")
+
+/proc/vis_parent(mode)
+	var/list/addresses = save_vis(mode)
+	sleep(2)
+	var/with_view = "[alive(addresses[1])]|[alive(addresses[2])]|[length(saved_vis)]"
+	sleep(10)
+	var/later = alive(addresses[1])
+	saved_vis = null
+	sleep(1)
+	row(13+mode, "[with_view]|[later]|[alive(addresses[1])]|[alive(addresses[2])]")
+
+/world/New()
+	..()
+	save_empty(1)
+	spawn(2)
+		lifetime(1, FALSE, 1, 1)
+		lifetime(2, FALSE, 80, -1)
+		lifetime(3, TRUE, 1, 1)
+		lifetime(4, TRUE, 80, -1)
+		replaced()
+		filters()
+		check_visibility()
+		appearance_copy()
+		vis_members()
+		mutable()
+		held_filter()
+		filter_view()
+		for(var/mode in 0 to 4)
+			vis_parent(mode)
+		save_empty(0)
+		sleep(2)
+		row(18, "[alive(boot_address)]|[islist(boot_vis)]|[alive(tick_address)]|[islist(tick_vis)]")
+		row(19, cut_filters())
+		map_lifetimes()
+		compare_seen()
+		if(world.params["oracle"])
+			text2file(jointext(results, "\n"), "oracle_animationgc.txt")
+		del(world)

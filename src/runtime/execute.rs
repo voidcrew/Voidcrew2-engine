@@ -2733,7 +2733,11 @@ impl<'a> Vm<'a> {
                 }
                 0x128 => {
                     let args = stack.pop().unwrap_or_else(Val::null);
-                    self.animate_op(f, args, depth)?;
+                    let result = self.animate_op(f, args, depth);
+                    // A compiler-built argument list is often the last holder
+                    // of the preceding target. Its operand just left the stack.
+                    super::refcount::dropped_local(f, args);
+                    result?;
                     stack.push(Val::null());
                 }
                 0x14a => {

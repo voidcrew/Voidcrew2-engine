@@ -478,10 +478,23 @@ impl Vm<'_> {
         }
     }
 
-    fn note_filter_list(&self, list: Val, owner: u32) {
+    pub(super) fn note_filter_list(&self, list: Val, owner: u32) {
         if list.tag == 0x28 {
             self.world.filters.filter_lists.borrow_mut().insert(list.data, owner);
             self.world.filters.non_filter_lists.borrow_mut().remove(&list.data);
+        }
+    }
+
+    /// The special list and its proxies are views of this owner. A copied
+    /// filters list, including one held by an appearance, is independent.
+    pub(super) fn forget_owned_filters(&self, owner: u32) {
+        if self.world.filters.filter_lists.borrow().is_empty() { return; }
+        let field = self.special_list_ids()[3];
+        let Some(list) = self.heap().own(owner, field).filter(|v| v.tag == 0x28) else { return };
+        if self.world.filters.filter_lists.borrow().get(&list.data) == Some(&owner) {
+            self.world.filters.detach(&self.lists().positional_items(list.data));
+            self.lists().clear(list.data);
+            self.world.filters.forget_list(list.data);
         }
     }
 
