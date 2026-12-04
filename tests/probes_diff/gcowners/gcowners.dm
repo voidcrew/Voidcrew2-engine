@@ -119,9 +119,9 @@ var/global/before_drop
 	private_leaf.overlays = list()
 	private_leaf.overlays = list()
 	private_leaf.underlays.Cut()
-	private_leaf.filters.Cut()
+	private_leaf.filters = null
 	private_leaf.vis_contents.Cut()
-	private_leaf.vis_locs = null
+	length(private_leaf.vis_locs)
 	var/obj/leaf/aliased_leaf = new
 	aliased_leaf_ref = ref(aliased_leaf)
 	escaped_view = aliased_leaf.vis_contents
