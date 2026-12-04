@@ -2,7 +2,6 @@
 
 pub(crate) mod bridge;
 pub(crate) mod error_codes;
-mod ai_sense;
 mod census;
 mod hull;
 mod hull_lighting;
@@ -28,7 +27,6 @@ pub(crate) mod world_read;
 use bridge::BridgeEntry;
 
 pub(crate) struct Engine {
-    ai_sense: ai_sense::State,
     pub(crate) bands: level::bridge::Sessions,
     pub(crate) jobs: jobs::JobSystem,
     pub(crate) planet: planet::Registry,
@@ -44,7 +42,6 @@ pub(crate) struct Engine {
 impl Engine {
     pub(crate) fn new(workers: usize) -> Self {
         Self {
-            ai_sense: Default::default(),
             bands: Default::default(),
             jobs: jobs::JobSystem::new(workers),
             planet: planet::Registry::default(),
@@ -66,10 +63,6 @@ struct System {
 
 // Register an implemented system here to expose its functions and capability together.
 const SYSTEMS: &[System] = &[System {
-    name: "level_sense",
-    version: 1,
-    entries: ai_sense::entries,
-}, System {
     name: "core",
     version: 1,
     entries: bridge::bridge_entries,
