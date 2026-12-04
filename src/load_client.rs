@@ -909,8 +909,7 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let now = Instant::now();
-        let (_, login) = guest_login("rdload001");
-        let mut link = Link::connect(listener.local_addr().unwrap(), 1, login, now).unwrap();
+        let mut link = Link::connect(listener.local_addr().unwrap(), 1, now).unwrap();
         let mut stats = Stats::default();
         let frames = [
             (S2C_BROWSE, browse("<meta id='tgui:windowId'>", "window=browseroutput", false)),
