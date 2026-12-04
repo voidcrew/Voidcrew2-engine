@@ -240,11 +240,14 @@ pub(crate) fn repair(
         if !workers.is_empty() && repack(grid, base, &open, placed, &mut rng, cx, &mut trials)? {
             return Ok(());
         }
-        return Err(format!(
-            "reserved ruins isolate open space from level links: seed={seed} depth=0 first=({},{}) component={} fixed={fixed:?} worker={worker_rects:?} candidates={trials} repack_limit=2048",
-            failed.first % w,
-            failed.first / w,
-            failed.size
+        return Err(crate::engine::error_codes::tagged(
+            crate::engine::error_codes::RUINS_ISOLATE,
+            format!(
+                "reserved ruins isolate open space from level links: seed={seed} depth=0 first=({},{}) component={} fixed={fixed:?} worker={worker_rects:?} candidates={trials} repack_limit=2048",
+                failed.first % w,
+                failed.first / w,
+                failed.size
+            ),
         ));
     }
 }

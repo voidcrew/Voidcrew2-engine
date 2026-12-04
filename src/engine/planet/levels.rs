@@ -233,7 +233,10 @@ pub(crate) fn connect(
         let mut c = start;
         while !needed[c] {
             if parent[c] == usize::MAX {
-                return Err("reserved ruins isolate open space from level links".into());
+                return Err(crate::engine::error_codes::tagged(
+                    crate::engine::error_codes::RUINS_ISOLATE,
+                    "reserved ruins isolate open space from level links",
+                ));
             }
             needed[c] = true;
             c = parent[c];

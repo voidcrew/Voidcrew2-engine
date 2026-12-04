@@ -1,6 +1,7 @@
 //! Native systems owned by one VM.
 
 pub(crate) mod bridge;
+pub(crate) mod error_codes;
 mod air;
 mod ai_sense;
 mod level_path;
