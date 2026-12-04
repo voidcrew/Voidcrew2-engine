@@ -386,6 +386,17 @@ impl<'a> Paths<'a> {
             spec.tile_classes.insert(id, self.tile_class(path, row)?);
         }
         spec.dock_strip_rows = integer(&input["dock_strip_rows"], "dock_strip_rows")?;
+        if let Some(v) = input.get("wide_docks").filter(|v| !v.is_null()) {
+            spec.wide_docks = docks(v)?
+                .into_iter()
+                .map(|s| emit::Rect {
+                    x: s.x,
+                    y: s.y,
+                    width: s.width,
+                    height: s.height,
+                })
+                .collect();
+        }
         let rows = array(&input["bands"], "bands")?;
         if rows.len() != 3 {
             return Err("bands requires three entries".into());
