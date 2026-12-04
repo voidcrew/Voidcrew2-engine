@@ -333,7 +333,6 @@ pub(crate) fn audit(vm: &Vm) -> Vec<(String, State, String)> {
     let off = |system: &str| (!enabled.contains(&system)).then(|| format!("bridge system {system} disabled"));
     let no_tiles = || vm.world.tiles.is_none().then(|| "no tile store (RUSTYOND_TILES unset)".to_string());
     rows.extend(super::lighting::boot_rows(vm, off("lighting").or_else(no_tiles)));
-    rows.extend(super::level_path::boot_rows(vm, off("level_path")));
     rows.extend(super::level::boot_rows(vm, off("level").or_else(no_tiles)));
     rows.extend(super::hull::boot_rows(vm, off("hull_transfer")));
     rows.extend(super::hull_lighting::boot_rows(vm, off("hull_lighting")));
@@ -369,13 +368,13 @@ mod tests {
         let mut r = report(false);
         r.boot(vec![
             ("lighting.holders".into(), State::Off(Cause::Game), "missing type /datum/lighting_object".into()),
-            ("level_path".into(), State::On, String::new()),
+            ("hull_transfer".into(), State::On, String::new()),
         ]);
         let table = r.render();
         assert!(table.contains("lighting.holders") && table.contains("OFF (game changed)"));
         assert!(table.contains("missing type /datum/lighting_object"));
-        r.fallback("level_path", 7, || "class 7 overrides is_blocked_turf".into());
-        r.fallback("level_path", 7, || unreachable!("a seen key is not formatted again"));
+        r.fallback("hull_transfer", 7, || "class 7 does not use /atom/movable/proc/onShuttleMove".into());
+        r.fallback("hull_transfer", 7, || unreachable!("a seen key is not formatted again"));
         assert_eq!(r.rows()[1].state, State::Partial);
         assert_eq!(r.rows()[1].fallbacks, 2);
         let line = r.summary(3);
@@ -392,7 +391,7 @@ mod tests {
             let rows = audit(vm);
             for feature in [
                 "bridge", "lighting.holders", "lighting.terrain_batch", "lighting.ambient_neighbors",
-                "lighting.publication", "lighting.var_names", "level_path", "level.game_vars", "hull_transfer", "hull_lighting",
+                "lighting.publication", "lighting.var_names", "level.game_vars", "hull_transfer", "hull_lighting",
                 "ruin_templates",
             ] {
                 find(&rows, feature);
