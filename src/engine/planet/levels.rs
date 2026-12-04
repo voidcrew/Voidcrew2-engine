@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::time::Instant;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LevelSpec {
     pub cave_only: bool,
     pub initial_closed_chance: u8,
@@ -36,7 +36,7 @@ pub(crate) fn defaults(terrain: &PlanetSpec) -> [LevelSpec; 3] {
 }
 
 impl LevelSpec {
-    pub(super) fn validate(&self, spec: &PlanetSpecV2) -> Result<(), String> {
+    pub(crate) fn validate(&self, spec: &PlanetSpecV2) -> Result<(), String> {
         if self.initial_closed_chance > 100
             || !(1..=64).contains(&self.links_down)
             || self.link_spacing == 0

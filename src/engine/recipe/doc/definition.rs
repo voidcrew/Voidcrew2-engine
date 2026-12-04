@@ -554,7 +554,7 @@ impl Recipe {
                 } else if kind == "check" {
                     Action::Check(Check::decode(stage, &names, true)?)
                 } else {
-                    Action::Stage(stage::decode(kind, stage, &names)?)
+                    Action::Stage(stage::decode_at(kind, stage, &names, i)?)
                 };
                 let classic_stage = matches!(
                     kind,

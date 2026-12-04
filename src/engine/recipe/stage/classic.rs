@@ -37,9 +37,7 @@ pub(crate) fn level_seed(seed: u64, depth: Level) -> u64 {
 
 pub(crate) struct ClassicContext {
     pub spec: PlanetSpecV2,
-    pub paths: BTreeMap<String, (u8, TypeId)>,
-    pub mineral_scans: BTreeMap<TypeId, String>,
-    pub biome_keys: BTreeMap<String, TypeId>,
+    pub ruin_templates: BTreeMap<usize, Vec<Candidate>>,
     pub turf_kinds: Vec<BTreeMap<TypeId, Kind>>,
 }
 
@@ -314,6 +312,26 @@ fn parse_river_doc(
     })
 }
 
+fn same_rivers(a: &RiverSpec, b: &RiverSpec) -> bool {
+    a.turf_type == b.turf_type
+        && a.node_count == b.node_count
+        && a.spread_chance.to_bits() == b.spread_chance.to_bits()
+        && a.spread_loss.to_bits() == b.spread_loss.to_bits()
+        && a.detour_chance.to_bits() == b.detour_chance.to_bits()
+        && a.biomes == b.biomes
+}
+
+fn same_bands(a: &[ZoneBand; 3], b: &[ZoneBand; 3]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        x.mob_chance_mult.to_bits() == y.mob_chance_mult.to_bits()
+            && x.mob_upgrade_prob.to_bits() == y.mob_upgrade_prob.to_bits()
+            && x.spawner_budget == y.spawner_budget
+            && x.anomaly_budget == y.anomaly_budget
+            && x.megafauna_allowed == y.megafauna_allowed
+            && x.anomalies == y.anomalies
+    })
+}
+
 fn parse_berths(stage: &Node) -> Result<Vec<Rect>, String> {
     let Some(v) = stage.get("berths") else {
         return Ok(vec![]);
@@ -321,11 +339,16 @@ fn parse_berths(stage: &Node) -> Result<Vec<Rect>, String> {
     let mut rects = Vec::new();
     for row in v.list()? {
         row.keys(&["x", "y", "width", "height", "name"])?;
+        let width = row.req("width")?.integer(u16::MAX.into())? as u16;
+        let height = row.req("height")?.integer(u16::MAX.into())? as u16;
+        if width == 0 || height == 0 {
+            return Err("berths: width and height must be positive".into());
+        }
         rects.push(Rect {
             x: row.req("x")?.integer(u16::MAX.into())? as u16,
             y: row.req("y")?.integer(u16::MAX.into())? as u16,
-            width: row.req("width")?.integer(u16::MAX.into())? as u16,
-            height: row.req("height")?.integer(u16::MAX.into())? as u16,
+            width,
+            height,
         });
     }
     Ok(rects)
@@ -373,11 +396,16 @@ fn parse_ruin_templates(
         if !seen.insert(kind) {
             return Err("duplicate ruin template type".into());
         }
+        let width = row.req("width")?.integer(65535)? as u16;
+        let height = row.req("height")?.integer(65535)? as u16;
+        if width == 0 || height == 0 {
+            return Err("ruin width and height must be in 1..=65535".into());
+        }
         entries.push(Candidate {
             kind,
             group: row.named("id")?.to_owned(),
-            width: row.req("width")?.integer(65535)? as u16,
-            height: row.req("height")?.integer(65535)? as u16,
+            width,
+            height,
             cost: nonneg(row.req("cost")?, "cost")?,
             minerals: nonneg(row.req("mineral_cost")?, "mineral_cost")?,
             weight: nonneg(row.req("weight")?, "weight")?,
@@ -414,6 +442,9 @@ fn parse_classic_bands(
         },
         "upgrade.chance",
     )?;
+    if !upgrade_expr.is_stage_condition() {
+        return Err("upgrade.chance: expected scalar expression over params/band".into());
+    }
     let mega_bands: Vec<u8> = stage
         .req("megafauna")?
         .items("bands")?
@@ -496,10 +527,21 @@ impl ClassicContext {
             .and_then(|s| s.list().ok())
             .is_some_and(|stages| {
                 stages.iter().any(|s| {
+                    let kind = s.get("stage").and_then(|k| k.text().ok());
                     matches!(
-                        s.get("stage").and_then(|k| k.text().ok()),
-                        Some("terrain" | "classic_climate" | "ore" | "rivers" | "ruins" | "dock_strip" | "level_links")
-                    )
+                        kind,
+                        Some(
+                            "terrain"
+                                | "classic_climate"
+                                | "ore"
+                                | "rivers"
+                                | "ruins"
+                                | "dock_strip"
+                                | "level_links"
+                        )
+                    ) || (kind == Some("scatter") && s.get("rolls").is_some())
+                        || (kind == Some("fauna")
+                            && s.get("mode").and_then(|v| v.text().ok()) == Some("classic"))
                 })
             })
     }
@@ -583,12 +625,8 @@ impl ClassicContext {
             overworld: vec![],
             caves: vec![],
         };
-        let mut level_specs = levels::defaults(&terrain);
-        let mut ore_spec = OreSpec::default();
-        let mut river_spec = None;
-        let mut dock_strip_rows = 0u16;
-        let mut wide_docks = Vec::new();
-        let mut bands = std::array::from_fn(|i| ZoneBand {
+        let default_level_specs = levels::defaults(&terrain);
+        let default_bands = std::array::from_fn(|i| ZoneBand {
             mob_chance_mult: [1., 1.3, 1.6][i],
             mob_upgrade_prob: [0., 20., 40.][i],
             spawner_budget: 3,
@@ -596,60 +634,135 @@ impl ClassicContext {
             megafauna_allowed: i != 0,
             anomalies: vec![],
         });
+        let mut spec = PlanetSpecV2 {
+            terrain,
+            ruins: Pool::default(),
+            level_specs: default_level_specs.clone(),
+            population,
+            ore: OreSpec::default(),
+            rivers: None,
+            tile_classes,
+            bands: default_bands,
+            dock_strip_rows: 0,
+            wide_docks: Vec::new(),
+            structure_parents,
+            smooth_areas,
+        };
+        let mut first_ore: Option<OreSpec> = None;
+        let mut first_rivers: Option<RiverSpec> = None;
+        let mut first_bands: Option<[ZoneBand; 3]> = None;
+        let mut first_links: Option<[LevelSpec; 3]> = None;
+        let mut ruin_templates: BTreeMap<usize, Vec<Candidate>> = BTreeMap::new();
+        let mut link_stages = Vec::new();
 
-        for stage in doc.items("stages")? {
+        for (i, stage) in doc.items("stages")?.iter().enumerate() {
             match stage.named("stage")? {
                 "ore" => {
-                    let parsed = parse_ore_doc(stage, paths, &mineral_scans)?;
-                    for (k, v) in parsed.minerals {
-                        ore_spec.minerals.insert(k, v);
-                    }
-                    for (k, v) in parsed.walls {
-                        ore_spec.walls.insert(k, v);
+                    let parsed = parse_ore_doc(stage, paths, &mineral_scans)
+                        .map_err(|e| format!("stage {} (ore): {e}", i + 1))?;
+                    spec.validate_ore(&parsed)
+                        .map_err(|e| format!("stage {} (ore): {e}", i + 1))?;
+                    if let Some(prev) = &first_ore {
+                        if prev != &parsed {
+                            return Err(format!(
+                                "stage {} (ore): conflicting ore stages are not supported",
+                                i + 1
+                            ));
+                        }
+                    } else {
+                        first_ore = Some(parsed);
                     }
                 }
                 "rivers" => {
-                    if river_spec.is_none() {
-                        river_spec = Some(parse_river_doc(stage, paths, &biome_keys)?);
+                    let parsed = parse_river_doc(stage, paths, &biome_keys)
+                        .map_err(|e| format!("stage {} (rivers): {e}", i + 1))?;
+                    spec.validate_rivers(&parsed)
+                        .map_err(|e| format!("stage {} (rivers): {e}", i + 1))?;
+                    if let Some(prev) = &first_rivers {
+                        if !same_rivers(prev, &parsed) {
+                            return Err(format!(
+                                "stage {} (rivers): conflicting rivers stages are not supported",
+                                i + 1
+                            ));
+                        }
+                    } else {
+                        first_rivers = Some(parsed);
                     }
                 }
                 "dock_strip" => {
-                    let rows = stage.req("rows")?.integer(u16::MAX.into())? as u16;
-                    if dock_strip_rows == 0 {
-                        dock_strip_rows = rows;
+                    let rows = stage
+                        .req("rows")?
+                        .integer(u16::MAX.into())
+                        .map_err(|e| format!("stage {} (dock_strip): {e}", i + 1))?
+                        as u16;
+                    if spec.dock_strip_rows == 0 {
+                        spec.dock_strip_rows = rows;
                     }
-                    let berths = parse_berths(stage)?;
-                    if !berths.is_empty() {
-                        wide_docks = berths;
+                    let berths = parse_berths(stage)
+                        .map_err(|e| format!("stage {} (dock_strip): {e}", i + 1))?;
+                    if !berths.is_empty() && spec.wide_docks.is_empty() {
+                        spec.wide_docks = berths;
                     }
                 }
                 "fauna" if stage.get("mode").and_then(|v| v.text().ok()) == Some("classic") => {
-                    bands = parse_classic_bands(stage, &recipe.names, paths)?;
+                    let parsed = parse_classic_bands(stage, &recipe.names, paths)
+                        .map_err(|e| format!("stage {} (fauna): {e}", i + 1))?;
+                    spec.validate_bands(&parsed)
+                        .map_err(|e| format!("stage {} (fauna): {e}", i + 1))?;
+                    if let Some(prev) = &first_bands {
+                        if !same_bands(prev, &parsed) {
+                            return Err(format!(
+                                "stage {} (fauna): conflicting classic fauna band settings are not supported",
+                                i + 1
+                            ));
+                        }
+                    } else {
+                        first_bands = Some(parsed);
+                    }
                 }
                 "ruins" => {
-                    parse_ruin_templates(stage, paths)?;
+                    let entries = parse_ruin_templates(stage, paths)
+                        .map_err(|e| format!("stage {} (ruins): {e}", i + 1))?;
+                    ruin_templates.insert(i, entries);
                 }
                 "level_links" => {
-                    level_specs = parse_level_links(stage, &recipe.names, paths, &level_specs)?;
+                    link_stages.push((i, stage));
                 }
                 _ => (),
             }
         }
-
-        let spec = PlanetSpecV2 {
-            terrain,
-            ruins: Pool::default(),
-            level_specs,
-            population,
-            ore: ore_spec,
-            rivers: river_spec,
-            tile_classes,
-            bands,
-            dock_strip_rows,
-            wide_docks,
-            structure_parents,
-            smooth_areas,
-        };
+        if let Some(ore) = first_ore {
+            spec.ore = ore;
+        }
+        spec.rivers = first_rivers;
+        if let Some(bands) = first_bands {
+            spec.bands = bands;
+        }
+        for (i, stage) in link_stages {
+            if !(2..=3).contains(&recipe.names.levels.len()) {
+                return Err(format!(
+                    "stage {} (level_links): level_links requires 2 or 3 levels",
+                    i + 1
+                ));
+            }
+            let parsed = parse_level_links(stage, &recipe.names, paths, &default_level_specs)
+                .map_err(|e| format!("stage {} (level_links): {e}", i + 1))?;
+            spec.validate_level_specs(&parsed)
+                .map_err(|e| format!("stage {} (level_links): {e}", i + 1))?;
+            if let Some(prev) = &first_links {
+                if prev != &parsed {
+                    return Err(format!(
+                        "stage {} (level_links): conflicting level_links stages are not supported",
+                        i + 1
+                    ));
+                }
+            } else {
+                first_links = Some(parsed);
+            }
+        }
+        if let Some(links) = first_links {
+            spec.level_specs = links;
+        }
         spec.validate()?;
 
         let mut turf_kinds = Vec::with_capacity(recipe.names.levels.len());
@@ -665,9 +778,7 @@ impl ClassicContext {
 
         Ok(Self {
             spec,
-            paths: paths.clone(),
-            mineral_scans,
-            biome_keys,
+            ruin_templates,
             turf_kinds,
         })
     }
@@ -979,13 +1090,11 @@ impl Stage for TerrainStage {
 // 6. ore
 struct OreStage {
     level: Level,
-    doc: Node,
 }
 
 impl Stage for OreStage {
     fn run(&self, layers: &mut Layers, env: &Env<'_>, cx: &dyn GenCx) -> Result<(), String> {
         let ctx = layers.classic_ctx()?;
-        let ore_spec = parse_ore_doc(&self.doc, &ctx.paths, &ctx.mineral_scans)?;
         let params = GenParams {
             levels: 1,
             seed: level_seed(env.seed, self.level),
@@ -998,7 +1107,7 @@ impl Stage for OreStage {
             .grid
             .as_mut()
             .ok_or("ore stage requires terrain stage first")?;
-        ore::place(grid, &ore_spec, &params, cx)?;
+        ore::place(grid, &ctx.spec.ore, &params, cx)?;
         let turfs = grid.level.turf.clone();
         ctx.sync_kinds(layers, self.level, &turfs);
         Ok(())
@@ -1027,7 +1136,7 @@ impl Stage for DockStripStage {
         grid.reserve(self.rows, &[])?;
         let mut prepared_berths = false;
         if !is_stack && !self.berths.is_empty() && grid.level.turf.len() > CLASSIC_SURFACE_AREA {
-            grid.prepare_berths(&ctx.spec)?;
+            grid.prepare_berths_rects(&ctx.spec, &self.berths)?;
             prepared_berths = true;
         }
         let turfs = prepared_berths.then(|| grid.level.turf.clone());
@@ -1050,11 +1159,11 @@ impl Stage for DockStripStage {
 
 // 8. ruins
 struct RuinsStage {
+    stage_index: usize,
     level: Level,
     budget: Expr,
     mineral_budget: Expr,
     repair: bool,
-    doc: Node,
     no_ruin: LayerId,
 }
 
@@ -1067,7 +1176,11 @@ impl Stage for RuinsStage {
         if !budget.is_finite() || budget < 0. || !minerals.is_finite() || minerals < 0. {
             return Err("ruins: negative or nonfinite budget".into());
         }
-        let entries = parse_ruin_templates(&self.doc, &ctx.paths)?;
+        let entries = ctx
+            .ruin_templates
+            .get(&self.stage_index)
+            .ok_or("missing validated ruin templates")?
+            .clone();
         let pool = Pool {
             budget,
             minerals,
@@ -1087,8 +1200,8 @@ impl Stage for RuinsStage {
         }
         let micros = start.elapsed().as_micros() as u64;
         let ruin_mask = grid.ruins.clone();
-        state.placements = placements;
-        state.ruin_plan_micros = micros;
+        state.placements.extend(placements);
+        state.ruin_plan_micros = state.ruin_plan_micros.saturating_add(micros);
         let mask = layers.mask_mut(self.no_ruin);
         for (m, r) in mask.iter_mut().zip(ruin_mask) {
             if r {
@@ -1102,20 +1215,19 @@ impl Stage for RuinsStage {
 // 9. rivers
 struct RiversStage {
     level: Level,
-    doc: Node,
 }
 
 impl Stage for RiversStage {
     fn run(&self, layers: &mut Layers, env: &Env<'_>, cx: &dyn GenCx) -> Result<(), String> {
         let ctx = layers.classic_ctx()?;
-        let river_spec = parse_river_doc(&self.doc, &ctx.paths, &ctx.biome_keys)?;
+        let river_spec = ctx.spec.rivers.as_ref().ok_or("missing validated river spec")?;
         let seed = level_seed(env.seed, self.level);
         let state = &mut layers.classic_mut().levels[usize::from(self.level)];
         let grid = state
             .grid
             .as_mut()
             .ok_or("rivers stage requires terrain stage first")?;
-        rivers::carve(grid, &ctx.spec, &river_spec, seed, cx)?;
+        rivers::carve(grid, &ctx.spec, river_spec, seed, cx)?;
         let turfs = grid.level.turf.clone();
         ctx.sync_kinds(layers, self.level, &turfs);
         Ok(())
@@ -1124,7 +1236,6 @@ impl Stage for RiversStage {
 
 // 10. level_links (multi-level classic stacks)
 struct LevelLinksStage {
-    doc: Node,
     no_ruins: Vec<LayerId>,
 }
 
@@ -1135,8 +1246,7 @@ impl Stage for LevelLinksStage {
         if !(2..=3).contains(&n) {
             return Err("level_links requires 2 or 3 levels".into());
         }
-        let level_specs =
-            parse_level_links(&self.doc, env.names, &ctx.paths, &ctx.spec.level_specs)?;
+        let level_specs = &ctx.spec.level_specs;
         let classic = layers.classic_mut();
         for i in 0..n {
             let grid = classic.levels[i]
@@ -1242,6 +1352,7 @@ pub(crate) fn decode(
     kind: &str,
     b: &Node,
     n: &Names,
+    pos: usize,
 ) -> Option<Result<Box<dyn Stage>, String>> {
     match kind {
         "classic_climate" => Some((|| {
@@ -1393,10 +1504,7 @@ pub(crate) fn decode(
             for (_, cfg) in b.req("walls")?.entries()? {
                 cfg.keys(&["specials", "order", "choices"])?;
             }
-            Ok(Box::new(OreStage {
-                level,
-                doc: b.clone(),
-            }) as Box<dyn Stage>)
+            Ok(Box::new(OreStage { level }) as Box<dyn Stage>)
         })()),
         "dock_strip" => Some((|| {
             b.keys(&["stage", "when", "level", "rows", "berths"])?;
@@ -1442,11 +1550,11 @@ pub(crate) fn decode(
                 != 0;
             let no_ruin = mask_id(n, level, "no_ruin")?;
             Ok(Box::new(RuinsStage {
+                stage_index: pos,
                 level,
                 budget,
                 mineral_budget,
                 repair,
-                doc: b.clone(),
                 no_ruin,
             }) as Box<dyn Stage>)
         })()),
@@ -1456,18 +1564,41 @@ pub(crate) fn decode(
             ])?;
             let level = req_level(b, n)?;
             b.named("turf")?;
-            b.req("nodes")?.integer(u8::MAX.into())?;
-            b.number("spread")?;
-            b.number("loss")?;
-            b.number("detour")?;
-            Ok(Box::new(RiversStage {
-                level,
-                doc: b.clone(),
-            }) as Box<dyn Stage>)
+            let nodes = b.req("nodes")?.integer(12)?;
+            if nodes < 2 {
+                return Err("nodes: expected integer in 2..=12".into());
+            }
+            let spread = b.number("spread")?;
+            if !(0.0..=40.0).contains(&spread) {
+                return Err("spread: expected value in 0..=40".into());
+            }
+            let loss = b.number("loss")?;
+            if !(10.0..=100.0).contains(&loss) {
+                return Err("loss: expected value in 10..=100".into());
+            }
+            let detour = b.number("detour")?;
+            if !(0.0..=60.0).contains(&detour) {
+                return Err("detour: expected value in 0..=60".into());
+            }
+            if let Some(v) = b.get("biomes")
+                && !matches!(v, Node::Null)
+            {
+                for item in v.list()? {
+                    item.text()?;
+                }
+            }
+            Ok(Box::new(RiversStage { level }) as Box<dyn Stage>)
         })()),
         "level_links" => Some((|| {
             b.keys(&["stage", "when", "levels"])?;
-            for row in b.items("levels")? {
+            if !(2..=3).contains(&n.levels.len()) {
+                return Err("level_links requires 2 or 3 levels".into());
+            }
+            let rows = b.items("levels")?;
+            if rows.len() > 3 {
+                return Err("level_links.levels: at most 3 levels supported".into());
+            }
+            for row in rows {
                 row.keys(&[
                     "level",
                     "links_down",
@@ -1476,14 +1607,31 @@ pub(crate) fn decode(
                     "landing_turf",
                 ])?;
                 n.level(row.named("level")?)?;
+                if let Some(v) = row.get("links_down")
+                    && v.integer(64)? < 1
+                {
+                    return Err("links_down: expected integer in 1..=64".into());
+                }
+                if let Some(v) = row.get("link_spacing")
+                    && v.integer(u16::MAX.into())? < 1
+                {
+                    return Err("link_spacing: expected integer in 1..=65535".into());
+                }
+                if let Some(v) = row.get("link_type")
+                    && !matches!(v, Node::Null)
+                {
+                    v.text()?;
+                }
+                if let Some(v) = row.get("landing_turf")
+                    && !matches!(v, Node::Null)
+                {
+                    v.text()?;
+                }
             }
             let no_ruins = (0..n.levels.len())
                 .map(|l| mask_id(n, l as Level, "no_ruin"))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(Box::new(LevelLinksStage {
-                doc: b.clone(),
-                no_ruins,
-            }) as Box<dyn Stage>)
+            Ok(Box::new(LevelLinksStage { no_ruins }) as Box<dyn Stage>)
         })()),
         "scatter" if b.get("rolls").is_some() => Some((|| {
             b.keys(&["stage", "when", "level", "where", "order", "rolls"])?;
@@ -1522,7 +1670,7 @@ pub(crate) fn decode(
             compile_chance_mult(b.req("chance")?, n)?;
             let upgrade = b.req("upgrade")?;
             upgrade.keys(&["chance", "pick"])?;
-            expression(
+            let upgrade_expr = expression(
                 upgrade.req("chance")?,
                 n,
                 &Scope {
@@ -1531,6 +1679,9 @@ pub(crate) fn decode(
                 },
                 "upgrade.chance",
             )?;
+            if !upgrade_expr.is_stage_condition() {
+                return Err("upgrade.chance: expected scalar expression over params/band".into());
+            }
             let mega = b.req("megafauna")?;
             mega.keys(&["marker", "bands", "rerolls", "pick", "max"])?;
             mega.named("marker")?;

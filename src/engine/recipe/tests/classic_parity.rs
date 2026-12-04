@@ -2298,3 +2298,245 @@ fn wasteland_classic_recipe_matches_planet_define() {
 fn proof_wasteland_20x3() {
     wasteland_fixture().verify(&[123, 255, 510], SEEDS_FULL, true);
 }
+
+fn try_decode_classic(
+    doc_json: &str,
+    paths: &BTreeMap<String, (u8, TypeId)>,
+    tile_classes: BTreeMap<TypeId, TileClass>,
+    mineral_scans: BTreeMap<TypeId, String>,
+) -> Result<Arc<Recipe>, String> {
+    let doc = Node::json(doc_json)?;
+    let palette_keys: Vec<String> = paths.keys().cloned().collect();
+    let mut recipe = Recipe::decode_with(&doc, Some(&palette_keys), &[])?;
+    let ctx = ClassicContext::build(
+        &doc,
+        &recipe,
+        paths,
+        tile_classes,
+        [None, None],
+        mineral_scans,
+        &mut |id, parents| {
+            parents.insert(id, vec![id]);
+            Spawn::Type(id)
+        },
+    )?;
+    recipe.classic = Some(Arc::new(ctx));
+    Ok(Arc::new(recipe))
+}
+
+fn minimal_classic_env() -> (
+    BTreeMap<String, (u8, TypeId)>,
+    BTreeMap<TypeId, TileClass>,
+    BTreeMap<TypeId, String>,
+) {
+    let mut paths = BTreeMap::new();
+    paths.insert("/area/surface".into(), (11, 10));
+    paths.insert("/area/cave".into(), (11, 11));
+    paths.insert("/datum/biome/surface".into(), (32, 20));
+    paths.insert("/datum/biome/cave".into(), (32, 21));
+    paths.insert("/turf/open/floor".into(), (10, 100));
+    paths.insert("/turf/closed/rock".into(), (10, 101));
+    paths.insert("/turf/open/lava".into(), (10, 102));
+    paths.insert("/turf/open/acid".into(), (10, 103));
+    paths.insert("/turf/closed/special_a".into(), (10, 104));
+    paths.insert("/turf/closed/special_b".into(), (10, 105));
+    paths.insert("/obj/ore/iron".into(), (9, 200));
+    paths.insert("/obj/structure/stairs".into(), (9, 201));
+    paths.insert("/datum/ruin/camp".into(), (32, 300));
+    let mut classes = BTreeMap::new();
+    classes.insert(100, TileClass::default());
+    classes.insert(
+        101,
+        TileClass {
+            dense: true,
+            opaque: true,
+            mineral_floor: Some(100),
+            ..TileClass::default()
+        },
+    );
+    classes.insert(102, TileClass::default());
+    classes.insert(
+        104,
+        TileClass {
+            dense: true,
+            opaque: true,
+            mineral_floor: Some(100),
+            ..TileClass::default()
+        },
+    );
+    let mut scans = BTreeMap::new();
+    scans.insert(200, "rock_Iron".into());
+    (paths, classes, scans)
+}
+
+fn minimal_classic_doc(levels: &str, extra_stages: &str) -> String {
+    let levels_arr: serde_json::Value = serde_json::from_str(levels).unwrap();
+    let names: Vec<&str> = levels_arr
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let kinds = names
+        .iter()
+        .map(|lv| format!(r#""{lv}": "turfs""#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let base_stages = names
+        .iter()
+        .map(|lv| {
+            format!(
+                r#"{{"stage": "terrain", "level": "{lv}", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {{"surface": "surface", "cave": "cave"}}}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sep = if extra_stages.is_empty() { "" } else { ", " };
+    format!(
+        r#"{{
+      "recipe": 1,
+      "name": "/datum/planet/test",
+      "sizes": {{"min": 16, "max": 255}},
+      "levels": {levels},
+      "params": {{"mob_chance_mult": [1, 1.3, 1.6], "mob_upgrade": [0, 20, 40]}},
+      "kinds": {{{kinds}}},
+      "layers": {{
+        "masks": ["cave", "closed"],
+        "tags": {{"biome": {{"levels": {levels}, "values": "biomes"}}}}
+      }},
+      "areas": {{"surface": "/area/surface", "cave": "/area/cave"}},
+      "biomes": {{
+        "surface": {{"key": "/datum/biome/surface", "open": [["/turf/open/floor", 1]]}},
+        "cave": {{"key": "/datum/biome/cave", "open": [["/turf/open/floor", 1]], "closed": [["/turf/closed/rock", 1]]}}
+      }},
+      "stages": [{base_stages}{sep}{extra_stages}]
+    }}"#
+    )
+}
+
+#[test]
+fn p1_second_rivers_stage_low_or_negative_loss_rejected() {
+    let (paths, classes, scans) = minimal_classic_env();
+    for bad_loss in ["0", "-5", "9.5"] {
+        let doc = minimal_classic_doc(
+            r#"["surface"]"#,
+            &format!(
+                r#"{{"stage": "rivers", "level": "surface", "turf": "/turf/open/lava", "nodes": 4, "spread": 25, "loss": 11, "detour": 20}},
+                   {{"stage": "rivers", "level": "surface", "turf": "/turf/open/lava", "nodes": 4, "spread": 25, "loss": {bad_loss}, "detour": 20}}"#
+            ),
+        );
+        let err = try_decode_classic(&doc, &paths, classes.clone(), scans.clone())
+            .err()
+            .unwrap_or_else(|| panic!("expected loss={bad_loss} to be rejected"));
+        assert!(err.contains("loss"), "unexpected error: {err}");
+    }
+}
+
+#[test]
+fn p2_second_rivers_stage_single_node_rejected() {
+    let (paths, classes, scans) = minimal_classic_env();
+    let doc = minimal_classic_doc(
+        r#"["surface"]"#,
+        r#"{"stage": "rivers", "level": "surface", "turf": "/turf/open/lava", "nodes": 4, "spread": 25, "loss": 11, "detour": 20},
+           {"stage": "rivers", "level": "surface", "turf": "/turf/open/lava", "nodes": 1, "spread": 25, "loss": 11, "detour": 20}"#,
+    );
+    let err = try_decode_classic(&doc, &paths, classes, scans)
+        .err()
+        .expect("nodes=1 must be rejected at definition time");
+    assert!(err.contains("nodes"), "unexpected error: {err}");
+}
+
+#[test]
+fn p3_second_rivers_stage_unregistered_turf_rejected() {
+    let (paths, classes, scans) = minimal_classic_env();
+    // /turf/open/acid is in paths but absent from tile_classes and differs from the first rivers stage.
+    let doc = minimal_classic_doc(
+        r#"["surface"]"#,
+        r#"{"stage": "rivers", "level": "surface", "turf": "/turf/open/lava", "nodes": 4, "spread": 25, "loss": 11, "detour": 20},
+           {"stage": "rivers", "level": "surface", "turf": "/turf/open/acid", "nodes": 4, "spread": 25, "loss": 11, "detour": 20}"#,
+    );
+    let err = try_decode_classic(&doc, &paths, classes, scans)
+        .err()
+        .expect("conflicting second rivers stage must be rejected at definition time");
+    assert!(err.contains("conflicting rivers"), "unexpected error: {err}");
+}
+
+#[test]
+fn p5_ore_stage_empty_choices_and_conflicting_specials_rejected() {
+    let (paths, classes, scans) = minimal_classic_env();
+    // Case A: earlier ore stage has empty choices for band 0 while later ore stage is valid.
+    let doc_empty = minimal_classic_doc(
+        r#"["surface"]"#,
+        r#"{"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [0, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "amount": [1, 3], "walls": {"/turf/closed/rock": {"specials": []}}},
+           {"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "amount": [1, 3], "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special_a", 4]]}}}"#,
+    );
+    let err = try_decode_classic(&doc_empty, &paths, classes.clone(), scans.clone())
+        .err()
+        .expect("earlier ore stage with empty band choices must be rejected");
+    assert!(err.contains("missing ore choices"), "unexpected error: {err}");
+
+    // Case B: earlier ore stage has another special turf (/turf/closed/special_b) for the same wall.
+    let doc_conflict = minimal_classic_doc(
+        r#"["surface"]"#,
+        r#"{"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "amount": [1, 3], "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special_b", 4]]}}},
+           {"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "amount": [1, 3], "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special_a", 4]]}}}"#,
+    );
+    let err = try_decode_classic(&doc_conflict, &paths, classes, scans)
+        .err()
+        .expect("conflicting ore stages must be rejected at definition time");
+    assert!(err.contains("conflicting ore"), "unexpected error: {err}");
+}
+
+#[test]
+fn invalid_or_conflicting_level_links_and_fauna_rejected() {
+    let (paths, classes, scans) = minimal_classic_env();
+    // Invalid links_down = 0
+    let doc_zero = minimal_classic_doc(
+        r#"["surface", "caverns"]"#,
+        r#"{"stage": "level_links", "levels": [{"level": "surface", "links_down": 0, "link_spacing": 8}, {"level": "caverns", "links_down": 2, "link_spacing": 8}]}"#,
+    );
+    assert!(try_decode_classic(&doc_zero, &paths, classes.clone(), scans.clone()).is_err());
+
+    // Conflicting second level_links stage
+    let doc_dup_links = minimal_classic_doc(
+        r#"["surface", "caverns"]"#,
+        r#"{"stage": "level_links", "levels": [{"level": "surface", "links_down": 2, "link_spacing": 8}, {"level": "caverns", "links_down": 2, "link_spacing": 8}]},
+           {"stage": "level_links", "levels": [{"level": "surface", "links_down": 3, "link_spacing": 8}, {"level": "caverns", "links_down": 2, "link_spacing": 8}]}"#,
+    );
+    let err = try_decode_classic(&doc_dup_links, &paths, classes.clone(), scans.clone())
+        .err()
+        .expect("conflicting level_links must be rejected");
+    assert!(err.contains("conflicting level_links"), "unexpected error: {err}");
+
+    // level_links on a single-level recipe
+    let doc_single = minimal_classic_doc(
+        r#"["surface"]"#,
+        r#"{"stage": "level_links", "levels": [{"level": "surface", "links_down": 2, "link_spacing": 8}]}"#,
+    );
+    assert!(try_decode_classic(&doc_single, &paths, classes.clone(), scans.clone()).is_err());
+
+    // Conflicting fauna bands
+    let fauna_a = r#"{"stage": "fauna", "level": "surface", "mode": "classic", "where": "1", "chance": "biome.mobs.chance * mob_chance_mult", "pick": "biome.mobs.list", "upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"}, "megafauna": {"marker": "megafauna", "bands": [1, 2], "rerolls": 10, "pick": "biome.megafauna", "max": 1}, "spawners": {"parent": "/obj/structure/stairs", "budget": [3, 3, 3], "spacing": 24}, "anomalies": {"budget": [1, 2, 3], "spacing": 20, "tries": 400, "list": []}, "avoid": "no_ruin"}"#;
+    let fauna_b = r#"{"stage": "fauna", "level": "caverns", "mode": "classic", "where": "1", "chance": "biome.mobs.chance * mob_chance_mult", "pick": "biome.mobs.list", "upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"}, "megafauna": {"marker": "megafauna", "bands": [2], "rerolls": 10, "pick": "biome.megafauna", "max": 1}, "spawners": {"parent": "/obj/structure/stairs", "budget": [3, 3, 3], "spacing": 24}, "anomalies": {"budget": [1, 2, 3], "spacing": 20, "tries": 400, "list": []}, "avoid": "no_ruin"}"#;
+    let doc_fauna = minimal_classic_doc(r#"["surface", "caverns"]"#, &format!("{fauna_a}, {fauna_b}"));
+    let err = try_decode_classic(&doc_fauna, &paths, classes, scans)
+        .err()
+        .expect("conflicting classic fauna bands must be rejected");
+    assert!(err.contains("conflicting classic fauna"), "unexpected error: {err}");
+}
+
+#[test]
+fn zero_size_ruin_template_and_berth_rejected_at_definition() {
+    let (paths, classes, scans) = minimal_classic_env();
+    let doc_ruin = minimal_classic_doc(
+        r#"["surface"]"#,
+        r#"{"stage": "ruins", "level": "surface", "theme": "classic", "budget": 10, "mineral_budget": 0, "tries": 10, "margin": 22, "templates": [{"type": "/datum/ruin/camp", "id": "camp", "width": 0, "height": 10, "cost": 5, "mineral_cost": 0, "weight": 1, "duplicates": 0, "forced": 0, "unpickable": 0, "exclude": [], "linked": []}]}"#,
+    );
+    assert!(try_decode_classic(&doc_ruin, &paths, classes.clone(), scans.clone()).is_err());
+
+    let doc_berth = minimal_classic_doc(
+        r#"["surface"]"#,
+        r#"{"stage": "dock_strip", "level": "surface", "rows": 4, "berths": [{"x": 1, "y": 1, "width": 0, "height": 4}]}"#,
+    );
+    assert!(try_decode_classic(&doc_berth, &paths, classes, scans).is_err());
+}

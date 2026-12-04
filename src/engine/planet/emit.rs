@@ -198,13 +198,21 @@ impl Grid {
     }
 
     pub(crate) fn prepare_berths(&mut self, spec: &PlanetSpecV2) -> Result<(), String> {
-        if spec.wide_docks.is_empty() {
+        self.prepare_berths_rects(spec, &spec.wide_docks)
+    }
+
+    pub(crate) fn prepare_berths_rects(
+        &mut self,
+        spec: &PlanetSpecV2,
+        berths: &[Rect],
+    ) -> Result<(), String> {
+        if berths.is_empty() {
             return Ok(());
         }
         self.berth.resize(self.level.turf.len(), false);
         let w = usize::from(self.level.width);
         let river = spec.rivers.as_ref().map(|r| r.turf_type);
-        for dock in &spec.wide_docks {
+        for dock in berths {
             let right = usize::from(dock.x) + usize::from(dock.width);
             let top = usize::from(dock.y) + usize::from(dock.height);
             if dock.width == 0 || dock.height == 0 || right > w || top > usize::from(self.level.height)

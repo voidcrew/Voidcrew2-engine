@@ -111,19 +111,19 @@ pub(crate) enum OrePick {
     SpecialTurf(TypeId),
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct OreProfile {
     pub chance: u8,
     pub choices: Weighted<OrePick>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Mineral {
     pub spread_chance: u8,
     pub scan_state: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct OreSpec {
     /// Only classes registered here are plain random rock. Entries are already
     /// resolved for green, yellow and red, including authored special veins.
@@ -131,7 +131,7 @@ pub(crate) struct OreSpec {
     pub minerals: BTreeMap<TypeId, Mineral>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct RiverSpec {
     pub turf_type: TypeId,
     pub node_count: u8,
@@ -178,7 +178,7 @@ impl Default for BiomePopulation {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ZoneBand {
     pub mob_chance_mult: f32,
     pub mob_upgrade_prob: f32,
@@ -239,10 +239,100 @@ impl PlanetSpecV2 {
         })
     }
 
-    pub(crate) fn validate(&self) -> Result<(), String> {
-        for settings in &self.level_specs {
+    fn density(&self, id: TypeId) -> Option<bool> {
+        self.tile_classes
+            .get(&id)
+            .map(|class| class.dense)
+            .or_else(|| {
+                if self
+                    .terrain
+                    .biomes
+                    .iter()
+                    .any(|b| b.closed.iter().any(|x| x.0 == id))
+                {
+                    Some(true)
+                } else if self
+                    .terrain
+                    .biomes
+                    .iter()
+                    .any(|b| b.open.iter().any(|x| x.0 == id))
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub(crate) fn validate_level_specs(
+        &self,
+        level_specs: &[levels::LevelSpec; 3],
+    ) -> Result<(), String> {
+        for settings in level_specs {
             settings.validate(self)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate_bands(&self, bands: &[ZoneBand; 3]) -> Result<(), String> {
+        for band in bands {
+            if !band.mob_chance_mult.is_finite()
+                || band.mob_chance_mult < 0.
+                || !(0.0..=100.0).contains(&band.mob_upgrade_prob)
+            {
+                return Err("invalid bands mob multiplier or upgrade probability".into());
+            }
+            weights(&band.anomalies)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_ore(&self, ore: &OreSpec) -> Result<(), String> {
+        for (wall, profiles) in &ore.walls {
+            if self.density(*wall) == Some(false) {
+                return Err(format!("ore wall {wall} must be plain dense rock"));
+            }
+            for profile in profiles {
+                if profile.chance > 100 || (profile.chance != 0 && profile.choices.is_empty()) {
+                    return Err("invalid ore chance or missing ore choices".into());
+                }
+                weights(&profile.choices)?;
+                for &(choice, _) in &profile.choices {
+                    if let OrePick::Mineral(id) = choice
+                        && !ore.minerals.contains_key(&id)
+                    {
+                        return Err(format!("missing ore mineral {id}"));
+                    }
+                    if let OrePick::SpecialTurf(id) = choice
+                        && ore.walls.contains_key(&id)
+                    {
+                        return Err(format!("special turf {id} is registered as plain ore rock"));
+                    }
+                }
+            }
+        }
+        if ore.minerals.values().any(|m| m.spread_chance > 100) {
+            return Err("invalid ore spread chance".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_rivers(&self, r: &RiverSpec) -> Result<(), String> {
+        let biome_exists = |id| self.terrain.biomes.iter().any(|b| b.key == id);
+        if !(2..=12).contains(&r.node_count)
+            || !(0.0..=40.0).contains(&r.spread_chance)
+            || !(10.0..=100.0).contains(&r.spread_loss)
+            || !(0.0..=60.0).contains(&r.detour_chance)
+            || r.biomes.iter().flatten().any(|id| !biome_exists(*id))
+            || self.density(r.turf_type) == Some(true)
+        {
+            return Err("invalid rivers settings, biome filter or river turf".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        self.validate_level_specs(&self.level_specs)?;
         let biome_exists = |id| self.terrain.biomes.iter().any(|b| b.key == id);
         for (id, pop) in &self.population {
             if !biome_exists(*id) {
@@ -270,15 +360,7 @@ impl PlanetSpecV2 {
                 return Err("megafauna sentinel is only valid in mobs".into());
             }
         }
-        for band in &self.bands {
-            if !band.mob_chance_mult.is_finite()
-                || band.mob_chance_mult < 0.
-                || !(0.0..=100.0).contains(&band.mob_upgrade_prob)
-            {
-                return Err("invalid bands mob multiplier or upgrade probability".into());
-            }
-            weights(&band.anomalies)?;
-        }
+        self.validate_bands(&self.bands)?;
         for class in self.tile_classes.values() {
             if class.icon_variants.len() > usize::from(u16::MAX) {
                 return Err("too many icon variants for u16".into());
@@ -286,71 +368,9 @@ impl PlanetSpecV2 {
         }
         // The class export is optional. Infer only classes actually named in
         // the base recipe; a global ore table may include other planets' walls.
-        let density = |id: TypeId| {
-            self.tile_classes
-                .get(&id)
-                .map(|class| class.dense)
-                .or_else(|| {
-                    if self
-                        .terrain
-                        .biomes
-                        .iter()
-                        .any(|b| b.closed.iter().any(|x| x.0 == id))
-                    {
-                        Some(true)
-                    } else if self
-                        .terrain
-                        .biomes
-                        .iter()
-                        .any(|b| b.open.iter().any(|x| x.0 == id))
-                    {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                })
-        };
-        for (wall, profiles) in &self.ore.walls {
-            if density(*wall) == Some(false) {
-                return Err(format!("ore wall {wall} must be plain dense rock"));
-            }
-            for profile in profiles {
-                if profile.chance > 100 || (profile.chance != 0 && profile.choices.is_empty()) {
-                    return Err("invalid ore chance or missing ore choices".into());
-                }
-                weights(&profile.choices)?;
-                for &(choice, _) in &profile.choices {
-                    if let OrePick::Mineral(id) = choice
-                        && !self.ore.minerals.contains_key(&id)
-                    {
-                        return Err(format!("missing ore mineral {id}"));
-                    }
-                    if let OrePick::SpecialTurf(id) = choice
-                        && self.ore.walls.contains_key(&id)
-                    {
-                        return Err(format!("special turf {id} is registered as plain ore rock"));
-                    }
-                }
-            }
-        }
-        if self
-            .ore
-            .minerals
-            .values()
-            .any(|ore| ore.spread_chance > 100)
-        {
-            return Err("invalid ore spread chance".into());
-        }
+        self.validate_ore(&self.ore)?;
         if let Some(r) = &self.rivers {
-            if !(2..=12).contains(&r.node_count)
-                || !(0.0..=40.0).contains(&r.spread_chance)
-                || !(10.0..=100.0).contains(&r.spread_loss)
-                || !(0.0..=60.0).contains(&r.detour_chance)
-                || r.biomes.iter().flatten().any(|id| !biome_exists(*id))
-                || density(r.turf_type) == Some(true)
-            {
-                return Err("invalid rivers settings, biome filter or river turf".into());
-            }
+            self.validate_rivers(r)?;
         }
         Ok(())
     }
