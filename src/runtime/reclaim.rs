@@ -87,6 +87,15 @@ fn check() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUSTYOND_VALUE_GC_CHECK").is_some() || cfg!(test))
 }
 
+/// `RUSTYOND_VALUE_GC_THREADS=<n>`: the parallel mark runs on n threads of its
+/// own (the VM thread and n - 1 scoped threads) instead of the job pool.
+/// Unset or 0: the job pool.
+fn scan_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_THREADS").ok().map_or(0, |v| v.parse()
+        .unwrap_or_else(|_| panic!("invalid RUSTYOND_VALUE_GC_THREADS={v} (a thread count)"))))
+}
+
 fn every_tick() -> bool {
     static TICK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TICK.get_or_init(|| std::env::var("RUSTYOND_TEST_VALUE_GC").is_ok_and(|v| v == "tick"))
@@ -329,6 +338,12 @@ impl Vm<'_> {
 
     #[allow(clippy::type_complexity)]
     pub(crate) fn mark_values(&self) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
+        self.mark_values_on(scan_threads())
+    }
+
+    /// `mark_values` with the parallel step on `threads` own threads (0: the job pool).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn mark_values_on(&self, threads: usize) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
         let start = std::time::Instant::now();
         let statics = self.strings.len() as u32;
         let strings_len = self.world.dyn_strings.borrow().len();
@@ -374,7 +389,7 @@ impl Vm<'_> {
         if serial() {
             self.mark_holders_serial(&mut m);
         } else {
-            self.mark_holders_parallel(&mut m);
+            self.mark_holders_parallel(&mut m, threads);
             if check() {
                 let mut serial_marks = m.empty_like();
                 self.mark_holders_serial(&mut serial_marks);
@@ -425,7 +440,7 @@ impl Vm<'_> {
     /// The same holders as `mark_holders_serial`, read through a frozen world
     /// by the job pool: arena slots (deleted ones too, which keep detached
     /// values), lists, then tile slots, in chunks with atomic bit sets.
-    fn mark_holders_parallel(&self, m: &mut Marks) {
+    fn mark_holders_parallel(&self, m: &mut Marks, threads: usize) {
         let atomic = |bits: &Bits| bits.0.iter().map(|&w| AtomicU64::new(w)).collect::<Vec<_>>();
         let (strings, appearances, pixlocs) = (atomic(&m.strings[0]), atomic(&m.appearances[0]), atomic(&m.pixlocs));
         let statics = m.statics;
@@ -437,7 +452,7 @@ impl Vm<'_> {
         };
         let new_apps = Mutex::new(Vec::new());
         let busy_ns = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]; // objects, lists, tiles
-        let threads = Mutex::new(std::collections::HashSet::new());
+        let helpers = Mutex::new(std::collections::HashSet::new());
         let window = std::time::Instant::now();
         let mut frozen_at = 0.0;
         self.engine.jobs.with_frozen_world(self.world.shared(), |read, cx| {
@@ -446,7 +461,7 @@ impl Vm<'_> {
             let lists = read.lists().len();
             let tiles_start = objects + lists;
             let len = tiles_start + read.tile_slots();
-            cx.par_for(len, 4096, |_, range, _| {
+            let body = |range: std::ops::Range<usize>| {
                 let chunk_start = std::time::Instant::now();
                 let kind = if range.start < objects { 0 } else if range.start < tiles_start { 1 } else { 2 };
                 let mut found = Vec::new();
@@ -483,14 +498,32 @@ impl Vm<'_> {
                 counts[2].fetch_add(names, Relaxed);
                 if !found.is_empty() { new_apps.lock().unwrap().extend(found); }
                 busy_ns[kind].fetch_add(chunk_start.elapsed().as_nanos() as u64, Relaxed);
-                threads.lock().unwrap().insert(std::thread::current().id());
-            });
+                helpers.lock().unwrap().insert(std::thread::current().id());
+            };
+            const CHUNK: usize = 4096;
+            match threads {
+                0 => cx.par_for(len, CHUNK, |_, range, _| body(range)),
+                n => {
+                    // Own threads for the frozen window, so the mark does not wait
+                    // for pool workers that are busy with background jobs.
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let run = || loop {
+                        let start = next.fetch_add(CHUNK, Relaxed);
+                        if start >= len { break; }
+                        body(start..(start + CHUNK).min(len));
+                    };
+                    std::thread::scope(|scope| {
+                        for _ in 1..n { scope.spawn(run); }
+                        run();
+                    });
+                }
+            }
         });
         m.phases.push(("parallel_freeze_wait", frozen_at));
         for (name, ns) in [("parallel_objects_cpu", &busy_ns[0]), ("parallel_lists_cpu", &busy_ns[1]), ("parallel_tiles_cpu", &busy_ns[2])] {
             m.phases.push((name, ns.load(Relaxed) as f64 / 1e6));
         }
-        m.phases.push(("parallel_threads", threads.into_inner().unwrap().len() as f64));
+        m.phases.push(("parallel_threads", helpers.into_inner().unwrap().len() as f64));
         let back = |words: Vec<AtomicU64>| Bits(words.into_iter().map(AtomicU64::into_inner).collect());
         m.strings[0] = back(strings);
         m.appearances[0] = back(appearances);

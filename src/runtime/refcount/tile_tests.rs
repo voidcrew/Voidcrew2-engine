@@ -702,9 +702,12 @@ fn parallel_value_scan_marks_tile_fields_bound_columns_and_objects() {
         bind(vm, "name", "val");
         vm.heap().alloc(vm.world.default_area, &[(field, on_object)]);
         // In tests the parallel mark is followed by the serial one and must cover it (M11).
-        let (m, ..) = vm.mark_values().expect("quiescent");
-        for v in [on_tile, in_column, on_object] {
-            assert!(m.strings[0].get((v.data - statics) as usize), "{} not marked", vm.string_of(v.data));
+        // Job pool, then own threads (RUSTYOND_VALUE_GC_THREADS); each also checked against the serial mark.
+        for threads in [0, 1, 3] {
+            let (m, _, _, _) = vm.mark_values_on(threads).expect("quiescent");
+            for v in [on_tile, in_column, on_object] {
+                assert!(m.strings[0].get((v.data - statics) as usize), "{} not marked with {threads} threads", vm.string_of(v.data));
+            }
         }
     });
 }
