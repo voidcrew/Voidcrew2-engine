@@ -7973,6 +7973,7 @@ impl Server {
                 if ui_events() { ui_trace::resource(self.clients[idx].conn_id, accepted[0], ord, r); }
                 files.push(SharedBundleFile {
                     id: r.id,
+                    kind: r.kind,
                     name: r.name.clone(),
                     data: Arc::clone(&r.data),
                     data_crc: r.data_crc,
@@ -11460,6 +11461,7 @@ mod tests {
 
         let expected = build_bundle(&[BundleFile {
             id: res.id,
+            kind: res.kind,
             name: res.name.clone(),
             data: data.clone(),
         }]);
@@ -11527,6 +11529,7 @@ mod tests {
             reassembled,
             build_bundle(&[BundleFile {
                 id: file.id,
+                kind: file.kind,
                 name: file.name.clone(),
                 data: dynamic_data,
             }])
@@ -11673,7 +11676,7 @@ mod tests {
         let expected_bundle = build_bundle(
             &resources
                 .iter()
-                .map(|r| BundleFile { id: r.id, name: r.name.clone(), data: r.data.to_vec() })
+                .map(|r| BundleFile { id: r.id, kind: r.kind, name: r.name.clone(), data: r.data.to_vec() })
                 .collect::<Vec<_>>(),
         );
         assert_eq!(&frames[0].1[20..], expected_bundle.as_slice());
