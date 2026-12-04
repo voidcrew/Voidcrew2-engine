@@ -4227,6 +4227,13 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         global_vars,
         class_defaults: defaults,
         mob_default_keys: Vec::new(),
+        multitile_classes: Vec::new(),
+        bound_x_id: id_of("bound_x"),
+        bound_y_id: id_of("bound_y"),
+        bound_width_id: id_of("bound_width"),
+        bound_height_id: id_of("bound_height"),
+        step_x_id: id_of("step_x"),
+        step_y_id: id_of("step_y"),
         control_freak,
         show_verb_panel,
         preload_rsc,
@@ -4369,6 +4376,25 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
             }
         }
         world.mob_default_keys = mob_default_keys;
+        let tw = f32::from(world.tile_w);
+        let th = f32::from(world.tile_h);
+        world.multitile_classes = (0..world.class_defaults.len()).map(|ci| {
+            if !matches!(world.class_tags.get(ci).copied(), Some(0x08 | 0x09)) {
+                return false;
+            }
+            let get = |fid: u32, def: f32| {
+                if fid == 0xFFFF { return def; }
+                world.class_defaults[ci].iter().find(|&&(k, _)| k == fid)
+                    .filter(|&&(_, v)| v.tag == 0x2A)
+                    .map_or(def, |&(_, v)| v.as_f32())
+            };
+            get(world.bound_width_id, tw) != tw
+                || get(world.bound_height_id, th) != th
+                || get(world.bound_x_id, 0.0) != 0.0
+                || get(world.bound_y_id, 0.0) != 0.0
+                || get(world.step_x_id, 0.0) != 0.0
+                || get(world.step_y_id, 0.0) != 0.0
+        }).collect();
     }
     if exec_idx != usize::MAX || boot || !exec_seq.is_empty() {
         boot_storage.install(&mut world, type_field);

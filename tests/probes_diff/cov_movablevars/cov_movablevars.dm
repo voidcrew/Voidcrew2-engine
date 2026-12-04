@@ -46,3 +46,28 @@
 	p.count = 50
 	a.particles = p
 	return "[istype(a.particles, /particles)]|[a.particles.count]"
+
+/obj/cov_mv_span
+	bound_width = 96
+	bound_height = 64
+
+// @cov ref:/atom/movable/var/locs ref:/atom/movable/var/bound_width ref:/atom/movable/var/bound_height
+/proc/t5()
+	var/turf/anchor = locate(1, 1, 1)
+	var/turf/edge = locate(3, 2, 1)
+	var/obj/cov_mv_span/b = new(anchor)
+	var/created = (b in edge.contents)
+	var/list/hits = bounds(edge)
+	var/count = 0
+	for(var/obj/cov_mv_span/hit in hits)
+		if(hit == b)
+			count++
+	b.bound_width = 32
+	var/shrunk = (b in edge.contents)
+	b.bound_width = 96
+	b.loc = locate(2, 3, 1)
+	var/moved = (b in edge.contents)
+	var/turf/other = locate(4, 4, 1)
+	var/arrived = (b in other.contents)
+	del(b)
+	return "[created]|[count]|[shrunk]|[moved]|[arrived]|[length(other.contents)]"

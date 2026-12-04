@@ -6345,6 +6345,7 @@ impl<'a> Vm<'a> {
         let (tx0, tx1) = (query.x0.div_euclid(sx), (query.x1 - 1).div_euclid(sx) + 2);
         let (ty0, ty1) = (query.y0.div_euclid(sy), (query.y1 - 1).div_euclid(sy) + 2);
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 let Some(turf) = self.turf_at(tx, ty, z) else { continue };
@@ -6352,12 +6353,14 @@ impl<'a> Vm<'a> {
                 if turf_box.overlaps(&query) && Some(turf) != skip {
                     out.push(Val::object(turf));
                 }
-                let members: Vec<u32> = f.world.contents.borrow().get(turf).to_vec();
+                let members: Vec<u32> = f.world.contents.borrow().atom_items(turf).collect();
                 for item in members {
                     if Some(item) == skip || !matches!(object_tag(f, item), 0x08 | 0x09) {
                         continue;
                     }
-                    if self.pixel_box(f, Val::object(item)).is_some_and(|(b, _)| b.overlaps(&query)) {
+                    if self.pixel_box(f, Val::object(item)).is_some_and(|(b, _)| b.overlaps(&query))
+                        && seen.insert(item)
+                    {
                         out.push(Val::object(item));
                     }
                 }

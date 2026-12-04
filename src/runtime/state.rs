@@ -49,6 +49,24 @@ impl WorldState {
     pub(crate) fn callee_type(&self) -> Val {
         Val { tag: 0x59, data: self.callee_class.unwrap_or(15) }
     }
+
+    pub(crate) fn turf_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let grid = self.grid.borrow();
+        let (w, h, d) = grid.dimensions;
+        if x < 1 || y < 1 || z < 1 || x > w || y > h || z > d {
+            return None;
+        }
+        if let Some(tiles) = &self.tiles {
+            let id = crate::engine::tiles::tile_id(x as u16, y as u16, z as u16);
+            return tiles.class_of(id).map(|_| id);
+        }
+        let idx =
+            ((z - 1) as usize * h as usize + (y - 1) as usize) * w as usize + (x - 1) as usize;
+        grid.turfs
+            .get(idx)
+            .copied()
+            .filter(|&id| id != u32::MAX)
+    }
 }
 
 pub(crate) fn is_typepath_list_default(v: Val) -> bool {
@@ -173,6 +191,13 @@ pub(crate) struct WorldState {
     pub(crate) preload_rsc: u8,
     pub(crate) class_defaults: Vec<Vec<(u32, Val)>>,
     pub(crate) mob_default_keys: Vec<Option<(Val, Val)>>,
+    pub(crate) multitile_classes: Vec<bool>,
+    pub(crate) bound_x_id: u32,
+    pub(crate) bound_y_id: u32,
+    pub(crate) bound_width_id: u32,
+    pub(crate) bound_height_id: u32,
+    pub(crate) step_x_id: u32,
+    pub(crate) step_y_id: u32,
     /// Field ids whose class default is a DMB list (tag 0x3E). A bare typepath
     /// read must return a non-list sentinel, not the first element.
     pub(crate) class_list_defaults: Vec<Vec<(u32, u32)>>,
@@ -909,6 +934,62 @@ fn area_destination(f: &Frame, mover: u32, area: u32) -> Option<u32> {
         .map(|(_, turf)| turf)
 }
 
+pub(crate) fn sync_extra_locs(f: &Frame, id: u32) {
+    let loc = object_loc(f, id);
+    let anchor = loc.filter(|&l| object_tag(f, l) == 0x0a);
+    let Some(anchor) = anchor else {
+        if !f.world.contents.borrow().extra_locs.is_empty() {
+            f.world.contents.borrow_mut().clear_extra_locs(id);
+        }
+        return;
+    };
+    let heap = f.heap();
+    let Some(class) = heap.class_of(id) else { return };
+    let w = &f.world;
+    let is_mt_class = w.multitile_classes.get(class as usize).copied().unwrap_or(false);
+    let has_existing = f.world.contents.borrow().has_extra_locs(id);
+    if !is_mt_class
+        && !has_existing
+        && (w.bound_width_id == 0xFFFF || heap.own(id, w.bound_width_id).is_none())
+        && (w.bound_height_id == 0xFFFF || heap.own(id, w.bound_height_id).is_none())
+        && (w.bound_x_id == 0xFFFF || heap.own(id, w.bound_x_id).is_none())
+        && (w.bound_y_id == 0xFFFF || heap.own(id, w.bound_y_id).is_none())
+        && (w.step_x_id == 0xFFFF || heap.own(id, w.step_x_id).is_none())
+        && (w.step_y_id == 0xFFFF || heap.own(id, w.step_y_id).is_none())
+    {
+        return;
+    }
+    let Some(pos) = w.grid.borrow().positions.coords(anchor) else { return };
+    let dims = w.grid.borrow().dimensions;
+    let num = |name: &str, default: f32| {
+        let fid = match name {
+            "bound_x" => w.bound_x_id,
+            "bound_y" => w.bound_y_id,
+            "bound_width" => w.bound_width_id,
+            "bound_height" => w.bound_height_id,
+            "step_x" => w.step_x_id,
+            "step_y" => w.step_y_id,
+            _ => 0xFFFF,
+        };
+        if fid == 0xFFFF {
+            return default;
+        }
+        heap.get(id, fid)
+            .filter(|v| v.tag == 0x2A)
+            .map_or(default, |v| v.as_f32())
+    };
+    let size = (w.tile_w, w.tile_h);
+    let mut extra = Vec::new();
+    for (x, y, z) in super::appearance::bound_cells(pos, size, dims, num) {
+        if let Some(turf) = w.turf_at(x, y, z)
+            && turf != anchor
+        {
+            extra.push(turf);
+        }
+    }
+    f.world.contents.borrow_mut().set_extra_locs(id, extra);
+}
+
 pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
     #[cfg(feature = "vm-counters")]
     let _scope = crate::vm_counters::scopes::native("set_loc");
@@ -963,6 +1044,9 @@ pub(crate) fn set_loc(f: &Frame, id: u32, loc: Val) {
                 if next_data.is_some() { counted::track_add(&f.world.ref_counts, Val::object(id)); }
             }
         }
+    }
+    if matches!(kind, Some(0x08 | 0x09)) {
+        sync_extra_locs(f, id);
     }
     if is_turf && previous_data != next_data {
         if let Some(reg) = f.world.lighting.get() {
@@ -1405,7 +1489,7 @@ impl Frame {
         if object_tag(self, id) == 0x0b {
             return contents.area_items(self, id).map(Val::object).collect();
         }
-        contents.get(id).iter().copied().map(Val::object).collect()
+        contents.atom_items(id).map(Val::object).collect()
     }
 
     pub(crate) fn atom_contents_len(&self, list: u32) -> Option<usize> {
@@ -2126,6 +2210,9 @@ pub(crate) struct BuiltinType {
 pub(crate) struct ContentsIndex {
     pub(crate) tiles: Option<Rc<TileMap>>,
     members: HashMap<u32, Vec<u32>>,
+    /// Multi-tile movables overhanging non-anchor turfs (never refcount-tracked).
+    extra_locs: HashMap<u32, Vec<u32>>,
+    extra_members: HashMap<u32, Vec<u32>>,
     atom_views: HashMap<u32, u32>,
     view_atoms: HashMap<u32, (u32, u8)>,
     pub(super) expired_views: std::collections::HashSet<u32>,
@@ -2159,12 +2246,52 @@ impl ContentsIndex {
         self.members.get(&loc).map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn extra_get(&self, loc: u32) -> &[u32] {
+        if self.extra_members.is_empty() {
+            return &[];
+        }
+        self.extra_members.get(&loc).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn has_extra_locs(&self, movable: u32) -> bool {
+        !self.extra_locs.is_empty() && self.extra_locs.contains_key(&movable)
+    }
+
+    pub(crate) fn set_extra_locs(&mut self, movable: u32, extra: Vec<u32>) {
+        if extra.is_empty() && !self.extra_locs.contains_key(&movable) {
+            return;
+        }
+        if let Some(old) = self.extra_locs.remove(&movable) {
+            for turf in old {
+                if let std::collections::hash_map::Entry::Occupied(mut entry) = self.extra_members.entry(turf) {
+                    let ids = entry.get_mut();
+                    if let Some(pos) = ids.iter().position(|&item| item == movable) {
+                        ids.remove(pos);
+                    }
+                    if ids.is_empty() {
+                        entry.remove();
+                    }
+                }
+            }
+        }
+        if !extra.is_empty() {
+            for &turf in &extra {
+                self.extra_members.entry(turf).or_default().push(movable);
+            }
+            self.extra_locs.insert(movable, extra);
+        }
+    }
+
+    pub(crate) fn clear_extra_locs(&mut self, movable: u32) {
+        self.set_extra_locs(movable, Vec::new());
+    }
+
     pub(crate) fn atom_items(&self, owner: u32) -> impl Iterator<Item = u32> + '_ {
-        self.get(owner).iter().copied()
+        self.get(owner).iter().copied().chain(self.extra_get(owner).iter().copied())
     }
 
     pub(crate) fn atom_items_len(&self, owner: u32) -> usize {
-        self.get(owner).len()
+        self.get(owner).len() + self.extra_get(owner).len()
     }
 
     pub(crate) fn atom_of_view(&self, list: u32) -> Option<(u32, u8)> {
@@ -3463,6 +3590,13 @@ pub(super) mod multi_vm_tests {
                 global_vars: GlobalVars { entries: Vec::new(), list: Cell::new(None) },
                 class_defaults,
                 mob_default_keys: Vec::new(),
+                multitile_classes: Vec::new(),
+                bound_x_id: id_of("bound_x"),
+                bound_y_id: id_of("bound_y"),
+                bound_width_id: id_of("bound_width"),
+                bound_height_id: id_of("bound_height"),
+                step_x_id: id_of("step_x"),
+                step_y_id: id_of("step_y"),
                 class_list_defaults: vec![Vec::new(); class_count],
                 class_parents: self.class_parents.clone(),
                 class_tags,

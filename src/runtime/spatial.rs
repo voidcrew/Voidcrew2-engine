@@ -72,21 +72,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn turf_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
-        let grid = self.world.grid.borrow();
-        let (w, h, d) = grid.dimensions;
-        if x < 1 || y < 1 || z < 1 || x > w || y > h || z > d {
-            return None;
-        }
-        if let Some(tiles) = &self.world.tiles {
-            let id = tile_id(x as u16, y as u16, z as u16);
-            return tiles.class_of(id).map(|_| id);
-        }
-        let idx =
-            ((z - 1) as usize * h as usize + (y - 1) as usize) * w as usize + (x - 1) as usize;
-        grid.turfs
-            .get(idx)
-            .copied()
-            .filter(|&id| id != u32::MAX)
+        self.world.turf_at(x, y, z)
     }
 
     /// A turf named by its flat cell id, as DreamSeeker sends for an `in world`

@@ -31,6 +31,7 @@ pub(super) fn is_rule_var(name: &str) -> bool {
             | "mouse_pointer_icon" | "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer"
             | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "show_popup_menus" | "control_freak" | "show_verb_panel"
             | "tag" | "view"
+            | "bound_width" | "bound_height" | "bound_x" | "bound_y" | "step_x" | "step_y"
     )
 }
 
@@ -292,6 +293,14 @@ impl Vm<'_> {
                     return Err("bad gender".into());
                 }
                 Ok(false)
+            }
+            "bound_width" | "bound_height" | "bound_x" | "bound_y" | "step_x" | "step_y" if matches!(tag, 0x08 | 0x09) => {
+                if let Some(class) = class {
+                    let mut frame = self.standalone_frame(owner, 0);
+                    set_object_field(&mut frame, owner.data, class, id, value, None);
+                    sync_extra_locs(&frame, owner.data);
+                }
+                Ok(true)
             }
             "x" | "y" | "z" if matches!(tag, 0x08 | 0x09) => {
                 // Writing x/y/z on a movable relocates it to locate(x, y, z).
