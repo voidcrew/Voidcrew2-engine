@@ -113,7 +113,10 @@ impl Rect {
     fn empty<'v>(self, vm: &'v Vm) -> Result<&'v TileMap, String> {
         let tiles = self.check(vm)?;
         if tiles.movables_in(self.z, self.x, self.y, self.w, self.h) != 0 {
-            return Err("rectangle contains a movable".into());
+            return Err(super::error_codes::tagged(
+                super::error_codes::RECT_MOVABLE,
+                "rectangle contains a movable",
+            ));
         }
         Ok(tiles)
     }

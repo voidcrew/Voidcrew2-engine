@@ -138,7 +138,8 @@ pub(crate) fn generate(
         match emit::generate(&spec, &params, &cx) {
             Ok(output) => break output,
             Err(e)
-                if e.starts_with("reserved ruins isolate open space from level links")
+                if crate::engine::error_codes::code_of(&e)
+                    == Some(crate::engine::error_codes::RUINS_ISOLATE)
                     && size > 123
                     && levels > 1
                     && attempts < 64 =>
