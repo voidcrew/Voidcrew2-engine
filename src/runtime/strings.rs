@@ -146,6 +146,9 @@ struct Storage {
     current: Option<(u32, u16)>,
     /// String reclaim only (`RUSTYOND_STRING_RECLAIM`), empty otherwise.
     reclaim: Option<Box<Pages>>,
+    /// Fixed page size in bytes (`RUSTYOND_STRING_PAGE_BYTES`), 0 when pages
+    /// grow by doubling and are shrunk when full.
+    page_bytes: usize,
 }
 
 /// Row bookkeeping that lets released rows give their page back. Ids never
@@ -207,12 +210,26 @@ impl Storage {
     /// Append a short text to the current page, starting a page (a refilled
     /// one when reclaim has emptied any) when it is full. Returns the row.
     fn write_row(&mut self, text: String) -> usize {
+        let fixed = self.page_bytes;
         let (page, used) = match self.current {
-            Some((page, used)) if (used as usize) < PAGE_ROWS => (page as usize, used as usize),
+            Some((page, used)) if (used as usize) < PAGE_ROWS
+                && (fixed == 0 || self.pages[page as usize].len() + text.len() <= fixed) => (page as usize, used as usize),
             full => {
-                if let Some((page, _)) = full {
+                if let Some((page, used)) = full {
                     let page = page as usize;
-                    self.pages[page].shrink_to_fit();
+                    if fixed == 0 {
+                        self.pages[page].shrink_to_fit();
+                    } else {
+                        // Seal a page that is out of bytes: its remaining rows stay
+                        // empty and owned by nobody.
+                        let end = self.pages[page].len() as u32;
+                        for row in page * PAGE_ROWS + used as usize..(page + 1) * PAGE_ROWS {
+                            if row == self.ends.len() { self.ends.push(end); } else { self.ends[row] = end; }
+                        }
+                        if let Some(r) = self.reclaim.as_mut() && r.owner.len() < (page + 1) * PAGE_ROWS {
+                            r.owner.resize((page + 1) * PAGE_ROWS, NONE);
+                        }
+                    }
                     if let Some(r) = self.reclaim.as_mut() && r.live[page] == 0 {
                         self.pages[page] = String::new();
                         r.free_pages.push(page as u32);
@@ -225,6 +242,11 @@ impl Storage {
         let row = page * PAGE_ROWS + used;
         let len = text.len() as u32;
         if used == 0 {
+            let text = if fixed == 0 { text } else {
+                let mut page_text = String::with_capacity(fixed);
+                page_text.push_str(&text);
+                page_text
+            };
             if page == self.pages.len() { self.pages.push(text); } else { self.pages[page] = text; }
         } else {
             self.pages[page].push_str(&text);
@@ -301,8 +323,12 @@ impl Storage {
     fn evacuate(&mut self, budget: usize) -> (usize, usize) {
         let Some(r) = self.reclaim.as_ref() else { return (0, 0) };
         let current = self.current.map(|c| c.0 as usize);
+        // Fixed pages can be sealed with rows to spare, so sparse means half
+        // the page's bytes are dead rather than half its rows.
+        let fixed = self.page_bytes;
         let sparse: Vec<usize> = (0..r.live.len()).filter(|&p| Some(p) != current && r.live[p] > 0
-            && (r.live[p] as usize) * 2 < PAGE_ROWS).collect();
+            && if fixed == 0 { (r.live[p] as usize) * 2 < PAGE_ROWS } else { (r.live_bytes[p] as usize) * 2 < fixed })
+            .collect();
         let (mut pages, mut copied) = (0, 0);
         for page in sparse {
             let r = self.reclaim.as_ref().unwrap();
@@ -368,12 +394,19 @@ impl Default for StringPool {
             pinned: Vec::new(), no_reuse: super::reclaim::mode() == super::reclaim::Mode::Guard,
             late_reads: Default::default(), reclaimed: [0; 3] }
             .with_reclaim(super::reclaim::string_reclaim())
+            .with_page_bytes(super::reclaim::string_page_bytes())
     }
 }
 
 impl StringPool {
     pub(crate) fn with_reclaim(mut self, on: bool) -> Self {
         self.storage.reclaim = on.then(Default::default);
+        self
+    }
+    /// Fixed text page size (0: pages grow by doubling). Set before any insert.
+    pub(crate) fn with_page_bytes(mut self, bytes: usize) -> Self {
+        debug_assert!(self.storage.pages.is_empty() && (bytes == 0 || bytes >= LARGE));
+        self.storage.page_bytes = bytes;
         self
     }
     pub(crate) fn reclaiming(&self) -> bool { self.storage.reclaim.is_some() }
@@ -713,6 +746,50 @@ mod tests {
         assert_eq!(pool.release(&dmb, id as usize - 1), Some(long.len()));
         assert_eq!(pool.find(&dmb, &long), None);
         assert_eq!(pool.storage.large.logical_bytes(), 0);
+    }
+
+    #[test]
+    fn fixed_pages_are_allocated_once_sealed_when_full_and_reused_after_reclaim() {
+        const FIXED: usize = 8192;
+        let dmb = vec!["static".to_owned()];
+        for reclaim in [false, true] {
+            let mut pool = StringPool::default().with_reclaim(reclaim).with_page_bytes(FIXED);
+            // Mixed sizes: short rows fill 256 slots, 3000-byte rows seal a page early.
+            let text = |i: usize| if i % 7 == 3 { format!("{i:0>3000}") } else { format!("row {i}") };
+            let ids: Vec<u32> = (0..PAGE_ROWS * 4).map(|i| pool.intern(&dmb, text(i), || 3, |_, _| true)).collect();
+            assert!(pool.storage.pages.len() > 4, "large rows seal pages before 256 rows");
+            for page in &pool.storage.pages {
+                assert_eq!(page.capacity(), FIXED, "never grown or shrunk");
+                assert!(page.len() <= FIXED);
+            }
+            for (i, &id) in ids.iter().enumerate() {
+                assert_eq!(pool.get(id as usize - 1).as_deref(), Some(text(i).as_str()), "row {i}");
+                assert_eq!(pool.find(&dmb, &text(i)), Some(id));
+            }
+            // The newest row can still be popped by the native-argument fast path.
+            let last = pool.intern(&dmb, "x".repeat(4000), || 3, |_, _| true);
+            pool.release_native_arg(&dmb, last, 4000, 3, true);
+            assert_eq!(pool.find(&dmb, &"x".repeat(4000)), None);
+            let again = pool.intern(&dmb, "after pop".into(), || 3, |_, _| true);
+            assert_eq!(pool.get(again as usize - 1).as_deref(), Some("after pop"));
+            if !reclaim { continue; }
+            // Free every large row and most short ones: pages empty out or go
+            // sparse by bytes, compaction moves the rest, and new pages reuse
+            // the freed slots at the same fixed size.
+            let pages_before = pool.storage.pages.len();
+            for i in (0..PAGE_ROWS * 4).filter(|i| i % 7 == 3 || i % 5 != 0) {
+                assert!(pool.release(&dmb, ids[i] as usize - 1).is_some());
+            }
+            let (moved, _) = pool.compact(usize::MAX);
+            assert!(moved > 0 && pool.reclaim_stats()["free_pages"].as_u64().unwrap() > 0, "sparse pages evacuated");
+            for i in (0..PAGE_ROWS * 4).filter(|i| !(i % 7 == 3 || i % 5 != 0)) {
+                assert_eq!(pool.get(ids[i] as usize - 1).as_deref(), Some(text(i).as_str()), "row {i} after compaction");
+            }
+            for i in 0..PAGE_ROWS * 2 { pool.intern(&dmb, format!("{i:0>2000} new"), || 3, |_, _| true); }
+            assert!(pool.storage.pages.iter().all(|p| p.capacity() == FIXED || p.capacity() == 0));
+            assert!(pool.storage.pages.len() < pages_before + (PAGE_ROWS * 2 * 2005) / FIXED + 1,
+                "freed pages are refilled before new ones are added");
+        }
     }
 
     #[test]

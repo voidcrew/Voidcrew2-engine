@@ -44,6 +44,23 @@ pub(crate) fn producers_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUSTYOND_STRING_PRODUCERS").is_some())
 }
 
+/// `RUSTYOND_STRING_PAGE_BYTES=<n>`: short string text goes in pages allocated
+/// once at exactly `n` bytes (at least 4096) and sealed when the next row does
+/// not fit, instead of pages grown by doubling and then shrunk. Every page is
+/// then one allocator size class, so a page freed by reclaim can be reused by
+/// the next one. Unset or 0: off.
+pub(crate) fn string_page_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| match std::env::var("RUSTYOND_STRING_PAGE_BYTES") {
+        Err(_) => 0,
+        Ok(text) => match text.parse::<usize>() {
+            Ok(0) => 0,
+            Ok(n) if n >= 4096 => n,
+            _ => panic!("invalid RUSTYOND_STRING_PAGE_BYTES={text} (0, or at least 4096)"),
+        },
+    })
+}
+
 /// Free unheld strings (design step 3): `RUSTYOND_STRING_RECLAIM=on`, default
 /// off. Runs the scan on the same schedule as `RUSTYOND_VALUE_GC` (observe
 /// unless that switch says guard, in which case released ids are never reissued).
