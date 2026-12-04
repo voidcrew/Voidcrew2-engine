@@ -3110,6 +3110,8 @@ impl Server {
             next.map.out = client.map.out;
             next.map.phase = Phase::AwaitingRebootHandshake;
             next.map.key = client.map.key;
+            next.map.client_version = client.map.client_version;
+            next.map.build = client.map.build;
             next.map.require_hub_cert = client.map.require_hub_cert;
             clients.push(next);
         }
@@ -6593,8 +6595,12 @@ impl Server {
     /// Send the encrypted 0x0001 reply and install K_login for both directions.
     fn establish_key(&mut self, idx: usize, hs: &Handshake, seq: u16) {
         let base = session_key(hs);
-        self.clients[idx].client_version = hs.proto;
-        self.clients[idx].build = hs.build();
+        // A restarted desktop uses a shorter opening frame. Its software
+        // version belongs to the socket and was negotiated on first connect.
+        if self.clients[idx].phase != Phase::AwaitingRebootHandshake {
+            self.clients[idx].client_version = hs.proto;
+            self.clients[idx].build = hs.build();
+        }
         // Pick a K_login we control and encode the nonce so Fugue derives exactly it.
         let key = base.wrapping_add(0x1357_9bdf);
         let nonce = nonce_for_key(base, key);
@@ -9629,7 +9635,8 @@ mod tests {
 
         fn reopen(&mut self, server: &mut Server) {
             let opening = Self::opening();
-            self.send(server, C2S_HANDSHAKE, &opening.encode());
+            // The recycled desktop opening omits the initial frame's tail.
+            self.send(server, C2S_HANDSHAKE, &opening.encode()[..20]);
             assert!(server.take_logins().is_empty());
             let reply = recv_handshake(server, &mut self.stream, &mut self.reader);
             assert_eq!(reply.typ, S2C_HANDSHAKE);
@@ -9747,7 +9754,9 @@ mod tests {
                 peer.send(&mut server, C2S_LOGIN, b"guest");
             }
         }
-        let conn = server.take_logins().pop().unwrap().connection;
+        let login = server.take_logins().pop().unwrap();
+        assert_eq!((login.version, login.build), (516, MockClient::opening().build()));
+        let conn = login.connection;
         assert!(server.bind_vm_client(conn, 12));
         assert!(server.clients[0].pending_world && !server.clients[0].sent_refresh);
         // The constructor yielded before binding. Its first valid target now
