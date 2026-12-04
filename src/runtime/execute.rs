@@ -642,7 +642,7 @@ impl<'a> Vm<'a> {
                 Val::num(if *op == 0x14d { text.chars().count() } else { text.len() } as f32)
             }
             [0x5b, ..] if super::textref::parse_text_ref(&text).is_some_and(|(ty, _, _)| ty != 6) => {
-                self.locate_text(&text)
+                self.locate_text(f, stack, &text, Val::null())
             }
             [op @ (0x37 | 0x38), ..] if stack.last().is_none_or(|v| v.tag != 6
                 || (v.data as usize) < self.strings.len() + self.world.dyn_strings.borrow().len()) => {
@@ -2727,7 +2727,7 @@ impl<'a> Vm<'a> {
                 0x97 => {
                     let container = stack.pop().unwrap_or_else(Val::null);
                     let kind = stack.pop().unwrap_or_else(Val::null);
-                    let found = self.locate_type(f, kind, container);
+                    let found = self.locate_type(f, stack, kind, container);
                     if let Some(p) = &f.world.region_profile { p.object(f, found, false, "locate"); }
                     stack.push(found);
                 }
@@ -3548,9 +3548,9 @@ impl<'a> Vm<'a> {
                 0x5b => {
                     let tp = stack.pop().unwrap_or(Val::null());
                     let found = if tp.tag == 0x06 {
-                        self.locate_text(&self.string_of(tp.data))
+                        self.locate_text(f, stack, &self.string_of(tp.data), Val::null())
                     } else {
-                        self.locate_type(f, tp, WORLD)
+                        self.locate_type(f, stack, tp, WORLD)
                     };
                     if let Some(p) = &f.world.region_profile { p.object(f, found, false, "locate"); }
                     stack.push(found);
@@ -6951,15 +6951,16 @@ impl<'a> Vm<'a> {
 
     /// locate(text): a BYOND text ref, a `[tag]` ref, or a bare tag (TG's
     /// `get_armor_by_type()` passes one unwrapped). `runtime/textref.rs`.
-    fn locate_text(&self, text: &str) -> Val {
-        self.locate_text_ref(text, true).0
+    fn locate_text(&self, f: &Frame, stack: &[Val], text: &str, container: Val) -> Val {
+        let target = self.locate_text_ref(text, true).0;
+        self.observe_mutable_lifetime(f, stack, target, container)
     }
 
-    fn locate_type(&self, f: &Frame, kind: Val, container: Val) -> Val {
+    fn locate_type(&self, f: &Frame, stack: &[Val], kind: Val, container: Val) -> Val {
         // locate(ref or tag) in container: the value it names, only when it is in
         // the container (OpenDream `Builtins/LocateIn.dm`; dd.exe, probe `worldfix`).
         if kind.tag == 0x06 {
-            let found = self.locate_text(&self.string_of(kind.data));
+            let found = self.locate_text(f, stack, &self.string_of(kind.data), container);
             if found.tag == 0x00 {
                 return Val::null();
             }

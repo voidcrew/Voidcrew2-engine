@@ -1563,6 +1563,34 @@ impl<'a> Vm<'a> {
         Some(roots)
     }
 
+    /// A text address is weak. At a lookup in tick mode, a newly allocated
+    /// mutable appearance cannot occur on an older caller's hidden operand stack.
+    /// Inspect the current operands and all native roots before retiring its row.
+    pub(super) fn observe_mutable_lifetime(&self, f: &Frame, stack: &[Val], target: Val, container: Val) -> Val {
+        if target.tag != 0x29 || is_tile(target.data) { return target; }
+        {
+            let counts = self.world.ref_counts.borrow();
+            if !counts.tick_pending_object(target.data) || counts.object(target.data) != 0
+                || counts.finalizing.contains(&target.data) || counts.soft_dels.contains(&target.data) {
+                return target;
+            }
+        }
+        let Some(class) = self.heap().class_of(target.data) else { return Val::null() };
+        if !self.world.dir_set.is_mutable_class(class) || !self.datum_can_finalize(target.data, class)
+            || self.exec.current_frame.get() != f as *const Frame as usize
+            || target.data < self.exec.first_frame_object.get()
+            || self.class_method(class as usize, "Del").is_some() {
+            return target;
+        }
+        let Some(roots) = self.frame_inventory(f, stack, container) else { return target };
+        if roots.contains(&key(target)) || self.vars_view_holds(target.data, &roots) { return target; }
+        self.guard_release(&mut None, &roots, target);
+        self.retire_private_movable_views(target.data);
+        self.forget_datum(target.data, class);
+        self.heap().tombstone(target.data);
+        Val::null()
+    }
+
     fn run_released_finalizers(&self, f: &Frame, returned: Val) {
         let frame = f as *const Frame as usize;
         let released = {

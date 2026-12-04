@@ -1,0 +1,63 @@
+/world
+	tick_lag = 1
+	maxx = 1
+	maxy = 1
+	maxz = 1
+
+var/list/results = list()
+
+/proc/record(n, value)
+	var/line = "T[n]=[value]"
+	world.log << "PROBE [line]"
+	results += line
+
+/proc/copied_look(mode)
+	var/obj/source = new
+	source.icon_state = "copied"
+	var/mutable_appearance/M = new(source.appearance)
+	if(mode == 1)
+		M.filters = null
+	else if(mode == 2)
+		M.filters += filter(type="blur", size=1)
+	var/address = ref(M)
+	var/list/holder = list(M)
+	M = null
+	var/held = istype(locate(address), /mutable_appearance)
+	holder.Cut()
+	var/immediate = istype(locate(address), /mutable_appearance)
+	sleep(2)
+	record(mode+1, "[held]|[immediate]|[istype(locate(address), /mutable_appearance)]")
+
+/proc/located_look()
+	var/obj/source = new(locate(1,1,1))
+	var/mutable_appearance/M = new(source.appearance)
+	var/attached = !isnull(source.loc)
+	var/address = ref(M)
+	M = null
+	record(4, "[attached]|[istype(locate(address), /mutable_appearance)]")
+
+/proc/derived_matrix()
+	var/matrix/M = matrix(2,0,3,0,2,4)
+	var/address = ref(M)
+	var/image/I = image(null)
+	I.transform = M
+	var/snapshot = I.appearance
+	M = null
+	var/held = istype(locate(address), /matrix)
+	var/matrix/A = snapshot:transform
+	A.c = 9
+	var/matrix/B = snapshot:transform
+	var/image/copy = new(snapshot)
+	var/matrix/C = copy.transform
+	record(5, "[held]|[A.c]|[B.c]|[C.c]")
+
+/world/New()
+	..()
+	spawn(1)
+		for(var/i in 0 to 2)
+			copied_look(i)
+		located_look()
+		derived_matrix()
+		if(world.params["oracle"])
+			text2file(jointext(results, "\n"), "oracle_appearanceowners.txt")
+		del(world)
