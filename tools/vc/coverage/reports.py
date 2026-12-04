@@ -53,7 +53,6 @@ IMPACTS = {
     "mouse_over_pointer":"Hovering over an interactive object can leave the wrong cursor when the game supplies a pointer icon.",
     "mouse_drag_pointer":"Dragging an object can lose the custom drag cursor that signalled an available action.",
     "mouse_drop_pointer":"A valid drop target can show the wrong cursor while an object is dragged over it.",
-    "mouse_drop_zone":"Dropping an item onto a dynamically toggled drop target can fail because runtime mouse_drop_zone writes never reach the client.",
     "show_verb_panel":"A player can keep a stale verb panel after the game changes its visibility.",
     "default_verb_category":"Verbs can stay on the wrong tab after a change of default category.",
     "control_freak":"Keyboard shortcuts or default client controls can keep responding after the game changes input policy.",
@@ -106,12 +105,6 @@ IMPACTS = {
     "startup":"Players can be handed a destination for a child world that never starts.",
     "missile":"A projectile visual requested by the game can be missing.",
     # Newly decided WP186 gaps:
-    "browse":"Opening a browser window backed by a compile-time HTML resource (such as asset cache validation on login) shows raw path text instead of the page.",
-    "output":"Sending a compile-time HTML file to a skin control (such as the typing indicator spy) delivers the filename string instead of HTML, and output(null, ctl) fails to clear.",
-    "winset":"List-form winset calls (such as enabling browser devtools) corrupt special characters like '+' because values are not URL-encoded.",
-    "winclone":"Cloning a map popup window during early login can be dropped or arrive ahead of the skin definition.",
-    "winshow":"Showing or hiding a popup window during early login can be dropped or arrive ahead of the skin definition.",
-    "particles":"Particle effects (fire, smoke, weather, sparks, echolocation) are completely invisible to players because atom.particles is never serialized on the wire.",
     "appearance":"Copying an atom's appearance directly via atom.appearance = other can leave stale visuals on screen until another update flushes, and vars[\"appearance\"] reads null.",
     "gender":"Chat emotes and examine messages using BYOND pronoun macros (\\he/\\him/\\his/\\himself) drop pronouns completely, leaving broken sentences.",
     "x":"Moving an object by assigning atom.x directly silently leaves it on its old tile instead of relocating it.",
@@ -151,18 +144,11 @@ IMPACTS = {
     "address":"Local-host comparisons and logs reading world.address always see null instead of the server IP.",
     "internet_address":"Ban logs, DB metadata, and admin links formatting world.internet_address always see null.",
     "sleep_offline":"Empty servers keep ticking at full rate because world.sleep_offline is never read by the tick loop.",
-    "hub_password":"Hub configuration reads world.hub_password as null and no BYOND hub reporting occurs.",
     "host":"Host-key checks reading world.host always see an empty string.",
-    "hub":"Hub listings never publish because world.hub is ignored by the server.",
-    "status":"Hub status strings written to world.status are never published to external status queries.",
-    "game_state":"Server state values stored in world.game_state are never read or exposed.",
     "reachable":"Admin server diagnostics checking !world.reachable always report the server as unreachable.",
     "cache_lifespan":"Setting world.cache_lifespan has no resource-cache TTL effect and reading it returns null instead of DreamDaemon's write-only error.",
     "error":"Game error handlers calling ..() inside /world/Error() emit an unimplemented-proc error instead of default runtime logging.",
-    "export":"Outbound HTTP/BYOND requests via world.Export() (TGS, BYOND member checks, ahelp relay) and client.Export() (round-end audio preload) fail and return null.",
     "isbyondmember":"BYOND-membership checks always return 0 even for member accounts and fail on ..().",
-    "dir":"Setting client.dir has no effect on viewport orientation or movement controls.",
-    "color":"Screen-wide color filters applied to client.color (flashes, hallucinations, night-vision tint) never appear on the player's screen.",
     "next":"Regex loops that seek or rewind a global regex by writing R.next = N ignore the write and skip or miss matches.",
 }
 
@@ -176,16 +162,10 @@ def impact(row):
         return "Calling ..() inside a /datum/Del() override logs a spurious unimplemented-proc runtime error."
     if row.id == "ref:/operator/%3c%3c/output":
         return IMPACTS["output_op"]
-    if row.id == "call:dm/browse/b7b82c94028c74131ce8":
-        return "On login, asset-cache validation receives literal filename text instead of validate_assets.html, breaking client asset verification."
-    if row.id == "call:dm/output/d636fbca02a1dc8e3db3":
-        return "The typing-indicator helper receives literal filename text instead of typing_indicator.html, breaking typing indicators."
-    if row.id.startswith("call:dm/winset/") and "| list(" in row.label:
-        return "List-form winset calls (such as enabling browser devtools with '+devtools') corrupt encoded parameters in DreamSeeker."
-    if row.id.startswith("call:dm/winclone/"):
-        return "Cloning popupwindow for map popups during early login can be dropped or arrive before the skin is installed."
-    if row.id.startswith("call:dm/winshow/"):
-        return "Showing or hiding popup/browser windows during early login can be dropped or arrive before the skin is installed."
+    if row.id.startswith(("call:dm/browse/","call:dm/output/","call:dm/winclone/","call:dm/winshow/")) or (
+        row.id.startswith("call:dm/winset/") and "| list(" in row.label
+    ):
+        return row.reason
     if row.id == "call:dm/link/8efa679e743ff61d809a":
         return "Opening the admin sendmaps debug-profiler window fails because server debug-profile topics are unimplemented."
     if ".reconnect" in row.label:
@@ -204,6 +184,8 @@ def impact(row):
         "browseopt":"browse","winoutput":"output","winset":"winset","winclone":"winclone","winshow":"winshow",
     }
     key = aliases.get(leaf, leaf)
+    if key in {"mouse_drop_zone","browse","output","winset","winclone","winshow","particles","hub_password","hub","status","game_state","export","dir","color"} and row.reason:
+        return row.reason
     if key in IMPACTS:
         return IMPACTS[key]
     location = row.examples[0].split("/")[-1].split(":")[0] if row.examples else row.label
@@ -220,7 +202,6 @@ def link(loc,meta):
 
 def regen_command(meta):
     parts = [
-        "py -3.11 -B C:/Users/you/code/tg-tools/rdheavy/heavy.py run fixture --owner wp186 --",
         "py -3.11 -B tools/vc/coverage/generate.py",
         f'--game "{meta["game"]}"',
         f'--ref "{meta["ref"]}"',
@@ -228,10 +209,10 @@ def regen_command(meta):
     if meta["dmb"]:
         parts.append(f'--dmb "{meta["dmb"]}"')
     parts.append(f'--fixture-cache "{meta["cache"]}"')
-    if meta.get("engine_bin"):
-        parts.append(f'--run-fixtures --engine "{meta["engine_bin"]}"')
-    elif meta.get("results_path"):
+    if meta.get("results_path"):
         parts.append(f'--fixture-results "{meta["results_path"]}"')
+    if meta.get("parity_receipt"):
+        parts.append(f'--client-parity "{meta["parity_receipt"]}"')
     if meta.get("baseline_path"):
         parts.append(f'--baseline "{meta["baseline_path"]}"')
     parts.append(f'--out "{meta["out"]}"')
@@ -307,8 +288,8 @@ def write(cat,meta,out):
 
     if baseline:
         gaps += [
-            "","## New gaps since WP179","",
-            f"{len(all_new_gaps)} game-used rows moved to `partial`, `name only`, or `absent` since WP179 ({len(new_gaps_from_unresolved)} newly decided from WP179's 586 unresolved rows, plus {len(downgraded_gaps)} previously `implemented` rows downgraded to `partial` after deeper source/differential inspection). Top 40 include what a player would see.",""
+            "","## New gaps versus the comparison matrix","",
+            f"{len(all_new_gaps)} game-used rows moved to `partial`, `name only`, or `absent` since the comparison matrix ({len(new_gaps_from_unresolved)} newly decided from previously unresolved rows, plus {len(downgraded_gaps)} previously `implemented` rows downgraded to `partial` after deeper source/differential inspection). Top 40 include what a player would see.",""
         ]
         for i,row in enumerate(all_new_gaps,1):
             prev_st = baseline[row.id]["engine"] if row.id in baseline else "(new)"
@@ -336,7 +317,7 @@ def write(cat,meta,out):
     checked = check(out,meta["game"],cat,ranked)
     groups = totals(cat)
     report = [
-        "# WP186 coverage inventory","",
+        "# Runtime coverage inventory","",
         f"{len(cat):,} feature rows. {len(used):,} have game use. {sum(bool(r.tests) for r in cat.values()):,} have exercise evidence ({sum(bool(r.verdict()) for r in cat.values()):,} with executed differential verdicts). The ranked work and new gaps are in [gaps.md](gaps.md) and the complete evidence is in [matrix.tsv](matrix.tsv).","",
         "## Coverage by category","",
         "| Category | Rows | Implemented | Partial | Name only | Absent | Needs client | Unresolved | Tested | Game-used |",
@@ -351,8 +332,8 @@ def write(cat,meta,out):
         base_unres_used = [r_id for r_id, br in baseline.items() if int(br["game_sites"] or 0) > 0 and not br["engine"]]
         now_by_status = Counter((cat[r_id].status or "unresolved") if r_id in cat else "removed" for r_id in base_unres_used)
         report += [
-            "","## Resolution of WP179's 586 unresolved game-used rows","",
-            f"Of WP179's {len(base_unres_used):,} unresolved game-used rows, **{len(base_unres_used) - now_by_status['unresolved']:,}** are now decided and **{now_by_status['unresolved']:,}** remain unresolved:","",
+            "","## Resolution of previously unresolved game-used rows","",
+            f"Of the baseline's {len(base_unres_used):,} unresolved game-used rows, **{len(base_unres_used) - now_by_status['unresolved']:,}** are now decided and **{now_by_status['unresolved']:,}** remain unresolved:","",
             "| New status | Rows | Share |",
             "|---|---:|---:|",
         ]
@@ -377,8 +358,8 @@ def write(cat,meta,out):
             if r.count and not r.status:
                 now_used_unres[r.category] += 1
         report += [
-            "","## Before vs After by category (WP179 -> WP186)","",
-            "| Category | WP179 Unres (used) | WP186 Unres (used) | WP179 Impl | WP186 Impl | WP179 Gaps | WP186 Gaps | WP186 Needs client |",
+            "","## Coverage by category compared with the baseline","",
+            "| Category | Baseline Unres (used) | Current Unres (used) | Baseline Impl | Current Impl | Baseline Gaps | Current Gaps | Current Needs client |",
             "|---|---:|---:|---:|---:|---:|---:|---:|"
         ]
         all_cats = sorted(set(base_cat_counts) | set(groups))

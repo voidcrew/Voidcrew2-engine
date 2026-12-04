@@ -40,7 +40,7 @@ def enrich(cat,game):
     db_ops = {"Open":"OPEN","Close":"CLOSE","Error":"ERROR_CODE","ErrorMsg":"ERROR","Add":"QUERY_ADD",
               "Execute":"QUERY_EXEC","NextRow":"QUERY_NEXT","Reset":"QUERY_RESET","RowsAffected":"QUERY_ROWS_AFFECTED",
               "Columns":"ROW_COLUMN_NAMES","GetColumn":"ROW_COLUMN_VALUE","GetRowData":"ROW_LIST","Clear":"QUERY_CLEAR"}
-    published_skin = locate(SERVER,r'\.send\(S2C_SKIN_TEXT, &skin_text')
+    published_skin = in_function(SERVER,"send_skin",r'\.send\(S2C_SKIN_TEXT,')
     browse_send = locate(MAIN,r'server\.send_to_clients\(&clients, net::messages::S2C_BROWSE,')
     winset_send = locate(MAIN,r'server\.send_to_clients\(&clients, net::messages::S2C_WINSET,')
     output_send = locate(MAIN,r'server\.send_to_clients\(&clients, net::messages::S2C_OUTPUT,')
@@ -51,10 +51,9 @@ def enrich(cat,game):
     verb_dispatch = locate(MAIN,r'Command::Verb\(verb\) => dispatch_verbs')
     quit_handler = locate(SERVER,r'C2S_QUIT =>')
 
-    browse_drops_res = not in_function(EXEC,"browse_body",r"0x0c")
-    output_drops_res = bool(locate(EXEC,r"text: self\.wire_text\(text\)"))
-    winset_no_encode = not in_function(EXEC,"winset_params",r"url_encode")
-    winclone_unsynced = not in_function(SERVER,"skin_dependent",r"S2C_WINCLONE|S2C_WINSHOW")
+    browse_file = in_function(EXEC,"queue_browse","browse_file")
+    output_file = in_function(EXEC,"queue_output","output_file")
+    list_winset = in_function(EXEC,"winset_text","list_to_params")
 
     for row in cat.values():
         leaf = row.label.rsplit("/",1)[-1]
@@ -117,6 +116,10 @@ def enrich(cat,game):
         others = [(p,n) for p,ss in production_sources() for n,s in ss if '"'+leaf+'"' in s and p!=dispatch]
         if not others:
             assign(cat[ref_id(path)],"name only",[locate(dispatch,'"'+leaf+'"',start,start+6),locate(dispatch,"unimplemented built-in proc")],"Recognized world method; no production default handling was found.")
+    assign(cat[ref_id("/world/proc/Export")],"partial",[in_function(rt_lifecycle,"world_export","park_native_query"),locate("src/runtime/export.rs","fn http_target"),locate("src/runtime/export.rs","Self::Topic")],
+           "The calling proc sleeps during loopback Topic and HTTP or operator-configured numeric HTTP GETs. HTTP returns status, headers and a content file. Unsupported destinations and forms return null.")
+    assign(cat[ref_id("/client/proc/Export")],"partial",[in_function(client,"client_builtin","##action=load_rsc"),locate(SERVER,"C2S_FILE_RESULT =>")],
+           "Compiled sound preload offers a resource and resumes the caller on a client result. Other client export actions return null.")
 
     # Remaining world procs (New, Tick, Topic, Error).
     assign(cat[ref_id("/world/proc/New")],"implemented",[locate(MAIN,r'proc_index\.get\("/world/New"\)'),locate(dispatch,r'\("/world", &\["New",')],
@@ -186,16 +189,17 @@ def enrich(cat,game):
         ("address","Listed in WORLD_VARS only; always reads null and is never populated with the server IP."),
         ("internet_address","Listed in WORLD_VARS with read-only check; always reads null and never queries public IP/hub."),
         ("sleep_offline","Hardcoded 1.0 in world_fields; zero production reads anywhere in src/ and never pauses ticks when offline."),
-        ("hub_password","Listed in WORLD_VARS only; reads null (stock DD returns a non-null string) and no hub protocol exists."),
         ("host","Hardcoded empty string in world_fields with read-only check; never populated from host identity."),
-        ("hub","Listed in WORLD_VARS only; disconnected from CLI --hub and no hub reporting exists."),
-        ("status","Listed in WORLD_VARS only; never read or published to hub/status queries."),
-        ("game_state","Hardcoded 0.0 in world_fields; never read by the engine or network layer."),
         ("reachable","Listed in WORLD_VARS with read-only check; always reads null with no hub reachability check."),
     ]:
         start = int(locate(MAIN,r"const WORLD_VARS:").rsplit(":",1)[1]) - 1
         ev = locate(MAIN,'"' + leaf + '"',start,start+15) or locate(MAIN,rf'id_of\("{leaf}"\)')
         assign(cat[ref_id("/world/var/"+leaf)],"name only",[ev],reason)
+    for leaf in ("status","hub","game_state"):
+        assign(cat[ref_id("/world/var/"+leaf)],"partial",[locate(state,rf'Some\("{leaf}"|"{leaf}"\)'),locate(MAIN,"world_text_fields")],
+               "Compiled defaults and local assignments are visible to DM. Hub publication is outside the runtime.")
+    assign(cat[ref_id("/world/var/hub_password")],"partial",[locate(MAIN,"Vm::md5_text\(hub_setting"),in_function(state,"set_dm_world_field","hub_password")],
+           "Default reads as the empty-input digest. The nonempty service-dependent setting is unverified.")
     assign(cat[ref_id("/world/var/cache_lifespan")],"absent",[locate(MAIN,r"const WORLD_VARS:"),locate(layout,r"fn parse_world_settings|world_settings") or locate(layout,r"tile_w")],
            "Omitted from WORLD_VARS and skipped during DMB world-settings load; reads null instead of DD's write-only error and has no cache-TTL effect.")
 
@@ -257,8 +261,8 @@ def enrich(cat,game):
            "Flag-coerced, preserved in appearances, and published on images via IMAGE_OVERRIDE_BIT.")
     assign(cat[ref_id("/atom/var/appearance")],"partial",[locate(appearance,r"fn copy_appearance_vars\("),locate(EXEC,r"write_appearance")],
            "Reading/interning and static immutability work, but atom.appearance = x never emits MapMutation::Visual for wire flush and atom.vars[\"appearance\"] bypasses hooks.")
-    assign(cat[ref_id("/atom/var/mouse_drop_zone")],"partial",[locate(state,r'"mouse_drop_zone"'),locate(appearance,r'"mouse_drop_zone"')],
-           "Flag-coerced in VM storage and saved in savefiles, but completely omitted from runtime wire appearance publication.")
+    assign(cat[ref_id("/atom/var/mouse_drop_zone")],"implemented",[locate(WIRE,r"const MOUSE_DROP_ZONE"),in_function(WIRE,"live_word",r'"mouse_drop_zone"')],
+           "A runtime write marks the atom visual and sets bit 0x100 of the appearance word, so the client gets a new appearance and a rebind.")
     assign(cat[ref_id("/image/var/loc")],"implemented",[locate(client_images,r"IMAGE_VISUAL_VARS"),locate(net_images,r"0x0033|0x0035|ImageEvent")],
            "Weakly attached image target watched for visual updates and encoded in s2c 0x0033/0x0035.")
     for leaf in ("key","ckey"):
@@ -266,8 +270,8 @@ def enrich(cat,game):
                "Runtime assignment syncs key/ckey and enforces uniqueness, but compile-time key defaults do not initialize mob.key/ckey and rewriting on an attached mob skips transfer.")
 
     # Atom/movable vars (remaining 9).
-    assign(cat[ref_id("/atom/movable/var/particles")],"name only",[locate(MAIN,r'"particles"'),locate(appearance,r'"/particles"')],
-           "Stored only as a plain heap slot with /particles datum var metadata; zero runtime particle simulation or wire serialization.")
+    assign(cat[ref_id("/atom/movable/var/particles")],"partial",[locate("src/net/particles.rs",r"pub\(crate\) fn frames\("),locate(SERVER,r"fn flush_particles\("),locate("src/net/server/map_link.rs",r"fn publish_particles\(")],
+           "The definition is sent in the particles slot of the holder's record and cleared with 0xffff; the client simulates. The miniature covers live field changes, persistence and detachment. In-place list edits and list-form transforms remain unverified.")
     assign(cat[ref_id("/atom/movable/var/step_size")],"name only",[locate(MAIN,r'"step_size"'),locate(EXEC,r'"step_size"')],
            "Seeded default 32.0 and saved-var entry only; zero executable reads anywhere in src/ and ignored by step().")
     assign(cat[ref_id("/atom/movable/var/locs")],"partial",[locate(appearance,r"fn locs_of\("),locate(appearance,r"fn bound_cells\(")],
@@ -462,21 +466,17 @@ def enrich(cat,game):
             api = parts[1] if len(parts) > 1 else ""
             feat = row.label
             if channel == "dm":
-                if api == "browse" and browse_drops_res and re.match(r"^dm browse\('[^']+'",feat):
-                    assign(row,"partial",[locate(EXEC,r"fn browse_body\("),browse_send],
-                           "browse_body() only reads runtime file() (0x27) and sends compile-time 'file' resource (0x0c) as literal path text.")
-                elif api == "output" and output_drops_res and re.match(r"^dm output\('[^']+'",feat):
-                    assign(row,"partial",[locate(EXEC,r"text: self\.wire_text\(text\)"),output_send],
-                           "WinOutput (0x10b) renders compile-time 'file' resource (0x0c) via wire_text as literal path text instead of HTML contents.")
-                elif api == "winset" and winset_no_encode and "| list(" in feat:
-                    assign(row,"partial",[locate(EXEC,r"fn winset_params\("),winset_send],
-                           "winset_params() joins list arguments without URL-encoding values (breaking e.g. '+devtools') and omits '=' on null.")
+                if api in ("browse","output") and re.match(r"^dm (browse|output)\('[^']+'",feat):
+                    assign(row,"needs a client",[browse_file if api == "browse" else output_file,file_send],
+                           "Compiled files use the file offer and pull path. This game control's presentation requires a client.")
+                    row.client_check = smallest_check(row)
+                elif api == "winset" and "| list(" in feat:
+                    assign(row,"needs a client",[list_winset,winset_send],
+                           "List keys and values use the DM parameter encoder. The effect of these particular window settings requires a client.")
+                    row.client_check = smallest_check(row)
                 elif api == "winset" and "command=.reconnect" in feat:
                     assign(row,"partial",[winset_send,quit_handler],
                            "Server transmits S2C_WINSET for command=.reconnect, but full second-session DreamSeeker UI usability after reconnect remains unverified.")
-                elif api in ("winclone","winshow") and winclone_unsynced:
-                    assign(row,"partial",[locate(SERVER,r"fn skin_dependent\("),frame_send],
-                           f"S2C_{api.upper()} is omitted from skin_dependent(), so pre-skin or StartingClient calls are dropped or sent ahead of S2C_SKIN_TEXT.")
                 elif api == "link" and "?debug=profile" in feat:
                     assign(row,"partial",[locate(EXEC,r"S2C_LINK"),frame_send],
                            "Server emits S2C_LINK, but the target debug-profile topic (c2s 0x001d/0x00b5) is unimplemented.")
