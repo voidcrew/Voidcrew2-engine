@@ -519,7 +519,7 @@ impl ServerConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    AwaitingRebootAck,
+    AwaitingRebootHandshake,
     Handshake,
     AwaitingLogin,
     /// No VM login or world traffic while the member lacks a verdict.
@@ -3034,7 +3034,7 @@ fn link_local_frame(phase: Phase, typ: u16) -> bool {
     match phase {
         Phase::Handshake => typ == C2S_HANDSHAKE,
         Phase::AwaitingLogin => typ == C2S_HANDSHAKE,
-        Phase::AwaitingRebootAck | Phase::DoorHold { .. } | Phase::AwaitingAdmission | Phase::StartingClient
+        Phase::AwaitingRebootHandshake | Phase::DoorHold { .. } | Phase::AwaitingAdmission | Phase::StartingClient
         | Phase::AwaitingCertificate { .. } | Phase::Redirecting { .. } | Phase::Quitting { .. } => false,
         Phase::Active => matches!(typ,
             C2S_HANDSHAKE | C2S_RESDECLARE | C2S_RESOURCE |
@@ -3118,13 +3118,12 @@ impl Server {
             // The link keeps the menu setting its client already has until the next world changes it.
             next.show_popup_menus = client.show_popup_menus;
             next.reader = client.reader;
+            next.reader.set_max_payload(Some(self.limits.config().max_preadmit_frame_bytes));
             next.door_pass = client.door_pass;
             next.map.out = client.map.out;
-            next.map.phase = Phase::AwaitingRebootAck;
+            next.map.phase = Phase::AwaitingRebootHandshake;
             next.map.key = client.map.key;
-            next.map.seq = client.map.seq;
-            next.map.display_key = client.map.display_key;
-            next.map.computer_id = client.map.computer_id;
+            next.map.client_version = client.map.client_version;
             next.map.build = client.map.build;
             next.map.require_hub_cert = client.map.require_hub_cert;
             clients.push(next);
@@ -6507,17 +6506,16 @@ impl Server {
         // All other bodies are encrypted with K_login.
         let key = self.clients[idx].key.ok_or("no session key")?;
         let plain = decrypt_body(&f.payload, key).map_err(|_| "bad body checksum".to_string())?;
-        if self.clients[idx].phase == Phase::AwaitingRebootAck {
+        if self.clients[idx].phase == Phase::AwaitingRebootHandshake {
             // Track the lifecycle without recording any message bodies.
             self.clients[idx].ui_event("world_reboot_wait", typ, 0);
-            if typ == WORLD_REBOOT {
-                self.refuse_if_topic_banned(idx)?;
-                let phase = if self.config.strict_login() { Phase::AwaitingAdmission } else { Phase::Active };
-                self.clients[idx].phase = phase;
-                self.logins.push(self.clients[idx].login_event());
-                if !self.hold_login(idx) { self.send_init_burst(idx); }
-            }
-            return Ok(());
+            // The transport is still sequenced under the old key. Only its
+            // next opening handshake can start admission to the new world.
+            return match typ {
+                C2S_HANDSHAKE => self.on_handshake(idx, seq, &plain),
+                C2S_QUIT => self.receive_command(idx, typ, plain),
+                _ => Ok(()),
+            };
         }
         if typ == C2S_CONNECTION_TEST {
             return Err(self.answer_connection_test(idx));
@@ -6610,8 +6608,12 @@ impl Server {
     /// Send the encrypted 0x0001 reply and install K_login for both directions.
     fn establish_key(&mut self, idx: usize, hs: &Handshake, seq: u16) {
         let base = session_key(hs);
-        self.clients[idx].client_version = hs.proto;
-        self.clients[idx].build = hs.build();
+        // A restarted desktop uses a shorter opening frame. Its software
+        // version belongs to the socket and was negotiated on first connect.
+        if self.clients[idx].phase != Phase::AwaitingRebootHandshake {
+            self.clients[idx].client_version = hs.proto;
+            self.clients[idx].build = hs.build();
+        }
         // Pick a K_login we control and encode the nonce so Fugue derives exactly it.
         let key = base.wrapping_add(0x1357_9bdf);
         let nonce = nonce_for_key(base, key);
@@ -8488,6 +8490,17 @@ mod tests {
         assert_eq!(server.clients.len(), 1);
         assert_eq!(server.clients[0].conn_id, second.connection);
         assert_eq!(server.clients[0].display_key, "door fixture");
+
+        // A fresh world runs the ordinary door check on the carried socket.
+        // Its old, already-consumed pass cannot admit a new DM client.
+        let config = (*server.config).clone();
+        let links = server.recycle_links();
+        returning.read_until(WORLD_REBOOT);
+        let mut restarted = Server::bind_round(config, Some(links), None).unwrap();
+        returning.reopen(&mut restarted);
+        returning.send(&mut restarted, C2S_LOGIN, b"guest");
+        assert!(returning.read_until(S2C_LINK).iter().any(|(kind, _)| *kind == S2C_LINK));
+        assert!(restarted.take_logins().is_empty());
     }
 
     #[test]
@@ -9607,15 +9620,22 @@ mod tests {
     }
 
     impl MockClient {
-        fn handshake(server: &mut Server, addr: SocketAddr) -> Self {
-            let mut stream = TcpStream::connect(addr).unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let hs = Handshake {
+        fn opening() -> Handshake {
+            Handshake {
                 proto: 516,
                 field2: 276,
                 field3: 0x1122_3344,
                 extra1: (0x0694 << 16) | 7,
-            };
+            }
+        }
+
+        fn handshake(server: &mut Server, addr: SocketAddr) -> Self {
+            Self::open_stream(server, TcpStream::connect(addr).unwrap())
+        }
+
+        fn open_stream(server: &mut Server, mut stream: TcpStream) -> Self {
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let hs = Self::opening();
             let base = session_key(&hs);
             stream.write_all(&encode_frame(C2S_HANDSHAKE, &hs.encode()).unwrap()).unwrap();
             server.poll(Duration::ZERO).unwrap();
@@ -9624,6 +9644,18 @@ mod tests {
             let plain = decrypt_body(&reply.payload, base).unwrap();
             let key = login_key(base, &plain[11..]);
             Self { stream, reader, key, seq: 7 }
+        }
+
+        fn reopen(&mut self, server: &mut Server) {
+            let opening = Self::opening();
+            // The recycled desktop opening omits the initial frame's tail.
+            self.send(server, C2S_HANDSHAKE, &opening.encode()[..20]);
+            assert!(server.take_logins().is_empty());
+            let reply = recv_handshake(server, &mut self.stream, &mut self.reader);
+            assert_eq!(reply.typ, S2C_HANDSHAKE);
+            let base = session_key(&opening);
+            let plain = decrypt_body(&reply.payload, base).unwrap();
+            self.key = login_key(base, &plain[11..]);
         }
 
         pub(super) fn login(server: &mut Server, addr: SocketAddr) -> Self {
@@ -9661,6 +9693,34 @@ mod tests {
             self.stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             quiet
         }
+    }
+
+    #[test]
+    fn connections_can_arrive_and_leave_during_reboot() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
+        let mut server = Server::bind(config.clone()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut quitting = MockClient::login(&mut server, addr);
+        let first = server.take_logins().pop().unwrap().connection;
+        assert!(server.bind_vm_client(first, 11));
+        let leaving = MockClient::login(&mut server, addr);
+        let second = server.take_logins().pop().unwrap().connection;
+        assert!(server.bind_vm_client(second, 12));
+
+        let links = server.recycle_links();
+        quitting.read_until(WORLD_REBOOT);
+        drop(leaving);
+        let incoming = TcpStream::connect(addr).unwrap();
+        let mut server = Server::bind_round(config, Some(links), None).unwrap();
+        quitting.send(&mut server, C2S_QUIT, &[]);
+        assert_eq!(quitting.read_until(S2C_QUIT).last().unwrap().1, [0, 0]);
+        let mut arriving = MockClient::open_stream(&mut server, incoming);
+        arriving.send(&mut server, C2S_LOGIN, b"guest");
+        let logins = server.take_logins();
+        assert_eq!(logins.len(), 1);
+        assert!(logins[0].connection > second);
+        assert!(server.clients.iter().all(|c| c.conn_id != second));
+        assert!(server.take_closed_clients().is_empty());
     }
 
     #[derive(Clone, Copy)]
@@ -9703,10 +9763,13 @@ mod tests {
                 peer.read_until(WORLD_REBOOT);
                 server = Server::bind_round(config, Some(links), None).unwrap();
                 server.set_world(scene());
-                peer.send(&mut server, WORLD_REBOOT, &[]);
+                peer.reopen(&mut server);
+                peer.send(&mut server, C2S_LOGIN, b"guest");
             }
         }
-        let conn = server.take_logins().pop().unwrap().connection;
+        let login = server.take_logins().pop().unwrap();
+        assert_eq!((login.version, login.build), (516, MockClient::opening().build()));
+        let conn = login.connection;
         assert!(server.bind_vm_client(conn, 12));
         assert!(server.clients[0].pending_world && !server.clients[0].sent_refresh);
         // The constructor yielded before binding. Its first valid target now
