@@ -46,11 +46,26 @@ var/global/seen
 		;
 	text2file("background_parked=[seen >= 0 && seen < progress] done=[progress]", "census.txt")
 
+// A foreground proc that already tripped the warning can sleep and loop again.
+// Capture whether that second loop behaves as a fresh foreground slice.
+/proc/after_warning()
+	for(var/i = 0; i < 1100000; ++i)
+		;
+	sleep(world.tick_lag)
+	progress = 0
+	seen = -1
+	spawn(0)
+		seen = progress
+	for(progress = 0; progress < 1100000; ++progress)
+		;
+	text2file("second_foreground_limit=[seen == 1048575] done=[progress]", "census.txt")
+
 /world/New()
 	..()
 	spawn(0)
 		for(var/i = 0; i <= 5; ++i)
 			foreground(i)
 		background()
+		after_warning()
 		text2file("done", "census.txt")
 		shutdown()
