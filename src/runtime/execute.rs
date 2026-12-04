@@ -7998,7 +7998,8 @@ fn list_index_in_bounds(f: &Frame, lst: Val, idx: Val) -> Result<(), String> {
     if f.lists().is_alist(lst.data) {
         return Ok(());
     }
-    let len = if let Some((owner, kind)) = f.world.contents.borrow().atom_of_view(lst.data) {
+    let atom_view = f.world.contents.borrow().atom_of_view(lst.data);
+    let len = if let Some((owner, kind)) = atom_view {
         if kind == 0x0b {
             return Ok(());
         }

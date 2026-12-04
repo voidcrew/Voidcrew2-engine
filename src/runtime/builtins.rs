@@ -672,9 +672,8 @@ impl<'a> Vm<'a> {
 
     /// `list -= value` removes the last copy of each item in place, with its value.
     pub(crate) fn dm_sub_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
-        if a.tag == 0x28
-            && let Some((owner, kind)) = f.world.contents.borrow().atom_of_view(a.data)
-        {
+        let atom_view = (a.tag == 0x28).then(|| f.world.contents.borrow().atom_of_view(a.data)).flatten();
+        if let Some((owner, kind)) = atom_view {
             if kind == 0x0b {
                 let rm = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
                 for turf in rm {
@@ -1293,8 +1292,9 @@ impl<'a> Vm<'a> {
                     for arg in argv {
                         removed += self.remove_atom_contents(f, owner, *arg);
                     }
+                    // dd.exe's contents.Remove returns 0 after detaching the atom.
                     return Ok(if name == "Remove" {
-                        Val::num(f32::from(u8::from(removed > 0)))
+                        Val::num(0.0)
                     } else {
                         Val::num(removed as f32)
                     });
