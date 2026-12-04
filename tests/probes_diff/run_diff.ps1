@@ -94,6 +94,8 @@ $seqSpecs = @{
         't1' = @('start_wait', 'run_alongside', 't1')
     }
     'cov_worldvars' = @{
+        # world.Export parks t11; poll it until the reply is in (until prefix below).
+        't11' = @('t11', 't11')
         't12' = @('cov_wv_tick_step', 'cov_wv_tick_step', 't12')
     }
     'staticreceiver' = @{
@@ -778,6 +780,7 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
             } else {
                 $idxs = @($procNames | ForEach-Object { [int]$procMap[$_] })
                 $until = ''
+                if ($name -eq 'cov_worldvars' -and $key -eq 't11') { $until = 'null=' }
                 if ($name -eq 'loopbudget') {
                     $until = switch ($key) {
                         't3' { 's0;r=' }

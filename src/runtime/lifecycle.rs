@@ -297,6 +297,21 @@ impl Vm<'_> {
         Val::null()
     }
 
+    /// Waits up to `limit` while an export worker is still running and none has
+    /// finished. The `--exec-seq` harness calls this once per tick, standing in for
+    /// the wall time a tick takes on a served world.
+    pub(crate) fn wait_for_export_progress(&self, limit: std::time::Duration) {
+        let end = std::time::Instant::now() + limit;
+        loop {
+            let exports = self.lifecycle.exports.borrow();
+            if exports.is_empty() || exports.iter().any(|(_, w)| w.is_finished()) || std::time::Instant::now() >= end {
+                return;
+            }
+            drop(exports);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     pub(super) fn finish_exports(&self) {
         let completed: Vec<_> = self.lifecycle.exports.borrow_mut()
             .extract_if(.., |(_, worker)| worker.is_finished()).collect();

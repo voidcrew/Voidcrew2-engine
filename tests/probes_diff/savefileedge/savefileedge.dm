@@ -121,7 +121,20 @@
 
 // A file that is not a savefile: reads give null, writes through << raise
 // "savefile is read-only", and the file stays as it was.
+// dd.exe's choice between read-only and auto-recovery also depends on the
+// savefiles the process used before (docs/savefile-format.md). The harness runs
+// each check in a fresh rustyond process, so dd.exe runs this one before any
+// other check: the shared oracle's world/New reaches this one through ..() first.
+var/global/t19_first
+
+/world/New()
+	..()
+	t19_first = t19_run()
+
 /proc/t19()
+	return isnull(t19_first) ? t19_run() : t19_first
+
+/proc/t19_run()
 	fdel("tmp/t19.sav")
 	fdel("tmp/t19_bad_000.sav")
 	fdel("tmp/t19_bad_000.txt")
