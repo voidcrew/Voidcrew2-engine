@@ -36,6 +36,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_area_keep_members", 2, area_keep_members),
         entry("rd_area_count_type", 2, area_count_type),
         entry("rd_class_certify", 2, certify::certify),
+        entry("rd_legacy_class_table", 0, legacy_class_table),
         entry("rd_image_define", 2, define),
         entry("rd_world_hash", 5, hash),
         entry("rd_level_finish_air", 6, crate::engine::planet::bridge::v2::finish_air),
@@ -257,40 +258,56 @@ pub(crate) fn class_field(vm: &Vm, class: u32, name: &str) -> Option<Val> {
 // The exporter supplies the weighted roll. At definition time verify its result
 // is in the reviewed domain; installing the chosen image performs no second roll.
 pub(super) fn legacy_state(path: &str, state: &str) -> bool {
-    let numbered = |prefix: &str, first: u8, last: u8| {
-        state
-            .strip_prefix(prefix)
-            .is_some_and(|suffix| (first..=last).any(|n| n.to_string() == suffix))
+    legacy_states(path).is_none_or(|states| states.iter().any(|s| s == state))
+}
+
+/// The engine's own copy of the game's terrain table (`rd_class_declarations()`,
+/// the classes with a `legacy_version`), used only until the game certifies its
+/// classes through `rd_class_certify`. `None` means any icon state. The game's
+/// unit test `rustdream_class_tables` compares this copy through
+/// `rd_legacy_class_table`, so it cannot drift from the certified table unseen.
+fn legacy_states(path: &str) -> Option<Vec<String>> {
+    let numbered = |prefix: &str, first: u8, last: u8, base: bool| -> Vec<String> {
+        base.then(|| prefix.to_string()).into_iter().chain((first..=last).map(|n| format!("{prefix}{n}"))).collect()
     };
-    match path {
-        "/turf/open/floor/plating/rubble" => matches!(
-            state,
-            "rubblefull" | "rubbleslab" | "rubbleplate" | "rubblepillar"
-        ),
-        "/turf/open/floor/plating/tunnel" => matches!(
-            state,
-            "tunnelintact"
-                | "tunneldirty"
-                | "tunnelrusty"
-                | "tunnelchess"
-                | "tunnelchess2"
-                | "tunnelhole"
-                | "tunnelwastelandfull"
-                | "tunnelwastelandfullvar"
-                | "tunnelwasteland"
-        ),
+    let list = |states: &[&str]| states.iter().map(|s| s.to_string()).collect();
+    Some(match path {
+        "/turf/open/floor/plating/rubble" => list(&["rubblefull", "rubbleslab", "rubbleplate", "rubblepillar"]),
+        "/turf/open/floor/plating/tunnel" => list(&[
+            "tunnelintact", "tunneldirty", "tunnelrusty", "tunnelchess", "tunnelchess2", "tunnelhole",
+            "tunnelwastelandfull", "tunnelwastelandfullvar", "tunnelwasteland",
+        ]),
         "/turf/open/misc/asteroid/basalt" | "/turf/open/misc/asteroid/basalt/lava_land_surface" |
-        "/turf/open/misc/asteroid/planetary_basalt/lava_land_surface" => {
-            state == "basalt" || numbered("basalt", 0, 12)
+        "/turf/open/misc/asteroid/planetary_basalt/lava_land_surface" => numbered("basalt", 0, 12, true),
+        "/turf/open/misc/asteroid/snow/icemoon/breathable" | "/turf/open/misc/asteroid/snow/breathable" => {
+            numbered("snow", 0, 12, true)
         }
-        "/turf/open/misc/asteroid/snow/icemoon/breathable" | "/turf/open/misc/asteroid/snow/breathable" => state == "snow" || numbered("snow", 0, 12),
-        "/turf/open/misc/dirt/jungle/wasteland" => {
-            state == "wasteland" || numbered("wasteland", 0, 12)
-        }
-        "/turf/open/misc/wasteland" => numbered("wasteland", 1, 33),
-        "/turf/open/misc/dust" => numbered("dust", 1, 2),
-        _ => true,
+        "/turf/open/misc/dirt/jungle/wasteland" => numbered("wasteland", 0, 12, true),
+        "/turf/open/misc/wasteland" => numbered("wasteland", 1, 33, false),
+        "/turf/open/misc/dust" => numbered("dust", 1, 2, false),
+        _ => return None,
+    })
+}
+
+/// `rd_legacy_class_table()`: the legacy copy as path -> list("states", "emitting"),
+/// states null for any. A debug call for the game's table test; it changes nothing.
+fn legacy_class_table(cx: &BridgeCx, _a: &[Val]) -> BridgeResult {
+    let texts = |items: Vec<String>| {
+        let vals: Vec<Val> = items.iter().map(|s| api::make_text(cx, s)).collect();
+        api::make_list(cx, &vals)
+    };
+    let mut rows = Vec::new();
+    for path in REVIEWED.iter().chain(BANKS).chain(WALLS) {
+        let states = legacy_states(path).map_or_else(Val::null, &texts);
+        let emitting: Vec<String> = ["basalt1", "basalt2", "basalt3", "basalt5", "basalt9"]
+            .iter()
+            .filter(|s| legacy_emitting(path, s))
+            .map(|s| s.to_string())
+            .collect();
+        let row = api::make_assoc(cx, &[("states", states), ("emitting", texts(emitting))]);
+        rows.push((*path, row));
     }
+    Ok(BridgeOut::Value(api::make_assoc(cx, &rows)))
 }
 
 /// Match the registered image in this world's gas context. A class can have
@@ -709,5 +726,22 @@ mod image_tests {
             }
         }
         assert!(!registry.emitting(REVIEWED[3], "basalt1"));
+    }
+
+    #[test]
+    fn the_legacy_table_lists_exactly_the_states_it_accepts() {
+        assert_eq!(legacy_states("/turf/open/misc/dust").unwrap(), ["dust1", "dust2"]);
+        let basalt = legacy_states("/turf/open/misc/asteroid/basalt").unwrap();
+        assert_eq!(basalt.len(), 14);
+        assert!(basalt.iter().any(|s| s == "basalt") && basalt.iter().any(|s| s == "basalt12"));
+        assert_eq!(legacy_states("/turf/open/misc/wasteland").unwrap().len(), 33);
+        assert!(!legacy_state("/turf/open/misc/wasteland", "wasteland0"));
+        assert!(legacy_state("/turf/open/misc/dirt/jungle/wasteland", "wasteland0"));
+        assert!(!legacy_state("/turf/open/floor/plating/rubble", "rubble"));
+        // A class without a state list accepts any state, as before.
+        assert!(legacy_states("/turf/open/floor/plating/mossy_stone").is_none());
+        assert!(legacy_state("/turf/open/floor/plating/mossy_stone", "anything"));
+        let entry = entries().iter().find(|e| e.name == "rd_legacy_class_table").unwrap();
+        assert_eq!((entry.min_args, entry.max_args), (0, 0));
     }
 }
