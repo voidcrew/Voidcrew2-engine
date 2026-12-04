@@ -1332,3 +1332,317 @@ fn proof_snow_20x3() {
 fn proof_snow_deep_20x3() {
     snow_fixture(3).verify(&[123, 255], SEEDS_FULL, true);
 }
+
+fn beach_fixture() -> Fixture {
+    let grass = 100u32;
+    let sand = 101;
+    let sand_dense = 102;
+    let water = 103;
+    let deep_water = 104;
+    let wood = 105;
+    let mined_floor = 106;
+    let rock_beach = 107;
+    let gibtonite = 108;
+
+    let area_beach = 120u32;
+    let area_cave = 121;
+
+    let b_grass = 140u32;
+    let b_beach = 141;
+    let b_ocean = 142;
+    let b_deep = 143;
+    let b_cave = 144;
+    let b_cove = 145;
+    let b_magic = 146;
+
+    let palm = 150u32;
+    let shell = 151;
+    let ladder = 152;
+    let crab_mob = 153;
+    let spawner_beach = 154;
+
+    let ruin_a = 180u32;
+    let ruin_b = 181;
+
+    let mut paths = BTreeMap::from([
+        ("/turf/open/misc/grass/planet".into(), (10u8, grass)),
+        ("/turf/open/misc/asteroid/sand/beach".into(), (10, sand)),
+        ("/turf/open/misc/asteroid/sand/beach/dense".into(), (10, sand_dense)),
+        ("/turf/open/water/beach".into(), (10, water)),
+        ("/turf/open/water/beach/deep".into(), (10, deep_water)),
+        ("/turf/open/floor/wood/yew".into(), (10, wood)),
+        ("/turf/open/misc/asteroid".into(), (10, mined_floor)),
+        ("/turf/closed/mineral/random/beach".into(), (10, rock_beach)),
+        ("/turf/closed/mineral/gibtonite".into(), (10, gibtonite)),
+        ("/area/overmap_encounter/planetoid/beach".into(), (11, area_beach)),
+        ("/area/overmap_encounter/planetoid/cave".into(), (11, area_cave)),
+        ("/datum/biome/grass".into(), (32, b_grass)),
+        ("/datum/biome/beach".into(), (32, b_beach)),
+        ("/datum/biome/ocean".into(), (32, b_ocean)),
+        ("/datum/biome/ocean/deep".into(), (32, b_deep)),
+        ("/datum/biome/cave/beach".into(), (32, b_cave)),
+        ("/datum/biome/cave/beach/cove".into(), (32, b_cove)),
+        ("/datum/biome/cave/beach/magical".into(), (32, b_magic)),
+        ("/obj/structure/flora/tree/palm".into(), (9, palm)),
+        ("/obj/structure/flora/rock/beach".into(), (9, shell)),
+        ("/obj/structure/ladder/cave".into(), (9, ladder)),
+        ("/obj/effect/spawner/random/beach_mob".into(), (9, crab_mob)),
+        ("/obj/structure/spawner/planetary/beach".into(), (9, spawner_beach)),
+        ("/datum/map_template/ruin/beach/hut".into(), (32, ruin_a)),
+        ("/datum/map_template/ruin/beach/pier".into(), (32, ruin_b)),
+    ]);
+    let mut mineral_scans = BTreeMap::new();
+    let (minerals, anomalies) = common_ore_and_anomalies(&mut paths, &mut mineral_scans);
+
+    let mut tile_classes = BTreeMap::new();
+    for floor in [grass, sand, sand_dense, water, deep_water, wood, mined_floor] {
+        tile_classes.insert(
+            floor,
+            TileClass {
+                gas: Some("o2=22;n2=82;TEMP=293".into()),
+                base_icon_state: "sand".into(),
+                image: 1,
+                ancestors: vec![floor],
+                ..Default::default()
+            },
+        );
+    }
+    for rock in [rock_beach, gibtonite] {
+        tile_classes.insert(
+            rock,
+            TileClass {
+                dense: true,
+                opaque: true,
+                mineral_floor: Some(mined_floor),
+                mineral_amount: 3,
+                smoothing_flags: 1,
+                smoothing_groups: vec![1],
+                can_smooth_with: vec![1],
+                base_icon_state: "rock".into(),
+                image: 4,
+                ancestors: vec![rock],
+                ..Default::default()
+            },
+        );
+    }
+
+    let band_weights: [[u32; 3]; 9] = [
+        [110, 80, 50], [40, 40, 36], [16, 20, 24], [16, 20, 24],
+        [8, 16, 24], [5, 12, 20], [2, 6, 12], [2, 4, 8], [1, 2, 2],
+    ];
+    let chances = [8u8, 12, 16];
+    let beach_profiles: [OreProfile; 3] = std::array::from_fn(|b| OreProfile {
+        chance: chances[b],
+        choices: vec![
+            (OrePick::Mineral(200), band_weights[0][b]),
+            (OrePick::Mineral(201), band_weights[1][b]),
+            (OrePick::Mineral(202), band_weights[2][b]),
+            (OrePick::Mineral(203), band_weights[3][b]),
+            (OrePick::Mineral(204), band_weights[4][b]),
+            (OrePick::Mineral(205), band_weights[5][b]),
+            (OrePick::Mineral(206), band_weights[6][b]),
+            (OrePick::Mineral(207), band_weights[7][b]),
+            (OrePick::Mineral(208), band_weights[8][b]),
+            (OrePick::SpecialTurf(gibtonite), 4),
+        ],
+    });
+    let mut walls = BTreeMap::new();
+    walls.insert(rock_beach, beach_profiles);
+
+    let terrain = PlanetSpec {
+        v: 2,
+        name: "/datum/planet/beach".into(),
+        mountain_height: 0.95,
+        perlin_zoom: 75.,
+        heat_shares: vec![20., 20., 20., 5., 15., 20.],
+        cave_heat_shares: vec![25., 25., 25., 25.],
+        humidity_shares: vec![20., 20., 20., 20., 20.],
+        ca: CaParams { initial_closed_chance: 45, iterations: 20, birth_limit: 4, death_limit: 3 },
+        biomes: vec![
+            BiomeSpec { key: b_grass, open: vec![(grass, 1)], closed: vec![] },
+            BiomeSpec { key: b_beach, open: vec![(sand, 3), (sand_dense, 1)], closed: vec![] },
+            BiomeSpec { key: b_ocean, open: vec![(water, 1)], closed: vec![] },
+            BiomeSpec { key: b_deep, open: vec![(deep_water, 1)], closed: vec![] },
+            BiomeSpec { key: b_cave, open: vec![(sand_dense, 1)], closed: vec![(rock_beach, 1)] },
+            BiomeSpec { key: b_cove, open: vec![(wood, 1)], closed: vec![(rock_beach, 1)] },
+            BiomeSpec { key: b_magic, open: vec![(grass, 1)], closed: vec![(rock_beach, 1)] },
+        ],
+        overworld: vec![
+            vec![0, 1, 1, 2, 3],
+            vec![0, 1, 1, 2, 3],
+            vec![0, 0, 1, 2, 3],
+            vec![1, 0, 1, 1, 1],
+            vec![0, 0, 1, 2, 3],
+            vec![0, 1, 1, 2, 3],
+        ],
+        caves: vec![
+            vec![5, 4, 6, 4, 4],
+            vec![4, 4, 4, 6, 5],
+            vec![4, 4, 6, 4, 4],
+            vec![4, 4, 4, 5, 4],
+        ],
+    };
+
+    let mut spec = PlanetSpecV2::new(terrain).unwrap();
+    spec.ore = OreSpec { walls, minerals };
+    spec.tile_classes = tile_classes;
+    spec.dock_strip_rows = 54;
+    spec.rivers = None;
+    spec.ruins = Pool {
+        budget: 30.,
+        minerals: 15.,
+        entries: vec![
+            Candidate {
+                kind: ruin_a, group: "hut".into(), width: 12, height: 12, cost: 10., minerals: 0.,
+                weight: 10., duplicates: false, forced: true, unpickable: false, exclude: vec![], linked: vec![],
+            },
+            Candidate {
+                kind: ruin_b, group: "pier".into(), width: 10, height: 8, cost: 8., minerals: 3.,
+                weight: 8., duplicates: true, forced: false, unpickable: false, exclude: vec![], linked: vec![],
+            },
+        ],
+    };
+    spec.structure_parents = BTreeMap::from([
+        (palm, vec![palm]), (shell, vec![shell]), (ladder, vec![ladder]),
+        (crab_mob, vec![crab_mob]), (spawner_beach, vec![spawner_beach]),
+    ]);
+    let surf_pop = BiomePopulation {
+        flora: vec![(Spawn::Structure(palm), 15)],
+        features: vec![(Spawn::Structure(shell), 50), (Spawn::Ladder(ladder), 3)],
+        mobs: vec![(Spawn::Type(crab_mob), 30), (Spawn::Spawner(spawner_beach), 1)],
+        dangerous: vec![(Spawn::Spawner(spawner_beach), 1)],
+        megafauna: vec![],
+        flora_chance: 3., feature_chance: 1.5, mob_chance: 2.,
+    };
+    for &bk in &[b_grass, b_beach, b_ocean, b_deep, b_cave, b_cove, b_magic] {
+        spec.population.insert(bk, surf_pop.clone());
+    }
+    spec.bands = std::array::from_fn(|i| ZoneBand {
+        mob_chance_mult: [1., 1.3, 1.6][i],
+        mob_upgrade_prob: [0., 20., 40.][i],
+        spawner_budget: 3,
+        anomaly_budget: 1 + i as u16,
+        megafauna_allowed: i != 0,
+        anomalies: anomalies.clone(),
+    });
+    spec.level_specs = levels::defaults(&spec.terrain);
+
+    let doc_json = r#"{
+      "recipe": 1,
+      "name": "/datum/planet/beach",
+      "sizes": {"min": 123, "max": 510},
+      "levels": ["surface"],
+      "params": {"mountain_height": 0.95, "mob_chance_mult": [1, 1.3, 1.6], "mob_upgrade": [0, 20, 40], "ruin_budget": 30},
+      "kinds": {"surface": "turfs"},
+      "layers": {
+        "fields": ["heat", "humidity", "height"],
+        "masks": ["cave", "closed"],
+        "tags": {
+          "heat_band":  {"levels": ["surface"], "values": ["coldest", "cold", "warm", "temperate", "hot", "hottest"]},
+          "cave_band":  {"levels": ["surface"], "values": ["coldest_cave", "cold_cave", "warm_cave", "hot_cave"]},
+          "humid_band": {"levels": ["surface"], "values": ["lowest", "low", "medium", "high", "highest"]},
+          "biome":      {"levels": ["surface"], "values": "biomes"}
+        }
+      },
+      "areas": {"surface": "/area/overmap_encounter/planetoid/beach", "cave": "/area/overmap_encounter/planetoid/cave"},
+      "biomes": {
+        "grass": {
+          "key": "/datum/biome/grass",
+          "open": [["/turf/open/misc/grass/planet", 1]],
+          "flora": {"chance": 3, "list": [["/obj/structure/flora/tree/palm", 15]]},
+          "features": {"chance": 1.5, "list": [["/obj/structure/flora/rock/beach", 50], ["/obj/structure/ladder/cave", 3]]},
+          "mobs": {"chance": 2, "list": [["/obj/effect/spawner/random/beach_mob", 30], ["/obj/structure/spawner/planetary/beach", 1]]},
+          "dangerous": [["/obj/structure/spawner/planetary/beach", 1]]
+        },
+        "beach": {"key": "/datum/biome/beach", "inherit": "grass", "open": [["/turf/open/misc/asteroid/sand/beach", 3], ["/turf/open/misc/asteroid/sand/beach/dense", 1]]},
+        "ocean": {"key": "/datum/biome/ocean", "inherit": "grass", "open": [["/turf/open/water/beach", 1]]},
+        "deep":  {"key": "/datum/biome/ocean/deep", "inherit": "grass", "open": [["/turf/open/water/beach/deep", 1]]},
+        "cave":  {"key": "/datum/biome/cave/beach", "inherit": "grass", "open": [["/turf/open/misc/asteroid/sand/beach/dense", 1]], "closed": [["/turf/closed/mineral/random/beach", 1]]},
+        "cove":  {"key": "/datum/biome/cave/beach/cove", "inherit": "cave", "open": [["/turf/open/floor/wood/yew", 1]]},
+        "magic": {"key": "/datum/biome/cave/beach/magical", "inherit": "cave", "open": [["/turf/open/misc/grass/planet", 1]]}
+      },
+      "stages": [
+        {"stage": "classic_climate", "level": "surface", "zoom": 75, "out": {"heat": "heat", "humidity": "humidity", "height": "height"}},
+        {"stage": "automaton", "level": "surface", "out": "closed", "fill": 45, "iterations": 20, "birth": 4, "death": 3},
+        {"stage": "fields", "level": "surface", "set": [["cave", "height > mountain_height"]]},
+        {"stage": "bands", "level": "surface", "out": "heat_band", "field": "heat", "shares": [20, 20, 20, 5, 15, 20]},
+        {"stage": "bands", "level": "surface", "out": "cave_band", "field": "heat", "shares": [25, 25, 25, 25]},
+        {"stage": "bands", "level": "surface", "out": "humid_band", "field": "humidity", "shares": [20, 20, 20, 20, 20]},
+        {"stage": "biome", "level": "surface", "out": "biome", "rules": [
+          {"when": "cave", "rows": "cave_band", "cols": "humid_band", "table": [
+            ["cove","cave","magic","cave","cave"],
+            ["cave","cave","cave","magic","cove"],
+            ["cave","cave","magic","cave","cave"],
+            ["cave","cave","cave","cove","cave"]
+          ]},
+          {"rows": "heat_band", "cols": "humid_band", "table": [
+            ["grass","beach","beach","ocean","deep"],
+            ["grass","beach","beach","ocean","deep"],
+            ["grass","grass","beach","ocean","deep"],
+            ["beach","grass","beach","beach","beach"],
+            ["grass","grass","beach","ocean","deep"],
+            ["grass","beach","beach","ocean","deep"]
+          ]}
+        ]},
+        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {"surface": "surface", "cave": "cave"}},
+        {"stage": "ore", "level": "surface", "chance": [8, 12, 16],
+         "profile": {
+           "/obj/item/stack/ore/iron": [110, 80, 50], "/obj/item/stack/ore/plasma": [40, 40, 36],
+           "/obj/item/stack/ore/silver": [16, 20, 24], "/obj/item/stack/ore/titanium": [16, 20, 24],
+           "/obj/item/stack/ore/gold": [8, 16, 24], "/obj/item/stack/ore/uranium": [5, 12, 20],
+           "/obj/item/stack/ore/diamond": [2, 6, 12], "/obj/item/stack/ore/bluespace_crystal": [2, 4, 8],
+           "/obj/item/stack/ore/bananium": [1, 2, 2]
+         },
+         "spread": {"/obj/item/stack/ore/iron": 20, "/obj/item/stack/ore/plasma": 8, "/obj/item/stack/ore/silver": 5, "/obj/item/stack/ore/gold": 5, "/obj/item/stack/ore/titanium": 5, "/obj/item/stack/ore/uranium": 5},
+         "amount": [1, 3],
+         "walls": {"/turf/closed/mineral/random/beach": {"specials": [["/turf/closed/mineral/gibtonite", 4]]}}},
+        {"stage": "dock_strip", "level": "surface", "rows": 54},
+        {"stage": "ruins", "level": "surface", "theme": "beach", "budget": "ruin_budget", "mineral_budget": 15, "tries": 100, "margin": 22, "templates": [
+          {"type": "/datum/map_template/ruin/beach/hut", "id": "hut", "width": 12, "height": 12, "cost": 10, "mineral_cost": 0, "weight": 10, "duplicates": 0, "forced": 1, "unpickable": 0, "exclude": [], "linked": []},
+          {"type": "/datum/map_template/ruin/beach/pier", "id": "pier", "width": 10, "height": 8, "cost": 8, "mineral_cost": 3, "weight": 8, "duplicates": 1, "forced": 0, "unpickable": 0, "exclude": [], "linked": []}
+        ]},
+        {"stage": "scatter", "level": "surface", "order": "scan", "where": "not river and kind in biome.open",
+         "rolls": [
+           {"chance": "biome.flora.chance", "pick": "biome.flora.list", "as": "object"},
+           {"chance": "biome.features.chance", "pick": "biome.features.list", "as": "object", "unique_within": 7, "never": ["/obj/structure/ladder"], "hand_over": {"parent": "/obj/structure/spawner", "to": "spawners"}}
+         ]},
+        {"stage": "fauna", "level": "surface", "mode": "classic", "where": "not river and kind in biome.open and not placed",
+         "chance": "biome.mobs.chance * mob_chance_mult", "pick": "biome.mobs.list",
+         "upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"},
+         "megafauna": {"marker": "megafauna", "bands": [1, 2], "rerolls": 10, "pick": "biome.megafauna", "max": 1},
+         "spawners": {"parent": "/obj/structure/spawner", "budget": [3, 3, 3], "spacing": 24},
+         "anomalies": {"budget": [1, 2, 3], "spacing": 20, "tries": 400, "list": [
+           ["/obj/effect/anomaly/flux/planetary", 25], ["/obj/effect/anomaly/grav/planetary", 25],
+           ["/obj/effect/anomaly/hallucination/planetary", 25], ["/obj/effect/anomaly/pyro/planetary", 25],
+           ["/obj/effect/anomaly/bioscrambler/planetary", 12], ["/obj/effect/anomaly/ectoplasm/planetary", 12],
+           ["/obj/effect/anomaly/dimensional/planetary", 12], ["/obj/effect/anomaly/bluespace/planetary", 5],
+           ["/obj/effect/anomaly/bhole/planetary", 5]
+         ]},
+         "avoid": "no_ruin"}
+      ]
+    }"#
+    .into();
+
+    Fixture {
+        name: "beach",
+        spec,
+        doc_json,
+        paths,
+        mineral_scans,
+        ladders: vec![ladder],
+        spawners: vec![spawner_beach],
+        structures: vec![palm, shell],
+        levels: 1,
+    }
+}
+
+#[test]
+fn beach_classic_recipe_matches_planet_define() {
+    beach_fixture().verify(&[123, 255, 510], SEEDS_FAST, false);
+}
+
+#[test]
+#[ignore]
+fn proof_beach_20x3() {
+    beach_fixture().verify(&[123, 255, 510], SEEDS_FULL, true);
+}
