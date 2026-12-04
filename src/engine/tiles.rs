@@ -1015,6 +1015,14 @@ impl TileMap {
         Ok(id)
     }
 
+    /// Field names and values of every image row, for the value scan.
+    pub(crate) fn visit_image_rows(&self, mut visit: impl FnMut(u32, Val)) {
+        for row in self.images.borrow().iter() {
+            for &(field, value) in &row.values { visit(field, value); }
+            for (&alias, &field) in &row.aliases { visit(alias, Val::null()); visit(field, Val::null()); }
+        }
+    }
+
     /// Enumerate each registered row once, including rows with no installed tiles.
     pub(crate) fn visit_image_values(&self, first: usize, mut visit: impl FnMut(u16, Val)) -> usize {
         let images = self.images.borrow();

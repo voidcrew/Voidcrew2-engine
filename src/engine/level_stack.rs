@@ -177,7 +177,10 @@ pub(super) fn resolve_rows(
                     let effect = vm.lists().index_get(effects.data, Val::num(index));
                     let app = match effect.tag {
                         crate::runtime::APPEARANCE => effect,
-                        0x29 => vm.read_appearance(&frame, effect),
+                        0x29 => {
+                            let _site = crate::runtime::reclaim::Site::enter(crate::runtime::reclaim::SITE_LEVEL_STACK);
+                            vm.read_appearance(&frame, effect)
+                        }
                         _ => return None,
                     };
                     if vm.appearance_field(app, plane_field) != plane.shifted(vm, Val::num(10.))? {

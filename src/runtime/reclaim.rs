@@ -1,0 +1,482 @@
+//! Report-only value scan (design-reclaim 3.2, build step 1). At a scheduler
+//! boundary with no interpreter frame, native call or level operation active,
+//! visit every holder of a `Val` once and set a bit per dynamic string,
+//! appearance and pixloc id seen. Nothing is freed. Each cycle prints one
+//! `[value-gc]` line: what a sweep would free, how long the scan stopped the
+//! VM thread, and (in guard mode) every later read of a string id the scan
+//! found unheld. Switch: `RUSTYOND_VALUE_GC=observe|guard`; the scan runs after
+//! every `RUSTYOND_VALUE_GC_INTERVAL` (default 1) completed unload collections,
+//! or at every quiescent tick with `RUSTYOND_TEST_VALUE_GC=tick`.
+//!
+//! Holders are classed in two groups. Live holders: native stores and sleeping
+//! tasks (`for_each_transient_value`), globals, class defaults, every object
+//! row (deleted rows too), list items and associations, tile fields, animation
+//! steps, and the entries of appearances a live holder names (transitively).
+//! Tables that never free: appearance entries nobody names, tile image rows and
+//! the wire field and default caches. A string held only by the second group is
+//! `table_only`; one held by neither is `unheld` and is what a string sweep could
+//! free once the tables can let go of nothing they still name.
+use std::cell::Cell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use serde_json::{Value, json};
+
+use super::appearance::APPEARANCE;
+use super::state::{PIXLOC_TAG, Val, Vm};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mode { Off, Observe, Guard }
+
+pub(crate) fn mode() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("RUSTYOND_VALUE_GC").as_deref() {
+        Ok("observe") => Mode::Observe,
+        Ok("guard") => Mode::Guard,
+        Ok("off") | Err(_) => Mode::Off,
+        Ok(other) => panic!("invalid RUSTYOND_VALUE_GC={other} (off, observe, guard)"),
+    })
+}
+
+/// Record the creating proc or native site of each string and appearance row.
+pub(crate) fn producers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTYOND_STRING_PRODUCERS").is_some())
+}
+
+fn every_tick() -> bool {
+    static TICK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TICK.get_or_init(|| std::env::var("RUSTYOND_TEST_VALUE_GC").is_ok_and(|v| v == "tick"))
+}
+
+fn interval() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_INTERVAL").ok()
+        .map_or(1, |v| v.parse::<u64>().expect("invalid RUSTYOND_VALUE_GC_INTERVAL").max(1)))
+}
+
+// ---- creating sites -------------------------------------------------------
+
+/// Native code that creates values outside the proc it runs under.
+pub(crate) const SITE_LIGHTING: u32 = 1;
+pub(crate) const SITE_LEVEL_STACK: u32 = 2;
+pub(crate) const SITE_LEVEL_BRIDGE: u32 = 3;
+const SITE_NAMES: [&str; 4] = ["", "<native: lighting holder>", "<native: level stack>", "<native: level bridge>"];
+const NATIVE: u32 = 0x8000_0000;
+
+thread_local! { static SITE: Cell<u32> = const { Cell::new(0) }; }
+
+/// Attribute values made while this guard lives to a native site.
+pub(crate) struct Site(u32);
+impl Site {
+    pub(crate) fn enter(code: u32) -> Self { Site(SITE.with(|s| s.replace(code))) }
+}
+impl Drop for Site {
+    fn drop(&mut self) { SITE.with(|s| s.set(self.0)); }
+}
+
+/// The origin recorded for a new row: a native site when one is active, else the proc.
+pub(crate) fn origin_of(proc: usize) -> u32 {
+    let site = SITE.with(Cell::get);
+    if site != 0 { NATIVE | site } else { u32::try_from(proc).unwrap_or(u32::MAX) }
+}
+
+fn origin_name(origin: u32, procs: &[String]) -> String {
+    if origin == u32::MAX { return "<no proc>".into(); }
+    if origin & NATIVE != 0 {
+        return SITE_NAMES.get((origin & !NATIVE) as usize).copied().unwrap_or("<native>").into();
+    }
+    procs.get(origin as usize).cloned().unwrap_or_else(|| format!("<proc {origin}>"))
+}
+
+// ---- bit sets -------------------------------------------------------------
+
+#[derive(Default, Clone)]
+pub(crate) struct Bits(Vec<u64>);
+impl Bits {
+    pub(crate) fn with_len(n: usize) -> Self { Bits(vec![0; n.div_ceil(64)]) }
+    #[inline]
+    pub(crate) fn set(&mut self, i: usize) -> bool {
+        let Some(w) = self.0.get_mut(i / 64) else { return false };
+        let bit = 1u64 << (i % 64);
+        let new = *w & bit == 0;
+        *w |= bit;
+        new
+    }
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> bool { self.0.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0) }
+    pub(crate) fn count(&self) -> usize { self.0.iter().map(|w| w.count_ones() as usize).sum() }
+}
+
+// ---- guard: reads of ids the scan found unheld ----------------------------
+
+/// String rows the last scan found unheld. A read by id of one is a holder the
+/// scan missed (`rescued`); an intern hit is the text being made again
+/// (`revived`). Either makes the row live again. Workers read text inside
+/// frozen windows, so the bits are atomic.
+pub(crate) struct Condemned {
+    bits: Vec<AtomicU64>,
+    rescued: AtomicU64,
+    revived: AtomicU64,
+    sites: Mutex<Vec<(u32, String, u64)>>,
+}
+
+impl Condemned {
+    fn new(bits: &Bits) -> Self {
+        Self { bits: bits.0.iter().map(|&w| AtomicU64::new(w)).collect(), rescued: AtomicU64::new(0),
+            revived: AtomicU64::new(0), sites: Mutex::new(Vec::new()) }
+    }
+
+    #[inline]
+    fn take(&self, index: usize) -> bool {
+        let Some(word) = self.bits.get(index / 64) else { return false };
+        let bit = 1u64 << (index % 64);
+        word.load(Relaxed) & bit != 0 && word.fetch_and(!bit, Relaxed) & bit != 0
+    }
+
+    #[inline]
+    pub(crate) fn read(&self, index: usize) {
+        if !self.take(index) { return; }
+        self.rescued.fetch_add(1, Relaxed);
+        let proc = crate::crash_record::current_proc();
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        let mut sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(row) = sites.iter_mut().find(|(p, t, _)| *p == proc && *t == thread) {
+            row.2 += 1;
+        } else if sites.len() < 64 {
+            sites.push((proc, thread, 1));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn revive(&self, index: usize) {
+        if self.take(index) { self.revived.fetch_add(1, Relaxed); }
+    }
+
+    fn report(&self, procs: &[String]) -> Value {
+        let sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        json!({"rescued": self.rescued.load(Relaxed), "revived": self.revived.load(Relaxed),
+            "rescue_sites": sites.iter().map(|(p, t, n)| json!({"proc": origin_name(*p, procs), "thread": t, "reads": n}))
+                .collect::<Vec<_>>()})
+    }
+}
+
+// ---- the scan ---------------------------------------------------------------
+
+#[derive(Default)]
+pub(crate) struct ScanState {
+    cycles: u64,
+    last_unloads: u64,
+    /// Strings and appearances unheld in the previous cycle, for the two-phase count.
+    previous_strings: Bits,
+    previous_appearances: Bits,
+    pub(crate) last: Option<Value>,
+    last_tick: Option<u64>,
+    deferred: u64,
+    guard_totals: [u64; 2],
+}
+
+/// Holder kinds, for the per-holder value counts.
+const HOLDERS: [&str; 9] = ["transient", "globals", "class_defaults", "objects_and_tiles", "lists",
+    "animations", "live_appearances", "dead_appearances", "permanent_tables"];
+
+struct Marks {
+    statics: u32,
+    strings: [Bits; 2],     // [live, table]
+    appearances: [Bits; 2],
+    pixlocs: Bits,
+    names: usize,
+    values: [u64; HOLDERS.len()],
+    work: Vec<u32>,
+}
+
+impl Marks {
+    #[inline]
+    fn string(&mut self, id: u32, table: usize) {
+        if let Some(i) = id.checked_sub(self.statics) { self.strings[table].set(i as usize); }
+    }
+
+    /// `table` is 0 for a live holder, 1 for a table that never frees.
+    #[inline]
+    fn value(&mut self, v: Val, table: usize, holder: usize) {
+        self.values[holder] += 1;
+        match v.tag {
+            0x06 | 0x0d | 0x27 => self.string(v.data, table),
+            APPEARANCE => {
+                if self.appearances[table].set(v.data as usize) && table == 0 { self.work.push(v.data); }
+            }
+            PIXLOC_TAG => { self.pixlocs.set(v.data as usize); }
+            _ => {}
+        }
+    }
+
+    /// A string id used as a field key.
+    #[inline]
+    fn name(&mut self, id: u32, table: usize) {
+        if id >= self.statics { self.names += 1; self.string(id, table); }
+    }
+}
+
+impl Vm<'_> {
+    /// Called at the scheduler boundary after the tick collector. Runs a scan
+    /// when one is due and the boundary is quiescent.
+    pub(crate) fn value_scan_if_due(&self) {
+        if mode() == Mode::Off { return; }
+        let unloads = self.world.ref_counts.borrow().completed_unloads;
+        let now = self.now.get();
+        let due = {
+            let state = self.value_scan.borrow();
+            if every_tick() { state.last_tick != Some(now) }
+            else { unloads.saturating_sub(state.last_unloads) >= interval() }
+        };
+        if !due { return; }
+        if self.exec.current_frame.get() != 0 || self.exec.active.try_borrow().map_or(true, |a| !a.is_empty())
+            || self.exec.call_stack.try_borrow().map_or(true, |c| !c.is_empty()) { return; }
+        match self.scan_values() {
+            Ok(report) => {
+                eprintln!("[value-gc] {report}");
+                let mut state = self.value_scan.borrow_mut();
+                state.last_unloads = unloads;
+                state.last_tick = Some(now);
+                state.last = Some(report);
+            }
+            Err(reason) => {
+                let mut state = self.value_scan.borrow_mut();
+                state.deferred += 1;
+                if !every_tick() && state.deferred.is_power_of_two() {
+                    eprintln!("[value-gc] deferred {} times: {reason}", state.deferred);
+                }
+            }
+        }
+    }
+
+    fn scan_values(&self) -> Result<Value, &'static str> {
+        let (m, mark, holders, transient) = self.mark_values()?;
+        Ok(self.scan_report(&m, mark, holders, transient))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn mark_values(&self) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
+        let start = std::time::Instant::now();
+        let statics = self.strings.len() as u32;
+        let strings_len = self.world.dyn_strings.borrow().len();
+        let appearance_len = self.appearances.borrow().entries.len();
+        let pixloc_len = self.world.pixlocs.borrow().len();
+        let mut m = Marks {
+            statics,
+            strings: [Bits::with_len(strings_len), Bits::with_len(strings_len)],
+            appearances: [Bits::with_len(appearance_len), Bits::with_len(appearance_len)],
+            pixlocs: Bits::with_len(pixloc_len), names: 0, values: [0; HOLDERS.len()], work: Vec::new(),
+        };
+        // 1. Native stores, world fields, sleeping tasks. Fails while busy.
+        self.for_each_transient_value(&mut |v| m.value(v, 0, 0))?;
+        if let Some((_, id, _, _)) = self.world.dyn_strings.borrow().last_join { m.string(id, 0); }
+        let serial_transient = start.elapsed();
+        // 2. Globals and class defaults.
+        for &v in self.world.globals.borrow().iter() { m.value(v, 0, 1); }
+        self.for_each_class_default_value(|v| m.value(v, 0, 2));
+        // 3. Every object row and tile: field names and values.
+        self.heap().for_each_stored(|field, v| { m.name(field, 0); m.value(v, 0, 3); });
+        // 4. Lists: positions and both sides of associations.
+        for items in self.world.dmlists.borrow().allocated() {
+            for &v in items.iter() { m.value(v, 0, 4); }
+        }
+        for tree in self.world.assoc.borrow().allocated() {
+            for (k, v) in tree.iter() { m.value(k, 0, 4); m.value(v, 0, 4); }
+        }
+        // 5. Animation steps.
+        self.world.animations.for_each_value(|v| m.value(v, 0, 5));
+        let holders = start.elapsed();
+        // 6. Close over appearances named by a live holder.
+        let store = self.appearances.borrow();
+        while let Some(id) = m.work.pop() {
+            if let Some(fields) = store.entries.get(id as usize) {
+                for (field, v) in fields.entries() { m.name(field, 0); m.value(v, 0, 6); }
+            }
+        }
+        // 7. Tables that never free: unnamed appearance entries, tile image rows, wire caches.
+        for (id, fields) in store.entries.iter().enumerate() {
+            if m.appearances[0].get(id) { continue; }
+            for (field, v) in fields.entries() { m.name(field, 1); m.value(v, 1, 7); }
+        }
+        drop(store);
+        if let Some(tiles) = &self.world.tiles {
+            tiles.visit_image_rows(|field, v| { m.name(field, 1); m.value(v, 1, 8); });
+        }
+        for ids in self.wire_field_ids.borrow().values() {
+            for &id in ids.iter() { m.string(id, 1); }
+        }
+        for v in self.wire_defaults.borrow().values().flatten() { m.value(*v, 1, 8); }
+        let mark = start.elapsed();
+        Ok((m, mark, holders, serial_transient))
+    }
+
+    fn scan_report(&self, m: &Marks, mark: std::time::Duration, holders: std::time::Duration,
+                   transient: std::time::Duration) -> Value {
+        let report_start = std::time::Instant::now();
+        let pool = self.world.dyn_strings.borrow();
+        let n = pool.len().min(m.strings[0].0.len() * 64);
+        let mut state = self.value_scan.borrow_mut();
+        state.cycles += 1;
+        // Strings: classes, bytes, kinds and (with RUSTYOND_STRING_PRODUCERS) producers.
+        let mut class_counts = [[0u64; 2]; 3]; // [live, table_only, unheld] x [count, bytes]
+        let mut kinds = [[0u64; 2]; 3];        // unheld by kind
+        let mut unheld = Bits::with_len(n);
+        let mut would_release = [0u64; 2];
+        let mut by_origin = std::collections::HashMap::<u32, [u64; 6]>::new();
+        let checked = pool.len().min(n);
+        for i in 0..checked {
+            let class = if m.strings[0].get(i) { 0 } else if m.strings[1].get(i) { 1 } else { 2 };
+            let (kind, bytes) = pool.row_size(i);
+            class_counts[class][0] += 1;
+            class_counts[class][1] += bytes as u64;
+            if class == 2 {
+                unheld.set(i);
+                kinds[kind as usize][0] += 1;
+                kinds[kind as usize][1] += bytes as u64;
+                if state.previous_strings.get(i) { would_release[0] += 1; would_release[1] += bytes as u64; }
+            }
+            if let Some(origin) = pool.origin.as_ref().and_then(|o| o.get(i)) {
+                let row = by_origin.entry(*origin).or_default();
+                row[class * 2] += 1;
+                row[class * 2 + 1] += bytes as u64;
+            }
+        }
+        let procs = self.proc_paths;
+        let top = |by_origin: &std::collections::HashMap<u32, [u64; 6]>, sort: usize| {
+            let mut rows: Vec<_> = by_origin.iter().collect();
+            rows.sort_unstable_by_key(|(o, r)| (std::cmp::Reverse(r[sort]), **o));
+            rows.into_iter().take(40).map(|(o, r)| json!({"origin": origin_name(*o, procs),
+                "live": [r[0], r[1]], "table_only": [r[2], r[3]], "unheld": [r[4], r[5]]})).collect::<Vec<_>>()
+        };
+        let string_producers = (!by_origin.is_empty()).then(|| json!({
+            "by_unheld_count": top(&by_origin, 4), "by_unheld_bytes": top(&by_origin, 5), "by_live_count": top(&by_origin, 0)}));
+        // Appearances.
+        let store = self.appearances.borrow();
+        let an = store.entries.len().min(m.appearances[0].0.len() * 64);
+        let mut app_counts = [0u64; 3];
+        let mut app_values = [0u64; 3];
+        let mut app_unheld = Bits::with_len(an);
+        let mut app_would_release = 0u64;
+        let mut app_origin = std::collections::HashMap::<u32, [u64; 6]>::new();
+        for i in 0..an {
+            let class = if m.appearances[0].get(i) { 0 } else if m.appearances[1].get(i) { 1 } else { 2 };
+            app_counts[class] += 1;
+            let stored = store.entries[i].len() as u64;
+            app_values[class] += stored;
+            if class == 2 {
+                app_unheld.set(i);
+                if state.previous_appearances.get(i) { app_would_release += 1; }
+            }
+            if let Some(origin) = store.origin.as_ref().and_then(|o| o.get(i)) {
+                let row = app_origin.entry(*origin).or_default();
+                row[class * 2] += 1;
+                row[class * 2 + 1] += stored;
+            }
+        }
+        drop(store);
+        let appearance_producers = (!app_origin.is_empty()).then(|| json!({
+            "columns": "[entries, stored values]", "by_unheld": top(&app_origin, 4), "by_live": top(&app_origin, 0),
+            "by_table_only": top(&app_origin, 2)}));
+        // Guard: install the new condemned set, report reads of the previous one.
+        let guard = if mode() == Mode::Guard {
+            drop(pool);
+            let mut pool = self.world.dyn_strings.borrow_mut();
+            let previous = pool.guard.replace(Box::new(Condemned::new(&unheld)));
+            let report = previous.map(|g| g.report(procs));
+            if let Some(r) = &report {
+                state.guard_totals[0] += r["rescued"].as_u64().unwrap_or(0);
+                state.guard_totals[1] += r["revived"].as_u64().unwrap_or(0);
+            }
+            Some(json!({"since_last_cycle": report, "rescued_total": state.guard_totals[0],
+                "revived_total": state.guard_totals[1]}))
+        } else { drop(pool); None };
+        state.previous_strings = unheld;
+        state.previous_appearances = app_unheld;
+        let pixlocs = self.world.pixlocs.borrow().len();
+        json!({
+            "cycle": state.cycles, "mode": format!("{:?}", mode()).to_lowercase(), "tick": self.now.get(),
+            "unloads": self.world.ref_counts.borrow().completed_unloads,
+            "pause_ms": {"mark": mark.as_secs_f64() * 1e3, "transient": transient.as_secs_f64() * 1e3,
+                "holders": holders.as_secs_f64() * 1e3, "report": report_start.elapsed().as_secs_f64() * 1e3},
+            "values_scanned": HOLDERS.iter().zip(m.values).map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
+            "dynamic_field_names": m.names,
+            "strings": {"columns": "[count, text bytes]", "dynamic": checked,
+                "live": class_counts[0], "table_only": class_counts[1], "unheld": class_counts[2],
+                "unheld_short": kinds[0], "unheld_archived": kinds[1], "unheld_computed": kinds[2],
+                "would_release": would_release, "producers": string_producers},
+            "appearances": {"entries": an, "live": app_counts[0], "table_only": app_counts[1], "unheld": app_counts[2],
+                "stored_values": app_values, "would_release": app_would_release, "producers": appearance_producers},
+            "pixlocs": {"rows": pixlocs, "live": m.pixlocs.count()},
+            "guard": guard,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::with_test_vm;
+
+    fn text(vm: &Vm<'_>, s: &str) -> (Val, usize) {
+        let id = vm.alloc_string(s.into());
+        (Val { tag: 0x06, data: id }, (id - vm.strings.len() as u32) as usize)
+    }
+
+    #[test]
+    fn scan_marks_each_holder_kind_and_leaves_unheld_text() {
+        with_test_vm(|vm| {
+            let (in_global, g) = text(vm, "wp202 scan: global");
+            let (in_list, l) = text(vm, "wp202 scan: list item");
+            let (in_key, k) = text(vm, "wp202 scan: assoc key");
+            let (in_field, o) = text(vm, "wp202 scan: object field");
+            let (in_appearance, a) = text(vm, "wp202 scan: dead appearance");
+            let (_, u) = text(vm, "wp202 scan: nobody");
+            vm.world.globals.borrow_mut()[0] = in_global;
+            let list = vm.lists().create(vec![in_list], false);
+            vm.lists().set_assoc(list, in_key, Val::num(1.));
+            let name = vm.alloc_string("wp202_field".into());
+            vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[(name, in_field)]);
+            vm.appearances.borrow_mut().entries.push(vec![(name, in_appearance)].into());
+            let (m, ..) = vm.mark_values().expect("quiescent");
+            for i in [g, l, k, o] { assert!(m.strings[0].get(i), "live holder string {i} not marked"); }
+            assert!(m.strings[0].get((name - vm.strings.len() as u32) as usize), "dynamic field name");
+            assert!(!m.strings[0].get(a) && m.strings[1].get(a), "unnamed appearance entry is a table holder");
+            assert!(!m.strings[0].get(u) && !m.strings[1].get(u), "unheld text");
+            let report = vm.scan_report(&m, Default::default(), Default::default(), Default::default());
+            assert!(report["strings"]["unheld"][0].as_u64().unwrap() >= 1);
+            assert_eq!(report["strings"]["would_release"][0], 0, "first cycle condemns, releases nothing");
+            let (m, ..) = vm.mark_values().unwrap();
+            let again = vm.scan_report(&m, Default::default(), Default::default(), Default::default());
+            assert!(again["strings"]["would_release"][0].as_u64().unwrap() >= 1, "unheld twice counts as releasable");
+        });
+    }
+
+    #[test]
+    fn condemned_rows_count_rescues_and_revivals_once() {
+        let mut bits = Bits::with_len(130);
+        bits.set(3);
+        bits.set(129);
+        let guard = Condemned::new(&bits);
+        guard.read(4);
+        guard.read(3);
+        guard.read(3);
+        guard.revive(129);
+        guard.revive(129);
+        let report = guard.report(&[]);
+        assert_eq!(report["rescued"], 1);
+        assert_eq!(report["revived"], 1);
+        assert_eq!(report["rescue_sites"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn origin_prefers_an_active_native_site() {
+        assert_eq!(origin_of(7), 7);
+        {
+            let _site = Site::enter(SITE_LIGHTING);
+            assert_eq!(origin_of(7), NATIVE | SITE_LIGHTING);
+            assert_eq!(origin_name(origin_of(7), &[]), "<native: lighting holder>");
+        }
+        assert_eq!(origin_of(usize::MAX), u32::MAX);
+    }
+}

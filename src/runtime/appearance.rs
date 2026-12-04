@@ -359,6 +359,8 @@ pub(crate) struct AppearanceStore {
     /// mutable appearances that hold each other.
     converting: Vec<u32>,
     field_scratch: Vec<(u32, Val)>,
+    /// Creating proc or native site per entry (`RUSTYOND_STRING_PRODUCERS`).
+    pub(crate) origin: Option<Vec<u32>>,
 }
 
 impl AppearanceStore {
@@ -796,6 +798,11 @@ impl<'a> Vm<'a> {
             super::refcount::counted::track_add(&self.world.ref_counts, value);
         }
         store.entries.push(stored.into());
+        if super::reclaim::producers_on() {
+            let origin = super::reclaim::origin_of(self.exec.current_proc());
+            store.origin.get_or_insert_with(Vec::new).resize(id as usize, u32::MAX);
+            store.origin.as_mut().unwrap().push(origin);
+        }
         store.index.insert(key, id);
         Val { tag: APPEARANCE, data: id }
     }

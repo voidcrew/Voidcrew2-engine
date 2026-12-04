@@ -41,6 +41,9 @@ pub(crate) fn set_proc(proc_id: u32) {
     PROC.store(proc_id, Ordering::Relaxed);
 }
 
+/// The proc the VM thread last entered, readable from any thread.
+pub(crate) fn current_proc() -> u32 { PROC.load(std::sync::atomic::Ordering::Relaxed) }
+
 pub(crate) fn set_proc_names(names: Vec<String>) {
     let _ = PROC_NAMES.set(names);
 }

@@ -59,6 +59,7 @@ impl Archive {
 
     pub(super) fn logical_bytes(&self) -> usize { self.rows.iter().map(|row| row.len).sum() }
 
+    pub(super) fn row_len(&self, index: u32) -> usize { self.rows[index as usize].len }
     pub(super) fn hash(&self, index: u32) -> u64 { self.rows[index as usize].hash }
 
     pub(super) fn get(&self, index: u32) -> Cow<'_, str> {

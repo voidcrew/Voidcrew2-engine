@@ -348,6 +348,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> V
                       "wire_defaults": vm.wire_defaults.borrow().len(),
                       "tile_image_rows": vm.world.tiles.as_ref().map_or(0, |t| t.image_rows())},
         "capacity": capacity_census(vm),
+        "value_gc": vm.value_scan.borrow().last.clone(),
         "scheduler": {"tasks": pending.len(), "frames": pending.iter().map(|t| t.frames.len()).sum::<usize>(),
                       "bytes": pending.iter().map(|t| size_of::<TaskState>() + vec_bytes(&t.frames)
                         + t.frames.iter().map(continuation_bytes).sum::<usize>()

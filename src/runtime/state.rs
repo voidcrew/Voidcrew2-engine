@@ -2869,6 +2869,8 @@ pub(crate) struct Vm<'a> {
     /// Native generator values (tag 0x45) by id, made by MakeGenerator. Like lists
     /// and objects they are never freed.
     pub(crate) generators: RefCell<Vec<super::generator::Generator>>,
+    /// State of the report-only value scan (`RUSTYOND_VALUE_GC`).
+    pub(crate) value_scan: RefCell<super::reclaim::ScanState>,
     /// The single default identity matrix shared by atom `transform` values.
     /// Matrix procs mutate in place, so this object must be copied before any
     /// write or one atom's `transform.Scale()` would change every atom.
@@ -3960,6 +3962,7 @@ pub(super) mod multi_vm_tests {
                 type_field: id_of("type"),
                 builtin_types: RefCell::new(HashMap::new()),
                 generators: RefCell::new(Vec::new()),
+                value_scan: Default::default(),
                 shared_transform: Cell::new(u32::MAX),
                 shared_transform_end: 0,
                 transform_id: id_of("transform"),

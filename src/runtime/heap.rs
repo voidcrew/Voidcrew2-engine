@@ -184,6 +184,25 @@ impl Heap<'_> {
         }
     }
 
+    /// Every stored field of every physical object row, deleted rows included
+    /// (they can keep detached values), bound columns of live rows, then every
+    /// tile's own fields. For the value scan; the callback must not write.
+    pub(crate) fn for_each_stored(&self, mut visit: impl FnMut(u32, Val)) {
+        for (id, slot) in self.objects.borrow().entries() {
+            for (field, value) in slot.fields.entries() { visit(field, value); }
+            if slot.class_id != DELETED_CLASS && self.bindings.class_has(slot.class_id) {
+                self.bindings.entries(id as u32, slot.class_id, |m, v| visit(m.field, v));
+            }
+        }
+        let Some(tiles) = self.tiles else { return };
+        let mut fields = Vec::new();
+        for id in tiles.ids() {
+            if tiles.class_of(id).is_none() { continue; }
+            tiles.own_fields(id, &mut fields);
+            for &(field, value) in &fields { visit(field, value); }
+        }
+    }
+
     /// Release each borrow before calling user code: a callback can change a later slot.
     pub(crate) fn for_each(&self, f: &mut dyn FnMut(u32, u32)) {
         for id in self.ids() {
