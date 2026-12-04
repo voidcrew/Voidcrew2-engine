@@ -5441,6 +5441,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001),
                 ),
             );
+            // vc: and for world.Export workers, so a parked export can finish.
+            vm.wait_for_export_progress(std::time::Duration::from_secs_f64(
+                (f64::from(vm.world.tick_lag.get()) / 10.0).max(0.001),
+            ));
             vm.advance_tick();
             vm.drain();
             // Same cleanup point as the serve loop: due sleepers have resumed.

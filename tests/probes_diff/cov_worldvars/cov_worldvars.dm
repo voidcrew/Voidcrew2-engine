@@ -12,6 +12,8 @@ world
 
 var/global/cov_wv_tick_count = 0
 var/global/cov_wv_err_parent = 0
+var/global/cov_wv_export_started = 0
+var/global/cov_wv_export
 
 /world/New()
 	..()
@@ -152,10 +154,16 @@ var/global/cov_wv_err_parent = 0
 	cov_wv_trigger_err()
 	return "ran=[cov_wv_err_parent]"
 
+// world.Export sleeps until the request ends. dd.exe calls t11 once and waits; the
+// runtime harness cannot wait inside one call, so it polls t11 until the answer is in.
 // @cov ref:/world/proc/export
+// @seq t11,t11
 /proc/t11()
-	var/r = world.Export("http://127.0.0.1:29959/nonexistent")
-	return "null=[isnull(r)]|islist=[islist(r)]|st=[islist(r) ? r["STATUS"] : ""]"
+	if(!cov_wv_export_started)
+		cov_wv_export_started = 1
+		var/r = world.Export("http://127.0.0.1:29959/nonexistent")
+		cov_wv_export = "null=[isnull(r)]|islist=[islist(r)]|st=[islist(r) ? r["STATUS"] : ""]"
+	return cov_wv_export
 
 // @cov ref:/world/proc/tick
 // @seq cov_wv_tick_step,cov_wv_tick_step,t12

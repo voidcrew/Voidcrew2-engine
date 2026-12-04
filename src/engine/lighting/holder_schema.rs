@@ -11,29 +11,72 @@ pub(super) fn reviewed(vm: &Vm, class: u32) -> bool {
 
 /// The compiled bodies the native holder lifecycle was reviewed against. Any
 /// change to one of them sends holders back to DM (see `engine::report`).
-pub(crate) const DIGESTS: [(&str, u32); 6] = [
-    ("/mutable_appearance/New", 0xf0361669),
-    ("/datum/proc/Destroy", 0xa8149970),
-    ("/datum/lighting_object/New", 0x832b0b3b),
-    ("/datum/lighting_object/Destroy", 0xb4f47743),
-    ("/datum/lighting_object/rd_build", 0xc59f00ba),
-    ("/datum/lighting_object/rd_apply", 0xed02aec9),
+/// The first digest of each row is the play build. Later ones are other build
+/// variants of the same source, each reviewed on its own (see `VARIANTS`).
+pub(crate) const DIGESTS: [(&str, &[u32]); 6] = [
+    ("/mutable_appearance/New", &[0xf0361669]),
+    ("/datum/proc/Destroy", &[0xa8149970, UNIT_TEST_DATUM_DESTROY]),
+    ("/datum/lighting_object/New", &[0x832b0b3b]),
+    ("/datum/lighting_object/Destroy", &[0xb4f47743]),
+    ("/datum/lighting_object/rd_build", &[0xc59f00ba]),
+    ("/datum/lighting_object/rd_apply", &[0xed02aec9]),
 ];
 
-fn expected(name: &str) -> u32 {
+/// `/datum/proc/Destroy` in a unit-test build (`-DCIBUILDING` defines
+/// REFERENCE_TRACKING_DEBUG), which adds one statement: `found_refs = null`.
+/// The native lifecycle still matches it. Holders it elides are datums that
+/// were never created, so nothing ever searched references to them and their
+/// own `found_refs` is null already; clearing it again changes nothing. Holders
+/// that do become real datums are destroyed by DM with the real body.
+const UNIT_TEST_DATUM_DESTROY: u32 = 0xdd4c9f8f;
+
+/// Build variants accepted besides the play build, by digest, for the boot report.
+pub(crate) const VARIANTS: [(u32, &str); 1] =
+    [(UNIT_TEST_DATUM_DESTROY, "unit-test build (REFERENCE_TRACKING_DEBUG) /datum/proc/Destroy")];
+
+fn expected(name: &str) -> &'static [u32] {
     DIGESTS.iter().find(|(n, _)| *n == name).map(|(_, d)| *d).unwrap_or_default()
+}
+
+/// Whether `digest` is a reviewed body of `name`.
+pub(crate) fn accepts(name: &str, digest: u32) -> Result<(), String> {
+    let reviewed = expected(name);
+    if reviewed.contains(&digest) {
+        return Ok(());
+    }
+    let list: Vec<_> = reviewed.iter().map(|d| format!("{d:08x}")).collect();
+    Err(format!("{name} compiled body changed (crc {digest:08x}, reviewed {})", list.join(" or ")))
 }
 
 fn body(vm: &Vm, proc: usize, name: &str) -> Result<(), String> {
     match digest(vm, proc) {
-        Some(d) if d == expected(name) => Ok(()),
-        Some(d) => Err(format!("{name} compiled body changed (crc {d:08x}, reviewed {:08x})", expected(name))),
+        Some(d) => accepts(name, d),
         None => Err(format!("{name} has unreadable bytecode")),
     }
 }
 
+/// The build variants the loaded game's holder bodies match, if any differ from
+/// the play build. Empty for the play build or when the check fails.
+pub(crate) fn variants(vm: &Vm, class: u32) -> Vec<&'static str> {
+    if check(vm, class).is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (name, _) in DIGESTS {
+        let Some(p) = vm.proc_paths.iter().position(|p| p == name) else { continue };
+        if let Some(d) = digest(vm, p)
+            && let Some((_, label)) = VARIANTS.iter().find(|(v, _)| *v == d)
+        {
+            out.push(*label);
+        }
+    }
+    out
+}
+
 /// Why the holder lifecycle of `class` is not the reviewed one, if it is not.
 pub(crate) fn check(vm: &Vm, class: u32) -> Result<(), String> {
+    // Every changed body is named, so one build-variant difference does not hide another.
+    let mut changed = Vec::new();
     let path = &vm.class_paths[class as usize];
     if path != "/datum/lighting_object" {
         return Err(format!("holder class is {path}, reviewed /datum/lighting_object"));
@@ -66,7 +109,7 @@ pub(crate) fn check(vm: &Vm, class: u32) -> Result<(), String> {
         if vm.proc_class[i] != mask as u32 || vm.parent_proc(i, "New").is_some() {
             return Err("/mutable_appearance/New is inherited or calls a parent New".into());
         }
-        body(vm, i, "/mutable_appearance/New")?;
+        changed.extend(body(vm, i, "/mutable_appearance/New").err());
     }
     let Some(new) = vm.find_new_proc(class) else {
         // The minimal bridge fixture can use the builtin, no-op lifecycle.
@@ -92,7 +135,7 @@ pub(crate) fn check(vm: &Vm, class: u32) -> Result<(), String> {
     if vm.previous_proc[parent].is_some() {
         return Err("/datum/proc/Destroy is overridden in place".into());
     }
-    body(vm, parent, "/datum/proc/Destroy")?;
+    changed.extend(body(vm, parent, "/datum/proc/Destroy").err());
     if vm.class_method(mask, "Destroy") != Some(parent) {
         return Err("/mutable_appearance overrides Destroy".into());
     }
@@ -109,9 +152,31 @@ pub(crate) fn check(vm: &Vm, class: u32) -> Result<(), String> {
         if vm.proc_class[i] != class || vm.previous_proc[i].is_some() {
             return Err(format!("{full} is inherited or overridden in place"));
         }
-        body(vm, i, &full)?;
+        changed.extend(body(vm, i, &full).err());
     }
-    Ok(())
+    if changed.is_empty() { Ok(()) } else { Err(changed.join("; ")) }
+}
+
+#[cfg(test)]
+mod variant_tests {
+    use super::*;
+
+    #[test]
+    fn the_play_body_and_the_reviewed_unit_test_destroy_are_accepted_and_nothing_else() {
+        // Play build digests stay the only accepted body of every other proc.
+        for (name, digests) in DIGESTS {
+            assert!(accepts(name, digests[0]).is_ok(), "{name}");
+        }
+        assert!(accepts("/datum/proc/Destroy", 0xa8149970).is_ok());
+        assert!(accepts("/datum/proc/Destroy", 0xdd4c9f8f).is_ok());
+        let err = accepts("/datum/proc/Destroy", 0x1234_5678).unwrap_err();
+        assert!(err.contains("crc 12345678, reviewed a8149970 or dd4c9f8f"), "{err}");
+        // The unit-test digest of Destroy is not a reviewed body of any other proc.
+        for (name, _) in DIGESTS.iter().filter(|(n, _)| *n != "/datum/proc/Destroy") {
+            assert!(accepts(name, UNIT_TEST_DATUM_DESTROY).is_err(), "{name}");
+        }
+        assert_eq!(VARIANTS.len(), DIGESTS.iter().map(|(_, d)| d.len() - 1).sum::<usize>());
+    }
 }
 
 struct Code<'a> {

@@ -34,10 +34,17 @@ pub(crate) fn boot_rows(vm: &Vm, off: Option<String>) -> Vec<(String, crate::eng
             .then(|| "RUSTYOND_RENDERER_OWNED_HOLDERS=0".to_string())
     });
     let turf = |name: &str| standard(vm, "/turf", name, &format!("/turf/proc/{name}"));
+    let mut holders = row(vm, "lighting.holders", "lighting", holders_off, || {
+        holder_schema::check(vm, class(vm, "/datum/lighting_object")? as u32)
+    });
+    // A reviewed build variant (the unit-test build) is on; the table names it.
+    if holders.1 == crate::engine::report::State::On
+        && let Ok(c) = class(vm, "/datum/lighting_object")
+    {
+        holders.2 = holder_schema::variants(vm, c as u32).join("; ");
+    }
     vec![
-        row(vm, "lighting.holders", "lighting", holders_off, || {
-            holder_schema::check(vm, class(vm, "/datum/lighting_object")? as u32)
-        }),
+        holders,
         row(vm, "lighting.terrain_batch", "lighting", off.clone(), || {
             // The batch reads these by name and treats a missing one as "no flag".
             all(["rd_wants_light_receiver", "skips_lighting_object", "rd_dirty_overlay_cell"].map(turf).into_iter()

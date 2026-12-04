@@ -413,7 +413,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
             ("level_air", Val::num(1.)), ("region_all_type", Val::num(1.)), ("level_release_vertical", Val::num(1.)),
             ("level_commit_bands", Val::num(2.)), ("level_stack", Val::num(1.)),
             ("level_cleanup", Val::num(2.)), ("level_cleanup_seal", Val::num(2.)), ("level_pristine", Val::num(1.)),
-            ("stable_turf_refs", Val::num(1.)), ("level_area_lists", Val::num(1.))]);
+            ("stable_turf_refs", Val::num(1.)), ("level_area_lists", Val::num(1.)), ("level_legacy_table", Val::num(1.))]);
     }
     if versions.iter().any(|(name, _)| *name == "ruin") {
         versions.push(("template_footprint", Val::num(1.)));
