@@ -311,7 +311,7 @@ struct Link {
     key: u32,
     sequence: u16,
     logged_in: bool,
-    login: Vec<u8>,
+    id: usize,
     started: Instant,
     next_health: Instant,
     marker: Option<(u32, Instant)>,
@@ -331,17 +331,21 @@ struct Link {
 }
 
 impl Link {
-    fn connect(addr: SocketAddr, id: usize, login: Vec<u8>, now: Instant) -> Result<Self, String> {
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
-            .map_err(|e| e.to_string())?;
-        stream.set_nonblocking(true).map_err(|e| e.to_string())?;
-        stream.set_nodelay(true).map_err(|e| e.to_string())?;
-        let hs = Handshake {
+    fn opening(id: usize) -> Handshake {
+        Handshake {
             proto: SERVER_PROTOCOL_VERSION.into(),
             field2: 276,
             field3: 0x1122_3344 + id as u32,
             extra1: (BYOND_BUILD << 16) | 7,
-        };
+        }
+    }
+
+    fn connect(addr: SocketAddr, id: usize, now: Instant) -> Result<Self, String> {
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+            .map_err(|e| e.to_string())?;
+        stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+        stream.set_nodelay(true).map_err(|e| e.to_string())?;
+        let hs = Self::opening(id);
         let bytes = encode_frame(C2S_HANDSHAKE, &hs.encode()).unwrap();
         Ok(Self {
             stream,
@@ -356,7 +360,7 @@ impl Link {
             key: session_key(&hs),
             sequence: hs.first_seq(),
             logged_in: false,
-            login,
+            id,
             started: now,
             next_health: now,
             marker: None,
@@ -473,12 +477,15 @@ impl Link {
                 self.marker = None;
                 if let Some(bodies) = &mut self.appearance_bodies { bodies.clear(); }
                 if let Some(picture) = &mut self.picture { picture.reboot(); }
-                self.send(WORLD_REBOOT, &[])?;
+                let opening = Self::opening(self.id);
+                self.send(C2S_HANDSHAKE, &opening.encode())?;
+                self.key = session_key(&opening);
+                self.logged_in = false;
             }
             S2C_HANDSHAKE if !self.logged_in => {
                 self.key = login_key(self.key, body.get(11..).ok_or("short handshake response")?);
                 self.logged_in = true;
-                let login = std::mem::take(&mut self.login);
+                let (_, login) = guest_login(&format!("rdload{:03}", self.id));
                 self.send(C2S_LOGIN, &login)?;
             }
             S2C_CLIENT_READY => {
@@ -876,8 +883,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         if players.len() < count && now >= next_login {
             let id = players.len() + 1;
             let label = format!("rdload{id:03}");
-            let (guest, login) = guest_login(&label);
-            let (link, reason) = match Link::connect(addr, id, login, now) {
+            let (guest, _) = guest_login(&label);
+            let (link, reason) = match Link::connect(addr, id, now) {
                 Ok(mut link) => {
                     if id == 1 {
                         link.picture = picture.take();
@@ -955,8 +962,7 @@ mod tests {
         };
         let mut server = Server::bind(config).unwrap();
         let started = Instant::now();
-        let (_, login) = guest_login("rdload001");
-        let mut link = Link::connect(server.local_addr().unwrap(), 1, login, started).unwrap();
+        let mut link = Link::connect(server.local_addr().unwrap(), 1, started).unwrap();
         let mut stats = Stats::default();
         let mut scratch = [0; 4096];
         let script = [Action::Idle(Duration::from_secs(60))];
@@ -1055,10 +1061,10 @@ mod tests {
         let mut links = Vec::new();
         let mut expected = HashSet::new();
         for id in 1..=2 {
-            let (name, login) = guest_login(&format!("rdload{id:03}"));
+            let (name, _) = guest_login(&format!("rdload{id:03}"));
             expected.insert(name);
             links.push((
-                Link::connect(server.local_addr().unwrap(), id, login, now).unwrap(),
+                Link::connect(server.local_addr().unwrap(), id, now).unwrap(),
                 Stats::default(),
             ));
         }
