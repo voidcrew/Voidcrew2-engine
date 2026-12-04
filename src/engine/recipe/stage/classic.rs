@@ -657,6 +657,14 @@ impl ClassicContext {
 
         for (i, stage) in doc.items("stages")?.iter().enumerate() {
             match stage.named("stage")? {
+                "terrain" => {
+                    if spec.terrain.biomes.is_empty() {
+                        return Err(format!(
+                            "stage {} (terrain): non-empty biomes section is required",
+                            i + 1
+                        ));
+                    }
+                }
                 "ore" => {
                     let parsed = parse_ore_doc(stage, paths, &mineral_scans)
                         .map_err(|e| format!("stage {} (ore): {e}", i + 1))?;
@@ -1472,9 +1480,16 @@ pub(crate) fn decode(
             areas.keys(&["surface", "cave"])?;
             areas.named("surface")?;
             areas.named("cave")?;
+            let biome_name = b.named("biome")?;
+            let biome = tag_id(n, level, biome_name)?;
+            if !n.biome_tags.contains(&biome) {
+                return Err(format!(
+                    "biome: tag '{biome_name}' must be declared with values: \"biomes\""
+                ));
+            }
             Ok(Box::new(TerrainStage {
                 level,
-                biome: tag_id(n, level, b.named("biome")?)?,
+                biome,
                 closed: mask_id(n, level, b.named("closed")?)?,
                 cave: mask_id(n, level, b.named("cave")?)?,
             }) as Box<dyn Stage>)

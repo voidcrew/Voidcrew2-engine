@@ -2540,3 +2540,77 @@ fn zero_size_ruin_template_and_berth_rejected_at_definition() {
     );
     assert!(try_decode_classic(&doc_berth, &paths, classes, scans).is_err());
 }
+
+#[test]
+fn p4_terrain_requires_biomes_section_and_biomes_tag() {
+    let (paths, classes, scans) = minimal_classic_env();
+
+    // Missing biomes section with an explicit tag list.
+    let doc_no_biomes = r#"{
+      "recipe": 1,
+      "name": "/datum/planet/test",
+      "sizes": {"min": 16, "max": 64},
+      "levels": ["surface"],
+      "kinds": {"surface": "turfs"},
+      "layers": {
+        "masks": ["cave", "closed"],
+        "tags": {"biome": {"levels": ["surface"], "values": ["a", "b"]}}
+      },
+      "areas": {"surface": "/area/surface", "cave": "/area/cave"},
+      "stages": [
+        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {"surface": "surface", "cave": "cave"}}
+      ]
+    }"#;
+    let err = try_decode_classic(doc_no_biomes, &paths, classes.clone(), scans.clone())
+        .err()
+        .expect("terrain without biomes section must be rejected");
+    assert!(err.contains("values: \"biomes\""), "unexpected error: {err}");
+
+    // Biomes section present, but tag declares its own longer or reordered values list.
+    for tag_values in [r#"["surface", "cave", "extra"]"#, r#"["cave", "surface"]"#] {
+        let doc_custom_tag = format!(
+            r#"{{
+          "recipe": 1,
+          "name": "/datum/planet/test",
+          "sizes": {{"min": 16, "max": 64}},
+          "levels": ["surface"],
+          "kinds": {{"surface": "turfs"}},
+          "layers": {{
+            "masks": ["cave", "closed"],
+            "tags": {{"biome": {{"levels": ["surface"], "values": {tag_values}}}}}
+          }},
+          "areas": {{"surface": "/area/surface", "cave": "/area/cave"}},
+          "biomes": {{
+            "surface": {{"key": "/datum/biome/surface", "open": [["/turf/open/floor", 1]]}},
+            "cave": {{"key": "/datum/biome/cave", "open": [["/turf/open/floor", 1]], "closed": [["/turf/closed/rock", 1]]}}
+          }},
+          "stages": [
+            {{"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {{"surface": "surface", "cave": "cave"}}}}
+          ]
+        }}"#
+        );
+        let err = try_decode_classic(&doc_custom_tag, &paths, classes.clone(), scans.clone())
+            .err()
+            .unwrap_or_else(|| panic!("expected explicit tag values {tag_values} to be rejected"));
+        assert!(err.contains("values: \"biomes\""), "unexpected error: {err}");
+    }
+
+    // Empty biomes section with values: "biomes".
+    let doc_empty_biomes = r#"{
+      "recipe": 1,
+      "name": "/datum/planet/test",
+      "sizes": {"min": 16, "max": 64},
+      "levels": ["surface"],
+      "kinds": {"surface": "turfs"},
+      "layers": {
+        "masks": ["cave", "closed"],
+        "tags": {"biome": {"levels": ["surface"], "values": "biomes"}}
+      },
+      "areas": {"surface": "/area/surface", "cave": "/area/cave"},
+      "biomes": {},
+      "stages": [
+        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {"surface": "surface", "cave": "cave"}}
+      ]
+    }"#;
+    assert!(try_decode_classic(doc_empty_biomes, &paths, classes, scans).is_err());
+}
