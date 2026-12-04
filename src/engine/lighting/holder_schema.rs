@@ -44,7 +44,7 @@ pub(crate) fn check(vm: &Vm, class: u32) -> Result<(), String> {
     if vm.class_method(class as usize, "Del").is_some() {
         return Err("/datum/lighting_object defines Del".into());
     }
-    for name in ["lighting_object", "affected_turf", "current_underlay", "underlays", "luminosity"] {
+    for name in super::names::HOLDER_SCHEMA_STRINGS {
         if vm.string_ids(name).len() != 1 {
             return Err(format!("var name {name} is not one unique string"));
         }

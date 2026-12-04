@@ -199,7 +199,7 @@ impl LightTrace {
         count.set(count.get() + 1);
         // Read raw fields. Reading turf.lighting_object through DM would
         // materialize the holder and change the lifecycle being measured.
-        let holder = vm.string_ids("lighting_object").into_iter()
+        let holder = vm.string_ids(crate::engine::lighting::names::HOLDER).into_iter()
             .find_map(|f| vm.heap().get(id, f).filter(|v| v.tag == 0x29));
         let receiver = vm.world.lighting.get().and_then(|r| r.try_borrow().ok().map(|r| r.receiver_at(id)));
         let stack: Vec<_> = vm.exec.call_stack.borrow().iter().rev().take(16)

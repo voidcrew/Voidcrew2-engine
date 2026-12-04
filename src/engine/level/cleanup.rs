@@ -26,7 +26,7 @@ const RECEIVER: u32 = 65536;
 const CHECKED_LIMIT: usize = 4096;
 
 const FIELD_FLAGS: &[(&str, u32)] = &[
-    ("lighting_object", HOLDER),
+    (crate::engine::lighting::names::HOLDER, HOLDER),
     ("lighting_corner_NE", CORNER),
     ("lighting_corner_NW", CORNER),
     ("lighting_corner_SE", CORNER),

@@ -36,7 +36,7 @@ impl NeighborFields {
             static_lighting: vm.string_ids("static_lighting"),
             alpha: vm.string_ids("base_lighting_alpha"),
             base_color: vm.string_ids("base_lighting_color"),
-            holder: vm.string_ids("lighting_object"),
+            holder: vm.string_ids(super::names::HOLDER),
             light_on: vm.string_ids("light_on"),
             range: vm.string_ids("light_range"),
             power: vm.string_ids("light_power"),

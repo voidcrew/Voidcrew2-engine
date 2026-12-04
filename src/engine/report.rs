@@ -381,7 +381,7 @@ mod tests {
             let rows = audit(vm);
             for feature in [
                 "bridge", "lighting.holders", "lighting.terrain_batch", "lighting.ambient_neighbors",
-                "lighting.publication", "level_path", "level.game_vars", "hull_transfer", "hull_lighting",
+                "lighting.publication", "lighting.var_names", "level_path", "level.game_vars", "hull_transfer", "hull_lighting",
                 "ruin_templates",
             ] {
                 find(&rows, feature);

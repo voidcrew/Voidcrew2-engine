@@ -147,9 +147,9 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> V
     let holder_class = id_of("/datum/lighting_object");
     let lighting_subsystem = id_of("/datum/controller/subsystem/lighting");
     let names = |name| if requested { vm.string_ids(name) } else { Vec::new() };
-    let affected_turf = names("affected_turf");
-    let lighting_object = names("lighting_object");
-    let underlay = names("current_underlay");
+    let affected_turf = names(crate::engine::lighting::names::HOLDER_TURF);
+    let lighting_object = names(crate::engine::lighting::names::HOLDER);
+    let underlay = names(crate::engine::lighting::names::HOLDER_MASK);
     let queue = names("objects_queue");
     // Use raw fields here. Ordinary DM reads of turf.lighting_object can
     // materialize a renderer-owned holder and change the census itself.

@@ -7221,7 +7221,7 @@ impl<'a> Vm<'a> {
         let holder_write = self.engine.bridge.light_trace.as_deref().and_then(|trace| {
             let Var::Field(field) = &var else { return None };
             let owner = field_target(f)? as u32;
-            (trace.watches(owner) && self.string_text(*field) == "lighting_object").then_some((trace, owner))
+            (trace.watches(owner) && self.string_text(*field) == crate::engine::lighting::names::HOLDER).then_some((trace, owner))
         });
         self.assign_resolved(f, var, value, depth)?;
         if let Some((trace, owner)) = holder_write {
@@ -7651,7 +7651,7 @@ impl<'a> Vm<'a> {
             return;
         }
         let observed = self.world.atom_field(field).map_or_else(
-            || matches!(self.string_text(field).as_ref(), "lighting_object" | "underlays" | "appearance" | "vars"),
+            || crate::engine::lighting::names::is_holder_read(self.string_text(field).as_ref()),
             |f| f.has(AtomField::HOLDER),
         );
         if !observed { return; }
@@ -7678,9 +7678,9 @@ impl<'a> Vm<'a> {
     pub(crate) fn allocate_lighting_holder(&self, class: u32, turf: u32, mask: Val) -> Val {
         let holder = Val::object(self.heap().alloc(class, &[(self.type_field, Val { tag: 0x20, data: class })]));
         let tile = Val::object(turf);
-        self.set_field_by_name(holder, "affected_turf", tile);
-        self.set_field_by_name(holder, "current_underlay", mask);
-        self.set_field_by_name(tile, "lighting_object", holder);
+        self.set_field_by_name(holder, crate::engine::lighting::names::HOLDER_TURF, tile);
+        self.set_field_by_name(holder, crate::engine::lighting::names::HOLDER_MASK, mask);
+        self.set_field_by_name(tile, crate::engine::lighting::names::HOLDER, holder);
         if let Some(trace) = &self.engine.bridge.light_trace {
             trace.event(self, turf, "native_holder_create", Some(holder));
         }

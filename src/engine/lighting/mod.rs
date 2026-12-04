@@ -13,6 +13,7 @@ pub(crate) mod bridge;
 mod publication;
 mod holder_appearance;
 mod holder_schema;
+pub(crate) mod names;
 mod holders;
 pub(crate) use holders::{materialize_holder, release_obligations};
 pub(crate) use holders::available as holders_available;
@@ -54,7 +55,11 @@ pub(crate) fn boot_rows(vm: &Vm, off: Option<String>) -> Vec<(String, crate::eng
                 standard(vm, "/turf/open/space", "enable_starlight", "/turf/open/space/proc/enable_starlight"),
             ])
         }),
-        row(vm, "lighting.publication", "lighting", off, || turf("rd_light_colors")),
+        row(vm, "lighting.publication", "lighting", off.clone(), || turf("rd_light_colors")),
+        // The interpreter watches these by name (names.rs); a rename would leave turfs dark silently.
+        row(vm, "lighting.var_names", "lighting", off, || {
+            all(names::DECLARED.map(|(class, var)| crate::engine::report::declares(vm, class, var)))
+        }),
     ]
 }
 
