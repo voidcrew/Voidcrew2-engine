@@ -42,6 +42,8 @@ struct Row {
 }
 
 fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    // Slow-tick record: the whole move, and below the DM callbacks it makes; the difference is native work.
+    let _span = crate::slow_tick::span("hull_transfer");
     let [
         sources,
         destinations,
@@ -263,6 +265,7 @@ impl Transfer<'_, '_> {
 
     fn invoke(&self, idx: usize, obj: Val, name: &str, args: &[Val]) -> Result<Val, String> {
         let _time = self.timings.map(|timings| timings.start(name));
+        let _dm = crate::slow_tick::span("hull_transfer_dm_callbacks");
         let result = self
             .vm
             .call_frame_args(idx, CallArgs::from_slice(args), self.depth, obj, self.caller)?;
