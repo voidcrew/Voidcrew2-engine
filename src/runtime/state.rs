@@ -166,6 +166,9 @@ pub(crate) struct WorldState {
     pub(crate) dyn_strings: PhaseCell<super::strings::StringPool>,
     pub(crate) tick_number: Rc<Cell<u64>>,
     pub(crate) client_input_ticks: RefCell<HashMap<u32, u64>>,
+    /// Current screen list ID to its first connected owner. Rebuilt after a
+    /// client joins, leaves, or writes a screen field (including through vars).
+    pub(crate) screen_owners: RefCell<Option<HashMap<u32, u32>>>,
     pub(crate) inactivity_id: u32,
     pub(crate) key_ids: Vec<u32>,
     pub(crate) ckey_ids: Vec<u32>,
@@ -3344,6 +3347,7 @@ pub(super) mod multi_vm_tests {
                 dyn_strings: Default::default(),
                 tick_number: Default::default(),
                 client_input_ticks: Default::default(),
+                screen_owners: Default::default(),
                 inactivity_id: id_of("inactivity"),
                 key_ids: vec![id_of("key")],
                 ckey_ids: vec![id_of("ckey")],

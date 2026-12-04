@@ -610,10 +610,18 @@ impl<'a> Vm<'a> {
     }
 
     pub(super) fn client_screen_owner(&self, list: u32) -> Option<u32> {
-        self.vm_clients.borrow().iter().copied().find(|&client| {
-            self.field_by_name(Val::object(client), "screen")
-                .is_some_and(|screen| screen.tag == 0x28 && screen.data == list)
-        })
+        let mut cache = self.world.screen_owners.borrow_mut();
+        cache.get_or_insert_with(|| {
+            let mut owners = std::collections::HashMap::new();
+            for &client in self.vm_clients.borrow().iter() {
+                if let Some(screen) = self.field_by_name(Val::object(client), "screen")
+                    && screen.tag == 0x28
+                {
+                    owners.entry(screen.data).or_insert(client);
+                }
+            }
+            owners
+        }).get(&list).copied()
     }
 
     fn client_screen_add(&self, f: &Frame, list: Val, value: Val) -> bool {
@@ -690,10 +698,7 @@ impl<'a> Vm<'a> {
             // `screen` before touching it, so the trace can show exactly which
             // objects DM asked to remove and which were actually found.
             let screen_client = if crate::net::trace("hud_detail") {
-                self.vm_clients.borrow().iter().copied().find(|&client| {
-                    self.field_by_name(Val::object(client), "screen")
-                        .is_some_and(|screen| screen.tag == 0x28 && screen.data == a.data)
-                })
+                self.client_screen_owner(a.data)
             } else {
                 None
             };

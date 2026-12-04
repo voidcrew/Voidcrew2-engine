@@ -382,6 +382,7 @@ fn start_client(
         eprintln!("[door] VM identity match={matched}");
     }
     vm.vm_clients.borrow_mut().push(client_id);
+    vm.world.screen_owners.borrow_mut().take();
     // BYOND hands `/client/New` the existing world mob with this key as `usr`,
     // so a reconnect can tell it is reusing an old mob.
     let usr = vm.login_mob_hint(client);
@@ -4258,6 +4259,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         dyn_strings: Default::default(),
         tick_number: Default::default(),
         client_input_ticks: Default::default(),
+        screen_owners: Default::default(),
         inactivity_id: id_of("inactivity"),
         key_ids,
         ckey_ids,
