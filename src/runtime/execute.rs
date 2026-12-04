@@ -2,6 +2,7 @@
 
 use super::icons::PIXELS;
 use super::predecode::{Instruction, Operands};
+use super::proc_refs::PROC_REF;
 use super::refcount::counted;
 use super::state::*;
 use std::cell::RefCell;
@@ -1073,15 +1074,15 @@ impl<'a> Vm<'a> {
         Val::num(op(x))
     }
 
-    fn make_pixloc(&self, f: &Frame, args: &[Val]) -> Val {
+    fn make_pixloc(&self, f: &Frame, args: &[Val]) -> Result<Val, String> {
         let tw = f32::from(f.world.tile_w).max(1.0);
         let th = f32::from(f.world.tile_h).max(1.0);
         let num = |i: usize| args.get(i).filter(|v| v.tag == 0x2A).map_or(0.0, |v| v.as_f32());
         let first = args.first().copied().unwrap_or_else(Val::null);
         let p = match first.tag {
             0x29 => {
-                let Some(turf) = atom_turf(f, first.data) else { return Val::null() };
-                let Some((tx, ty, tz)) = f.world.grid.borrow().positions.coords(turf) else { return Val::null() };
+                let Some(turf) = atom_turf(f, first.data) else { return Ok(Val::null()) };
+                let Some((tx, ty, tz)) = f.world.grid.borrow().positions.coords(turf) else { return Ok(Val::null()) };
                 let kind = object_tag(f, first.data);
                 let (base_sx, base_sy) = if matches!(kind, 0x08 | 0x09) {
                     let sx = if f.world.step_x_id != 0xFFFF {
@@ -1099,19 +1100,23 @@ impl<'a> Vm<'a> {
                 }
             }
             PIXLOC_TAG => {
-                let Some(base) = f.world.pixlocs.borrow().get(first.data as usize).copied() else { return Val::null() };
+                let Some(base) = f.world.pixlocs.borrow().get(first.data as usize).copied() else { return Ok(Val::null()) };
                 Pixloc { x: base.x + num(1), y: base.y + num(2), z: base.z }
             }
             0x2A => {
                 let z = args.get(2).filter(|v| v.tag == 0x2A).map_or(1, |v| v.as_f32() as i32);
+                let maxz = f.world.grid.borrow().dimensions.2 as i32;
+                if z < 1 || z > maxz {
+                    return Err(format!("z={z} is out of bounds in pixloc()"));
+                }
                 Pixloc { x: first.as_f32(), y: num(1), z }
             }
-            _ => return Val::null(),
+            _ => return Ok(Val::null()),
         };
         let mut pix = f.world.pixlocs.borrow_mut();
         let idx = pix.len() as u32;
         pix.push(p);
-        Val { tag: PIXLOC_TAG, data: idx }
+        Ok(Val { tag: PIXLOC_TAG, data: idx })
     }
 
     /// `x ** 2` / `x ** -1`, compiled as their own opcodes: a datum's operator**(exp),
@@ -1550,7 +1555,7 @@ impl<'a> Vm<'a> {
                     if tp.tag == 0x59
                         && self.class_paths.get(tp.data as usize).is_some_and(|p| p == "/pixloc")
                     {
-                        stack.push(self.make_pixloc(f, &nargs));
+                        stack.push(self.make_pixloc(f, &nargs)?);
                         continue;
                     }
                     if tp.tag == 0x28 {
@@ -6099,7 +6104,7 @@ impl<'a> Vm<'a> {
                     let argc = *words.get(pc).unwrap_or(&0) as usize;
                     pc += 1;
                     let args = pop_arguments(stack, argc);
-                    stack.push(self.make_pixloc(f, &args));
+                    stack.push(self.make_pixloc(f, &args)?);
                 }
                 0x179 => {
                     let function = stack.pop().unwrap_or_else(Val::null);

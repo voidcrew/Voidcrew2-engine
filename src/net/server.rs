@@ -268,6 +268,7 @@ fn decode_account_identity(record: &[u8], domain_key: &[u8]) -> Option<(String, 
     Some((key.to_owned(), gender))
 }
 
+#[cfg(test)]
 pub(super) fn decode_account_key(record: &[u8], domain_key: &[u8]) -> Option<String> {
     decode_account_identity(record, domain_key).map(|(key, _)| key)
 }

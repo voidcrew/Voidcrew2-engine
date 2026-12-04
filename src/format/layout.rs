@@ -797,6 +797,7 @@ pub(crate) fn compute_layout_from_offsets(
         mobtype_count: 0,
         mob_classes: Vec::new(),
         mob_vision: Vec::new(),
+        mob_keys: Vec::new(),
         strings: string_start.saturating_sub(id_bytes),
         string_count,
         lists,

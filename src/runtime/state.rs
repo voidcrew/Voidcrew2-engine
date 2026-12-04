@@ -3450,6 +3450,7 @@ pub(super) mod multi_vm_tests {
                 "parent_type", "transform", "time", "timeofday", "realtime", "tick_lag",
                 "tick_usage", "fps", "log", "maxx", "maxy", "maxz", "blur", "glow",
                 cfg.tag, "second_glow", "inactivity", "control_freak", "preload_rsc", "show_verb_panel",
+                "bound_x", "bound_y", "bound_width", "bound_height", "step_x", "step_y", "pixloc",
             ]
             .into_iter()
             .map(String::from)

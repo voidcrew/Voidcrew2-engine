@@ -1,5 +1,10 @@
 #define DEBUG
 
+/world
+	maxx = 5
+	maxy = 5
+	maxz = 1
+
 /datum/cov_gp_item
 	var/x = 11
 	var/tmp/tx = 22
@@ -131,4 +136,13 @@
 	var/pixloc/p = new /pixloc(10.7, 20.9, 1)
 	var/pixloc/fp = floor(p)
 	var/pixloc/p2 = pixloc(10.7, 20.9, 1)
-	return "[fp.x],[fp.y],[fp.z]|[fp.step_x],[fp.step_y]|[p2.x],[p2.y]|[istype(p, /pixloc)]|[p.type]"
+	var/obj/o = new(locate(2, 3, 1))
+	o.step_x = 4
+	o.step_y = 7
+	var/pixloc/pa = o.pixloc
+	var/oob = 0
+	try
+		pixloc(10, 20, 0)
+	catch(var/exception/e)
+		oob = 1
+	return "[fp.x],[fp.y],[fp.z]|[fp.step_x],[fp.step_y]|[p2.x],[p2.y]|[pa.x],[pa.y]|[istype(p, /pixloc)]|[p.type]|[oob]"
