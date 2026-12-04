@@ -241,6 +241,9 @@ pub(crate) struct Marks {
     names: usize,
     values: [u64; HOLDERS.len()],
     work: Vec<u32>,
+    /// Wall time of each mark step, and for the parallel step the summed
+    /// worker time per holder kind and the number of threads that took part.
+    phases: Vec<(&'static str, f64)>,
 }
 
 impl Marks {
@@ -248,7 +251,7 @@ impl Marks {
         let n = |b: &Bits| Bits(vec![0; b.0.len()]);
         Marks { statics: self.statics, strings: [n(&self.strings[0]), n(&self.strings[1])],
             appearances: [n(&self.appearances[0]), n(&self.appearances[1])], pixlocs: n(&self.pixlocs),
-            names: 0, values: [0; HOLDERS.len()], work: Vec::new() }
+            names: 0, values: [0; HOLDERS.len()], work: Vec::new(), phases: Vec::new() }
     }
 
     /// M11: the parallel mark found everything the serial mark found.
@@ -336,6 +339,12 @@ impl Vm<'_> {
             strings: [Bits::with_len(strings_len), Bits::with_len(strings_len)],
             appearances: [Bits::with_len(appearance_len), Bits::with_len(appearance_len)],
             pixlocs: Bits::with_len(pixloc_len), names: 0, values: [0; HOLDERS.len()], work: Vec::new(),
+            phases: Vec::new(),
+        };
+        let mut lap = std::time::Instant::now();
+        let mut phase = |m: &mut Marks, name: &'static str| {
+            m.phases.push((name, lap.elapsed().as_secs_f64() * 1e3));
+            lap = std::time::Instant::now();
         };
         // 1. Native stores, world fields, sleeping tasks. Fails while busy.
         self.for_each_transient_value(&mut |v| m.value(v, 0, 0))?;
@@ -345,9 +354,11 @@ impl Vm<'_> {
         }
         if let Some((_, id, _, _)) = self.world.dyn_strings.borrow().last_join { m.string(id, 0); }
         let serial_transient = start.elapsed();
+        phase(&mut m, "transient");
         // 2. Globals and class defaults. Class defaults never change after boot,
         // so the distinct values they hold are collected once.
         for &v in self.world.globals.borrow().iter() { m.value(v, 0, 1); }
+        phase(&mut m, "globals");
         let defaults = self.value_scan.borrow_mut().class_default_values.get_or_insert_with(|| {
             let mut seen = std::collections::HashSet::new();
             self.for_each_class_default_value(|v| if matches!(v.tag, 0x06 | 0x0d | 0x27 | APPEARANCE | PIXLOC_TAG) {
@@ -356,6 +367,7 @@ impl Vm<'_> {
             std::rc::Rc::new(seen.into_iter().map(|(tag, data)| Val { tag, data }).collect())
         }).clone();
         for v in defaults.iter() { m.value(*v, 0, 2); }
+        phase(&mut m, "class_defaults");
         // 3-4. Every object row and tile (field names and values) and every list
         // (positions and both sides of associations): in parallel on the job
         // pool unless RUSTYOND_VALUE_GC_SERIAL is set.
@@ -369,8 +381,10 @@ impl Vm<'_> {
                 m.assert_covers(&serial_marks);
             }
         }
+        phase(&mut m, "holders_wall");
         // 5. Animation steps.
         self.world.animations.for_each_value(|v| m.value(v, 0, 5));
+        phase(&mut m, "animations");
         let holders = start.elapsed();
         // 6. Close over appearances named by a live holder.
         let store = self.appearances.borrow();
@@ -379,6 +393,7 @@ impl Vm<'_> {
                 for (field, v) in fields.entries() { m.name(field, 0); m.value(v, 0, 6); }
             }
         }
+        phase(&mut m, "appearance_closure");
         // 7. Tables that never free: unnamed appearance entries, tile image rows, wire caches.
         for (id, fields) in store.entries.iter().enumerate() {
             if m.appearances[0].get(id) { continue; }
@@ -392,6 +407,7 @@ impl Vm<'_> {
             for &id in ids.iter() { m.string(id, 1); }
         }
         for v in self.wire_defaults.borrow().values().flatten() { m.value(*v, 1, 8); }
+        phase(&mut m, "permanent_tables");
         let mark = start.elapsed();
         Ok((m, mark, holders, serial_transient))
     }
@@ -420,12 +436,19 @@ impl Vm<'_> {
             w.load(Relaxed) & bit == 0 && w.fetch_or(bit, Relaxed) & bit == 0
         };
         let new_apps = Mutex::new(Vec::new());
+        let busy_ns = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]; // objects, lists, tiles
+        let threads = Mutex::new(std::collections::HashSet::new());
+        let window = std::time::Instant::now();
+        let mut frozen_at = 0.0;
         self.engine.jobs.with_frozen_world(self.world.shared(), |read, cx| {
+            frozen_at = window.elapsed().as_secs_f64() * 1e3;
             let objects = read.arena_len();
             let lists = read.lists().len();
             let tiles_start = objects + lists;
             let len = tiles_start + read.tile_slots();
             cx.par_for(len, 4096, |_, range, _| {
+                let chunk_start = std::time::Instant::now();
+                let kind = if range.start < objects { 0 } else if range.start < tiles_start { 1 } else { 2 };
                 let mut found = Vec::new();
                 let (mut values, mut list_values, mut names) = (0u64, 0u64, 0u64);
                 let mut value = |v: Val, n: &mut u64| {
@@ -459,8 +482,15 @@ impl Vm<'_> {
                 counts[1].fetch_add(list_values, Relaxed);
                 counts[2].fetch_add(names, Relaxed);
                 if !found.is_empty() { new_apps.lock().unwrap().extend(found); }
+                busy_ns[kind].fetch_add(chunk_start.elapsed().as_nanos() as u64, Relaxed);
+                threads.lock().unwrap().insert(std::thread::current().id());
             });
         });
+        m.phases.push(("parallel_freeze_wait", frozen_at));
+        for (name, ns) in [("parallel_objects_cpu", &busy_ns[0]), ("parallel_lists_cpu", &busy_ns[1]), ("parallel_tiles_cpu", &busy_ns[2])] {
+            m.phases.push((name, ns.load(Relaxed) as f64 / 1e6));
+        }
+        m.phases.push(("parallel_threads", threads.into_inner().unwrap().len() as f64));
         let back = |words: Vec<AtomicU64>| Bits(words.into_iter().map(AtomicU64::into_inner).collect());
         m.strings[0] = back(strings);
         m.appearances[0] = back(appearances);
@@ -583,7 +613,8 @@ impl Vm<'_> {
             "cycle": state.cycles, "mode": format!("{:?}", mode()).to_lowercase(), "tick": self.now.get(),
             "unloads": self.world.ref_counts.borrow().completed_unloads,
             "pause_ms": {"mark": mark.as_secs_f64() * 1e3, "transient": transient.as_secs_f64() * 1e3,
-                "holders": holders.as_secs_f64() * 1e3, "report": report_start.elapsed().as_secs_f64() * 1e3},
+                "holders": holders.as_secs_f64() * 1e3, "report": report_start.elapsed().as_secs_f64() * 1e3,
+                "phases": m.phases.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>()},
             "values_scanned": HOLDERS.iter().zip(m.values).map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
             "dynamic_field_names": m.names,
             "strings": {"columns": "[count, text bytes]", "dynamic": checked,
@@ -631,6 +662,11 @@ mod tests {
             assert!(!m.strings[0].get(u) && !m.strings[1].get(u), "unheld text");
             let report = vm.scan_report(&m, Default::default(), Default::default(), Default::default());
             assert!(report["strings"]["unheld"][0].as_u64().unwrap() >= 1);
+            let phases = report["pause_ms"]["phases"].as_object().expect("phase times");
+            for name in ["transient", "globals", "class_defaults", "holders_wall", "animations", "appearance_closure",
+                "permanent_tables", "parallel_objects_cpu", "parallel_lists_cpu", "parallel_tiles_cpu", "parallel_threads"] {
+                assert!(phases.get(name).and_then(Value::as_f64).is_some_and(|v| v >= 0.0), "phase {name}");
+            }
             assert_eq!(report["strings"]["would_release"][0], 0, "first cycle condemns, releases nothing");
             let (m, ..) = vm.mark_values().unwrap();
             let again = vm.scan_report(&m, Default::default(), Default::default(), Default::default());
