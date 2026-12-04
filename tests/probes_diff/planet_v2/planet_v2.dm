@@ -66,12 +66,41 @@ var/global/waited
         if(!findtext(e.name, "typo"))
             return "unexpected definition error [e.name]"
     rock -= "typo"
+    var/list/bad = recipe()
+    bad["typo"] = 1
+    if(!refused(bad, "typo"))
+        return "unknown top-level key accepted"
+    bad = recipe()
+    var/list/biomes = bad["biomes"]
+    biomes.Cut(2)
+    if(!refused(bad, "missing biome"))
+        return "matrix naming a missing biome accepted"
+    bad = recipe()
+    var/list/rows = bad["overworld"]
+    rows.Cut(6)
+    if(!refused(bad, "rows"))
+        return "wrong row count accepted"
     placement_setup(s)
     var/handle = RD("rd_planet_define")(s)
+    if(RD("rd_planet_submit")(handle, list("seed"=41, "width"=65535, "height"=65535, "band"=2, "deadline"=null)) != 0)
+        return "byte budget exceeded but submitted"
     var/list/params = list("seed"=41, "width"=63, "height"=38, "band"=2, "deadline"=null, "levels"=1)
     job = RD("rd_planet_submit")(handle, params)
+    try
+        RD("rd_planet_info")(job)
+        return "unfinished job info accepted"
+    catch(var/exception/early)
+        if(!findtext(early.name, "planet job must be DONE"))
+            return "unexpected unfinished job error [early.name]"
     await_plan()
     return "started"
+
+/proc/refused(list/spec, message)
+    try
+        RD("rd_planet_define")(spec)
+    catch(var/exception/e)
+        return findtext(e.name, message) > 0
+    return 0
 
 /proc/finish_plan()
     if(!waited)
@@ -87,7 +116,16 @@ var/global/waited
         return "done:missing cave accepted"
     catch(var/exception/e)
         if(!findtext(e.name,"area key")) return "done:wrong error [e.name]"
+    var/list/stats = RD("rd_stats")()
+    for(var/stage in list("tick", "drain", "map_flush", "send", "commit"))
+        for(var/field in list("count", "p50_ms", "p99_ms", "max_ms"))
+            if(!("[stage]_[field]" in stats))
+                return "done:missing histogram [stage]_[field]"
+    var/commits = stats["commit_count"]
     var/list/receipt = RD("rd_level_commit")(job,1,1,2,3,list(surface,cave))
+    stats = RD("rd_stats")()
+    if(stats["commit_count"] <= commits)
+        return "done:commit_count did not rise ([commits] -> [stats["commit_count"]])"
     var/error = verify_cells(receipt,63,38)
     if(error) return "done:[error]"
     var/hash = RD("rd_world_hash")(1,2,3,63,38)

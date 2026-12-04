@@ -61,8 +61,9 @@ pub(crate) struct PlanetResult {
     pub gen_micros: u64,
 }
 
-// V2 composes the frozen v1 terrain inputs. The bridge resolves paths, inherited
-// type properties and DM list order once, while it still has access to the VM.
+// V2 carries the terrain inputs (the fields of PlanetSpec) and the stage-two tables. The bridge
+// resolves paths, inherited type properties and DM list order once, while it still has access
+// to the VM.
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "decode.rs"]
@@ -440,8 +441,8 @@ impl ClassicSpec {
 }
 
 impl PlanetSpecV2 {
-    /// Takes ownership of the common fields as exported with v=2. Keep the
-    /// inner terrain recipe usable by the original v1 generator without a copy.
+    /// Takes ownership of the common fields as exported with v=2. The terrain checks in
+    /// `gen::validate` still expect v=1, so the inner recipe is relabelled before them.
     pub(crate) fn new(mut terrain: PlanetSpec) -> Result<Self, String> {
         if terrain.v != 2 {
             return Err(format!("expected planet spec version 2, got {}", terrain.v));
