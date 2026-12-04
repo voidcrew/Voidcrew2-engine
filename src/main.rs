@@ -4463,6 +4463,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
             dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(runtime::TaskQueue::default()),
             wire_field_ids: RefCell::new(HashMap::new()),
+            wire_resource_ordinals: None,
             predecode: Default::default(),
             wire_defaults: RefCell::default(),
             outbound: RefCell::new(Vec::new()),
@@ -4669,8 +4670,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         });
                     vm.icon_store.set_client_ordinal(id, ordinal as u32);
                 }
-                let wire_resources = config.resources.clone();
-                let snapshot = net::wire::from_vm(&vm, &config.resources, None);
+                let wire_resources: std::sync::Arc<[_]> = config.resources.clone().into();
+                vm.wire_resource_ordinals = Some(net::wire::StaticResourceOrdinals::new(wire_resources.clone()));
+                let snapshot = net::wire::from_vm(&vm, &wire_resources, None);
                 eprintln!(
                     "[net] VM snapshot {}x{}x{} with {} appearances, {} movables, {} areas; player ({},{},{}) appid={}",
                     snapshot.width, snapshot.height, snapshot.depth,
@@ -5229,6 +5231,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
             dmb_defaults: dmb_defaults_rc.clone(),
             pending: RefCell::new(runtime::TaskQueue::default()),
             wire_field_ids: RefCell::new(HashMap::new()),
+            wire_resource_ordinals: None,
             predecode: Default::default(),
             wire_defaults: RefCell::default(),
             outbound: RefCell::new(Vec::new()),

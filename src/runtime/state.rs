@@ -2400,6 +2400,7 @@ pub(crate) struct Vm<'a> {
     /// DMB has ~386k strings and HUD generation asks for the same ~20 names for
     /// every screen atom, so rescanning the table per read dominates refreshes.
     pub(crate) wire_field_ids: RefCell<HashMap<String, Rc<[u32]>>>,
+    pub(crate) wire_resource_ordinals: Option<crate::net::wire::StaticResourceOrdinals>,
     /// Immutable class-chain results keyed by class, first alias id and lookup policy.
     pub(crate) wire_defaults: RefCell<HashMap<(u32, u32, bool, bool), Option<Val>>>,
     /// Client-bound output/browse/winset/winget messages waiting for the net loop.
@@ -3470,6 +3471,7 @@ pub(super) mod multi_vm_tests {
                 dmb_defaults: Rc::new(vec![Vec::new(); class_count]),
                 pending: RefCell::new(Default::default()),
                 wire_field_ids: RefCell::new(HashMap::new()),
+                wire_resource_ordinals: None,
                 predecode: Default::default(),
                 wire_defaults: RefCell::default(),
                 outbound: RefCell::new(Vec::new()),
