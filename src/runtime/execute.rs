@@ -1763,7 +1763,7 @@ impl<'a> Vm<'a> {
                     }
                     let id = if replaced_turf {
                         let id = location.data;
-                        if let Some(area) = area { heap.retire_turf_area(id, area); }
+                        if area.is_some() { heap.retire_turf_area(id); }
                         if let Some(tiles) = self.world.tiles.as_deref() {
                             crate::engine::level::vertical::retire_air(self, tiles, id);
                         }
@@ -1773,8 +1773,9 @@ impl<'a> Vm<'a> {
                         heap.alloc_for_constructor(class_id, &fields)
                     };
                     // This opcode historically claimed the inherited turf loc as an edge.
-                    // Other turf loc writes use the heap's untracked map link.
-                    if let Some(area) = area {
+                    // Other turf loc writes use the heap's untracked map link. A turf
+                    // replaced in place keeps the claim (or lack of one) it had.
+                    if let Some(area) = area.filter(|_| !replaced_turf) {
                         counted::track_add(&f.world.ref_counts, area);
                     }
                     let obj = Val::object(id);

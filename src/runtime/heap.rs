@@ -611,24 +611,24 @@ impl Heap<'_> {
     /// `new /turf(old)` drops edges in field order through loc, then clears the
     /// remainder when the coordinate takes its new class. No DM runs between
     /// the two operations. Scalar overrides can go with the bulk class reset.
-    pub(crate) fn retire_turf_area(&self, id: u32, area: Val) {
+    /// Retire the old generation's fields of a turf being replaced in place. The
+    /// replacement inherits the same area, so the area's count is left alone: a
+    /// turf placed with `area.contents += turf` never claimed one, and giving one
+    /// back here underflowed (mapimport `import_cell`).
+    pub(crate) fn retire_turf_area(&self, id: u32) {
         static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let legacy = LEGACY.get_or_init(|| std::env::var("RUSTYOND_LEGACY_TURF_RESET").as_deref() == Ok("1"));
         if is_tile(id) && !*legacy && !probe::observing() && self.counts.borrow().cleanup.is_none()
             && self.tiles.is_some_and(|tiles| tiles.retire_before_area(id, self.loc))
         {
-            counted::track_remove(self.counts, area);
             return;
         }
         // Constructors under observation and cleanup journals see each original
         // field removal. Arena turfs also retain their individual write barriers.
         let mut old = Vec::new();
         self.own_fields(id, &mut old);
-        for (field, value) in old {
-            if field == self.loc {
-                counted::track_remove(self.counts, value);
-                break;
-            }
+        for (field, _) in old {
+            if field == self.loc { break; }
             self.unset(id, field);
         }
     }
