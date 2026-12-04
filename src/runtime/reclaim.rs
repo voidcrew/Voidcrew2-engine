@@ -61,14 +61,14 @@ pub(crate) fn string_page_bytes() -> usize {
     })
 }
 
-/// Free unheld strings (design step 3): `RUSTYOND_STRING_RECLAIM=on`, default
-/// off. Runs the scan on the same schedule as `RUSTYOND_VALUE_GC` (observe
+/// Free unheld strings (design step 3): on by default, `RUSTYOND_STRING_RECLAIM=off`
+/// turns it off. Runs the scan on the same schedule as `RUSTYOND_VALUE_GC` (observe
 /// unless that switch says guard, in which case released ids are never reissued).
 pub(crate) fn string_reclaim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("RUSTYOND_STRING_RECLAIM").as_deref() {
-        Ok("on") => true,
-        Ok("off") | Err(_) => false,
+        Ok("on") | Err(_) => true,
+        Ok("off") => false,
         Ok(other) => panic!("invalid RUSTYOND_STRING_RECLAIM={other} (off, on)"),
     })
 }
@@ -115,15 +115,15 @@ pub(crate) enum ListWalk {
     SkipClean,
 }
 
-/// `RUSTYOND_VALUE_GC_ROWS=1` (rows) or `=skip` (rows, skipping plain rows).
-/// Default off (IDs).
+/// `RUSTYOND_VALUE_GC_ROWS`: `clean` (the default: rows, skipping plain and
+/// clean rows), `skip` (skipping plain rows), `1` (every row), `0`/`off` (IDs).
 fn list_walk() -> ListWalk {
     static WALK: std::sync::OnceLock<ListWalk> = std::sync::OnceLock::new();
     *WALK.get_or_init(|| match std::env::var("RUSTYOND_VALUE_GC_ROWS").as_deref() {
-        Err(_) | Ok("0") | Ok("off") => ListWalk::Ids,
+        Ok("0") | Ok("off") => ListWalk::Ids,
         Ok("1") | Ok("on") => ListWalk::Rows,
         Ok("skip") => ListWalk::SkipPlain,
-        Ok("clean") => ListWalk::SkipClean,
+        Err(_) | Ok("clean") => ListWalk::SkipClean,
         Ok(other) => panic!("invalid RUSTYOND_VALUE_GC_ROWS={other} (off, 1, skip, clean)"),
     })
 }
@@ -131,11 +131,11 @@ fn list_walk() -> ListWalk {
 /// `RUSTYOND_VALUE_GC_SWEEP_SLICE_US=<us>`: string release and page
 /// compaction leave the scan's pause and run at the following scheduler
 /// boundaries, at most this many microseconds each. A row is released only if
-/// it is still condemned (not read or made again since the scan). Unset or 0:
-/// the sweep runs inside the pause.
+/// it is still condemned (not read or made again since the scan). Default 1000;
+/// 0: the sweep runs inside the pause.
 fn sweep_slice_us() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_SWEEP_SLICE_US").ok().map_or(0, |v| v.parse()
+    *N.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_SWEEP_SLICE_US").ok().map_or(1000, |v| v.parse()
         .unwrap_or_else(|_| panic!("invalid RUSTYOND_VALUE_GC_SWEEP_SLICE_US={v} (microseconds)"))))
 }
 
@@ -174,12 +174,12 @@ const WARM_PASS_GAP_TICKS: u64 = 20;
 /// the scan marks the cache as a table holder instead of walking every entry
 /// and closing over the live ones. Release decisions are the same; the report
 /// then counts text held only by appearances as `table_only` and does not
-/// follow nested appearances. Default off.
+/// follow nested appearances. On by default; `=walk` turns it off.
 fn cached_appearances() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("RUSTYOND_VALUE_GC_APPEARANCES").as_deref() {
-        Ok("cached") => true,
-        Ok("walk") | Err(_) => false,
+        Ok("cached") | Err(_) => true,
+        Ok("walk") => false,
         Ok(other) => panic!("invalid RUSTYOND_VALUE_GC_APPEARANCES={other} (walk, cached)"),
     })
 }
@@ -1421,6 +1421,16 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_clean_rows_sliced_sweep_and_cached_appearances_are_on_by_default() {
+        let unset = |k: &str| std::env::var_os(k).is_none();
+        if unset("RUSTYOND_STRING_RECLAIM") { assert!(string_reclaim()); }
+        if unset("RUSTYOND_VALUE_GC_ROWS") { assert_eq!(list_walk(), ListWalk::SkipClean); }
+        if unset("RUSTYOND_VALUE_GC_SWEEP_SLICE_US") { assert_eq!(sweep_slice_us(), 1000); }
+        if unset("RUSTYOND_VALUE_GC_APPEARANCES") { assert!(cached_appearances()); }
+        if unset("RUSTYOND_VALUE_GC_WARM_US") { assert_eq!(warm_slice_us(), 1000); }
+    }
+
+    #[test]
     fn object_stats_count_plain_slots_and_slots_unchanged_since_the_last_scan() {
         with_test_vm(|vm| {
             let phase = |m: &Marks, name: &str| m.phases.iter().find(|(k, _)| *k == name).map(|(_, v)| *v).unwrap();
@@ -1563,6 +1573,7 @@ mod tests {
         with_test_vm(|vm| {
             let pool = std::mem::take(&mut *vm.world.dyn_strings.borrow_mut());
             *vm.world.dyn_strings.borrow_mut() = pool.with_reclaim(true);
+            vm.value_scan.borrow_mut().slice_us = Some(0); // the sweep inside the pause
             let statics = vm.strings.len() as u32;
             // Made inside a DM proc, so collectable (no proc means native, pinned).
             let made = |s: &str| {
