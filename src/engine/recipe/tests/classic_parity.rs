@@ -8,8 +8,9 @@ use crate::engine::{
     planet::{
         preview::decode::Paths as PreviewPaths,
         spec::{
-            BiomePopulation, BiomeSpec, CaParams, GenParams, Mineral, OrePick, OreProfile, OreSpec,
-            PlanetSpec, PlanetSpecV2, Spawn, TileClass, TypeId, ZoneBand,
+            BiomePopulation, BiomeSpec, CLASSIC_SURFACE_AREA, CaParams, GenParams, Mineral,
+            NO_LAVA_GEN, NO_RUINS, OrePick, OreProfile, OreSpec, PlanetSpec, PlanetSpecV2, Spawn,
+            TileClass, TypeId, ZoneBand,
             emit::{self, GeneratedLevel},
         },
     },
@@ -41,6 +42,83 @@ const EXPORT_JUNGLE_V2: &str = include_str!("recipes/classic/jungle.v2.json");
 const EXPORT_JUNGLE_RECIPE: &str = include_str!("recipes/classic/jungle.recipe.json");
 const EXPORT_WASTELAND_V2: &str = include_str!("recipes/classic/wasteland.v2.json");
 const EXPORT_WASTELAND_RECIPE: &str = include_str!("recipes/classic/wasteland.recipe.json");
+
+fn count_river_cells(lv: &GeneratedLevel) -> usize {
+    lv.data
+        .columns
+        .iter()
+        .find(|c| c.name == "planet_river")
+        .expect("planet_river column")
+        .bytes
+        .iter()
+        .map(|b| b.count_ones() as usize)
+        .sum()
+}
+
+fn count_ore_cells(lv: &GeneratedLevel, special: &BTreeSet<TypeId>) -> usize {
+    let mineral_col = &lv
+        .data
+        .columns
+        .iter()
+        .find(|c| c.name == "mineralType")
+        .expect("mineralType column")
+        .bytes;
+    let mineral_hits = mineral_col
+        .chunks_exact(2)
+        .filter(|b| u16::from_le_bytes([b[0], b[1]]) != 0)
+        .count();
+    let special_hits = lv
+        .data
+        .cells
+        .iter()
+        .filter(|c| special.contains(&lv.data.classes[usize::from(c.class)]))
+        .count();
+    mineral_hits + special_hits
+}
+
+fn verify_wide_berths(lv: &GeneratedLevel, docks: &[emit::Rect], label: &str) -> usize {
+    let w = usize::from(lv.data.width);
+    let flags_col = &lv
+        .data
+        .columns
+        .iter()
+        .find(|c| c.name == "turf_flags")
+        .expect("turf_flags column")
+        .bytes;
+    let river_col = &lv
+        .data
+        .columns
+        .iter()
+        .find(|c| c.name == "planet_river")
+        .expect("planet_river column")
+        .bytes;
+    let mut checked = 0usize;
+    for dock in docks {
+        for y in usize::from(dock.y)..usize::from(dock.y) + usize::from(dock.height) {
+            for x in usize::from(dock.x)..usize::from(dock.x) + usize::from(dock.width) {
+                let c = y * w + x;
+                let f = u32::from_le_bytes(flags_col[c * 4..c * 4 + 4].try_into().unwrap());
+                assert_eq!(
+                    f & (NO_RUINS | NO_LAVA_GEN),
+                    NO_RUINS | NO_LAVA_GEN,
+                    "{label}: berth cell ({x},{y}) missing NO_RUINS|NO_LAVA_GEN"
+                );
+                assert_eq!(
+                    lv.data.cells[c].flags & 1,
+                    0,
+                    "{label}: berth cell ({x},{y}) remained dense"
+                );
+                assert_eq!(
+                    river_col[c / 8] & (1 << (c % 8)),
+                    0,
+                    "{label}: berth cell ({x},{y}) was carved by a river"
+                );
+                checked += 1;
+            }
+        }
+    }
+    checked
+}
 
 fn describe_diff(expected: &GeneratedLevel, actual: &GeneratedLevel) -> String {
     if expected.data.width != actual.data.width || expected.data.height != actual.data.height {
@@ -288,6 +366,7 @@ impl Fixture {
         let mut passed = 0usize;
         for &size in sizes {
             for band in 0..=2u8 {
+                let mut band_ore_cells = 0usize;
                 for &seed in seeds {
                     let params = GenParams {
                         levels: self.levels,
@@ -315,11 +394,17 @@ impl Fixture {
                             "{}: classic succeeded but recipe failed ({er}) at size={size} band={band} seed={seed}",
                             self.name
                         ),
-                        (Ok(classic), Ok((levels, hash, _, _))) => {
+                        (Ok(classic), Ok((levels, hash, _, special_ore))) => {
                             assert_eq!(
                                 classic.levels.len(),
                                 levels.len(),
                                 "{}: level count mismatch at size={size} band={band} seed={seed}",
+                                self.name
+                            );
+                            assert_eq!(
+                                special_ore,
+                                self.spec.ore.special_turfs(band),
+                                "{}: special_ore mismatch at size={size} band={band} seed={seed}",
                                 self.name
                             );
                             for (d, (exp, got)) in classic.levels.iter().zip(&levels).enumerate() {
@@ -337,17 +422,85 @@ impl Fixture {
                                 "{}: hash mismatch at size={size} band={band} seed={seed}: classic={:016x} recipe={:016x}",
                                 self.name, classic.hash, hash
                             );
+                            // Assert each declared feature actually took effect (no vacuous passes).
+                            let ruins_placed = levels[0].plans.ruins.len();
+                            let river_cells = count_river_cells(&levels[0]);
+                            let ore_cells: usize = levels
+                                .iter()
+                                .map(|lv| count_ore_cells(lv, &special_ore))
+                                .sum();
+                            band_ore_cells += ore_cells;
+                            let ore_wall_cells: usize = levels
+                                .iter()
+                                .flat_map(|lv| {
+                                    lv.data.cells.iter().map(|c| lv.data.classes[usize::from(c.class)])
+                                })
+                                .filter(|id| {
+                                    self.spec.ore.walls.contains_key(id) || special_ore.contains(id)
+                                })
+                                .count();
+                            if !self.spec.ruins.entries.is_empty()
+                                && (self.spec.ruins.budget > 0. || self.spec.ruins.minerals > 0.)
+                            {
+                                assert!(
+                                    ruins_placed > 0,
+                                    "{}: expected non-zero ruins placed at size={size} band={band} seed={seed}",
+                                    self.name
+                                );
+                            }
+                            if self.spec.rivers.is_some() {
+                                assert!(
+                                    river_cells > 0,
+                                    "{}: expected non-zero river cells at size={size} band={band} seed={seed}",
+                                    self.name
+                                );
+                            }
+                            // Overworld-heavy planets (beach mountain_height=0.95, jungle=0.85)
+                            // can legitimately generate 0 or very few rock walls on a small 123x123
+                            // seed; enforce per-run ore whenever rock walls exist, plus per-(size,band).
+                            if !self.spec.ore.walls.is_empty() && ore_wall_cells >= 200 {
+                                assert!(
+                                    ore_cells > 0,
+                                    "{}: expected non-zero ore cells (walls={ore_wall_cells}) at size={size} band={band} seed={seed}",
+                                    self.name
+                                );
+                            }
+                            if self.levels == 1
+                                && !self.spec.wide_docks.is_empty()
+                                && usize::from(size) * usize::from(size) > CLASSIC_SURFACE_AREA
+                            {
+                                let berth_cells = verify_wide_berths(
+                                    &levels[0],
+                                    &self.spec.wide_docks,
+                                    self.name,
+                                );
+                                assert!(
+                                    berth_cells > 0,
+                                    "{}: expected wide berths cleared at size={size} band={band} seed={seed}",
+                                    self.name
+                                );
+                            }
+                            for d in 0..usize::from(self.levels).saturating_sub(1) {
+                                assert!(
+                                    !levels[d].plans.links.is_empty(),
+                                    "{}: expected non-zero stack links from level {} at size={size} band={band} seed={seed}",
+                                    self.name,
+                                    d + 1
+                                );
+                            }
                             passed += 1;
                             if verbose {
                                 println!(
-                                    "PASS planet={} levels={} size={} band={} seed={} hash={:016x} ruins={} objects={} mobs={} links={}",
+                                    "PASS planet={} levels={} size={} band={} seed={} hash={:016x} ruins={} rivers={} ore={} objects={} mobs={} links={}",
                                     self.name,
                                     self.levels,
                                     size,
                                     band,
                                     seed,
                                     hash,
-                                    levels[0].plans.ruins.len(),
+                                    ruins_placed,
+                                    river_cells,
+                                    ore_cells,
                                     levels.iter().map(|l| l.plans.objects.len()).sum::<usize>(),
                                     levels.iter().map(|l| l.plans.mobs.len()).sum::<usize>(),
                                     levels.iter().map(|l| l.plans.links.len()).sum::<usize>(),
@@ -355,6 +508,13 @@ impl Fixture {
                             }
                         }
                     }
+                }
+                if !self.spec.ore.walls.is_empty() {
+                    assert!(
+                        band_ore_cells > 0,
+                        "{}: expected non-zero ore cells across seeds at size={size} band={band}",
+                        self.name
+                    );
                 }
             }
         }
@@ -978,7 +1138,13 @@ fn invalid_or_conflicting_level_links_and_fauna_rejected() {
         r#"["surface", "caverns"]"#,
         r#"{"stage": "level_links", "levels": [{"level": "surface", "links_down": 0, "link_spacing": 8}, {"level": "caverns", "links_down": 2, "link_spacing": 8}]}"#,
     );
-    assert!(try_decode_classic(&doc_zero, &paths, classes.clone(), scans.clone()).is_err());
+    let err = try_decode_classic(&doc_zero, &paths, classes.clone(), scans.clone())
+        .err()
+        .expect("links_down = 0 must be rejected");
+    assert!(
+        err.contains("links_down") && err.contains("1..=64"),
+        "unexpected error: {err}"
+    );
 
     // Conflicting second level_links stage
     let doc_dup_links = minimal_classic_doc(
@@ -996,7 +1162,13 @@ fn invalid_or_conflicting_level_links_and_fauna_rejected() {
         r#"["surface"]"#,
         r#"{"stage": "level_links", "levels": [{"level": "surface", "links_down": 2, "link_spacing": 8}]}"#,
     );
-    assert!(try_decode_classic(&doc_single, &paths, classes.clone(), scans.clone()).is_err());
+    let err = try_decode_classic(&doc_single, &paths, classes.clone(), scans.clone())
+        .err()
+        .expect("level_links on a single-level recipe must be rejected");
+    assert!(
+        err.contains("level_links requires 2 or 3 levels"),
+        "unexpected error: {err}"
+    );
 
     // Conflicting fauna bands
     let fauna_a = r#"{"stage": "fauna", "level": "surface", "mode": "classic", "chance": "mob_chance_mult", "upgrade": {"chance": "mob_upgrade"}, "megafauna": {"bands": [1, 2]}, "spawners": {"budget": [3, 3, 3]}, "anomalies": {"budget": [1, 2, 3], "list": []}}"#;
@@ -1015,13 +1187,25 @@ fn zero_size_ruin_template_and_berth_rejected_at_definition() {
         r#"["surface"]"#,
         r#"{"stage": "ruins", "level": "surface", "budget": 10, "mineral_budget": 0, "templates": [{"type": "/datum/ruin/camp", "id": "camp", "width": 0, "height": 10, "cost": 5, "mineral_cost": 0, "weight": 1, "duplicates": 0, "forced": 0, "unpickable": 0, "exclude": [], "linked": []}]}"#,
     );
-    assert!(try_decode_classic(&doc_ruin, &paths, classes.clone(), scans.clone()).is_err());
+    let err = try_decode_classic(&doc_ruin, &paths, classes.clone(), scans.clone())
+        .err()
+        .expect("zero-width ruin template must be rejected");
+    assert!(
+        err.contains("ruin width") && err.contains("1..=65535"),
+        "unexpected error: {err}"
+    );
 
     let doc_berth = minimal_classic_doc(
         r#"["surface"]"#,
         r#"{"stage": "dock_strip", "level": "surface", "rows": 4, "berths": [{"x": 1, "y": 1, "width": 0, "height": 4}]}"#,
     );
-    assert!(try_decode_classic(&doc_berth, &paths, classes, scans).is_err());
+    let err = try_decode_classic(&doc_berth, &paths, classes, scans)
+        .err()
+        .expect("zero-width berth must be rejected");
+    assert!(
+        err.contains("berth width") && err.contains("1..=65535"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -1252,30 +1436,39 @@ fn fix7_ignored_classic_keys_and_noop_scatter_rejected() {
         r#"["surface"]"#,
         r#"{"stage": "scatter", "level": "surface", "order": "scan", "where": "1", "rolls": [{"chance": "biome.flora.chance", "pick": "biome.flora.list", "as": "object"}]}"#,
     );
-    assert!(
-        try_decode_classic(&doc_scatter, &paths, classes.clone(), scans.clone()).is_err(),
-        "no-op scatter rolls stage must be rejected"
-    );
+    let err = try_decode_classic(&doc_scatter, &paths, classes.clone(), scans.clone())
+        .err()
+        .expect("no-op scatter rolls stage must be rejected");
+    assert!(err.contains("unknown key 'rolls'"), "unexpected error: {err}");
 
     // 2. terrain.areas must be rejected.
     let doc_terrain_areas = minimal_classic_doc(r#"["surface"]"#, "").replace(
         r#""zoom": 25,"#,
         r#""zoom": 25, "areas": {"surface": "surface", "cave": "cave"},"#,
     );
-    assert!(
-        try_decode_classic(&doc_terrain_areas, &paths, classes.clone(), scans.clone()).is_err(),
-        "terrain.areas must be rejected"
-    );
+    let err = try_decode_classic(&doc_terrain_areas, &paths, classes.clone(), scans.clone())
+        .err()
+        .expect("terrain.areas must be rejected");
+    assert!(err.contains("unknown key 'areas'"), "unexpected error: {err}");
 
     // 3. ore.amount and ore.walls mixing choices+specials must be rejected.
-    for bad_ore in [
-        r#"{"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "amount": [1, 3], "walls": {"/turf/closed/rock": {"specials": []}}}"#,
-        r#"{"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "walls": {"/turf/closed/rock": {"specials": [], "choices": [[["/obj/ore/iron", 1]], [["/obj/ore/iron", 1]], [["/obj/ore/iron", 1]]]}}}"#,
+    for (bad_ore, expected_err) in [
+        (
+            r#"{"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "amount": [1, 3], "walls": {"/turf/closed/rock": {"specials": []}}}"#,
+            "unknown key 'amount'",
+        ),
+        (
+            r#"{"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "walls": {"/turf/closed/rock": {"specials": [], "choices": [[["/obj/ore/iron", 1]], [["/obj/ore/iron", 1]], [["/obj/ore/iron", 1]]]}}}"#,
+            "unknown key 'specials'",
+        ),
     ] {
         let doc = minimal_classic_doc(r#"["surface"]"#, bad_ore);
+        let err = try_decode_classic(&doc, &paths, classes.clone(), scans.clone())
+            .err()
+            .unwrap_or_else(|| panic!("bad ore stage must be rejected: {bad_ore}"));
         assert!(
-            try_decode_classic(&doc, &paths, classes.clone(), scans.clone()).is_err(),
-            "bad ore stage must be rejected: {bad_ore}"
+            err.contains(expected_err),
+            "expected '{expected_err}' for {bad_ore}, got: {err}"
         );
     }
 
@@ -1284,25 +1477,29 @@ fn fix7_ignored_classic_keys_and_noop_scatter_rejected() {
         r#"["surface"]"#,
         r#"{"stage": "dock_strip", "level": "surface", "rows": 4, "berths": [{"name": "primary", "x": 1, "y": 1, "width": 4, "height": 4}]}"#,
     );
-    assert!(
-        try_decode_classic(&doc_berth_name, &paths, classes.clone(), scans.clone()).is_err(),
-        "dock_strip.berths[].name must be rejected"
-    );
+    let err = try_decode_classic(&doc_berth_name, &paths, classes.clone(), scans.clone())
+        .err()
+        .expect("dock_strip.berths[].name must be rejected");
+    assert!(err.contains("unknown key 'name'"), "unexpected error: {err}");
 
     // 5. ruins.{theme, tries, margin, repair} must be rejected.
-    for extra in [
-        r#""theme": "classic", "#,
-        r#""tries": 100, "#,
-        r#""margin": 22, "#,
-        r#""repair": 1, "#,
+    for (extra, key_name) in [
+        (r#""theme": "classic", "#, "theme"),
+        (r#""tries": 100, "#, "tries"),
+        (r#""margin": 22, "#, "margin"),
+        (r#""repair": 1, "#, "repair"),
     ] {
         let stage = format!(
             r#"{{"stage": "ruins", "level": "surface", {extra}"budget": 10, "mineral_budget": 0}}"#
         );
         let doc = minimal_classic_doc(r#"["surface"]"#, &stage);
+        let err = try_decode_classic(&doc, &paths, classes.clone(), scans.clone())
+            .err()
+            .unwrap_or_else(|| panic!("ignored ruins key must be rejected: {extra}"));
+        let expected = format!("unknown key '{key_name}'");
         assert!(
-            try_decode_classic(&doc, &paths, classes.clone(), scans.clone()).is_err(),
-            "ignored ruins key must be rejected: {extra}"
+            err.contains(&expected),
+            "expected '{expected}' for {extra}, got: {err}"
         );
     }
 
@@ -1318,26 +1515,29 @@ fn fix7_ignored_classic_keys_and_noop_scatter_rejected() {
         .is_ok(),
         "clean classic fauna stage must decode"
     );
-    for (needle, replacement) in [
-        (r#""mode": "classic""#, r#""mode": "classic", "where": "1""#),
-        (r#""mode": "classic""#, r#""mode": "classic", "pick": "biome.mobs.list""#),
-        (r#""mode": "classic""#, r#""mode": "classic", "avoid": "no_ruin""#),
-        (r#""chance": "mob_chance_mult""#, r#""chance": "biome.mobs.chance * mob_chance_mult""#),
-        (r#""upgrade": {"chance": "mob_upgrade"}"#, r#""upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"}"#),
-        (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "marker": "megafauna"}"#),
-        (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "rerolls": 10}"#),
-        (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "pick": "biome.megafauna"}"#),
-        (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "max": 1}"#),
-        (r#""spawners": {"budget": [3, 3, 3]}"#, r#""spawners": {"budget": [3, 3, 3], "parent": "/obj/structure/stairs"}"#),
-        (r#""spawners": {"budget": [3, 3, 3]}"#, r#""spawners": {"budget": [3, 3, 3], "spacing": 24}"#),
-        (r#""anomalies": {"budget": [1, 2, 3], "list": []}"#, r#""anomalies": {"budget": [1, 2, 3], "spacing": 20, "list": []}"#),
-        (r#""anomalies": {"budget": [1, 2, 3], "list": []}"#, r#""anomalies": {"budget": [1, 2, 3], "tries": 400, "list": []}"#),
+    for (needle, replacement, expected_err) in [
+        (r#""mode": "classic""#, r#""mode": "classic", "where": "1""#, "unknown key 'where'"),
+        (r#""mode": "classic""#, r#""mode": "classic", "pick": "biome.mobs.list""#, "unknown key 'pick'"),
+        (r#""mode": "classic""#, r#""mode": "classic", "avoid": "no_ruin""#, "unknown key 'avoid'"),
+        (r#""chance": "mob_chance_mult""#, r#""chance": "biome.mobs.chance * mob_chance_mult""#, "chance:"),
+        (r#""upgrade": {"chance": "mob_upgrade"}"#, r#""upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"}"#, "unknown key 'pick'"),
+        (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "marker": "megafauna"}"#, "unknown key 'marker'"),
+        (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "rerolls": 10}"#, "unknown key 'rerolls'"),
+        (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "pick": "biome.megafauna"}"#, "unknown key 'pick'"),
+        (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "max": 1}"#, "unknown key 'max'"),
+        (r#""spawners": {"budget": [3, 3, 3]}"#, r#""spawners": {"budget": [3, 3, 3], "parent": "/obj/structure/stairs"}"#, "unknown key 'parent'"),
+        (r#""spawners": {"budget": [3, 3, 3]}"#, r#""spawners": {"budget": [3, 3, 3], "spacing": 24}"#, "unknown key 'spacing'"),
+        (r#""anomalies": {"budget": [1, 2, 3], "list": []}"#, r#""anomalies": {"budget": [1, 2, 3], "spacing": 20, "list": []}"#, "unknown key 'spacing'"),
+        (r#""anomalies": {"budget": [1, 2, 3], "list": []}"#, r#""anomalies": {"budget": [1, 2, 3], "tries": 400, "list": []}"#, "unknown key 'tries'"),
     ] {
         let bad_fauna = valid_fauna.replace(needle, replacement);
         let doc = minimal_classic_doc(r#"["surface"]"#, &bad_fauna);
+        let err = try_decode_classic(&doc, &paths, classes.clone(), scans.clone())
+            .err()
+            .unwrap_or_else(|| panic!("ignored fauna key must be rejected: {replacement}"));
         assert!(
-            try_decode_classic(&doc, &paths, classes.clone(), scans.clone()).is_err(),
-            "ignored fauna key must be rejected: {replacement}"
+            err.contains(expected_err),
+            "expected '{expected_err}' for {replacement}, got: {err}"
         );
     }
 }

@@ -896,10 +896,90 @@ fn verify_vm_bridge_pair(
                     "{label} ({size} b{band} s{seed}): expected non-empty ruins"
                 );
             }
-            if level_count > 1 {
+            if old_spec.rivers.is_some() {
+                let river_cells: usize = recipe_out.generated_levels()[0]
+                    .data
+                    .columns
+                    .iter()
+                    .find(|c| c.name == "planet_river")
+                    .unwrap()
+                    .bytes
+                    .iter()
+                    .map(|b| b.count_ones() as usize)
+                    .sum();
                 assert!(
-                    !recipe_out.generated_levels()[0].plans.links.is_empty(),
-                    "{label} ({size} b{band} s{seed}): expected non-empty stack links"
+                    river_cells > 0,
+                    "{label} ({size} b{band} s{seed}): expected non-zero river cells"
+                );
+            }
+            if !old_spec.ore.walls.is_empty() {
+                let ore_cells: usize = recipe_out
+                    .generated_levels()
+                    .iter()
+                    .map(|lv| {
+                        let min_col = &lv
+                            .data
+                            .columns
+                            .iter()
+                            .find(|c| c.name == "mineralType")
+                            .unwrap()
+                            .bytes;
+                        let minerals = min_col
+                            .chunks_exact(2)
+                            .filter(|b| u16::from_le_bytes([b[0], b[1]]) != 0)
+                            .count();
+                        let specials = lv
+                            .data
+                            .cells
+                            .iter()
+                            .filter(|c| {
+                                recipe_out
+                                    .special_ore()
+                                    .contains(&lv.data.classes[usize::from(c.class)])
+                            })
+                            .count();
+                        minerals + specials
+                    })
+                    .sum();
+                assert!(
+                    ore_cells > 0,
+                    "{label} ({size} b{band} s{seed}): expected non-zero ore cells"
+                );
+            }
+            if level_count == 1
+                && !old_spec.wide_docks.is_empty()
+                && usize::from(size) * usize::from(size) > crate::engine::planet::spec::CLASSIC_SURFACE_AREA
+            {
+                let lv = &recipe_out.generated_levels()[0];
+                let w = usize::from(lv.data.width);
+                let flags_col = &lv
+                    .data
+                    .columns
+                    .iter()
+                    .find(|c| c.name == "turf_flags")
+                    .unwrap()
+                    .bytes;
+                let need = crate::engine::planet::spec::NO_RUINS
+                    | crate::engine::planet::spec::NO_LAVA_GEN;
+                let mut berth_cells = 0usize;
+                for dock in &old_spec.wide_docks {
+                    for y in usize::from(dock.y)..usize::from(dock.y) + usize::from(dock.height) {
+                        for x in usize::from(dock.x)..usize::from(dock.x) + usize::from(dock.width) {
+                            let c = y * w + x;
+                            let f = u32::from_le_bytes(flags_col[c * 4..c * 4 + 4].try_into().unwrap());
+                            assert_eq!(f & need, need, "{label}: berth cell missing NO_RUINS|NO_LAVA_GEN");
+                            assert_eq!(lv.data.cells[c].flags & 1, 0, "{label}: berth cell stayed dense");
+                            berth_cells += 1;
+                        }
+                    }
+                }
+                assert!(berth_cells > 0, "{label}: expected wide berths cleared");
+            }
+            for d in 0..usize::from(level_count).saturating_sub(1) {
+                assert!(
+                    !recipe_out.generated_levels()[d].plans.links.is_empty(),
+                    "{label} ({size} b{band} s{seed}): expected non-empty stack links on level {}",
+                    d + 1
                 );
             }
             assert!(
