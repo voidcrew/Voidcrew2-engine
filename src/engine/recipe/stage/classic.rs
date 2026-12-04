@@ -47,7 +47,6 @@ pub(crate) struct ClassicLevelState {
     pub ruin_plan_micros: u64,
     pub links: Vec<(u32, Option<TypeId>)>,
     pub plans: Option<Plans>,
-    pub has_scatter: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -93,20 +92,15 @@ fn eval_scalar(expr: &Expr, names: &Names, band: u8) -> f32 {
 }
 
 fn compile_chance_mult(raw: &Node, names: &Names) -> Result<Expr, String> {
-    let text = match raw {
-        Node::Num(_) => raw.num()?.to_string(),
-        Node::Text(s) => s.replace("biome.mobs.chance", "1"),
-        _ => return Err("chance: expected expression".into()),
-    };
-    let expr = Expr::compile(
-        &text,
+    let expr = expression(
+        raw,
         names,
         &Scope {
             level: None,
             locals: &[],
         },
-    )
-    .map_err(|e| format!("chance: {e}"))?;
+        "chance",
+    )?;
     if !expr.is_stage_condition() {
         return Err("chance: expected scalar expression over params/band".into());
     }
@@ -328,7 +322,7 @@ fn parse_berths(stage: &Node) -> Result<Vec<Rect>, String> {
     };
     let mut rects = Vec::new();
     for row in v.list()? {
-        row.keys(&["x", "y", "width", "height", "name"])?;
+        row.keys(&["x", "y", "width", "height"])?;
         let width = row.req("width")?.integer(u16::MAX.into())? as u16;
         let height = row.req("height")?.integer(u16::MAX.into())? as u16;
         if width == 0 || height == 0 {
@@ -505,9 +499,8 @@ impl ClassicContext {
                                 | "dock_strip"
                                 | "level_links"
                         )
-                    ) || (kind == Some("scatter") && s.get("rolls").is_some())
-                        || (kind == Some("fauna")
-                            && s.get("mode").and_then(|v| v.text().ok()) == Some("classic"))
+                    ) || (kind == Some("fauna")
+                        && s.get("mode").and_then(|v| v.text().ok()) == Some("classic"))
                 })
             })
     }
@@ -1124,23 +1117,7 @@ impl Stage for LevelLinksStage {
     }
 }
 
-// 11. scatter (classic rolls mode)
-struct ClassicScatterStage {
-    level: Level,
-}
-
-impl Stage for ClassicScatterStage {
-    fn run(&self, layers: &mut Layers, _env: &Env<'_>, _cx: &dyn GenCx) -> Result<(), String> {
-        let state = &mut layers.classic_mut().levels[usize::from(self.level)];
-        if state.grid.is_none() {
-            return Err("classic scatter stage requires terrain stage first".into());
-        }
-        state.has_scatter = true;
-        Ok(())
-    }
-}
-
-// 12. fauna (classic mode)
+// 11. fauna (classic mode)
 struct ClassicFaunaStage {
     level: Level,
 }
@@ -1284,12 +1261,8 @@ pub(crate) fn decode(
             Ok(Box::new(BiomeStage { level, out, rules }) as Box<dyn Stage>)
         })()),
         "terrain" => Some((|| {
-            b.keys(&["stage", "when", "level", "biome", "closed", "cave", "areas"])?;
+            b.keys(&["stage", "when", "level", "biome", "closed", "cave"])?;
             let level = req_level(b, n)?;
-            let areas = b.req("areas")?;
-            areas.keys(&["surface", "cave"])?;
-            areas.named("surface")?;
-            areas.named("cave")?;
             let biome_name = b.named("biome")?;
             let biome = tag_id(n, level, biome_name)?;
             if !n.biome_tags.contains(&biome) {
@@ -1312,22 +1285,20 @@ pub(crate) fn decode(
                 "chance",
                 "profile",
                 "spread",
-                "amount",
                 "walls",
                 "scan_state",
             ])?;
             let level = req_level(b, n)?;
-            let amount = b.items("amount")?;
-            if amount.len() != 2 {
-                return Err("amount: expected [min, max]".into());
-            }
-            amount[0].integer(255)?;
-            amount[1].integer(255)?;
             if b.items("chance")?.len() != 3 {
                 return Err("chance: expected 3 band values".into());
             }
             for (_, cfg) in b.req("walls")?.entries()? {
-                cfg.keys(&["specials", "order", "choices"])?;
+                if cfg.get("choices").is_some() {
+                    cfg.keys(&["choices"])?;
+                } else {
+                    cfg.keys(&["specials", "order"])?;
+                    cfg.req("specials")?;
+                }
             }
             Ok(Box::new(OreStage { level }) as Box<dyn Stage>)
         })()),
@@ -1349,24 +1320,18 @@ pub(crate) fn decode(
                 "stage",
                 "when",
                 "level",
-                "theme",
                 "budget",
                 "mineral_budget",
-                "tries",
-                "margin",
                 "templates",
                 "repair",
             ])?;
             let level = req_level(b, n)?;
-            b.named("theme")?;
             let scope = Scope {
                 level: None,
                 locals: &[],
             };
             let budget = expression(b.req("budget")?, n, &scope, "budget")?;
             let mineral_budget = expression(b.req("mineral_budget")?, n, &scope, "mineral_budget")?;
-            b.req("tries")?.integer(u32::MAX)?;
-            b.req("margin")?.integer(u32::MAX)?;
             let repair = b
                 .get("repair")
                 .map(|v| v.integer(1))
@@ -1458,43 +1423,22 @@ pub(crate) fn decode(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Box::new(LevelLinksStage { no_ruins }) as Box<dyn Stage>)
         })()),
-        "scatter" if b.get("rolls").is_some() => Some((|| {
-            b.keys(&["stage", "when", "level", "where", "order", "rolls"])?;
-            let level = req_level(b, n)?;
-            if b.named("order")? != "scan" {
-                return Err("order: classic scatter requires 'scan'".into());
-            }
-            b.req("where")?.text()?;
-            for roll in b.items("rolls")? {
-                roll.keys(&["chance", "pick", "as", "unique_within", "never", "hand_over"])?;
-                roll.named("as")?;
-                if let Some(ho) = roll.get("hand_over") {
-                    ho.keys(&["parent", "to"])?;
-                    ho.named("parent")?;
-                    ho.named("to")?;
-                }
-            }
-            Ok(Box::new(ClassicScatterStage { level }) as Box<dyn Stage>)
-        })()),
         "fauna" if b.get("mode").and_then(|v| v.text().ok()) == Some("classic") => Some((|| {
             b.keys(&[
                 "stage",
                 "when",
                 "level",
-                "where",
                 "mode",
                 "chance",
-                "pick",
                 "upgrade",
                 "megafauna",
                 "spawners",
                 "anomalies",
-                "avoid",
             ])?;
             let level = req_level(b, n)?;
             compile_chance_mult(b.req("chance")?, n)?;
             let upgrade = b.req("upgrade")?;
-            upgrade.keys(&["chance", "pick"])?;
+            upgrade.keys(&["chance"])?;
             let upgrade_expr = expression(
                 upgrade.req("chance")?,
                 n,
@@ -1508,25 +1452,29 @@ pub(crate) fn decode(
                 return Err("upgrade.chance: expected scalar expression over params/band".into());
             }
             let mega = b.req("megafauna")?;
-            mega.keys(&["marker", "bands", "rerolls", "pick", "max"])?;
-            mega.named("marker")?;
-            mega.req("rerolls")?.integer(u32::MAX)?;
-            mega.req("max")?.integer(u32::MAX)?;
+            mega.keys(&["bands"])?;
             for v in mega.items("bands")? {
                 v.integer(2)?;
             }
             let spawners = b.req("spawners")?;
-            spawners.keys(&["parent", "budget", "spacing"])?;
-            spawners.named("parent")?;
+            spawners.keys(&["budget"])?;
             if spawners.items("budget")?.len() != 3 {
                 return Err("spawners.budget: expected 3 band values".into());
             }
             let anomalies = b.req("anomalies")?;
-            anomalies.keys(&["budget", "spacing", "tries", "list"])?;
+            anomalies.keys(&["budget", "list"])?;
             if anomalies.items("budget")?.len() != 3 {
                 return Err("anomalies.budget: expected 3 band values".into());
             }
-            anomalies.req("tries")?.integer(u32::MAX)?;
+            for pair in anomalies.items("list")? {
+                let [item, weight] = pair.list()? else {
+                    return Err("anomalies.list: expected [path, weight]".into());
+                };
+                item.text()?;
+                if weight.integer(u32::MAX)? == 0 {
+                    return Err("anomalies.list: weight must be positive".into());
+                }
+            }
             Ok(Box::new(ClassicFaunaStage { level }) as Box<dyn Stage>)
         })()),
         _ => None,

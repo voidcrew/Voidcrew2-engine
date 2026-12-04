@@ -568,9 +568,8 @@ impl Recipe {
                         | "ruins"
                         | "rivers"
                         | "level_links"
-                ) || (kind == "scatter" && stage.get("rolls").is_some())
-                    || (kind == "fauna"
-                        && stage.get("mode").and_then(|v| v.text().ok()) == Some("classic"));
+                ) || (kind == "fauna"
+                    && stage.get("mode").and_then(|v| v.text().ok()) == Some("classic"));
                 if game_palette.is_some() && !classic_stage {
                     validate_plan_palette(stage, kind, &has)?;
                 }

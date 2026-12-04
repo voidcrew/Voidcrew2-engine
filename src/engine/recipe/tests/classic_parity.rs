@@ -413,10 +413,7 @@ fn v2_json_to_classic_recipe(v2: &Value, levels: u8, berths: &[Rect]) -> Value {
                 for prof in profiles {
                     band_choices.push(Value::Array(weight_pairs(&prof["choices"])));
                 }
-                walls_out.insert(
-                    wall_path.clone(),
-                    json!({"specials": specials, "choices": band_choices}),
-                );
+                walls_out.insert(wall_path.clone(), json!({"choices": band_choices}));
             }
         }
         Some(json!({
@@ -425,7 +422,6 @@ fn v2_json_to_classic_recipe(v2: &Value, levels: u8, berths: &[Rect]) -> Value {
             "profile": profile,
             "spread": spread,
             "scan_state": scan_state,
-            "amount": [1, 3],
             "walls": walls_out,
         }))
     });
@@ -560,7 +556,6 @@ fn v2_json_to_classic_recipe(v2: &Value, levels: u8, berths: &[Rect]) -> Value {
             "biome": "biome",
             "closed": "closed",
             "cave": "cave",
-            "areas": {"surface": "surface", "cave": "cave"},
         }));
         if let Some(base) = &ore_stage_base {
             let mut st = base.clone();
@@ -590,11 +585,8 @@ fn v2_json_to_classic_recipe(v2: &Value, levels: u8, berths: &[Rect]) -> Value {
             let mut rs = json!({
                 "stage": "ruins",
                 "level": lv,
-                "theme": "classic",
                 "budget": "ruin_budget",
                 "mineral_budget": min_budget,
-                "tries": 100,
-                "margin": 22,
                 "templates": templates,
             });
             if levels > 1 {
@@ -639,36 +631,19 @@ fn v2_json_to_classic_recipe(v2: &Value, levels: u8, berths: &[Rect]) -> Value {
 
     for &lv in &level_ids {
         stages.push(json!({
-            "stage": "scatter",
-            "level": lv,
-            "order": "scan",
-            "where": "not river and kind in biome.open",
-            "rolls": [
-                {"chance": "biome.flora.chance", "pick": "biome.flora.list", "as": "object"},
-                {"chance": "biome.features.chance", "pick": "biome.features.list", "as": "object", "unique_within": 7, "never": ["/obj/structure/ladder"], "hand_over": {"parent": "/obj/structure/spawner", "to": "spawners"}},
-            ],
-        }));
-        stages.push(json!({
             "stage": "fauna",
             "level": lv,
             "mode": "classic",
-            "where": "not river and kind in biome.open and not placed",
-            "chance": "biome.mobs.chance * mob_chance_mult",
-            "pick": "biome.mobs.list",
-            "upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"},
-            "megafauna": {"marker": "megafauna", "bands": mega_bands, "rerolls": 10, "pick": "biome.megafauna", "max": 1},
+            "chance": "mob_chance_mult",
+            "upgrade": {"chance": "mob_upgrade"},
+            "megafauna": {"bands": mega_bands},
             "spawners": {
-                "parent": "/obj/structure/spawner",
                 "budget": [bands[0]["spawner_budget"], bands[1]["spawner_budget"], bands[2]["spawner_budget"]],
-                "spacing": 24,
             },
             "anomalies": {
                 "budget": [bands[0]["anomaly_budget"], bands[1]["anomaly_budget"], bands[2]["anomaly_budget"]],
-                "spacing": 20,
-                "tries": 400,
                 "list": anomalies_pairs,
             },
-            "avoid": "no_ruin",
         }));
     }
 
@@ -1222,14 +1197,12 @@ fn explicit_ore_choices_and_scan_override_matches_planet_define() {
             ["cave","cave","cave","cave","cave"]
           ]}
         ]},
-        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {"surface": "surface", "cave": "cave"}},
+        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave"},
         {"stage": "ore", "level": "surface", "chance": [20, 25, 30],
          "profile": {"/obj/ore/iron": [5, 6, 8]},
          "spread": {"/obj/ore/iron": 15},
          "scan_state": {"/obj/ore/iron": "rock_CustomIron"},
-         "amount": [1, 3],
          "walls": {"/turf/closed/rock": {
-           "specials": [["/turf/closed/special_a", 2]],
            "choices": [
              [["/obj/ore/iron", 5], ["/turf/closed/special_a", 2]],
              [["/turf/closed/special_a", 4], ["/obj/ore/iron", 6]],
@@ -1340,7 +1313,7 @@ fn minimal_classic_doc(levels: &str, extra_stages: &str) -> String {
         .iter()
         .map(|lv| {
             format!(
-                r#"{{"stage": "terrain", "level": "{lv}", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {{"surface": "surface", "cave": "cave"}}}}"#
+                r#"{{"stage": "terrain", "level": "{lv}", "biome": "biome", "closed": "closed", "cave": "cave"}}"#
             )
         })
         .collect::<Vec<_>>()
@@ -1421,8 +1394,8 @@ fn p5_ore_stage_empty_choices_and_conflicting_specials_rejected() {
     // Case A: earlier ore stage has empty choices for band 0 while later ore stage is valid.
     let doc_empty = minimal_classic_doc(
         r#"["surface"]"#,
-        r#"{"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [0, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "amount": [1, 3], "walls": {"/turf/closed/rock": {"specials": []}}},
-           {"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "amount": [1, 3], "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special_a", 4]]}}}"#,
+        r#"{"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [0, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "walls": {"/turf/closed/rock": {"specials": []}}},
+           {"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special_a", 4]]}}}"#,
     );
     let err = try_decode_classic(&doc_empty, &paths, classes.clone(), scans.clone())
         .err()
@@ -1432,8 +1405,8 @@ fn p5_ore_stage_empty_choices_and_conflicting_specials_rejected() {
     // Case B: earlier ore stage has another special turf (/turf/closed/special_b) for the same wall.
     let doc_conflict = minimal_classic_doc(
         r#"["surface"]"#,
-        r#"{"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "amount": [1, 3], "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special_b", 4]]}}},
-           {"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "amount": [1, 3], "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special_a", 4]]}}}"#,
+        r#"{"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special_b", 4]]}}},
+           {"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special_a", 4]]}}}"#,
     );
     let err = try_decode_classic(&doc_conflict, &paths, classes, scans)
         .err()
@@ -1470,8 +1443,8 @@ fn invalid_or_conflicting_level_links_and_fauna_rejected() {
     assert!(try_decode_classic(&doc_single, &paths, classes.clone(), scans.clone()).is_err());
 
     // Conflicting fauna bands
-    let fauna_a = r#"{"stage": "fauna", "level": "surface", "mode": "classic", "where": "1", "chance": "biome.mobs.chance * mob_chance_mult", "pick": "biome.mobs.list", "upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"}, "megafauna": {"marker": "megafauna", "bands": [1, 2], "rerolls": 10, "pick": "biome.megafauna", "max": 1}, "spawners": {"parent": "/obj/structure/stairs", "budget": [3, 3, 3], "spacing": 24}, "anomalies": {"budget": [1, 2, 3], "spacing": 20, "tries": 400, "list": []}, "avoid": "no_ruin"}"#;
-    let fauna_b = r#"{"stage": "fauna", "level": "caverns", "mode": "classic", "where": "1", "chance": "biome.mobs.chance * mob_chance_mult", "pick": "biome.mobs.list", "upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"}, "megafauna": {"marker": "megafauna", "bands": [2], "rerolls": 10, "pick": "biome.megafauna", "max": 1}, "spawners": {"parent": "/obj/structure/stairs", "budget": [3, 3, 3], "spacing": 24}, "anomalies": {"budget": [1, 2, 3], "spacing": 20, "tries": 400, "list": []}, "avoid": "no_ruin"}"#;
+    let fauna_a = r#"{"stage": "fauna", "level": "surface", "mode": "classic", "chance": "mob_chance_mult", "upgrade": {"chance": "mob_upgrade"}, "megafauna": {"bands": [1, 2]}, "spawners": {"budget": [3, 3, 3]}, "anomalies": {"budget": [1, 2, 3], "list": []}}"#;
+    let fauna_b = r#"{"stage": "fauna", "level": "caverns", "mode": "classic", "chance": "mob_chance_mult", "upgrade": {"chance": "mob_upgrade"}, "megafauna": {"bands": [2]}, "spawners": {"budget": [3, 3, 3]}, "anomalies": {"budget": [1, 2, 3], "list": []}}"#;
     let doc_fauna = minimal_classic_doc(r#"["surface", "caverns"]"#, &format!("{fauna_a}, {fauna_b}"));
     let err = try_decode_classic(&doc_fauna, &paths, classes, scans)
         .err()
@@ -1484,7 +1457,7 @@ fn zero_size_ruin_template_and_berth_rejected_at_definition() {
     let (paths, classes, scans) = minimal_classic_env();
     let doc_ruin = minimal_classic_doc(
         r#"["surface"]"#,
-        r#"{"stage": "ruins", "level": "surface", "theme": "classic", "budget": 10, "mineral_budget": 0, "tries": 10, "margin": 22, "templates": [{"type": "/datum/ruin/camp", "id": "camp", "width": 0, "height": 10, "cost": 5, "mineral_cost": 0, "weight": 1, "duplicates": 0, "forced": 0, "unpickable": 0, "exclude": [], "linked": []}]}"#,
+        r#"{"stage": "ruins", "level": "surface", "budget": 10, "mineral_budget": 0, "templates": [{"type": "/datum/ruin/camp", "id": "camp", "width": 0, "height": 10, "cost": 5, "mineral_cost": 0, "weight": 1, "duplicates": 0, "forced": 0, "unpickable": 0, "exclude": [], "linked": []}]}"#,
     );
     assert!(try_decode_classic(&doc_ruin, &paths, classes.clone(), scans.clone()).is_err());
 
@@ -1511,7 +1484,7 @@ fn p4_terrain_requires_biomes_section_and_biomes_tag() {
       },
       "areas": {"surface": "/area/surface", "cave": "/area/cave"},
       "stages": [
-        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {"surface": "surface", "cave": "cave"}}
+        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave"}
       ]
     }"#;
     let err = try_decode_classic(doc_no_biomes, &paths, classes.clone(), scans.clone())
@@ -1537,7 +1510,7 @@ fn p4_terrain_requires_biomes_section_and_biomes_tag() {
             "cave": {{"key": "/datum/biome/cave", "open": [["/turf/open/floor", 1]], "closed": [["/turf/closed/rock", 1]]}}
           }},
           "stages": [
-            {{"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {{"surface": "surface", "cave": "cave"}}}}
+            {{"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave"}}
           ]
         }}"#
         );
@@ -1560,7 +1533,7 @@ fn p4_terrain_requires_biomes_section_and_biomes_tag() {
       "areas": {"surface": "/area/surface", "cave": "/area/cave"},
       "biomes": {},
       "stages": [
-        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {"surface": "surface", "cave": "cave"}}
+        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave"}
       ]
     }"#;
     assert!(try_decode_classic(doc_empty_biomes, &paths, classes, scans).is_err());
@@ -1571,7 +1544,7 @@ fn p6_ruins_and_level_links_after_fauna_appear_in_encoded_plans() {
     let (paths, classes, scans) = minimal_classic_env();
     let fauna_for = |lv: &str| {
         format!(
-            r#"{{"stage": "fauna", "level": "{lv}", "mode": "classic", "where": "1", "chance": "biome.mobs.chance * mob_chance_mult", "pick": "biome.mobs.list", "upgrade": {{"chance": "mob_upgrade", "pick": "biome.dangerous"}}, "megafauna": {{"marker": "megafauna", "bands": [1, 2], "rerolls": 10, "pick": "biome.megafauna", "max": 1}}, "spawners": {{"parent": "/obj/structure/stairs", "budget": [3, 3, 3], "spacing": 24}}, "anomalies": {{"budget": [1, 2, 3], "spacing": 20, "tries": 400, "list": []}}, "avoid": "no_ruin"}}"#
+            r#"{{"stage": "fauna", "level": "{lv}", "mode": "classic", "chance": "mob_chance_mult", "upgrade": {{"chance": "mob_upgrade"}}, "megafauna": {{"bands": [1, 2]}}, "spawners": {{"budget": [3, 3, 3]}}, "anomalies": {{"budget": [1, 2, 3], "list": []}}}}"#
         )
     };
 
@@ -1579,7 +1552,7 @@ fn p6_ruins_and_level_links_after_fauna_appear_in_encoded_plans() {
         r#"["surface"]"#,
         &format!(
             r#"{},
-               {{"stage": "ruins", "level": "surface", "theme": "classic", "budget": 20, "mineral_budget": 0, "tries": 100, "margin": 22, "templates": [{{"type": "/datum/ruin/camp", "id": "camp", "width": 4, "height": 4, "cost": 5, "mineral_cost": 0, "weight": 10, "duplicates": 0, "forced": 1, "unpickable": 0, "exclude": [], "linked": []}}]}}"#,
+               {{"stage": "ruins", "level": "surface", "budget": 20, "mineral_budget": 0, "templates": [{{"type": "/datum/ruin/camp", "id": "camp", "width": 4, "height": 4, "cost": 5, "mineral_cost": 0, "weight": 10, "duplicates": 0, "forced": 1, "unpickable": 0, "exclude": [], "linked": []}}]}}"#,
             fauna_for("surface")
         ),
     );
@@ -1607,4 +1580,98 @@ fn p6_ruins_and_level_links_after_fauna_appear_in_encoded_plans() {
             .unwrap();
     assert_eq!(levels[0].plans.links.len(), 2);
     assert!(levels[0].plans.links.iter().all(|&(_, kind)| kind == Some(201)));
+}
+
+#[test]
+fn fix7_ignored_classic_keys_and_noop_scatter_rejected() {
+    let (paths, classes, scans) = minimal_classic_env();
+
+    // 1. No-op scatter (rolls mode) must be rejected.
+    let doc_scatter = minimal_classic_doc(
+        r#"["surface"]"#,
+        r#"{"stage": "scatter", "level": "surface", "order": "scan", "where": "1", "rolls": [{"chance": "biome.flora.chance", "pick": "biome.flora.list", "as": "object"}]}"#,
+    );
+    assert!(
+        try_decode_classic(&doc_scatter, &paths, classes.clone(), scans.clone()).is_err(),
+        "no-op scatter rolls stage must be rejected"
+    );
+
+    // 2. terrain.areas must be rejected.
+    let doc_terrain_areas = minimal_classic_doc(r#"["surface"]"#, "").replace(
+        r#""cave": "cave"}"#,
+        r#""cave": "cave", "areas": {"surface": "surface", "cave": "cave"}}"#,
+    );
+    assert!(
+        try_decode_classic(&doc_terrain_areas, &paths, classes.clone(), scans.clone()).is_err(),
+        "terrain.areas must be rejected"
+    );
+
+    // 3. ore.amount and ore.walls mixing choices+specials must be rejected.
+    for bad_ore in [
+        r#"{"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "amount": [1, 3], "walls": {"/turf/closed/rock": {"specials": []}}}"#,
+        r#"{"stage": "ore", "level": "surface", "chance": [8, 12, 16], "profile": {"/obj/ore/iron": [10, 10, 10]}, "spread": {"/obj/ore/iron": 20}, "walls": {"/turf/closed/rock": {"specials": [], "choices": [[["/obj/ore/iron", 1]], [["/obj/ore/iron", 1]], [["/obj/ore/iron", 1]]]}}}"#,
+    ] {
+        let doc = minimal_classic_doc(r#"["surface"]"#, bad_ore);
+        assert!(
+            try_decode_classic(&doc, &paths, classes.clone(), scans.clone()).is_err(),
+            "bad ore stage must be rejected: {bad_ore}"
+        );
+    }
+
+    // 4. dock_strip.berths[].name must be rejected.
+    let doc_berth_name = minimal_classic_doc(
+        r#"["surface"]"#,
+        r#"{"stage": "dock_strip", "level": "surface", "rows": 4, "berths": [{"name": "primary", "x": 1, "y": 1, "width": 4, "height": 4}]}"#,
+    );
+    assert!(
+        try_decode_classic(&doc_berth_name, &paths, classes.clone(), scans.clone()).is_err(),
+        "dock_strip.berths[].name must be rejected"
+    );
+
+    // 5. ruins.{theme, tries, margin} must be rejected.
+    for extra in [r#""theme": "classic", "#, r#""tries": 100, "#, r#""margin": 22, "#] {
+        let stage = format!(
+            r#"{{"stage": "ruins", "level": "surface", {extra}"budget": 10, "mineral_budget": 0}}"#
+        );
+        let doc = minimal_classic_doc(r#"["surface"]"#, &stage);
+        assert!(
+            try_decode_classic(&doc, &paths, classes.clone(), scans.clone()).is_err(),
+            "ignored ruins key must be rejected: {extra}"
+        );
+    }
+
+    // 6. fauna ignored keys and biome.mobs.chance text rewrite must be rejected.
+    let valid_fauna = r#"{"stage": "fauna", "level": "surface", "mode": "classic", "chance": "mob_chance_mult", "upgrade": {"chance": "mob_upgrade"}, "megafauna": {"bands": [1, 2]}, "spawners": {"budget": [3, 3, 3]}, "anomalies": {"budget": [1, 2, 3], "list": []}}"#;
+    assert!(
+        try_decode_classic(
+            &minimal_classic_doc(r#"["surface"]"#, valid_fauna),
+            &paths,
+            classes.clone(),
+            scans.clone()
+        )
+        .is_ok(),
+        "clean classic fauna stage must decode"
+    );
+    for (needle, replacement) in [
+        (r#""mode": "classic""#, r#""mode": "classic", "where": "1""#),
+        (r#""mode": "classic""#, r#""mode": "classic", "pick": "biome.mobs.list""#),
+        (r#""mode": "classic""#, r#""mode": "classic", "avoid": "no_ruin""#),
+        (r#""chance": "mob_chance_mult""#, r#""chance": "biome.mobs.chance * mob_chance_mult""#),
+        (r#""upgrade": {"chance": "mob_upgrade"}"#, r#""upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"}"#),
+        (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "marker": "megafauna"}"#),
+        (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "rerolls": 10}"#),
+        (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "pick": "biome.megafauna"}"#),
+        (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "max": 1}"#),
+        (r#""spawners": {"budget": [3, 3, 3]}"#, r#""spawners": {"budget": [3, 3, 3], "parent": "/obj/structure/stairs"}"#),
+        (r#""spawners": {"budget": [3, 3, 3]}"#, r#""spawners": {"budget": [3, 3, 3], "spacing": 24}"#),
+        (r#""anomalies": {"budget": [1, 2, 3], "list": []}"#, r#""anomalies": {"budget": [1, 2, 3], "spacing": 20, "list": []}"#),
+        (r#""anomalies": {"budget": [1, 2, 3], "list": []}"#, r#""anomalies": {"budget": [1, 2, 3], "tries": 400, "list": []}"#),
+    ] {
+        let bad_fauna = valid_fauna.replace(needle, replacement);
+        let doc = minimal_classic_doc(r#"["surface"]"#, &bad_fauna);
+        assert!(
+            try_decode_classic(&doc, &paths, classes.clone(), scans.clone()).is_err(),
+            "ignored fauna key must be rejected: {replacement}"
+        );
+    }
 }

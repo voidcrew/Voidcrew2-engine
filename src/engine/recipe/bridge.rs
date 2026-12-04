@@ -349,9 +349,8 @@ impl Definition {
                     pad_names.insert(pad.named("name")?.to_owned());
                 }
             }
-            let is_classic_stage = (kind == "scatter" && stage.get("rolls").is_some())
-                || (kind == "fauna"
-                    && stage.get("mode").and_then(|v| v.text().ok()) == Some("classic"));
+            let is_classic_stage = kind == "fauna"
+                && stage.get("mode").and_then(|v| v.text().ok()) == Some("classic");
             if !is_classic_stage
                 && matches!(
                     kind,

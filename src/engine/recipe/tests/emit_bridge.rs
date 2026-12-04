@@ -483,16 +483,15 @@ fn classic_definition_decode_and_generate_derives_vm_classes_scans_smoothing_and
                 ["surface","surface","surface","surface","surface"]
               ]}
             ]},
-            {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {"surface": "surface", "cave": "cave"}},
-            {"stage": "ore", "level": "surface", "chance": [25, 25, 25], "profile": {"/obj/item/ore/iron": [10, 10, 10]}, "spread": {"/obj/item/ore/iron": 15}, "amount": [1, 3], "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special", 4]]}}},
+            {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave"},
+            {"stage": "ore", "level": "surface", "chance": [25, 25, 25], "profile": {"/obj/item/ore/iron": [10, 10, 10]}, "spread": {"/obj/item/ore/iron": 15}, "walls": {"/turf/closed/rock": {"specials": [["/turf/closed/special", 4]]}}},
             {"stage": "dock_strip", "level": "surface", "rows": 4},
             {"stage": "rivers", "level": "surface", "turf": "/turf/open/lava", "nodes": 4, "spread": 25, "loss": 11, "detour": 20},
-            {"stage": "fauna", "level": "surface", "mode": "classic", "where": "1", "chance": "biome.mobs.chance * mob_chance_mult", "pick": "biome.mobs.list",
-             "upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"},
-             "megafauna": {"marker": "megafauna", "bands": [1, 2], "rerolls": 10, "pick": "biome.megafauna", "max": 1},
-             "spawners": {"parent": "/obj/structure/spawner", "budget": [3, 3, 3], "spacing": 24},
-             "anomalies": {"budget": [1, 2, 3], "spacing": 20, "tries": 400, "list": [["/obj/effect/anomaly", 10]]},
-             "avoid": "no_ruin"}
+            {"stage": "fauna", "level": "surface", "mode": "classic", "chance": "mob_chance_mult",
+             "upgrade": {"chance": "mob_upgrade"},
+             "megafauna": {"bands": [1, 2]},
+             "spawners": {"budget": [3, 3, 3]},
+             "anomalies": {"budget": [1, 2, 3], "list": [["/obj/effect/anomaly", 10]]}}
           ]
         }"#;
         let doc = Node::json(doc_json).unwrap();
