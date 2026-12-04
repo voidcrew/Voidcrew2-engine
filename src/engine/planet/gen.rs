@@ -185,34 +185,106 @@ pub(crate) fn generate(
     })
 }
 
-fn fill_level(
-    spec: &PlanetSpec,
-    params: &GenParams,
+pub(crate) struct ClimateJitter {
+    jitter_x: u64,
+    jitter_y: u64,
+}
+
+impl ClimateJitter {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self {
+            jitter_x: noise::stream(seed, 5),
+            jitter_y: noise::stream(seed, 6),
+        }
+    }
+
+    pub(crate) fn sample_cell(
+        &self,
+        x: i32,
+        y: i32,
+        sample: &impl Fn(Field, i32, i32) -> f32,
+    ) -> [f32; 3] {
+        let cell = noise::coordinate(x, y);
+        let drift = |seed| noise::draw(seed, cell, (2 * DRIFT + 1) as u64) as i32 - DRIFT;
+        let dx = x + drift(self.jitter_x);
+        let dy = y + drift(self.jitter_y);
+        [
+            sample(Field::Heat, dx, dy),
+            sample(Field::Humidity, dx, dy),
+            sample(Field::Height, x, y),
+        ]
+    }
+}
+
+pub(crate) fn sample_climate(
+    width: u16,
+    height: u16,
+    zoom: f32,
+    seed: u64,
     cx: &dyn GenCx,
-    caves: Option<&CaveMask>,
-    sample: impl Fn(Field, i32, i32) -> f32 + Sync,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
+    check_cancelled(cx)?;
+    let wide = usize::from(width) * usize::from(height) > CLASSIC_SURFACE_AREA;
+    let lattice = Lattice::build(width, height, zoom, seed, wide, cx)?;
+    let w = usize::from(width);
+    let len = w * usize::from(height);
+    let mut heat = filled(len, 0.0f32)?;
+    let mut humidity = filled(len, 0.0f32)?;
+    let mut height_out = filled(len, 0.0f32)?;
+    let jitter = ClimateJitter::new(seed);
+    const CHUNK: usize = 1024;
+    let chunks: Vec<_> = heat
+        .chunks_mut(CHUNK)
+        .zip(humidity.chunks_mut(CHUNK))
+        .zip(height_out.chunks_mut(CHUNK))
+        .map(|((he, hu), hi)| Mutex::new((he, hu, hi)))
+        .collect();
+    let sample = |field, x, y| lattice.sample(field, x, y);
+    cx.par_for(len, CHUNK, &|chunk, range| {
+        if cx.cancelled() {
+            return;
+        }
+        let mut output = chunks[chunk].lock().unwrap();
+        let (he, hu, hi) = &mut *output;
+        for (offset, i) in range.enumerate() {
+            let [t, m, h] = jitter.sample_cell((i % w) as i32, (i / w) as i32, &sample);
+            he[offset] = t;
+            hu[offset] = m;
+            hi[offset] = h;
+        }
+    });
+    check_cancelled(cx)?;
+    Ok((heat, humidity, height_out))
+}
+
+pub(crate) fn fill_cells(
+    biomes: &[BiomeSpec],
+    width: u16,
+    height: u16,
+    seed: u64,
+    cx: &dyn GenCx,
+    classify: impl Fn(usize, i32, i32) -> (u8, u16, bool) + Sync,
 ) -> Result<LevelResult, String> {
     check_cancelled(cx)?;
-    let width = usize::from(params.width);
-    let len = width * usize::from(params.height);
+    let w = usize::from(width);
+    let len = w * usize::from(height);
     let mut level = LevelResult {
-        width: params.width,
-        height: params.height,
+        width,
+        height,
         turf: filled(len, 0)?,
         area: filled(len, 0)?,
         biome: filled(len, 0)?,
     };
-    let heat = Bands::new(&spec.heat_shares);
-    let cave_heat = Bands::new(&spec.cave_heat_shares);
-    let humidity = Bands::new(&spec.humidity_shares);
-    let picks: Vec<_> = spec
-        .biomes
+    let picks: Vec<_> = biomes
         .iter()
-        .map(|b| (WeightedTurfs::new(&b.open), WeightedTurfs::new(&b.closed)))
+        .map(|b| {
+            (
+                WeightedTurfs::new(&b.open),
+                (!b.closed.is_empty()).then(|| WeightedTurfs::new(&b.closed)),
+            )
+        })
         .collect();
-    let jitter_x = noise::stream(params.seed, 5);
-    let jitter_y = noise::stream(params.seed, 6);
-    let turf_seed = noise::stream(params.seed, 7);
+    let turf_seed = noise::stream(seed, 7);
     const CHUNK: usize = 1024;
     // Each chunk owns disjoint output slices. The per-chunk lock lends those
     // slices to the runner's shared Fn callback once, in any scheduling order.
@@ -228,35 +300,59 @@ fn fill_level(
             return;
         }
         let mut output = chunks[chunk].lock().unwrap();
-        let (turfs, areas, biomes) = &mut *output;
+        let (turfs, areas, biomes_out) = &mut *output;
         for (offset, i) in range.enumerate() {
-            let x = (i % width) as i32;
-            let y = (i / width) as i32;
+            let x = (i % w) as i32;
+            let y = (i / w) as i32;
             let cell = noise::coordinate(x, y);
-            let drift = |seed| noise::draw(seed, cell, (2 * DRIFT + 1) as u64) as i32 - DRIFT;
-            let dx = x + drift(jitter_x);
-            let dy = y + drift(jitter_y);
-            let temp = sample(Field::Heat, dx, dy);
-            let moist = humidity.index(sample(Field::Humidity, dx, dy));
-            let high = sample(Field::Height, x, y) > spec.mountain_height;
-            let (area, biome, use_wall) =
-                if let Some(mask) = caves.filter(|_| high || spec.overworld.is_empty()) {
-                    (
-                        AREA_CAVE,
-                        spec.caves[cave_heat.index(temp)][moist],
-                        mask.closed(x as usize, y as usize),
-                    )
-                } else {
-                    (AREA_SURFACE, spec.overworld[heat.index(temp)][moist], false)
-                };
+            let (area, biome, use_wall) = classify(i, x, y);
             let (open, closed) = &picks[usize::from(biome)];
-            turfs[offset] = if use_wall { closed } else { open }.pick(turf_seed, cell);
+            let table = if use_wall {
+                closed.as_ref().unwrap_or(open)
+            } else {
+                open
+            };
+            turfs[offset] = table.pick(turf_seed, cell);
             areas[offset] = area;
-            biomes[offset] = biome;
+            biomes_out[offset] = biome;
         }
     });
     check_cancelled(cx)?;
     Ok(level)
+}
+
+fn fill_level(
+    spec: &PlanetSpec,
+    params: &GenParams,
+    cx: &dyn GenCx,
+    caves: Option<&CaveMask>,
+    sample: impl Fn(Field, i32, i32) -> f32 + Sync,
+) -> Result<LevelResult, String> {
+    let heat = Bands::new(&spec.heat_shares);
+    let cave_heat = Bands::new(&spec.cave_heat_shares);
+    let humidity = Bands::new(&spec.humidity_shares);
+    let jitter = ClimateJitter::new(params.seed);
+    fill_cells(
+        &spec.biomes,
+        params.width,
+        params.height,
+        params.seed,
+        cx,
+        |_, x, y| {
+            let [temp, hum, height] = jitter.sample_cell(x, y, &sample);
+            let moist = humidity.index(hum);
+            let high = height > spec.mountain_height;
+            if let Some(mask) = caves.filter(|_| high || spec.overworld.is_empty()) {
+                (
+                    AREA_CAVE,
+                    spec.caves[cave_heat.index(temp)][moist],
+                    mask.closed(x as usize, y as usize),
+                )
+            } else {
+                (AREA_SURFACE, spec.overworld[heat.index(temp)][moist], false)
+            }
+        },
+    )
 }
 
 /// FNV-1a-64 over width, height, then the turf, area and biome columns in

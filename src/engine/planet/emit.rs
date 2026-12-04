@@ -197,6 +197,19 @@ impl Grid {
         self.flags[c] = to.turf_flags | (self.flags[c] & NO_RUINS);
     }
 
+    pub(crate) fn prepare_wide_berths(
+        &mut self,
+        spec: &PlanetSpecV2,
+        berths: &[Rect],
+        is_stack: bool,
+    ) -> Result<bool, String> {
+        if is_stack || berths.is_empty() || self.level.turf.len() <= CLASSIC_SURFACE_AREA {
+            return Ok(false);
+        }
+        self.prepare_berths_rects(spec, berths)?;
+        Ok(true)
+    }
+
     pub(crate) fn prepare_berths(&mut self, spec: &PlanetSpecV2) -> Result<(), String> {
         self.prepare_berths_rects(spec, &spec.wide_docks)
     }
@@ -385,20 +398,10 @@ pub(super) fn prepare_grid(
     let mut grid = Grid::new(terrain.levels.into_iter().next().unwrap(), spec);
     ore::place(&mut grid, &spec.ore, params, cx)?;
     grid.reserve(dock_rows, surface_reservations.unwrap_or_default())?;
-    if !stack && grid.level.turf.len() > CLASSIC_SURFACE_AREA {
-        grid.prepare_berths(spec)?;
-    }
+    grid.prepare_wide_berths(spec, &spec.wide_docks, stack)?;
     cx.record_stage("ore_and_reservations", ore_started.elapsed());
-    let (placements, ruin_plan_micros) = if surface_reservations.is_some() {
-        let start = Instant::now();
-        let original_flags = stack.then(|| grid.flags.clone());
-        let mut placements = ruins::plan(&spec.ruins, &mut grid, params.seed, cx)?;
-        if let Some(flags) = original_flags {
-            ruins::topology::repair(
-                &mut grid, &flags, surface_reservations.unwrap(), &mut placements, params.seed, cx,
-            )?;
-        }
-        (placements, start.elapsed().as_micros() as u64)
+    let (placements, ruin_plan_micros) = if let Some(fixed) = surface_reservations {
+        ruins::plan_with_repair(&spec.ruins, &mut grid, fixed, params.seed, stack, cx)?
     } else {
         (Vec::new(), 0)
     };

@@ -32,6 +32,32 @@ pub(crate) struct PlanetSpec {
     pub caves: Vec<Vec<u16>>,
 }
 
+impl PlanetSpec {
+    /// Minimal `PlanetSpec` carrying only the planet name and biome turf lists.
+    /// Used by classic recipes, which run climate, bands, and biome rules as stages
+    /// rather than through `gen::generate`.
+    pub(crate) fn from_biomes(name: String, biomes: Vec<BiomeSpec>) -> Self {
+        Self {
+            v: 1,
+            name,
+            mountain_height: 0.0,
+            perlin_zoom: 1.0,
+            heat_shares: vec![],
+            cave_heat_shares: vec![],
+            humidity_shares: vec![],
+            ca: CaParams {
+                initial_closed_chance: 0,
+                iterations: 0,
+                birth_limit: 0,
+                death_limit: 0,
+            },
+            biomes,
+            overworld: vec![],
+            caves: vec![],
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct GenParams {
     pub levels: u8,
@@ -62,7 +88,7 @@ pub(crate) struct PlanetResult {
 
 // V2 composes the frozen v1 terrain inputs. The bridge resolves paths, inherited
 // type properties and DM list order once, while it still has access to the VM.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "emit.rs"]
 pub(crate) mod emit;
@@ -131,6 +157,19 @@ pub(crate) struct OreSpec {
     pub minerals: BTreeMap<TypeId, Mineral>,
 }
 
+impl OreSpec {
+    pub(crate) fn special_turfs(&self, band: u8) -> BTreeSet<TypeId> {
+        self.walls
+            .values()
+            .flat_map(|profiles| &profiles[usize::from(band)].choices)
+            .filter_map(|&(pick, _)| match pick {
+                OrePick::SpecialTurf(id) => Some(id),
+                OrePick::Mineral(_) => None,
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct RiverSpec {
     pub turf_type: TypeId,
@@ -188,6 +227,19 @@ pub(crate) struct ZoneBand {
     pub anomalies: Weighted<TypeId>,
 }
 
+impl ZoneBand {
+    pub(crate) fn defaults() -> [Self; 3] {
+        std::array::from_fn(|i| Self {
+            mob_chance_mult: [1., 1.3, 1.6][i],
+            mob_upgrade_prob: [0., 20., 40.][i],
+            spawner_budget: 3,
+            anomaly_budget: 1 + i as u16,
+            megafauna_allowed: i != 0,
+            anomalies: vec![],
+        })
+    }
+}
+
 pub(crate) struct PlanetSpecV2 {
     pub(crate) terrain: PlanetSpec,
     pub ruins: super::ruins::Pool,
@@ -228,14 +280,7 @@ impl PlanetSpecV2 {
             wide_docks: Vec::new(),
             structure_parents: BTreeMap::new(),
             smooth_areas: [None, None],
-            bands: std::array::from_fn(|i| ZoneBand {
-                mob_chance_mult: [1., 1.3, 1.6][i],
-                mob_upgrade_prob: [0., 20., 40.][i],
-                spawner_budget: 3,
-                anomaly_budget: 1 + i as u16,
-                megafauna_allowed: i != 0,
-                anomalies: vec![],
-            }),
+            bands: ZoneBand::defaults(),
         })
     }
 

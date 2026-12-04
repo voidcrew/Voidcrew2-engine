@@ -1,4 +1,4 @@
-//! Classic planet stages: thin wrappers over src/engine/planet/ with zero duplicated algorithms.
+//! Classic planet stages: thin wrappers over shared helpers in `src/engine/planet/`.
 use super::super::{
     doc::{Grid as GridRef, Names, Node, Recipe, index},
     expr::{Cell, Expr, Scope},
@@ -9,14 +9,13 @@ use crate::engine::{
     jobs::GenCx,
     planet::{
         caves::CaveMask,
-        r#gen::{Bands, WeightedTurfs},
-        noise::{self, DRIFT, Field, Lattice},
+        r#gen::{self, Bands},
         ruins::{self, Candidate, Placement, Pool},
         spec::{
-            AREA_CAVE, AREA_SURFACE, BiomePopulation, BiomeSpec, CLASSIC_SURFACE_AREA, CaParams,
-            GenParams, LevelResult, Mineral, NO_RUINS, OrePick, OreProfile, OreSpec, PlanetSpec,
-            PlanetSpecV2, RiverSpec, Spawn, TileClass, TypeId, ZoneBand,
-            emit::{Grid as ClassicGrid, Plans, Rect},
+            AREA_CAVE, AREA_SURFACE, BiomePopulation, BiomeSpec, CaParams, GenParams, Mineral,
+            OrePick, OreProfile, OreSpec, PlanetSpec, PlanetSpecV2, RiverSpec, Spawn, TileClass,
+            TypeId, ZoneBand,
+            emit::{self, Grid as ClassicGrid, Plans, Rect},
             levels::{self, LevelSpec},
             ore, populate, rivers,
         },
@@ -25,15 +24,6 @@ use crate::engine::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Mutex;
-use std::time::Instant;
-
-pub(crate) fn level_seed(seed: u64, depth: Level) -> u64 {
-    if depth == 0 {
-        seed
-    } else {
-        noise::stream(seed, 80 + u64::from(depth))
-    }
-}
 
 pub(crate) struct ClassicContext {
     pub spec: PlanetSpecV2,
@@ -362,20 +352,11 @@ fn parse_ruin_templates(
         return Ok(vec![]);
     };
     let mut entries = Vec::new();
-    let mut seen = BTreeSet::new();
     let parse_types = |node: &Node| -> Result<Vec<TypeId>, String> {
         node.list()?
             .iter()
             .map(|v| lookup_path(paths, v.text()?, 32, "ruin"))
             .collect()
-    };
-    let nonneg = |n: &Node, key: &str| -> Result<f32, String> {
-        let v = n.num().map_err(|e| format!("{key}: {e}"))?;
-        if v >= 0. && v.is_finite() {
-            Ok(v)
-        } else {
-            Err(format!("{key}: negative or nonfinite ruin parameter"))
-        }
     };
     for row in rows.list()? {
         row.keys(&[
@@ -392,23 +373,14 @@ fn parse_ruin_templates(
             "exclude",
             "linked",
         ])?;
-        let kind = lookup_path(paths, row.named("type")?, 32, "ruin")?;
-        if !seen.insert(kind) {
-            return Err("duplicate ruin template type".into());
-        }
-        let width = row.req("width")?.integer(65535)? as u16;
-        let height = row.req("height")?.integer(65535)? as u16;
-        if width == 0 || height == 0 {
-            return Err("ruin width and height must be in 1..=65535".into());
-        }
         entries.push(Candidate {
-            kind,
+            kind: lookup_path(paths, row.named("type")?, 32, "ruin")?,
             group: row.named("id")?.to_owned(),
-            width,
-            height,
-            cost: nonneg(row.req("cost")?, "cost")?,
-            minerals: nonneg(row.req("mineral_cost")?, "mineral_cost")?,
-            weight: nonneg(row.req("weight")?, "weight")?,
+            width: row.req("width")?.integer(65535)? as u16,
+            height: row.req("height")?.integer(65535)? as u16,
+            cost: row.number("cost")?,
+            minerals: row.number("mineral_cost")?,
+            weight: row.number("weight")?,
             duplicates: row.req("duplicates")?.integer(1)? != 0,
             forced: row.req("forced")?.integer(1)? != 0,
             unpickable: row.req("unpickable")?.integer(1)? != 0,
@@ -416,13 +388,7 @@ fn parse_ruin_templates(
             linked: parse_types(row.req("linked")?)?,
         });
     }
-    if entries
-        .iter()
-        .flat_map(|c| &c.linked)
-        .any(|t| !seen.contains(t))
-    {
-        return Err("linked template missing from the single-level pool".into());
-    }
+    ruins::validate_entries(&entries)?;
     Ok(entries)
 }
 
@@ -607,33 +573,8 @@ impl ClassicContext {
             population.insert(key, pop);
         }
 
-        let terrain = PlanetSpec {
-            v: 1,
-            name: recipe.name.clone(),
-            mountain_height: 0.5,
-            perlin_zoom: 65.,
-            heat_shares: vec![20.; 6],
-            cave_heat_shares: vec![25.; 4],
-            humidity_shares: vec![20.; 5],
-            ca: CaParams {
-                initial_closed_chance: 45,
-                iterations: 20,
-                birth_limit: 4,
-                death_limit: 3,
-            },
-            biomes,
-            overworld: vec![],
-            caves: vec![],
-        };
-        let default_level_specs = levels::defaults(&terrain);
-        let default_bands = std::array::from_fn(|i| ZoneBand {
-            mob_chance_mult: [1., 1.3, 1.6][i],
-            mob_upgrade_prob: [0., 20., 40.][i],
-            spawner_budget: 3,
-            anomaly_budget: 1 + i as u16,
-            megafauna_allowed: i != 0,
-            anomalies: vec![],
-        });
+        let terrain = PlanetSpec::from_biomes(recipe.name.clone(), biomes);
+        let default_level_specs = levels::default_links();
         let mut spec = PlanetSpecV2 {
             terrain,
             ruins: Pool::default(),
@@ -642,7 +583,7 @@ impl ClassicContext {
             ore: OreSpec::default(),
             rivers: None,
             tile_classes,
-            bands: default_bands,
+            bands: ZoneBand::defaults(),
             dock_strip_rows: 0,
             wide_docks: Vec::new(),
             structure_parents,
@@ -820,9 +761,7 @@ pub(crate) fn encode_classic(
         let mut plans = lv.plans.unwrap_or_default();
         plans.ruins = lv.placements;
         plans.links = lv.links;
-        vec![crate::engine::planet::spec::emit::encode(
-            &grid, &ctx.spec, seed, plans, cx,
-        )?]
+        vec![emit::encode(&grid, &ctx.spec, seed, plans, cx)?]
     } else {
         levels::by_level(cx, n, |i, inner| {
             let mut guard = slots[i].lock().unwrap();
@@ -830,19 +769,11 @@ pub(crate) fn encode_classic(
             let mut plans = guard.plans.take().unwrap_or_default();
             plans.ruins = std::mem::take(&mut guard.placements);
             plans.links = std::mem::take(&mut guard.links);
-            let lv_seed = level_seed(seed, i as u8);
-            crate::engine::planet::spec::emit::encode(&grid, &ctx.spec, lv_seed, plans, inner)
+            let lv_seed = levels::level_seed(seed, i);
+            emit::encode(&grid, &ctx.spec, lv_seed, plans, inner)
         })?
     };
-    let hash = if levels.len() == 1 {
-        crate::engine::planet::spec::emit::hash_level(&levels[0])
-    } else {
-        let mut h = noise::stream(levels.len() as u64, 90);
-        for level in &levels {
-            h = noise::stream(h, crate::engine::planet::spec::emit::hash_level(level));
-        }
-        h
-    };
+    let hash = levels::stack_hash(&levels, cx)?;
     Ok((levels, hash, ruin_plan_micros))
 }
 
@@ -889,32 +820,11 @@ struct ClassicClimate {
 
 impl Stage for ClassicClimate {
     fn run(&self, layers: &mut Layers, env: &Env<'_>, cx: &dyn GenCx) -> Result<(), String> {
-        let seed = level_seed(env.seed, self.level);
-        let wide = usize::from(env.w) * usize::from(env.h) > CLASSIC_SURFACE_AREA;
-        let lattice = Lattice::build(env.w, env.h, self.zoom, seed, wide, cx)?;
-        let jitter_x = noise::stream(seed, 5);
-        let jitter_y = noise::stream(seed, 6);
-        let packed = cells(env.w, env.h, 3, cx, |x1, y1, out| {
-            let x = x1 - 1;
-            let y = y1 - 1;
-            let cell = noise::coordinate(x, y);
-            let drift = |s| noise::draw(s, cell, (2 * DRIFT + 1) as u64) as i32 - DRIFT;
-            let dx = x + drift(jitter_x);
-            let dy = y + drift(jitter_y);
-            out[0] = lattice.sample(Field::Heat, dx, dy);
-            out[1] = lattice.sample(Field::Humidity, dx, dy);
-            out[2] = lattice.sample(Field::Height, x, y);
-        })?;
-        let n = usize::from(env.w) * usize::from(env.h);
-        for i in 0..n {
-            layers.field_mut(self.heat)[i] = packed[i * 3];
-        }
-        for i in 0..n {
-            layers.field_mut(self.humidity)[i] = packed[i * 3 + 1];
-        }
-        for i in 0..n {
-            layers.field_mut(self.height)[i] = packed[i * 3 + 2];
-        }
+        let seed = levels::level_seed(env.seed, usize::from(self.level));
+        let (heat, humidity, height) = r#gen::sample_climate(env.w, env.h, self.zoom, seed, cx)?;
+        layers.field_mut(self.heat).copy_from_slice(&heat);
+        layers.field_mut(self.humidity).copy_from_slice(&humidity);
+        layers.field_mut(self.height).copy_from_slice(&height);
         Ok(())
     }
 }
@@ -928,20 +838,9 @@ struct Automaton {
 
 impl Stage for Automaton {
     fn run(&self, layers: &mut Layers, env: &Env<'_>, cx: &dyn GenCx) -> Result<(), String> {
-        let seed = level_seed(env.seed, self.level);
+        let seed = levels::level_seed(env.seed, usize::from(self.level));
         let mask = CaveMask::build(env.w, env.h, &self.ca, seed, cx)?;
-        let w = usize::from(env.w);
-        let h = usize::from(env.h);
-        let dst = layers.mask_mut(self.out);
-        for y in 0..h {
-            if cx.cancelled() {
-                return Err("recipe generation cancelled".into());
-            }
-            for x in 0..w {
-                dst[y * w + x] = u8::from(mask.closed(x, y));
-            }
-        }
-        Ok(())
+        mask.write_mask(env.w, env.h, layers.mask_mut(self.out), cx)
     }
 }
 
@@ -1020,70 +919,22 @@ struct TerrainStage {
 impl Stage for TerrainStage {
     fn run(&self, layers: &mut Layers, env: &Env<'_>, cx: &dyn GenCx) -> Result<(), String> {
         let ctx = layers.classic_ctx()?;
-        let picks: Vec<_> = ctx
-            .spec
-            .terrain
-            .biomes
-            .iter()
-            .map(|b| {
-                (
-                    WeightedTurfs::new(&b.open),
-                    if b.closed.is_empty() {
-                        None
-                    } else {
-                        Some(WeightedTurfs::new(&b.closed))
-                    },
-                )
-            })
-            .collect();
-        let width = usize::from(env.w);
-        let len = width * usize::from(env.h);
-        let turf_seed = noise::stream(level_seed(env.seed, self.level), 7);
+        let seed = levels::level_seed(env.seed, usize::from(self.level));
         let biome_col = layers.tag(self.biome);
         let closed_col = layers.mask(self.closed);
         let cave_col = layers.mask(self.cave);
-        let mut level = LevelResult {
-            width: env.w,
-            height: env.h,
-            turf: vec![0; len],
-            area: vec![0; len],
-            biome: vec![0; len],
-        };
-        const CHUNK: usize = 1024;
-        let chunks: Vec<_> = level
-            .turf
-            .chunks_mut(CHUNK)
-            .zip(level.area.chunks_mut(CHUNK))
-            .zip(level.biome.chunks_mut(CHUNK))
-            .map(|((t, a), b)| Mutex::new((t, a, b)))
-            .collect();
-        cx.par_for(len, CHUNK, &|chunk, range| {
-            if cx.cancelled() {
-                return;
-            }
-            let mut output = chunks[chunk].lock().unwrap();
-            let (turfs, areas, biomes) = &mut *output;
-            for (offset, i) in range.enumerate() {
-                let x = (i % width) as i32;
-                let y = (i / width) as i32;
-                let cell = noise::coordinate(x, y);
+        let level = r#gen::fill_cells(
+            &ctx.spec.terrain.biomes,
+            env.w,
+            env.h,
+            seed,
+            cx,
+            |i, _, _| {
                 let is_cave = cave_col[i] != 0;
-                let b = u16::from(biome_col[i]);
-                let (open, closed) = &picks[usize::from(b)];
-                let use_wall = is_cave && closed_col[i] != 0;
-                turfs[offset] = if use_wall {
-                    closed.as_ref().unwrap_or(open)
-                } else {
-                    open
-                }
-                .pick(turf_seed, cell);
-                areas[offset] = if is_cave { AREA_CAVE } else { AREA_SURFACE };
-                biomes[offset] = b;
-            }
-        });
-        if cx.cancelled() {
-            return Err("recipe generation cancelled".into());
-        }
+                let area = if is_cave { AREA_CAVE } else { AREA_SURFACE };
+                (area, u16::from(biome_col[i]), is_cave && closed_col[i] != 0)
+            },
+        )?;
         ctx.sync_kinds(layers, self.level, &level.turf);
         let grid = ClassicGrid::new(level, &ctx.spec);
         layers.classic_mut().levels[usize::from(self.level)].grid = Some(grid);
@@ -1101,7 +952,7 @@ impl Stage for OreStage {
         let ctx = layers.classic_ctx()?;
         let params = GenParams {
             levels: 1,
-            seed: level_seed(env.seed, self.level),
+            seed: levels::level_seed(env.seed, usize::from(self.level)),
             width: env.w,
             height: env.h,
             band: env.band,
@@ -1138,11 +989,7 @@ impl Stage for DockStripStage {
             .as_mut()
             .ok_or("dock_strip stage requires terrain stage first")?;
         grid.reserve(self.rows, &[])?;
-        let mut prepared_berths = false;
-        if !is_stack && !self.berths.is_empty() && grid.level.turf.len() > CLASSIC_SURFACE_AREA {
-            grid.prepare_berths_rects(&ctx.spec, &self.berths)?;
-            prepared_berths = true;
-        }
+        let prepared_berths = grid.prepare_wide_berths(&ctx.spec, &self.berths, is_stack)?;
         let turfs = prepared_berths.then(|| grid.level.turf.clone());
         let berth_flags = prepared_berths.then(|| grid.berth.clone());
         layers.mask_mut(self.no_ruin)[..w * rows].fill(1);
@@ -1177,9 +1024,6 @@ impl Stage for RuinsStage {
         let cell = Cell::new(layers, env, self.level, 1, 1);
         let budget = self.budget.eval(&cell);
         let minerals = self.mineral_budget.eval(&cell);
-        if !budget.is_finite() || budget < 0. || !minerals.is_finite() || minerals < 0. {
-            return Err("ruins: negative or nonfinite budget".into());
-        }
         let entries = ctx
             .ruin_templates
             .get(&self.stage_index)
@@ -1190,19 +1034,15 @@ impl Stage for RuinsStage {
             minerals,
             entries,
         };
-        let seed = level_seed(env.seed, self.level);
+        ruins::validate_pool(&pool)?;
+        let seed = levels::level_seed(env.seed, usize::from(self.level));
         let state = &mut layers.classic_mut().levels[usize::from(self.level)];
         let grid = state
             .grid
             .as_mut()
             .ok_or("ruins stage requires terrain stage first")?;
-        let start = Instant::now();
-        let original_flags = self.repair.then(|| grid.flags.clone());
-        let mut placements = ruins::plan(&pool, grid, seed, cx)?;
-        if let Some(flags) = original_flags {
-            ruins::topology::repair(grid, &flags, &[], &mut placements, seed, cx)?;
-        }
-        let micros = start.elapsed().as_micros() as u64;
+        let (placements, micros) =
+            ruins::plan_with_repair(&pool, grid, &[], seed, self.repair, cx)?;
         let ruin_mask = grid.ruins.clone();
         state.placements.extend(placements);
         state.ruin_plan_micros = state.ruin_plan_micros.saturating_add(micros);
@@ -1225,7 +1065,7 @@ impl Stage for RiversStage {
     fn run(&self, layers: &mut Layers, env: &Env<'_>, cx: &dyn GenCx) -> Result<(), String> {
         let ctx = layers.classic_ctx()?;
         let river_spec = ctx.spec.rivers.as_ref().ok_or("missing validated river spec")?;
-        let seed = level_seed(env.seed, self.level);
+        let seed = levels::level_seed(env.seed, usize::from(self.level));
         let state = &mut layers.classic_mut().levels[usize::from(self.level)];
         let grid = state
             .grid
@@ -1250,51 +1090,27 @@ impl Stage for LevelLinksStage {
         if !(2..=3).contains(&n) {
             return Err("level_links requires 2 or 3 levels".into());
         }
-        let level_specs = &ctx.spec.level_specs;
         let classic = layers.classic_mut();
-        for i in 0..n {
-            let grid = classic.levels[i]
-                .grid
-                .as_mut()
-                .ok_or("level_links requires terrain on every level")?;
-            grid.prepare_landings(&ctx.spec);
-        }
-        for i in 0..n - 1 {
-            let (above, below) = classic.levels.split_at_mut(i + 1);
-            let upper = above[i].grid.as_mut().unwrap();
-            let lower = below[0].grid.as_mut().unwrap();
-            let seed = level_seed(env.seed, i as Level);
-            for c in levels::choose_sites(upper, lower, &level_specs[i], seed, cx)? {
-                for (g, depth) in [(&mut *upper, i), (&mut *lower, i + 1)] {
-                    levels::excavate(g, c, &ctx.spec, &level_specs[depth], true)?;
-                    g.landings[c] = true;
-                    g.flags[c] |= NO_RUINS;
-                }
-                above[i].links.push((c as u32, level_specs[i].link_type));
-            }
-        }
-        // Connect corridors per depth (mirrors levels::generate_stack).
-        let mut grids: Vec<Mutex<ClassicGrid>> = (0..n)
-            .map(|i| Mutex::new(classic.levels[i].grid.take().unwrap()))
+        let mut grids: Vec<Option<ClassicGrid>> = classic
+            .levels
+            .iter_mut()
+            .take(n)
+            .map(|lv| lv.grid.take())
             .collect();
-        let connected = levels::by_level(cx, n, |i, inner| {
-            let mut g = grids[i].lock().unwrap();
-            levels::connect(&mut g, &ctx.spec, &level_specs[i], inner, false)?;
-            if g.ruins.iter().any(|&r| r) && !levels::exterior_connected(&g, inner)? {
-                levels::connect(&mut g, &ctx.spec, &level_specs[i], inner, true)?;
-            }
-            Ok(())
-        });
-        // Put grids back before propagating any error.
+        let res = levels::link_and_connect(&mut grids, &ctx.spec, &ctx.spec.level_specs, env.seed, cx);
         let mut turfs_by_level = Vec::with_capacity(n);
         let mut landings_by_level = Vec::with_capacity(n);
-        for (i, slot) in grids.drain(..).enumerate() {
-            let g = slot.into_inner().unwrap();
-            turfs_by_level.push(g.level.turf.clone());
-            landings_by_level.push(g.landings.clone());
-            classic.levels[i].grid = Some(g);
+        for (i, g) in grids.into_iter().enumerate() {
+            if let Some(grid) = g {
+                turfs_by_level.push(grid.level.turf.clone());
+                landings_by_level.push(grid.landings.clone());
+                classic.levels[i].grid = Some(grid);
+            }
         }
-        connected?;
+        let links = res?;
+        for (i, lv_links) in links.into_iter().enumerate() {
+            classic.levels[i].links.extend(lv_links);
+        }
         for i in 0..n {
             ctx.sync_kinds(layers, i as Level, &turfs_by_level[i]);
             let mask = layers.mask_mut(self.no_ruins[i]);
@@ -1334,7 +1150,7 @@ impl Stage for ClassicFaunaStage {
         let ctx = layers.classic_ctx()?;
         let params = GenParams {
             levels: 1,
-            seed: level_seed(env.seed, self.level),
+            seed: levels::level_seed(env.seed, usize::from(self.level)),
             width: env.w,
             height: env.h,
             band: env.band,

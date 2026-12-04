@@ -22,10 +22,18 @@ pub(crate) struct LevelSpec {
     pub link_type: Option<TypeId>,
 }
 
-pub(crate) fn defaults(terrain: &PlanetSpec) -> [LevelSpec; 3] {
+pub(crate) fn level_seed(seed: u64, depth: usize) -> u64 {
+    if depth == 0 {
+        seed
+    } else {
+        noise::stream(seed, 80 + depth as u64)
+    }
+}
+
+pub(crate) fn default_links() -> [LevelSpec; 3] {
     std::array::from_fn(|depth| LevelSpec {
         cave_only: depth > 0,
-        initial_closed_chance: (terrain.ca.initial_closed_chance + 5 * depth as u8).min(100),
+        initial_closed_chance: 0,
         rivers: depth == 0,
         dock_strip_rows: (depth > 0).then_some(0),
         landing_turf: None,
@@ -33,6 +41,14 @@ pub(crate) fn defaults(terrain: &PlanetSpec) -> [LevelSpec; 3] {
         link_spacing: 12,
         link_type: None,
     })
+}
+
+pub(crate) fn defaults(terrain: &PlanetSpec) -> [LevelSpec; 3] {
+    let mut specs = default_links();
+    for (depth, spec) in specs.iter_mut().enumerate() {
+        spec.initial_closed_chance = (terrain.ca.initial_closed_chance + 5 * depth as u8).min(100);
+    }
+    specs
 }
 
 impl LevelSpec {
@@ -298,6 +314,93 @@ pub(crate) fn exterior_connected(grid: &Grid, cx: &dyn GenCx) -> Result<bool, St
     Ok(true)
 }
 
+pub(crate) fn place_links(
+    grids: &mut [&mut Grid],
+    spec: &PlanetSpecV2,
+    level_specs: &[LevelSpec; 3],
+    seed: u64,
+    cx: &dyn GenCx,
+) -> Result<Vec<Vec<(u32, Option<TypeId>)>>, String> {
+    let n = grids.len();
+    for grid in grids.iter_mut() {
+        grid.prepare_landings(spec);
+    }
+    let mut links = vec![Vec::new(); n];
+    for i in 0..n - 1 {
+        let (above, below) = grids.split_at_mut(i + 1);
+        let (upper, lower) = (&mut *above[i], &mut *below[0]);
+        let lv_seed = level_seed(seed, i);
+        for c in choose_sites(upper, lower, &level_specs[i], lv_seed, cx)? {
+            for (g, depth) in [(&mut *upper, i), (&mut *lower, i + 1)] {
+                excavate(g, c, spec, &level_specs[depth], true)?;
+                g.landings[c] = true;
+                g.flags[c] |= NO_RUINS;
+            }
+            links[i].push((c as u32, level_specs[i].link_type));
+        }
+    }
+    Ok(links)
+}
+
+pub(crate) fn connect_level(
+    grid: &mut Grid,
+    spec: &PlanetSpecV2,
+    settings: &LevelSpec,
+    cx: &dyn GenCx,
+) -> Result<(), String> {
+    connect(grid, spec, settings, cx, false)?;
+    if grid.ruins.iter().any(|&reserved| reserved) && !exterior_connected(grid, cx)? {
+        connect(grid, spec, settings, cx, true)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn link_and_connect(
+    grids: &mut [Option<Grid>],
+    spec: &PlanetSpecV2,
+    level_specs: &[LevelSpec; 3],
+    seed: u64,
+    cx: &dyn GenCx,
+) -> Result<Vec<Vec<(u32, Option<TypeId>)>>, String> {
+    let n = grids.len();
+    let links = {
+        let mut refs: Vec<&mut Grid> = grids
+            .iter_mut()
+            .map(|slot| slot.as_mut().ok_or("level_links requires terrain on every level"))
+            .collect::<Result<_, _>>()?;
+        place_links(&mut refs, spec, level_specs, seed, cx)?
+    };
+    let mut slots: Vec<Mutex<Grid>> = grids
+        .iter_mut()
+        .map(|slot| Mutex::new(slot.take().unwrap()))
+        .collect();
+    let connected = by_level(cx, n, |i, inner| {
+        let mut g = slots[i].lock().unwrap();
+        connect_level(&mut g, spec, &level_specs[i], inner)
+    });
+    for (dst, slot) in grids.iter_mut().zip(slots.drain(..)) {
+        *dst = Some(slot.into_inner().unwrap());
+    }
+    connected?;
+    Ok(links)
+}
+
+pub(crate) fn stack_hash(
+    levels: &[emit::GeneratedLevel],
+    cx: &dyn GenCx,
+) -> Result<u64, String> {
+    if levels.len() == 1 {
+        return Ok(emit::hash_level(&levels[0]));
+    }
+    // Each canonical per-level digest includes its outgoing links in plan order.
+    let mut hash = noise::stream(levels.len() as u64, 90);
+    for level in levels {
+        check_cancelled(cx)?;
+        hash = noise::stream(hash, emit::hash_level(level));
+    }
+    Ok(hash)
+}
+
 pub(super) fn generate_stack(
     spec: &PlanetSpecV2,
     p: &GenParams,
@@ -312,11 +415,7 @@ pub(super) fn generate_stack(
     let params: Vec<_> = (0..n)
         .map(|i| GenParams {
             levels: 1,
-            seed: if i == 0 {
-                p.seed
-            } else {
-                noise::stream(p.seed, 80 + i as u64)
-            },
+            seed: level_seed(p.seed, i),
             ..p.clone()
         })
         .collect();
@@ -341,25 +440,15 @@ pub(super) fn generate_stack(
         if settings.cave_only {
             prepared.grid.level.area.fill(AREA_CAVE);
         }
-        prepared.grid.prepare_landings(spec);
         Ok(prepared)
     })?;
     let ruin_plan_micros = grids[0].ruin_plan_micros;
     cx.set_progress(55);
-    let mut links = vec![Vec::new(); n];
     let links_started = Instant::now();
-    for i in 0..n - 1 {
-        let (above, below) = grids.split_at_mut(i + 1);
-        let (upper, lower) = (&mut above[i].grid, &mut below[0].grid);
-        for c in choose_sites(upper, lower, &spec.level_specs[i], params[i].seed, cx)? {
-            for (g, depth) in [(&mut *upper, i), (&mut *lower, i + 1)] {
-                excavate(g, c, spec, &spec.level_specs[depth], true)?;
-                g.landings[c] = true;
-                g.flags[c] |= NO_RUINS;
-            }
-            links[i].push((c as u32, spec.level_specs[i].link_type));
-        }
-    }
+    let links = {
+        let mut refs: Vec<&mut Grid> = grids.iter_mut().map(|p| &mut p.grid).collect();
+        place_links(&mut refs, spec, &spec.level_specs, p.seed, cx)?
+    };
     cx.set_progress(60);
     cx.record_stage("level_links", links_started.elapsed());
     let grids: Vec<_> = grids.into_iter().map(Mutex::new).collect();
@@ -369,10 +458,7 @@ pub(super) fn generate_stack(
             grid, placements, ..
         } = &mut *prepared;
         let corridors_started = Instant::now();
-        connect(grid, spec, &spec.level_specs[i], inner, false)?;
-        if grid.ruins.iter().any(|&reserved| reserved) && !exterior_connected(grid, inner)? {
-            connect(grid, spec, &spec.level_specs[i], inner, true)?;
-        }
+        connect_level(grid, spec, &spec.level_specs[i], inner)?;
         inner.record_stage("corridors", corridors_started.elapsed());
         let population_started = Instant::now();
         let mut plans = populate::plan(grid, spec, &params[i], inner)?;
@@ -382,12 +468,7 @@ pub(super) fn generate_stack(
         emit::encode(grid, spec, params[i].seed, plans, inner)
     })?;
     cx.set_progress(95);
-    // Each canonical per-level digest includes its outgoing links in plan order.
-    let mut hash = noise::stream(n as u64, 90);
-    for level in &levels {
-        check_cancelled(cx)?;
-        hash = noise::stream(hash, emit::hash_level(level));
-    }
+    let hash = stack_hash(&levels, cx)?;
     check_cancelled(cx)?;
     cx.set_progress(100);
     Ok(PlanetResultV2 {

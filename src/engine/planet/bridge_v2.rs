@@ -580,16 +580,7 @@ pub(super) fn generate(
     cx: &dyn GenCx,
 ) -> Result<JobOutput, String> {
     let result = emit::generate(spec, p, cx)?;
-    let special_ore = spec
-        .ore
-        .walls
-        .values()
-        .flat_map(|profiles| &profiles[usize::from(p.band)].choices)
-        .filter_map(|&(pick, _)| match pick {
-            OrePick::SpecialTurf(id) => Some(id),
-            _ => None,
-        })
-        .collect();
+    let special_ore = spec.ore.special_turfs(p.band);
     Ok(Box::new(Output::from_generated(
         result.levels,
         result.hash,
