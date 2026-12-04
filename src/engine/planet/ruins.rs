@@ -9,28 +9,29 @@ use crate::engine::jobs::GenCx;
 use crate::runtime::Val;
 use std::collections::{BTreeSet, VecDeque};
 
-pub(super) mod topology;
+pub(crate) mod topology;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Pool {
-    pub(super) budget: f32,
-    pub(super) minerals: f32,
-    pub(super) entries: Vec<Candidate>,
+    pub(crate) budget: f32,
+    pub(crate) minerals: f32,
+    pub(crate) entries: Vec<Candidate>,
 }
 
-pub(super) struct Candidate {
-    pub(super) kind: TypeId,
-    pub(super) group: String,
-    pub(super) width: u16,
-    pub(super) height: u16,
-    pub(super) cost: f32,
-    pub(super) minerals: f32,
-    pub(super) weight: f32,
-    pub(super) duplicates: bool,
-    pub(super) forced: bool,
-    pub(super) unpickable: bool,
-    pub(super) exclude: Vec<TypeId>,
-    pub(super) linked: Vec<TypeId>,
+#[derive(Clone)]
+pub(crate) struct Candidate {
+    pub(crate) kind: TypeId,
+    pub(crate) group: String,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) cost: f32,
+    pub(crate) minerals: f32,
+    pub(crate) weight: f32,
+    pub(crate) duplicates: bool,
+    pub(crate) forced: bool,
+    pub(crate) unpickable: bool,
+    pub(crate) exclude: Vec<TypeId>,
+    pub(crate) linked: Vec<TypeId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,7 +172,7 @@ fn sample(candidate: &Candidate, w: u16, h: u16, counts: &[u32], rng: &mut Rando
     None
 }
 
-pub(super) fn plan(
+pub(crate) fn plan(
     pool: &Pool,
     grid: &mut Grid,
     seed: u64,

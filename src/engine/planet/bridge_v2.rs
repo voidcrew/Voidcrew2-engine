@@ -62,7 +62,7 @@ fn weighted<T>(
 }
 
 /// Includes the class itself. Use compiled parent_type links, since DM permits reparenting.
-fn ancestry(cx: &BridgeCx, id: TypeId) -> Vec<TypeId> {
+pub(crate) fn ancestry(cx: &BridgeCx, id: TypeId) -> Vec<TypeId> {
     std::iter::successors(Some(id), |&c| {
         cx.vm
             .world.class_parents
@@ -82,17 +82,13 @@ fn movable(cx: &BridgeCx, value: Val) -> Result<TypeId, String> {
     }
 }
 
-fn spawn(
+pub(crate) fn spawn_from_id(
     cx: &BridgeCx,
-    value: Val,
+    id: TypeId,
     parents: &mut BTreeMap<TypeId, Vec<TypeId>>,
-) -> Result<Spawn, String> {
-    if value.tag == 0x06 && cx.vm.string_of(value.data) == "megafauna" {
-        return Ok(Spawn::Megafauna);
-    }
-    let id = movable(cx, value)?;
+) -> Spawn {
     let chain = parents.entry(id).or_insert_with(|| ancestry(cx, id));
-    Ok(chain
+    chain
         .iter()
         .find_map(
             |&parent| match cx.vm.class_paths[parent as usize].as_str() {
@@ -102,7 +98,19 @@ fn spawn(
                 _ => None,
             },
         )
-        .unwrap_or(Spawn::Type(id)))
+        .unwrap_or(Spawn::Type(id))
+}
+
+fn spawn(
+    cx: &BridgeCx,
+    value: Val,
+    parents: &mut BTreeMap<TypeId, Vec<TypeId>>,
+) -> Result<Spawn, String> {
+    if value.tag == 0x06 && cx.vm.string_of(value.data) == "megafauna" {
+        return Ok(Spawn::Megafauna);
+    }
+    let id = movable(cx, value)?;
+    Ok(spawn_from_id(cx, id, parents))
 }
 
 pub(super) fn population(
@@ -572,38 +580,6 @@ pub(super) fn generate(
     cx: &dyn GenCx,
 ) -> Result<JobOutput, String> {
     let result = emit::generate(spec, p, cx)?;
-    let mut turfs = BTreeMap::new();
-    let mut ore = BTreeMap::new();
-    let mut caves = 0;
-    let mut river = 0;
-    for level in &result.levels {
-        super::super::check_cancelled(cx)?;
-        for cell in &level.data.cells {
-            *turfs
-                .entry(level.data.classes[usize::from(cell.class)])
-                .or_default() += 1;
-            caves += usize::from(level.data.area_keys[usize::from(cell.area)] == AREA_CAVE);
-        }
-        let column = |name| {
-            level
-                .data
-                .columns
-                .iter()
-                .find(|c| c.name == name)
-                .map(|c| &c.bytes)
-                .ok_or_else(|| format!("missing stage-2 output column {name}"))
-        };
-        for pair in column("mineralType")?.chunks_exact(2) {
-            let index = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
-            if index != 0 {
-                *ore.entry(level.mineral_types[index - 1]).or_default() += 1;
-            }
-        }
-        river += column("planet_river")?
-            .iter()
-            .map(|byte| byte.count_ones() as usize)
-            .sum::<usize>();
-    }
     let special_ore = spec
         .ore
         .walls
@@ -614,23 +590,15 @@ pub(super) fn generate(
             _ => None,
         })
         .collect();
-    Ok(Box::new(Output {
-        recipe: None,
-        levels: result
-            .levels
-            .into_iter()
-            .map(LevelOutput::new)
-            .collect::<Result<_,String>>()?,
-        hash: result.hash,
-        gen_micros: result.gen_micros,
-        ruin_plan_micros: result.ruin_plan_micros,
-        turfs,
-        ore,
+    Ok(Box::new(Output::from_generated(
+        result.levels,
+        result.hash,
+        result.gen_micros,
+        result.ruin_plan_micros,
         special_ore,
-        river,
-        caves,
-        stamped: RefCell::default(),
-    }))
+        None,
+        cx,
+    )?))
 }
 
 /// Drop all table and state borrows before any game callback can enter the bridge again.
@@ -713,6 +681,71 @@ fn palette<'a, T: Ord + 'a>(items: impl Iterator<Item = &'a T>) -> Vec<&'a T> {
 }
 
 impl Output {
+    fn is_authored_recipe(&self) -> bool {
+        self.levels
+            .first()
+            .is_some_and(|l| l.level.plans.recipe.is_some())
+    }
+
+    pub(crate) fn from_generated(
+        levels: Vec<emit::GeneratedLevel>,
+        hash: u64,
+        gen_micros: u64,
+        ruin_plan_micros: u64,
+        special_ore: BTreeSet<TypeId>,
+        recipe: Option<crate::engine::recipe_bridge::Details>,
+        cx: &dyn GenCx,
+    ) -> Result<Self, String> {
+        let mut turfs = BTreeMap::new();
+        let mut ore = BTreeMap::new();
+        let mut caves = 0;
+        let mut river = 0;
+        for level in &levels {
+            super::super::check_cancelled(cx)?;
+            for cell in &level.data.cells {
+                *turfs
+                    .entry(level.data.classes[usize::from(cell.class)])
+                    .or_default() += 1;
+                caves += usize::from(level.data.area_keys[usize::from(cell.area)] == AREA_CAVE);
+            }
+            let column = |name| {
+                level
+                    .data
+                    .columns
+                    .iter()
+                    .find(|c| c.name == name)
+                    .map(|c| &c.bytes)
+                    .ok_or_else(|| format!("missing stage-2 output column {name}"))
+            };
+            for pair in column("mineralType")?.chunks_exact(2) {
+                let index = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
+                if index != 0 {
+                    *ore.entry(level.mineral_types[index - 1]).or_default() += 1;
+                }
+            }
+            river += column("planet_river")?
+                .iter()
+                .map(|byte| byte.count_ones() as usize)
+                .sum::<usize>();
+        }
+        Ok(Self {
+            recipe,
+            levels: levels
+                .into_iter()
+                .map(LevelOutput::new)
+                .collect::<Result<_, String>>()?,
+            hash,
+            gen_micros,
+            ruin_plan_micros,
+            turfs,
+            ore,
+            special_ore,
+            river,
+            caves,
+            stamped: RefCell::default(),
+        })
+    }
+
     pub(crate) fn from_recipe(levels: Vec<emit::GeneratedLevel>, hash: u64, gen_micros: u64,
         recipe: crate::engine::recipe_bridge::Details) -> Result<Self,String> {
         let mut turfs = BTreeMap::new();
@@ -744,7 +777,11 @@ impl Output {
                 .map(|c| c.bytes.as_slice())
                 .ok_or_else(|| format!("missing planet column {name}"))
         };
-        let biome = if self.recipe.is_some() { None } else { Some(column("generating_biome")?) };
+        let biome = data
+            .columns
+            .iter()
+            .find(|c| c.name == "generating_biome")
+            .map(|c| c.bytes.as_slice());
         let river = column("planet_river")?;
         let ore = column("mineralType")?;
         let amount = column("mineralAmt")?;
@@ -821,11 +858,11 @@ impl Output {
             ("gen_ms", api::make_num(self.gen_micros as f64 / 1000.)),
             ("ruin_plan_ms", api::make_num(self.ruin_plan_micros as f64 / 1000.)),
         ];
-        if let Some(recipe) = &self.recipe {
+        if self.is_authored_recipe() && let Some(recipe) = &self.recipe {
             fields.push(("areas", recipe.areas(cx)));
         }
         for (i, name) in PLAN_KINDS.iter().enumerate() {
-            if *name == "connectors" && self.recipe.is_none() {continue;}
+            if *name == "connectors" && !self.is_authored_recipe() {continue;}
             fields.push((name, Val::num(self.count(i) as f32)));
         }
         BridgeOut::Value(api::make_assoc(cx, &fields))
@@ -847,7 +884,7 @@ impl Output {
             rows.push(format!("ore\t{}\t{count}", cx.vm.class_paths[id as usize]));
         }
         for (i, name) in PLAN_KINDS.iter().enumerate() {
-            if *name == "connectors" && self.recipe.is_none() {continue;}
+            if *name == "connectors" && !self.is_authored_recipe() {continue;}
             rows.push(format!("plan\t{name}\t{}", self.count(i)));
         }
         rows.sort_unstable();
@@ -973,10 +1010,11 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .ok_or_else(|| format!("unknown planet plan kind '{name}'"))?;
     cx.vm.engine.jobs.with_output(handle, |out: &Output| {
         let mut rows = Vec::new();
-        if name == "connectors" && out.recipe.is_none() {
+        let authored = out.is_authored_recipe();
+        if name == "connectors" && !authored {
             return Err("unknown planet plan kind 'connectors'".into());
         }
-        if name == "objects" && let Some(recipe) = &out.recipe {
+        if name == "objects" && authored && let Some(recipe) = &out.recipe {
             let start = recipe.object_cursor.get();
             let end = start.saturating_add(max).min(recipe.object_order.len());
             for &(depth, i) in &recipe.object_order[start..end] {
@@ -995,7 +1033,7 @@ pub(super) fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             let start = offsets[kind];
             let end = start.saturating_add(max - rows.len()).min(plan.len());
             for i in start..end {
-                rows.push(plan.row(cx, i, depth, level.level.data.width, out.recipe.is_some()));
+                rows.push(plan.row(cx, i, depth, level.level.data.width, authored));
             }
             offsets[kind] = end;
             level.offsets.set(offsets);

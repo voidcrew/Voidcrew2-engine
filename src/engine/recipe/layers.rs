@@ -14,6 +14,8 @@ pub(crate) struct Layers {
     connectors: Vec<Placed>,
     mobs: Vec<Placed>,
     pads: Vec<(u32, Site)>,
+    classic_ctx: Option<std::sync::Arc<super::stage::classic::ClassicContext>>,
+    classic: Option<super::stage::classic::ClassicState>,
 }
 
 impl Layers {
@@ -32,7 +34,30 @@ impl Layers {
             connectors: vec![],
             mobs: vec![],
             pads: vec![],
+            classic_ctx: None,
+            classic: None,
         }
+    }
+    pub fn set_classic_ctx(&mut self, ctx: std::sync::Arc<super::stage::classic::ClassicContext>) {
+        self.classic_ctx = Some(ctx);
+    }
+    pub fn classic_ctx(
+        &self,
+    ) -> Result<std::sync::Arc<super::stage::classic::ClassicContext>, String> {
+        self.classic_ctx
+            .clone()
+            .ok_or_else(|| "classic stage requires classic recipe context".into())
+    }
+    pub fn classic(&self) -> Option<&super::stage::classic::ClassicState> {
+        self.classic.as_ref()
+    }
+    pub fn take_classic(&mut self) -> Option<super::stage::classic::ClassicState> {
+        self.classic.take()
+    }
+    pub fn classic_mut(&mut self) -> &mut super::stage::classic::ClassicState {
+        let levels = self.kinds.len();
+        self.classic
+            .get_or_insert_with(|| super::stage::classic::ClassicState::new(levels))
     }
     pub fn size(&self) -> (u16, u16) {
         (self.w, self.h)

@@ -1,20 +1,20 @@
 use super::{GenCx, check_cancelled};
 
-pub(super) const DRIFT: i32 = 2;
+pub(crate) const DRIFT: i32 = 2;
 const STRIDE: i32 = 4;
 
 // Fixed domains keep the lattice, automaton, jitter and turf draws independent.
 #[derive(Clone, Copy)]
-pub(super) enum Field {
+pub(crate) enum Field {
     Heat,
     Humidity,
     Height,
 }
 
 use crate::engine::random::mix;
-pub(super) use crate::engine::random::{draw, stream};
+pub(crate) use crate::engine::random::{draw, stream};
 
-pub(super) fn coordinate(x: i32, y: i32) -> u64 {
+pub(crate) fn coordinate(x: i32, y: i32) -> u64 {
     (u64::from(y as u32) << 32) | u64::from(x as u32)
 }
 
@@ -44,13 +44,13 @@ fn perlin(seed: u64, x: f64, y: f64) -> f32 {
     (0.5 + lerp(low, high, fade(dy))).clamp(0.0, 1.0)
 }
 
-pub(super) struct Lattice {
+pub(crate) struct Lattice {
     width: usize,
     points: Vec<[f32; 3]>,
 }
 
 impl Lattice {
-    pub(super) fn build(
+    pub(crate) fn build(
         width: u16,
         height: u16,
         zoom: f32,
@@ -98,7 +98,7 @@ impl Lattice {
         Ok(Self { width, points })
     }
 
-    pub(super) fn sample(&self, field: Field, x: i32, y: i32) -> f32 {
+    pub(crate) fn sample(&self, field: Field, x: i32, y: i32) -> f32 {
         let x = x + DRIFT;
         let y = y + DRIFT;
         let start = (y / STRIDE) as usize * self.width + (x / STRIDE) as usize;

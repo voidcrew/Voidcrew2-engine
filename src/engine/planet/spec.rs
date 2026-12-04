@@ -1,6 +1,6 @@
 pub(crate) type TypeId = u32;
 
-pub(super) const CLASSIC_SURFACE_AREA: usize = 255 * 255;
+pub(crate) const CLASSIC_SURFACE_AREA: usize = 255 * 255;
 
 #[derive(Clone)]
 pub(crate) struct CaParams {
@@ -44,6 +44,7 @@ pub(crate) struct GenParams {
 pub(crate) const AREA_SURFACE: u8 = 0;
 pub(crate) const AREA_CAVE: u8 = 1;
 
+#[derive(Clone, Debug)]
 pub(crate) struct LevelResult {
     pub width: u16,
     pub height: u16,
@@ -68,11 +69,11 @@ pub(crate) mod emit;
 #[path = "levels.rs"]
 pub(crate) mod levels;
 #[path = "ore.rs"]
-mod ore;
+pub(crate) mod ore;
 #[path = "populate.rs"]
-mod populate;
+pub(crate) mod populate;
 #[path = "rivers.rs"]
-mod rivers;
+pub(crate) mod rivers;
 #[path = "smooth.rs"]
 pub(crate) mod smooth;
 
@@ -116,12 +117,13 @@ pub(crate) struct OreProfile {
     pub choices: Weighted<OrePick>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Mineral {
     pub spread_chance: u8,
     pub scan_state: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OreSpec {
     /// Only classes registered here are plain random rock. Entries are already
     /// resolved for green, yellow and red, including authored special veins.
@@ -129,6 +131,7 @@ pub(crate) struct OreSpec {
     pub minerals: BTreeMap<TypeId, Mineral>,
 }
 
+#[derive(Clone)]
 pub(crate) struct RiverSpec {
     pub turf_type: TypeId,
     pub node_count: u8,
@@ -175,6 +178,7 @@ impl Default for BiomePopulation {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ZoneBand {
     pub mob_chance_mult: f32,
     pub mob_upgrade_prob: f32,
@@ -185,7 +189,7 @@ pub(crate) struct ZoneBand {
 }
 
 pub(crate) struct PlanetSpecV2 {
-    terrain: PlanetSpec,
+    pub(crate) terrain: PlanetSpec,
     pub ruins: super::ruins::Pool,
     pub level_specs: [levels::LevelSpec; 3],
     /// Per-biome v2 keys, indexed by the corresponding BiomeSpec.key.

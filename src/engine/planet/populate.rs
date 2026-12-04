@@ -205,7 +205,7 @@ impl Population<'_> {
     }
 }
 
-pub(super) fn plan(
+pub(crate) fn plan(
     grid: &Grid,
     spec: &PlanetSpecV2,
     params: &GenParams,

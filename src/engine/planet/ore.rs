@@ -2,7 +2,7 @@ use super::super::{GenCx, check_cancelled};
 use super::emit::{CARDINAL, Grid, Random};
 use super::*;
 
-pub(super) fn place(
+pub(crate) fn place(
     grid: &mut Grid,
     ore: &OreSpec,
     params: &GenParams,

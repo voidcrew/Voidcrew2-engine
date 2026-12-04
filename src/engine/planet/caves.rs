@@ -2,17 +2,17 @@ use super::noise::{coordinate, draw, stream};
 use super::spec::CaParams;
 use super::{GenCx, check_cancelled, filled};
 
-pub(super) struct CaveMask {
+pub(crate) struct CaveMask {
     pitch: usize,
     cells: Vec<u8>,
 }
 
 impl CaveMask {
-    pub(super) fn closed(&self, x: usize, y: usize) -> bool {
+    pub(crate) fn closed(&self, x: usize, y: usize) -> bool {
         self.cells[(y + 1) * self.pitch + x + 1] != 0
     }
 
-    pub(super) fn build(
+    pub(crate) fn build(
         width: u16,
         height: u16,
         ca: &CaParams,

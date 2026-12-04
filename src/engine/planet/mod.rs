@@ -2,10 +2,10 @@
 
 mod apply;
 pub(crate) mod bridge;
-mod caves;
+pub(crate) mod caves;
 mod commit;
 pub(crate) mod r#gen;
-mod noise;
+pub(crate) mod noise;
 pub(crate) mod preview;
 pub(crate) mod ruins;
 pub(crate) mod spec;

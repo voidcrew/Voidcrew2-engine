@@ -31,6 +31,7 @@ pub(crate) struct Definition {
     pad_names: BTreeSet<String>,
     stage_names: Arc<[String]>,
     fingerprint: u64,
+    is_classic: bool,
 }
 
 pub(crate) struct Details {
@@ -86,6 +87,10 @@ fn empty_map(key: &str) -> bool {
             | "region"
             | "objects"
             | "walk"
+            | "profile"
+            | "spread"
+            | "walls"
+            | "scan_state"
     )
 }
 
@@ -344,14 +349,20 @@ impl Definition {
                     pad_names.insert(pad.named("name")?.to_owned());
                 }
             }
-            if matches!(
-                kind,
-                "scatter" | "fauna" | "landmarks" | "decorate" | "place"
-            ) {
+            let is_classic_stage = (kind == "scatter" && stage.get("rolls").is_some())
+                || (kind == "fauna"
+                    && stage.get("mode").and_then(|v| v.text().ok()) == Some("classic"));
+            if !is_classic_stage
+                && matches!(
+                    kind,
+                    "scatter" | "fauna" | "landmarks" | "decorate" | "place"
+                )
+            {
                 validate_stage_paths(stage, kind, &paths)
                     .map_err(|e| format!("stage {} ({kind}): {e}", i + 1))?;
             }
         }
+        let is_classic = super::recipe::stage::classic::ClassicContext::is_classic_doc(doc);
         let inputs = named(cx, args[2])?;
         if inputs.len() != recipe.names.levels.len() {
             return Err("levels: supply one class table per recipe depth".into());
@@ -386,15 +397,17 @@ impl Definition {
             }
             let mut junction_images = BTreeMap::new();
             let mut smoothed_classes = BTreeSet::new();
-            for (&id, class) in &classes {
-                if cx.vm.world.tiles.as_deref().is_some_and(|tiles|
-                    tiles.certified.is_smoothed(&cx.vm.class_paths[id as usize]))
-                {
-                    smoothed_classes.insert(id);
-                } else if class.smoothing_flags & 3 != 0
-                    && !super::level::bridge::mineral(&cx.vm.class_paths[id as usize])
-                {
-                    junction_images.insert(id, smooth_images(cx, id, class)?);
+            if !is_classic {
+                for (&id, class) in &classes {
+                    if cx.vm.world.tiles.as_deref().is_some_and(|tiles|
+                        tiles.certified.is_smoothed(&cx.vm.class_paths[id as usize]))
+                    {
+                        smoothed_classes.insert(id);
+                    } else if class.smoothing_flags & 3 != 0
+                        && !super::level::bridge::mineral(&cx.vm.class_paths[id as usize])
+                    {
+                        junction_images.insert(id, smooth_images(cx, id, class)?);
+                    }
                 }
             }
             let mut tiles = vec![];
@@ -439,6 +452,64 @@ impl Definition {
                 classes,
             });
         }
+        if is_classic {
+            let mut merged_classes = BTreeMap::new();
+            for lv in &levels {
+                for (&id, cls) in &lv.classes {
+                    merged_classes.entry(id).or_insert_with(|| cls.clone());
+                }
+            }
+            let mut mineral_scans = BTreeMap::new();
+            for &(tag, id) in paths.values() {
+                if tag == 9
+                    && let Some(v) = super::level::bridge::class_field(cx.vm, id, "scan_state")
+                    && v.tag == 6
+                {
+                    mineral_scans.insert(id, cx.vm.string_of(v.data));
+                }
+            }
+            let area_ids = [
+                recipe
+                    .areas
+                    .get("surface")
+                    .and_then(|&sym| lookup(sym, 11, "area").ok()),
+                recipe
+                    .areas
+                    .get("cave")
+                    .and_then(|&sym| lookup(sym, 11, "area").ok()),
+            ];
+            let mut smooth_areas: [Option<Vec<u8>>; 2] = [None, None];
+            for (idx, area_opt) in area_ids.iter().enumerate() {
+                if let Some(area_id) = *area_opt
+                    && let Some(filter) = super::level::bridge::class_field(
+                        cx.vm,
+                        area_id,
+                        "area_limited_icon_smoothing",
+                    )
+                    && filter.tag == 11
+                {
+                    let mut matches = Vec::new();
+                    for (neighbor_idx, neighbor_opt) in area_ids.iter().enumerate() {
+                        if let Some(nid) = *neighbor_opt
+                            && planet::v2::ancestry(cx, nid).contains(&filter.data)
+                        {
+                            matches.push(neighbor_idx as u8);
+                        }
+                    }
+                    smooth_areas[idx] = Some(matches);
+                }
+            }
+            let ctx = super::recipe::stage::classic::ClassicContext::build(
+                doc,
+                &recipe,
+                &paths,
+                merged_classes,
+                smooth_areas,
+                mineral_scans,
+                &mut |id, parents| planet::v2::spawn_from_id(cx, id, parents),
+            )?;
+            recipe.classic = Some(Arc::new(ctx));
+        }
         Ok(Self {
             recipe,
             levels,
@@ -446,6 +517,7 @@ impl Definition {
             pad_names,
             stage_names: stage_names.into(),
             fingerprint,
+            is_classic,
         })
     }
 
@@ -458,7 +530,7 @@ impl Definition {
         cx: &dyn GenCx,
     ) -> Result<JobOutput, String> {
         let start = Instant::now();
-        let out = run::generate_with_inputs(&self.recipe, w, h, band, inputs, cx)
+        let mut out = run::generate_with_inputs(&self.recipe, w, h, band, inputs, cx)
             .map_err(|e| e.to_string())?;
         let names = &self.recipe.names;
         let seed = if out.report.attempt == 0 {
@@ -466,6 +538,46 @@ impl Definition {
         } else {
             random::stream(cx.seed(), u64::from(out.report.attempt))
         };
+        if self.is_classic {
+            let ctx = self
+                .recipe
+                .classic
+                .as_ref()
+                .ok_or("missing classic recipe context")?;
+            let (levels, hash, ruin_plan_micros) =
+                super::recipe::stage::classic::encode_classic(&mut out.layers, ctx, seed, cx)?;
+            let special_ore = ctx
+                .spec
+                .ore
+                .walls
+                .values()
+                .flat_map(|profiles| &profiles[usize::from(band)].choices)
+                .filter_map(|&(pick, _)| match pick {
+                    super::planet::spec::OrePick::SpecialTurf(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            let details = Details {
+                definition: self.clone(),
+                meta: vec![],
+                report: out.report,
+                stage_names: self.stage_names.clone(),
+                sites: BTreeMap::new(),
+                object_order: vec![],
+                object_cursor: Cell::new(0),
+            };
+            let gen_micros = start.elapsed().as_micros() as u64;
+            let output = Output::from_generated(
+                levels,
+                hash,
+                gen_micros,
+                ruin_plan_micros,
+                special_ore,
+                Some(details),
+                cx,
+            )?;
+            return Ok(Box::new(output));
+        }
         let mut levels = vec![];
         let mut meta = vec![];
         for (d, level) in self.levels.iter().enumerate() {

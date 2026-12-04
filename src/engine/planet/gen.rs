@@ -75,14 +75,14 @@ pub(crate) fn validate(spec: &PlanetSpec) -> Result<(), String> {
     Ok(())
 }
 
-struct Bands {
+pub(crate) struct Bands {
     count: usize,
     // Empty when DM's equal-width fallback applies.
     cutoffs: Vec<f32>,
 }
 
 impl Bands {
-    fn new(shares: &[f32]) -> Self {
+    pub(crate) fn new(shares: &[f32]) -> Self {
         let weights = || shares.iter().map(|s| f64::from(s.max(0.0)));
         let total: f64 = weights().sum();
         let mut cutoffs = Vec::new();
@@ -99,7 +99,7 @@ impl Bands {
         }
     }
 
-    fn index(&self, value: f32) -> usize {
+    pub(crate) fn index(&self, value: f32) -> usize {
         if self.cutoffs.is_empty() {
             return ((value * self.count as f32) as usize).min(self.count - 1);
         }
@@ -108,10 +108,10 @@ impl Bands {
     }
 }
 
-struct WeightedTurfs(Vec<(u64, TypeId)>);
+pub(crate) struct WeightedTurfs(Vec<(u64, TypeId)>);
 
 impl WeightedTurfs {
-    fn new(entries: &[(TypeId, u32)]) -> Self {
+    pub(crate) fn new(entries: &[(TypeId, u32)]) -> Self {
         let mut sum = 0u64;
         Self(
             entries
@@ -124,7 +124,7 @@ impl WeightedTurfs {
         )
     }
 
-    fn pick(&self, seed: u64, cell: u64) -> TypeId {
+    pub(crate) fn pick(&self, seed: u64, cell: u64) -> TypeId {
         let ticket = noise::draw(seed, cell, self.0.last().unwrap().0);
         self.0[self.0.partition_point(|&(end, _)| end <= ticket)].1
     }

@@ -14,14 +14,14 @@ use crate::engine::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Row {
     pub cell: u32,
     pub path: TypeId,
     pub vars: Vec<(String, Value)>,
 }
 
-#[derive(Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub(crate) struct Placements {
     pub objects: Vec<Row>,
     pub connectors: Vec<Row>,

@@ -181,6 +181,67 @@ fn strings(n: &Node, limit: usize) -> Result<Vec<String>, String> {
     }
     Ok(names)
 }
+fn collect_classic_turfs(root: &Node) -> Result<Vec<String>, String> {
+    let mut turfs = Vec::new();
+    let mut push = |s: &str| {
+        if !turfs.iter().any(|t| t == s) {
+            turfs.push(s.to_owned());
+        }
+    };
+    if let Some(biomes) = root.get("biomes") {
+        for (_, row) in biomes.entries()? {
+            for key in ["open", "closed"] {
+                if let Some(v) = row.get(key) {
+                    for pair in v.list()? {
+                        if let Some(Node::Text(s)) = pair.list()?.first() {
+                            push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(stages) = root.get("stages") {
+        for stage in stages.list()? {
+            match stage.get("stage").and_then(|v| v.text().ok()) {
+                Some("ore") => {
+                    if let Some(walls) = stage.get("walls") {
+                        for (wall, cfg) in walls.entries()? {
+                            push(wall);
+                            if let Some(specials) = cfg.get("specials") {
+                                for pair in specials.list()? {
+                                    if let Some(Node::Text(s)) = pair.list()?.first() {
+                                        push(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("rivers") => {
+                    if let Some(Node::Text(s)) = stage.get("turf") {
+                        push(s);
+                    }
+                }
+                Some("level_links") => {
+                    if let Some(levels) = stage.get("levels") {
+                        for row in levels.list()? {
+                            if let Some(Node::Text(s)) = row.get("landing_turf") {
+                                push(s);
+                            }
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    if turfs.is_empty() {
+        turfs.push("turf".into());
+    }
+    Ok(turfs)
+}
+
 impl Names {
     pub fn level(&self, s: &str) -> Result<Level, String> {
         index(&self.levels, s, "level").map(|i| i as Level)
@@ -238,11 +299,11 @@ impl Names {
         for level in &n.levels {
             let row = kinds.req(level)?;
             let names = if row.text() == Ok("turfs") {
-                root.req("palette")?
-                    .req(level)?
-                    .entries()?
-                    .map(|(k, _)| k.clone())
-                    .collect()
+                if let Some(entries) = root.get("palette").and_then(|p| p.get(level)) {
+                    entries.entries()?.map(|(k, _)| k.clone()).collect()
+                } else {
+                    collect_classic_turfs(root)?
+                }
             } else {
                 strings(row, 65536).map_err(|e| format!("kinds.{level}: {e}"))?
             };
