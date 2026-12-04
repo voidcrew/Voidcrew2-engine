@@ -205,6 +205,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> V
     let contents = vm.world.contents.borrow();
     json!({
         "allocator": allocator_stats(),
+        "refcount_underflows": crate::runtime::refcount::underflows(),
         "zero_stored_counts": {"live_objects": zero_objects, "live_unpinned_lists": zero_lists,
             "list_item_bytes": zero_items, "assoc_heap_bytes": zero_assoc, "gc_shape_lists": zero_gc_entries},
         "objects": {"slot_bytes": size_of::<crate::runtime::ObjSlot>(), "capacity": heap.arena_capacity(),

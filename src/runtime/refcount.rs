@@ -74,6 +74,12 @@ pub(crate) fn underflows() -> u64 {
     UNDERFLOWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(not(test))]
+fn strict_underflow() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| std::env::var("RUSTYOND_STRICT_GAME").as_deref() == Ok("1"))
+}
+
 fn large_threshold() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| std::env::var("RUSTYOND_TEST_GC_THRESHOLD")
@@ -437,8 +443,18 @@ impl RefCounts {
             let class = self.underflow_class(value);
             let message = format!("[rustyond] reference count underflow {kind} id={} class={class}", value.data);
             if collector_mode() == CollectorMode::Guard { panic!("{message}"); }
-            eprintln!("{message}");
-            return;
+            // An underflow means a store site skipped its barrier. Tests and strict
+            // runs fail on it; a normal run prints it and counts it (end-of-run line).
+            #[cfg(test)]
+            panic!("{message}");
+            #[cfg(not(test))]
+            {
+                eprintln!("{message}");
+                if strict_underflow() {
+                    crate::engine::report::fail(&[format!("[rustyond] strict game check failed: {message}")]);
+                }
+                return;
+            }
         };
         if object { watch_log(value.data, "remove", count); }
         self.release_view_alias(value);
@@ -3116,6 +3132,19 @@ mod tests {
                 assert_eq!(hits.contains(&key(stacked)), set.contains(&key(stacked)));
             }
         });
+    }
+
+    #[test]
+    #[should_panic(expected = "reference count underflow object id=4")]
+    fn an_underflow_fails_a_test_and_is_counted() {
+        let before = underflows();
+        let table = RefCell::new(RefCounts::default());
+        let edge = Val::object(4);
+        counted::track_add(&table, edge);
+        counted::track_remove(&table, edge);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| counted::track_remove(&table, edge)));
+        assert!(underflows() > before);
+        std::panic::resume_unwind(result.expect_err("a second release must underflow"));
     }
 
     #[test]
