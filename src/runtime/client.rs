@@ -997,6 +997,28 @@ mod tag_default_tests {
     }
 
     #[test]
+    fn client_dir_changes_become_frames_for_that_client() {
+        crate::runtime::with_test_vm(|vm| {
+            let client = vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]);
+            let dir = vm.string_ids("dir")[0];
+            let mut frame = vm.standalone_frame(Val::object(client), 0);
+            // client.dir = EAST through the shared var-write path; the same
+            // value again is not a change.
+            set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, dir, Val::num(4.0), None);
+            set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, dir, Val::num(4.0), None);
+            assert_eq!(*vm.world.client_draws.borrow(), vec![(client, ClientDraw::Dir)]);
+            let sent = vm.take_outbound();
+            assert_eq!(sent.len(), 1);
+            assert!(matches!(&sent[0], Outbound::Frame { clients, typ: 0x0070, body }
+                if clients == &[client] && body == &[4u8]));
+            // A direction a client cannot take sends nothing.
+            set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, dir, Val::num(5.0), None);
+            assert!(vm.take_outbound().is_empty());
+            assert!(vm.world.client_draws.borrow().is_empty());
+        });
+    }
+
+    #[test]
     fn native_allow_upload_returns_one_for_small_and_large_files() {
         crate::runtime::with_test_vm(|vm| {
             let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));

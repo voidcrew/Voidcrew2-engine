@@ -780,6 +780,12 @@ pub fn winshow(window: &str, show: bool) -> Vec<u8> {
     w.finish()
 }
 
+/// The direction of the client map, encoded as one cardinal DM direction byte.
+pub const S2C_CLIENT_DIR: u16 = 0x0070;
+pub fn client_dir(dir: f32) -> Option<Vec<u8>> {
+    [1.0, 2.0, 4.0, 8.0].contains(&dir).then(|| vec![dir as u8])
+}
+
 /// s2c 0x00b4 `[control\0]`: `target << output(null, control)` empties the
 /// control. Stock sent this frame, 10 bytes of body, for
 /// `output(null, "rdpicture")` and no `0x00a7`.

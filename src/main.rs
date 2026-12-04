@@ -4267,6 +4267,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         particle_holders: Default::default(),
         particles_epoch: Cell::new(0),
         particle_classes: Default::default(),
+        client_draws: Default::default(),
         journal_enabled: Cell::new(false),
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),

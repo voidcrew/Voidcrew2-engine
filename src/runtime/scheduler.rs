@@ -742,7 +742,31 @@ impl<'a> Vm<'a> {
 
     /// Remove and return every queued client message (net loop side).
     pub(crate) fn take_outbound(&self) -> Vec<Outbound> {
+        self.queue_client_draws();
         std::mem::take(&mut *self.outbound.borrow_mut())
+    }
+
+    /// Turn the `client.dir` and `client.color` writes since the last pass
+    /// into what the client is sent. Stock answers a changed `dir` with
+    /// `0x0070` and one byte, and a changed `color` with the client's own
+    /// appearance (`0x0026`, `0x0038`) and an empty `0x0007`.
+    fn queue_client_draws(&self) {
+        let draws = std::mem::take(&mut *self.world.client_draws.borrow_mut());
+        for (client, draw) in draws {
+            if !self.heap().exists(client) {
+                continue;
+            }
+            let action = match draw {
+                ClientDraw::Dir => {
+                    let dir = self.field_by_name(Val::object(client), "dir")
+                        .filter(|v| v.tag == 0x2a)
+                        .map_or(0.0, |v| v.as_f32());
+                    let Some(body) = crate::net::messages::client_dir(dir) else { continue };
+                    Outbound::Frame { clients: vec![client], typ: crate::net::messages::S2C_CLIENT_DIR, body }
+                }
+            };
+            self.outbound.borrow_mut().push(action);
+        }
     }
 
     /// Queue an appearance refresh after a DM `verbs` list mutation.

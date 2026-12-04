@@ -172,6 +172,9 @@ pub(crate) struct WorldState {
     /// Per class: is it `/particles` or a subtype. Filled by the net layer the
     /// first time it publishes particles; until then every datum write counts.
     pub(crate) particle_classes: std::cell::OnceCell<Box<[bool]>>,
+    /// Clients whose `dir` or `color` changed since the last network pass
+    /// (`Vm::queue_client_draws`): the client draws both, so it must be told.
+    pub(crate) client_draws: RefCell<Vec<(u32, ClientDraw)>>,
     pub(crate) dyn_strings: PhaseCell<super::strings::StringPool>,
     pub(crate) tick_number: Rc<Cell<u64>>,
     pub(crate) client_input_ticks: RefCell<HashMap<u32, u64>>,
@@ -1840,6 +1843,31 @@ impl WorldState {
     fn note_particles_write(&self) {
         self.particles_epoch.set(self.particles_epoch.get().wrapping_add(1));
     }
+
+    /// `/client`, a subtype, or the built-in client of a DMB that defines none.
+    fn is_client_class(&self, class: u32) -> bool {
+        class == BUILTIN_CLIENT_CLASS || self.dir_set.is_client_class(class)
+    }
+
+    /// A var of a client changed value. Only `dir` and `color` are queued.
+    fn note_client_write(&self, client: u32, _id: u32, is_dir: bool) {
+        let draw = if is_dir {
+            ClientDraw::Dir
+        } else {
+            return;
+        };
+        let mut draws = self.client_draws.borrow_mut();
+        if !draws.contains(&(client, draw)) {
+            draws.push((client, draw));
+        }
+    }
+}
+
+/// A client var the client itself draws with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClientDraw {
+    /// `client.dir`: which way the map is turned.
+    Dir,
 }
 
 /// The bytecode field cache and dynamic writes share coercion, observers and barriers.
@@ -1861,6 +1889,10 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
     // writes; animate()'s appearance-setter path (two or more vars, or
     // RELATIVE) uses the signed byte and clears the dir-valid bit on zero.
     let is_dir = f.world.dir_set.is_dir(id);
+    if is_dir && f.world.is_client_class(class)
+        && (val.tag != 0x2a || ![1., 2., 4., 8.].contains(&val.as_f32())) {
+        return;
+    }
     if is_dir && matches!(kind, 0x08 | 0x09) {
         let raw = if val.tag == 0x2A {
             let x = val.as_f32();
@@ -1921,6 +1953,9 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
     }
     if !is_atom {
         super::filters::after_var_write(f, object, class, id, old != Some(val));
+        if old != Some(val) && f.world.is_client_class(class) {
+            f.world.note_client_write(object, id, is_dir);
+        }
     }
 }
 
@@ -3409,6 +3444,7 @@ pub(super) mod multi_vm_tests {
                 particle_holders: Default::default(),
                 particles_epoch: Cell::new(0),
                 particle_classes: Default::default(),
+                client_draws: Default::default(),
                 journal_enabled: Cell::new(false),
                 time: Cell::new(0.0),
                 animation_clock_gap: Cell::new(0.0),
