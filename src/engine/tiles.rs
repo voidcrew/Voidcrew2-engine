@@ -465,6 +465,9 @@ pub(crate) struct TileMap {
 }
 
 impl TileMap {
+    /// Rows in the tile image palette; ids are `u16`, so 65,535 is the ceiling.
+    pub(crate) fn image_rows(&self) -> usize { self.images.borrow().len() }
+
     pub(crate) fn storage_bytes(&self) -> usize {
         use crate::engine::memory::{map_bytes, vec_bytes};
         let levels = self.levels.borrow();
@@ -1010,6 +1013,14 @@ impl TileMap {
         for &(_, value) in &row.values { counted::track_add(&self.counts, value); }
         images.push(row);
         Ok(id)
+    }
+
+    /// Field names and values of every image row, for the value scan.
+    pub(crate) fn visit_image_rows(&self, mut visit: impl FnMut(u32, Val)) {
+        for row in self.images.borrow().iter() {
+            for &(field, value) in &row.values { visit(field, value); }
+            for (&alias, &field) in &row.aliases { visit(alias, Val::null()); visit(field, Val::null()); }
+        }
     }
 
     /// Enumerate each registered row once, including rows with no installed tiles.

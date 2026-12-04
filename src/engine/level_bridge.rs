@@ -423,6 +423,7 @@ fn define_rock_overlay(cx: &BridgeCx, class: u32, row: &mut BTreeMap<String, Val
     let vm = cx.vm;
     let overlay = row.remove("wall_overlay").ok_or("missing static wall_overlay")?;
     let app = if overlay.tag == 0x29 && class_path(vm, overlay) == Some("/mutable_appearance") {
+        let _site = crate::runtime::reclaim::Site::enter(crate::runtime::reclaim::SITE_LEVEL_BRIDGE);
         vm.read_appearance(cx.frame, overlay)
     } else { overlay };
     if app.tag != crate::runtime::APPEARANCE { return Err("expected wall appearance".into()) }

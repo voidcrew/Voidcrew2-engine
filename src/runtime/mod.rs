@@ -34,6 +34,7 @@ pub(crate) mod native_samples;
 mod predecode;
 mod proc_refs;
 mod pure;
+pub(crate) mod reclaim;
 pub(crate) mod progress;
 pub(crate) mod refcount;
 pub(crate) mod security;

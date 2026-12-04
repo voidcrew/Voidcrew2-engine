@@ -1357,10 +1357,18 @@ impl<'a> Vm<'a> {
                 || self.world.vars_proxies.try_borrow().is_err() || self.vm_clients.try_borrow().is_err()) {
             return Err("physical reference inventory");
         }
+        let mut roots = HashSet::new();
+        self.for_each_transient_value(&mut |v: Val| { if counted::tracked(v) { roots.insert(key(v)); } })?;
+        Ok(roots)
+    }
+
+    /// Every value held by a native store, a sleeping task or a world field at a
+    /// scheduler boundary. The tick collector keeps the objects and lists; the
+    /// value scan (`reclaim.rs`) keeps every tag. Fails while an inventory is busy.
+    pub(super) fn for_each_transient_value(&self, visit: &mut dyn FnMut(Val)) -> Result<(), &'static str> {
         if !self.exec.ctx.try_borrow().map_err(|_| "native contexts")?.is_empty() { return Err("active native call"); }
         if self.savefiles.try_borrow().map_err(|_| "savefiles")?.operation_active() { return Err("active savefile operation"); }
-        let mut roots = HashSet::new();
-        let mut visit = |v: Val| { if counted::tracked(v) { roots.insert(key(v)); } };
+        let mut visit = |v: Val| visit(v);
         for &v in self.exec.host_roots.try_borrow().map_err(|_| "host_roots")?.iter() { visit(v); }
         visit(self.world.log.get());
         for &v in self.world.initial_fields.values() { visit(v); }
@@ -1395,10 +1403,10 @@ impl<'a> Vm<'a> {
             if let Some(p) = &task.prompt { for &v in &p.choices { visit(v); } }
         }
         if let Some(id) = self.world.global_vars.list.get() { visit(Val { tag: 0x28, data: id }); }
-        Ok(roots)
+        Ok(())
     }
 
-    fn tick_roots(&self) -> Result<HashSet<u64>, &'static str> {
+    pub(super) fn tick_roots(&self) -> Result<HashSet<u64>, &'static str> {
         if self.exec.current_frame.get() != 0 || !self.exec.active.try_borrow().map_err(|_| "active")?.is_empty()
             || !self.exec.call_stack.try_borrow().map_err(|_| "call_stack")?.is_empty()
         { return Err("active interpreter frame"); }
@@ -1733,6 +1741,11 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn collect_tick(&self) {
+        self.collect_tick_objects();
+        self.value_scan_if_due();
+    }
+
+    fn collect_tick_objects(&self) {
         let _timer = crate::serve_samples::WireStage::TickCollector.time();
         let now = self.now.get();
         if now == 0 || self.world.ref_counts.borrow().collected_tick == Some(now) { return; }
@@ -1922,7 +1935,7 @@ impl<'a> Vm<'a> {
     /// Values held by DMB class defaults. These are shared by every instance
     /// that has not shadowed the field, so a fresh object can still reach them
     /// long after the object that first used them went away.
-    fn for_each_class_default_value(&self, mut visit: impl FnMut(Val)) {
+    pub(super) fn for_each_class_default_value(&self, mut visit: impl FnMut(Val)) {
         for row in self.world.class_defaults.iter() {
             for &(_, value) in row {
                 visit(value);

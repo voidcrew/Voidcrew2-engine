@@ -207,6 +207,11 @@ pub(crate) struct StringPool {
     measure_releases: bool,
     released_strings: u64,
     released_bytes: u64,
+    /// Creating proc of each dynamic row, kept with `RUSTYOND_STRING_PRODUCERS`
+    /// for the value scan's lifetime report.
+    pub(crate) origin: Option<Vec<u32>>,
+    /// Guard mode of the value scan: rows the last scan would have freed.
+    pub(crate) guard: Option<Box<super::reclaim::Condemned>>,
 }
 
 #[derive(Default)]
@@ -218,7 +223,8 @@ impl Default for StringPool {
             last_join: None, last_insert_had_no_alias: false, released_strings: 0, released_bytes: 0,
             measure_releases: ["RUSTYOND_MEM_REQUEST", "RUSTYOND_MEM_ALLOCATOR", "RUSTYOND_STRING_PRODUCERS"]
                 .iter().any(|name| std::env::var_os(name).is_some()),
-            producers: std::env::var_os("RUSTYOND_STRING_PRODUCERS").map(|_| HashMap::new()) }
+            producers: std::env::var_os("RUSTYOND_STRING_PRODUCERS").map(|_| HashMap::new()),
+            origin: std::env::var_os("RUSTYOND_STRING_PRODUCERS").map(|_| Vec::new()), guard: None }
     }
 }
 
@@ -234,11 +240,27 @@ impl StringPool {
             || !matches!(self.storage.key(index), None | Some(Key::Literal("")))
     }
     pub(crate) fn get(&self, index: usize) -> Option<Cow<'_, str>> {
+        if let Some(guard) = &self.guard { guard.read(index); }
         if let Entry::Large(i) = *self.storage.entries.get(index)? { return Some(self.storage.large.get(i)); }
         Some(match self.storage.key(index)? {
             Key::Literal(text) => Cow::Borrowed(text),
             Key::Computed(recipe) => Cow::Owned(recipe.render()),
         })
+    }
+
+    /// Kind (0 short, 1 archived, 2 computed) and text bytes of a dynamic row,
+    /// without reading it through the guarded path.
+    pub(crate) fn row_size(&self, index: usize) -> (u8, usize) {
+        let s = &self.storage;
+        match s.entries[index] {
+            Entry::Small(i) => {
+                let i = i as usize;
+                let start = if i % PAGE_ROWS == 0 { 0 } else { s.ends[i - 1] };
+                (0, (s.ends[i] - start) as usize)
+            }
+            Entry::Large(i) => (1, s.large.row_len(i)),
+            Entry::Computed(_) => (2, 0),
+        }
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = Spelling<'_>> {
@@ -269,16 +291,23 @@ impl StringPool {
         let key = Key::new(&text);
         let hash = self.hashes.hash_one(key);
         let existing = self.ids.find_mut(hash, |&id| self.storage.matches(dmb, id, key, &text));
-        if let Some(id) = existing.as_deref() && accepts(*id, &text) { return *id; }
+        if let Some(id) = existing.as_deref() && accepts(*id, &text) {
+            if let Some(guard) = &self.guard && let Some(index) = (*id as usize).checked_sub(dmb.len()) {
+                guard.revive(index);
+            }
+            return *id;
+        }
         let recipe = match key { Key::Computed(recipe) => Some(recipe), Key::Literal(_) => None };
         let id = u32::try_from(dmb.len() + self.storage.entries.len()).expect("string id overflow");
+        let proc_now = if self.producers.is_some() { proc() } else { usize::MAX };
         if let Some(producers) = self.producers.as_mut() {
-            let row = producers.entry(proc()).or_default();
+            let row = producers.entry(proc_now).or_default();
             row.count += 1;
             row.bytes += text.len() as u64;
             row.computed += u64::from(recipe.is_some());
         }
         self.last_insert_had_no_alias = existing.is_none();
+        if let Some(origin) = self.origin.as_mut() { origin.push(super::reclaim::origin_of(proc_now)); }
         self.storage.push(text, recipe, hash);
         if let Some(old) = existing {
             *old = id;
@@ -297,6 +326,7 @@ impl StringPool {
         let hash = self.storage.hash(dmb, id, &self.hashes);
         let Ok(entry) = self.ids.find_entry(hash, |&v| v == id) else { return };
         entry.remove();
+        if let Some(origin) = self.origin.as_mut() { origin.pop(); }
         let storage = &mut self.storage;
         match storage.entries.pop().unwrap() {
             Entry::Large(i) => { storage.large.pop_last(i); }
@@ -329,6 +359,15 @@ impl StringPool {
             "released_native_args": self.released_strings, "released_native_arg_bytes": self.released_bytes,
             "archived_input_bytes": archived, "archived_bytes": compressed,
             "intern_count": self.index_len(), "intern_table_bytes": self.index_bytes()})
+    }
+
+    /// Length against capacity, in bytes, for the pool's growable parts.
+    pub(crate) fn capacity_stats(&self) -> Value {
+        let s = &self.storage;
+        json!({"entries": [s.entries.len() * size_of::<Entry>(), s.entries.capacity() * size_of::<Entry>()],
+            "ends": [s.ends.len() * size_of::<u32>(), s.ends.capacity() * size_of::<u32>()],
+            "page_text": [s.pages.iter().map(String::len).sum::<usize>(), s.pages.iter().map(String::capacity).sum::<usize>()],
+            "intern_index": [self.ids.len() * size_of::<u32>(), self.ids.allocation_size()]})
     }
 
     pub(crate) fn producers(&self, paths: &[String]) -> Option<Value> {

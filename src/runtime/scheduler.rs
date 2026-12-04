@@ -710,8 +710,9 @@ impl<'a> Vm<'a> {
             .collect::<Vec<_>>()
             .join(" ");
         eprintln!(
-            "[mem] {label} tick={} objects={objects} fields={fields} lists={lists} items={list_items} assoc={assoc} dynstrings={dyn_strings} pending={pending} frames={pending_frames} stackvals={pending_stack} errlog={errors} | {top_text}",
-            self.now.get()
+            "[mem] {label} tick={} objects={objects} fields={fields} lists={lists} items={list_items} assoc={assoc} dynstrings={dyn_strings} appearances={} vectors={} pixlocs={} images={} pending={pending} frames={pending_frames} stackvals={pending_stack} errlog={errors} | {top_text}",
+            self.now.get(), self.appearances.borrow().entries.len(), self.world.vectors.borrow().len(),
+            self.world.pixlocs.borrow().len(), self.world.tiles.as_ref().map_or(0, |t| t.image_rows())
         );
         let (icon_slots, pixel_bytes, resource_bytes) = self.icon_store.retained_bytes();
         let cache = self.icon_store.decoded.borrow();

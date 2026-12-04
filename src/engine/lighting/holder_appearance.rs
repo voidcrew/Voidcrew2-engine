@@ -215,6 +215,7 @@ impl Installed {
         template: &Template,
         light: &TileLight,
     ) -> bool {
+        let _site = crate::runtime::reclaim::Site::enter(crate::runtime::reclaim::SITE_LIGHTING);
         let next = if !light.lit && self.initial == template.dark {
             template.dark
         } else {

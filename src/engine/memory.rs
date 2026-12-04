@@ -73,8 +73,82 @@ fn allocator_stats() -> Option<Value> {
                 "committed": stats["committed"], "pages": stats["pages"],
                 "page_committed": stats["page_committed"], "purged": stats["purged"],
                 "malloc_normal": stats["malloc_normal"], "malloc_huge": stats["malloc_huge"],
-                "malloc_requested": stats["malloc_requested"], "windows_process_heap": process_heap()}))
+                "malloc_requested": stats["malloc_requested"], "windows_process_heap": process_heap(),
+                "page_walk": page_walk()}))
 }
+
+/// One bin of the allocator's page walk: pages, bytes the pages have made
+/// available for blocks, and bytes in allocated blocks, by full block size.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub(crate) struct PageBin { pub block_size: usize, pub pages: usize, pub committed: usize, pub used: usize }
+
+/// Group page areas by block size. `areas` yields (full block size, committed
+/// bytes, allocated block count). Sizes above 64 KiB share one bin per power of
+/// two so the table stays small; the bins are sorted by block size.
+pub(crate) fn page_bins(areas: impl IntoIterator<Item = (usize, usize, usize)>) -> Vec<PageBin> {
+    let mut bins = std::collections::BTreeMap::<usize, PageBin>::new();
+    for (block, committed, used) in areas {
+        let key = if block <= 64 << 10 { block } else { block.next_power_of_two() };
+        let bin = bins.entry(key).or_insert(PageBin { block_size: key, ..PageBin::default() });
+        bin.pages += 1;
+        bin.committed += committed;
+        bin.used += used.saturating_mul(block);
+    }
+    bins.into_values().collect()
+}
+
+/// Walk every page of every mimalloc heap: committed page bytes against bytes
+/// in allocated blocks, per size class. The difference is free space inside
+/// pages (fragmentation); the allocator's committed total less the page total
+/// is retained free pages and metadata. Diagnostic only: `page->used` is read
+/// without the owning thread, so a page another thread is changing can be off
+/// by a few blocks. The visitors do not allocate while mimalloc holds its lock.
+fn page_walk() -> Option<Value> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Area { blocks: *mut c_void, reserved: usize, committed: usize, used: usize,
+                  block_size: usize, full_block_size: usize, reserved1: *mut c_void }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Subproc(*mut c_void);
+    unsafe extern "C" {
+        fn mi_subproc_main() -> Subproc;
+        fn mi_subproc_visit_heaps(subproc: Subproc, visitor: extern "C" fn(*mut c_void, *mut c_void) -> bool,
+                                  arg: *mut c_void) -> bool;
+        fn mi_heap_visit_blocks(heap: *mut c_void, visit_blocks: bool,
+                                visitor: extern "C" fn(*const c_void, *const Area, *mut c_void, usize, *mut c_void) -> bool,
+                                arg: *mut c_void) -> bool;
+    }
+    struct Sink { rows: Vec<(usize, usize, usize)>, dropped: usize, heaps: usize }
+    extern "C" fn area(_: *const c_void, area: *const Area, block: *mut c_void, _: usize, arg: *mut c_void) -> bool {
+        // SAFETY: mimalloc passes a valid area and our sink for the duration of the call.
+        let (area, sink) = unsafe { (&*area, &mut *(arg as *mut Sink)) };
+        if !block.is_null() { return true; }
+        // Never grow the vector here: the heap lock is held.
+        if sink.rows.len() < sink.rows.capacity() {
+            sink.rows.push((area.full_block_size, area.committed, area.used));
+        } else { sink.dropped += 1; }
+        true
+    }
+    extern "C" fn heap(heap: *mut c_void, arg: *mut c_void) -> bool {
+        // SAFETY: arg is the sink below; the heap is live while its lock is held.
+        unsafe { (*(arg as *mut Sink)).heaps += 1; mi_heap_visit_blocks(heap, false, area, arg) }
+    }
+    let mut sink = Sink { rows: Vec::with_capacity(1 << 17), dropped: 0, heaps: 0 };
+    let start = std::time::Instant::now();
+    // SAFETY: both callbacks match mimalloc's declarations and the sink outlives the call.
+    let ok = unsafe { mi_subproc_visit_heaps(mi_subproc_main(), heap, (&mut sink as *mut Sink).cast()) };
+    let micros = start.elapsed().as_micros() as u64;
+    let bins = page_bins(sink.rows.iter().copied());
+    let committed: usize = bins.iter().map(|b| b.committed).sum();
+    let used: usize = bins.iter().map(|b| b.used).sum();
+    Some(json!({"complete": ok && sink.dropped == 0, "heaps": sink.heaps, "pages": sink.rows.len(),
+        "dropped_pages": sink.dropped, "walk_us": micros,
+        "page_bytes": committed, "block_bytes": used, "free_in_pages": committed.saturating_sub(used),
+        "columns": ["block_size", "pages", "committed", "used"],
+        "bins": bins.iter().map(|b| [b.block_size, b.pages, b.committed, b.used]).collect::<Vec<_>>()}))
+}
+
 
 /// Optional allocator census on Windows. RSS includes image mappings and
 /// touched pages. The process heap reports its live and committed allocations.
@@ -113,6 +187,25 @@ fn continuation_bytes(frame: &Cont) -> usize {
     code_bytes + vec_bytes(&frame.stack) + vec_bytes(&f.args) + vec_bytes(&f.locals)
         + vec_bytes(&f.tries) + vec_bytes(&f.iters) + vec_bytes(&f.saved_iters)
         + f.iters.iter().chain(&f.saved_iters).map(|it| vec_bytes(&it.items)).sum::<usize>()
+}
+
+/// Used length against reserved capacity for the large growable stores, in
+/// bytes, so growth from doubling shows apart from growth in content.
+fn capacity_census(vm: &Vm<'_>) -> Value {
+    let lists = vm.world.dmlists.borrow();
+    let (mut len, mut cap) = (0usize, 0usize);
+    for list in lists.allocated().filter(|v| v.spilled()) {
+        len += list.len() * size_of::<Val>();
+        cap += list.capacity() * size_of::<Val>();
+    }
+    let vectors = vm.world.vectors.borrow();
+    let pixlocs = vm.world.pixlocs.borrow();
+    json!({"columns": ["len_bytes", "capacity_bytes"],
+        "list_spilled_items": [len, cap],
+        "vectors": [vectors.len() * size_of::<crate::runtime::Vector>(), vec_bytes(&vectors)],
+        "pixlocs": [pixlocs.len() * size_of::<crate::runtime::Pixloc>(), vec_bytes(&pixlocs)],
+        "strings": vm.world.dyn_strings.borrow().capacity_stats(),
+        "appearances": vm.appearances.borrow().capacity_stats()})
 }
 
 pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> Value {
@@ -241,12 +334,58 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> V
                     "keys": index.len(), "index_bytes": index.capacity() * size_of::<(MutationKey,usize)>()},
         "scene": server.and_then(|server| server.scene_memory(vm)),
         "vm_tables": {"vector_bytes": vec_bytes(&vm.world.vectors.borrow()),
+                      "pixloc_bytes": vec_bytes(&vm.world.pixlocs.borrow()),
+                      "generator_bytes": vec_bytes(&vm.generators.borrow()),
+                      "wire_field_id_bytes": map_bytes(&vm.wire_field_ids.borrow()) + vm.wire_field_ids.borrow().iter()
+                          .map(|(k, v)| k.capacity() + size_of_val(v.as_ref()) + 2 * size_of::<usize>()).sum::<usize>(),
+                      "wire_default_bytes": map_bytes(&vm.wire_defaults.borrow()),
                       "vars_proxy_bytes": map_bytes(&vm.world.vars_proxies.borrow()),
                       "alist_index_bytes": vm.world.alist_ids.borrow().capacity() * size_of::<u32>(),
                       "verb_list_owner_bytes": map_bytes(&vm.verb_list_owners.borrow())},
+        // Counts live apart from vm_tables: readers sum that object as bytes.
+        "vm_table_counts": {"vectors": vm.world.vectors.borrow().len(), "pixlocs": vm.world.pixlocs.borrow().len(),
+                      "generators": vm.generators.borrow().len(), "wire_field_names": vm.wire_field_ids.borrow().len(),
+                      "wire_defaults": vm.wire_defaults.borrow().len(),
+                      "tile_image_rows": vm.world.tiles.as_ref().map_or(0, |t| t.image_rows())},
+        "capacity": capacity_census(vm),
+        "value_gc": vm.value_scan.borrow().last.clone(),
         "scheduler": {"tasks": pending.len(), "frames": pending.iter().map(|t| t.frames.len()).sum::<usize>(),
                       "bytes": pending.iter().map(|t| size_of::<TaskState>() + vec_bytes(&t.frames)
                         + t.frames.iter().map(continuation_bytes).sum::<usize>()
                         + t.prompt.as_ref().map_or(0, |p| vec_bytes(&p.choices))).sum::<usize>()}
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_bins_group_by_block_size_and_count_used_bytes() {
+        let bins = page_bins([(16, 65536, 100), (16, 65536, 4096), (80, 8000, 10), (100_000, 131072, 1), (120_000, 131072, 1)]);
+        assert_eq!(bins, vec![
+            PageBin { block_size: 16, pages: 2, committed: 131072, used: 16 * 4196 },
+            PageBin { block_size: 80, pages: 1, committed: 8000, used: 800 },
+            PageBin { block_size: 131072, pages: 2, committed: 262144, used: 220_000 },
+        ]);
+    }
+
+    #[test]
+    fn census_reports_every_append_only_table_and_capacity() {
+        crate::runtime::with_test_vm(|vm| {
+            let s = stores(vm, None, false);
+            for key in ["pixloc_bytes", "generator_bytes", "wire_field_id_bytes", "wire_default_bytes"] {
+                assert!(s["vm_tables"][key].is_u64(), "vm_tables.{key}");
+            }
+            for key in ["vectors", "pixlocs", "generators", "tile_image_rows"] {
+                assert!(s["vm_table_counts"][key].is_u64(), "vm_table_counts.{key}");
+            }
+            for key in ["entry_bytes", "index_bytes", "transform_bytes", "view_bytes"] {
+                assert!(s["appearances"][key].is_u64(), "appearances.{key}");
+            }
+            assert!(s["capacity"]["strings"]["page_text"].is_array());
+            assert!(s["capacity"]["list_spilled_items"].is_array());
+            assert!(page_walk().is_some_and(|w| w["page_bytes"].as_u64().unwrap() >= w["block_bytes"].as_u64().unwrap()));
+        });
+    }
 }
