@@ -361,6 +361,15 @@ mod tests {
         let dmb = vec!["[0x1]".into(), "[0x1]".into()];
         let mut pool = StringPool::default();
         for (text, computed) in [
+    /// Length against capacity, in bytes, for the pool's growable parts.
+    pub(crate) fn capacity_stats(&self) -> Value {
+        let s = &self.storage;
+        json!({"entries": [s.entries.len() * size_of::<Entry>(), s.entries.capacity() * size_of::<Entry>()],
+            "ends": [s.ends.len() * size_of::<u32>(), s.ends.capacity() * size_of::<u32>()],
+            "page_text": [s.pages.iter().map(String::len).sum::<usize>(), s.pages.iter().map(String::capacity).sum::<usize>()],
+            "intern_index": [self.ids.len() * size_of::<u32>(), self.ids.allocation_size()]})
+    }
+
             ("[0x7fffffff]", true), ("[0xffffffff]", true), ("0", true), ("-2147483648", true),
             ("#0012ab", true), ("#000000ff", true), ("-0", false), ("+1", false),
             ("[0x000]", false), ("[0xA]", false), ("[0x123456789]", false), ("#AB0000", false),

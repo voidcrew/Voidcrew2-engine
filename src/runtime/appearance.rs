@@ -414,7 +414,20 @@ impl AppearanceStore {
             + vec_bytes(&self.transforms) + map_bytes(&self.transform_ids)
             + map_bytes(&self.special) + map_bytes(&self.latest_view)
             + vec_bytes(&self.field_scratch) + vec_bytes(&self.converting);
-        serde_json::json!({"entries": self.entries.len(), "overlay_lists": self.special.len(), "distinct_transforms": self.transforms.len(), "bytes": bytes})
+        let entry_bytes = vec_bytes(&self.entries) + self.entries.iter().map(field_bytes).sum::<usize>();
+        let index_bytes = map_bytes(&self.index) + self.index.keys().map(vec_bytes).sum::<usize>();
+        let transform_bytes = vec_bytes(&self.transforms) + map_bytes(&self.transform_ids);
+        serde_json::json!({"entries": self.entries.len(), "overlay_lists": self.special.len(), "distinct_transforms": self.transforms.len(), "bytes": bytes,
+            "entry_bytes": entry_bytes, "index_bytes": index_bytes, "transform_bytes": transform_bytes,
+            "view_bytes": map_bytes(&self.special) + map_bytes(&self.latest_view),
+            "stored_values": self.entries.iter().map(|f| f.len()).sum::<usize>()})
+    }
+
+    /// Length against capacity, in bytes, for the entry table and its index.
+    pub(crate) fn capacity_stats(&self) -> serde_json::Value {
+        use crate::engine::memory::{map_bytes, vec_bytes};
+        serde_json::json!({"entries": [self.entries.len() * size_of::<Fields>(), vec_bytes(&self.entries)],
+            "index": [self.index.len() * size_of::<(Vec<(u32, u8, u32)>, u32)>(), map_bytes(&self.index)]})
     }
 
     /// Requested census only. A registered view can be current, replaced or

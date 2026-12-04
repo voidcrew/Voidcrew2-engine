@@ -465,6 +465,9 @@ pub(crate) struct TileMap {
 }
 
 impl TileMap {
+    /// Rows in the tile image palette; ids are `u16`, so 65,535 is the ceiling.
+    pub(crate) fn image_rows(&self) -> usize { self.images.borrow().len() }
+
     pub(crate) fn storage_bytes(&self) -> usize {
         use crate::engine::memory::{map_bytes, vec_bytes};
         let levels = self.levels.borrow();
