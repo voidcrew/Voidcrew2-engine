@@ -720,6 +720,7 @@ impl Vm<'_> {
         // references. Reads fall back to them instead of copying into each
         // instance, so they must be counted once here.
         self.for_each_class_default_value(add);
+        for &id in self.world.range_members.borrow().iter() { add(Val::object(id)); }
         self.appearances.borrow().for_each_value(add);
         for id in 0..heap.arena_len() {
             let Some(class) = heap.class_of(id) else { continue };
@@ -1973,6 +1974,7 @@ impl<'a> Vm<'a> {
     /// maintained table on the normal path; the walker must seed them too or it
     /// cannot see global-only owners.
     fn for_each_audit_root_value(&self, direct_frame: &Frame, mut visit: impl FnMut(Val)) {
+        for &id in self.world.range_members.borrow().iter() { visit(Val::object(id)); }
         for &value in self.world.globals.borrow().iter() {
             visit(value);
         }
@@ -2023,6 +2025,7 @@ impl<'a> Vm<'a> {
             walk.reach(value);
         }
         self.for_each_class_default_value(|value| walk.reach(value));
+        for &id in self.world.range_members.borrow().iter() { walk.reach(Val::object(id)); }
         // Interned appearances and vis indexes own lists outside any DM slot.
         for id in self.world.ref_counts.borrow().pinned_lists() {
             if !ignore_pins.contains(&id) { walk.reach(Val { tag: 0x28, data: id }); }

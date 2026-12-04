@@ -452,6 +452,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn block_items(&self, f: &Frame, a: Val, b: Val) -> Vec<Val> {
+        self.clear_range_members();
         if a.tag == 0x29
             && b.tag == 0x29
             && object_tag(f, a.data) == 0x0A
@@ -518,6 +519,13 @@ impl Vm<'_> {
 
     /// Drops the side tables keyed by an object id that is being deleted.
     pub(crate) fn forget_object(&self, id: u32) {
+        if matches!(self.heap().kind_of(id), 0x08 | 0x09) && self.world.ref_counts.borrow().object(id) != 0 {
+            let mut members = self.world.range_members.borrow_mut();
+            if let Some(at) = members.iter().position(|&member| member == id) {
+                members.swap_remove(at);
+                self.world.ref_counts.borrow_mut().remove(Val::object(id));
+            }
+        }
         self.forget_animation_target(id);
         self.forget_owned_filters(id);
         if !self.lifecycle.walks.borrow().is_empty() {

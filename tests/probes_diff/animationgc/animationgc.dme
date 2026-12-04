@@ -136,6 +136,34 @@ var/list/results = list()
 	sleep(2)
 	row(21, "[alive(A[1])]|[alive(A[2])]|[alive(A[3])]|[alive(A[4])]")
 
+// The spatial query keeps its own references even if DM clears its result.
+// An ordinary list operation preserves that snapshot. The next range replaces it.
+/proc/clear_seen(mob/M)
+	var/list/L = view(2,M)
+	L.Cut()
+
+/proc/query_owners()
+	var/mob/M = new(locate(1,1,1))
+	var/obj/O = new(locate(2,1,1))
+	var/obj/hidden = new(locate(2,1,1))
+	hidden.invisibility = 95
+	var/address = ref(O)
+	var/hidden_address = ref(hidden)
+	var/before = refcount(O)
+	clear_seen(M)
+	var/delta = refcount(O) - before
+	O.loc = null
+	hidden.loc = null
+	O = null
+	hidden = null
+	sleep(1)
+	var/held = "[alive(address)]|[alive(hidden_address)]"
+	var/list/other = list(address)
+	var/plain = length(other.Copy())
+	range(0,M)
+	sleep(1)
+	row(22, "[delta]|[held]|[plain]|[alive(address)]|[alive(hidden_address)]")
+
 /proc/appearance_copy()
 	var/obj/holder = new
 	var/image/I = image(null, holder, "mark")
@@ -255,6 +283,7 @@ var/global/tick_address
 		row(19, cut_filters())
 		map_lifetimes()
 		compare_seen()
+		query_owners()
 		if(world.params["oracle"])
 			text2file(jointext(results, "\n"), "oracle_animationgc.txt")
 		del(world)

@@ -530,7 +530,15 @@ impl Vm<'_> {
     }
 
     /// view/oview/range/orange(Dist, Center), arguments in either order.
+    pub(crate) fn clear_range_members(&self) {
+        let mut members = self.world.range_members.borrow_mut();
+        if members.is_empty() { return; }
+        let mut counts = self.world.ref_counts.borrow_mut();
+        for id in members.drain(..) { counts.remove(Val::object(id)); }
+    }
+
     pub(crate) fn range_items(&self, f: &Frame, a: Val, b: Val, outer: bool, visible: bool) -> Result<Vec<Val>, String> {
+        self.clear_range_members();
         let is_atom = |v: Val| v.tag == 0x29;
         let (distance, center) = if is_atom(a) { (b, a) } else { (a, b) };
         let mut center = if center.tag == 0 { f.usr } else { center };
@@ -606,6 +614,7 @@ impl Vm<'_> {
         let side = 2 * radius + 1;
         let mut areas = HashSet::new();
         let mut last_area = None;
+        let mut members = self.world.range_members.borrow_mut();
         for r in 0..=radius {
             for x in (cx - r).max(1)..=(cx + r).min(w) {
                 let edge_column = (x - cx).abs() == r;
@@ -618,6 +627,7 @@ impl Vm<'_> {
                         continue;
                     }
                     let Some(turf) = self.turf_at(x, y, z) else { continue };
+                    members.extend_from_slice(f.world.contents.borrow().get(turf));
                     if los.as_ref().is_some_and(|los| !los.visible(dx, dy)) {
                         continue;
                     }
@@ -691,11 +701,14 @@ impl Vm<'_> {
                 }
             }
         }
+        let mut counts = self.world.ref_counts.borrow_mut();
+        for &id in members.iter() { counts.add(Val::object(id)); }
         Ok(out)
     }
 
     /// viewers/oviewers/hearers/ohearers(Depth, Center).
     pub(crate) fn viewers_of(&self, f: &Frame, a: Val, b: Val, outer: bool, hearers: bool) -> Result<Vec<Val>, String> {
+        self.clear_range_members();
         let (depth, center) = if a.tag == 0x29 { (b, a) } else { (a, b) };
         let center = if center.tag == 0 { f.usr } else { center };
         if center.tag != 0x29 {

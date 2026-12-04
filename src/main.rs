@@ -4350,6 +4350,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         next_object_creation,
         filter_epoch: Cell::new(world_epoch),
         filters: Default::default(),
+        range_members: Default::default(),
         animations: Default::default(),
         byondapi: runtime::byondapi::ByondApiState::new(h.vgen, world_epoch),
         next_vm_order: Cell::new(1),

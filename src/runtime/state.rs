@@ -308,6 +308,8 @@ pub(crate) struct WorldState {
     pub(crate) filter_epoch: Cell<u64>,
     /// Per-world filter owners, detached proxies, interned ids and list caches (`runtime/filters.rs`).
     pub(crate) filters: super::filters::FilterState,
+    /// Movables examined by the last DM spatial query, before display filtering.
+    pub(crate) range_members: RefCell<Vec<u32>>,
     /// Per-world `animate()` step lists and remembered target (`runtime/animate.rs`).
     pub(crate) animations: super::animate::AnimRegistry,
     /// Per-world Byondapi reference tables, awaits and cross-thread queue (`runtime/byondapi.rs`).
@@ -3846,6 +3848,7 @@ pub(super) mod multi_vm_tests {
                 next_object_creation: Rc::new(Cell::new(1)),
                 filter_epoch: Cell::new(epoch),
                 filters: Default::default(),
+                range_members: Default::default(),
                 animations: Default::default(),
                 byondapi: byondapi::ByondApiState::new(self.dmb_version, epoch),
                 next_vm_order: Cell::new(1),
