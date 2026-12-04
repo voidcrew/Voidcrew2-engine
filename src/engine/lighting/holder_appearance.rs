@@ -65,7 +65,7 @@ impl Template {
         // can have independent observers. Keep construction in DM in that case.
         if vm.appearances.borrow().entries[base.data as usize]
             .entries()
-            .any(|(_, v)| matches!(v.tag, 0x28 | 0x29))
+            .any(|(_, v)| matches!(v.tag, 0x28 | 0x29 | crate::runtime::FROZEN_TRANSFORM))
             || vm.appearance_bits(base).dir_valid
         {
             return None;
