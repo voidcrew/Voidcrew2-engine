@@ -60,3 +60,9 @@
 	a.step_size = 16
 	var/r = step(a, EAST, 4)
 	return "[r]|[st(a)]"
+
+/world/New()
+	var/out = ""
+	for (var/i in 1 to 6)
+		out += "T[i]=[call("/proc/t[i]")()]\n"
+	text2file(out, "oracle_stepsize.txt")
