@@ -1,0 +1,38 @@
+/world
+    fps = 10
+    maxx = 1
+    maxy = 1
+    maxz = 1
+    sleep_offline = FALSE
+
+/datum/output_receipt
+    var/client/recipient
+
+/world/New()
+    . = ..()
+    var/datum/output_receipt/receipt = new
+    var/mob/unoccupied = new
+    var/list/targets = list(unoccupied, receipt.recipient)
+    receipt.recipient << "CHECK_EMPTY_CLIENT"
+    unoccupied << "CHECK_EMPTY_MOB"
+    targets << "CHECK_EMPTY_LIST"
+    world.log << "CHECK_BOOT_LOG"
+    text2file("empty=[isnull(receipt.recipient)]", "events.txt")
+
+/datum/output_receipt/proc/check()
+    set waitfor = FALSE
+    recipient << "CHECK_LIVE"
+    text2file("connected", "events.txt")
+    while(recipient)
+        sleep(1)
+    var/message = "CHECK_AFTER_DISCONNECT"
+    recipient << message
+    recipient << "CHECK_FORMATTED_[isnull(recipient)]"
+    world.log << "CHECK_WORLD_LOG"
+    text2file("detached=[isnull(recipient)]", "events.txt")
+
+/client/New()
+    . = ..()
+    var/datum/output_receipt/receipt = new
+    receipt.recipient = src
+    receipt.check()
