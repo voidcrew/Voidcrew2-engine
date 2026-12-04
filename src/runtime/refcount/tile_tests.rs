@@ -687,3 +687,24 @@ fn releasing_upper_turf_unlinks_below_and_horizontal_without_losing_other_edges(
 }
 
 mod level_bands;
+
+#[test]
+fn parallel_value_scan_marks_tile_fields_bound_columns_and_objects() {
+    with_large_tiles(|vm, _, _| {
+        let statics = vm.strings.len() as u32;
+        let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.into()) };
+        let (on_tile, in_column, on_object) = (text("wp202 tile field"), text("wp202 bound column"), text("wp202 object"));
+        let tile = tile_id(WIDTH, HEIGHT, 1);
+        let other = tile_id(1, 1, 1);
+        let field = vm.alloc_name("wp202_tile_field");
+        vm.heap().set(tile, field, on_tile);
+        vm.heap().set(other, vm.name_id, in_column);
+        bind(vm, "name", "val");
+        vm.heap().alloc(vm.world.default_area, &[(field, on_object)]);
+        // In tests the parallel mark is followed by the serial one and must cover it (M11).
+        let (m, ..) = vm.mark_values().expect("quiescent");
+        for v in [on_tile, in_column, on_object] {
+            assert!(m.strings[0].get((v.data - statics) as usize), "{} not marked", vm.string_of(v.data));
+        }
+    });
+}

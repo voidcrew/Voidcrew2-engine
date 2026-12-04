@@ -57,7 +57,18 @@ pub(crate) fn string_reclaim() -> bool {
 }
 
 /// Bytes of live rows copied out of sparse string pages per sweep.
-const COMPACT_BUDGET: usize = 16 << 20;
+const COMPACT_BUDGET: usize = 4 << 20;
+
+fn serial() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTYOND_VALUE_GC_SERIAL").is_some())
+}
+
+/// Run the serial mark after the parallel one and require the same marks (M11).
+fn check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTYOND_VALUE_GC_CHECK").is_some() || cfg!(test))
+}
 
 fn every_tick() -> bool {
     static TICK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -197,15 +208,17 @@ pub(crate) struct ScanState {
     last_tick: Option<u64>,
     deferred: u64,
     guard_totals: [u64; 2],
+    /// Distinct string, appearance and pixloc values in class defaults.
+    class_default_values: Option<std::rc::Rc<Vec<Val>>>,
 }
 
 /// Holder kinds, for the per-holder value counts.
 const HOLDERS: [&str; 9] = ["transient", "globals", "class_defaults", "objects_and_tiles", "lists",
     "animations", "live_appearances", "dead_appearances", "permanent_tables"];
 
-struct Marks {
+pub(crate) struct Marks {
     statics: u32,
-    strings: [Bits; 2],     // [live, table]
+    pub(crate) strings: [Bits; 2],     // [live, table]
     appearances: [Bits; 2],
     pixlocs: Bits,
     names: usize,
@@ -214,6 +227,22 @@ struct Marks {
 }
 
 impl Marks {
+    fn empty_like(&self) -> Self {
+        let n = |b: &Bits| Bits(vec![0; b.0.len()]);
+        Marks { statics: self.statics, strings: [n(&self.strings[0]), n(&self.strings[1])],
+            appearances: [n(&self.appearances[0]), n(&self.appearances[1])], pixlocs: n(&self.pixlocs),
+            names: 0, values: [0; HOLDERS.len()], work: Vec::new() }
+    }
+
+    /// M11: the parallel mark found everything the serial mark found.
+    fn assert_covers(&self, serial: &Marks) {
+        for (kind, mine, theirs) in [("string", &self.strings[0], &serial.strings[0]),
+            ("appearance", &self.appearances[0], &serial.appearances[0]), ("pixloc", &self.pixlocs, &serial.pixlocs)] {
+            let missed = mine.0.iter().zip(&theirs.0).map(|(a, b)| (b & !a).count_ones()).sum::<u32>();
+            assert_eq!(missed, 0, "parallel value scan missed {missed} {kind} ids the serial scan marked");
+        }
+    }
+
     #[inline]
     fn string(&mut self, id: u32, table: usize) {
         if let Some(i) = id.checked_sub(self.statics) { self.strings[table].set(i as usize); }
@@ -279,7 +308,7 @@ impl Vm<'_> {
     }
 
     #[allow(clippy::type_complexity)]
-    fn mark_values(&self) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
+    pub(crate) fn mark_values(&self) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
         let start = std::time::Instant::now();
         let statics = self.strings.len() as u32;
         let strings_len = self.world.dyn_strings.borrow().len();
@@ -299,17 +328,29 @@ impl Vm<'_> {
         }
         if let Some((_, id, _, _)) = self.world.dyn_strings.borrow().last_join { m.string(id, 0); }
         let serial_transient = start.elapsed();
-        // 2. Globals and class defaults.
+        // 2. Globals and class defaults. Class defaults never change after boot,
+        // so the distinct values they hold are collected once.
         for &v in self.world.globals.borrow().iter() { m.value(v, 0, 1); }
-        self.for_each_class_default_value(|v| m.value(v, 0, 2));
-        // 3. Every object row and tile: field names and values.
-        self.heap().for_each_stored(|field, v| { m.name(field, 0); m.value(v, 0, 3); });
-        // 4. Lists: positions and both sides of associations.
-        for items in self.world.dmlists.borrow().allocated() {
-            for &v in items.iter() { m.value(v, 0, 4); }
-        }
-        for tree in self.world.assoc.borrow().allocated() {
-            for (k, v) in tree.iter() { m.value(k, 0, 4); m.value(v, 0, 4); }
+        let defaults = self.value_scan.borrow_mut().class_default_values.get_or_insert_with(|| {
+            let mut seen = std::collections::HashSet::new();
+            self.for_each_class_default_value(|v| if matches!(v.tag, 0x06 | 0x0d | 0x27 | APPEARANCE | PIXLOC_TAG) {
+                seen.insert((v.tag, v.data));
+            });
+            std::rc::Rc::new(seen.into_iter().map(|(tag, data)| Val { tag, data }).collect())
+        }).clone();
+        for v in defaults.iter() { m.value(*v, 0, 2); }
+        // 3-4. Every object row and tile (field names and values) and every list
+        // (positions and both sides of associations): in parallel on the job
+        // pool unless RUSTYOND_VALUE_GC_SERIAL is set.
+        if serial() {
+            self.mark_holders_serial(&mut m);
+        } else {
+            self.mark_holders_parallel(&mut m);
+            if check() {
+                let mut serial_marks = m.empty_like();
+                self.mark_holders_serial(&mut serial_marks);
+                m.assert_covers(&serial_marks);
+            }
         }
         // 5. Animation steps.
         self.world.animations.for_each_value(|v| m.value(v, 0, 5));
@@ -336,6 +377,81 @@ impl Vm<'_> {
         for v in self.wire_defaults.borrow().values().flatten() { m.value(*v, 1, 8); }
         let mark = start.elapsed();
         Ok((m, mark, holders, serial_transient))
+    }
+
+    fn mark_holders_serial(&self, m: &mut Marks) {
+        self.heap().for_each_stored(|field, v| { m.name(field, 0); m.value(v, 0, 3); });
+        for items in self.world.dmlists.borrow().allocated() {
+            for &v in items.iter() { m.value(v, 0, 4); }
+        }
+        for tree in self.world.assoc.borrow().allocated() {
+            for (k, v) in tree.iter() { m.value(k, 0, 4); m.value(v, 0, 4); }
+        }
+    }
+
+    /// The same holders as `mark_holders_serial`, read through a frozen world
+    /// by the job pool: arena slots (deleted ones too, which keep detached
+    /// values), lists, then tile slots, in chunks with atomic bit sets.
+    fn mark_holders_parallel(&self, m: &mut Marks) {
+        let atomic = |bits: &Bits| bits.0.iter().map(|&w| AtomicU64::new(w)).collect::<Vec<_>>();
+        let (strings, appearances, pixlocs) = (atomic(&m.strings[0]), atomic(&m.appearances[0]), atomic(&m.pixlocs));
+        let statics = m.statics;
+        let counts = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]; // objects+tiles, lists, names
+        let set = |words: &[AtomicU64], i: usize| -> bool {
+            let Some(w) = words.get(i / 64) else { return false };
+            let bit = 1u64 << (i % 64);
+            w.load(Relaxed) & bit == 0 && w.fetch_or(bit, Relaxed) & bit == 0
+        };
+        let new_apps = Mutex::new(Vec::new());
+        self.engine.jobs.with_frozen_world(self.world.shared(), |read, cx| {
+            let objects = read.arena_len();
+            let lists = read.lists().len();
+            let tiles_start = objects + lists;
+            let len = tiles_start + read.tile_slots();
+            cx.par_for(len, 4096, |_, range, _| {
+                let mut found = Vec::new();
+                let (mut values, mut list_values, mut names) = (0u64, 0u64, 0u64);
+                let mut value = |v: Val, n: &mut u64| {
+                    *n += 1;
+                    match v.tag {
+                        0x06 | 0x0d | 0x27 => { if let Some(i) = v.data.checked_sub(statics) { set(&strings, i as usize); } }
+                        APPEARANCE => if set(&appearances, v.data as usize) { found.push(v.data); },
+                        PIXLOC_TAG => { set(&pixlocs, v.data as usize); }
+                        _ => {}
+                    }
+                };
+                for index in range {
+                    let mut field_value = |field: u32, v: Val| {
+                        if let Some(i) = field.checked_sub(statics) { names += 1; set(&strings, i as usize); }
+                        value(v, &mut values);
+                    };
+                    if index < objects {
+                        read.allocated_arena_fields(index as u32, &mut field_value);
+                    } else if index < tiles_start {
+                        let id = (index - objects) as u32;
+                        let l = read.lists();
+                        for &v in l.positions(id).unwrap_or_default() { value(v, &mut list_values); }
+                        if let Some(assoc) = l.associations(id) {
+                            for (k, v) in assoc { value(k, &mut list_values); value(v, &mut list_values); }
+                        }
+                    } else if let Some(id) = read.tile_slot(index - tiles_start) {
+                        read.own_fields(id, &mut field_value);
+                    }
+                }
+                counts[0].fetch_add(values, Relaxed);
+                counts[1].fetch_add(list_values, Relaxed);
+                counts[2].fetch_add(names, Relaxed);
+                if !found.is_empty() { new_apps.lock().unwrap().extend(found); }
+            });
+        });
+        let back = |words: Vec<AtomicU64>| Bits(words.into_iter().map(AtomicU64::into_inner).collect());
+        m.strings[0] = back(strings);
+        m.appearances[0] = back(appearances);
+        m.pixlocs = back(pixlocs);
+        m.work.extend(new_apps.into_inner().unwrap());
+        m.values[3] += counts[0].load(Relaxed);
+        m.values[4] += counts[1].load(Relaxed);
+        m.names += counts[2].load(Relaxed) as usize;
     }
 
     fn scan_report(&self, m: &Marks, mark: std::time::Duration, holders: std::time::Duration,
