@@ -6496,10 +6496,11 @@ impl Server {
             self.clients[idx].ui_event("world_reboot_wait", typ, 0);
             // The transport is still sequenced under the old key. Only its
             // next opening handshake can start admission to the new world.
-            if typ == C2S_HANDSHAKE {
-                self.on_handshake(idx, seq, &plain)?;
-            }
-            return Ok(());
+            return match typ {
+                C2S_HANDSHAKE => self.on_handshake(idx, seq, &plain),
+                C2S_QUIT => self.receive_command(idx, typ, plain),
+                _ => Ok(()),
+            };
         }
         if typ == C2S_CONNECTION_TEST {
             return Err(self.answer_connection_test(idx));
@@ -8470,6 +8471,17 @@ mod tests {
         assert_eq!(server.clients.len(), 1);
         assert_eq!(server.clients[0].conn_id, second.connection);
         assert_eq!(server.clients[0].display_key, "door fixture");
+
+        // A fresh world runs the ordinary door check on the carried socket.
+        // Its old, already-consumed pass cannot admit a new DM client.
+        let config = (*server.config).clone();
+        let links = server.recycle_links();
+        returning.read_until(WORLD_REBOOT);
+        let mut restarted = Server::bind_round(config, Some(links), None).unwrap();
+        returning.reopen(&mut restarted);
+        returning.send(&mut restarted, C2S_LOGIN, b"guest");
+        assert!(returning.read_until(S2C_LINK).iter().any(|(kind, _)| *kind == S2C_LINK));
+        assert!(restarted.take_logins().is_empty());
     }
 
     #[test]
@@ -9599,7 +9611,10 @@ mod tests {
         }
 
         fn handshake(server: &mut Server, addr: SocketAddr) -> Self {
-            let mut stream = TcpStream::connect(addr).unwrap();
+            Self::open_stream(server, TcpStream::connect(addr).unwrap())
+        }
+
+        fn open_stream(server: &mut Server, mut stream: TcpStream) -> Self {
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let hs = Self::opening();
             let base = session_key(&hs);
@@ -9610,6 +9625,17 @@ mod tests {
             let plain = decrypt_body(&reply.payload, base).unwrap();
             let key = login_key(base, &plain[11..]);
             Self { stream, reader, key, seq: 7 }
+        }
+
+        fn reopen(&mut self, server: &mut Server) {
+            let opening = Self::opening();
+            self.send(server, C2S_HANDSHAKE, &opening.encode());
+            assert!(server.take_logins().is_empty());
+            let reply = recv_handshake(server, &mut self.stream, &mut self.reader);
+            assert_eq!(reply.typ, S2C_HANDSHAKE);
+            let base = session_key(&opening);
+            let plain = decrypt_body(&reply.payload, base).unwrap();
+            self.key = login_key(base, &plain[11..]);
         }
 
         pub(super) fn login(server: &mut Server, addr: SocketAddr) -> Self {
@@ -9647,6 +9673,34 @@ mod tests {
             self.stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             quiet
         }
+    }
+
+    #[test]
+    fn connections_can_arrive_and_leave_during_reboot() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
+        let mut server = Server::bind(config.clone()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut quitting = MockClient::login(&mut server, addr);
+        let first = server.take_logins().pop().unwrap().connection;
+        assert!(server.bind_vm_client(first, 11));
+        let leaving = MockClient::login(&mut server, addr);
+        let second = server.take_logins().pop().unwrap().connection;
+        assert!(server.bind_vm_client(second, 12));
+
+        let links = server.recycle_links();
+        quitting.read_until(WORLD_REBOOT);
+        drop(leaving);
+        let incoming = TcpStream::connect(addr).unwrap();
+        let mut server = Server::bind_round(config, Some(links), None).unwrap();
+        quitting.send(&mut server, C2S_QUIT, &[]);
+        assert_eq!(quitting.read_until(S2C_QUIT).last().unwrap().1, [0, 0]);
+        let mut arriving = MockClient::open_stream(&mut server, incoming);
+        arriving.send(&mut server, C2S_LOGIN, b"guest");
+        let logins = server.take_logins();
+        assert_eq!(logins.len(), 1);
+        assert!(logins[0].connection > second);
+        assert!(server.clients.iter().all(|c| c.conn_id != second));
+        assert!(server.take_closed_clients().is_empty());
     }
 
     #[derive(Clone, Copy)]
@@ -9689,14 +9743,7 @@ mod tests {
                 peer.read_until(WORLD_REBOOT);
                 server = Server::bind_round(config, Some(links), None).unwrap();
                 server.set_world(scene());
-                let opening = MockClient::opening();
-                peer.send(&mut server, C2S_HANDSHAKE, &opening.encode());
-                assert!(server.take_logins().is_empty());
-                let reply = recv_handshake(&mut server, &mut peer.stream, &mut peer.reader);
-                assert_eq!(reply.typ, S2C_HANDSHAKE);
-                let base = session_key(&opening);
-                let plain = decrypt_body(&reply.payload, base).unwrap();
-                peer.key = login_key(base, &plain[11..]);
+                peer.reopen(&mut server);
                 peer.send(&mut server, C2S_LOGIN, b"guest");
             }
         }
