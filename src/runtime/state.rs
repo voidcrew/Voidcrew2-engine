@@ -2882,6 +2882,8 @@ pub(crate) struct Vm<'a> {
     /// Interned string id of the atom `transform` var, whose value is copied on
     /// read like BYOND's built-in matrix-valued vars.
     pub(crate) transform_id: u32,
+    /// Interned ids of the `/matrix` vars a..f, resolved once (`matrix_field_ids`).
+    pub(crate) matrix_field_ids: std::cell::OnceCell<[u32; 6]>,
     /// Open `/savefile` handles and their trees (`savefile_vm.rs`).
     pub(crate) savefiles: RefCell<super::savefile_vm::SavefileStore>,
     /// Per class: the declared vars a savefile's default `Write()` stores, in
@@ -4054,6 +4056,7 @@ pub(super) mod multi_vm_tests {
                 shared_transform: Cell::new(u32::MAX),
                 shared_transform_end: 0,
                 transform_id: id_of("transform"),
+                matrix_field_ids: std::cell::OnceCell::new(),
                 savefiles: RefCell::new(SavefileStore::new(1667)),
                 class_saved_vars: Rc::new(vec![Vec::new(); class_count]),
                 config_sets: RefCell::new(HashMap::new()),

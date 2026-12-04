@@ -1381,6 +1381,17 @@ impl<'a> Vm<'a> {
         named: &[(String, Val)],
         f: &Frame,
     ) -> Option<Val> {
+        // `/matrix` is built on every transform write and matrix(): no per-call
+        // interning. Same fields as the general path below.
+        if path == "/matrix" {
+            let source = match argv {
+                [] => None,
+                [m] => self.matrix_components(f, *m),
+                [..] if argv.len() == 6 => Some(std::array::from_fn(|i| argv[i].as_f32())),
+                _ => None,
+            };
+            return Some(self.alloc_matrix(f, source.unwrap_or(super::builtins::MATRIX_IDENTITY), named));
+        }
         // Defaults from the DM reference for each built-in datum. `channel`,
         // `wait` and `repeat` are null until set, which is what dd.exe reports.
         let defaults: &[(&str, Val)] = match path {
