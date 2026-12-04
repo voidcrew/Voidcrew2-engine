@@ -68,6 +68,18 @@ var/global/cov_wait_log = ""
 	proc/outer()
 		return inner(3, 4)
 
+	proc/check_meta()
+		var/ct = "[callee.type]"
+		var/ci = istype(callee, /callee)
+		name = "orig"
+		var/err = 0
+		var/c_dyn = callee
+		try
+			c_dyn:name = "mut"
+		catch(var/exception/e)
+			err = 1
+		return "[ct]|[ci]|err=[err]|src_name=[name]"
+
 /mob/cov_verb_meta
 	verb/v_meta()
 		set name = "Meta Verb"
@@ -257,3 +269,8 @@ var/global/cov_wait_log = ""
 	var/via_vars = b2.vars["s"]
 	b1.vars["s"] = 300
 	return "via=[via_vars]|b1=[b1.s]|b2=[b2.s]"
+
+// @cov ref:/proc/var/callee
+/proc/t19()
+	var/datum/cov_op_callee/c = new
+	return c.check_meta()

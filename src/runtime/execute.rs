@@ -1029,12 +1029,13 @@ impl<'a> Vm<'a> {
     /// istype(v, ty) for a type value `ty`.
     pub(crate) fn istype_value(&self, f: &Frame, v: Val, ty: Val) -> bool {
         if ty.tag == 0x59 {
-            // /vector and /alist share the tag; the class says which.
-            if self.class_paths.get(ty.data as usize).is_some_and(|p| p == "/alist") {
-                v.tag == 0x28 && f.lists().is_alist(v.data)
-            } else {
-                v.tag == VEC_TAG
-            }
+            // /vector, /alist, /callee, and /pixloc share tag 0x59; the class path says which.
+            return match self.class_paths.get(ty.data as usize).map(String::as_str) {
+                Some("/alist") => v.tag == 0x28 && f.lists().is_alist(v.data),
+                Some("/vector") => v.tag == VEC_TAG,
+                Some("/callee") => v.tag == PROC_REF,
+                _ => false,
+            };
         } else if ty.tag == 0x28 {
             // `/list` type, as pushed for istype(x, /list) and for the implicit
             // form istype(L) on a `var/list/L`. Only list values match, as in
@@ -6949,8 +6950,13 @@ impl<'a> Vm<'a> {
 
     fn write_receiver(&self, f: &Frame, owner: Val, member: &Var) -> Result<(), String> {
         f.set_cache(owner);
-        if let Var::Field(id) = *member && matches!(owner.tag, 0x00 | 0x06 | 0x2A) {
-            return Err(format!("Cannot modify {}.{}.", self.describe_arg(f, owner), self.string_of(id)));
+        if let Var::Field(id) = *member {
+            if matches!(owner.tag, 0x00 | 0x06 | 0x2A) {
+                return Err(format!("Cannot modify {}.{}.", self.describe_arg(f, owner), self.string_of(id)));
+            }
+            if owner.tag == PROC_REF {
+                return Err(format!("Cannot write to callee.{}.", self.string_of(id)));
+            }
         }
         Ok(())
     }
@@ -7116,6 +7122,9 @@ impl<'a> Vm<'a> {
         }
         // `P.x = 1` through a typepath value (dd.exe: "Cannot modify /obj/item.x.").
         let cache = f.cache.get();
+        if let Var::Field(id) = var && cache.tag == PROC_REF {
+            return Err(format!("Cannot write to callee.{}.", self.string_of(id)));
+        }
         if let Var::Field(id) = var
             && matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20)
             && let Some(path) = self.class_paths.get(cache.data as usize)
