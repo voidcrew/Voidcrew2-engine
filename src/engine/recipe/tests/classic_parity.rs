@@ -1646,3 +1646,313 @@ fn beach_classic_recipe_matches_planet_define() {
 fn proof_beach_20x3() {
     beach_fixture().verify(&[123, 255, 510], SEEDS_FULL, true);
 }
+
+fn jungle_fixture() -> Fixture {
+    let dirt_waste = 100u32;
+    let grass_jungle = 101;
+    let dirt_dark = 102;
+    let water_jungle = 103;
+    let dirt_jungle = 104;
+    let rock_jungle = 105;
+
+    let area_jungle = 120u32;
+    let area_cave = 121;
+
+    let b_waste = 140u32;
+    let b_plains = 141;
+    let b_mud = 142;
+    let b_jungle = 143;
+    let b_water = 144;
+    let b_cave = 145;
+    let b_cave_dirt = 146;
+    let b_lush = 147;
+
+    let bush = 150u32;
+    let vine = 151;
+    let ladder = 152;
+    let jungle_mob = 153;
+    let spawner_jungle = 154;
+
+    let ruin_a = 180u32;
+    let ruin_b = 181;
+
+    let mut paths = BTreeMap::from([
+        ("/turf/open/misc/dirt/jungle/wasteland".into(), (10u8, dirt_waste)),
+        ("/turf/open/misc/grass/jungle".into(), (10, grass_jungle)),
+        ("/turf/open/misc/dirt/jungle/dark".into(), (10, dirt_dark)),
+        ("/turf/open/water/jungle".into(), (10, water_jungle)),
+        ("/turf/open/misc/dirt/jungle".into(), (10, dirt_jungle)),
+        ("/turf/closed/mineral/random/jungle".into(), (10, rock_jungle)),
+        ("/area/overmap_encounter/planetoid/jungle".into(), (11, area_jungle)),
+        ("/area/overmap_encounter/planetoid/cave".into(), (11, area_cave)),
+        ("/datum/biome/jungle_wasteland".into(), (32, b_waste)),
+        ("/datum/biome/jungle/plains".into(), (32, b_plains)),
+        ("/datum/biome/mudlands".into(), (32, b_mud)),
+        ("/datum/biome/jungle".into(), (32, b_jungle)),
+        ("/datum/biome/jungle/water".into(), (32, b_water)),
+        ("/datum/biome/cave/jungle".into(), (32, b_cave)),
+        ("/datum/biome/cave/jungle/dirt".into(), (32, b_cave_dirt)),
+        ("/datum/biome/cave/lush".into(), (32, b_lush)),
+        ("/obj/structure/flora/bush/jungle".into(), (9, bush)),
+        ("/obj/structure/flora/rock/jungle".into(), (9, vine)),
+        ("/obj/structure/ladder/cave".into(), (9, ladder)),
+        ("/obj/effect/spawner/random/jungle_mob".into(), (9, jungle_mob)),
+        ("/obj/structure/spawner/planetary/jungle".into(), (9, spawner_jungle)),
+        ("/datum/map_template/ruin/jungle/temple".into(), (32, ruin_a)),
+        ("/datum/map_template/ruin/jungle/camp".into(), (32, ruin_b)),
+    ]);
+    let mut mineral_scans = BTreeMap::new();
+    let (minerals, anomalies) = common_ore_and_anomalies(&mut paths, &mut mineral_scans);
+
+    let mut tile_classes = BTreeMap::new();
+    for floor in [dirt_waste, grass_jungle, dirt_dark, water_jungle, dirt_jungle] {
+        tile_classes.insert(
+            floor,
+            TileClass {
+                gas: Some("o2=22;n2=82;TEMP=298".into()),
+                base_icon_state: "jungle".into(),
+                image: 1,
+                ancestors: vec![floor],
+                ..Default::default()
+            },
+        );
+    }
+    tile_classes.insert(
+        rock_jungle,
+        TileClass {
+            dense: true,
+            opaque: true,
+            mineral_floor: Some(dirt_jungle),
+            mineral_amount: 3,
+            smoothing_flags: 1,
+            smoothing_groups: vec![1],
+            can_smooth_with: vec![1],
+            base_icon_state: "rock".into(),
+            image: 4,
+            ancestors: vec![rock_jungle],
+            ..Default::default()
+        },
+    );
+
+    let band_weights: [[u32; 3]; 9] = [
+        [110, 80, 50], [40, 40, 36], [16, 20, 24], [16, 20, 24],
+        [8, 16, 24], [5, 12, 20], [2, 6, 12], [2, 4, 8], [1, 2, 2],
+    ];
+    let chances = [8u8, 12, 16];
+    // Jungle ore wall has NO special turf veins (ordinary profile only).
+    let jungle_profiles: [OreProfile; 3] = std::array::from_fn(|b| OreProfile {
+        chance: chances[b],
+        choices: vec![
+            (OrePick::Mineral(200), band_weights[0][b]),
+            (OrePick::Mineral(201), band_weights[1][b]),
+            (OrePick::Mineral(202), band_weights[2][b]),
+            (OrePick::Mineral(203), band_weights[3][b]),
+            (OrePick::Mineral(204), band_weights[4][b]),
+            (OrePick::Mineral(205), band_weights[5][b]),
+            (OrePick::Mineral(206), band_weights[6][b]),
+            (OrePick::Mineral(207), band_weights[7][b]),
+            (OrePick::Mineral(208), band_weights[8][b]),
+        ],
+    });
+    let mut walls = BTreeMap::new();
+    walls.insert(rock_jungle, jungle_profiles);
+
+    let terrain = PlanetSpec {
+        v: 2,
+        name: "/datum/planet/jungle".into(),
+        mountain_height: 0.85,
+        perlin_zoom: 65.,
+        heat_shares: vec![20., 20., 20., 5., 15., 20.],
+        cave_heat_shares: vec![25., 25., 25., 25.],
+        humidity_shares: vec![20., 20., 20., 20., 20.],
+        ca: CaParams { initial_closed_chance: 45, iterations: 20, birth_limit: 4, death_limit: 3 },
+        biomes: vec![
+            BiomeSpec { key: b_waste, open: vec![(dirt_waste, 1)], closed: vec![] },
+            BiomeSpec { key: b_plains, open: vec![(grass_jungle, 2), (dirt_jungle, 1)], closed: vec![] },
+            BiomeSpec { key: b_mud, open: vec![(dirt_dark, 1)], closed: vec![] },
+            BiomeSpec { key: b_jungle, open: vec![(grass_jungle, 3), (dirt_dark, 1)], closed: vec![] },
+            BiomeSpec { key: b_water, open: vec![(water_jungle, 1)], closed: vec![] },
+            BiomeSpec { key: b_cave, open: vec![(dirt_jungle, 1)], closed: vec![(rock_jungle, 1)] },
+            BiomeSpec { key: b_cave_dirt, open: vec![(dirt_dark, 1)], closed: vec![(rock_jungle, 1)] },
+            BiomeSpec { key: b_lush, open: vec![(grass_jungle, 1), (water_jungle, 1)], closed: vec![(rock_jungle, 1)] },
+        ],
+        overworld: vec![
+            vec![0, 0, 1, 1, 2],
+            vec![0, 1, 1, 2, 2],
+            vec![1, 1, 2, 2, 3],
+            vec![3, 2, 4, 4, 2],
+            vec![1, 3, 3, 3, 3],
+            vec![3, 3, 2, 4, 4],
+        ],
+        caves: vec![
+            vec![5, 5, 5, 5, 5],
+            vec![6, 6, 6, 6, 6],
+            vec![6, 6, 5, 5, 5],
+            vec![5, 6, 7, 7, 7],
+        ],
+    };
+
+    let mut spec = PlanetSpecV2::new(terrain).unwrap();
+    spec.ore = OreSpec { walls, minerals };
+    spec.tile_classes = tile_classes;
+    spec.dock_strip_rows = 54;
+    spec.rivers = None;
+    spec.ruins = Pool {
+        budget: 30.,
+        minerals: 15.,
+        entries: vec![
+            Candidate {
+                kind: ruin_a, group: "temple".into(), width: 14, height: 14, cost: 12., minerals: 0.,
+                weight: 10., duplicates: false, forced: true, unpickable: false, exclude: vec![], linked: vec![],
+            },
+            Candidate {
+                kind: ruin_b, group: "camp".into(), width: 10, height: 10, cost: 8., minerals: 4.,
+                weight: 8., duplicates: true, forced: false, unpickable: false, exclude: vec![], linked: vec![],
+            },
+        ],
+    };
+    spec.structure_parents = BTreeMap::from([
+        (bush, vec![bush]), (vine, vec![vine]), (ladder, vec![ladder]),
+        (jungle_mob, vec![jungle_mob]), (spawner_jungle, vec![spawner_jungle]),
+    ]);
+    let pop = BiomePopulation {
+        flora: vec![(Spawn::Structure(bush), 25)],
+        features: vec![(Spawn::Structure(vine), 40), (Spawn::Ladder(ladder), 4)],
+        mobs: vec![(Spawn::Type(jungle_mob), 35), (Spawn::Spawner(spawner_jungle), 2)],
+        dangerous: vec![(Spawn::Spawner(spawner_jungle), 1)],
+        megafauna: vec![],
+        flora_chance: 5., feature_chance: 2., mob_chance: 3.,
+    };
+    for &bk in &[b_waste, b_plains, b_mud, b_jungle, b_water, b_cave, b_cave_dirt, b_lush] {
+        spec.population.insert(bk, pop.clone());
+    }
+    spec.bands = std::array::from_fn(|i| ZoneBand {
+        mob_chance_mult: [1., 1.3, 1.6][i],
+        mob_upgrade_prob: [0., 20., 40.][i],
+        spawner_budget: 3,
+        anomaly_budget: 1 + i as u16,
+        megafauna_allowed: i != 0,
+        anomalies: anomalies.clone(),
+    });
+    spec.level_specs = levels::defaults(&spec.terrain);
+
+    let doc_json = r#"{
+      "recipe": 1,
+      "name": "/datum/planet/jungle",
+      "sizes": {"min": 123, "max": 510},
+      "levels": ["surface"],
+      "params": {"mountain_height": 0.85, "mob_chance_mult": [1, 1.3, 1.6], "mob_upgrade": [0, 20, 40], "ruin_budget": 30},
+      "kinds": {"surface": "turfs"},
+      "layers": {
+        "fields": ["heat", "humidity", "height"],
+        "masks": ["cave", "closed"],
+        "tags": {
+          "heat_band":  {"levels": ["surface"], "values": ["coldest", "cold", "warm", "temperate", "hot", "hottest"]},
+          "cave_band":  {"levels": ["surface"], "values": ["coldest_cave", "cold_cave", "warm_cave", "hot_cave"]},
+          "humid_band": {"levels": ["surface"], "values": ["lowest", "low", "medium", "high", "highest"]},
+          "biome":      {"levels": ["surface"], "values": "biomes"}
+        }
+      },
+      "areas": {"surface": "/area/overmap_encounter/planetoid/jungle", "cave": "/area/overmap_encounter/planetoid/cave"},
+      "biomes": {
+        "waste": {
+          "key": "/datum/biome/jungle_wasteland",
+          "open": [["/turf/open/misc/dirt/jungle/wasteland", 1]],
+          "flora": {"chance": 5, "list": [["/obj/structure/flora/bush/jungle", 25]]},
+          "features": {"chance": 2, "list": [["/obj/structure/flora/rock/jungle", 40], ["/obj/structure/ladder/cave", 4]]},
+          "mobs": {"chance": 3, "list": [["/obj/effect/spawner/random/jungle_mob", 35], ["/obj/structure/spawner/planetary/jungle", 2]]},
+          "dangerous": [["/obj/structure/spawner/planetary/jungle", 1]]
+        },
+        "plains":    {"key": "/datum/biome/jungle/plains", "inherit": "waste", "open": [["/turf/open/misc/grass/jungle", 2], ["/turf/open/misc/dirt/jungle", 1]]},
+        "mud":       {"key": "/datum/biome/mudlands", "inherit": "waste", "open": [["/turf/open/misc/dirt/jungle/dark", 1]]},
+        "jungle":    {"key": "/datum/biome/jungle", "inherit": "waste", "open": [["/turf/open/misc/grass/jungle", 3], ["/turf/open/misc/dirt/jungle/dark", 1]]},
+        "water":     {"key": "/datum/biome/jungle/water", "inherit": "waste", "open": [["/turf/open/water/jungle", 1]]},
+        "cave":      {"key": "/datum/biome/cave/jungle", "inherit": "waste", "open": [["/turf/open/misc/dirt/jungle", 1]], "closed": [["/turf/closed/mineral/random/jungle", 1]]},
+        "cave_dirt": {"key": "/datum/biome/cave/jungle/dirt", "inherit": "cave", "open": [["/turf/open/misc/dirt/jungle/dark", 1]]},
+        "lush":      {"key": "/datum/biome/cave/lush", "inherit": "cave", "open": [["/turf/open/misc/grass/jungle", 1], ["/turf/open/water/jungle", 1]]}
+      },
+      "stages": [
+        {"stage": "classic_climate", "level": "surface", "zoom": 65, "out": {"heat": "heat", "humidity": "humidity", "height": "height"}},
+        {"stage": "automaton", "level": "surface", "out": "closed", "fill": 45, "iterations": 20, "birth": 4, "death": 3},
+        {"stage": "fields", "level": "surface", "set": [["cave", "height > mountain_height"]]},
+        {"stage": "bands", "level": "surface", "out": "heat_band", "field": "heat", "shares": [20, 20, 20, 5, 15, 20]},
+        {"stage": "bands", "level": "surface", "out": "cave_band", "field": "heat", "shares": [25, 25, 25, 25]},
+        {"stage": "bands", "level": "surface", "out": "humid_band", "field": "humidity", "shares": [20, 20, 20, 20, 20]},
+        {"stage": "biome", "level": "surface", "out": "biome", "rules": [
+          {"when": "cave", "rows": "cave_band", "cols": "humid_band", "table": [
+            ["cave","cave","cave","cave","cave"],
+            ["cave_dirt","cave_dirt","cave_dirt","cave_dirt","cave_dirt"],
+            ["cave_dirt","cave_dirt","cave","cave","cave"],
+            ["cave","cave_dirt","lush","lush","lush"]
+          ]},
+          {"rows": "heat_band", "cols": "humid_band", "table": [
+            ["waste","waste","plains","plains","mud"],
+            ["waste","plains","plains","mud","mud"],
+            ["plains","plains","mud","mud","jungle"],
+            ["jungle","mud","water","water","mud"],
+            ["plains","jungle","jungle","jungle","jungle"],
+            ["jungle","jungle","mud","water","water"]
+          ]}
+        ]},
+        {"stage": "terrain", "level": "surface", "biome": "biome", "closed": "closed", "cave": "cave", "areas": {"surface": "surface", "cave": "cave"}},
+        {"stage": "ore", "level": "surface", "chance": [8, 12, 16],
+         "profile": {
+           "/obj/item/stack/ore/iron": [110, 80, 50], "/obj/item/stack/ore/plasma": [40, 40, 36],
+           "/obj/item/stack/ore/silver": [16, 20, 24], "/obj/item/stack/ore/titanium": [16, 20, 24],
+           "/obj/item/stack/ore/gold": [8, 16, 24], "/obj/item/stack/ore/uranium": [5, 12, 20],
+           "/obj/item/stack/ore/diamond": [2, 6, 12], "/obj/item/stack/ore/bluespace_crystal": [2, 4, 8],
+           "/obj/item/stack/ore/bananium": [1, 2, 2]
+         },
+         "spread": {"/obj/item/stack/ore/iron": 20, "/obj/item/stack/ore/plasma": 8, "/obj/item/stack/ore/silver": 5, "/obj/item/stack/ore/gold": 5, "/obj/item/stack/ore/titanium": 5, "/obj/item/stack/ore/uranium": 5},
+         "amount": [1, 3],
+         "walls": {"/turf/closed/mineral/random/jungle": {"specials": []}}},
+        {"stage": "dock_strip", "level": "surface", "rows": 54},
+        {"stage": "ruins", "level": "surface", "theme": "jungle", "budget": "ruin_budget", "mineral_budget": 15, "tries": 100, "margin": 22, "templates": [
+          {"type": "/datum/map_template/ruin/jungle/temple", "id": "temple", "width": 14, "height": 14, "cost": 12, "mineral_cost": 0, "weight": 10, "duplicates": 0, "forced": 1, "unpickable": 0, "exclude": [], "linked": []},
+          {"type": "/datum/map_template/ruin/jungle/camp", "id": "camp", "width": 10, "height": 10, "cost": 8, "mineral_cost": 4, "weight": 8, "duplicates": 1, "forced": 0, "unpickable": 0, "exclude": [], "linked": []}
+        ]},
+        {"stage": "scatter", "level": "surface", "order": "scan", "where": "not river and kind in biome.open",
+         "rolls": [
+           {"chance": "biome.flora.chance", "pick": "biome.flora.list", "as": "object"},
+           {"chance": "biome.features.chance", "pick": "biome.features.list", "as": "object", "unique_within": 7, "never": ["/obj/structure/ladder"], "hand_over": {"parent": "/obj/structure/spawner", "to": "spawners"}}
+         ]},
+        {"stage": "fauna", "level": "surface", "mode": "classic", "where": "not river and kind in biome.open and not placed",
+         "chance": "biome.mobs.chance * mob_chance_mult", "pick": "biome.mobs.list",
+         "upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"},
+         "megafauna": {"marker": "megafauna", "bands": [1, 2], "rerolls": 10, "pick": "biome.megafauna", "max": 1},
+         "spawners": {"parent": "/obj/structure/spawner", "budget": [3, 3, 3], "spacing": 24},
+         "anomalies": {"budget": [1, 2, 3], "spacing": 20, "tries": 400, "list": [
+           ["/obj/effect/anomaly/flux/planetary", 25], ["/obj/effect/anomaly/grav/planetary", 25],
+           ["/obj/effect/anomaly/hallucination/planetary", 25], ["/obj/effect/anomaly/pyro/planetary", 25],
+           ["/obj/effect/anomaly/bioscrambler/planetary", 12], ["/obj/effect/anomaly/ectoplasm/planetary", 12],
+           ["/obj/effect/anomaly/dimensional/planetary", 12], ["/obj/effect/anomaly/bluespace/planetary", 5],
+           ["/obj/effect/anomaly/bhole/planetary", 5]
+         ]},
+         "avoid": "no_ruin"}
+      ]
+    }"#
+    .into();
+
+    Fixture {
+        name: "jungle",
+        spec,
+        doc_json,
+        paths,
+        mineral_scans,
+        ladders: vec![ladder],
+        spawners: vec![spawner_jungle],
+        structures: vec![bush, vine],
+        levels: 1,
+    }
+}
+
+#[test]
+fn jungle_classic_recipe_matches_planet_define() {
+    jungle_fixture().verify(&[123, 255, 510], SEEDS_FAST, false);
+}
+
+#[test]
+#[ignore]
+fn proof_jungle_20x3() {
+    jungle_fixture().verify(&[123, 255, 510], SEEDS_FULL, true);
+}
