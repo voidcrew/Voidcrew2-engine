@@ -48,7 +48,9 @@ pub(crate) mod signal_dispatch;
 mod spatial;
 mod state;
 #[cfg(test)]
-pub(crate) use state::multi_vm_tests::{with_test_vm, with_world_arg_test_vm};
+pub(crate) use state::multi_vm_tests::{
+    TestClassDefault, with_custom_classes_vm, with_test_vm, with_world_arg_test_vm,
+};
 pub(crate) mod statpanel;
 mod string_archive;
 pub(crate) mod strings;

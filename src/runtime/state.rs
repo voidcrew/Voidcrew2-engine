@@ -3365,6 +3365,79 @@ pub(super) mod multi_vm_tests {
         test(&mut fixture.vm());
     }
 
+    pub(crate) enum TestClassDefault<'a> {
+        Text(&'a str),
+        ClassPath(u8, &'a str),
+    }
+
+    /// Borrow an in-process VM fixture extended with extra DM class paths and default field values.
+    pub(crate) fn with_custom_classes_vm(
+        extra_classes: &[(&str, &str)],
+        extra_defaults: &[(&str, &str, TestClassDefault<'_>)],
+        test: impl FnOnce(&mut Vm<'_>),
+    ) {
+        let mut fixture = TestFixture::new(&ProbeConfig {
+            dmb_version: 516,
+            tag: "classic recipe fixture",
+            ..Default::default()
+        });
+        for &(path, parent) in extra_classes {
+            if fixture.class_paths.iter().any(|p| p == path) {
+                continue;
+            }
+            let parent_id = fixture
+                .class_paths
+                .iter()
+                .position(|p| p == parent)
+                .unwrap_or_else(|| panic!("missing parent class {parent} for {path}"))
+                as u32;
+            let obj_name = path.rsplit('/').next().unwrap_or(path).to_owned();
+            fixture.type_order.push(fixture.class_paths.len());
+            fixture.class_paths.push(path.to_owned());
+            fixture.class_obj_names.push(obj_name);
+            fixture.class_parents.push(parent_id);
+        }
+        let mut intern = |s: &str| -> u32 {
+            if let Some(i) = fixture.strings.iter().position(|x| x == s) {
+                return i as u32;
+            }
+            let id = fixture.strings.len() as u32;
+            fixture.strings.push(s.to_owned());
+            fixture.string_raw.push(s.as_bytes().to_vec());
+            id
+        };
+        let mut prepared_defaults: Vec<(usize, u32, Val)> = Vec::new();
+        for (class_path, field_name, val) in extra_defaults {
+            let cid = fixture
+                .class_paths
+                .iter()
+                .position(|p| p == class_path)
+                .unwrap_or_else(|| panic!("missing class {class_path} for default {field_name}"));
+            let fid = intern(field_name);
+            let encoded = match val {
+                TestClassDefault::Text(s) => Val {
+                    tag: 6,
+                    data: intern(s),
+                },
+                TestClassDefault::ClassPath(tag, target) => {
+                    let tid = fixture
+                        .class_paths
+                        .iter()
+                        .position(|p| p == target)
+                        .unwrap_or_else(|| panic!("missing target class {target}"))
+                        as u32;
+                    Val {
+                        tag: *tag,
+                        data: tid,
+                    }
+                }
+            };
+            prepared_defaults.push((cid, fid, encoded));
+        }
+        let mut vm = fixture.vm_with_defaults(&prepared_defaults);
+        test(&mut vm);
+    }
+
     #[test]
     fn formatted_winset_owns_its_bytes_and_held_text_keeps_its_id() {
         let mut fixture = TestFixture::new(&ProbeConfig { dmb_version: 516, tag: "winset text", ..Default::default() });
@@ -3730,6 +3803,10 @@ pub(super) mod multi_vm_tests {
         }
 
         fn vm(&self) -> Vm<'_> {
+            self.vm_with_defaults(&[])
+        }
+
+        fn vm_with_defaults(&self, extra_defaults: &[(usize, u32, Val)]) -> Vm<'_> {
             let id_of = |name: &str| self.id_of(name);
             let class_count = self.class_paths.len();
             let probe_vars = vec![
@@ -3748,6 +3825,15 @@ pub(super) mod multi_vm_tests {
             ];
             probe_defaults.sort_by_key(|(id, _)| *id);
             class_defaults[4] = probe_defaults.clone();
+            for &(cid, fid, val) in extra_defaults {
+                let row = &mut class_defaults[cid];
+                if let Some(slot) = row.iter_mut().find(|(k, _)| *k == fid) {
+                    slot.1 = val;
+                } else {
+                    row.push((fid, val));
+                    row.sort_by_key(|(k, _)| *k);
+                }
+            }
             let mut class_var_order = vec![Vec::new(); class_count];
             class_var_order[4] = probe_vars;
             let class_tags: Vec<u8> = self.class_paths.iter().map(|p| class_type_tag(p)).collect();

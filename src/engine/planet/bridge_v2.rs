@@ -678,6 +678,21 @@ impl Output {
             .is_some_and(|l| l.level.plans.recipe.is_some())
     }
 
+    #[cfg(test)]
+    pub(crate) fn generated_levels(&self) -> Vec<&emit::GeneratedLevel> {
+        self.levels.iter().map(|l| &l.level).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn special_ore(&self) -> &BTreeSet<TypeId> {
+        &self.special_ore
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_authored(&self) -> bool {
+        self.is_authored_recipe()
+    }
+
     pub(crate) fn from_generated(
         levels: Vec<emit::GeneratedLevel>,
         hash: u64,

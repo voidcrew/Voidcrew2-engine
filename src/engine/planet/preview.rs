@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-mod decode;
+pub(crate) mod decode;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Scene {
