@@ -1,4 +1,5 @@
-//! Stage-one terrain generation in planet-local coordinates.
+//! Planet generation in planet-local coordinates: the v2 front end, the terrain, ore, river,
+//! population and ruin stages it shares with recipes, and the level commit.
 
 pub(crate) mod bridge;
 pub(crate) mod caves;
