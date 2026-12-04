@@ -86,3 +86,16 @@ world
 /proc/t6()
 	var/c = world.vars["contents"]
 	return "islist=[islist(c)]|nonnull=[!isnull(c)]|same=[c == world.contents]"
+
+// @cov ref:/world/var/view
+/proc/t7()
+	var/turf/center = locate(4, 4, 1)
+	var/v1 = length(view(center))
+	var/ro = 0
+	try
+		world.vars["view"] = 1
+	catch(var/exception/e1)
+		ro = 1
+	var/v2 = length(view(center))
+	var/cur = world.view
+	return "v1=[v1]|ro=[ro]|v2=[v2]|cur=[cur]"

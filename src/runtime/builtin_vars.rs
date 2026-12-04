@@ -30,7 +30,7 @@ pub(super) fn is_rule_var(name: &str) -> bool {
             | "computer_id" | "connection" | "loc" | "x" | "y" | "z" | "screen_loc" | "locs"
             | "mouse_pointer_icon" | "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer"
             | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "show_popup_menus" | "control_freak" | "show_verb_panel"
-            | "tag"
+            | "tag" | "view"
     )
 }
 

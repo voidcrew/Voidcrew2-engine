@@ -37,20 +37,6 @@ var/global/gap_wv_err_parent = 0
 	var/obj/gap_wv_marker/m = null
 	m.name = "x"
 
-// @cov ref:/world/var/view
-// @note world.vars["view"] accepts runtime write without updating view()
-/proc/t2()
-	var/turf/center = locate(4, 4, 1)
-	var/v1 = length(view(center))
-	var/ro = 0
-	try
-		world.vars["view"] = 1
-	catch(var/exception/e1)
-		ro = 1
-	var/v2 = length(view(center))
-	var/cur = world.view
-	return "v1=[v1]|ro=[ro]|v2=[v2]|cur=[cur]"
-
 // @cov ref:/world/var/cache_lifespan
 // @note world.cache_lifespan reads null instead of DD write-only error
 /proc/t3()
