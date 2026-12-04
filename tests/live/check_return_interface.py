@@ -1,8 +1,8 @@
-"""Check both UI streams in a clean disconnect/return on a small loopback world.
+"""Check wire delivery and decoded map state on a clean disconnect and return.
 
 Compile return_interface.dme in a temporary fixture directory first. Run under
 the project's small-world gate. Each receipt retains only counts and fixed
-fixture markers, including the headless client's simulated browser callback.
+fixture markers. Panel mounting and rendered chat require a real browser.
 """
 import argparse
 import hashlib
@@ -32,7 +32,8 @@ def check_stream(raw, picture_path, visit):
     name = lambda row: looks.get(str(row["appearance"]), {}).get("name", "")
     cells = [cell for cell in picture["cells"] if cell["in_bounds"]]
     return {
-        "ready": summary["ready"] == 1 and summary["disconnects"] == 0,
+        "player_bound": summary["ready"] == 1 and summary["disconnects"] == 0,
+        "browser_check": summary.get("browser_check"),
         "frames": frames,
         "picture": picture["marker"] == f"joined-{visit}" and not picture["decode_errors"],
         "floor_cells": sum(name(cell).endswith("return floor") for cell in cells),
@@ -71,11 +72,12 @@ def observe(dmb, server, client, out, port):
     checks = {
         "same_mob_returned": "joined 1 1" in markers and "joined 2 2" in markers,
         "skin_replies": all(f"skin {i} 1" in markers for i in (1, 2)),
-        "headless_chat_callbacks": all(f"ready {i}" in markers for i in (1, 2)),
+        "no_synthetic_browser_callbacks": not any(s.startswith(("ready ", "document ")) for s in markers),
+        "browser_requires_native_check": all(v["browser_check"] == "requires_real_browser" for v in visits),
         "client_command": [v["reconnect_commands"] for v in visits] == [1, 0],
-        "interface_and_scene": all(v["ready"] and v["picture"] and all(v["frames"].values())
-                                   and v["floor_cells"] == 9 and v["eye"] == [2, 2, 1]
-                                   and v["hud_badges"] == 1 for v in visits),
+        "wire_interface_and_scene": all(v["player_bound"] and v["picture"] and all(v["frames"].values())
+                                        and v["floor_cells"] == 9 and v["eye"] == [2, 2, 1]
+                                        and v["hud_badges"] == 1 for v in visits),
     }
     return {"server_sha256": hashlib.sha256(server.read_bytes()).hexdigest(),
             "client_sha256": hashlib.sha256(client.read_bytes()).hexdigest(),
@@ -92,6 +94,7 @@ def run(args):
         receipt = observe(tmp / dmb.name, server, client, tmp, args.port)
     args.out.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf8")
     print(json.dumps(receipt["checks"]))
+    print("Panel mounting and rendered chat require a real browser.")
     return int(not all(receipt["checks"].values()))
 
 

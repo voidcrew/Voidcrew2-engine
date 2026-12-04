@@ -117,11 +117,11 @@ pub fn gzip_stored(data: &[u8]) -> Vec<u8> {
 }
 
 /// One record inside a load_rsc gzip bundle:
-///   [rl u32][0x01], then rl bytes of [1][id u32][8 pad][size u32][name\0][file bytes].
+///   [rl u32][0x01], then rl bytes of [kind u8][id u32][8 pad][size u32][name\0][file bytes].
 #[cfg(test)]
-fn bundle_record(id: u32, name: &str, data: &[u8]) -> Vec<u8> {
+fn bundle_record(id: u32, kind: u8, name: &str, data: &[u8]) -> Vec<u8> {
     let mut r = Vec::with_capacity(17 + name.len() + 1 + data.len());
-    r.push(1);
+    r.push(kind);
     r.extend_from_slice(&id.to_le_bytes());
     r.extend_from_slice(&[0u8; 8]);
     r.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -137,6 +137,7 @@ fn bundle_record(id: u32, name: &str, data: &[u8]) -> Vec<u8> {
 #[derive(Clone, Debug)]
 pub struct BundleFile {
     pub id: u32,
+    pub kind: u8,
     pub name: String,
     pub data: Vec<u8>,
 }
@@ -146,7 +147,7 @@ pub struct BundleFile {
 pub fn build_bundle(files: &[BundleFile]) -> Vec<u8> {
     let mut plain = Vec::new();
     for f in files {
-        plain.extend_from_slice(&bundle_record(f.id, &f.name, &f.data));
+        plain.extend_from_slice(&bundle_record(f.id, f.kind, &f.name, &f.data));
     }
     gzip_stored(&plain)
 }
@@ -156,6 +157,7 @@ pub fn build_bundle(files: &[BundleFile]) -> Vec<u8> {
 #[derive(Clone, Debug)]
 pub struct SharedBundleFile {
     pub id: u32,
+    pub kind: u8,
     pub name: String,
     pub data: Arc<[u8]>,
     pub data_crc: u32,
@@ -163,12 +165,12 @@ pub struct SharedBundleFile {
 
 /// Write the 23 + `name.len()` byte header preceding a file's data inside a
 /// `load_rsc` bundle record.
-fn bundle_record_header(id: u32, name: &str, data_len: usize) -> Vec<u8> {
+fn bundle_record_header(id: u32, kind: u8, name: &str, data_len: usize) -> Vec<u8> {
     let inner_len = 17 + name.len() + 1 + data_len;
     let mut h = Vec::with_capacity(23 + name.len());
     h.extend_from_slice(&(inner_len as u32).to_le_bytes());
     h.push(1);
-    h.push(1);
+    h.push(kind);
     h.extend_from_slice(&id.to_le_bytes());
     h.extend_from_slice(&[0u8; 8]);
     h.extend_from_slice(&(data_len as u32).to_le_bytes());
@@ -199,7 +201,7 @@ impl BundleStream {
         let mut crc = crc32fast::Hasher::new();
         plain_offsets.push(0);
         for f in &files {
-            let hdr = bundle_record_header(f.id, &f.name, f.data.len());
+            let hdr = bundle_record_header(f.id, f.kind, &f.name, f.data.len());
             crc.update(&hdr);
             crc.combine(&crc32fast::Hasher::new_with_initial_len(f.data_crc, f.data.len() as u64));
             plain_len += hdr.len() + f.data.len();
@@ -321,7 +323,7 @@ impl BundleStream {
             let in_file = plain_off - file_start;
             let hdr_len = 23 + f.name.len();
             if in_file < hdr_len {
-                let hdr = bundle_record_header(f.id, &f.name, f.data.len());
+                let hdr = bundle_record_header(f.id, f.kind, &f.name, f.data.len());
                 let take = (hdr_len - in_file).min(remaining);
                 out.extend_from_slice(&hdr[in_file..in_file + take]);
                 plain_off += take;
@@ -360,7 +362,7 @@ pub fn make_pull(rid: u32, next_pkt: u32) -> Vec<u8> {
 /// offer's size field.
 #[cfg(test)]
 pub fn bundle_plain_size(files: &[BundleFile]) -> usize {
-    // Each record is [rl u32][flag u8] + [1][id u32][8 pad][size u32][name\0][data],
+    // Each record is [rl u32][flag u8] + [kind u8][id u32][8 pad][size u32][name\0][data],
     // i.e. 23 + name + data bytes. The old 22-byte count omitted the leading
     // record-type byte and made the client keep pulling past the final packet.
     files.iter().map(|f| 23 + f.name.len() + f.data.len()).sum()
@@ -552,12 +554,14 @@ mod tests {
 
     #[test]
     fn gzip_bundle_records() {
-        let record = bundle_record(0x1234, "icon.dmi", b"PNGDATA");
+        let record = bundle_record(0x1234, 2, "icon.dmi", b"PNGDATA");
         let files = [BundleFile {
             id: 0x1234,
+            kind: 2,
             name: "icon.dmi".into(),
             data: b"PNGDATA".to_vec(),
         }];
+        assert_eq!(record[5], 2, "the cache entry must match the advertised kind");
         let bundle = build_bundle(&files);
         assert_eq!(bundle_plain_size(&files), record.len());
         assert_eq!(&bundle[0..3], &[0x1f, 0x8b, 0x08]);
@@ -589,6 +593,7 @@ mod tests {
                 .iter()
                 .map(|(id, name, data)| BundleFile {
                     id: *id,
+                    kind: *id as u8,
                     name: (*name).into(),
                     data: data.clone(),
                 })
@@ -602,6 +607,7 @@ mod tests {
                 .zip(&shared_arcs)
                 .map(|((id, name, _), arc)| SharedBundleFile {
                     id: *id,
+                    kind: *id as u8,
                     name: (*name).into(),
                     data: Arc::clone(arc),
                     data_crc: crc32fast::hash(arc),

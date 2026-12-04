@@ -36,7 +36,8 @@ Scripts repeat. One command per line. # begins a comment on its own line:
   quit                      (send the native voluntary quit and observe the server's close reason)
   speak TEXT   open   close    (Voidcrew connected-player benchmark actions)
   idle SECONDS (fractional seconds allowed)
-The client treats static resources as cached and acknowledges tgui windows without rendering.";
+The client assumes a warm resource cache and models a fixed-size skin. Ready means the
+server sent the player's self reference. Checking page scripts or rendered chat requires a real browser.";
 
 enum Action {
     Send(&'static str, u16, Vec<u8>),
@@ -551,35 +552,6 @@ impl Link {
                     &w.u16le(u16::MAX).u16le(u16::MAX).raw(id).finish(),
                 )?;
             }
-            S2C_BROWSE => {
-                let html = r.cstr().unwrap_or_default();
-                let params = r.cstr().unwrap_or_default();
-                if r.u8() != Some(0) {
-                    return Ok(());
-                }
-                if params == b"window=asset_cache_browser&file=asset_cache_send_verify.htm" {
-                    // The browse queue is FIFO. Only acknowledge the exact
-                    // receipt sent by browse_queue_flush after its assets.
-                    let job = html
-                        .strip_prefix(
-                            b"<script>window.location.href='byond://?asset_cache_confirm_arrival=",
-                        )
-                        .and_then(|rest| rest.strip_suffix(b"'</script>"))
-                        .and_then(|s| std::str::from_utf8(s).ok())
-                        .and_then(|s| s.parse::<u32>().ok());
-                    if let Some(job) = job {
-                        self.send(
-                            C2S_TOPIC,
-                            &topic(&format!("?asset_cache_confirm_arrival={job}")),
-                        )?;
-                    }
-                } else if html.windows(13).any(|s| s == b"tgui:windowId") {
-                    let params = String::from_utf8_lossy(params);
-                    if let Some(id) = params.split(';').find_map(|s| s.strip_prefix("window=")) {
-                        self.window_event(id, "ready")?;
-                    }
-                }
-            }
             S2C_OUTPUT => {
                 let value = r.cstr().unwrap_or_default();
                 let control = r.cstr().unwrap_or_default();
@@ -592,33 +564,8 @@ impl Link {
                         self.appearance_bodies.as_ref().unwrap(),
                     )?;
                 }
-                // Suspended windows receive an encoded JSON ping when reopened.
-                if value.len() < 256 {
-                    let lower = String::from_utf8_lossy(value).to_ascii_lowercase();
-                    if lower.contains("%22type%22%3a%22ping%22") {
-                        let control = String::from_utf8_lossy(control);
-                        if let Some(id) = control.strip_suffix(":update") {
-                            self.window_event(id.trim_end_matches(".browser"), "ping/reply")?;
-                        }
-                    }
-                }
             }
             _ => {}
-        }
-        Ok(())
-    }
-
-    fn window_event(&mut self, id: &str, event: &str) -> Result<(), String> {
-        if !id.is_empty()
-            && id.len() <= 80
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        {
-            self.send(
-                C2S_TOPIC,
-                &topic(&format!("?tgui=1&window_id={id}&type={event}")),
-            )?;
         }
         Ok(())
     }
@@ -788,6 +735,8 @@ fn emit(mut value: Value) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .as_millis() as u64;
     value["unix_ms"] = unix_ms.into();
+    value["ready_scope"] = "player_selfref".into();
+    value["browser_check"] = "requires_real_browser".into();
     let mut out = io::stdout().lock();
     writeln!(out, "{value}")
         .and_then(|_| out.flush())
@@ -953,6 +902,31 @@ mod tests {
     use super::*;
     use crate::net::server::{Server, ServerConfig};
     use std::collections::HashSet;
+
+    #[test]
+    fn browser_frames_do_not_generate_script_callbacks() {
+        use crate::net::cipher::encrypt_body;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let now = Instant::now();
+        let (_, login) = guest_login("rdload001");
+        let mut link = Link::connect(listener.local_addr().unwrap(), 1, login, now).unwrap();
+        let mut stats = Stats::default();
+        let frames = [
+            (S2C_BROWSE, browse("<meta id='tgui:windowId'>", "window=browseroutput", false)),
+            (S2C_BROWSE, browse(
+                "<script>window.location.href='byond://?asset_cache_confirm_arrival=7'</script>",
+                "window=asset_cache_browser&file=asset_cache_send_verify.htm", false,
+            )),
+            (S2C_OUTPUT, output("%7B%22type%22%3A%22ping%22%7D", "browseroutput:update")),
+        ];
+        for (typ, body) in frames {
+            let frame = Frame::new(typ, encrypt_body(&body, link.key));
+            link.receive(frame, now, &mut stats).unwrap();
+        }
+        assert!(!stats.ready);
+        assert!(!link.output.iter().any(|p| p.typ == C2S_TOPIC));
+    }
 
     #[test]
     fn fit_viewport_reads_both_control_sizes_and_resizes_the_map() {

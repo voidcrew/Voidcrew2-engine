@@ -425,6 +425,13 @@ fn wire_ids(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
     bytes.chunks_exact(4).map(|id| u32::from_le_bytes([id[0], id[1], id[2], id[3]]))
 }
 
+/// Inspect the ID and low eleven DM appearance flags without copying the
+/// arbitrary strings and overlay lists into an owned appearance record.
+pub(super) fn appearance_flags(body: &[u8]) -> Option<(u32, u32)> {
+    let head = AppearanceHead::read(&mut Reader::new(body), wide_verb_ids())?;
+    Some((head.id, head.word >> 21))
+}
+
 impl AppearanceRecord {
     fn decode_prefix(body: &[u8], wide_verbs: bool) -> Option<(Self, usize)> {
         let mut r = Reader::new(body);

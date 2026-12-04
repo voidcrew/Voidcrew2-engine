@@ -342,9 +342,8 @@ impl<'a> Vm<'a> {
             // string bytes verbatim, including text-macro pairs. The net loop
             // reconstructs 0xFF + code from rustyond's U+FFFD marker form.
             self.outbound.borrow_mut().push(Outbound::Output { clients, text: text.to_string(), control: None });
-        } else {
-            // Headless console output is the debug/file-style boundary where
-            // dd.exe consumes the marker pair.
+        } else if target == CONSOLE_LOG {
+            // Only an explicit world.log write goes to the server console.
             println!("{}", strip_text_markers(text));
         }
         Ok(())

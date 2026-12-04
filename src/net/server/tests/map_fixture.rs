@@ -305,11 +305,13 @@ fn run(clients: usize, workers: Option<usize>, checkpoints: bool) -> (Capture, [
 fn recorded_map_streams() {
     let (serial, _) = run(3, None, true);
     // Digest of each complete queue stream captured before splitting the sender.
+    // The two teleports of mob 800 now retain its eye word (zero) instead of
+    // setting gender bit 0x80. Only connection 20's stream contains them.
     use sha1::{Digest, Sha1};
     for (id, expected_stream, expected_checkpoints) in [
         (
             20,
-            "c1826f1a17e95cba48b34a5e7a0afd576556b5cb",
+            "3bcab50f346f0f7d098a50413bfcbd3ba98c37cf",
             "9e7d6d0e0a3ee38d6e3992e4fafce3da3fb2b90e",
         ),
         (
