@@ -1441,42 +1441,46 @@ impl<'a> Vm<'a> {
                 0x01 | 0xcf => {
                     let arglist = (op == 0xcf).then(|| stack.pop().unwrap_or_else(Val::null));
                     let mut named: Vec<(String, Val)> = Vec::new();
-                    let mut nargs = if let Some(list) = arglist.filter(|v| v.tag == 0x28) {
-                        // `new T(a = 1)` arrives as an assoc list whose *numeric*
-                        // keys are positional slots (1-based) and whose string
-                        // keys are named parameters. Both halves matter: reading
-                        // only the positional part lost `volume = 40`, and
-                        // reading only the keys turned the parameter *names*
-                        // into argument values.
-                        let mut positional: Vec<(usize, Val)> = Vec::new();
-                        for (key, value) in f.lists().values_of(list.data) {
-                            match key.tag {
-                                0x2a if key.as_f32() >= 1.0 => {
-                                    positional.push((key.as_f32() as usize, value));
+                    let mut nargs = if let Some(raw_arglist) = arglist {
+                        if raw_arglist.tag == 0x28 {
+                            // `new T(a = 1)` arrives as an assoc list whose *numeric*
+                            // keys are positional slots (1-based) and whose string
+                            // keys are named parameters. Both halves matter: reading
+                            // only the positional part lost `volume = 40`, and
+                            // reading only the keys turned the parameter *names*
+                            // into argument values.
+                            let mut positional: Vec<(usize, Val)> = Vec::new();
+                            for (key, value) in f.lists().values_of(raw_arglist.data) {
+                                match key.tag {
+                                    0x2a if key.as_f32() >= 1.0 => {
+                                        positional.push((key.as_f32() as usize, value));
+                                    }
+                                    0x06 => named.push((self.string_of(key.data), value)),
+                                    _ => {}
                                 }
-                                0x06 => named.push((self.string_of(key.data), value)),
-                                _ => {}
                             }
-                        }
-                        if positional.is_empty() {
-                            // `new T(arglist(L))` passes a plain list: its unkeyed
-                            // items are positional. A keyed item is a named
-                            // argument, not a value (`sound(volume = 40)` has no
-                            // file; probe soundargs T3).
-                            let lists = f.lists();
-                            lists.items(list.data).into_iter()
-                                .filter(|item| lists.get(list.data, *item).is_none())
-                                .collect()
+                            if positional.is_empty() {
+                                // `new T(arglist(L))` passes a plain list: its unkeyed
+                                // items are positional. A keyed item is a named
+                                // argument, not a value (`sound(volume = 40)` has no
+                                // file; probe soundargs T3).
+                                let lists = f.lists();
+                                f.list_keys(raw_arglist.data).into_iter()
+                                    .filter(|item| lists.get(raw_arglist.data, *item).is_none())
+                                    .collect()
+                            } else {
+                                positional.sort_by_key(|(slot, _)| *slot);
+                                let mut args = Vec::new();
+                                for (slot, value) in positional {
+                                    while args.len() + 1 < slot {
+                                        args.push(Val::null());
+                                    }
+                                    args.push(value);
+                                }
+                                args
+                            }
                         } else {
-                            positional.sort_by_key(|(slot, _)| *slot);
-                            let mut args = Vec::new();
-                            for (slot, value) in positional {
-                                while args.len() + 1 < slot {
-                                    args.push(Val::null());
-                                }
-                                args.push(value);
-                            }
-                            args
+                            Vec::new()
                         }
                     } else {
                         let argc = *words.get(pc).ok_or("missing constructor argument count")? as usize;
@@ -1585,7 +1589,7 @@ impl<'a> Vm<'a> {
                             // stddef's /sound/New copies scalar files into the resource
                             // cache, but deliberately preserves a file list as supplied.
                             if path == "/sound" && let Some(&proc) = self.proc_index.get("/sound/New") {
-                                if let Some(list) = arglist {
+                                if let Some(list) = arglist.filter(|v| v.tag == 0x28) {
                                     nargs = self.bind_arglist(proc, list, f)?;
                                 }
                                 self.call_frame(proc, nargs, depth + 1, builtin, f)?;
@@ -1641,13 +1645,25 @@ impl<'a> Vm<'a> {
                         self.created_cfg.set(Some(count + 1));
                     }
                     let constructor = self.find_new_proc(class_id);
-                    if let (Some(list), Some(proc)) = (arglist, constructor) {
+                    let tag = f.world.class_tags[class_id as usize];
+                    if op == 0xcf
+                        && constructor.is_none()
+                        && !matches!(tag, 0x08..=0x0b)
+                        && tp.tag != 0x3F
+                        && !self.is_image_family(class_id)
+                        && !matches!(
+                            self.class_paths.get(class_id as usize).map(String::as_str),
+                            Some("/icon" | "/matrix" | "/regex" | "/generator" | "/database" | "/database/query" | "/savefile" | "/sound" | "/exception")
+                        )
+                    {
+                        return Err("illegal use of list2args() or named parameters".into());
+                    }
+                    if let (Some(list), Some(proc)) = (arglist.filter(|v| v.tag == 0x28), constructor) {
                         nargs = self.bind_arglist(proc, list, f)?;
                     }
                     // Class defaults are resolved lazily on field reads. The
                     // new opcode used to copy ~174 entries into every object,
                     // which is what made a TG world grow to several GB.
-                    let tag = f.world.class_tags[class_id as usize];
                     let type_tag = if tp.tag == 0x3F { 0x3F } else { tag };
                     let mut fields = smallvec::SmallVec::<[(u32, Val); 2]>::new();
                     fields.push((self.type_field, Val { tag: type_tag, data: class_id }));
@@ -4790,7 +4806,8 @@ impl<'a> Vm<'a> {
                     let a = get_var(f, &var);
                     if matches!(op, 0x45 | 0x46 | 0x4a | 0x4b | 0x4c)
                         && a.tag == 0x28
-                        && f.world.vars_proxies.borrow().contains_key(&a.data)
+                        && (f.world.vars_proxies.borrow().contains_key(&a.data)
+                            || f.world.args_lists.borrow().contains(a.data))
                     {
                         return Err(match op {
                             0x45 | 0x4b => "cannot append to list".into(),
@@ -4815,7 +4832,8 @@ impl<'a> Vm<'a> {
                     // `overlays += x` / `|=` / `-=` convert x to appearances (dd.exe).
                     if matches!(op, 0x45 | 0x46 | 0x4a | 0x4b | 0x4c)
                         && a.tag == 0x28
-                        && f.world.vars_proxies.borrow().contains_key(&a.data)
+                        && (f.world.vars_proxies.borrow().contains_key(&a.data)
+                            || f.world.args_lists.borrow().contains(a.data))
                     {
                         return Err(match op {
                             0x45 | 0x4b => "cannot append to list".into(),
@@ -7669,9 +7687,10 @@ impl<'a> Vm<'a> {
         // atom's (and its class's) value alone (dd.exe, compiledbuiltins T15). dd.exe
         // refuses writes into a run-time colour matrix list; rustyond copies that too.
         if out.tag == 0x28
-            && let Var::Field(id) = *var
+            && !is_typepath_list_default(out)
+            && let Some(id) = field_id
             && self.strings.get(id as usize).is_some_and(|s| s == "color")
-            && f.cache.get().tag == 0x29
+            && (f.cache.get().tag == 0x29 || matches!(var, Var::Initial(_)))
         {
             return Ok(Val { tag: 0x28, data: f.lists().copy(out.data, None) });
         }
@@ -7891,6 +7910,8 @@ impl<'a> Vm<'a> {
             f.heap().allocated_class(subject.data).map(|class| class as usize)
         } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
             Some(subject.data as usize)
+        } else if subject.tag == CLIENT_BUILTIN_VARS_TAG {
+            f.world.client_class.map(|class| class as usize)
         } else {
             None
         };

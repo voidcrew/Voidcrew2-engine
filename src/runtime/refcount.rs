@@ -1392,7 +1392,8 @@ impl<'a> Vm<'a> {
     }
 
     pub(super) fn list_has_mutation_protocol(&self, id: u32) -> bool {
-        self.world.contents.borrow().is_live_view(id) || self.overlay_list_owner(id).is_some()
+        self.world.contents.borrow().is_live_view(id) || self.world.args_lists.borrow().contains(id)
+            || self.overlay_list_owner(id).is_some()
             || self.client_image_list_owner(id).is_some() || self.client_screen_owner(id).is_some()
             || self.verb_list_owners.borrow().contains_key(&id)
             || self.known_filter_list_owner(Val { tag: 0x28, data: id }).is_some()

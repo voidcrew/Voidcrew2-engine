@@ -278,6 +278,8 @@ pub(crate) struct WorldState {
     /// `/list`s whose vector is exactly their assoc keys in insertion order, so a
     /// new assoc key cannot already be an item and needs no linear membership scan.
     pub(crate) assoc_only: PhaseCell<super::id_pages::IdBits>,
+    /// Lists created by realizing a frame's `args` special list.
+    pub(crate) args_lists: PhaseCell<super::id_pages::IdBits>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
     pub(crate) tag_ids: std::cell::OnceCell<Vec<u32>>,
@@ -1342,6 +1344,7 @@ impl Frame {
     pub(crate) fn argument_list(&self) -> Val {
         let id = self.args_list.get().unwrap_or_else(|| {
             let id = self.push_list(self.args.as_ref().clone());
+            self.world.args_lists.borrow_mut().insert(id);
             self.args_list.set(Some(id));
             id
         });
@@ -1512,6 +1515,8 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     f.heap().class_of(subject.data).map(|class| class as usize)
                 } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
                     Some(subject.data as usize)
+                } else if subject.tag == CLIENT_BUILTIN_VARS_TAG {
+                    f.world.client_class.map(|class| class as usize)
                 } else {
                     None
                 };
@@ -1675,17 +1680,23 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             // this, field_target() falls back to `src`, so TG's `mask.icon_state`
             // loop silently reads the hairstyle datum's state instead of the
             // /datum/hair_mask path's state.
-            if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+            if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | CLIENT_BUILTIN_VARS_TAG) {
+                let cid = if receiver.tag == CLIENT_BUILTIN_VARS_TAG {
+                    let Some(c) = f.world.client_class else { return Val::null() };
+                    c
+                } else {
+                    receiver.data
+                };
                 if f.world.strings.get(*id as usize).is_some_and(|s| s == "type") {
                     return receiver;
                 }
-                if let Some(sentinel) = class_list_default(f, receiver.data, *id) {
+                if let Some(sentinel) = class_list_default(f, cid, *id) {
                     return sentinel;
                 }
                 if let Some(value) = class_default_value(
                     f.world.class_defaults.as_slice(),
                     f.world.class_tags.as_slice(),
-                    receiver.data,
+                    cid,
                     *id,
                 ) {
                     return value;
@@ -3506,6 +3517,7 @@ pub(super) mod multi_vm_tests {
                 ),
                 dead_lists: Default::default(),
                 assoc_only: Default::default(),
+                args_lists: Default::default(),
                 lent_ids: Default::default(),
                 tag_ids: Default::default(),
                 tag_index: Default::default(),

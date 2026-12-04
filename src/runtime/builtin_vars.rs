@@ -162,7 +162,8 @@ impl Vm<'_> {
                 return Err(format!("Static appearances are not modifiable. (Attempted to assign appearance.{name}.)"));
             }
             0x28 if owner != WORLD_CONTENTS && id == f.world.len_id
-                && f.world.vars_proxies.borrow().contains_key(&owner.data) =>
+                && (f.world.vars_proxies.borrow().contains_key(&owner.data)
+                    || f.world.args_lists.borrow().contains(owner.data)) =>
             {
                 return Err("special list may not be cut".into());
             }

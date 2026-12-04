@@ -4309,6 +4309,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         class_parents,
         dead_lists: engine::phase::PhaseCell::new(runtime::IdBits::for_heap()),
         assoc_only: Default::default(),
+        args_lists: Default::default(),
         lent_ids: Default::default(),
         tag_ids: Default::default(),
         tag_index: Default::default(),

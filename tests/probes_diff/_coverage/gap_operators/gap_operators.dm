@@ -68,8 +68,3 @@
 /proc/t6()
 	var/datum/gap_op_callee/c = new
 	return c.check_all()
-
-// @cov ref:/proc/var/args
-// @note args.len resize accepted without DD runtime error
-/proc/t7()
-	return gap_args_resize(2, 3)

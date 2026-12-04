@@ -1,0 +1,3 @@
+#define PROBE "cov_initialargs"
+#include "cov_initialargs.dm"
+#include "../_shared/oracle.dm"
