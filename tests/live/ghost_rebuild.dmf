@@ -1,0 +1,15 @@
+window "mapwindow"
+	elem "mapwindow"
+		type=MAIN
+		title="HUD rebuild"
+		size=424x352
+		is-default=true
+	elem "map"
+		type=MAP
+		pos=0,0
+		size=352x352
+		is-default=true
+	elem "rdpicture"
+		type=OUTPUT
+		pos=353,0
+		size=70x352
