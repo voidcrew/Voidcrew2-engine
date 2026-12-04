@@ -108,7 +108,7 @@ impl<'a, 'vm> AirCheck<'a, 'vm> {
             endpoints: HashMap::new(),
             adjacency_signal: Val {
                 tag: 6,
-                data: vm.alloc_string("turf_calculated_adjacent_atmos".into()),
+                data: vm.alloc_name("turf_calculated_adjacent_atmos"),
             },
         })
     }
@@ -369,7 +369,7 @@ mod tests {
 }
 
 pub(crate) fn publish(vm: &Vm, edges: BTreeMap<u32, Vec<u32>>) {
-    let field = vm.alloc_string("atmos_adjacent_turfs".into());
+    let field = vm.alloc_name("atmos_adjacent_turfs");
     for (id, additions) in edges {
         // Mutate a privately owned list in place. Shared lists need a copy
         // so writing one endpoint cannot alter a third turf's neighbours.

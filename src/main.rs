@@ -580,7 +580,7 @@ fn topic_list_value(vm: &Vm<'_>, list: Val, key: &str) -> Option<String> {
     if list.tag != 0x28 {
         return None;
     }
-    let key = Val { tag: 0x06, data: vm.alloc_string(key.to_string()) };
+    let key = Val { tag: 0x06, data: vm.alloc_name(key) };
     vm.lists().get(list.data, key)
         .filter(|value| value.tag == 0x06)
         .map(|value| vm.string_of(value.data))

@@ -898,7 +898,7 @@ pub(super) trait AppearanceSource<'a> {
     fn filter_tag(&self, value: Val) -> u8 {
         let vm = self.vm();
         match self.recorded(value.data) {
-            Some(snapshot) => snapshot.get(&vm.alloc_string("__filter_tag".to_owned()))
+            Some(snapshot) => snapshot.get(&vm.alloc_name("__filter_tag"))
                 .map_or(0, |tag| tag.as_f32() as u8),
             None => vm.filter_tag(value),
         }
@@ -3011,7 +3011,7 @@ pub(super) fn atom_record_body<'a>(
 }
 
 fn appearance_var(vm: &Vm<'_>, value: Val, name: &str) -> Val {
-    vm.appearance_field(value, vm.alloc_string(name.to_owned()))
+    vm.appearance_field(value, vm.alloc_name(name))
 }
 
 fn appearance_number(vm: &Vm<'_>, value: Val, name: &str) -> Option<f32> {
@@ -3473,8 +3473,8 @@ fn batched_hud_digest_matches_live_rows_and_retries_packed_coordinates() {
         let tile = tile_id(1, 1, 1);
 
         let ids = vm.appearance_var_ids();
-        let screen_id = vm.alloc_string("screen".into());
-        let scalar = vm.alloc_string("hud_fixture_value".into());
+        let screen_id = vm.alloc_name("screen");
+        let scalar = vm.alloc_name("hud_fixture_value");
         let list = |items| Val { tag: 0x28, data: vm.lists().create(items, false) };
         let heap = vm.heap();
         let tombstone = heap.alloc(0, &[]);
@@ -5231,7 +5231,7 @@ mod tests {
     #[test]
     fn cached_wire_defaults_use_the_live_override_and_each_null_policy() {
         crate::runtime::with_test_vm(|vm| {
-            let alpha = vm.alloc_string("alpha".into());
+            let alpha = vm.alloc_name("alpha");
             let child = vm.heap().alloc(4, &[]);
             let sibling = vm.heap().alloc(4, &[]);
             assert_eq!(super::field_any(vm, child, "alpha"), Some(Val::num(255.0)));
@@ -5250,7 +5250,7 @@ mod tests {
     #[test]
     fn a_run_time_mouse_drop_zone_is_bit_8_of_the_appearance_word() {
         crate::runtime::with_test_vm(|vm| {
-            let zone = vm.alloc_string("mouse_drop_zone".into());
+            let zone = vm.alloc_name("mouse_drop_zone");
             let (set, unset) = (vm.heap().alloc(0, &[]), vm.heap().alloc(0, &[]));
             vm.heap().set(set, zone, Val::num(1.0));
             assert_eq!(super::live_word(vm, set, 0x4), 0x104);
@@ -5269,11 +5269,11 @@ mod tests {
             vm.class_flags_rc = std::rc::Rc::new(vec![0xffff, 0x6030_4800, 0x6430_4946]);
             let lobby = vm.heap().alloc(1, &[]);
             let body = vm.heap().alloc(2, &[]);
-            let gender = vm.alloc_string("gender".into());
-            let flags = vm.alloc_string("appearance_flags".into());
-            let invis = vm.alloc_string("invisibility".into());
-            let light = vm.alloc_string("luminosity".into());
-            let female = vm.alloc_string("female".into());
+            let gender = vm.alloc_name("gender");
+            let flags = vm.alloc_name("appearance_flags");
+            let invis = vm.alloc_name("invisibility");
+            let light = vm.alloc_name("luminosity");
+            let female = vm.alloc_name("female");
             assert_eq!(eye_flags(vm, lobby), 0x6030_4800);
             vm.heap().set(body, gender, Val { tag: 0x06, data: female });
             assert_eq!(eye_flags(vm, body), 0x6430_4986);
@@ -5756,7 +5756,7 @@ mod tests {
             let first = vm.heap().alloc(4, &[]);
             let second = vm.heap().alloc(4, &[]);
             let items = vm.lists().create(vec![Val::object(first), Val::object(second)], false);
-            let screen = vm.alloc_string("screen".into());
+            let screen = vm.alloc_name("screen");
             let client = vm.heap().alloc(0, &[(screen, Val { tag: 0x28, data: items })]);
             let mut world = capture_world();
             world.reserve_appids([0xfffd]);

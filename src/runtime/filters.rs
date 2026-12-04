@@ -569,7 +569,7 @@ impl Vm<'_> {
             *value = self.filter_parameter(f, &kind, &name, *value)?;
         }
         for (name, default) in defaults(&kind) {
-            let id = self.alloc_string((*name).to_owned());
+            let id = self.alloc_name(*name);
             if params.iter().any(|(k, _)| *k == id) {
                 continue;
             }
@@ -583,13 +583,13 @@ impl Vm<'_> {
         let tag_id = self.tag_id();
         params.push((tag_id, Val::num(0.0)));
         self.world.filters.ids.set(Some(FilterIds {
-            alpha: self.alloc_string("alpha".to_owned()),
-            threshold: self.alloc_string("threshold".to_owned()),
+            alpha: self.alloc_name("alpha"),
+            threshold: self.alloc_name("threshold"),
             tag: tag_id,
             type_id: self.type_field,
-            name: self.alloc_string("name".to_owned()),
-            filters: self.alloc_string("filters".to_owned()),
-            vars: self.alloc_string("vars".to_owned()),
+            name: self.alloc_name("name"),
+            filters: self.alloc_name("filters"),
+            vars: self.alloc_name("vars"),
             ref_name: self.alloc_string(REF_NAME_FIELD.to_owned()),
             inline_ref: self.alloc_string(INLINE_REF_FIELD.to_owned()),
         }));
@@ -744,7 +744,7 @@ impl Vm<'_> {
     /// The text tags a named lookup can arrive with. Both address the same
     /// interned name, so the name index is stored under both.
     fn filter_name_keys(&self, name: &str) -> [Val; 2] {
-        let id = self.alloc_string(name.to_owned());
+        let id = self.alloc_name(name);
         [Val { tag: 0x06, data: id }, Val { tag: 0x0d, data: id }]
     }
 
@@ -795,7 +795,7 @@ impl Vm<'_> {
         f.heap().set(copy.data, tag_id, Val::num(f32::from(tag)));
         let ref_id = self.ref_name_id();
         let ref_value = ref_name.filter(|n| !n.is_empty())
-            .map(|name| Val { tag: 0x06, data: self.alloc_string(name.to_owned()) });
+            .map(|name| Val { tag: 0x06, data: self.alloc_name(name) });
         self.set_filter_hidden(f, copy.data, ref_id, ref_value);
         let inline_id = self.inline_ref_id();
         self.set_filter_hidden(f, copy.data, inline_id, Some(Val::null()));

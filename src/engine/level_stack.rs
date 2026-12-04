@@ -123,9 +123,9 @@ pub(super) fn resolve_rows(
     plane: &Plane,
 ) -> Result<(), String> {
     let frame = vm.standalone_frame(WORLD, 0);
-    let plane_field = vm.alloc_string("plane".into());
+    let plane_field = vm.alloc_name("plane");
     let overlays = vm.special_list_ids()[0];
-    let luminosity = vm.alloc_string("luminosity".into());
+    let luminosity = vm.alloc_name("luminosity");
     let mut variants = BTreeMap::new();
     let mut lists = BTreeMap::<Vec<u32>, Val>::new();
     let base_looks = data.looks.len();

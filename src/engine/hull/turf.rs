@@ -123,7 +123,7 @@ impl Transfer<'_, '_> {
         self.frame.set_cache(obj);
         self.vm.read_var(
             &self.frame,
-            &Var::Field(self.vm.alloc_string(field.to_owned())),
+            &Var::Field(self.vm.alloc_name(field)),
         )
     }
 

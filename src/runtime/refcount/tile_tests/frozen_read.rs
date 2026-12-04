@@ -102,14 +102,14 @@ fn with_fixture(workers: usize, test: impl FnOnce(&Vm<'_>, Proto, Fixture)) {
         vm.engine.jobs = crate::engine::jobs::JobSystem::new(workers);
         let label = Val {
             tag: 0x06,
-            data: vm.alloc_string("frozen fixture".into()),
+            data: vm.alloc_name("frozen fixture"),
         };
         let other = Val {
             tag: 0x06,
-            data: vm.alloc_string("image fixture".into()),
+            data: vm.alloc_name("image fixture"),
         };
         let obj = vm.heap().alloc(4, &[(vm.name_id, label)]);
-        let tag = vm.alloc_string("tag".into());
+        let tag = vm.alloc_name("tag");
         vm.heap().set(obj, tag, label);
         let first = tile_id(1, 1, 1);
         let last = tile_id(WIDTH, HEIGHT, 1);
@@ -144,11 +144,11 @@ fn with_fixture(workers: usize, test: impl FnOnce(&Vm<'_>, Proto, Fixture)) {
         );
         bind(vm, "name", "palette8");
         vm.heap().set(first, vm.name_id, label);
-        let field = vm.alloc_string("extra field".into());
+        let field = vm.alloc_name("extra field");
         vm.heap().set(last, field, Val::num(44.0));
         let frame = vm.standalone_frame(Val::object(obj), 0);
         set_loc(&frame, obj, Val::object(first));
-        let vis = vm.alloc_string("vis_contents".into());
+        let vis = vm.alloc_name("vis_contents");
         frame.cache.set(Val::object(obj));
         assert!(vm.ensure_vis_field(&frame, vis));
         let vis_list = vm.heap().get(obj, vis).unwrap();

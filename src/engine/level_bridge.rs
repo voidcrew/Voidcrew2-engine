@@ -446,12 +446,12 @@ fn define_rock_overlay(cx: &BridgeCx, class: u32, row: &mut BTreeMap<String, Val
     if app.tag != crate::runtime::APPEARANCE { return Err("expected wall appearance".into()) }
     // Appearance entries omit engine defaults. Reject overlays with their own
     // filters, children, colour, transparency, offsets or transforms.
-    let allowed = ["icon","icon_state","layer","plane","appearance_flags"].map(|name| vm.alloc_string(name.into()));
+    let allowed = ["icon","icon_state","layer","plane","appearance_flags"].map(|name| vm.alloc_name(name));
     if !vm.appearances.borrow().entries.get(app.data as usize).is_some_and(|entry|
         entry.entries().all(|(id,_)| id >= u32::MAX-3 || allowed.contains(&id))) {
         return Err("wall_overlay must be a static rock mask".into());
     }
-    let field = |name: &str| vm.appearance_field(app, vm.alloc_string(name.into()));
+    let field = |name: &str| vm.appearance_field(app, vm.alloc_name(name));
     let icon = field("icon");
     let state = field("icon_state");
     if icon.tag != 0x0c || vm.icon_store.resource_name(icon.data).is_none_or(|p| p.replace('\\', "/") != "icons/turf/mining.dmi")

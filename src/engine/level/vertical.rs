@@ -214,7 +214,7 @@ fn update_pair(vm: &Vm, tiles: &TileMap, upper: u32, lower: u32) {
             connected = a && b;
         }
     }
-    let field = vm.alloc_string("atmos_adjacent_turfs".into());
+    let field = vm.alloc_name("atmos_adjacent_turfs");
     set_edge(vm, field, upper, lower, connected);
     set_edge(vm, field, lower, upper, connected);
 }
@@ -229,7 +229,7 @@ pub(crate) fn retire_air(vm: &Vm, tiles: &TileMap, id: u32) {
     if z > 1 && declared(tiles, id) == Some(Vertical::Open) {
         set_edge(
             vm,
-            vm.alloc_string("atmos_adjacent_turfs".into()),
+            vm.alloc_name("atmos_adjacent_turfs"),
             tile_id(x, y, z - 1),
             id,
             false,
@@ -240,7 +240,7 @@ pub(crate) fn retire_air(vm: &Vm, tiles: &TileMap, id: u32) {
         if declared(tiles, above) == Some(Vertical::Open) {
             set_edge(
                 vm,
-                vm.alloc_string("atmos_adjacent_turfs".into()),
+                vm.alloc_name("atmos_adjacent_turfs"),
                 above,
                 id,
                 false,
@@ -283,7 +283,7 @@ pub(super) fn stats(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let r = bridge::rect(cx, a)?;
     let vm = cx.vm;
     let tiles = r.check(vm)?;
-    let field = vm.alloc_string("atmos_adjacent_turfs".into());
+    let field = vm.alloc_name("atmos_adjacent_turfs");
     let mut images = 0;
     let mut reciprocal = 0;
     let mut air_refs = 0;

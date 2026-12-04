@@ -300,7 +300,7 @@ fn capture_keeps_scalar_calls_sleep_resumes_and_list_signals_separate() {
         let frame = vm.standalone_frame(Val::null(), 0);
         let name = Val {
             tag: 0x06,
-            data: vm.alloc_string("moved".into()),
+            data: vm.alloc_name("moved"),
         };
         let signals = Val {
             tag: 0x28,

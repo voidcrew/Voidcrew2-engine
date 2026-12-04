@@ -92,7 +92,7 @@ impl<'a> Vm<'a> {
         let ids = self.static_field_ids(name);
         let heap = self.heap();
         if ids.is_empty() {
-            let id = self.dynamic_field_id(name).unwrap_or_else(|| self.alloc_string(name.to_owned()));
+            let id = self.dynamic_field_id(name).unwrap_or_else(|| self.alloc_name(name));
             heap.allocated_set(object.data, id, value);
         }
         for &id in ids {
@@ -123,7 +123,7 @@ impl<'a> Vm<'a> {
         }
         // `client.view` starts as `world.view` (DM reference, client.view).
         if self.field_by_name(client, "view").is_none_or(|v| v.tag == 0x00) {
-            let view_id = self.alloc_string("view".to_owned());
+            let view_id = self.alloc_name("view");
             let world_view = self.world.get(view_id);
             if world_view.tag != 0x00 {
                 self.set_field_by_name(client, "view", world_view);
@@ -1100,7 +1100,7 @@ mod tag_default_tests {
         crate::runtime::with_test_vm(|vm| {
             let client = vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]);
             let mut frame = vm.standalone_frame(Val::object(client), 0);
-            let value = Val { tag: 6, data: vm.alloc_string("#88aaff".into()) };
+            let value = Val { tag: 6, data: vm.alloc_name("#88aaff") };
             set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, vm.string_ids("color")[0], value, None);
             assert!(matches!(vm.take_outbound().as_slice(), [Outbound::ClientColor { client: target }] if *target == client));
         });
@@ -1110,7 +1110,7 @@ mod tag_default_tests {
     fn client_export_preloads_the_supplied_compiled_file() {
         crate::runtime::with_test_vm(|vm| {
             let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
-            let action = Val { tag: 6, data: vm.alloc_string("##action=load_rsc".into()) };
+            let action = Val { tag: 6, data: vm.alloc_name("##action=load_rsc") };
             let sound = vm.icon_store.cache_file_resource("fixture.wav".into(), vec![1, 2, 3]);
             let frame = vm.standalone_frame(client, 0);
             assert_eq!(vm.client_builtin("Export", client, &[action, sound], &frame, 0), Some(Ok(Val::null())));
@@ -1125,7 +1125,7 @@ mod tag_default_tests {
         crate::runtime::with_test_vm(|vm| {
             let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
             let frame = vm.standalone_frame(client, 0);
-            let filename = Val { tag: 6, data: vm.alloc_string("sample.txt".into()) };
+            let filename = Val { tag: 6, data: vm.alloc_name("sample.txt") };
             for size in [1.0, 6_000_000.0] {
                 let answer = vm.client_builtin("AllowUpload", client, &[filename, Val::num(size)], &frame, 0);
                 assert_eq!(answer, Some(Ok(Val::num(1.0))));

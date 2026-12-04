@@ -86,7 +86,7 @@ fn prune_horizontal(
     }
     let notice = Val {
         tag: 6,
-        data: vm.alloc_string("turf_calculated_adjacent_atmos".into()),
+        data: vm.alloc_name("turf_calculated_adjacent_atmos"),
     };
     let mut neighbours = [Val::null(); 4];
     for (index, direction) in [1, 2, 4, 8].into_iter().enumerate() {
@@ -151,7 +151,7 @@ mod tests {
             let directions = list([1., 2., 4., 8., 16., 32.].map(Val::num).to_vec());
             let signal = Val {
                 tag: 6,
-                data: vm.alloc_string("turf_calculated_adjacent_atmos".into()),
+                data: vm.alloc_name("turf_calculated_adjacent_atmos"),
             };
             let listeners = list(vec![]);
             vm.lists().set(listeners.data, signal, source);

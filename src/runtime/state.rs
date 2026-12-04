@@ -4376,7 +4376,7 @@ pub(super) mod multi_vm_tests {
         let fixture = TestFixture::new(&ProbeConfig::default());
         let vm = fixture.vm();
         let _bound = vm.exec.bind_world(&vm.world);
-        let common = vm.alloc_string("alpha".into());
+        let common = vm.alloc_name("alpha");
         let declared = Val::object(vm.heap().alloc(4, &[]));
         let other = Val::object(vm.heap().alloc(0, &[]));
         let mut frame = vm.standalone_frame(declared, 0);

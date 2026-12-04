@@ -82,7 +82,7 @@ fn field(vm: &Vm, list: Val, name: &str) -> Val {
             list.data,
             Val {
                 tag: 6,
-                data: vm.alloc_string(name.into()),
+                data: vm.alloc_name(name),
             },
         )
         .unwrap()
@@ -117,7 +117,7 @@ fn ready(vm: &Vm, name: &str, args: &[Val]) -> Val {
 fn checked_release_pages_large_incoming_tables_and_bounds_exception_samples() {
     with_tiles(|vm, _, proto| {
         let source = datum(vm);
-        let signal = vm.alloc_string("_signal_procs".into());
+        let signal = vm.alloc_name("_signal_procs");
         let list = Val {
             tag: 0x28,
             data: vm.lists().create(Vec::new(), false),
@@ -180,13 +180,13 @@ fn release_certifies_incoming_tables_and_final_writes_before_reuse() {
             },
             Val::object(proto.area),
         ]);
-        let signal = vm.alloc_string("_signal_procs".into());
+        let signal = vm.alloc_name("_signal_procs");
         let listener = datum(vm);
         let inner = make_list(vec![]);
         let tables = make_list(vec![inner]);
         vm.heap().set(listener.data, signal, tables);
-        let holder = vm.alloc_string("lighting_object".into());
-        let other = vm.alloc_string("future_datum".into());
+        let holder = vm.alloc_name("lighting_object");
+        let other = vm.alloc_name("future_datum");
         vm.heap().set(t(3, 2).data, holder, datum(vm));
         vm.heap().set(t(4, 2).data, other, datum(vm));
         vm.heap().set(t(6, 1).data, vm.name_id, Val::num(17.));
@@ -266,7 +266,7 @@ fn pending_writes_originate_from_fields_columns_aliases_and_movables() {
         let j = job(vm, 7, 6, 1);
         let other = vm.heap().alloc(vm.world.default_area, &[]);
         let args = target(vm, j, 1, 1, proto.area, other);
-        let listener = vm.alloc_string("_listen_lookup".into());
+        let listener = vm.alloc_name("_listen_lookup");
         let alias = vm.lists().create(vec![], false);
         let id = |x, y| tile_id(x, y, 1);
         vm.heap().set(

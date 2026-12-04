@@ -46,7 +46,7 @@ const FIELD_FLAGS: &[(&str, u32)] = &[
 fn names(vm: &Vm, name: &str) -> Vec<u32> {
     let ids = vm.string_ids(name);
     if ids.is_empty() {
-        vec![vm.alloc_string(name.into())]
+        vec![vm.alloc_name(name)]
     } else {
         ids
     }
@@ -88,7 +88,7 @@ impl Schema {
         s.init = names(vm, "flags_1");
         s.transparent = Some(Val {
             tag: 6,
-            data: vm.alloc_string("turf_z_transparent".into()),
+            data: vm.alloc_name("turf_z_transparent"),
         });
         s
     }

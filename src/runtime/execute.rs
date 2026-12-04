@@ -216,8 +216,8 @@ fn frame_reads_observe_realized_args_and_hide_dead_lists() {
 fn addtext_renders_mixed_stack_values_in_order() {
     crate::runtime::with_test_vm(|vm| {
         let mut f = vm.standalone_frame(Val::null(), 0);
-        let values = [Val { tag: 6, data: vm.alloc_string("name".into()) }, Val::null(),
-            Val::num(42.0), Val { tag: 6, data: vm.alloc_string("dynamic ✓".into()) }];
+        let values = [Val { tag: 6, data: vm.alloc_name("name") }, Val::null(),
+            Val::num(42.0), Val { tag: 6, data: vm.alloc_name("dynamic ✓") }];
         let mut stack = values.to_vec();
         let Ok(Outcome::Done(result)) = vm.exec(&[0x6c, 4, 0x12], &mut f, 0, &mut stack, 0) else { panic!("AddText") };
         assert_eq!(vm.string_of(result.data), "name42dynamic ✓");
@@ -258,8 +258,8 @@ fn transient_copytext_fragments_reach_only_the_final_spelling() {
     use crate::bytecode::AM_LOCAL;
     crate::runtime::with_test_vm(|vm| {
         let mut f = vm.standalone_frame(Val::null(), 0);
-        let dna = Val { tag: 6, data: vm.alloc_string("TACGAT".into()) };
-        let marker = vm.alloc_string("X".into());
+        let dna = Val { tag: 6, data: vm.alloc_name("TACGAT") };
+        let marker = vm.alloc_name("X");
         f.locals = vec![dna, Val::num(3.0)];
         let literal_tag = ((marker >> 16) << 8) | 6;
         let words = [0x6e, 0x60, literal_tag, marker & 0xffff, 0x3e, 0x33, AM_LOCAL, 0,
@@ -307,9 +307,9 @@ fn builtin_type_matches_path_segments_and_excludes_filters() {
 #[test]
 fn plain_field_lookup_only_builds_the_requested_class() {
     crate::runtime::with_test_vm(|vm| {
-        assert!(vm.is_plain_field(4, vm.alloc_string("name".into())));
-        assert!(!vm.is_plain_field(4, vm.alloc_string("filters".into())));
-        assert!(!vm.is_plain_field(4, vm.alloc_string("not declared".into())));
+        assert!(vm.is_plain_field(4, vm.alloc_name("name")));
+        assert!(!vm.is_plain_field(4, vm.alloc_name("filters")));
+        assert!(!vm.is_plain_field(4, vm.alloc_name("not declared")));
         let rows = vm.plain_class_fields.rows.get().unwrap();
         assert_eq!(rows.iter().filter(|row| row.get().is_some()).count(), 1);
     });
@@ -320,7 +320,7 @@ fn plain_field_lookup_only_builds_the_requested_class() {
 fn immediate_member_operands_preserve_nested_receiver_and_null_error() {
     use crate::bytecode::{AM_NULL, AM_SET_CACHE, AM_SRC};
     super::state::multi_vm_tests::with_test_vm(|vm| {
-        let name = vm.alloc_string("name".into());
+        let name = vm.alloc_name("name");
         let child = Val::object(vm.heap().alloc(4, &[(name, Val::num(27.0))]));
         let parent = Val::object(vm.heap().alloc(4, &[(name, child)]));
         let f = vm.standalone_frame(parent, 0);
@@ -981,13 +981,13 @@ impl<'a> Vm<'a> {
             return Val { tag: 0x06, data: name };
         };
         let mut fields = Vec::with_capacity(4);
-        fields.push((self.alloc_string("name".to_owned()), Val { tag: 0x06, data: name }));
+        fields.push((self.alloc_name("name"), Val { tag: 0x06, data: name }));
         let desc = self.alloc_string(origin.desc.clone());
-        fields.push((self.alloc_string("desc".to_owned()), Val { tag: 0x06, data: desc }));
+        fields.push((self.alloc_name("desc"), Val { tag: 0x06, data: desc }));
         if let Some(file) = &origin.file {
             let file = self.alloc_string(file.clone());
-            fields.push((self.alloc_string("file".to_owned()), Val { tag: 0x06, data: file }));
-            fields.push((self.alloc_string("line".to_owned()), Val::num(origin.line as f32)));
+            fields.push((self.alloc_name("file"), Val { tag: 0x06, data: file }));
+            fields.push((self.alloc_name("line"), Val::num(origin.line as f32)));
         }
         Val::object(f.heap().alloc(cls as u32, &fields))
     }
@@ -6585,7 +6585,7 @@ impl<'a> Vm<'a> {
         // read as the tile size.
         let size_var = |name: &str, tile: i32| {
             let value = var(name, tile);
-            let id = self.alloc_string(name.to_owned());
+            let id = self.alloc_name(name);
             let explicit = f.heap().own(atom.data, id).is_some();
             if value == PIXELS_PER_TILE && !explicit { tile } else { value }
         };

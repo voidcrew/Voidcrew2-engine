@@ -408,7 +408,7 @@ impl<'a> Vm<'a> {
         };
         let cached_loc = self.client_images.borrow().loc_var;
         let loc_id = cached_loc.unwrap_or_else(|| {
-            let id = self.alloc_string("loc".to_owned());
+            let id = self.alloc_name("loc");
             self.client_images.borrow_mut().loc_var = Some(id);
             id
         });

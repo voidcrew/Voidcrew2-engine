@@ -399,13 +399,13 @@ mod tests {
             // The fixture is not the game: nothing it lacks counts as a game change.
             assert!(rows.iter().all(|r| r.1 != State::Off(Cause::Game)), "{rows:?}");
             // Once the DMB names the path's bridge entry, a missing var name is a game change.
-            vm.alloc_string("byond:rd_light_receiver_plan".into());
+            vm.alloc_name("byond:rd_light_receiver_plan");
             let rows = audit(vm);
             let holders = find(&rows, "lighting.holders");
             assert_eq!(holders.1, State::Off(Cause::Game), "{holders:?}");
             assert!(holders.2.contains("var name"), "{holders:?}");
             for name in ["lighting_object", "affected_turf", "current_underlay", "underlays", "luminosity"] {
-                vm.alloc_string(name.into());
+                vm.alloc_name(name);
             }
             assert_eq!(find(&audit(vm), "lighting.holders").1, State::On);
         });
@@ -415,7 +415,7 @@ mod tests {
     fn strict_mode_turns_a_changed_game_into_a_boot_failure_naming_the_feature() {
         crate::engine::lighting::with_lighting_fixture(0, |vm, _| {
             // The fixture "game" calls lighting but lacks a holder var name: a game change.
-            vm.alloc_string("rd_light_receiver_plan".into());
+            vm.alloc_name("rd_light_receiver_plan");
             let failures = report(true).boot(audit(vm));
             assert!(
                 failures.iter().any(|f| f.starts_with("[rustyond] strict game check failed: lighting.holders: ")),

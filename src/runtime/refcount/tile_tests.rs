@@ -22,8 +22,8 @@ fn with_tiles(test: impl FnOnce(&mut Vm<'_>, &TileMap, Proto)) {
         let class = vm.world.default_turf;
         let area = vm.heap().alloc(vm.world.default_area, &[]);
         let proto = Proto { class, area };
-        let air = vm.alloc_string("atmos_adjacent_turfs".to_owned());
-        let listener = vm.alloc_string("_listen_lookup".into());
+        let air = vm.alloc_name("atmos_adjacent_turfs");
+        let listener = vm.alloc_name("_listen_lookup");
         let world = Rc::get_mut(&mut vm.world).unwrap();
         let mut map = TileMap::new(
             vm.type_field,
@@ -88,7 +88,7 @@ fn ephemeral_native_datums_release_after_the_last_owner_and_preserve_queued_soun
     with_large_tiles(|vm, _, _| {
         let frame = vm.standalone_frame(WORLD, 0);
         let sound = vm.builtin_datum_new("/sound", &[], &frame).unwrap();
-        let volume = vm.alloc_string("volume".into());
+        let volume = vm.alloc_name("volume");
         vm.heap().set(sound.data, volume, Val::num(37.0));
         let play = vm.sound_fields(sound).unwrap();
         let expected = play.volume;
@@ -217,7 +217,7 @@ fn image_is_held_by_its_aliased_view_until_the_alias_drops() {
     with_large_tiles(|vm, _, _| {
         let tile = tile_id(1, 1, 1);
         let class = vm.world.dir_set.image_class().unwrap();
-        let loc = vm.alloc_string("loc".into());
+        let loc = vm.alloc_name("loc");
         let id = vm.heap().alloc(class, &[(loc, Val::object(tile)), (vm.type_field, Val { tag: 0x3f, data: class })]);
         let frame = vm.standalone_frame(WORLD, 0);
         vm.own_installed_underlay(&frame, id, Val::null());
@@ -495,8 +495,8 @@ fn a_tag_holds_an_unowned_image_and_a_private_filters_list_expires() {
         let f = vm.standalone_frame(WORLD, 0);
         let unannounced = vm.new_image(&f, &[], Val::null()).unwrap();
         let tagged = vm.new_image(&f, &[], Val::null()).unwrap();
-        let tag = vm.alloc_string("tag".into());
-        vm.heap().set(tagged.data, tag, Val { tag: 0x06, data: vm.alloc_string("published".into()) });
+        let tag = vm.alloc_name("tag");
+        vm.heap().set(tagged.data, tag, Val { tag: 0x06, data: vm.alloc_name("published") });
         let filtered = vm.new_image(&f, &[], Val::null()).unwrap();
         let filters = vm.special_list_ids()[3];
         vm.ensure_overlay_list(&vm.standalone_frame(filtered, 0), &Var::Field(filters));
@@ -519,7 +519,7 @@ fn tile_contents_and_native_views_survive_only_while_owned() {
         let member = Val::object(vm.heap().alloc(3, &[])); // /obj in the fixture.
         set_loc(&frame, member.data, Val::object(tile));
         let vars = make_vars_list(&frame);
-        let vis_field = vm.alloc_string("vis_contents".to_owned());
+        let vis_field = vm.alloc_name("vis_contents");
         assert!(vm.ensure_vis_field(&frame, vis_field));
         let vis = vm.heap().get(tile, vis_field).unwrap();
         vm.heap().unset(tile, vis_field); // Only the native vis slot remains.
@@ -687,3 +687,27 @@ fn releasing_upper_turf_unlinks_below_and_horizontal_without_losing_other_edges(
 }
 
 mod level_bands;
+
+#[test]
+fn parallel_value_scan_marks_tile_fields_bound_columns_and_objects() {
+    with_large_tiles(|vm, _, _| {
+        let statics = vm.strings.len() as u32;
+        let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.into()) };
+        let (on_tile, in_column, on_object) = (text("wp202 tile field"), text("wp202 bound column"), text("wp202 object"));
+        let tile = tile_id(WIDTH, HEIGHT, 1);
+        let other = tile_id(1, 1, 1);
+        let field = vm.alloc_name("wp202_tile_field");
+        vm.heap().set(tile, field, on_tile);
+        vm.heap().set(other, vm.name_id, in_column);
+        bind(vm, "name", "val");
+        vm.heap().alloc(vm.world.default_area, &[(field, on_object)]);
+        // In tests the parallel mark is followed by the serial one and must cover it (M11).
+        // Job pool, then own threads (RUSTYOND_VALUE_GC_THREADS); each also checked against the serial mark.
+        for threads in [0, 1, 3] {
+            let (m, _, _, _) = vm.mark_values_on(threads).expect("quiescent");
+            for v in [on_tile, in_column, on_object] {
+                assert!(m.strings[0].get((v.data - statics) as usize), "{} not marked with {threads} threads", vm.string_of(v.data));
+            }
+        }
+    });
+}

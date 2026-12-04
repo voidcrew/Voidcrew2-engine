@@ -10537,7 +10537,7 @@ mod tests {
             server.refresh_client_color(vm, client, &[], Val::null());
             assert_eq!(plain_frames(&server.clients[0]).len(), before);
             // client.color = "#88aaff"
-            let color = Val { tag: 0x06, data: vm.alloc_string("#88aaff".into()) };
+            let color = Val { tag: 0x06, data: vm.alloc_name("#88aaff") };
             vm.set_field_by_name(Val::object(client), "color", color);
             server.refresh_client_color(vm, client, &[], Val::null());
             let frames = plain_frames(&server.clients[0]);

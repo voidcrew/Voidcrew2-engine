@@ -349,7 +349,7 @@ impl Vm<'_> {
             .map(|(i, _)| i as u32)
             .collect();
         if ids.is_empty() {
-            ids.push(self.alloc_string(name.to_owned()));
+            ids.push(self.alloc_name(name));
         }
         ids
     }

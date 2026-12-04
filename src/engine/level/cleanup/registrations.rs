@@ -402,7 +402,7 @@ mod tests {
         crate::engine::lighting::with_lighting_fixture(1, |vm, proto| {
             let tiles = vm.world.tiles.as_ref().unwrap();
             let owner = tile_id(1, 1, 1);
-            let field = vm.alloc_string("_listen_lookup".into());
+            let field = vm.alloc_name("_listen_lookup");
             let old = Val::object(tile_id(2, 2, 2));
             let list = vm.lists().create(vec![old; 256], false);
             vm.heap().set(owner, field, Val { tag: 0x28, data: list });
