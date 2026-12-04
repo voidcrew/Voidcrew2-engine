@@ -2,6 +2,9 @@
 //! An empty or released ID reads the shared empty value. The page is allocated
 //! on the first write and dropped when its last physical row is released.
 use std::ops::{Index, IndexMut};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, RwLock};
+use crate::runtime::state::Val;
 mod index;
 use index::{EMPTY, RowIndex};
 
@@ -30,6 +33,65 @@ pub(crate) struct ListRows<T> {
     blocks: Vec<Block<T>>,
     row_count: usize,
     empty: T,
+    /// Value scan: rows found holding no string, appearance or pixloc and not
+    /// handed out mutably since. Any `get_mut` (so every write) clears the
+    /// row's bit; a moved row takes its bit along. `direct_plain` by ID,
+    /// `block_plain` by dense row.
+    direct_plain: PlainBits,
+    block_plain: PlainBits,
+    /// Value scan (`RUSTYOND_VALUE_GC_ROWS=clean`): rows that held text when
+    /// scanned and are not handed out mutably since. The text they hold is
+    /// counted in the shared `CleanTable`; the first `get_mut` or `take` of
+    /// such a row takes its text back out of the counts.
+    direct_clean: PlainBits,
+    block_clean: PlainBits,
+    clean: Option<CleanHook<T>>,
+}
+
+/// Per dynamic string: how many values in clean rows name it. A string with a
+/// non-zero count is held.
+pub(crate) struct CleanTable {
+    pub(crate) statics: u32,
+    pub(crate) counts: RwLock<Vec<AtomicU32>>,
+}
+
+impl CleanTable {
+    pub(crate) fn new(statics: u32) -> Self { Self { statics, counts: RwLock::new(Vec::new()) } }
+
+    #[inline]
+    pub(crate) fn index(&self, v: Val) -> Option<usize> {
+        matches!(v.tag, 0x06 | 0x0d | 0x27).then(|| v.data.checked_sub(self.statics)).flatten().map(|i| i as usize)
+    }
+}
+
+struct CleanHook<T> {
+    table: Arc<CleanTable>,
+    values: fn(&T, &mut dyn FnMut(Val)),
+}
+
+impl<T> CleanHook<T> {
+    fn forget(&self, row: &T) {
+        let counts = self.table.counts.read().unwrap_or_else(|e| e.into_inner());
+        (self.values)(row, &mut |v| if let Some(c) = self.table.index(v).and_then(|i| counts.get(i)) {
+            let before = c.fetch_sub(1, Relaxed);
+            debug_assert!(before > 0, "clean text count underflow");
+        });
+    }
+}
+
+/// One bit per row, set by scan workers through a shared reference.
+#[derive(Default)]
+pub(crate) struct PlainBits(Vec<AtomicU64>);
+
+impl PlainBits {
+    #[inline]
+    fn get(&self, i: usize) -> bool { self.0.get(i / 64).is_some_and(|w| w.load(Relaxed) & (1 << (i % 64)) != 0) }
+    #[inline]
+    fn set(&self, i: usize) { if let Some(w) = self.0.get(i / 64) { w.fetch_or(1 << (i % 64), Relaxed); } }
+    #[inline]
+    fn clear(&mut self, i: usize) { if let Some(w) = self.0.get_mut(i / 64) { *w.get_mut() &= !(1 << (i % 64)); } }
+    fn put(&mut self, i: usize, on: bool) { if on { self.grow(i); self.set(i); } else { self.clear(i); } }
+    fn grow(&mut self, i: usize) { if self.0.len() <= i / 64 { self.0.resize_with(i / 64 + 1, Default::default); } }
 }
 
 impl<T: Default> ListRows<T> {
@@ -61,6 +123,11 @@ impl<T: Default> ListRows<T> {
         if id >= self.len { return None; }
         if id < self.direct_limit {
             if id >= self.direct.len() { self.direct.resize_with(id + 1, || None); }
+            self.direct_plain.clear(id);
+            if self.direct_clean.get(id) {
+                self.direct_clean.clear(id);
+                if let (Some(hook), Some(row)) = (&self.clean, &self.direct[id]) { hook.forget(row); }
+            }
             return Some(self.direct[id].get_or_insert_with(T::default));
         }
         let new = u32::try_from(self.row_count).expect("physical list row overflow");
@@ -73,14 +140,36 @@ impl<T: Default> ListRows<T> {
             self.blocks[block].owners.push(id as u32);
             self.row_count += 1;
         }
+        self.block_plain.clear(row);
+        if self.block_clean.get(row) {
+            self.block_clean.clear(row);
+            if let Some(hook) = &self.clean { hook.forget(&self.blocks[row / ROWS_PER_BLOCK].values[row % ROWS_PER_BLOCK]); }
+        }
         Some(&mut self.blocks[row / ROWS_PER_BLOCK].values[row % ROWS_PER_BLOCK])
     }
 
     pub(crate) fn take(&mut self, id: usize) -> Option<T> {
-        if id < self.direct_limit { return self.direct.get_mut(id)?.take(); }
+        if id < self.direct_limit {
+            self.direct_plain.clear(id);
+            if self.direct_clean.get(id) {
+                self.direct_clean.clear(id);
+                if let (Some(hook), Some(Some(row))) = (&self.clean, self.direct.get(id)) { hook.forget(row); }
+            }
+            return self.direct.get_mut(id)?.take();
+        }
         let row = self.index.take(id)? as usize;
+        if self.block_clean.get(row) {
+            self.block_clean.clear(row);
+            if let Some(hook) = &self.clean { hook.forget(&self.blocks[row / ROWS_PER_BLOCK].values[row % ROWS_PER_BLOCK]); }
+        }
         self.row_count -= 1;
         let last = self.row_count;
+        // The last row moves into the hole with its bits.
+        for bits in [&mut self.block_plain, &mut self.block_clean] {
+            let moved = bits.get(last);
+            bits.clear(last);
+            bits.put(row, moved && row != last);
+        }
         let block = &mut self.blocks[last / ROWS_PER_BLOCK];
         let owner = block.owners.pop().unwrap() as usize;
         let tail = block.values.pop().unwrap();
@@ -106,6 +195,61 @@ impl<T: Default> ListRows<T> {
     /// commutative census totals. Unmaterialized rows are logically empty.
     pub(crate) fn allocated(&self) -> impl Iterator<Item = &T> {
         self.direct.iter().flatten().chain(self.blocks.iter().flat_map(|b| b.values.iter()))
+    }
+
+    /// Physical row count: the direct prefix slots, then the dense block rows.
+    /// With `physical`, lets a scan visit stored rows without walking every
+    /// issued ID through the index.
+    pub(crate) fn physical_len(&self) -> usize { self.direct.len() + self.row_count }
+
+    /// Physical row `i` is known to hold no marked value (see `PlainBits`).
+    #[inline]
+    pub(crate) fn physical_plain(&self, i: usize) -> bool {
+        match i.checked_sub(self.direct.len()) { None => self.direct_plain.get(i), Some(row) => self.block_plain.get(row) }
+    }
+
+    /// Record that physical row `i` holds no marked value. The bit vectors are
+    /// sized before a frozen window by `prepare_plain`.
+    #[inline]
+    pub(crate) fn set_physical_plain(&self, i: usize) {
+        match i.checked_sub(self.direct.len()) { None => self.direct_plain.set(i), Some(row) => self.block_plain.set(row) }
+    }
+
+    /// Size the plain bits for every current physical row.
+    pub(crate) fn prepare_plain(&mut self) {
+        if !self.direct.is_empty() { self.direct_plain.grow(self.direct.len() - 1); self.direct_clean.grow(self.direct.len() - 1); }
+        if self.row_count > 0 { self.block_plain.grow(self.row_count - 1); self.block_clean.grow(self.row_count - 1); }
+    }
+
+    /// Count clean rows' text in `table` (installed once; `values` lists a row's values).
+    pub(crate) fn use_clean_table(&mut self, table: &Arc<CleanTable>, values: fn(&T, &mut dyn FnMut(Val))) {
+        if self.clean.as_ref().is_some_and(|h| Arc::ptr_eq(&h.table, table)) { return; }
+        assert!(self.direct_clean.0.iter().chain(&self.block_clean.0).all(|w| w.load(Relaxed) == 0),
+            "clean rows counted in another table");
+        self.clean = Some(CleanHook { table: table.clone(), values });
+    }
+
+    /// Physical row `i` held text when scanned and is unchanged since.
+    #[inline]
+    pub(crate) fn physical_clean(&self, i: usize) -> bool {
+        match i.checked_sub(self.direct.len()) { None => self.direct_clean.get(i), Some(row) => self.block_clean.get(row) }
+    }
+
+    /// Count physical row `i`'s text in the clean table (`counts` is its read
+    /// guard) and mark it clean. Scan workers only, inside a frozen window.
+    #[inline]
+    pub(crate) fn set_physical_clean(&self, i: usize, counts: &[AtomicU32]) {
+        let (Some(hook), Some(row)) = (&self.clean, self.physical(i)) else { return };
+        (hook.values)(row, &mut |v| if let Some(c) = hook.table.index(v).and_then(|i| counts.get(i)) { c.fetch_add(1, Relaxed); });
+        match i.checked_sub(self.direct.len()) { None => self.direct_clean.set(i), Some(row) => self.block_clean.set(row) }
+    }
+
+    /// Physical row `i` (see `physical_len`); `None` for an empty prefix slot.
+    #[inline]
+    pub(crate) fn physical(&self, i: usize) -> Option<&T> {
+        if let Some(slot) = self.direct.get(i) { return slot.as_ref(); }
+        let row = i - self.direct.len();
+        (row < self.row_count).then(|| &self.blocks[row / ROWS_PER_BLOCK].values[row % ROWS_PER_BLOCK])
     }
 
     pub(crate) fn header_bytes(&self) -> usize {
@@ -150,6 +294,33 @@ mod tests {
         table[3] = 37;
         assert_eq!((table[0], table[3], table[4], table[7], table[11]), (1, 37, 0, 8, 12));
         assert_eq!(table.allocated().count(), 4);
+    }
+
+    #[test]
+    fn plain_bits_clear_on_mutable_access_and_move_with_swapped_rows() {
+        let mut table = ListRows::<u32> { direct_limit: 2, ..Default::default() };
+        table.grow_empty(2 + 3 * ROWS_PER_BLOCK);
+        for id in 0..table.len() { table[id] = id as u32; }
+        table.prepare_plain();
+        for i in 0..table.physical_len() { table.set_physical_plain(i); }
+        assert!((0..table.physical_len()).all(|i| table.physical_plain(i)));
+        let _ = table.get(5); // a read keeps the bit
+        assert!(table.physical_plain(2 + 3));
+        let _ = table.get_mut(7); // any mutable access clears it
+        assert!(!table.physical_plain(2 + 5));
+        table[0] = 9;
+        assert!(!table.physical_plain(0));
+        // Take id 2 (row 0): the last row (id 2 + 3*1024 - 1) moves into row 0 with its set bit.
+        let last_id = 1 + 3 * ROWS_PER_BLOCK;
+        assert_eq!(table.take(2), Some(2));
+        assert_eq!(table.physical(2), Some(&(last_id as u32)));
+        assert!(table.physical_plain(2), "the moved row keeps its plain bit");
+        // Take id 3 (row 1): the last row is now id last_id - 1; clear its bit first, then it moves.
+        let _ = table.get_mut(last_id - 1);
+        assert_eq!(table.take(3), Some(3));
+        assert_eq!(table.physical(3), Some(&((last_id - 1) as u32)));
+        assert!(!table.physical_plain(3), "a cleared bit moves too");
+        assert_eq!(table.physical_len(), 2 + 3 * ROWS_PER_BLOCK - 2);
     }
 
     #[test]

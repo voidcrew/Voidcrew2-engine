@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 mod frozen;
 pub(crate) use frozen::FrozenLists;
 mod rows;
-pub(crate) use rows::ListRows;
+pub(crate) use rows::{CleanTable, ListRows};
 /// A two-argument DM list fits in the space of a Vec header on 64-bit targets.
 pub(crate) type Positions = smallvec::SmallVec<[Val; 2]>;
 
@@ -334,6 +334,19 @@ pub(super) struct ListMemory {
 impl Lists<'_> {
     pub(crate) fn compact_indices(&self) -> [(usize, usize); 2] {
         [self.items.borrow_mut().compact_index(), self.assoc.borrow_mut().compact_index()]
+    }
+
+    /// Size the value scan's plain-row bits before a frozen window and, with
+    /// a clean table, count clean rows' text in it.
+    pub(crate) fn prepare_plain_rows(&self, clean: Option<&std::sync::Arc<rows::CleanTable>>) {
+        let mut items = self.items.borrow_mut();
+        let mut assoc = self.assoc.borrow_mut();
+        if let Some(table) = clean {
+            items.use_clean_table(table, |row, f| for &v in row.iter() { f(v) });
+            assoc.use_clean_table(table, |row, f| for (k, v) in row.iter() { f(k); f(v) });
+        }
+        items.prepare_plain();
+        assoc.prepare_plain();
     }
 
     /// IDs are append-only. A profiling slice can identify its new temporaries

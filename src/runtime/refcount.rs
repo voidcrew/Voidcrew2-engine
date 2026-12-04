@@ -1743,6 +1743,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn collect_tick(&self) {
         self.collect_tick_objects();
         self.value_scan_if_due();
+        self.value_sweep_step();
     }
 
     fn collect_tick_objects(&self) {
