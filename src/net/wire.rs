@@ -1882,8 +1882,9 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     fn alloc_appid(&mut self) -> u32 {
-        let appid = self.next_appid;
-        self.next_appid = self.next_appid.saturating_add(1);
+        // As in the live allocator, 0xffff means "no appearance" on the wire.
+        let appid = if self.next_appid == 0xffff { 0x10000 } else { self.next_appid };
+        self.next_appid = appid.saturating_add(1);
         appid
     }
 
@@ -2119,9 +2120,6 @@ impl<'a, 'b> Builder<'a, 'b> {
             _ => self.alloc_appid(),
         };
         body[..4].copy_from_slice(&appid.to_le_bytes());
-        if appid > u16::MAX as u32 {
-            return None;
-        }
         self.by_object.insert(object_id, appid);
         if self.sent_appids.insert(appid) {
             self.appearances.push((appid, body));
@@ -5648,6 +5646,27 @@ mod tests {
         assert_eq!(world.next_appid(), 9);
         assert_eq!(world.alloc_appid(), 9);
         assert_eq!(world.next_appid(), 10);
+    }
+
+    #[test]
+    fn hud_registers_appearances_across_the_no_appearance_sentinel() {
+        crate::runtime::with_test_vm(|vm| {
+            let first = vm.heap().alloc(4, &[]);
+            let second = vm.heap().alloc(4, &[]);
+            let items = vm.lists().create(vec![Val::object(first), Val::object(second)], false);
+            let screen = vm.alloc_string("screen".into());
+            let client = vm.heap().alloc(0, &[(screen, Val { tag: 0x28, data: items })]);
+            let mut world = capture_world();
+            world.reserve_appids([0xfffd]);
+            let (hud, _) = world.hud_from_vm(vm, &[], client, None);
+            assert_eq!(hud.placements.len(), 2);
+            for (entry, id) in hud.placements.iter().zip([0xfffe_u32, 0x10000]) {
+                assert_eq!(entry.appid, id);
+                let (_, definition) = hud.appearances.iter().find(|(a, _)| *a == id).unwrap();
+                assert_eq!(&definition[..4], &id.to_le_bytes());
+                assert_eq!(&entry.body(2)[10..14], &id.to_le_bytes());
+            }
+        });
     }
 
     /// Walk a header-less object-array body the way Fugue's `g3_inview.cpp`
