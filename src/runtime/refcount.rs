@@ -95,7 +95,7 @@ fn collapse_debug() -> bool {
 }
 
 pub(super) fn reclamation_allowed(allocated: usize) -> bool {
-    allocated < 200_000 || collector_mode() != CollectorMode::Off || collapse_debug()
+    allocated < large_threshold() || collector_mode() != CollectorMode::Off || collapse_debug()
 }
 
 /// Keep the diagnostic opt-out for immediate small-world proc-exit settling.
@@ -3091,7 +3091,7 @@ impl<'a> Vm<'a> {
         // Small worlds keep immediate proc-exit semantics.
         let threshold = exit_settle_threshold();
         if threshold == 0 || (collector_mode() == CollectorMode::Off
-            && self.heap().arena_len() as usize + self.world.dmlists.borrow().len() >= 200_000
+            && self.heap().arena_len() as usize + self.world.dmlists.borrow().len() >= large_threshold()
             && self.world.ref_counts.borrow().zero.len() < threshold) {
             return;
         }
@@ -3132,6 +3132,16 @@ mod tests {
                 assert_eq!(hits.contains(&key(stacked)), set.contains(&key(stacked)));
             }
         });
+    }
+
+    #[test]
+    fn every_half_of_the_collector_switch_reads_one_threshold() {
+        // RUSTYOND_TEST_GC_THRESHOLD must move both halves: the tick collector's entry
+        // and the legacy policy's reclamation and exit-settle cut-offs.
+        let source = include_str!("refcount.rs");
+        let literal = ["200", "_000"].concat();
+        assert_eq!(source.matches(&literal).count(), 1, "only large_threshold() may spell the default");
+        assert!(reclamation_allowed(large_threshold().saturating_sub(1)));
     }
 
     #[test]

@@ -21,7 +21,10 @@ PS = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
 PY = [sys.executable, "-B"]
 ENGINE_ONLY = {"bridge": "run_bridge.py", "jobs": "run_jobs.py", "planet_bridge": "run_planet.py",
            "planet_v2": "run_planet_v2.py", "level": "run_level.py"}
-STAGES = ("unit", "engines", "diff", "boots", "micro")
+STAGES = ("unit", "engines", "diff", "diff-tick", "boots", "micro")
+# The tick collector replaces the small-world collector past 200,000 ids, so a full game
+# runs it while the suite, left alone, never does. diff-tick forces it on, in guard mode.
+TICK_COLLECTOR = {"RUSTYOND_TEST_GC_THRESHOLD": "0", "RUSTYOND_LARGE_GC": "guard"}
 
 
 def read_json(path):
@@ -64,11 +67,11 @@ class Verifier:
     def gate(self, kind, command):
         return [*PY, self.a.gate, "run", kind, "--owner", self.a.owner, "--", *command]
 
-    def run(self, name, kind, command, cwd=ROOT):
+    def run(self, name, kind, command, cwd=ROOT, env=None):
         log = self.out / (name + ".log")
         print(f"  {name} ({kind})", flush=True)
         with log.open("wb") as stream, subprocess.Popen(
-            self.gate(kind, command), cwd=cwd, env=self.env, stdin=subprocess.DEVNULL,
+            self.gate(kind, command), cwd=cwd, env={**self.env, **(env or {})}, stdin=subprocess.DEVNULL,
             stdout=stream, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
         ) as child:
             while True:
@@ -115,6 +118,38 @@ class Verifier:
             args = ["--parent", self.a.base] if pack == "varbind" else ["--skip-compile"]
             self.run(pack, "probe", [*PY, cwd / script, "--runtime", self.a.candidate, *args])
             self.result(pack, "-", "passed")
+
+    def suite_rows(self, label, exe, env=None, reuse="-OfflineOracle"):
+        rows_file = self.out / (label + "-rows.json")
+        self.run(label + "-suite", "probe", self.suite(
+            "-UseCompiled", self.out / "compiled.xml", "-RuntimePath", exe, "-RowsPath", rows_file,
+            "-ProbeRssMiB", "1024", "-OraclePort", str(self.a.port), "-OracleTimeoutSec", "30", reuse), env=env)
+        rows = read_json(rows_file)
+        index = {(r["Probe"], r["Check"]): r for r in rows}
+        if len(index) != len(rows) or {k[0] for k in index} != set(self.packs):
+            raise RuntimeError(f"duplicate rows or incomplete pack coverage: {rows_file}")
+        return index
+
+    def diff_tick(self):
+        # The candidate against itself: its normal run (from the diff stage when it ran)
+        # and a second run with the tick collector forced on in guard mode.
+        normal_file = self.out / "candidate-rows.json"
+        if normal_file.is_file():
+            normal = {(r["Probe"], r["Check"]): r for r in read_json(normal_file)}
+        else:
+            normal = self.suite_rows("candidate", self.a.candidate, reuse="-ReuseOracle")
+        tick = self.suite_rows("candidate-tick", self.a.candidate, TICK_COLLECTOR)
+        changes = [{"pack": k[0], "case": k[1], "normal": normal.get(k), "tick": tick.get(k)}
+                   for k in sorted(normal.keys() | tick.keys()) if normal.get(k) != tick.get(k)]
+        save(self.out / "tick-differences.json", {"env": TICK_COLLECTOR, "changes": changes})
+        for c in changes:
+            status = [(row or {}).get("Status", "missing") for row in (c["normal"], c["tick"])]
+            detail = str((c["tick"] or {}).get("Detail") or "")[:160]
+            print(f"  DIFF-TICK {c['pack']} {c['case']}: {status[0]} -> {status[1]} {detail}", flush=True)
+        self.result("Tick collector (guard)", count_rows(normal.values()), count_rows(tick.values()),
+                    "FAIL" if changes else "PASS")
+        self.result("Tick collector row changes", str(len(normal)), f"{len(tick)} rows, {len(changes)} changed",
+                    "FAIL" if changes else "PASS")
 
     def diff(self):
         # One native oracle per pack and an identical DMB and directory for both runs.
@@ -202,10 +237,11 @@ class Verifier:
         compiled = False
         for stage in self.a.stages:
             try:
-                if stage in ("diff", "micro") and not compiled:
-                    self.compile_suite(None if "diff" in self.a.stages else BENCHES)
+                if stage in ("diff", "diff-tick", "micro") and not compiled:
+                    diffs = {"diff", "diff-tick"} & set(self.a.stages)
+                    self.compile_suite(None if diffs else BENCHES)
                     compiled = True
-                getattr(self, stage)()
+                getattr(self, stage.replace("-", "_"))()
             except (OSError, ValueError, RuntimeError, KeyError) as exc:
                 self.result(stage, "-", str(exc), "FAIL")
             save(self.out / "summary.json", self.table)
