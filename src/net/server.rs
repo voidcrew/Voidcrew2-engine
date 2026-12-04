@@ -2596,7 +2596,8 @@ fn desired_image_children(
     world: &WireWorld,
     held: &HashMap<u64, super::images::Held>,
 ) -> HashMap<u64, HashMap<u32, (Table, u32)>> {
-    held.iter().map(|(&conn, h)| (conn, image_child_records(vm, world, &h.images))).collect()
+    held.iter().filter(|(_, h)| h.has_children())
+        .map(|(&conn, h)| (conn, image_child_records(vm, world, &h.images))).collect()
 }
 
 /// Image children that no image in the final state names, emitted when a
@@ -3919,7 +3920,7 @@ impl Server {
         connection: u64,
         client_id: u32,
     ) -> bool {
-        self.refresh_hud_with_fingerprint(vm, resources, connection, client_id, None)
+        self.refresh_hud_with_fingerprint(vm, resources, connection, client_id, None, &HashMap::new())
     }
 
     pub(crate) fn refresh_client_huds(&mut self, vm: &Vm<'_>, resources: &[ResourceFile]) {
@@ -3929,10 +3930,19 @@ impl Server {
         // HUD traces time each individual digest and retain that measurement.
         let parallel = clients.len() > 1 && !self.capture_serial && self.world.is_some()
             && !crate::net::trace("hud");
-        let mut fingerprints = parallel.then(|| super::wire::hud_fingerprints(vm, &clients, &self.link_workers))
-            .unwrap_or_default().into_iter();
+        let fingerprints = parallel.then(|| super::wire::hud_fingerprints(vm, &clients, &self.link_workers))
+            .unwrap_or_default();
+        // active_vm_clients walks links in this same order. A missing frozen
+        // fingerprint retains the ordinary live lookup and publication path.
+        let active = self.clients.iter().filter(|c| c.phase == Phase::Active && c.vm_client.is_some());
+        let dirty = active.zip(&fingerprints).filter_map(|(c, &fp)| {
+            let fp = fp?;
+            (c.hud.is_none() || c.hud_fingerprint != Some(fp)).then_some(c.vm_client?)
+        });
+        let fields = super::wire::prepare_hud_fields(vm, dirty, &self.link_workers);
+        let mut fingerprints = fingerprints.into_iter();
         for (conn, client) in clients {
-            self.refresh_hud_with_fingerprint(vm, resources, conn, client, fingerprints.next().flatten());
+            self.refresh_hud_with_fingerprint(vm, resources, conn, client, fingerprints.next().flatten(), &fields);
         }
     }
 
@@ -3943,6 +3953,7 @@ impl Server {
         connection: u64,
         client_id: u32,
         prepared: Option<u64>,
+        fields: &HashMap<u32, super::wire::PreparedAppearanceFields>,
     ) -> bool {
         let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
             return false;
@@ -3964,7 +3975,7 @@ impl Server {
         let previous = self.clients[idx].hud.as_deref();
         let missed = vm.icon_store.missed_ordinals();
         let built = Instant::now();
-        let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous);
+        let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous, fields);
         self.clients[idx].publish(|link| link.vis_full = true);
         if let Some(spent) = fingerprinted {
             hud_timing(spent, Some(built.elapsed()));
@@ -3990,6 +4001,40 @@ impl Server {
     /// image already in its list.
     pub fn refresh_client_images(&mut self, vm: &Vm<'_>, resources: &[ResourceFile]) {
         self.refresh_client_images_events(vm, resources, vm.take_plain_image_events());
+    }
+
+    /// One image can have several historical looks in the same tick and several
+    /// links can name one snapshot. Borrow only the immutable pointee, so the
+    /// VM keeps ownership of its Rc and every live icon/overlay side effect.
+    fn prepare_recorded_looks<'a>(
+        &self, vm: &Vm<'_>,
+        requests: impl Iterator<Item = (u32, &'a crate::runtime::Fields)>,
+    ) -> HashMap<(u32, usize), super::wire::PreparedAppearanceFields> {
+        let mut results = HashMap::new();
+        if self.capture_serial { return results; }
+        let mut seen = HashSet::new();
+        let batch: Vec<_> = requests.filter(|(id, fields)| {
+            seen.insert((*id, std::ptr::from_ref(*fields) as usize))
+        }).collect();
+        // A couple of endpoints take less work than handing off a worker loan.
+        if batch.len() < 4 { return results; }
+        let plan = super::wire::AppearanceFieldPlan::new(vm);
+        let slots: Vec<_> = batch.iter().map(|_| std::sync::OnceLock::new()).collect();
+        let jobs = &vm.engine.jobs;
+        jobs.with_frozen_world(vm.world.shared(), |world, _| {
+            jobs.run_link_jobs(&self.link_workers, batch.len(), |i| {
+                let (id, fields) = batch[i];
+                if let Some(look) = plan.prepare(world, id, Some(fields)) {
+                    assert!(slots[i].set(look).is_ok());
+                }
+            });
+        });
+        for ((id, fields), slot) in batch.into_iter().zip(slots) {
+            if let Some(look) = slot.into_inner() {
+                results.insert((id, std::ptr::from_ref(fields) as usize), look);
+            }
+        }
+        results
     }
 
     fn refresh_client_images_events(
@@ -4051,6 +4096,10 @@ impl Server {
             }
         }
         let order: Vec<u64> = ready.iter().map(|&(_, conn, _)| conn).collect();
+        let prepared = self.prepare_recorded_looks(vm, events.iter().filter_map(|e| match e {
+            Event::Add { object, fields, .. } | Event::Update { object, fields, .. } => Some((*object, fields.as_ref())),
+            Event::Remove { .. } => None,
+        }));
         let clients = &mut self.clients;
         let Some(world) = self.world.as_mut() else { return };
         let mut recycled = Vec::new();
@@ -4063,7 +4112,7 @@ impl Server {
             };
             let key = (object, std::rc::Rc::as_ptr(fields) as usize);
             records.entry(key)
-                .or_insert_with(|| cache.record_snapshot(vm, resources, world, object, fields, &mut recycled))
+                .or_insert_with(|| cache.record_snapshot(vm, resources, world, object, fields, prepared.get(&key), &mut recycled))
                 .clone()
         });
         // Stock DD publishes an image's `vis_contents` children after the image
@@ -4271,7 +4320,7 @@ impl Server {
         }
         if !updated.is_empty() {
             for (&conn, held) in &self.images.held {
-                if held.images.iter().any(|wire| updated.contains(&wire.object)) {
+                if updated.iter().any(|id| held.targets().contains_key(id)) {
                     dirty.insert(conn);
                 }
             }
@@ -4305,14 +4354,20 @@ impl Server {
     ) -> HashMap<u64, Vec<(u64, super::images::WireImage)>> {
         use crate::runtime::ImageEvent;
         let mut frames = HashMap::new();
+        let prepared = self.prepare_recorded_looks(vm, events.iter().filter_map(|event| match event {
+            ImageEvent::Update { image, fields, .. } => Some((*image, fields.as_ref())),
+            _ => None,
+        }));
         let Some(world) = self.world.as_mut() else { return frames };
         let mut recycled = Vec::new();
         for event in events {
             let ImageEvent::Update { image, fields, call_id, .. } = event else { continue };
             let Some(record) = self.images.record_snapshot(
-                vm, resources, world, image, &fields, &mut recycled,
+                vm, resources, world, image, &fields,
+                prepared.get(&(image, std::rc::Rc::as_ptr(&fields) as usize)), &mut recycled,
             ) else { continue };
             for (conn, held) in self.images.held.iter_mut() {
+                if !held.targets().contains_key(&image) { continue; }
                 let Some(at) = held.images.iter().position(|i| i.object == image) else { continue };
                 held.replace(at, record.clone());
                 frames.entry(call_id).or_insert_with(Vec::new).push((*conn, record.clone()));
@@ -5466,6 +5521,17 @@ impl Server {
         let now = vm.world.time.get();
         let send_time = now;
         let config = Arc::clone(&self.config);
+        let prepared = self.prepare_recorded_looks(vm, updates.iter().flat_map(|update| {
+            let object = update.object;
+            update.steps.iter().flat_map(move |step| {
+                [(step.from.as_deref(), step.from_filters.as_deref()),
+                 (step.to.as_deref(), step.to_filters.as_deref())].into_iter().filter_map(move |(fields, filters)| {
+                    let fields = fields?;
+                    let historical = filters.and_then(|f| f.iter().rev().find(|(id, _)| *id == object));
+                    Some((object, historical.map_or(fields, |(_, snapshot)| snapshot)))
+                })
+            })
+        }));
         let mut inputs = Vec::with_capacity(updates.len());
         // Overlay ids interning recycled while step bodies were built.
         let mut fresh = Vec::new();
@@ -5483,10 +5549,14 @@ impl Server {
             let mut build = |fields: Option<&std::rc::Rc<crate::runtime::animate::StepFields>>,
                              filters: Option<&std::rc::Rc<crate::runtime::animate::FilterSnapshot>>|
              -> Option<Vec<u8>> {
-                let snapshot = super::wire::RecordedAppearance {
+                let recorded = super::wire::RecordedAppearance {
                     vm, object, fields: fields?, filters: filters.map_or(&[][..], |f| f.as_slice()),
                 };
                 if object >= vm.heap().arena_len() { return None; }
+                let owner = super::wire::AppearanceSource::recorded(&recorded, object)?;
+                let snapshot = super::wire::PreparedAppearanceSource {
+                    source: &recorded, object, fields: prepared.get(&(object, std::ptr::from_ref(owner) as usize)),
+                };
                 if image && !on_hud {
                     return image_appearance_body(&snapshot, &config.resources, object, 0);
                 }
@@ -5652,6 +5722,10 @@ impl Server {
             self.animations.put(object, steps);
         }
         outgoing.sort_by_key(|&(order, _, _)| order);
+        // Every action in this flush sees the same end-of-replay image membership.
+        // The link resolves its own object against this version as it emits frames.
+        let targets: Arc<HashMap<_, _>> = Arc::new(self.images.held.iter()
+            .map(|(&conn, held)| (conn, Arc::clone(held.targets()))).collect());
         let mut images = self.ordered_image_frames().peekable();
         for (order, object, frame) in outgoing {
             // DD interleaves each call's look change with that call's frame:
@@ -5665,7 +5739,7 @@ impl Server {
             self.send_image_modifies_for_calls(
                 std::slice::from_ref(&frame), image_updates, &mut updated_calls,
             );
-            self.send_animation_to_clients(object, frame, send_time);
+            self.send_animation_to_clients(object, frame, send_time, Arc::clone(&targets));
         }
         for image in images {
             self.send_image_frame(image);
@@ -5682,9 +5756,6 @@ impl Server {
             });
             return;
         }
-        let targets: HashMap<_,HashMap<_,_>> = self.images.held.iter().map(|(&conn, held)| {
-            (conn, held.images.iter().map(|i| (i.object, i.image_id)).collect())
-        }).collect();
         self.map_journal.publish_version(&mut self.clients, &world.appearances, Clone::clone, move |link, looks| {
             for object in std::mem::take(&mut link.anim_pending) {
                 if link.anim_delivered.contains(&object) { continue; }
@@ -5733,15 +5804,16 @@ impl Server {
     /// its screen atom, its own mob, a map record it holds, or an image in its
     /// `client.images`. Images are named by kind `0x0d`, the image id from that
     /// client's `0x0033`, and a zero version (byond-re `ServerSendAnimateMsg`).
-    fn send_animation_to_clients(&mut self, object:u32, frame:AnimFrame, send_time:f64) {
+    fn send_animation_to_clients(
+        &mut self, object: u32, frame: AnimFrame, send_time: f64,
+        targets: Arc<HashMap<u64, Arc<HashMap<u32, u32>>>>,
+    ) {
         let Some(world) = self.world.as_ref() else { return };
         if !self.clients.iter().any(|c| c.sent_refresh) { return; }
-        let images: HashMap<_,_> = self.images.held.iter().filter_map(|(&conn, held)| {
-            held.images.iter().find(|i| i.object == object).map(|i| (conn, i.image_id))
-        }).collect();
         self.map_journal.publish_version(&mut self.clients, &world.appearances, Clone::clone, move |link, looks| {
             if link.sent_refresh {
-                link.animation(looks, object, &frame, send_time, images.get(&link.conn_id).copied());
+                let image = targets.get(&link.conn_id).and_then(|held| held.get(&object)).copied();
+                link.animation(looks, object, &frame, send_time, image);
             }
         });
     }
@@ -10273,7 +10345,7 @@ mod tests {
                 let object = id * 1000 + n;
                 let call = u64::from(object);
                 let image = WireImage {object, image_id:n+1, appid:0xffff, loc_kind:0, loc_id:0, vis:vec![]};
-                server.images.held.entry(id.into()).or_default().images.push(image.clone());
+                server.images.held.entry(id.into()).or_default().add(image.clone());
                 server.pending_image_frames.push(PendingImageFrame {
                     conn:id.into(), order:call, frame:Out::Modify(image.clone()), children:vec![], retracted:None
                 });
@@ -10790,6 +10862,40 @@ mod tests {
     }
 
     #[test]
+    fn worker_fields_preserve_distinct_historical_looks_on_one_image() {
+        crate::runtime::with_test_vm(|vm| {
+            vm.engine.jobs = crate::engine::jobs::JobSystem::new(2);
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+            }).unwrap();
+            server.capture_serial = false;
+            let alpha = vm.alloc_string("alpha".to_owned());
+            let class = vm.class_paths.iter().position(|p| p == "/image").unwrap() as u32;
+            let object = vm.heap().alloc(class, &[(vm.type_field, Val { tag: 0x3f, data: class })]);
+            let mut snapshots = Vec::new();
+            for value in [10., 20., 30., 40.] {
+                vm.heap().set(object, alpha, Val::num(value));
+                snapshots.push(vm.fields_of(object));
+            }
+            // The live object now differs from every historical endpoint.
+            vm.heap().set(object, alpha, Val::num(50.));
+            let batch = server.prepare_recorded_looks(vm, snapshots.iter().map(|f| (object, f)));
+            assert_eq!(batch.len(), snapshots.len());
+            let mut prev = None;
+            for fields in &snapshots {
+                let recorded = crate::net::wire::RecordedAppearance { vm, object, fields, filters: &[] };
+                let prepared = crate::net::wire::PreparedAppearanceSource {
+                    source: &recorded, object, fields: batch.get(&(object, std::ptr::from_ref(fields) as usize)),
+                };
+                let ordinary = image_appearance_body(&recorded, &[], object, 0).unwrap();
+                assert_ne!(prev.as_ref(), Some(&ordinary));
+                assert_eq!(image_appearance_body(&prepared, &[], object, 0), Some(ordinary.clone()));
+                prev = Some(ordinary);
+            }
+        });
+    }
+
+    #[test]
     fn unheld_animation_update_preserves_allocation_order_and_offers_its_identity_for_collection() {
         use crate::runtime::{ImageEvent, Val};
         crate::runtime::with_test_vm(|vm| {
@@ -10814,11 +10920,11 @@ mod tests {
             assert_eq!(server.images.census()["looks"], 0);
             assert_eq!(server.images.census()["ids"], 1);
             let fields2 = std::rc::Rc::new(vm.fields_of(visible));
-            let second = server.images.record_snapshot(vm, &[], world, visible, &fields2, &mut vec![]).unwrap();
+            let second = server.images.record_snapshot(vm, &[], world, visible, &fields2, None, &mut vec![]).unwrap();
             assert_eq!(second.image_id, 1);
-            let first = server.images.record_snapshot(vm, &[], world, hidden, &fields, &mut vec![]).unwrap();
+            let first = server.images.record_snapshot(vm, &[], world, hidden, &fields, None, &mut vec![]).unwrap();
             assert_eq!(first.image_id, 0, "a surviving image keeps the number assigned before its first create");
-            server.images.held.get_mut(&5).unwrap().images.push(first);
+            server.images.held.get_mut(&5).unwrap().add(first);
             let updates = server.record_animate_image_updates(vm, &[], vec![update()]);
             assert_eq!(updates[&1][0].0, 5);
             assert_eq!(updates[&1][0].1.image_id, 0);
@@ -11307,7 +11413,7 @@ mod tests {
         // The client was sent this image in a 0x0033; animate() must use that
         // per-client id, not the VM object id, and DD writes a zero version.
         let mut held = Held::default();
-        held.images.push(WireImage {
+        held.add(WireImage {
             object: 700, image_id: 23, appid: 3,
             loc_kind: 0, loc_id: 0xffff, vis: Vec::new(),
         });

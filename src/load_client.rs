@@ -305,6 +305,11 @@ struct Pending {
     action: Option<&'static str>,
 }
 
+/// The BYOND client advances the outgoing frame number modulo 65521.
+fn next_sequence(current: u16) -> u16 {
+    ((u32::from(current) * 0x43d4 % 65_521) as u16).max(1)
+}
+
 struct Link {
     stream: TcpStream,
     reader: FrameReader,
@@ -384,7 +389,7 @@ impl Link {
             return Err("outgoing queue full".into());
         }
         let bytes = encode_c2s(self.sequence, typ, body, self.key).ok_or("frame too large")?;
-        self.sequence = self.sequence.wrapping_add(1);
+        self.sequence = next_sequence(self.sequence);
         self.output.push_back(Pending {
             typ,
             bytes,
@@ -535,7 +540,8 @@ impl Link {
                 let control = r.cstr().ok_or("short winget control")?;
                 let prop = r.cstr().ok_or("short winget property")?;
                 let id = r.u32le().ok_or("short winget id")?;
-                let flag = r.u8().ok_or("short winget flag")?;
+                // Stock sends ordinary property requests ending right after the id.
+                let flag = r.u8().unwrap_or(0);
                 let value = self.winget_value(control, prop, flag);
                 self.send(S2C_WINGET, &winget_reply(&value, id))?;
             }
@@ -925,6 +931,14 @@ mod tests {
         }
         assert!(!stats.ready);
         assert!(!link.output.iter().any(|p| p.typ == C2S_TOPIC));
+    }
+
+    #[test]
+    fn outgoing_frames_follow_the_stock_sequence() {
+        assert_eq!(next_sequence(7), 0xdadb);
+        assert_eq!(next_sequence(0xdadb), 0xf44d);
+        assert_eq!(next_sequence(65_521), 1);
+        assert_eq!(next_sequence(u16::MAX), 46_533);
     }
 
     #[test]
