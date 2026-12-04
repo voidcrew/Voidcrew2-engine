@@ -79,6 +79,7 @@ pub(crate) fn strict_failure(row: &Row) -> Option<String> {
 }
 
 impl Report {
+    #[cfg(test)]
     pub(crate) fn rows(&self) -> &[Row] {
         &self.rows
     }
