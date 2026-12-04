@@ -54,7 +54,8 @@ class Verifier:
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("RUSTYOND_", "RUSTDREAM_"))}
         self.env.update(TMP=str(temporary), TEMP=str(temporary), CARGO_NET_OFFLINE="true",
-                        CARGO_TARGET_DIR=str(ROOT / "target"), PYTHONDONTWRITEBYTECODE="1")
+                        CARGO_TARGET_DIR=str(ROOT / "target"), PYTHONDONTWRITEBYTECODE="1",
+                        RUSTYOND_READONLY_CONFIG_ORACLE="1")
         if args.tiles:
             self.env["RUSTYOND_TILES"] = args.tiles
         self.packs = sorted(p.parent.name for p in PROBES.glob("*/*.dme")
