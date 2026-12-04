@@ -1,4 +1,4 @@
-// Type identities from the five rd_spec(2) inputs. Keep non-lexical parents.
+// Type identities from the six rd_spec(2) inputs. Keep non-lexical parents.
 /datum/biome
 /datum/biome/arctic
 /datum/biome/arctic/rocky
@@ -42,6 +42,24 @@
 /datum/biome/wasteland
 /datum/biome/wasteland/forest
 /datum/biome/wasteland/plains
+/datum/map_template
+/datum/map_template/ruin
+/datum/map_template/ruin/icemoon
+/datum/map_template/ruin/icemoon/Lodge
+/datum/map_template/ruin/icemoon/abandoned_homestead
+/datum/map_template/ruin/icemoon/asteroid
+/datum/map_template/ruin/icemoon/engioutpost
+/datum/map_template/ruin/icemoon/entemology
+/datum/map_template/ruin/icemoon/fountain
+/datum/map_template/ruin/icemoon/frozen_phonebooth
+/datum/map_template/ruin/icemoon/gas
+/datum/map_template/ruin/icemoon/lust
+/datum/map_template/ruin/icemoon/micro_cairn
+/datum/map_template/ruin/icemoon/micro_pod
+/datum/map_template/ruin/icemoon/pizza
+/datum/map_template/ruin/icemoon/ruin
+/datum/map_template/ruin/icemoon/ruin/vent
+/datum/map_template/ruin/icemoon/smoking_room
 /mob/living
 /mob/living/basic
 /mob/living/basic/bat
@@ -351,6 +369,8 @@
 /obj/structure/spawner/planetary/goliath
 /obj/structure/spawner/planetary/legion
 /obj/structure/spawner/sea_crystal
+/obj/structure/stairs
+/obj/structure/stairs/stone
 /obj/structure/statue
 /obj/structure/statue/snow
 /obj/structure/statue/snow/snowlegion

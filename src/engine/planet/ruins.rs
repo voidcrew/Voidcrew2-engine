@@ -1,10 +1,10 @@
 //! Single-level seedRuins. Coordinates are local to the tenant footprint.
-use super::bridge::{class, record, uint};
+use super::bridge::v2::VmSpecReader;
 use super::spec::{
-    CLASSIC_SURFACE_AREA, NO_RUINS, TypeId,
+    CLASSIC_SURFACE_AREA, NO_RUINS, TypeId, decode as spec_decode,
     emit::{Grid, Random, Rect},
 };
-use crate::engine::bridge::{self as api, BridgeCx};
+use crate::engine::bridge::BridgeCx;
 use crate::engine::jobs::GenCx;
 use crate::runtime::Val;
 use std::collections::{BTreeSet, VecDeque};
@@ -80,77 +80,7 @@ pub(crate) fn validate_pool(pool: &Pool) -> Result<(), String> {
 }
 
 pub(super) fn decode(cx: &BridgeCx, value: Val) -> Result<Pool, String> {
-    let [budget, minerals, rows] = record(cx, value, ["budget", "mineral_budget", "templates"])?;
-    let number = |v: Val| {
-        let n = api::arg_num(cx, &[v], 0)?;
-        if n >= 0. && n.is_finite() {
-            Ok(n)
-        } else {
-            Err("negative or nonfinite ruin parameter".to_string())
-        }
-    };
-    let types = |v| {
-        api::list_items(cx, v)?
-            .into_iter()
-            .map(|v| class(cx, v, 0x20, "ruin"))
-            .collect::<Result<Vec<_>, String>>()
-    };
-    let mut entries = Vec::new();
-    for row in api::list_items(cx, rows)? {
-        let [
-            kind,
-            group,
-            w,
-            h,
-            cost,
-            mineral,
-            weight,
-            duplicates,
-            forced,
-            unpickable,
-            exclusions,
-            links,
-        ] = record(
-            cx,
-            row,
-            [
-                "type",
-                "id",
-                "width",
-                "height",
-                "cost",
-                "mineral_cost",
-                "weight",
-                "duplicates",
-                "forced",
-                "unpickable",
-                "exclude",
-                "linked",
-            ],
-        )?;
-        let kind = class(cx, kind, 0x20, "ruin")?;
-        entries.push(Candidate {
-            kind,
-            group: api::arg_text(cx, &[group], 0)?,
-            width: uint(w, "ruin width", 1, 65535)? as u16,
-            height: uint(h, "ruin height", 1, 65535)? as u16,
-            cost: number(cost)?,
-            minerals: number(mineral)?,
-            weight: number(weight)?,
-            duplicates: uint(duplicates, "duplicates", 0, 1)? != 0,
-            forced: uint(forced, "forced", 0, 1)? != 0,
-            unpickable: uint(unpickable, "unpickable", 0, 1)? != 0,
-            exclude: types(exclusions)?,
-            linked: types(links)?,
-        });
-    }
-    let pool = Pool {
-        budget: number(budget)?,
-        minerals: number(minerals)?,
-        entries,
-    };
-    validate_pool(&pool)?;
-    Ok(pool)
+    spec_decode::decode_ruin_pool(&mut VmSpecReader(cx), value)
 }
 
 // One summed-area table per changed mask. A rejected 70x50 sample costs four reads.

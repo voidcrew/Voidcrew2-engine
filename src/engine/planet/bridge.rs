@@ -97,7 +97,7 @@ fn weights(cx: &BridgeCx, list: Val) -> Result<Vec<(TypeId, u32)>, String> {
         .collect()
 }
 
-fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+fn decode_spec(cx: &BridgeCx, value: Val) -> Result<(Recipe, u64), String> {
     let (
         [
             v,
@@ -115,7 +115,7 @@ fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         extra,
     ) = record_with_options(
         cx,
-        args[0],
+        value,
         [
             "v",
             "name",
@@ -144,22 +144,13 @@ fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             .map(|n| number(n, name))
             .collect()
     };
-    let ca: [Val; 4] = api::list_items(cx, ca)?
-        .try_into()
-        .map_err(|_| "ca must have four entries")?;
-    let component = |i: usize| uint(ca[i], "ca parameter", 0, 255).map(|n| n as u8);
-    let ca = CaParams {
-        initial_closed_chance: component(0)?,
-        iterations: component(1)?,
-        birth_limit: component(2)?,
-        death_limit: component(3)?,
-    };
+    let ca = decode::decode_ca_array(&mut v2::VmSpecReader(cx), ca)?;
     let mut biomes = Vec::new();
     let mut indices = HashMap::new();
     let mut populations = BTreeMap::new();
     let mut parents = BTreeMap::new();
     for entry in api::list_items(cx, biome_list)? {
-        let keys = if v == 2 { v2::BIOME_OPTIONS } else { &[] };
+        let keys = if v == 2 { decode::BIOME_POP_KEYS } else { &[] };
         let ([key, open, closed], options) =
             record_with_options(cx, entry, ["key", "open", "closed"], keys)?;
         let key = class(cx, key, 0x20, "biome")?;
@@ -213,12 +204,25 @@ fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     };
     let (recipe, fingerprint) = if v == 2 {
         let full = v2::parse(cx, spec, extra, populations, parents)?;
-        (Recipe::Full(Arc::new(full)), v2::fingerprint(cx, args[0])?)
+        (Recipe::Full(Arc::new(full)), v2::fingerprint(cx, value)?)
     } else {
         r#gen::validate(&spec)?;
         let fingerprint = terrain_fingerprint(&spec);
         (Recipe::Terrain(Arc::new(Definition { spec })), fingerprint)
     };
+    Ok((recipe, fingerprint))
+}
+
+#[cfg(test)]
+pub(crate) fn parse_v2(cx: &BridgeCx, value: Val) -> Result<Arc<PlanetSpecV2>, String> {
+    match decode_spec(cx, value)? {
+        (Recipe::Full(spec), _) => Ok(spec),
+        (Recipe::Terrain(_), _) => Err("expected version 2 planet spec".into()),
+    }
+}
+
+fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let (recipe, fingerprint) = decode_spec(cx, args[0])?;
     let mut registry = cx.vm.engine.planet.0.borrow_mut();
     if registry.len() >= 0xffffff {
         return Err("planet type handles exhausted".into());

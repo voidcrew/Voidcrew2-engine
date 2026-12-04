@@ -32,32 +32,6 @@ pub(crate) struct PlanetSpec {
     pub caves: Vec<Vec<u16>>,
 }
 
-impl PlanetSpec {
-    /// Minimal `PlanetSpec` carrying only the planet name and biome turf lists.
-    /// Used by classic recipes, which run climate, bands, and biome rules as stages
-    /// rather than through `gen::generate`.
-    pub(crate) fn from_biomes(name: String, biomes: Vec<BiomeSpec>) -> Self {
-        Self {
-            v: 1,
-            name,
-            mountain_height: 0.0,
-            perlin_zoom: 1.0,
-            heat_shares: vec![],
-            cave_heat_shares: vec![],
-            humidity_shares: vec![],
-            ca: CaParams {
-                initial_closed_chance: 0,
-                iterations: 0,
-                birth_limit: 0,
-                death_limit: 0,
-            },
-            biomes,
-            overworld: vec![],
-            caves: vec![],
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct GenParams {
     pub levels: u8,
@@ -90,6 +64,8 @@ pub(crate) struct PlanetResult {
 // type properties and DM list order once, while it still has access to the VM.
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "decode.rs"]
+pub(crate) mod decode;
 #[path = "emit.rs"]
 pub(crate) mod emit;
 #[path = "levels.rs"]
@@ -108,7 +84,7 @@ pub(crate) const NO_LAVA_GEN: u32 = 1 << 3;
 pub(crate) const NO_RUINS: u32 = 1 << 4;
 pub(crate) const BLOCK_FLORA_FEATURES: u32 = 1 << 8;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TileClass {
     pub dense: bool,
     pub opaque: bool,
@@ -143,7 +119,7 @@ pub(crate) struct OreProfile {
     pub choices: Weighted<OrePick>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Mineral {
     pub spread_chance: u8,
     pub scan_state: String,
@@ -190,7 +166,7 @@ pub(crate) enum Spawn {
     Megafauna,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BiomePopulation {
     pub flora: Weighted<Spawn>,
     pub features: Weighted<Spawn>,
@@ -259,49 +235,50 @@ pub(crate) struct PlanetSpecV2 {
     pub smooth_areas: [Option<Vec<u8>>; 2],
 }
 
-impl PlanetSpecV2 {
-    /// Takes ownership of the common fields as exported with v=2. Keep the
-    /// inner terrain recipe usable by the original v1 generator without a copy.
-    pub(crate) fn new(mut terrain: PlanetSpec) -> Result<Self, String> {
-        if terrain.v != 2 {
-            return Err(format!("expected planet spec version 2, got {}", terrain.v));
-        }
-        terrain.v = 1;
-        super::r#gen::validate(&terrain)?;
-        Ok(Self {
-            level_specs: levels::defaults(&terrain),
-            terrain,
-            ruins: Default::default(),
-            population: BTreeMap::new(),
-            ore: OreSpec::default(),
-            rivers: None,
-            tile_classes: BTreeMap::new(),
-            dock_strip_rows: 0,
-            wide_docks: Vec::new(),
-            structure_parents: BTreeMap::new(),
-            smooth_areas: [None, None],
-            bands: ZoneBand::defaults(),
-        })
+/// Classic recipe context fields: no `PlanetSpec` or placeholder climate constants.
+pub(crate) struct ClassicSpec {
+    pub biomes: Vec<BiomeSpec>,
+    pub level_specs: [levels::LevelSpec; 3],
+    pub population: BTreeMap<TypeId, BiomePopulation>,
+    pub ore: OreSpec,
+    pub rivers: Option<RiverSpec>,
+    pub tile_classes: BTreeMap<TypeId, TileClass>,
+    pub bands: [ZoneBand; 3],
+    pub structure_parents: BTreeMap<TypeId, Vec<TypeId>>,
+    pub smooth_areas: [Option<Vec<u8>>; 2],
+}
+
+/// Borrowed view shared by v2 `PlanetSpecV2` and classic recipes (`ClassicSpec`).
+#[derive(Clone, Copy)]
+pub(crate) struct ClassicView<'a> {
+    pub biomes: &'a [BiomeSpec],
+    pub population: &'a BTreeMap<TypeId, BiomePopulation>,
+    pub ore: &'a OreSpec,
+    pub rivers: Option<&'a RiverSpec>,
+    pub tile_classes: &'a BTreeMap<TypeId, TileClass>,
+    pub bands: &'a [ZoneBand; 3],
+    pub structure_parents: &'a BTreeMap<TypeId, Vec<TypeId>>,
+    pub smooth_areas: &'a [Option<Vec<u8>>; 2],
+}
+
+impl<'a> ClassicView<'a> {
+    pub(crate) fn with_rivers(mut self, rivers: Option<&'a RiverSpec>) -> Self {
+        self.rivers = rivers;
+        self
     }
 
-    fn density(&self, id: TypeId) -> Option<bool> {
+    pub(crate) fn density(&self, id: TypeId) -> Option<bool> {
         self.tile_classes
             .get(&id)
             .map(|class| class.dense)
             .or_else(|| {
                 if self
-                    .terrain
                     .biomes
                     .iter()
                     .any(|b| b.closed.iter().any(|x| x.0 == id))
                 {
                     Some(true)
-                } else if self
-                    .terrain
-                    .biomes
-                    .iter()
-                    .any(|b| b.open.iter().any(|x| x.0 == id))
-                {
+                } else if self.biomes.iter().any(|b| b.open.iter().any(|x| x.0 == id)) {
                     Some(false)
                 } else {
                     None
@@ -314,7 +291,7 @@ impl PlanetSpecV2 {
         level_specs: &[levels::LevelSpec; 3],
     ) -> Result<(), String> {
         for settings in level_specs {
-            settings.validate(self)?;
+            settings.validate(*self)?;
         }
         Ok(())
     }
@@ -363,7 +340,7 @@ impl PlanetSpecV2 {
     }
 
     pub(crate) fn validate_rivers(&self, r: &RiverSpec) -> Result<(), String> {
-        let biome_exists = |id| self.terrain.biomes.iter().any(|b| b.key == id);
+        let biome_exists = |id| self.biomes.iter().any(|b| b.key == id);
         if !(2..=12).contains(&r.node_count)
             || !(0.0..=40.0).contains(&r.spread_chance)
             || !(10.0..=100.0).contains(&r.spread_loss)
@@ -376,10 +353,10 @@ impl PlanetSpecV2 {
         Ok(())
     }
 
-    pub(crate) fn validate(&self) -> Result<(), String> {
-        self.validate_level_specs(&self.level_specs)?;
-        let biome_exists = |id| self.terrain.biomes.iter().any(|b| b.key == id);
-        for (id, pop) in &self.population {
+    pub(crate) fn validate_core(&self, level_specs: &[levels::LevelSpec; 3]) -> Result<(), String> {
+        self.validate_level_specs(level_specs)?;
+        let biome_exists = |id| self.biomes.iter().any(|b| b.key == id);
+        for (id, pop) in self.population {
             if !biome_exists(*id) {
                 return Err(format!("population references missing biome {id}"));
             }
@@ -405,7 +382,7 @@ impl PlanetSpecV2 {
                 return Err("megafauna sentinel is only valid in mobs".into());
             }
         }
-        self.validate_bands(&self.bands)?;
+        self.validate_bands(self.bands)?;
         for class in self.tile_classes.values() {
             if class.icon_variants.len() > usize::from(u16::MAX) {
                 return Err("too many icon variants for u16".into());
@@ -413,11 +390,81 @@ impl PlanetSpecV2 {
         }
         // The class export is optional. Infer only classes actually named in
         // the base recipe; a global ore table may include other planets' walls.
-        self.validate_ore(&self.ore)?;
-        if let Some(r) = &self.rivers {
+        self.validate_ore(self.ore)?;
+        if let Some(r) = self.rivers {
             self.validate_rivers(r)?;
         }
         Ok(())
+    }
+}
+
+impl<'a> From<&'a PlanetSpecV2> for ClassicView<'a> {
+    fn from(spec: &'a PlanetSpecV2) -> Self {
+        Self {
+            biomes: &spec.terrain.biomes,
+            population: &spec.population,
+            ore: &spec.ore,
+            rivers: spec.rivers.as_ref(),
+            tile_classes: &spec.tile_classes,
+            bands: &spec.bands,
+            structure_parents: &spec.structure_parents,
+            smooth_areas: &spec.smooth_areas,
+        }
+    }
+}
+
+impl<'a> From<&'a ClassicSpec> for ClassicView<'a> {
+    fn from(spec: &'a ClassicSpec) -> Self {
+        Self {
+            biomes: &spec.biomes,
+            population: &spec.population,
+            ore: &spec.ore,
+            rivers: spec.rivers.as_ref(),
+            tile_classes: &spec.tile_classes,
+            bands: &spec.bands,
+            structure_parents: &spec.structure_parents,
+            smooth_areas: &spec.smooth_areas,
+        }
+    }
+}
+
+impl ClassicSpec {
+    pub(crate) fn view(&self) -> ClassicView<'_> {
+        ClassicView::from(self)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        self.view().validate_core(&self.level_specs)
+    }
+}
+
+impl PlanetSpecV2 {
+    /// Takes ownership of the common fields as exported with v=2. Keep the
+    /// inner terrain recipe usable by the original v1 generator without a copy.
+    pub(crate) fn new(mut terrain: PlanetSpec) -> Result<Self, String> {
+        if terrain.v != 2 {
+            return Err(format!("expected planet spec version 2, got {}", terrain.v));
+        }
+        terrain.v = 1;
+        super::r#gen::validate(&terrain)?;
+        Ok(Self {
+            level_specs: levels::defaults(&terrain),
+            terrain,
+            ruins: Default::default(),
+            population: BTreeMap::new(),
+            ore: OreSpec::default(),
+            rivers: None,
+            tile_classes: BTreeMap::new(),
+            dock_strip_rows: 0,
+            wide_docks: Vec::new(),
+            structure_parents: BTreeMap::new(),
+            smooth_areas: [None, None],
+            bands: ZoneBand::defaults(),
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        ClassicView::from(self).validate_core(&self.level_specs)
     }
 }
 

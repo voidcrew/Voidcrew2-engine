@@ -14,7 +14,7 @@ fn spaced(cell: usize, taken: &[(u32, TypeId)], w: usize, minimum: usize) -> boo
 
 struct Population<'a> {
     grid: &'a Grid,
-    spec: &'a PlanetSpecV2,
+    spec: ClassicView<'a>,
     band: &'a ZoneBand,
     structures: Vec<Option<TypeId>>,
     living: Vec<bool>,
@@ -28,7 +28,7 @@ impl Population<'_> {
         let g = self.grid;
         !g.ruins[c]
             && !g.river[c]
-            && self.spec.terrain.biomes[usize::from(g.level.biome[c])]
+            && self.spec.biomes[usize::from(g.level.biome[c])]
                 .open
                 .iter()
                 .any(|x| x.0 == g.level.turf[c])
@@ -77,7 +77,7 @@ impl Population<'_> {
             if !self.open(c) {
                 continue;
             }
-            let key = self.spec.terrain.biomes[usize::from(self.grid.level.biome[c])].key;
+            let key = self.spec.biomes[usize::from(self.grid.level.biome[c])].key;
             let Some(pop) = self.spec.population.get(&key) else {
                 continue;
             };
@@ -205,12 +205,13 @@ impl Population<'_> {
     }
 }
 
-pub(crate) fn plan(
+pub(crate) fn plan<'a>(
     grid: &Grid,
-    spec: &PlanetSpecV2,
+    spec: impl Into<ClassicView<'a>>,
     params: &GenParams,
     cx: &dyn GenCx,
 ) -> Result<Plans, String> {
+    let spec = spec.into();
     let n = grid.level.turf.len();
     let band = &spec.bands[usize::from(params.band)];
     if spec.population.is_empty() && band.anomalies.is_empty() {

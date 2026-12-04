@@ -293,3 +293,6 @@ fn scene_level(
             .collect(),
     })
 }
+
+#[cfg(test)]
+mod golden_tests;

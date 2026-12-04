@@ -108,9 +108,10 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
-    pub(crate) fn new(level: LevelResult, spec: &PlanetSpecV2) -> Self {
+    pub(crate) fn new<'a>(level: LevelResult, spec: impl Into<ClassicView<'a>>) -> Self {
+        let spec = spec.into();
         let mut classes = spec.tile_classes.clone();
-        for biome in &spec.terrain.biomes {
+        for biome in spec.biomes {
             for &(id, _) in &biome.closed {
                 classes.entry(id).or_insert_with(|| TileClass {
                     dense: true,
@@ -133,7 +134,7 @@ impl Grid {
         for &id in &level.turf {
             classes.entry(id).or_default();
         }
-        if let Some(river) = &spec.rivers {
+        if let Some(river) = spec.rivers {
             classes.entry(river.turf_type).or_default();
         }
         let floors: Vec<_> = classes.values().filter_map(|t| t.mineral_floor).collect();
@@ -164,9 +165,10 @@ impl Grid {
     }
 
     /// A wall-only roll can still need a biome floor to excavate a landing.
-    pub(crate) fn prepare_landings(&mut self, spec: &PlanetSpecV2) {
+    pub(crate) fn prepare_landings<'a>(&mut self, spec: impl Into<ClassicView<'a>>) {
+        let spec = spec.into();
         self.landings.resize(self.level.turf.len(), false);
-        for biome in &spec.terrain.biomes {
+        for biome in spec.biomes {
             for &(id, _) in &biome.open {
                 self.classes.entry(id).or_default();
             }
@@ -197,9 +199,9 @@ impl Grid {
         self.flags[c] = to.turf_flags | (self.flags[c] & NO_RUINS);
     }
 
-    pub(crate) fn prepare_wide_berths(
+    pub(crate) fn prepare_wide_berths<'a>(
         &mut self,
-        spec: &PlanetSpecV2,
+        spec: impl Into<ClassicView<'a>>,
         berths: &[Rect],
         is_stack: bool,
     ) -> Result<bool, String> {
@@ -210,21 +212,18 @@ impl Grid {
         Ok(true)
     }
 
-    pub(crate) fn prepare_berths(&mut self, spec: &PlanetSpecV2) -> Result<(), String> {
-        self.prepare_berths_rects(spec, &spec.wide_docks)
-    }
-
-    pub(crate) fn prepare_berths_rects(
+    pub(crate) fn prepare_berths_rects<'a>(
         &mut self,
-        spec: &PlanetSpecV2,
+        spec: impl Into<ClassicView<'a>>,
         berths: &[Rect],
     ) -> Result<(), String> {
+        let spec = spec.into();
         if berths.is_empty() {
             return Ok(());
         }
         self.berth.resize(self.level.turf.len(), false);
         let w = usize::from(self.level.width);
-        let river = spec.rivers.as_ref().map(|r| r.turf_type);
+        let river = spec.rivers.map(|r| r.turf_type);
         for dock in berths {
             let right = usize::from(dock.x) + usize::from(dock.width);
             let top = usize::from(dock.y) + usize::from(dock.height);
@@ -235,7 +234,7 @@ impl Grid {
             for y in usize::from(dock.y)..top {
                 for c in y * w + usize::from(dock.x)..y * w + right {
                     if self.class(c).dense || Some(self.level.turf[c]) == river {
-                        let biome = &spec.terrain.biomes[usize::from(self.level.biome[c])];
+                        let biome = &spec.biomes[usize::from(self.level.biome[c])];
                         let floor = biome.open.iter().map(|p| p.0)
                             .find(|id| Some(*id) != river && self.classes.get(id).is_none_or(|t| !t.dense))
                             .ok_or("wide berth requires walkable biome ground")?;
@@ -340,16 +339,20 @@ pub(crate) fn generate_with_ruins(
     let start = Instant::now();
     check_cancelled(cx)?;
     spec.validate()?;
+    if params.band > 2 {
+        return Err("band must be in 0..=2".into());
+    }
     if params.levels != 1 {
         return levels::generate_stack(spec, params, cx, ruins, start);
     }
+    let terrain = r#gen::TerrainConfig::from_spec(&spec.terrain);
     let PreparedGrid {
         grid,
         placements,
         ruin_plan_micros,
     } = prepare_grid(
         spec,
-        &spec.terrain,
+        &terrain,
         params,
         cx,
         spec.dock_strip_rows,
@@ -384,7 +387,7 @@ pub(super) struct PreparedGrid {
 // Only the surface receives the planet's ruin pool and external reservations.
 pub(super) fn prepare_grid(
     spec: &PlanetSpecV2,
-    terrain: &PlanetSpec,
+    terrain: &r#gen::TerrainConfig<'_>,
     params: &GenParams,
     cx: &dyn GenCx,
     dock_rows: u16,
@@ -392,10 +395,17 @@ pub(super) fn prepare_grid(
     allow_rivers: bool,
     stack: bool,
 ) -> Result<PreparedGrid, String> {
-    let terrain = r#gen::generate(terrain, params, &TerrainProgress(cx))?;
-    cx.record_stage("terrain", std::time::Duration::from_micros(terrain.gen_micros));
+    let terrain_started = Instant::now();
+    let level = r#gen::build_level(
+        terrain,
+        params.width,
+        params.height,
+        params.seed,
+        &TerrainProgress(cx),
+    )?;
+    cx.record_stage("terrain", terrain_started.elapsed());
     let ore_started = Instant::now();
-    let mut grid = Grid::new(terrain.levels.into_iter().next().unwrap(), spec);
+    let mut grid = Grid::new(level, spec);
     ore::place(&mut grid, &spec.ore, params, cx)?;
     grid.reserve(dock_rows, surface_reservations.unwrap_or_default())?;
     grid.prepare_wide_berths(spec, &spec.wide_docks, stack)?;
@@ -455,17 +465,18 @@ impl<T: Ord + Copy> Palette<T> {
     }
 }
 
-pub(crate) fn encode(
+pub(crate) fn encode<'a>(
     grid: &Grid,
-    spec: &PlanetSpecV2,
+    spec: impl Into<ClassicView<'a>>,
     seed: u64,
     mut plans: Plans,
     cx: &dyn GenCx,
 ) -> Result<GeneratedLevel, String> {
+    let spec = spec.into();
     let smoothing_started = Instant::now();
     let visuals = smooth::bake(
         &smooth::Surface { level: &grid.level, classes: &grid.classes },
-        &spec.smooth_areas, true, seed, cx,
+        spec.smooth_areas, true, seed, cx,
     )?;
     cx.record_stage("smoothing", smoothing_started.elapsed());
     let encoding_started = Instant::now();
@@ -527,7 +538,7 @@ pub(crate) fn encode(
         if v.bleed {
             plans.bleed.push(c as u32);
         }
-        let key = spec.terrain.biomes[usize::from(grid.level.biome[c])].key;
+        let key = spec.biomes[usize::from(grid.level.biome[c])].key;
         biome.push(
             u8::try_from(biomes.index(key)?).map_err(|_| "generating_biome palette exceeds u8")?,
         );

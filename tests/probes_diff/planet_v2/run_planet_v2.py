@@ -56,12 +56,60 @@ def check_variant_weights():
         raise ValueError(f"missing reviewed variants: {expected.keys() - seen}")
 
 
+EXPORT_PLANETS = (
+    ("lava", "lava", "lava"),
+    ("ice", "ice", "snow"),
+    ("beach", "beach", "beach"),
+    ("jungle", "jungle", "jungle"),
+    ("wasteland", "wasteland", "wasteland"),
+    ("snow_deep", "ice_deep", "snow_deep"),
+)
+
+
+def export_recipes(source: Path):
+    """Reproducibly write all six tests/probes_diff/planet_v2/recipes/*.json files
+    from either a rd_write_planet_preview planet-settings.json file or a
+    classic_parity bench output directory containing spec_*.json."""
+    out_dir = HERE / "recipes"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if source.is_file():
+        data = json.loads(source.read_text(encoding="utf-8"))
+        planets = data["planets"]
+        for file_stem, preview_key, _ in EXPORT_PLANETS:
+            spec = planets[preview_key]["spec"]
+            (out_dir / f"{file_stem}.json").write_text(
+                json.dumps(spec, separators=(",", ":")) + "\n", encoding="utf-8"
+            )
+    elif source.is_dir():
+        for file_stem, _, parity_key in EXPORT_PLANETS:
+            src_file = source / f"spec_{parity_key}.json"
+            if not src_file.is_file():
+                raise FileNotFoundError(f"missing {src_file}")
+            spec = json.loads(src_file.read_text(encoding="utf-8"))
+            (out_dir / f"{file_stem}.json").write_text(
+                json.dumps(spec, separators=(",", ":")) + "\n", encoding="utf-8"
+            )
+    else:
+        raise FileNotFoundError(f"export source does not exist: {source}")
+    print(f"EXPORTED {len(EXPORT_PLANETS)} recipe specs to {out_dir}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", type=Path, default=ROOT / "target/release/byond-dmb.exe")
     parser.add_argument("--skip-compile", action="store_true")
     parser.add_argument("--stack-only", action="store_true", help="exercise the three-level caller only")
+    parser.add_argument(
+        "--export-from",
+        type=Path,
+        default=None,
+        help="reproducibly write all six recipes/*.json from a planet-settings.json or classic_parity dir",
+    )
     args = parser.parse_args()
+    if args.export_from is not None:
+        export_recipes(args.export_from)
+        check_variant_weights()
+        return
     check_variant_weights()
     env = dict(os.environ, RUSTYOND_BRIDGE="1", RUSTYOND_BRIDGE_DISABLE="", RUSTYOND_JOB_LATENCY="2",
                RUSTYOND_BRIDGE_TEST="1", RUSTYOND_TILES="all")
@@ -105,7 +153,7 @@ def main():
 
     export_procs = [re.search(rf"(?m)^proc\[(\d+)\] path=/proc/{name}\b", mapping)[1]
                     for name in ("start_export", "finish_export")]
-    for planet, seed in zip(("lava", "ice", "beach", "jungle", "wasteland"), range(410001, 415001, 1000)):
+    for (planet, _, _), seed in zip(EXPORT_PLANETS, range(410001, 416001, 1000)):
         expected = None
         for workers, chunk in ((0, 67), (4, 173)):
             log = run([*command, "--quiet", "--jobs", str(workers), "--exec-seq", ",".join(export_procs),

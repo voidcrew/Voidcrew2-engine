@@ -558,16 +558,7 @@ impl Recipe {
                 };
                 let classic_stage = matches!(
                     kind,
-                    "classic_climate"
-                        | "automaton"
-                        | "bands"
-                        | "biome"
-                        | "terrain"
-                        | "ore"
-                        | "dock_strip"
-                        | "ruins"
-                        | "rivers"
-                        | "level_links"
+                    "terrain" | "ore" | "dock_strip" | "ruins" | "rivers" | "level_links"
                 ) || (kind == "fauna"
                     && stage.get("mode").and_then(|v| v.text().ok()) == Some("classic"));
                 if game_palette.is_some() && !classic_stage {
