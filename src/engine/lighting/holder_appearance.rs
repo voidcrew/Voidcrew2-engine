@@ -70,7 +70,7 @@ impl Template {
         {
             return None;
         }
-        let sid = |name: &str| vm.alloc_string(name.into());
+        let sid = |name: &str| vm.alloc_name(name);
         let state = sid("icon_state");
         let color = sid("color");
         let plane_id = sid("plane");
@@ -109,9 +109,9 @@ impl PaintFields {
         Self {
             class: vm.text_to_path("/mutable_appearance").data,
             underlays: vm.special_list_ids()[1],
-            plane: vm.alloc_string("plane".into()),
-            state: vm.alloc_string("icon_state".into()),
-            color: vm.alloc_string("color".into()),
+            plane: vm.alloc_name("plane"),
+            state: vm.alloc_name("icon_state"),
+            color: vm.alloc_name("color"),
         }
     }
 
@@ -147,7 +147,7 @@ impl PaintFields {
 fn text(vm: &Vm, name: &str) -> Val {
     Val {
         tag: 6,
-        data: vm.alloc_string(name.into()),
+        data: vm.alloc_name(name),
     }
 }
 
@@ -274,7 +274,7 @@ impl Installed {
             .expect("reviewed mutable appearance")
             .expect("builtin appearance copy");
         for field in ["icon_state", "color"] {
-            let field = vm.alloc_string(field.into());
+            let field = vm.alloc_name(field);
             vm.heap()
                 .set(object, field, vm.appearance_field(self.current, field));
         }
@@ -286,7 +286,7 @@ impl Installed {
     /// already clears the turf's field edges as part of generation retirement.
     pub(super) fn remove(&self, vm: &Vm, turf: u32) -> bool {
         vm.heap().unset(turf, vm.special_list_ids()[1]);
-        let changed = set_luminosity(vm, turf, vm.alloc_string("luminosity".into()), true);
+        let changed = set_luminosity(vm, turf, vm.alloc_name("luminosity"), true);
         vm.world.note_mutation(MapMutation::Visual(turf));
         changed
     }
@@ -331,7 +331,7 @@ mod tests {
                 .iter()
                 .position(|p| p == "/mutable_appearance")
                 .unwrap() as u32;
-            let plane = vm.alloc_string("plane".into());
+            let plane = vm.alloc_name("plane");
             let frame = vm.standalone_frame(WORLD, 0);
             let default = vm.heap().alloc(class, &[(plane, Val::num(-102.))]);
             let template = Template::from_mask(vm, &frame, Val::object(default)).unwrap();

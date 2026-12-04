@@ -113,9 +113,9 @@ impl Vm<'_> {
             return ids;
         }
         let ids = VisIds {
-            contents: self.alloc_string("vis_contents".to_owned()),
-            locs: self.alloc_string("vis_locs".to_owned()),
-            flags: self.alloc_string("vis_flags".to_owned()),
+            contents: self.alloc_name("vis_contents"),
+            locs: self.alloc_name("vis_locs"),
+            flags: self.alloc_name("vis_flags"),
         };
         self.world.contents.borrow_mut().vis.ids = Some(ids);
         ids

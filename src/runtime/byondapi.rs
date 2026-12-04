@@ -703,7 +703,7 @@ impl<'a> Vm<'a> {
         if matches!(loc.tag, 0x00 | 0x06 | 0x2A) {
             return Err(ApiError::Runtime(format!("Cannot read {}.{name}", self.describe_in_error(&f, loc))));
         }
-        let id = self.alloc_string(name.to_owned());
+        let id = self.alloc_name(name);
         if !self.has_var(&f, loc, id) {
             return Err(ApiError::Runtime(self.undefined_var(loc, name, false)));
         }
@@ -729,7 +729,7 @@ impl<'a> Vm<'a> {
         if matches!(loc.tag, 0x00 | 0x06 | 0x2A) {
             return Err(ApiError::Runtime(format!("Cannot modify {}.{name}.", self.describe_in_error(&f, loc))));
         }
-        let id = self.alloc_string(name.to_owned());
+        let id = self.alloc_name(name);
         if !self.has_var(&f, loc, id) {
             return Err(ApiError::Runtime(self.undefined_var(loc, name, true)));
         }
@@ -762,7 +762,7 @@ impl<'a> Vm<'a> {
         let src = self.live(src);
         let args: Vec<_> = args.into_iter().map(|v| self.live(v)).collect();
         let f = self.standalone(cx);
-        let id = self.alloc_string(name.to_owned());
+        let id = self.alloc_name(name);
         self.exec.nowait.set(true);
         let out = self.invoke(Var::DynamicProc(id), args.into(), &f, cx.depth + 1, None, Some(src));
         self.api_call_result(cx, out)
@@ -1288,7 +1288,7 @@ unsafe extern "C" fn byond_get_str_id(s: *const c_char) -> u32 {
 
 unsafe extern "C" fn byond_add_get_str_id(s: *const c_char) -> u32 {
     let text = unsafe { text_arg(s) };
-    api(move |vm, _| Ok(vm.alloc_string(text))).unwrap_or(NONE)
+    api(move |vm, _| Ok(vm.alloc_name(text))).unwrap_or(NONE)
 }
 
 unsafe extern "C" fn byond_read_var(loc: *const CByondValue, name: *const c_char, out: *mut CByondValue) -> bool {

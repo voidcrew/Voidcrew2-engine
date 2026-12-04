@@ -1,0 +1,15 @@
+base_ref=[0x6000290]
+S1 ref=[0x6000291] rel=1
+76.102.49.37
+76.102.49.37
+76.102.49.37
+S1 after churn drop+sleep locate=76.102.49.37
+S1 remade ref=[0x6000296] same=0 locate_old=76.102.49.37
+S2 ids=663,665,666,667,668,669,670,671,672,673
+S2 dropped 3,5,7 no sleep
+S2 new1 id=670
+S2 after sleep new2..5 ids=666,674,676,677
+S2 drop9,2 then new6,7 ids=665,672
+S3 alist order=s3key_1_7,s3late_8_56,s3key_3_21,s3late_7_49,s3key_5_35,s3key_6_42 ids=680,681,682,683,684,685
+S3 savefile dir=["zz_static","sfa_1_7","sfb_2_14"] ids a=686 b=687
+refcount(text)=1

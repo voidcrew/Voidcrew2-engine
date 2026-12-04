@@ -401,7 +401,7 @@ fn plan_ids(
 
 fn luminosity_changed(vm: &Vm, id: u32) {
     vm.world
-        .light_field_changed(id, 0x0a, vm.alloc_string("luminosity".into()));
+        .light_field_changed(id, 0x0a, vm.alloc_name("luminosity"));
 }
 
 pub(super) enum RenderTemplate {
@@ -571,7 +571,7 @@ mod tests {
     fn retiring_the_private_birth_prevents_raw_swap_from_republishing_the_old_receiver() {
         with_lighting_fixture(0, |vm, _| {
             for name in ["lighting_object", "affected_turf", "current_underlay", "underlays"] {
-                vm.alloc_string(name.into());
+                vm.alloc_name(name);
             }
             let class = |path: &str| vm.class_paths.iter().position(|p| p == path).unwrap() as u32;
             let holder = Val { tag: 0x20, data: class("/datum/lighting_object") };
@@ -610,7 +610,7 @@ mod tests {
     fn acknowledging_the_initial_dark_mask_keeps_preexisting_lit_rows() {
         with_lighting_fixture(0, |vm, _| {
             for name in ["lighting_object", "affected_turf", "current_underlay", "underlays"] {
-                vm.alloc_string(name.into());
+                vm.alloc_name(name);
             }
             let class = |path: &str| vm.class_paths.iter().position(|p| p == path).unwrap() as u32;
             let holder = Val { tag: 0x20, data: class("/datum/lighting_object") };
@@ -622,7 +622,7 @@ mod tests {
                 let mut args = [1., x, 1., 1., 1.].map(Val::num).to_vec();
                 args.extend([holder, mask, Val::num(acknowledge)]);
                 let result = test_light_call(vm, "rd_light_receiver_plan", &args).unwrap();
-                let accepted = Val { tag: 6, data: vm.alloc_string("accepted".into()) };
+                let accepted = Val { tag: 6, data: vm.alloc_name("accepted") };
                 assert_eq!(vm.lists().index_get(result.data, accepted), Val::num(1.));
             };
             plan(1., 1.);

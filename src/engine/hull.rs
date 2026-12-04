@@ -226,7 +226,7 @@ impl Transfer<'_, '_> {
 
     fn write(&mut self, object: Val, field: &str, value: Val) -> Result<(), String> {
         self.frame.set_cache(object);
-        let id = self.vm.alloc_string(field.to_owned());
+        let id = self.vm.alloc_name(field);
         self.vm
             .assign_var(&mut self.frame, Var::Field(id), value, self.depth)
     }
@@ -277,7 +277,7 @@ impl Transfer<'_, '_> {
         if listeners.tag == 0x28 {
             let signal = Val {
                 tag: 6,
-                data: self.vm.alloc_string(name.into()),
+                data: self.vm.alloc_name(name),
             };
             if self
                 .caller

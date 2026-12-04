@@ -1,0 +1,3 @@
+#define PROBE "stringgc"
+#include "stringgc.dm"
+#include "../_shared/oracle.dm"

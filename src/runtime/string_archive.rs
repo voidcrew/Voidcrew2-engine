@@ -55,6 +55,17 @@ impl Archive {
         if self.cache.get_mut().unwrap().as_ref().is_some_and(|(old, _)| *old == index as usize) { *self.cache.get_mut().unwrap() = None; }
     }
 
+    /// Drop a released row's text (string reclaim). The row slot stays so later
+    /// row indexes do not move. Returns the text bytes released.
+    pub(super) fn free(&mut self, index: u32) -> usize {
+        let i = index as usize;
+        let len = std::mem::take(&mut self.rows[i].len);
+        if i >= self.next { self.hot_bytes -= len; }
+        self.rows[i].bytes = Bytes::Plain(Box::default());
+        if self.cache.get_mut().unwrap().as_ref().is_some_and(|(old, _)| *old == i) { *self.cache.get_mut().unwrap() = None; }
+        len
+    }
+
     pub(super) fn len(&self) -> usize { self.rows.len() }
 
     pub(super) fn logical_bytes(&self) -> usize { self.rows.iter().map(|row| row.len).sum() }

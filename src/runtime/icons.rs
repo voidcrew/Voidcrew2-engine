@@ -1407,7 +1407,7 @@ impl Vm<'_> {
             if is_source {
                 self.image_from_appearance(f, image, source);
                 let explicit: Vec<(u32, Val)> = IMAGE_ARGS.iter().enumerate().skip(2)
-                    .filter_map(|(index, name)| Some((self.alloc_string((*name).to_owned()), values[index]?)))
+                    .filter_map(|(index, name)| Some((self.alloc_name(*name), values[index]?)))
                     .collect();
                 for (id, value) in explicit {
                     f.heap().set(image, id, value);
@@ -1445,7 +1445,7 @@ impl Vm<'_> {
         }
         let values = self.image_args(f, argv, Val::null(), named)?;
         let supplied: Vec<(u32, Val)> = IMAGE_ARGS.iter().enumerate()
-            .filter_map(|(index, name)| Some((self.alloc_string((*name).to_owned()), values[index]?)))
+            .filter_map(|(index, name)| Some((self.alloc_name(*name), values[index]?)))
             .collect();
         for (id, value) in supplied {
             f.heap().set(image, id, value);
@@ -2493,8 +2493,8 @@ mod client_ordinal_tests {
             let mut source = pixels([11; 4]);
             Rc::make_mut(&mut source).states[0].name = "idle".into();
             let resource = vm.icon_store.cache_resource(String::new(), source.file_bytes());
-            let idle = Val { tag: 6, data: vm.alloc_string("idle".into()) };
-            let missing = Val { tag: 6, data: vm.alloc_string("absent".into()) };
+            let idle = Val { tag: 6, data: vm.alloc_name("idle") };
+            let missing = Val { tag: 6, data: vm.alloc_name("absent") };
             let a = vm.icon_new(&[resource, idle]).unwrap();
             let b = vm.icon_new(&[resource, idle]).unwrap();
             assert_ne!(a, b);

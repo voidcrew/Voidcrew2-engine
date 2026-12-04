@@ -280,12 +280,12 @@ impl Prepared {
             } else if let Some(&id) = variants.get(&(c.look, junction)) {
                 id
             } else {
-                let field = cx.vm.alloc_string("icon_state".into());
+                let field = cx.vm.alloc_name("icon_state");
                 let state = edge_look.as_ref().map_or(src.icon_states[usize::from(c.look)].as_str(), |(_, s)| s);
                 let state = api::make_text(cx, state);
                 let mut fields = vec![(field, state)];
                 if smoothed {
-                    let field = cx.vm.alloc_string("smoothing_junction".into());
+                    let field = cx.vm.alloc_name("smoothing_junction");
                     fields.push((field, Val::num(f32::from(junction))));
                 }
                 let id = tiles.specialize_image(look.image, &fields)?;

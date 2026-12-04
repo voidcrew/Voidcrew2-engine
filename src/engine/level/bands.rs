@@ -434,7 +434,7 @@ impl Install {
             lit,
             ambient,
             columns,
-            adjacency: vm.alloc_string("atmos_adjacent_turfs".into()),
+            adjacency: vm.alloc_name("atmos_adjacent_turfs"),
             legacy_air: adjacency_kind == Some(ColKind::Val),
             any_air_rows,
             roots: roots

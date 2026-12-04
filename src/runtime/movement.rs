@@ -92,7 +92,7 @@ impl<'a> Vm<'a> {
             return Ok(Val::null());
         }
         let field = |id: u32, name: &str| -> Val {
-            let field_id = self.alloc_string(name.to_owned());
+            let field_id = self.alloc_name(name);
             f.heap().get(id, field_id)
                 .unwrap_or_else(Val::null)
         };
@@ -248,7 +248,7 @@ impl<'a> Vm<'a> {
             dir = self.derived_move_dir(f, src, new_loc);
         }
         if dir != 0.0 {
-            let dir_id = self.alloc_string("dir".to_owned());
+            let dir_id = self.alloc_name("dir");
             let old = f.heap().get(src.data, dir_id);
             f.heap().set(src.data, dir_id, Val::num(dir));
             note_dir_write(f, src.data, old, Val::num(dir));

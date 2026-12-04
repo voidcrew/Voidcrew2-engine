@@ -24,7 +24,7 @@ fn list(vm: &Vm, values: Vec<Val>) -> Val {
 // compact cell/look palette, and the same rectangle notification as install.
 fn replace_stack_cell(vm: &Vm, server: &mut Server, proto: Proto, offset: u16) {
     let tiles = vm.world.tiles.as_ref().unwrap();
-    let state = vm.alloc_string("icon_state".into());
+    let state = vm.alloc_name("icon_state");
     let frame = vm.standalone_frame(WORLD, 0);
     let plane = Plane {
         offset,
@@ -49,7 +49,7 @@ fn replace_stack_cell(vm: &Vm, server: &mut Server, proto: Proto, offset: u16) {
         .specialize_image(
             base,
             &[
-                (vm.alloc_string("plane".into()), shifted(-4.)),
+                (vm.alloc_name("plane"), shifted(-4.)),
                 (
                     vm.special_list_ids()[0],
                     list(
@@ -203,12 +203,12 @@ fn level_stream(vm: &Vm, proto: Proto, serial: bool) -> Capture {
     assert_eq!((&row[..2], row.len()), (&[receiver, n(1.)][..], 14));
     let alpha = (255. * row[2].as_f32()).round();
     assert!(alpha > 0.);
-    let state = vm.alloc_string("icon_state".into());
+    let state = vm.alloc_name("icon_state");
     let under = vm.heap().alloc(
         3,
         &[
             (state, text(vm, "receiver-light")),
-            (vm.alloc_string("alpha".into()), n(alpha)),
+            (vm.alloc_name("alpha"), n(alpha)),
         ],
     );
     let mut frame = vm.standalone_frame(WORLD, 0);
@@ -334,7 +334,7 @@ fn returning_to_a_changed_floor_cannot_bind_a_recycled_object_look() {
             let mut frame = vm.standalone_frame(WORLD, 0);
             crate::runtime::set_loc(&frame, mob, Val::object(home));
             frame.set_cache(Val::object(home));
-            let state = vm.alloc_string("icon_state".into());
+            let state = vm.alloc_name("icon_state");
             vm.assign_var(&mut frame, Var::Field(state), text(vm, "darkfull"), 0).unwrap();
             server.apply_visual_mutation(vm, home);
 
@@ -354,7 +354,7 @@ fn returning_to_a_changed_floor_cannot_bind_a_recycled_object_look() {
             crate::runtime::set_loc(&frame, mob, Val::object(away));
             server.apply_teleport_mutation(vm, mob);
             frame.set_cache(Val::object(home));
-            vm.assign_var(&mut frame, Var::Field(vm.alloc_string("alpha".into())), Val::num(200.), 0).unwrap();
+            vm.assign_var(&mut frame, Var::Field(vm.alloc_name("alpha")), Val::num(200.), 0).unwrap();
             server.apply_map_mutation(vm, &[], MapMutation::Visual(home));
             assert!(server.pending_tiles.any());
             server.clients[0].out.clear();
@@ -563,7 +563,7 @@ fn headless_turf_edits_publish_latest_live_appearance_to_a_late_view() {
         let mut f = vm.standalone_frame(WORLD, 0);
         let mut edit = |server: &mut Server, id, value| {
             f.set_cache(Val::object(id));
-            vm.assign_var(&mut f, Var::Field(vm.alloc_string("icon_state".into())), text(vm, value), 0).unwrap();
+            vm.assign_var(&mut f, Var::Field(vm.alloc_name("icon_state")), text(vm, value), 0).unwrap();
             vm.world.note_mutation(MapMutation::Visual(id));
             crate::flush_map_mutations(server, vm, &[]);
         };

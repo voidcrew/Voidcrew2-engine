@@ -257,7 +257,7 @@ fn smooth_images(
     let Some(tiles) = cx.vm.world.tiles.as_deref() else {
         return Ok(BTreeMap::new());
     };
-    let field = cx.vm.alloc_string("icon_state".into());
+    let field = cx.vm.alloc_name("icon_state");
     let states: BTreeSet<_> = tiles
         .class_images(id)
         .into_iter()

@@ -229,7 +229,7 @@ mod tests {
 
             // Retiring row one clears the surviving half of this air edge in
             // row two. The real band mutes its own field write during scrub.
-            let air = vm.alloc_string("atmos_adjacent_turfs".into());
+            let air = vm.alloc_name("atmos_adjacent_turfs");
             let edge = vm.lists().create(vec![Val::object(tile_id(17, 1, 1))], false);
             vm.heap().set(named, air, Val { tag: 0x28, data: edge });
             for _ in 0..100 { watch.write(last); }
@@ -240,7 +240,7 @@ mod tests {
                 let h = test_light_call(vm, "rd_level_release_checked_begin", &args).unwrap();
                 h.truthy().then_some(h)
             }).expect("checked operation admitted");
-            let ready = Val { tag: 6, data: vm.alloc_string("ready".into()) };
+            let ready = Val { tag: 6, data: vm.alloc_name("ready") };
             assert!((0..1024).any(|_| {
                 let step = test_light_call(vm, "rd_level_band", &[handle, Val::num(1.)]).unwrap();
                 vm.lists().get(step.data, ready).is_some_and(|v| v.truthy())

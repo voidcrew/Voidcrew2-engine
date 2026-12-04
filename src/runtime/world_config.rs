@@ -74,7 +74,7 @@ impl Vm<'_> {
             dir = dir.join("rustyond").join(scope);
         }
         if set == "ban" {
-            let hub = self.world.get(self.alloc_string("hub".into()));
+            let hub = self.world.get(self.alloc_name("hub"));
             let hub = if hub.tag == 6 {
                 self.string_of(hub.data)
             } else {

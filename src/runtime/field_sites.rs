@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn one_site_observes_different_instance_layouts_defaults_and_changes_after_warmup() {
         with_test_vm(|vm| {
-            let id = vm.alloc_string("alpha".into());
+            let id = vm.alloc_name("alpha");
             let empty = Val::object(vm.heap().alloc(4, &[]));
             let dense = Val::object(vm.heap().alloc(4, &[]));
             let mut frame = vm.standalone_frame(empty, 0);

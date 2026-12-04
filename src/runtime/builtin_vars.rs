@@ -449,7 +449,7 @@ mod tests {
         crate::runtime::with_test_vm(|vm| {
             let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
             let frame = vm.standalone_frame(client, 0);
-            let id = vm.alloc_string("control_freak".into());
+            let id = vm.alloc_name("control_freak");
             vm.set_field_by_name(client, "control_freak", Val::num(0.0));
             for (input, expected) in [
                 (Val::num(258.9), 258), (Val::num(258.0), 258),
@@ -475,7 +475,7 @@ mod tests {
             let frame = vm.standalone_frame(client, 0);
             frame.set_cache(client);
             for name in ["control_freak", "show_verb_panel", "preload_rsc"] {
-                let id = vm.alloc_string(name.into());
+                let id = vm.alloc_name(name);
                 vm.set_field_by_name(client, name, Val::num(1.0));
                 assert_eq!(get_var(&frame, &Var::Initial(Box::new(Var::Field(id)))), Val::null());
             }

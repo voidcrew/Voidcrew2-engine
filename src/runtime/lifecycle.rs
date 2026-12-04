@@ -40,7 +40,7 @@ impl WorldLifecycle {
 
     fn publish_port(&self, vm: &Vm<'_>) {
         let value = self.port.get().and_then(|p| p.local_addr().ok()).map_or(Val::num(0.0), |a| Val::num(a.port() as f32));
-        vm.world.set(vm.alloc_string("port".into()), value);
+        vm.world.set(vm.alloc_name("port"), value);
     }
 
     // vc: roots
@@ -266,7 +266,7 @@ impl Vm<'_> {
     /// The verdict for a `world/IsBanned` result (`decide_ban`).
     pub(crate) fn ban_verdict(&self, result: Val) -> BanVerdict {
         let entry = |key: &str| {
-            let key = Val { tag: 0x06, data: self.alloc_string(key.to_owned()) };
+            let key = Val { tag: 0x06, data: self.alloc_name(key) };
             let value = self.lists().get(result.data, key).unwrap_or(Val::null());
             BanEntry {
                 truthy: self.truthy(&value),
@@ -357,7 +357,7 @@ mod tests {
     #[test]
     fn local_world_status_and_game_state_follow_assignment_coercions() {
         crate::runtime::with_test_vm(|vm| {
-            let text = Val { tag: 6, data: vm.alloc_string("fixture".into()) };
+            let text = Val { tag: 6, data: vm.alloc_name("fixture") };
             for name in ["status", "hub"] {
                 let id = vm.string_ids(name)[0];
                 vm.world.set(id, text);
@@ -406,7 +406,7 @@ mod tests {
             });
             assert_eq!(list.tag, 0x28);
             let get = |key: &str| {
-                let key = Val { tag: 0x06, data: vm.alloc_string(key.to_owned()) };
+                let key = Val { tag: 0x06, data: vm.alloc_name(key) };
                 vm.lists().get(list.data, key)
             };
             let text = |value: Option<Val>| value.filter(|v| v.tag == 0x06).map(|v| vm.string_of(v.data));

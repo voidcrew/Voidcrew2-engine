@@ -44,6 +44,21 @@ pub(crate) fn producers_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUSTYOND_STRING_PRODUCERS").is_some())
 }
 
+/// Free unheld strings (design step 3): `RUSTYOND_STRING_RECLAIM=on`, default
+/// off. Runs the scan on the same schedule as `RUSTYOND_VALUE_GC` (observe
+/// unless that switch says guard, in which case released ids are never reissued).
+pub(crate) fn string_reclaim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("RUSTYOND_STRING_RECLAIM").as_deref() {
+        Ok("on") => true,
+        Ok("off") | Err(_) => false,
+        Ok(other) => panic!("invalid RUSTYOND_STRING_RECLAIM={other} (off, on)"),
+    })
+}
+
+/// Bytes of live rows copied out of sparse string pages per sweep.
+const COMPACT_BUDGET: usize = 16 << 20;
+
 fn every_tick() -> bool {
     static TICK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TICK.get_or_init(|| std::env::var("RUSTYOND_TEST_VALUE_GC").is_ok_and(|v| v == "tick"))
@@ -62,7 +77,7 @@ pub(crate) const SITE_LIGHTING: u32 = 1;
 pub(crate) const SITE_LEVEL_STACK: u32 = 2;
 pub(crate) const SITE_LEVEL_BRIDGE: u32 = 3;
 const SITE_NAMES: [&str; 4] = ["", "<native: lighting holder>", "<native: level stack>", "<native: level bridge>"];
-const NATIVE: u32 = 0x8000_0000;
+pub(crate) const NATIVE: u32 = 0x8000_0000;
 
 thread_local! { static SITE: Cell<u32> = const { Cell::new(0) }; }
 
@@ -105,6 +120,8 @@ impl Bits {
     }
     #[inline]
     pub(crate) fn get(&self, i: usize) -> bool { self.0.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0) }
+    #[inline]
+    pub(crate) fn clear(&mut self, i: usize) { if let Some(w) = self.0.get_mut(i / 64) { *w &= !(1 << (i % 64)); } }
     pub(crate) fn count(&self) -> usize { self.0.iter().map(|w| w.count_ones() as usize).sum() }
 }
 
@@ -132,6 +149,12 @@ impl Condemned {
         let Some(word) = self.bits.get(index / 64) else { return false };
         let bit = 1u64 << (index % 64);
         word.load(Relaxed) & bit != 0 && word.fetch_and(!bit, Relaxed) & bit != 0
+    }
+
+    /// Still condemned: neither read nor made again since the scan that condemned it.
+    #[inline]
+    fn still(&self, index: usize) -> bool {
+        self.bits.get(index / 64).is_some_and(|w| w.load(Relaxed) & (1 << (index % 64)) != 0)
     }
 
     #[inline]
@@ -221,7 +244,7 @@ impl Vm<'_> {
     /// Called at the scheduler boundary after the tick collector. Runs a scan
     /// when one is due and the boundary is quiescent.
     pub(crate) fn value_scan_if_due(&self) {
-        if mode() == Mode::Off { return; }
+        if mode() == Mode::Off && !string_reclaim() { return; }
         let unloads = self.world.ref_counts.borrow().completed_unloads;
         let now = self.now.get();
         let due = {
@@ -270,6 +293,10 @@ impl Vm<'_> {
         };
         // 1. Native stores, world fields, sleeping tasks. Fails while busy.
         self.for_each_transient_value(&mut |v| m.value(v, 0, 0))?;
+        // A sleeping frame's index register is not a refcount root but keeps text.
+        for task in self.pending.try_borrow().map_err(|_| "pending")?.iter() {
+            for c in &task.frames { m.value(c.f.cache_key.get(), 0, 0); }
+        }
         if let Some((_, id, _, _)) = self.world.dyn_strings.borrow().last_join { m.string(id, 0); }
         let serial_transient = start.elapsed();
         // 2. Globals and class defaults.
@@ -326,6 +353,7 @@ impl Vm<'_> {
         let mut by_origin = std::collections::HashMap::<u32, [u64; 6]>::new();
         let checked = pool.len().min(n);
         for i in 0..checked {
+            if pool.is_free(i) { continue; }
             let class = if m.strings[0].get(i) { 0 } else if m.strings[1].get(i) { 1 } else { 2 };
             let (kind, bytes) = pool.row_size(i);
             class_counts[class][0] += 1;
@@ -378,19 +406,43 @@ impl Vm<'_> {
         let appearance_producers = (!app_origin.is_empty()).then(|| json!({
             "columns": "[entries, stored values]", "by_unheld": top(&app_origin, 4), "by_live": top(&app_origin, 0),
             "by_table_only": top(&app_origin, 2)}));
-        // Guard: install the new condemned set, report reads of the previous one.
-        let guard = if mode() == Mode::Guard {
-            drop(pool);
+        // Guard and reclaim: report reads of the previous condemned set, release
+        // what it still holds and this scan found unheld again (two phases), then
+        // condemn the rest of this scan's unheld rows.
+        drop(pool);
+        let mut reclaim = Value::Null;
+        let reclaiming = self.world.dyn_strings.borrow().reclaiming();
+        let guard = if mode() == Mode::Guard || reclaiming {
+            let sweep_start = std::time::Instant::now();
             let mut pool = self.world.dyn_strings.borrow_mut();
-            let previous = pool.guard.replace(Box::new(Condemned::new(&unheld)));
-            let report = previous.map(|g| g.report(procs));
+            let previous = pool.guard.take();
+            let report = previous.as_ref().map(|g| g.report(procs));
             if let Some(r) = &report {
                 state.guard_totals[0] += r["rescued"].as_u64().unwrap_or(0);
                 state.guard_totals[1] += r["revived"].as_u64().unwrap_or(0);
             }
+            if reclaiming {
+                let dmb = self.strings;
+                let (mut released, mut bytes) = (0u64, 0u64);
+                if let Some(previous) = &previous {
+                    for i in 0..checked {
+                        if unheld.get(i) && previous.still(i) && let Some(b) = pool.release(dmb, i) {
+                            unheld.clear(i);
+                            released += 1;
+                            bytes += b as u64;
+                        }
+                    }
+                }
+                let (pages, copied) = pool.compact(COMPACT_BUDGET);
+                self.string_cache.replace(None);
+                reclaim = json!({"released": released, "released_bytes": bytes, "evacuated_pages": pages,
+                    "evacuated_bytes": copied, "sweep_ms": sweep_start.elapsed().as_secs_f64() * 1e3,
+                    "totals": pool.reclaim_stats()});
+            }
+            pool.guard = Some(Box::new(Condemned::new(&unheld)));
             Some(json!({"since_last_cycle": report, "rescued_total": state.guard_totals[0],
                 "revived_total": state.guard_totals[1]}))
-        } else { drop(pool); None };
+        } else { None };
         state.previous_strings = unheld;
         state.previous_appearances = app_unheld;
         let pixlocs = self.world.pixlocs.borrow().len();
@@ -409,6 +461,7 @@ impl Vm<'_> {
                 "stored_values": app_values, "would_release": app_would_release, "producers": appearance_producers},
             "pixlocs": {"rows": pixlocs, "live": m.pixlocs.count()},
             "guard": guard,
+            "reclaim": reclaim,
         })
     }
 }
@@ -435,7 +488,7 @@ mod tests {
             vm.world.globals.borrow_mut()[0] = in_global;
             let list = vm.lists().create(vec![in_list], false);
             vm.lists().set_assoc(list, in_key, Val::num(1.));
-            let name = vm.alloc_string("wp202_field".into());
+            let name = vm.alloc_name("wp202_field");
             vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[(name, in_field)]);
             vm.appearances.borrow_mut().entries.push(vec![(name, in_appearance)].into());
             let (m, ..) = vm.mark_values().expect("quiescent");
@@ -449,6 +502,49 @@ mod tests {
             let (m, ..) = vm.mark_values().unwrap();
             let again = vm.scan_report(&m, Default::default(), Default::default(), Default::default());
             assert!(again["strings"]["would_release"][0].as_u64().unwrap() >= 1, "unheld twice counts as releasable");
+        });
+    }
+
+    #[test]
+    fn reclaim_releases_text_unheld_for_two_scans_and_reissues_its_id() {
+        with_test_vm(|vm| {
+            let pool = std::mem::take(&mut *vm.world.dyn_strings.borrow_mut());
+            *vm.world.dyn_strings.borrow_mut() = pool.with_reclaim(true);
+            let statics = vm.strings.len() as u32;
+            // Made inside a DM proc, so collectable (no proc means native, pinned).
+            let made = |s: &str| {
+                vm.exec.cur_proc.set(0);
+                let id = vm.alloc_string(s.into());
+                vm.exec.cur_proc.set(usize::MAX);
+                id
+            };
+            let held = made("wp202 reclaim: held");
+            let dropped = made("wp202 reclaim: dropped");
+            let revived = made("wp202 reclaim: revived");
+            let native = vm.alloc_string("wp202 reclaim: native".into());
+            let name = made("wp202 reclaim: name");
+            vm.world.dyn_strings.borrow_mut().pin(vm.strings, name);
+            vm.world.globals.borrow_mut()[0] = Val { tag: 0x06, data: held };
+            let scan = || { let (m, ..) = vm.mark_values().unwrap(); vm.scan_report(&m, Default::default(), Default::default(), Default::default()) };
+            let first = scan();
+            assert_eq!(first["reclaim"]["released"], 0, "the first scan only condemns");
+            assert_eq!(made("wp202 reclaim: revived"), revived, "an intern hit revives a condemned row");
+            let second = scan();
+            assert!(second["reclaim"]["released"].as_u64().unwrap() >= 1);
+            let pool = vm.world.dyn_strings.borrow();
+            let index = |id: u32| (id - statics) as usize;
+            assert!(pool.is_free(index(dropped)));
+            for id in [held, revived, native, name] { assert!(!pool.is_free(index(id)), "{id} released"); }
+            assert_eq!(pool.find(vm.strings, "wp202 reclaim: dropped"), None);
+            assert_eq!(pool.get(index(held)).as_deref(), Some("wp202 reclaim: held"));
+            let fresh = statics + pool.len() as u32;
+            drop(pool);
+            assert_eq!(vm.string_of(held), "wp202 reclaim: held");
+            // The freed id is reissued (the last one released first), with the new text.
+            let again = made("wp202 reclaim: new text");
+            assert!(again < fresh, "reissued a released id");
+            assert_eq!(vm.string_of(again), "wp202 reclaim: new text");
+            assert_eq!(vm.world.dyn_strings.borrow().reclaim_stats()["late_reads"], 0);
         });
     }
 

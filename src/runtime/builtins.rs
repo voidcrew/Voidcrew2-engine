@@ -402,6 +402,16 @@ impl<'a> Vm<'a> {
             |id, text| self.string_raw.get(id as usize).is_none_or(|raw| text_bytes_match(raw, text)))
     }
 
+    /// Intern a name native code keeps as a raw id (a field key, a cached
+    /// lookup). With `RUSTYOND_STRING_RECLAIM` the row is pinned: the value
+    /// scan cannot see raw ids, so the text must never be released.
+    pub(crate) fn alloc_name(&self, name: impl AsRef<str>) -> u32 {
+        let id = self.alloc_string(name.as_ref().to_owned());
+        let mut pool = self.world.dyn_strings.borrow_mut();
+        if pool.reclaiming() { pool.pin(self.strings, id); }
+        id
+    }
+
     pub(crate) fn resolve_path(&self, rel: &str) -> std::path::PathBuf {
         let direct = std::path::Path::new(rel);
         if direct.is_absolute() {
@@ -1726,7 +1736,7 @@ impl<'a> Vm<'a> {
         if v.data >= f.heap().arena_len() { return None; }
         let mut out = [0.0f32; 6];
         for (i, name) in MATRIX_VARS.iter().enumerate() {
-            let id = self.alloc_string((*name).to_owned());
+            let id = self.alloc_name(*name);
             out[i] = f.heap().get(v.data, id)
                 .unwrap_or_else(|| Val::num(if i == 0 || i == 4 { 1.0 } else { 0.0 }))
                 .as_f32();

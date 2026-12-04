@@ -774,7 +774,7 @@ pub(crate) fn test_receiver_looks(vm: &Vm, turf: u32, mut checkpoint: impl FnMut
     use super::holder_appearance::{Installed, Template};
     let frame = vm.standalone_frame(WORLD, 0);
     let class = vm.class_paths.iter().position(|p| p == "/mutable_appearance").unwrap() as u32;
-    let mask = Val::object(vm.heap().alloc(class, &[(vm.alloc_string("plane".into()), N(-7.))]));
+    let mask = Val::object(vm.heap().alloc(class, &[(vm.alloc_name("plane"), N(-7.))]));
     let template = Template::from_mask(vm, &frame, mask).unwrap();
     let (mut installed, _) = Installed::install(vm, turf, &template).unwrap();
     checkpoint();

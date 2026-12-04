@@ -486,7 +486,7 @@ impl<'a> Vm<'a> {
         if let Some(ids) = self.appearances.borrow().ids.clone() {
             return ids;
         }
-        let id = |n: &str| self.alloc_string(n.to_owned());
+        let id = |n: &str| self.alloc_name(n);
         let defaults = NUM_DEFAULTS.iter().map(|(n, v)| (id(n), Val::num(*v)))
             .chain([(id("gender"), Val { tag: 0x06, data: id("neuter") })])
             .collect();
@@ -889,7 +889,7 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn appearance_id(&self) -> u32 {
         if self.appearance_var.get() == u32::MAX {
-            self.appearance_var.set(self.alloc_string("appearance".to_owned()));
+            self.appearance_var.set(self.alloc_name("appearance"));
         }
         self.appearance_var.get()
     }
@@ -899,7 +899,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn special_list_ids(&self) -> [u32; 8] {
         self.overlay_vars.get().unwrap_or_else(|| {
             let ids = ["overlays", "underlays", "verbs", "filters", "vis_contents", "vis_locs", "group", "locs"]
-                .map(|name| self.alloc_string(name.to_owned()));
+                .map(|name| self.alloc_name(name));
             self.overlay_vars.set(Some(ids));
             ids
         })
@@ -1305,7 +1305,7 @@ impl<'a> Vm<'a> {
             return vec![Val::object(loc)];
         };
         let num = |name: &str, default: f32| {
-            let id = self.alloc_string(name.to_owned());
+            let id = self.alloc_name(name);
             f.heap().get(atom, id)
                 .filter(|v| v.tag == 0x2A)
                 .map_or(default, |v| v.as_f32())
@@ -1344,7 +1344,7 @@ impl<'a> Vm<'a> {
             ("pixel_z", 0.0),
         ];
         for (name, value) in defaults {
-            fields.entry(self.alloc_string(name.to_owned())).or_insert(Val::num(value));
+            fields.entry(self.alloc_name(name)).or_insert(Val::num(value));
         }
     }
 
@@ -1425,22 +1425,22 @@ impl<'a> Vm<'a> {
         };
         let mut fields: HashMap<u32, Val> = HashMap::new();
         for (name, value) in defaults {
-            fields.insert(self.alloc_string((*name).to_owned()), *value);
+            fields.insert(self.alloc_name(*name), *value);
         }
         // `new /sound(path)` and `sound(path)` take the file first; the second
         // positional argument is `repeat`, matching the DM reference.
         let positional = if path == "/sound" { argv } else { &[] };
         if let Some(&file) = positional.first().filter(|v| v.tag != 0x00) {
-            fields.insert(self.alloc_string("file".to_owned()), file);
+            fields.insert(self.alloc_name("file"), file);
         }
         if let Some(&repeat) = positional.get(1).filter(|v| v.tag != 0x00) {
-            fields.insert(self.alloc_string("repeat".to_owned()), repeat);
+            fields.insert(self.alloc_name("repeat"), repeat);
         }
         // `sound(file, repeat, wait, channel, volume)` continues positionally
         // from the third slot; every later parameter has a name.
         for (slot, name) in ["wait", "channel", "volume"].iter().enumerate() {
             if let Some(&value) = positional.get(slot + 2).filter(|v| v.tag != 0x00) {
-                fields.insert(self.alloc_string((*name).to_owned()), value);
+                fields.insert(self.alloc_name(*name), value);
             }
         }
         // `new /matrix(a, b, c, d, e, f)` and `new /matrix(M)`, as /matrix/New does.
@@ -1452,7 +1452,7 @@ impl<'a> Vm<'a> {
             };
             if let Some(m) = source {
                 for (name, value) in ["a", "b", "c", "d", "e", "f"].iter().zip(m) {
-                    fields.insert(self.alloc_string((*name).to_owned()), Val::num(value));
+                    fields.insert(self.alloc_name(*name), Val::num(value));
                 }
             }
         }
@@ -1550,7 +1550,7 @@ mod view_tests {
         with_test_vm(|vm| {
             let src = Val::object(vm.heap().alloc(4, &[]));
             let dst = Val::object(vm.heap().alloc(4, &[]));
-            let alpha = vm.alloc_string("alpha".into());
+            let alpha = vm.alloc_name("alpha");
             vm.heap().set(src.data, alpha, Val::num(111.0));
             let frame = vm.standalone_frame(dst, 0);
             vm.world.journal_enabled.set(true);
