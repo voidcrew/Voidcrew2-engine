@@ -110,9 +110,8 @@ pub(crate) enum ListWalk {
     /// `SkipPlain`, and also skip rows that held text when scanned and are not
     /// handed out mutably since: their text is counted per string in a
     /// `CleanTable`, and the first `get_mut` or `take` of such a row takes it
-    /// back out. A string with a non-zero count is held. Appearances and
-    /// pixlocs in skipped rows are then not marked (report only: neither is
-    /// freed; appearance text stays held through the appearance entries).
+    /// back out. A string with a non-zero count is held. A row holding an
+    /// appearance or pixloc is never made clean, so their marks stay exact.
     SkipClean,
 }
 
@@ -700,13 +699,14 @@ impl Vm<'_> {
                 let (mut values, mut list_values, mut names) = (0u64, 0u64, 0u64);
                 let (mut list_units, mut plain_values, mut marked_rows) = (0u64, 0u64, 0u64);
                 let mut skipped_here = 0u64;
-                // Returns whether the value is of a marked kind.
+                // Returns whether the value is of a marked kind; notes appearances and pixlocs.
+                let not_text = Cell::new(false);
                 let mut value = |v: Val, n: &mut u64| -> bool {
                     *n += 1;
                     match v.tag {
                         0x06 | 0x0d | 0x27 => { if let Some(i) = v.data.checked_sub(statics) { set(&strings, i as usize); } true }
-                        APPEARANCE => { if set(&appearances, v.data as usize) { found.push(v.data); } true }
-                        PIXLOC_TAG => { set(&pixlocs, v.data as usize); true }
+                        APPEARANCE => { not_text.set(true); if set(&appearances, v.data as usize) { found.push(v.data); } true }
+                        PIXLOC_TAG => { not_text.set(true); set(&pixlocs, v.data as usize); true }
                         _ => false,
                     }
                 };
@@ -731,6 +731,7 @@ impl Vm<'_> {
                         } else {
                             let (assoc, row) = if unit < item_rows { (false, unit) } else { (true, unit - item_rows) };
                             if skip && l.physical_plain(assoc, row) { skipped_here += 1; continue; }
+                            not_text.set(false);
                             if counts_guard.is_some() && l.physical_clean(assoc, row) { clean_here += 1; continue; }
                             if assoc {
                                 for (k, v) in l.physical_associations(row) {
@@ -740,7 +741,9 @@ impl Vm<'_> {
                                 for &v in l.physical_positions(row) { any |= value(v, &mut list_values); }
                             }
                             if skip && !any { l.set_physical_plain(assoc, row); }
-                            if any && let Some(c) = &counts_guard { l.set_physical_clean(assoc, row, c); }
+                            // Only rows whose marked values are all text become clean, so
+                            // appearance and pixloc marks stay exact.
+                            if any && !not_text.get() && let Some(c) = &counts_guard { l.set_physical_clean(assoc, row, c); }
                         }
                         list_units += 1;
                         if any { marked_rows += 1; } else { plain_values += list_values - before; }
@@ -1052,6 +1055,12 @@ mod tests {
                     let l = vm.lists().create(vec![], false); vm.lists().set_assoc(l, t, Val::num(n as f32)); l };
                 ids.push((list, i));
             }
+            // A row holding an appearance and text is never made clean (the
+            // check against the serial mark in tests covers appearances too).
+            let app_id = vm.appearances.borrow().entries.len() as u32;
+            vm.appearances.borrow_mut().entries.push(Vec::new().into());
+            let (app_text, _) = text(vm, "wp202 clean: beside an appearance");
+            vm.lists().create(vec![Val { tag: APPEARANCE, data: app_id }, app_text], false);
             let shared = text(vm, "wp202 clean: in two lists");
             let a = vm.lists().create(vec![shared.0], false);
             let b = vm.lists().create(vec![shared.0], false);
@@ -1060,6 +1069,7 @@ mod tests {
             assert_eq!(phase(&first, "list_rows_skipped_clean"), 0.0);
             let second = scan(ListWalk::SkipClean);
             assert!(phase(&second, "list_rows_skipped_clean") >= 3000.0, "clean text rows skipped on the next scan");
+            assert!(second.appearances[0].get(app_id as usize), "appearance in a list row stays marked");
             for (_, i) in &ids { assert!(second.strings[0].get(*i), "text in a clean row {i} not held"); }
             assert_eq!(second.strings[0].0, scan(ListWalk::Rows).strings[0].0);
             // Overwrite one, kill one (its row is swapped with the last), clear an association list.
