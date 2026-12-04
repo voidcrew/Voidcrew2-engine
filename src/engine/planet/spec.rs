@@ -108,7 +108,7 @@ pub(crate) const NO_LAVA_GEN: u32 = 1 << 3;
 pub(crate) const NO_RUINS: u32 = 1 << 4;
 pub(crate) const BLOCK_FLORA_FEATURES: u32 = 1 << 8;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TileClass {
     pub dense: bool,
     pub opaque: bool,
@@ -143,7 +143,7 @@ pub(crate) struct OreProfile {
     pub choices: Weighted<OrePick>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Mineral {
     pub spread_chance: u8,
     pub scan_state: String,
@@ -190,7 +190,7 @@ pub(crate) enum Spawn {
     Megafauna,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BiomePopulation {
     pub flora: Weighted<Spawn>,
     pub features: Weighted<Spawn>,

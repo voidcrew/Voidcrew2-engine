@@ -97,7 +97,7 @@ fn weights(cx: &BridgeCx, list: Val) -> Result<Vec<(TypeId, u32)>, String> {
         .collect()
 }
 
-fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+fn decode_spec(cx: &BridgeCx, value: Val) -> Result<(Recipe, u64), String> {
     let (
         [
             v,
@@ -115,7 +115,7 @@ fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         extra,
     ) = record_with_options(
         cx,
-        args[0],
+        value,
         [
             "v",
             "name",
@@ -213,12 +213,25 @@ fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     };
     let (recipe, fingerprint) = if v == 2 {
         let full = v2::parse(cx, spec, extra, populations, parents)?;
-        (Recipe::Full(Arc::new(full)), v2::fingerprint(cx, args[0])?)
+        (Recipe::Full(Arc::new(full)), v2::fingerprint(cx, value)?)
     } else {
         r#gen::validate(&spec)?;
         let fingerprint = terrain_fingerprint(&spec);
         (Recipe::Terrain(Arc::new(Definition { spec })), fingerprint)
     };
+    Ok((recipe, fingerprint))
+}
+
+#[cfg(test)]
+pub(crate) fn parse_v2(cx: &BridgeCx, value: Val) -> Result<Arc<PlanetSpecV2>, String> {
+    match decode_spec(cx, value)? {
+        (Recipe::Full(spec), _) => Ok(spec),
+        (Recipe::Terrain(_), _) => Err("expected version 2 planet spec".into()),
+    }
+}
+
+fn define(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let (recipe, fingerprint) = decode_spec(cx, args[0])?;
     let mut registry = cx.vm.engine.planet.0.borrow_mut();
     if registry.len() >= 0xffffff {
         return Err("planet type handles exhausted".into());
