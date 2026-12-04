@@ -685,6 +685,7 @@ impl<'a> Vm<'a> {
         self.world.client_input_ticks.borrow_mut().remove(&client.data);
         self.heap().tombstone(client.data);
         self.vm_clients.borrow_mut().retain(|&id| id != client.data);
+        self.world.screen_owners.borrow_mut().take();
     }
 
     /// Disconnect a client from its mob, calling the mob's `Logout()` while the
@@ -730,6 +731,7 @@ impl<'a> Vm<'a> {
         self.world.client_input_ticks.borrow_mut().remove(&client);
         self.heap().tombstone(client);
         self.vm_clients.borrow_mut().retain(|&id| id != client);
+        self.world.screen_owners.borrow_mut().take();
     }
 
     fn call_mob_logout(&self, mob: Val, depth: usize) {
@@ -939,6 +941,27 @@ impl<'a> Vm<'a> {
 mod tag_default_tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn screen_owner_tracks_replacement_shared_defaults_and_disconnect() {
+        crate::runtime::with_test_vm(|vm| {
+            let a = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let b = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let first = Val { tag: 0x28, data: vm.lists().create_client_list(Vec::new()) };
+            let second = Val { tag: 0x28, data: vm.lists().create_client_list(Vec::new()) };
+            vm.vm_clients.borrow_mut().extend([a.data, b.data]);
+            vm.set_field_by_name(a, "screen", first);
+            vm.set_field_by_name(b, "screen", first);
+            assert_eq!(vm.client_screen_owner(first.data), Some(a.data));
+            assert_eq!(vm.client_screen_owner(second.data), None);
+            vm.set_field_by_name(a, "screen", second);
+            assert_eq!(vm.client_screen_owner(first.data), Some(b.data));
+            assert_eq!(vm.client_screen_owner(second.data), Some(a.data));
+            vm.client_gone(a.data);
+            assert_eq!(vm.client_screen_owner(second.data), None);
+            assert_eq!(vm.client_screen_owner(first.data), Some(b.data));
+        });
+    }
 
     #[test]
     fn inactivity_counts_elapsed_ticks_at_the_current_world_rate() {

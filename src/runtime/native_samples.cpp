@@ -94,7 +94,10 @@ static unsigned unwind(CONTEXT& ctx, const Image* modules, size_t count, DWORD64
     return depth;
 }
 
+extern "C" void rd_crash_thread(const char*, size_t);
+
 static DWORD WINAPI observe(void*) {
+    rd_crash_thread("native-sampler", sizeof("native-sampler") - 1);
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
     const auto start = counter();

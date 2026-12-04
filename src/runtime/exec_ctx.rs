@@ -68,6 +68,13 @@ impl ExecCtx {
         self.cur_proc.get()
     }
 
+    /// Mirror only the numeric DM frame identity for the fatal handler. No VM borrow is
+    /// allowed from a native exception, including one on another thread.
+    pub(super) fn track_proc(&self, proc: usize) -> ProcScope {
+        crate::crash_record::set_proc(proc as u32);
+        ProcScope(self.cur_proc.get() as u32)
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             #[cfg(feature = "vm-counters")]
@@ -141,6 +148,14 @@ impl ExecCtx {
 
     pub(crate) fn current() -> Rc<Self> {
         Self::try_current().expect("DM execution requires a bound ExecCtx")
+    }
+}
+
+pub(super) struct ProcScope(u32);
+
+impl Drop for ProcScope {
+    fn drop(&mut self) {
+        crate::crash_record::set_proc(self.0);
     }
 }
 

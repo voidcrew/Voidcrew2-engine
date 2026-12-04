@@ -3865,10 +3865,11 @@ impl Server {
 
     pub(crate) fn refresh_client_huds(&mut self, vm: &Vm<'_>, resources: &[ResourceFile]) {
         let clients = self.active_vm_clients();
-        // During admission or outside a regular map pass use the live reader.
+        // Each digest reads only the frozen VM, including for a between-tick
+        // input flush. Wire plans are needed for publication, not for reading.
         // HUD traces time each individual digest and retain that measurement.
         let parallel = clients.len() > 1 && !self.capture_serial && self.world.is_some()
-            && self.clients.iter().any(|c| c.plan.is_some()) && !crate::net::trace("hud");
+            && !crate::net::trace("hud");
         let mut fingerprints = parallel.then(|| super::wire::hud_fingerprints(vm, &clients, &self.link_workers))
             .unwrap_or_default().into_iter();
         for (conn, client) in clients {

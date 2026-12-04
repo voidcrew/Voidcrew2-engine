@@ -730,6 +730,7 @@ impl<'a> Vm<'a> {
                 return Err(format!("[rustyond] call depth limit {HARD_RECURSION_LIMIT} reached"));
             }
         }
+        let _site = self.exec.track_proc(idx);
         // A Byondapi proc call (runtime/byondapi.rs) is waitfor=0.
         #[cfg(feature = "vm-counters")]
         let _scope = crate::vm_counters::scopes::proc(&self.exec, self.proc_paths.get(idx).map_or("", String::as_str), self.now.get());

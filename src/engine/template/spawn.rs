@@ -83,6 +83,7 @@ fn compile(cx: &BridgeCx, id: u32, path: &str) -> Result<Rc<Stamp>, String> {
     let parsed = std::thread::scope(|scope| {
         scope
             .spawn(move || {
+                crate::crash_record::thread_role("template-reader");
                 let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
                 Template::parse(&text).map_err(|e| e.to_string())
             })

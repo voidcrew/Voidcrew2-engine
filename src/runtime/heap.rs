@@ -390,6 +390,14 @@ impl Heap<'_> {
     }
 
     fn replace_edge(&self, owner: u32, class: u32, field: u32, mut old: Option<Val>, mut new: Option<Val>) {
+        if (class == super::BUILTIN_CLIENT_CLASS || self.appearance.is_client_class(class))
+            && let Some(world) = self.world
+            // Dynamic field names are rare on clients. Invalidate for any of
+            // them so duplicate and runtime-interned screen bindings work too.
+            && world.strings.get(field as usize).is_none_or(|name| name == "screen")
+        {
+            world.screen_owners.borrow_mut().take();
+        }
         if field == self.loc {
             if self.turf_loc(class, field) { return; }
             if self.appearance.is_image_class(class) {

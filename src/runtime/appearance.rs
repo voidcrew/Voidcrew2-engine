@@ -158,7 +158,7 @@ pub(crate) fn bound_cells((tx, ty, z): Coords, size: (u16, u16), (maxx, maxy, _)
 }
 
 /// Per class: whether it or an ancestor has one of `roots` as its path.
-fn classes_under(class_paths: &[String], class_parents: &[u32], roots: &[&str]) -> Vec<bool> {
+pub(crate) fn classes_under(class_paths: &[String], class_parents: &[u32], roots: &[&str]) -> Vec<bool> {
     (0..class_paths.len())
         .map(|class| {
             let mut c = Some(class);

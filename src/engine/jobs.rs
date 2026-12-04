@@ -591,7 +591,10 @@ impl JobSystem {
             jobs.threads.push(
                 thread::Builder::new()
                     .name(format!("rustyond-job-{i}"))
-                    .spawn(move || pool.worker())
+                    .spawn(move || {
+                        crate::crash_record::thread_role("job-worker");
+                        pool.worker()
+                    })
                     .expect("spawn job worker"),
             );
         }
@@ -908,6 +911,7 @@ impl JobSystem {
         if self.pool.next_pump.load(Ordering::Acquire) > now {
             return;
         }
+        let _timer = crate::serve_samples::WireStage::JobCollection.time();
         for event in self.collect(now) {
             let (h, status) = (event.handle, event.status);
             self.log(event);

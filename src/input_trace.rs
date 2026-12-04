@@ -53,6 +53,7 @@ fn logger() -> Option<&'static Log> {
         let start = Instant::now();
         let unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let worker = match thread::Builder::new().name("rustyond-input-log".into()).spawn(move || {
+            crate::crash_record::thread_role("input-log");
             if let Err(error) = write_events(file, rx, losses, start, unix_ms) {
                 eprintln!("[input-trace] writer stopped: {error}");
             }
