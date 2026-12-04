@@ -292,6 +292,49 @@ impl<'a> Vm<'a> {
         Some((path, roots))
     }
 
+    /// call(receiver, selector) uses an empty method name for a selector that
+    /// is neither text nor a proc reference. This is an ordinary runtime that
+    /// unwinds to a surrounding try on both the positional and arglist paths.
+    pub(super) fn missing_call_selector(&self, f: &Frame, target: Val) -> String {
+        let prototype = match target {
+            LIST_TYPE => Some("/list".to_owned()),
+            Val { tag: 0x59, data } => self.class_paths.get(data as usize)
+                .filter(|p| matches!(p.as_str(), "/alist" | "/vector")).cloned()
+                .or_else(|| match target {
+                    ALIST_TYPE => Some("/alist".to_owned()),
+                    VECTOR_TYPE => Some("/vector".to_owned()),
+                    _ => None,
+                }),
+            _ if target.tag == 0x24 => Some(builtin_type_path(target.data)
+                .map(str::to_owned).unwrap_or_else(|| self.string_of(target.data))),
+            _ if matches!(target.tag, 0x08..=0x0b | 0x20 | 0x26 | 0x3f)
+                || (target.tag == 0x3b && target.data == 0) => Some(self.render_val(&target)),
+            _ => None,
+        };
+        if let Some(path) = prototype {
+            let mut chars = path.chars();
+            let mut short: String = chars.by_ref().take(30).collect();
+            if chars.next().is_some() { short.push_str("..."); }
+            return format!("Cannot execute {short} ({path}).().");
+        }
+        let owner = match target.tag {
+            _ if target == WORLD => String::new(),
+            VEC_TAG | super::appearance::APPEARANCE => String::new(),
+            super::icons::PIXELS => "/icon".to_owned(),
+            0x28 => if self.lists().is_alist(target.data) { "/alist" } else { "/list" }.to_owned(),
+            0x29 => {
+                if let Some(builtin) = self.builtin_types.borrow().get(&target.data) {
+                    if builtin.path == super::filters::FILTER_PATH { String::new() } else { builtin.path.clone() }
+                } else {
+                    let path = self.dispatch_classes(target).and_then(|class| self.class_paths.get(class));
+                    path.filter(|p| p.as_str() != "/image").cloned().unwrap_or_default()
+                }
+            }
+            _ => return format!("Cannot execute {}.().", self.describe_arg(f, target)),
+        };
+        format!("undefined proc or verb {owner}/().\n")
+    }
+
     /// A call that found no DM proc and no rustyond built-in.
     fn unresolved_call(&self, f: &Frame, target: Val, name: &str, argv: &[Val], depth: usize) -> Result<Val, String> {
         if let Some(result) = self.savefile_datum_builtin(name, target, argv, f, depth) {

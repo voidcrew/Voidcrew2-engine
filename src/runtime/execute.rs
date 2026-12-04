@@ -4494,6 +4494,9 @@ impl<'a> Vm<'a> {
                     let argv = pop_frame_args(stack, argc);
                     let name = stack.pop().unwrap_or(Val::null());
                     let recv = stack.pop().unwrap_or(Val::null());
+                    if name.tag != 0x26 && (name.tag != 0x06 || !self.truthy(&name)) {
+                        return Err(self.missing_call_selector(f, recv));
+                    }
                     let mut out = Val::null();
                     let mut found = None;
                     if name.tag == 0x06 && !self.string_text(name.data).starts_with('/') {
@@ -4619,10 +4622,10 @@ impl<'a> Vm<'a> {
                             let pid = proc.data as usize;
                             self.call_frame_args(pid, self.bind_frame_args(pid, list, f)?, depth + 1, receiver, f)?
                         }
-                        0x06 => {
+                        0x06 if self.truthy(&proc) => {
                             self.invoke(Var::DynamicProc(proc.data), CallArgs::from_slice(&[]), f, depth, Some(list), Some(receiver))?
                         }
-                        _ => return Err("invalid procedure in call()".into()),
+                        _ => return Err(self.missing_call_selector(f, receiver)),
                     };
                     if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Push);

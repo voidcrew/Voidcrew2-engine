@@ -37,11 +37,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::bytes::Writer;
 use super::ids::Table;
 use super::server::ResourceFile;
-use super::wire::{image_appearance_body, WireWorld};
+use super::wire::{
+    image_appearance_body, PreparedAppearanceFields, PreparedAppearanceSource, WireWorld,
+};
 use crate::runtime::{Fields, Val, Vm};
 
 pub const S2C_IMAGE_CREATE: u16 = 0x0033;
@@ -128,7 +131,11 @@ pub enum Out {
 /// What one connection holds, in the order it was told.
 #[derive(Debug, Default)]
 pub struct Held {
-    pub images: Vec<WireImage>,
+    pub(super) images: Vec<WireImage>,
+    /// Ordered publication can outlive this version of the image list. Only
+    /// membership changes detach the target map shared with the link workers.
+    targets: Arc<HashMap<u32, u32>>,
+    with_vis: usize,
     /// Images removed since the last flush, oldest first. Their ids go in the
     /// `0x0034`; their `vis` entries say which child records DD retracts.
     pending: Vec<WireImage>,
@@ -145,18 +152,29 @@ struct HeldLookChange {
 }
 
 impl Held {
-    fn add(&mut self, image: WireImage) {
+    pub(super) fn targets(&self) -> &Arc<HashMap<u32, u32>> { &self.targets }
+
+    pub(super) fn has_children(&self) -> bool { self.with_vis != 0 }
+
+    pub(super) fn add(&mut self, image: WireImage) {
+        Arc::make_mut(&mut self.targets).insert(image.object, image.image_id);
+        self.with_vis += usize::from(!image.vis.is_empty());
         self.look_changes.push(HeldLookChange { object: image.object, old: None, new: Some(image.appid) });
         self.images.push(image);
     }
 
     fn remove(&mut self, at: usize) -> WireImage {
         let image = self.images.remove(at);
+        Arc::make_mut(&mut self.targets).remove(&image.object);
+        self.with_vis -= usize::from(!image.vis.is_empty());
         self.look_changes.push(HeldLookChange { object: image.object, old: Some(image.appid), new: None });
         image
     }
 
     pub(super) fn replace(&mut self, at: usize, image: WireImage) {
+        debug_assert_eq!(self.targets.get(&image.object), Some(&image.image_id));
+        self.with_vis -= usize::from(!self.images[at].vis.is_empty());
+        self.with_vis += usize::from(!image.vis.is_empty());
         let old = self.images[at].appid;
         if old != image.appid {
             self.look_changes.push(HeldLookChange { object: image.object, old: Some(old), new: Some(image.appid) });
@@ -189,7 +207,7 @@ pub fn replay(
         match event {
             Event::Add { conn, object, fields, .. } => {
                 let Some(h) = held.get_mut(conn) else { continue };
-                if h.images.iter().any(|i| i.object == *object) {
+                if h.targets.contains_key(object) {
                     continue;
                 }
                 let Some(image) = record(*object, Record::Add(fields)) else { continue };
@@ -207,6 +225,7 @@ pub fn replay(
             Event::Update { object, fields, .. } => {
                 for conn in order {
                     let Some(h) = held.get_mut(conn) else { continue };
+                    if !h.targets.contains_key(object) { continue; }
                     let Some(at) = h.images.iter().position(|i| i.object == *object) else { continue };
                     let Some(image) = record(*object, Record::Update(fields)) else { continue };
                     h.replace(at, image.clone());
@@ -326,10 +345,12 @@ impl ImageCache {
         resources: &[ResourceFile],
         object: u32,
         fields: &Rc<Fields>,
+        prepared: Option<&PreparedAppearanceFields>,
     ) -> Option<Vec<u8>> {
         if object >= vm.heap().arena_len() { return None; }
         let snapshot = super::wire::RecordedAppearance { vm, object, fields, filters: &[] };
-        image_appearance_body(&snapshot, resources, object, 0)
+        let source = PreparedAppearanceSource { source: &snapshot, object, fields: prepared };
+        image_appearance_body(&source, resources, object, 0)
     }
 
     fn wire_record(
@@ -361,12 +382,13 @@ impl ImageCache {
         world: &mut WireWorld,
         object: u32,
         fields: &Rc<Fields>,
+        prepared: Option<&PreparedAppearanceFields>,
         recycled: &mut Vec<u32>,
     ) -> Option<WireImage> {
         if !vm.is_image_object(object) {
             return None;
         }
-        let probe = Self::snapshot_appearance_body(vm, resources, object, fields)?;
+        let probe = Self::snapshot_appearance_body(vm, resources, object, fields, prepared)?;
         let appid = self.intern(probe, world, recycled);
         self.wire_record(vm, world, object, appid)
     }
@@ -468,12 +490,8 @@ impl ImageCache {
     /// told: a list operation rustyond does not send changed it.
     pub fn check_in_step(&mut self, conn: u64, objects: &[u32]) {
         let Some(h) = self.held.get(&conn) else { return };
-        let told: Vec<u32> = h.images.iter().map(|i| i.object).collect();
-        let mut sorted_told = told.clone();
-        sorted_told.sort_unstable();
-        let mut sorted_now = objects.to_vec();
-        sorted_now.sort_unstable();
-        if sorted_told != sorted_now && !self.warned_untracked {
+        if !self.warned_untracked
+            && (h.targets.len() != objects.len() || objects.iter().any(|o| !h.targets.contains_key(o))) {
             self.warned_untracked = true;
             eprintln!("[rustyond] client.images was changed by a list operation that sends nothing \
                        (index write, len, Swap, Splice, &= or ^=); the client's images differ from the list");
@@ -498,8 +516,9 @@ pub fn client_image_objects(vm: &Vm<'_>, client_id: u32) -> Vec<u32> {
     let Some(list) = vm.client_images_list(client_id) else { return Vec::new() };
     let items = vm.lists().with_positions(list, <[Val]>::to_vec);
     let mut out: Vec<u32> = Vec::with_capacity(items.len());
+    let mut seen = HashSet::with_capacity(items.len());
     for item in items {
-        if item.tag == 0x29 && vm.is_image_object(item.data) && !out.contains(&item.data) {
+        if item.tag == 0x29 && vm.is_image_object(item.data) && seen.insert(item.data) {
             out.push(item.data);
         }
     }
@@ -722,6 +741,25 @@ mod tests {
             (1, 1, Out::Create { image: img(5, 5, 100, 0), flush: vec![] }),
             (2, 1, Out::Modify(img(5, 5, 101, 0))),
         ]);
+    }
+
+    #[test]
+    fn queued_animation_targets_survive_list_edits_and_look_updates() {
+        let mut held = Held::default();
+        held.add(img(7, 20, 30, 0));
+        let first = Arc::clone(held.targets());
+        let mut replacement = img(7, 20, 31, 0);
+        replacement.vis.push((2, 42));
+        held.replace(0, replacement);
+        assert!(held.has_children());
+        assert!(Arc::ptr_eq(&first, held.targets()));
+        held.remove(0);
+        held.add(img(8, 20, 32, 0));
+        assert!(!held.has_children());
+        assert_eq!(first.get(&7), Some(&20));
+        assert_eq!(first.get(&8), None);
+        assert_eq!(held.targets().get(&7), None);
+        assert_eq!(held.targets().get(&8), Some(&20));
     }
 
     #[test]

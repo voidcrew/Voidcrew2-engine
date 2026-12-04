@@ -1735,8 +1735,7 @@ impl<'a> Vm<'a> {
         }
         if v.data >= f.heap().arena_len() { return None; }
         let mut out = [0.0f32; 6];
-        for (i, name) in MATRIX_VARS.iter().enumerate() {
-            let id = self.alloc_name(*name);
+        for (i, id) in self.matrix_field_ids().into_iter().enumerate() {
             out[i] = f.heap().get(v.data, id)
                 .unwrap_or_else(|| Val::num(if i == 0 || i == 4 { 1.0 } else { 0.0 }))
                 .as_f32();
@@ -1744,17 +1743,37 @@ impl<'a> Vm<'a> {
         Some(out)
     }
 
+    /// The interned ids of `a`..`f`. They are pinned names, so the ids never change.
+    pub(crate) fn matrix_field_ids(&self) -> [u32; 6] {
+        *self.matrix_field_ids.get_or_init(|| MATRIX_VARS.map(|name| self.alloc_name(name)))
+    }
+
     pub(crate) fn write_matrix(&self, f: &Frame, v: Val, m: [f32; 6]) {
-        let ids: Vec<u32> = MATRIX_VARS.iter().map(|n| self.alloc_string((*n).to_owned())).collect();
-        for (i, id) in ids.into_iter().enumerate() {
+        for (i, id) in self.matrix_field_ids().into_iter().enumerate() {
             f.heap().set(v.data, id, Val::num(m[i]));
         }
     }
 
     pub(crate) fn new_matrix(&self, f: &Frame, m: [f32; 6]) -> Option<Val> {
-        let created = self.builtin_datum_new_named("/matrix", &[], &[], f)?;
-        self.write_matrix(f, created, m);
-        Some(created)
+        Some(self.alloc_matrix(f, m, &[]))
+    }
+
+    /// A new `/matrix` holding `m`, with any named-argument overrides applied after
+    /// the components (the order `builtin_datum_new_named` gives them).
+    pub(crate) fn alloc_matrix(&self, f: &Frame, m: [f32; 6], named: &[(String, Val)]) -> Val {
+        let mut fields: Vec<(u32, Val)> = Vec::with_capacity(7 + named.len());
+        fields.extend(self.matrix_field_ids().into_iter().zip(m).map(|(id, x)| (id, Val::num(x))));
+        for (name, value) in named {
+            let id = self.alloc_string(name.clone());
+            match fields.iter_mut().find(|(k, _)| *k == id) {
+                Some(slot) => slot.1 = *value,
+                None => fields.push((id, *value)),
+            }
+        }
+        let class_id = self.builtin_class("/matrix", &mut fields);
+        let id = f.heap().alloc(class_id, &fields);
+        self.register_builtin(id, "/matrix");
+        Val::object(id)
     }
 
     /// One `MATRIX_*` operation (`op` without `MATRIX_MODIFY`) applied to `m` with
