@@ -336,6 +336,12 @@ impl Lists<'_> {
         [self.items.borrow_mut().compact_index(), self.assoc.borrow_mut().compact_index()]
     }
 
+    /// Size the value scan's plain-row bits before a frozen window.
+    pub(crate) fn prepare_plain_rows(&self) {
+        self.items.borrow_mut().prepare_plain();
+        self.assoc.borrow_mut().prepare_plain();
+    }
+
     /// IDs are append-only. A profiling slice can identify its new temporaries
     /// without keeping a reference to, or iterating, the list arena.
     pub(crate) fn slot_count(&self) -> usize {

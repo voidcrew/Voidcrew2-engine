@@ -2,6 +2,7 @@
 //! An empty or released ID reads the shared empty value. The page is allocated
 //! on the first write and dropped when its last physical row is released.
 use std::ops::{Index, IndexMut};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 mod index;
 use index::{EMPTY, RowIndex};
 
@@ -30,6 +31,27 @@ pub(crate) struct ListRows<T> {
     blocks: Vec<Block<T>>,
     row_count: usize,
     empty: T,
+    /// Value scan: rows found holding no string, appearance or pixloc and not
+    /// handed out mutably since. Any `get_mut` (so every write) clears the
+    /// row's bit; a moved row takes its bit along. `direct_plain` by ID,
+    /// `block_plain` by dense row.
+    direct_plain: PlainBits,
+    block_plain: PlainBits,
+}
+
+/// One bit per row, set by scan workers through a shared reference.
+#[derive(Default)]
+pub(crate) struct PlainBits(Vec<AtomicU64>);
+
+impl PlainBits {
+    #[inline]
+    fn get(&self, i: usize) -> bool { self.0.get(i / 64).is_some_and(|w| w.load(Relaxed) & (1 << (i % 64)) != 0) }
+    #[inline]
+    fn set(&self, i: usize) { if let Some(w) = self.0.get(i / 64) { w.fetch_or(1 << (i % 64), Relaxed); } }
+    #[inline]
+    fn clear(&mut self, i: usize) { if let Some(w) = self.0.get_mut(i / 64) { *w.get_mut() &= !(1 << (i % 64)); } }
+    fn put(&mut self, i: usize, on: bool) { if on { self.grow(i); self.set(i); } else { self.clear(i); } }
+    fn grow(&mut self, i: usize) { if self.0.len() <= i / 64 { self.0.resize_with(i / 64 + 1, Default::default); } }
 }
 
 impl<T: Default> ListRows<T> {
@@ -61,6 +83,7 @@ impl<T: Default> ListRows<T> {
         if id >= self.len { return None; }
         if id < self.direct_limit {
             if id >= self.direct.len() { self.direct.resize_with(id + 1, || None); }
+            self.direct_plain.clear(id);
             return Some(self.direct[id].get_or_insert_with(T::default));
         }
         let new = u32::try_from(self.row_count).expect("physical list row overflow");
@@ -73,14 +96,19 @@ impl<T: Default> ListRows<T> {
             self.blocks[block].owners.push(id as u32);
             self.row_count += 1;
         }
+        self.block_plain.clear(row);
         Some(&mut self.blocks[row / ROWS_PER_BLOCK].values[row % ROWS_PER_BLOCK])
     }
 
     pub(crate) fn take(&mut self, id: usize) -> Option<T> {
-        if id < self.direct_limit { return self.direct.get_mut(id)?.take(); }
+        if id < self.direct_limit { self.direct_plain.clear(id); return self.direct.get_mut(id)?.take(); }
         let row = self.index.take(id)? as usize;
         self.row_count -= 1;
         let last = self.row_count;
+        // The last row moves into the hole with its bit.
+        let moved = self.block_plain.get(last);
+        self.block_plain.clear(last);
+        self.block_plain.put(row, moved && row != last);
         let block = &mut self.blocks[last / ROWS_PER_BLOCK];
         let owner = block.owners.pop().unwrap() as usize;
         let tail = block.values.pop().unwrap();
@@ -112,6 +140,25 @@ impl<T: Default> ListRows<T> {
     /// With `physical`, lets a scan visit stored rows without walking every
     /// issued ID through the index.
     pub(crate) fn physical_len(&self) -> usize { self.direct.len() + self.row_count }
+
+    /// Physical row `i` is known to hold no marked value (see `PlainBits`).
+    #[inline]
+    pub(crate) fn physical_plain(&self, i: usize) -> bool {
+        match i.checked_sub(self.direct.len()) { None => self.direct_plain.get(i), Some(row) => self.block_plain.get(row) }
+    }
+
+    /// Record that physical row `i` holds no marked value. The bit vectors are
+    /// sized before a frozen window by `prepare_plain`.
+    #[inline]
+    pub(crate) fn set_physical_plain(&self, i: usize) {
+        match i.checked_sub(self.direct.len()) { None => self.direct_plain.set(i), Some(row) => self.block_plain.set(row) }
+    }
+
+    /// Size the plain bits for every current physical row.
+    pub(crate) fn prepare_plain(&mut self) {
+        if self.direct.len() > 0 { self.direct_plain.grow(self.direct.len() - 1); }
+        if self.row_count > 0 { self.block_plain.grow(self.row_count - 1); }
+    }
 
     /// Physical row `i` (see `physical_len`); `None` for an empty prefix slot.
     #[inline]
@@ -163,6 +210,33 @@ mod tests {
         table[3] = 37;
         assert_eq!((table[0], table[3], table[4], table[7], table[11]), (1, 37, 0, 8, 12));
         assert_eq!(table.allocated().count(), 4);
+    }
+
+    #[test]
+    fn plain_bits_clear_on_mutable_access_and_move_with_swapped_rows() {
+        let mut table = ListRows::<u32> { direct_limit: 2, ..Default::default() };
+        table.grow_empty(2 + 3 * ROWS_PER_BLOCK);
+        for id in 0..table.len() { table[id] = id as u32; }
+        table.prepare_plain();
+        for i in 0..table.physical_len() { table.set_physical_plain(i); }
+        assert!((0..table.physical_len()).all(|i| table.physical_plain(i)));
+        let _ = table.get(5); // a read keeps the bit
+        assert!(table.physical_plain(2 + 3));
+        let _ = table.get_mut(7); // any mutable access clears it
+        assert!(!table.physical_plain(2 + 5));
+        table[0] = 9;
+        assert!(!table.physical_plain(0));
+        // Take id 2 (row 0): the last row (id 2 + 3*1024 - 1) moves into row 0 with its set bit.
+        let last_id = 1 + 3 * ROWS_PER_BLOCK;
+        assert_eq!(table.take(2), Some(2));
+        assert_eq!(table.physical(2), Some(&(last_id as u32)));
+        assert!(table.physical_plain(2), "the moved row keeps its plain bit");
+        // Take id 3 (row 1): the last row is now id last_id - 1; clear its bit first, then it moves.
+        let _ = table.get_mut(last_id - 1);
+        assert_eq!(table.take(3), Some(3));
+        assert_eq!(table.physical(3), Some(&((last_id - 1) as u32)));
+        assert!(!table.physical_plain(3), "a cleared bit moves too");
+        assert_eq!(table.physical_len(), 2 + 3 * ROWS_PER_BLOCK - 2);
     }
 
     #[test]

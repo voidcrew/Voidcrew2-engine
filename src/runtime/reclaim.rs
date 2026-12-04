@@ -96,12 +96,29 @@ fn scan_threads() -> usize {
         .unwrap_or_else(|_| panic!("invalid RUSTYOND_VALUE_GC_THREADS={v} (a thread count)"))))
 }
 
-/// `RUSTYOND_VALUE_GC_ROWS=1`: the parallel mark walks list storage by
-/// physical row (items, then associations) instead of every issued list ID
-/// through the index. Same holders as the serial mark. Default off.
-fn list_rows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_ROWS").is_ok_and(|v| v == "1" || v == "on"))
+/// How the parallel mark walks list storage.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ListWalk {
+    /// Every issued list ID through the index (the original walk).
+    Ids,
+    /// Physical item rows, then association rows: the same holders as the serial mark.
+    Rows,
+    /// `Rows`, skipping rows found holding no string, appearance or pixloc by an
+    /// earlier scan and not handed out mutably since (`ListRows` clears the bit
+    /// on every `get_mut`, so on every write).
+    SkipPlain,
+}
+
+/// `RUSTYOND_VALUE_GC_ROWS=1` (rows) or `=skip` (rows, skipping plain rows).
+/// Default off (IDs).
+fn list_walk() -> ListWalk {
+    static WALK: std::sync::OnceLock<ListWalk> = std::sync::OnceLock::new();
+    *WALK.get_or_init(|| match std::env::var("RUSTYOND_VALUE_GC_ROWS").as_deref() {
+        Err(_) | Ok("0") | Ok("off") => ListWalk::Ids,
+        Ok("1") | Ok("on") => ListWalk::Rows,
+        Ok("skip") => ListWalk::SkipPlain,
+        Ok(other) => panic!("invalid RUSTYOND_VALUE_GC_ROWS={other} (off, 1, skip)"),
+    })
 }
 
 /// `RUSTYOND_VALUE_GC_SWEEP_SLICE_US=<us>`: string release and page
@@ -503,17 +520,17 @@ impl Vm<'_> {
     /// `mark_values` with the parallel step on `threads` own threads (0: the job pool).
     #[allow(clippy::type_complexity)]
     pub(crate) fn mark_values_on(&self, threads: usize) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
-        self.mark_values_with(threads, list_rows())
+        self.mark_values_with(threads, list_walk())
     }
 
     /// `mark_values_on` with the list layout chosen (`rows`: physical rows).
     #[allow(clippy::type_complexity)]
-    pub(crate) fn mark_values_with(&self, threads: usize, rows: bool) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
+    pub(crate) fn mark_values_with(&self, threads: usize, rows: ListWalk) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
         self.mark_values_full(threads, rows, cached_appearances())
     }
 
     #[allow(clippy::type_complexity)]
-    fn mark_values_full(&self, threads: usize, rows: bool, cached: bool) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
+    fn mark_values_full(&self, threads: usize, rows: ListWalk, cached: bool) -> Result<(Marks, std::time::Duration, std::time::Duration, std::time::Duration), &'static str> {
         let start = std::time::Instant::now();
         let statics = self.strings.len() as u32;
         let strings_len = self.world.dyn_strings.borrow().len();
@@ -620,7 +637,13 @@ impl Vm<'_> {
     /// The same holders as `mark_holders_serial`, read through a frozen world
     /// by the job pool: arena slots (deleted ones too, which keep detached
     /// values), lists, then tile slots, in chunks with atomic bit sets.
-    fn mark_holders_parallel(&self, m: &mut Marks, threads: usize, rows: bool) {
+    fn mark_holders_parallel(&self, m: &mut Marks, threads: usize, walk: ListWalk) {
+        let rows = walk != ListWalk::Ids;
+        let skip = walk == ListWalk::SkipPlain;
+        if skip {
+            self.lists().prepare_plain_rows();
+        }
+        let skipped = AtomicU64::new(0);
         let atomic = |bits: &Bits| bits.0.iter().map(|&w| AtomicU64::new(w)).collect::<Vec<_>>();
         let (strings, appearances, pixlocs) = (atomic(&m.strings[0]), atomic(&m.appearances[0]), atomic(&m.pixlocs));
         let statics = m.statics;
@@ -653,6 +676,7 @@ impl Vm<'_> {
                 let mut found = Vec::new();
                 let (mut values, mut list_values, mut names) = (0u64, 0u64, 0u64);
                 let (mut list_units, mut plain_values, mut marked_rows) = (0u64, 0u64, 0u64);
+                let mut skipped_here = 0u64;
                 // Returns whether the value is of a marked kind.
                 let mut value = |v: Val, n: &mut u64| -> bool {
                     *n += 1;
@@ -681,12 +705,17 @@ impl Vm<'_> {
                             if let Some(assoc) = l.associations(id) {
                                 for (k, v) in assoc { any |= value(k, &mut list_values); any |= value(v, &mut list_values); }
                             }
-                        } else if unit < item_rows {
-                            for &v in l.physical_positions(unit) { any |= value(v, &mut list_values); }
                         } else {
-                            for (k, v) in l.physical_associations(unit - item_rows) {
-                                any |= value(k, &mut list_values); any |= value(v, &mut list_values);
+                            let (assoc, row) = if unit < item_rows { (false, unit) } else { (true, unit - item_rows) };
+                            if skip && l.physical_plain(assoc, row) { skipped_here += 1; continue; }
+                            if assoc {
+                                for (k, v) in l.physical_associations(row) {
+                                    any |= value(k, &mut list_values); any |= value(v, &mut list_values);
+                                }
+                            } else {
+                                for &v in l.physical_positions(row) { any |= value(v, &mut list_values); }
                             }
+                            if skip && !any { l.set_physical_plain(assoc, row); }
                         }
                         list_units += 1;
                         if any { marked_rows += 1; } else { plain_values += list_values - before; }
@@ -697,6 +726,7 @@ impl Vm<'_> {
                 counts[0].fetch_add(values, Relaxed);
                 counts[1].fetch_add(list_values, Relaxed);
                 counts[2].fetch_add(names, Relaxed);
+                if skipped_here != 0 { skipped.fetch_add(skipped_here, Relaxed); }
                 if list_units != 0 {
                     list_stats[0].fetch_add(list_units, Relaxed);
                     list_stats[1].fetch_add(plain_values, Relaxed);
@@ -730,7 +760,8 @@ impl Vm<'_> {
             m.phases.push((name, ns.load(Relaxed) as f64 / 1e6));
         }
         m.phases.push(("parallel_threads", helpers.into_inner().unwrap().len() as f64));
-        m.phases.push(("list_layout_rows", if rows { 1.0 } else { 0.0 }));
+        m.phases.push(("list_layout_rows", match walk { ListWalk::Ids => 0.0, ListWalk::Rows => 1.0, ListWalk::SkipPlain => 2.0 }));
+        m.phases.push(("list_rows_skipped_plain", skipped.load(Relaxed) as f64));
         m.phases.push(("list_units", list_stats[0].load(Relaxed) as f64));
         m.phases.push(("list_item_rows", layout.0 as f64));
         m.phases.push(("list_assoc_rows", layout.1 as f64));
@@ -954,9 +985,9 @@ mod tests {
             }
             // A number-only list is visited and counted as plain.
             vm.lists().create((0..4).map(|x| Val::num(x as f32)).collect(), false);
-            let (by_id, ..) = vm.mark_values_with(0, false).expect("quiescent");
-            let (by_row, ..) = vm.mark_values_with(0, true).expect("quiescent");
-            let (own, ..) = vm.mark_values_with(3, true).expect("quiescent");
+            let (by_id, ..) = vm.mark_values_with(0, ListWalk::Ids).expect("quiescent");
+            let (by_row, ..) = vm.mark_values_with(0, ListWalk::Rows).expect("quiescent");
+            let (own, ..) = vm.mark_values_with(3, ListWalk::Rows).expect("quiescent");
             let mut serial = by_row.empty_like();
             vm.mark_holders_serial(&mut serial);
             for i in &held { assert!(by_row.strings[0].get(*i), "row layout missed held text {i}"); }
@@ -972,6 +1003,39 @@ mod tests {
     }
 
     #[test]
+    fn plain_list_rows_are_skipped_until_written_and_text_written_later_is_marked() {
+        with_test_vm(|vm| {
+            let phase = |m: &Marks, name: &str| m.phases.iter().find(|(k, _)| *k == name).map(|(_, v)| *v).unwrap();
+            let numbers = |n: u32| (0..n).map(|x| Val::num(x as f32)).collect::<Vec<_>>();
+            let plain: Vec<u32> = (0..2500).map(|n| vm.lists().create(numbers(n % 5 + 1), false)).collect();
+            let assoc_plain = vm.lists().create(vec![], false);
+            vm.lists().set_assoc(assoc_plain, Val::num(1.), Val::num(2.));
+            let (with_text, i_text) = text(vm, "wp202 skip: held from the start");
+            let holder = vm.lists().create(vec![with_text], false);
+            let first = vm.mark_values_with(0, ListWalk::SkipPlain).unwrap().0;
+            assert_eq!(phase(&first, "list_rows_skipped_plain"), 0.0, "nothing is known plain before a scan");
+            assert!(first.strings[0].get(i_text));
+            let second = vm.mark_values_with(0, ListWalk::SkipPlain).unwrap().0;
+            assert!(phase(&second, "list_rows_skipped_plain") >= 2500.0, "plain rows skipped on the next scan");
+            assert!(second.strings[0].get(i_text), "a row holding text is never skipped");
+            // Text written into rows found plain: an item row and an association row.
+            let (late, i_late) = text(vm, "wp202 skip: written into a plain list");
+            vm.lists().insert_items(plain[1234], 0, &[late]);
+            let (late_value, i_value) = text(vm, "wp202 skip: written as an association value");
+            vm.lists().set_assoc(assoc_plain, Val::num(3.), late_value);
+            // Killing lists moves the last physical row into each hole with its bit.
+            for &id in plain.iter().step_by(97) { if id != plain[1234] { vm.lists().kill(id); } }
+            let _ = holder;
+            let third = vm.mark_values_with(0, ListWalk::SkipPlain).unwrap().0;
+            for (i, what) in [(i_late, "item row"), (i_value, "association row"), (i_text, "held text")] {
+                assert!(third.strings[0].get(i), "text written into a plain {what} was not marked");
+            }
+            let rows = vm.mark_values_with(0, ListWalk::Rows).unwrap().0;
+            assert_eq!(third.strings[0].0, rows.strings[0].0, "skipping plain rows marks what the full row walk marks");
+        });
+    }
+
+    #[test]
     fn cached_appearance_marks_keep_the_same_text_as_walking_every_entry() {
         with_test_vm(|vm| {
             let name = vm.alloc_name("wp202_cache_field");
@@ -981,11 +1045,11 @@ mod tests {
                 i
             };
             let first = push("wp202 cache: first entry");
-            let (m_walk, ..) = vm.mark_values_full(0, false, false).unwrap();
-            let (m_cache, ..) = vm.mark_values_full(0, false, true).unwrap();
+            let (m_walk, ..) = vm.mark_values_full(0, ListWalk::Ids, false).unwrap();
+            let (m_cache, ..) = vm.mark_values_full(0, ListWalk::Ids, true).unwrap();
             let second = push("wp202 cache: added after the cache was built");
-            let (m_walk2, ..) = vm.mark_values_full(0, false, false).unwrap();
-            let (m_cache2, ..) = vm.mark_values_full(0, false, true).unwrap();
+            let (m_walk2, ..) = vm.mark_values_full(0, ListWalk::Ids, false).unwrap();
+            let (m_cache2, ..) = vm.mark_values_full(0, ListWalk::Ids, true).unwrap();
             let union = |m: &Marks| m.strings[0].0.iter().zip(&m.strings[1].0).map(|(a, b)| a | b).collect::<Vec<_>>();
             assert_eq!(union(&m_walk), union(&m_cache), "same kept set");
             assert_eq!(union(&m_walk2), union(&m_cache2), "same kept set after a new entry");
