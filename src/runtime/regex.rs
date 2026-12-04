@@ -163,10 +163,17 @@ impl Vm<'_> {
         let state = states.get_mut(&subject.data).ok_or("invalid regex")?;
         let (mut start_byte, end_byte) = bounds(text, start, end, chars);
         if state.global
-            && let Some((last, next)) = state.cursor
+            && let Some((last, _)) = state.cursor
             && (last == hay || (last.tag == 0x06 && self.string_rc(last.data).as_str() == text))
         {
-            start_byte = start_byte.max(next);
+            let next_val = self.regex_store.fields[NEXT]
+                .and_then(|id| f.heap().get(subject.data, id))
+                .or_else(|| self.field_by_name(subject, "next"))
+                .unwrap_or_else(Val::null);
+            if next_val.tag == 0x2a {
+                let next_byte = bounds(text, next_val, Val::null(), chars).0;
+                start_byte = start_byte.max(next_byte);
+            }
         }
         let captures = if start_byte <= end_byte {
             state
