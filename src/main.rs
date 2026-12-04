@@ -4258,6 +4258,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         z_id,
         size_id,
         vectors: Default::default(),
+        loaded_ext: Default::default(),
         loc_id_spatial,
         density_id,
         vars_id,

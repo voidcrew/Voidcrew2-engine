@@ -220,6 +220,8 @@ pub(crate) struct WorldState {
     pub(crate) z_id: u32,
     pub(crate) size_id: u32,
     pub(crate) vectors: PhaseCell<Vec<Vector>>,
+    /// `(library, function)` pairs registered by `load_ext()`.
+    pub(crate) loaded_ext: RefCell<Vec<(String, String)>>,
     pub(crate) loc_id_spatial: u32,
     pub(crate) density_id: u32,
     pub(crate) vars_id: u32,
@@ -664,6 +666,8 @@ pub(crate) enum VarProxy {
 }
 
 pub(crate) const VEC_TAG: u8 = 0x2b;
+/// Runtime handle returned by `load_ext(library, function)` and consumed by `call_ext(handle)`.
+pub(crate) const EXT_FN_TAG: u8 = 0x5B;
 /// A compiled prototype reference, distinct from the VM's live object handles.
 pub(crate) const PROTOTYPE_TAG: u8 = 0x73;
 /// The typepath values dm.exe pushes for `/list`, `/alist` and `/vector`.
@@ -3619,6 +3623,7 @@ pub(super) mod multi_vm_tests {
                 z_id: id_of("z"),
                 size_id: id_of("size"),
                 vectors: Default::default(),
+                loaded_ext: Default::default(),
                 loc_id_spatial: id_of("loc"),
                 density_id: id_of("density"),
                 vars_id: id_of("vars"),

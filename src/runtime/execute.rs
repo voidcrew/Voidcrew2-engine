@@ -5989,6 +5989,59 @@ impl<'a> Vm<'a> {
                         }
                     }
                 }
+                // `load_ext(lib, func)`: resolve and cache an external function handle.
+                0x179 => {
+                    let function = stack.pop().unwrap_or_else(Val::null);
+                    let library = stack.pop().unwrap_or_else(Val::null);
+                    let lib = self.render_val(&library);
+                    let func = self.render_val(&function);
+                    let symbol = super::byondapi::parse_function(&func).map_or(func.as_str(), |(name, _)| name);
+                    if !super::native::shimmed_library(&lib) {
+                        if let Err(err) = super::native::resolve(&self.base_dir, &lib, symbol) {
+                            super::native::warn_once(&lib, &func, &err);
+                            return Err(super::native::missing_procedure_error());
+                        }
+                    }
+                    let mut table = f.world.loaded_ext.borrow_mut();
+                    let idx = table.iter().position(|(l, fn_name)| l == &lib && fn_name == &func).unwrap_or_else(|| {
+                        let i = table.len();
+                        table.push((lib, func));
+                        i
+                    });
+                    stack.push(Val { tag: EXT_FN_TAG, data: idx as u32 });
+                }
+                // `call_ext(loaded)(args...)` and `call_ext(loaded)(arglist(L))`.
+                0x17a | 0x17b => {
+                    let args = if op == 0x17a {
+                        let argc = *words.get(pc).unwrap_or(&0) as usize;
+                        pc += 1;
+                        let start = stack.len().checked_sub(argc).ok_or("missing external call arguments")?;
+                        stack.split_off(start)
+                    } else {
+                        let list = stack.pop().unwrap_or_else(Val::null);
+                        if list.tag == 0x28 { f.list_items(list.data) } else { Vec::new() }
+                    };
+                    let handle = stack.pop().unwrap_or_else(Val::null);
+                    let pair = (handle.tag == EXT_FN_TAG)
+                        .then(|| f.world.loaded_ext.borrow().get(handle.data as usize).cloned())
+                        .flatten();
+                    let Some((lib, func)) = pair else {
+                        return Err(format!("{} is not an external function", self.describe_arg(f, handle)));
+                    };
+                    let library = Val { tag: 0x06, data: self.alloc_string(lib) };
+                    let function = Val { tag: 0x06, data: self.alloc_string(func) };
+                    match self.call_ext(f, depth, library, function, &args)? {
+                        super::byondapi::ApiCall::Value(v) => stack.push(v),
+                        super::byondapi::ApiCall::Wait(h) => {
+                            crate::engine::park::park(self, words, pc, stack, f, h);
+                            return Ok(Outcome::Yielded);
+                        }
+                        super::byondapi::ApiCall::Await(id) => {
+                            self.byondapi_park(words, pc, stack, f, id);
+                            return Ok(Outcome::Yielded);
+                        }
+                    }
+                }
                 // `A := B`: A's operator:=(B) when A is a datum that has one, keeping A
                 // (or the non-null result); otherwise a plain assignment.
                 0x15a => {
@@ -7270,9 +7323,16 @@ impl<'a> Vm<'a> {
         };
         let saved = field.is_some_and(|id| {
             let receiver = f.cache.get();
-            if receiver.tag != 0x29 { return false; }
-            let Some(class) = f.heap().allocated_class(receiver.data) else { return false };
-            let class = class as usize;
+            let class = if receiver.tag == 0x29 {
+                f.heap().allocated_class(receiver.data).map(|c| c as usize)
+            } else if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+                Some(receiver.data as usize)
+            } else if receiver.tag == CLIENT_BUILTIN_VARS_TAG {
+                f.world.client_class.map(|c| c as usize)
+            } else {
+                None
+            };
+            let Some(class) = class else { return false };
             if f.world.class_var_order.get(class).is_some_and(|vars| vars.contains(&id)) {
                 return self.class_saved_vars.get(class).is_some_and(|vars| vars.contains(&id));
             }

@@ -103,7 +103,8 @@
 // @cov ref:/proc/issaved
 /proc/t10()
 	var/datum/cov_gp_item/d = new
-	return "[issaved(d.x)]|[issaved(d.tx)]|[issaved(d.cx)]|[issaved(d.sx)]|[issaved(d.vars["x"])]|[issaved(d.vars["tx"])]"
+	var/T = /datum/cov_gp_item
+	return "[issaved(d.x)]|[issaved(d.tx)]|[issaved(d.cx)]|[issaved(d.sx)]|[issaved(d.vars["x"])]|[issaved(d.vars["tx"])]|[issaved(T:x)]|[issaved(T:tx)]"
 
 // @cov ref:/proc/call_ext
 /proc/t11()
@@ -112,4 +113,15 @@
 		call_ext("definitely_missing_cov_lib_999.dll", "no_such_fn")()
 	catch(var/exception/e)
 		err = 1
-	return "err=[err]"
+	var/ld_err = ""
+	try
+		var/fn = load_ext("definitely_missing_cov_lib_999.dll", "no_such_fn")
+		call_ext(fn)()
+	catch(var/exception/e2)
+		ld_err = findtext(e2.name, "unimplemented") ? "UNIMPL" : "ERR"
+	var/bad_handle = 0
+	try
+		call_ext(null)()
+	catch(var/exception/e3)
+		bad_handle = 1
+	return "err=[err]|ld=[ld_err]|bad=[bad_handle]"
