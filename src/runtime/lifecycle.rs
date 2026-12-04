@@ -295,6 +295,25 @@ mod tests {
     }
 
     #[test]
+    fn local_world_status_and_game_state_follow_assignment_coercions() {
+        crate::runtime::with_test_vm(|vm| {
+            let text = Val { tag: 6, data: vm.alloc_string("fixture".into()) };
+            for name in ["status", "hub"] {
+                let id = vm.string_ids(name)[0];
+                vm.world.set(id, text);
+                assert_eq!(vm.world.get(id), text);
+                vm.world.set(id, Val::num(1.));
+                assert_eq!(vm.world.get(id), Val::null());
+            }
+            let id = vm.string_ids("game_state")[0];
+            for (v, expected) in [(Val::num(2.), 0.), (Val::num(-1.), 1.), (text, 0.)] {
+                vm.world.set(id, v);
+                assert_eq!(vm.world.get(id), Val::num(expected));
+            }
+        });
+    }
+
+    #[test]
     fn false_results_allow_and_true_non_lists_refuse_silently() {
         // null, 0 and "" are false.
         assert_eq!(decide_ban(false, None), BanVerdict::Allow);

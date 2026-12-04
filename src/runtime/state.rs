@@ -540,6 +540,13 @@ impl WorldState {
     }
 
     pub(crate) fn set(&self, id: u32, val: Val) {
+        let val = match self.strings.get(id as usize).map(String::as_str) {
+            Some("status" | "hub") if val.tag != 6 => Val::null(),
+            Some("game_state") => Val::num(if val.tag == 0x2a {
+                ((val.as_f32().clamp(-32767., 32767.) as i32) & 1) as f32
+            } else { 0. }),
+            _ => val,
+        };
         if id == self.log_id {
             self.log.set(if val.tag == 0x27 { val } else { CONSOLE_LOG });
         } else if (id == self.tick_lag_id || id == self.fps_id) && val.as_f32() == 0.0 {
@@ -1203,7 +1210,7 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
                 }
             }
         }
-        VarProxy::World => f.world.set(name, val),
+        VarProxy::World => set_dm_world_field(f, name, val),
         VarProxy::Obj(oid) => {
             let cid = match f.heap().class_of(oid) {
                 Some(class) => class as usize,
@@ -1680,6 +1687,23 @@ pub(crate) fn intern_text(f: &Frame, text: String) -> u32 {
     f.world.dyn_strings.borrow_mut().intern(&f.world.strings, text, || f.proc_index, |_, _| true)
 }
 
+/// Local world metadata. The compiled default's public digest is installed at boot.
+fn set_dm_world_field(f: &Frame, id: u32, mut value: Val) {
+    if f.world.strings.get(id as usize).is_some_and(|name| name == "hub_password") {
+        let digest = if value.tag != 6 {
+            Vm::md5_text(b"")
+        } else if let Some(s) = f.world.strings.get(value.data as usize) {
+            Vm::md5_text(s.as_bytes())
+        } else {
+            let strings = f.world.dyn_strings.borrow();
+            let text = strings.get(value.data as usize - f.world.strings.len());
+            Vm::md5_text(text.as_deref().unwrap_or_default().as_bytes())
+        };
+        value = Val { tag: 6, data: intern_text(f, digest) };
+    }
+    f.world.set(id, value);
+}
+
 /// The two values stored by BYOND's linked `mob.key`/`mob.ckey` vars. Both
 /// assignments take the same path: the original text becomes `key`, its
 /// canonical `ckey()` form becomes `ckey`. Non-text and empty values clear both.
@@ -2053,7 +2077,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 return;
             }
             if f.cache.get() == WORLD {
-                f.world.set(id, val);
+                set_dm_world_field(f, id, val);
                 return;
             }
             if id == f.world.len_id && f.cache.get().tag == 0x28 {
@@ -3198,7 +3222,7 @@ pub(super) mod multi_vm_tests {
                 "parent_type", "transform", "time", "timeofday", "realtime", "tick_lag",
                 "tick_usage", "fps", "log", "maxx", "maxy", "maxz", "blur", "glow",
                 cfg.tag, "second_glow", "inactivity", "control_freak", "preload_rsc", "show_verb_panel",
-                "color",
+                "color", "hub", "status", "game_state",
             ]
             .into_iter()
             .map(String::from)

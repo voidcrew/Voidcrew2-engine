@@ -4175,7 +4175,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         }
     });
     let icon_size_id = id_of("icon_size");
-    let mut world_text_fields: Vec<(u32, String)> = Vec::new();
+    let hub_setting = layout.as_ref().and_then(|l| l.world_hub_password)
+        .and_then(|id| strings.get(id as usize)).map_or("", String::as_str);
+    let mut world_text_fields = vec![(id_of("hub_password"), Vm::md5_text(hub_setting.as_bytes()))];
     if let Some(l) = layout.as_ref()
         && l.view_size.0 != l.view_size.1
     {
@@ -4195,6 +4197,8 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
         (id_of("mob"), Val { tag: 0x08, data: world_mob_class }),
         (id_of("port"), Val::num(0.0)),
         (id_of("host"), Val { tag: 0x06, data: id_of("") }),
+        (id_of("status"), layout.as_ref().and_then(|l| l.world_status)
+            .map_or_else(Val::null, |data| Val { tag: 6, data })),
         (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
         (id_of("params"), world_params),
         (id_of("map_format"), Val::num(map_format as f32)),

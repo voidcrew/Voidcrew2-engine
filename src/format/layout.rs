@@ -20,6 +20,8 @@ pub(crate) struct WorldSettings {
     pub(crate) domain: u32,
     pub(crate) name: u32,
     pub(crate) hub: Option<u32>,
+    pub(crate) status: Option<u32>,
+    pub(crate) hub_password: Option<u32>,
     pub(crate) tick_millis: u32,
     /// String id of the compiled `/client/script`, if any.
     pub(crate) client_script: Option<u32>,
@@ -92,10 +94,13 @@ pub(crate) fn read_world_settings(data: &[u8], h: &Header, at: usize, map_w: u16
         };
     }
     let mut hub = None;
+    let mut status = None;
+    let mut hub_password = None;
     if large {
-        for _ in 0..4 {
-            r.u32();
-        }
+        hub_password = Some(r.u32());
+        status = Some(r.u32());
+        r.u32();
+        r.u32();
         r.u16();
         r.u32();
         r.u32();
@@ -110,10 +115,10 @@ pub(crate) fn read_world_settings(data: &[u8], h: &Header, at: usize, map_w: u16
             r.u16();
         }
         if ver > 0x154 {
-            r.u16();
+            hub_password = Some(u32::from(r.u16()));
         }
         if ver > 0x109 {
-            r.u16();
+            status = Some(u32::from(r.u16()));
             r.u32();
             r.u32();
         }
@@ -149,6 +154,8 @@ pub(crate) fn read_world_settings(data: &[u8], h: &Header, at: usize, map_w: u16
         domain,
         name,
         hub: hub.filter(|&id| id != 0xffff && id != u32::MAX),
+        status: status.filter(|&id| id != 0xffff && id != u32::MAX),
+        hub_password: hub_password.filter(|&id| id != 0xffff && id != u32::MAX),
         tick_millis,
         client_script,
         control_freak,
@@ -364,6 +371,8 @@ pub(crate) struct Layout {
     pub(crate) view_size: (i32, i32),
     pub(crate) world_name: u32,
     pub(crate) world_hub: Option<u32>,
+    pub(crate) world_status: Option<u32>,
+    pub(crate) world_hub_password: Option<u32>,
     /// String id of `world.domain`, used to decode member login records.
     pub(crate) world_domain: u32,
     pub(crate) world_turf: u32,
@@ -630,6 +639,8 @@ pub(crate) fn compute_layout(data: &[u8], h: &Header) -> Option<Layout> {
         view_size: world.view_size,
         world_name: world.name,
         world_hub: world.hub,
+        world_status: world.status,
+        world_hub_password: world.hub_password,
         world_domain: world.domain,
         world_turf: world.turf,
         world_area: world.area,
@@ -803,6 +814,8 @@ pub(crate) fn compute_layout_from_offsets(
         view_size: world.view_size,
         world_name: world.name,
         world_hub: world.hub,
+        world_status: world.status,
+        world_hub_password: world.hub_password,
         world_domain: world.domain,
         world_turf: world.turf,
         world_area: world.area,
