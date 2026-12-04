@@ -134,6 +134,7 @@ impl LinkTrace {
             S2C_CELL_REFRESH => format!("cell_refresh bytes={bytes}"),
             S2C_INVIEW => format!("inview bytes={bytes}"),
             S2C_SELFREF => format!("self_ref bytes={bytes}"),
+            S2C_CLIENTBIND => format!("client_bind bytes={bytes}"),
             S2C_WORLDSTATE => {
                 let flags = r.u8()?;
                 let mut event = format!("worldstate flags={flags} bytes={bytes}");
@@ -270,7 +271,7 @@ mod tests {
         let mut rest = text.as_str();
         for event in [
             "held resource_notice control=cache bytes=137", "held browser_document control=browseroutput bytes=16",
-            "held winget control=mapwindow;other request=7", "world_burst_begin", "queued skin_text",
+            "held winget control=mapwindow;other request=7", "world_burst_begin", "queued skin_text", "queued self_ref", "queued client_bind",
             "released resource_notice control=cache bytes=137", "released browser_document control=browseroutput bytes=16",
             "released winget control=mapwindow;other request=7", "queued turf_grid origin=",
             "queued area_grid", "queued worldstate", "world_burst_end",

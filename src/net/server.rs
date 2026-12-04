@@ -969,11 +969,6 @@ impl Client {
         self.map.send(S2C_SKIN_TEXT, &body);
     }
 
-    fn install_skin(&mut self, config: &ServerConfig) {
-        self.send_skin(config);
-        self.skin_installed();
-    }
-
     fn retain_hud_members(&mut self, world: &mut WireWorld, hud: &WireHud, replace: bool) {
         let mut old = std::mem::take(&mut self.hud_members);
         if !replace {
@@ -7009,13 +7004,14 @@ impl Server {
             c.send(0x00c8, world::INIT_TILE_SIZE);
             c.send(0x003e, world::INIT_BOUNDS_1);
             c.send(0x008d, world::INIT_EMPTY_8D);
-            c.install_skin(&self.config);
+            c.send_skin(&self.config);
             c.send(0x0072, &world_info("Rustyond Test"));
             c.send(S2C_SELFREF, world::INIT_SELF_REF);
             c.send(S2C_APPEARANCE, world::APP_MOB);
             c.send(S2C_REFBIND, world::BIND_MOB);
             c.send(S2C_APPEARANCE, world::APP_CLIENT);
             c.send(S2C_CLIENTBIND, world::BIND_CLIENT);
+            c.skin_installed();
             c.send(0x003e, world::INIT_BOUNDS_2);
             c.send(S2C_APPEARANCE, world::APP_FLOOR);
             c.send(S2C_MAPGRID, world::MAP_GRID);
@@ -7094,7 +7090,7 @@ impl Server {
         // Stock always declares the skin before world info. An empty body tells
         // DreamSeeker to load its default interface; without it the client
         // creates its windows hidden and never shows the map.
-        c.install_skin(&config);
+        c.send_skin(&config);
         c.send(0x0072, &world_info(&snapshot.world_name));
         c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
         let named_boot_body = if identity_body.is_none() {
@@ -7111,6 +7107,9 @@ impl Server {
         c.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, identity_appid));
         c.ensure_appid(snapshot, client_appid);
         c.send(S2C_CLIENTBIND, &WireWorld::clientbind_body(client_appid));
+        // On a warm reconnect DreamSeeker can finish preload immediately.
+        // Release queued control queries once its player and client are bound.
+        c.skin_installed();
         if let Some(hud) = c.hud.clone() {
             for (id, body) in &hud.appearances {
                 c.send_appearance(snapshot, body);
