@@ -1742,9 +1742,18 @@ impl<'a> Vm<'a> {
 
     pub(crate) fn collect_tick(&self) {
         self.collect_tick_objects();
-        self.value_scan_if_due();
-        self.value_sweep_step();
-        self.value_warm_step();
+        {
+            let _span = crate::slow_tick::span("value_scan");
+            self.value_scan_if_due();
+        }
+        {
+            let _span = crate::slow_tick::span("value_sweep");
+            self.value_sweep_step();
+        }
+        {
+            let _span = crate::slow_tick::span("value_warm");
+            self.value_warm_step();
+        }
     }
 
     fn collect_tick_objects(&self) {
