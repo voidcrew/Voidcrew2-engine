@@ -1368,3 +1368,86 @@ fn vm_bridge_parity_real_three_level_snow_deep() {
         &[(123, 1, 1042), (255, 2, 2718)],
     );
 }
+
+#[test]
+fn classic_recipe_job_refuses_authored_commit_options() {
+    use crate::engine::{
+        bridge::{BridgeCx, make_assoc, make_list},
+        jobs::{JobSpec, JobStatus},
+        recipe::input::Inputs,
+    };
+    use crate::runtime::{TestClassDefault, Val, with_custom_classes_vm};
+
+    let v2: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/lava_big.v2.json")).unwrap();
+    let recipe: serde_json::Value =
+        serde_json::from_str(include_str!("recipes/classic/lava_big.recipe.json")).unwrap();
+    let mut all_paths = BTreeSet::new();
+    collect_class_paths(&v2, &mut all_paths);
+    collect_class_paths(&recipe, &mut all_paths);
+    let class_defs = ordered_class_defs(&all_paths);
+    let class_refs: Vec<(&str, &str)> = class_defs
+        .iter()
+        .map(|(p, parent)| (p.as_str(), parent.as_str()))
+        .collect();
+    let defaults: [(&str, &str, TestClassDefault<'_>); 0] = [];
+    with_custom_classes_vm(&class_refs, &defaults, |vm| {
+        let frame = vm.standalone_frame(Val::null(), 0);
+        let cx = BridgeCx {
+            vm,
+            frame: &frame,
+            depth: 0,
+            func: "rd_level_commit_begin",
+        };
+        let doc = Node::json(&recipe.to_string()).unwrap();
+        let args = build_recipe_args(&cx, &v2, &recipe, &all_paths);
+        let def = Arc::new(Definition::decode(&cx, &doc, &args, 0).unwrap());
+        let def_clone = def.clone();
+        let handle = vm
+            .engine
+            .jobs
+            .submit(
+                0,
+                JobSpec {
+                    system: "recipe",
+                    seed: 1042,
+                    deadline_tick: None,
+                    latency_ticks: None,
+                    bytes_hint: 0,
+                    run: Box::new(move |gcx| {
+                        def_clone.generate(123, 123, 1, &Inputs::default(), gcx)
+                    }),
+                },
+            )
+            .expect("submit classic recipe job");
+        while vm.engine.jobs.status(handle).unwrap() != JobStatus::Done {
+            vm.engine.jobs.pump(vm);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Passing authored commit options (ordinary_air or a perimeter ring) on a
+        // classic recipe job must be refused just like the old v2 route, preventing
+        // any reach into perimeter.rs:89.
+        let air_opts = make_assoc(&cx, &[("ordinary_air", Val::num(1.))]);
+        let err = planet::v2::prepare_level(&cx, handle, 0, 1, 1, 1, &[], Some(air_opts))
+            .err()
+            .expect("classic job must refuse ordinary_air commit options");
+        assert_eq!(err, "authored commit options require a recipe job");
+
+        let ring_len = 2 * (123 + 123) + 4;
+        let ring = make_list(&cx, &vec![Val::null(); ring_len]);
+        let classes = make_assoc(&cx, &[]);
+        let perim_opts = make_assoc(
+            &cx,
+            &[
+                ("ring", ring),
+                ("classes", classes),
+                ("image_multiz", Val::num(1.)),
+            ],
+        );
+        let err = planet::v2::prepare_level(&cx, handle, 0, 1, 1, 1, &[], Some(perim_opts))
+            .err()
+            .expect("classic job must refuse perimeter commit options");
+        assert_eq!(err, "authored commit options require a recipe job");
+    });
+}
