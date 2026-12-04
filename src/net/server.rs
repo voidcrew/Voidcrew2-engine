@@ -888,10 +888,16 @@ impl Held {
 /// Frames that address named skin controls. Before 0x00af the client has no
 /// interface, so these either error ("Element ... not found") or are dropped.
 fn skin_dependent(typ: u16) -> bool {
-    matches!(
-        typ,
-        S2C_OUTPUT | S2C_BROWSE | S2C_WINSET | S2C_WINGET | S2C_BROWSE_RSC
-    )
+    skin_control(typ) || matches!(typ, S2C_OUTPUT | S2C_WINDOW_CLEAR | S2C_BROWSE | S2C_BROWSE_RSC)
+}
+
+/// Skin frames that change or ask about the interface and cannot make the
+/// client call back into the game. They go out in their own order as soon as
+/// the interface is installed, while the game is still constructing the
+/// client: `winset` on a window made by `winclone` in `client/New()` needs the
+/// clone to be there first.
+fn skin_control(typ: u16) -> bool {
+    matches!(typ, S2C_WINSET | S2C_WINGET | S2C_WINCLONE | S2C_WINSHOW)
 }
 
 /// Typed wire ref DD writes in an explicit eye descriptor. The eye is an
@@ -1169,7 +1175,7 @@ impl MapLink {
     // controls and ask the installed skin for a synchronous property.
     fn hold_ui(&self, typ: u16) -> bool {
         skin_dependent(typ) && (!self.skin_sent ||
-            (self.phase == Phase::StartingClient && !matches!(typ, S2C_WINSET | S2C_WINGET)))
+            (self.phase == Phase::StartingClient && !skin_control(typ)))
     }
 
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
@@ -1227,7 +1233,7 @@ impl MapLink {
         self.ui_event("release_skin", S2C_SKIN_TEXT, self.pending_ui_bytes);
         for frame in std::mem::take(&mut self.pending_ui) {
             if self.phase == Phase::StartingClient && !matches!(
-                super::frame::peek_frame_header(&frame), Ok(Some((S2C_WINSET | S2C_WINGET, _, _)))
+                super::frame::peek_frame_header(&frame), Ok(Some((typ, _, _))) if skin_control(typ)
             ) {
                 self.pending_ui.push(frame);
             } else {
@@ -9161,6 +9167,44 @@ mod tests {
             frames.push((frame.typ, decrypt_body(&frame.payload, link.key.unwrap()).unwrap()));
         }
         frames
+    }
+
+    /// `winclone` and `winshow` from `client/New()` or `mob/Login()` reach a
+    /// client the game is still constructing: after the interface, in the order
+    /// the game sent them. The clear frame waits with the outputs.
+    #[test]
+    fn early_login_winclone_and_winshow_wait_for_the_skin_in_order() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        server.test_add_active_link(Some(10));
+        let c = &mut server.clients[0];
+        c.phase = Phase::StartingClient;
+        c.skin_sent = false;
+        c.out.clear();
+        let clone = winclone("popupwindow", "popup1");
+        let set = winset("popup1", "title=x");
+        let show = winshow("popup1", true);
+        let clear = window_clear("output1");
+        server.send_to_clients(&[10], S2C_WINCLONE, &clone);
+        server.send_to_clients(&[10], S2C_WINSET, &set);
+        server.send_to_clients(&[10], S2C_WINDOW_CLEAR, &clear);
+        server.send_to_clients(&[10], S2C_WINSHOW, &show);
+        // Nothing goes out before the interface.
+        assert!(server.clients[0].out.is_empty());
+        assert_eq!(server.clients[0].pending_ui.len(), 4);
+        // The interface is in: the three window frames follow in order. The
+        // clear stays with the outputs until the game accepts the client.
+        server.clients[0].skin_installed();
+        assert_eq!(plain_frames(&server.clients[0]), vec![
+            (S2C_WINCLONE, clone.clone()), (S2C_WINSET, set.clone()), (S2C_WINSHOW, show.clone()),
+        ]);
+        assert_eq!(server.clients[0].pending_ui.len(), 1);
+        // With the interface there, they are not held at all.
+        server.send_to_clients(&[10], S2C_WINSHOW, &show);
+        assert_eq!(plain_frames(&server.clients[0]).len(), 4);
+        // A broadcast still skips a client the game has not accepted.
+        server.send_to_clients(&[], S2C_WINSHOW, &show);
+        assert_eq!(plain_frames(&server.clients[0]).len(), 4);
     }
 
     /// Drives `MapLink::publish_particles` the way `flush_particles` does, without a VM.
