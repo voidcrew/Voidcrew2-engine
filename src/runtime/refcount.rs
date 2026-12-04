@@ -2165,6 +2165,77 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// Requested unload census. Count physical edges separately from the named
+    /// fields that reach them through a list. A shared list can have several names.
+    pub(crate) fn appearance_owner_census(&self) -> serde_json::Value {
+        use std::collections::BTreeMap;
+        type Totals = [u64; 3];
+        let heap = self.heap();
+        let kinds: Vec<_> = self.class_paths.iter().enumerate().map(|(class, path)| {
+            if self.world.dir_set.is_mutable_class(class as u32) { Some(0) }
+            else if self.world.dir_set.is_image_class(class as u32) { Some(1) }
+            else if path == "/matrix" { Some(2) }
+            else { None }
+        }).collect();
+        let kind = |v: Val| {
+            if v.tag != 0x29 || is_tile(v.data) { return None; }
+            kinds.get(heap.class_of(v.data)? as usize).copied().flatten()
+        };
+        let unit = |i: usize| { let mut a = [0; 3]; a[i] = 1; a };
+        let add = |a: &mut Totals, b: Totals| { for (x, y) in a.iter_mut().zip(b) { *x += y; } };
+        let lists = self.world.dmlists.borrow();
+        let assoc = self.world.assoc.borrow();
+        let mut list_members = HashMap::new();
+        let mut physical = BTreeMap::<String, Totals>::new();
+        let mut named_lists = BTreeMap::<String, Totals>::new();
+        let mut contents = [0; 3];
+        for (id, items) in lists.iter().enumerate() {
+            let mut members = [0; 3];
+            for &v in items { if let Some(i) = kind(v) { members[i] += 1; } }
+            if let Some(tree) = assoc.get(id) {
+                for (k, v) in tree.iter() {
+                    if let Some(i) = kind(k) { members[i] += 1; }
+                    if let Some(i) = kind(v) { members[i] += 1; }
+                }
+            }
+            if members != [0; 3] { add(&mut contents, members); list_members.insert(id as u32, members); }
+        }
+        physical.insert("list members".into(), contents);
+        let mut record = |value: Val, label: &dyn Fn() -> String| {
+            if let Some(i) = kind(value) { add(physical.entry(label()).or_default(), unit(i)); }
+            if value.tag == 0x28 && let Some(members) = list_members.get(&value.data) {
+                add(named_lists.entry(label()).or_default(), *members);
+            }
+        };
+        let mut tiles = HashSet::new();
+        self.tile_root_owners(&self.world.ref_counts.borrow().vars_memos, &mut tiles);
+        let mut fields = Vec::new();
+        for id in (0..heap.arena_len()).chain(tiles) {
+            let Some(class) = heap.class_of(id) else { continue };
+            heap.strong_fields(id, class, &mut fields);
+            for &(field, value) in &fields {
+                record(value, &|| format!("{}.{}", self.class_paths.get(class as usize)
+                    .map_or("<native>", String::as_str), self.string_of(field)));
+            }
+        }
+        for fields in &self.appearances.borrow().entries {
+            for (field, value) in fields.entries() {
+                record(value, &|| format!("interned appearance.{}", self.string_of(field)));
+            }
+        }
+        for &(field, slot, _) in &self.world.global_vars.entries {
+            if let Some(&v) = self.world.globals.borrow().get(slot) {
+                record(v, &|| format!("global.{}", self.string_of(field)));
+            }
+        }
+        self.for_each_class_default_value(|v| record(v, &|| "class default".into()));
+        if let Some(tiles) = &self.world.tiles {
+            tiles.visit_image_values(0, |_, v| record(v, &|| "registered tile image".into()));
+        }
+        serde_json::json!({"columns": ["mutable_appearance", "image", "matrix"],
+            "direct_edges": physical, "through_one_list": named_lists})
+    }
+
     /// Print every stored reference to `target`, with the holder's own table
     /// count. Diagnostic only (`RUSTYOND_REFCOUNT_HOLDERS=<id>`).
     fn debug_holders(&self, target: Val, mut visit_object: impl FnMut(u32)) {

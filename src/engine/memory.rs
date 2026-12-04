@@ -224,6 +224,7 @@ pub(crate) fn stores(vm: &Vm<'_>, server: Option<&Server>, requested: bool) -> V
         "appearances": vm.appearances.borrow().memory_stats(),
         "object_lifetimes": requested.then(|| json!({"columns": ["live", "zero_stored", "queued_zero", "zero_with_loc"], "by_class": by_class})),
         "vm_animation_step_bytes": vm.world.animations.step_bytes(),
+        "appearance_owners": requested.then(|| vm.appearance_owner_census()),
         "overlay_lifetimes": requested.then(|| vm.appearances.borrow().overlay_census(vm)),
         "lighting_holder_lifetimes": requested.then(|| json!({"columns": ["live", "reciprocal_turf", "live_mutable_underlay", "zero_stored", "queued_zero"],
             "by_affected_z": holder_z, "unlocated_z": 0, "distinct_in_objects_queue": queued_holders.len()})),
