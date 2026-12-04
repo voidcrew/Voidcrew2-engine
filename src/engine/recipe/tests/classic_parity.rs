@@ -2614,3 +2614,48 @@ fn p4_terrain_requires_biomes_section_and_biomes_tag() {
     }"#;
     assert!(try_decode_classic(doc_empty_biomes, &paths, classes, scans).is_err());
 }
+
+#[test]
+fn p6_ruins_and_level_links_after_fauna_appear_in_encoded_plans() {
+    let (paths, classes, scans) = minimal_classic_env();
+    let fauna_for = |lv: &str| {
+        format!(
+            r#"{{"stage": "fauna", "level": "{lv}", "mode": "classic", "where": "1", "chance": "biome.mobs.chance * mob_chance_mult", "pick": "biome.mobs.list", "upgrade": {{"chance": "mob_upgrade", "pick": "biome.dangerous"}}, "megafauna": {{"marker": "megafauna", "bands": [1, 2], "rerolls": 10, "pick": "biome.megafauna", "max": 1}}, "spawners": {{"parent": "/obj/structure/stairs", "budget": [3, 3, 3], "spacing": 24}}, "anomalies": {{"budget": [1, 2, 3], "spacing": 20, "tries": 400, "list": []}}, "avoid": "no_ruin"}}"#
+        )
+    };
+
+    // Single-level: fauna runs BEFORE ruins.
+    let doc_ruins = minimal_classic_doc(
+        r#"["surface"]"#,
+        &format!(
+            r#"{},
+               {{"stage": "ruins", "level": "surface", "theme": "classic", "budget": 20, "mineral_budget": 0, "tries": 100, "margin": 22, "templates": [{{"type": "/datum/ruin/camp", "id": "camp", "width": 4, "height": 4, "cost": 5, "mineral_cost": 0, "weight": 10, "duplicates": 0, "forced": 1, "unpickable": 0, "exclude": [], "linked": []}}]}}"#,
+            fauna_for("surface")
+        ),
+    );
+    let recipe = try_decode_classic(&doc_ruins, &paths, classes.clone(), scans.clone()).unwrap();
+    let mut out = run::generate(&recipe, 64, 64, 1, &NoCx(1042)).unwrap();
+    let (levels, _, _) =
+        encode_classic(&mut out.layers, recipe.classic.as_ref().unwrap(), 1042, &NoCx(1042))
+            .unwrap();
+    assert_eq!(levels[0].plans.ruins.len(), 1);
+    assert_eq!(levels[0].plans.ruins[0].kind, 300);
+
+    // Multi-level: fauna runs BEFORE level_links.
+    let doc_links = minimal_classic_doc(
+        r#"["surface", "caverns"]"#,
+        &format!(
+            r#"{}, {},
+               {{"stage": "level_links", "levels": [{{"level": "surface", "links_down": 2, "link_spacing": 6, "link_type": "/obj/structure/stairs"}}, {{"level": "caverns", "links_down": 2, "link_spacing": 6}}]}}"#,
+            fauna_for("surface"),
+            fauna_for("caverns")
+        ),
+    );
+    let recipe = try_decode_classic(&doc_links, &paths, classes, scans).unwrap();
+    let mut out = run::generate(&recipe, 32, 32, 1, &NoCx(1042)).unwrap();
+    let (levels, _, _) =
+        encode_classic(&mut out.layers, recipe.classic.as_ref().unwrap(), 1042, &NoCx(1042))
+            .unwrap();
+    assert_eq!(levels[0].plans.links.len(), 2);
+    assert!(levels[0].plans.links.iter().all(|&(_, kind)| kind == Some(201)));
+}

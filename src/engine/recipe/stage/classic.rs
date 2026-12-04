@@ -817,11 +817,9 @@ pub(crate) fn encode_classic(
     let levels = if n == 1 {
         let lv = slots.into_iter().next().unwrap().into_inner().unwrap();
         let grid = lv.grid.ok_or("missing classic surface grid")?;
-        let plans = lv.plans.unwrap_or_else(|| Plans {
-            ruins: lv.placements,
-            links: lv.links,
-            ..Default::default()
-        });
+        let mut plans = lv.plans.unwrap_or_default();
+        plans.ruins = lv.placements;
+        plans.links = lv.links;
         vec![crate::engine::planet::spec::emit::encode(
             &grid, &ctx.spec, seed, plans, cx,
         )?]
@@ -829,11 +827,9 @@ pub(crate) fn encode_classic(
         levels::by_level(cx, n, |i, inner| {
             let mut guard = slots[i].lock().unwrap();
             let grid = guard.grid.take().ok_or("missing classic stack grid")?;
-            let plans = guard.plans.take().unwrap_or_else(|| Plans {
-                ruins: std::mem::take(&mut guard.placements),
-                links: std::mem::take(&mut guard.links),
-                ..Default::default()
-            });
+            let mut plans = guard.plans.take().unwrap_or_default();
+            plans.ruins = std::mem::take(&mut guard.placements);
+            plans.links = std::mem::take(&mut guard.links);
             let lv_seed = level_seed(seed, i as u8);
             crate::engine::planet::spec::emit::encode(&grid, &ctx.spec, lv_seed, plans, inner)
         })?
@@ -1348,9 +1344,7 @@ impl Stage for ClassicFaunaStage {
             .grid
             .as_ref()
             .ok_or("classic fauna stage requires terrain stage first")?;
-        let mut plans = populate::plan(grid, &ctx.spec, &params, cx)?;
-        plans.ruins = std::mem::take(&mut state.placements);
-        plans.links.clone_from(&state.links);
+        let plans = populate::plan(grid, &ctx.spec, &params, cx)?;
         state.plans = Some(plans);
         Ok(())
     }
