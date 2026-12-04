@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+#[cfg(test)]
 use std::time::Instant;
 
 use super::caves::CaveMask;
@@ -259,6 +260,7 @@ pub(crate) fn build_level(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn generate(
     spec: &PlanetSpec,
     params: &GenParams,
@@ -392,6 +394,7 @@ pub(crate) fn fill_cells(
 
 /// FNV-1a-64 over width, height, then the turf, area and biome columns in
 /// row-major order. Integers use their declared widths and little-endian bytes.
+#[cfg(test)]
 pub(crate) fn hash_level(level: &LevelResult) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut feed = |byte| hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);

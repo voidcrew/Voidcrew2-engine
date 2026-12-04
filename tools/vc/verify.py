@@ -19,7 +19,7 @@ PROBES = ROOT / "tests/probes_diff"
 WORKER = Path(__file__).with_name("measurements.py")
 PS = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
 PY = [sys.executable, "-B"]
-ENGINE_ONLY = {"bridge": "run_bridge.py", "jobs": "run_jobs.py", "planet_bridge": "run_planet.py",
+ENGINE_ONLY = {"bridge": "run_bridge.py", "jobs": "run_jobs.py",
            "planet_v2": "run_planet_v2.py", "level": "run_level.py"}
 STAGES = ("unit", "engines", "diff", "diff-tick", "boots", "micro")
 # The tick collector replaces the small-world collector past 200,000 ids, so a full game

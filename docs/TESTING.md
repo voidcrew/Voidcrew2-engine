@@ -19,7 +19,7 @@ python -B tools/vc/verify.py --candidate target/release/byond-dmb.exe --base $ba
 The verifier runs release unit tests **from the checkout** and uses the supplied candidate
 binary for every runtime check. Build that executable from the same sources first.
 Cargo uses the offline dependency cache and this checkout's target directory. Cargo, tests
-and DM compiles use the cargo gate. Bridge, jobs, planet_bridge, the serial differential
+and DM compiles use the cargo gate. Bridge, jobs, planet_v2, level, varbind, the serial differential
 suite and the three microbenchmarks use the probe gate. Each game boot gets its own world
 lease. Processes run hidden, and interruption terminates the verifier's process tree.
 
@@ -27,7 +27,7 @@ lease. Processes run hidden, and interruption terminates the verifier's process 
   The base takes fresh DD oracles for missing or stale entries. The candidate requires the
   same cached oracles. Optionally supply `--oracle-cache <tests/probes_diff>` to seed matching
   keys from another checkout. Every run refreshes the entire path-sensitive savefileedge
-  oracle locally, including T19 and T41. The prepare markers for the three engine-only
+  oracle locally, including T19 and T41. The prepare markers for the engine-only
   packs and the optional i686 byondapi prerequisite are reported as skips.
 - `--boots N` selects alternating base/candidate pairs, five by default and at least three.
   Under the fixture lease the verifier restores a private writable copy and disables the
