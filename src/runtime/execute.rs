@@ -6953,7 +6953,7 @@ impl<'a> Vm<'a> {
     /// `get_armor_by_type()` passes one unwrapped). `runtime/textref.rs`.
     fn locate_text(&self, f: &Frame, stack: &[Val], text: &str, container: Val) -> Val {
         let target = self.locate_text_ref(text, true).0;
-        self.observe_mutable_lifetime(f, stack, target, container)
+        self.observe_appearance_lifetime(f, stack, target, container)
     }
 
     fn locate_type(&self, f: &Frame, stack: &[Val], kind: Val, container: Val) -> Val {
