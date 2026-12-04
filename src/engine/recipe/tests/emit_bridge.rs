@@ -1241,7 +1241,10 @@ fn classic_definition_decode_and_generate_derives_vm_classes_scans_smoothing_and
         let bad_err = Definition::decode(&cx, &bad_doc, &args, 0)
             .err()
             .expect("Definition::decode must reject rivers.loss = 0");
-        assert!(bad_err.contains("loss"), "unexpected error: {bad_err}");
+        assert!(
+            bad_err.contains("loss: expected value in 10..=100"),
+            "unexpected error: {bad_err}"
+        );
 
         // Confirm old side parses via bridge_v2::parse with matching tile_classes/scan_state/smooth_areas.
         let v2_val = build_v2_spec_val(&cx, &v2);

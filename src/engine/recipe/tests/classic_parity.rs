@@ -1343,7 +1343,10 @@ fn p1_second_rivers_stage_low_or_negative_loss_rejected() {
         let err = try_decode_classic(&doc, &paths, classes.clone(), scans.clone())
             .err()
             .unwrap_or_else(|| panic!("expected loss={bad_loss} to be rejected"));
-        assert!(err.contains("loss"), "unexpected error: {err}");
+        assert!(
+            err.contains("loss: expected value in 10..=100"),
+            "unexpected error: {err}"
+        );
     }
 }
 
@@ -1358,7 +1361,10 @@ fn p2_second_rivers_stage_single_node_rejected() {
     let err = try_decode_classic(&doc, &paths, classes, scans)
         .err()
         .expect("nodes=1 must be rejected at definition time");
-    assert!(err.contains("nodes"), "unexpected error: {err}");
+    assert!(
+        err.contains("nodes: expected integer in 2..=12"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -1807,7 +1813,7 @@ fn fix7_ignored_classic_keys_and_noop_scatter_rejected() {
         (r#""mode": "classic""#, r#""mode": "classic", "where": "1""#, "unknown key 'where'"),
         (r#""mode": "classic""#, r#""mode": "classic", "pick": "biome.mobs.list""#, "unknown key 'pick'"),
         (r#""mode": "classic""#, r#""mode": "classic", "avoid": "no_ruin""#, "unknown key 'avoid'"),
-        (r#""chance": "mob_chance_mult""#, r#""chance": "biome.mobs.chance * mob_chance_mult""#, "chance:"),
+        (r#""chance": "mob_chance_mult""#, r#""chance": "biome.mobs.chance * mob_chance_mult""#, "chance: unknown level 'biome'"),
         (r#""upgrade": {"chance": "mob_upgrade"}"#, r#""upgrade": {"chance": "mob_upgrade", "pick": "biome.dangerous"}"#, "unknown key 'pick'"),
         (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "marker": "megafauna"}"#, "unknown key 'marker'"),
         (r#""megafauna": {"bands": [1, 2]}"#, r#""megafauna": {"bands": [1, 2], "rerolls": 10}"#, "unknown key 'rerolls'"),
