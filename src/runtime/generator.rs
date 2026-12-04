@@ -60,9 +60,9 @@ pub(crate) enum End {
 #[derive(Clone)]
 pub(crate) struct Generator {
     pub(crate) kind: Kind,
-    a: End,
-    b: End,
-    dist: u8,
+    pub(crate) a: End,
+    pub(crate) b: End,
+    pub(crate) dist: u8,
 }
 
 const DIST_NAMES: [&str; 4] = ["UNIFORM_RAND", "NORMAL_RAND", "LINEAR_RAND", "SQUARE_RAND"];

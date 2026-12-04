@@ -1864,6 +1864,7 @@ fn flush_map_mutations(
     }
     server.flush_object_deltas();
     server.flush_vis_contents(vm);
+    server.flush_particles(vm);
     server.clear_key_moves();
     server.map_checkpoint("map-mutations", vm);
 }
@@ -1930,6 +1931,9 @@ fn publish_outbound(
                 }
                 Outbound::MousePointer { client, value } => {
                     eprintln!("[out] mouse pointer={value:?} target={client}");
+                }
+                Outbound::ClientColor { client } => {
+                    eprintln!("[out] client color target={client}");
                 }
                 Outbound::PopupMenus { client, enabled } => {
                     eprintln!("[out] popup menus enabled={enabled} target={client}");
@@ -2123,10 +2127,16 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
             let verbs = net::wire::live_verb_ids(vm, Val::object(client));
             server.refresh_client_appearance(vm, client, &verbs, value);
         }
+        Outbound::ClientColor { client } => {
+            let object = Val::object(client);
+            let verbs = net::wire::live_verb_ids(vm, object);
+            let cursor = vm.field_by_name(object, "mouse_pointer_icon").unwrap_or_else(Val::null);
+            server.refresh_client_color(vm, client, &verbs, cursor);
+        }
         Outbound::PopupMenus { client, enabled } => server.set_popup_menus(client, enabled),
         Outbound::VerbPanel { client, enabled } => server.set_verb_panel(client, enabled),
-        Outbound::FileSend { clients, res_id, file_type, name, params, data } => {
-            server.send_file(&clients, res_id, file_type, &name, &params, data);
+        Outbound::FileSend { clients, completion, res_id, file_type, name, params, data } => {
+            server.send_file(&clients, res_id, file_type, &name, &params, data, completion);
         }
         Outbound::Disconnect { client } => {
             server.disconnect_vm_client(client);
@@ -4191,7 +4201,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         }
     });
     let icon_size_id = id_of("icon_size");
-    let mut world_text_fields: Vec<(u32, String)> = Vec::new();
+    let hub_setting = layout.as_ref().and_then(|l| l.world_hub_password)
+        .and_then(|id| strings.get(id as usize)).map_or("", String::as_str);
+    let mut world_text_fields = vec![(id_of("hub_password"), Vm::md5_text(hub_setting.as_bytes()))];
     if let Some(l) = layout.as_ref()
         && l.view_size.0 != l.view_size.1
     {
@@ -4199,10 +4211,6 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
     }
     if tile_w != tile_h {
         world_text_fields.push((icon_size_id, format!("{tile_w}x{tile_h}")));
-    }
-    let hub_password_id = id_of("hub_password");
-    if hub_password_id != 0xFFFF {
-        world_text_fields.push((hub_password_id, String::new()));
     }
     let mut world_fields = HashMap::from([
         (id_of("name"), Val { tag: 0x06, data: world_name }),
@@ -4215,6 +4223,8 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         (id_of("mob"), Val { tag: 0x08, data: world_mob_class }),
         (id_of("port"), Val::num(0.0)),
         (id_of("host"), Val { tag: 0x06, data: id_of("") }),
+        (id_of("status"), layout.as_ref().and_then(|l| l.world_status)
+            .map_or_else(Val::null, |data| Val { tag: 6, data })),
         (id_of("system_type"), Val { tag: 0x06, data: id_of(system_type_text) }),
         (id_of("params"), world_params),
         (id_of("map_format"), Val::num(map_format as f32)),
@@ -4305,6 +4315,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         lighting: Default::default(),
         has_planned_light_holders: Cell::new(false),
         atom_fields: Default::default(),
+        particle_holders: Default::default(),
+        particles_epoch: Cell::new(0),
+        particle_classes: Default::default(),
+        client_draws: Default::default(),
         journal_enabled: Cell::new(false),
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),

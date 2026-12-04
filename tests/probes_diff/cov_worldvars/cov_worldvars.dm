@@ -144,7 +144,7 @@ var/global/cov_wv_err_parent = 0
 
 // @cov ref:/world/var/hub_password
 /proc/t9()
-	return "hp_null=[isnull(world.hub_password)]"
+	return "hp_null=[isnull(world.hub_password)]|hp=[world.hub_password]"
 
 // @cov ref:/world/proc/error
 /proc/t10()

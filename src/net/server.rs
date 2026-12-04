@@ -610,6 +610,7 @@ impl TransferPayload {
 }
 
 struct Transfer {
+    request: u32,
     total: u32,
     payload: TransferPayload,
     /// Bytes per data packet: `RES_CHUNK` for load_rsc bundles,
@@ -641,6 +642,7 @@ impl Transfer {
         let words = data_packets.div_ceil(64);
         Self {
             total,
+            request: u32::MAX,
             held_file_bytes: if counts_against_queue { payload.len() } else { 0 },
             payload,
             chunk,
@@ -876,7 +878,16 @@ struct MapLink {
     vis_full: bool,
     /// The map cache the last `sync_vis` saw; a different one rechecks every holder.
     vis_cache_seen: Option<(u16, u16, u16, u16, u16)>,
+    /// The particles this connection was last sent, per movable (`publish_particles`).
+    /// Ordered, so serial and staged publication write the same bytes.
+    particles_sent: std::collections::BTreeMap<u32, SentParticles>,
 }
+
+/// Movable object id to the `/particles` definition it shows.
+type ParticleDefs = std::collections::BTreeMap<u32, Arc<super::wire::particles::Definition>>;
+
+/// The table record (`table`, ref, key) a link was sent particles for, and what it was sent.
+type SentParticles = ((Table, u32, u16), Arc<super::wire::particles::Definition>);
 
 /// What a connection was last told about one map record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -903,10 +914,16 @@ impl Held {
 /// Frames that address named skin controls. Before 0x00af the client has no
 /// interface, so these either error ("Element ... not found") or are dropped.
 fn skin_dependent(typ: u16) -> bool {
-    matches!(
-        typ,
-        S2C_OUTPUT | S2C_BROWSE | S2C_WINSET | S2C_WINGET | S2C_BROWSE_RSC
-    )
+    skin_control(typ) || matches!(typ, S2C_OUTPUT | S2C_WINDOW_CLEAR | S2C_BROWSE | S2C_BROWSE_RSC)
+}
+
+/// Skin frames that change or ask about the interface and cannot make the
+/// client call back into the game. They go out in their own order as soon as
+/// the interface is installed, while the game is still constructing the
+/// client: `winset` on a window made by `winclone` in `client/New()` needs the
+/// clone to be there first.
+fn skin_control(typ: u16) -> bool {
+    matches!(typ, S2C_WINSET | S2C_WINGET | S2C_WINCLONE | S2C_WINSHOW)
 }
 
 /// Typed wire ref DD writes in an explicit eye descriptor. The eye is an
@@ -1070,6 +1087,7 @@ impl MapLink {
             vis_touched: HashSet::new(),
             vis_full: true,
             vis_cache_seen: None,
+            particles_sent: Default::default(),
         }
     }
 
@@ -1184,7 +1202,7 @@ impl MapLink {
     // controls and ask the installed skin for a synchronous property.
     fn hold_ui(&self, typ: u16) -> bool {
         skin_dependent(typ) && (!self.skin_sent ||
-            (self.phase == Phase::StartingClient && !matches!(typ, S2C_WINSET | S2C_WINGET)))
+            (self.phase == Phase::StartingClient && !skin_control(typ)))
     }
 
     /// Queue an encrypted s2c frame. Skin-dependent UI traffic is held until
@@ -1242,7 +1260,7 @@ impl MapLink {
         self.ui_event("release_skin", S2C_SKIN_TEXT, self.pending_ui_bytes);
         for frame in std::mem::take(&mut self.pending_ui) {
             if self.phase == Phase::StartingClient && !matches!(
-                super::frame::peek_frame_header(&frame), Ok(Some((S2C_WINSET | S2C_WINGET, _, _)))
+                super::frame::peek_frame_header(&frame), Ok(Some((typ, _, _))) if skin_control(typ)
             ) {
                 self.pending_ui.push(frame);
             } else {
@@ -1504,6 +1522,8 @@ impl MapLink {
         if old != Some((table, o.reference)) || old_key != Some(held.key) {
             self.vis_touched.insert(o.object_id);
             self.vis_sent.remove(&o.object_id);
+            // The client's new atom starts without particles.
+            self.particles_sent.remove(&o.object_id);
         }
     }
 
@@ -1517,6 +1537,7 @@ impl MapLink {
         self.vis_sent.clear();
         self.vis_touched.clear();
         self.vis_full = true;
+        self.particles_sent.clear();
     }
 
     fn unhold(&mut self, object: u32) -> Option<(Table, u32, u16)> {
@@ -1525,6 +1546,7 @@ impl MapLink {
         self.image_children.remove(&object);
         self.vis_touched.insert(object);
         self.vis_sent.remove(&object);
+        self.particles_sent.remove(&object);
         let held = self.held.remove(&(table, reference))?;
         Some((table, reference, held.key))
     }
@@ -1641,11 +1663,16 @@ impl MapLink {
         for o in &updates {
             self.ensure_appid(world, o.appid);
         }
+        let (appearance_only, full): (Vec<_>, Vec<_>) = updates.iter().partition(|o| {
+            let current = Held::of(o);
+            self.held.get(&(Table::for_kind(o.kind), o.reference)).is_some_and(|old|
+                current == Held { appid: current.appid, ..*old })
+        });
         for o in &updates {
             self.hold(Table::for_kind(o.kind), o);
         }
-        let refs: Vec<&WireObject> = updates.iter().collect();
-        self.send_frames(WireWorld::object_frames(&refs));
+        self.send_frames(WireWorld::object_frames(&full));
+        self.send_frames(WireWorld::appearance_updates(&appearance_only));
     }
 
     /// Publish a visual change on an atom that is visible only because a
@@ -2241,6 +2268,8 @@ pub struct Server {
     winget_sent: HashMap<u32, (u64, Instant)>,
     /// Decoded `input()`/`alert()` answers waiting for the VM.
     prompt_replies: Vec<PromptReply>,
+    // An Export result belongs to the connection, request and resource that received its offer.
+    file_requests: HashMap<(u64, u32), (u32, u32, Instant)>,
     /// Parked prompts by id, with the choices the client may ask for.
     prompts: HashMap<u32, PromptRegistration>,
     /// Sound query id -> the VM client asked for its playing channels.
@@ -2293,6 +2322,12 @@ pub struct Server {
     vis_scanned: bool,
     vis_objects: HashMap<u32, WireObject>,
     vis_dirty: HashSet<u32>,
+    /// What each movable's `particles` currently is on the wire (`flush_particles`).
+    particles: Arc<ParticleDefs>,
+    /// The VM's particle write count `particles` was built at.
+    particles_seen: Option<u64>,
+    /// A link may still hold a definition: publish once more after the last one goes.
+    particles_live: bool,
     pending_tiles: super::wire::PendingTiles,
     /// Dispatched commands whose response flush has not happened yet.
     pending_latency: HashMap<u64, Vec<(Instant, &'static str, Option<crate::input_trace::CommandTrace>)>>,
@@ -3128,6 +3163,7 @@ impl Server {
             world_args: Vec::new(),
             mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id,
             winget_replies: Vec::new(), winget_sent: HashMap::new(), stat_tabs: Vec::new(),
+            file_requests: HashMap::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
             sound_queries: HashMap::new(), sound_files: HashMap::new(),
             changed_objects: Vec::new(),
@@ -3151,6 +3187,9 @@ impl Server {
             vis_scanned: false,
             vis_objects: HashMap::new(),
             vis_dirty: HashSet::new(),
+            particles: Default::default(),
+            particles_seen: None,
+            particles_live: false,
             pending_tiles: Default::default(),
             animations: Default::default(),
             pending_latency: HashMap::new(),
@@ -3351,6 +3390,61 @@ impl Server {
         if !staged { self.vis.changed.clear(); }
     }
 
+    /// Bring every connection's particles in line with the VM. Stock sends a
+    /// movable's `/particles` datum in array ten of its record frame when it is
+    /// attached, again in full when one of its vars changes, and as particle id
+    /// `0xffff` when the var is cleared (`super::wire::particles`). Call after
+    /// `flush_object_deltas` and `flush_vis_contents`, so a record that came
+    /// into view on this pass is already on the wire.
+    pub fn flush_particles(&mut self, vm: &Vm<'_>) {
+        let epoch = vm.world.particles_epoch.get();
+        if self.particles_seen != Some(epoch) {
+            self.particles_seen = Some(epoch);
+            vm.world.particle_classes.get_or_init(|| {
+                vm.class_paths.iter().map(|path| super::wire::particles::is_particles_path(path)).collect()
+            });
+            let missed = vm.icon_store.missed_ordinals();
+            let holders: Vec<u32> = vm.world.particle_holders.borrow().iter().copied().collect();
+            let mut defs = ParticleDefs::new();
+            let mut by_datum: HashMap<u32, Option<Arc<super::wire::particles::Definition>>> = HashMap::new();
+            for holder in holders {
+                let datum = match live_object_kind(vm, holder) {
+                    Some(0x08 | 0x09) => vm.field_by_name(Val::object(holder), "particles").filter(|v| v.tag == 0x29),
+                    _ => None,
+                };
+                // The id may belong to a deleted atom, or to a new one that reuses it.
+                let Some(datum) = datum else {
+                    vm.world.particle_holders.borrow_mut().remove(&holder);
+                    continue;
+                };
+                let definition = by_datum.entry(datum.data).or_insert_with(|| {
+                    super::wire::particles::definition(vm, &self.config.resources, datum.data).map(Arc::new)
+                });
+                let Some(definition) = definition else { continue };
+                // Keep the old allocation for an unchanged definition: links compare it by pointer first.
+                let definition = match self.particles.get(&holder) {
+                    Some(old) if **old == **definition => old.clone(),
+                    _ => definition.clone(),
+                };
+                defs.insert(holder, definition);
+            }
+            if vm.icon_store.missed_ordinals() != missed {
+                // A run-time icon had no ordinal yet: build again after the next declaration.
+                self.particles_seen = None;
+            }
+            self.particles = Arc::new(defs);
+        }
+        if self.particles.is_empty() && !self.particles_live {
+            return;
+        }
+        self.particles_live = !self.particles.is_empty();
+        for c in &mut self.clients {
+            if !c.sent_refresh { continue; }
+            let defs = self.particles.clone();
+            c.publish(move |link| link.publish_particles(&defs));
+        }
+    }
+
     /// Install the initial VM-derived wire scene. Live updates patch this scene
     /// in place; a full snapshot should only be installed once at boot.
     pub fn set_world(&mut self, mut world: WireWorld) {
@@ -3447,7 +3541,7 @@ impl Server {
             && matches!(c.phase, Phase::StartingClient | Phase::Active))?;
         let world = self.world.as_mut()?;
         let mut sink = LiveOverlays::new(world);
-        let body = super::wire::client_appearance_body(vm, &self.config.resources, verbs, cursor, &mut sink)?;
+        let body = super::wire::client_appearance_body(vm, &self.config.resources, object, verbs, cursor, &mut sink)?;
         let mut stale = sink.recycled;
         let (id, _, recycled) = world.intern_appearance(body);
         if recycled { stale.push(id); }
@@ -3466,6 +3560,23 @@ impl Server {
             });
         }
         Some(id)
+    }
+
+    /// `client.color` changed. The colour rides on the client's own appearance,
+    /// so stock sends that appearance and its bind again, then an empty
+    /// `0x0007`, which makes the client draw its map with the new colour.
+    /// Nothing is sent when the appearance comes out the same.
+    pub fn refresh_client_color(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u16], cursor: Val) {
+        let before = self.clients.iter().find(|c| c.vm_client == Some(object)).and_then(|c| c.desktop_appid);
+        let Some(id) = self.refresh_client_appearance(vm, object, verbs, cursor) else { return };
+        if before == Some(id) {
+            return;
+        }
+        if let Some(c) = self.clients.iter_mut()
+            .find(|c| c.vm_client == Some(object) && c.phase == Phase::Active && c.sent_refresh)
+        {
+            c.send(S2C_WORLDSTATE, &EMPTY_TABLE_BODY);
+        }
     }
 
     /// Bound address, useful when `config.listen` uses port 0.
@@ -3566,6 +3677,11 @@ impl Server {
 
     /// `input()`/`alert()` answers decoded since the previous poll.
     pub fn take_prompt_replies(&mut self) -> Vec<PromptReply> {
+        self.file_requests.retain(|_, &mut (_, id, last)| {
+            if last.elapsed() < Duration::from_secs(60) { return true; }
+            self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+            false
+        });
         std::mem::take(&mut self.prompt_replies)
     }
 
@@ -4618,6 +4734,11 @@ impl Server {
     }
 
     fn purge_link_queues(&mut self, conn_id: u64, client: Option<u32>) {
+        self.file_requests.retain(|&(owner, _), &mut (_, id, _)| {
+            if owner != conn_id { return true; }
+            self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
+            false
+        });
         self.winget_sent.retain(|&req, (owner, _)| {
             if *owner != conn_id { return true; }
             self.winget_replies.push((req, String::new()));
@@ -5614,8 +5735,8 @@ impl Server {
 
     /// A whole-file push (`ftp`, `run`, `<< file`): the 0x009f offer now, the
     /// data packets as the client pulls them, like DD's FileSender.
-    pub fn send_file(&mut self, targets: &[u32], res_id: u32, file_type: u8, name: &str, params: &str, data: Vec<u8>) {
-        let offer = file_offer(res_id, data.len(), file_type, name, params);
+    pub fn send_file(&mut self, targets: &[u32], res_id: u32, file_type: u8, name: &str, params: &str, data: Vec<u8>, completion: Option<u32>) {
+        let mut delivered = false;
         let total = file_packet_count(data.len());
         let len = data.len();
         let packets: Vec<_> = data.chunks(FILE_PACKET).map(|chunk| Some(Arc::<[u8]>::from(chunk))).collect();
@@ -5632,18 +5753,29 @@ impl Server {
             if !c.limits_applied {
                 c.apply_limits(&limits);
             }
+            let request = if let Some(id) = completion {
+                let Some(request) = (0..u32::MAX).find(|req| !self.file_requests.contains_key(&(c.conn_id, *req))) else { continue };
+                self.file_requests.insert((c.conn_id, request), (res_id, id, now));
+                delivered = true;
+                request
+            } else { u32::MAX };
+            let offer = file_offer(res_id, request, len, file_type, name, params);
             if total > 1 {
-                let transfer = Transfer::new(
+                let mut transfer = Transfer::new(
                     total,
                     TransferPayload::File { packets: packets.clone(), len },
                     FILE_PACKET,
                     true,
                     now,
                 );
+                transfer.request = request;
                 c.offer_transfer(res_id, transfer, offer.clone(), limits.max_active_transfers);
             } else {
                 c.send(S2C_RESOURCE, &offer);
             }
+        }
+        if let Some(id) = completion.filter(|_| !delivered) {
+            self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Null });
         }
     }
 
@@ -7291,9 +7423,32 @@ impl Server {
                 let ords = parse_res_declare_bounded(body, total_resources);
                 self.answer_declaration(idx, &ords);
             }
+            C2S_FILE_RESULT => {
+                if let Some(reply) = parse_file_result(body) {
+                    let key = (self.clients[idx].conn_id, reply.id);
+                    if let Some((_, id, _)) = self.file_requests.remove(&key) {
+                        self.prompt_replies.push(PromptReply { id, answer: reply.answer });
+                    }
+                }
+            }
             C2S_RESOURCE => {
                 if let Some(pull) = parse_resource_pull(body) {
                     self.answer_pull(idx, &pull);
+                } else if body.len() == 9 && matches!(body[8], 1 | 2) {
+                    let c = &mut self.clients[idx];
+                    let rid = le32(body).unwrap();
+                    let request = le32(&body[4..]).unwrap();
+                    if c.transfers.get(&rid).is_some_and(|t| t.request == request) {
+                        let transfer = c.transfers.remove(&rid).unwrap();
+                        let retained = c.pushed_transfer_bytes - transfer.held_file_bytes;
+                        c.set_pushed_transfer_bytes(retained);
+                        c.resume_offers(self.config.client_limits.max_active_transfers);
+                    }
+                    let key = (c.conn_id, request);
+                    if body[8] == 2 && self.file_requests.get(&key).is_some_and(|&(expected, _, _)| expected == rid) {
+                        let (_, id, _) = self.file_requests.remove(&key).unwrap();
+                        self.prompt_replies.push(PromptReply { id, answer: PromptAnswer::Num(0.) });
+                    }
                 }
             }
             C2S_VERB_REQUEST => {
@@ -7795,7 +7950,7 @@ impl Server {
             };
             let total = t.total;
             let payload_len = t.payload.len();
-            if pull.next_pkt == 0 || pull.next_pkt >= total {
+            if t.request != pull.request || pull.next_pkt == 0 || pull.next_pkt >= total {
                 return;
             }
             let pkt = pull.next_pkt;
@@ -7835,7 +7990,10 @@ impl Server {
             t.last_activity = now;
             t.last_packet_len = body_payload.len();
         }
-        let body = make_data(pull.rid, pkt, total, off as u32, &body_payload);
+        if let Some((_, _, last)) = self.file_requests.get_mut(&(c.conn_id, pull.request)) {
+            *last = now;
+        }
+        let body = make_data(pull.rid, pull.request, pkt, total, off as u32, &body_payload);
         c.send(S2C_RESOURCE, &body);
         let write_end = c.queued_write_end();
         if let Some(t) = c.transfers.get_mut(&pull.rid) { t.write_end = write_end; }
@@ -9131,6 +9289,133 @@ mod tests {
         assert!(state.holders.is_empty() && state.by_item.is_empty() && c.vis_sent.is_empty());
     }
 
+    /// Every plain frame a link has queued so far.
+    fn plain_frames(link: &MapLink) -> Vec<(u16, Vec<u8>)> {
+        let mut reader = FrameReader::new();
+        reader.feed(&link.out.to_vec());
+        let mut frames = Vec::new();
+        while let Some(frame) = reader.next().unwrap() {
+            frames.push((frame.typ, decrypt_body(&frame.payload, link.key.unwrap()).unwrap()));
+        }
+        frames
+    }
+
+    /// `winclone` and `winshow` from `client/New()` or `mob/Login()` reach a
+    /// client the game is still constructing: after the interface, in the order
+    /// the game sent them. The clear frame waits with the outputs.
+    #[test]
+    fn early_login_winclone_and_winshow_wait_for_the_skin_in_order() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        server.test_add_active_link(Some(10));
+        let c = &mut server.clients[0];
+        c.phase = Phase::StartingClient;
+        c.skin_sent = false;
+        c.out.clear();
+        let clone = winclone("popupwindow", "popup1");
+        let set = winset("popup1", "title=x");
+        let show = winshow("popup1", true);
+        let clear = window_clear("output1");
+        server.send_to_clients(&[10], S2C_WINCLONE, &clone);
+        server.send_to_clients(&[10], S2C_WINSET, &set);
+        server.send_to_clients(&[10], S2C_WINDOW_CLEAR, &clear);
+        server.send_to_clients(&[10], S2C_WINSHOW, &show);
+        // Nothing goes out before the interface.
+        assert!(server.clients[0].out.is_empty());
+        assert_eq!(server.clients[0].pending_ui.len(), 4);
+        // The interface is in: the three window frames follow in order. The
+        // clear stays with the outputs until the game accepts the client.
+        server.clients[0].skin_installed();
+        assert_eq!(plain_frames(&server.clients[0]), vec![
+            (S2C_WINCLONE, clone.clone()), (S2C_WINSET, set.clone()), (S2C_WINSHOW, show.clone()),
+        ]);
+        assert_eq!(server.clients[0].pending_ui.len(), 1);
+        // With the interface there, they are not held at all.
+        server.send_to_clients(&[10], S2C_WINSHOW, &show);
+        assert_eq!(plain_frames(&server.clients[0]).len(), 4);
+        // A broadcast still skips a client the game has not accepted.
+        server.send_to_clients(&[], S2C_WINSHOW, &show);
+        assert_eq!(plain_frames(&server.clients[0]).len(), 4);
+    }
+
+    /// Drives `MapLink::publish_particles` the way `flush_particles` does, without a VM.
+    #[test]
+    fn particle_records_follow_definitions_and_held_records() {
+        use super::super::wire::particles::{frames, Definition, Fixed, Record, Value};
+        let mut c = MapLink::new("127.0.0.1:29680".parse().unwrap(), 1);
+        c.key = Some(1234);
+        c.sent_refresh = true;
+        let define = |id: u32, spawning: f32, fade: Option<f32>| {
+            let mut values = vec![(0x145u16, Value::Num(11.0))];
+            values.extend(fade.map(|n| (0x146u16, Value::Num(n))));
+            Arc::new(Definition::new(id, &Fixed { spawning, ..Fixed::default() }, &values).unwrap())
+        };
+        let mut seen = 0;
+        let mut publish = |c: &mut MapLink, defs: &[(u32, &Arc<Definition>)]| {
+            let defs: ParticleDefs = defs.iter().map(|&(object, d)| (object, d.clone())).collect();
+            c.publish_particles(&defs);
+            let all = plain_frames(c);
+            let fresh = all[seen..].to_vec();
+            seen = all.len();
+            fresh
+        };
+        let set = |reference: u32, key: u16, new: &Arc<Definition>| {
+            frames(Table::Obj, &[Record { reference, key, definition: Some(new.clone()) }])
+        };
+
+        let a = define(12, 2.0, None);
+        // The link holds no record for the atom: nothing is said about it.
+        assert!(publish(&mut c, &[(100, &a)]).is_empty());
+        // Its record arrives: the whole definition, in the obj table's frame.
+        c.hold(Table::Obj, &vis_obj(100, 5, 1));
+        let first = publish(&mut c, &[(100, &a)]);
+        assert_eq!(first, set(5, 1, &a));
+        assert_eq!(first[0].0, S2C_INVIEW);
+        // Unchanged, as the same allocation or as an equal one: nothing.
+        assert!(publish(&mut c, &[(100, &a)]).is_empty());
+        assert!(publish(&mut c, &[(100, &define(12, 2.0, None))]).is_empty());
+        // A changed var: the whole definition again.
+        let b = define(12, 4.0, Some(6.0));
+        assert_eq!(publish(&mut c, &[(100, &b)]), set(5, 1, &b));
+        // Stock omits a null value when resending the definition.
+        let back = publish(&mut c, &[(100, &a)]);
+        assert_eq!(back, set(5, 1, &a));
+        assert_eq!(back, first);
+        // The record under a new key is a new atom on the client: everything
+        // again, and nothing to set back.
+        c.hold(Table::Obj, &vis_obj(100, 5, 2));
+        assert_eq!(publish(&mut c, &[(100, &a)]), set(5, 2, &a));
+        // The own mob is named by its 0x0007 record.
+        c.self_mob = Some(200);
+        c.self_rec = SelfRec { reference: 9, key: 3 };
+        let m = define(13, 1.0, None);
+        assert_eq!(publish(&mut c, &[(100, &a), (200, &m)]), frames(Table::Mob, &[
+            Record { reference: 9, key: 3, definition: Some(m.clone()) },
+        ]));
+        // `particles = null`: particle id 0xffff for that record only.
+        let mut clear = Writer::new();
+        clear.u8(1).raw(&[0; 9]).u8(1).u32le(5).u16le(2).u32le(0xffff).u8(0);
+        assert_eq!(publish(&mut c, &[(200, &m)]), vec![(S2C_INVIEW, clear.into_vec())]);
+        // A record the client dropped took its particles with it: nothing to clear.
+        assert_eq!(publish(&mut c, &[(100, &a), (200, &m)]), set(5, 2, &a));
+        c.unhold(100);
+        assert!(publish(&mut c, &[(200, &m)]).is_empty());
+        // A world resend forgets what was sent; the records that come back get
+        // their particles again, objs before mobs.
+        c.reset_records();
+        c.hold(Table::Obj, &vis_obj(100, 5, 2));
+        let again = publish(&mut c, &[(100, &a), (200, &m)]);
+        assert_eq!(again.len(), 2);
+        assert_eq!(again[0], set(5, 2, &a)[0]);
+        assert_eq!(again[1].0, S2C_WORLDSTATE);
+        // Nothing is sent before the world burst.
+        let mut early = MapLink::new("127.0.0.1:29680".parse().unwrap(), 2);
+        early.key = Some(1234);
+        early.hold(Table::Obj, &vis_obj(100, 5, 1));
+        early.publish_particles(&[(100, a.clone())].into_iter().collect());
+        assert!(early.out.is_empty());
+    }
+
     #[test]
     fn vis_records_for_turfs_stay_inside_the_cache() {
         use super::super::vis::{VisItem, VisRecord, VIS_OBJ, VIS_TURF};
@@ -10104,6 +10389,49 @@ mod tests {
             assert_ne!(id, clear);
             assert!(server.clients[1].out.to_vec().is_empty());
             assert!(server.clients[1].desktop_appid.is_none());
+        });
+    }
+
+    /// `client.color` rides on the client's own appearance. Stock sent a 56
+    /// byte `0x0026`, the bind and an empty `0x0007` for `"#88aaff"`.
+    #[test]
+    fn client_color_rebinds_the_client_appearance_and_refreshes_the_view() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let client = vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]);
+            // Name the var before the first appearance is built.
+            vm.set_field_by_name(Val::object(client), "color", Val::null());
+            let (mut link, _peer) = loopback_client();
+            link.phase = Phase::Active;
+            link.key = Some(321);
+            link.sent_refresh = true;
+            link.vm_client = Some(client);
+            server.clients.push(link);
+            let plain = server.refresh_client_appearance(vm, client, &[], Val::null()).unwrap();
+            let before = plain_frames(&server.clients[0]).len();
+            // No colour yet: the appearance comes out the same and nothing is sent.
+            server.refresh_client_color(vm, client, &[], Val::null());
+            assert_eq!(plain_frames(&server.clients[0]).len(), before);
+            // client.color = "#88aaff"
+            let color = Val { tag: 0x06, data: vm.alloc_string("#88aaff".into()) };
+            vm.set_field_by_name(Val::object(client), "color", color);
+            server.refresh_client_color(vm, client, &[], Val::null());
+            let frames = plain_frames(&server.clients[0]);
+            let sent = &frames[before..];
+            assert_eq!(
+                sent.iter().map(|frame| frame.0).collect::<Vec<_>>(),
+                vec![S2C_APPEARANCE, S2C_CLIENTBIND, S2C_WORLDSTATE],
+            );
+            let record = AppearanceRecord::decode(&sent[0].1, false).unwrap();
+            assert_eq!(record.vars.color, [0x88, 0xaa, 0xff, 0xff]);
+            assert_ne!(record.id, plain);
+            assert_eq!(sent[0].1.len(), 56);
+            assert_eq!(sent[1].1, WireWorld::clientbind_body(record.id));
+            assert_eq!(sent[2].1, EMPTY_TABLE_BODY.to_vec());
+            // The same colour again: nothing more.
+            server.refresh_client_color(vm, client, &[], Val::null());
+            assert_eq!(plain_frames(&server.clients[0]).len(), frames.len());
         });
     }
 
@@ -11396,6 +11724,25 @@ mod tests {
     }
 
     #[test]
+    fn file_export_completes_on_its_own_client_result() {
+        let mut server = Server::bind(ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let _peer = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        server.file_requests.insert((conn + 1, 0), (123, 41, Instant::now()));
+        server.file_requests.insert((conn, 0), (123, 42, Instant::now()));
+        let cached = Writer::new().u32le(123).u32le(0).u8(1).finish();
+        server.on_command(0, C2S_RESOURCE, &cached).unwrap();
+        assert!(server.take_prompt_replies().is_empty());
+        let done = Writer::new().u32le(0).u8(1).u8(0).finish();
+        server.on_command(0, C2S_FILE_RESULT, &done).unwrap();
+        let replies = server.take_prompt_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!((replies[0].id, &replies[0].answer), (42, &PromptAnswer::Num(1.)));
+        assert!(server.file_requests.contains_key(&(conn + 1, 0)));
+    }
+
+    #[test]
     fn pushed_packets_release_their_charge_and_same_id_offers_wait() {
         let mut server = Server::bind(ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -11408,8 +11755,8 @@ mod tests {
         c.vm_client = Some(7);
         c.key = Some(42);
         server.clients.push(c);
-        server.send_file(&[7], 12, 0, "a", "", vec![3; 2 * FILE_PACKET]);
-        server.send_file(&[7], 12, 0, "b", "", vec![4; 8]);
+        server.send_file(&[7], 12, 0, "a", "", vec![3; 2 * FILE_PACKET], None);
+        server.send_file(&[7], 12, 0, "b", "", vec![4; 8], None);
         assert_eq!(server.clients[0].waiting_offers.len(), 1);
         for pkt in [2, 1] {
             server.clients[0].out.clear();
@@ -11793,7 +12140,7 @@ mod tests {
         let _peer = MockClient::login(&mut server, addr);
         server.clients[0].vm_client = Some(42);
         server.clients[0].skin_sent = true;
-        server.send_file(&[42], 0x9999, 0, "notes.txt", "##action=ftp", vec![0x61; 4096]);
+        server.send_file(&[42], 0x9999, 0, "notes.txt", "##action=ftp", vec![0x61; 4096], None);
         assert_eq!(server.clients[0].transfers.len(), 1);
         assert_eq!(server.clients[0].pushed_transfer_bytes, 4096);
         server.clients[0].transfers.get_mut(&0x9999).unwrap().last_activity =
@@ -11843,7 +12190,7 @@ mod tests {
         assert!(!server2.clients[0].out_overflow);
 
         // Pushing a 16 KiB file pushes combined total past 32 KiB -> overflow + link ended.
-        server2.send_file(&[99], 0xaaaa, 0, "big.bin", "##action=ftp", vec![0xab; 16 * 1024]);
+        server2.send_file(&[99], 0xaaaa, 0, "big.bin", "##action=ftp", vec![0xab; 16 * 1024], None);
         assert!(server2.clients[0].out_overflow);
         assert!(server2.clients[0].transfers.is_empty());
         assert!(server2.clients[0].total_queued_bytes() <= 32 * 1024);

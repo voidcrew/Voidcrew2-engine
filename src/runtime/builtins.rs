@@ -92,17 +92,7 @@ impl<'a> Vm<'a> {
         let lists = f.lists();
         let items = f.list_keys(value.data);
         let mut encoded = Vec::with_capacity(items.len());
-        let encode = |value: &Val| {
-            let mut out = String::new();
-            for byte in self.render_val(value).bytes() {
-                match byte {
-                    b' ' => out.push('+'),
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(char::from(byte)),
-                    _ => out.push_str(&format!("%{byte:02x}")),
-                }
-            }
-            out
-        };
+        let encode = |value: &Val| super::text::params_escape(&self.render_val(value));
         let encode_entry = |key: Val, value: Option<&Val>| {
             let mut field = encode(&key);
             if let Some(value) = value.filter(|value| value.tag != 0) {
@@ -112,7 +102,14 @@ impl<'a> Vm<'a> {
             field
         };
         for item in items {
-            encoded.push(encode_entry(item, lists.get(value.data, item).as_ref()));
+            let member = lists.get(value.data, item);
+            if let Some(nested) = member.filter(|v| v.tag == 0x28) {
+                for child in lists.items(nested.data) {
+                    encoded.push(encode_entry(item, Some(&child)));
+                }
+            } else {
+                encoded.push(encode_entry(item, member.as_ref()));
+            }
         }
         Ok(Val { tag: 0x06, data: self.alloc_string(encoded.join("&")) })
     }

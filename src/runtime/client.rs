@@ -30,7 +30,7 @@ fn wire_log() -> bool {
 
 impl<'a> Vm<'a> {
     /// The interpreter saves the caller's frame once the native call returns.
-    fn park_client_query(&self) -> u32 {
+    pub(super) fn park_native_query(&self) -> u32 {
         let req = self.winget_next.get().wrapping_add(1);
         self.winget_next.set(req);
         self.pending.borrow_mut().push(TaskState {
@@ -272,11 +272,26 @@ impl<'a> Vm<'a> {
                 "AllowUpload" => return Some(Ok(Val::num(1.0))),
                 // The built-in `client/Stat()` calls `statobj.Stat()`.
                 "Stat" => return Some(self.client_builtin_stat(src, f, depth)),
+                "Export" => {
+                    if let [action, file, ..] = argv
+                        && action.tag == 0x06 && self.string_of(action.data) == "##action=load_rsc"
+                        && matches!(file.tag, 0x0c | 0x27)
+                    {
+                        let queued = self.queue_file_send(vec![src.data], *file, None, "##action=load_rsc".into());
+                        if queued {
+                            let req = self.park_native_query();
+                            if let Some(Outbound::FileSend { completion, .. }) = self.outbound.borrow_mut().last_mut() {
+                                *completion = Some(req);
+                            }
+                        }
+                    }
+                    return Some(Ok(Val::null()));
+                }
                 "SoundQuery" => {
                     if !self.vm_clients.borrow().contains(&src.data) {
                         return Some(Ok(Val::null()));
                     }
-                    let req = self.park_client_query();
+                    let req = self.park_native_query();
                     self.outbound.borrow_mut().push(Outbound::SoundQuery { client: src.data, req });
                     return Some(Ok(Val::null()));
                 }
@@ -296,7 +311,7 @@ impl<'a> Vm<'a> {
                     let style = argv.get(1).map(|v| self.render_val(v)).unwrap_or_default();
                     let width = argv.get(2).map_or(0.0, Val::as_f32)
                         .clamp(0.0, f32::from(u16::MAX)) as u16;
-                    let req = self.park_client_query();
+                    let req = self.park_native_query();
                     self.outbound.borrow_mut().push(Outbound::MeasureText {
                         client: src.data, text, style, width, req,
                     });
@@ -1002,6 +1017,106 @@ mod tag_default_tests {
             vm.world.tick_lag.set(2.0);
             f.set_cache(b);
             assert_eq!(get_var(&f, &Var::Field(id)), Val::num(14.0));
+        });
+    }
+
+    #[test]
+    fn list_form_winset_escapes_like_list2params_and_keeps_null_keys_bare() {
+        crate::runtime::with_test_vm(|vm| {
+            let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.into()) };
+            let lists = vm.lists();
+            let list = lists.create(Vec::new(), false);
+            lists.set(list, text("title"), text("A+B&C=D;E"));
+            lists.set(list, text("tag"), Val::null());
+            lists.set(list, text("parent"), text(""));
+            lists.set(list, text("browser-options"), text("+devtools"));
+            assert_eq!(
+                vm.winset_text(&vm.standalone_frame(WORLD, 0), Val { tag: 0x28, data: list }).unwrap(),
+                "title=A%2bB%26C%3dD%3bE&tag&parent=&browser-options=%2bdevtools",
+            );
+            // tests/live/client_parity.dme sends the first two entries: stock's
+            // frame carried 27 bytes of params for them.
+            assert_eq!("title=A%2bB%26C%3dD%3bE&tag".len(), 27);
+            // Text is already in the caller's own encoding and passes through.
+            assert_eq!(vm.winset_text(&vm.standalone_frame(WORLD, 0), text("title=A+B;tag")).unwrap(), "title=A+B;tag");
+            assert_eq!(vm.winset_text(&vm.standalone_frame(WORLD, 0), Val::null()).unwrap(), "");
+        });
+    }
+
+    #[test]
+    fn output_clears_a_control_and_shows_a_file_as_its_contents() {
+        crate::runtime::with_test_vm(|vm| {
+            let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.into()) };
+            let page = vm.icon_store.cache_file_resource("page.html".into(), b"<b>fixture</b>".to_vec());
+            assert_eq!(page.tag, 0x0c);
+            vm.queue_browse(WORLD, page, text("window=a;size=180x90"));
+            vm.queue_output(WORLD, page, text("rdpicture"));
+            // output(null, ctl) is the clear frame, not an empty line.
+            vm.queue_output(WORLD, Val::null(), text("rdpicture"));
+            // Ordinary text, and a null with no control, are as before.
+            vm.queue_output(WORLD, text("hello"), text("rdpicture"));
+            vm.queue_output(WORLD, Val::null(), Val::null());
+            let sent = vm.take_outbound();
+            assert_eq!(sent.len(), 5);
+            for (action, expected) in sent.iter().zip([
+                "##action=browse_file;options=window%3da%3bsize%3d180x90",
+                "##action=output_file;window=rdpicture",
+            ]) {
+                assert!(matches!(action, Outbound::FileSend { params, name, data, .. }
+                    if params == expected && name == "page.html" && data == b"<b>fixture</b>"));
+            }
+            assert!(matches!(&sent[2], Outbound::Frame { typ: 0x00b4, body, .. } if body == b"rdpicture\0"));
+            assert!(matches!(&sent[3], Outbound::WinOutput { text, control, .. }
+                if text == "hello" && control == "rdpicture"));
+            assert!(matches!(&sent[4], Outbound::WinOutput { text, control, .. }
+                if text.is_empty() && control.is_empty()));
+        });
+    }
+
+    #[test]
+    fn client_dir_changes_become_frames_for_that_client() {
+        crate::runtime::with_test_vm(|vm| {
+            let client = vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]);
+            let dir = vm.string_ids("dir")[0];
+            let mut frame = vm.standalone_frame(Val::object(client), 0);
+            // client.dir = EAST through the shared var-write path; the same
+            // value again is not a change.
+            set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, dir, Val::num(4.0), None);
+            set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, dir, Val::num(4.0), None);
+            assert_eq!(*vm.world.client_draws.borrow(), vec![(client, ClientDraw::Dir)]);
+            let sent = vm.take_outbound();
+            assert_eq!(sent.len(), 1);
+            assert!(matches!(&sent[0], Outbound::Frame { clients, typ: 0x0070, body }
+                if clients == &[client] && body == &[4u8]));
+            // A direction a client cannot take sends nothing.
+            set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, dir, Val::num(5.0), None);
+            assert!(vm.take_outbound().is_empty());
+            assert!(vm.world.client_draws.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn color_write_queues_a_private_appearance_refresh() {
+        crate::runtime::with_test_vm(|vm| {
+            let client = vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]);
+            let mut frame = vm.standalone_frame(Val::object(client), 0);
+            let value = Val { tag: 6, data: vm.alloc_string("#88aaff".into()) };
+            set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, vm.string_ids("color")[0], value, None);
+            assert!(matches!(vm.take_outbound().as_slice(), [Outbound::ClientColor { client: target }] if *target == client));
+        });
+    }
+
+    #[test]
+    fn client_export_preloads_the_supplied_compiled_file() {
+        crate::runtime::with_test_vm(|vm| {
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            let action = Val { tag: 6, data: vm.alloc_string("##action=load_rsc".into()) };
+            let sound = vm.icon_store.cache_file_resource("fixture.wav".into(), vec![1, 2, 3]);
+            let frame = vm.standalone_frame(client, 0);
+            assert_eq!(vm.client_builtin("Export", client, &[action, sound], &frame, 0), Some(Ok(Val::null())));
+            assert!(vm.exec.suspended.get());
+            assert!(matches!(vm.take_outbound().as_slice(), [Outbound::FileSend { clients, params, data, completion: Some(_), .. }]
+                if clients == &[client.data] && params == "##action=load_rsc" && data == &[1, 2, 3]));
         });
     }
 

@@ -118,6 +118,7 @@ pub const C2S_LIST_RESOLVE: u16 = 0x0039;
 pub const C2S_INPUT_RESOLVE: u16 = 0x0063;
 pub const C2S_INPUT_EXPAND: u16 = 0x0064;
 pub const C2S_RESDECLARE: u16 = 0x003c;
+pub const C2S_FILE_RESULT: u16 = 0x009b;
 pub const C2S_RESOURCE: u16 = 0x009f;
 pub const C2S_TOPIC: u16 = 0x0081;
 pub const C2S_IDLE_REPLY: u16 = 0x0090;
@@ -780,6 +781,22 @@ pub fn winshow(window: &str, show: bool) -> Vec<u8> {
     w.finish()
 }
 
+/// The direction of the client map, encoded as one cardinal DM direction byte.
+pub const S2C_CLIENT_DIR: u16 = 0x0070;
+pub fn client_dir(dir: f32) -> Option<Vec<u8>> {
+    [1.0, 2.0, 4.0, 8.0].contains(&dir).then(|| vec![dir as u8])
+}
+
+/// s2c 0x00b4 `[control\0]`: `target << output(null, control)` empties the
+/// control. Stock sent this frame, 10 bytes of body, for
+/// `output(null, "rdpicture")` and no `0x00a7`.
+pub const S2C_WINDOW_CLEAR: u16 = 0x00b4;
+pub fn window_clear(control: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.cstr_wire(control);
+    w.finish()
+}
+
 /// Bytes per 0x009f data packet of a whole-file transfer (DD's FileSender).
 pub const FILE_PACKET: usize = 0x7fe00;
 
@@ -790,12 +807,12 @@ pub fn file_packet_count(len: usize) -> u32 {
 }
 
 /// The 0x009f offer (packet 0) of an uncompressed whole-file transfer, as
-/// DD's FileSender writes it: `[res_id][0xffffffff][0][count][has_file u8 1]
+/// DD's FileSender writes it: `[res_id][request or 0xffffffff][0][count][has_file u8 1]
 /// [len u32][file type u8][name\0][params\0][compressed u8 0]`.
-pub fn file_offer(res_id: u32, len: usize, file_type: u8, name: &str, params: &str) -> Vec<u8> {
+pub fn file_offer(res_id: u32, request: u32, len: usize, file_type: u8, name: &str, params: &str) -> Vec<u8> {
     let mut w = Writer::with_capacity(32 + name.len() + params.len());
     w.u32le(res_id)
-        .u32le(0xffff_ffff)
+        .u32le(request)
         .u32le(0)
         .u32le(file_packet_count(len))
         .u8(1)
@@ -1061,31 +1078,35 @@ pub fn parse_res_declare_bounded(body: &[u8], max_entries: usize) -> Vec<u32> {
 #[derive(Clone, Debug)]
 pub struct ResourcePull {
     pub rid: u32,
+    pub request: u32,
     pub next_pkt: u32,
 }
 
-/// c2s 0x009f pull. Two forms occur in stock captures:
-///
-/// * `load_rsc` bundles: `[rid u32][ffffffff u32][00 u8][next_pkt u32]`
-/// * single-file pushes: `[rid u32][ffffffff u32][next_pkt u8]`
-///
-/// Accept both; the offer's `##action=load_rsc` params decide which one the
-/// desktop client sends, but the parser should not have to guess.
+/// Completion of an application file request, separate from packet acknowledgements.
+pub fn parse_file_result(body: &[u8]) -> Option<PromptReply> {
+    let mut r = Reader::new(body);
+    let id = r.u32le()?;
+    let result = r.u8()? as i8;
+    let text = if r.is_empty() { String::new() } else { r.cstr_lossy()? };
+    if !r.is_empty() { return None; }
+    let answer = if result < 0 { PromptAnswer::Null }
+        else if !text.is_empty() { PromptAnswer::Text(text) }
+        else { PromptAnswer::Num(f32::from(result)) };
+    Some(PromptReply { id, answer })
+}
+
+/// Operation zero requests a packet. Nine-byte acknowledgements have no packet index.
 pub fn parse_resource_pull(body: &[u8]) -> Option<ResourcePull> {
     if body.len() < 9 {
         return None;
     }
     let mut r = Reader::new(body);
     let rid = r.u32le()?;
-    if r.u32le()? != 0xffff_ffff {
-        return None;
-    }
-    if body.len() >= 13 && body[8] == 0 {
-        let _marker = r.u8()?;
-        let next_pkt = r.u32le()?;
-        Some(ResourcePull { rid, next_pkt })
+    let request = r.u32le()?;
+    if body.len() == 13 && r.u8()? == 0 {
+        Some(ResourcePull { rid, request, next_pkt: r.u32le()? })
     } else {
-        Some(ResourcePull { rid, next_pkt: r.u8()? as u32 })
+        None
     }
 }
 
@@ -2289,7 +2310,7 @@ mod tests {
         assert_eq!(file_packet_count(1), 2);
         assert_eq!(file_packet_count(FILE_PACKET), 2);
         assert_eq!(file_packet_count(FILE_PACKET + 1), 3);
-        let b = file_offer(0x1234, 10, 6, "a.png", "##action=ftp");
+        let b = file_offer(0x1234, u32::MAX, 10, 6, "a.png", "##action=ftp");
         assert_eq!(&b[..4], &0x1234u32.to_le_bytes());
         assert_eq!(&b[4..8], &[0xff; 4]);
         assert_eq!(&b[8..12], &0u32.to_le_bytes());

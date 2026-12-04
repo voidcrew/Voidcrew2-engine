@@ -207,6 +207,18 @@ pub(crate) struct WorldState {
     pub(crate) class_list_defaults: Vec<Vec<(u32, u32)>>,
     pub(crate) strings: Rc<Vec<String>>,
     pub(crate) atom_fields: std::cell::OnceCell<Box<[AtomField]>>,
+    /// Movables whose `particles` var was last assigned an object. The net layer
+    /// reads each one's current value, so a stale id only costs one lookup.
+    pub(crate) particle_holders: RefCell<std::collections::BTreeSet<u32>>,
+    /// Counts writes that can change what a client is shown for `atom.particles`:
+    /// the var itself and any var of a `/particles` datum.
+    pub(crate) particles_epoch: Cell<u64>,
+    /// Per class: is it `/particles` or a subtype. Filled by the net layer the
+    /// first time it publishes particles; until then every datum write counts.
+    pub(crate) particle_classes: std::cell::OnceCell<Box<[bool]>>,
+    /// Clients whose `dir` or `color` changed since the last network pass
+    /// (`Vm::queue_client_draws`): the client draws both, so it must be told.
+    pub(crate) client_draws: RefCell<Vec<(u32, ClientDraw)>>,
     pub(crate) dyn_strings: PhaseCell<super::strings::StringPool>,
     pub(crate) tick_number: Rc<Cell<u64>>,
     pub(crate) client_input_ticks: RefCell<HashMap<u32, u64>>,
@@ -586,6 +598,13 @@ impl WorldState {
     }
 
     pub(crate) fn set(&self, id: u32, val: Val) {
+        let val = match self.strings.get(id as usize).map(String::as_str) {
+            Some("status" | "hub") if val.tag != 6 => Val::null(),
+            Some("game_state") => Val::num(if val.tag == 0x2a {
+                ((val.as_f32().clamp(-32767., 32767.) as i32) & 1) as f32
+            } else { 0. }),
+            _ => val,
+        };
         if id == self.log_id {
             self.log.set(if val.tag == 0x27 { val } else { CONSOLE_LOG });
         } else if (id == self.tick_lag_id || id == self.fps_id) && val.as_f32() == 0.0 {
@@ -1325,7 +1344,7 @@ pub(crate) fn vars_set(f: &mut Frame, proxy: VarProxy, name: u32, val: Val) {
                 }
             }
         }
-        VarProxy::World => f.world.set(name, val),
+        VarProxy::World => set_dm_world_field(f, name, val),
         VarProxy::Obj(oid) => {
             let cid = match f.heap().class_of(oid) {
                 Some(class) => class as usize,
@@ -1886,6 +1905,23 @@ pub(crate) fn intern_text(f: &Frame, text: String) -> u32 {
     f.world.dyn_strings.borrow_mut().intern(&f.world.strings, text, || f.proc_index, |_, _| true)
 }
 
+/// Local world metadata. The compiled default's public digest is installed at boot.
+fn set_dm_world_field(f: &Frame, id: u32, mut value: Val) {
+    if f.world.strings.get(id as usize).is_some_and(|name| name == "hub_password") {
+        let digest = if value.tag != 6 {
+            Vm::md5_text(b"")
+        } else if let Some(s) = f.world.strings.get(value.data as usize) {
+            Vm::md5_text(s.as_bytes())
+        } else {
+            let strings = f.world.dyn_strings.borrow();
+            let text = strings.get(value.data as usize - f.world.strings.len());
+            Vm::md5_text(text.as_deref().unwrap_or_default().as_bytes())
+        };
+        value = Val { tag: 6, data: intern_text(f, digest) };
+    }
+    f.world.set(id, value);
+}
+
 /// The two values stored by BYOND's linked `mob.key`/`mob.ckey` vars. Both
 /// assignments take the same path: the original text becomes `key`, its
 /// canonical `ckey()` form becomes `ckey`. Non-text and empty values clear both.
@@ -1976,6 +2012,7 @@ impl AtomField {
     const VISUAL: u8 = 1;
     const LIGHT_INPUT: u8 = 2;
     pub(super) const HOLDER: u8 = 4;
+    const PARTICLES: u8 = 8;
 
     fn new(name: &str) -> Self {
         use AtomCoercion::*;
@@ -1995,7 +2032,8 @@ impl AtomField {
                 | "invisibility" | "pixel_x" | "pixel_y" | "pixel_w" | "pixel_z"
                 | "glide_size" | "plane" | "blend_mode" | "render_source" | "render_target"
                 | "appearance_flags" | "verbs" | "transform" | "opacity" | "density"
-                | "mouse_opacity" | "animate_movement" | "maptext" | "maptext_width" | "maptext_height" | "maptext_x"
+                | "mouse_opacity" | "mouse_drop_zone" | "animate_movement"
+                | "maptext" | "maptext_width" | "maptext_height" | "maptext_x"
                 | "maptext_y" | "suffix" | "text" | "luminosity" | "mouse_over_pointer"
                 | "mouse_drag_pointer" | "mouse_drop_pointer" | "icon_w" | "icon_z" | "vis_flags"
                 | "infra_luminosity" | "screen_loc" | "filters" | "overlays" | "underlays"
@@ -2004,7 +2042,8 @@ impl AtomField {
         let holder = matches!(name, "lighting_object" | "underlays" | "appearance" | "vars");
         let effects = (u8::from(visual) * Self::VISUAL)
             | (u8::from(input) * Self::LIGHT_INPUT)
-            | (u8::from(holder) * Self::HOLDER);
+            | (u8::from(holder) * Self::HOLDER)
+            | (u8::from(name == "particles") * Self::PARTICLES);
         Self { coercion, effects }
     }
 
@@ -2038,6 +2077,46 @@ impl WorldState {
         self.atom_fields.get_or_init(|| self.strings.iter().map(|s| AtomField::new(s)).collect())
             .get(id as usize).copied()
     }
+
+    /// Whether a var write on an object of `class` may be a `/particles` edit.
+    /// Unknown until the net layer has filled the class table.
+    fn is_particles_class(&self, class: u32) -> bool {
+        self.particle_classes.get()
+            .is_none_or(|classes| classes.get(class as usize).copied().unwrap_or(false))
+    }
+
+    fn note_particles_write(&self) {
+        self.particles_epoch.set(self.particles_epoch.get().wrapping_add(1));
+    }
+
+    /// `/client`, a subtype, or the built-in client of a DMB that defines none.
+    fn is_client_class(&self, class: u32) -> bool {
+        class == BUILTIN_CLIENT_CLASS || self.dir_set.is_client_class(class)
+    }
+
+    /// A var of a client changed value. Only `dir` and `color` are queued.
+    fn note_client_write(&self, client: u32, id: u32, is_dir: bool) {
+        let draw = if is_dir {
+            ClientDraw::Dir
+        } else if self.strings.get(id as usize).is_some_and(|name| name == "color") {
+            ClientDraw::Color
+        } else {
+            return;
+        };
+        let mut draws = self.client_draws.borrow_mut();
+        if !draws.contains(&(client, draw)) {
+            draws.push((client, draw));
+        }
+    }
+}
+
+/// A client var the client itself draws with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClientDraw {
+    /// `client.dir`: which way the map is turned.
+    Dir,
+    /// `client.color`: the colour or matrix over the whole map.
+    Color,
 }
 
 /// The bytecode field cache and dynamic writes share coercion, observers and barriers.
@@ -2059,6 +2138,10 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
     // writes; animate()'s appearance-setter path (two or more vars, or
     // RELATIVE) uses the signed byte and clears the dir-valid bit on zero.
     let is_dir = f.world.dir_set.is_dir(id);
+    if is_dir && f.world.is_client_class(class)
+        && (val.tag != 0x2a || ![1., 2., 4., 8.].contains(&val.as_f32())) {
+        return;
+    }
     if is_dir && matches!(kind, 0x08 | 0x09) {
         let raw = if val.tag == 0x2A {
             let x = val.as_f32();
@@ -2098,6 +2181,16 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
     if is_dir {
         f.world.dir_set.note_write(object, class, kind, old, val);
     }
+    if matches!(kind, 0x08 | 0x09) && field.is_some_and(|f| f.has(AtomField::PARTICLES)) {
+        if val.tag == 0x29 {
+            f.world.particle_holders.borrow_mut().insert(object);
+        } else {
+            f.world.particle_holders.borrow_mut().remove(&object);
+        }
+        f.world.note_particles_write();
+    } else if !is_atom && f.world.is_particles_class(class) {
+        f.world.note_particles_write();
+    }
     if old != Some(val) && field.is_some_and(|f| f.has(AtomField::VISUAL))
         && (f.world.journal_enabled.get()
             || (is_tile(object) && f.world.tiles.as_ref().is_some_and(|tiles| tiles.has_installed_looks())))
@@ -2109,6 +2202,9 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
     }
     if !is_atom {
         super::filters::after_var_write(f, object, class, id, old != Some(val));
+        if old != Some(val) && f.world.is_client_class(class) {
+            f.world.note_client_write(object, id, is_dir);
+        }
     }
 }
 
@@ -2202,7 +2298,7 @@ pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
                 return;
             }
             if f.cache.get() == WORLD {
-                f.world.set(id, val);
+                set_dm_world_field(f, id, val);
                 return;
             }
             if id == f.world.len_id && f.cache.get().tag == 0x28 {
@@ -2591,6 +2687,8 @@ pub(crate) enum Outbound {
     /// `winset(player, control, params)` (0x10c).
     WinSet { clients: Vec<u32>, control: String, params: String },
     MousePointer { client: u32, value: Val },
+    /// `client.color` changed: the client's own appearance carries it.
+    ClientColor { client: u32 },
     PopupMenus { client: u32, enabled: bool },
     VerbPanel { client: u32, enabled: bool },
     ControlFreak { client: u32, value: u16 },
@@ -2637,7 +2735,7 @@ pub(crate) enum Outbound {
     /// A whole-file push (`ftp()`, `run()`, `target << file`): a 0x009f
     /// offer carrying `params` (`##action=...`), then the bytes as the
     /// client pulls them.
-    FileSend { clients: Vec<u32>, res_id: u32, file_type: u8, name: String, params: String, data: Vec<u8> },
+    FileSend { clients: Vec<u32>, completion: Option<u32>, res_id: u32, file_type: u8, name: String, params: String, data: Vec<u8> },
 }
 
 /// The fields `0x006d` carries. Mirrors Fugue's decoder:
@@ -3455,6 +3553,7 @@ pub(super) mod multi_vm_tests {
                 "tick_usage", "fps", "log", "maxx", "maxy", "maxz", "blur", "glow",
                 cfg.tag, "second_glow", "inactivity", "control_freak", "preload_rsc", "show_verb_panel",
                 "bound_x", "bound_y", "bound_width", "bound_height", "step_x", "step_y", "pixloc",
+                "color", "hub", "status", "game_state",
             ]
             .into_iter()
             .map(String::from)
@@ -3716,6 +3815,10 @@ pub(super) mod multi_vm_tests {
                 lighting: Default::default(),
                 has_planned_light_holders: Cell::new(false),
                 atom_fields: Default::default(),
+                particle_holders: Default::default(),
+                particles_epoch: Cell::new(0),
+                particle_classes: Default::default(),
+                client_draws: Default::default(),
                 journal_enabled: Cell::new(false),
                 time: Cell::new(0.0),
                 animation_clock_gap: Cell::new(0.0),

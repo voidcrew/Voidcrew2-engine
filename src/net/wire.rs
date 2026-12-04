@@ -19,6 +19,9 @@ use super::world;
 use crate::format::MobVision;
 use crate::runtime::{class_default_value, text_macro_bytes, AppearanceBits, Val, Vm, APPEARANCE};
 
+#[path = "particles.rs"]
+pub(super) mod particles;
+
 pub const DIR_NORTH: u8 = 1;
 pub const DIR_SOUTH: u8 = 2;
 pub const DIR_EAST: u8 = 4;
@@ -1723,8 +1726,13 @@ fn animate_movement_bits(value: f32) -> u32 {
     (u32::from(value == 0) << 10) | ((value.wrapping_sub(1) & 3) << 14)
 }
 
+/// `mouse_drop_zone` in the appearance word, the bit the compiled class word
+/// uses for it (`format::layout`, flags 0x100).
+const MOUSE_DROP_ZONE: u32 = 0x100;
+
 /// The appearance word bits a live atom's vars change from its compiled class
-/// word: bit 0 from `opacity`, bit 1 from `density`, bits 12-13 from
+/// word: bit 0 from `opacity`, bit 1 from `density`, bit 8 from
+/// `mouse_drop_zone`, bits 12-13 from
 /// `mouse_opacity` (stored as value - 1), bit 10 and bits 14-15 from
 /// `animate_movement`, bits 21-31 from `appearance_flags` bits 0-10. A var
 /// that is not set on the instance keeps `base`, which is the class word DD
@@ -1740,6 +1748,9 @@ fn live_word<'a>(source: &impl AppearanceSource<'a>, id: u32, base: u32) -> u32 
     }
     if let Some(density) = own_number(source, id, "density") {
         word = (word & !2) | (u32::from(density != 0.0) << 1);
+    }
+    if let Some(zone) = own_number(source, id, "mouse_drop_zone") {
+        word = (word & !MOUSE_DROP_ZONE) | (u32::from(zone != 0.0) << 8);
     }
     if let Some(mouse) = own_number(source, id, "mouse_opacity") {
         let encoded = (i32::from(clamp_i8(mouse)) - 1) as u32 & 3;
@@ -3091,13 +3102,26 @@ fn own_mob_word(base: u32, moved: bool) -> u32 {
 
 /// Stock binds a /client appearance containing its current verb list and
 /// mouse_pointer_icon in the first cursor slot, including the null default.
+/// `client.color` rides on it the way an atom's colour rides on the atom's
+/// appearance: a plain colour in the colour var, a matrix in the matrix var.
+/// Stock's frame for `client.color = "#88aaff"` on a client with no verbs
+/// carries 56 bytes, this record with the four colour bytes.
 pub(super) fn client_appearance_body(
-    vm: &Vm<'_>, resources: &[ResourceFile], verbs: &[u16], cursor: Val, sink: &mut dyn OverlaySink,
+    vm: &Vm<'_>, resources: &[ResourceFile], client: u32, verbs: &[u16], cursor: Val, sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(world::APP_CLIENT)?;
     record.id = 0;
     record.verbs = verbs.iter().map(|&v| u32::from(v)).collect();
     record.pointers[0] = cursor_pointer(vm, resources, cursor, sink);
+    let rgba = color_any(vm, client);
+    match color_value_own(vm, client, rgba) {
+        Some(ColorValue::Matrix(matrix)) => {
+            record.vars.color = [255, 255, 255, rgba[3]];
+            record.vars.color_matrix = Some(matrix);
+        }
+        Some(ColorValue::Plain(plain)) => record.vars.color = plain,
+        None => record.vars.color = rgba,
+    }
     Some(live_record_body(vm, &record))
 }
 
@@ -5016,6 +5040,24 @@ impl WireWorld {
     /// Every frame needed to place `items`. Objs go in `0x0008` (the obj
     /// table) and mobs in the object arrays of a header-less `0x0007` (flags 1,
     /// the mob table), each split into complete frames of at most 255 records.
+    pub(super) fn appearance_updates(items: &[&WireObject]) -> Vec<(u16, Vec<u8>)> {
+        let mut frames = Vec::new();
+        for table in [Table::Obj, Table::Mob] {
+            let records: Vec<_> = items.iter().filter(|o| Table::for_kind(o.kind) == table).collect();
+            for chunk in records.chunks(250) {
+                let mut w = Writer::new();
+                w.u8(1).raw(&[0; 4]).u8(chunk.len() as u8);
+                for o in chunk { w.u32le(o.reference).u16le(o.key).u32le(o.appid); }
+                w.raw(&[0; 5]).u8(u8::from(chunk.len() == 250));
+                frames.push(table_frame(table, w.into_vec()));
+            }
+            if !records.is_empty() && records.len() % 250 == 0 {
+                frames.push(table_frame(table, vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+            }
+        }
+        frames
+    }
+
     pub fn object_frames(items: &[&WireObject]) -> Vec<(u16, Vec<u8>)> {
         let (mobs, objs): (Vec<&WireObject>, Vec<&WireObject>) =
             items.iter().copied().partition(|o| Table::for_kind(o.kind) == Table::Mob);
@@ -5215,6 +5257,20 @@ mod tests {
             vm.heap().set(child, alpha, Val::num(2.0));
             assert_eq!(super::field_any(vm, child, "alpha"), Some(Val::num(2.0)));
             assert_eq!(super::dmb_any(vm, child, "alpha"), None);
+        });
+    }
+
+    #[test]
+    fn a_run_time_mouse_drop_zone_is_bit_8_of_the_appearance_word() {
+        crate::runtime::with_test_vm(|vm| {
+            let zone = vm.alloc_string("mouse_drop_zone".into());
+            let (set, unset) = (vm.heap().alloc(0, &[]), vm.heap().alloc(0, &[]));
+            vm.heap().set(set, zone, Val::num(1.0));
+            assert_eq!(super::live_word(vm, set, 0x4), 0x104);
+            vm.heap().set(set, zone, Val::num(0.0));
+            assert_eq!(super::live_word(vm, set, 0x104), 0x4);
+            // Not set on the instance: the compiled class word stands.
+            assert_eq!(super::live_word(vm, unset, 0x104), 0x104);
         });
     }
 

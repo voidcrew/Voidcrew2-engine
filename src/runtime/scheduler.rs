@@ -438,9 +438,11 @@ impl<'a> Vm<'a> {
     /// Resume a suspended call chain from the innermost frame outward. `frames[0]` is the
     /// deepest proc; each finishing frame's value is delivered to its caller's continuation.
     pub(crate) fn resume_chain(&self, frames: Vec<Cont>) {
-        let mut frames = frames;
+        self.resume_chain_return(frames, None);
+    }
+
+    pub(super) fn resume_chain_return(&self, mut frames: Vec<Cont>, mut value: Option<Val>) {
         let hook = frames.last().and_then(|c| c.hook);
-        let mut value: Option<Val> = None;
         let mut hook_error: Option<String> = None;
         let mut k = 0;
         // Reinstate suspended callers once for this awake interval. Pop in stack
@@ -609,6 +611,7 @@ impl<'a> Vm<'a> {
     pub(crate) fn drain(&self) {
         let _region_time = self.world.region_profile.as_ref().map(|p| p.envelope());
         let _stage = crate::profiler::stage("VM drain");
+        self.finish_exports();
         self.finish_headless_shutdown();
         self.byondapi_pump();
         self.engine.jobs.pump(self);
@@ -743,7 +746,32 @@ impl<'a> Vm<'a> {
 
     /// Remove and return every queued client message (net loop side).
     pub(crate) fn take_outbound(&self) -> Vec<Outbound> {
+        self.queue_client_draws();
         std::mem::take(&mut *self.outbound.borrow_mut())
+    }
+
+    /// Turn the `client.dir` and `client.color` writes since the last pass
+    /// into what the client is sent. Stock answers a changed `dir` with
+    /// `0x0070` and one byte, and a changed `color` with the client's own
+    /// appearance (`0x0026`, `0x0038`) and an empty `0x0007`.
+    fn queue_client_draws(&self) {
+        let draws = std::mem::take(&mut *self.world.client_draws.borrow_mut());
+        for (client, draw) in draws {
+            if !self.heap().exists(client) {
+                continue;
+            }
+            let action = match draw {
+                ClientDraw::Dir => {
+                    let dir = self.field_by_name(Val::object(client), "dir")
+                        .filter(|v| v.tag == 0x2a)
+                        .map_or(0.0, |v| v.as_f32());
+                    let Some(body) = crate::net::messages::client_dir(dir) else { continue };
+                    Outbound::Frame { clients: vec![client], typ: crate::net::messages::S2C_CLIENT_DIR, body }
+                }
+                ClientDraw::Color => Outbound::ClientColor { client },
+            };
+            self.outbound.borrow_mut().push(action);
+        }
     }
 
     /// Queue an appearance refresh after a DM `verbs` list mutation.

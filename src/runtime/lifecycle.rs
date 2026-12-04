@@ -27,6 +27,7 @@ pub(crate) struct WorldLifecycle {
     /// The network serve loop ends the world itself (it closes links first).
     serve_loop: Cell<bool>,
     next_hook: Cell<u32>,
+    exports: RefCell<Vec<(u32, std::thread::JoinHandle<Option<super::export::ResultBody>>)>>,
     /// Engine calls that slept and have since returned: (hook id, result).
     hook_results: RefCell<std::collections::VecDeque<(u32, Val, Option<String>)>>,
 }
@@ -235,6 +236,7 @@ impl Vm<'_> {
                 Some(Ok(Val::num(result.map_or(0, |addr| addr.port()) as f32)))
             }
             "GetConfig" | "SetConfig" => self.builtin_call(name, src, args, f),
+            "Export" => Some(Ok(self.world_export(args))),
             "Profile" => Some(Ok(self.world_profile(f, args))),
             // Default action: shut the world down.
             "Del" => {
@@ -256,51 +258,8 @@ impl Vm<'_> {
                     .map(|v| self.string_of(v.data)).unwrap_or_default();
                 Some(self.config_ban(&arg(0), &arg(1), &arg(2)))
             }
-            "Export" => Some(Ok(self.world_export(f, args))),
             _ => None,
         }
-    }
-
-    /// Built-in `world.Export(Addr, File, Persist, Clients, Method)`.
-    /// For `http://` / `https://` URLs, DD returns an assoc list with at least
-    /// `"STATUS"` and `"CONTENT"` (on connection error: `"STATUS" = "0 (null)"`,
-    /// `"CONTENT" = ""`). For `byond://` or invalid addresses, returns `null`.
-    fn world_export(&self, f: &Frame, args: &[Val]) -> Val {
-        let addr = match args.first().copied().unwrap_or_else(Val::null) {
-            Val { tag: 0x06, data } => self.string_of(data),
-            _ => return Val::null(),
-        };
-        let lower = addr.to_ascii_lowercase();
-        let is_http = lower.starts_with("http://");
-        let is_https = lower.starts_with("https://");
-        if !is_http && !is_https {
-            return Val::null();
-        }
-        let method = args
-            .get(4)
-            .filter(|v| v.tag == 0x06)
-            .map(|v| self.string_of(v.data))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "GET".to_owned());
-        let list_id = f.lists().create(Vec::new(), false);
-        let set_entry = |k: &str, v: &str| {
-            let kv = Val { tag: 0x06, data: self.alloc_string(k.to_owned()) };
-            let vv = Val { tag: 0x06, data: self.alloc_string(v.to_owned()) };
-            f.lists().index_set(list_id, kv, vv);
-        };
-        if is_http
-            && let Some((status, headers, body)) = http_get_raw(&addr[7..], &method)
-        {
-            set_entry("STATUS", &status);
-            for (k, v) in headers {
-                set_entry(&k, &v);
-            }
-            set_entry("CONTENT", &body);
-        } else {
-            set_entry("STATUS", "0 (null)");
-            set_entry("CONTENT", "");
-        }
-        Val { tag: 0x28, data: list_id }
     }
 
     /// The verdict for a `world/IsBanned` result (`decide_ban`).
@@ -316,55 +275,63 @@ impl Vm<'_> {
         let list = (result.tag == 0x28).then_some(&entry as &dyn Fn(&str) -> BanEntry);
         decide_ban(self.truthy(&result), list)
     }
-}
 
-fn http_get_raw(rest: &str, method: &str) -> Option<(String, Vec<(String, String)>, String)> {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-    use std::time::Duration;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (h, p.parse::<u16>().ok()?),
-        _ => (authority, 80),
-    };
-    // Only this machine. The engine never contacts BYOND or any other outside host: a remote
-    // address is not even resolved, and the call fails the way an unreachable server does.
-    let ip: std::net::IpAddr = if host.eq_ignore_ascii_case("localhost") {
-        std::net::Ipv4Addr::LOCALHOST.into()
-    } else {
-        host.trim_start_matches('[').trim_end_matches(']').parse().ok()?
-    };
-    if !ip.is_loopback() {
-        return None;
+    /// Park the calling chain while a worker handles an allowed HTTP GET or local Topic.
+    fn world_export(&self, args: &[Val]) -> Val {
+        let Some(url) = args.first().filter(|v| v.tag == 0x06).map(|v| self.string_of(v.data)) else {
+            return Val::null();
+        };
+        if args.iter().skip(1).any(|v| v.tag != 0) {
+            return Val::null();
+        }
+        let allowed = std::env::var("RUSTYOND_EXPORT_HTTP_ENDPOINTS").unwrap_or_default();
+        let Some(target) = super::export::Request::parse(&url, &allowed) else { return Val::null() };
+        let mut exports = self.lifecycle.exports.borrow_mut();
+        if exports.len() >= 8 { return Val::null(); }
+        let port = self.lifecycle.port.get().and_then(|p| p.local_addr().ok()).map_or(0, |a| a.port());
+        let Ok(worker) = std::thread::Builder::new().name("world-export".into())
+            .spawn(move || target.fetch(port)) else { return Val::null() };
+        let id = self.park_native_query();
+        exports.push((id, worker));
+        Val::null()
     }
-    let addr = std::net::SocketAddr::new(ip, port);
-    let timeout = Duration::from_millis(500);
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!("{method} {path} HTTP/1.0\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut buf = Vec::new();
-    let _ = stream.read_to_end(&mut buf);
-    if buf.is_empty() {
-        return None;
-    }
-    let sep = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = String::from_utf8_lossy(&buf[..sep]);
-    let body = String::from_utf8_lossy(&buf[sep + 4..]).into_owned();
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next()?;
-    let status = status_line.split_once(' ').map_or("0 (null)", |(_, s)| s).to_owned();
-    let mut headers = Vec::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+
+    pub(super) fn finish_exports(&self) {
+        let completed: Vec<_> = self.lifecycle.exports.borrow_mut()
+            .extract_if(.., |(_, worker)| worker.is_finished()).collect();
+        for (id, worker) in completed {
+            let pos = self.pending.borrow().iter().position(|task|
+                task.prompt.as_ref().is_some_and(|p| p.id == id));
+            let Some(pos) = pos else { continue };
+            let task = self.pending.borrow_mut().remove(pos);
+            use super::export::ResultBody;
+            let result = match worker.join().ok().flatten() {
+                Some(ResultBody::Http(reply)) => self.export_list(reply),
+                Some(ResultBody::Number(n)) => Val::num(n),
+                Some(ResultBody::Text(s)) => Val { tag: 6, data: self.alloc_string(s) },
+                None => Val::null(),
+            };
+            self.resume_chain_return(task.frames, Some(result));
         }
     }
-    Some((status, headers, body))
+
+    /// The list DM gets from `world.Export()`: `"STATUS"`, each header under
+    /// its upper-case name, and `"CONTENT"` as a cache file `file2text()` reads.
+    /// `CONTENT` is set last, so a header of that name cannot replace the body.
+    fn export_list(&self, reply: super::export::Reply) -> Val {
+        let lists = self.lists();
+        let text = |t: &str| Val { tag: 0x06, data: self.alloc_string(t.to_owned()) };
+        let id = lists.create(Vec::new(), false);
+        lists.set(id, text("STATUS"), text(&reply.status));
+        for (name, value) in &reply.headers {
+            lists.set(id, text(name), text(value));
+        }
+        let content = if reply.content.is_empty() { Val::null() } else {
+            self.icon_store.cache_file_resource("export".to_owned(), reply.content)
+        };
+        lists.set(id, text("CONTENT"), content);
+        Val { tag: 0x28, data: id }
+    }
 }
 
 #[cfg(test)]
@@ -384,6 +351,70 @@ mod tests {
 
     fn num(n: f32) -> BanEntry {
         BanEntry { truthy: n != 0.0, text: None }
+    }
+
+    #[test]
+    fn local_world_status_and_game_state_follow_assignment_coercions() {
+        crate::runtime::with_test_vm(|vm| {
+            let text = Val { tag: 6, data: vm.alloc_string("fixture".into()) };
+            for name in ["status", "hub"] {
+                let id = vm.string_ids(name)[0];
+                vm.world.set(id, text);
+                assert_eq!(vm.world.get(id), text);
+                vm.world.set(id, Val::num(1.));
+                assert_eq!(vm.world.get(id), Val::null());
+            }
+            let id = vm.string_ids("game_state")[0];
+            for (v, expected) in [(Val::num(2.), 0.), (Val::num(-1.), 1.), (text, 0.)] {
+                vm.world.set(id, v);
+                assert_eq!(vm.world.get(id), Val::num(expected));
+            }
+        });
+    }
+
+    #[test]
+    fn world_export_is_null_for_every_address_that_is_not_local_http() {
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(WORLD, 0);
+            // None of these opens a socket: BYOND's member pages, another
+            // world's topic port, a remote host, no address.
+            for url in [
+                "http://byond.com/members/somebody?format=text",
+                "byond://192.0.2.1:1234?ping",
+                "http://192.168.1.10/Bridge",
+                "",
+            ] {
+                let arg = Val { tag: 0x06, data: vm.alloc_string(url.to_owned()) };
+                assert_eq!(vm.world_builtin("Export", WORLD, &[arg], &f), Some(Ok(Val::null())), "{url:?}");
+            }
+            assert_eq!(vm.world_builtin("Export", WORLD, &[], &f), Some(Ok(Val::null())));
+            assert_eq!(vm.world_builtin("Export", WORLD, &[Val::num(1.0)], &f), Some(Ok(Val::null())));
+        });
+    }
+
+    #[test]
+    fn export_list_holds_status_headers_and_a_readable_content_file() {
+        crate::runtime::with_test_vm(|vm| {
+            let list = vm.export_list(crate::runtime::export::Reply {
+                status: "200 OK".to_owned(),
+                headers: vec![
+                    ("CONTENT-TYPE".to_owned(), "application/json".to_owned()),
+                    ("CONTENT".to_owned(), "not the body".to_owned()),
+                ],
+                content: b"{\"a\":1}".to_vec(),
+            });
+            assert_eq!(list.tag, 0x28);
+            let get = |key: &str| {
+                let key = Val { tag: 0x06, data: vm.alloc_string(key.to_owned()) };
+                vm.lists().get(list.data, key)
+            };
+            let text = |value: Option<Val>| value.filter(|v| v.tag == 0x06).map(|v| vm.string_of(v.data));
+            assert_eq!(text(get("STATUS")).as_deref(), Some("200 OK"));
+            assert_eq!(text(get("CONTENT-TYPE")).as_deref(), Some("application/json"));
+            let content = get("CONTENT").unwrap();
+            assert_eq!(content.tag, 0x0c);
+            assert_eq!(vm.file_bytes(content).as_deref(), Some(&b"{\"a\":1}"[..]));
+        });
     }
 
     #[test]

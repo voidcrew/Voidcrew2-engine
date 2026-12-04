@@ -5698,20 +5698,15 @@ impl<'a> Vm<'a> {
                     let control = stack.pop().unwrap_or(Val::null());
                     let text = stack.pop().unwrap_or(Val::null());
                     let target = stack.pop().unwrap_or(Val::null());
-                    if let Some(clients) = self.wire_targets(&target) {
-                        self.outbound.borrow_mut().push(Outbound::WinOutput {
-                            clients,
-                            text: self.wire_text(text),
-                            control: self.wire_text(control),
-                        });
-                    }
+                    self.queue_output(target, text, control);
                 }
                 // winset(player, control, params); stack is player, control, params.
                 0x10c => {
                     let params = stack.pop().unwrap_or(Val::null());
                     let control = stack.pop().unwrap_or(Val::null());
                     let player = stack.pop().unwrap_or(Val::null());
-                    self.queue_winset(player, control, || self.winset_params(params));
+                    let params = self.winset_text(f, params)?;
+                    self.queue_winset(player, control, || params);
                 }
                 // winclone(player, window_name, clone_name): s2c 0x00b1
                 // [template][clone]; the client builds the clone.
@@ -6616,19 +6611,40 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// `browse` body: a file value renders as its contents, not its path.
-    fn browse_body(&self, v: Val) -> String {
-        match v.tag {
-            0x00 => String::new(),
-            0x27 => self.file_bytes(v)
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default(),
-            _ => self.render_val(&v),
+    fn queue_control_file(&self, clients: Vec<u32>, file: Val, action: &str, field: &str, option: Val) {
+        let mut params = format!("##action={action}");
+        if option.tag != 0 {
+            params.push_str(&format!(";{field}={}", super::text::params_escape(&self.wire_text(option))));
         }
+        self.queue_file_send(clients, file, None, params);
     }
 
-    /// `winset` params: a string passes through; a list encodes as `key=value;...`
-    /// with valueless keys kept bare, as stock winset(list) does.
+    /// `target << output(msg, control)`.
+    ///
+    /// - A null `msg` with a control empties that control: stock sends `0x00b4`
+    ///   with the control's name and no `0x00a7`.
+    /// - A file with no control is the statement `target << file`.
+    /// - A file with a control is shown there as its contents, like `browse`.
+    pub(super) fn queue_output(&self, target: Val, msg: Val, control: Val) {
+        use super::super::net::messages::{window_clear, S2C_WINDOW_CLEAR};
+        let Some(clients) = self.wire_targets(&target) else { return };
+        if matches!(msg.tag, 0x0c | 0x27) {
+            if control.tag == 0 {
+                self.output_file(target, msg);
+            } else {
+                self.queue_control_file(clients, msg, "output_file", "window", control);
+            }
+            return;
+        }
+        let control = self.wire_text(control);
+        let action = if msg.tag == 0x00 && !control.is_empty() {
+            Outbound::Frame { clients, typ: S2C_WINDOW_CLEAR, body: window_clear(&control) }
+        } else {
+            Outbound::WinOutput { clients, text: self.wire_text(msg), control }
+        };
+        self.outbound.borrow_mut().push(action);
+    }
+
     /// True when this value is a built-in `/sound` datum.
     fn is_sound_datum(&self, v: Val) -> bool {
         if v.tag != 0x29 {
@@ -6736,7 +6752,7 @@ impl<'a> Vm<'a> {
         let params = var("params");
         s.params = match params.tag {
             0x06 => Some(self.string_of(params.data)),
-            0x28 => Some(self.winset_params(params)),
+            0x28 => Some(self.sound_params(params)),
             _ => None,
         };
         s.atom = self.flick_target(var("atom"));
@@ -6785,7 +6801,7 @@ impl<'a> Vm<'a> {
     /// (output_file): DD's FileSender push. The display name is the file
     /// part of `name` when given, else of the file's own name; the type byte
     /// is the cache entry's (here: by that name's extension).
-    fn queue_file_send(&self, clients: Vec<u32>, file: Val, name: Option<String>, params: String) {
+    pub(super) fn queue_file_send(&self, clients: Vec<u32>, file: Val, name: Option<String>, params: String) -> bool {
         use super::super::net::messages::{file_name_type, file_push_blocked};
         use super::super::net::resource::res_id;
         let own = match file.tag {
@@ -6796,21 +6812,23 @@ impl<'a> Vm<'a> {
         let base = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string();
         let display = name.filter(|n| !n.is_empty()).map(|n| base(&n)).unwrap_or_else(|| base(&own));
         if file_push_blocked(&display) || file_push_blocked(&own) {
-            return;
+            return false;
         }
         let Some(data) = self.file_bytes(file).map(|b| b.to_vec()) else {
             eprintln!("[file] {} is not readable; nothing sent", self.render_val(&file));
-            return;
+            return false;
         };
         let file_type = file_name_type(&own);
         self.outbound.borrow_mut().push(Outbound::FileSend {
             clients,
+            completion: None,
             res_id: res_id(&data),
             file_type,
             name: display,
             params,
             data,
         });
+        true
     }
 
     fn queue_winset(&self, player: Val, control: Val, params: impl FnOnce() -> String) {
@@ -6819,21 +6837,31 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn winset_params(&self, v: Val) -> String {
+    pub(super) fn winset_text(&self, f: &Frame, value: Val) -> Result<String, String> {
+        if value.tag == 0x28 {
+            return self.list_to_params(f, value).map(|s| self.string_of(s.data));
+        }
+        Ok(self.wire_text(value))
+    }
+
+    /// Sound parameters use unescaped key/value strings.
+    fn sound_params(&self, v: Val) -> String {
         match v.tag {
             0x00 => String::new(),
             0x28 => {
                 let lists = self.lists();
+                let escape = |value: &Val| self.render_val(value);
                 let mut parts = Vec::new();
                 for item in lists.items(v.data) {
-                    let key = self.render_val(&item);
-                    if key.is_empty() {
+                    let mut part = escape(&item);
+                    if part.is_empty() {
                         continue;
                     }
-                    match lists.get(v.data, item).filter(|value| value.tag != 0x00) {
-                        Some(value) => parts.push(format!("{key}={}", self.render_val(&value))),
-                        None => parts.push(key),
+                    if let Some(value) = lists.get(v.data, item).filter(|value| value.tag != 0x00) {
+                        part.push('=');
+                        part.push_str(&escape(&value));
                     }
+                    parts.push(part);
                 }
                 parts.join(";")
             }
@@ -6841,11 +6869,15 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn queue_browse(&self, target: Val, body: Val, options: Val) {
+    pub(super) fn queue_browse(&self, target: Val, body: Val, options: Val) {
         if let Some(clients) = self.wire_targets(&target) {
+            if matches!(body.tag, 0x0c | 0x27) {
+                self.queue_control_file(clients, body, "browse_file", "options", options);
+                return;
+            }
             self.outbound.borrow_mut().push(Outbound::Browse {
                 clients,
-                body: self.browse_body(body),
+                body: self.wire_text(body),
                 options: self.wire_text(options),
                 close: body.tag == 0x00,
             });

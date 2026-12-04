@@ -37,7 +37,7 @@ def forward(source, dest):
             pass
 
 
-def observe(client, server_port, truth, frames, errors, withheld):
+def observe(client, server_port, truth, frames, errors, withheld, stages=None):
     # Ignore the complete admission interval. The fixture sleeps before its
     # first small output record.
     try:
@@ -67,6 +67,14 @@ def observe(client, server_port, truth, frames, errors, withheld):
                     if len(buf) < header + size:
                         break
                     frames.append([typ, size])
+                    if stages is not None:
+                        rows = truth.read_bytes().splitlines()
+                        if rows:
+                            try:
+                                label = json.loads(rows[-1])["stage"]
+                            except (ValueError, KeyError):
+                                label = "transition"
+                            stages.setdefault(label, []).append([typ, size])
                     if blocked:
                         withheld.append([typ, size])
                     del buf[:header + size]
@@ -76,7 +84,7 @@ def observe(client, server_port, truth, frames, errors, withheld):
         errors.append(type(e).__name__)
 
 
-def run(a):
+def run(a, *, actions_text=None, evaluate=None, after_launch=None):
     dmb = a.dmb.resolve(strict=True)
     directory = a.work.resolve()
     directory.mkdir(parents=True, exist_ok=False)
@@ -101,6 +109,7 @@ def run(a):
     pid = None
     observer = None
     frames, errors, withheld = [], [], []
+    stages = {} if evaluate else None
     truth = directory / "feature_values.ndjson"
     receipt = {"server_sha256": hashlib.sha256(server.read_bytes()).hexdigest(),
                "dmb_sha256": hashlib.sha256(dmb.read_bytes()).hexdigest(), "desktop": not bool(a.headless),
@@ -121,7 +130,7 @@ def run(a):
                     client, _ = listener.accept()
                 except TimeoutError:
                     continue
-                thread = threading.Thread(target=observe, args=(client, a.port, truth, frames, errors, withheld), daemon=True)
+                thread = threading.Thread(target=observe, args=(client, a.port, truth, frames, errors, withheld, stages), daemon=True)
                 connections.append(thread)
                 thread.start()
         thread = threading.Thread(target=accept, daemon=True)
@@ -138,7 +147,7 @@ def run(a):
                                      ("ftp-file", "feature-note.txt"), ("ftp-file-name", "file-name.txt")]:
                     steps.extend(["wait-picture " + marker, "pull-first-packet " + name])
                 steps.extend(["wait-picture run-file", "pull-first-packet feature-note.txt"])
-                actions.write_text("\n".join([*steps, "idle 120", ""]), encoding="ascii")
+                actions.write_text(actions_text or "\n".join([*steps, "idle 120", ""]), encoding="ascii")
                 observer = winproc.popen([str(a.headless.resolve(strict=True)), "load-client", "--connect", addr,
                                           "--clients", "1", "--duration", "30", "--script", str(actions),
                                           "--picture", str(directory / "picture.ndjson")],
@@ -150,6 +159,8 @@ def run(a):
                                       "-Url", "byond://" + addr, "-WorkingDirectory", str(directory)],
                                      capture_output=True, text=True, env=env, timeout=30, check=True)
                 pid = int(launch.stdout.strip())
+            if after_launch:
+                after_launch(pid, directory, receipt)
             while time.monotonic() - begin < 45 and winproc.alive(pid):
                 if truth.exists() and '"done"' in truth.read_text():
                     time.sleep(.4)  # let the final output reach the socket
@@ -177,7 +188,9 @@ def run(a):
             snapshots = [json.loads(s) for s in pictures.read_text().splitlines()] if pictures.exists() else []
             if snapshots:
                 receipt["received"] = [received(s) for s in snapshots]
-            receipt["checks"] = checks(receipt, snapshots)
+            if stages is not None:
+                receipt["stage_frames"] = stages
+            receipt["checks"] = (evaluate or checks)(receipt, snapshots)
             a.out.write_text(json.dumps(receipt, indent=2) + "\n")
     print("stages", [r["stage"] for r in receipt["values"]], "server frame types", dict(Counter(t for t, _ in frames)))
     failed = [k for k, passed in receipt["checks"].items() if not passed]

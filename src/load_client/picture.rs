@@ -19,6 +19,8 @@ pub(super) struct PictureCapture {
     state: Picture,
     output: BufWriter<File>,
     pub(super) last_marker: Option<String>,
+    fixture_capture: bool,
+    fixture_packets: Vec<Value>,
     // Keep taking markers after an unrecognised frame, but mark every subsequent
     // snapshot incomplete so it cannot be used as a passing comparison.
     errors: BTreeMap<String, usize>,
@@ -31,6 +33,8 @@ impl PictureCapture {
             state: Picture::default(),
             output: BufWriter::new(file),
             last_marker: None,
+            fixture_capture: std::env::var_os("RUSTYOND_CLIENT_PARITY_FIXTURE").is_some(),
+            fixture_packets: Vec::new(),
             errors: BTreeMap::new(),
         })
     }
@@ -38,6 +42,7 @@ impl PictureCapture {
     pub(super) fn reboot(&mut self) {
         self.state = Picture::default();
         self.errors.clear();
+        self.fixture_packets.clear();
         self.last_marker = None;
     }
 
@@ -48,6 +53,18 @@ impl PictureCapture {
                 eprintln!("picture could not decode {key} ({} bytes)", body.len());
             }
             *self.errors.entry(key).or_default() += 1;
+        }
+    }
+
+    pub(super) fn observes_fixture(&self, typ: u16) -> bool {
+        self.fixture_capture && self.last_marker.is_some() && matches!(typ, 0x07 | 0x08 | 0x26 | 0x38 | 0x70 | 0x84 | 0x9f | 0xa7 | 0xa8 | 0xb1 | 0xb2 | 0xb4)
+    }
+
+    pub(super) fn observe_fixture(&mut self, typ: u16, body: &[u8]) {
+        if typ == S2C_OUTPUT && body.starts_with(b"RD_PICTURE ") { return; }
+        if self.observes_fixture(typ) && body.len() <= 2048 && self.fixture_packets.len() < 64 {
+            let hex: String = body.iter().map(|b| format!("{b:02x}")).collect();
+            self.fixture_packets.push(json!({"stage":self.last_marker,"type":typ,"hex":hex}));
         }
     }
 
@@ -68,6 +85,7 @@ impl PictureCapture {
         self.last_marker = Some(marker.to_owned());
         let mut row = self.state.snapshot(marker, defs);
         row["decode_errors"] = json!(self.errors);
+        if self.fixture_capture { row["application_packets"] = json!(std::mem::take(&mut self.fixture_packets)); }
         row["mouse_settings"] = json!(std::mem::take(&mut self.state.mouse_settings));
         row["client_events"] = json!(std::mem::take(&mut self.state.client_events));
         if self.state.reconnect_commands != 0 {

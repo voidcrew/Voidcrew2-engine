@@ -157,6 +157,13 @@ pub(crate) enum GradientItem {
 ///   shorter way round (a 180-degree tie goes downward), the result rounds, and alpha
 ///   still interpolates linearly. The alpha shows only when it isn't 255.
 pub(crate) fn gradient(items: &[GradientItem], space: i32, index: f32) -> Option<String> {
+    let (stops, looped) = gradient_stops(items)?;
+    gradient_sample(stops, looped, space, index)
+}
+
+type Stop = (f32, (u32, Option<u8>));
+
+pub(crate) fn gradient_stops(items: &[GradientItem]) -> Option<(Vec<Stop>, bool)> {
     let transparent = (0u32, Some(0u8));
     let mut stops: Vec<(Option<f32>, (u32, Option<u8>))> = Vec::new();
     let mut pending: Option<f32> = None;
@@ -204,7 +211,10 @@ pub(crate) fn gradient(items: &[GradientItem], space: i32, index: f32) -> Option
     }
     let mut stops: Vec<(f32, (u32, Option<u8>))> = stops.into_iter().map(|(p, c)| (p.unwrap_or(0.0), c)).collect();
     stops.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    Some((stops, looped))
+}
 
+fn gradient_sample(stops: Vec<Stop>, looped: bool, space: i32, index: f32) -> Option<String> {
     let mut t = index;
     if looped {
         let lo = stops[0].0.min(0.0);

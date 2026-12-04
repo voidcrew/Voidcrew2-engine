@@ -272,6 +272,35 @@ def observations(cat):
             row.observer_ref=engine.locate(engine.LOAD,r'stats.rx.frame\(')
 
 
+def apply_client_parity(cat, path):
+    data = json.loads(path.read_bytes())
+    checks = data["checks"]
+    if not data.get("desktop") or not checks.get("same_fixture") or not checks.get("observer_complete"):
+        raise ValueError("client parity requires a native receipt compared against the same stock fixture")
+    groups = [
+        (("particle_attach_edit_extended_clear","native_particle_lifetime"), ["/atom/movable/var/particles"]),
+        (("compiled_file_and_sound_offers","clear_winset_dir"), ["/proc/browse","/proc/output"]),
+        (("clear_winset_dir","winset_title"), ["/proc/winset"]),
+        (("cloned_window","clone_show_wire","later_cloned_window"), ["/proc/winclone","/proc/winshow"]),
+        (("drop_appearance","drop_rebind"), ["/atom/var/mouse_drop_zone"]),
+        (("clear_winset_dir",), ["/client/var/dir"]),
+        (("color_appearance_and_bind","color_view_refresh"), ["/client/var/color"]),
+        (("local_vars","world_status"), ["/world/var/status","/world/var/hub","/world/var/hub_password","/world/var/game_state"]),
+        (("http_while_world_runs","http_failure","loopback_topic"), ["/world/proc/Export"]),
+        (("compiled_file_and_sound_offers","sound_preloaded"), ["/client/proc/Export"]),
+    ]
+    for required, paths in groups:
+        if not all(checks.get(key) is True for key in required):
+            continue
+        for feature in paths:
+            row = cat[ref_id(feature)]
+            row.observer = "native fixture application receiver and DM readback"
+            row.reason += " Current native fixture passed " + ", ".join(required) + "."
+            row.observer_ref = f"{path} ({', '.join(required)})"
+            line = int(engine.locate("tests/live/check_client_parity.py","def checks").rsplit(":",1)[1])
+            row.test("tests/live/check_client_parity.py",line,"native parity",", ".join(required))
+
+
 def apply_fixture_results(cat, results_path, metadata):
     data = json.loads(results_path.read_text(encoding="utf-8"))
     metadata["fixture_results"] = {
@@ -308,7 +337,7 @@ def apply_fixture_results(cat, results_path, metadata):
                     first = entry["fail"][0]
                     row.engine = f"{first['file']}:{first['line']}"
             summary = "; ".join(fail_notes[:3])
-            row.reason = (row.reason + " " if row.reason else "") + f"Differential FAIL vs stock DD: {summary}."
+            row.reason = (row.reason + " " if row.reason else "") + f"Differential FAIL against stock DD on {data['engine_name']}: {summary}."
         elif entry.get("pass"):
             checks = ", ".join(f"{i['probe']}.{i['check']}" for i in entry["pass"][:4])
             row.reason = (row.reason + " " if row.reason else "") + f"Differential PASS vs stock DD: {checks}."
@@ -327,6 +356,7 @@ def main():
     ap.add_argument("--dmb",type=Path,help="Existing 516 wide-id game binary for instruction counts")
     ap.add_argument("--fixture-cache",type=Path,default=ROOT/"tests/probes_diff",help="Optional existing probes_diff tree containing source-matched compiled fixtures")
     ap.add_argument("--fixture-results",type=Path,default=None,help="JSON output from run_fixtures.py with per-row PASS/FAIL verdicts")
+    ap.add_argument("--client-parity",type=Path,help="Native client_parity receipt compared against the stock fixture")
     ap.add_argument("--run-fixtures",action="store_true",help="Run bulk differential fixtures via run_fixtures.py before generating reports")
     ap.add_argument("--engine",type=Path,default=None,help="Path to byond-dmb.exe (required with --run-fixtures)")
     ap.add_argument("--port-base",type=int,default=29920,help="Base loopback port for dd.exe when --run-fixtures is set")
@@ -371,6 +401,9 @@ def main():
     if results_path and results_path.is_file():
         apply_fixture_results(cat,results_path,meta)
     observations(cat)
+    if args.client_parity:
+        meta["parity_receipt"] = args.client_parity.resolve()
+        apply_client_parity(cat, meta["parity_receipt"])
     # Publish only after the complete set passes validation. Restore the old set
     # if a reader on Windows has one of the later destinations open for writing.
     with TemporaryDirectory(prefix=".coverage-",dir=out) as tmp:

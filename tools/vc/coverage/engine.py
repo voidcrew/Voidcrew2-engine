@@ -99,22 +99,21 @@ def opcodes(cat):
         if name in ("Flick","ShutdownArgs","OutputFtp","OutputRun","JsonDecode","JsonDecodeFlags"):
             row.status = "partial"
             row.reason = {"Flick":"Icon-value flick is diagnosed and dropped.","ShutdownArgs":"Remote child shutdown is unsupported.","OutputFtp":"Some file-like datum kinds are dropped.","OutputRun":"Some file-like datum kinds are dropped."}.get(name,"Handles permissive keys, strings and extended numbers. The nested-input limit and malformed Unicode diagnostics are unverified.")
-        if name in ("Browse","BrowseOpt") and not in_function(EXEC,"browse_body",r"0x0c"):
-            row.status = "partial"
-            row.engine = " | ".join(dict.fromkeys([row.engine,locate(EXEC,r"fn browse_body\(")]))
-            row.reason = "browse_body() reads bytes only for runtime file() (0x27), sending compile-time 'file' resources (0x0c) as path text."
-        if name == "WinOutput" and locate(EXEC,r"text: self\.wire_text\(text\)"):
-            row.status = "partial"
-            row.engine = " | ".join(dict.fromkeys([row.engine,locate(EXEC,r"text: self\.wire_text\(text\)")]))
-            row.reason = "WinOutput renders compile-time 'file' resources (0x0c) as path text instead of HTML bytes and does not emit 0x00b4 for output(null, ctl)."
-        if name == "WinSet" and not in_function(EXEC,"winset_params",r"url_encode"):
-            row.status = "partial"
-            row.engine = " | ".join(dict.fromkeys([row.engine,locate(EXEC,r"fn winset_params\(")]))
-            row.reason = "List-argument winset joins entries without URL-encoding values (breaking e.g. '+devtools') and omits '=' on null values."
-        if name in ("WinClone","WinShow") and not in_function(SERVER,"skin_dependent",r"S2C_WINCLONE|S2C_WINSHOW"):
-            row.status = "partial"
-            row.engine = " | ".join(dict.fromkeys([row.engine,locate(SERVER,r"fn skin_dependent\(")]))
-            row.reason = "S2C_WINCLONE/S2C_WINSHOW are omitted from skin_dependent(), dropping or reordering calls before S2C_SKIN_TEXT."
+        paths = {
+            "Browse": (EXEC, "queue_browse", "browse_file"),
+            "BrowseOpt": (EXEC, "queue_browse", "browse_file"),
+            "WinOutput": (EXEC, "queue_output", "output_file"),
+            "WinSet": (EXEC, "winset_text", "list_to_params"),
+            "WinClone": (SERVER, "skin_control", "S2C_WINCLONE"),
+            "WinShow": (SERVER, "skin_control", "S2C_WINSHOW"),
+        }
+        if name in paths:
+            witness = in_function(*paths[name])
+            if witness:
+                row.engine += " | " + witness
+            else:
+                row.status = "partial"
+                row.reason = f"The application delivery path for {name} needs verification."
     for row in list(cat.values()):
         if row.category in ("global proc","statement"):
             name = row.label.rsplit("/",1)[-1].lower()
@@ -260,7 +259,15 @@ def reviewed(cat):
             refs = [evidence] + ([extra_ref] if extra_ref else [])
             reason = "Stored as a plain client field with no wire publication (send_animations explicitly skips client.color)." if leaf=="color" else "Stored as a plain client field with no initialization, validation, or wire/movement consumer."
             assign(cat[ref_id("/client/var/"+leaf)],"name only",refs,reason)
-    for leaf in ("GetAPI","SetAPI","CheckPassport","RenderIcon","SoundQuery","SendPage","Import","AllowUpload","Export"):
+        # A changed value is queued by the VM (`queue_client_draws`) and sent to that client.
+        queued = locate("src/runtime/scheduler.rs",r"fn queue_client_draws\(")
+        if leaf == "dir":
+            assign(cat[ref_id("/client/var/dir")],"partial",[queued,locate(MESSAGES,r"pub fn client_dir\(")],
+                   "A change to a cardinal direction is sent as 0x0070 with the direction byte. A write before the client is admitted is not sent, and movement keys are not turned.")
+        else:
+            assign(cat[ref_id("/client/var/color")],"partial",[queued,locate(SERVER,r"pub fn refresh_client_color\("),in_function(WIRE,"client_appearance_body",r"color_any\(vm, client\)")],
+                   "A change rebuilds and rebinds the client appearance with the colour or matrix and refreshes the view. animate() on client.color is not sent.")
+    for leaf in ("GetAPI","SetAPI","CheckPassport","RenderIcon","SoundQuery","SendPage","Import","AllowUpload"):
         path = "src/runtime/dispatch.rs"
         start = int(locate(path,r'\("/client", &\[').split(":")[-1])-1
         evidence = locate(path,'"'+leaf+'"',start,start+10)
@@ -291,9 +298,9 @@ def reviewed(cat):
                 row.reason = "VM call reaches the client transport. Specific skin, reply and window behaviours are separate rows."
     for leaf,dest in {"link":"S2C_LINK","winshow":"S2C_WINSHOW","winclone":"S2C_WINCLONE"}.items():
         row = cat[ref_id("/proc/"+leaf)]
-        status = "partial" if leaf in ("winshow","winclone") and not in_function(SERVER,"skin_dependent",r"S2C_WINCLONE|S2C_WINSHOW") else "implemented"
+        status = "partial" if leaf in ("winshow","winclone") and not in_function(SERVER,"skin_control",r"S2C_WINCLONE|S2C_WINSHOW") else "implemented"
         extra_ref = [locate(SERVER,r"fn skin_dependent\(")] if status == "partial" else []
-        reason = "VM builds the frame, but S2C_WINCLONE/S2C_WINSHOW are omitted from skin_dependent() (dropped/reordered before S2C_SKIN_TEXT)." if status == "partial" else "VM constructs and sends the addressed client message."
+        reason = "VM builds the frame, but S2C_WINCLONE/S2C_WINSHOW are not in skin_control() (dropped/reordered before S2C_SKIN_TEXT)." if status == "partial" else "VM constructs and sends the addressed client message."
         assign(row,status,[locate(EXEC,"typ: .*"+dest),locate(MAIN,r"server.send_to_clients\(&clients, typ,")]+extra_ref,reason)
     for leaf in MOUSE:
         path = "src/runtime/client.rs"
