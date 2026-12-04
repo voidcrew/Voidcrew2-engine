@@ -71,3 +71,15 @@
 	var/arrived = (b in other.contents)
 	del(b)
 	return "[created]|[count]|[shrunk]|[moved]|[arrived]|[length(other.contents)]"
+
+// @cov ref:/atom/movable/var/step_x ref:/atom/movable/var/step_y ref:/atom/movable/var/step_size
+/proc/t6()
+	var/obj/cov_mv_box/a = new(locate(2, 2, 1))
+	a.Move(locate(2, 2, 1), EAST, 8, 4)
+	var/after_m = "[a.step_x],[a.step_y]"
+	a.step_size = 16
+	step(a, EAST)
+	var/after_step = "[a.x],[a.y],[a.step_x],[a.step_y]"
+	step(a, EAST)
+	var/after_cross = "[a.x],[a.y],[a.step_x],[a.step_y]"
+	return "mv=[after_m]|st=[after_step]|cr=[after_cross]"

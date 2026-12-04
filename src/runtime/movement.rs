@@ -71,7 +71,7 @@ impl<'a> Vm<'a> {
         let arg = |i: usize| argv.get(i).copied().unwrap_or_else(Val::null);
         let movable = matches!(object_tag(f, src.data), 0x08 | 0x09);
         Some(match name {
-            "Move" if movable => self.builtin_move(src, arg(0), arg(1), f, depth),
+            "Move" if movable => self.builtin_move(src, arg(0), arg(1), argv.get(2).copied(), argv.get(3).copied(), f, depth),
             "Enter" => self.builtin_enter(src, arg(0), f, depth),
             "Exit" => self.builtin_exit(src, arg(0), f, depth),
             "Cross" => Ok(Val::num(f32::from(u8::from(self.cross_allows(src, arg(0), f))))),
@@ -230,7 +230,16 @@ impl<'a> Vm<'a> {
         dir
     }
 
-    fn builtin_move(&self, src: Val, new_loc: Val, dir: Val, f: &Frame, depth: usize) -> Result<Val, String> {
+    fn builtin_move(
+        &self,
+        src: Val,
+        mut new_loc: Val,
+        dir: Val,
+        step_x_arg: Option<Val>,
+        step_y_arg: Option<Val>,
+        f: &Frame,
+        depth: usize,
+    ) -> Result<Val, String> {
         let mut dir = dir.as_f32();
         // A zero/omitted Dir is derived from the destination before any checks:
         // a same-tile result leaves dir untouched, a non-turf endpoint is SOUTH,
@@ -247,8 +256,58 @@ impl<'a> Vm<'a> {
         if new_loc.tag != 0x29 {
             return Ok(Val::num(0.0));
         }
+        let read_step = |fid: u32| -> i32 {
+            if fid == 0xFFFF { return 0; }
+            f.heap().get(src.data, fid).filter(|v| v.tag == 0x2A).map_or(0, |v| v.as_f32() as i32)
+        };
+        let cur_sx = read_step(f.world.step_x_id);
+        let cur_sy = read_step(f.world.step_y_id);
+        let explicit_step = step_x_arg.is_some() || step_y_arg.is_some();
+        let (mut next_sx, mut next_sy) = if explicit_step {
+            let sx = step_x_arg.filter(|v| v.tag == 0x2A).map_or(0, |v| v.as_f32() as i32);
+            let sy = step_y_arg.filter(|v| v.tag == 0x2A).map_or(0, |v| v.as_f32() as i32);
+            (sx, sy)
+        } else {
+            (0, 0)
+        };
+        if explicit_step && object_tag(f, new_loc.data) == 0x0A {
+            let tw = i32::from(f.world.tile_w).max(1);
+            let th = i32::from(f.world.tile_h).max(1);
+            let dx_tiles = next_sx.div_euclid(tw);
+            let dy_tiles = next_sy.div_euclid(th);
+            next_sx = next_sx.rem_euclid(tw);
+            next_sy = next_sy.rem_euclid(th);
+            if dx_tiles != 0 || dy_tiles != 0 {
+                let Some((tx, ty, tz)) = f.world.grid.borrow().positions.coords(new_loc.data) else {
+                    return Ok(Val::num(0.0));
+                };
+                let Some(shifted) = self.turf_at(tx + dx_tiles, ty + dy_tiles, tz) else {
+                    return Ok(Val::num(0.0));
+                };
+                new_loc = Val::object(shifted);
+            }
+        }
+        let write_steps = |sx: i32, sy: i32| {
+            if sx == cur_sx && sy == cur_sy {
+                return;
+            }
+            if let Some(class) = f.heap().class_of(src.data) {
+                let mut frame = self.standalone_frame(src, depth);
+                if sx != cur_sx && f.world.step_x_id != 0xFFFF {
+                    set_object_field(&mut frame, src.data, class, f.world.step_x_id, Val::num(sx as f32), None);
+                }
+                if sy != cur_sy && f.world.step_y_id != 0xFFFF {
+                    set_object_field(&mut frame, src.data, class, f.world.step_y_id, Val::num(sy as f32), None);
+                }
+                sync_extra_locs(&frame, src.data);
+            }
+            f.world.note_mutation(MapMutation::Visual(src.data));
+        };
         let old = object_loc(f, src.data);
         if old == Some(new_loc.data) {
+            if explicit_step {
+                write_steps(next_sx, next_sy);
+            }
             return Ok(Val::num(1.0));
         }
         let old_val = old.map_or_else(Val::null, Val::object);
@@ -297,6 +356,9 @@ impl<'a> Vm<'a> {
         };
 
         set_loc(f, src.data, new_loc);
+        if explicit_step || cur_sx != 0 || cur_sy != 0 {
+            write_steps(next_sx, next_sy);
+        }
 
         if let Some(o) = old {
             let o = Val::object(o);

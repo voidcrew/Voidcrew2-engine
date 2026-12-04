@@ -1,4 +1,0 @@
-#define PROBE "gap_movablevars"
-#include "gap_movablevars.dm"
-#include "gap_movablevars.dmm"
-#include "../../_shared/oracle.dm"

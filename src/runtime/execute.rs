@@ -3165,9 +3165,11 @@ impl<'a> Vm<'a> {
                 // change a tile move.
                 0x86..=0x8f | 0x11e..=0x127 => {
                     let base = if op >= 0x11e { op - 0x11e + 0x86 } else { op };
-                    if op >= 0x11e {
-                        stack.pop();
-                    }
+                    let speed_arg = if op >= 0x11e {
+                        stack.pop().unwrap_or_else(Val::null)
+                    } else {
+                        Val::null()
+                    };
                     let is_walk = base >= 0x8b;
                     let lag = if is_walk { stack.pop().unwrap_or_else(Val::null) } else { Val::null() };
                     let kind = if is_walk { base - 5 } else { base };
@@ -3192,10 +3194,54 @@ impl<'a> Vm<'a> {
                     if from.tag != 0x29 || !matches!(object_tag(f, from.data), 0x08 | 0x09) {
                         continue;
                     }
-                    let Some((dest, dir)) = self.step_destination(f, from, kind, target, extra) else { continue };
+                    let tw = i32::from(f.world.tile_w).max(1);
+                    let th = i32::from(f.world.tile_h).max(1);
+                    let cur_sx = if f.world.step_x_id != 0xFFFF {
+                        f.heap().get(from.data, f.world.step_x_id).filter(|v| v.tag == 0x2A).map_or(0, |v| v.as_f32() as i32)
+                    } else { 0 };
+                    let cur_sy = if f.world.step_y_id != 0xFFFF {
+                        f.heap().get(from.data, f.world.step_y_id).filter(|v| v.tag == 0x2A).map_or(0, |v| v.as_f32() as i32)
+                    } else { 0 };
+                    let step_dist = if speed_arg.tag == 0x2A && speed_arg.as_f32() > 0.0 {
+                        speed_arg.as_f32() as i32
+                    } else {
+                        self.field_by_name(from, "step_size")
+                            .filter(|v| v.tag == 0x2A && v.as_f32() > 0.0)
+                            .map_or(tw, |v| v.as_f32() as i32)
+                    };
+                    let move_args = if cur_sx != 0 || cur_sy != 0 || step_dist != tw {
+                        let Some(anchor) = atom_turf(f, from.data) else { continue };
+                        let Some((tx, ty, tz)) = f.world.grid.borrow().positions.coords(anchor) else { continue };
+                        let dir_i32 = if kind == 0x86 {
+                            target.as_f32() as i32
+                        } else if let Some((_, d)) = self.step_destination(f, from, kind, target, extra) {
+                            d as i32
+                        } else {
+                            continue;
+                        };
+                        let (dx, dy, dz) = dir_delta(dir_i32);
+                        if dx == 0 && dy == 0 && dz == 0 {
+                            continue;
+                        }
+                        let new_sx = cur_sx + dx * step_dist;
+                        let new_sy = cur_sy + dy * step_dist;
+                        let tx2 = tx + new_sx.div_euclid(tw);
+                        let ty2 = ty + new_sy.div_euclid(th);
+                        let tz2 = tz + dz;
+                        let Some(dest) = self.turf_at(tx2, ty2, tz2) else { continue };
+                        vec![
+                            Val::object(dest),
+                            Val::num(dir_i32 as f32),
+                            Val::num(new_sx.rem_euclid(tw) as f32),
+                            Val::num(new_sy.rem_euclid(th) as f32),
+                        ]
+                    } else {
+                        let Some((dest, dir)) = self.step_destination(f, from, kind, target, extra) else { continue };
+                        vec![dest, Val::num(dir)]
+                    };
                     // Moves go through the Move proc, so overrides and the built-in
                     // Enter/Exit/Cross checks all run (checked against dd.exe).
-                    let moved = self.call_hook(from, "Move", vec![dest, Val::num(dir)], f, depth)?;
+                    let moved = self.call_hook(from, "Move", move_args, f, depth)?;
                     if self.exec.suspended.get() {
                         self.suspend_frame(words, pc, stack, f, ResumeAction::Discard);
                         return Ok(Outcome::Yielded);
