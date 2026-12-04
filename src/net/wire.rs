@@ -715,7 +715,7 @@ struct Builder<'a, 'b> {
     by_object: HashMap<u32, u32>,
     /// Last body sent for each appid, so a changed appearance gets a new appid
     /// the way stock DD does instead of reusing the old one.
-    old_bodies: HashMap<u32, Vec<u8>>,
+    old_bodies: HashMap<u32, &'a [u8]>,
     by_key: HashMap<VisualKey, u32>,
     /// Appids whose `0x0026` is already on the wire. Invisible objects still
     /// consume an id, but stock does not send their appearance body.
@@ -3217,7 +3217,7 @@ pub fn hud_from_vm_with(
     let mut next_appid = appid_base;
     if let Some(previous) = previous {
         for (appid, body) in &previous.appearances {
-            old_bodies.insert(*appid, body.clone());
+            old_bodies.insert(*appid, body.as_slice());
             sent_appids.insert(*appid);
             next_appid = next_appid.max(appid.saturating_add(1));
         }
