@@ -30,6 +30,11 @@ unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn K32GetModuleInformation(process: isize, module: *mut c_void, info: *mut ModuleInfo, size: u32) -> i32;
 }
+#[link(name = "dbghelp")]
+unsafe extern "system" {
+    fn SymInitializeW(process: isize, search_path: *const u16, invade: i32) -> i32;
+    fn SymFromAddrW(process: isize, address: u64, displacement: *mut u64, symbol: *mut SymbolInfo) -> i32;
+}
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16;
@@ -268,6 +273,7 @@ fn exact(shards: &[Shard]) -> Exact {
 }
 
 struct Report {
+    large: Vec<(Stack, Totals)>,
     exact: Exact,
     overhead: Exact,
     all: Totals,
@@ -287,7 +293,9 @@ impl Sites {
         let mut all = Totals::default();
         let mut bands = [Totals::default(); BANDS.len()];
         let mut grouped: HashMap<Stack, Totals> = HashMap::new();
+        let mut large: HashMap<Stack, Totals> = HashMap::new();
         for &row in live.values() {
+            if row.requested >= LARGE_BLOCK { large.entry(row.stack).or_default().add(row); }
             all.add(row);
             bands[band(row.requested)].add(row);
             grouped.entry(row.stack).or_default().add(row);
@@ -298,7 +306,9 @@ impl Sites {
         let stacks_total = rows.len();
         let mut tail = Totals::default();
         for (_, sums) in rows.drain(STACK_LIMIT.min(stacks_total)..) { tail.combine(sums); }
-        Report { exact: exact_app, overhead, all, bands, rows, tail, stacks_total }
+        let mut large: Vec<_> = large.into_iter().collect();
+        large.sort_unstable_by_key(|(stack, totals)| (std::cmp::Reverse(totals.usable), *stack));
+        Report { large, exact: exact_app, overhead, all, bands, rows, tail, stacks_total }
     }
 }
 
@@ -311,12 +321,16 @@ impl Report {
             band["weight"] = weight.into();
             band
         }).collect();
-        let stacks: Vec<_> = self.rows.iter().map(|(stack, totals)| {
+        let names = symbols_wanted();
+        let row_json = |(i, (stack, totals)): (usize, &(Stack, Totals))| {
             let mut row = totals.json();
             let len = stack.0.iter().position(|&rva| rva == 0).unwrap_or(FRAMES);
             row["rvas"] = json!(&stack.0[..len]);
+            if names && i < SYMBOL_STACKS { row["symbols"] = json!(symbolize(image, &stack.0[..len])); }
             row
-        }).collect();
+        };
+        let stacks: Vec<_> = self.rows.iter().enumerate().map(row_json).collect();
+        let large: Vec<_> = self.large.iter().enumerate().map(row_json).collect();
         let mut tail = self.tail.json();
         tail["stack_count"] = (self.stacks_total - self.rows.len()).into();
         let exact = &self.exact;
@@ -331,6 +345,7 @@ impl Report {
         if let Value::Object(fields) = fields { out.as_object_mut().unwrap().extend(fields); }
         out["bands"] = Value::Array(bands);
         out["stacks"] = Value::Array(stacks);
+        out["large_blocks"] = json!({"min_requested_bytes": LARGE_BLOCK, "stacks": large});
         out["tail"] = tail;
         out
     }
@@ -348,4 +363,64 @@ pub(crate) fn snapshot() -> Option<Value> {
         thread.bookkeeping(|| drop(report));
         value
     }))
+}
+
+/// Live blocks of this size and over are also grouped by stack on their own
+/// (all are sampled: their band has weight 1).
+const LARGE_BLOCK: usize = 1 << 20;
+/// Stacks per list that get names with `RUSTYOND_HEAP_SITES_SYMBOLS`.
+const SYMBOL_STACKS: usize = 64;
+
+#[repr(C)]
+struct SymbolInfo {
+    size_of_struct: u32, type_index: u32, reserved: [u64; 2], index: u32, size: u32, mod_base: u64,
+    flags: u32, value: u64, address: u64, register: u32, scope: u32, tag: u32, name_len: u32,
+    max_name_len: u32, name: [u16; 256],
+}
+
+fn symbols_wanted() -> bool { std::env::var_os("RUSTYOND_HEAP_SITES_SYMBOLS").is_some() }
+
+/// Function name (and offset) of each frame, read in-process through DbgHelp
+/// from the PDB path recorded in the executable. Needs a build with debug info
+/// (for example `debug = "line-tables-only"` in the release profile); without a
+/// matching PDB each frame comes back as its RVA.
+fn symbolize(image: &Image, rvas: &[u32]) -> Vec<String> {
+    static READY: OnceLock<bool> = OnceLock::new();
+    let process = unsafe { GetCurrentProcess() };
+    let ready = *READY.get_or_init(|| unsafe { SymInitializeW(process, ptr::null(), 1) } != 0);
+    rvas.iter().map(|&rva| {
+        if !ready { return format!("+{rva:#x}"); }
+        let mut info: SymbolInfo = unsafe { std::mem::zeroed() };
+        info.size_of_struct = 88; // sizeof(SYMBOL_INFOW): the fixed part and one name unit
+        info.max_name_len = 255;
+        let mut displacement = 0u64;
+        let ok = unsafe { SymFromAddrW(process, (image.base + rva as usize) as u64, &mut displacement, &mut info) };
+        if ok == 0 { return format!("+{rva:#x}"); }
+        let len = (info.name_len as usize).min(255);
+        format!("{}+{displacement:#x}", String::from_utf16_lossy(&info.name[..len]))
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_blocks_are_grouped_by_stack_and_frames_resolve_or_fall_back_to_rvas() {
+        let image = Image { name: "test.exe".into(), base: 0x1000, end: 0x2000 };
+        let sites = Sites { image, live: Mutex::new(HashMap::new()) };
+        let (a, b) = (Stack([7; FRAMES]), Stack([9; FRAMES]));
+        sites.insert(1, Sample { stack: a, requested: 32 << 20, usable: 32 << 20 });
+        sites.insert(2, Sample { stack: a, requested: 16 << 20, usable: 16 << 20 });
+        sites.insert(3, Sample { stack: b, requested: 3 << 20, usable: 3 << 20 });
+        sites.insert(4, Sample { stack: b, requested: 64, usable: 64 });
+        let report = sites.report();
+        let large: Vec<_> = report.large.iter().map(|(s, t)| (s.0[0], t.blocks, t.usable)).collect();
+        assert_eq!(large, [(7, 2, 48 << 20), (9, 1, 3 << 20)], "small blocks stay out, biggest owner first");
+        let json = report.json(&sites.image);
+        assert_eq!(json["large_blocks"]["stacks"].as_array().unwrap().len(), 2);
+        // An address outside any loaded module cannot resolve: the RVA is kept.
+        let names = symbolize(&sites.image, &[0x10]);
+        assert_eq!(names, ["+0x10"]);
+    }
 }
