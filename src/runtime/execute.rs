@@ -7693,6 +7693,9 @@ impl<'a> Vm<'a> {
                     _ => {}
                 }
             }
+            if cache == WORLD && self.string_of(id) == "cache_lifespan" {
+                return Err("Cannot read from world.cache_lifespan.".into());
+            }
             if cache.tag == super::appearance::APPEARANCE {
                 return Ok(self.appearance_field_owned(f, cache, id));
             }
@@ -7846,7 +7849,13 @@ impl<'a> Vm<'a> {
                 }
                 Ok(out)
             }
-            VarProxy::World | VarProxy::Global => Ok(vars_value(f, proxy, name)),
+            VarProxy::World => {
+                if self.string_of(name) == "cache_lifespan" {
+                    return Err("Cannot read from world.cache_lifespan.".into());
+                }
+                Ok(vars_value(f, proxy, name))
+            }
+            VarProxy::Global => Ok(vars_value(f, proxy, name)),
         }
     }
 

@@ -175,7 +175,7 @@ const NOOP_BUILTINS: &[(&str, &[&str])] = &[
     ]),
     ("/atom/movable", &["Bump"]),
     // The default `/world/New` does nothing a DM program can observe.
-    ("/world", &["New", "Topic", "Tick", "Profile"]),
+    ("/world", &["New", "Topic", "Tick", "Profile", "Error"]),
 ];
 
 fn table_has(table: &[(&str, &[&str])], class_path: &str, name: &str) -> bool {

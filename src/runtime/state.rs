@@ -1850,7 +1850,7 @@ pub(crate) fn readonly_write_error(f: &Frame, owner: Val, name: &str, is_client:
             | "executor" | "byond_version" | "system_type" | "timeofday" | "internet_address"
             | "host" | "icon_size" | "map_format" | "reachable" | "byond_build" | "timezone"
             | "movement_mode" => Some(format!("Cannot write to world.{name}.")),
-            "tick_usage" | "map_cpu" | "view" => Some(format!("undefined variable world/var/{name}")),
+            "tick_usage" | "map_cpu" | "view" | "cache_lifespan" => Some(format!("undefined variable world/var/{name}")),
             _ => None,
         };
     }

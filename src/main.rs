@@ -4175,6 +4175,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) {
     if tile_w != tile_h {
         world_text_fields.push((icon_size_id, format!("{tile_w}x{tile_h}")));
     }
+    let hub_password_id = id_of("hub_password");
+    if hub_password_id != 0xFFFF {
+        world_text_fields.push((hub_password_id, String::new()));
+    }
     let mut world_fields = HashMap::from([
         (id_of("name"), Val { tag: 0x06, data: world_name }),
         (id_of("hub"), layout.as_ref().and_then(|l| l.world_hub)
