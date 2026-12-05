@@ -829,24 +829,31 @@ fn sync_player_identities(
     resources: &[net::server::ResourceFile],
 ) {
     for (connection, client_id) in server.active_vm_clients() {
-        let client = Val::object(client_id);
-        let Some(mob) = vm.field_by_name(client, "mob").filter(|value| value.tag == 0x29) else {
-            continue;
-        };
-        let dir = vm.field_by_name(mob, "dir")
-            .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
-        // A step already published this connection's own stepped appearance.
-        // Rebuilding on every tick would send a second `0x0026` and rebind
-        // `0x0009` to the unstepped look, cancelling the turn. When the same mob
-        // is still bound, refresh its current identity with the same body check
-        // the appearance tree uses.
-        let moved = server.client_identity_for(connection, mob.data)
-            .is_some_and(|(_, old_dir, flagged)| old_dir != dir || flagged);
-        let Some(body) = server.own_mob_body(vm, resources, mob.data, 0, dir, moved) else {
-            continue;
-        };
-        server.set_live_player_identity(connection, mob.data, body);
+        sync_player_identity(vm, server, resources, connection, client_id);
     }
+}
+
+fn sync_player_identity(
+    vm: &Vm<'_>, server: &mut net::server::Server, resources: &[net::server::ResourceFile],
+    connection: u64, client_id: u32,
+) {
+    let client = Val::object(client_id);
+    let Some(mob) = vm.field_by_name(client, "mob").filter(|value| value.tag == 0x29) else {
+        return;
+    };
+    let dir = vm.field_by_name(mob, "dir")
+        .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
+    // A step already published this connection's own stepped appearance.
+    // Rebuilding on every tick would send a second `0x0026` and rebind
+    // `0x0009` to the unstepped look, cancelling the turn. When the same mob
+    // is still bound, refresh its current identity with the same body check
+    // the appearance tree uses.
+    let moved = server.client_identity_for(connection, mob.data)
+        .is_some_and(|(_, old_dir, flagged)| old_dir != dir || flagged);
+    let Some(body) = server.own_mob_body(vm, resources, mob.data, 0, dir, moved) else {
+        return;
+    };
+    server.set_live_player_identity(connection, mob.data, body);
 }
 
 /// The outermost turf holding `atom`, in wire coordinates. BYOND's eye sees

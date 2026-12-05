@@ -377,6 +377,23 @@ impl Server {
         true
     }
 
+    /// A sleeping constructor may attach or change its mob after the blank
+    /// viewport was delivered. Stage its current state before releasing the
+    /// pending world request, just as the next active map tick would.
+    pub fn finish_vm_client_new(&mut self, vm: &Vm<'_>, conn: u64, client: u32) {
+        if self.index_of(conn).is_some_and(|i| self.clients[i].phase == Phase::StartingClient
+            && self.clients[i].vm_client == Some(client)) {
+            let config = Arc::clone(&self.config);
+            self.declare_vm_resources(vm);
+            self.refresh_client_hud(vm, &config.resources, conn, client);
+            if let Some(target) = crate::client_view_target(vm, client) {
+                self.bind_vm_mob(vm, conn, target);
+            }
+            crate::sync_player_identity(vm, self, &config.resources, conn, client);
+        }
+        self.finish_client_new(conn);
+    }
+
     pub fn finish_client_new(&mut self, conn: u64) {
         if self.config.waits_for_client_new()
             && self.index_of(conn).is_some_and(|idx| self.clients[idx].phase == Phase::StartingClient)
