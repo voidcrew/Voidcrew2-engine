@@ -268,17 +268,6 @@ impl AnimCache {
     }
 }
 
-thread_local! {
-    static NOTED: std::cell::RefCell<std::collections::HashSet<&'static str>> = Default::default();
-}
-
-/// Say once per kind that rustyond does not send a frame DD would send.
-pub fn note_unsent(what: &'static str) {
-    if NOTED.with(|n| n.borrow_mut().insert(what)) {
-        eprintln!("[rustyond] animate(): no 0x00f0 frame is sent for {what} yet");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

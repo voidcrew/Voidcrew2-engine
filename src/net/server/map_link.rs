@@ -737,7 +737,7 @@ impl MapLink {
         object: u32,
         frame: &AnimFrame,
         send_time: f64,
-        image: Option<u32>,
+        published_target: Option<(u8, u32, u16)>,
     ) {
         use crate::net::animate::{S2C_ANIMATE, animate_body};
         if !self.sent_refresh {
@@ -758,7 +758,7 @@ impl MapLink {
                 let key = self.held.get(&(table, reference))?.key;
                 Some((if table == Table::Mob { 3 } else { 2 }, reference, key))
             })
-            .or_else(|| image.map(|id| (0x0d, id, 0)));
+            .or(published_target);
         let Some((kind, reference, ver)) = target else {
             return;
         };

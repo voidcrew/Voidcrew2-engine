@@ -3125,13 +3125,16 @@ fn own_mob_word(base: u32, moved: bool) -> u32 {
 /// Stock's frame for `client.color = "#88aaff"` on a client with no verbs
 /// carries 56 bytes, this record with the four colour bytes.
 pub(super) fn client_appearance_body<'a>(
-    source: &impl AppearanceSource<'a>, resources: &[ResourceFile], client: u32, verbs: &[u16], cursor: Val, sink: &mut dyn OverlaySink,
+    source: &impl AppearanceSource<'a>, resources: &[ResourceFile], client: u32, verbs: &[u16],
+    cursor: Val, pixel: [i16; 4], sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(world::APP_CLIENT)?;
     record.id = 0;
     record.verbs = verbs.iter().map(|&v| u32::from(v)).collect();
     record.pointers[0] = cursor_pointer(source, resources, cursor, sink);
-    record.vars.pixel = pixel_offsets(source, client);
+    // A desktop bind carries its offsets in the eye state. Only animation
+    // endpoints put all four offsets directly on the client appearance.
+    record.vars.pixel = pixel;
     record.vars.transform = transform_any(source, client);
     let rgba = color_any(source, client);
     match color_value_own(source, client, rgba) {

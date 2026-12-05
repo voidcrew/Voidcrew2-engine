@@ -693,7 +693,7 @@ impl Vm<'_> {
                 duration: step_time,
                 loops: 1,
                 easing: args.easing,
-                flags: flags & !(ANIMATION_RELATIVE | ANIMATION_END_NOW),
+                flags: flags & !ANIMATION_RELATIVE,
                 start: now,
                 end: -1.0,
                 // DD only assigns a sequence id when the call starts a new
