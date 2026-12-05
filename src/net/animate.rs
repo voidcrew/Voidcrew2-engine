@@ -221,6 +221,12 @@ impl AnimCache {
 
     pub(super) fn snapshot(&self) -> PagedMap<u32, Arc<Vec<CachedAnimStep>>> { self.objects.clone() }
 
+    /// The uids of the steps already interned for `object`. The send pass reuses their
+    /// appearance ids, so it need not build their bodies again.
+    pub(super) fn cached_uids(&self, object: u32) -> std::collections::HashSet<u64> {
+        self.objects.get(&object).map(|steps| steps.iter().map(|s| s.uid).collect()).unwrap_or_default()
+    }
+
     pub fn take(&mut self, object: u32) -> Vec<CachedAnimStep> {
         self.objects.remove(&object).map(Arc::unwrap_or_clone).unwrap_or_default()
     }

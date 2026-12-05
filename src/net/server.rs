@@ -5580,13 +5580,38 @@ impl Server {
                 fresh.append(&mut sink.recycled);
                 body
             };
+            // A step whose uid is cached keeps its interned ids (send_animation_frames_with
+            // takes them by uid), so its bodies would be built only to be dropped. A capture
+            // records every input body, so it still builds them all.
+            let cached = if self.capture_dir.is_none() { self.animations.cached_uids(object) } else { Default::default() };
+            // A plain image body is a pure function of its fields. In a chain a step usually
+            // starts from the fields the previous step ended on: reuse that body.
+            let pure = image && !on_hud;
+            let mut last_to: Option<(std::rc::Rc<crate::runtime::animate::StepFields>, Option<Vec<u8>>)> = None;
             let steps = if animatable {
-                update.steps.iter().map(|step| AnimStepInput {
+                update.steps.iter().map(|step| {
+                    let kept = cached.contains(&step.uid);
+                    let from = if kept {
+                        None
+                    } else if let (Some((previous, body)), Some(fields), None) = (&last_to, step.from.as_ref(), step.from_filters.as_ref())
+                        && (std::rc::Rc::ptr_eq(previous, fields) || previous.entries().eq(fields.entries()))
+                    {
+                        body.clone()
+                    } else {
+                        build(step.from.as_ref(), step.from_filters.as_ref())
+                    };
+                    let to = if kept { None } else { build(step.to.as_ref(), step.to_filters.as_ref()) };
+                    last_to = match (&step.to, &step.to_filters) {
+                        (Some(fields), None) if pure && !kept => Some((std::rc::Rc::clone(fields), to.clone())),
+                        _ => None,
+                    };
+                    (step, from, to)
+                }).collect::<Vec<_>>().into_iter().map(|(step, from, to)| AnimStepInput {
                     uid: step.uid,
                     call_id: step.call_id,
                     continued: step.continued,
-                    from: build(step.from.as_ref(), step.from_filters.as_ref()),
-                    to: build(step.to.as_ref(), step.to_filters.as_ref()),
+                    from,
+                    to,
                     step: WireAnimStep {
                         from: 0xffff,
                         to: 0xffff,
