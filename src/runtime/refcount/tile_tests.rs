@@ -690,7 +690,7 @@ mod level_bands;
 
 #[test]
 fn parallel_value_scan_marks_tile_fields_bound_columns_and_objects() {
-    with_large_tiles(|vm, _, _| {
+    with_large_tiles(|vm, tiles, proto| {
         let statics = vm.strings.len() as u32;
         let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.into()) };
         let (on_tile, in_column, on_object) = (text("wp202 tile field"), text("wp202 bound column"), text("wp202 object"));
@@ -701,6 +701,8 @@ fn parallel_value_scan_marks_tile_fields_bound_columns_and_objects() {
         vm.heap().set(other, vm.name_id, in_column);
         bind(vm, "name", "val");
         vm.heap().alloc(vm.world.default_area, &[(field, on_object)]);
+        vm.request_unload_collection();
+        vm.warm_field_pages();
         // In tests the parallel mark is followed by the serial one and must cover it (M11).
         // Job pool, then own threads (RUSTYOND_VALUE_GC_THREADS); each also checked against the serial mark.
         for threads in [0, 1, 3] {
@@ -709,5 +711,24 @@ fn parallel_value_scan_marks_tile_fields_bound_columns_and_objects() {
                 assert!(m.strings[0].get((v.data - statics) as usize), "{} not marked with {threads} threads", vm.string_of(v.data));
             }
         }
+        // Writes into an already-set sparse row or a bound column often leave
+        // the tile's flags unchanged. Old and new IDs must match a fresh walk.
+        let changed = text("wp221 replaced column");
+        vm.heap().set(other, vm.name_id, changed);
+        vm.heap().unset(tile, field);
+        let marked = |value: Val| {
+            use crate::runtime::reclaim::ListWalk;
+            let i = (value.data - statics) as usize;
+            let cached = vm.mark_values_with(0, ListWalk::SkipClean).unwrap().0.strings[0].get(i);
+            assert_eq!(cached, vm.mark_values_with(0, ListWalk::Rows).unwrap().0.strings[0].get(i));
+            cached
+        };
+        assert!(marked(changed));
+        assert!(!marked(in_column));
+        assert!(!marked(on_tile));
+        vm.now.set(vm.now.get() + 1);
+        vm.warm_field_pages();
+        tiles.replace_rect(level::Rect { z: 1, x: 1, y: 1, w: WIDTH, h: HEIGHT }, proto, None);
+        assert!(!marked(changed));
     });
 }

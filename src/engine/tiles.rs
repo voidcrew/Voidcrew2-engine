@@ -196,6 +196,7 @@ impl BirthRange {
 }
 
 struct Level {
+    value_pages: crate::runtime::reclaim::FieldPages,
     looks: Vec<LookKey>,
     uniform: Cell,
     chunks: ChunkRows,
@@ -255,6 +256,7 @@ impl Level {
         }
         Self {
             uniform,
+            value_pages: Default::default(),
             looks: Vec::new(),
             chunks: ChunkRows::default(),
             creation: HashMap::new(),
@@ -316,6 +318,7 @@ impl Level {
     }
     fn write(&mut self, id: u32, cell: Cell) {
         let (chunk, index) = slot(id);
+        self.value_pages.invalidate(usize::from(chunk));
         if cell != self.uniform || self.chunks.get(chunk).is_some() {
             self.chunks.slot_mut(chunk).get_or_insert(Chunk::Uniform(self.uniform)).write(index, cell);
         }
@@ -536,6 +539,13 @@ impl TileMap {
             self.levels.borrow().len() as u16,
         )
     }
+    pub(crate) fn prepare_value_pages(&self) {
+        let (w, h, _) = self.dims();
+        if w == 0 || h == 0 { return; }
+        let last_key = usize::from(slot(tile_id(w, h, 1)).0);
+        for level in self.levels.borrow_mut().iter_mut() { level.value_pages.prepare(last_key + 1); }
+    }
+
     fn flags(&self, class: u32) -> u8 {
         self.class_flags.get(class as usize).copied().unwrap_or(0)
     }
@@ -571,6 +581,7 @@ impl TileMap {
         let (old_w, old_h) = (self.width.replace(w), self.height.replace(h));
         for (zi, level) in levels.iter_mut().enumerate() {
             level.first.clear();
+            level.value_pages.invalidate_all();
             level.births.retain_mut(|range| {
                 range.right = range.right.min(w);
                 range.top = range.top.min(h);
@@ -844,6 +855,8 @@ impl TileMap {
     }
 
     fn note_write(&self, level: &mut Level, id: u32, field: u32, v: Val) {
+        // A sparse field or column can change while the cell flags stay equal.
+        level.value_pages.invalidate(usize::from(slot(id).0));
         self.band_watch.write_field(id, Some(field), Some(v));
         if let Some(journal) = &self.counts.borrow().cleanup { journal.tile_field(id, field); }
         if self.listener_fields.contains(&field) {

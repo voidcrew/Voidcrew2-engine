@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 const PAGE: usize = 128;
 const BLOCK: usize = 256;
+const _: () = assert!(BLOCK == crate::runtime::reclaim::FIELD_PAGE_SIZE);
 const EMPTY: u32 = u32::MAX;
 
 struct Page {
@@ -101,6 +102,7 @@ impl CreationOrder {
 
 #[derive(Default)]
 pub(crate) struct ObjectArena {
+    pub(crate) value_pages: crate::runtime::reclaim::FieldPages,
     issued: usize,
     direct_limit: usize,
     direct: Vec<Option<ObjSlot>>,
@@ -141,6 +143,8 @@ impl ObjectArena {
 
     #[inline]
     pub(super) fn get_mut(&mut self, id: usize) -> Option<&mut ObjSlot> {
+        // Includes writes to bound columns through the mutable slot.
+        self.value_pages.invalidate(id / BLOCK);
         if let Some(entry) = self.direct.get_mut(id) { return entry.as_mut(); }
         let offset = id.wrapping_sub(self.issued - self.recent.len());
         if let Some(slot) = self.recent.get_mut(offset) { return slot.as_mut(); }
@@ -172,6 +176,7 @@ impl ObjectArena {
     }
 
     pub(super) fn push(&mut self, slot: ObjSlot) {
+        self.value_pages.invalidate(self.issued / BLOCK);
         if self.issued < self.direct_limit {
             self.creation.last_assignment(self.issued as u32, slot.created);
             self.issued += 1;
@@ -223,6 +228,7 @@ impl ObjectArena {
     }
 
     pub(super) fn assign(&mut self, id: usize, slot: ObjSlot) {
+        self.value_pages.invalidate(id / BLOCK);
         debug_assert!(id < self.issued);
         if id + 1 == self.issued {
             self.creation.last_assignment(id as u32, slot.created);
@@ -271,6 +277,7 @@ impl ObjectArena {
     }
 
     pub(super) fn remove_row(&mut self, id: usize) {
+        self.value_pages.invalidate(id / BLOCK);
         if let Some(entry) = self.direct.get_mut(id) { *entry = None; return; }
         let offset = id.wrapping_sub(self.issued - self.recent.len());
         if let Some(entry) = self.recent.get_mut(offset) {

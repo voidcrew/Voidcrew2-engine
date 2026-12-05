@@ -189,6 +189,13 @@ impl Heap<'_> {
         }
     }
 
+    pub(crate) fn prepare_value_pages(&self) {
+        let mut arena = self.objects.borrow_mut();
+        let pages = arena.len().div_ceil(super::reclaim::FIELD_PAGE_SIZE);
+        arena.value_pages.prepare(pages);
+        if let Some(tiles) = self.tiles { tiles.prepare_value_pages(); }
+    }
+
     /// Every stored field of every physical object row, deleted rows included
     /// (they can keep detached values), bound columns of live rows, then every
     /// tile's own fields. For the value scan; the callback must not write.

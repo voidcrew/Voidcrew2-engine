@@ -61,6 +61,31 @@ impl FrozenTiles<'_> {
         ))
     }
 
+    pub(crate) fn value_page_count(&self) -> usize {
+        usize::from(self.width.div_ceil(16)) * usize::from(self.height.div_ceil(16)) * self.levels.len()
+    }
+
+    fn page_origin(&self, page: usize) -> (usize, u16, u16) {
+        let nx = usize::from(self.width.div_ceil(16));
+        let ny = usize::from(self.height.div_ceil(16));
+        (page / (nx * ny), (page % nx) as u16 * 16 + 1, (page / nx % ny) as u16 * 16 + 1)
+    }
+
+    pub(crate) fn value_page(&self, page: usize) -> Option<(&std::sync::Mutex<crate::runtime::reclaim::FieldPage>, u32)> {
+        let (z, x, y) = self.page_origin(page);
+        let key = usize::from(slot(tile_id(x, y, 1)).0);
+        Some((self.levels[z].value_pages.get(key)?, self.bindings.generation))
+    }
+
+    pub(crate) fn value_page_fields(&self, page: usize, loc: u32, mut visit: impl FnMut(u32, Val)) {
+        let (z, x0, y0) = self.page_origin(page);
+        for y in y0..=(y0 + 15).min(self.height) {
+            for x in x0..=(x0 + 15).min(self.width) {
+                self.fields(tile_id(x, y, z as u16 + 1), loc, &mut visit);
+            }
+        }
+    }
+
     pub(crate) fn ids(&self) -> impl Iterator<Item = u32> + use<> {
         let (w, h, d) = (self.width, self.height, self.levels.len() as u16);
         (1..=d).flat_map(move |z| (1..=h).flat_map(move |y| (1..=w).map(move |x| tile_id(x, y, z))))
