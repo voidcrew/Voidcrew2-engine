@@ -93,6 +93,44 @@ records (mob, client, floor, area, obstacle) plus the four directional mob
 frames rebuild byte-for-byte from `KindDefaults` + VM fields; the capture is the
 test, not the template.
 
+### Alpha of a colour matrix
+
+Measured on dd.exe 516.1689 with the load client's `--wire` record (a world of named HUD
+objects, images and overlays; the byond-re source was not on the machine, so this is a
+table of cases, not the rule from the source). Vars bit `0x40` is the colour word (RGBA
+bytes), bit `0x400` the 20-float matrix whose 16th float is the alpha term.
+
+For an atom or an `/image` with a matrix in `color`:
+
+| DM, in order | colour word | alpha term | `alpha` reads |
+|---|---|---|---|
+| `color = M(aa 1)`, `alpha = 128` | absent | 128/255 | 128 |
+| class `alpha = 0`, `color = M(aa 1)`, `alpha = 128` | `ff ff ff 00` | 128/255 | 128 |
+| `alpha = 128`, `color = M(aa 1)` | `ff ff ff 80` | 1.0 | 255 |
+| `color = M(aa 0.5)` | absent | 0.5 | 127 |
+| `color = M(aa 0.5)`, `alpha = 255` | absent | 1.0 | 255 |
+| `alpha = 128`, `color = ` 12 numbers | `ff ff ff 80` | 128/255 | 128 |
+| `color = ` 12 numbers, `alpha = 128` | absent | 128/255 | 128 |
+| `color = M`, `alpha = 128`, `color = null` | absent, no matrix | | 255 |
+| `color = M`, `alpha = 128`, `color = "#ff0000"` | `ff 00 00 80`, no matrix | | 128 |
+| `color = M`, then `animate(alpha = 0, time = 30)` | absent in both looks | 1.0 to 0.0 | 0 |
+
+So `alpha = N` stores N/255 in the matrix and leaves the colour word as it was before the
+matrix was assigned; `alpha` reads back from the matrix; a 16-or-more number list is taken
+as given. A real client draws such an appearance from its matrix: the game's landing view
+planet is sent with colour word alpha 0 for its whole visible life.
+
+rustyond stores N/255 in the matrix on every `alpha` write to an atom or image whose
+`color` is a list (`alpha_in_color_matrix`, `src/runtime/state.rs`). Differences left:
+`alpha` still reads the last value written (rows 3 to 5 read 128, 255 and 255), the colour
+word carries that value instead of dd.exe's stale one, and `color = null` after a fade
+leaves the alpha at its last value. A `/mutable_appearance` is not covered: dd.exe drops
+its matrix when `alpha` is written after `color` on a fresh one (the overlay goes out with
+colour word alpha N and no matrix) but keeps it, alpha term N/255, on one copied from an
+atom. `animate(color = M, alpha = N)` in one call also drops the matrix on dd.exe, while
+`animate(alpha = N, color = M)` sends colour word alpha N with the matrix as given. A
+matrix in a type's compiled `color` is sent by dd.exe and not by rustyond.
+
 ## 0x006d sound
 
 `[resID u32][repeat u8][wait u8][channel u8][volume u16]`, then a marker byte:

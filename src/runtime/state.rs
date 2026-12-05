@@ -207,6 +207,8 @@ pub(crate) struct WorldState {
     pub(crate) class_list_defaults: Vec<Vec<(u32, u32)>>,
     pub(crate) strings: Rc<Vec<String>>,
     pub(crate) atom_fields: std::cell::OnceCell<Box<[AtomField]>>,
+    /// Every static spelling of `color`, for the alpha write of a matrix-coloured atom.
+    pub(crate) color_fields: std::cell::OnceCell<Box<[u32]>>,
     /// Movables whose `particles` var was last assigned an object. The net layer
     /// reads each one's current value, so a stale id only costs one lookup.
     pub(crate) particle_holders: RefCell<std::collections::BTreeSet<u32>>,
@@ -2051,6 +2053,8 @@ impl AtomField {
 
     pub(super) fn has(self, effect: u8) -> bool { self.effects & effect != 0 }
 
+    fn is_alpha(self) -> bool { matches!(self.coercion, AtomCoercion::Alpha) }
+
     fn coerce(self, value: Val) -> Val {
         use AtomCoercion::*;
         let number = || {
@@ -2078,6 +2082,11 @@ impl WorldState {
     pub(super) fn atom_field(&self, id: u32) -> Option<AtomField> {
         self.atom_fields.get_or_init(|| self.strings.iter().map(|s| AtomField::new(s)).collect())
             .get(id as usize).copied()
+    }
+
+    fn color_fields(&self) -> &[u32] {
+        self.color_fields.get_or_init(|| self.strings.iter().enumerate()
+            .filter(|(_, name)| *name == "color").map(|(id, _)| id as u32).collect())
     }
 
     /// Whether a var write on an object of `class` may be a `/particles` edit.
@@ -2208,6 +2217,67 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
             f.world.note_client_write(object, id, is_dir);
         }
     }
+    let keeps_matrix = is_atom
+        || (f.world.dir_set.is_image_class(class) && !f.world.dir_set.is_mutable_class(class));
+    if keeps_matrix
+        && f.world.atom_field(id).is_some_and(AtomField::is_alpha)
+        && let Some((color, matrix)) = alpha_in_color_matrix(f, object, val)
+    {
+        set_object_field(f, object, class, color, matrix, None);
+    }
+}
+
+/// dd.exe keeps the alpha of an atom or image whose `color` is a matrix in the matrix's
+/// alpha term: `alpha = N` stores N/255 there, and a client draws such an appearance from
+/// its matrix (516.1689 served to the load client: `docs/NETWORK-PROTOCOL.md`, "Alpha of a
+/// colour matrix").
+/// Returns the colour field and the matrix it must now hold, when that differs.
+///
+/// [rustyond] `alpha` itself still holds the last value written. dd.exe reads it back from
+/// the matrix and leaves the colour word as it was before the matrix was assigned, so the
+/// word's alpha byte differs where dd.exe's is stale. A `/mutable_appearance` is left
+/// alone: dd.exe drops its matrix in some orders and keeps it in others.
+fn alpha_in_color_matrix(f: &Frame, object: u32, alpha: Val) -> Option<(u32, Val)> {
+    use crate::net::appearance::{color_matrix, ColorValue, MatrixEntry};
+    if alpha.tag != 0x2a {
+        return None;
+    }
+    let heap = f.heap();
+    let (field, list) = f.world.color_fields().iter()
+        .find_map(|&id| heap.get(object, id).filter(|v| v.tag == 0x28).map(|v| (id, v)))?;
+    let text = |id: u32| match f.world.strings.get(id as usize) {
+        Some(text) => text.clone(),
+        None => id.checked_sub(f.world.strings.len() as u32)
+            .and_then(|i| f.world.dyn_strings.borrow().get(i as usize).map(Cow::into_owned))
+            .unwrap_or_default(),
+    };
+    let entries: Vec<_> = f.list_items(list.data).into_iter().map(|item| match item.tag {
+        0x2a => MatrixEntry::Num(item.as_f32()),
+        0x06 => MatrixEntry::Color(super::colors::parse(&text(item.data)).map(|(rgb, alpha)| {
+            let [_, r, g, b] = rgb.to_be_bytes();
+            ([r, g, b], alpha)
+        })),
+        0x28 => MatrixEntry::Row(f.list_items(item.data).iter()
+            .map(|v| if v.tag == 0x2a { v.as_f32() } else { 0.0 }).collect()),
+        _ => MatrixEntry::Other,
+    }).collect();
+    let mut matrix = match color_matrix(&entries, [255; 4])? {
+        ColorValue::Matrix(matrix) => matrix,
+        ColorValue::Plain(rgba) => {
+            let mut matrix = [0.0; 20];
+            for (i, channel) in rgba.into_iter().enumerate() {
+                matrix[i * 5] = f32::from(channel) / 255.0;
+            }
+            matrix
+        }
+    };
+    let term = alpha.as_f32().trunc().clamp(0.0, 255.0) / 255.0;
+    if matrix[15] == term {
+        return None;
+    }
+    matrix[15] = term;
+    let items = matrix.iter().map(|v| Val::num(*v)).collect();
+    Some((field, Val { tag: 0x28, data: f.lists().create(items, false) }))
 }
 
 pub(crate) fn set_var(f: &mut Frame, v: Var, val: Val) {
@@ -3908,6 +3978,7 @@ pub(super) mod multi_vm_tests {
                 lighting: Default::default(),
                 has_planned_light_holders: Cell::new(false),
                 atom_fields: Default::default(),
+                color_fields: Default::default(),
                 particle_holders: Default::default(),
                 particles_epoch: Cell::new(0),
                 particle_classes: Default::default(),
@@ -4400,6 +4471,93 @@ pub(super) mod multi_vm_tests {
             &mut frame, 0, &mut vec![], 0);
         assert!(matches!(err, Err(ref message) if message == "Cannot modify null.alpha."));
         assert_eq!(frame.dbg_line, 83);
+    }
+
+    /// The cases of `docs/NETWORK-PROTOCOL.md`, "Alpha of a colour matrix".
+    #[test]
+    fn alpha_written_under_a_colour_matrix_goes_into_its_alpha_term() {
+        let fixture = TestFixture::new(&ProbeConfig::default());
+        let (alpha, color) = (fixture.id_of("alpha"), fixture.id_of("color"));
+        let class = |path: &str| fixture.class_paths.iter().position(|p| p == path).unwrap() as u32;
+        let (obj, image, mutable) = (class("/obj/probe"), class("/image"), class("/mutable_appearance"));
+        let vm = fixture.vm();
+        let _bound = vm.exec.bind_world(&vm.world);
+        let mut frame = vm.standalone_frame(WORLD, 0);
+        let list = |numbers: &[f32]| Val {
+            tag: 0x28,
+            data: vm.lists().create(numbers.iter().map(|n| Val::num(*n)).collect(), false),
+        };
+        let tint = |aa: f32| list(&[0.2, 0.1, 0.1, 0., 0.3, 0.3, 0.2, 0., 1., 0.4, 0.1, 0., 0., 0., 0., aa, 0., 0., 0., 0.]);
+        let mut write = |object: u32, field: u32, value: Val| {
+            frame.set_cache(Val::object(object));
+            set_var(&mut frame, Var::Field(field), value);
+        };
+        let held = |object: u32| {
+            let value = vm.heap().get(object, color).unwrap();
+            assert_eq!(value.tag, 0x28);
+            vm.lists().items(value.data).iter().map(Val::as_f32).collect::<Vec<_>>()
+        };
+
+        // A matrix, then alpha: the alpha term follows every write and the list given stays as it was.
+        let object = vm.heap().alloc(obj, &[]);
+        let given = tint(1.0);
+        write(object, color, given);
+        write(object, alpha, Val::num(128.0));
+        assert_eq!(held(object)[15], 128.0 / 255.0);
+        let untouched: Vec<f32> = vm.lists().items(given.data).iter().map(Val::as_f32).collect();
+        assert_eq!(untouched[15], 1.0);
+        assert_eq!(&held(object)[..15], &untouched[..15]);
+        assert_eq!(vm.heap().get(object, alpha), Some(Val::num(128.0)));
+        write(object, alpha, Val::num(0.0));
+        assert_eq!(held(object)[15], 0.0);
+        write(object, alpha, Val::num(300.0));
+        assert_eq!(held(object)[15], 1.0);
+
+        // Alpha, then a matrix: the matrix is taken as given.
+        let object = vm.heap().alloc(obj, &[]);
+        write(object, alpha, Val::num(128.0));
+        let given = tint(1.0);
+        write(object, color, given);
+        assert_eq!(vm.heap().get(object, color), Some(given));
+        // The same alpha written again still reaches the matrix.
+        write(object, alpha, Val::num(128.0));
+        assert_eq!(held(object)[15], 128.0 / 255.0);
+
+        // A matrix that already has the term written keeps its list.
+        let object = vm.heap().alloc(obj, &[]);
+        let given = tint(0.5);
+        write(object, color, given);
+        write(object, alpha, Val::num(255.0));
+        assert_eq!(held(object)[15], 1.0);
+        let now = vm.heap().get(object, color);
+        write(object, alpha, Val::num(255.0));
+        assert_eq!(vm.heap().get(object, color), now);
+
+        // Twelve numbers become the full matrix with its constants in the fifth row.
+        let object = vm.heap().alloc(obj, &[]);
+        write(object, color, list(&[0.2, 0.1, 0.1, 0.3, 0.3, 0.2, 1., 0.4, 0.1, 0.1, 0., 0.]));
+        write(object, alpha, Val::num(64.0));
+        let matrix = held(object);
+        assert_eq!(matrix.len(), 20);
+        assert_eq!((matrix[4], matrix[15], matrix[16]), (0.3, 64.0 / 255.0, 0.1));
+
+        // A plain colour is not touched.
+        let object = vm.heap().alloc(obj, &[]);
+        let red = Val { tag: 0x06, data: vm.alloc_string("#ff0000".into()) };
+        write(object, color, red);
+        write(object, alpha, Val::num(128.0));
+        assert_eq!(vm.heap().get(object, color), Some(red));
+
+        // An image follows the atom rule. A mutable appearance does not.
+        let object = vm.heap().alloc(image, &[]);
+        write(object, color, tint(1.0));
+        write(object, alpha, Val::num(128.0));
+        assert_eq!(held(object)[15], 128.0 / 255.0);
+        let object = vm.heap().alloc(mutable, &[]);
+        let given = tint(1.0);
+        write(object, color, given);
+        write(object, alpha, Val::num(128.0));
+        assert_eq!(vm.heap().get(object, color), Some(given));
     }
 
     #[test]

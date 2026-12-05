@@ -4317,6 +4317,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         lighting: Default::default(),
         has_planned_light_holders: Cell::new(false),
         atom_fields: Default::default(),
+        color_fields: Default::default(),
         particle_holders: Default::default(),
         particles_epoch: Cell::new(0),
         particle_classes: Default::default(),
