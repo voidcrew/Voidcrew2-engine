@@ -304,22 +304,6 @@ fn key_verb_body(id: u32, wide: bool, key: &str, mx: f32, my: f32, sx: f32, sy: 
     w.into_vec()
 }
 
-fn key_verb_body(id: u32, wide: bool, key: &str, mx: f32, my: f32, sx: f32, sy: f32) -> Vec<u8> {
-    let mut w = Writer::new();
-    w.u8(0x02).u8(0x00);
-    if wide {
-        w.u32le(id);
-    } else {
-        w.u16le(id as u16);
-    }
-    w.u8(0x08).u32le(0).u8(5);
-    w.u8(2).cstr(key);
-    for n in [mx, my, sx, sy] {
-        w.u8(1).u32le(n.to_bits());
-    }
-    w.into_vec()
-}
-
 fn parse_script(script: &str) -> Result<Vec<Action>, String> {
     let mut actions = Vec::new();
     for (i, line) in script.trim_start_matches('\u{feff}').lines().enumerate() {
