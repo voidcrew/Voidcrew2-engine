@@ -1,0 +1,4 @@
+#define PROBE "textconv"
+#include "textconv.dm"
+#include "textconv.dmm"
+#include "../_shared/oracle.dm"

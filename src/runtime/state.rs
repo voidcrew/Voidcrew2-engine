@@ -5043,5 +5043,71 @@ pub(super) mod multi_vm_tests {
         vm.dm_add_inplace(&f, lv, p0); // duplicate ignored
         assert_eq!(f.list_items(list), vec![p1, p0]);
     }
+
+    #[test]
+    fn text_conversion_matches_stock_for_datums_atoms_images_and_clients() {
+        let mut fixture = TestFixture::new(&ProbeConfig {
+            dmb_version: 516,
+            tag: "textconv fixture",
+            ..Default::default()
+        });
+        let add_class = |f: &mut TestFixture, path: &str, parent: usize| -> u32 {
+            let id = f.class_paths.len() as u32;
+            f.class_paths.push(path.into());
+            f.class_obj_names.push(path.rsplit('/').next().unwrap_or("").into());
+            f.class_parents.push(parent);
+            f.type_order.push(id as usize);
+            id
+        };
+        let datum_cls = add_class(&mut fixture, "/datum/verbs/menu/Preferences", 0);
+        let client_cls = add_class(&mut fixture, "/client", 0);
+        let image_cls = add_class(&mut fixture, "/image", 0);
+        let obj_cls = fixture.class_paths.iter().position(|p| p == "/obj/probe").unwrap() as u32;
+
+        let vm = fixture.vm();
+        let alloc = |cls: u32, kind: u8| -> Val {
+            let id = vm.heap().alloc(cls, kind);
+            Val::object(id)
+        };
+        let s = |txt: &str| Val { tag: 0x06, data: vm.alloc_string(txt.into()) };
+
+        // Plain datum: missing/null/numeric name -> type path; "" -> ""; text -> bare/articled.
+        let d = alloc(datum_cls, 0x20);
+        assert_eq!(vm.render_interpolation(d, 1, 0), "/datum/verbs/menu/Preferences");
+        assert_eq!(vm.render_interpolation(d, 1, 8), "/datum/verbs/menu/Preferences");
+        vm.set_field_by_name(d, "name", Val::null());
+        assert_eq!(vm.render_interpolation(d, 1, 0), "/datum/verbs/menu/Preferences");
+        vm.set_field_by_name(d, "name", Val::num(42.0));
+        assert_eq!(vm.render_interpolation(d, 1, 0), "/datum/verbs/menu/Preferences");
+        vm.set_field_by_name(d, "name", s(""));
+        assert_eq!(vm.render_interpolation(d, 1, 0), "");
+        vm.set_field_by_name(d, "name", s("widget"));
+        assert_eq!(vm.render_interpolation(d, 1, 0), "widget");
+        assert_eq!(vm.render_interpolation(d, 1, 8), "the widget");
+
+        // Atom: non-text/null name -> "".
+        let o = alloc(obj_cls, 0x09);
+        vm.set_field_by_name(o, "name", Val::null());
+        assert_eq!(vm.render_interpolation(o, 1, 0), "");
+        vm.set_field_by_name(o, "name", Val::num(7.0));
+        assert_eq!(vm.render_interpolation(o, 1, 0), "");
+        vm.set_field_by_name(o, "name", s("crate"));
+        assert_eq!(vm.render_interpolation(o, 1, 0), "the crate");
+
+        // Image: unset/null/num name -> ""; text name -> bare/articled.
+        let im = alloc(image_cls, 0x20);
+        assert_eq!(vm.render_interpolation(im, 1, 0), "");
+        vm.set_field_by_name(im, "name", Val::num(7.0));
+        assert_eq!(vm.render_interpolation(im, 1, 0), "");
+        vm.set_field_by_name(im, "name", s("spark"));
+        assert_eq!(vm.render_interpolation(im, 1, 0), "spark");
+        assert_eq!(vm.render_interpolation(im, 1, 8), "the spark");
+
+        // Client: always uses key even when `var/name` is set.
+        let c = alloc(client_cls, 0x20);
+        vm.set_field_by_name(c, "key", s("Guest"));
+        vm.set_field_by_name(c, "name", s("custom"));
+        assert_eq!(vm.render_interpolation(c, 1, 0), "Guest");
+    }
 }
 

@@ -258,25 +258,52 @@ impl<'a> Vm<'a> {
         if self.class_is_generator(class) {
             return self.generator_value(value).and_then(|g| self.generator_text(g)).unwrap_or_default();
         }
-        // BYOND stringifies a `/client` as its display `key`, not its type path
-        // or `name`. TG's adminwho interpolates the client object directly, so
-        // without this it renders `/client` instead of e.g. `Guest`.
-        let client_key = self.class_is_client(class)
-            .then(|| self.field_by_name(value, "key"))
-            .flatten()
-            .filter(|key| key.tag != 0x00);
-        let name = converted.or(client_key).or_else(|| self.heap().get(value.data, self.name_id));
-        let Some(name) = name else { return path.to_owned() };
         let atom = matches!(self.world.class_tags.get(class as usize), Some(0x08..=0x0B));
-        if !atom && !articled {
+        let is_client = self.class_is_client(class);
+        if let Some(name) = converted {
+            if !atom && !articled {
+                return self.render_val(&name);
+            }
+            let plural = (atom || is_client)
+                && self.field_by_name(value, "gender").is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == "plural");
+            return self.article_text(name, code, article, plural);
+        }
+        // BYOND stringifies a `/client` as its display `key`, never its `name`
+        // var or type path. TG's adminwho interpolates the client directly.
+        if is_client {
+            let Some(key) = self.field_by_name(value, "key").filter(|v| v.tag == 0x06) else {
+                return String::new();
+            };
+            if !articled {
+                return self.render_val(&key);
+            }
+            let plural = self.field_by_name(value, "gender").is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == "plural");
+            return self.article_text(key, code, article, plural);
+        }
+        let name = self.heap().get(value.data, self.name_id).filter(|v| v.tag == 0x06);
+        if atom {
+            let Some(name) = name else { return String::new() };
+            let plural = self.field_by_name(value, "gender").is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == "plural");
+            return self.article_text(name, code, article, plural);
+        }
+        if self.is_image_family(class) {
+            let Some(name) = name else { return String::new() };
+            return if articled {
+                self.article_text(name, code, article, false)
+            } else {
+                self.render_val(&name)
+            };
+        }
+        // Plain `/datum`: uses `name` only when it is a text string (including "");
+        // missing, null, or non-text `name` falls back to its type path (dd.exe).
+        let Some(name) = name else { return path.to_owned() };
+        if !articled {
             return self.render_val(&name);
         }
         // dd.exe's GetLocGendId reads gender for atoms (value types 1..=4) and
         // clients (type 5); every other datum gets gender 0. A /datum with
         // gender = PLURAL therefore still takes "a"/"A", not "some"/"Some".
-        let has_gender = atom || self.class_is_client(class);
-        let plural = has_gender && self.field_by_name(value, "gender").is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == "plural");
-        self.article_text(name, code, article, plural)
+        self.article_text(name, code, article, false)
     }
 
     /// A name with the article `article` asks for: none for a proper noun (a `\proper`
