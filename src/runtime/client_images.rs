@@ -31,7 +31,7 @@ pub(crate) enum ImageEvent {
     /// `image` entered `client`'s list (dd.exe sends `0x0033`). The field
     /// snapshot is its look at that moment: animate() can change the live
     /// object before the network pass sends the create frame.
-    Add { client: u32, image: u32, fields: Rc<Fields>, order: u64 },
+    Add { client: u32, image: u32, fields: Rc<Fields>, order: u64, send_time: f64 },
     /// `image` left `client`'s list (dd.exe queues it for `0x0034`).
     Remove { client: u32, image: u32, order: u64 },
     /// `image`'s appearance or loc changed (`0x0035` to every client holding it).
@@ -70,6 +70,10 @@ enum WireImageState {
 pub(crate) struct ClientImages {
     by_list: HashMap<u32, u32>,
     by_client: HashMap<u32, u32>,
+    /// Before the first drawable burst, membership is hydrated from the live list.
+    /// Keep the clock at which each current member was added, even if its ordered
+    /// event was drained during an earlier pass. Discard this table on hydration.
+    initial_add_times: HashMap<u32, HashMap<u32, f64>>,
     events: Vec<ImageEvent>,
     visual_vars: HashMap<u32, bool>,
     loc_var: Option<u32>,
@@ -141,12 +145,18 @@ impl<'a> Vm<'a> {
         let mut images = self.client_images.borrow_mut();
         images.by_list.insert(list, client);
         images.by_client.insert(client, list);
+        images.initial_add_times.entry(client).or_default();
+    }
+
+    pub(crate) fn take_initial_image_times(&self, client: u32) -> HashMap<u32, f64> {
+        self.client_images.borrow_mut().initial_add_times.remove(&client).unwrap_or_default()
     }
 
     /// The client is gone: its list is an ordinary dead list from now on, and
     /// nothing queued for it is sent.
     pub(crate) fn forget_client_images(&self, client: u32) {
         let mut images = self.client_images.borrow_mut();
+        images.initial_add_times.remove(&client);
         if let Some(list) = images.by_client.remove(&client) {
             images.by_list.remove(&list);
         }
@@ -271,11 +281,16 @@ impl<'a> Vm<'a> {
             let lists = f.lists();
             if !lists.contains(list, item) {
                 lists.append(list, &[item], &[]);
+                let send_time = self.world.time.get();
+                if let Some(times) = self.client_images.borrow_mut().initial_add_times.get_mut(&client) {
+                    times.insert(item.data, send_time);
+                }
                 self.push_image_event(ImageEvent::Add {
                     client,
                     image: item.data,
                     fields: Rc::new(self.fields_of(item.data)),
                     order: self.world.next_vm_order(),
+                    send_time,
                 });
             }
         }
@@ -299,6 +314,9 @@ impl<'a> Vm<'a> {
         let items = lists.items(list);
         let Some(at) = items.iter().position(|v| *v == item) else { return false };
         lists.cut(list, at..at + 1);
+        if let Some(times) = self.client_images.borrow_mut().initial_add_times.get_mut(&client) {
+            times.remove(&item.data);
+        }
         self.push_image_event(ImageEvent::Remove {
             client,
             image: item.data,
@@ -496,6 +514,30 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_viewer_keeps_only_current_add_times_until_its_first_burst() {
+        crate::runtime::with_test_vm(|vm| {
+            let frame = vm.standalone_frame(WORLD, 0);
+            let image = vm.new_image(&frame, &[], Val::null()).unwrap();
+            let list = vm.lists().create_pinned(vec![], false);
+            vm.register_client_images(100, list);
+            vm.world.time.set(10.0);
+            vm.client_images_add(&frame, list, image).unwrap();
+            drop(vm.take_plain_image_events());
+            assert!(vm.client_images_remove(&frame, list, image));
+            assert!(vm.client_images.borrow().initial_add_times[&100].is_empty());
+            vm.world.time.set(13.5);
+            vm.client_images_add(&frame, list, image).unwrap();
+            drop(vm.take_plain_image_events());
+            vm.world.time.set(14.5);
+            assert_eq!(vm.take_initial_image_times(100), HashMap::from([(image.data, 13.5)]));
+            assert!(!vm.client_images.borrow().initial_add_times.contains_key(&100));
+            vm.forget_client_images(100);
+            vm.register_client_images(100, list);
+            assert!(vm.take_initial_image_times(100).is_empty(), "reused client id has a fresh clock table");
+        });
+    }
 
     #[test]
     fn object_cleanup_notifies_only_registered_wire_images_once() {

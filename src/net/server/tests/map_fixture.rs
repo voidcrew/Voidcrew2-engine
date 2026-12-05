@@ -196,6 +196,7 @@ fn fixture(
                 .unwrap()
                 .clone();
             server.pending_image_frames.push(PendingImageFrame {
+                added_at: None,
                 order: 20,
                 conn: 20,
                 frame: Out::Create {

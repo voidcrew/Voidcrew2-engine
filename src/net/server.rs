@@ -73,6 +73,9 @@ impl TerrainAnimation {
 /// image create.
 struct PendingImageFrame {
     order: u64,
+    /// Effective send clock of an explicit image add, which can precede the
+    /// viewer's first drawable map pass.
+    added_at: Option<f64>,
     conn: u64,
     frame: super::images::Out,
     /// Atom records named by this frame's `vis_contents`, sent after it. Stock
@@ -4178,6 +4181,7 @@ impl Server {
         }
         let conn_of: HashMap<u32, u64> = ready.iter().map(|&(_, conn, client)| (client, conn)).collect();
         let mut events: Vec<Event> = Vec::new();
+        let mut add_clocks = HashMap::new();
         for &(conn, _) in &fresh {
             self.images.held.insert(conn, Held::default());
         }
@@ -4185,8 +4189,11 @@ impl Server {
         for event in vm_events {
             use crate::runtime::ImageEvent;
             let mapped = match event {
-                ImageEvent::Add { client, image, fields, order } => conn_of.get(&client)
-                    .map(|&conn| Event::Add { conn, object: image, fields, order }),
+                ImageEvent::Add { client, image, fields, order, send_time } => conn_of.get(&client)
+                    .map(|&conn| {
+                        add_clocks.insert(order, send_time);
+                        Event::Add { conn, object: image, fields, order }
+                    }),
                 ImageEvent::Remove { client, image, order } => conn_of.get(&client)
                     .map(|&conn| Event::Remove { conn, object: image, order }),
                 ImageEvent::Update { image, fields, order, .. } => {
@@ -4207,9 +4214,14 @@ impl Server {
         // an add in Login followed by more animate() calls. Fill only missing images
         // accumulated before the connection was ready. replay ignores duplicate adds.
         for &(conn, client) in &fresh {
-            let order = vm.world.next_vm_order();
-            events.extend(client_image_objects(vm, client).into_iter()
-                .map(|object| Event::add(vm, conn, object, order)));
+            let times = vm.take_initial_image_times(client);
+            for object in client_image_objects(vm, client) {
+                let order = vm.world.next_vm_order();
+                if let Some(&time) = times.get(&object) {
+                    add_clocks.insert(order, time);
+                }
+                events.push(Event::add(vm, conn, object, order));
+            }
         }
         let order: Vec<u64> = ready.iter().map(|&(_, conn, _)| conn).collect();
         let prepared = self.prepare_recorded_looks(vm, events.iter().filter_map(|e| match e {
@@ -4271,7 +4283,7 @@ impl Server {
             } else {
                 None
             };
-            PendingImageFrame { order, conn, frame, children, retracted }
+            PendingImageFrame { order, added_at: add_clocks.get(&order).copied(), conn, frame, children, retracted }
         }).collect();
         self.images.held = held;
         for &(_, conn, client) in &ready {
@@ -4347,6 +4359,7 @@ impl Server {
     fn send_image_frame(&mut self, pending: PendingImageFrame, send_time: f64) {
         let Some(world) = self.world.as_ref() else { return };
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == pending.conn) else { return };
+        let send_time = pending.added_at.unwrap_or(send_time);
         let replay = if let super::images::Out::Create { image, .. } = &pending.frame {
             let steps = self.animations.before_create(image.object, pending.order);
             (!steps.is_empty()).then(|| (image.object, image.image_id, image.appid, AnimFrame {
@@ -11011,6 +11024,7 @@ mod tests {
                 let image = WireImage {object, image_id:n+1, appid:0xffff, loc_kind:0, loc_id:0, vis:vec![]};
                 server.images.held.entry(id.into()).or_default().add(image.clone());
                 server.pending_image_frames.push(PendingImageFrame {
+                    added_at: None,
                     conn:id.into(), order:call, frame:Out::Modify(image.clone()), children:vec![], retracted:None
                 });
                 updates.insert(call, vec![(id.into(),image)]);
@@ -11855,6 +11869,7 @@ mod tests {
         a.read_until(S2C_INVIEW);
         let (appid, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x77]);
         server.pending_image_frames.push(super::PendingImageFrame {
+            added_at: None,
             order: 20,
             conn,
             frame: Out::Create { image: WireImage {
@@ -11929,6 +11944,7 @@ mod tests {
         let (child_appid, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x88]);
         let (reference, key) = server.world.as_mut().unwrap().refs.ensure(Table::Obj, 954);
         server.pending_image_frames.push(super::PendingImageFrame {
+            added_at: None,
             order: 20,
             conn,
             frame: Out::Create { image: WireImage {
@@ -11977,6 +11993,7 @@ mod tests {
         // holder image and its vis_contents children. The child cannot be named
         // by the first frame, so it needs the cached list when its record lands.
         server.pending_image_frames.push(super::PendingImageFrame {
+            added_at: None,
             order: 20,
             conn,
             frame: Out::Create { image: WireImage {
@@ -12026,6 +12043,7 @@ mod tests {
         server.clients[0].hold(Table::Obj, &child);
         server.clients[0].image_children.insert(954, (Table::Obj, reference));
         server.pending_image_frames.push(super::PendingImageFrame {
+            added_at: None,
             order: 20,
             conn,
             frame: Out::Delete(vec![WireImage {
@@ -12073,6 +12091,7 @@ mod tests {
         server.clients[0].hold(Table::Obj, &child);
         server.clients[0].image_children.insert(954, (Table::Obj, reference));
         server.pending_image_frames.push(super::PendingImageFrame {
+            added_at: None,
             order: 20,
             conn,
             frame: Out::Delete(vec![WireImage {
@@ -12182,13 +12201,13 @@ mod tests {
             assert!(server.bind_target(conn, target, None));
             server.poll(Duration::ZERO).unwrap();
         };
-        let add = |server: &mut Server, conn, order| {
+        let add = |server: &mut Server, conn, order, added_at| {
             let object = 700;
             server.images.held.entry(conn).or_default();
             let event = Event::Add { conn, object, fields: Default::default(), order };
             let image = WireImage { object, image_id: 23, appid: 3, loc_kind: 0, loc_id: 0xffff, vis: vec![] };
             for (order, conn, frame) in replay(&mut server.images.held, &[conn], &[event], |_, _| Some(image.clone())) {
-                server.pending_image_frames.push(PendingImageFrame { order, conn, frame, children: vec![], retracted: None });
+                server.pending_image_frames.push(PendingImageFrame { order, added_at, conn, frame, children: vec![], retracted: None });
             }
         };
         let check = |frames: &[(u16, Vec<u8>)], fresh, steps, delay| {
@@ -12204,7 +12223,7 @@ mod tests {
         let conn_a = server.clients.last().unwrap().conn_id;
         bind(&mut server, conn_a, 900);
         a.read_until(S2C_STAT_PANEL);
-        add(&mut server, conn_a, 13);
+        add(&mut server, conn_a, 13, None);
         let calls = [(1, 10, false, &b"A"[..], &b"B"[..]),
                      (2, 11, true, &b"B"[..], &b"C"[..]),
                      (3, 14, true, &b"C"[..], &b"D"[..])];
@@ -12218,10 +12237,10 @@ mod tests {
         let conn_b = server.clients.last().unwrap().conn_id;
         bind(&mut server, conn_b, 901);
         b.read_until(S2C_STAT_PANEL);
-        add(&mut server, conn_b, 20);
+        add(&mut server, conn_b, 20, Some(11.5));
         server.send_animation_frames(Vec::new(), 12.0);
         server.poll(Duration::ZERO).unwrap();
-        check(&b.read_until(S2C_IMAGE_CREATE), 1, 3, -2.0);
+        check(&b.read_until(S2C_IMAGE_CREATE), 1, 3, -1.5);
         assert!(b.nothing_pending());
     }
 
