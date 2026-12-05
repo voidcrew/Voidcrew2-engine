@@ -15,6 +15,7 @@ mod binary;
 mod bytecode;
 mod commands;
 mod serve_samples;
+mod slow_tick;
 mod latency;
 mod load_client;
 mod tgui_trace;
@@ -949,8 +950,12 @@ fn refresh_client_huds(
     let _pressure = serve_samples::Phase::Hud.enter();
     let _wire = serve_samples::WireStage::Hud.time();
     let _send = serve_samples::SendTimer::start(false);
+    let screens = slow_tick::span("hud_screens");
     server.refresh_client_huds(vm, resources);
+    drop(screens);
+    let images = slow_tick::span("hud_client_images");
     server.refresh_client_images(vm, resources);
+    drop(images);
     server.map_checkpoint("hud", vm);
 }
 
@@ -4819,6 +4824,8 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 commands.enable_timing(serve_timing_enabled());
                 let mut capture = profiler::Control::from_env(vm.proc_paths);
                 let mut samples = serve_samples::Window::from_env();
+                let mut slow_ticks = slow_tick::Recorder::from_env();
+                let mut last_active = std::time::Duration::ZERO;
                 let mut previous_poll = std::time::Instant::now();
                 // VM and map-send time since the current tick began, for
                 // `world.cpu` and `world.map_cpu`.
@@ -4867,8 +4874,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         previous_poll = std::time::Instant::now();
                     }
                     let network_poll = profiler::stage("network poll (includes wait)");
+                    let poll_span = slow_tick::span("network_poll_and_jobs");
                     server.set_command_room(&commands);
                     let poll_result = server.poll_with_jobs(wait, Some(&vm.engine.jobs));
+                    drop(poll_span);
                     drop(network_poll);
                     if let Err(e) = poll_result {
                         eprintln!("[net] fatal server error; stopping serve loop: {e}");
@@ -4917,6 +4926,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         if let Some(samples) = &mut samples {
                             samples.tick(interval, busy, &vm, &server, &commands);
                         }
+                        if let Some(slow) = &mut slow_ticks {
+                            slow.period(vm.now.get(), vm.world.time.get(), interval, last_active, vm.proc_paths);
+                        }
                         busy = std::time::Duration::ZERO;
                         map_busy = std::time::Duration::ZERO;
                         let animation_clock_gap = f64::from(vm.world.tick_lag.get());
@@ -4956,9 +4968,13 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         drop(vm_phase);
                         drop(world_work);
                         let vm_time = vm_started.map(|started| started.elapsed());
-                        if let Some(census) = &mut census { census.poll(&vm, Some(&server)); }
-                        vm.log_memory("serve-tick");
+                        {
+                            let _span = slow_tick::span("census_and_memory_log");
+                            if let Some(census) = &mut census { census.poll(&vm, Some(&server)); }
+                            vm.log_memory("serve-tick");
+                        }
                         let map_started = std::time::Instant::now();
+                        let map_span = slow_tick::span("map_send");
                         // DD sends the early client.screen/HUD 0x76 refresh before
                         // map sync. The late vis 0xd8 stays after object frames,
                         // inside flush_map_mutations.
@@ -4967,6 +4983,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
                         let map_time = map_started.elapsed() + publish_outbound(&mut server, &vm, true);
+                        drop(map_span);
                         map_busy += map_time;
                         vm.world.dm_profile.record_sendmaps(map_time);
                         flush_verb_updates(&mut server, &vm);
@@ -4988,6 +5005,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         }
                         drop(_tick_work);
                         let active = tick_started.elapsed();
+                        last_active = active;
                         metrics::record(Stage::Tick, active);
                         if serve_timing_enabled() && active > std::time::Duration::from_millis(50) {
                             eprintln!("[serve-overrun] tick={} world_time={} active_us={} map_us={}",

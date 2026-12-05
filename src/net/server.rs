@@ -4265,15 +4265,22 @@ impl Server {
         let plain = vm.take_plain_image_events();
         let animate_images = vm.take_animate_image_events();
         let dirty = self.image_dirty_connections(&plain, &animate_images);
+        let refresh_span = crate::slow_tick::span("images_refresh");
         self.refresh_client_images_events(vm, &config.resources, plain);
+        drop(refresh_span);
+        let update_span = crate::slow_tick::span("images_animate_updates");
         let update_frames = self.record_animate_image_updates(vm, &config.resources, animate_images);
+        drop(update_span);
         let animations = if images_only { vm.take_image_animations() } else { vm.take_animations() };
         let animation_phase = crate::serve_samples::Phase::Animations.enter();
         let animation_timer = crate::serve_samples::WireStage::Animations.time();
         self.send_animations(vm, animations, &update_frames);
         drop(animation_timer);
         drop(animation_phase);
+        let frames_span = crate::slow_tick::span("image_frames");
         self.flush_image_frames();
+        drop(frames_span);
+        let children_span = crate::slow_tick::span("image_publication_children");
         if let Some(world) = self.world.as_mut() {
             self.images.finish_publication(world, vm.take_deleted_wire_images(), |object| vm.released_wire_image(object));
         }
@@ -4285,6 +4292,7 @@ impl Server {
         // was republished earlier in this pass can finally carry its new look.
         self.flush_image_child_deltas();
         if let Some(world) = &mut self.world { self.image_child_looks.finish(world, &desired); }
+        drop(children_span);
         self.send_map_table_refresh(dirty);
     }
 
@@ -4359,6 +4367,28 @@ impl Server {
             _ => None,
         }));
         let Some(world) = self.world.as_mut() else { return frames };
+        // Which links hold each updated image, and where, in the order the links are
+        // walked. One pass over the held lists instead of a scan per event and link:
+        // a landing picture writes ~30k image looks to ~1k images held by 8 links.
+        // Replacing a held image in place moves nothing, so the positions stay valid.
+        let updated: HashSet<u32> = events.iter().filter_map(|event| match event {
+            ImageEvent::Update { image, .. } => Some(*image),
+            _ => None,
+        }).collect();
+        let mut holders: HashMap<u32, Vec<(u64, usize)>> = HashMap::new();
+        if !updated.is_empty() {
+            for (&conn, held) in &self.images.held {
+                for (at, held_image) in held.images.iter().enumerate() {
+                    let object = held_image.object;
+                    if !updated.contains(&object) || !held.targets().contains_key(&object) { continue; }
+                    let links = holders.entry(object).or_default();
+                    // position() found the first entry for an object.
+                    if links.last().is_none_or(|&(last, _)| last != conn) {
+                        links.push((conn, at));
+                    }
+                }
+            }
+        }
         let mut recycled = Vec::new();
         for event in events {
             let ImageEvent::Update { image, fields, call_id, .. } = event else { continue };
@@ -4366,11 +4396,11 @@ impl Server {
                 vm, resources, world, image, &fields,
                 prepared.get(&(image, std::rc::Rc::as_ptr(&fields) as usize)), &mut recycled,
             ) else { continue };
-            for (conn, held) in self.images.held.iter_mut() {
-                if !held.targets().contains_key(&image) { continue; }
-                let Some(at) = held.images.iter().position(|i| i.object == image) else { continue };
+            let Some(links) = holders.get(&image) else { continue };
+            for &(conn, at) in links {
+                let Some(held) = self.images.held.get_mut(&conn) else { continue };
                 held.replace(at, record.clone());
-                frames.entry(call_id).or_insert_with(Vec::new).push((*conn, record.clone()));
+                frames.entry(call_id).or_insert_with(Vec::new).push((conn, record.clone()));
             }
         }
         for appid in recycled {
@@ -5521,6 +5551,7 @@ impl Server {
         let now = vm.world.time.get();
         let send_time = now;
         let config = Arc::clone(&self.config);
+        let prepare_span = crate::slow_tick::span("anim_prepare_looks");
         let prepared = self.prepare_recorded_looks(vm, updates.iter().flat_map(|update| {
             let object = update.object;
             update.steps.iter().flat_map(move |step| {
@@ -5532,6 +5563,8 @@ impl Server {
                 })
             })
         }));
+        drop(prepare_span);
+        let bodies_span = crate::slow_tick::span("anim_step_bodies");
         let mut inputs = Vec::with_capacity(updates.len());
         // Overlay ids interning recycled while step bodies were built.
         let mut fresh = Vec::new();
@@ -5569,13 +5602,38 @@ impl Server {
                 fresh.append(&mut sink.recycled);
                 body
             };
+            // A step whose uid is cached keeps its interned ids (send_animation_frames_with
+            // takes them by uid), so its bodies would be built only to be dropped. A capture
+            // records every input body, so it still builds them all.
+            let cached = if self.capture_dir.is_none() { self.animations.cached_uids(object) } else { Default::default() };
+            // A plain image body is a pure function of its fields. In a chain a step usually
+            // starts from the fields the previous step ended on: reuse that body.
+            let pure = image && !on_hud;
+            let mut last_to: Option<(std::rc::Rc<crate::runtime::animate::StepFields>, Option<Vec<u8>>)> = None;
             let steps = if animatable {
-                update.steps.iter().map(|step| AnimStepInput {
+                update.steps.iter().map(|step| {
+                    let kept = cached.contains(&step.uid);
+                    let from = if kept {
+                        None
+                    } else if let (Some((previous, body)), Some(fields), None) = (&last_to, step.from.as_ref(), step.from_filters.as_ref())
+                        && (std::rc::Rc::ptr_eq(previous, fields) || previous.entries().eq(fields.entries()))
+                    {
+                        body.clone()
+                    } else {
+                        build(step.from.as_ref(), step.from_filters.as_ref())
+                    };
+                    let to = if kept { None } else { build(step.to.as_ref(), step.to_filters.as_ref()) };
+                    last_to = match (&step.to, &step.to_filters) {
+                        (Some(fields), None) if pure && !kept => Some((std::rc::Rc::clone(fields), to.clone())),
+                        _ => None,
+                    };
+                    (step, from, to)
+                }).collect::<Vec<_>>().into_iter().map(|(step, from, to)| AnimStepInput {
                     uid: step.uid,
                     call_id: step.call_id,
                     continued: step.continued,
-                    from: build(step.from.as_ref(), step.from_filters.as_ref()),
-                    to: build(step.to.as_ref(), step.to_filters.as_ref()),
+                    from,
+                    to,
                     step: WireAnimStep {
                         from: 0xffff,
                         to: 0xffff,
@@ -5599,6 +5657,8 @@ impl Server {
         for id in fresh {
             self.invalidate_appid(id);
         }
+        drop(bodies_span);
+        let _frames_span = crate::slow_tick::span("anim_frames");
         self.send_animation_frames_with(inputs, send_time, now, image_updates);
     }
 

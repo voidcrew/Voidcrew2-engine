@@ -28,6 +28,15 @@ pub(crate) fn collect_thread() {
     unsafe { mi_collect(true) }
 }
 
+/// The game-thread collect after a planet unload. Not forced: a forced collect
+/// also decommits every free arena slice at once (30-55 ms on the game thread in
+/// each unload tick with 40 players); mimalloc's own delayed purge and the idle
+/// worker purges return those slices later.
+pub(crate) fn collect_game_thread() {
+    let _span = crate::slow_tick::span("allocator_purge");
+    unsafe { mi_collect(false) }
+}
+
 #[derive(Default, Copy, Clone)]
 struct Bin { pages: usize, slots: usize, used: usize, sparse: usize }
 

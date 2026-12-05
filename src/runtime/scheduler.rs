@@ -472,6 +472,7 @@ impl<'a> Vm<'a> {
             }
             let _site = self.exec.track_proc(frames[k].proc);
             let _profile = self.round_profile.as_ref().map(|p| p.enter(self, frames[k].proc, &[], true));
+            let _slow = crate::slow_tick::enter(frames[k].proc);
             let mut c = frames[k].clone();
             if let Some(v) = value.take() {
                 match c.action {

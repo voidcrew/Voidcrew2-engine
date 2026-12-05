@@ -19,7 +19,22 @@ thread_local! {
     static WIRE_STAGES: Cell<[Duration; WireStage::COUNT]> =
         const { Cell::new([Duration::ZERO; WireStage::COUNT]) };
     static PRESSURE_ENABLED: Cell<bool> = const { Cell::new(false) };
+    // Stage timers for the slow-tick record, and their never-reset totals.
+    static STAGES_ON: Cell<bool> = const { Cell::new(false) };
+    static WIRE_TOTALS: Cell<[Duration; WireStage::COUNT]> =
+        const { Cell::new([Duration::ZERO; WireStage::COUNT]) };
 }
+
+pub(crate) const WIRE_STAGE_COUNT: usize = WireStage::COUNT;
+pub(crate) const WIRE_STAGE_NAMES: [&str; WireStage::COUNT] = ["stale_image_looks", "unheld_images", "retired_animations",
+    "hud", "views", "mutations", "visibility", "images", "animations",
+    "map_prepare", "map_workers", "verbs", "outbound",
+    "dm_command_dispatch", "dm_topic_dispatch", "dm_client_stat", "dm_client_login",
+    "vm_drain", "world_tick", "job_collection", "command_drain", "tick_collector"];
+
+pub(crate) fn enable_stage_timers() { STAGES_ON.set(true); }
+
+pub(crate) fn wire_stage_totals() -> [Duration; WireStage::COUNT] { WIRE_TOTALS.get() }
 
 pub(crate) fn sampling() -> bool { ENABLED.get() }
 
@@ -92,15 +107,11 @@ impl WireStage {
     const COUNT: usize = Self::TickCollector as usize + 1;
 
     pub(crate) fn time(self) -> Option<WireStageTimer> {
-        ENABLED.get().then(|| WireStageTimer(self, Instant::now()))
+        (ENABLED.get() || STAGES_ON.get()).then(|| WireStageTimer(self, Instant::now()))
     }
 
     fn take() -> serde_json::Value {
-        let names = ["stale_image_looks", "unheld_images", "retired_animations",
-            "hud", "views", "mutations", "visibility", "images", "animations",
-            "map_prepare", "map_workers", "verbs", "outbound",
-            "dm_command_dispatch", "dm_topic_dispatch", "dm_client_stat", "dm_client_login",
-            "vm_drain", "world_tick", "job_collection", "command_drain", "tick_collector"];
+        let names = WIRE_STAGE_NAMES;
         let times = WIRE_STAGES.replace([Duration::ZERO; Self::COUNT]);
         names.into_iter().zip(times).map(|(name, time)| {
             (name.to_owned(), json!(time.as_micros() as u64))
@@ -112,9 +123,13 @@ pub(crate) struct WireStageTimer(WireStage, Instant);
 
 impl Drop for WireStageTimer {
     fn drop(&mut self) {
+        let elapsed = self.1.elapsed();
         let mut times = WIRE_STAGES.get();
-        times[self.0 as usize] += self.1.elapsed();
+        times[self.0 as usize] += elapsed;
         WIRE_STAGES.set(times);
+        let mut totals = WIRE_TOTALS.get();
+        totals[self.0 as usize] += elapsed;
+        WIRE_TOTALS.set(totals);
     }
 }
 
