@@ -239,7 +239,7 @@ impl WorldRead<'_> {
             for i in first..(first + size).min(self.tile_slots()) {
                 if let Some(id) = self.tile_slot(i) { self.own_fields(id, &mut visit); }
             }
-        } else {
+        } else if !self.objects.read(self.token).value_page_empty(page) {
             for i in first..(first + size).min(self.arena_len()) {
                 self.allocated_arena_fields(i as u32, &mut visit);
             }

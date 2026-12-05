@@ -319,6 +319,10 @@ impl Level {
     fn write(&mut self, id: u32, cell: Cell) {
         let (chunk, index) = slot(id);
         self.value_pages.invalidate(usize::from(chunk));
+        self.store_cell(chunk, index, cell);
+    }
+
+    fn store_cell(&mut self, chunk: u16, index: usize, cell: Cell) {
         if cell != self.uniform || self.chunks.get(chunk).is_some() {
             self.chunks.slot_mut(chunk).get_or_insert(Chunk::Uniform(self.uniform)).write(index, cell);
         }
@@ -1440,7 +1444,7 @@ impl TileMap {
         let Some(level) = levels.get_mut(zi) else {
             return;
         };
-        let chunk = slot(id).0;
+        let (chunk, index) = slot(id);
         let old = level.movable_counts.remove(&id).unwrap_or(0);
         if n != 0 {
             level.movable_counts.insert(id, n);
@@ -1452,7 +1456,9 @@ impl TileMap {
         }
         let mut cell = level.cell(id);
         cell.flags = (cell.flags & !F_CONTENTS) | if n > 0 { F_CONTENTS } else { 0 };
-        level.write(id, cell);
+        // The frozen field visitor never reads F_CONTENTS. All field,
+        // binding, class, area and image writes retain their invalidation.
+        level.store_cell(chunk, index, cell);
     }
     pub(crate) fn movables_in(&self, z: u16, x: u16, y: u16, w: u16, h: u16) -> u32 {
         let levels = self.levels.borrow();

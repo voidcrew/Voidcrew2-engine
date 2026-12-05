@@ -1016,6 +1016,8 @@ impl Vm<'_> {
                 let objects_range = range.start.min(objects)..range.end.min(objects);
                 let tiles_range = range.start.max(tiles_start)..range.end;
                 if cached_pages {
+                    let mut used_here = 0u64;
+                    let mut walked_here = 0u64;
                     let object_pages = objects_range.clone().step_by(PAGE).map(|i| (false, i / PAGE));
                     let tile_pages = tiles_range.clone().step_by(PAGE).map(|i| (true, (i - tiles_start) / PAGE));
                     for (tile, page) in object_pages.chain(tile_pages) {
@@ -1026,7 +1028,7 @@ impl Vm<'_> {
                                 for &(tag, data) in held { value(Val { tag, data }, &mut marked); }
                                 names += field_names;
                                 values += fields;
-                                pages_used.fetch_add(1, Relaxed);
+                                used_here += 1;
                                 continue;
                             }
                         }
@@ -1034,8 +1036,10 @@ impl Vm<'_> {
                             if let Some(i) = field.checked_sub(statics) { names += 1; set(&strings, i as usize); }
                             value(v, &mut values);
                         });
-                        pages_walked.fetch_add(1, Relaxed);
+                        walked_here += 1;
                     }
+                    if used_here != 0 { pages_used.fetch_add(used_here, Relaxed); }
+                    if walked_here != 0 { pages_walked.fetch_add(walked_here, Relaxed); }
                 } else {
                     for index in objects_range.chain(tiles_range) {
                         let (mut slot_any, mut print, mut slot_values) = (false, 0xcbf2_9ce4_8422_2325u64, 0u64);

@@ -132,6 +132,23 @@ impl ObjectArena {
     }
     pub(crate) fn history_bytes(&self) -> usize { self.creation.bytes() }
 
+    /// A mark page spans two sparse index pages. Neither owns any rows when
+    /// both entries are absent. The direct prefix and recent tail bypass that
+    /// index, and their boundaries need not be aligned to a mark page.
+    pub(crate) fn value_page_empty(&self, page: usize) -> bool {
+        let first = page * BLOCK;
+        let end = (first + BLOCK).min(self.issued);
+        if first >= end { return true; }
+        for index in (first / PAGE)..end.div_ceil(PAGE) {
+            if self.rows.pages.get(index).is_some_and(Option::is_some) { return false; }
+        }
+        let direct_end = end.min(self.direct.len());
+        if first < direct_end && self.direct[first..direct_end].iter().any(Option::is_some) { return false; }
+        let base = self.issued - self.recent.len();
+        let recent_first = first.max(base);
+        recent_first >= end || self.recent[recent_first - base..end - base].iter().all(Option::is_none)
+    }
+
     #[inline]
     pub(crate) fn get(&self, id: usize) -> Option<&ObjSlot> {
         if let Some(entry) = self.direct.get(id) { return entry.as_ref(); }
@@ -296,6 +313,38 @@ impl ObjectArena {
         if row != self.stored {
             self.rows.set(moved.fields.0.owner() as usize, row as u32);
             self.blocks[row / BLOCK][row % BLOCK] = moved;
+        }
+    }
+}
+
+#[cfg(test)]
+mod value_page_tests {
+    use super::*;
+
+    #[test]
+    fn empty_pages_match_logical_lookup_across_sparse_direct_and_recent_rows() {
+        let mut arena = ObjectArena::default();
+        arena.set_direct_limit(13);
+        let end = 4 * BLOCK + 50;
+        for _ in 0..end { arena.push(ObjSlot { class_id: DELETED_CLASS, ..Default::default() }); }
+        let check = |arena: &ObjectArena| {
+            for page in 0..=arena.len().div_ceil(BLOCK) {
+                let ids = page * BLOCK..((page + 1) * BLOCK).min(arena.len());
+                assert_eq!(arena.value_page_empty(page), ids.into_iter().all(|id| arena.get(id).is_none()),
+                    "logical page {page}");
+            }
+        };
+        check(&arena);
+        // Page zero overlaps the direct prefix and sparse map. Page four
+        // overlaps the sparse map and the unaligned recent tail.
+        let ids = [3, 140, BLOCK + 1, BLOCK + PAGE + 1, 4 * BLOCK + 1, end - 1];
+        for id in ids {
+            assert!(arena.detached_mut(id).is_some());
+            check(&arena);
+        }
+        for id in ids {
+            arena.remove_row(id);
+            check(&arena);
         }
     }
 }
