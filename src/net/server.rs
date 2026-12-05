@@ -769,11 +769,6 @@ struct MapLink {
     /// burst: a sleeping `/client/New` may set `client.fps` before its mob is
     /// bound, and that write's frame must not overtake the world's timing.
     timing_sent: bool,
-    /// A `client.fps` / `client.tick_lag` timing frame written while the link
-    /// was still being admitted, before the world's timing went out. A door
-    /// login runs all of TG's `/client/New` (which applies the fps preference)
-    /// before admission; dropping that frame left the client at the world tick.
-    pending_timing: Option<Vec<u8>>,
     vm_bound: bool,
     /// The generated `client.screen` HUD for this connection, if any.
     hud: Option<Arc<WireHud>>,
@@ -933,6 +928,12 @@ fn skin_control(typ: u16) -> bool {
     matches!(typ, S2C_WINSET | S2C_WINGET | S2C_WINCLONE | S2C_WINSHOW)
 }
 
+/// Targeted constructor output that can wait for the game to accept the player.
+/// The sound manifest, world timing and game skin are negotiated independently.
+fn constructor_output(typ: u16) -> bool {
+    matches!(typ, S2C_TEXT_OUTPUT | S2C_SOUND | S2C_CLIENT_DIR | S2C_LINK | S2C_CONTROL_FREAK)
+}
+
 /// Typed wire ref DD writes in an explicit eye descriptor. The eye is an
 /// ordinary map atom, so its ref comes from the table its visual kind uses and
 /// its tag is that atom's DM value tag (2 obj, 3 mob); without a published
@@ -1038,7 +1039,6 @@ impl MapLink {
             drops: ClientDropCounters::default(),
             sent_refresh: false,
             timing_sent: false,
-            pending_timing: None,
             vm_bound: false,
             hud: None,
             hud_by_ref: Arc::new(HashMap::new()),
@@ -1205,7 +1205,8 @@ impl MapLink {
     // order until the game accepts the client; its constructor can still set
     // controls and ask the installed skin for a synchronous property.
     fn hold_ui(&self, typ: u16) -> bool {
-        skin_dependent(typ) && (!self.skin_sent ||
+        (self.phase == Phase::StartingClient && (constructor_output(typ) || (typ == S2C_TIMING && !self.timing_sent))) ||
+            skin_dependent(typ) && (!self.skin_sent ||
             (self.phase == Phase::StartingClient && !skin_control(typ)))
     }
 
@@ -1270,10 +1271,13 @@ impl MapLink {
     fn skin_installed(&mut self) {
         self.skin_sent = true;
         self.ui_event("release_skin", S2C_SKIN_TEXT, self.pending_ui_bytes);
+        self.release_pending_frames();
+    }
+
+    fn release_pending_frames(&mut self) {
         for frame in std::mem::take(&mut self.pending_ui) {
-            if self.phase == Phase::StartingClient && !matches!(
-                super::frame::peek_frame_header(&frame), Ok(Some((typ, _, _))) if skin_control(typ)
-            ) {
+            let (typ, _, _) = super::frame::peek_frame_header(&frame).expect("encoded frame").expect("complete header");
+            if self.hold_ui(typ) || (typ == S2C_TIMING && !self.timing_sent) {
                 self.pending_ui.push(frame);
             } else {
                 self.pending_ui_bytes -= frame.len();
@@ -4880,14 +4884,9 @@ impl Server {
     pub fn send_to_clients(&mut self, targets: &[u32], typ: u16, body: &[u8]) {
         for c in &mut self.clients {
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
-                if typ == S2C_TIMING && !targets.is_empty() && !self.lifecycle.admitted(c) {
-                    // The client's own frame rate belongs after the world's
-                    // timing frame. Keep the latest write until that goes out.
-                    if c.timing_sent { c.send(typ, body); } else { c.pending_timing = Some(body.to_vec()); }
-                    continue;
-                }
                 if !(self.lifecycle.admitted(c) ||
-                    (c.phase == Phase::StartingClient && !targets.is_empty() && skin_dependent(typ))) {
+                    (c.phase == Phase::StartingClient && !targets.is_empty() &&
+                     (skin_dependent(typ) || constructor_output(typ) || typ == S2C_TIMING))) {
                     c.browser_event("refused", typ, body);
                     if c.phase == Phase::StartingClient && ui_frame(typ) { c.ui_event("drop_admission", typ, body.len()); }
                     continue;
@@ -5837,7 +5836,7 @@ impl Server {
     pub fn send_sound(&mut self, targets: &[u32], sound: &SoundFields) {
         self.catch_up_resource_lists(targets);
         for c in &mut self.clients {
-            if !self.lifecycle.admitted(c) {
+            if !(self.lifecycle.admitted(c) || (c.phase == Phase::StartingClient && !targets.is_empty())) {
                 continue;
             }
             if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
@@ -7010,17 +7009,16 @@ impl Server {
             return false;
         };
         if self.clients[idx].timing_sent {
+            self.clients[idx].release_pending_frames();
             return true;
         }
         let Some(tick_ms) = self.world.as_ref().map(|world| world.tick_ms) else {
             return false;
         };
         let c = &mut self.clients[idx];
-        c.send(S2C_TIMING, &init_timing(tick_ms));
         c.timing_sent = true;
-        if let Some(body) = c.pending_timing.take() {
-            c.send(S2C_TIMING, &body);
-        }
+        c.send(S2C_TIMING, &init_timing(tick_ms));
+        c.release_pending_frames();
         true
     }
 
@@ -8778,7 +8776,7 @@ mod tests {
                 assert_eq!(second, vec![(S2C_TIMING, fps_100.clone())], "the fps frame follows at once");
             }
             assert!(server.lifecycle.admitted(&server.clients[0]));
-            assert!(server.clients[0].pending_timing.is_none());
+            assert!(server.clients[0].pending_ui.is_empty());
         }
     }
 
@@ -9515,6 +9513,39 @@ mod tests {
     /// `winclone` and `winshow` from `client/New()` or `mob/Login()` reach a
     /// client the game is still constructing: after the interface, in the order
     /// the game sent them. The clear frame waits with the outputs.
+    #[test]
+    fn constructor_output_keeps_all_writes_and_skips_broadcasts() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.test_add_active_link(Some(10));
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let c = &mut server.clients[0];
+        let conn = c.conn_id;
+        c.phase = Phase::StartingClient;
+        c.out.clear();
+        c.timing_sent = false;
+        let first = [50u32.to_le_bytes(), 16u32.to_le_bytes()].concat();
+        let last = [50u32.to_le_bytes(), 10u32.to_le_bytes()].concat();
+        server.send_to_clients(&[10], S2C_TIMING, &first);
+        server.send_to_clients(&[10], S2C_TIMING, &last);
+        server.send_to_clients(&[10], S2C_TEXT_OUTPUT, b"first");
+        server.send_sound(&[10], &SoundFields::plain(SOUND_NO_FILE));
+        server.send_to_clients(&[], S2C_TEXT_OUTPUT, b"broadcast");
+        server.send_to_clients(&[10], S2C_CLIENT_DIR, &[4]);
+        assert!(server.clients[0].out.is_empty());
+        server.clients[0].phase = Phase::Active;
+        assert!(server.send_initial_timing(conn));
+        let frames = plain_frames(&server.clients[0]);
+        assert_eq!(frames.iter().map(|frame| frame.0).collect::<Vec<_>>(),
+            [S2C_TIMING, S2C_TIMING, S2C_TIMING, S2C_TEXT_OUTPUT, S2C_SOUND, S2C_CLIENT_DIR]);
+        assert_eq!(frames[1].1, first);
+        assert_eq!(frames[2].1, last);
+        assert_eq!(frames[3].1, b"first");
+        assert_eq!(server.clients[0].pending_ui_bytes, 0);
+    }
+
     #[test]
     fn early_login_winclone_and_winshow_wait_for_the_skin_in_order() {
         let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
