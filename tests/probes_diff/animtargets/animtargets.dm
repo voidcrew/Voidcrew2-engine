@@ -60,7 +60,7 @@ var/global/image/shared_image
 	if(visits > 1)
 		if(shared_image)
 			client.images += shared_image
-		src << output("WP226 late", "rdmark")
+		mark("late [world.time]")
 		spawn(5)
 			loc = locate(5,5,2)
 			mark("enter-z2")
@@ -134,7 +134,7 @@ var/global/image/shared_image
 	mark("held-one")
 	animate(shared_image,pixel_y=4,time=4)
 	sleep(2)
-	mark("held-chain")
+	mark("held-chain [world.time]")
 	animate(shared_image,alpha=147,time=100,flags=ANIMATION_END_NOW)
 	animate(pixel_y=13,time=100)
 	animate(pixel_x=5,time=100)
@@ -147,7 +147,7 @@ var/global/image/shared_image
 	near_tile.name = "active-visible-tile"
 	far_tile.name = "active-distant-tile"
 	sleep(2)
-	mark("long-terrain")
+	mark("long-terrain [world.time]")
 	animate(near_tile,pixel_y=3,time=200)
 	animate(far_tile,pixel_y=7,time=200)
 	animate(other,alpha=71,time=200)
