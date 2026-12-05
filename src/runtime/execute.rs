@@ -757,15 +757,17 @@ impl<'a> Vm<'a> {
             PROF_CHILD_TIME.with(|s| s.borrow_mut().push(0.0));
         }
         let decoded = self.predecode.instructions(self, f.proc_index, words);
+        let _del_scope = self.exec.enter_hard_delete_scope();
+        let mut del_epoch = self.exec.hard_delete_epoch.get();
         loop {
             // Once the world switches collectors it never goes back. Specializing
             // here removes the caller-operand guard from its instruction loop.
             let tick = self.exec.text_dispatch.get() == super::refcount::TextDispatch::TickCollector;
             let out = match (decoded, tick) {
-                (Some(code), true) => self.exec_body::<true, true>(words, f, depth, stack, pc, capture, code),
-                (None, true) => self.exec_body::<false, true>(words, f, depth, stack, pc, capture, &[]),
-                (Some(code), false) => self.exec_body::<true, false>(words, f, depth, stack, pc, capture, code),
-                (None, false) => self.exec_body::<false, false>(words, f, depth, stack, pc, capture, &[]),
+                (Some(code), true) => self.exec_body::<true, true>(words, f, depth, stack, pc, capture, code, &mut del_epoch),
+                (None, true) => self.exec_body::<false, true>(words, f, depth, stack, pc, capture, &[], &mut del_epoch),
+                (Some(code), false) => self.exec_body::<true, false>(words, f, depth, stack, pc, capture, code, &mut del_epoch),
+                (None, false) => self.exec_body::<false, false>(words, f, depth, stack, pc, capture, &[], &mut del_epoch),
             };
             // Byondapi's extra return after an await is not an error: no origin, no catch.
             let extra = matches!(&out, Err(e) if super::byondapi::is_extra_return(e));
@@ -781,82 +783,88 @@ impl<'a> Vm<'a> {
                 }
                 self.capture_error_origin(f, e);
             }
-            match out {
+            let other = match out {
                 Err(e) if !f.tries.is_empty() && !extra => {
-                    self.exec.open_tries.set(self.exec.open_tries.get() - 1);
-                    pc = self.enter_catch(f, stack, &e);
+                    if self.exec.hard_delete_epoch.get() != del_epoch
+                        && self.scrub_frame_after_hard_delete(f, stack, &mut del_epoch)
+                    {
+                        Ok(Outcome::Done(Val::null()))
+                    } else {
+                        self.exec.open_tries.set(self.exec.open_tries.get() - 1);
+                        pc = self.enter_catch(f, stack, &e);
+                        continue;
+                    }
                 }
-                other => {
-                    self.exec.open_tries.set(self.exec.open_tries.get() - f.tries.len());
-                    if let Some(started) = started {
-                        let us = started.elapsed().as_secs_f64() * 1_000_000.0;
-                        let child_us = PROF_CHILD_TIME.with(|s| {
-                            let mut stack = s.borrow_mut();
-                            let child = stack.pop().unwrap_or(0.0);
-                            if let Some(parent) = stack.last_mut() {
-                                *parent += us;
-                            }
-                            child
+                other => other,
+            };
+            self.exec.open_tries.set(self.exec.open_tries.get() - f.tries.len());
+            if let Some(started) = started {
+                let us = started.elapsed().as_secs_f64() * 1_000_000.0;
+                let child_us = PROF_CHILD_TIME.with(|s| {
+                    let mut stack = s.borrow_mut();
+                    let child = stack.pop().unwrap_or(0.0);
+                    if let Some(parent) = stack.last_mut() {
+                        *parent += us;
+                    }
+                    child
+                });
+                if let Some(generation) = generation {
+                    dm.record(generation, profile_proc, resumed, us, child_us);
+                }
+                if self.debug.profile {
+                    PROC_PROFILE.with(|profile| {
+                        let mut profile = profile.borrow_mut();
+                        let entry = profile.entry(profile_proc).or_insert((0, 0.0));
+                        entry.0 += 1;
+                        entry.1 += us;
+                    });
+                    PROC_SELF.with(|profile| {
+                        let mut profile = profile.borrow_mut();
+                        let entry = profile.entry(profile_proc).or_insert((0, 0.0));
+                        entry.0 += 1;
+                        entry.1 += (us - child_us).max(0.0);
+                    });
+                    if profile_root {
+                        ROOT_PROFILE.with(|profile| {
+                            let mut profile = profile.borrow_mut();
+                            let entry = profile.entry(profile_proc).or_insert((0, 0.0));
+                            entry.0 += 1;
+                            entry.1 += us;
                         });
-                        if let Some(generation) = generation {
-                            dm.record(generation, profile_proc, resumed, us, child_us);
-                        }
-                        if self.debug.profile {
-                            PROC_PROFILE.with(|profile| {
-                                let mut profile = profile.borrow_mut();
-                                let entry = profile.entry(profile_proc).or_insert((0, 0.0));
-                                entry.0 += 1;
-                                entry.1 += us;
-                            });
-                            PROC_SELF.with(|profile| {
-                                let mut profile = profile.borrow_mut();
-                                let entry = profile.entry(profile_proc).or_insert((0, 0.0));
-                                entry.0 += 1;
-                                entry.1 += (us - child_us).max(0.0);
-                            });
-                            if profile_root {
-                                ROOT_PROFILE.with(|profile| {
-                                    let mut profile = profile.borrow_mut();
-                                    let entry = profile.entry(profile_proc).or_insert((0, 0.0));
-                                    entry.0 += 1;
-                                    entry.1 += us;
-                                });
-                            }
-                        }
                     }
-                    if capture {
-                        crate::profiler::checkpoint_return(&self.exec.call_stack, capture_root);
-                        if capture_root {
-                            crate::profiler::dm_root_end();
-                        }
-                    }
-                    if let Some((path, trace)) = trace_path.zip(trace) {
-                        let kind = match &other {
-                            Ok(Outcome::Done(_)) => "return",
-                            Ok(Outcome::Yielded) => "yield",
-                            Err(_) if extra => "await return",
-                            Err(_) => "error",
-                        };
-                        let returned = match &other {
-                            Ok(Outcome::Done(value)) => Some(*value),
-                            _ => None,
-                        };
-                        crate::profiler::trace_end(trace, kind, path, self.world.time.get(), self.capture_src(f, returned));
-                    }
-                    if let Some((utc, timer)) = native_start {
-                        let elapsed = timer.elapsed().as_micros();
-                        let start = utc.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
-                        let kind = match &other {
-                            Ok(Outcome::Done(v)) if v.tag == 0x29 => "object",
-                            Ok(Outcome::Done(_)) => "return",
-                            Ok(Outcome::Yielded) => "yield",
-                            Err(_) => "error",
-                        };
-                        eprintln!("[native-sample] proc={profile_proc} start_us={start} duration_us={elapsed} outcome={kind}");
-                    }
-                    return other;
                 }
             }
+            if capture {
+                crate::profiler::checkpoint_return(&self.exec.call_stack, capture_root);
+                if capture_root {
+                    crate::profiler::dm_root_end();
+                }
+            }
+            if let Some((path, trace)) = trace_path.zip(trace) {
+                let kind = match &other {
+                    Ok(Outcome::Done(_)) => "return",
+                    Ok(Outcome::Yielded) => "yield",
+                    Err(_) if extra => "await return",
+                    Err(_) => "error",
+                };
+                let returned = match &other {
+                    Ok(Outcome::Done(value)) => Some(*value),
+                    _ => None,
+                };
+                crate::profiler::trace_end(trace, kind, path, self.world.time.get(), self.capture_src(f, returned));
+            }
+            if let Some((utc, timer)) = native_start {
+                let elapsed = timer.elapsed().as_micros();
+                let start = utc.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+                let kind = match &other {
+                    Ok(Outcome::Done(v)) if v.tag == 0x29 => "object",
+                    Ok(Outcome::Done(_)) => "return",
+                    Ok(Outcome::Yielded) => "yield",
+                    Err(_) => "error",
+                };
+                eprintln!("[native-sample] proc={profile_proc} start_us={start} duration_us={elapsed} outcome={kind}");
+            }
+            return other;
         }
     }
 
@@ -1351,8 +1359,21 @@ impl<'a> Vm<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn scrub_frame_after_hard_delete(&self, f: &mut Frame, stack: &mut [Val], del_epoch: &mut u64) -> bool {
+        let now = self.exec.hard_delete_epoch.get();
+        let base = self.exec.hard_delete_base.get();
+        let recent = self.exec.recent_hard_deletes.borrow();
+        let start = del_epoch.saturating_sub(base) as usize;
+        let slice = &recent[start.min(recent.len())..];
+        let src_dead = super::spatial::scrub_frame_vals(f, stack, slice);
+        *del_epoch = now;
+        src_dead
+    }
+
     fn exec_body<const DECODED: bool, const TICK: bool>(&self, words: &[u32], f: &mut Frame, depth: usize, stack: &mut Vec<Val>,
-        mut pc: usize, capture: bool, decoded: &[Instruction]) -> Result<Outcome, String> {
+        mut pc: usize, capture: bool, decoded: &[Instruction], del_epoch: &mut u64) -> Result<Outcome, String> {
         let fields = self.plain_class_fields.sites.get(self, f.proc_index, words);
         let mut budget: u64 = 0;
         #[cfg(feature = "opcode-sampling")]
@@ -1380,6 +1401,11 @@ impl<'a> Vm<'a> {
             pc = next;
         }
         while pc < words.len() {
+            if self.exec.hard_delete_epoch.get() != *del_epoch
+                && self.scrub_frame_after_hard_delete(f, stack, del_epoch)
+            {
+                return Ok(Outcome::Done(Val::null()));
+            }
             budget += 1;
             if capture && budget % 128 == 0 {
                 crate::profiler::checkpoint(&self.exec.call_stack);
@@ -1401,8 +1427,10 @@ impl<'a> Vm<'a> {
                         if let Some((value, next)) = self.frame_operand(f, words, pc + 1) {
                             stack.push(self.live_operand(f, value));
                             Some(next)
-                        } else if TICK && let Some(site) = fields.and_then(|sites| sites.at(words, pc)) {
-                            stack.push(site.read(self, f)?);
+                        } else if TICK && let Some(site) = fields.and_then(|sites| sites.at(words, pc))
+                            && let Some(value) = site.read_fast(self, f)?
+                        {
+                            stack.push(value);
                             Some(site.next)
                         } else { None }
                     }
@@ -1411,11 +1439,12 @@ impl<'a> Vm<'a> {
                     // diagnostics, including the generic fallback.
                     0x34 | 0x35 if TICK => {
                         if let Some(site) = fields.and_then(|sites| sites.at(words, pc)) {
-                            last_aug_operand = Some(pc + 1);
-                            let value = stack.pop().unwrap_or_else(Val::null);
-                            site.write(self, f, value, depth)?;
-                            if prefix == 0x35 { stack.push(value); }
-                            Some(site.next)
+                            let value = stack.last().copied().unwrap_or_else(Val::null);
+                            if site.write_fast(self, f, value)? {
+                                last_aug_operand = Some(pc + 1);
+                                if prefix == 0x34 { stack.pop(); }
+                                Some(site.next)
+                            } else { None }
                         } else { None }
                     }
                     0x3e..=0x41 if stack.len() >= 2 => {
@@ -2479,10 +2508,15 @@ impl<'a> Vm<'a> {
                             Some(list) => self.positional_items(list).into(),
                             None => argv,
                         };
-                        if name == "Del" && self.world.ref_counts.borrow_mut().native_del(f.src) {
-                            // The resolved native parent is an explicit delete, including when
-                            // its DM override published an alias. Do it at the call site.
-                            self.finish_delete(f, f.src);
+                        if name == "Del"
+                            && f.src.tag == 0x29
+                            && f.heap().class_of(f.src.data).is_some_and(|c| !self.class_is_client(c))
+                        {
+                            // Built-in /datum/Del or /atom/Del: destroy `src` now (for
+                            // both explicit `del()` and GC soft-del overrides). Turfs
+                            // replace in place via `delete_turf` after `Del()` returns.
+                            self.world.ref_counts.borrow_mut().native_del(f.src);
+                            self.finish_delete(f, f.src, depth)?;
                             f.flag = false;
                         } else if name == "New" && let Some(v) = self.image_builtin_new(f.src, &argv, f) {
                             out = v?;
@@ -3910,9 +3944,19 @@ impl<'a> Vm<'a> {
                         continue;
                     }
                     if idx.tag == 0x2a { list_index_in_bounds(f, lst, idx)?; }
-                    // A list var read off a typepath (`P.ammo_type[1]`) is not a list.
-                    if matches!(lst.tag, 0x00 | 0x2A) || is_typepath_list_default(lst) {
-                        return Err("cannot read from list".into());
+                    // A list var read off a typepath (`P.ammo_type[1]`) or null is not a list;
+                    // dd.exe reports "cannot read from list" for numeric indices and "bad index"
+                    // for non-numeric indices (delrefs T23).
+                    if matches!(lst.tag, 0x00 | 0x2A)
+                        || is_typepath_list_default(lst)
+                        || (lst.tag == 0x29 && !f.heap().exists(lst.data))
+                    {
+                        return Err(if idx.tag == 0x2a {
+                            "cannot read from list"
+                        } else {
+                            "bad index"
+                        }
+                        .into());
                     }
                     let mut out = Val::null();
                     let mut vars_transform_owner = None;
@@ -5512,6 +5556,7 @@ impl<'a> Vm<'a> {
                         // The id is not recycled, so stale values and weakrefs
                         // keep their meaning.
                         self.lists().kill(v.data);
+                        self.scrub_deleted_refs(&[v]);
                         self.settle_zero_queue_in_frame(f, stack);
                     } else if matches!(v.tag, 0x06 | 0x2A | 0x20 | 0x08..=0x0B) {
                         // del of a number, text or typepath (OPCODES 0x00c; dd.exe,
@@ -5524,7 +5569,7 @@ impl<'a> Vm<'a> {
                     let a = stack.pop().unwrap_or(Val::null());
                     let target = self.type_class_id(b).or_else(|| {
                         if b.tag == 0x29 {
-                            f.heap().allocated_class(b.data).map(|class| class as usize)
+                            f.heap().class_of(b.data).map(|class| class as usize)
                         } else {
                             None
                         }
@@ -6230,6 +6275,11 @@ impl<'a> Vm<'a> {
                 }
                 _ => return Err(format!("unimplemented opcode 0x{op:x} at word {here}")),
             }
+        }
+        if self.exec.hard_delete_epoch.get() != *del_epoch
+            && self.scrub_frame_after_hard_delete(f, stack, del_epoch)
+        {
+            return Ok(Outcome::Done(Val::null()));
         }
         Ok(Outcome::Done(f.dot))
     }
@@ -7254,6 +7304,9 @@ impl<'a> Vm<'a> {
             set_var(f, var, value);
             return Ok(());
         }
+        if let Var::Field(id) = var && cache.tag == 0x29 && class.is_none() {
+            return Err(format!("Cannot modify null.{}.", self.string_of(id)));
+        }
         // A proxy to a filter that left its owner's list is stale. It still reads
         // its old fields, but dd.exe rejects writes through it with `bad filter`.
         if let Some(cache) = filter_receiver
@@ -7764,6 +7817,9 @@ impl<'a> Vm<'a> {
                 let result = self.read_var(f, var);
                 f.set_cache(receiver);
                 return result;
+            }
+            if !heap.exists(receiver.data) {
+                return Err(format!("Cannot read null.{}", self.string_of(id)));
             }
         }
         if let Var::Field(id) = *var && f.cache.get().tag == super::proc_refs::PROC_REF {

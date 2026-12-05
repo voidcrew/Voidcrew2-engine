@@ -193,7 +193,7 @@ impl<'a> Vm<'a> {
     /// the type itself for a type value.
     pub(crate) fn dispatch_classes(&self, v: Val) -> Option<usize> {
         if v.tag == 0x29 {
-            self.heap().allocated_class(v.data).map(|class| class as usize)
+            self.heap().class_of(v.data).map(|class| class as usize)
         } else if matches!(v.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
             Some(v.data as usize)
         } else {
@@ -325,9 +325,10 @@ impl<'a> Vm<'a> {
             0x29 => {
                 if let Some(builtin) = self.builtin_types.borrow().get(&target.data) {
                     if builtin.path == super::filters::FILTER_PATH { String::new() } else { builtin.path.clone() }
+                } else if let Some(class) = self.dispatch_classes(target) {
+                    self.class_paths.get(class).filter(|p| p.as_str() != "/image").cloned().unwrap_or_default()
                 } else {
-                    let path = self.dispatch_classes(target).and_then(|class| self.class_paths.get(class));
-                    path.filter(|p| p.as_str() != "/image").cloned().unwrap_or_default()
+                    return "Cannot execute null.().".to_owned();
                 }
             }
             _ => return format!("Cannot execute {}.().", self.describe_arg(f, target)),
@@ -504,10 +505,11 @@ impl<'a> Vm<'a> {
             var = *rhs;
         }
         self.check_gc_read(f, target);
-        if target.tag == 0x29 && !self.debug.dynamic
+        let target_class = (target.tag == 0x29).then(|| self.heap().class_of(target.data)).flatten();
+        if let Some(class) = target_class
+            && !self.debug.dynamic
             && let Some(methods) = self.method_index.get()
-            && let Some(class) = self.dispatch_classes(target)
-            && let Some(proc) = methods.cached_call(&var, class)
+            && let Some(proc) = methods.cached_call(&var, class as usize)
         {
             return self.invoke_resolved(proc, target, argv, arglist, f, depth);
         }
@@ -516,9 +518,14 @@ impl<'a> Vm<'a> {
             Var::DynamicProc(id) | Var::Field(id) => Some(self.string_text(*id)),
             _ => None,
         };
-        if matches!(target.tag, 0x00 | 0x06 | 0x2A) {
+        if matches!(target.tag, 0x00 | 0x06 | 0x2A) || (target.tag == 0x29 && target_class.is_none()) {
             let name = method.unwrap_or_default();
-            return Err(format!("Cannot execute {}.{name}().", self.describe_arg(f, target)));
+            let receiver_desc = if target.tag == 0x29 {
+                Cow::Borrowed("null")
+            } else {
+                Cow::Owned(self.describe_arg(f, target))
+            };
+            return Err(format!("Cannot execute {receiver_desc}.{name}()."));
         }
         // Native fallbacks consume only the positional sequence. DM methods bind
         // named arguments after virtual dispatch selects the actual declaration.

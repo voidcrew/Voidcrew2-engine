@@ -175,6 +175,62 @@ impl Bindings {
         }
     }
 
+    /// Find `(owner_id, canonical_field_id)` for every bound cell whose current
+    /// value is in `targets`. Skips numeric columns and palette columns whose
+    /// palette contains none of `targets`.
+    pub(crate) fn find_holders(
+        &self,
+        targets: &[Val],
+        class_of: impl Fn(u32) -> Option<u32>,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        if !self.active() || targets.is_empty() {
+            return;
+        }
+        let columns = self.data.borrow();
+        let schema = self.schema.borrow();
+        for (col_idx, column) in columns.iter().enumerate() {
+            if !matches!(column.kind, ColKind::Val | ColKind::Palette8 | ColKind::Palette16)
+                || column.pages.is_empty()
+            {
+                continue;
+            }
+            if matches!(column.kind, ColKind::Palette8 | ColKind::Palette16)
+                && !targets
+                    .iter()
+                    .any(|t| column.palette.indices.contains_key(&(t.tag, t.data)))
+            {
+                continue;
+            }
+            let col_id = ColumnId(col_idx as u16);
+            for (&base, page) in &column.pages {
+                let Some(payload) = &page.payload else { continue };
+                let tile = is_tile(base);
+                for (word, &changed) in page.changed.iter().enumerate() {
+                    let mut bits = changed & page.present[word];
+                    while bits != 0 {
+                        let i = word * 64 + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let val = payload.get(i, column.kind, &column.palette);
+                        if targets.contains(&val) {
+                            let id = if tile {
+                                base | (i as u32 & 15) | ((i as u32 & 0xf0) << 6)
+                            } else {
+                                base | i as u32
+                            };
+                            if let Some(class) = class_of(id)
+                                && let Some(row) = schema.row(class)
+                                && let Some(m) = row.members.iter().find(|m| m.column == col_id)
+                            {
+                                out.push((id, m.field));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn clear(&self, id: u32, class: u32, mut release: impl FnMut(u32, Val)) {
         let schema = self.schema.borrow();
         let Some(row) = schema.row(class) else { return };
@@ -899,5 +955,33 @@ mod tests {
                 assert_eq!(col_get(&map, ColumnId(i as u16), id), value);
             }
         }
+    }
+
+    #[test]
+    fn find_holders_locates_val_and_palette_targets_and_skips_absent_palettes() {
+        let bindings = Bindings::default();
+        with_binding_test_heap(&bindings, |heap, counts| {
+            let target = Val::object(heap.alloc(0, &[]));
+            let other = Val::object(heap.alloc(0, &[]));
+            let owner_a = heap.alloc(0, &[]);
+            let owner_b = heap.alloc(0, &[]);
+            bindings.install(schema(ColKind::Palette8, Val::null()), 1);
+            heap.set(owner_a, 5, target);
+            heap.set(owner_b, 5, other);
+            assert_eq!(counts.borrow().object(target.data), 1);
+
+            let mut hits = Vec::new();
+            bindings.find_holders(&[Val::object(999)], |id| heap.class_of(id), &mut hits);
+            assert!(hits.is_empty());
+
+            bindings.find_holders(&[target], |id| heap.class_of(id), &mut hits);
+            assert_eq!(hits, vec![(owner_a, 5)]);
+            for (owner, field) in hits {
+                heap.set(owner, field, Val::null());
+            }
+            assert_eq!(heap.own(owner_a, 5), Some(Val::null()));
+            assert_eq!(heap.own(owner_b, 5), Some(other));
+            assert_eq!(counts.borrow().object(target.data), 0);
+        });
     }
 }

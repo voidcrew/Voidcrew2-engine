@@ -197,6 +197,20 @@ impl<T: Default> ListRows<T> {
         self.direct.iter().flatten().chain(self.blocks.iter().flat_map(|b| b.values.iter()))
     }
 
+    /// Materialized physical rows paired with their logical list IDs, read-only.
+    /// Does not disturb `PlainBits` or `CleanTable` state on untouched rows.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (u32, &T)> {
+        self.direct
+            .iter()
+            .enumerate()
+            .filter_map(|(id, slot)| slot.as_ref().map(|row| (id as u32, row)))
+            .chain(
+                self.blocks
+                    .iter()
+                    .flat_map(|b| b.owners.iter().copied().zip(b.values.iter())),
+            )
+    }
+
     /// Physical row count: the direct prefix slots, then the dense block rows.
     /// With `physical`, lets a scan visit stored rows without walking every
     /// issued ID through the index.

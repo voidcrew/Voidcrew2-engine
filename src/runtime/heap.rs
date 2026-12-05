@@ -184,6 +184,33 @@ impl Heap<'_> {
         }
     }
 
+    /// Find every `(owner_id, field_id)` across live arena objects, bound
+    /// columns, and sparse tile fields whose stored value is in `targets`.
+    pub(crate) fn find_field_holders(&self, targets: &[Val], out: &mut Vec<(u32, u32)>) {
+        if targets.is_empty() {
+            return;
+        }
+        {
+            let arena = self.objects.borrow();
+            for (id, slot) in arena.entries() {
+                if slot.class_id == DELETED_CLASS {
+                    continue;
+                }
+                for (field, value) in slot.fields.entries() {
+                    if targets.contains(&value) {
+                        out.push((id as u32, field));
+                    }
+                }
+            }
+        }
+        if self.bindings.active() {
+            self.bindings.find_holders(targets, |id| self.class_of(id), out);
+        }
+        if let Some(tiles) = self.tiles {
+            tiles.find_field_holders(targets, out);
+        }
+    }
+
     /// Every stored field of every physical object row, deleted rows included
     /// (they can keep detached values), bound columns of live rows, then every
     /// tile's own fields. For the value scan; the callback must not write.

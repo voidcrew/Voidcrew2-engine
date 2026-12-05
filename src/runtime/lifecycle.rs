@@ -38,6 +38,16 @@ impl WorldLifecycle {
         self.publish_port(vm);
     }
 
+    pub(super) fn scrub_hook_results(&self, dead: &[Val]) {
+        if let Ok(mut hooks) = self.hook_results.try_borrow_mut() {
+            for (_, val, _) in hooks.iter_mut() {
+                if dead.contains(val) {
+                    *val = Val::null();
+                }
+            }
+        }
+    }
+
     fn publish_port(&self, vm: &Vm<'_>) {
         let value = self.port.get().and_then(|p| p.local_addr().ok()).map_or(Val::num(0.0), |a| Val::num(a.port() as f32));
         vm.world.set(vm.alloc_name("port"), value);

@@ -336,8 +336,10 @@ impl Vm<'_> {
         true
     }
 
-    /// Drops every visual-contents relation of an atom that is being deleted.
-    pub(crate) fn vis_forget(&self, id: u32) {
+    /// Drops every visual-contents relation of an atom that is being deleted,
+    /// returning the expired `vis_contents` / `vis_locs` view handles.
+    pub(crate) fn vis_forget(&self, id: u32) -> smallvec::SmallVec<[Val; 2]> {
+        let mut expired = smallvec::SmallVec::new();
         let (contents, locs) = {
             let index = self.world.contents.borrow();
             (index.vis.contents.get(&id).copied(), index.vis.locs.get(&id).copied())
@@ -365,7 +367,9 @@ impl Vm<'_> {
             index.vis.views.remove(&list);
             index.vis.expired.insert(list);
             self.lists().expire_empty_view(list);
-            counted::track_remove(&self.world.ref_counts, Val { tag: 0x28, data: list });
+            let view = Val { tag: 0x28, data: list };
+            counted::track_remove(&self.world.ref_counts, view);
+            expired.push(view);
         }
         if contents.is_some() || locs.is_some() {
             super::refcount::RefCounts::guard_dirty(&self.world.ref_counts, true, id);
@@ -376,6 +380,7 @@ impl Vm<'_> {
         if contents.is_some() {
             index.vis.dirty.insert(id);
         }
+        expired
     }
 
     /// On a read of `vis_contents`, `vis_locs` or `vis_flags` of an atom: make sure the
