@@ -1,5 +1,6 @@
 //! Headless, warm-cache players for a loopback RustDream benchmark.
 mod picture;
+mod sequence;
 use crate::net::{
     bytes::{Reader, Writer, le32},
     cipher::decrypt_body,
@@ -10,13 +11,16 @@ use crate::net::{
     world::{DIR_EAST, DIR_NORTH, DIR_SOUTH, DIR_WEST},
 };
 use picture::{Picture, PictureCapture};
+use sequence::SequenceLog;
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, VecDeque},
     fs,
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::PathBuf,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -26,7 +30,9 @@ const HELP: &str = "byond-dmb load-client --connect 127.0.0.1:PORT --clients N -
   --stop-file PATH     finish early when this local file appears
   --picture PATH       save the first player's wire picture as JSON Lines at each
                        output(\"RD_PICTURE <marker>\", \"rdpicture\") from the game
-N is 1..80. Each player makes one guest connection. Output is JSON Lines on stdout.
+  --sequence PATH      save every frame the first player receives and sends as JSON Lines,
+                       numbered per visit (tests/tools/compare_visits.py compares two visits)
+N is 1..80. Each player holds one guest identity. Output is JSON Lines on stdout.
 Scripts repeat. One command per line. # begins a comment on its own line:
   walk north|south|east|west     turn north|south|east|west
   click DX DY [left|right]  (each offset -1..1, relative to the server-reported position)
@@ -34,6 +40,11 @@ Scripts repeat. One command per line. # begins a comment on its own line:
   wait-picture MARKER       (wait for a server picture marker, --clients 1 --picture required)
   pull-first-packet NAME    (read the first packet of the last matching file offer into the picture receipt)
   quit                      (send the native voluntary quit and observe the server's close reason)
+  reconnect [SECONDS]       (the native voluntary quit, then a new connection with the same identity
+                             SECONDS later, default 0.1; the script goes on once it is ready)
+  replace                   (a new connection with the same identity while this one stays open;
+                             the script goes on with the new one once it is ready)
+  picture MARKER            (save the wire picture now; --clients 1 --picture required)
   raw TYPE [BODY]           (one message, type and body in hex; a probe aid)
   speak TEXT   open   close    (Voidcrew connected-player benchmark actions)
   idle SECONDS (fractional seconds allowed)
@@ -50,6 +61,22 @@ enum Action {
     WaitPicture(String),
     PullFirstPacket(String),
     Idle(Duration),
+    Reconnect(Duration),
+    Replace,
+    SavePicture(String),
+}
+
+/// What DreamSeeker's own Reconnect leaves between its quit and its new connection
+/// (70 to 200 ms in the owner's sessions).
+const RECONNECT_DELAY: Duration = Duration::from_millis(100);
+
+/// How a link asked to be followed by the next visit.
+#[derive(Clone, Copy)]
+enum Successor {
+    /// After a voluntary quit: this link is dropped when the new one opens.
+    AfterQuit(Instant),
+    /// Beside this link, which stays open until the server ends it.
+    Beside,
 }
 
 fn seconds(text: &str, max: f64) -> Result<Duration, String> {
@@ -116,6 +143,9 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
         let action = match verb {
             "idle" => Action::Idle(seconds(arg, 43200.0)?),
             "quit" if arg.is_empty() => Action::Send("quit", C2S_QUIT, Vec::new()),
+            "reconnect" => Action::Reconnect(if arg.is_empty() { RECONNECT_DELAY } else { seconds(arg, 600.0)? }),
+            "replace" if arg.is_empty() => Action::Replace,
+            "picture" if !arg.is_empty() => Action::SavePicture(arg.to_owned()),
             "walk" | "turn" => {
                 let dir = match arg {
                     "north" => DIR_NORTH,
@@ -358,6 +388,13 @@ struct Link {
     // id, without copying the world's entire appearance cache for each link.
     appearance_bodies: Option<BTreeMap<u32, Vec<u8>>>,
     picture: Option<PictureCapture>,
+    // One connection is one visit. `reconnect` and `replace` ask for the next one.
+    visit: u32,
+    frames: u64,
+    frame_log: Option<Rc<RefCell<SequenceLog>>>,
+    successor: Option<Successor>,
+    // Why this link stopped, while it waits for the moment its successor opens.
+    ended: Option<String>,
 }
 
 impl Link {
@@ -401,7 +438,44 @@ impl Link {
             map_width: 500,
             appearance_bodies: (id == 1).then(BTreeMap::new),
             picture: None,
+            visit: 1,
+            frames: 0,
+            frame_log: None,
+            successor: None,
+            ended: None,
         })
+    }
+
+    /// The next visit of the same player: a new connection with the same identity that
+    /// takes over the script, the picture file and the sequence file.
+    fn follow(&mut self, addr: SocketAddr, now: Instant) -> Result<Self, String> {
+        let mut next = Self::connect(addr, self.id, now)?;
+        next.visit = self.visit + 1;
+        next.action = self.action;
+        next.picture = self.picture.take();
+        if let Some(picture) = &mut next.picture {
+            picture.reboot();
+        }
+        if let Some(log) = self.frame_log.clone() {
+            next.log_frames(log)?;
+        }
+        Ok(next)
+    }
+
+    /// Record this link's frames in `log`, beginning with the mark of its connect.
+    fn log_frames(&mut self, log: Rc<RefCell<SequenceLog>>) -> Result<(), String> {
+        log.borrow_mut().mark(self.visit, "connect", "")?;
+        self.frame_log = Some(log);
+        Ok(())
+    }
+
+    fn record(&mut self, now: Instant, received: bool, typ: u16, wire_len: usize, body: Option<&[u8]>) -> Result<(), String> {
+        if let Some(log) = &self.frame_log {
+            self.frames += 1;
+            let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+            log.borrow_mut().frame(self.visit, self.frames, ms, received, typ, wire_len, body)?;
+        }
+        Ok(())
     }
 
     fn send(&mut self, typ: u16, body: &[u8]) -> Result<(), String> {
@@ -650,6 +724,12 @@ impl Link {
                     while let Some(frame) = self.reader.next()? {
                         let after = self.reader.buffered();
                         stats.rx.frame(frame.typ, before - after);
+                        if self.frame_log.is_some() {
+                            // A refusal before the login is the one frame sent in the clear.
+                            let body = decrypt_body(&frame.payload, self.key).ok();
+                            let body = body.as_deref().unwrap_or(&frame.payload[..]);
+                            self.record(now, true, frame.typ, before - after, Some(body))?;
+                        }
                         before = after;
                         self.receive(frame, now, stats)?;
                     }
@@ -678,7 +758,7 @@ impl Link {
             }
             self.next_health = now + Duration::from_secs(5);
         }
-        if stats.ready && now >= self.next_action {
+        if stats.ready && self.successor.is_none() && now >= self.next_action {
             let mut delay = Duration::from_millis(200);
             let mut advance = true;
             match &script[self.action] {
@@ -723,6 +803,25 @@ impl Link {
                         *stats.unavailable.entry("pull-first-packet").or_default() += 1;
                     }
                 }
+                Action::Reconnect(wait) => {
+                    *stats.attempted.entry("reconnect").or_default() += 1;
+                    self.queue(C2S_QUIT, &[], Some("reconnect"))?;
+                    self.successor = Some(Successor::AfterQuit(now + *wait));
+                }
+                Action::Replace => {
+                    *stats.attempted.entry("replace").or_default() += 1;
+                    *stats.sent.entry("replace").or_default() += 1;
+                    stats.actions += 1;
+                    self.successor = Some(Successor::Beside);
+                }
+                Action::SavePicture(marker) => {
+                    *stats.attempted.entry("picture").or_default() += 1;
+                    if let (Some(picture), Some(defs)) = (&mut self.picture, &self.appearance_bodies) {
+                        picture.save(marker, defs)?;
+                    } else {
+                        *stats.unavailable.entry("picture").or_default() += 1;
+                    }
+                }
             }
             self.next_action = now + delay;
             if advance { self.action = (self.action + 1) % script.len(); }
@@ -739,7 +838,9 @@ impl Link {
                             *stats.sent.entry(name).or_default() += 1;
                             stats.actions += 1;
                         }
+                        let (typ, len) = (pending.typ, pending.offset);
                         self.output.pop_front();
+                        self.record(now, false, typ, len, None)?;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -755,8 +856,83 @@ struct Player {
     label: String,
     guest: String,
     link: Option<Link>,
+    // Links a `replace` left open, each with its own counters until the server ends it.
+    replaced: Vec<(Link, Stats)>,
     stats: Stats,
     reason: Option<String>,
+}
+
+fn visit_end(label: &str, link: &Link, reason: &str, start: Instant) -> Result<(), String> {
+    if let Some(log) = &link.frame_log {
+        log.borrow_mut().mark(link.visit, "end", reason)?;
+    }
+    emit(json!({"event":"visit_end","player":label,"visit":link.visit,
+        "elapsed_s":start.elapsed().as_secs_f64(),"reason":reason}))
+}
+
+impl Player {
+    fn disconnect(&mut self, reason: String, start: Instant) -> Result<(), String> {
+        emit(json!({"event":"disconnect","player":self.label,"elapsed_s":start.elapsed().as_secs_f64(),"reason":reason}))?;
+        self.reason = Some(reason);
+        self.link = None;
+        Ok(())
+    }
+
+    /// One pass over this player's links: traffic, script, and the next visit when the
+    /// script asked for one.
+    fn step(&mut self, addr: SocketAddr, script: &[Action], scratch: &mut [u8], start: Instant) -> Result<(), String> {
+        let mut i = 0;
+        while i < self.replaced.len() {
+            let (link, stats) = &mut self.replaced[i];
+            match link.poll(Instant::now(), stats, script, scratch) {
+                Ok(()) => i += 1,
+                Err(e) => {
+                    let (link, stats) = self.replaced.swap_remove(i);
+                    self.stats.add(&stats);
+                    visit_end(&self.label, &link, &e, start)?;
+                }
+            }
+        }
+        let Some(link) = &mut self.link else { return Ok(()) };
+        let now = Instant::now();
+        let was_ready = self.stats.ready;
+        if link.ended.is_none() {
+            match link.poll(now, &mut self.stats, script, scratch) {
+                Err(e) if link.successor.is_none() => return self.disconnect(e, start),
+                Err(e) => {
+                    // The server's answer to the quit, or its close, ends this visit.
+                    visit_end(&self.label, link, &e, start)?;
+                    link.ended = Some(e);
+                }
+                Ok(()) if !was_ready && self.stats.ready => emit(json!({"event":"ready","player":self.label,
+                    "guest":self.guest,"visit":link.visit,"elapsed_s":start.elapsed().as_secs_f64()}))?,
+                Ok(()) => {}
+            }
+        }
+        let due = match link.successor {
+            Some(Successor::Beside) => true,
+            Some(Successor::AfterQuit(at)) => now >= at,
+            None => false,
+        };
+        if !due {
+            return Ok(());
+        }
+        let mut old = self.link.take().unwrap();
+        self.stats.ready = false;
+        match old.follow(addr, now) {
+            Ok(next) => self.link = Some(next),
+            Err(e) => self.disconnect(format!("visit {} connect: {e}", old.visit + 1), start)?,
+        }
+        if old.ended.is_none() {
+            if matches!(old.successor, Some(Successor::Beside)) {
+                self.replaced.push((old, Stats { ready: true, ..Stats::default() }));
+            } else {
+                // DreamSeeker closes its socket for the new connection without waiting.
+                visit_end(&self.label, &old, "closed by the client for its next connection", start)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn emit(mut value: Value) -> Result<(), String> {
@@ -794,6 +970,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut script = None;
     let mut stop_file = None;
     let mut picture_path = None;
+    let mut sequence_path = None;
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!("{HELP}");
@@ -812,6 +989,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--script" => script = Some(PathBuf::from(value)),
             "--stop-file" => stop_file = Some(PathBuf::from(value)),
             "--picture" => picture_path = Some(PathBuf::from(value)),
+            "--sequence" => sequence_path = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option {arg}")),
         }
     }
@@ -831,8 +1009,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let path = script.ok_or("missing --script")?;
     let script =
         parse_script(&fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?)?;
-    if script.iter().any(|a| matches!(a, Action::ClickScreen(..) | Action::WaitPicture(_))) && (count != 1 || picture_path.is_none()) {
-        return Err("screen clicks and picture waits require --clients 1 and --picture".into());
+    if script.iter().any(|a| matches!(a, Action::ClickScreen(..) | Action::WaitPicture(_) | Action::SavePicture(_)))
+        && (count != 1 || picture_path.is_none())
+    {
+        return Err("screen clicks, picture waits and picture saves require --clients 1 and --picture".into());
     }
     let gap = ramp
         .map_or(Duration::from_millis(500), |r| {
@@ -844,6 +1024,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let start = Instant::now();
     let mut picture = picture_path.map(PictureCapture::create).transpose()?;
+    let sequence = sequence_path
+        .map(|path| SequenceLog::create(path).map(|log| Rc::new(RefCell::new(log))))
+        .transpose()?;
     emit(
         json!({"event":"start","connect":addr.to_string(),"requested":count,"login_gap_s":gap.as_secs_f64(),
         "duration_s":duration.as_secs_f64(),"cache":"warm","script":path.display().to_string()}),
@@ -867,6 +1050,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 Ok(mut link) => {
                     if id == 1 {
                         link.picture = picture.take();
+                        if let Some(log) = &sequence {
+                            link.log_frames(log.clone())?;
+                        }
                     }
                     (Some(link), None)
                 }
@@ -881,6 +1067,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 label,
                 guest,
                 link,
+                replaced: Vec::new(),
                 stats: Stats::default(),
                 reason,
             });
@@ -890,21 +1077,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             }
         }
         for player in &mut players {
-            if let Some(link) = &mut player.link {
-                let was_ready = player.stats.ready;
-                if let Err(e) = link.poll(Instant::now(), &mut player.stats, &script, &mut scratch)
-                {
-                    emit(
-                        json!({"event":"disconnect","player":player.label,"elapsed_s":start.elapsed().as_secs_f64(),"reason":e}),
-                    )?;
-                    player.reason = Some(e);
-                    player.link = None;
-                } else if !was_ready && player.stats.ready {
-                    emit(
-                        json!({"event":"ready","player":player.label,"guest":player.guest,"elapsed_s":start.elapsed().as_secs_f64()}),
-                    )?;
-                }
-            }
+            player.step(addr, &script, &mut scratch, start)?;
         }
         if now >= next_sample {
             report("sample", &players, start, count)?;
@@ -915,8 +1088,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    for p in &players {
-        let mut row = json!({"event":"player","player":p.label,"guest":p.guest,"ready":p.stats.ready,"disconnect_reason":p.reason});
+    for p in &mut players {
+        // A replaced link the server never ended still counts its traffic.
+        for (_, stats) in std::mem::take(&mut p.replaced) {
+            p.stats.add(&stats);
+        }
+        let visits = p.link.as_ref().map(|link| link.visit);
+        let mut row = json!({"event":"player","player":p.label,"guest":p.guest,"ready":p.stats.ready,
+            "visits":visits,"disconnect_reason":p.reason});
         p.stats.insert(&mut row, true);
         emit(row)?;
     }
@@ -1054,6 +1233,11 @@ mod tests {
             panic!("expected speech")
         };
         assert_eq!(bytes, b"?rdload_action=speak&text=hello%20%26%20goodbye\0");
+        let visits = parse_script("reconnect\nreconnect 2.5\nreplace\npicture after return").unwrap();
+        assert!(matches!(visits[0], Action::Reconnect(wait) if wait == RECONNECT_DELAY));
+        assert!(matches!(visits[1], Action::Reconnect(wait) if wait == Duration::from_millis(2500)));
+        assert!(matches!(visits[2], Action::Replace));
+        assert!(matches!(&visits[3], Action::SavePicture(marker) if marker == "after return"));
         for bad in [
             "walk foo",
             "click 0 2",
@@ -1062,6 +1246,10 @@ mod tests {
             "click-screen 0 change floor",
             "click-screen 12",
             "wait-picture",
+            "picture",
+            "replace now",
+            "reconnect soon",
+            "reconnect 601",
             "idle -4",
             "idle NaN",
             "close foo",
@@ -1164,5 +1352,115 @@ mod tests {
                 .into_iter()
                 .collect()
         );
+    }
+
+    fn sequence_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("rustyond-sequence-{}-{name}.jsonl", std::process::id()))
+    }
+
+    fn one_player(server: &Server, sequence: &std::path::Path) -> Player {
+        let (guest, _) = guest_login("rdload001");
+        let mut link = Link::connect(server.local_addr().unwrap(), 1, Instant::now()).unwrap();
+        let log = SequenceLog::create(sequence.to_owned()).unwrap();
+        link.log_frames(Rc::new(RefCell::new(log))).unwrap();
+        Player { label: "rdload001".into(), guest, link: Some(link), replaced: Vec::new(), stats: Stats::default(), reason: None }
+    }
+
+    /// Rows of the sequence file: (visit, direction or event, type or detail).
+    fn sequence_rows(path: &std::path::Path) -> Vec<(u64, String, String)> {
+        let text = fs::read_to_string(path).unwrap();
+        fs::remove_file(path).unwrap();
+        text.lines()
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                let visit = row["visit"].as_u64().unwrap();
+                match row["event"].as_str() {
+                    Some(event) => (visit, event.to_owned(), row["detail"].as_str().unwrap().to_owned()),
+                    None => (visit, row["dir"].as_str().unwrap().to_owned(), row["type"].as_str().unwrap().to_owned()),
+                }
+            })
+            .collect()
+    }
+
+    /// The frames a visit received up to its player binding, in order.
+    fn join_frames(rows: &[(u64, String, String)], visit: u64) -> Vec<String> {
+        let received: Vec<_> = rows.iter().filter(|r| r.0 == visit && r.1 == "s2c").map(|r| r.2.clone()).collect();
+        let bound = received.iter().position(|typ| typ == "0x0071").expect("visit was bound to a player");
+        received[..=bound].to_vec()
+    }
+
+    #[test]
+    fn reconnect_quits_and_returns_as_the_same_player_on_a_new_visit() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let path = sequence_file("reconnect");
+        let mut player = one_player(&server, &path);
+        let script = parse_script("reconnect 0.02\nidle 60").unwrap();
+        let start = Instant::now();
+        let mut scratch = [0; 4096];
+        let mut logins = Vec::new();
+        while !(player.stats.ready && player.link.as_ref().is_some_and(|link| link.visit == 2)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "no second visit: {:?}", player.reason);
+            player.step(addr, &script, &mut scratch, start).unwrap();
+            server.poll(Duration::from_millis(1)).unwrap();
+            logins.extend(server.take_logins());
+        }
+        assert_eq!(logins.len(), 2);
+        assert_eq!(logins[0].key, logins[1].key);
+        assert_eq!(logins[0].computer_id, logins[1].computer_id);
+        assert_eq!(logins[1].topic, "rdload=rdload001");
+        assert_ne!(logins[0].connection, logins[1].connection);
+        assert!(player.reason.is_none() && player.replaced.is_empty());
+        assert_eq!(player.stats.sent.get("reconnect"), Some(&1));
+        // The script went on with the line after the reconnect instead of starting over.
+        assert_eq!(player.stats.attempted.get("reconnect"), Some(&1));
+        assert_eq!(player.stats.attempted.get("idle"), Some(&1));
+        drop(player);
+        let rows = sequence_rows(&path);
+        assert!(rows.iter().any(|r| r.0 == 1 && r.1 == "c2s" && r.2 == "0x0000"), "the quit is recorded");
+        assert!(rows.iter().any(|r| r.0 == 1 && r.1 == "end"), "the first visit's end is recorded");
+        assert_eq!(rows.iter().filter(|r| r.1 == "connect").map(|r| r.0).collect::<Vec<_>>(), [1, 2]);
+        let first = join_frames(&rows, 1);
+        assert!(first.len() > 8, "{first:?}");
+        assert_eq!(first, join_frames(&rows, 2), "a return is sent what a first join is sent, in order");
+    }
+
+    #[test]
+    fn replace_opens_the_next_visit_beside_the_link_the_server_then_ends() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let path = sequence_file("replace");
+        let mut player = one_player(&server, &path);
+        // The idle keeps the first link's opening keepalive in an earlier tick than the return.
+        let script = parse_script("idle 0.05\nreplace\nidle 60").unwrap();
+        let start = Instant::now();
+        let mut scratch = [0; 4096];
+        let mut logins = Vec::new();
+        let mut resolved = false;
+        let mut tick = 0;
+        while !(resolved && player.stats.ready && player.replaced.is_empty()) {
+            assert!(start.elapsed() < Duration::from_secs(5), "replacement did not finish: {:?}", player.reason);
+            tick += 1;
+            server.set_tick(tick);
+            player.step(addr, &script, &mut scratch, start).unwrap();
+            server.poll(Duration::from_millis(1)).unwrap();
+            logins.extend(server.take_logins());
+            if logins.len() == 2 && !resolved {
+                assert_eq!(player.replaced.len(), 1, "the first link is still open beside the new one");
+                assert!(server.resolve_duplicate_key(logins[1].connection).keep_new);
+                resolved = true;
+            }
+        }
+        assert_eq!(logins[0].key, logins[1].key);
+        assert!(player.reason.is_none());
+        assert_eq!(player.link.as_ref().unwrap().visit, 2);
+        assert_eq!(player.stats.sent.get("replace"), Some(&1));
+        drop(player);
+        let rows = sequence_rows(&path);
+        let end = rows.iter().find(|r| r.0 == 1 && r.1 == "end").expect("the replaced link's end is recorded");
+        assert!(end.2.contains("reason Some(3)"), "{end:?}");
+        assert_eq!(join_frames(&rows, 1), join_frames(&rows, 2));
     }
 }

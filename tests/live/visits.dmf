@@ -1,0 +1,29 @@
+window "main"
+	elem "main"
+		type=MAIN
+		title="Visits fixture"
+		size=640x400
+		is-default=true
+	elem "mapwindow"
+		type=MAP
+		pos=0,0
+		size=320x320
+		is-default=true
+	elem "browseroutput"
+		type=BROWSER
+		pos=320,0
+		size=320x200
+	elem "statbrowser"
+		type=BROWSER
+		pos=320,200
+		size=320x120
+	elem "statwindow"
+		type=INFO
+		pos=0,320
+		size=320x80
+		is-default=true
+	elem "output"
+		type=OUTPUT
+		pos=320,320
+		size=320x80
+		is-default=true
