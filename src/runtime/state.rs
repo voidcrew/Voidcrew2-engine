@@ -5006,6 +5006,7 @@ pub(super) mod multi_vm_tests {
         fixture.previous_proc.push(None);
 
         let vm = fixture.vm();
+        let _binding = vm.exec.bind_world(&vm.world);
         let procpath = Val { tag: 0x26, data: verb_id as u32 };
         let mut f = vm.standalone_frame(Val::null(), 0);
         f.proc_index = verb_id;
