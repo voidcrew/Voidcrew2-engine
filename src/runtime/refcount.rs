@@ -1423,6 +1423,7 @@ impl<'a> Vm<'a> {
             || self.overlay_list_owner(id).is_some()
             || self.client_image_list_owner(id).is_some() || self.client_screen_owner(id).is_some()
             || self.verb_list_owners.borrow().contains_key(&id)
+            || self.world.verb_lists.borrow().contains(id)
             || self.known_filter_list_owner(Val { tag: 0x28, data: id }).is_some()
     }
 

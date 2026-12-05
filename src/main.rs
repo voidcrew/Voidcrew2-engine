@@ -3346,19 +3346,6 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         ("bound_height", 32.0),
         ("animate_movement", 1.0),
     ];
-    // BYOND seeds each object's `verbs` list from the verb procs declared on its
-    // type and ancestors. The DMB stores those on the class's verb table, which
-    // the class layout does not expose, so rebuild the inherited lists from the
-    // proc paths. A proc path `/mob/verb/foo` belongs to the `/mob` class.
-    let mut verb_groups: HashMap<&str, Vec<u32>> = HashMap::new();
-    for (i, path) in proc_paths.iter().enumerate() {
-        // Only `/verb/` procs seed a class's compiled verbs. A `/client/proc`
-        // becomes a verb only through `verbs += ...` (TG's admin verbs).
-        let owner = path.rsplit_once("/verb/").map(|(owner, _)| owner);
-        if let Some(owner) = owner.filter(|owner| !owner.is_empty()) {
-            verb_groups.entry(owner).or_default().push(i as u32);
-        }
-    }
     if let Some(l) = &layout {
         for i in 0..l.class_list.len() {
             let mut chain: Vec<usize> = Vec::new();
@@ -3600,12 +3587,22 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     map.insert(show_verb_panel_id, Val::num(f32::from(show_verb_panel)));
                 }
             }
+            // BYOND stores each class's compiled verbs (including subtype verb
+            // overrides whose path omits `/verb/`) on `ClassInfo.verbs` in
+            // newest-first order, and inherits leaf-to-root.
             if verbs_id != 0xFFFF && !map.contains_key(&verbs_id) {
                 let mut procs: Vec<Val> = Vec::new();
-                for &ci in &chain {
-                    let owner = class_paths.get(ci).map_or("", String::as_str);
-                    if let Some(group) = verb_groups.get(owner) {
-                        procs.extend(group.iter().map(|&id| Val { tag: 0x26, data: id }));
+                for &ci in chain.iter().rev() {
+                    let vlist = l.class_list[ci].verbs;
+                    if vlist != 0xFFFF && vlist != u32::MAX
+                        && let Some(items) = lists.get(vlist as usize)
+                    {
+                        for &id in items {
+                            let verb = Val { tag: 0x26, data: id };
+                            if !procs.contains(&verb) {
+                                procs.push(verb);
+                            }
+                        }
                     }
                 }
                 if !procs.is_empty() {
@@ -4424,6 +4421,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         dead_lists: engine::phase::PhaseCell::new(runtime::IdBits::for_heap()),
         assoc_only: Default::default(),
         args_lists: Default::default(),
+        verb_lists: Default::default(),
         lent_ids: Default::default(),
         tag_ids: Default::default(),
         tag_index: Default::default(),
@@ -4528,6 +4526,18 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
     // whatever its path (the engine builds an object's initial verbs from the
     // class verb arrays, MakeProtoObjAppearance). Those lists are DMB list ids
     // recorded in `list_defaults`; their procs need definitions too.
+    if let Some(l) = &layout {
+        for c in &l.class_list {
+            if c.verbs != 0xFFFF && c.verbs != u32::MAX {
+                for &item in lists.get(c.verbs as usize).into_iter().flatten() {
+                    let id = item as usize;
+                    if id < proc_infos.len() {
+                        verb_proc_ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
     if verbs_id != 0xFFFF {
         for fields in &world.class_list_defaults {
             if let Some(&(_, list_id)) = fields.iter().find(|(field, _)| *field == verbs_id) {

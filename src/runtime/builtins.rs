@@ -678,10 +678,34 @@ impl<'a> Vm<'a> {
         Val { tag: 0x28, data: f.lists().create(kept, false) }
     }
 
+    /// BYOND's `.verbs` list is a newest-first unique set of procpaths: each
+    /// added procpath not already present is prepended at index 0.
+    fn verbs_add_value(&self, f: &Frame, list: Val, value: Val) -> bool {
+        if list.tag != 0x28 || !f.world.verb_lists.borrow().contains(list.data) {
+            return false;
+        }
+        let items = if value.tag == 0x28 { f.list_keys(value.data) } else { vec![value] };
+        let lists = f.lists();
+        let before = lists.len(list.data);
+        for item in items {
+            if item.tag == 0x26 && !lists.contains(list.data, item) {
+                lists.dirty(list.data);
+                lists.insert_items(list.data, 0, &[item]);
+            }
+        }
+        if lists.len(list.data) != before {
+            self.mark_verbs_list_dirty(list.data);
+        }
+        true
+    }
+
     /// `list += value` mutates the list in place; client.screen adds are unique.
     pub(crate) fn dm_add_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
         if self.client_screen_add(f, a, b) { return a; }
         if self.vis_add_value(a, b) {
+            return a;
+        }
+        if self.verbs_add_value(f, a, b) {
             return a;
         }
         if a.tag == 0x28 {
@@ -819,6 +843,9 @@ impl<'a> Vm<'a> {
     /// their values.
     pub(crate) fn dm_bor(&self, f: &Frame, a: Val, b: Val) -> Val {
         if self.vis_add_value(a, b) {
+            return a;
+        }
+        if self.verbs_add_value(f, a, b) {
             return a;
         }
         if a.tag == 0x28 {
@@ -1388,6 +1415,12 @@ impl<'a> Vm<'a> {
                 Ok(Val { tag: 6, data: id })
             }
             "Add" => {
+                if f.world.verb_lists.borrow().contains(id) {
+                    for &v in argv {
+                        self.verbs_add_value(f, Val { tag: 0x28, data: id }, v);
+                    }
+                    return Ok(Val::null());
+                }
                 // dd.exe: a list argument adds its items and carries their values.
                 for v in argv {
                     if alist {
@@ -1509,6 +1542,14 @@ impl<'a> Vm<'a> {
                 if idx > len as i64 + 1 {
                     return Err("list index out of bounds".into());
                 }
+                if f.world.verb_lists.borrow().contains(id) {
+                    let before = lists.len(id);
+                    for &v in argv.get(1..).unwrap_or(&[]) {
+                        self.verbs_add_value(f, Val { tag: 0x28, data: id }, v);
+                    }
+                    let added = lists.len(id).saturating_sub(before);
+                    return Ok(Val::num((added + 1) as f32));
+                }
                 let at = if idx < 1 { len } else { idx as usize - 1 };
                 let inserted = spread(argv.get(1..).unwrap_or(&[]));
                 lists.dirty(id);
@@ -1516,7 +1557,7 @@ impl<'a> Vm<'a> {
                 Ok(Val::num((n + 1) as f32))
             }
             "Swap" => {
-                if alist {
+                if alist || f.world.verb_lists.borrow().contains(id) {
                     return Err("swap not allowed for this list".into());
                 }
                 let a = argv.first().map(|v| v.as_f32()).unwrap_or(0.0) as usize;

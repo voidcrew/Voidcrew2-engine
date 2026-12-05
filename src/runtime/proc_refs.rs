@@ -57,12 +57,17 @@ impl Vm<'_> {
         let reference = self.proc_refs.borrow().get(value.data as usize)
             .and_then(Weak::upgrade).ok_or("bad proc")?;
         let info = self.procs.get(reference.proc).ok_or("bad proc")?;
-        let text = |id| Val { tag: 0x06, data: id };
+        let text = |id: u32| if id == 0xFFFF || id == u32::MAX {
+            Val::null()
+        } else {
+            Val { tag: 0x06, data: id }
+        };
         Ok(match self.string_of(field).as_str() {
             "type" => self.world.callee_type(),
             "name" => text(info.name),
             "desc" => text(info.desc),
             "category" => text(info.verb_cat),
+            "invisibility" => Val::num(f32::from(info.ext_byte as i8)),
             "file" if reference.file.get() != super::errors::NO_FILE => text(reference.file.get()),
             "file" => Val::null(),
             "line" => Val::num(reference.line.get() as f32),
@@ -71,7 +76,7 @@ impl Vm<'_> {
             "usr" => reference.usr.get(),
             "proc" => Val { tag: 0x26, data: reference.proc as u32 },
             "caller" => reference.caller.upgrade().map_or_else(Val::null, |r| Val { tag: PROC_REF, data: r.id }),
-            _ => return Err(format!("undefined variable /callee/var/{}", self.string_of(field))),
+            _ => return Err(format!("undefined variable proc/var/{}", self.string_of(field))),
         })
     }
 }

@@ -296,6 +296,8 @@ pub(crate) struct Lists<'a> {
     pub(crate) assoc_only: &'a PhaseCell<IdBits>,
     /// Lists backing a frame's `args` special list.
     pub(crate) args_lists: &'a PhaseCell<IdBits>,
+    /// Lists backing an atom or client's `.verbs` special list.
+    pub(crate) verb_lists: &'a PhaseCell<IdBits>,
     pub(crate) filters: &'a super::filters::FilterState,
     pub(crate) objects: &'a PhaseCell<ObjectArena>,
     pub(crate) class_tags: &'a [u8],
@@ -624,6 +626,7 @@ impl Lists<'_> {
         self.filters.forget_list(id);
         self.clear_assoc_only(id);
         self.args_lists.borrow_mut().remove(id);
+        self.verb_lists.borrow_mut().remove(id);
         let items = self.items.borrow_mut().take(id as usize);
         let assoc = self.assoc.borrow_mut().take(id as usize);
         let mut table = self.counts.borrow_mut();
@@ -1160,6 +1163,7 @@ impl WorldState {
             dead: &self.dead_lists,
             assoc_only: &self.assoc_only,
             args_lists: &self.args_lists,
+            verb_lists: &self.verb_lists,
             filters: &self.filters,
             objects: &self.objects,
             class_tags: &self.class_tags,

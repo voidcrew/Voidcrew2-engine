@@ -333,6 +333,8 @@ pub(crate) struct WorldState {
     pub(crate) assoc_only: PhaseCell<super::id_pages::IdBits>,
     /// Lists created by realizing a frame's `args` special list.
     pub(crate) args_lists: PhaseCell<super::id_pages::IdBits>,
+    /// Live `.verbs` special lists (newest-first unique procpath sets).
+    pub(crate) verb_lists: PhaseCell<super::id_pages::IdBits>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
     pub(crate) tag_ids: std::cell::OnceCell<Vec<u32>>,
@@ -1687,12 +1689,6 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 && let Some(&since) = f.world.client_input_ticks.borrow().get(&receiver.data)
             {
                 return Val::num(f.world.tick_number.get().saturating_sub(since) as f32 * f.world.tick_lag.get());
-            }
-            // A verb/type path value is its own `type`, just like an object's.
-            if receiver.tag == 0x26
-                && f.world.strings.get(*id as usize).is_some_and(|s| s == "type")
-            {
-                return receiver;
             }
             if receiver.tag == PIXLOC_TAG {
                 let pix = f.world.pixlocs.borrow();
@@ -4034,6 +4030,7 @@ pub(super) mod multi_vm_tests {
                 dead_lists: Default::default(),
                 assoc_only: Default::default(),
                 args_lists: Default::default(),
+                verb_lists: Default::default(),
                 lent_ids: Default::default(),
                 tag_ids: Default::default(),
                 tag_index: Default::default(),
@@ -4972,6 +4969,79 @@ pub(super) mod multi_vm_tests {
             std::thread::yield_now();
         }
         assert_eq!(foreign.join().unwrap(), Some(42.0));
+    }
+
+    #[test]
+    fn procpath_and_callee_null_sentinels_and_verb_list_prepend() {
+        let mut fixture = TestFixture::new(&ProbeConfig {
+            dmb_version: 516,
+            tag: "verb settings fixture",
+            ..Default::default()
+        });
+        let name_id = fixture.strings.len() as u32;
+        fixture.strings.push("keyDown".into());
+        fixture.string_raw.push(b"keyDown".to_vec());
+        let verb_id = fixture.procs.len();
+        fixture.procs.push(ProcInfo {
+            boot: Default::default(),
+            code: 4,
+            locals: 4,
+            args: 4,
+            waitfor: true,
+            name: name_id,
+            desc: 0xFFFF,
+            verb_cat: 0xFFFF,
+            head: 0xff,
+            src: 0,
+            flags: 0x80,
+            flags_ext: 0x285,
+            ext_byte: 0xFF, // set invisibility = 0 -> -1 in dd.exe
+        });
+        fixture.proc_paths.push("/client/verb/keyDown".into());
+        fixture.proc_class.push(0);
+        fixture.proc_suffix.push("keyDown".into());
+        fixture.proc_index.insert("/client/verb/keyDown".into(), verb_id);
+        fixture.previous_proc.push(None);
+
+        let vm = fixture.vm();
+        let procpath = Val { tag: 0x26, data: verb_id as u32 };
+        let f = vm.standalone_frame(Val::null(), verb_id);
+        f.set_cache(procpath);
+
+        let read = |field: &str| {
+            let fid = vm.alloc_name(field);
+            vm.read_var(&f, &Var::Field(fid)).unwrap()
+        };
+        assert_eq!(read("name"), Val { tag: 0x06, data: name_id });
+        assert_eq!(read("desc"), Val::null());
+        assert_eq!(read("category"), Val::null());
+        assert_eq!(read("invisibility"), Val::num(-1.0));
+        assert_eq!(read("hidden"), Val::null());
+        let ty = read("type");
+        assert_eq!(ty.tag, 0x06);
+        assert_eq!(vm.string_of(ty.data), "/client/verb/keyDown");
+
+        // Same metadata on `/callee`, with error on unknown fields.
+        let cref = vm.active_proc_ref(&f, false);
+        assert_eq!(vm.proc_ref_var(cref, vm.alloc_name("name")), Ok(Val { tag: 0x06, data: name_id }));
+        assert_eq!(vm.proc_ref_var(cref, vm.alloc_name("desc")), Ok(Val::null()));
+        assert_eq!(vm.proc_ref_var(cref, vm.alloc_name("category")), Ok(Val::null()));
+        assert_eq!(vm.proc_ref_var(cref, vm.alloc_name("invisibility")), Ok(Val::num(-1.0)));
+        assert_eq!(
+            vm.proc_ref_var(cref, vm.alloc_name("hidden")).unwrap_err(),
+            "undefined variable proc/var/hidden"
+        );
+
+        // `.verbs` special lists prepend uniquely in newest-first order.
+        let p0 = Val { tag: 0x26, data: 0 };
+        let p1 = Val { tag: 0x26, data: verb_id as u32 };
+        let list = f.push_list(vec![p0]);
+        f.world.verb_lists.borrow_mut().insert(list);
+        let lv = Val { tag: 0x28, data: list };
+        vm.dm_add_inplace(&f, lv, p1);
+        assert_eq!(f.list_items(list), vec![p1, p0]);
+        vm.dm_add_inplace(&f, lv, p0); // duplicate ignored
+        assert_eq!(f.list_items(list), vec![p1, p0]);
     }
 }
 

@@ -130,11 +130,13 @@ impl<'a> Vm<'a> {
             }
         }
         // Track this client's private verbs list so list mutations can refresh
-        // the 0x0026 appearance after TG's runtime add_verb/remove_verb calls.
+        // the 0x0026 appearance after TG's runtime add_verb/remove_verb calls,
+        // and apply stock newest-first unique prepend semantics.
         if let Some(verbs) = self.field_by_name(client, "verbs")
             && verbs.tag == 0x28
         {
             self.verb_list_owners.borrow_mut().insert(verbs.data, client.data);
+            self.world.verb_lists.borrow_mut().insert(verbs.data);
         }
         // `client.images` is a special list in dd.exe (image values only, no
         // duplicates); client_images.rs enforces that for this list.

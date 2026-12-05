@@ -1229,6 +1229,8 @@ impl<'a> Vm<'a> {
             let list = f.push_list(Vec::new());
             if id == filters {
                 self.note_filter_list(Val { tag: 0x28, data: list }, owner as u32);
+            } else if id == verbs {
+                self.world.verb_lists.borrow_mut().insert(list);
             }
             f.heap().set(owner as u32, id, Val { tag: 0x28, data: list });
             return;
@@ -1259,6 +1261,7 @@ impl<'a> Vm<'a> {
         if let Some(shared) = shared {
             let items = f.lists().positional_items(shared);
             let list = f.push_list(items);
+            self.world.verb_lists.borrow_mut().insert(list);
             f.heap().set(owner as u32, id, Val { tag: 0x28, data: list });
         }
     }

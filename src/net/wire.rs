@@ -1801,18 +1801,14 @@ fn visual_extra(vm: &Vm<'_>, id: u32) -> VisualExtra {
 }
 
 /// Collect the procpath values in a DM `verbs` list. Stock DD puts these ids in
-/// the 0x0026 appearance record so DreamSeeker can resolve verb commands.
-///
-/// The list is reversed relative to the VM's DM list: stock TG's client
-/// appearance is exactly the reverse of ours today, and DreamSeeker only
-/// resolves client verbs when the ids arrive in stock's order.
+/// the 0x0026 appearance record in the same newest-first order as DM `.verbs`.
 fn verb_ids(vm: &Vm<'_>, value: Option<Val>) -> Vec<u32> {
     let Some(value) = value else { return Vec::new() };
     if value.tag != 0x28 {
         return Vec::new();
     }
     let wide = super::appearance::wide_verb_ids();
-    vm.lists().with_positions(value.data, |items| items.iter().rev()
+    vm.lists().with_positions(value.data, |items| items.iter()
         .filter(|item| item.tag == 0x26 && (wide || item.data <= u32::from(u16::MAX)))
         .map(|item| item.data)
         .collect())
