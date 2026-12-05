@@ -151,3 +151,6 @@ var/global/image/shared_image
 	animate(near_tile,pixel_y=3,time=200)
 	animate(far_tile,pixel_y=7,time=200)
 	animate(other,alpha=71,time=200)
+	sleep(2)
+	mark("client-transform")
+	animate(client,transform=matrix(2,0,1,0,2,-1),time=3)
