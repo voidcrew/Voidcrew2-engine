@@ -683,6 +683,10 @@ struct Link {
     page_scripts: bool,
     /// The pooled tgui window whose document arrived last, for `{window}` in a topic line.
     last_window: Option<String>,
+    /// True once this visit has answered the login `0x00cd` with `0x003c` + `0x00b7`.
+    /// Stock DreamDaemon also sends `0x00cd` mid-session (e.g. when `world.maxz` grows);
+    /// answering a second one with `0x00b7` makes stock re-run `/client/New()`.
+    produced: bool,
 }
 
 impl Link {
@@ -741,6 +745,7 @@ impl Link {
             waiting_since: None,
             page_scripts: false,
             last_window: None,
+            produced: false,
         })
     }
 
@@ -909,6 +914,7 @@ impl Link {
                 self.send(C2S_HANDSHAKE, &opening.encode())?;
                 self.key = session_key(&opening);
                 self.logged_in = false;
+                self.produced = false;
             }
             S2C_HANDSHAKE if !self.logged_in => {
                 self.wide_verbs = body.get(10).is_some_and(|&f| f & 2 != 0);
@@ -943,7 +949,8 @@ impl Link {
                     }
                 }
             }
-            S2C_CLIENT_READY => {
+            S2C_CLIENT_READY if !self.produced => {
+                self.produced = true;
                 self.send(C2S_RESDECLARE, &[])?;
                 self.send(C2S_PRODUCED, &[])?;
             }
@@ -1690,6 +1697,10 @@ mod tests {
         }
         assert!(link.output.iter().any(|p| p.typ == C2S_TOPIC), "the tgui document is answered");
         assert_eq!(link.last_window.as_deref(), Some("tgui-window-1"));
+        // Only the first S2C_CLIENT_READY triggers C2S_RESDECLARE + C2S_PRODUCED.
+        link.receive(Frame::new(S2C_CLIENT_READY, encrypt_body(&[], link.key)), start, &mut stats).unwrap();
+        link.receive(Frame::new(S2C_CLIENT_READY, encrypt_body(&[], link.key)), start, &mut stats).unwrap();
+        assert_eq!(link.output.iter().filter(|p| p.typ == C2S_PRODUCED).count(), 1);
         let ping = output("%7b%22type%22%3a%22ping%22%2c%22payload%22%3anull%7d", "tgui-window-2.browser:update");
         link.receive(Frame::new(S2C_OUTPUT, encrypt_body(&ping, link.key)), start, &mut stats).unwrap();
         assert_eq!(link.last_window.as_deref(), Some("tgui-window-2"));
