@@ -212,9 +212,16 @@ struct ObjAnim {
 pub(crate) struct AnimUpdate {
     pub(crate) object: u32,
     pub(crate) steps: Vec<AnimStep>,
-    /// An animate() call changed the list (DD then refreshes the object for every
-    /// client that sees it); false when only pruning dropped finished sequences.
-    pub(crate) by_call: bool,
+    pub(crate) cause: UpdateCause,
+}
+
+/// If several changes happened before dispatch, an explicit call takes priority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum UpdateCause {
+    #[default]
+    Pruned,
+    Expired,
+    Call,
 }
 
 #[derive(Default)]
@@ -229,8 +236,7 @@ struct Registry {
     client_matrices: HashMap<u32, [f32; 6]>,
     seq: u16,
     next_uid: u64,
-    /// Objects whose list changed, and whether an animate() call changed it.
-    dirty: std::collections::BTreeMap<u32, bool>,
+    dirty: std::collections::BTreeMap<u32, UpdateCause>,
     /// Earliest published finite sequence end per target. World time is nonnegative,
     /// so its f64 bits preserve order and allow replacing an object's deadline exactly.
     ends: BTreeSet<(u64, u32)>,
@@ -240,8 +246,9 @@ struct Registry {
 }
 
 impl Registry {
-    fn mark(&mut self, object: u32, by_call: bool) {
-        *self.dirty.entry(object).or_insert(false) |= by_call;
+    fn mark(&mut self, object: u32, cause: UpdateCause) {
+        let entry = self.dirty.entry(object).or_default();
+        *entry = (*entry).max(cause);
     }
 
     fn schedule_end(&mut self, object: u32, end: Option<u64>) {
@@ -348,7 +355,7 @@ impl Vm<'_> {
         }
         if let Some(mut anim) = registry.objects.remove(&id) {
             clear_steps(&self.world.ref_counts, &mut anim.steps);
-            registry.dirty.insert(id, false);
+            registry.dirty.insert(id, UpdateCause::Pruned);
         }
     }
 
@@ -362,7 +369,7 @@ impl Vm<'_> {
         let mut r = self.world.animations.inner.borrow_mut();
         if let Some(mut old) = r.objects.remove(&target.owner) && !old.steps.is_empty() {
             clear_steps(&f.world.ref_counts, &mut old.steps);
-            r.mark(target.owner, true);
+            r.mark(target.owner, UpdateCause::Call);
         }
         Ok(())
     }
@@ -399,14 +406,14 @@ impl Vm<'_> {
                     |time| time <= send_cutoff);
                 let finished = anim.steps.is_empty();
                 if finished { r.objects.remove(&object); }
-                if changed { r.mark(object, finished); }
+                if changed { r.mark(object, if finished { UpdateCause::Expired } else { UpdateCause::Pruned }); }
             }
         }
         let dirty = std::mem::take(&mut r.dirty);
         let (selected, deferred): (std::collections::BTreeMap<_, _>, _) = dirty.into_iter()
             .partition(|(object, _)| !images_only || self.is_image_object(*object));
         r.dirty = deferred;
-        selected.into_iter().map(|(object, by_call)| {
+        selected.into_iter().map(|(object, cause)| {
             let mut next_end = None;
             let steps = match r.objects.get_mut(&object) {
                 Some(anim) => {
@@ -436,7 +443,7 @@ impl Vm<'_> {
                 None => Vec::new(),
             };
             r.schedule_end(object, next_end);
-            AnimUpdate { object, steps, by_call }
+            AnimUpdate { object, steps, cause }
         }).collect()
     }
 
@@ -456,7 +463,9 @@ impl Vm<'_> {
             };
             let keep = !anim.steps.is_empty();
             if expired || !keep {
-                *dirty.entry(id).or_insert(false) |= alive && expired && !keep;
+                let cause = if alive && expired && !keep { UpdateCause::Expired } else { UpdateCause::Pruned };
+                let entry = dirty.entry(id).or_default();
+                *entry = (*entry).max(cause);
             }
             keep
         });
@@ -783,7 +792,7 @@ impl Vm<'_> {
                 for_each_step_value(&step, |v| super::refcount::counted::track_add(&f.world.ref_counts, v));
                 anim.steps.push(step);
             }
-            *dirty.entry(target.owner).or_insert(false) |= true;
+            dirty.insert(target.owner, UpdateCause::Call);
         }
         if debug_enabled() {
             eprintln!("[animate] object={} chain={chain} flags={flags:#x} time={}", target.owner, args.time);
@@ -810,7 +819,7 @@ impl Vm<'_> {
         if anim.steps.is_empty() {
             r.objects.remove(&owner);
         }
-        r.mark(owner, true);
+        r.mark(owner, UpdateCause::Call);
     }
 
     pub(crate) fn fields_of(&self, object: u32) -> Fields {
@@ -1179,14 +1188,14 @@ mod tests {
                 registry.objects.insert(id, ObjAnim {
                     created: vm.creation_of(id), steps: vec![step(0, 0, 0.0, -1.0)],
                 });
-                registry.mark(id, true);
+                registry.mark(id, UpdateCause::Call);
             }
             registry.last = Some((Target { write: child, owner: child, client: false }, vm.creation_of(child)));
             drop(registry);
             vm.delete_movable(&f, parent);
             let updates = vm.take_animations();
             assert_eq!(updates.len(), 2);
-            assert!(updates.iter().all(|u| u.steps.is_empty() && !u.by_call));
+            assert!(updates.iter().all(|u| u.steps.is_empty() && u.cause == UpdateCause::Pruned));
             assert!(vm.world.animations.inner.borrow().last.is_none());
         });
     }
@@ -1204,7 +1213,7 @@ mod tests {
             ];
             let mut registry = vm.world.animations.inner.borrow_mut();
             registry.objects.insert(id, ObjAnim { created, steps });
-            registry.mark(id, true);
+            registry.mark(id, UpdateCause::Call);
             drop(registry);
             let updates = vm.take_animations();
             let ends: Vec<_> = updates[0].steps.iter().map(|step| step.end).collect();
@@ -1220,13 +1229,13 @@ mod tests {
             r.objects.insert(id, ObjAnim {
                 created: vm.creation_of(id), steps: vec![step(0, 0, 0.0, 8.0)],
             });
-            r.mark(id, true);
+            r.mark(id, UpdateCause::Call);
             drop(r);
             assert_eq!(vm.take_animations()[0].steps.len(), 1);
             // Appending extends the head. Its old expiry must not stop the client.
             let mut r = vm.world.animations.inner.borrow_mut();
             r.objects.get_mut(&id).unwrap().steps[0].end = 18.0;
-            r.mark(id, true);
+            r.mark(id, UpdateCause::Call);
             drop(r);
             assert_eq!(vm.take_animations()[0].steps.len(), 1);
             vm.world.time.set(12.0);
@@ -1237,7 +1246,7 @@ mod tests {
             let updates = vm.take_animations();
             assert_eq!(updates.len(), 1);
             assert_eq!(updates[0].object, id);
-            assert!(updates[0].by_call && updates[0].steps.is_empty());
+            assert!(updates[0].cause == UpdateCause::Expired && updates[0].steps.is_empty());
             assert!(vm.take_animations().is_empty());
         });
     }
@@ -1274,7 +1283,7 @@ mod tests {
             let updates = vm.take_animations();
             assert_eq!(updates.len(), 1);
             assert_eq!(updates[0].object, id);
-            assert!(!updates[0].by_call);
+            assert_eq!(updates[0].cause, UpdateCause::Pruned);
             assert_eq!(updates[0].steps.len(), 1);
             assert_eq!(updates[0].steps[0].uid, 3);
             assert!(vm.take_animations().is_empty());

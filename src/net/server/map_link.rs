@@ -630,6 +630,25 @@ impl MapLink {
         }
     }
 
+    pub(super) fn record_image_location(&mut self, image: u32, kind: u8, loc: u32) {
+        if kind == 7 { self.image_turf_locations.insert(image, loc); }
+        else { self.image_turf_locations.remove(&image); }
+    }
+
+    pub(super) fn publish_image_record(&mut self, typ: u16, image: &super::super::images::WireImage) {
+        self.record_image_location(image.image_id, image.loc_kind, image.loc_id);
+        self.send(typ, &image.body());
+    }
+
+    /// DD drops the natural turf stop for a bare map cell. A positioned movable
+    /// or a client image anchored to the cell keeps the terminal refresh.
+    pub(super) fn has_turf_occupant(&self, x: u16, y: u16, z: u16, cell: u32) -> bool {
+        self.held.values().any(|held| (held.x, held.y, held.z) == (x, y, z))
+            || self.image_turf_locations.values().any(|&loc| loc == cell)
+            || (self.self_record_sent && self.view_sent.as_ref().is_some_and(|v|
+                v.mob_mapped && v.mob == v.eye && (v.x, v.y, v.z) == (x, y, z)))
+    }
+
     pub(super) fn image_frame(&mut self, looks: &Looks, pending: PendingImageFrame) {
         use crate::net::images::{
             Out, S2C_IMAGE_CREATE, S2C_IMAGE_DELETE, S2C_IMAGE_MODIFY, delete_body,
@@ -639,16 +658,18 @@ impl MapLink {
                 self.ensure_look(looks, image.appid);
                 if !flush.is_empty() {
                     let ids: Vec<u32> = flush.iter().map(|gone| gone.image_id).collect();
+                    for id in &ids { self.image_turf_locations.remove(id); }
                     self.send(S2C_IMAGE_DELETE, &delete_body(&ids));
                 }
-                self.send(S2C_IMAGE_CREATE, &image.body());
+                self.publish_image_record(S2C_IMAGE_CREATE, &image);
             }
             Out::Modify(image) => {
                 self.ensure_look(looks, image.appid);
-                self.send(S2C_IMAGE_MODIFY, &image.body());
+                self.publish_image_record(S2C_IMAGE_MODIFY, &image);
             }
             Out::Delete(images) => {
                 let ids: Vec<u32> = images.iter().map(|gone| gone.image_id).collect();
+                for id in &ids { self.image_turf_locations.remove(id); }
                 self.send(S2C_IMAGE_DELETE, &delete_body(&ids));
             }
         }
