@@ -368,7 +368,7 @@ impl Server {
 
     /// Keep a door connection in the pending budget while client/New runs.
     pub fn begin_client_new(&mut self, conn: u64) -> bool {
-        if self.config.door.is_none() {
+        if !self.config.waits_for_client_new() {
             return self.admit_login(conn);
         }
         let Some(idx) = self.index_of(conn) else { return false };
@@ -378,7 +378,7 @@ impl Server {
     }
 
     pub fn finish_client_new(&mut self, conn: u64) {
-        if self.config.door.is_some()
+        if self.config.waits_for_client_new()
             && self.index_of(conn).is_some_and(|idx| self.clients[idx].phase == Phase::StartingClient)
             && self.admit_login(conn)
         {
@@ -390,7 +390,7 @@ impl Server {
     /// skin and resource frames. False when the link is gone.
     pub fn admit_login(&mut self, conn: u64) -> bool {
         let Some(idx) = self.index_of(conn) else { return false };
-        if self.config.strict_login() {
+        if self.config.strict_login() || self.config.waits_for_client_new() {
             if !matches!(self.clients[idx].phase, Phase::AwaitingAdmission | Phase::StartingClient) { return false }
             self.clients[idx].phase = Phase::Active;
             self.clients[idx].door_check_deadline = None;

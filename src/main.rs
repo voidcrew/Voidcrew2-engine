@@ -2281,6 +2281,8 @@ fn build_server_config(
     let dmb_path = std::path::Path::new(path);
     let mut config = net::server::ServerConfig::default();
     config.listen = addr;
+    config.hold_loopback_constructor = addr.ip().is_loopback()
+        && std::env::var("RUSTYOND_HOLD_LOOPBACK_CONSTRUCTOR").as_deref() == Ok("1");
     config.require_hub_cert = args.iter().any(|arg| arg == "--require-hub-cert");
     if let Some(v) = option_value(args, "--version").and_then(parse_u32_arg) {
         config.version = v;
@@ -4723,6 +4725,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     path, &dmb_map, &args, listen, default_verb_category, login_domain_key, net_limits,
                 ) else { return (1, "invalid server configuration") };
                 let door_verified = door.is_some();
+                let wait_for_constructor = door_verified || config.hold_loopback_constructor;
+                if config.hold_loopback_constructor {
+                    eprintln!("[net] holding loopback logins until client/New returns");
+                }
                 config.door = door;
                 // DD fixes the proc id width once, when the DMB loads; the
                 // handshake, 0x0011, 0x0026 and c2s verbs all follow it.
@@ -5030,7 +5036,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                             // The world's timing frame belongs to the head of the
                             // login data, not to the delayed mob-bound burst: TG's
                             // /client/New can set client.fps before its mob exists.
-                            if !door_verified {
+                            if !wait_for_constructor {
                                 server.send_initial_timing(login.connection);
                             }
                             let started_client = start_client(server, &vm, &login, door_verified);

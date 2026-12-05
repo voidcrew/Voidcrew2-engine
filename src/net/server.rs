@@ -452,6 +452,9 @@ pub struct ServerConfig {
     pub listen: SocketAddr,
     /// Hold member identities outside the VM until a trusted verdict exists.
     pub require_hub_cert: bool,
+    /// Exercise the post-verification constructor on a private loopback world.
+    /// This option only delays an otherwise ordinary login.
+    pub hold_loopback_constructor: bool,
     pub(crate) door: Option<super::door::Settings>,
     /// Server protocol major version reported in the handshake reply.
     pub version: u32,
@@ -490,6 +493,7 @@ impl Default for ServerConfig {
             listen: "127.0.0.1:4000".parse().unwrap(),
             door: None,
             require_hub_cert: false,
+            hold_loopback_constructor: false,
             version: 516,
             world_flags: 0x2100,
             control_freak: 0,
@@ -515,6 +519,9 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    pub(crate) fn waits_for_client_new(&self) -> bool {
+        self.door.is_some() || (self.listen.ip().is_loopback() && self.hold_loopback_constructor)
+    }
     fn strict_login(&self) -> bool { self.require_hub_cert || self.door.is_some() }
 }
 
@@ -6085,7 +6092,7 @@ impl Server {
     /// The first query from a door constructor starts resource negotiation.
     /// That state belongs to the socket across ticks, outside a map worker plan.
     pub(crate) fn needs_constructor_interface(&self, client: u32) -> bool {
-        self.config.door.is_some() && self.clients.iter().any(|c|
+        self.clients.iter().any(|c|
             c.vm_client == Some(client) && c.phase == Phase::StartingClient && !c.res_listed)
     }
 
@@ -6844,7 +6851,7 @@ impl Server {
         let mut guest_check_warn = None;
         {
             let c = &mut self.clients[idx];
-            c.phase = if self.config.require_hub_cert && self.lifecycle.gate {
+            c.phase = if (self.config.require_hub_cert || self.config.waits_for_client_new()) && self.lifecycle.gate {
                 Phase::AwaitingAdmission
             } else {
                 Phase::Active
