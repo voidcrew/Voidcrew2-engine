@@ -81,6 +81,11 @@ impl PictureCapture {
         objects.next().is_none().then_some(found)
     }
 
+    /// See [`Picture::map_object`].
+    pub(super) fn map_object(&self, name: &str, defs: &Definitions, near: [u16; 2]) -> Option<(u8, u32, [u16; 2])> {
+        self.state.map_object(name, defs, near)
+    }
+
     pub(super) fn save(&mut self, marker: &str, defs: &Definitions) -> Result<(), String> {
         self.last_marker = Some(marker.to_owned());
         let mut row = self.state.snapshot(marker, defs);
@@ -509,6 +514,30 @@ impl Picture {
 }
 
 impl Picture {
+    /// The nearest object or mob of that name within two tiles of `near` (zero-based x, y) on
+    /// the eye's level: its click kind (1 object, 2 mob), reference and turf. The player's
+    /// own mob is never the answer.
+    fn map_object(&self, name: &str, defs: &Definitions, near: [u16; 2]) -> Option<(u8, u32, [u16; 2])> {
+        let z = self.z?;
+        let mut best: Option<(u32, (u8, u32, [u16; 2]))> = None;
+        for (&(kind, reference), record) in &self.atoms {
+            let (Some(pos), Some(look)) = (record.pos, record.look) else { continue };
+            if pos[2] != z || (kind == 3 && Some(reference) == self.self_ref) {
+                continue;
+            }
+            let distance = u32::from(pos[0].abs_diff(near[0])).max(u32::from(pos[1].abs_diff(near[1])));
+            if distance > 2 || best.as_ref().is_some_and(|(d, _)| *d <= distance) {
+                continue;
+            }
+            let Some(head) = defs.get(&look).and_then(|body| AppearanceRecord::decode_head(body, self.wide_verbs)) else { continue };
+            let received = String::from_utf8_lossy(&head.name);
+            if crate::runtime::strip_text_markers(&received) == name {
+                best = Some((distance, (kind - 1, reference, [pos[0], pos[1]])));
+            }
+        }
+        best.map(|(_, found)| found)
+    }
+
     fn children(&self, atom: Atom) -> &[Atom] {
         let links = if atom.0 == 1 {
             self.unflatten(atom.1)
@@ -738,6 +767,28 @@ mod tests {
         assert_eq!(obstacle["movables"][0]["appearance"], 3);
         let player = cells.iter().find(|c| c["x"] == 5 && c["y"] == 6).unwrap();
         assert_eq!(player["movables"][0]["appearance"], 7);
+    }
+
+    #[test]
+    fn a_named_object_within_two_tiles_is_found_for_a_click() {
+        let mut picture = Picture::default();
+        for (kind, body) in [
+            (BOUNDS, world::INIT_BOUNDS_2),
+            (S2C_SELFREF, world::INIT_SELF_REF),
+            (S2C_MAPGRID, world::MAP_GRID),
+            (S2C_INVIEW, world::INVIEW_OBSTACLE),
+            (S2C_WORLDSTATE, world::WORLDSTATE_INIT),
+        ] {
+            picture.apply(kind, body).unwrap();
+        }
+        let defs = stock_definitions();
+        let head = AppearanceRecord::decode_head(world::APP_OBSTACLE, false).unwrap();
+        let name = String::from_utf8_lossy(&head.name).into_owned();
+        // The obstacle stands at DM (9, 6): zero-based (8, 5), an object, so click kind 1.
+        let (kind, _, at) = picture.map_object(&name, &defs, [7, 5]).unwrap();
+        assert_eq!((kind, at), (1, [8, 5]));
+        assert!(picture.map_object(&name, &defs, [4, 5]).is_none(), "four tiles away");
+        assert!(picture.map_object("no such thing", &defs, [7, 5]).is_none());
     }
 
     fn grid_body(ox: u16, z: u16, ids: &[u32]) -> Vec<u8> {
