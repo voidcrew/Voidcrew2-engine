@@ -46,6 +46,8 @@ pub const S2C_CELL_REFRESH: u16 = 0x00f1;
 /// vis_contents of turfs, objs and mobs (`super::vis`).
 pub const S2C_VIS_REFRESH: u16 = 0x00d8;
 pub const S2C_CLIENTBIND: u16 = 0x0038;
+/// Timing: `[world tick ms][client frame ms]`; a `client.fps` write resends it.
+pub const S2C_TIMING: u16 = 0x0037;
 pub const S2C_MAPGRID: u16 = 0x0061;
 /// Incremental map refresh: the `0x0061` header and RLE, over only the cells of
 /// the new cache footprint outside the previous one (Fugue `g2_mapview.cpp`).
