@@ -338,6 +338,12 @@ pub fn set_eye_perspective(body: &mut [u8], eye: bool) {
 /// The desktop reads both byte 5 and this inverse format flag for the verb panel.
 pub const NO_VERB_PANEL: u32 = 0x400;
 
+/// Bit 13: world is invisible on the hub (`world.visibility == 0` / `-invisible`).
+pub const WORLD_INVISIBLE: u32 = 0x0000_2000;
+
+/// Bit 16: DM proc profiler is running (`world.Profile(PROFILE_START)`).
+pub const PROFILE_RUNNING: u32 = 0x0001_0000;
+
 /// The DMB default and the per-link 0x003b use the same inverted popup bit.
 pub const NO_POPUP_MENUS: u32 = 0x1000_0000;
 

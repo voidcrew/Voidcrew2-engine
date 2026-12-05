@@ -2179,6 +2179,8 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         }
         Outbound::PopupMenus { client, enabled } => server.set_popup_menus(client, enabled),
         Outbound::VerbPanel { client, enabled } => server.set_verb_panel(client, enabled),
+        Outbound::Perspective { client, eye } => server.set_perspective(client, eye),
+        Outbound::ProfileRunning { running } => server.set_profile_running(running),
         Outbound::FileSend { clients, completion, res_id, file_type, name, params, data } => {
             server.send_file(&clients, res_id, file_type, &name, &params, data, completion);
         }
@@ -2322,10 +2324,10 @@ fn build_server_config(
         .iter()
         .find(|r| r.kind == 0 && r.name.ends_with(".dmf"))
         .map_or(0xffff_ffff, |r| r.id);
-    // Default the protocol flags to the DMB header, which is what stock DD
-    // reports. `--world-flags` overrides it for probes.
+    // Default the protocol flags to the DMB header plus DD's -invisible bit
+    // (rustyond never publishes to the hub). `--world-flags` overrides it for probes.
     if option_value(args, "--world-flags").is_none() {
-        config.world_flags = binary::parse_header(dmb.as_slice()).flags;
+        config.world_flags = binary::parse_header(dmb.as_slice()).flags | net::messages::WORLD_INVISIBLE;
     }
     config.config_body = net::messages::world_config(
         config.world_flags,
@@ -4847,6 +4849,14 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 let cli_hub_override = option_value(&args, "--hub").is_some();
                 if !cli_hub_override {
                     config.hub = net::wire::live_world_hub(&vm);
+                }
+                if option_value(&args, "--world-flags").is_none() && vm.world.dm_profile.running.get() {
+                    config.world_flags |= net::messages::PROFILE_RUNNING;
+                    net::messages::set_config_flag(
+                        &mut config.config_body,
+                        net::messages::PROFILE_RUNNING,
+                        true,
+                    );
                 }
                 config.control_freak = vm.world.control_freak;
                 config.client_script = script;

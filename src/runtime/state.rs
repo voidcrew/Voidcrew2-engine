@@ -2766,6 +2766,8 @@ pub(crate) enum Outbound {
     ClientColor { client: u32 },
     PopupMenus { client: u32, enabled: bool },
     VerbPanel { client: u32, enabled: bool },
+    Perspective { client: u32, eye: bool },
+    ProfileRunning { running: bool },
     ControlFreak { client: u32, value: u16 },
     /// `winget(player, control, params)` (0x10d) / `winexists` (0x118): query
     /// only. The client's reply resumes the parked proc through `Vm::resolve_winget`.

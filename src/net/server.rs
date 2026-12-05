@@ -2343,6 +2343,7 @@ pub struct Server {
     listener: super::hosted_port::HostedPort,
     config: Arc<ServerConfig>,
     hub: String,
+    profile_running: bool,
     clients: Vec<Client>,
     /// One long-lived mutable wire scene. VM journal entries patch it in place
     /// instead of replacing it with a fresh full snapshot after every tick.
@@ -3282,11 +3283,12 @@ impl Server {
             config.limits.topic_trust.as_deref(),
         );
         let hub = config.hub.clone();
+        let profile_running = config.world_flags & PROFILE_RUNNING != 0;
         Ok(Self {
             resource_ordinals,
             map_journal: MapJournal::default(),
             door_passes, capture_dir, link_trace_dir, capture_serial, link_workers: Default::default(),
-            listener, config: Arc::new(config), hub, clients, world: None,
+            listener, config: Arc::new(config), hub, profile_running, clients, world: None,
             commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
             mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id,
@@ -7137,9 +7139,7 @@ impl Server {
             let c = &mut self.clients[idx];
             // The skin resource id is handshake metadata: the desktop client
             // needs it before it will declare resources and send 0x00b7.
-            // DD's local/listed byte: a loopback peer is the host's own
-            // machine. (Config-listed addresses are not modelled.)
-            let mut config_body = Self::client_config(&self.config, c);
+            let mut config_body = Self::client_config(&self.config, self.profile_running, c);
             if let Some(perspective) = c.constructor_perspective.take() {
                 set_eye_perspective(&mut config_body, perspective);
             }
@@ -7210,13 +7210,26 @@ impl Server {
         self.config.world_flags & NO_POPUP_MENUS == 0
     }
 
-    fn client_config(config: &ServerConfig, c: &Client) -> Vec<u8> {
+    fn client_config(config: &ServerConfig, profile_running: bool, c: &Client) -> Vec<u8> {
         let mut body = config.config_body.clone();
-        set_link_local(&mut body, c.addr.ip().is_loopback());
+        set_config_flag(&mut body, PROFILE_RUNNING, profile_running);
+        // Stock DD sends local=0/0 for ordinary guest links even on loopback.
+        set_link_local(&mut body, false);
         set_config_flag(&mut body, NO_POPUP_MENUS, !c.show_popup_menus);
         set_config_flag(&mut body, NO_VERB_PANEL, !c.show_verb_panel);
         if let Some(byte) = body.get_mut(5) { *byte = u8::from(c.show_verb_panel); }
         body
+    }
+
+    pub fn set_profile_running(&mut self, running: bool) {
+        self.profile_running = running;
+    }
+
+    pub fn set_perspective(&mut self, client: u32, eye: bool) {
+        let Some(idx) = self.clients.iter().position(|c| c.vm_client == Some(client)) else {
+            return;
+        };
+        self.sync_perspective(idx, eye);
     }
 
     pub fn set_control_freak(&mut self, client: u32, value: u16) {
@@ -7237,20 +7250,20 @@ impl Server {
         let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
         if c.show_popup_menus == enabled { return; }
         c.show_popup_menus = enabled;
-        Self::resend_client_config(&self.config, c);
+        Self::resend_client_config(&self.config, self.profile_running, c);
     }
 
     pub fn set_verb_panel(&mut self, client: u32, enabled: bool) {
         let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
         if c.show_verb_panel == enabled { return; }
         c.show_verb_panel = enabled;
-        Self::resend_client_config(&self.config, c);
+        Self::resend_client_config(&self.config, self.profile_running, c);
     }
 
-    fn resend_client_config(config: &ServerConfig, c: &mut Client) {
+    fn resend_client_config(config: &ServerConfig, profile_running: bool, c: &mut Client) {
         // Before the resource manifest the initial config will carry the value.
         if c.res_listed {
-            let mut body = Self::client_config(config, c);
+            let mut body = Self::client_config(config, profile_running, c);
             set_eye_perspective(&mut body, c.perspective_sent);
             c.send(S2C_CONFIG, &body);
         }
@@ -7269,7 +7282,7 @@ impl Server {
         if self.clients[idx].perspective_sent == eye_perspective {
             return;
         }
-        let mut body = Self::client_config(&self.config, &self.clients[idx]);
+        let mut body = Self::client_config(&self.config, self.profile_running, &self.clients[idx]);
         set_eye_perspective(&mut body, eye_perspective);
         self.clients[idx].send(S2C_CONFIG, &body);
         self.clients[idx].perspective_sent = eye_perspective;
@@ -11433,6 +11446,46 @@ mod tests {
         let skin_txt2 = frames2.iter().find(|(t, _)| *t == S2C_SKIN_TEXT).map(|(_, b)| b.clone()).unwrap();
         assert_eq!(skin_res2, skin_resource(0x1a88_ad21, "Runtime.Hub", 1));
         assert_eq!(skin_txt2, skin_text("window \"main\"", "Runtime.Hub", 1));
+    }
+
+    #[test]
+    fn client_config_carries_runtime_flags_guest_local_and_same_tick_perspective() {
+        let base_flags = 0x61e6_050du32 | WORLD_INVISIBLE;
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            world_flags: base_flags,
+            config_body: world_config(base_flags, 0, BYOND_BUILD, Some("Commands")),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.set_profile_running(true);
+        server.test_add_active_link(Some(10));
+        server.clients[0].out.clear();
+        server.send_init_burst(0);
+        let frames = plain_frames(&server.clients[0]);
+        let cfg = frames.iter().find(|(t, _)| *t == S2C_CONFIG).map(|(_, b)| b.clone()).unwrap();
+        assert_eq!(le32(&cfg[12..]).unwrap(), 0x61e7_250d);
+        assert_eq!(&cfg[20..22], &[0, 0], "loopback guest link reports local 0/0");
+
+        // Same-tick EYE_PERSPECTIVE -> MOB_PERSPECTIVE emits both 0x003b frames.
+        server.clients[0].out.clear();
+        server.set_perspective(10, true);
+        server.set_perspective(10, false);
+        let toggles: Vec<u32> = plain_frames(&server.clients[0]).into_iter()
+            .filter(|(t, _)| *t == S2C_CONFIG)
+            .map(|(_, b)| le32(&b[12..]).unwrap())
+            .collect();
+        assert_eq!(toggles, [0x69e7_250d, 0x61e7_250d]);
+
+        // Stopping profiler clears PROFILE_RUNNING for future config frames without pushing one.
+        server.clients[0].out.clear();
+        server.set_profile_running(false);
+        assert!(plain_frames(&server.clients[0]).is_empty());
+        server.set_perspective(10, true);
+        let after_stop: Vec<u32> = plain_frames(&server.clients[0]).into_iter()
+            .filter(|(t, _)| *t == S2C_CONFIG)
+            .map(|(_, b)| le32(&b[12..]).unwrap())
+            .collect();
+        assert_eq!(after_stop, [0x69e6_250d]);
     }
 
     #[test]

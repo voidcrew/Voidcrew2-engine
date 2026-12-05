@@ -30,7 +30,7 @@ pub(super) fn is_rule_var(name: &str) -> bool {
             | "computer_id" | "connection" | "loc" | "x" | "y" | "z" | "screen_loc" | "locs"
             | "mouse_pointer_icon" | "mouse_over_pointer" | "mouse_drag_pointer" | "mouse_drop_pointer"
             | "group" | "vis_contents" | "vis_locs" | "fps" | "tick_lag" | "show_popup_menus" | "control_freak" | "show_verb_panel"
-            | "tag" | "view" | "cache_lifespan"
+            | "perspective" | "tag" | "view" | "cache_lifespan"
             | "bound_width" | "bound_height" | "bound_x" | "bound_y" | "step_x" | "step_y"
     )
 }
@@ -244,6 +244,21 @@ impl Vm<'_> {
             }
             self.set_field_by_name(owner, name, Val::num(u8::from(enabled) as f32));
             return Ok(true);
+        }
+        if is_client && name == "perspective" {
+            // DD calls `SetLinkEyePerspective` / `ServerSendClientFlags` on
+            // every EYE_PERSPECTIVE bit flip, so same-tick toggles (e.g.
+            // EYE_PERSPECTIVE -> MOB_PERSPECTIVE) send both 0x003b frames.
+            let new_eye = (value.as_f32() as i32) & 1 != 0;
+            let old_eye = self.field_by_name(owner, name)
+                .is_some_and(|old| (old.as_f32() as i32) & 1 != 0);
+            if new_eye != old_eye {
+                self.outbound.borrow_mut().push(Outbound::Perspective {
+                    client: owner.data,
+                    eye: new_eye,
+                });
+            }
+            return Ok(false);
         }
         if is_client && name == "mouse_pointer_icon" {
             let normalized = self.normalize_pointer(f, value);
