@@ -747,6 +747,23 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// `client.statobj` changed by a mob transfer after the login burst. Keep
+    /// the previously sent `loc` and mark `statobj` dirty so the next `0x006a`
+    /// frame carries section 1 (`statobj`) alongside section 8 (`loc`) if it
+    /// moved (flags 0x09).
+    pub(crate) fn stat_statobj_announce(&self, client: Val, statobj: Val) {
+        if client.tag != 0x29 {
+            return;
+        }
+        let active = {
+            let stat = self.stat.borrow();
+            stat.ready.contains(&client.data) || stat.links.contains_key(&client.data)
+        };
+        if active {
+            self.with_stat_link(client.data, |l| l.set_statobj(statobj, true));
+        }
+    }
+
     /// The client picked a tab: run a cycle at once for the new panel. DD's
     /// `0x006b` handler starts Stat itself rather than waiting for the tick
     /// (FUN_101d4f60); a cycle still running is not restarted.
@@ -932,5 +949,35 @@ mod tests {
         assert_eq!(frame.flags, 1);
         assert_eq!(frame.statobj, Some(StatValue::Num(2.0)));
         assert_eq!(frame.selected, None);
+    }
+
+    #[test]
+    fn mob_swap_announces_statobj_and_loc_before_first_cycle() {
+        crate::runtime::with_world_arg_test_vm(|vm, _, _| {
+            let client_cls = vm.class_paths.iter().position(|p| p == "/client").unwrap() as u32;
+            let mob_cls = vm.class_paths.iter().position(|p| p == "/mob").unwrap_or(0) as u32;
+            let client = Val::object(vm.heap().alloc(client_cls, 0x20));
+            let old_mob = Val::object(vm.heap().alloc(mob_cls, 0x08));
+            let new_mob = Val::object(vm.heap().alloc(mob_cls, 0x08));
+            let old_loc = Val::object(vm.heap().alloc(0, 0x0a));
+            let new_loc = Val::object(vm.heap().alloc(0, 0x0a));
+            vm.set_field_by_name(old_mob, "loc", old_loc);
+            vm.set_field_by_name(new_mob, "loc", new_loc);
+            vm.set_field_by_name(client, "statobj", old_mob);
+            vm.set_stat_ready(vec![client.data]);
+
+            // Swap occurs after world burst (`ready`) before any prior stat cycle.
+            vm.stat_statobj_announce(client, new_mob);
+            vm.set_field_by_name(client, "statobj", new_mob);
+            let frame = vm.with_stat_link(client.data, |l| {
+                assert!(l.begin_cycle());
+                assert_eq!(l.end_cycle(), CycleEnd::Send);
+                l.take_frame(num, new_loc)
+            }).expect("statobj + loc frame");
+            assert_eq!(frame.flags, 0x09);
+            assert_eq!(frame.statobj, Some(StatValue::Num(new_mob.data as f32)));
+            assert_eq!(frame.loc, Some(StatValue::Num(new_loc.data as f32)));
+            assert_eq!(frame.selected, None);
+        });
     }
 }
