@@ -2105,12 +2105,12 @@ impl Vm<'_> {
         }
     }
 
-    pub(super) fn forget_datum(&self, id: u32, class: u32) {
+    pub(super) fn forget_datum(&self, id: u32, class: u32) -> smallvec::SmallVec<[Val; 4]> {
         if self.class_paths.get(class as usize).is_some_and(|p| p == "/icon")
             && let Some(inner) = self.heap().own(id, self.icon_field).filter(|v| v.tag == PIXELS) {
             self.icon_store.icons.borrow_mut().retire(inner.data);
         }
-        self.forget_object(id);
+        self.forget_object(id)
     }
 
     /// The value an `/icon` proc leaves in the variable it was called on. dd.exe changes

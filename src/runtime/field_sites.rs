@@ -172,6 +172,92 @@ impl FieldSite {
         }
     }
 
+    pub(super) fn read_fast(&self, vm: &Vm<'_>, f: &Frame) -> Result<Option<Val>, String> {
+        if matches!(self.receiver, Receiver::Chain(_)) {
+            return Ok(None);
+        }
+        let receiver = match &self.receiver {
+            Receiver::Implicit => f.cache.get(),
+            Receiver::Slot(base) => base.read(vm, f)?,
+            Receiver::Chain(_) => unreachable!(),
+        };
+        let resolved = if receiver.tag == 0x29 && !crate::engine::tiles::is_tile(receiver.data) {
+            f.heap().read_object_site(receiver.data, self.field, |class| {
+                let access = self.class_access(vm, receiver, class)?;
+                let site = match access {
+                    Access::Ordinary { member, default, .. } => Some(FieldSlot { member, default, position: &self.position }),
+                    _ => None,
+                };
+                Some((access, site))
+            })
+        } else {
+            self.access(vm, receiver).map(|(_, access)| {
+                let own = if let Access::Ordinary { default, member, .. } = access {
+                    f.heap().site_value(receiver.data, self.field, member, &self.position)
+                        .or(member.and_then(|m| m.default)).or(default)
+                } else { None };
+                (access, own)
+            })
+        };
+        let Some((access, ordinary)) = resolved else { return Ok(None); };
+        let out = match access {
+            Access::Ordinary { .. } => ordinary.unwrap_or_else(Val::null),
+            Access::Coordinate { axis, tag } => {
+                let (x, y, z) = atom_coords_for_kind(f, receiver.data, tag).unwrap_or_default();
+                Val::num([x, y, z][axis as usize] as f32)
+            }
+            Access::Contents(tag) => atom_contents(f, receiver.data, tag),
+            Access::Location(_) | Access::Type => match f.heap().get(receiver.data, self.field) {
+                Some(value) if value.tag != 0 => value,
+                _ => return Ok(None),
+            },
+            Access::Generic => return Ok(None),
+        };
+        if matches!(self.receiver, Receiver::Slot(_)) {
+            f.set_cache(receiver);
+        }
+        vm_count!(field_reads);
+        vm.check_gc_read(f, receiver);
+        Ok(Some(vm.live_operand(f, out)))
+    }
+
+    pub(super) fn write_fast(&self, vm: &Vm<'_>, f: &mut Frame, value: Val) -> Result<bool, String> {
+        if matches!(self.receiver, Receiver::Chain(_)) {
+            return Ok(false);
+        }
+        let receiver = match &self.receiver {
+            Receiver::Implicit => f.cache.get(),
+            Receiver::Slot(base) => base.read(vm, f)?,
+            Receiver::Chain(_) => unreachable!(),
+        };
+        let Some((class, access)) = self.access(vm, receiver) else { return Ok(false); };
+        match access {
+            Access::Ordinary { default, member, writable: true } => {
+                if matches!(self.receiver, Receiver::Slot(_)) {
+                    f.set_cache(receiver);
+                }
+                let slot = FieldSlot { default, member, position: &self.position };
+                set_object_field(f, receiver.data, class, self.field, value, Some(slot));
+                Ok(true)
+            }
+            Access::Location(0x08 | 0x09) => {
+                if matches!(self.receiver, Receiver::Slot(_)) {
+                    f.set_cache(receiver);
+                }
+                super::state::set_loc(f, receiver.data, value);
+                Ok(true)
+            }
+            Access::Contents(0x08..=0x0a) => {
+                if matches!(self.receiver, Receiver::Slot(_)) {
+                    f.set_cache(receiver);
+                }
+                vm.replace_contents(f, receiver.data, value)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub(super) fn read(&self, vm: &Vm<'_>, f: &Frame) -> Result<Val, String> {
         let receiver = self.receiver(vm, f)?;
         let var = Var::Field(self.field);

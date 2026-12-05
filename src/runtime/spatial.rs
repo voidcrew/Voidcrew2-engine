@@ -5,6 +5,77 @@ use std::collections::{BinaryHeap, HashMap};
 
 type Coords = (i32, i32, i32);
 
+/// Null every value in `f` and `stack` that appears in `dead`, leaving `f.src`
+/// untouched so the caller can detect and abort a frame whose `src` was deleted.
+/// Returns `true` if `f.src` was among `dead`.
+pub(super) fn scrub_frame_vals(f: &mut Frame, stack: &mut [Val], dead: &[Val]) -> bool {
+    let src_dead = dead.contains(&f.src);
+    for slot in &mut f.locals {
+        if dead.contains(slot) {
+            *slot = Val::null();
+        }
+    }
+    if f.args_list.get().is_none() && f.args.iter().any(|v| dead.contains(v)) {
+        for slot in std::rc::Rc::make_mut(&mut f.args).iter_mut() {
+            if dead.contains(slot) {
+                *slot = Val::null();
+            }
+        }
+    }
+    if dead.contains(&f.usr) {
+        f.usr = Val::null();
+    }
+    if dead.contains(&f.dot) {
+        f.dot = Val::null();
+    }
+    if dead.contains(&f.aug_rhs) {
+        f.aug_rhs = Val::null();
+    }
+    if dead.contains(&f.cache.get()) {
+        f.cache.set(Val::null());
+    }
+    if dead.contains(&f.cache_key.get()) {
+        f.cache_key.set(Val::null());
+    }
+    for iter in &mut f.iters {
+        for item in &mut iter.items {
+            if dead.contains(item) {
+                *item = Val::null();
+            }
+        }
+    }
+    for iter in &mut f.saved_iters {
+        for item in &mut iter.items {
+            if dead.contains(item) {
+                *item = Val::null();
+            }
+        }
+    }
+    if let Some(proc_ref) = f.proc_ref.borrow().as_ref() {
+        if dead.contains(&proc_ref.usr.get()) {
+            proc_ref.usr.set(Val::null());
+        }
+        if dead.contains(&proc_ref.src.get()) {
+            proc_ref.src.set(Val::null());
+        }
+    }
+    for slot in stack.iter_mut() {
+        if dead.contains(slot) {
+            *slot = Val::null();
+        }
+    }
+    src_dead
+}
+
+pub(super) fn scrub_cont(cont: &mut Cont, dead: &[Val]) {
+    scrub_frame_vals(&mut cont.f, &mut cont.stack, dead);
+    if let ResumeAction::PushConst(val) = &mut cont.action
+        && dead.contains(val)
+    {
+        *val = Val::null();
+    }
+}
+
 /// Whether a proc's bytecode unconditionally returns without observable side
 /// effects (an empty body or a bare `return` / `return <scalar literal>`).
 pub(crate) fn is_bare_return_code(words: &[u32]) -> bool {
@@ -132,16 +203,18 @@ impl Vm<'_> {
                         grid.turfs.truncate(size);
                     }
                 }
+                let mut shrunk = Vec::new();
                 for z in new_z + 1..=old_z {
                     for y in 1..=height {
                         for x in 1..=width {
                             let id = tile_id(x as u16, y as u16, z as u16);
                             if tiles.class_of(id).is_some() {
-                                self.delete_movable(f, id);
+                                shrunk.push(id);
                             }
                         }
                     }
                 }
+                self.delete_shrunk_turfs(f, &shrunk);
                 tiles.truncate_z(new_z as u16);
                 f.world.note_mutation(MapMutation::WorldResized);
                 return Ok(());
@@ -156,9 +229,8 @@ impl Vm<'_> {
                 }
                 removed
             };
-            for id in removed.into_iter().filter(|&id| id != u32::MAX) {
-                self.delete_movable(f, id);
-            }
+            let removed: Vec<u32> = removed.into_iter().filter(|&id| id != u32::MAX).collect();
+            self.delete_shrunk_turfs(f, &removed);
             f.world.note_mutation(MapMutation::WorldResized);
             return Ok(());
         }
@@ -352,9 +424,7 @@ impl Vm<'_> {
                     grid.positions.entry(area).or_insert((1, 1, 1));
                 }
             }
-            for turf in removed {
-                self.delete_movable(f, turf);
-            }
+            self.delete_shrunk_turfs(f, &removed);
             if new_w < old_w || new_h < old_h {
                 tiles.resize_xy(new_w as u16, new_h as u16);
             }
@@ -416,9 +486,7 @@ impl Vm<'_> {
         }
         // dd.exe deletes the turfs past the new edge together with everything on
         // them, as shrinking `maxz` does (probe: worldshrink).
-        for turf in removed {
-            self.delete_movable(f, turf);
-        }
+        self.delete_shrunk_turfs(f, &removed);
         self.world.set(id, value);
         f.world.note_mutation(MapMutation::WorldResized);
         if existing_area.is_none() {
@@ -468,42 +536,97 @@ impl Vm<'_> {
         Vec::new()
     }
 
-    /// `del(x)` on an object: dd.exe runs its `Del()`, then the object is gone and
-    /// every reference to it reads as null (tests/probes_diff/delsem). Turfs, areas
-    /// and clients keep their own lifecycles.
+    /// `del(x)` on an object: runs `Del()` when overridden; non-turf objects
+    /// are destroyed only when `..()` reaches built-in `/datum/Del` or
+    /// `/atom/Del` (or directly if `Del()` is not overridden). Turfs always
+    /// replace in place with `world.turf` after running `Del()`.
     pub(crate) fn delete_object(&self, f: &Frame, v: Val, depth: usize) -> Result<(), String> {
         let Some(class) = f.heap().class_of(v.data) else {
             return Ok(());
         };
         if self.class_is_client(class) {
+            self.outbound.borrow_mut().push(Outbound::Disconnect { client: v.data });
+            self.client_gone(v.data);
             return Ok(());
         }
         let kind = f.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
-        if matches!(kind, 0x0A | 0x0B) {
-            return Ok(());
+        if kind == 0x0A {
+            return self.delete_turf(f, v, class, depth);
         }
         if let Some(p) = &f.world.region_profile { p.object(f, v, true, "del"); }
         if let Some(proc) = self.destructor(class as usize) {
-            // `del` does not wait for a Del() that sleeps.
+            // `del` does not wait for a Del() that sleeps, and omits destruction
+            // when a Del() override does not call `..()` (dd.exe, delrefs T5/T17/T28).
             let suspended = self.exec.suspended.replace(false);
             let result = self.call_frame(proc, Vec::new(), depth + 1, v, f);
             self.exec.suspended.set(suspended);
             result?;
-            // A user destructor can already have deleted or replaced its receiver.
-            self.finish_delete(f, v);
         } else {
-            self.finish_delete_class(f, v, class, kind);
+            self.finish_delete_class(f, v, class, kind, depth)?;
         }
         Ok(())
     }
 
-    pub(crate) fn finish_delete(&self, f: &Frame, v: Val) {
-        let Some(class) = f.heap().class_of(v.data) else { return };
-        let kind = f.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
-        self.finish_delete_class(f, v, class, kind);
+    fn delete_turf(&self, f: &Frame, v: Val, class: u32, depth: usize) -> Result<(), String> {
+        if let Some(p) = &f.world.region_profile { p.object(f, v, true, "del"); }
+        if let Some(proc) = self.destructor(class as usize) {
+            let suspended = self.exec.suspended.replace(false);
+            let result = self.call_frame(proc, Vec::new(), depth + 1, v, f);
+            self.exec.suspended.set(suspended);
+            result?;
+        }
+        let id = v.data;
+        if !f.heap().exists(id) {
+            return Ok(());
+        }
+        if !f.world.grid.borrow().positions.contains_key(&id) {
+            // Off-grid turf: destroy as an ordinary datum.
+            let cur_class = f.heap().class_of(id).unwrap_or(class);
+            return self.finish_delete_class(f, v, cur_class, 0x20, depth);
+        }
+        let default_turf = self.world.default_turf;
+        if f.world.class_tags.get(default_turf as usize) != Some(&0x0a) {
+            return Ok(());
+        }
+        let heap = f.heap();
+        let area = heap.own(id, f.world.loc_id_spatial);
+        self.observe_lighting_turf(v);
+        let mut fields = smallvec::SmallVec::<[(u32, Val); 2]>::new();
+        fields.push((self.type_field, Val { tag: 0x0a, data: default_turf }));
+        if let Some(area) = area {
+            fields.push((f.world.loc_id_spatial, area));
+            heap.retire_turf_area(id);
+        }
+        if let Some(tiles) = self.world.tiles.as_deref() {
+            crate::engine::level::vertical::retire_air(self, tiles, id);
+        }
+        heap.replace(id, default_turf, &fields);
+        f.world.dir_set.init_image_family(id, default_turf);
+        f.world.light_turf_replaced(id);
+        f.world.note_mutation(MapMutation::Visual(id));
+        self.run_initializers(default_turf, v, depth, Some(f))?;
+        if let Some(proc) = self.find_new_proc(default_turf) {
+            let suspended = self.exec.suspended.replace(false);
+            let res = self.call_frame(proc, Vec::new(), depth + 1, v, f);
+            self.exec.suspended.set(suspended);
+            res?;
+        }
+        if let Some(tiles) = self.world.tiles.as_deref() {
+            crate::engine::level::vertical::replaced(self, tiles, id);
+        }
+        Ok(())
     }
 
-    fn finish_delete_class(&self, f: &Frame, v: Val, class: u32, kind: u8) {
+    pub(crate) fn finish_delete(&self, f: &Frame, v: Val, depth: usize) -> Result<(), String> {
+        let Some(class) = f.heap().class_of(v.data) else { return Ok(()) };
+        let kind = f.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
+        if kind == 0x0A {
+            return Ok(());
+        }
+        self.finish_delete_class(f, v, class, kind, depth)
+    }
+
+    fn finish_delete_class(&self, f: &Frame, v: Val, class: u32, kind: u8, depth: usize) -> Result<(), String> {
         if self.database_store.delete_crashes(v.data) {
             self.diagnose(f, super::database::SECOND_CLOSE.into());
         }
@@ -511,15 +634,303 @@ impl Vm<'_> {
             self.forget_client_image(f, v.data);
         }
         if matches!(kind, 0x08 | 0x09) {
-            self.delete_movable(f, v.data);
-        } else {
-            self.forget_datum(v.data, class);
+            // Built-in /atom/Del deletes each item in contents as though del()
+            // were called on it (running each child's Del()).
+            let mut tried = std::collections::HashSet::new();
+            loop {
+                let next = f.world.contents.borrow().get(v.data).iter().copied()
+                    .find(|child| !tried.contains(child));
+                let Some(child) = next else { break };
+                tried.insert(child);
+                self.delete_object(f, Val::object(child), depth + 1)?;
+            }
+            if !f.heap().exists(v.data) {
+                return Ok(());
+            }
+            // Any child whose Del() omitted ..() without relocating is detached.
+            let remaining: Vec<u32> = f.world.contents.borrow().get(v.data).to_vec();
+            for child in remaining {
+                set_loc(f, child, Val::null());
+            }
+            self.remove_from_client_screens(f, v.data);
+            f.world.note_mutation(MapMutation::Deleted(v.data));
+            let mut dead = self.expire_owner_views(v.data, class, kind);
+            dead.extend(self.forget_object(v.data));
+            self.image_loc_deleted(f, v.data);
+            set_loc(f, v.data, Val::null());
             f.heap().tombstone(v.data);
+            f.world.light_deleted(v.data);
+            dead.push(v);
+            self.scrub_deleted_refs(&dead);
+        } else if kind == 0x0B {
+            if let Some(tiles) = self.world.tiles.as_deref() {
+                tiles.clear_area(v.data);
+            }
+            let mut tried = std::collections::HashSet::new();
+            loop {
+                let next = f.world.contents.borrow().get(v.data).iter().copied()
+                    .find(|&child| f.heap().kind_of(child) != 0x0A && !tried.contains(&child));
+                let Some(child) = next else { break };
+                tried.insert(child);
+                self.delete_object(f, Val::object(child), depth + 1)?;
+            }
+            if !f.heap().exists(v.data) {
+                return Ok(());
+            }
+            let remaining: Vec<u32> = f.world.contents.borrow().get(v.data).to_vec();
+            for child in remaining {
+                set_loc(f, child, Val::null());
+            }
+            f.world.grid.borrow_mut().positions.remove(&v.data);
+            let mut dead = self.expire_owner_views(v.data, class, kind);
+            dead.extend(self.forget_object(v.data));
+            self.image_loc_deleted(f, v.data);
+            f.heap().tombstone(v.data);
+            dead.push(v);
+            self.scrub_deleted_refs(&dead);
+        } else {
+            let mut dead = self.expire_owner_views(v.data, class, kind);
+            dead.extend(self.forget_datum(v.data, class));
+            f.heap().tombstone(v.data);
+            dead.push(v);
+            self.scrub_deleted_refs(&dead);
+        }
+        Ok(())
+    }
+
+    fn remove_from_client_screens(&self, f: &Frame, id: u32) {
+        let client_ids: smallvec::SmallVec<[u32; 8]> = {
+            let clients = self.vm_clients.borrow();
+            if clients.is_empty() {
+                return;
+            }
+            clients.iter().copied().collect()
+        };
+        let target = Val::object(id);
+        let lists = f.lists();
+        for client in client_ids {
+            if let Some(screen) = self.field_by_name(Val::object(client), "screen")
+                && screen.tag == 0x28
+                && lists.last_position(screen.data, target).is_some()
+            {
+                lists.subtract_items(screen.data, &[target]);
+            }
         }
     }
 
-    /// Drops the side tables keyed by an object id that is being deleted.
-    pub(crate) fn forget_object(&self, id: u32) {
+    /// Expire owner-bound special list views (`vars`, `overlays`, `underlays`,
+    /// `verbs`) on explicit deletion (`del()` or client disconnect). `filters`
+    /// deliberately stays alive in stock BYOND (delrefs T27).
+    pub(crate) fn expire_owner_views(&self, id: u32, class: u32, kind: u8) -> smallvec::SmallVec<[Val; 4]> {
+        let mut expired = smallvec::SmallVec::new();
+        // 1. vars proxy view(s)
+        let vars_views = {
+            let proxies = self.world.vars_proxies.borrow();
+            self.world.ref_counts.borrow_mut().take_vars_views(id, &proxies)
+        };
+        if !vars_views.is_empty() {
+            {
+                let mut proxies = self.world.vars_proxies.borrow_mut();
+                for &list_id in &vars_views {
+                    proxies.remove(&list_id);
+                }
+            }
+            for list_id in vars_views {
+                if !self.lists().is_dead(list_id) {
+                    self.lists().kill(list_id);
+                }
+                expired.push(Val { tag: 0x28, data: list_id });
+            }
+        }
+        // 2. overlays / underlays registered special views
+        let mut overlay_views = smallvec::SmallVec::<[u32; 2]>::new();
+        self.appearances.borrow_mut().detach_owner_views(id, |list_id| {
+            overlay_views.push(list_id);
+        });
+        for list_id in overlay_views {
+            self.world.ref_counts.borrow_mut().unpin_list(list_id);
+            if !self.lists().is_dead(list_id) {
+                self.lists().kill(list_id);
+            }
+            expired.push(Val { tag: 0x28, data: list_id });
+        }
+        // 3. private verbs list on atoms and clients (never kill a shared class default)
+        let is_client = self.class_is_client(class);
+        if matches!(kind, 0x08..=0x0B) || is_client {
+            let verbs_ids = self.string_ids("verbs");
+            for vid in verbs_ids {
+                if let Some(v) = self.heap().own(id, vid)
+                    && v.tag == 0x28
+                {
+                    let shared_default = (!is_client).then(|| {
+                        class_default_value(
+                            &self.world.class_defaults,
+                            &self.world.class_tags,
+                            class,
+                            vid,
+                        )
+                    }).flatten();
+                    let owned_by_other_client = is_client
+                        && self.verb_list_owners.borrow().get(&v.data).is_some_and(|&owner| owner != id);
+                    if shared_default != Some(v) && !owned_by_other_client {
+                        self.verb_list_owners.borrow_mut().remove(&v.data);
+                        if !self.lists().is_dead(v.data) {
+                            self.lists().kill(v.data);
+                        }
+                        if !expired.contains(&v) {
+                            expired.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        expired
+    }
+
+    /// Eagerly null every surviving DM reference to `dead` (objects, killed
+    /// lists, expired views). Live-object reads pay zero per-read overhead;
+    /// stored containers are scanned only while a target has stored refcount > 0.
+    pub(crate) fn scrub_deleted_refs(&self, dead: &[Val]) {
+        if dead.is_empty() {
+            return;
+        }
+        self.exec.record_hard_deletes(dead);
+        if let Some(v) = self.exec.pending_throw.get() && dead.contains(&v) {
+            self.exec.pending_throw.set(Some(Val::null()));
+        }
+        if let Some(v) = self.exec.move_obstacle.get() && dead.contains(&v) {
+            self.exec.move_obstacle.set(Some(Val::null()));
+        }
+        if let Ok(mut roots) = self.exec.host_roots.try_borrow_mut() {
+            for slot in roots.iter_mut() {
+                if dead.contains(slot) {
+                    *slot = Val::null();
+                }
+            }
+        }
+        self.lifecycle.scrub_hook_results(dead);
+        if let Ok(mut world_fields) = self.world.dynamic_fields.try_borrow_mut() {
+            for val in world_fields.values_mut() {
+                if dead.contains(val) {
+                    *val = Val::null();
+                }
+            }
+        }
+        if let Ok(mut pending) = self.pending.try_borrow_mut() {
+            pending.for_each_mut(|task| {
+                for cont in &mut task.frames {
+                    scrub_cont(cont, dead);
+                }
+                if let Some(prompt) = &mut task.prompt {
+                    for choice in &mut prompt.choices {
+                        if dead.contains(choice) {
+                            *choice = Val::null();
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut active: smallvec::SmallVec<[Val; 4]> = {
+            let counts = self.world.ref_counts.borrow();
+            dead.iter()
+                .copied()
+                .filter(|&v| counts.stored_count(v) > 0)
+                .collect()
+        };
+        if active.is_empty() {
+            return;
+        }
+
+        // 1. World globals (cheapest: small flat Vec).
+        {
+            let mut globals = self.world.globals.borrow_mut();
+            for (slot, val) in globals.iter_mut().enumerate() {
+                if active.contains(val) {
+                    let old = std::mem::replace(val, Val::null());
+                    super::refcount::RefCounts::guard_dirty_global(&self.world.ref_counts, slot);
+                    super::refcount::counted::track_remove(&self.world.ref_counts, old);
+                }
+            }
+        }
+        {
+            let counts = self.world.ref_counts.borrow();
+            active.retain(|v| counts.stored_count(*v) > 0);
+        }
+        if active.is_empty() {
+            return;
+        }
+
+        // 2. Lists & alists (assoc first, then positional items).
+        self.lists().scrub_deleted(&mut active, |list_id| {
+            self.world.contents.borrow().vis.is_locs_view(list_id)
+        });
+        if active.is_empty() {
+            return;
+        }
+
+        // 3. Heap objects, bound columns, and sparse tile fields.
+        let mut holders = Vec::new();
+        let heap = self.heap();
+        heap.find_field_holders(&active, &mut holders);
+        for (owner, field) in holders {
+            heap.set(owner, field, Val::null());
+        }
+        {
+            let counts = self.world.ref_counts.borrow();
+            active.retain(|v| counts.stored_count(*v) > 0);
+        }
+        if active.is_empty() {
+            return;
+        }
+
+        // 4. Rare fallback: interned map-tile image rows.
+        if let Some(tiles) = self.world.tiles.as_deref() {
+            tiles.scrub_image_rows(&active);
+        }
+    }
+
+    /// Batch deletion for map shrink (`world.maxx`/`maxy`/`maxz`), avoiding
+    /// per-turf full-heap scans while scrubbing deleted movables and small shrinks.
+    fn delete_shrunk_turfs(&self, f: &Frame, turfs: &[u32]) {
+        if turfs.is_empty() {
+            return;
+        }
+        let record_tiles = turfs.len() <= 256;
+        let mut dead = Vec::new();
+        for &turf in turfs {
+            f.world.note_mutation(MapMutation::Deleted(turf));
+            let mut pending = vec![turf];
+            while let Some(id) = pending.pop() {
+                pending.extend_from_slice(f.world.contents.borrow().get(id));
+                let is_tile_id = crate::engine::tiles::is_tile(id);
+                if let Some(class) = f.heap().class_of(id) {
+                    let kind = f.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
+                    if !is_tile_id {
+                        if matches!(kind, 0x08 | 0x09) {
+                            self.remove_from_client_screens(f, id);
+                        }
+                        dead.extend(self.expire_owner_views(id, class, kind));
+                    }
+                }
+                dead.extend(self.forget_object(id));
+                self.image_loc_deleted(f, id);
+                set_loc(f, id, Val::null());
+                f.heap().tombstone(id);
+                f.world.light_deleted(id);
+                if !is_tile_id || record_tiles {
+                    dead.push(Val::object(id));
+                }
+            }
+        }
+        if !dead.is_empty() {
+            self.scrub_deleted_refs(&dead);
+        }
+    }
+
+    /// Drops the side tables keyed by an object id that is being deleted,
+    /// returning any expired `vis_contents`, `vis_locs`, or `contents` views.
+    pub(crate) fn forget_object(&self, id: u32) -> smallvec::SmallVec<[Val; 4]> {
         if matches!(self.heap().kind_of(id), 0x08 | 0x09) && self.world.ref_counts.borrow().object(id) != 0 {
             let mut members = self.world.range_members.borrow_mut();
             if let Some(at) = members.iter().position(|&member| member == id) {
@@ -539,19 +950,25 @@ impl Vm<'_> {
         self.world.light_deleted(id);
         self.world.ref_counts.borrow_mut().forget_finalizer(id);
         self.world.filters.forget_object(id);
-        self.vis_forget(id);
-        self.contents_view_forget(id);
+        let mut expired = smallvec::SmallVec::new();
+        expired.extend(self.vis_forget(id));
+        if let Some(view) = self.contents_view_forget(id) {
+            expired.push(view);
+        }
         self.regex_store.remove(id);
         self.database_store.forget(id);
         self.builtin_types.borrow_mut().remove(&id);
         self.savefiles.borrow_mut().remove(&id, &self.world.ref_counts);
+        expired
     }
 
-    pub(crate) fn contents_view_forget(&self, id: u32) {
-        let Some(view) = self.world.contents.borrow_mut().forget_view(id) else { return };
+    pub(crate) fn contents_view_forget(&self, id: u32) -> Option<Val> {
+        let view = self.world.contents.borrow_mut().forget_view(id)?;
         self.lists().expire_empty_view(view);
-        super::refcount::counted::track_remove(&self.world.ref_counts, Val { tag: 0x28, data: view });
+        let val = Val { tag: 0x28, data: view };
+        super::refcount::counted::track_remove(&self.world.ref_counts, val);
         super::refcount::RefCounts::guard_dirty(&self.world.ref_counts, true, id);
+        Some(val)
     }
 
     pub(crate) fn delete_movable(&self, f: &Frame, id: u32) {
@@ -850,5 +1267,288 @@ mod tests {
         assert!(!is_bare_return_code(&[0x66, 5, 0x00]));
         assert!(!is_bare_return_code(&[0x84]));
         assert!(!is_bare_return_code(&[0x60, 0x00]));
+    }
+
+    #[test]
+    fn hard_delete_scrubs_globals_lists_alists_and_object_fields() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(Val::null(), 0);
+            let mob = Val::object(vm.heap().alloc(10, &[]));
+            let obj = Val::object(vm.heap().alloc(4, &[]));
+            let holder = Val::object(vm.heap().alloc(0, &[]));
+            let field = vm.alloc_name("target");
+            let keep_null = Val { tag: 0x06, data: vm.alloc_name("keep_null") };
+            let key_k = Val { tag: 0x06, data: vm.alloc_name("k") };
+            let key_keep = Val { tag: 0x06, data: vm.alloc_name("keep") };
+            let val_m = Val { tag: 0x06, data: vm.alloc_name("v_m") };
+            let val_keep = Val { tag: 0x06, data: vm.alloc_name("ok") };
+
+            // Global holder (slot 0)
+            {
+                let mut globals = vm.world.globals.borrow_mut();
+                if globals.is_empty() { globals.push(Val::null()); }
+                globals[0] = mob;
+                super::super::refcount::counted::track_add(&vm.world.ref_counts, mob);
+            }
+            // Object field holder
+            vm.heap().set(holder.data, field, mob);
+
+            // Plain list
+            let plain = vm.lists().create(vec![mob, key_keep, obj], false);
+            // Associative /list with existing null key
+            let assoc = vm.lists().create(Vec::new(), false);
+            vm.lists().set(assoc, Val::null(), keep_null);
+            vm.lists().set(assoc, mob, val_m);
+            vm.lists().set(assoc, key_k, obj);
+            // Strict /alist
+            let alist = vm.lists().create(Vec::new(), true);
+            vm.lists().set(alist, mob, val_m);
+            vm.lists().set(alist, key_k, obj);
+            vm.lists().set(alist, key_keep, val_keep);
+
+            vm.delete_object(&f, mob, 0).unwrap();
+            vm.delete_object(&f, obj, 0).unwrap();
+
+            assert_eq!(vm.world.globals.borrow()[0], Val::null());
+            assert_eq!(vm.heap().own(holder.data, field), Some(Val::null()));
+            assert_eq!(vm.lists().len(plain), 3);
+            assert_eq!(vm.lists().positional_items(plain), vec![Val::null(), key_keep, Val::null()]);
+            assert_eq!(vm.lists().len(assoc), 3);
+            assert_eq!(vm.lists().get(assoc, Val::null()), Some(keep_null));
+            assert_eq!(vm.lists().get(assoc, key_k), Some(Val::null()));
+            assert_eq!(vm.lists().positional_items(assoc), vec![Val::null(), Val::null(), key_k]);
+            assert_eq!(vm.lists().len(alist), 2);
+            assert_eq!(vm.lists().get(alist, key_k), Some(Val::null()));
+            assert_eq!(vm.lists().get(alist, key_keep), Some(val_keep));
+            assert_eq!(vm.world.ref_counts.borrow().object(mob.data), 0);
+            assert_eq!(vm.world.ref_counts.borrow().object(obj.data), 0);
+        });
+    }
+
+    #[test]
+    fn hard_delete_scrubs_active_and_sleeping_frames_and_aborts_dead_src() {
+        use super::*;
+        use crate::bytecode::{AM_DOT, AM_LOCAL, AM_SRC};
+        crate::runtime::with_test_vm(|vm| {
+            // Case 1: active frame deleting a local alias scrubs local & stack.
+            let mut f = vm.standalone_frame(Val::null(), 0);
+            let victim = Val::object(vm.heap().alloc(10, &[]));
+            f.locals = vec![victim, victim];
+            f.dot = victim;
+            f.set_cache(victim);
+            // Push local[0], Del (0x0c), Push local[1], Ret (0x12)
+            let words = [0x33, AM_LOCAL, 0, 0x0c, 0x33, AM_LOCAL, 1, 0x12];
+            let mut stack = vec![victim];
+            let out = vm.exec(&words, &mut f, 0, &mut stack, 0).unwrap();
+            assert!(matches!(out, Outcome::Done(v) if v == Val::null()));
+            assert_eq!(f.locals, vec![Val::null(), Val::null()]);
+            assert_eq!(f.dot, Val::null());
+            assert_eq!(f.cache.get(), Val::null());
+            assert_eq!(stack, vec![Val::null()]);
+
+            // Case 2: deleting `src` mid-proc aborts before subsequent statements run.
+            let self_mob = Val::object(vm.heap().alloc(10, &[]));
+            let mut f2 = vm.standalone_frame(self_mob, 0);
+            // Push src, Del (0x0c), PushInt 99, SetVar dot, End (0x00)
+            let words2 = [0x33, AM_SRC, 0x0c, 0x50, 99, 0x34, AM_DOT, 0x00];
+            let mut stack2 = Vec::new();
+            let out2 = vm.exec(&words2, &mut f2, 0, &mut stack2, 0).unwrap();
+            assert!(matches!(out2, Outcome::Done(v) if v == Val::null()));
+            assert_eq!(f2.dot, Val::null());
+
+            // Case 3: sleeping continuation in pending gets locals/stack/PushConst
+            // scrubbed while keeping f.src intact for resume-time abort.
+            let target = Val::object(vm.heap().alloc(4, &[]));
+            let mut sleeper = vm.standalone_frame(target, 0);
+            sleeper.locals = vec![target];
+            sleeper.args = std::rc::Rc::new(vec![target]);
+            vm.pending.borrow_mut().push(TaskState {
+                frames: vec![Cont {
+                    code: CodeRef::Owned(std::rc::Rc::from([0x00u32])),
+                    pc: 0,
+                    stack: vec![target],
+                    f: sleeper,
+                    proc: 0,
+                    action: ResumeAction::PushConst(target),
+                    hook: None,
+                    stat_cycle: None,
+                }],
+                wake: 10,
+                winget: None,
+                prompt: Some(PromptWait { id: 1, choices: vec![target] }),
+            });
+            let caller = vm.standalone_frame(Val::null(), 0);
+            vm.delete_object(&caller, target, 0).unwrap();
+            let q = vm.pending.borrow();
+            let task = q.iter().next().unwrap();
+            assert_eq!(task.frames[0].f.locals, vec![Val::null()]);
+            assert_eq!(*task.frames[0].f.args, vec![Val::null()]);
+            assert_eq!(task.frames[0].stack, vec![Val::null()]);
+            assert!(matches!(task.frames[0].action, ResumeAction::PushConst(v) if v == Val::null()));
+            assert_eq!(task.prompt.as_ref().unwrap().choices, vec![Val::null()]);
+            // f.src stays set to target so resume_chain_return aborts it on wake.
+            assert_eq!(task.frames[0].f.src, target);
+        });
+    }
+
+    #[test]
+    fn hard_delete_expires_owner_views_and_removes_from_client_screen() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let mut f = vm.standalone_frame(Val::null(), 0);
+            let mob = Val::object(vm.heap().alloc(10, &[]));
+            let holder = Val::object(vm.heap().alloc(4, &[]));
+            let img = Val::object(vm.heap().alloc(7, &[]));
+            vm.heap().set(img.data, vm.world.loc_id_spatial, mob);
+
+            // Connected client with `mob` on its `screen`
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            vm.vm_clients.borrow_mut().push(client.data);
+            vm.init_client_builtin_fields(client);
+            let screen = vm.field_by_name(client, "screen").unwrap();
+            vm.lists().append(screen.data, &[mob], &[]);
+            assert_eq!(vm.lists().len(screen.data), 1);
+
+            // Realize vars, contents, overlays, underlays, verbs, filters, vis_contents, vis_locs
+            f.set_cache(mob);
+            let v_vars = vm.read_var(&f, &Var::Field(vm.world.vars_id)).unwrap();
+            let v_contents = vm.read_var(&f, &Var::Field(vm.world.contents_id)).unwrap();
+            let ids = vm.special_list_ids();
+            vm.ensure_overlay_list(&f, &Var::Field(ids[0]));
+            vm.ensure_overlay_list(&f, &Var::Field(ids[1]));
+            vm.ensure_overlay_list(&f, &Var::Field(ids[2]));
+            vm.ensure_overlay_list(&f, &Var::Field(ids[3]));
+            let v_over = vm.heap().own(mob.data, ids[0]).unwrap();
+            let v_under = vm.heap().own(mob.data, ids[1]).unwrap();
+            let v_verbs = vm.heap().own(mob.data, ids[2]).unwrap();
+            let v_filters = vm.heap().own(mob.data, ids[3]).unwrap();
+            let vis_c = vm.alloc_name("vis_contents");
+            let vis_l = vm.alloc_name("vis_locs");
+            vm.ensure_vis_field(&f, vis_c);
+            vm.ensure_vis_field(&f, vis_l);
+            let v_visc = vm.heap().own(mob.data, vis_c).unwrap();
+            let v_visl = vm.heap().own(mob.data, vis_l).unwrap();
+            vm.vis_add_value(vm.heap().own(holder.data, vis_c).unwrap_or_else(|| {
+                f.set_cache(holder);
+                vm.ensure_vis_field(&f, vis_c);
+                vm.heap().own(holder.data, vis_c).unwrap()
+            }), mob);
+
+            let views = [v_vars, v_contents, v_over, v_under, v_verbs, v_visc, v_visl, v_filters];
+            let view_list = vm.lists().create(views.to_vec(), false);
+
+            vm.delete_object(&f, mob, 0).unwrap();
+
+            // Client screen shrinks without a null hole; image.loc becomes null.
+            assert_eq!(vm.lists().len(screen.data), 0);
+            assert_eq!(vm.heap().own(img.data, vm.world.loc_id_spatial), Some(Val::null()));
+            assert!(vm.heap().exists(img.data));
+
+            // All 7 owner-bound views are dead & nulled; filters (index 7) stays alive!
+            let after = vm.lists().positional_items(view_list);
+            for (i, item) in after[..7].iter().enumerate() {
+                assert_eq!(*item, Val::null(), "view index {i} should be nulled");
+                assert!(vm.lists().is_dead(views[i].data), "view index {i} should be dead");
+            }
+            assert_eq!(after[7], v_filters);
+            assert!(!vm.lists().is_dead(v_filters.data));
+        });
+    }
+
+    #[test]
+    fn tombstoned_handle_cold_fallback_matches_null_error_texts() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let mut f = vm.standalone_frame(Val::null(), 0);
+            let dead = Val::object(vm.heap().alloc(10, &[]));
+            vm.heap().tombstone(dead.data);
+            let name_id = vm.alloc_name("name");
+            let ping_id = vm.alloc_name("ping");
+
+            f.set_cache(dead);
+            assert_eq!(vm.read_var(&f, &Var::Field(name_id)), Err("Cannot read null.name".into()));
+            assert_eq!(vm.assign(&mut f, Var::Field(name_id), Val::num(1.0), 0), Err("Cannot modify null.name.".into()));
+            assert_eq!(
+                vm.invoke(Var::DynamicProc(ping_id), CallArgs::from_slice(&[]), &f, 0, None, Some(dead)),
+                Err("Cannot execute null.ping().".into())
+            );
+            assert_eq!(vm.dispatch_classes(dead), None);
+            assert_eq!(vm.missing_call_selector(&f, dead), "Cannot execute null.().");
+            // ListGet (0x7b) on null or dead handle: "bad index" for string key,
+            // "cannot read from list" for numeric key.
+            let mut stack = vec![Val::null(), Val { tag: 0x06, data: name_id }];
+            assert_eq!(vm.exec(&[0x7b, 0x00], &mut f, 0, &mut stack, 0).err(), Some("bad index".into()));
+            let mut stack = vec![Val::null(), Val::num(1.0)];
+            assert_eq!(vm.exec(&[0x7b, 0x00], &mut f, 0, &mut stack, 0).err(), Some("cannot read from list".into()));
+            let mut stack = vec![dead, Val { tag: 0x06, data: name_id }];
+            assert_eq!(vm.exec(&[0x7b, 0x00], &mut f, 0, &mut stack, 0).err(), Some("bad index".into()));
+        });
+    }
+
+    #[test]
+    fn delete_list_client_area_and_turf_match_stock_semantics() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let mut f = vm.standalone_frame(Val::null(), 0);
+            // 1. del(ordinary_list) scrubs references in globals and locals.
+            let lst = Val { tag: 0x28, data: vm.lists().create(vec![Val::num(1.0)], false) };
+            {
+                let mut globals = vm.world.globals.borrow_mut();
+                if globals.is_empty() { globals.push(Val::null()); }
+                globals[0] = lst;
+                super::super::refcount::counted::track_add(&vm.world.ref_counts, lst);
+            }
+            let mut stack = vec![lst];
+            f.locals = vec![lst];
+            let _ = vm.exec(&[0x0c, 0x00], &mut f, 0, &mut stack, 0).unwrap();
+            assert_eq!(vm.world.globals.borrow()[0], Val::null());
+            assert_eq!(f.locals[0], Val::null());
+            assert!(vm.lists().is_dead(lst.data));
+
+            // 2. client_gone scrubs references to the disconnected client.
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            vm.vm_clients.borrow_mut().push(client.data);
+            vm.init_client_builtin_fields(client);
+            {
+                let mut globals = vm.world.globals.borrow_mut();
+                globals[0] = client;
+                super::super::refcount::counted::track_add(&vm.world.ref_counts, client);
+            }
+            vm.client_gone(client.data);
+            assert_eq!(vm.world.globals.borrow()[0], Val::null());
+            assert!(!vm.heap().exists(client.data));
+
+            // 3. delete_area detaches turfs and scrubs global references.
+            let area = Val::object(vm.heap().alloc(6, &[]));
+            let turf = Val::object(vm.heap().alloc(5, &[]));
+            vm.world.grid.borrow_mut().positions.insert(turf.data, (1, 1, 1));
+            vm.world.grid.borrow_mut().positions.insert(area.data, (1, 1, 1));
+            set_loc(&f, turf.data, area);
+            {
+                let mut globals = vm.world.globals.borrow_mut();
+                globals[0] = area;
+                super::super::refcount::counted::track_add(&vm.world.ref_counts, area);
+            }
+            vm.delete_object(&f, area, 0).unwrap();
+            assert!(!vm.heap().exists(area.data));
+            assert_eq!(vm.world.globals.borrow()[0], Val::null());
+            assert!(vm.heap().exists(turf.data));
+            assert_eq!(vm.heap().loc_of(turf.data), None);
+
+            // 4. delete_turf replaces in-place with world.default_turf and keeps movables.
+            let mover = Val::object(vm.heap().alloc(4, &[]));
+            set_loc(&f, mover.data, turf);
+            {
+                let mut globals = vm.world.globals.borrow_mut();
+                globals[0] = turf;
+                super::super::refcount::counted::track_add(&vm.world.ref_counts, turf);
+            }
+            vm.delete_object(&f, turf, 0).unwrap();
+            assert_eq!(vm.heap().class_of(turf.data), Some(vm.world.default_turf));
+            assert_eq!(vm.world.globals.borrow()[0], turf);
+            assert!(vm.heap().exists(mover.data));
+            assert_eq!(vm.heap().loc_of(mover.data), Some(turf.data));
+        });
     }
 }

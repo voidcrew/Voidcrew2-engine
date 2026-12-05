@@ -54,6 +54,16 @@ pub(crate) struct ExecCtx {
     pub(super) region: RegionExec,
     /// World this execution context belongs to, for FFI/legacy callbacks without a Vm handle.
     pub(super) world: RefCell<Weak<WorldOwner>>,
+    /// Monotonic count of hard-deleted values (`del()` objects, killed lists,
+    /// expired special views). Active frames compare against this to scrub
+    /// their own slots and abort if their `src` was deleted.
+    pub(super) hard_delete_epoch: Cell<u64>,
+    /// Epoch corresponding to index 0 of `recent_hard_deletes`.
+    pub(super) hard_delete_base: Cell<u64>,
+    /// Active interpreter/resume scopes on the Rust stack.
+    pub(super) hard_delete_depth: Cell<usize>,
+    /// Values hard-deleted while at least one execution scope is active.
+    pub(super) recent_hard_deletes: RefCell<Vec<Val>>,
 }
 
 thread_local! {
@@ -108,6 +118,30 @@ impl ExecCtx {
             parents: Default::default(),
             region: Default::default(),
             world: RefCell::new(Weak::new()),
+            hard_delete_epoch: Cell::new(0),
+            hard_delete_base: Cell::new(0),
+            hard_delete_depth: Cell::new(0),
+            recent_hard_deletes: Default::default(),
+        }
+    }
+
+    pub(super) fn enter_hard_delete_scope(&self) -> HardDeleteScope<'_> {
+        self.hard_delete_depth.set(self.hard_delete_depth.get() + 1);
+        HardDeleteScope(self)
+    }
+
+    pub(super) fn record_hard_deletes(&self, vals: &[Val]) {
+        if vals.is_empty() {
+            return;
+        }
+        let next = self.hard_delete_epoch.get() + vals.len() as u64;
+        self.hard_delete_epoch.set(next);
+        if self.hard_delete_depth.get() > 0 {
+            let mut recent = self.recent_hard_deletes.borrow_mut();
+            recent.extend_from_slice(vals);
+            debug_assert_eq!(self.hard_delete_base.get() + recent.len() as u64, next);
+        } else {
+            self.hard_delete_base.set(next);
         }
     }
 
@@ -156,6 +190,22 @@ pub(super) struct ProcScope(u32);
 impl Drop for ProcScope {
     fn drop(&mut self) {
         crate::crash_record::set_proc(self.0);
+    }
+}
+
+pub(super) struct HardDeleteScope<'a>(&'a ExecCtx);
+
+impl Drop for HardDeleteScope<'_> {
+    fn drop(&mut self) {
+        let next = self.0.hard_delete_depth.get().saturating_sub(1);
+        self.0.hard_delete_depth.set(next);
+        if next == 0 {
+            let mut recent = self.0.recent_hard_deletes.borrow_mut();
+            if !recent.is_empty() {
+                recent.clear();
+            }
+            self.0.hard_delete_base.set(self.0.hard_delete_epoch.get());
+        }
     }
 }
 

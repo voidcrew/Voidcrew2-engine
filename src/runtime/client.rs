@@ -718,9 +718,14 @@ impl<'a> Vm<'a> {
         self.outbound.borrow_mut().push(Outbound::Disconnect { client: client.data });
         self.forget_client_images(client.data);
         self.world.client_input_ticks.borrow_mut().remove(&client.data);
+        let mut dead = class
+            .map(|c| self.expire_owner_views(client.data, c, 0x20))
+            .unwrap_or_default();
         self.heap().tombstone(client.data);
         self.vm_clients.borrow_mut().retain(|&id| id != client.data);
         self.world.screen_owners.borrow_mut().take();
+        dead.push(client);
+        self.scrub_deleted_refs(&dead);
     }
 
     /// Disconnect a client from its mob, calling the mob's `Logout()` while the
@@ -764,9 +769,12 @@ impl<'a> Vm<'a> {
         self.detach_client(object, 0);
         self.forget_client_images(client);
         self.world.client_input_ticks.borrow_mut().remove(&client);
+        let mut dead = self.expire_owner_views(client, class, 0x20);
         self.heap().tombstone(client);
         self.vm_clients.borrow_mut().retain(|&id| id != client);
         self.world.screen_owners.borrow_mut().take();
+        dead.push(object);
+        self.scrub_deleted_refs(&dead);
     }
 
     fn call_mob_logout(&self, mob: Val, depth: usize) {

@@ -314,6 +314,45 @@ impl RefCounts {
         }
     }
 
+    /// Remove and return every `vars` view list registered to `owner` on
+    /// explicit deletion, releasing the internal memo edge as well.
+    pub(crate) fn take_vars_views(
+        &mut self,
+        owner: u32,
+        proxies: &HashMap<u32, VarProxy>,
+    ) -> smallvec::SmallVec<[u32; 2]> {
+        let mut out = smallvec::SmallVec::new();
+        let ambiguous = self.ambiguous_proxy_owners.remove(&owner);
+        self.proxy_owners.remove(&owner);
+        if let Some(view) = self.vars_memos.remove(&owner) {
+            if collector_mode() == CollectorMode::Guard { self.edges.dirty(true, owner); }
+            self.remove(view);
+            if view.tag == 0x28 {
+                out.push(view.data);
+            }
+        }
+        if ambiguous {
+            for (&list_id, &proxy) in proxies {
+                if proxy == VarProxy::Obj(owner) && !out.contains(&list_id) {
+                    out.push(list_id);
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn unpin_list(&mut self, id: u32) {
+        self.pinned.remove(&id);
+    }
+
+    pub(crate) fn stored_count(&self, v: Val) -> u32 {
+        match v.tag {
+            0x29 if !is_tile(v.data) => self.object(v.data),
+            0x28 if v.data != u32::MAX => self.list(v.data),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn clear_tile_vars_memos(&mut self, rect: crate::engine::level::Rect) {
         if self.vars_memos.len() < usize::from(rect.w) * usize::from(rect.h) {
             let owners: Vec<_> = self.vars_memos.keys().copied().filter(|&id| rect.contains(id)).collect();

@@ -1366,6 +1366,51 @@ impl TileMap {
             })
             .unwrap_or(0)
     }
+
+    pub(crate) fn clear_area(&self, area: u32) {
+        let depth = self.dims().2;
+        let mut row = Vec::new();
+        for z in 1..=depth {
+            if self.area_tile_count(area, z) == 0 {
+                continue;
+            }
+            self.area_tiles(area, z, &mut row);
+            for &tile in &row {
+                self.set_area(tile, NONE);
+            }
+        }
+    }
+
+    pub(crate) fn find_field_holders(&self, targets: &[Val], out: &mut Vec<(u32, u32)>) {
+        if targets.is_empty() {
+            return;
+        }
+        let levels = self.levels.borrow();
+        for level in levels.iter() {
+            for (&tile, fields) in &level.fields {
+                for (field, value) in fields.entries() {
+                    if targets.contains(&value) {
+                        out.push((tile, field));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn scrub_image_rows(&self, targets: &[Val]) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut images = self.images.borrow_mut();
+        for row in images.iter_mut() {
+            for (_, value) in &mut row.values {
+                if targets.contains(value) {
+                    let old = std::mem::replace(value, Val::null());
+                    counted::track_remove(&self.counts, old);
+                }
+            }
+        }
+    }
     pub(crate) fn first_in_area(&self, area: u32) -> Option<u32> {
         for (zi, level) in self.levels.borrow_mut().iter_mut().enumerate() {
             if !level.area_counts.contains_key(&area) {
@@ -1866,5 +1911,31 @@ mod tests {
         assert_eq!(map.counts.borrow().object(11), 0);
         assert_eq!(map.area_of(id), area);
         assert!(!map.has_own(id));
+    }
+
+    #[test]
+    fn find_field_holders_and_clear_area_scrub_tile_references() {
+        let map = map();
+        let t1 = tile_id(2, 2, 1);
+        let t2 = tile_id(3, 2, 1);
+        let target = Val::object(42);
+        let keep = Val::object(43);
+        map.set_own(t1, 15, target);
+        map.set_own(t2, 15, keep);
+
+        let mut holders = Vec::new();
+        map.find_field_holders(&[target], &mut holders);
+        assert_eq!(holders, vec![(t1, 15)]);
+        for (tile, field) in holders {
+            map.set_own(tile, field, Val::null());
+        }
+        assert_eq!(map.own(t1, 15), Some(Val::null()));
+        assert_eq!(map.own(t2, 15), Some(keep));
+        assert_eq!(map.counts.borrow().object(42), 0);
+
+        assert_eq!(map.area_of(t1), Some(7));
+        map.clear_area(7);
+        assert_eq!(map.area_of(t1), None);
+        assert_eq!(map.area_tile_count(7, 1), 0);
     }
 }
