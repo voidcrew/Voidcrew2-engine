@@ -950,7 +950,9 @@ impl Vm<'_> {
                     }
                 };
                 let mut slot_counts = [[0u64; 5]; 2];
-                for index in range {
+                let objects_range = range.start.min(objects)..range.end.min(objects);
+                let tiles_range = range.start.max(tiles_start)..range.end;
+                for index in objects_range.chain(tiles_range) {
                     let (mut slot_any, mut print, mut slot_values) = (false, 0xcbf2_9ce4_8422_2325u64, 0u64);
                     let mut field_value = |field: u32, v: Val| {
                         if let Some(i) = field.checked_sub(statics) { names += 1; set(&strings, i as usize); slot_any = true; }
@@ -972,22 +974,20 @@ impl Vm<'_> {
                     if index < objects {
                         let live = read.allocated_arena_fields(index as u32, &mut field_value).is_some();
                         if stats && live { note(0, index, slot_any, print, slot_values); }
-                    } else if index < tiles_start {
-                        let l = read.lists();
+                    } else if let Some(id) = read.tile_slot(index - tiles_start) {
+                        read.own_fields(id, &mut field_value);
+                        if stats { note(1, index - tiles_start, slot_any, print, slot_values); }
+                    }
+                }
+                let l = read.lists();
+                for (assoc, base, count) in [(false, objects, item_rows), (true, objects + item_rows, assoc_rows)] {
+                    let first = range.start.saturating_sub(base).min(count);
+                    let end = range.end.saturating_sub(base).min(count);
+                    let mut visit = |row: usize| {
                         let before = list_values;
                         let mut any = false;
-                        let unit = index - objects;
-                        if !rows {
-                            let id = unit as u32;
-                            for &v in l.positions(id).unwrap_or_default() { any |= value(v, &mut list_values); }
-                            if let Some(assoc) = l.associations(id) {
-                                for (k, v) in assoc { any |= value(k, &mut list_values); any |= value(v, &mut list_values); }
-                            }
-                        } else {
-                            let (assoc, row) = if unit < item_rows { (false, unit) } else { (true, unit - item_rows) };
-                            if skip && l.physical_plain(assoc, row) { skipped_here += 1; continue; }
+                        if rows {
                             not_text.set(false);
-                            if counts_guard.is_some() && l.physical_clean(assoc, row) { clean_here += 1; continue; }
                             if assoc {
                                 for (k, v) in l.physical_associations(row) {
                                     any |= value(k, &mut list_values); any |= value(v, &mut list_values);
@@ -996,15 +996,23 @@ impl Vm<'_> {
                                 for &v in l.physical_positions(row) { any |= value(v, &mut list_values); }
                             }
                             if skip && !any { l.set_physical_plain(assoc, row); }
-                            // Only rows whose marked values are all text become clean, so
-                            // appearance and pixloc marks stay exact.
                             if any && !not_text.get() && let Some(c) = &counts_guard { l.set_physical_clean(assoc, row, c); }
+                        } else {
+                            let id = row as u32;
+                            for &v in l.positions(id).unwrap_or_default() { any |= value(v, &mut list_values); }
+                            if let Some(tree) = l.associations(id) {
+                                for (k, v) in tree { any |= value(k, &mut list_values); any |= value(v, &mut list_values); }
+                            }
                         }
                         list_units += 1;
                         if any { marked_rows += 1; } else { plain_values += list_values - before; }
-                    } else if let Some(id) = read.tile_slot(index - tiles_start) {
-                        read.own_fields(id, &mut field_value);
-                        if stats { note(1, index - tiles_start, slot_any, print, slot_values); }
+                    };
+                    if skip {
+                        let (plain, clean) = l.visit_unclassified(assoc, first..end, counts_guard.is_some(), visit);
+                        skipped_here += plain;
+                        clean_here += clean;
+                    } else {
+                        (first..end).for_each(&mut visit);
                     }
                 }
                 if stats {
