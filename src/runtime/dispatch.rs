@@ -233,8 +233,27 @@ impl<'a> Vm<'a> {
 
     /// The proc or verb `name` (underscored) that `class` resolves, nearest class first.
     pub(crate) fn class_method(&self, class: usize, name: &str) -> Option<usize> {
+        self.class_method_with_owner(class, name).map(|(_, proc)| proc)
+    }
+
+    pub(crate) fn class_method_with_owner(&self, class: usize, name: &str) -> Option<(usize, usize)> {
         let methods = self.method_index.get_or_init(|| MethodIndex::new(self));
-        self.class_chain(Some(class)).find_map(|c| methods.lookup(*methods.classes.get(c)?, name))
+        self.class_chain(Some(class)).find_map(|c| Some((c, methods.lookup(*methods.classes.get(c)?, name)?)))
+    }
+
+    /// Every step from a potential image class to its known base must inherit
+    /// all methods. Compiled field initializers can execute arbitrary DM too.
+    pub(crate) fn image_inherits_code(&self, class: usize, base: usize) -> bool {
+        let methods = self.method_index.get_or_init(|| MethodIndex::new(self));
+        for owner in self.class_chain(Some(class)) {
+            if owner == base {
+                return true;
+            }
+            if methods.classes[owner].is_some() || self.class_inits[owner] != 0xffff {
+                return false;
+            }
+        }
+        false
     }
 
     /// Deletions often retire a batch of one class. Cache inherited Del as well

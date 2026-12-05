@@ -5,6 +5,24 @@ var/global/early_api = world.GetConfig("env", "RUSTDREAM_API")
 
 /datum/bridge_probe
 
+/datum/bridge_probe/proc/example()
+    return 1
+
+/datum/bridge_probe/child/example()
+    return 2
+
+/datum/bridge_probe/child/proc/twice()
+    return 1
+
+/datum/bridge_probe/child/twice()
+    return ..() + 1
+
+/datum/bridge_probe/grandchild
+    parent_type = /datum/bridge_probe/child
+
+/datum/bridge_probe/with_initializer
+    var/list/fresh = list("fresh")
+
 /proc/check(label, value)
     world.log << "BRIDGE [label]=[json_encode(value)]"
 
@@ -49,6 +67,11 @@ var/global/early_api = world.GetConfig("env", "RUSTDREAM_API")
     var/list/items = result[5]
     var/list/fields = result[6]
     check("typed_values", result[1] == 17 && result[2] == "hello" && result[3] == "/datum/bridge_probe" && result[4] == object)
+    if(caps["proc_owner"])
+        check("proc_owner", RD("rd_proc_owner")(/datum/bridge_probe, "example") == /datum/bridge_probe && RD("rd_proc_owner")(/datum/bridge_probe/grandchild, "example") == /datum/bridge_probe/child && isnull(RD("rd_proc_owner")(/datum/bridge_probe, "missing")))
+        check("image_inherits_code", RD("rd_image_inherits_code")(/datum/bridge_probe/grandchild, /datum/bridge_probe/child) && !RD("rd_image_inherits_code")(/datum/bridge_probe/grandchild, /datum/bridge_probe) && !RD("rd_image_inherits_code")(/datum/bridge_probe/with_initializer, /datum/bridge_probe))
+    if(caps["proc_owner"] >= 2)
+        check("proc_body_limit", isnull(RD("rd_proc_owner")(/datum/bridge_probe/grandchild, "twice", 1)) && RD("rd_proc_owner")(/datum/bridge_probe/grandchild, "twice", 2) == /datum/bridge_probe/child && RD("rd_proc_owner")(/datum/bridge_probe/grandchild, "example", 1) == /datum/bridge_probe/child)
     check("list_copy", items != input && items.len == 2 && items[1] == "z" && items[2] == "a")
     check("spec_copy", fields != spec && fields.len == 2 && fields[1] == "key" && fields[2] == "v" && fields["key"] == "first" && fields["v"] == 1)
     var/alist/ordered = alist("z" = 1, "a" = 2)
