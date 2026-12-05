@@ -10036,6 +10036,75 @@ mod tests {
         assert!(plain_frames(&c).contains(&(S2C_REMOTE_REMOVE, [[0,1,0].as_slice(), &prefix].concat())));
     }
 
+    #[test]
+    fn remote_anchor_emits_offscreen_boot_area_look_and_binding_once() {
+        use crate::runtime::{TestClassDefault, with_custom_classes_vm};
+        with_custom_classes_vm(
+            &[("/turf/floor", "/turf"), ("/area/remote", "/area")],
+            &[
+                ("/turf/floor", "name", TestClassDefault::Text("remote turf")),
+                ("/area/remote", "name", TestClassDefault::Text("remote area")),
+            ],
+            |vm| {
+                vm.view_size = (7, 7);
+                let _default_area = vm.heap().alloc(vm.world.default_area, &[]);
+                let turf_class = vm.class_paths.iter().position(|p| p == "/turf/floor").unwrap() as u32;
+                let area_class = vm.class_paths.iter().position(|p| p == "/area/remote").unwrap() as u32;
+                let remote_area = vm.heap().alloc(area_class, &[]);
+                let remote_turf = vm.heap().alloc(
+                    turf_class,
+                    &[(vm.world.loc_id_spatial, crate::runtime::Val::object(remote_area))],
+                );
+                {
+                    let mut grid = vm.world.grid.borrow_mut();
+                    grid.dimensions = (96, 24, 1);
+                    grid.turfs = vec![0; 96 * 24];
+                    grid.turfs[11 * 96 + 29] = remote_turf;
+                }
+                let mut world = crate::net::wire::from_vm(vm, &[], None);
+                let area_idx = *world.area_index.get(&remote_area).unwrap();
+                let area_appid = world.area_appids.get(area_idx).unwrap();
+                let (mut c, _peer) = loopback_client();
+                c.key = Some(123);
+                c.sent_refresh = true;
+                c.player_x = 51;
+                c.player_y = 11;
+                c.player_z = 0;
+                c.areas_bound.insert(0);
+                let eye = world.draw_view(c.player_x, c.player_y, world.viewport());
+                world.objects.insert(WireObject {
+                    object_id: 950,
+                    reference: 950,
+                    key: 1,
+                    appid: world.player.appid,
+                    x: 29,
+                    y: 11,
+                    z: 0,
+                    dir: 2,
+                    kind: 0x09,
+                    pixel: [0; 4],
+                });
+                world.objects.set_draw_bounds(950, Some(eye));
+                c.sync_objects(&world, None);
+                let frames = plain_frames(&c);
+                assert!(frames.iter().any(|(op, body)| *op == S2C_APPEARANCE
+                    && body.get(..4) == Some(&area_appid.to_le_bytes())));
+                let mut expected_bind = Vec::new();
+                expected_bind.extend_from_slice(&1u16.to_le_bytes());
+                expected_bind.extend_from_slice(&area_idx.to_le_bytes());
+                expected_bind.extend_from_slice(&area_appid.to_le_bytes());
+                assert!(frames.contains(&(S2C_TURFGRID, expected_bind)));
+                assert!(c.areas_bound.contains(&area_idx));
+                // Once bound, moving the cache onto the anchor must not re-bind the area.
+                c.out.clear();
+                let mut bound = std::mem::take(&mut c.areas_bound);
+                let grid = world.turf_grid_body_bound(29, 11, 0, world.viewport(), &mut bound);
+                c.areas_bound = bound;
+                assert!(grid.ends_with(&0u16.to_le_bytes()));
+            },
+        );
+    }
+
     /// `winclone` and `winshow` from `client/New()` or `mob/Login()` reach a
     /// client the game is still constructing: after the interface, in the order
     /// the game sent them. The clear frame waits with the outputs.

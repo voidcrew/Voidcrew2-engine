@@ -46,6 +46,14 @@ impl MapLink {
         world.draw_view_offset(self.player_x, self.player_y, view, pixel)
     }
 
+    pub(super) fn note_remote_anchor(&mut self, pos: Coords) {
+        self.remote_anchors.entry(pos).or_insert(RemoteCell {
+            look: 0xffff,
+            area: 0xffff,
+            confirmed: false,
+        });
+    }
+
     pub(super) fn map_root_visible(&self, world: &WireWorld, object: &WireObject) -> bool {
         let Some((ox, oy, z, w, h)) = self.cache else {
             return false;

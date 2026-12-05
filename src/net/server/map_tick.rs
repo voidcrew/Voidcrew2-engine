@@ -302,6 +302,10 @@ impl MapLink {
                 {
                     self.hold(table, o);
                 }
+                if world.objects.has_draw_bounds(id) {
+                    self.note_remote_anchor((o.x, o.y, o.z));
+                    self.note_area_bindings();
+                }
             } else if !self.vis_required.contains(&id) && !self.image_children.contains_key(&id) {
                 self.unhold(id);
             }

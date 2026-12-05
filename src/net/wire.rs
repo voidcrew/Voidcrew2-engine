@@ -738,6 +738,7 @@ struct Builder<'a, 'b> {
     /// Compact `0x0020` indices. Index 0 is always the implicit default area;
     /// custom areas are numbered in creation order from 1.
     area_appids: Vec<(u32, u32)>,
+    bound_areas: HashSet<u32>,
     by_area: HashMap<u32, u32>,
     next_area_index: u32,
     /// A map cell holding the world's default turf (`world.turf`), whose look
@@ -2211,8 +2212,10 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     /// Return the compact `0x0020` index for an area object id. The appid is
-    /// allocated in creation order; the bind trailer is emitted only once the
-    /// area is actually visible in the map footprint.
+    /// allocated in creation order; every mapped area keeps its `(index, appid)`
+    /// binding in the snapshot so later viewport scrolls, remote anchors and
+    /// live visual updates can bind it on demand (per-link `0x0020` trailers
+    /// filter to the cells sent).
     fn area_appid(&mut self, id: u32) -> u32 {
         // Object id 0 is a valid mapped area. Only the explicit sentinel means
         // "no area".
@@ -2238,7 +2241,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             self.by_area.insert(id, index);
             (index, appid)
         };
-        if visible && !self.area_appids.iter().any(|&(bound, _)| bound == index) {
+        if appid != 0xffff && self.bound_areas.insert(index) {
             self.area_appids.push((index, appid));
         }
         index
@@ -2613,6 +2616,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         appearances: Vec::new(),
         visible_objects,
         area_appids: Vec::new(),
+        bound_areas: HashSet::new(),
         by_area: HashMap::from([(0, 0)]),
         next_area_index: 1,
         default_turf_instance: None,
@@ -2788,8 +2792,8 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     builder.area_appids.dedup_by_key(|(index, _)| *index);
     let mut visual_appids = builder.by_object.clone();
     for (area_id, index) in &builder.by_area {
-        if let Some((_, appid)) = builder.area_appids.iter().find(|(idx, _)| idx == index) {
-            visual_appids.insert(*area_id, *appid);
+        if let Ok(pos) = builder.area_appids.binary_search_by_key(index, |(idx, _)| *idx) {
+            visual_appids.insert(*area_id, builder.area_appids[pos].1);
         }
     }
     // Boot ids are permanent. Stock's first post-login visual id is 6 in a
@@ -3316,6 +3320,7 @@ fn hud_from_vm_with(
         appearances: Vec::new(),
         visible_objects: HashSet::new(),
         area_appids: Vec::new(),
+        bound_areas: HashSet::new(),
         by_area: HashMap::new(),
         next_area_index: 1,
         default_turf_instance: None,
@@ -6630,5 +6635,46 @@ mod tests {
         assert_eq!(world.turf_area_index[0].as_ptr(), area_ptr);
         assert_eq!(world.turf_appid(0, 0, 2), 0xffff);
         assert_eq!(world.turf_appid_at_cell(z2_cell), None);
+    }
+
+    #[test]
+    fn offscreen_boot_areas_keep_bindings_without_leaking_into_unrelated_grids() {
+        use crate::runtime::{TestClassDefault, with_custom_classes_vm};
+        with_custom_classes_vm(
+            &[("/turf/floor", "/turf"), ("/area/remote", "/area")],
+            &[
+                ("/turf/floor", "name", TestClassDefault::Text("remote turf")),
+                ("/area/remote", "name", TestClassDefault::Text("remote area")),
+            ],
+            |vm| {
+                vm.view_size = (7, 7);
+                let _default_area = vm.heap().alloc(vm.world.default_area, &[]);
+                let turf_class = vm.class_paths.iter().position(|p| p == "/turf/floor").unwrap() as u32;
+                let area_class = vm.class_paths.iter().position(|p| p == "/area/remote").unwrap() as u32;
+                let remote_area = vm.heap().alloc(area_class, &[]);
+                let remote_turf = vm.heap().alloc(
+                    turf_class,
+                    &[(vm.world.loc_id_spatial, Val::object(remote_area))],
+                );
+                {
+                    let mut grid = vm.world.grid.borrow_mut();
+                    grid.dimensions = (96, 24, 1);
+                    grid.turfs = vec![0; 96 * 24];
+                    grid.turfs[11 * 96 + 29] = remote_turf;
+                }
+                let world = from_vm(vm, &[], None);
+                let area_index = *world.area_index.get(&remote_area).expect("indexed at boot");
+                assert_ne!(area_index, 0);
+                assert_eq!(world.turf_area_index_at_cell(11 * 96 + 29), Some(area_index));
+                let area_appid = world.area_appids.get(area_index).expect("bound in snapshot");
+                let body = world.appearance_body(area_appid).expect("area body stored");
+                assert!(body.windows(12).any(|w| w == b"remote area\0"));
+                // A viewport away from (29, 11) must not bind the offscreen area.
+                let mut bound = HashSet::new();
+                let _ = world.turf_grid_body_bound(51, 11, 0, world.viewport(), &mut bound);
+                assert!(bound.contains(&0));
+                assert!(!bound.contains(&area_index));
+            },
+        );
     }
 }
