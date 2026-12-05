@@ -728,6 +728,43 @@ impl std::ops::DerefMut for Client {
     fn deref_mut(&mut self) -> &mut MapLink { &mut self.map }
 }
 
+enum PendingUi {
+    Frame(Vec<u8>),
+    BrowserFile(Box<FileOffer>),
+}
+
+impl std::fmt::Debug for PendingUi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Frame(bytes) => bytes.fmt(f),
+            Self::BrowserFile(file) => f.debug_struct("BrowserFile")
+                .field("rid", &file.rid).field("offer", &file.body)
+                .field("bytes", &file.pending_bytes()).finish(),
+        }
+    }
+}
+
+struct FileOffer {
+    rid: u32,
+    body: Vec<u8>,
+    transfer: Option<Transfer>,
+    slots: usize,
+}
+
+impl FileOffer {
+    fn pending_bytes(&self) -> usize {
+        size_of::<Self>() + self.body.len() + self.transfer.as_ref().map_or(0, |t| t.held_file_bytes)
+    }
+
+    fn send(self, client: &mut Client) {
+        if let Some(transfer) = self.transfer {
+            client.offer_transfer(self.rid, transfer, self.body, self.slots);
+        } else {
+            client.send(S2C_RESOURCE, &self.body);
+        }
+    }
+}
+
 struct MapLink {
     require_hub_cert: bool,
     capture: Option<capture::Capture>,
@@ -747,7 +784,7 @@ struct MapLink {
     /// UI frames the VM emits during client login. DreamSeeker has no skin yet
     /// at that point, so winsets would produce "Element ... not found" and the
     /// browse bodies would be dropped. They are replayed once 0x00af is sent.
-    pending_ui: Vec<Vec<u8>>,
+    pending_ui: Vec<PendingUi>,
     pending_ui_bytes: usize,
     pending_ui_dropped: usize,
     skin_sent: bool,
@@ -1262,7 +1299,7 @@ impl MapLink {
             }
             if self.hold_ui(typ) {
                 self.pending_ui_bytes += frame.len();
-                self.pending_ui.push(frame);
+                self.pending_ui.push(PendingUi::Frame(frame));
                 self.ui_event("held_ui", typ, plain.len());
                 self.browser_event("held", typ, plain);
                 if let Some(trace) = &mut self.trace { trace.frame(typ, plain, resource_size, None); }
@@ -1277,23 +1314,35 @@ impl MapLink {
         }
     }
 
-    fn skin_installed(&mut self) {
+    fn mark_skin_installed(&mut self) {
         self.skin_sent = true;
         self.ui_event("release_skin", S2C_SKIN_TEXT, self.pending_ui_bytes);
-        self.release_pending_frames();
     }
 
-    fn release_pending_frames(&mut self) {
-        for frame in std::mem::take(&mut self.pending_ui) {
+    fn release_frames_until_file(&mut self, pending: &mut std::vec::IntoIter<PendingUi>) -> Option<FileOffer> {
+        for item in pending {
+            let frame = match item {
+                PendingUi::Frame(frame) => frame,
+                PendingUi::BrowserFile(file) => {
+                    if self.phase != Phase::Active || !self.skin_sent {
+                        self.pending_ui.push(PendingUi::BrowserFile(file));
+                    } else {
+                        self.pending_ui_bytes -= file.pending_bytes();
+                        return Some(*file);
+                    }
+                    continue;
+                }
+            };
             let (typ, _, _) = super::frame::peek_frame_header(&frame).expect("encoded frame").expect("complete header");
             if self.hold_ui(typ) || (typ == S2C_TIMING && !self.timing_sent) {
-                self.pending_ui.push(frame);
+                self.pending_ui.push(PendingUi::Frame(frame));
             } else {
                 self.pending_ui_bytes -= frame.len();
                 self.queue_frame(&frame);
+                let end = self.queued_write_end();
                 if !self.out_overflow && let Some(trace) = &mut self.trace
                     && let Ok(Some((typ, _, _))) = super::frame::peek_frame_header(&frame) {
-                    trace.release(typ, self.out.written + self.out.len() as u64);
+                    trace.release(typ, end);
                 }
                 if ui_events() && let Ok(Some((kind, _, _))) = super::frame::peek_frame_header(&frame)
                     && matches!(kind, S2C_BROWSE | S2C_BROWSE_RSC | S2C_OUTPUT) {
@@ -1301,6 +1350,7 @@ impl MapLink {
                 }
             }
         }
+        None
     }
 
     fn send_frames(&mut self, frames: Vec<(u16, Vec<u8>)>) {
@@ -2015,6 +2065,18 @@ impl MapLink {
 }
 
 impl Client {
+    fn skin_installed(&mut self) {
+        self.map.mark_skin_installed();
+        self.release_pending_frames();
+    }
+
+    fn release_pending_frames(&mut self) {
+        let mut pending = std::mem::take(&mut self.pending_ui).into_iter();
+        while let Some(file) = self.map.release_frames_until_file(&mut pending) {
+            file.send(self);
+        }
+    }
+
     fn login_event(&self) -> ClientLogin {
         ClientLogin {
             connection: self.conn_id, key: self.display_key.clone(), gender: self.gender.clone(), addr: self.addr,
@@ -3101,7 +3163,10 @@ impl Server {
         // Per-link retained capacity, including the caches that can grow as a
         // client moves. Shared scene versions and in-flight worker plans are excluded.
         let link_bytes: usize = self.clients.iter().map(|c| {
-            c.out.buf.capacity() + vec_bytes(&c.pending_ui) + c.pending_ui.iter().map(vec_bytes).sum::<usize>()
+            c.out.buf.capacity() + vec_bytes(&c.pending_ui) + c.pending_ui.iter().map(|entry| match entry {
+                PendingUi::Frame(frame) => vec_bytes(frame),
+                PendingUi::BrowserFile(file) => file.pending_bytes(),
+            }).sum::<usize>()
                 + map_bytes(&c.hud_members) + c.hud_members.values().map(vec_bytes).sum::<usize>()
                 + vec_bytes(&c.identity_members) + map_bytes(&c.held) + map_bytes(&c.held_by_object)
                 + map_bytes(&c.image_children) + map_bytes(&c.hud_by_ref) + map_bytes(&c.hud_by_object)
@@ -5868,8 +5933,11 @@ impl Server {
         drop(data);
         let now = Instant::now();
         let limits = self.config.client_limits.clone();
+        let browser_document = completion.is_none() && !targets.is_empty()
+            && matches!(params.split(';').next(), Some("##action=browse_file" | "##action=output_file"));
         for c in &mut self.clients {
-            if !self.lifecycle.admitted(c) {
+            let pending_document = browser_document && c.phase == Phase::StartingClient;
+            if !self.lifecycle.admitted(c) && !pending_document {
                 continue;
             }
             if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
@@ -5885,7 +5953,7 @@ impl Server {
                 request
             } else { u32::MAX };
             let offer = file_offer(res_id, request, len, file_type, name, params);
-            if total > 1 {
+            let transfer = (total > 1).then(|| {
                 let mut transfer = Transfer::new(
                     total,
                     TransferPayload::File { packets: packets.clone(), len },
@@ -5894,9 +5962,22 @@ impl Server {
                     now,
                 );
                 transfer.request = request;
-                c.offer_transfer(res_id, transfer, offer.clone(), limits.max_active_transfers);
+                transfer
+            });
+            let offer = FileOffer { rid: res_id, body: offer, transfer, slots: limits.max_active_transfers };
+            if pending_document {
+                // Keep the bytes and the offer together in UI write order. No file
+                // is registered for pulls until the accepted link gets its offer.
+                let charge = offer.pending_bytes();
+                let needed = c.total_queued_bytes().saturating_add(charge);
+                if needed > c.out_queue_cap {
+                    c.note_out_overflow("browser file", needed);
+                    continue;
+                }
+                c.pending_ui_bytes += charge;
+                c.pending_ui.push(PendingUi::BrowserFile(Box::new(offer)));
             } else {
-                c.send(S2C_RESOURCE, &offer);
+                offer.send(c);
             }
         }
         if let Some(id) = completion.filter(|_| !delivered) {
@@ -9620,6 +9701,43 @@ mod tests {
         assert_eq!(frames[2].1, last);
         assert_eq!(frames[3].1, b"first");
         assert_eq!(server.clients[0].pending_ui_bytes, 0);
+    }
+
+    #[test]
+    fn constructor_browser_files_wait_in_order_with_their_bytes() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default()
+        }).unwrap();
+        server.test_add_active_link(Some(10));
+        server.clients[0].phase = Phase::StartingClient;
+        server.clients[0].skin_sent = false;
+        let output = "##action=output_file;window=commandbar_spy";
+        let browse = "##action=browse_file;options=window%3dexample";
+        server.send_to_clients(&[10], S2C_TEXT_OUTPUT, b"before");
+        server.send_file(&[10], 7, 0, "typing.html", output, vec![1; 128], None);
+        server.send_file(&[10], 8, 0, "empty.html", browse, Vec::new(), None);
+        server.send_file(&[], 9, 0, "broadcast.html", output, vec![2], None);
+        server.send_file(&[10], 10, 0, "offer.txt", "##action=ftp", vec![2], None);
+        server.send_to_clients(&[10], S2C_TEXT_OUTPUT, b"after");
+        let c = &mut server.clients[0];
+        assert_eq!(c.pending_ui.len(), 4);
+        assert!(c.pending_ui_bytes > 128);
+        c.skin_installed();
+        assert!(c.out.is_empty() && c.transfers.is_empty());
+        c.phase = Phase::Active;
+        c.release_pending_frames();
+        let frames = plain_frames(c);
+        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(),
+            [S2C_TEXT_OUTPUT, S2C_RESOURCE, S2C_RESOURCE, S2C_TEXT_OUTPUT]);
+        assert_eq!(frames[1].1, file_offer(7, u32::MAX, 128, 0, "typing.html", output));
+        assert_eq!(frames[2].1, file_offer(8, u32::MAX, 0, 0, "empty.html", browse));
+        assert_eq!(c.transfers[&7].payload.len(), 128);
+        assert_eq!(c.pending_ui_bytes, 0);
+        c.phase = Phase::StartingClient;
+        c.out_queue_cap = c.total_queued_bytes() + 32;
+        server.send_file(&[10], 11, 0, "large.html", output, vec![0; 256], None);
+        assert!(server.clients[0].out_overflow);
+        assert!(server.clients[0].pending_ui.is_empty());
     }
 
     #[test]
