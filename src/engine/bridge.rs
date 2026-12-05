@@ -341,6 +341,30 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
             call: caps,
         },
         BridgeEntry {
+            name: "rd_proc_owner",
+            system: "core",
+            min_args: 2,
+            max_args: 2,
+            call: |cx, args| {
+                let class = arg_class(cx, args, 0)? as usize;
+                let name = arg_text(cx, args, 1)?;
+                let owner = cx.vm.class_method_with_owner(class, &name)
+                    .map(|(owner, _)| Val { tag: cx.vm.world.class_tags[owner], data: owner as u32 });
+                Ok(BridgeOut::Value(owner.unwrap_or_else(Val::null)))
+            },
+        },
+        BridgeEntry {
+            name: "rd_image_inherits_code",
+            system: "core",
+            min_args: 2,
+            max_args: 2,
+            call: |cx, args| {
+                let class = arg_class(cx, args, 0)? as usize;
+                let base = arg_class(cx, args, 1)? as usize;
+                Ok(BridgeOut::Value(Val::num(cx.vm.image_inherits_code(class, base) as u8 as f32)))
+            },
+        },
+        BridgeEntry {
             name: "rd_allocator_purge",
             system: "core",
             min_args: 0,
@@ -388,6 +412,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         .map(|(name, version)| (name, make_num(f64::from(version))))
         .collect();
     versions.push(("tag_index", Val::num(1.)));
+    versions.push(("proc_owner", Val::num(1.)));
     versions.push(("allocator_purge", Val::num(1.)));
     versions.push(("screen_objects", Val::num(1.)));
     if versions.iter().any(|(name, _)| *name == "lighting") {
