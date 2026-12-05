@@ -4844,6 +4844,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 if !script.is_empty() {
                     script.extend_from_slice(b"\0\n\0");
                 }
+                let cli_hub_override = option_value(&args, "--hub").is_some();
+                if !cli_hub_override {
+                    config.hub = net::wire::live_world_hub(&vm);
+                }
                 config.control_freak = vm.world.control_freak;
                 config.client_script = script;
                 eprintln!(
@@ -5076,6 +5080,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         let live_name = net::wire::live_world_name(&vm);
                         if server.update_world_name(&live_name) {
                             eprintln!("[net] world.name changed: {}", net::sanitize_single_line(&live_name));
+                        }
+                        if !cli_hub_override {
+                            server.update_world_hub(&net::wire::live_world_hub(&vm));
                         }
                         // Preserve the accumulated/saved gap from tick entry even
                         // when DM changed tick_lag during this pass.

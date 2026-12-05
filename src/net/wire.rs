@@ -964,6 +964,16 @@ pub(crate) fn live_world_name(vm: &Vm<'_>) -> String {
         .unwrap_or_else(|| "Rustyond Test".to_string())
 }
 
+/// Read the live `world.hub` text for `0x00ef` (`skin_resource`) and `0x00af`
+/// (`skin_text`). Returns `""` when unset or non-text.
+pub(crate) fn live_world_hub(vm: &Vm<'_>) -> String {
+    field_ids(vm, "hub").iter().copied()
+        .map(|id| vm.world.get(id))
+        .find(|v| v.tag == 0x06)
+        .map(|v| vm.string_of(v.data))
+        .unwrap_or_default()
+}
+
 fn non_null(value: Val) -> Option<Val> {
     (value.tag != 0).then_some(value)
 }
@@ -6612,5 +6622,21 @@ mod tests {
         assert_eq!(world.turf_area_index[0].as_ptr(), area_ptr);
         assert_eq!(world.turf_appid(0, 0, 2), 0xffff);
         assert_eq!(world.turf_appid_at_cell(z2_cell), None);
+    }
+
+    #[test]
+    fn live_world_hub_reads_string_and_clears_on_null() {
+        crate::runtime::with_test_vm(|vm| {
+            let hub_id = vm.alloc_name("hub");
+            assert_eq!(live_world_hub(vm), "");
+            let s = vm.alloc_string("Exadv1.spacestation13".into());
+            vm.world.dynamic_fields.borrow_mut().insert(hub_id, Val { tag: 0x06, data: s });
+            assert_eq!(live_world_hub(vm), "Exadv1.spacestation13");
+            let s2 = vm.alloc_string("Runtime.Hub".into());
+            vm.world.dynamic_fields.borrow_mut().insert(hub_id, Val { tag: 0x06, data: s2 });
+            assert_eq!(live_world_hub(vm), "Runtime.Hub");
+            vm.world.dynamic_fields.borrow_mut().insert(hub_id, Val::null());
+            assert_eq!(live_world_hub(vm), "");
+        });
     }
 }

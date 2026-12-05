@@ -1023,9 +1023,9 @@ impl Client {
         Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), sent_verb_defs: HashSet::new(), sent_client_dir: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
     }
 
-    fn send_skin(&mut self, config: &ServerConfig) {
+    fn send_skin(&mut self, config: &ServerConfig, hub: &str) {
         if self.skin_sent { return; }
-        let body = skin_text(&config.skin, &config.hub, self.control_freak);
+        let body = skin_text(&config.skin, hub, self.control_freak);
         self.map.send(S2C_SKIN_TEXT, &body);
     }
 
@@ -2342,6 +2342,7 @@ pub struct Server {
     map_journal: MapJournal,
     listener: super::hosted_port::HostedPort,
     config: Arc<ServerConfig>,
+    hub: String,
     clients: Vec<Client>,
     /// One long-lived mutable wire scene. VM journal entries patch it in place
     /// instead of replacing it with a fresh full snapshot after every tick.
@@ -3280,11 +3281,12 @@ impl Server {
             config.listen.ip(),
             config.limits.topic_trust.as_deref(),
         );
+        let hub = config.hub.clone();
         Ok(Self {
             resource_ordinals,
             map_journal: MapJournal::default(),
             door_passes, capture_dir, link_trace_dir, capture_serial, link_workers: Default::default(),
-            listener, config: Arc::new(config), clients, world: None,
+            listener, config: Arc::new(config), hub, clients, world: None,
             commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
             mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id,
@@ -3658,6 +3660,17 @@ impl Server {
         world.world_name = name.to_owned();
         let body = world_info(name);
         self.send_to_clients(&[], 0x0072, &body);
+        true
+    }
+
+    /// Keep the hub string carried by `0x00ef` (`skin_resource`) and `0x00af`
+    /// (`skin_text`) in step with runtime `world.hub` assignments.
+    pub fn update_world_hub(&mut self, hub: &str) -> bool {
+        if self.hub == hub {
+            return false;
+        }
+        self.hub.clear();
+        self.hub.push_str(hub);
         true
     }
 
@@ -7134,7 +7147,7 @@ impl Server {
                 .and_then(le32)
                 .is_some_and(|flags| flags & 0x0800_0000 != 0);
             c.send(S2C_CONFIG, &config_body);
-            let skin = skin_resource(self.config.skin_id, &self.config.hub, c.control_freak);
+            let skin = skin_resource(self.config.skin_id, &self.hub, c.control_freak);
             c.send(S2C_SKIN_RES, &skin);
         }
         let res_entries: Vec<(u32, u8)> = self.config.resources.iter().chain(&self.dynamic_resources)
@@ -7316,7 +7329,7 @@ impl Server {
                     c.send(0x00c8, &tile_size(world.tile_w, world.tile_h, world.map_format));
                     c.send(0x003e, &world.bounds_body_with(false, view));
                     c.send(0x008d, &self.config.client_script);
-                    c.send_skin(&self.config);
+                    c.send_skin(&self.config, &self.hub);
                     c.send(0x0072, &world_info(&world.world_name));
                     c.send(S2C_SELFREF, &WireWorld::self_ref_body(0));
                     let id = c.desktop_appid.unwrap_or(world.client_appid);
@@ -7334,7 +7347,7 @@ impl Server {
                         &delta, 0xffff, SelfRecordMode::Empty, 0, 0,
                     ));
                 } else {
-                    c.send_skin(&self.config);
+                    c.send_skin(&self.config, &self.hub);
                 }
                 c.skin_installed();
             }
@@ -7364,7 +7377,7 @@ impl Server {
             c.send(0x00c8, world::INIT_TILE_SIZE);
             c.send(0x003e, world::INIT_BOUNDS_1);
             c.send(0x008d, world::INIT_EMPTY_8D);
-            c.send_skin(&self.config);
+            c.send_skin(&self.config, &self.hub);
             c.send(0x0072, &world_info("Rustyond Test"));
             c.send(S2C_SELFREF, world::INIT_SELF_REF);
             c.send(S2C_APPEARANCE, world::APP_MOB);
@@ -7392,6 +7405,7 @@ impl Server {
         };
         let viewport = self.viewport_for(idx, self.world.as_ref(), (0, 0));
         let config = Arc::clone(&self.config);
+        let hub = self.hub.clone();
         let Some(snapshot) = self.world.as_ref() else { return };
         let c = &mut self.clients[idx];
         let player_appid = snapshot.player.appid;
@@ -7450,7 +7464,7 @@ impl Server {
         // Stock always declares the skin before world info. An empty body tells
         // DreamSeeker to load its default interface; without it the client
         // creates its windows hidden and never shows the map.
-        c.send_skin(&config);
+        c.send_skin(&config, &hub);
         c.send(0x0072, &world_info(&snapshot.world_name));
         c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
         let named_boot_body = if identity_body.is_none() {
@@ -11387,6 +11401,38 @@ mod tests {
         assert_eq!(req_frames.len(), 1);
         assert_eq!(req_frames[0].0, 0x0011);
         assert_eq!(req_frames[0].1, def);
+    }
+
+    #[test]
+    fn skin_resource_and_skin_text_carry_live_world_hub() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            skin_id: 0x1a88_ad21,
+            skin: "window \"main\"".into(),
+            hub: "Exadv1.spacestation13".into(),
+            control_freak: 1,
+            ..ServerConfig::default()
+        }).unwrap();
+        server.test_add_active_link(Some(10));
+        server.clients[0].out.clear();
+        server.send_init_burst(0);
+        let frames = plain_frames(&server.clients[0]);
+        let skin_res = frames.iter().find(|(t, _)| *t == S2C_SKIN_RES).map(|(_, b)| b.clone()).unwrap();
+        let skin_txt = frames.iter().find(|(t, _)| *t == S2C_SKIN_TEXT).map(|(_, b)| b.clone()).unwrap();
+        assert_eq!(skin_res, skin_resource(0x1a88_ad21, "Exadv1.spacestation13", 1));
+        assert_eq!(skin_txt, skin_text("window \"main\"", "Exadv1.spacestation13", 1));
+
+        // Runtime world.hub update takes effect for subsequent logins.
+        assert!(server.update_world_hub("Runtime.Hub"));
+        assert!(!server.update_world_hub("Runtime.Hub"));
+        server.test_add_active_link(Some(11));
+        server.clients[1].out.clear();
+        server.send_init_burst(1);
+        let frames2 = plain_frames(&server.clients[1]);
+        let skin_res2 = frames2.iter().find(|(t, _)| *t == S2C_SKIN_RES).map(|(_, b)| b.clone()).unwrap();
+        let skin_txt2 = frames2.iter().find(|(t, _)| *t == S2C_SKIN_TEXT).map(|(_, b)| b.clone()).unwrap();
+        assert_eq!(skin_res2, skin_resource(0x1a88_ad21, "Runtime.Hub", 1));
+        assert_eq!(skin_txt2, skin_text("window \"main\"", "Runtime.Hub", 1));
     }
 
     #[test]
