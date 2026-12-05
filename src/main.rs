@@ -950,8 +950,12 @@ fn refresh_client_huds(
     let _pressure = serve_samples::Phase::Hud.enter();
     let _wire = serve_samples::WireStage::Hud.time();
     let _send = serve_samples::SendTimer::start(false);
+    let screens = slow_tick::span("hud_screens");
     server.refresh_client_huds(vm, resources);
+    drop(screens);
+    let images = slow_tick::span("hud_client_images");
     server.refresh_client_images(vm, resources);
+    drop(images);
     server.map_checkpoint("hud", vm);
 }
 
