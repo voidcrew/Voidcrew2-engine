@@ -1,6 +1,7 @@
 //! Mimalloc collection must run on the thread which owns the pages.
 use std::ffi::c_void;
-use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use crate::runtime::{IndexPacking, Vm};
 
 #[repr(C)]
 struct Area {
@@ -68,34 +69,84 @@ pub(crate) fn page_slot_capacity() -> usize {
     page_bins().iter().map(|b| b.slots).sum()
 }
 
-fn page_summary() -> Value {
-    let bins = page_bins();
-    let rows: Vec<_> = bins.iter().enumerate().filter(|(_, b)| b.pages != 0).map(|(i, b)| json!({
-        "max_block_bytes": 1usize << i, "pages": b.pages, "slot_capacity_bytes": b.slots,
-        "used_block_bytes": b.used, "vacant_slot_bytes": b.slots.saturating_sub(b.used),
-        "vacant_on_half_empty_pages_bytes": b.sparse,
-    })).collect();
-    Value::Array(rows)
+/// Each stage holds cursors or counters only. The next scheduler boundary
+/// reacquires the current rows; no VM borrow or candidate reference survives.
+enum PackingStage {
+    Start,
+    Fields { next: usize, end: usize },
+    Index { associations: bool, pass: IndexPacking },
+    Pixels { remaining: usize },
+    Done,
 }
 
-pub(crate) fn finish_vm(vm: &crate::runtime::Vm<'_>, diagnostic: bool) -> Option<Value> {
-    let before = diagnostic.then(page_summary);
-    let start = diagnostic.then(std::time::Instant::now);
-    let (moved, copied, saved) = vm.heap().compact_field_buffers();
-    let field_ms = start.map(|t| t.elapsed().as_secs_f64() * 1000.);
-    let start = diagnostic.then(std::time::Instant::now);
-    let [(list_pages, list_saved), (assoc_pages, assoc_saved)] = vm.lists().compact_indices();
-    let list_ms = start.map(|t| t.elapsed().as_secs_f64() * 1000.);
-    let start = diagnostic.then(std::time::Instant::now);
-    let (icons, icon_input, icon_saved) = vm.icon_store.icons.borrow_mut().pack_retired();
-    let icon_ms = start.map(|t| t.elapsed().as_secs_f64() * 1000.);
-    collect_thread();
-    before.map(|pages| json!({
-        "repacked_field_buffers": moved, "field_bytes_copied": copied, "field_capacity_bytes_saved": saved,
-        "list_index_pages_packed": list_pages, "list_index_capacity_saved": list_saved,
-        "assoc_index_pages_packed": assoc_pages, "assoc_index_capacity_saved": assoc_saved, "list_index_ms": list_ms,
-        "retired_pixel_slots_packed": icons, "pixel_bytes_examined": icon_input,
-        "pixel_bytes_saved": icon_saved, "pixel_packing_ms": icon_ms,
-        "field_ms": field_ms, "vm_pages_before": pages, "vm_pages_after": page_summary(),
-    }))
+pub(crate) struct UnloadPacking {
+    stage: PackingStage,
+    diagnostic: bool,
+    fields: [usize; 3],
+    indices: [(usize, usize); 2],
+    pixels: [usize; 3],
+    elapsed: [Duration; 3],
+}
+
+impl UnloadPacking {
+    pub(crate) fn new(diagnostic: bool) -> Self {
+        Self { stage: PackingStage::Start, diagnostic, fields: [0; 3],
+            indices: [(0, 0); 2], pixels: [0; 3], elapsed: Default::default() }
+    }
+
+    pub(crate) fn step(&mut self, vm: &Vm<'_>, deadline: Instant) -> bool {
+        while Instant::now() < deadline {
+            let started = self.diagnostic.then(Instant::now);
+            match &mut self.stage {
+                PackingStage::Start => {
+                    self.stage = PackingStage::Fields { next: 0, end: vm.heap().field_compaction_slots() };
+                }
+                PackingStage::Fields { next, end } => {
+                    let _span = crate::slow_tick::span("unload_field_packing");
+                    // A shrinking arena can end an in-progress pass early.
+                    *end = (*end).min(vm.heap().field_compaction_slots());
+                    let result = vm.heap().compact_field_buffers(next, *end, deadline);
+                    for (total, delta) in self.fields.iter_mut().zip(result) { *total += delta; }
+                    if let Some(t) = started { self.elapsed[0] += t.elapsed(); }
+                    if *next < *end { return false; }
+                    self.stage = PackingStage::Index { associations: false, pass: IndexPacking::default() };
+                }
+                PackingStage::Index { associations, pass } => {
+                    let _span = crate::slow_tick::span("unload_index_packing");
+                    let done = vm.lists().compact_index_until(*associations, pass, deadline);
+                    if let Some(t) = started { self.elapsed[1] += t.elapsed(); }
+                    if !done { return false; }
+                    self.indices[usize::from(*associations)] = pass.totals();
+                    self.stage = if *associations {
+                        PackingStage::Pixels { remaining: vm.icon_store.icons.borrow().pending_retirements() }
+                    } else {
+                        PackingStage::Index { associations: true, pass: IndexPacking::default() }
+                    };
+                }
+                PackingStage::Pixels { remaining } => {
+                    let _span = crate::slow_tick::span("unload_pixel_packing");
+                    let result = vm.icon_store.icons.borrow_mut().pack_retired(remaining, deadline);
+                    for (total, delta) in self.pixels.iter_mut().zip(result) { *total += delta; }
+                    if let Some(t) = started { self.elapsed[2] += t.elapsed(); }
+                    if *remaining != 0 { return false; }
+                    self.stage = PackingStage::Done;
+                    if self.diagnostic {
+                        let [(list_pages, list_saved), (assoc_pages, assoc_saved)] = self.indices;
+                        let [field_ms, list_ms, pixel_ms] = self.elapsed.map(|t| t.as_secs_f64() * 1000.);
+                        eprintln!("[unload-packing] {}", serde_json::json!({
+                            "repacked_field_buffers": self.fields[0], "field_bytes_copied": self.fields[1],
+                            "field_capacity_bytes_saved": self.fields[2], "field_ms": field_ms,
+                            "list_index_pages_packed": list_pages, "list_index_capacity_saved": list_saved,
+                            "assoc_index_pages_packed": assoc_pages, "assoc_index_capacity_saved": assoc_saved,
+                            "list_index_ms": list_ms, "retired_pixel_slots_packed": self.pixels[0],
+                            "pixel_bytes_examined": self.pixels[1], "pixel_bytes_saved": self.pixels[2],
+                            "pixel_packing_ms": pixel_ms,
+                        }));
+                    }
+                }
+                PackingStage::Done => return true,
+            }
+        }
+        matches!(self.stage, PackingStage::Done)
+    }
 }

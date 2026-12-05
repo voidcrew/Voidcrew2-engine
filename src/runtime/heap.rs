@@ -138,8 +138,13 @@ impl Heap<'_> {
         self.objects.borrow().capacity()
     }
 
-    pub(crate) fn compact_field_buffers(&self) -> (usize, usize, usize) {
-        self.objects.borrow_mut().compact_field_buffers()
+    pub(crate) fn field_compaction_slots(&self) -> usize {
+        self.objects.borrow().physical_slots()
+    }
+
+    pub(crate) fn compact_field_buffers(&self, next: &mut usize, end: usize,
+        deadline: std::time::Instant) -> [usize; 3] {
+        self.objects.borrow_mut().compact_field_buffers(next, end, deadline)
     }
 
     pub(crate) fn arena_index_bytes(&self) -> usize { self.objects.borrow().index_bytes() }
@@ -1253,7 +1258,9 @@ impl ObjectFields {
             self.0 = fields;
             return Some((len * stride, cap * stride));
         }
-        if cap - len < 4 || cap - len < cap / 4 { return None; }
+        // A field buffer can have arbitrarily many dynamic names. Leave
+        // large buffers in place rather than copy them in a single tick.
+        if len > (32 << 10) / stride || cap - len < 4 || cap - len < cap / 4 { return None; }
         // A shrink-in-place may keep mimalloc's original size class. Moving
         // to a right-sized block lets its old page retire after the unload.
         *entries = entries.to_vec();
@@ -1401,6 +1408,31 @@ mod storage_tests {
             let arena = heap.objects.borrow();
             let survivors: Vec<_> = arena.entries().map(|(i, _)| i).collect();
             assert_eq!(survivors, (0..260).filter(|i| ![2, 5, 258].contains(i)).collect::<Vec<_>>());
+        });
+    }
+
+    #[test]
+    fn sliced_field_packing_rechecks_the_current_physical_rows() {
+        with_test_heap(|heap, _| {
+            heap.objects.borrow_mut().set_direct_limit(4);
+            let ids: Vec<_> = (0..265).map(|i| heap.alloc(0, &[(3, Val::num(i as f32))])).collect();
+            let end = heap.field_compaction_slots();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut next = 0;
+            heap.compact_field_buffers(&mut next, end, std::time::Instant::now());
+            assert_eq!(next, 0);
+            heap.compact_field_buffers(&mut next, 32, deadline);
+            assert_eq!(next, 32);
+            // Move a tail row behind the cursor, edit another row ahead of it,
+            // and shrink the physical range before resuming.
+            heap.objects.borrow_mut().remove_row(ids[7] as usize);
+            heap.set(ids[100], 3, Val::num(-7.));
+            heap.compact_field_buffers(&mut next, end, deadline);
+            assert_eq!(next, end - 1);
+            for (i, &id) in ids.iter().enumerate() {
+                if i == 7 { assert!(!heap.exists(id)); }
+                else { assert_eq!(heap.own(id, 3), Some(Val::num(if i == 100 { -7. } else { i as f32 }))); }
+            }
         });
     }
 

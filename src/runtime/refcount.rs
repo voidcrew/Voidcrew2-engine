@@ -191,6 +191,9 @@ pub(crate) struct RefCounts {
     large: Option<Pending>,
     collected_tick: Option<u64>,
     unload: Option<UnloadCollection>,
+    /// Physical storage maintenance is independent of DM collection. The tick
+    /// stamp prevents several scheduler pumps from spending its budget twice.
+    packing: Option<(u64, crate::engine::bridge::allocator::UnloadPacking)>,
     pub(crate) completed_unloads: u64,
     last_deferred: Option<u64>,
     reported_limits: HashSet<&'static str>,
@@ -287,6 +290,8 @@ impl Pending {
 }
 
 impl RefCounts {
+    pub(super) fn unload_pending(&self) -> bool { self.unload.is_some() }
+
     pub(crate) fn register_vars_view(&mut self, owner: u32, view: Val) {
         if collector_mode() == CollectorMode::Guard { self.edges.dirty(true, owner); }
         if let Some(old) = self.vars_memos.insert(owner, view) { self.remove(old); }
@@ -1406,10 +1411,15 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
-    pub(super) fn tick_roots(&self) -> Result<HashSet<u64>, &'static str> {
+    fn check_scheduler_boundary(&self) -> Result<(), &'static str> {
         if self.exec.current_frame.get() != 0 || !self.exec.active.try_borrow().map_err(|_| "active")?.is_empty()
             || !self.exec.call_stack.try_borrow().map_err(|_| "call_stack")?.is_empty()
         { return Err("active interpreter frame"); }
+        Ok(())
+    }
+
+    pub(super) fn tick_roots(&self) -> Result<HashSet<u64>, &'static str> {
+        self.check_scheduler_boundary()?;
         self.transient_roots()
     }
 
@@ -1723,24 +1733,26 @@ impl<'a> Vm<'a> {
         let Some(unload) = counts.unload.take() else { return };
         counts.completed_unloads += 1;
         let pending = counts.large.as_ref().map_or(0, |p| p.len);
+        // Object/list identities and the value mark become visible at this
+        // boundary. Only optional storage relocation continues on later ticks.
+        counts.packing.get_or_insert_with(|| (self.now.get(),
+            crate::engine::bridge::allocator::UnloadPacking::new(unload.diagnostic)));
         drop(counts);
-        let diagnostic = unload.diagnostic;
-        let before = diagnostic.then(super::progress::process_memory);
-        let start = diagnostic.then(std::time::Instant::now);
-        let packing = crate::engine::bridge::allocator::finish_vm(self, diagnostic);
-        self.engine.jobs.request_allocator_collection(diagnostic);
-        if let (Some((_, private, _)), Some(start)) = (before, start) {
+        self.engine.jobs.request_allocator_collection(unload.diagnostic);
+        if unload.diagnostic {
             eprintln!("[unload-gc] {}", serde_json::json!({
                 "slices": unload.slices, "popped": unload.popped, "objects": unload.objects, "lists": unload.lists,
                 "root_retries": unload.retries, "pending_before": unload.initial, "pending_after": pending,
-                "gc_ms": unload.work_us as f64 / 1000., "purge_ms": start.elapsed().as_secs_f64() * 1000.,
-                "packing": packing,
-                "private_before": private, "private_after": super::progress::process_memory().1
+                "gc_ms": unload.work_us as f64 / 1000.
             }));
         }
     }
 
     pub(crate) fn collect_tick(&self) {
+        let now = self.now.get();
+        let packing_deadline = self.world.ref_counts.borrow().packing.as_ref()
+            .filter(|(last, _)| *last != now)
+            .map(|_| std::time::Instant::now() + std::time::Duration::from_millis(8));
         self.collect_tick_objects();
         {
             let _span = crate::slow_tick::span("value_scan");
@@ -1753,6 +1765,18 @@ impl<'a> Vm<'a> {
         {
             let _span = crate::slow_tick::span("value_warm");
             self.value_warm_step();
+        }
+        if let Some(deadline) = packing_deadline
+            && self.check_scheduler_boundary().is_ok()
+            && self.exec.ctx.try_borrow().is_ok_and(|ctx| ctx.is_empty())
+        {
+            let work = self.world.ref_counts.borrow_mut().packing.take_if(|(last, _)| *last != now);
+            let Some((_, mut work)) = work else { return };
+            let _span = crate::slow_tick::span("unload_packing");
+            let slice = deadline.min(std::time::Instant::now() + std::time::Duration::from_millis(2));
+            if std::time::Instant::now() >= slice || !work.step(self, slice) {
+                self.world.ref_counts.borrow_mut().packing = Some((now, work));
+            }
         }
     }
 
@@ -1814,7 +1838,9 @@ impl<'a> Vm<'a> {
         let mut retired_objects = 0;
         let mut retired_lists = 0;
         let mut exhausted = false;
-        let slice_ms = if unloading { 20 } else { 7 };
+        let slice_ms = if unloading { 5 } else { 7 };
+        // Finish an entire object/list scheduling group before yielding.
+        let clock_interval = if unloading { 16 } else { 128 };
         static TEST_BATCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let batch = *TEST_BATCH.get_or_init(|| std::env::var("RUSTYOND_TEST_GC_BATCH")
             .ok().map_or(131072, |n| n.parse::<usize>().expect("invalid test GC batch").max(1)));
@@ -1824,7 +1850,7 @@ impl<'a> Vm<'a> {
                 self.gc_limit("tick candidate limit");
                 break;
             }
-            if i != 0 && i % 128 == 0 && start.elapsed() >= std::time::Duration::from_millis(slice_ms) {
+            if i != 0 && i % clock_interval == 0 && start.elapsed() >= std::time::Duration::from_millis(slice_ms) {
                 self.world.ref_counts.borrow_mut().budget_stops += 1;
                 self.gc_limit("tick time budget");
                 break;
@@ -1937,7 +1963,8 @@ impl<'a> Vm<'a> {
                 unload.retries += rooted;
                 unload.work_us += start.elapsed().as_micros();
             }
-            if exhausted || unload.slices >= 32 {
+            // The old campaign allowed 32 slices of 20 ms each.
+            if exhausted || unload.slices >= 128 {
                 drop(counts);
                 self.finish_unload_collection();
             }
@@ -3141,6 +3168,39 @@ impl<'a> Vm<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unload_completion_preserves_the_mark_boundary_and_packs_on_a_later_tick() {
+        crate::runtime::with_test_vm(|vm| {
+            vm.now.set(1);
+            vm.request_unload_collection();
+            vm.request_unload_collection();
+            vm.collect_tick();
+            {
+                let counts = vm.world.ref_counts.borrow();
+                assert_eq!(counts.completed_unloads, 1);
+                assert!(!counts.unload_pending());
+                assert_eq!(counts.packing.as_ref().map(|p| p.0), Some(1));
+            }
+            // The scheduler can pump several times at the same world time.
+            vm.collect_tick();
+            assert_eq!(vm.world.ref_counts.borrow().packing.as_ref().map(|p| p.0), Some(1));
+            vm.now.set(2);
+            vm.exec.current_frame.set(1);
+            vm.collect_tick();
+            assert_eq!(vm.world.ref_counts.borrow().packing.as_ref().map(|p| p.0), Some(1));
+            vm.exec.current_frame.set(0);
+            // Allow the optional maintenance to use several slices on a slow host.
+            for now in 3..=256 {
+                vm.now.set(now);
+                vm.collect_tick();
+                if vm.world.ref_counts.borrow().packing.is_none() { break; }
+            }
+            let counts = vm.world.ref_counts.borrow();
+            assert!(counts.packing.is_none());
+            assert_eq!(counts.completed_unloads, 1);
+        });
+    }
 
     #[test]
     fn root_scan_counts_cache_without_rooting_it() {

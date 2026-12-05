@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::rc::{Rc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Clone)]
 enum Slot {
@@ -121,19 +121,24 @@ impl PixelSlots {
             "pending": self.retired.values().filter(|v| **v).count(), "pack_operations": self.packed, "restores": self.restored})
     }
 
-    /// Invoked by the explicit unload hook. Limit input and wall time, and
-    /// bound a single non-interruptible image separately.
-    pub(crate) fn pack_retired(&mut self) -> (usize, usize, usize) {
-        let start = Instant::now();
+    pub(crate) fn pending_retirements(&self) -> usize { self.pending.len() }
+
+    /// A slot can be read or replaced while this pass is suspended. Check the
+    /// current slot and its retirement flag together before packing it.
+    pub(crate) fn pack_retired(&mut self, remaining: &mut usize, deadline: Instant) -> [usize; 3] {
         let (mut input, mut saved, mut packed) = (0, 0, 0);
-        while start.elapsed() < Duration::from_millis(12) && input < 32 << 20 {
-            let Some(id) = self.pending.pop_front() else { break };
+        while *remaining > 0 && Instant::now() < deadline {
+            let Some(id) = self.pending.pop_front() else { *remaining = 0; break };
+            *remaining -= 1;
             if self.retired.remove(&id) != Some(true) { continue; }
             let Some(Slot::Decoded(icon)) = self.slots.get_mut(id as usize) else { continue };
             if Rc::strong_count(icon) != 1 { continue; }
+            // Compression is indivisible. Bound the input and its descriptor
+            // walk, including icons with many empty states or empty frames.
+            if icon.states.len() > 64 || icon.states.iter().map(|s| s.tiles.len()).sum::<usize>() > 64 { continue; }
             let tiles = || icon.states.iter().flat_map(|s| &s.tiles);
             let size = tiles().map(|v| v.len() * size_of::<Pixel>()).sum::<usize>();
-            if !(1024..=4 << 20).contains(&size) { continue; }
+            if !(1024..=32 << 10).contains(&size) { continue; }
             input += size;
             let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
             let mut lengths = Vec::new();
@@ -154,6 +159,6 @@ impl PixelSlots {
             packed += 1;
         }
         self.packed += packed as u64;
-        (packed, input, saved)
+        [packed, input, saved]
     }
 }

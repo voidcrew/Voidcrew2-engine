@@ -92,6 +92,19 @@ impl Page {
     }
 }
 
+/// Caps one unload pass even if more list handles are issued between slices.
+#[derive(Default, Debug)]
+pub(crate) struct IndexPacking {
+    remaining: Option<usize>,
+    converted: usize,
+}
+
+impl IndexPacking {
+    pub(crate) fn totals(&self) -> (usize, usize) {
+        (self.converted, self.converted * (size_of::<Dense>() - size_of::<Short>()))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RowIndex {
     pages: Directory<Page>,
@@ -139,28 +152,33 @@ impl RowIndex {
         Some(row)
     }
 
-    pub(super) fn compact(&mut self, logical_len: usize) -> (usize, usize) {
-        // Keep the append page dense. Each unload resumes where the previous
-        // one stopped, even when the monotonic handle range has grown.
+    pub(super) fn compact(&mut self, logical_len: usize, pass: &mut IndexPacking,
+        deadline: std::time::Instant) -> bool {
+        // Walk only past append pages. No page pointer survives an intervening
+        // insert, take or swap repair. New handles can extend the next pass.
         let end = logical_len.saturating_sub(1) / PAGE;
-        if end == 0 { return (0, 0); }
-        let mut converted = 0;
-        for _ in 0..end.min(MAX_SCANNED_PAGES) {
-            let at = self.scan_page;
-            self.scan_page = if at + 1 == end { 0 } else { at + 1 };
-            let Some(p) = self.pages.get_mut(at) else { continue };
-            let Page::Dense(full) = p else { continue };
-            if full.used > SHORT { continue; }
-            let mut short = Box::<Short>::default();
-            for (offset, &row) in full.rows.iter().enumerate() {
-                if row != EMPTY { short.push(offset, row); }
+        let remaining = pass.remaining.get_or_insert(end.min(MAX_SCANNED_PAGES));
+        if end == 0 || self.pages.pages_used == 0 { return true; }
+        while *remaining > 0 && pass.converted < MAX_PACKED_PAGES {
+            if std::time::Instant::now() >= deadline { return false; }
+            let batch = (*remaining).min(64).min(MAX_PACKED_PAGES - pass.converted);
+            *remaining -= batch;
+            for _ in 0..batch {
+                let at = self.scan_page;
+                self.scan_page = if at + 1 == end { 0 } else { at + 1 };
+                let Some(p) = self.pages.get_mut(at) else { continue };
+                let Page::Dense(full) = p else { continue };
+                if full.used > SHORT { continue; }
+                let mut short = Box::<Short>::default();
+                for (offset, &row) in full.rows.iter().enumerate() {
+                    if row != EMPTY { short.push(offset, row); }
+                }
+                *p = Page::Short(short);
+                self.short_pages += 1;
+                pass.converted += 1;
             }
-            *p = Page::Short(short);
-            converted += 1;
-            if converted == MAX_PACKED_PAGES { break; }
         }
-        self.short_pages += converted;
-        (converted, converted * (size_of::<Dense>() - size_of::<Short>()))
+        true
     }
 
     pub(super) fn bytes(&self) -> usize {

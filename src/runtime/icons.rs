@@ -2663,6 +2663,31 @@ mod client_ordinal_tests {
     }
 
     #[test]
+    fn sliced_pixel_packing_honors_reads_and_leaves_large_inputs_decoded() {
+        let store = store();
+        let mut slots = store.icons.borrow_mut();
+        for side in [32, 128, 32] {
+            let mut icon = pixels([7; 4]);
+            let image = Rc::get_mut(&mut icon).unwrap();
+            image.width = side;
+            image.height = side;
+            image.states[0].tiles[0].resize(side * side, [7; 4]);
+            let id = slots.len() as u32;
+            slots.push(icon);
+            slots.retire(id);
+        }
+        let mut remaining = slots.pending_retirements();
+        assert_eq!(remaining, 3);
+        assert_eq!(slots.pack_retired(&mut remaining, std::time::Instant::now()), [0; 3]);
+        assert_eq!(remaining, 3);
+        drop(slots.get(0)); // A read cancels even after its temporary Rc is dropped.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let [packed, input, _] = slots.pack_retired(&mut remaining, deadline);
+        assert_eq!((remaining, packed, input), (0, 1, 4096));
+        assert_eq!(slots.get(1).unwrap().states[0].tiles[0][128 * 128 - 1], [7; 4]);
+    }
+
+    #[test]
     fn retired_pixel_slots_restore_exact_frames_metadata_and_independent_mutation() {
         let store = store();
         let mut state = State::new("glow".into());
@@ -2676,7 +2701,10 @@ mod client_ordinal_tests {
         store.icons.borrow_mut().push(icon);
         store.icons.borrow_mut().push(pixels([0; 4]));
         store.icons.borrow_mut().retire(0);
-        let (packed, input, saved) = store.icons.borrow_mut().pack_retired();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut remaining = store.icons.borrow().pending_retirements();
+        let [packed, input, saved] = store.icons.borrow_mut().pack_retired(&mut remaining, deadline);
+        assert_eq!(remaining, 0);
         assert_eq!((packed, input), (1, 8192));
         assert!(saved >= 4096);
         store.replace_pixels(1, 0, None);
@@ -2688,7 +2716,8 @@ mod client_ordinal_tests {
         assert_eq!(b.states[0].tiles[1][1023], [124, 82, 31, 0]);
         drop((a, b));
         store.icons.borrow_mut().retire(0);
-        assert_eq!(store.icons.borrow_mut().pack_retired().0, 0, "shared decoded allocations stay hot");
+        let mut remaining = store.icons.borrow().pending_retirements();
+        assert_eq!(store.icons.borrow_mut().pack_retired(&mut remaining, deadline)[0], 0, "shared decoded allocations stay hot");
         store.icons.borrow_mut().push(pixels([9; 4]));
         store.replace_pixels(0, 2, Some(2));
         assert_eq!(store.get_pixels(1).unwrap().file_bytes(), dmi);

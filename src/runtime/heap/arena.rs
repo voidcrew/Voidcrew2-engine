@@ -111,7 +111,6 @@ pub(crate) struct ObjectArena {
     blocks: Vec<Vec<ObjSlot>>,
     spare_block: Vec<ObjSlot>,
     stored: usize,
-    field_compaction_block: usize,
     creation: CreationOrder,
 }
 
@@ -192,44 +191,35 @@ impl ObjectArena {
         self.recent.push((slot.class_id != DELETED_CLASS).then_some(slot));
     }
 
-    /// Visit physical storage directly. These field buffers contain no
-    /// pointers into other rows, so their relocation preserves every VM ID.
-    pub(super) fn compact_field_buffers(&mut self) -> (usize, usize, usize) {
-        let mut moved = 0;
-        let mut copied = 0;
-        let mut saved = 0;
-        for slot in self.recent.iter_mut().flatten() {
-            if let Some((bytes, released)) = slot.fields.compact_capacity() {
-                moved += 1;
-                copied += bytes;
-                saved += released;
-            }
-        }
-        let direct_blocks = self.direct.len().div_ceil(BLOCK);
-        let n = direct_blocks + self.blocks.len();
-        if n == 0 { return (moved, copied, saved); }
-        let mut index = self.field_compaction_block.min(n - 1);
-        for _ in 0..n.min(4096) {
-            let mut compact = |slot: &mut ObjSlot| {
-                if let Some((bytes, released)) = slot.fields.compact_capacity() {
-                    moved += 1;
-                    copied += bytes;
-                    saved += released;
+    pub(super) fn physical_slots(&self) -> usize {
+        self.direct.len() + self.stored + self.recent.len()
+    }
+
+    /// Keep only an integer position across ticks. Swap-removal may move a
+    /// row behind it; that row can keep its spare capacity until the next pass.
+    pub(super) fn compact_field_buffers(&mut self, next: &mut usize, end: usize,
+        deadline: std::time::Instant) -> [usize; 3] {
+        let mut totals = [0; 3];
+        let end = end.min(self.physical_slots());
+        while *next < end && std::time::Instant::now() < deadline {
+            let batch_end = (*next + 16).min(end);
+            for i in *next..batch_end {
+                let slot = if i < self.direct.len() {
+                    self.direct[i].as_mut()
+                } else {
+                    let row = i - self.direct.len();
+                    if row < self.stored { Some(&mut self.blocks[row / BLOCK][row % BLOCK]) }
+                    else { self.recent[row - self.stored].as_mut() }
+                };
+                if let Some((bytes, saved)) = slot.and_then(|s| s.fields.compact_capacity()) {
+                    totals[0] += 1;
+                    totals[1] += bytes;
+                    totals[2] += saved;
                 }
-            };
-            if index < direct_blocks {
-                let start = index * BLOCK;
-                let end = self.direct.len().min(start + BLOCK);
-                self.direct[start..end].iter_mut().flatten().for_each(compact);
-            } else {
-                self.blocks[index - direct_blocks].iter_mut().for_each(&mut compact);
             }
-            index += 1;
-            if index == n { index = 0; }
-            if copied >= 32 << 20 { break; }
+            *next = batch_end;
         }
-        self.field_compaction_block = index;
-        (moved, copied, saved)
+        totals
     }
 
     pub(super) fn assign(&mut self, id: usize, slot: ObjSlot) {

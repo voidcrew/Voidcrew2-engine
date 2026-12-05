@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use crate::runtime::state::Val;
 mod index;
 use index::{EMPTY, RowIndex};
+pub(crate) use index::IndexPacking;
 
 // A planet can take the live row count just past a power of two. Grow backing
 // storage in fixed blocks so this does not double or copy the entire table.
@@ -287,8 +288,16 @@ impl<T: Default> ListRows<T> {
             + self.blocks.len() * ROWS_PER_BLOCK * (size_of::<T>() + size_of::<u32>())
     }
 
-    pub(crate) fn compact_index(&mut self) -> (usize, usize) {
-        self.index.compact(self.len)
+    pub(crate) fn compact_index_until(&mut self, pass: &mut IndexPacking, deadline: std::time::Instant) -> bool {
+        self.index.compact(self.len, pass, deadline)
+    }
+
+    #[cfg(test)]
+    fn compact_index(&mut self) -> (usize, usize) {
+        let mut pass = IndexPacking::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert!(self.compact_index_until(&mut pass, deadline));
+        pass.totals()
     }
 }
 
