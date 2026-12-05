@@ -452,6 +452,9 @@ pub struct ServerConfig {
     pub listen: SocketAddr,
     /// Hold member identities outside the VM until a trusted verdict exists.
     pub require_hub_cert: bool,
+    /// Exercise the post-verification constructor on a private loopback world.
+    /// This option only delays an otherwise ordinary login.
+    pub hold_loopback_constructor: bool,
     pub(crate) door: Option<super::door::Settings>,
     /// Server protocol major version reported in the handshake reply.
     pub version: u32,
@@ -490,6 +493,7 @@ impl Default for ServerConfig {
             listen: "127.0.0.1:4000".parse().unwrap(),
             door: None,
             require_hub_cert: false,
+            hold_loopback_constructor: false,
             version: 516,
             world_flags: 0x2100,
             control_freak: 0,
@@ -515,6 +519,9 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    pub(crate) fn waits_for_client_new(&self) -> bool {
+        self.door.is_some() || (self.listen.ip().is_loopback() && self.hold_loopback_constructor)
+    }
     fn strict_login(&self) -> bool { self.require_hub_cert || self.door.is_some() }
 }
 
@@ -703,6 +710,8 @@ struct Client {
     // surviving placements. The game thread owns these across map windows.
     hud_members: HashMap<u32, Vec<u32>>,
     desktop_appid: Option<u32>,
+    constructor_perspective: Option<bool>,
+    constructor_verbs: Vec<u16>,
     identity_members: Vec<u32>,
     show_popup_menus: bool,
     show_verb_panel: bool,
@@ -717,6 +726,43 @@ impl std::ops::Deref for Client {
 
 impl std::ops::DerefMut for Client {
     fn deref_mut(&mut self) -> &mut MapLink { &mut self.map }
+}
+
+enum PendingUi {
+    Frame(Vec<u8>),
+    BrowserFile(Box<FileOffer>),
+}
+
+impl std::fmt::Debug for PendingUi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Frame(bytes) => bytes.fmt(f),
+            Self::BrowserFile(file) => f.debug_struct("BrowserFile")
+                .field("rid", &file.rid).field("offer", &file.body)
+                .field("bytes", &file.pending_bytes()).finish(),
+        }
+    }
+}
+
+struct FileOffer {
+    rid: u32,
+    body: Vec<u8>,
+    transfer: Option<Transfer>,
+    slots: usize,
+}
+
+impl FileOffer {
+    fn pending_bytes(&self) -> usize {
+        size_of::<Self>() + self.body.len() + self.transfer.as_ref().map_or(0, |t| t.held_file_bytes)
+    }
+
+    fn send(self, client: &mut Client) {
+        if let Some(transfer) = self.transfer {
+            client.offer_transfer(self.rid, transfer, self.body, self.slots);
+        } else {
+            client.send(S2C_RESOURCE, &self.body);
+        }
+    }
 }
 
 struct MapLink {
@@ -738,7 +784,7 @@ struct MapLink {
     /// UI frames the VM emits during client login. DreamSeeker has no skin yet
     /// at that point, so winsets would produce "Element ... not found" and the
     /// browse bodies would be dropped. They are replayed once 0x00af is sent.
-    pending_ui: Vec<Vec<u8>>,
+    pending_ui: Vec<PendingUi>,
     pending_ui_bytes: usize,
     pending_ui_dropped: usize,
     skin_sent: bool,
@@ -928,6 +974,12 @@ fn skin_control(typ: u16) -> bool {
     matches!(typ, S2C_WINSET | S2C_WINGET | S2C_WINCLONE | S2C_WINSHOW)
 }
 
+/// Targeted constructor output that can wait for the game to accept the player.
+/// The sound manifest, world timing and game skin are negotiated independently.
+fn constructor_output(typ: u16) -> bool {
+    matches!(typ, S2C_TEXT_OUTPUT | S2C_SOUND | S2C_CLIENT_DIR | S2C_LINK | S2C_CONTROL_FREAK)
+}
+
 /// Typed wire ref DD writes in an explicit eye descriptor. The eye is an
 /// ordinary map atom, so its ref comes from the table its visual kind uses and
 /// its tag is that atom's DM value tag (2 obj, 3 mob); without a published
@@ -960,7 +1012,7 @@ impl Client {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
         let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig) {
@@ -1199,7 +1251,8 @@ impl MapLink {
     // order until the game accepts the client; its constructor can still set
     // controls and ask the installed skin for a synchronous property.
     fn hold_ui(&self, typ: u16) -> bool {
-        skin_dependent(typ) && (!self.skin_sent ||
+        (self.phase == Phase::StartingClient && (constructor_output(typ) || (typ == S2C_TIMING && !self.timing_sent))) ||
+            skin_dependent(typ) && (!self.skin_sent ||
             (self.phase == Phase::StartingClient && !skin_control(typ)))
     }
 
@@ -1246,7 +1299,7 @@ impl MapLink {
             }
             if self.hold_ui(typ) {
                 self.pending_ui_bytes += frame.len();
-                self.pending_ui.push(frame);
+                self.pending_ui.push(PendingUi::Frame(frame));
                 self.ui_event("held_ui", typ, plain.len());
                 self.browser_event("held", typ, plain);
                 if let Some(trace) = &mut self.trace { trace.frame(typ, plain, resource_size, None); }
@@ -1261,20 +1314,35 @@ impl MapLink {
         }
     }
 
-    fn skin_installed(&mut self) {
+    fn mark_skin_installed(&mut self) {
         self.skin_sent = true;
         self.ui_event("release_skin", S2C_SKIN_TEXT, self.pending_ui_bytes);
-        for frame in std::mem::take(&mut self.pending_ui) {
-            if self.phase == Phase::StartingClient && !matches!(
-                super::frame::peek_frame_header(&frame), Ok(Some((typ, _, _))) if skin_control(typ)
-            ) {
-                self.pending_ui.push(frame);
+    }
+
+    fn release_frames_until_file(&mut self, pending: &mut std::vec::IntoIter<PendingUi>) -> Option<FileOffer> {
+        for item in pending {
+            let frame = match item {
+                PendingUi::Frame(frame) => frame,
+                PendingUi::BrowserFile(file) => {
+                    if self.phase != Phase::Active || !self.skin_sent {
+                        self.pending_ui.push(PendingUi::BrowserFile(file));
+                    } else {
+                        self.pending_ui_bytes -= file.pending_bytes();
+                        return Some(*file);
+                    }
+                    continue;
+                }
+            };
+            let (typ, _, _) = super::frame::peek_frame_header(&frame).expect("encoded frame").expect("complete header");
+            if self.hold_ui(typ) || (typ == S2C_TIMING && !self.timing_sent) {
+                self.pending_ui.push(PendingUi::Frame(frame));
             } else {
                 self.pending_ui_bytes -= frame.len();
                 self.queue_frame(&frame);
+                let end = self.queued_write_end();
                 if !self.out_overflow && let Some(trace) = &mut self.trace
                     && let Ok(Some((typ, _, _))) = super::frame::peek_frame_header(&frame) {
-                    trace.release(typ, self.out.written + self.out.len() as u64);
+                    trace.release(typ, end);
                 }
                 if ui_events() && let Ok(Some((kind, _, _))) = super::frame::peek_frame_header(&frame)
                     && matches!(kind, S2C_BROWSE | S2C_BROWSE_RSC | S2C_OUTPUT) {
@@ -1282,6 +1350,7 @@ impl MapLink {
                 }
             }
         }
+        None
     }
 
     fn send_frames(&mut self, frames: Vec<(u16, Vec<u8>)>) {
@@ -1996,6 +2065,18 @@ impl MapLink {
 }
 
 impl Client {
+    fn skin_installed(&mut self) {
+        self.map.mark_skin_installed();
+        self.release_pending_frames();
+    }
+
+    fn release_pending_frames(&mut self) {
+        let mut pending = std::mem::take(&mut self.pending_ui).into_iter();
+        while let Some(file) = self.map.release_frames_until_file(&mut pending) {
+            file.send(self);
+        }
+    }
+
     fn login_event(&self) -> ClientLogin {
         ClientLogin {
             connection: self.conn_id, key: self.display_key.clone(), gender: self.gender.clone(), addr: self.addr,
@@ -3082,7 +3163,10 @@ impl Server {
         // Per-link retained capacity, including the caches that can grow as a
         // client moves. Shared scene versions and in-flight worker plans are excluded.
         let link_bytes: usize = self.clients.iter().map(|c| {
-            c.out.buf.capacity() + vec_bytes(&c.pending_ui) + c.pending_ui.iter().map(vec_bytes).sum::<usize>()
+            c.out.buf.capacity() + vec_bytes(&c.pending_ui) + c.pending_ui.iter().map(|entry| match entry {
+                PendingUi::Frame(frame) => vec_bytes(frame),
+                PendingUi::BrowserFile(file) => file.pending_bytes(),
+            }).sum::<usize>()
                 + map_bytes(&c.hud_members) + c.hud_members.values().map(vec_bytes).sum::<usize>()
                 + vec_bytes(&c.identity_members) + map_bytes(&c.held) + map_bytes(&c.held_by_object)
                 + map_bytes(&c.image_children) + map_bytes(&c.hud_by_ref) + map_bytes(&c.hud_by_object)
@@ -4915,7 +4999,8 @@ impl Server {
         for c in &mut self.clients {
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
                 if !(self.lifecycle.admitted(c) ||
-                    (c.phase == Phase::StartingClient && !targets.is_empty() && skin_dependent(typ))) {
+                    (c.phase == Phase::StartingClient && !targets.is_empty() &&
+                     (skin_dependent(typ) || constructor_output(typ) || typ == S2C_TIMING))) {
                     c.browser_event("refused", typ, body);
                     if c.phase == Phase::StartingClient && ui_frame(typ) { c.ui_event("drop_admission", typ, body.len()); }
                     continue;
@@ -5895,7 +5980,7 @@ impl Server {
     pub fn send_sound(&mut self, targets: &[u32], sound: &SoundFields) {
         self.catch_up_resource_lists(targets);
         for c in &mut self.clients {
-            if !self.lifecycle.admitted(c) {
+            if !(self.lifecycle.admitted(c) || (c.phase == Phase::StartingClient && !targets.is_empty())) {
                 continue;
             }
             if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
@@ -5918,8 +6003,11 @@ impl Server {
         drop(data);
         let now = Instant::now();
         let limits = self.config.client_limits.clone();
+        let browser_document = completion.is_none() && !targets.is_empty()
+            && matches!(params.split(';').next(), Some("##action=browse_file" | "##action=output_file"));
         for c in &mut self.clients {
-            if !self.lifecycle.admitted(c) {
+            let pending_document = browser_document && c.phase == Phase::StartingClient;
+            if !self.lifecycle.admitted(c) && !pending_document {
                 continue;
             }
             if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
@@ -5935,7 +6023,7 @@ impl Server {
                 request
             } else { u32::MAX };
             let offer = file_offer(res_id, request, len, file_type, name, params);
-            if total > 1 {
+            let transfer = (total > 1).then(|| {
                 let mut transfer = Transfer::new(
                     total,
                     TransferPayload::File { packets: packets.clone(), len },
@@ -5944,9 +6032,22 @@ impl Server {
                     now,
                 );
                 transfer.request = request;
-                c.offer_transfer(res_id, transfer, offer.clone(), limits.max_active_transfers);
+                transfer
+            });
+            let offer = FileOffer { rid: res_id, body: offer, transfer, slots: limits.max_active_transfers };
+            if pending_document {
+                // Keep the bytes and the offer together in UI write order. No file
+                // is registered for pulls until the accepted link gets its offer.
+                let charge = offer.pending_bytes();
+                let needed = c.total_queued_bytes().saturating_add(charge);
+                if needed > c.out_queue_cap {
+                    c.note_out_overflow("browser file", needed);
+                    continue;
+                }
+                c.pending_ui_bytes += charge;
+                c.pending_ui.push(PendingUi::BrowserFile(Box::new(offer)));
             } else {
-                c.send(S2C_RESOURCE, &offer);
+                offer.send(c);
             }
         }
         if let Some(id) = completion.filter(|_| !delivered) {
@@ -5965,7 +6066,12 @@ impl Server {
             .filter_map(|id| self.config.verb_definitions.get(id).cloned())
             .collect();
         let sent = frames.len();
-        if let Some(client) = self.clients.iter_mut().find(|c| c.vm_client == Some(object) && c.phase == Phase::Active) {
+        if let Some(client) = self.clients.iter_mut().find(|c| c.vm_client == Some(object)
+            && matches!(c.phase, Phase::Active | Phase::StartingClient)) {
+            if client.phase == Phase::StartingClient && !client.res_listed {
+                client.constructor_verbs = ids.to_vec();
+                return sent;
+            }
             for frame in frames {
                 client.send(0x0011, &frame);
             }
@@ -6137,7 +6243,7 @@ impl Server {
     /// The first query from a door constructor starts resource negotiation.
     /// That state belongs to the socket across ticks, outside a map worker plan.
     pub(crate) fn needs_constructor_interface(&self, client: u32) -> bool {
-        self.config.door.is_some() && self.clients.iter().any(|c|
+        self.clients.iter().any(|c|
             c.vm_client == Some(client) && c.phase == Phase::StartingClient && !c.res_listed)
     }
 
@@ -6176,7 +6282,7 @@ impl Server {
         let body = measure_text_query(text, style, width, req);
         let mut delivered = false;
         for c in &mut self.clients {
-            if c.phase == Phase::Active && c.vm_client == Some(client) {
+            if matches!(c.phase, Phase::Active | Phase::StartingClient) && c.vm_client == Some(client) {
                 c.send(S2C_MEASURE_TEXT, &body);
                 delivered = true;
             }
@@ -6716,7 +6822,10 @@ impl Server {
         if self.clients[idx].phase == Phase::StartingClient {
             // IsBanned accepted this player. Only the resource loader and replies
             // to this link's skin queries may run while client/New is parked.
-            if self.clients[idx].res_listed && matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET | C2S_KEEPALIVE | C2S_SYNC_MARKER) {
+            // Both queries register their owning VM client before sending. A
+            // constructor can ask them even before it needs the resource list.
+            let query_reply = matches!(typ, C2S_MEASURE_TEXT | C2S_SOUND_QUERY);
+            if query_reply || (self.clients[idx].res_listed && matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET | C2S_KEEPALIVE | C2S_SYNC_MARKER)) {
                 let resources = self.config.resources.len() + self.dynamic_resources.len();
                 self.clients[idx].check_admitted_size(typ, f.payload.len(), &self.config.client_limits, resources)?;
                 return self.receive_command(idx, typ, plain);
@@ -6920,7 +7029,7 @@ impl Server {
         let mut guest_check_warn = None;
         {
             let c = &mut self.clients[idx];
-            c.phase = if self.config.require_hub_cert && self.lifecycle.gate {
+            c.phase = if (self.config.require_hub_cert || self.config.waits_for_client_new()) && self.lifecycle.gate {
                 Phase::AwaitingAdmission
             } else {
                 Phase::Active
@@ -6973,7 +7082,10 @@ impl Server {
             // needs it before it will declare resources and send 0x00b7.
             // DD's local/listed byte: a loopback peer is the host's own
             // machine. (Config-listed addresses are not modelled.)
-            let config_body = Self::client_config(&self.config, c);
+            let mut config_body = Self::client_config(&self.config, c);
+            if let Some(perspective) = c.constructor_perspective.take() {
+                set_eye_perspective(&mut config_body, perspective);
+            }
             c.perspective_sent = config_body.get(12..16)
                 .and_then(le32)
                 .is_some_and(|flags| flags & 0x0800_0000 != 0);
@@ -7010,6 +7122,11 @@ impl Server {
             // definitions have to be in the login burst already.
             for frame in &verb_frames {
                 c.send(0x0011, frame);
+            }
+            for verb in std::mem::take(&mut c.constructor_verbs) {
+                if let Some(frame) = self.config.verb_definitions.get(&verb) {
+                    c.send(0x0011, frame);
+                }
             }
             c.last_keepalive = Instant::now();
         }
@@ -7066,6 +7183,10 @@ impl Server {
     /// client flags as soon as it changes (101cb540/101e1840), so a live VM
     /// write must reach DreamSeeker without waiting for the next map refresh.
     fn sync_perspective(&mut self, idx: usize, eye_perspective: bool) {
+        if self.clients[idx].phase == Phase::StartingClient && !self.clients[idx].res_listed {
+            self.clients[idx].constructor_perspective = Some(eye_perspective);
+            return;
+        }
         if self.clients[idx].perspective_sent == eye_perspective {
             return;
         }
@@ -7095,14 +7216,16 @@ impl Server {
             return false;
         };
         if self.clients[idx].timing_sent {
+            self.clients[idx].release_pending_frames();
             return true;
         }
         let Some(tick_ms) = self.world.as_ref().map(|world| world.tick_ms) else {
             return false;
         };
         let c = &mut self.clients[idx];
-        c.send(0x0037, &init_timing(tick_ms));
         c.timing_sent = true;
+        c.send(S2C_TIMING, &init_timing(tick_ms));
+        c.release_pending_frames();
         true
     }
 
@@ -8974,6 +9097,58 @@ mod tests {
         assert!(server.lifecycle.admitted(&server.clients[0]));
     }
 
+    /// A door login runs TG's whole `/client/New` before admission, and that
+    /// constructor sets `client.fps` from the player's preference. The
+    /// client's own frame rate must reach it after the world's timing, not be
+    /// dropped and replaced by the world tick (the owner's 20 fps playtest).
+    #[test]
+    fn door_client_fps_written_during_client_new_follows_the_world_timing() {
+        for asks_skin_first in [false, true] {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                door: Some(super::super::door::fixture_settings()),
+                ..ServerConfig::default()
+            }).unwrap();
+            let addr = server.local_addr().unwrap();
+            let mut peer = MockClient::handshake(&mut server, addr);
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let tick = server.world.as_ref().unwrap().tick_ms;
+            let conn = server.clients[0].conn_id;
+            server.clients[0].phase = Phase::AwaitingAdmission;
+            server.clients[0].player_ready = true;
+            server.lifecycle.held.insert(conn);
+            assert!(server.begin_client_new(conn));
+            assert!(server.bind_vm_client(conn, 17));
+            let fps_100 = [tick.to_le_bytes(), 10u32.to_le_bytes()].concat();
+            if asks_skin_first {
+                // A constructor that queries the skin starts the interface and
+                // the world timing early; the fps write then goes straight out.
+                server.send_winget_query(17, "mapwindow", "size", 31, 0);
+                server.send_to_clients(&[17], S2C_TIMING, &fps_100);
+                server.poll(Duration::ZERO).unwrap();
+                let first = peer.read_until(S2C_TIMING);
+                assert_eq!(first.last().unwrap().1, init_timing(tick));
+                let second = peer.read_until(S2C_TIMING);
+                assert_eq!(second.last().unwrap().1, fps_100);
+                peer.send(&mut server, S2C_WINGET, &winget_reply("320x240", 31));
+            } else {
+                server.send_to_clients(&[17], S2C_TIMING, &fps_100);
+                server.poll(Duration::ZERO).unwrap();
+                assert!(peer.nothing_pending(), "nothing may reach a link before admission");
+            }
+            server.finish_client_new(conn);
+            server.poll(Duration::ZERO).unwrap();
+            if !asks_skin_first {
+                let first = peer.read_until(S2C_TIMING);
+                assert_eq!(first.last().unwrap().1, init_timing(tick));
+                let second = peer.read_until(S2C_TIMING);
+                assert_eq!(second, vec![(S2C_TIMING, fps_100.clone())], "the fps frame follows at once");
+            }
+            assert!(server.lifecycle.admitted(&server.clients[0]));
+            assert!(server.clients[0].pending_ui.is_empty());
+        }
+    }
+
     #[test]
     fn parked_door_logins_keep_the_pending_cap_and_expire_through_link_cleanup() {
         for starting_new in [false, true] {
@@ -9707,6 +9882,123 @@ mod tests {
     /// `winclone` and `winshow` from `client/New()` or `mob/Login()` reach a
     /// client the game is still constructing: after the interface, in the order
     /// the game sent them. The clear frame waits with the outputs.
+    #[test]
+    fn constructor_can_finish_measure_text_and_sound_queries() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut peer = MockClient::handshake(&mut server, addr);
+        server.clients[0].phase = Phase::StartingClient;
+        server.clients[0].vm_client = Some(17);
+        server.send_measure_text_query(17, "hello", "", 0, 30);
+        server.send_sound_query(17, 31);
+        server.poll(Duration::ZERO).unwrap();
+        let frames = peer.read_until(S2C_SOUND_QUERY);
+        assert!(frames.iter().any(|(typ, _)| *typ == S2C_MEASURE_TEXT));
+        peer.send(&mut server, C2S_MEASURE_TEXT, &Writer::new().u16le(24).u16le(16).u32le(30).finish());
+        peer.send(&mut server, C2S_SOUND_QUERY, &Writer::new().u32le(31).u16le(0).finish());
+        let replies = server.take_prompt_replies();
+        assert_eq!(replies.iter().map(|r| r.id).collect::<Vec<_>>(), [30, 31]);
+        assert_eq!(server.clients[0].phase, Phase::StartingClient);
+    }
+
+    #[test]
+    fn initial_config_and_verb_definitions_include_constructor_changes() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            verb_definitions: [(12, vec![12, 0])].into_iter().collect(),
+            resources: vec![ResourceFile::new("fixture.css", vec![1])],
+            ..ServerConfig::default()
+        }).unwrap();
+        server.test_add_active_link(Some(10));
+        let c = &mut server.clients[0];
+        c.phase = Phase::StartingClient;
+        c.res_listed = false;
+        c.out.clear();
+        server.sync_perspective(0, true);
+        server.set_popup_menus(10, false);
+        server.send_client_verb_definitions(10, &[12]);
+        assert!(server.clients[0].out.is_empty());
+        server.send_init_burst(0);
+        let frames = plain_frames(&server.clients[0]);
+        assert_eq!(frames[0].0, S2C_CONFIG);
+        let flags = le32(&frames[0].1[12..]).unwrap();
+        assert_eq!(flags & (0x0800_0000 | NO_POPUP_MENUS), 0x0800_0000 | NO_POPUP_MENUS);
+        assert!(frames.contains(&(0x0011, vec![12, 0])));
+    }
+
+    #[test]
+    fn constructor_output_keeps_all_writes_and_skips_broadcasts() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.test_add_active_link(Some(10));
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let c = &mut server.clients[0];
+        let conn = c.conn_id;
+        c.phase = Phase::StartingClient;
+        c.out.clear();
+        c.timing_sent = false;
+        let first = [50u32.to_le_bytes(), 16u32.to_le_bytes()].concat();
+        let last = [50u32.to_le_bytes(), 10u32.to_le_bytes()].concat();
+        server.send_to_clients(&[10], S2C_TIMING, &first);
+        server.send_to_clients(&[10], S2C_TIMING, &last);
+        server.send_to_clients(&[10], S2C_TEXT_OUTPUT, b"first");
+        server.send_sound(&[10], &SoundFields::plain(SOUND_NO_FILE));
+        server.send_to_clients(&[], S2C_TEXT_OUTPUT, b"broadcast");
+        server.send_to_clients(&[10], S2C_CLIENT_DIR, &[4]);
+        assert!(server.clients[0].out.is_empty());
+        server.clients[0].phase = Phase::Active;
+        assert!(server.send_initial_timing(conn));
+        let frames = plain_frames(&server.clients[0]);
+        assert_eq!(frames.iter().map(|frame| frame.0).collect::<Vec<_>>(),
+            [S2C_TIMING, S2C_TIMING, S2C_TIMING, S2C_TEXT_OUTPUT, S2C_SOUND, S2C_CLIENT_DIR]);
+        assert_eq!(frames[1].1, first);
+        assert_eq!(frames[2].1, last);
+        assert_eq!(frames[3].1, b"first");
+        assert_eq!(server.clients[0].pending_ui_bytes, 0);
+    }
+
+    #[test]
+    fn constructor_browser_files_wait_in_order_with_their_bytes() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default()
+        }).unwrap();
+        server.test_add_active_link(Some(10));
+        server.clients[0].phase = Phase::StartingClient;
+        server.clients[0].skin_sent = false;
+        let output = "##action=output_file;window=commandbar_spy";
+        let browse = "##action=browse_file;options=window%3dexample";
+        server.send_to_clients(&[10], S2C_TEXT_OUTPUT, b"before");
+        server.send_file(&[10], 7, 0, "typing.html", output, vec![1; 128], None);
+        server.send_file(&[10], 8, 0, "empty.html", browse, Vec::new(), None);
+        server.send_file(&[], 9, 0, "broadcast.html", output, vec![2], None);
+        server.send_file(&[10], 10, 0, "offer.txt", "##action=ftp", vec![2], None);
+        server.send_to_clients(&[10], S2C_TEXT_OUTPUT, b"after");
+        let c = &mut server.clients[0];
+        assert_eq!(c.pending_ui.len(), 4);
+        assert!(c.pending_ui_bytes > 128);
+        c.skin_installed();
+        assert!(c.out.is_empty() && c.transfers.is_empty());
+        c.phase = Phase::Active;
+        c.release_pending_frames();
+        let frames = plain_frames(c);
+        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(),
+            [S2C_TEXT_OUTPUT, S2C_RESOURCE, S2C_RESOURCE, S2C_TEXT_OUTPUT]);
+        assert_eq!(frames[1].1, file_offer(7, u32::MAX, 128, 0, "typing.html", output));
+        assert_eq!(frames[2].1, file_offer(8, u32::MAX, 0, 0, "empty.html", browse));
+        assert_eq!(c.transfers[&7].payload.len(), 128);
+        assert_eq!(c.pending_ui_bytes, 0);
+        c.phase = Phase::StartingClient;
+        c.out_queue_cap = c.total_queued_bytes() + 32;
+        server.send_file(&[10], 11, 0, "large.html", output, vec![0; 256], None);
+        assert!(server.clients[0].out_overflow);
+        assert!(server.clients[0].pending_ui.is_empty());
+    }
+
     #[test]
     fn early_login_winclone_and_winshow_wait_for_the_skin_in_order() {
         let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };

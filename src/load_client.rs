@@ -32,6 +32,8 @@ const HELP: &str = "byond-dmb load-client --connect 127.0.0.1:PORT --clients N -
                        output(\"RD_PICTURE <marker>\", \"rdpicture\") from the game
   --sequence PATH      save every frame the first player receives and sends as JSON Lines,
                        numbered per visit (tests/tools/compare_visits.py compares two visits)
+  --timeline           add per-second received message counts by type (first 1800 s of
+                       each link) and every timing frame (0x0037) to each player row
 N is 1..80. Each player holds one guest identity. Output is JSON Lines on stdout.
 Scripts repeat. One command per line. # begins a comment on its own line:
   walk north|south|east|west     turn north|south|east|west
@@ -50,6 +52,87 @@ Scripts repeat. One command per line. # begins a comment on its own line:
   idle SECONDS (fractional seconds allowed)
 The client assumes a warm resource cache and models a fixed-size skin. Ready means the
 server sent the player's self reference. Checking page scripts or rendered chat requires a real browser.";
+
+/// Per-second message counts stop after this many seconds of a link.
+const TIMELINE_SECONDS: usize = 1800;
+
+/// What one link received over time, for comparing frame cadence between engines.
+#[derive(Default)]
+struct Timeline {
+    enabled: bool,
+    /// From the first game config, excluding the opening exchange and any link destination.
+    game_started: bool,
+    sequence: Vec<(u64, u16, usize, String)>,
+    sequence_omitted: usize,
+    seconds: Vec<BTreeMap<u16, u32>>,
+    timing: Vec<(f64, u32, u32)>,
+    ready_ms: Option<f64>,
+    /// Skin and window messages in arrival order: ms, type, short text.
+    interface: Vec<(f64, u16, String)>,
+}
+
+impl Timeline {
+    fn record_game_frame(&mut self, frame: &Frame, key: u32, elapsed: Duration) -> Result<(), String> {
+        if !self.enabled { return Ok(()); }
+        self.game_started |= frame.typ == S2C_CONFIG;
+        if !self.game_started { return Ok(()); }
+        if frame.typ == WORLD_REBOOT {
+            self.game_started = false;
+        }
+        if self.sequence.len() >= 8192 {
+            self.sequence_omitted += 1;
+            return Ok(());
+        }
+        use sha1::{Digest, Sha1};
+        let body = decrypt_body(&frame.payload, key)
+            .map_err(|_| format!("timeline checksum for 0x{:04x}", frame.typ))?;
+        let digest = if frame.typ == S2C_LINK { String::new() } else { format!("{:x}", Sha1::digest(&body)) };
+        self.sequence.push((elapsed.as_millis() as u64, frame.typ, body.len(), digest));
+        Ok(())
+    }
+
+    fn frame(&mut self, typ: u16, since: Duration) {
+        if !self.enabled { return; }
+        let second = since.as_secs() as usize;
+        if second >= TIMELINE_SECONDS { return; }
+        if self.seconds.len() <= second { self.seconds.resize_with(second + 1, BTreeMap::new); }
+        *self.seconds[second].entry(typ).or_default() += 1;
+    }
+    fn interface(&mut self, ms: f64, typ: u16, body: &[u8]) {
+        if !self.enabled || self.interface.len() >= 4096 { return; }
+        let text = match typ {
+            S2C_LINK => String::from("redirect"),
+            S2C_SKIN_TEXT => format!("{} bytes", body.len()),
+            _ => {
+                // Control and property cstrings; the rest of the body is not shown.
+                let mut r = Reader::new(body);
+                let a = r.cstr().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+                let b = r.cstr().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+                let mut t = format!("{a} | {b}");
+                if t.len() > 160 {
+                    let mut end = 160;
+                    while !t.is_char_boundary(end) { end -= 1; }
+                    t.truncate(end);
+                }
+                t
+            }
+        };
+        self.interface.push((ms, typ, text));
+    }
+    fn json(&self) -> Value {
+        let mut kinds: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
+        for (second, counts) in self.seconds.iter().enumerate() {
+            for (&typ, &n) in counts {
+                let row = kinds.entry(typ).or_insert_with(|| vec![0; self.seconds.len()]);
+                row[second] = n;
+            }
+        }
+        let per_second: serde_json::Map<String, Value> =
+            kinds.into_iter().map(|(typ, row)| (format!("0x{typ:04x}"), json!(row))).collect();
+        json!({"ready_ms": self.ready_ms, "timing": self.timing, "per_second": per_second,
+            "interface": self.interface, "sequence": self.sequence, "sequence_omitted": self.sequence_omitted})
+    }
+}
 
 /// Length of the native move command body that stock dd.exe accepts without an underflow.
 const WALK_BODY_LEN: usize = 10;
@@ -309,6 +392,7 @@ struct Stats {
     attempted: BTreeMap<&'static str, u64>,
     sent: BTreeMap<&'static str, u64>,
     unavailable: BTreeMap<&'static str, u64>,
+    timeline: Timeline,
 }
 
 impl Stats {
@@ -348,6 +432,9 @@ impl Stats {
             value["action_attempts"] = json!(self.attempted);
             value["action_frames_sent"] = json!(self.sent);
             value["actions_without_target"] = json!(self.unavailable);
+            if self.timeline.enabled {
+                value["timeline"] = self.timeline.json();
+            }
         }
     }
 }
@@ -498,6 +585,7 @@ impl Link {
     }
 
     fn receive(&mut self, frame: Frame, now: Instant, stats: &mut Stats) -> Result<(), String> {
+        stats.timeline.record_game_frame(&frame, self.key, now.duration_since(self.started))?;
         let typ = frame.typ;
         if typ == S2C_APPEARANCE {
             if let Some(seen) = &mut self.appearance_bodies {
@@ -545,7 +633,9 @@ impl Link {
                     | S2C_SOUND_QUERY
                     | S2C_BROWSE
                     | S2C_OUTPUT
+                    | S2C_TIMING
             )
+            && !(stats.timeline.enabled && matches!(typ, S2C_SKIN_TEXT | S2C_WINCLONE | S2C_WINSHOW | S2C_LINK))
         {
             return Ok(());
         }
@@ -572,6 +662,10 @@ impl Link {
                 }
             }
         }
+        if matches!(typ, S2C_SKIN_TEXT | S2C_WINCLONE | S2C_WINSHOW | S2C_LINK | S2C_WINSET | S2C_WINGET) {
+            let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+            stats.timeline.interface(ms, typ, &body);
+        }
         let mut r = Reader::new(&body);
         match typ {
             WORLD_REBOOT => {
@@ -596,7 +690,17 @@ impl Link {
                 self.send(C2S_RESDECLARE, &[])?;
                 self.send(C2S_PRODUCED, &[])?;
             }
-            S2C_SELFREF => stats.ready = true,
+            S2C_SELFREF => {
+                stats.ready = true;
+                let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+                stats.timeline.ready_ms.get_or_insert(ms);
+            }
+            S2C_TIMING if stats.timeline.enabled => {
+                if let (Some(tick), Some(client)) = (r.u32le(), r.u32le()) {
+                    let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+                    stats.timeline.timing.push((ms, tick, client));
+                }
+            }
             S2C_WORLDSTATE => {
                 let flags = r.u8().ok_or("short worldstate")?;
                 for (axis, mask) in self.position.iter_mut().zip([0x02, 0x04]) {
@@ -730,6 +834,7 @@ impl Link {
                             let body = body.as_deref().unwrap_or(&frame.payload[..]);
                             self.record(now, true, frame.typ, before - after, Some(body))?;
                         }
+                        stats.timeline.frame(frame.typ, now.duration_since(self.started));
                         before = after;
                         self.receive(frame, now, stats)?;
                     }
@@ -971,10 +1076,15 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut stop_file = None;
     let mut picture_path = None;
     let mut sequence_path = None;
+    let mut timeline = false;
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!("{HELP}");
             return Ok(());
+        }
+        if arg == "--timeline" {
+            timeline = true;
+            continue;
         }
         let value = args
             .next()
@@ -1068,7 +1178,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 guest,
                 link,
                 replaced: Vec::new(),
-                stats: Stats::default(),
+                stats: Stats { timeline: Timeline { enabled: timeline, ..Timeline::default() }, ..Stats::default() },
                 reason,
             });
             next_login = Instant::now() + gap;
@@ -1192,6 +1302,24 @@ mod tests {
                 (102, "480x600".into())
             ]
         );
+    }
+
+    #[test]
+    fn timeline_counts_messages_per_second_and_keeps_interface_text() {
+        let mut t = Timeline { enabled: true, ..Timeline::default() };
+        t.frame(S2C_TIMING, Duration::from_millis(200));
+        t.frame(S2C_WINSET, Duration::from_millis(2100));
+        t.frame(S2C_WINSET, Duration::from_millis(2900));
+        t.timing.push((200.0, 50, 10));
+        t.interface(2100.0, S2C_WINSET, b"mainwindow.split splitter=60 ");
+        let v = t.json();
+        assert_eq!(v["per_second"]["0x0037"], json!([1, 0, 0]));
+        assert_eq!(v["per_second"]["0x00a8"], json!([0, 0, 2]));
+        assert_eq!(v["timing"], json!([[200.0, 50, 10]]));
+        assert_eq!(v["interface"][0][2], json!("mainwindow.split | splitter=60"));
+        let mut off = Timeline::default();
+        off.frame(S2C_TIMING, Duration::ZERO);
+        assert!(off.seconds.is_empty());
     }
 
     #[test]

@@ -258,7 +258,7 @@ fn finish_gate(vm: &Vm<'_>, server: &mut Server, login: &ClientLogin, verdict: B
 pub fn refuse_unbound_client(vm: &Vm<'_>, server: &mut Server, login: &ClientLogin, client_id: u32) -> bool {
     let mob = vm.field_by_name(Val::object(client_id), "mob").unwrap_or(Val::null());
     if mob.tag == 0x29 && vm.truthy(&mob) {
-        server.finish_client_new(login.connection);
+        server.finish_vm_client_new(vm, login.connection, client_id);
         return false;
     }
     server.log_peer_event(login.addr, "no_mob", || format!("[net] connection={} has no mob after client/New: ended", login.connection));
