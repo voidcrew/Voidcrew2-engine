@@ -2096,7 +2096,8 @@ impl WorldState {
         class == BUILTIN_CLIENT_CLASS || self.dir_set.is_client_class(class)
     }
 
-    /// A var of a client changed value. Only `dir` and `color` are queued.
+    /// A var of a client changed value. Only `dir` and `color` go through
+    /// `set_object_field`; `mouse_pointer_icon` uses `note_client_draw`.
     fn note_client_write(&self, client: u32, id: u32, is_dir: bool) {
         let draw = if is_dir {
             ClientDraw::Dir
@@ -2105,6 +2106,10 @@ impl WorldState {
         } else {
             return;
         };
+        self.note_client_draw(client, draw);
+    }
+
+    pub(crate) fn note_client_draw(&self, client: u32, draw: ClientDraw) {
         let mut draws = self.client_draws.borrow_mut();
         if !draws.contains(&(client, draw)) {
             draws.push((client, draw));
@@ -2119,6 +2124,8 @@ pub(crate) enum ClientDraw {
     Dir,
     /// `client.color`: the colour or matrix over the whole map.
     Color,
+    /// `client.mouse_pointer_icon`: custom cursor bound on the client appearance.
+    MousePointer,
 }
 
 /// The bytecode field cache and dynamic writes share coercion, observers and barriers.

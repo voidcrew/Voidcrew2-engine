@@ -249,7 +249,7 @@ impl Vm<'_> {
             let normalized = self.normalize_pointer(f, value);
             if self.field_by_name(owner, name).unwrap_or_else(Val::null) != normalized {
                 self.set_field_by_name(owner, name, normalized);
-                self.outbound.borrow_mut().push(Outbound::MousePointer { client: owner.data, value: normalized });
+                self.world.note_client_draw(owner.data, ClientDraw::MousePointer);
             }
             return Ok(true);
         }

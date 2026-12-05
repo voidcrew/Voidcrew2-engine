@@ -381,8 +381,8 @@ fn start_client(
     vm.init_client_builtin_fields(client);
     vm.world.client_input_ticks.borrow_mut().insert(client_id, vm.now.get());
     vm.set_field_by_name(client, "inactivity", Val::num(0.0));
-    if let Some(value) = vm.field_by_name(client, "mouse_pointer_icon").filter(|v| v.tag != 0) {
-        vm.outbound.borrow_mut().push(Outbound::MousePointer { client: client_id, value });
+    if vm.field_by_name(client, "mouse_pointer_icon").is_some_and(|v| v.tag != 0) {
+        vm.note_client_mouse_pointer(client_id);
     }
     if client_class == runtime::BUILTIN_CLIENT_CLASS {
         vm.set_field_by_name(client, "preload_rsc", Val::num(f32::from(vm.world.preload_rsc)));
@@ -2160,7 +2160,11 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
             server.send_sound(&clients, &sound);
         }
         Outbound::Frame { clients, typ, body } => {
-            server.send_to_clients(&clients, typ, &body);
+            if typ == net::messages::S2C_CLIENT_DIR && clients.len() == 1 && body.len() == 1 {
+                server.set_client_dir(clients[0], body[0]);
+            } else {
+                server.send_to_clients(&clients, typ, &body);
+            }
         }
         Outbound::ControlFreak { client, value } => server.set_control_freak(client, value),
         Outbound::MousePointer { client, value } => {
