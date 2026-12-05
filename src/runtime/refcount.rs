@@ -245,6 +245,7 @@ struct UnloadCollection {
     /// Requests from later ticks that arrived while this campaign was running.
     waiting: usize,
     diagnostic: bool,
+    allocator_diagnostic: bool,
     initial: usize,
     slices: usize,
     popped: usize,
@@ -252,6 +253,7 @@ struct UnloadCollection {
     lists: usize,
     retries: usize,
     work_us: u128,
+    max_slice_us: u128,
 }
 
 /// One bit per stable identity and at most one FIFO entry per nonempty word.
@@ -1731,9 +1733,11 @@ impl<'a> Vm<'a> {
         if let Some(unload) = &mut counts.unload {
             unload.waiting += 1;
         } else {
+            let allocator_diagnostic = std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_some();
             counts.unload = Some(UnloadCollection {
                 initial: counts.large.as_ref().map_or(0, |p| p.len),
-                diagnostic: std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_some(), ..Default::default()
+                diagnostic: allocator_diagnostic || std::env::var_os("RUSTYOND_UNLOAD_GC_DIAG").is_some(),
+                allocator_diagnostic, ..Default::default()
             });
         }
     }
@@ -1750,20 +1754,21 @@ impl<'a> Vm<'a> {
         let pending = counts.large.as_ref().map_or(0, |p| p.len);
         if unload.waiting > 0 {
             counts.unload = Some(UnloadCollection {
-                waiting: unload.waiting - 1, diagnostic: unload.diagnostic, initial: pending, ..Default::default()
+                waiting: unload.waiting - 1, diagnostic: unload.diagnostic,
+                allocator_diagnostic: unload.allocator_diagnostic, initial: pending, ..Default::default()
             });
         }
         // Object/list identities and the value mark become visible at this
         // boundary. Only optional storage relocation continues on later ticks.
         counts.packing.get_or_insert_with(|| (self.now.get(),
-            crate::engine::bridge::allocator::UnloadPacking::new(unload.diagnostic)));
+            crate::engine::bridge::allocator::UnloadPacking::new(unload.allocator_diagnostic)));
         drop(counts);
-        self.engine.jobs.request_allocator_collection(unload.diagnostic);
+        self.engine.jobs.request_allocator_collection(unload.allocator_diagnostic);
         if unload.diagnostic {
             eprintln!("[unload-gc] {}", serde_json::json!({
                 "slices": unload.slices, "popped": unload.popped, "objects": unload.objects, "lists": unload.lists,
                 "root_retries": unload.retries, "pending_before": unload.initial, "pending_after": pending,
-                "gc_ms": unload.work_us as f64 / 1000.
+                "gc_ms": unload.work_us as f64 / 1000., "max_slice_us": unload.max_slice_us
             }));
         }
     }
@@ -1981,7 +1986,9 @@ impl<'a> Vm<'a> {
                 unload.lists += retired_lists;
                 unload.objects += retired_objects;
                 unload.retries += rooted;
-                unload.work_us += start.elapsed().as_micros();
+                let elapsed_us = start.elapsed().as_micros();
+                unload.work_us += elapsed_us;
+                unload.max_slice_us = unload.max_slice_us.max(elapsed_us);
             }
             // The old campaign allowed 32 slices of 20 ms each.
             if exhausted || unload.slices >= 128 {
