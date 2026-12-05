@@ -62,7 +62,8 @@ Scripts repeat. One command per line. # begins a comment on its own line:
   picture MARKER            (save the wire picture now; --clients 1 --picture required)
   raw TYPE [BODY]           (one message, type and body in hex; a probe aid)
   keydown|keyup KEY [MX MY SX SY]  (invoke /client/verb/keyDown or keyUp; 0ms delay)
-  topic HREF                (send a raw client/Topic href; 0ms delay)
+  topic HREF                (send a raw client/Topic href; 0ms delay. With --page-scripts,
+                             {window} in HREF is the tgui window whose document came last)
   mark LABEL                (record a timestamped mark in --timeline and --sequence; 0ms delay)
   wait-mark LABEL [SECONDS] (wait for output(\"RD_MARK LABEL ...\", \"rdmark\") from the game; after
                              SECONDS, default 120, record the timeout and go on)
@@ -492,6 +493,24 @@ fn page_script_topics(page: &[u8], options: &[u8]) -> Vec<String> {
     topics
 }
 
+/// What a pooled tgui window's page script sends when the server reuses a suspended window
+/// (`output(TGUI_CREATE_MESSAGE("ping", null), "[id].browser:update")`): a `ping/reply`
+/// topic so the window is marked initialised and does not get closed as a zombie after 10 s.
+fn tgui_ping_window(value: &[u8], control: &[u8]) -> Option<String> {
+    let window = control
+        .strip_suffix(b".browser:update")
+        .or_else(|| control.strip_suffix(b":update"))?;
+    if !window.starts_with(b"tgui-window-") {
+        return None;
+    }
+    let text = String::from_utf8_lossy(value).to_ascii_lowercase();
+    if text.contains("%22type%22%3a%22ping%22") || text.contains("\"type\":\"ping\"") {
+        Some(String::from_utf8_lossy(window).into_owned())
+    } else {
+        None
+    }
+}
+
 /// The normal guest credential used in the engine's guest fixture. The game
 /// gets the player's fixture label in /client/New(TopicData) and a Guest key.
 fn guest_login(label: &str) -> (String, Vec<u8>) {
@@ -662,6 +681,8 @@ struct Link {
     // When the `wait-mark` the script stands on began.
     waiting_since: Option<Instant>,
     page_scripts: bool,
+    /// The pooled tgui window whose document arrived last, for `{window}` in a topic line.
+    last_window: Option<String>,
 }
 
 impl Link {
@@ -719,6 +740,7 @@ impl Link {
             server_marks: HashMap::new(),
             waiting_since: None,
             page_scripts: false,
+            last_window: None,
         })
     }
 
@@ -1003,12 +1025,22 @@ impl Link {
                 let page = r.cstr().unwrap_or_default();
                 let options = r.cstr().unwrap_or_default();
                 for href in page_script_topics(page, options) {
+                    if let Some(window) = href.strip_prefix("?tgui=1&window_id=tgui-window-").and_then(|rest| rest.strip_suffix("&type=ready")) {
+                        self.last_window = Some(format!("tgui-window-{window}"));
+                    }
                     self.send(C2S_TOPIC, &topic(&href))?;
                 }
             }
             S2C_OUTPUT => {
                 let value = r.cstr().unwrap_or_default();
                 let control = r.cstr().unwrap_or_default();
+                if self.page_scripts
+                    && let Some(window) = tgui_ping_window(value, control)
+                {
+                    self.last_window = Some(window.clone());
+                    let href = format!("?tgui=1&window_id={}&type=ping/reply", href_value(&window));
+                    self.send(C2S_TOPIC, &topic(&href))?;
+                }
                 if control == b"rdmark" {
                     let text = String::from_utf8_lossy(value);
                     let text = text.trim_end();
@@ -1196,8 +1228,18 @@ impl Link {
                 }
                 Action::Topic(href) => {
                     *stats.attempted.entry("topic").or_default() += 1;
-                    self.queue(C2S_TOPIC, &topic(href), Some("topic"))?;
                     delay = Duration::ZERO;
+                    match (href.contains("{window}"), &self.last_window) {
+                        (false, _) => self.queue(C2S_TOPIC, &topic(href), Some("topic"))?,
+                        (true, Some(window)) => {
+                            let href = href.replace("{window}", window);
+                            self.queue(C2S_TOPIC, &topic(&href), Some("topic"))?;
+                        }
+                        (true, None) => {
+                            *stats.unavailable.entry("topic").or_default() += 1;
+                            self.note(now, "no-target", "{window}")?;
+                        }
+                    }
                 }
                 Action::Mark(label) => {
                     let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
@@ -1613,6 +1655,12 @@ mod tests {
         assert!(page_script_topics(b"<html>", b"window=lobby;file=other.html").is_empty());
         assert!(page_script_topics(b"<html>", b"window=help;size=400x300").is_empty());
         assert!(page_script_topics(b"", b"window=tgui-window-3").is_empty());
+        assert_eq!(
+            tgui_ping_window(b"%7b%22type%22%3a%22ping%22%2c%22payload%22%3anull%7d\n", b"tgui-window-1.browser:update"),
+            Some("tgui-window-1".into())
+        );
+        assert!(tgui_ping_window(b"%7b%22type%22%3a%22ping/soft%22%7d\n", b"browseroutput:update").is_none());
+        assert!(tgui_ping_window(b"%7b%22type%22%3a%22suspend%22%7d\n", b"tgui-window-1.browser:update").is_none());
     }
 
     #[test]
@@ -1641,6 +1689,10 @@ mod tests {
             link.receive(Frame::new(typ, encrypt_body(&body, link.key)), start, &mut stats).unwrap();
         }
         assert!(link.output.iter().any(|p| p.typ == C2S_TOPIC), "the tgui document is answered");
+        assert_eq!(link.last_window.as_deref(), Some("tgui-window-1"));
+        let ping = output("%7b%22type%22%3a%22ping%22%2c%22payload%22%3anull%7d", "tgui-window-2.browser:update");
+        link.receive(Frame::new(S2C_OUTPUT, encrypt_body(&ping, link.key)), start, &mut stats).unwrap();
+        assert_eq!(link.last_window.as_deref(), Some("tgui-window-2"));
         link.next_action = start;
         link.poll(start, &mut stats, &script, &mut scratch).unwrap();
         assert!(link.finished_script, "both waits ended: one by its mark, one by its limit");
