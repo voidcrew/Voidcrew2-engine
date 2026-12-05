@@ -1,5 +1,6 @@
 //! Image declarations belong to one VM. Keep only owned strings after the bridge call.
 use super::bridge::{class_field, shared_air, table};
+use super::stack::{Plane, plane_blacklisted};
 use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
 use crate::runtime::Val;
 use std::cell::RefCell;
@@ -132,6 +133,72 @@ fn icon(cx: &BridgeCx, value: Val) -> Result<String, String> {
     }
 }
 
+fn check_plane_probe(
+    cx: &BridgeCx,
+    class: u32,
+    probe: Val,
+    row_plane: Option<Val>,
+    requested: i64,
+) -> Result<(), String> {
+    let samples_val = field(cx, probe, "plane_samples").ok().filter(|v| v.tag != 0);
+    let Some(row_plane) = row_plane else {
+        if samples_val.is_some() {
+            return Err("unexpected plane_samples without self.plane".into());
+        }
+        return Ok(());
+    };
+    let samples_val = samples_val.ok_or("unsupported per-instance variable: self.plane")?;
+    let samples = api::list_items(cx, samples_val)?;
+    if samples.len() as i64 != requested {
+        return Err("incomplete plane_samples coverage for self.plane".into());
+    }
+    let vm = cx.vm;
+    let mapping = super::bridge::global(vm, "SSmapping")
+        .ok_or("self.plane write requires active SSmapping plane offsets")?;
+    if !vm
+        .field_by_name(mapping, "max_plane_offset")
+        .is_some_and(|v| v.truthy())
+    {
+        return Err("self.plane written while SSmapping.max_plane_offset is zero".into());
+    }
+    let class_plane = class_field(vm, class, "plane")
+        .filter(|v| v.tag == 0x2a && v.as_f32().is_finite())
+        .ok_or("self.plane write requires numeric class plane default")?;
+    if plane_blacklisted(vm, class_plane) {
+        return Err("self.plane written for a blacklisted plane".into());
+    }
+    let turf_init = match vm.text_to_path("/turf") {
+        Val { tag: 0x0a, data } => vm
+            .class_method(data as usize, "Initialize")
+            .and_then(|idx| vm.proc_paths.get(idx))
+            .map(String::as_str)
+            .unwrap_or("/turf/Initialize"),
+        _ => "/turf/Initialize",
+    };
+    let max_z = vm.world.tiles.as_deref().map_or(0, |t| t.dims().2);
+    for sample in samples {
+        let writers = api::list_items(cx, field(cx, sample, "writers")?)?;
+        if writers.len() != 1 || api::arg_text(cx, &[writers[0]], 0)? != turf_init {
+            return Err("unsupported per-instance self.plane writer".into());
+        }
+        let z_int = api::arg_int(cx, &[field(cx, sample, "z")?], 0)?;
+        let z = u16::try_from(z_int)
+            .ok()
+            .filter(|&z| z > 0 && z <= max_z)
+            .ok_or("invalid sample z for self.plane")?;
+        let plane =
+            Plane::read(vm, z).ok_or("invalid stack topology for self.plane sample")?;
+        let expected = plane
+            .shifted(vm, class_plane)
+            .ok_or("invalid shifted plane for self.plane")?;
+        let value = field(cx, sample, "value")?;
+        if value != expected || value != row_plane {
+            return Err("unsupported probe value for self.plane".into());
+        }
+    }
+    Ok(())
+}
+
 fn check_probe(
     cx: &BridgeCx,
     class: u32,
@@ -153,8 +220,13 @@ fn check_probe(
     }
     let row = field(cx, probe, "row")?;
     let default = |key: &str| class_field(vm, class, key).unwrap_or_else(Val::null);
+    let mut row_plane = None;
     for (k, v) in api::assoc_items(cx, row)? {
         let key = api::arg_text(cx, &[k], 0)?;
+        if key == "plane" {
+            row_plane = Some(v);
+            continue;
+        }
         if let Some(appearance) = smoothed
             && appearance.check_probe_field(cx, &key, v)?
         {
@@ -202,6 +274,7 @@ fn check_probe(
             return Err(format!("unsupported probe value for self.{key}"));
         }
     }
+    check_plane_probe(cx, class, probe, row_plane, requested)?;
     if field(cx, row, "flags_1").is_err() {
         return Err("probe row has no INITIALIZED_1".into());
     }
@@ -407,6 +480,7 @@ mod tests {
         for (field, reason) in [
             ("_listen_lookup", "registered signal listener"),
             ("light", "per-instance light source"),
+            ("plane", "unsupported per-instance variable"),
             ("stray", "unsupported per-instance variable"),
             ("_active_timers", "registered timer"),
             ("isprocessing", "processing registration"),
@@ -414,5 +488,286 @@ mod tests {
         ] {
             assert_eq!(image_var(field), Err(format!("{reason}: self.{field}")));
         }
+    }
+
+    #[test]
+    fn plane_probe_certification_accepts_only_native_turf_offset_writes() {
+        use crate::engine::tiles::{Proto, TileMap};
+        use crate::runtime::{
+            TestClassDefault, WORLD, byondapi::ApiCall, with_custom_classes_and_procs_vm,
+        };
+        use std::rc::Rc;
+
+        let gas = "o2=21;n2=79;TEMP=293.15";
+        with_custom_classes_and_procs_vm(
+            &[
+                ("/turf/open", "/turf"),
+                ("/turf/open/sand", "/turf/open"),
+                ("/turf/open/sand/bad", "/turf/open/sand"),
+                ("/datum/gas_mixture", "/datum"),
+                ("/datum/gas_mixture/immutable", "/datum/gas_mixture"),
+                (
+                    "/datum/gas_mixture/immutable/planetary",
+                    "/datum/gas_mixture/immutable",
+                ),
+                (
+                    "/datum/gas_mixture/immutable/planetary/shared_turf",
+                    "/datum/gas_mixture/immutable/planetary",
+                ),
+            ],
+            &[
+                ("/turf/open/sand", "plane", TestClassDefault::Num(-6.0)),
+                ("/turf/open/sand", "layer", TestClassDefault::Num(2.0)),
+                ("/turf/open/sand", "icon_state", TestClassDefault::Text("sand")),
+                ("/turf/open/sand", "initial_gas_mix", TestClassDefault::Text(gas)),
+                ("/turf/open/sand", "planetary_atmos", TestClassDefault::Num(1.0)),
+                ("/turf/open/sand", "flags_1", TestClassDefault::Num(0.0)),
+                (
+                    "/turf/open/sand",
+                    "baseturfs",
+                    TestClassDefault::ClassPath(0x0a, "/turf/open/sand"),
+                ),
+            ],
+            &[
+                ("/turf", "Initialize"),
+                ("/turf/open/sand/bad", "Initialize"),
+            ],
+            |vm| {
+                let sand_path = vm.text_to_path("/turf/open/sand");
+                let sand = sand_path.data;
+                let area = vm.heap().alloc(vm.world.default_area, &[]);
+                let ssmapping = vm.heap().alloc(0, &[]);
+                let glob = vm.heap().alloc(0, &[]);
+                let ssair = vm.heap().alloc(0, &[]);
+                let shared_air = vm
+                    .heap()
+                    .alloc(vm.text_to_path("/datum/gas_mixture/immutable/planetary/shared_turf").data, &[]);
+                let planet_air = vm
+                    .heap()
+                    .alloc(vm.text_to_path("/datum/gas_mixture/immutable/planetary").data, &[]);
+                let gas_val = Val {
+                    tag: 6,
+                    data: vm.alloc_string(gas.into()),
+                };
+                let shared_map = vm.lists().create(vec![], false);
+                vm.lists().set(shared_map, gas_val, Val::object(shared_air));
+                let planetary_map = vm.lists().create(vec![], false);
+                vm.lists().set(planetary_map, gas_val, Val::object(planet_air));
+                vm.heap().set(
+                    glob,
+                    vm.alloc_name("planetary_shared_turf_air"),
+                    Val { tag: 0x28, data: shared_map },
+                );
+                vm.heap().set(
+                    ssair,
+                    vm.alloc_name("planetary"),
+                    Val { tag: 0x28, data: planetary_map },
+                );
+
+                // Stack z=3 (offset 0), z=2 (offset 1), z=1 (offset 2); z=4 is flat (offset 0).
+                let stack_list = Val {
+                    tag: 0x28,
+                    data: vm.lists().create(vec![Val::num(3.), Val::num(2.), Val::num(1.)], false),
+                };
+                let z_to_stack = Val {
+                    tag: 0x28,
+                    data: vm.lists().create(vec![stack_list, stack_list, stack_list, Val::null()], false),
+                };
+                let z_to_offset = Val {
+                    tag: 0x28,
+                    data: vm.lists().create(vec![Val::num(2.), Val::num(1.), Val::num(0.), Val::num(0.)], false),
+                };
+                let blacklist_id = vm.lists().create(vec![], false);
+                let max_offset_field = vm.alloc_name("max_plane_offset");
+                vm.heap().set(ssmapping, max_offset_field, Val::num(2.));
+                vm.heap().set(ssmapping, vm.alloc_name("z_level_to_stack"), z_to_stack);
+                vm.heap().set(ssmapping, vm.alloc_name("z_level_to_plane_offset"), z_to_offset);
+                vm.heap().set(
+                    ssmapping,
+                    vm.alloc_name("plane_offset_blacklist"),
+                    Val { tag: 0x28, data: blacklist_id },
+                );
+
+                {
+                    let world = Rc::get_mut(&mut vm.world).unwrap();
+                    let tiles = Rc::new(TileMap::new(
+                        vm.type_field,
+                        vm.density_id,
+                        vm.opacity_id,
+                        vec![],
+                        world.ref_counts.clone(),
+                        world.next_object_creation.clone(),
+                    ));
+                    tiles.resize_xy(4, 4);
+                    tiles.grow_z(4, Proto { class: sand, area });
+                    world.tiles = Some(tiles.clone());
+                    world.bindings = tiles.bindings.clone();
+                    let grid = world.grid.get_mut();
+                    grid.dimensions = (4, 4, 4);
+                    grid.positions.tiles = Some(tiles.clone());
+                    grid.turfs.clear();
+                    world.contents.get_mut().tiles = Some(tiles);
+                }
+                for (name, id) in [("SSmapping", ssmapping), ("GLOB", glob), ("SSair", ssair)] {
+                    let name_id = vm.alloc_name(name);
+                    let world = Rc::get_mut(&mut vm.world).unwrap();
+                    let slot = {
+                        let mut globals = world.globals.borrow_mut();
+                        let slot = globals.len();
+                        globals.push(Val::object(id));
+                        slot
+                    };
+                    world.global_vars.entries.push((name_id, slot, 0));
+                    world.global_vars.entries.sort_by_key(|e| e.0);
+                }
+
+                let _binding = vm.exec.bind_world(&vm.world);
+                let frame = vm.standalone_frame(WORLD, 0);
+                let cx = BridgeCx { vm, frame: &frame, depth: 0, func: "rd_class_certify" };
+                let mk_sample = |writers: &[&str], value: f32, z: f32| {
+                    let w: Vec<_> = writers.iter().map(|s| api::make_text(&cx, s)).collect();
+                    api::make_assoc(
+                        &cx,
+                        &[
+                            ("writers", api::make_list(&cx, &w)),
+                            ("value", Val::num(value)),
+                            ("z", Val::num(z)),
+                        ],
+                    )
+                };
+                let run_certify = |row_plane: Option<f32>, samples: Option<Vec<Val>>| -> Result<(), String> {
+                    let mut row_entries = vec![
+                        ("flags_1", Val::num(32.)),
+                        ("baseturfs", sand_path),
+                        ("air", Val::object(shared_air)),
+                        ("planetary_atmos", Val::num(1.)),
+                    ];
+                    if let Some(p) = row_plane {
+                        row_entries.push(("plane", Val::num(p)));
+                    }
+                    let mut probe_entries = vec![
+                        ("type", api::make_text(&cx, "/turf/open/sand")),
+                        ("requested", Val::num(2.)),
+                        ("completed", Val::num(2.)),
+                        ("row", api::make_assoc(&cx, &row_entries)),
+                        ("observed", api::make_list(&cx, &[])),
+                        ("reasons", api::make_list(&cx, &[])),
+                        ("other", api::make_list(&cx, &[])),
+                        ("verdict", api::make_text(&cx, "image")),
+                    ];
+                    if let Some(s) = samples {
+                        probe_entries.push(("plane_samples", api::make_list(&cx, &s)));
+                    }
+                    let claim = api::make_assoc(
+                        &cx,
+                        &[
+                            ("evidence", api::make_text(&cx, "probe")),
+                            ("probe", api::make_assoc(&cx, &probe_entries)),
+                        ],
+                    );
+                    let BridgeOut::Value(out) = certify(&cx, &[sand_path, claim]).unwrap() else {
+                        panic!("expected immediate certify result");
+                    };
+                    if out == Val::num(1.) {
+                        Ok(())
+                    } else {
+                        Err(vm.string_of(out.data))
+                    }
+                };
+
+                // Positive: flat z=4 (offset 0 -> -6), stacked z=2 (offset 1 -> -106), stacked z=1 (offset 2 -> -206).
+                let s0 = mk_sample(&["/turf/Initialize"], -6., 4.);
+                assert_eq!(run_certify(Some(-6.), Some(vec![s0, s0])), Ok(()));
+                let s1 = mk_sample(&["/turf/Initialize"], -106., 2.);
+                assert_eq!(run_certify(Some(-106.), Some(vec![s1, s1])), Ok(()));
+                let s2 = mk_sample(&["/turf/Initialize"], -206., 1.);
+                assert_eq!(run_certify(Some(-206.), Some(vec![s2, s2])), Ok(()));
+                // Positive: no plane write at all (e.g. single-level boot).
+                assert_eq!(run_certify(None, None), Ok(()));
+
+                // Negatives: missing/extra/short plane_samples.
+                assert!(run_certify(Some(-6.), None).unwrap_err().contains("unsupported per-instance variable: self.plane"));
+                assert!(run_certify(None, Some(vec![s0, s0])).unwrap_err().contains("plane_samples"));
+                assert!(run_certify(Some(-6.), Some(vec![s0])).unwrap_err().contains("incomplete plane_samples"));
+
+                // Negatives: wrong writer or multiple writers even with the exact right numeric value.
+                let bad_writer = mk_sample(&["/turf/open/sand/bad/Initialize"], -6., 4.);
+                assert!(run_certify(Some(-6.), Some(vec![bad_writer, bad_writer])).unwrap_err().contains("writer"));
+                let two_writers = mk_sample(&["/turf/Initialize", "/turf/open/sand/bad/Initialize"], -6., 4.);
+                assert!(run_certify(Some(-6.), Some(vec![two_writers, two_writers])).unwrap_err().contains("writer"));
+
+                // Negatives: wrong plane value, mismatched z offset, out-of-range z.
+                let bad_val = mk_sample(&["/turf/Initialize"], -5., 4.);
+                assert!(run_certify(Some(-5.), Some(vec![bad_val, bad_val])).unwrap_err().contains("self.plane"));
+                let bad_z = mk_sample(&["/turf/Initialize"], -6., 2.);
+                assert!(run_certify(Some(-6.), Some(vec![bad_z, bad_z])).unwrap_err().contains("self.plane"));
+                let oob_z = mk_sample(&["/turf/Initialize"], -6., 99.);
+                assert!(run_certify(Some(-6.), Some(vec![oob_z, oob_z])).unwrap_err().contains("sample z"));
+
+                // Negative: blacklisted plane cannot take turf/Initialize's shift branch.
+                vm.lists().set(blacklist_id, api::make_text(&cx, "-6"), Val::num(1.));
+                assert!(run_certify(Some(-6.), Some(vec![s0, s0])).unwrap_err().contains("blacklisted"));
+                vm.lists().set(blacklist_id, api::make_text(&cx, "-6"), Val::num(0.));
+
+                // Negative: max_plane_offset == 0 rejects self.plane writes.
+                vm.heap().set(ssmapping, max_offset_field, Val::num(0.));
+                assert!(run_certify(Some(-6.), Some(vec![s0, s0])).unwrap_err().contains("max_plane_offset"));
+                vm.heap().set(ssmapping, max_offset_field, Val::num(2.));
+
+                // Re-certify cleanly, then prove rd_image_define STILL rejects caller-supplied plane.
+                assert_eq!(run_certify(Some(-6.), Some(vec![s0, s0])), Ok(()));
+                let bad_image = api::make_assoc(
+                    &cx,
+                    &[
+                        ("flags_1", Val::num(32.)),
+                        ("baseturfs", sand_path),
+                        ("name", api::make_text(&cx, "sand")),
+                        ("initial_gas_mix", gas_val),
+                        ("air", Val::object(shared_air)),
+                        ("icon_state", api::make_text(&cx, "sand")),
+                        ("plane", Val::num(-6.)),
+                        ("version", Val::num(3.)),
+                    ],
+                );
+                let err = api::try_call(
+                    vm,
+                    &frame,
+                    0,
+                    api::make_text(&cx, "rustdream"),
+                    api::make_text(&cx, "byond:rd_image_define"),
+                    &[sand_path, bad_image],
+                )
+                .unwrap()
+                .err()
+                .expect("rd_image_define must reject plane");
+                assert!(err.contains("unsupported image var plane"), "{err}");
+
+                // Without plane, rd_image_define succeeds and returns a valid image handle.
+                let good_image = api::make_assoc(
+                    &cx,
+                    &[
+                        ("flags_1", Val::num(32.)),
+                        ("baseturfs", sand_path),
+                        ("name", api::make_text(&cx, "sand")),
+                        ("initial_gas_mix", gas_val),
+                        ("air", Val::object(shared_air)),
+                        ("icon_state", api::make_text(&cx, "sand")),
+                        ("version", Val::num(3.)),
+                    ],
+                );
+                let ok = api::try_call(
+                    vm,
+                    &frame,
+                    0,
+                    api::make_text(&cx, "rustdream"),
+                    api::make_text(&cx, "byond:rd_image_define"),
+                    &[sand_path, good_image],
+                )
+                .unwrap()
+                .expect("rd_image_define without plane must succeed");
+                let ApiCall::Value(handle) = ok else { panic!() };
+                assert!(handle.as_f32() >= 1.0);
+            },
+        );
     }
 }

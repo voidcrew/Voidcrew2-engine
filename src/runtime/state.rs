@@ -3449,6 +3449,7 @@ pub(super) mod multi_vm_tests {
 
     pub(crate) enum TestClassDefault<'a> {
         Text(&'a str),
+        Num(f32),
         ClassPath(u8, &'a str),
     }
 
@@ -3456,6 +3457,16 @@ pub(super) mod multi_vm_tests {
     pub(crate) fn with_custom_classes_vm(
         extra_classes: &[(&str, &str)],
         extra_defaults: &[(&str, &str, TestClassDefault<'_>)],
+        test: impl FnOnce(&mut Vm<'_>),
+    ) {
+        with_custom_classes_and_procs_vm(extra_classes, extra_defaults, &[], test);
+    }
+
+    /// Like `with_custom_classes_vm`, also registering stub class methods in `proc_paths`.
+    pub(crate) fn with_custom_classes_and_procs_vm(
+        extra_classes: &[(&str, &str)],
+        extra_defaults: &[(&str, &str, TestClassDefault<'_>)],
+        extra_procs: &[(&str, &str)],
         test: impl FnOnce(&mut Vm<'_>),
     ) {
         let mut fixture = TestFixture::new(&ProbeConfig {
@@ -3479,6 +3490,36 @@ pub(super) mod multi_vm_tests {
             fixture.class_obj_names.push(obj_name);
             fixture.class_parents.push(parent_id);
         }
+        for &(class_path, proc_name) in extra_procs {
+            let cid = fixture
+                .class_paths
+                .iter()
+                .position(|p| p == class_path)
+                .unwrap_or_else(|| panic!("missing class {class_path} for proc {proc_name}"))
+                as u32;
+            let full = format!("{class_path}/{proc_name}");
+            let idx = fixture.procs.len();
+            fixture.procs.push(ProcInfo {
+                boot: Default::default(),
+                code: 4,
+                locals: 4,
+                args: 4,
+                waitfor: true,
+                name: 0,
+                desc: 0,
+                verb_cat: 0,
+                head: 0,
+                src: 0,
+                flags: 0,
+                flags_ext: 0,
+                ext_byte: 0,
+            });
+            fixture.proc_paths.push(full.clone());
+            fixture.proc_class.push(cid);
+            fixture.proc_suffix.push(proc_name.to_owned());
+            fixture.proc_index.insert(full, idx);
+            fixture.previous_proc.push(None);
+        }
         let mut intern = |s: &str| -> u32 {
             if let Some(i) = fixture.strings.iter().position(|x| x == s) {
                 return i as u32;
@@ -3501,6 +3542,7 @@ pub(super) mod multi_vm_tests {
                     tag: 6,
                     data: intern(s),
                 },
+                TestClassDefault::Num(n) => Val::num(*n),
                 TestClassDefault::ClassPath(tag, target) => {
                     let tid = fixture
                         .class_paths

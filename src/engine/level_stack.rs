@@ -2,6 +2,27 @@
 use super::*;
 use crate::runtime::WORLD;
 
+pub(crate) fn plane_blacklisted(vm: &Vm, plane: Val) -> bool {
+    if plane.tag != 0x2a {
+        return false;
+    }
+    let base = plane.as_f32();
+    if !base.is_finite() {
+        return false;
+    }
+    let normalized = if base == 0. { 0. } else { base };
+    bridge::table(
+        vm,
+        "SSmapping",
+        "plane_offset_blacklist",
+        Val {
+            tag: 6,
+            data: vm.alloc_string(normalized.to_string()),
+        },
+    )
+    .is_some_and(|v| v.truthy())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Plane {
     pub offset: u16,
@@ -61,21 +82,14 @@ impl Plane {
             return None;
         }
         let base = plane.as_f32();
-        let blocked = self.offset != 0
-            && bridge::table(
-                vm,
-                "SSmapping",
-                "plane_offset_blacklist",
-                Val {
-                    tag: 6,
-                    data: vm.alloc_string(base.to_string()),
-                },
-            )
-            .is_some_and(|v| v.truthy());
-        Some(if blocked {
-            plane
+        if !base.is_finite() {
+            return None;
+        }
+        let normalized = if base == 0. { 0. } else { base };
+        Some(if self.offset != 0 && plane_blacklisted(vm, plane) {
+            Val::num(normalized)
         } else {
-            Val::num(base - 100. * f32::from(self.offset))
+            Val::num(normalized - 100. * f32::from(self.offset))
         })
     }
 
@@ -124,8 +138,20 @@ pub(super) fn resolve_rows(
 ) -> Result<(), String> {
     let frame = vm.standalone_frame(WORLD, 0);
     let plane_field = vm.alloc_name("plane");
+    let plane_aliases: Vec<(u32, u32)> = vm
+        .string_ids("plane")
+        .into_iter()
+        .filter(|&id| id != plane_field)
+        .map(|id| (id, plane_field))
+        .collect();
     let overlays = vm.special_list_ids()[0];
     let luminosity = vm.alloc_name("luminosity");
+    let lum_aliases: Vec<(u32, u32)> = vm
+        .string_ids("luminosity")
+        .into_iter()
+        .filter(|&id| id != luminosity)
+        .map(|id| (id, luminosity))
+        .collect();
     let mut variants = BTreeMap::new();
     let mut lists = BTreeMap::<Vec<u32>, Val>::new();
     let base_looks = data.looks.len();
@@ -153,6 +179,7 @@ pub(super) fn resolve_rows(
             let specialized = (|| -> Option<Result<u16, String>> {
                 let shifted = plane.shifted(vm, bridge::class_field(vm, class, "plane")?)?;
                 let mut fields = vec![(plane_field, shifted)];
+                let mut aliases = plane_aliases.clone();
                 let mut apps = Vec::new();
                 if let Some(list) = tiles.image_value(base.image, overlays) {
                     let wall = plane.shifted(vm, Val::num(-5.))?;
@@ -190,6 +217,7 @@ pub(super) fn resolve_rows(
                         apps.push(app);
                     }
                     fields.push((luminosity, Val::num(1.)));
+                    aliases.extend_from_slice(&lum_aliases);
                 } else if vm
                     .field_by_name(area, "area_has_base_lighting")
                     .is_some_and(|v| v.truthy())
@@ -208,7 +236,7 @@ pub(super) fn resolve_rows(
                     });
                     fields.push((overlays, value));
                 }
-                Some(tiles.specialize_image(base.image, &fields))
+                Some(tiles.specialize_image_with_aliases(base.image, &fields, &aliases))
             })()
             .transpose()?
             .unwrap_or(0);

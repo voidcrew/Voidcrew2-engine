@@ -4,6 +4,7 @@ use super::bridge::{
     BridgeCx, BridgeEntry, BridgeOut, BridgeResult, arg_class, arg_int, arg_object, make_assoc,
     make_list, make_num, make_text,
 };
+use crate::engine::tiles::{is_tile, tile_xyz};
 use crate::runtime::{DELETED_CLASS, Val, exec_ctx::ExecCtx};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -270,6 +271,8 @@ fn end(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
     let row = make_list(cx, &[]);
     let mut self_fields = BTreeSet::new();
+    let plane_ids = cx.vm.string_ids("plane");
+    let mut plane_writers = Vec::new();
     let mut other = Vec::new();
     for (i, Event(target, member, (proc, line))) in s.events.into_iter().enumerate() {
         if let Target::Object(id, _) = target
@@ -280,6 +283,14 @@ fn end(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             }
             if let Member::Var(field) = member {
                 self_fields.insert(field);
+                if plane_ids.contains(&field) {
+                    let path = cx
+                        .vm
+                        .proc_paths
+                        .get(proc)
+                        .map_or("<unknown>", String::as_str);
+                    plane_writers.push(make_text(cx, path));
+                }
                 continue;
             }
         }
@@ -327,10 +338,31 @@ fn end(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             }
         }
     }
-    Ok(BridgeOut::Value(make_assoc(
-        cx,
-        &[("self", row), ("other", make_list(cx, &other))],
-    )))
+    let mut report = vec![("self", row), ("other", make_list(cx, &other))];
+    if live
+        && let Some(id) = s.subject
+        && !plane_writers.is_empty()
+    {
+        let value = plane_ids
+            .iter()
+            .find_map(|&field| heap.own(id, field))
+            .unwrap_or_else(Val::null);
+        let z = if is_tile(id) {
+            Val::num(f32::from(tile_xyz(id).2))
+        } else {
+            Val::null()
+        };
+        let plane_write = make_assoc(
+            cx,
+            &[
+                ("writers", make_list(cx, &plane_writers)),
+                ("value", value),
+                ("z", z),
+            ],
+        );
+        report.push(("plane_write", plane_write));
+    }
+    Ok(BridgeOut::Value(make_assoc(cx, &report)))
 }
 
 #[cfg(test)]
@@ -387,5 +419,81 @@ mod tests {
         drop(lease);
         assert!(!ENABLED.get());
         SESSION.with_borrow(|slot| assert!(slot.is_none()));
+    }
+
+    #[test]
+    fn plane_write_records_writers_in_order_and_is_absent_when_untouched() {
+        use crate::engine::tiles::{Proto, TileMap, tile_id};
+        use crate::runtime::{TestClassDefault, WORLD, with_custom_classes_and_procs_vm};
+
+        with_custom_classes_and_procs_vm(
+            &[("/turf/open", "/turf"), ("/turf/open/sand", "/turf/open")],
+            &[("/turf/open/sand", "plane", TestClassDefault::Num(-6.0))],
+            &[("/turf", "Initialize"), ("/turf/open/sand", "Initialize")],
+            |vm| {
+                let area = vm.heap().alloc(vm.world.default_area, &[]);
+                let sand = vm.text_to_path("/turf/open/sand").data;
+                let proto = Proto { class: sand, area };
+                {
+                    let world = Rc::get_mut(&mut vm.world).unwrap();
+                    let tiles = Rc::new(TileMap::new(
+                        vm.type_field,
+                        vm.density_id,
+                        vm.opacity_id,
+                        vec![],
+                        world.ref_counts.clone(),
+                        world.next_object_creation.clone(),
+                    ));
+                    tiles.resize_xy(4, 4);
+                    tiles.grow_z(3, proto);
+                    world.tiles = Some(tiles.clone());
+                    world.bindings = tiles.bindings.clone();
+                    let grid = world.grid.get_mut();
+                    grid.dimensions = (4, 4, 3);
+                    grid.positions.tiles = Some(tiles.clone());
+                    grid.turfs.clear();
+                    world.contents.get_mut().tiles = Some(tiles);
+                }
+                let _binding = vm.exec.bind_world(&vm.world);
+                let frame = vm.standalone_frame(WORLD, 0);
+                let cx = BridgeCx { vm, frame: &frame, depth: 0, func: "rd_probe_begin" };
+                let tile = tile_id(2, 2, 2);
+                let plane_id = vm.alloc_name("plane");
+                let flags_id = vm.alloc_name("flags_1");
+                let turf_init = vm.proc_paths.iter().position(|p| p == "/turf/Initialize").unwrap();
+                let sand_init = vm.proc_paths.iter().position(|p| p == "/turf/open/sand/Initialize").unwrap();
+
+                // 1. No plane write -> report has no plane_write entry.
+                let BridgeOut::Value(tok) = begin(&cx, &[Val::object(tile)]).unwrap() else { panic!() };
+                vm.exec.set_test_proc(turf_init);
+                vm.heap().set(tile, flags_id, Val::num(32.0));
+                let BridgeOut::Value(rep) = end(&cx, &[tok]).unwrap() else { panic!() };
+                assert!(vm.lists().get(rep.data, make_text(&cx, "plane_write")).is_none());
+
+                // 2. Single plane write from /turf/Initialize -> exact writer, value, z.
+                let BridgeOut::Value(tok) = begin(&cx, &[Val::object(tile)]).unwrap() else { panic!() };
+                vm.exec.set_test_proc(turf_init);
+                vm.heap().set(tile, plane_id, Val::num(-106.0));
+                let BridgeOut::Value(rep) = end(&cx, &[tok]).unwrap() else { panic!() };
+                let pw = vm.lists().get(rep.data, make_text(&cx, "plane_write")).unwrap();
+                let writers = vm.lists().get(pw.data, make_text(&cx, "writers")).unwrap();
+                let writer_items: Vec<_> = vm.lists().items(writers.data).into_iter().map(|v| vm.string_of(v.data)).collect();
+                assert_eq!(writer_items, vec!["/turf/Initialize"]);
+                assert_eq!(vm.lists().get(pw.data, make_text(&cx, "value")), Some(Val::num(-106.0)));
+                assert_eq!(vm.lists().get(pw.data, make_text(&cx, "z")), Some(Val::num(2.0)));
+
+                // 3. Second plane write preserves both writers in order without deduplicating.
+                let BridgeOut::Value(tok) = begin(&cx, &[Val::object(tile)]).unwrap() else { panic!() };
+                vm.exec.set_test_proc(turf_init);
+                vm.heap().set(tile, plane_id, Val::num(-106.0));
+                vm.exec.set_test_proc(sand_init);
+                vm.heap().set(tile, plane_id, Val::num(-106.0));
+                let BridgeOut::Value(rep) = end(&cx, &[tok]).unwrap() else { panic!() };
+                let pw = vm.lists().get(rep.data, make_text(&cx, "plane_write")).unwrap();
+                let writers = vm.lists().get(pw.data, make_text(&cx, "writers")).unwrap();
+                let writer_items: Vec<_> = vm.lists().items(writers.data).into_iter().map(|v| vm.string_of(v.data)).collect();
+                assert_eq!(writer_items, vec!["/turf/Initialize", "/turf/open/sand/Initialize"]);
+            },
+        );
     }
 }

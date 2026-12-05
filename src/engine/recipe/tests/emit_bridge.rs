@@ -833,6 +833,7 @@ fn verify_vm_bridge_pair(
             *field,
             match val {
                 TestClassDefault::Text(s) => TestClassDefault::Text(s),
+                TestClassDefault::Num(n) => TestClassDefault::Num(*n),
                 TestClassDefault::ClassPath(tag, t) => TestClassDefault::ClassPath(*tag, t),
             },
         ));

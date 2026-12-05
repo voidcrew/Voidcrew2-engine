@@ -688,3 +688,381 @@ fn late_clients_receive_current_anonymous_receiver_in_their_first_grid() {
         }
     });
 }
+
+#[test]
+fn certified_plane_offset_class_matches_dm_twin_on_wire_at_all_three_depths() {
+    use crate::engine::{
+        bridge as api,
+        level::{LevelData, bands},
+        tiles::TileMap,
+    };
+    use crate::runtime::{
+        TestClassDefault, byondapi::ApiCall, with_custom_classes_and_procs_vm,
+    };
+
+    let gas = "o2=21;n2=79;TEMP=293.15";
+    with_custom_classes_and_procs_vm(
+        &[
+            ("/turf/open", "/turf"),
+            ("/turf/open/sand", "/turf/open"),
+            ("/datum/gas_mixture", "/datum"),
+            ("/datum/gas_mixture/immutable", "/datum/gas_mixture"),
+            (
+                "/datum/gas_mixture/immutable/planetary",
+                "/datum/gas_mixture/immutable",
+            ),
+            (
+                "/datum/gas_mixture/immutable/planetary/shared_turf",
+                "/datum/gas_mixture/immutable/planetary",
+            ),
+        ],
+        &[
+            ("/turf/open/sand", "name", TestClassDefault::Text("sand")),
+            ("/turf/open/sand", "plane", TestClassDefault::Num(-6.0)),
+            ("/turf/open/sand", "layer", TestClassDefault::Num(2.0)),
+            ("/turf/open/sand", "icon_state", TestClassDefault::Text("sand")),
+            ("/turf/open/sand", "initial_gas_mix", TestClassDefault::Text(gas)),
+            ("/turf/open/sand", "planetary_atmos", TestClassDefault::Num(1.0)),
+            ("/turf/open/sand", "can_atmos_pass", TestClassDefault::Num(1.0)),
+            ("/turf/open/sand", "flags_1", TestClassDefault::Num(0.0)),
+            ("/turf/open/sand", "luminosity", TestClassDefault::Num(1.0)),
+            (
+                "/turf/open/sand",
+                "baseturfs",
+                TestClassDefault::ClassPath(0x0a, "/turf/open/sand"),
+            ),
+        ],
+        &[
+            ("/turf", "Initialize"),
+            ("/turf/open", "can_atmos_pass"),
+        ],
+        |vm| {
+            let sand_path = vm.text_to_path("/turf/open/sand");
+            let sand = sand_path.data;
+            let base_area = vm.heap().alloc(vm.world.default_area, &[]);
+            let ssmapping = vm.heap().alloc(0, &[]);
+            let glob = vm.heap().alloc(0, &[]);
+            let ssair = vm.heap().alloc(0, &[]);
+            let shared_air = vm.heap().alloc(
+                vm.text_to_path("/datum/gas_mixture/immutable/planetary/shared_turf").data,
+                &[],
+            );
+            let planet_air = vm.heap().alloc(
+                vm.text_to_path("/datum/gas_mixture/immutable/planetary").data,
+                &[],
+            );
+            let gas_val = text(vm, gas);
+            let shared_map = vm.lists().create(vec![], false);
+            vm.lists().set(shared_map, gas_val, Val::object(shared_air));
+            let planetary_map = vm.lists().create(vec![], false);
+            vm.lists().set(planetary_map, gas_val, Val::object(planet_air));
+            vm.heap().set(
+                glob,
+                vm.alloc_name("planetary_shared_turf_air"),
+                Val { tag: 0x28, data: shared_map },
+            );
+            vm.heap().set(
+                ssair,
+                vm.alloc_name("planetary"),
+                Val { tag: 0x28, data: planetary_map },
+            );
+
+            // Stack z=3 (offset 0), z=2 (offset 1), z=1 (offset 2); z=4 is a flat probe pad.
+            let stack_list = list(vm, vec![Val::num(3.), Val::num(2.), Val::num(1.)]);
+            let z_to_stack = list(vm, vec![stack_list, stack_list, stack_list, Val::null()]);
+            let z_to_offset = list(vm, vec![Val::num(2.), Val::num(1.), Val::num(0.), Val::num(0.)]);
+            let blacklist = Val { tag: 0x28, data: vm.lists().create(vec![], false) };
+            vm.heap().set(ssmapping, vm.alloc_name("max_plane_offset"), Val::num(2.));
+            vm.heap().set(ssmapping, vm.alloc_name("z_level_to_stack"), z_to_stack);
+            vm.heap().set(ssmapping, vm.alloc_name("z_level_to_plane_offset"), z_to_offset);
+            vm.heap().set(ssmapping, vm.alloc_name("plane_offset_blacklist"), blacklist);
+
+            let (w, h, d) = (10u16, 10u16, 4u16);
+            {
+                let world = std::rc::Rc::get_mut(&mut vm.world).unwrap();
+                let tiles = std::rc::Rc::new(TileMap::new(
+                    vm.type_field,
+                    vm.density_id,
+                    vm.opacity_id,
+                    vec![],
+                    world.ref_counts.clone(),
+                    world.next_object_creation.clone(),
+                ));
+                tiles.resize_xy(w, h);
+                tiles.grow_z(
+                    d,
+                    Proto {
+                        class: vm.world.default_turf,
+                        area: base_area,
+                    },
+                );
+                world.tiles = Some(tiles.clone());
+                world.bindings = tiles.bindings.clone();
+                let grid = world.grid.get_mut();
+                grid.dimensions = (i32::from(w), i32::from(h), i32::from(d));
+                grid.positions.tiles = Some(tiles.clone());
+                grid.turfs.clear();
+                world.contents.get_mut().tiles = Some(tiles);
+            }
+            for (name, id) in [("SSmapping", ssmapping), ("GLOB", glob), ("SSair", ssair)] {
+                let name_id = vm.alloc_name(name);
+                let world = std::rc::Rc::get_mut(&mut vm.world).unwrap();
+                let slot = {
+                    let mut globals = world.globals.borrow_mut();
+                    let slot = globals.len();
+                    globals.push(Val::object(id));
+                    slot
+                };
+                world.global_vars.entries.push((name_id, slot, 0));
+                world.global_vars.entries.sort_by_key(|e| e.0);
+            }
+
+            let _binding = vm.exec.bind_world(&vm.world);
+            let frame = vm.standalone_frame(WORLD, 0);
+            let call = |name: &str, args: &[Val]| {
+                match api::try_call(
+                    vm,
+                    &frame,
+                    0,
+                    text(vm, "rustdream"),
+                    text(vm, &format!("byond:{name}")),
+                    args,
+                )
+                .unwrap()
+                {
+                    Ok(ApiCall::Value(v)) => Ok(v),
+                    Ok(_) => panic!("unexpected parked call {name}"),
+                    Err(e) => Err(e),
+                }
+            };
+            let assoc = |pairs: &[(&str, Val)]| {
+                let id = vm.lists().create(vec![], false);
+                for &(k, v) in pairs {
+                    vm.lists().set(id, text(vm, k), v);
+                }
+                Val { tag: 0x28, data: id }
+            };
+
+            // 1. Run genuine rd_probe_begin / rd_probe_end with max_plane_offset == 2 on flat z=4.
+            let turf_init = vm.proc_paths.iter().position(|p| p == "/turf/Initialize").unwrap();
+            let tiles = vm.world.tiles.as_ref().unwrap();
+            let plane_field = vm.alloc_name("plane");
+            let flags_field = vm.alloc_name("flags_1");
+            let base_field = vm.alloc_name("baseturfs");
+            let air_field = vm.alloc_name("air");
+            let patmos_field = vm.alloc_name("planetary_atmos");
+            let lum_field = vm.alloc_name("luminosity");
+            let mut plane_samples = Vec::new();
+            let mut last_self = Val::null();
+            for x in [2u16, 3u16] {
+                let probe_tile = tile_id(x, 2, 4);
+                tiles.replace_rect(
+                    Rect { z: 4, x, y: 2, w: 1, h: 1 },
+                    Proto { class: sand, area: base_area },
+                    None,
+                );
+                let tok = call("rd_probe_begin", &[Val::object(probe_tile)]).unwrap();
+                vm.exec.set_test_proc(turf_init);
+                vm.heap().set(probe_tile, flags_field, Val::num(32.));
+                vm.heap().set(probe_tile, base_field, sand_path);
+                vm.heap().set(probe_tile, air_field, Val::object(shared_air));
+                vm.heap().set(probe_tile, patmos_field, Val::num(1.));
+                vm.heap().set(probe_tile, plane_field, Val::num(-6.));
+                let rep = call("rd_probe_end", &[tok]).unwrap();
+                last_self = vm.lists().get(rep.data, text(vm, "self")).unwrap();
+                let pw = vm.lists().get(rep.data, text(vm, "plane_write")).unwrap();
+                plane_samples.push(pw);
+            }
+
+            // 2. Certify using that real probe report, then define the v3 base image.
+            let probe = assoc(&[
+                ("type", text(vm, "/turf/open/sand")),
+                ("requested", Val::num(2.)),
+                ("completed", Val::num(2.)),
+                ("row", last_self),
+                ("observed", list(vm, vec![])),
+                ("reasons", list(vm, vec![])),
+                ("other", list(vm, vec![])),
+                ("verdict", text(vm, "image")),
+                ("plane_samples", list(vm, plane_samples)),
+            ]);
+            let claim = assoc(&[("evidence", text(vm, "probe")), ("probe", probe)]);
+            assert_eq!(call("rd_class_certify", &[sand_path, claim]).unwrap(), Val::num(1.));
+
+            let image_row = assoc(&[
+                ("flags_1", Val::num(32.)),
+                ("baseturfs", sand_path),
+                ("name", text(vm, "sand")),
+                ("initial_gas_mix", gas_val),
+                ("air", Val::object(shared_air)),
+                ("icon_state", text(vm, "sand")),
+                ("version", Val::num(3.)),
+            ]);
+            let base_image = call("rd_image_define", &[sand_path, image_row]).unwrap().as_f32() as u16;
+            assert!(base_image >= 1);
+
+            // 3. Build three depth areas:
+            //    z=3 (offset 0): surface with area-carried lighting
+            //    z=2 (offset 1): multi-offset base-lit area (turf receives lighting_effects[2] at plane -90)
+            //    z=1 (offset 2): single-depth area-owned wash at plane -190 (no turf overlay, luminosity = 1)
+            let state_field = vm.alloc_name("icon_state");
+            let make_wash = |plane: f32| {
+                let obj = vm.heap().alloc(
+                    vm.text_to_path("/mutable_appearance").data,
+                    &[(state_field, text(vm, "white")), (plane_field, Val::num(plane))],
+                );
+                vm.read_appearance(&frame, Val::object(obj))
+            };
+            let wash0 = make_wash(10.);
+            let wash1 = make_wash(-90.);
+            let wash2 = make_wash(-190.);
+
+            let area_d1 = vm.heap().alloc(vm.world.default_area, &[]);
+            vm.heap().set(area_d1, vm.alloc_name("area_has_base_lighting"), Val::num(1.));
+            vm.heap().set(area_d1, vm.alloc_name("base_lighting_plane_offset"), Val::num(0.));
+            vm.heap().set(area_d1, vm.alloc_name("lighting_effects"), list(vm, vec![wash0]));
+
+            let area_d2 = vm.heap().alloc(vm.world.default_area, &[]);
+            vm.heap().set(area_d2, vm.alloc_name("area_has_base_lighting"), Val::num(1.));
+            vm.heap().set(area_d2, vm.alloc_name("base_lighting_plane_offset"), Val::num(0.));
+            vm.heap().set(area_d2, vm.alloc_name("lighting_effects"), list(vm, vec![wash0, wash1, wash2]));
+
+            let area_d3 = vm.heap().alloc(vm.world.default_area, &[]);
+            vm.heap().set(area_d3, vm.alloc_name("area_has_base_lighting"), Val::num(1.));
+            vm.heap().set(area_d3, vm.alloc_name("base_lighting_plane_offset"), Val::num(2.));
+            vm.heap().set(area_d3, vm.alloc_name("lighting_effects"), list(vm, vec![wash2]));
+
+            // 4. Commit native certified image at (2, 2, z) and place DM twin at (6, 2, z) on all 3 depths.
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+            let mut scene = crate::net::wire::capture_world_for_tests();
+            scene.resize_grid(w, h, d);
+            scene.appids.reserve_boot(0..16);
+            server.set_world(scene);
+            vm.world.journal_enabled.set(true);
+
+            let overlays_field = vm.special_list_ids()[0];
+            let depths = [
+                (3u16, 0u16, area_d1, None),
+                (2u16, 1u16, area_d2, Some(wash1)),
+                (1u16, 2u16, area_d3, None),
+            ];
+            for (z, offset, area_id, expected_overlay) in depths {
+                let rect = Rect { z, x: 2, y: 2, w: 1, h: 1 };
+                let look = LookKey {
+                    class: sand,
+                    image: base_image,
+                    junction: 0,
+                    variant: 0,
+                };
+                let data = LevelData {
+                    width: 1,
+                    height: 1,
+                    classes: vec![sand],
+                    area_keys: vec![0],
+                    looks: vec![look],
+                    cells: vec![Cell {
+                        class: 0,
+                        area: 0,
+                        look: 0,
+                        image: base_image,
+                        flags: 0,
+                    }],
+                    columns: vec![],
+                };
+                let fixture = bands::Fixture::prepare(data).unwrap();
+                let install = fixture.resolve(vm, rect, &[(0, area_id)]).unwrap();
+                let mut op = bands::Operation::commit(vm, rect, install, None).unwrap();
+                op.advance(vm, 1).unwrap();
+                assert!(
+                    op.install.as_ref().unwrap().stats.eager.is_empty(),
+                    "depth z={z} offset={offset} fell back to eager init"
+                );
+
+                // Place DM-initialized twin at (6, 2, z) in the same area.
+                let twin = tile_id(6, 2, z);
+                tiles.replace_rect(
+                    Rect { z, x: 6, y: 2, w: 1, h: 1 },
+                    Proto { class: sand, area: area_id },
+                    None,
+                );
+                let expected_plane = -6. - 100. * f32::from(offset);
+                vm.heap().set(twin, flags_field, Val::num(32.));
+                vm.heap().set(twin, base_field, sand_path);
+                vm.heap().set(twin, air_field, Val::object(shared_air));
+                vm.heap().set(twin, patmos_field, Val::num(1.));
+                vm.heap().set(twin, plane_field, Val::num(expected_plane));
+                vm.heap().set(twin, lum_field, Val::num(1.));
+                if let Some(overlay) = expected_overlay {
+                    vm.heap().set(twin, overlays_field, list(vm, vec![overlay]));
+                }
+                vm.world.note_mutation(MapMutation::Visual(twin));
+            }
+
+            server.begin_map_tick(vm);
+            crate::flush_map_mutations(&mut server, vm, &[]);
+            server.finish_map_tick(vm);
+
+            // 5. Verify VM vars and decoded S2C_APPEARANCE wire records match on all 3 depths.
+            let view = Viewport::from_view(7, 7);
+            for (z, offset, _, expected_overlay) in depths {
+                let expected_plane = -6 - 100 * i16::from(offset);
+                let native_id = tile_id(2, 2, z);
+                let twin_id = tile_id(6, 2, z);
+                assert_eq!(
+                    vm.field_by_name(Val::object(native_id), "plane"),
+                    Some(Val::num(f32::from(expected_plane)))
+                );
+                assert_eq!(
+                    vm.field_by_name(Val::object(twin_id), "plane"),
+                    Some(Val::num(f32::from(expected_plane)))
+                );
+                assert_eq!(vm.field_by_name(Val::object(native_id), "layer"), Some(Val::num(2.0)));
+                assert_eq!(vm.field_by_name(Val::object(twin_id), "layer"), Some(Val::num(2.0)));
+
+                let z0 = z - 1;
+                server.resolve_tiles(vm, (3, 1, z0), view);
+                let (mut client, _peer) = loopback_client();
+                client.key = Some(6100 + u32::from(z));
+                client.phase = Phase::Active;
+                client.sent_refresh = true;
+                let world = server.world.as_ref().unwrap();
+                client.send_full_cache(world, 3, 1, z0, view);
+                let known: HashMap<u32, AppearanceRecord> = decoded_appearances(&client)
+                    .into_iter()
+                    .map(|r| (r.id, r))
+                    .collect();
+                let native_appid = world.turf_appid(1, 1, z0);
+                let twin_appid = world.turf_appid(5, 1, z0);
+                let native_rec = &known[&native_appid];
+                let twin_rec = &known[&twin_appid];
+                assert_eq!(native_rec.vars.plane, expected_plane);
+                assert_eq!(twin_rec.vars.plane, expected_plane);
+                assert_eq!(native_rec.layer, 2.0);
+                assert_eq!(twin_rec.layer, 2.0);
+                assert_eq!(native_rec.icon_state, "sand");
+                assert_eq!(twin_rec.icon_state, "sand");
+                assert_eq!(native_rec.vars.luminosity, 1);
+                assert_eq!(twin_rec.vars.luminosity, 1);
+                assert_eq!(native_rec.name, twin_rec.name);
+                assert_eq!(native_rec.vars, twin_rec.vars);
+                assert_eq!(native_rec.word, twin_rec.word);
+                assert_eq!(native_rec.overlays.len(), twin_rec.overlays.len());
+                if expected_overlay.is_some() {
+                    assert_eq!(native_rec.overlays.len(), 1);
+                    let native_ov = &known[&native_rec.overlays[0]];
+                    let twin_ov = &known[&twin_rec.overlays[0]];
+                    assert_eq!(native_ov.vars.plane, -90);
+                    assert_eq!(twin_ov.vars.plane, -90);
+                    assert_eq!(native_ov.icon_state, "white");
+                    assert_eq!(twin_ov.icon_state, "white");
+                } else {
+                    assert!(native_rec.overlays.is_empty());
+                }
+            }
+        },
+    );
+}
