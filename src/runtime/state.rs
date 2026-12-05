@@ -5007,7 +5007,8 @@ pub(super) mod multi_vm_tests {
 
         let vm = fixture.vm();
         let procpath = Val { tag: 0x26, data: verb_id as u32 };
-        let f = vm.standalone_frame(Val::null(), verb_id);
+        let mut f = vm.standalone_frame(Val::null(), 0);
+        f.proc_index = verb_id;
         f.set_cache(procpath);
 
         let read = |field: &str| {
@@ -5041,9 +5042,9 @@ pub(super) mod multi_vm_tests {
         f.world.verb_lists.borrow_mut().insert(list);
         let lv = Val { tag: 0x28, data: list };
         vm.dm_add_inplace(&f, lv, p1);
-        assert_eq!(f.list_items(list), vec![p1, p0]);
+        assert_eq!(vm.list_items(list), vec![p1, p0]);
         vm.dm_add_inplace(&f, lv, p0); // duplicate ignored
-        assert_eq!(f.list_items(list), vec![p1, p0]);
+        assert_eq!(vm.list_items(list), vec![p1, p0]);
     }
 
     #[test]
@@ -5063,18 +5064,15 @@ pub(super) mod multi_vm_tests {
         };
         let datum_cls = add_class(&mut fixture, "/datum/verbs/menu/Preferences", 0);
         let client_cls = add_class(&mut fixture, "/client", 0);
-        let image_cls = add_class(&mut fixture, "/image", 0);
+        let image_cls = fixture.class_paths.iter().position(|p| p == "/image").unwrap() as u32;
         let obj_cls = fixture.class_paths.iter().position(|p| p == "/obj/probe").unwrap() as u32;
 
         let vm = fixture.vm();
-        let alloc = |cls: u32, kind: u8| -> Val {
-            let id = vm.heap().alloc(cls, kind);
-            Val::object(id)
-        };
+        let alloc = |cls: u32| -> Val { Val::object(vm.heap().alloc(cls, &[])) };
         let s = |txt: &str| Val { tag: 0x06, data: vm.alloc_string(txt.into()) };
 
         // Plain datum: missing/null/numeric name -> type path; "" -> ""; text -> bare/articled.
-        let d = alloc(datum_cls, 0x20);
+        let d = alloc(datum_cls);
         assert_eq!(vm.render_interpolation(d, 1, 0), "/datum/verbs/menu/Preferences");
         assert_eq!(vm.render_interpolation(d, 1, 8), "/datum/verbs/menu/Preferences");
         vm.set_field_by_name(d, "name", Val::null());
@@ -5088,7 +5086,7 @@ pub(super) mod multi_vm_tests {
         assert_eq!(vm.render_interpolation(d, 1, 8), "the widget");
 
         // Atom: non-text/null name -> "".
-        let o = alloc(obj_cls, 0x09);
+        let o = alloc(obj_cls);
         vm.set_field_by_name(o, "name", Val::null());
         assert_eq!(vm.render_interpolation(o, 1, 0), "");
         vm.set_field_by_name(o, "name", Val::num(7.0));
@@ -5097,7 +5095,7 @@ pub(super) mod multi_vm_tests {
         assert_eq!(vm.render_interpolation(o, 1, 0), "the crate");
 
         // Image: unset/null/num name -> ""; text name -> bare/articled.
-        let im = alloc(image_cls, 0x20);
+        let im = alloc(image_cls);
         assert_eq!(vm.render_interpolation(im, 1, 0), "");
         vm.set_field_by_name(im, "name", Val::num(7.0));
         assert_eq!(vm.render_interpolation(im, 1, 0), "");
@@ -5106,7 +5104,7 @@ pub(super) mod multi_vm_tests {
         assert_eq!(vm.render_interpolation(im, 1, 8), "the spark");
 
         // Client: always uses key even when `var/name` is set.
-        let c = alloc(client_cls, 0x20);
+        let c = alloc(client_cls);
         vm.set_field_by_name(c, "key", s("Guest"));
         vm.set_field_by_name(c, "name", s("custom"));
         assert_eq!(vm.render_interpolation(c, 1, 0), "Guest");

@@ -11426,25 +11426,24 @@ mod tests {
             control_freak: 1,
             ..ServerConfig::default()
         }).unwrap();
-        server.test_add_active_link(Some(10));
-        server.clients[0].out.clear();
-        server.send_init_burst(0);
-        let frames = plain_frames(&server.clients[0]);
-        let skin_res = frames.iter().find(|(t, _)| *t == S2C_SKIN_RES).map(|(_, b)| b.clone()).unwrap();
-        let skin_txt = frames.iter().find(|(t, _)| *t == S2C_SKIN_TEXT).map(|(_, b)| b.clone()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut first = MockClient::login(&mut server, addr);
+        let burst = first.read_until(S2C_CLIENT_READY);
+        let skin_res = burst.iter().find(|(t, _)| *t == S2C_SKIN_RES).map(|(_, b)| b.clone()).unwrap();
         assert_eq!(skin_res, skin_resource(0x1a88_ad21, "Exadv1.spacestation13", 1));
+        first.send(&mut server, C2S_PRODUCED, &[]);
+        let skin_txt = first.read_until(S2C_SKIN_TEXT).pop().unwrap().1;
         assert_eq!(skin_txt, skin_text("window \"main\"", "Exadv1.spacestation13", 1));
 
         // Runtime world.hub update takes effect for subsequent logins.
         assert!(server.update_world_hub("Runtime.Hub"));
         assert!(!server.update_world_hub("Runtime.Hub"));
-        server.test_add_active_link(Some(11));
-        server.clients[1].out.clear();
-        server.send_init_burst(1);
-        let frames2 = plain_frames(&server.clients[1]);
-        let skin_res2 = frames2.iter().find(|(t, _)| *t == S2C_SKIN_RES).map(|(_, b)| b.clone()).unwrap();
-        let skin_txt2 = frames2.iter().find(|(t, _)| *t == S2C_SKIN_TEXT).map(|(_, b)| b.clone()).unwrap();
+        let mut second = MockClient::login(&mut server, addr);
+        let burst2 = second.read_until(S2C_CLIENT_READY);
+        let skin_res2 = burst2.iter().find(|(t, _)| *t == S2C_SKIN_RES).map(|(_, b)| b.clone()).unwrap();
         assert_eq!(skin_res2, skin_resource(0x1a88_ad21, "Runtime.Hub", 1));
+        second.send(&mut server, C2S_PRODUCED, &[]);
+        let skin_txt2 = second.read_until(S2C_SKIN_TEXT).pop().unwrap().1;
         assert_eq!(skin_txt2, skin_text("window \"main\"", "Runtime.Hub", 1));
     }
 
@@ -11458,11 +11457,12 @@ mod tests {
             ..ServerConfig::default()
         }).unwrap();
         server.set_profile_running(true);
-        server.test_add_active_link(Some(10));
-        server.clients[0].out.clear();
-        server.send_init_burst(0);
-        let frames = plain_frames(&server.clients[0]);
-        let cfg = frames.iter().find(|(t, _)| *t == S2C_CONFIG).map(|(_, b)| b.clone()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        let conn = server.take_logins().pop().unwrap().connection;
+        assert!(server.bind_vm_client(conn, 10));
+        let burst = client.read_until(S2C_CLIENT_READY);
+        let cfg = burst.iter().find(|(t, _)| *t == S2C_CONFIG).map(|(_, b)| b.clone()).unwrap();
         assert_eq!(le32(&cfg[12..]).unwrap(), 0x61e7_250d);
         assert_eq!(&cfg[20..22], &[0, 0], "loopback guest link reports local 0/0");
 

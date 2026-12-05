@@ -956,11 +956,11 @@ mod tests {
         crate::runtime::with_world_arg_test_vm(|vm, _, _| {
             let client_cls = vm.class_paths.iter().position(|p| p == "/client").unwrap() as u32;
             let mob_cls = vm.class_paths.iter().position(|p| p == "/mob").unwrap_or(0) as u32;
-            let client = Val::object(vm.heap().alloc(client_cls, 0x20));
-            let old_mob = Val::object(vm.heap().alloc(mob_cls, 0x08));
-            let new_mob = Val::object(vm.heap().alloc(mob_cls, 0x08));
-            let old_loc = Val::object(vm.heap().alloc(0, 0x0a));
-            let new_loc = Val::object(vm.heap().alloc(0, 0x0a));
+            let client = Val::object(vm.heap().alloc(client_cls, &[]));
+            let old_mob = Val::object(vm.heap().alloc(mob_cls, &[]));
+            let new_mob = Val::object(vm.heap().alloc(mob_cls, &[]));
+            let old_loc = Val::object(vm.heap().alloc(0, &[]));
+            let new_loc = Val::object(vm.heap().alloc(0, &[]));
             vm.set_field_by_name(old_mob, "loc", old_loc);
             vm.set_field_by_name(new_mob, "loc", new_loc);
             vm.set_field_by_name(client, "statobj", old_mob);
