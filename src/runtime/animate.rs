@@ -374,11 +374,13 @@ impl Vm<'_> {
         }
         // A connected viewer gets an empty fresh frame when the last sequence
         // ages out. Visit due targets each pass without scanning all animations.
+        let send_cutoff = now - 3.5;
         while let Some(&(end, object)) = r.ends.first() {
-            if f64::from_bits(end) >= now - 3.5 { break; }
+            if f64::from_bits(end) > send_cutoff { break; }
             r.schedule_end(object, None);
             if let Some(anim) = r.objects.get_mut(&object) {
-                let changed = prune_elapsed_sequences(&self.world.ref_counts, &mut anim.steps, now);
+                let changed = prune_sequences_where(&self.world.ref_counts, &mut anim.steps,
+                    |time| time <= send_cutoff);
                 let finished = anim.steps.is_empty();
                 if finished { r.objects.remove(&object); }
                 if changed { r.mark(object, finished); }
@@ -971,10 +973,14 @@ fn remove_sequences_at(
 /// A plain successor can finish before the next animate() call. Remove its
 /// superseded predecessors in the same pass, while its start is still known.
 fn prune_elapsed_sequences(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>, now: f64) -> bool {
-    let cutoff = now - 3.5;
-    let successor = steps.iter().rposition(|s| s.flags & SEQ_HEAD != 0 && s.start < cutoff);
+    prune_sequences_where(counts, steps, |time| time < now - 3.5)
+}
+
+fn prune_sequences_where(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>,
+                         elapsed: impl Fn(f64) -> bool) -> bool {
+    let successor = steps.iter().rposition(|s| s.flags & SEQ_HEAD != 0 && elapsed(s.start));
     remove_sequences_at(counts, steps, |index, head| {
-        (head.end >= 0.0 && head.end < cutoff)
+        (head.end >= 0.0 && elapsed(head.end))
             || (head.flags & STEP_SUPERSEDED != 0 && successor.is_some_and(|next| index < next))
     })
 }
@@ -1190,9 +1196,9 @@ mod tests {
             assert_eq!(vm.take_animations()[0].steps.len(), 1);
             vm.world.time.set(12.0);
             assert!(vm.take_animations().is_empty());
-            vm.world.time.set(21.5);
+            vm.world.time.set(21.0);
             assert!(vm.take_animations().is_empty());
-            vm.world.time.set(22.0);
+            vm.world.time.set(21.5);
             let updates = vm.take_animations();
             assert_eq!(updates.len(), 1);
             assert_eq!(updates[0].object, id);
