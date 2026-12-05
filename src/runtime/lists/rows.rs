@@ -381,7 +381,9 @@ mod tests {
                 let plain = range.clone().filter(|&i| table.physical_plain(i)).count();
                 let clean = range.clone().filter(|&i| use_clean && table.physical_clean(i)).count();
                 assert_eq!(skipped, (plain as u64, clean as u64));
-                assert_eq!(got, range.filter(|&i| !table.physical_plain(i) && !(use_clean && table.physical_clean(i))).collect::<Vec<_>>());
+                let expected: Vec<_> = range.clone().filter(|&i|
+                    !table.physical_plain(i) && !(use_clean && table.physical_clean(i))).collect();
+                assert_eq!(got, expected);
             }
         }
     }
