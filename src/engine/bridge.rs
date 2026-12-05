@@ -370,7 +370,7 @@ fn allocator_purge(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     // A bridge call has live interpreter operands. Schedule reference reclamation
     // for the scheduler's complete root inventory, then return the VM purge time.
     cx.vm.request_unload_collection();
-    allocator::collect_thread();
+    allocator::collect_game_thread();
     let ms = start.elapsed().as_secs_f64() * 1000.;
     if let Some((_, private, _)) = before {
         eprintln!("[allocator-purge] {}", serde_json::json!({
