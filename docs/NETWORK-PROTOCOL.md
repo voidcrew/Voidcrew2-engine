@@ -123,8 +123,9 @@ planet is sent with colour word alpha 0 for its whole visible life.
 rustyond stores N/255 in the matrix on every `alpha` write to an atom or image whose
 `color` is a list (`alpha_in_color_matrix`, `src/runtime/state.rs`). Differences left:
 `alpha` still reads the last value written (rows 3 to 5 read 128, 255 and 255), the colour
-word carries that value instead of dd.exe's stale one, and `color = null` after a fade
-leaves the alpha at its last value. A `/mutable_appearance` is not covered: dd.exe drops
+word carries that value instead of dd.exe's stale one, and `color = null` or a new
+12-number list after a fade leaves the alpha at its last value (on dd.exe the alpha went
+with the old matrix: 255 again). A `/mutable_appearance` is not covered: dd.exe drops
 its matrix when `alpha` is written after `color` on a fresh one (the overlay goes out with
 colour word alpha N and no matrix) but keeps it, alpha term N/255, on one copied from an
 atom. `animate(color = M, alpha = N)` in one call also drops the matrix on dd.exe, while
