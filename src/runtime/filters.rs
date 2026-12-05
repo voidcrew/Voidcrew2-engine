@@ -824,8 +824,37 @@ impl Vm<'_> {
         stub
     }
 
-    /// `list` with the filters in `value` (one filter or a list of them) added
-    /// one at a time. Whole-list assignment removes the last same-name filter;
+    /// A parameter dictionary supplies one filter. Positional lists can group
+    /// entries up to two levels deep. An attached filters list has a synthetic
+    /// name index, but still supplies its slots in order.
+    fn collect_filter_values(
+        &self,
+        f: &Frame,
+        value: Val,
+        depth: u8,
+        items: &mut Vec<Val>,
+    ) -> Result<(), String> {
+        if self.is_filter(value) {
+            items.push(value);
+        } else if value.tag == 0x28 {
+            let lists = f.lists();
+            if (lists.is_alist(value.data) || lists.has_associations(value.data))
+                && self.known_filter_list_owner(value).is_none()
+            {
+                let filter = self.make_filter(f, value)?;
+                if self.is_filter(filter) {
+                    items.push(filter);
+                }
+            } else if depth < 2 {
+                for entry in lists.items(value.data) {
+                    self.collect_filter_values(f, entry, depth + 1, items)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Attach the supplied filters in order. Whole-list assignment removes the last same-name filter;
     /// `+=` leaves the old slot as an empty-named stub carrying the name as its
     /// lookup key, then appends the new named copy (filterprobe T23/T28/T35).
     fn join_filters(
@@ -833,11 +862,10 @@ impl Vm<'_> {
         f: &Frame,
         owner: u32,
         mut list: Vec<Val>,
-        value: Val,
+        items: impl IntoIterator<Item = Val>,
         replace_named: bool,
     ) -> Vec<Val> {
-        let items = if value.tag == 0x28 { f.list_items(value.data) } else { vec![value] };
-        for item in items.into_iter().filter(|v| self.is_filter(*v)) {
+        for item in items {
             let name = self.filter_lookup_name(f, item);
             let hits: Vec<usize> = if name.is_empty() {
                 Vec::new()
@@ -947,7 +975,9 @@ impl Vm<'_> {
             return;
         }
         self.note_filter_list(list, owner);
-        let joined = self.join_filters(f, owner, f.list_items(list.data), value, false);
+        let entries = if value.tag == 0x28 { f.list_items(value.data) } else { vec![value] };
+        let items = entries.into_iter().filter(|v| self.is_filter(*v));
+        let joined = self.join_filters(f, owner, f.list_items(list.data), items, false);
         f.lists().replace_items(list.data, joined);
         self.rebuild_filter_names(f, list);
         note_filters_changed(f, owner);
@@ -1057,12 +1087,14 @@ impl Vm<'_> {
 
     /// `A.filters = x`: a fresh list of copies (empty for null). The caller's
     /// var write journals the change.
-    pub(crate) fn filters_list_for(&self, f: &Frame, owner: u32, value: Val) -> Val {
+    pub(crate) fn filters_list_for(&self, f: &Frame, owner: u32, value: Val) -> Result<Val, String> {
+        let mut items = Vec::new();
+        self.collect_filter_values(f, value, 0, &mut items)?;
         if let Some(old) = self.field_by_name(Val::object(owner), "filters").filter(|l| l.tag == 0x28) {
             self.world.filters.detach(&f.list_items(old.data));
         }
-        let joined = self.join_filters(f, owner, Vec::new(), value, true);
-        self.owned_filter_list(f, owner, joined)
+        let joined = self.join_filters(f, owner, Vec::new(), items, true);
+        Ok(self.owned_filter_list(f, owner, joined))
     }
 
     /// How a filter prints: "" on its own, `name.filters[i]` once in a list.
@@ -1084,6 +1116,27 @@ impl Vm<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_filter_assignment_recognizes_parameter_lists_inside_sequences() {
+        crate::runtime::with_test_vm(|vm| {
+            let owner = vm.heap().alloc(4, &[]);
+            let f = vm.standalone_frame(Val::object(owner), 0);
+            let text = |name: &str| Val { tag: 6, data: vm.alloc_name(name) };
+            let descriptor = f.push_list(Vec::new());
+            f.lists().set(descriptor, text("type"), text("blur"));
+            f.lists().set(descriptor, text("size"), Val::num(12.0));
+            let input = Val { tag: 0x28, data: f.push_list(vec![Val { tag: 0x28, data: descriptor }]) };
+            let list = vm.filters_list_for(&f, owner, input).unwrap();
+            let entries = f.list_items(list.data);
+            assert_eq!(entries.len(), 1);
+            let filter = entries[0];
+            assert_eq!(vm.filter_owner(filter), Some(owner));
+            assert_eq!(vm.field_by_name(filter, "size"), Some(Val::num(12.0)));
+            f.lists().set(descriptor, text("size"), Val::num(2.0));
+            assert_eq!(vm.field_by_name(filter, "size"), Some(Val::num(12.0)));
+        });
+    }
 
     #[test]
     fn tags_follow_the_engine_rule() {
