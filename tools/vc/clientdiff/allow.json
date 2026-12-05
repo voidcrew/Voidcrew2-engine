@@ -190,6 +190,11 @@
     "reason": "Consequence of winexists() parking /client/New() (src/net/server.rs:6253): browseroutput asset mappings and stylesheet are pushed an extra time during login/reconnect (9 vs 6 mappings, 3 vs 2 stylesheets)."
   },
   {
+    "match": "counts/0x00a9",
+    "class": "a",
+    "reason": "Consequence of winexists() running during /client/New() (src/net/server.rs:6253): total 0x00a9 is 39 vs stock 33 on both engine runs, with 3 queries shifting between login and lobby across runs."
+  },
+  {
     "match": "counts/0x00fe",
     "class": "a",
     "reason": "Consequence of winexists() / reconnect browseroutput re-init: 7 browse_rsc font files are re-offered in returned (stock 0/0 vs 7)."
@@ -208,6 +213,11 @@
     "match": "content/image_shown/extra/*",
     "class": "b",
     "reason": "WP-222 diff #3 (packaging): landing/takeoff images are announced twice on ours (before and after animation interleaving) against once on stock; same final image states."
+  },
+  {
+    "match": "content/animation_target_kind/missing/on_a_image",
+    "class": "b",
+    "reason": "WP-222 diff #4 / takeoff-to-aloft phase boundary: stock's aloft image 0x00f0 is either a trailing 0-step empty fresh frame (stock-a) or takeoff spillover (stock-b); ours omits 0-step frames and finishes takeoff before aloft on some runs (11 vs 12 phases)."
   },
   {
     "match": "content/animation/missing/on_a_image_*",
@@ -393,6 +403,11 @@
     "match": "content/animation/extra/on_a_mob_2_step_s_loop_-1_1",
     "class": "c",
     "reason": "Native planet-generator branch noise: 2-step floating animation of the Lavaland watcher fauna mob (watcher.dm) during landed."
+  },
+  {
+    "match": "content/screen_object/differs/mood_at_EAST-1_28_CENTER_21",
+    "class": "c",
+    "reason": "RNG starting nutrition roll (code/modules/mob/mob.dm:94): rand(NUTRITION_LEVEL_START_MIN, NUTRITION_LEVEL_START_MAX) can cross NUTRITION_LEVEL_FED + fresh_laundry into mood6 (MOOD_LEVEL_HAPPY1) instead of mood5 (MOOD_LEVEL_NEUTRAL)."
   },
   {
     "match": "content/animated_alpha/extra/on_a_object_plane_23_layer_101_matrix_False",
