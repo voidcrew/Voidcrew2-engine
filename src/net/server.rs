@@ -703,6 +703,8 @@ struct Client {
     // surviving placements. The game thread owns these across map windows.
     hud_members: HashMap<u32, Vec<u32>>,
     desktop_appid: Option<u32>,
+    constructor_perspective: Option<bool>,
+    constructor_verbs: Vec<u16>,
     identity_members: Vec<u32>,
     show_popup_menus: bool,
     show_verb_panel: bool,
@@ -966,7 +968,7 @@ impl Client {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
         let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig) {
@@ -5906,7 +5908,12 @@ impl Server {
             .filter_map(|id| self.config.verb_definitions.get(id).cloned())
             .collect();
         let sent = frames.len();
-        if let Some(client) = self.clients.iter_mut().find(|c| c.vm_client == Some(object) && c.phase == Phase::Active) {
+        if let Some(client) = self.clients.iter_mut().find(|c| c.vm_client == Some(object)
+            && matches!(c.phase, Phase::Active | Phase::StartingClient)) {
+            if client.phase == Phase::StartingClient && !client.res_listed {
+                client.constructor_verbs = ids.to_vec();
+                return sent;
+            }
             for frame in frames {
                 client.send(0x0011, &frame);
             }
@@ -6887,7 +6894,10 @@ impl Server {
             // needs it before it will declare resources and send 0x00b7.
             // DD's local/listed byte: a loopback peer is the host's own
             // machine. (Config-listed addresses are not modelled.)
-            let config_body = Self::client_config(&self.config, c);
+            let mut config_body = Self::client_config(&self.config, c);
+            if let Some(perspective) = c.constructor_perspective.take() {
+                set_eye_perspective(&mut config_body, perspective);
+            }
             c.perspective_sent = config_body.get(12..16)
                 .and_then(le32)
                 .is_some_and(|flags| flags & 0x0800_0000 != 0);
@@ -6924,6 +6934,11 @@ impl Server {
             // definitions have to be in the login burst already.
             for frame in &verb_frames {
                 c.send(0x0011, frame);
+            }
+            for verb in std::mem::take(&mut c.constructor_verbs) {
+                if let Some(frame) = self.config.verb_definitions.get(&verb) {
+                    c.send(0x0011, frame);
+                }
             }
             c.last_keepalive = Instant::now();
         }
@@ -6980,6 +6995,10 @@ impl Server {
     /// client flags as soon as it changes (101cb540/101e1840), so a live VM
     /// write must reach DreamSeeker without waiting for the next map refresh.
     fn sync_perspective(&mut self, idx: usize, eye_perspective: bool) {
+        if self.clients[idx].phase == Phase::StartingClient && !self.clients[idx].res_listed {
+            self.clients[idx].constructor_perspective = Some(eye_perspective);
+            return;
+        }
         if self.clients[idx].perspective_sent == eye_perspective {
             return;
         }
@@ -9513,6 +9532,31 @@ mod tests {
     /// `winclone` and `winshow` from `client/New()` or `mob/Login()` reach a
     /// client the game is still constructing: after the interface, in the order
     /// the game sent them. The clear frame waits with the outputs.
+    #[test]
+    fn initial_config_and_verb_definitions_include_constructor_changes() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            verb_definitions: [(12, vec![12, 0])].into_iter().collect(),
+            resources: vec![ResourceFile::new("fixture.css", vec![1])],
+            ..ServerConfig::default()
+        }).unwrap();
+        server.test_add_active_link(Some(10));
+        let c = &mut server.clients[0];
+        c.phase = Phase::StartingClient;
+        c.res_listed = false;
+        c.out.clear();
+        server.sync_perspective(0, true);
+        server.set_popup_menus(10, false);
+        server.send_client_verb_definitions(10, &[12]);
+        assert!(server.clients[0].out.is_empty());
+        server.send_init_burst(0);
+        let frames = plain_frames(&server.clients[0]);
+        assert_eq!(frames[0].0, S2C_CONFIG);
+        let flags = le32(&frames[0].1[12..]).unwrap();
+        assert_eq!(flags & (0x0800_0000 | NO_POPUP_MENUS), 0x0800_0000 | NO_POPUP_MENUS);
+        assert!(frames.contains(&(0x0011, vec![12, 0])));
+    }
+
     #[test]
     fn constructor_output_keeps_all_writes_and_skips_broadcasts() {
         let mut server = Server::bind(ServerConfig {
