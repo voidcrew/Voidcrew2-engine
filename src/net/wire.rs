@@ -1473,7 +1473,9 @@ struct VmFilter<'v, S> {
 impl<S> VmFilter<'_, S> {
     fn field<'a>(&self, name: &str) -> Option<Val> where S: AppearanceSource<'a> {
         if let Some(fields) = self.fields {
-            return field_ids(self.source.vm(), name).iter().find_map(|id| fields.get(id).copied());
+            return field_ids(self.source.vm(), name).iter().find_map(|id| {
+                fields.get(id).copied().filter(|value| value.tag != 0)
+            });
         }
         field_any(self.source, self.id, name)
     }
