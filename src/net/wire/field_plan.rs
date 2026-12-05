@@ -127,6 +127,7 @@ pub(in crate::net) struct PreparedAppearanceSource<'p, S> {
 impl<'a, S: AppearanceSource<'a>> AppearanceSource<'a> for PreparedAppearanceSource<'_, S> {
     fn vm(&self) -> &Vm<'a> { self.source.vm() }
     fn recorded(&self, id: u32) -> Option<&Fields> { self.source.recorded(id) }
+    fn recorded_filters(&self, owner: u32) -> Option<&[(u32, Fields)]> { self.source.recorded_filters(owner) }
     fn prepared(&self, id: u32) -> Option<&PreparedAppearanceFields> {
         if id == self.object { self.fields } else { None }
     }

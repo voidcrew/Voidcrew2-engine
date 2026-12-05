@@ -876,6 +876,8 @@ pub(super) trait AppearanceSource<'a> {
 
     fn recorded(&self, _id: u32) -> Option<&crate::runtime::Fields> { None }
 
+    fn recorded_filters(&self, _owner: u32) -> Option<&[(u32, crate::runtime::Fields)]> { None }
+
     fn named_own(&self, id: u32, ids: &[u32], skip_null: bool) -> Option<Val> {
         let accept = |value: Val| !skip_null || value.tag != 0;
         if let Some(snapshot) = self.recorded(id) {
@@ -900,15 +902,6 @@ pub(super) trait AppearanceSource<'a> {
             vm.layered_appearances(value)
         }
     }
-
-    fn filter_tag(&self, value: Val) -> u8 {
-        let vm = self.vm();
-        match self.recorded(value.data) {
-            Some(snapshot) => snapshot.get(&vm.alloc_name("__filter_tag"))
-                .map_or(0, |tag| tag.as_f32() as u8),
-            None => vm.filter_tag(value),
-        }
-    }
 }
 
 impl<'a> AppearanceSource<'a> for Vm<'a> {
@@ -926,9 +919,11 @@ impl<'a> AppearanceSource<'a> for RecordedAppearance<'_, 'a> {
     fn vm(&self) -> &Vm<'a> { self.vm }
 
     fn recorded(&self, id: u32) -> Option<&crate::runtime::Fields> {
-        self.filters.iter().rev().find(|(filter, _)| *filter == id)
-            .map(|(_, fields)| fields)
-            .or_else(|| (id == self.object).then_some(self.fields))
+        (id == self.object).then_some(self.fields)
+    }
+
+    fn recorded_filters(&self, owner: u32) -> Option<&[(u32, crate::runtime::Fields)]> {
+        (owner == self.object && !self.filters.is_empty()).then_some(self.filters)
     }
 }
 
@@ -1363,10 +1358,8 @@ fn filter_kind(name: &str) -> Option<u8> {
 
 /// A direct filter colour slot, as little-endian RGBA. `alpha` is a separate
 /// parameter on `bloom`, so it overrides the alpha parsed from the colour.
-fn filter_color_word<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, alpha: Option<f32>) -> Option<u32> {
-    let vm = source.vm();
-    let value = field_any(source, id, name)?;
-    let (rgb, parsed_alpha) = crate::runtime::colors::parse(&text_of(vm, Some(value)))?;
+fn filter_color_word(vm: &Vm<'_>, value: Option<Val>, alpha: Option<f32>) -> Option<u32> {
+    let (rgb, parsed_alpha) = crate::runtime::colors::parse(&text_of(vm, value))?;
     let bytes = rgb.to_be_bytes();
     let alpha = alpha
         .map(|a| a.clamp(0.0, 255.0) as u8)
@@ -1404,9 +1397,8 @@ fn plain_color_matrix(c: [u8; 4]) -> [f32; 20] {
 /// The 20-float matrix carried by a filter's `color` slot. A plain colour is
 /// expanded to its diagonal matrix; unlike an atom's `color`, a filter matrix
 /// is always sent even when it is the identity.
-fn filter_color_matrix<'a>(source: &impl AppearanceSource<'a>, id: u32, fallback: [f32; 20]) -> [f32; 20] {
-    let vm = source.vm();
-    let Some(value) = field_any(source, id, "color") else { return fallback };
+fn filter_color_matrix(vm: &Vm<'_>, value: Option<Val>, fallback: [f32; 20]) -> [f32; 20] {
+    let Some(value) = value else { return fallback };
     let text = text_of(vm, Some(value));
     if !text.is_empty() {
         if let Some((rgb, alpha)) = crate::runtime::colors::parse(&text) {
@@ -1422,16 +1414,8 @@ fn filter_color_matrix<'a>(source: &impl AppearanceSource<'a>, id: u32, fallback
     }
 }
 
-fn filter_icon<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], id: u32, default: u32) -> u32 {
-    let vm = source.vm();
-    match field_any(source, id, "icon") {
-        Some(value) => icon_ordinal(vm, resources, Some(value)),
-        None => default,
-    }
-}
-
-fn filter_transform<'a>(source: &impl AppearanceSource<'a>, id: u32) -> Option<[f32; 6]> {
-    let matrix = field_any(source, id, "transform").filter(|v| v.tag == 0x29)?;
+fn filter_transform<'a>(source: &impl AppearanceSource<'a>, value: Option<Val>) -> Option<[f32; 6]> {
+    let matrix = value.filter(|v| v.tag == 0x29)?;
     let mut out = IDENTITY_TRANSFORM;
     for (slot, name) in out.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
         if let Some(value) = number_any(source, matrix.data, name) {
@@ -1442,6 +1426,14 @@ fn filter_transform<'a>(source: &impl AppearanceSource<'a>, id: u32) -> Option<[
 }
 
 fn filters_any<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], id: u32) -> Option<Vec<FilterRecord>> {
+    // An animation endpoint owns the filter slots, in order, as well as their
+    // parameters. The live list may have lost an entry or been rebuilt since.
+    if let Some(slots) = source.recorded_filters(id) {
+        let records: Vec<_> = slots.iter().filter_map(|(filter, fields)| {
+            VmFilter { source, resources, id: *filter, fields: Some(fields) }.record()
+        }).collect();
+        return (!records.is_empty()).then_some(records);
+    }
     let vm = source.vm();
     let items = {
         let list = field_any(source, id, "filters").filter(|v| v.tag == 0x28)?;
@@ -1452,30 +1444,10 @@ fn filters_any<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile
 
 fn filter_records<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], items: Vec<Val>) -> Option<Vec<FilterRecord>> {
     let records: Vec<FilterRecord> = items.into_iter()
-        .filter_map(|value| filter_record(source, resources, value))
+        .filter(|&value| source.vm().is_filter(value))
+        .filter_map(|value| VmFilter { source, resources, id: value.data, fields: None }.record())
         .collect();
     (!records.is_empty()).then_some(records)
-}
-
-/// One attached filter. The filter object holds every slot its type has (the
-/// engine defaults for those `filter()` did not name, `runtime::filters`), and
-/// the engine sends every slot of the type's mask whatever was given
-/// (maybe_Appearance__WriteToMsg). The defaults here only cover a slot the
-/// object somehow lacks. The tag byte is the one the filter got on joining the
-/// list (it keeps it while others are removed or when it is copied); the u32
-/// after it is the filter's `name` string id, 0 without one.
-fn filter_record<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], value: Val) -> Option<FilterRecord> {
-    let vm = source.vm();
-    if !vm.is_filter(value) {
-        return None;
-    }
-    let kind = filter_kind(&text_any(source, value.data, "type"))?;
-    let id = value.data;
-    let tag = match source.filter_tag(value) { 0 => 1, tag => tag };
-    let name = field_any(source, id, "name")
-        .filter(|v| matches!(v.tag, 0x06 | 0x0d) && !vm.string_of(v.data).is_empty())
-        .map_or(0, |v| v.data);
-    filter_slots(kind, tag, name, &VmFilter { source, resources, id })
 }
 
 /// What a filter record reads from one filter object, so the per-type slot
@@ -1495,17 +1467,45 @@ struct VmFilter<'v, S> {
     source: &'v S,
     resources: &'v [ResourceFile],
     id: u32,
+    fields: Option<&'v crate::runtime::Fields>,
+}
+
+impl<S> VmFilter<'_, S> {
+    fn field<'a>(&self, name: &str) -> Option<Val> where S: AppearanceSource<'a> {
+        if let Some(fields) = self.fields {
+            return field_ids(self.source.vm(), name).iter().find_map(|id| fields.get(id).copied());
+        }
+        field_any(self.source, self.id, name)
+    }
+
+    /// A filter keeps its type, tag and name as the client interpolates its parameters.
+    fn record<'a>(&self) -> Option<FilterRecord> where S: AppearanceSource<'a> {
+        let vm = self.source.vm();
+        let kind = filter_kind(&text_of(vm, self.field("type")))?;
+        let tag = match self.fields {
+            Some(fields) => fields.get(&vm.alloc_name("__filter_tag")).map_or(0, |v| v.as_f32() as u8),
+            None => vm.filter_tag(Val::object(self.id)),
+        };
+        let name = self.field("name")
+            .filter(|v| matches!(v.tag, 0x06 | 0x0d) && !vm.string_of(v.data).is_empty())
+            .map_or(0, |v| v.data);
+        filter_slots(kind, tag.max(1), name, self)
+    }
 }
 
 impl<'a, S: AppearanceSource<'a>> FilterParams for VmFilter<'_, S> {
-    fn num(&self, name: &str) -> Option<f32> { number_any(self.source, self.id, name) }
-    fn colour(&self, name: &str, alpha: Option<f32>) -> Option<u32> {
-        filter_color_word(self.source, self.id, name, alpha)
+    fn num(&self, name: &str) -> Option<f32> {
+        self.field(name).filter(|v| v.tag == 0x2a).map(|v| v.as_f32()).filter(|v| v.is_finite())
     }
-    fn matrix(&self) -> [f32; 20] { filter_color_matrix(self.source, self.id, IDENTITY_COLOR_MATRIX) }
-    fn icon(&self, default: u32) -> u32 { filter_icon(self.source, self.resources, self.id, default) }
-    fn render_source(&self) -> String { text_any(self.source, self.id, "render_source") }
-    fn transform(&self) -> Option<[f32; 6]> { filter_transform(self.source, self.id) }
+    fn colour(&self, name: &str, alpha: Option<f32>) -> Option<u32> {
+        filter_color_word(self.source.vm(), self.field(name), alpha)
+    }
+    fn matrix(&self) -> [f32; 20] { filter_color_matrix(self.source.vm(), self.field("color"), IDENTITY_COLOR_MATRIX) }
+    fn icon(&self, default: u32) -> u32 {
+        self.field("icon").map_or(default, |v| icon_ordinal(self.source.vm(), self.resources, Some(v)))
+    }
+    fn render_source(&self) -> String { text_of(self.source.vm(), self.field("render_source")) }
+    fn transform(&self) -> Option<[f32; 6]> { filter_transform(self.source, self.field("transform")) }
     fn half_icon_width(&self) -> f32 { f32::from(self.source.vm().world.tile_w) * 0.5 }
 }
 
@@ -6473,6 +6473,37 @@ mod tests {
         };
         let r = filter_slots(2, 1, 0, &p).unwrap();
         assert_eq!(r.color_2, Some(u32::from_le_bytes([0xff, 0, 0, 110])));
+    }
+
+    #[test]
+    fn animated_filter_endpoints_keep_slots_removed_before_publication() {
+        crate::runtime::with_test_vm(|vm| {
+            let owner = vm.heap().alloc(4, &[]);
+            // At send time the owner has no filters and neither filter id
+            // names a live heap object. The two captured slots remain ordered.
+            let blur = Val { tag: 6, data: vm.alloc_name("blur") };
+            let size = vm.alloc_name("size");
+            let tag = vm.alloc_name("__filter_tag");
+            let slot = |tag_value, value| vec![
+                (vm.type_field, blur), (size, Val::num(value)), (tag, Val::num(tag_value)),
+            ].into();
+            let from = [(500, slot(1.0, 1.0)), (501, slot(2.0, 2.0))];
+            let to = [(500, slot(1.0, 4.0)), (501, slot(2.0, 2.0))];
+            let owner_fields = vm.fields_of(owner);
+            let plan = AppearanceFieldPlan::new(vm);
+            let prepared = vm.engine.jobs.with_frozen_world(vm.world.shared(), |world, _| {
+                plan.prepare(world, owner, Some(&owner_fields))
+            });
+            for (snapshot, first_size) in [(&from, 1.0), (&to, 4.0)] {
+                let source = RecordedAppearance { vm, object: owner, fields: &owner_fields, filters: snapshot };
+                let source = PreparedAppearanceSource { source: &source, object: owner, fields: prepared.as_ref() };
+                let records = filters_any(&source, &[], owner).unwrap();
+                let mut expected = vec![slots(1, &[("size", first_size)]), slots(1, &[("size", 2.0)])];
+                expected[1].flags = 2;
+                assert_eq!(records, expected);
+            }
+            assert_eq!(filters_any(vm, &[], owner), None);
+        });
     }
 
     #[test]
