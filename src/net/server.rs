@@ -45,7 +45,6 @@ const EMPTY_TABLE_BODY: [u8; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 struct AnimFrame {
     call_id: u64,
     continued: bool,
-    natural_end: bool,
     steps: Vec<WireAnimStep>,
 }
 
@@ -874,8 +873,6 @@ struct MapLink {
     /// retracts these when no image names them any more, including after an
     /// image's `vis_contents` is modified rather than the image removed.
     image_children: HashMap<u32, (Table, u32)>,
-    /// Published client images anchored directly to a turf, by image ID.
-    image_turf_locations: HashMap<u32, u32>,
     vis_required: HashSet<u32>,
     // Off-cache cells currently referenced by visible vis_contents, and the
     // turf appearance / area binding last published for each one.
@@ -1132,7 +1129,6 @@ impl MapLink {
             held: Default::default(),
             held_by_object: Default::default(),
             image_children: HashMap::new(),
-            image_turf_locations: HashMap::new(),
             vis_required: HashSet::new(),
             vis_remote: Default::default(),
             cache: None,
@@ -3200,7 +3196,7 @@ impl Server {
             }).sum::<usize>()
                 + map_bytes(&c.hud_members) + c.hud_members.values().map(vec_bytes).sum::<usize>()
                 + vec_bytes(&c.identity_members) + map_bytes(&c.held) + map_bytes(&c.held_by_object)
-                + map_bytes(&c.image_children) + map_bytes(&c.image_turf_locations) + map_bytes(&c.hud_by_ref) + map_bytes(&c.hud_by_object)
+                + map_bytes(&c.image_children) + map_bytes(&c.hud_by_ref) + map_bytes(&c.hud_by_object)
                 + vec_bytes(&c.anim_pending) + map_bytes(&c.vis_sent)
                 + (c.sent_appids.capacity() + c.areas_bound.capacity() + c.declared_ordinals.capacity()
                     + c.anim_delivered.capacity() + c.terrain_animations_seen.capacity()
@@ -3615,7 +3611,6 @@ impl Server {
             client.desktop_appid = None;
             client.identity_members.clear();
             client.terrain_animations_seen.clear();
-            client.image_turf_locations.clear();
             if let Some(hud) = client.hud.clone() {
                 if !keep_hud {
                     // Retract obsolete placements before a new map frame can
@@ -4368,7 +4363,7 @@ impl Server {
         let replay = if let super::images::Out::Create { image, .. } = &pending.frame {
             let steps = self.animations.before_create(image.object, pending.order);
             (!steps.is_empty()).then(|| (image.object, image.image_id, image.appid, AnimFrame {
-                call_id: pending.order, continued: false, natural_end: false, steps,
+                call_id: pending.order, continued: false, steps,
             }))
         } else { None };
         client.publish_looks(&world.appearances, move |link, looks| {
@@ -5838,8 +5833,18 @@ impl Server {
                 Vec::new()
             };
             use crate::runtime::animate::UpdateCause;
-            inputs.push(AnimInput { object, steps, send: update.cause != UpdateCause::Pruned && animatable,
-                natural_end: update.cause == UpdateCause::Expired, immediate: image });
+            let send = match (update.cause, terrain) {
+                (UpdateCause::Pruned, _) => false,
+                // A bare cell needs no terminal refresh. An image anchored on the
+                // turf keeps that refresh for *all* viewers of the cell, including
+                // viewers to whom that image itself was never published.
+                (UpdateCause::Expired, Some(TerrainAnimation::Turf(x, y, z))) =>
+                    !world.objects.in_rect(x, y, 1, 1, z).is_empty() ||
+                    vm_turf_cell(vm, world, object).is_some_and(|cell| self.images.held.values().any(|held|
+                        held.images.iter().any(|image| image.loc_kind == 7 && image.loc_id as usize == cell))),
+                _ => animatable,
+            };
+            inputs.push(AnimInput { object, steps, send, immediate: image });
         }
         for id in fresh {
             self.invalidate_appid(id);
@@ -5941,14 +5946,13 @@ impl Server {
             }
             if input.send {
                 let frames = if steps.is_empty() {
-                    vec![AnimFrame { call_id: 0, continued: false, natural_end: input.natural_end, steps: Vec::new() }]
+                    vec![AnimFrame { call_id: 0, continued: false, steps: Vec::new() }]
                 } else if !input.immediate || added.is_empty() {
                     // Map/screen atoms are queued once and send the complete current
                     // chain. Images retain their per-call publication below.
                     vec![AnimFrame {
                         call_id: added.first().unwrap_or(&steps[0]).call_id,
                         continued: false,
-                        natural_end: false,
                         steps: steps.iter().map(|s| s.step.clone()).collect(),
                     }]
                 } else {
@@ -5965,7 +5969,6 @@ impl Server {
                             _ => frames.push(AnimFrame {
                                 call_id: cached.call_id,
                                 continued: cached.continued,
-                                natural_end: false,
                                 steps: vec![cached.step.clone()],
                             }),
                         }
@@ -6047,7 +6050,7 @@ impl Server {
                 if link.anim_delivered.contains(&object) { continue; }
                 if let Some(steps) = chains.get(&object) {
                     let frame = AnimFrame {
-                        call_id:steps[0].call_id, continued:false, natural_end:false,
+                        call_id:steps[0].call_id, continued:false,
                         steps:steps.iter().map(|s| s.step.clone()).collect(),
                     };
                     let target = terrain.get(&object).and_then(|t| t.target(link, dims.0, dims.1))
@@ -6078,12 +6081,10 @@ impl Server {
             for &(conn, ref image) in frames {
                 let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == conn) else { continue };
                 let appid = image.appid;
-                let (id, kind, loc) = (image.image_id, image.loc_kind, image.loc_id);
                 let body = image.body();
                 client.publish_looks(&world.appearances,move |link,looks| {
                     link.ensure_look(looks,appid);
-                    link.record_image_location(id, kind, loc);
-                    link.send(S2C_IMAGE_MODIFY, &body);
+                    link.send(S2C_IMAGE_MODIFY,&body);
                 });
             }
         }
@@ -6103,12 +6104,7 @@ impl Server {
         let dims = (world.width, world.height);
         self.map_journal.publish_version(&mut self.clients, &world.appearances, Clone::clone, move |link, looks| {
             if link.sent_refresh {
-                let target = terrain.and_then(|t| {
-                    let target = t.target(link, dims.0, dims.1)?;
-                    if frame.natural_end && let TerrainAnimation::Turf(x, y, z) = t
-                        && !link.has_turf_occupant(x, y, z, target.1) { return None; }
-                    Some(target)
-                })
+                let target = terrain.and_then(|t| t.target(link, dims.0, dims.1))
                     .or_else(|| targets.get(&link.conn_id)?.at(object, frame.call_id).map(|id| (0x0d, id, 0)));
                 link.animation(looks, object, &frame, send_time, target);
             }
@@ -11004,7 +11000,6 @@ mod tests {
                 retain_until: 0.0,
             }).collect(),
             send: true,
-            natural_end: false,
             immediate: false,
         }
     }
@@ -11408,12 +11403,13 @@ mod tests {
     }
 
     #[test]
-    fn turf_replay_uses_reverse_cell_order_and_natural_stops_require_a_link_occupant() {
-        use super::super::images::{S2C_IMAGE_CREATE, WireImage};
+    fn turf_replay_uses_reverse_cell_order_and_private_image_anchors_refresh_shared_cells() {
+        use super::super::images::WireImage;
         use super::super::animate::S2C_ANIMATE;
         crate::runtime::with_test_vm(|vm| {
             let mut world = crate::net::wire::capture_world_for_tests();
             world.resize_grid(9, 9, 1);
+            world.objects = Default::default();
             let mut server = Server::bind(ServerConfig {
                 listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
             }).unwrap();
@@ -11442,20 +11438,20 @@ mod tests {
             server.send_animations(vm, Vec::new(), &HashMap::new());
             let initial = [(31, 1), (30, 1), (29, 1), (28, 1)];
             for c in &server.clients { assert_eq!(history(c), initial); }
-            let link = &mut server.clients[0];
-            let placed = Held { object: 100, key: 2, x: 2, y: 3, z: 0, dir: 2, appid: 0, pixel: [0; 4] };
-            link.held.insert((Table::Obj, 1), placed); // Cell 29.
+            let placed = WireObject { x: 2, y: 3, z: 0, ..vis_obj(100, 1, 2) };
+            server.world.as_mut().unwrap().objects.insert(placed); // Cell 29.
             let image = WireImage { object: 101, image_id: 0, loc_kind: 7, loc_id: 30, appid: 0, vis: Vec::new() };
-            link.publish_image_record(S2C_IMAGE_CREATE, &image);
+            server.images.held.entry(server.clients[0].conn_id).or_default().add(image);
             vm.null_animate_op(&mut frame, explicit.unwrap()).unwrap();
             server.send_animations(vm, vm.take_animations(), &HashMap::new());
             vm.world.time.set(10.);
             server.send_animations(vm, vm.take_animations(), &HashMap::new());
-            let mut occupied = history(&server.clients[0])[initial.len()..].to_vec();
-            assert_eq!(occupied.remove(0), (31, 0), "explicit stop on an empty turf");
-            occupied.sort_unstable();
-            assert_eq!(occupied, [(29, 0), (30, 0)]);
-            assert_eq!(&history(&server.clients[1])[initial.len()..], &[(31, 0)]);
+            for link in &server.clients {
+                let mut stops = history(link)[initial.len()..].to_vec();
+                assert_eq!(stops.remove(0), (31, 0), "explicit stop on an empty turf");
+                stops.sort_unstable();
+                assert_eq!(stops, [(29, 0), (30, 0)]);
+            }
         });
     }
 

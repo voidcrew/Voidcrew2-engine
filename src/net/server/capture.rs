@@ -176,8 +176,7 @@ impl Server {
                 "flags":s.step.flags, "start":s.step.start, "sequence":s.step.seq,
                 "tag":s.step.tag, "command":s.step.command, "slice":s.step.slice
             })).collect();
-            json!({"object":input.object, "send":input.send, "natural_end":input.natural_end,
-                "immediate":input.immediate, "steps":steps})
+            json!({"object":input.object, "send":input.send, "immediate":input.immediate, "steps":steps})
         }).collect();
         self.scene_event(
             "animation-input",
