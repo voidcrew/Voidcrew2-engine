@@ -1,0 +1,402 @@
+[
+  {
+    "match": "content/animated_alpha/differs/on_a_object_plane_-19_layer_22*_matrix_True",
+    "class": "a",
+    "reason": "WP-222 (fixed on vc/int7 6174183, absent on base 1a2da45): alpha written on colour-matrix appearances (planet, planet_near in landing_view_sky.dm) is not written into matrix[16] by Vm::set_object_field (src/runtime/state.rs), so sky textures stay opaque instead of fading out."
+  },
+  {
+    "match": "content/animation/differs/on_a_object_42_step_s_loop_1",
+    "class": "a",
+    "reason": "WP-222 (fixed on vc/int7 6174183, absent on base 1a2da45): animated colour-matrix alpha step writes alpha to the ignored plain colour alpha byte instead of matrix[16] (Vm::set_object_field, src/runtime/state.rs)."
+  },
+  {
+    "match": "counts/appearance-resent",
+    "class": "a",
+    "reason": "WP-223 (fixed on vc/wp223 2841252, absent on base 1a2da45): holding Shift with 30 Hz key repeat triggers mob.update_mouse_pointer() (mob.dm:1267-1269); uncoalesced MousePointer writes (src/runtime/builtin_vars.rs:248) and immediate desktop_appid recycling in Server::refresh_client_appearance (src/net/server.rs:3573) re-send identical 0x0026 frames (~188 repeats)."
+  },
+  {
+    "match": "rates/keys/0x0026",
+    "class": "a",
+    "reason": "WP-223 (fixed on vc/wp223 2841252, absent on base 1a2da45): Shift key-repeat 0x0026 flood drives appearance traffic to ~12.8/s (3.6 KB/s) while holding keys against stock 0.2-1.5/s (38-258 B/s)."
+  },
+  {
+    "match": "content/animation_target_kind/missing/on_a_client",
+    "class": "a",
+    "reason": "Unsent animate() target kind (client): shake_camera() (animate(client, pixel_x/pixel_y)) sends no 0x00f0 because Server::send_animations (src/net/server.rs:5670-5675) only sends movable and image targets."
+  },
+  {
+    "match": "content/animated_alpha/missing/on_a_client_plane_0_layer_0_matrix_False",
+    "class": "a",
+    "reason": "Unsent animate() target kind (client): Server::send_animations (src/net/server.rs:5670-5675) omits client pixel-offset shake_camera() animations."
+  },
+  {
+    "match": "content/animation/missing/on_a_client_*",
+    "class": "a",
+    "reason": "Unsent animate() target kind (client): Server::send_animations (src/net/server.rs:5670-5675) omits all client-targeted 0x00f0 frames (shake_camera in effects, landing_wait, landed, takeoff_wait, aloft)."
+  },
+  {
+    "match": "content/animation_target_kind/missing/on_a_turf",
+    "class": "a",
+    "reason": "Unsent animate() target kind (turf): animate(floor, color=...) in session_course.dm effects sends no 0x00f0 because Server::send_animations (src/net/server.rs:5670-5675) skips turf targets."
+  },
+  {
+    "match": "content/animated_alpha/missing/on_a_turf_plane_-6_layer_1e_04_matrix_False",
+    "class": "a",
+    "reason": "Unsent animate() target kind (turf): Server::send_animations (src/net/server.rs:5670-5675) skips turf targets."
+  },
+  {
+    "match": "content/animation/missing/on_a_turf_2_step_s_loop_1",
+    "class": "a",
+    "reason": "Unsent animate() target kind (turf): Server::send_animations (src/net/server.rs:5670-5675) omits turf 0x00f0 animation in effects."
+  },
+  {
+    "match": "content/animated_alpha/differs/on_a_image_plane_-4_layer_2.[89]99_matrix_False",
+    "class": "a",
+    "reason": "Filter animate() supersedes owner animation: tutorial_highlights.dm:476-487 calls animate(outline, alpha=110) then animate(outline.filters[1..2]); start_sequence (src/runtime/animate.rs:702,989-1008) stores filter steps on target.owner without ANIMATION_PARALLEL, wiping the outline alpha pulse (255<->110) and first filter colour pulse."
+  },
+  {
+    "match": "content/animation/missing/on_a_image_6_step_s_loop_-1_1",
+    "class": "a",
+    "reason": "Filter animate() supersedes owner animation: stock sends all 6 parallel steps (outline alpha + outline filter colour + drop_shadow size) in one 0x00f0; ours splits and overwrites earlier sequences with fresh=1 (src/runtime/animate.rs:989-1008)."
+  },
+  {
+    "match": "content/animation/extra/on_a_image_1_step_s_loop_-1",
+    "class": "a",
+    "reason": "Filter animate() supersedes owner animation: each tutorial_highlights filter animate() call emits a separate fresh=1 1-step 0x00f0 that wipes the previous sequence (src/runtime/animate.rs:989-1008, src/net/server.rs)."
+  },
+  {
+    "match": "content/look_with_filters/differs/plane_-4_*_filter_kinds_2_3",
+    "class": "a",
+    "reason": "Tutorial highlight drop_shadow filter initial appearance differs (n1=2.0 vs stock 4.0) because filter animate() sequences are split and superseded instead of packed parallel with the image's final filter state (src/runtime/animate.rs:989-1008)."
+  },
+  {
+    "match": "content/verb_defined/missing/*",
+    "class": "a",
+    "reason": "Wide verb IDs (proc_id >= 65536) dropped: build_verb_frames (src/main.rs:2365 u16::try_from), ServerConfig.verb_definitions (HashMap<u16, Vec<u8>>, src/net/server.rs:479), and live_verb_ids/verbs_for_class (Vec<u16>, src/net/wire.rs:1823,1830) truncate/skip every verb with proc_id >= 65536 (Remove IV Container 67730, Toggle Mode 67731, Empty gibber 70654, Eject Contents 70805)."
+  },
+  {
+    "match": "content/stat_panel_message/differs/init_verbs",
+    "class": "a",
+    "reason": "verb.category returns empty string instead of null (and verb.hidden returns null) in src/runtime/execute.rs:7864-7865 and src/runtime/proc_refs.rs:65; client/proc/init_verbs() (client_procs.dm:1094) treats istext(\"\") as true and leaks 32 hidden internal verbs (keyDown, .update_ping, etc.) into a blank \"\" stat-panel tab."
+  },
+  {
+    "match": "types/missing/0x00c[9ab]",
+    "class": "a",
+    "reason": "Remote turf messages (0x00ca look, 0x00cb area, 0x00c9 remove) are never sent; Server::project_objects (src/net/server.rs) only sends movables inside cache_rect and MapLink::sync_vis (src/net/server/map_link.rs:382) uses 0x00f1 instead."
+  },
+  {
+    "match": "content/animated_alpha/missing/on_a_object_plane_23_layer_2.05_matrix_False",
+    "class": "a",
+    "reason": "Large multi-tile overlay object culled: /obj/effect/abstract/landing_proxy (landing_animation.dm:504-609) anchored at hull centre (34,26,3) is outside cache_rect from helm (60,27,3), so Server::project_objects culls it (no overlay bounding-box visibility check or 0x00ca remote turf)."
+  },
+  {
+    "match": "content/animated_alpha/missing/on_a_object_plane_-4_layer_2.07_matrix_False",
+    "class": "a",
+    "reason": "Large multi-tile overlay object culled: /obj/effect/abstract/landing_shadow (landing_animation.dm:617-658) anchored at hull centre (34,26,3) is outside cache_rect from helm (60,27,3) and dropped by Server::project_objects."
+  },
+  {
+    "match": "content/look_with_filters/missing/plane_-4_unnamed_filter_kinds_1",
+    "class": "a",
+    "reason": "Large multi-tile overlay object culled: /obj/effect/abstract/landing_shadow's gauss_blur_filter(size=8) (landing_animation.dm:657) is absent because landing_shadow is culled by Server::project_objects."
+  },
+  {
+    "match": "content/look_with_filters/missing/plane_-19_unnamed_filter_kinds_1",
+    "class": "a",
+    "reason": "Associative param list assigned to mutable_appearance.filters dropped: landing_view_shadow_look() (landing_view_sky.dm:190) writes look.filters = gauss_blur_filter(size=12) (an associative list, not filter()); Vm::appearance_filters (src/runtime/appearance.rs:1010) and filter_record (src/net/wire.rs:1469) require is_filter() and drop the blur filter."
+  },
+  {
+    "match": "content/look_with_filters/extra/plane_35_unnamed_filter_kinds_7_no_icon",
+    "class": "a",
+    "reason": "Runtime filter mask icon dropped to 0xffff: hunger_bar (screen_objects.dm:1144,1162) attaches runtime icon(icon, \"hungerbar_mask\") to an alpha_mask_filter; filter_icon (src/net/wire.rs:1425) misses on first build and Server::declare_vm_resources (src/net/server.rs:6200-6239) only republishes overlay misses, leaving the HUD mask icon at 0xffff."
+  },
+  {
+    "match": "types/missing/0x000a",
+    "class": "a",
+    "reason": "0x000a inventory delta (usr.contents) is unimplemented in src/net/server.rs (docs/NETWORK-TODO.md:126); starting gear, wrench pickup, and wrench drop emit no 0x000a."
+  },
+  {
+    "match": "content/flick/missing/state_character_setup_enabled_obj",
+    "class": "a",
+    "reason": "flick() dropped during login / before atom sync: new_player.dm:209,240,394 calls flick(\"[base_icon_state]_enabled\", src) before sent_refresh; Server::send_flick (src/net/server.rs:5615) skips !c.sent_refresh and MapLink::flick (src/net/server/map_link.rs:892) drops unheld/unmapped atoms."
+  },
+  {
+    "match": "content/animated_alpha/missing/on_a_object_plane_*_layer_3_matrix_False",
+    "class": "a",
+    "reason": "Login/relogin HUD and plane-master animations dropped: plane_master animate() calls during /client/New() and /mob/dead/new_player/Login() are drained by Server::send_animations (src/net/server.rs:5637) before sent_refresh/hud_by_object exists and never replayed in send_world_burst."
+  },
+  {
+    "match": "content/animated_alpha/missing/on_a_object_plane_*_layer_2.002e_04_matrix_False",
+    "class": "a",
+    "reason": "Login/relogin plane-master animations dropped: same Server::send_animations / send_world_burst ordering defect during login and relogin."
+  },
+  {
+    "match": "content/animation/missing/on_a_object_2_step_s_loop_-1_1",
+    "class": "a",
+    "reason": "Relogin HUD animation dropped: same Server::send_animations / send_world_burst defect omits the 2-step looping HUD animation on reconnect."
+  },
+  {
+    "match": "content/winset/differs/datum_verbs_menu_Preferences_name_parent",
+    "class": "a",
+    "reason": "Blank top menu bar label: /client/proc/initialize_menus() (client_procs.dm:1112-1116) expects \"[topmenu]\" on a nameless /datum/verbs/menu/Preferences to stringify to its type path; RustDream stringifies it to \"\", sending winset name= instead of name=Preferences."
+  },
+  {
+    "match": "content/skin_resource/*",
+    "class": "a",
+    "reason": "world.hub omitted from 0x00ef skin resource: build_server_config (src/main.rs:2305-2307) only sets config.hub from --hub CLI arg instead of reading compiled world.hub (\"Exadv1.spacestation13\")."
+  },
+  {
+    "match": "content/skin_text/*",
+    "class": "a",
+    "reason": "world.hub omitted from 0x00af skin text: build_server_config (src/main.rs:2305-2307) leaves config.hub empty instead of reading compiled world.hub (\"Exadv1.spacestation13\")."
+  },
+  {
+    "match": "content/map_bounds_and_view/missing/*",
+    "class": "a",
+    "reason": "0x003e bounds never widens overscan margin for camera shake/pixel offsets and skips join_wait resync: WireWorld::bounds_body_with (src/net/wire.rs:3717-3734) hardcodes marker=2 (win 31x27 view 23x19) instead of expanding to marker=3 (win 33x29 view 25x21) during shake_camera()."
+  },
+  {
+    "match": "content/client_config/*",
+    "class": "a",
+    "reason": "0x003b client config differences: build_server_config (src/main.rs:2324) sends raw DMB flags 0x61e6050d without DD's runtime 0x00012000 bits, Server::client_config (src/net/server.rs:7144) sets local=1/1 for loopback peers, and Server::sync_perspective (src/net/server.rs:7185) coalesces same-tick EYE_PERSPECTIVE toggles in join_wait."
+  },
+  {
+    "match": "content/winset/extra/no_control_command",
+    "class": "a",
+    "reason": "SSserver_maint .update_ping burst storm (312 vs stock 87): during lobby and joined, round(TICK_USAGE + tick_precentage) < TICK_USAGE makes MC_TICK_CHECK pause SSserver_maint while its non-popping loop (server_maint.dm:69-84) re-sends up to 19 .update_ping winsets per tick until TICK_USAGE hits 70% (world.tick_usage, src/runtime/state.rs:575-586)."
+  },
+  {
+    "match": "counts/0x00a8",
+    "class": "a",
+    "reason": "LEAD-NOTE-1 0x00a8 winset flood: SSserver_maint .update_ping pause-loop storm sends 141 winsets in lobby (stock 11/5) and 98 in joined (stock 2/3)."
+  },
+  {
+    "match": "rates/idle/0x00a8",
+    "class": "a",
+    "reason": "LEAD-NOTE-1 0x00a8 winset rate: SSserver_maint .update_ping burst in lobby raises idle winset rate to 3.7/s vs stock 0.3-0.4/s."
+  },
+  {
+    "match": "content/winget/extra/*",
+    "class": "a",
+    "reason": "winexists() parked during /client/New(): Server::send_winget_query (src/net/server.rs:6253-6266) sends 0x00a9 during StartingClient instead of returning \"\" immediately before world burst as stock does, doubling 0x00a9 queries for statbrowser, browseroutput, and tgui_say."
+  },
+  {
+    "match": "content/winset/missing/*_on-close",
+    "class": "a",
+    "reason": "Consequence of winexists() running during /client/New() (src/net/server.rs:6253): winexists(\"statbrowser\"/\"browseroutput\") returns \"BROWSER\" during initial initialize() (tgui_window.dm:120-123), skipping on-close winsets that stock sends before handshake completes."
+  },
+  {
+    "match": "content/page_message/extra/browseroutput_asset_*",
+    "class": "a",
+    "reason": "Consequence of winexists() parking /client/New() (src/net/server.rs:6253): browseroutput asset mappings and stylesheet are pushed an extra time during login/reconnect (9 vs 6 mappings, 3 vs 2 stylesheets)."
+  },
+  {
+    "match": "counts/0x00fe",
+    "class": "a",
+    "reason": "Consequence of winexists() / reconnect browseroutput re-init: 7 browse_rsc font files are re-offered in returned (stock 0/0 vs 7)."
+  },
+  {
+    "match": "content/stat_panel/*",
+    "class": "a",
+    "reason": "Legacy 0x006a stat panel statobj flag (0x01) omitted on mob swap in joined (flags 0x08 instead of 0x09) and shifted into login/relogin in src/net/server.rs stat_frame_body."
+  },
+  {
+    "match": "content/image_changed/extra/*",
+    "class": "b",
+    "reason": "WP-222 diff #3 (packaging): Server::send_animation_frames_with (src/net/server.rs) interleaves each animate() call on landing/takeoff images with a 0x0035 image modify and 1-step 0x00f0, where stock packs the whole chain into one 0x00f0 before sending the image."
+  },
+  {
+    "match": "content/image_shown/extra/*",
+    "class": "b",
+    "reason": "WP-222 diff #3 (packaging): landing/takeoff images are announced twice on ours (before and after animation interleaving) against once on stock; same final image states."
+  },
+  {
+    "match": "content/animation/missing/on_a_image_*",
+    "class": "b",
+    "reason": "WP-222 diff #3 & #4 (packaging): stock packs landing/takeoff image animation chains into 19-52 step 0x00f0 frames and sends trailing 0-step empty fresh frames; ours sends 1-step appended frames and omits empty trailing frames."
+  },
+  {
+    "match": "content/animation/missing/on_a_object_0_step_s_loop_-",
+    "class": "b",
+    "reason": "WP-222 diff #4 (packaging): stock sends trailing 0-step empty fresh 0x00f0 frames ~0.35 s after object animation chains finish; ours omits them with identical final look."
+  },
+  {
+    "match": "content/animation/missing/on_a_mob_0_step_s_loop_-",
+    "class": "b",
+    "reason": "WP-222 diff #4 (packaging): stock sends a trailing 0-step empty fresh 0x00f0 frame on the mob after animation finish; ours omits it."
+  },
+  {
+    "match": "content/animation/extra/on_a_object_14_step_s_loop_1",
+    "class": "b",
+    "reason": "WP-222 diff #6 (packaging/sampling): landing sky curve sampling differs by 1-2 steps per layer with descent duration phase."
+  },
+  {
+    "match": "content/animation/extra/on_a_object_26_step_s_loop_1",
+    "class": "b",
+    "reason": "WP-222 diff #6 (packaging/sampling): landing sky curve sampling yields 26-step chains on ours where stock sampled 25/27 steps."
+  },
+  {
+    "match": "content/animation/missing/on_a_object_220_step_s_loop_-1_1",
+    "class": "b",
+    "reason": "Eyelid blinking loop pruning (_eyes.dm:419, BLINK_LOOPS=5 -> 20 steps/call): stock accumulates 11 superseded infinite-loop blink chains (220 steps); RustDream start_sequence (src/runtime/animate.rs:999-1005) prunes superseded chains down to 2 (40 steps) or 1 (20 steps)."
+  },
+  {
+    "match": "content/animation/extra/on_a_object_[24]0_step_s_loop_-1_1",
+    "class": "b",
+    "reason": "Eyelid blinking loop pruning: 40-step (joined, 2 chains) and 20-step (relogin, 1 chain) equivalents of stock's 220-step accumulated blink chain."
+  },
+  {
+    "match": "content/look_with_filters/differs/plane_*_Lighting_plate_##_filter_kinds_7_src_9_9",
+    "class": "b",
+    "reason": "Lighting plate's third (static color matrix) filter carries wire tag byte flags=2 on ours vs flags=1 on stock (src/net/wire.rs:1474); filter parameters and matrix are identical."
+  },
+  {
+    "match": "content/file_sent_for_a_page/differs/asset._hash_.*",
+    "class": "b",
+    "reason": "Both servers send 49 browse_rsc assets; 9 runtime-generated spritesheet/icon assets (7 png, 1 css, 1 json) have different MD5 hashes due to rust_g64.dll / RustDream PNG and JSON encoding byte differences."
+  },
+  {
+    "match": "content/client_binding/missing/sent",
+    "class": "b",
+    "reason": "Stock sends 4 0x0038 client-binding frames during login and relogin against 3 on ours; final binding and Shift toggle counts (106, 98) match."
+  },
+  {
+    "match": "content/verb_defined/extra_eager",
+    "class": "b",
+    "reason": "LEAD-NOTE-1 0x0011 verb count: RustDream eagerly sends all 520 DMB /verb/ definitions in send_init_burst (src/net/server.rs:7123) where stock sends ~103 lazily on demand; DreamSeeker only shows verbs listed in 0x0026."
+  },
+  {
+    "match": "counts/0x000e",
+    "class": "b",
+    "reason": "Dynamic resource list batching and phase timing: fast native planet generation shifts chart 0x000e declarations from chart_wait into chart, and window_crafting declares runtime icon resources via 0x000e."
+  },
+  {
+    "match": "counts/0x00f1",
+    "class": "b",
+    "reason": "LEAD-NOTE-1 0x00f1 cell refresh packaging: MapLink::send_cell (src/net/server/map_tick.rs:227) emits one 14-byte 0x00f1 frame per changed turf instead of batching all changed cells in a tick into one multi-cell frame like stock."
+  },
+  {
+    "match": "rates/idle/0x00f1",
+    "class": "b",
+    "reason": "LEAD-NOTE-1 0x00f1 rate: 8.6 frames/s vs stock 0.3/s at the same byte rate (164 B/s vs 149-178 B/s) because changed turfs are sent 1 cell per frame instead of batched."
+  },
+  {
+    "match": "rates/walking/0x0026",
+    "class": "b",
+    "reason": "LEAD-NOTE-1 0x0026 appearance rate while walking: ~1.7-2x stock frame and byte rate (25.2/s vs 14.4-14.9/s) because directional mob/overlay appearances are released and re-sent instead of retained per connection."
+  },
+  {
+    "match": "rates/idle/0x0026",
+    "class": "b",
+    "reason": "LEAD-NOTE-1 0x0026 appearance rate while idle: 28.7/s vs stock 7.1-14.4/s (similar byte rate 2944 vs 766-2704 B/s), driven by landing image-animation interleaving in aloft and appearance recycling."
+  },
+  {
+    "match": "counts/0x0026",
+    "class": "b",
+    "reason": "Appearance frame count differs across phases from per-turn mob appearance re-sends, Shift repeats, and landing image-animation interleaving."
+  },
+  {
+    "match": "counts/0x0008",
+    "class": "b",
+    "reason": "LEAD-NOTE-1 0x0008 in-view batching: ours sends smaller per-mutation in-view deltas during walk/walk_keys/shift_walk/ctrl_walk (22-35 frames vs stock 5-19)."
+  },
+  {
+    "match": "counts/0x0007",
+    "class": "b",
+    "reason": "Stock sends 38 empty 17-byte 0x0007 worldstate frames alongside Shift 0x0038 client-bind toggles; ours does not send empty 0x0007 on pointer toggles."
+  },
+  {
+    "match": "rates/keys/0x0007",
+    "class": "b",
+    "reason": "Stock sends empty 17-byte 0x0007 frames at 4.1/s during Shift key holds alongside 0x0038; ours sends 0/s."
+  },
+  {
+    "match": "counts/0x0009",
+    "class": "b",
+    "reason": "Ours sends 3-4 extra 0x0009 mob look updates on turn/alt_walk/click_map when mob appearance/dir refreshes separately from 0x0007."
+  },
+  {
+    "match": "counts/0x0011",
+    "class": "b",
+    "reason": "LEAD-NOTE-1 0x0011 lazy vs eager timing: stock sends 20 lazy 0x0011 verb definitions in joined; ours sent them eagerly at login."
+  },
+  {
+    "match": "counts/0x0035",
+    "class": "b",
+    "reason": "WP-222 diff #3: ours interleaves 418 0x0035 image-modify frames in aloft with image animation steps where stock packs them into 0x00f0."
+  },
+  {
+    "match": "rates/idle/0x0035",
+    "class": "b",
+    "reason": "WP-222 diff #3: 10.7/s 0x0035 image-modify frames in aloft (pooled in idle) from per-step image animation interleaving."
+  },
+  {
+    "match": "counts/0x0076",
+    "class": "b",
+    "reason": "HUD delta batching in joined: ours batches into 3 0x0076 frames (with the initial human HUD flushed at the end of join_wait) against 10 on stock; end-of-phase screen state is 100% identical."
+  },
+  {
+    "match": "counts/0x00d8",
+    "class": "b",
+    "reason": "vis_contents refresh cadence during walking phases (3 vs 0) from per-step cache updates."
+  },
+  {
+    "match": "counts/0x00f0",
+    "class": "b",
+    "reason": "Combined effect of WP-222 diff #3 (per-step image animations), diff #4 (omitted 0-step trailing frames), unsent client/turf targets, and dropped login plane-master animations."
+  },
+  {
+    "match": "rates/idle/0x00f0",
+    "class": "b",
+    "reason": "WP-222 diff #3: 11.4/s 0x00f0 frames in idle (driven by aloft per-step image animations) vs stock 1.7-2.6/s."
+  },
+  {
+    "match": "order/*",
+    "class": "b",
+    "reason": "First-appearance frame order in login, joined, and relogin differs because ours pre-sends 0x0011 verb definitions and flushes winexists/sound/HUD in a different order than stock."
+  },
+  {
+    "match": "content/chat_line/*/untyped_Orbital_survey_of_Lava_Planet_I_underway*",
+    "class": "c",
+    "reason": "Intentional Voidcrew game difference: under RUSTYOND_TILES=all native planet generation (~2.7 s), Voidcrew omits the classic \"Mapping a surface takes about a minute.\" warning."
+  },
+  {
+    "match": "content/text_output/*/Orbital_survey_of_Lava_Planet_I_underway*",
+    "class": "c",
+    "reason": "Intentional Voidcrew game difference: plain text mirror of the native-planet survey message above."
+  },
+  {
+    "match": "content/page_message/missing/browseroutput_ping_soft",
+    "class": "c",
+    "reason": "Session duration difference: stock's classic planet survey took ~34 s vs ~2.7 s on ours, so the 5 s tgui_panel ping/soft heartbeat fired ~7 fewer times on ours (55 vs 62)."
+  },
+  {
+    "match": "content/tgui_window_message/*",
+    "class": "c",
+    "reason": "Periodic 1-second SStgui update timer boundary jitter (+/-1 update per open window across LobbyTerminal, LanguageMenu, PersonalCrafting, TutorialChecklist)."
+  },
+  {
+    "match": "content/winset/missing/no_control_input.focus",
+    "class": "c",
+    "reason": "Tick-phase jitter: one click (window_crafting) hit TRY_QUEUE_VERB (client_procs.dm:900) on ours-a, deferring _Click before input.focus=false (16 vs 17)."
+  },
+  {
+    "match": "content/animation_target_kind/extra/on_a_mob",
+    "class": "c",
+    "reason": "Native planet-generator branch noise: a floating Lavaland watcher fauna mob (watcher.dm) spawned in viewport during landed on the native-generated planet, adding a second mob animation (and the player's own spawn float fired 10 ms earlier in join_wait vs joined)."
+  },
+  {
+    "match": "content/animated_alpha/extra/on_a_mob_plane_-4_layer_4_matrix_False",
+    "class": "c",
+    "reason": "Native planet-generator branch noise: floating Lavaland watcher fauna mob (watcher.dm) in viewport during landed on the native-generated planet."
+  },
+  {
+    "match": "content/animation/extra/on_a_mob_2_step_s_loop_-1_1",
+    "class": "c",
+    "reason": "Native planet-generator branch noise: 2-step floating animation of the Lavaland watcher fauna mob (watcher.dm) during landed."
+  },
+  {
+    "match": "content/animated_alpha/extra/on_a_object_plane_23_layer_101_matrix_False",
+    "class": "c",
+    "reason": "RNG dust puff: landing_dust (LANDING_DUST_CHANCE=20%, layer 101) spawned in view during takeoff_wait on ours-a."
+  }
+]
