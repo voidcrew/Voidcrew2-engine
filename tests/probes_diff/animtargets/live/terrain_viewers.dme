@@ -9,10 +9,10 @@
 	turf = /turf/check_tile
 
 /turf/check_tile
-	icon = '../icon.dmi'
+	icon = 'icon.dmi'
 
 /obj/anchor
-	icon = '../icon.dmi'
+	icon = 'icon.dmi'
 
 var/global/list/viewers = list()
 
@@ -21,7 +21,7 @@ var/global/list/viewers = list()
 	loc = locate(5, 5, 1)
 	viewers += client
 	var/number = viewers.len
-	var/image/anchor = image('../icon.dmi', locate(number + 1, 5, 1))
+	var/image/anchor = image('icon.dmi', locate(number + 1, 5, 1))
 	anchor.name = "private of viewer [number]"
 	client.images += anchor
 	src << output("WP226 viewer [number]", "rdmark")

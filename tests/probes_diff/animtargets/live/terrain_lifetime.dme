@@ -9,10 +9,10 @@
 	turf = /turf/check_tile
 
 /turf/check_tile
-	icon = '../icon.dmi'
+	icon = 'icon.dmi'
 
 /obj/turf_token
-	icon = '../icon.dmi'
+	icon = 'icon.dmi'
 
 var/global/control_start
 var/global/visits = 0
@@ -36,8 +36,8 @@ var/global/visits = 0
 	var/turf/held_occupied = locate(4, 4, 1)
 	new /obj/turf_token(held_occupied)
 	new /obj/turf_token(locate(5, 4, 1))
-	client.images += image('../icon.dmi', locate(6, 4, 1))
-	client.images += image('../icon.dmi', locate(7, 4, 1))
+	client.images += image('icon.dmi', locate(6, 4, 1))
+	client.images += image('icon.dmi', locate(7, 4, 1))
 	new /obj/turf_token(locate(7, 4, 1))
 	src << output("WP226 control-lifetime [world.time]", "rdmark")
 	for(var/x in list(5, 3, 6, 4, 7, 2))
