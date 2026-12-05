@@ -49,6 +49,10 @@ const TIMELINE_SECONDS: usize = 1800;
 #[derive(Default)]
 struct Timeline {
     enabled: bool,
+    /// From the first game config, excluding the opening exchange and any link destination.
+    game_started: bool,
+    sequence: Vec<(u64, u16, usize, String)>,
+    sequence_omitted: usize,
     seconds: Vec<BTreeMap<u16, u32>>,
     timing: Vec<(f64, u32, u32)>,
     ready_ms: Option<f64>,
@@ -57,6 +61,25 @@ struct Timeline {
 }
 
 impl Timeline {
+    fn record_game_frame(&mut self, frame: &Frame, key: u32, elapsed: Duration) -> Result<(), String> {
+        if !self.enabled { return Ok(()); }
+        self.game_started |= frame.typ == S2C_CONFIG;
+        if !self.game_started { return Ok(()); }
+        if frame.typ == WORLD_REBOOT {
+            self.game_started = false;
+        }
+        if self.sequence.len() >= 8192 {
+            self.sequence_omitted += 1;
+            return Ok(());
+        }
+        use sha1::{Digest, Sha1};
+        let body = decrypt_body(&frame.payload, key)
+            .map_err(|_| format!("timeline checksum for 0x{:04x}", frame.typ))?;
+        let digest = if frame.typ == S2C_LINK { String::new() } else { format!("{:x}", Sha1::digest(&body)) };
+        self.sequence.push((elapsed.as_millis() as u64, frame.typ, body.len(), digest));
+        Ok(())
+    }
+
     fn frame(&mut self, typ: u16, since: Duration) {
         if !self.enabled { return; }
         let second = since.as_secs() as usize;
@@ -67,6 +90,7 @@ impl Timeline {
     fn interface(&mut self, ms: f64, typ: u16, body: &[u8]) {
         if !self.enabled || self.interface.len() >= 4096 { return; }
         let text = match typ {
+            S2C_LINK => String::from("redirect"),
             S2C_SKIN_TEXT => format!("{} bytes", body.len()),
             _ => {
                 // Control and property cstrings; the rest of the body is not shown.
@@ -95,7 +119,7 @@ impl Timeline {
         let per_second: serde_json::Map<String, Value> =
             kinds.into_iter().map(|(typ, row)| (format!("0x{typ:04x}"), json!(row))).collect();
         json!({"ready_ms": self.ready_ms, "timing": self.timing, "per_second": per_second,
-            "interface": self.interface})
+            "interface": self.interface, "sequence": self.sequence, "sequence_omitted": self.sequence_omitted})
     }
 }
 
@@ -487,6 +511,7 @@ impl Link {
     }
 
     fn receive(&mut self, frame: Frame, now: Instant, stats: &mut Stats) -> Result<(), String> {
+        stats.timeline.record_game_frame(&frame, self.key, now.duration_since(self.started))?;
         let typ = frame.typ;
         if typ == S2C_APPEARANCE {
             if let Some(seen) = &mut self.appearance_bodies {
