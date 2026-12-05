@@ -6124,7 +6124,7 @@ impl Server {
         let body = measure_text_query(text, style, width, req);
         let mut delivered = false;
         for c in &mut self.clients {
-            if c.phase == Phase::Active && c.vm_client == Some(client) {
+            if matches!(c.phase, Phase::Active | Phase::StartingClient) && c.vm_client == Some(client) {
                 c.send(S2C_MEASURE_TEXT, &body);
                 delivered = true;
             }
@@ -6664,7 +6664,10 @@ impl Server {
         if self.clients[idx].phase == Phase::StartingClient {
             // IsBanned accepted this player. Only the resource loader and replies
             // to this link's skin queries may run while client/New is parked.
-            if self.clients[idx].res_listed && matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET | C2S_KEEPALIVE | C2S_SYNC_MARKER) {
+            // Both queries register their owning VM client before sending. A
+            // constructor can ask them even before it needs the resource list.
+            let query_reply = matches!(typ, C2S_MEASURE_TEXT | C2S_SOUND_QUERY);
+            if query_reply || (self.clients[idx].res_listed && matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET | C2S_KEEPALIVE | C2S_SYNC_MARKER)) {
                 let resources = self.config.resources.len() + self.dynamic_resources.len();
                 self.clients[idx].check_admitted_size(typ, f.payload.len(), &self.config.client_limits, resources)?;
                 return self.receive_command(idx, typ, plain);
@@ -9532,6 +9535,28 @@ mod tests {
     /// `winclone` and `winshow` from `client/New()` or `mob/Login()` reach a
     /// client the game is still constructing: after the interface, in the order
     /// the game sent them. The clear frame waits with the outputs.
+    #[test]
+    fn constructor_can_finish_measure_text_and_sound_queries() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut peer = MockClient::handshake(&mut server, addr);
+        server.clients[0].phase = Phase::StartingClient;
+        server.clients[0].vm_client = Some(17);
+        server.send_measure_text_query(17, "hello", "", 0, 30);
+        server.send_sound_query(17, 31);
+        server.poll(Duration::ZERO).unwrap();
+        let frames = peer.read_until(S2C_SOUND_QUERY);
+        assert!(frames.iter().any(|(typ, _)| *typ == S2C_MEASURE_TEXT));
+        peer.send(&mut server, C2S_MEASURE_TEXT, &Writer::new().u16le(24).u16le(16).u32le(30).finish());
+        peer.send(&mut server, C2S_SOUND_QUERY, &Writer::new().u32le(31).u16le(0).finish());
+        let replies = server.take_prompt_replies();
+        assert_eq!(replies.iter().map(|r| r.id).collect::<Vec<_>>(), [30, 31]);
+        assert_eq!(server.clients[0].phase, Phase::StartingClient);
+    }
+
     #[test]
     fn initial_config_and_verb_definitions_include_constructor_changes() {
         let mut server = Server::bind(ServerConfig {
