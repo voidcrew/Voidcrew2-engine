@@ -302,6 +302,11 @@ impl Vm<'_> {
     }
 
     fn filter_parameter(&self, f: &Frame, kind: &str, name: &str, value: Val) -> Result<Val, String> {
+        if name == "icon" {
+            // A filter holds the resource as it was when assigned. Queue the
+            // snapshot before the first appearance referencing it is published.
+            return Ok(self.appearance_icon(value));
+        }
         if name == "color" && matches!(kind, "color" | "rays" | "layer") {
             let matrix = self.filter_matrix(f, value);
             return Ok(Val { tag: 0x28, data: f.push_list(matrix.into_iter().map(Val::num).collect()) });
@@ -1135,6 +1140,30 @@ mod tests {
             assert_eq!(vm.field_by_name(filter, "size"), Some(Val::num(12.0)));
             f.lists().set(descriptor, text("size"), Val::num(2.0));
             assert_eq!(vm.field_by_name(filter, "size"), Some(Val::num(12.0)));
+        });
+    }
+
+    #[test]
+    fn runtime_filter_icon_is_pending_before_the_first_look_is_built() {
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(WORLD, 0);
+            let bytes = include_bytes!("../../tests/probes_diff/filterparamsicon/tile.dmi");
+            let source = vm.icon_store.cache_resource("tile.dmi".into(), bytes.to_vec());
+            let icon = vm.icon_new(&[source]).unwrap();
+            let mask = vm.scale_icon(icon, 7, 9).unwrap();
+            let args = Val { tag: 0x28, data: f.push_list(Vec::new()) };
+            let text = |name: &str| Val { tag: 6, data: vm.alloc_name(name) };
+            f.lists().set(args.data, text("type"), text("alpha"));
+            f.lists().set(args.data, text("icon"), mask);
+            let filter = vm.make_filter(&f, args).unwrap();
+            let resource = vm.filter_read(&f, filter, vm.icon_field).unwrap();
+            assert_eq!(resource.tag, 0x0c);
+            let pending = vm.icon_store.take_client_pending();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].0, resource.data);
+            vm.icon_store.set_client_ordinal(resource.data, 12);
+            assert_eq!(vm.icon_store.client_ordinal(resource.data), Some(12));
+            assert_eq!(vm.icon_store.missed_ordinals(), 0);
         });
     }
 

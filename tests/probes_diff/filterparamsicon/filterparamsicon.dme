@@ -1,0 +1,25 @@
+/proc/t1()
+	var/icon/mask = icon('tile.dmi')
+	mask.Scale(7, 9)
+	var/dm_filter/f = filter(type = "alpha", icon = mask)
+	var/icon/snapshot = icon(f.icon)
+	mask.Scale(2, 3)
+	var/icon/later = icon(f.icon)
+	return "[f.icon == mask]|[isfile(f.icon)]|[snapshot.Width()]x[snapshot.Height()]|[later.Width()]x[later.Height()]"
+
+/proc/t2()
+	var/icon/mask = icon('tile.dmi')
+	mask.Scale(5, 7)
+	var/obj/o = new
+	o.filters = filter(type = "layer")
+	var/dm_filter/f = o.filters[1]
+	f.icon = mask
+	mask.Scale(2, 3)
+	var/icon/copied = icon(f.icon)
+	return "[isfile(f.icon)]|[copied.Width()]x[copied.Height()]"
+
+/world/New()
+	var/out = ""
+	for(var/i in 1 to 2)
+		out += "T[i]=[call("/proc/t[i]")()]\n"
+	text2file(out, "oracle_filterparamsicon.txt")
