@@ -3687,7 +3687,8 @@ impl Server {
             && matches!(c.phase, Phase::StartingClient | Phase::Active))?;
         let world = self.world.as_mut()?;
         let mut sink = LiveOverlays::new(world);
-        let body = super::wire::client_appearance_body(vm, &self.config.resources, object, verbs, cursor, [0; 4], &mut sink)?;
+        let body = super::wire::client_appearance_body(vm, &self.config.resources, object, verbs, cursor,
+            [0; 4], vm.world.animations.client_matrix(object), &mut sink)?;
         let mut stale = sink.recycled;
         let (id, _, recycled) = world.intern_appearance(body);
         if recycled { stale.push(id); }
@@ -5741,7 +5742,8 @@ impl Server {
             let animatable = atom || image || client;
             // A filter animation records both the owner's fields and its attached filters.
             let mut build = |fields: Option<&std::rc::Rc<crate::runtime::animate::StepFields>>,
-                             filters: Option<&std::rc::Rc<crate::runtime::animate::FilterSnapshot>>|
+                             filters: Option<&std::rc::Rc<crate::runtime::animate::FilterSnapshot>>,
+                             client_matrix: Option<[f32; 6]>|
              -> Option<Vec<u8>> {
                 let recorded = super::wire::RecordedAppearance {
                     vm, object, fields: fields?, filters: filters.map_or(&[][..], |f| f.as_slice()),
@@ -5756,7 +5758,7 @@ impl Server {
                 let mut sink = LiveOverlays::new(world);
                 let body = if let Some((verbs, cursor)) = &client_look {
                     super::wire::client_appearance_body(&snapshot, &config.resources, object, verbs, *cursor,
-                        super::wire::pixel_offsets(&snapshot, object), &mut sink)
+                        super::wire::pixel_offsets(&snapshot, object), client_matrix, &mut sink)
                 } else if on_hud {
                     screen_appearance_body(&snapshot, &config.resources, object, &mut sink)
                 } else {
@@ -5783,9 +5785,11 @@ impl Server {
                     {
                         body.clone()
                     } else {
-                        build(step.from.as_ref(), step.from_filters.as_ref())
+                        build(step.from.as_ref(), step.from_filters.as_ref(), step.client_matrices.as_ref().and_then(|m| m[0]))
                     };
-                    let to = if kept { None } else { build(step.to.as_ref(), step.to_filters.as_ref()) };
+                    let to = if kept { None } else {
+                        build(step.to.as_ref(), step.to_filters.as_ref(), step.client_matrices.as_ref().and_then(|m| m[1]))
+                    };
                     last_to = match (&step.to, &step.to_filters) {
                         (Some(fields), None) if pure && !kept => Some((std::rc::Rc::clone(fields), to.clone())),
                         _ => None,
@@ -11368,6 +11372,33 @@ mod tests {
             server.send_animations(vm, Vec::new(), &HashMap::new());
             assert_eq!(frames(&server.clients[0]), expected);
             assert_eq!(frames(&server.clients[1]), expected);
+        });
+    }
+
+    #[test]
+    fn client_transform_only_writes_the_dm_value_but_keeps_the_displayed_matrix() {
+        crate::runtime::with_test_vm(|vm| {
+            let client = Val::object(vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]));
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            let first = [1., 0., 3., 0., 1., 4.];
+            let second = [2., 0., 1., 0., 2., -1.];
+            for (matrix, with_color) in [(first, true), (second, false)] {
+                let args = vm.lists().create(vec![client], false);
+                let transform = vm.new_matrix(&frame, matrix).unwrap();
+                vm.lists().set(args, Val { tag: 6, data: vm.transform_id }, transform);
+                if with_color {
+                    vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("color") }, Val { tag: 6, data: vm.alloc_name("#55bbff") });
+                }
+                vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("time") }, Val::num(3.));
+                vm.animate_op(&mut frame, Val { tag: 0x28, data: args }, 0).unwrap();
+            }
+            let dm_transform = vm.field_by_name(client, "transform").unwrap();
+            assert_eq!(vm.matrix_components(&frame, dm_transform), Some(second));
+            assert_eq!(vm.world.animations.client_matrix(client.data), Some(first));
+            let updates = vm.take_animations();
+            let steps = &updates[0].steps;
+            assert_eq!(**steps[0].client_matrices.as_ref().unwrap(), [None, Some(first)]);
+            assert_eq!(**steps[1].client_matrices.as_ref().unwrap(), [Some(first), Some(first)]);
         });
     }
 

@@ -3128,7 +3128,7 @@ fn own_mob_word(base: u32, moved: bool) -> u32 {
 /// carries 56 bytes, this record with the four colour bytes.
 pub(super) fn client_appearance_body<'a>(
     source: &impl AppearanceSource<'a>, resources: &[ResourceFile], client: u32, verbs: &[u16],
-    cursor: Val, pixel: [i16; 4], sink: &mut dyn OverlaySink,
+    cursor: Val, pixel: [i16; 4], transform: Option<[f32; 6]>, sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(world::APP_CLIENT)?;
     record.id = 0;
@@ -3137,7 +3137,7 @@ pub(super) fn client_appearance_body<'a>(
     // A desktop bind carries its offsets in the eye state. Only animation
     // endpoints put all four offsets directly on the client appearance.
     record.vars.pixel = pixel;
-    record.vars.transform = transform_any(source, client);
+    record.vars.transform = transform;
     let rgba = color_any(source, client);
     match color_value_own(source, client, rgba) {
         Some(ColorValue::Matrix(matrix)) => {

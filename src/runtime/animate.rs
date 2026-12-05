@@ -63,6 +63,8 @@ pub(crate) type StepFields = Fields;
 /// appearance that actually differs in the filter.
 pub(crate) type FilterSnapshot = Vec<(u32, Fields)>;
 
+pub(crate) type ClientMatrices = [Option<[f32; 6]>; 2];
+
 /// Pruning runs at least once per this many animate() calls, so a run with no net loop
 /// (probes, run-to-completion) keeps only live sequences.
 const PRUNE_EVERY: u32 = 256;
@@ -82,6 +84,9 @@ pub(crate) struct AnimStep {
     /// atom step; `Some` when animate() targeted a filter.
     pub(crate) from_filters: Option<Rc<FilterSnapshot>>,
     pub(crate) to_filters: Option<Rc<FilterSnapshot>>,
+    /// Private desktop transform at each endpoint. A plain transform-only
+    /// call goes through /client's var setter and keeps its displayed matrix.
+    pub(crate) client_matrices: Option<Rc<ClientMatrices>>,
     /// This step's time, in deciseconds.
     pub(crate) time: f32,
     /// On a sequence's first step: the sequence's total time.
@@ -140,6 +145,10 @@ pub(crate) struct AnimRegistry {
 }
 
 impl AnimRegistry {
+    pub(crate) fn client_matrix(&self, object: u32) -> Option<[f32; 6]> {
+        self.inner.borrow().client_matrices.get(&object).copied()
+    }
+
     pub(crate) fn assert_idle(&self) {
         drop(self.inner.borrow_mut());
     }
@@ -172,9 +181,11 @@ impl AnimRegistry {
 
     pub(crate) fn step_bytes(&self) -> usize {
         let registry = self.inner.borrow();
-        crate::engine::memory::map_bytes(&registry.objects) + registry.objects.values().map(|anim| {
+        crate::engine::memory::map_bytes(&registry.objects)
+            + crate::engine::memory::map_bytes(&registry.client_matrices) + registry.objects.values().map(|anim| {
             crate::engine::memory::vec_bytes(&anim.steps)
                 + anim.steps.iter().filter_map(|s| s.command.as_ref()).map(String::capacity).sum::<usize>()
+                + anim.steps.iter().filter(|s| s.client_matrices.is_some()).count() * size_of::<ClientMatrices>()
         }).sum::<usize>()
     }
 
@@ -213,6 +224,9 @@ struct Registry {
     /// not the atom that owns the step list.
     last: Option<(Target, u32)>,
     objects: HashMap<u32, ObjAnim>,
+    /// /client has no transform var of its own. The appearance setter used by
+    /// multi-var and relative calls can nevertheless transform its desktop.
+    client_matrices: HashMap<u32, [f32; 6]>,
     seq: u16,
     next_uid: u64,
     /// Objects whose list changed, and whether an animate() call changed it.
@@ -309,6 +323,7 @@ struct Target {
     write: u32,
     /// Object that owns the step list (the filter's owner).
     owner: u32,
+    client: bool,
 }
 
 impl Vm<'_> {
@@ -325,6 +340,7 @@ impl Vm<'_> {
     /// next publication so already published endpoints get their normal grace.
     pub(crate) fn forget_animation_target(&self, id: u32) {
         let mut registry = self.world.animations.inner.borrow_mut();
+        if !registry.client_matrices.is_empty() { registry.client_matrices.remove(&id); }
         if registry.last.is_some_and(|(target, _)| target.owner == id || target.write == id)
             && let Some((target, _)) = registry.last.take()
             && target.write != id {
@@ -413,6 +429,7 @@ impl Vm<'_> {
                         step.to = None;
                         step.from_filters = None;
                         step.to_filters = None;
+                        step.client_matrices = None;
                         published
                     }).collect()
                 }
@@ -545,11 +562,12 @@ impl Vm<'_> {
             if let Some(class) = f.heap().class_of(object.data) {
                 if self.is_filter(object) {
                     let owner = self.filter_owner(object).unwrap_or(object.data);
-                    return Ok(Target { write: object.data, owner });
+                    return Ok(Target { write: object.data, owner, client: false });
                 }
                 let atom = matches!(f.world.class_tags.get(class as usize), Some(0x08..=0x0B));
-                if atom || self.is_image_family(class) || self.class_is_client(class) {
-                    return Ok(Target { write: object.data, owner: object.data });
+                let client = !atom && self.class_is_client(class);
+                if atom || client || self.is_image_family(class) {
+                    return Ok(Target { write: object.data, owner: object.data, client });
                 }
                 // A datum: dd.exe names its own datum type code.
                 return Err(format!("invalid object type 33:{}", object.data));
@@ -658,6 +676,21 @@ impl Vm<'_> {
         written?;
         let to = self.fields_of(target.owner);
         let to_filters = filter_step.then(|| Rc::new(self.filter_snapshot(target.owner)));
+        let client_matrices = if target.client {
+            let mut registry = self.world.animations.inner.borrow_mut();
+            let before = registry.client_matrices.get(&target.owner).copied();
+            let appearance_write = args.vars.len() >= 2 || flags & ANIMATION_RELATIVE != 0;
+            let after = if args.source.is_some()
+                || (appearance_write && args.vars.iter().any(|(name, _)| name == "transform")) {
+                let matrix = self.field_by_name(Val::object(target.owner), "transform")
+                    .and_then(|value| self.matrix_components(f, value))
+                    .filter(|m| *m != [1., 0., 0., 0., 1., 0.]);
+                if let Some(m) = matrix { registry.client_matrices.insert(target.owner, m); }
+                else { registry.client_matrices.remove(&target.owner); }
+                matrix
+            } else { before };
+            (before.is_some() || after.is_some()).then(|| Rc::new([before, after]))
+        } else { None };
         // dd.exe publishes one appearance change per animate() call, after all
         // of its vars have taken their final values. Deferred per-var writes in
         // image_write_done are skipped while ANIMATE_WRITE is set.
@@ -689,6 +722,7 @@ impl Vm<'_> {
                 to: Some(Rc::new(to)),
                 from_filters,
                 to_filters,
+                client_matrices,
                 time: step_time,
                 duration: step_time,
                 loops: 1,
@@ -1117,6 +1151,7 @@ mod tests {
             to: None,
             from_filters: None,
             to_filters: None,
+            client_matrices: None,
             time: 1.0,
             duration: 1.0,
             loops: 1,
@@ -1146,7 +1181,7 @@ mod tests {
                 });
                 registry.mark(id, true);
             }
-            registry.last = Some((Target { write: child, owner: child }, vm.creation_of(child)));
+            registry.last = Some((Target { write: child, owner: child, client: false }, vm.creation_of(child)));
             drop(registry);
             vm.delete_movable(&f, parent);
             let updates = vm.take_animations();
