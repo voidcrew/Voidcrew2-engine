@@ -157,6 +157,7 @@ fn transfer(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         globals,
         blacklist_slot: class.and_then(|c| vm.class_static_slot(c, "blacklisted_automated_baseturfs")),
         ruin_holds_slot: class.and_then(|c| vm.class_static_slot(c, "rd_ruin_holds_by_z")),
+        clients_slot: class.and_then(|c| vm.class_static_slot(c, "clients")),
         floor: vm.text_to_path("/turf/open/floor"),
         wall: vm.text_to_path("/turf/closed/wall"),
         wet_floor: vm.text_to_path("/datum/component/wet_floor"),
@@ -201,6 +202,7 @@ struct Transfer<'v, 'a> {
     globals: Val,
     blacklist_slot: Option<usize>,
     ruin_holds_slot: Option<usize>,
+    clients_slot: Option<usize>,
     floor: Val,
     wall: Val,
     wet_floor: Val,
@@ -211,6 +213,36 @@ impl Transfer<'_, '_> {
         self.vm
             .field_by_name(object, field)
             .unwrap_or_else(Val::null)
+    }
+
+    /// Whether `atom` is some client's mob or eye (`client.eye || client.mob`), or holds
+    /// one somewhere up its loc chain: the movers rd_ruin_blocks_move() looks at. Read
+    /// at the moment of each move, as the DM check does. Unknown shapes answer true.
+    fn carries_client(&self, atom: Val) -> bool {
+        let clients = self.controller_member(self.clients_slot, "clients");
+        if clients.tag != 0x28 {
+            return true;
+        }
+        for client in self.caller.lists().items(clients.data) {
+            let body = self.read(client, "mob");
+            let eye = self.read(client, "eye");
+            let eye = if self.vm.truthy(&eye) { eye } else { body };
+            for watched in [body, eye] {
+                let mut at = watched;
+                let mut steps = 0;
+                while at.tag == 0x29 {
+                    if at == atom {
+                        return true;
+                    }
+                    steps += 1;
+                    if steps > 64 {
+                        return true;
+                    }
+                    at = self.loc(at);
+                }
+            }
+        }
+        false
     }
 
     fn controller_member(&self, slot: Option<usize>, field: &str) -> Val {
@@ -447,8 +479,10 @@ impl Transfer<'_, '_> {
                 )?;
             } else if r.from != r.to {
                 let holds = self.controller_member(self.ruin_holds_slot, "rd_ruin_holds_by_z");
+                // rd_ruin_blocks_move() can only refuse a mover that is, or holds, a client's
+                // mob or eye; for every other mover the base abstract_move goes straight on.
                 if holds.tag == 0x28
-                    && self.caller.lists().len(holds.data) == 0
+                    && (self.caller.lists().len(holds.data) == 0 || !self.carries_client(atom))
                     && !self.vm.truthy(&self.read(atom, "active_movement"))
                     && self.is_base(atom, "abstract_move", "/atom/movable/proc/abstract_move")
                     // abstract_move binds momentum_change by name after virtual
