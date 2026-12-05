@@ -1,6 +1,7 @@
 //! Headless, warm-cache players for a loopback RustDream benchmark.
 mod picture;
 use crate::net::{
+    appearance::AppearanceRecord,
     bytes::{Reader, Writer, le32},
     cipher::decrypt_body,
     frame::{Frame, FrameReader, encode_c2s, encode_frame},
@@ -12,13 +13,16 @@ use crate::net::{
 use picture::{Picture, PictureCapture};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::PathBuf,
     time::{Duration, Instant},
 };
+
+/// Server-to-client verb definition frame (`[id u16/u32][name\0]...`).
+const S2C_VERB: u16 = 0x0011;
 
 const HELP: &str = "byond-dmb load-client --connect 127.0.0.1:PORT --clients N --script FILE
   --ramp SECONDS       first-to-last login interval (default 2/s, maximum 3/s)
@@ -37,6 +41,11 @@ Scripts repeat. One command per line. # begins a comment on its own line:
   pull-first-packet NAME    (read the first packet of the last matching file offer into the picture receipt)
   quit                      (send the native voluntary quit and observe the server's close reason)
   raw TYPE [BODY]           (one message, type and body in hex; a probe aid)
+  keydown|keyup KEY [MX MY SX SY]  (invoke /client/verb/keyDown or keyUp; 0ms delay)
+  topic HREF                (send a raw client/Topic href; 0ms delay)
+  mark LABEL                (record a timestamped mark in --timeline; 0ms delay)
+  wait-file PATH            (pause script until local file PATH appears)
+  stop                      (finish the script without repeating)
   speak TEXT   open   close    (Voidcrew connected-player benchmark actions)
   idle SECONDS (fractional seconds allowed)
 The client assumes a warm resource cache and models a fixed-size skin. Ready means the
@@ -49,7 +58,9 @@ const TIMELINE_SECONDS: usize = 1800;
 #[derive(Default)]
 struct Timeline {
     enabled: bool,
-    seconds: Vec<BTreeMap<u16, u32>>,
+    seconds: Vec<BTreeMap<u16, (u32, u64)>>,
+    moves_per_second: Vec<u32>,
+    marks: Vec<(f64, String)>,
     timing: Vec<(f64, u32, u32)>,
     ready_ms: Option<f64>,
     /// Skin and window messages in arrival order: ms, type, short text.
@@ -57,12 +68,25 @@ struct Timeline {
 }
 
 impl Timeline {
-    fn frame(&mut self, typ: u16, since: Duration) {
+    fn frame(&mut self, typ: u16, bytes: usize, since: Duration) {
         if !self.enabled { return; }
         let second = since.as_secs() as usize;
         if second >= TIMELINE_SECONDS { return; }
         if self.seconds.len() <= second { self.seconds.resize_with(second + 1, BTreeMap::new); }
-        *self.seconds[second].entry(typ).or_default() += 1;
+        let entry = self.seconds[second].entry(typ).or_default();
+        entry.0 += 1;
+        entry.1 += bytes as u64;
+    }
+    fn moved(&mut self, since: Duration) {
+        if !self.enabled { return; }
+        let second = since.as_secs() as usize;
+        if second >= TIMELINE_SECONDS { return; }
+        if self.moves_per_second.len() <= second { self.moves_per_second.resize(second + 1, 0); }
+        self.moves_per_second[second] += 1;
+    }
+    fn mark(&mut self, ms: f64, label: &str) {
+        if !self.enabled { return; }
+        self.marks.push((ms, label.to_owned()));
     }
     fn interface(&mut self, ms: f64, typ: u16, body: &[u8]) {
         if !self.enabled || self.interface.len() >= 4096 { return; }
@@ -85,17 +109,23 @@ impl Timeline {
         self.interface.push((ms, typ, text));
     }
     fn json(&self) -> Value {
-        let mut kinds: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
-        for (second, counts) in self.seconds.iter().enumerate() {
-            for (&typ, &n) in counts {
-                let row = kinds.entry(typ).or_insert_with(|| vec![0; self.seconds.len()]);
-                row[second] = n;
+        let mut counts_by_kind: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
+        let mut bytes_by_kind: BTreeMap<u16, Vec<u64>> = BTreeMap::new();
+        for (second, entries) in self.seconds.iter().enumerate() {
+            for (&typ, &(n, b)) in entries {
+                let crow = counts_by_kind.entry(typ).or_insert_with(|| vec![0; self.seconds.len()]);
+                crow[second] = n;
+                let brow = bytes_by_kind.entry(typ).or_insert_with(|| vec![0; self.seconds.len()]);
+                brow[second] = b;
             }
         }
         let per_second: serde_json::Map<String, Value> =
-            kinds.into_iter().map(|(typ, row)| (format!("0x{typ:04x}"), json!(row))).collect();
+            counts_by_kind.into_iter().map(|(typ, row)| (format!("0x{typ:04x}"), json!(row))).collect();
+        let per_second_bytes: serde_json::Map<String, Value> =
+            bytes_by_kind.into_iter().map(|(typ, row)| (format!("0x{typ:04x}"), json!(row))).collect();
         json!({"ready_ms": self.ready_ms, "timing": self.timing, "per_second": per_second,
-            "interface": self.interface})
+            "per_second_bytes": per_second_bytes, "moves_per_second": self.moves_per_second,
+            "marks": self.marks, "interface": self.interface})
     }
 }
 
@@ -106,6 +136,11 @@ enum Action {
     Send(&'static str, u16, Vec<u8>),
     Click(i16, i16, &'static str),
     ClickScreen(u8, u8, String),
+    Key { down: bool, key: String, mx: f32, my: f32, sx: f32, sy: f32 },
+    Topic(String),
+    Mark(String),
+    WaitFile(PathBuf),
+    Stop,
     WaitPicture(String),
     PullFirstPacket(String),
     Idle(Duration),
@@ -159,6 +194,22 @@ fn click(target: ClickTarget, button: &str, icon_x: u8, icon_y: u8) -> Vec<u8> {
         .cstr("mapwindow.map")
         .u8(2)
         .cstr(&format!("{button}=1;button={button};icon-x={icon_x};icon-y={icon_y}"));
+    w.into_vec()
+}
+
+fn key_verb_body(id: u32, wide: bool, key: &str, mx: f32, my: f32, sx: f32, sy: f32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(0x02).u8(0x00);
+    if wide {
+        w.u32le(id);
+    } else {
+        w.u16le(id as u16);
+    }
+    w.u8(0x08).u32le(0).u8(5);
+    w.u8(2).cstr(key);
+    for n in [mx, my, sx, sy] {
+        w.u8(1).u32le(n.to_bits());
+    }
     w.into_vec()
 }
 
@@ -257,6 +308,23 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
                     .map_err(|_| invalid())?;
                 Action::Send("raw", typ, body)
             }
+            "keydown" | "keyup" => {
+                let mut words = arg.split_whitespace();
+                let key = words.next().ok_or_else(invalid)?.to_owned();
+                let nums: Vec<f32> = words
+                    .map(|w| w.parse::<f32>().ok().filter(|n| n.is_finite()).ok_or_else(invalid))
+                    .collect::<Result<_, _>>()?;
+                let (mx, my, sx, sy) = match nums.as_slice() {
+                    [] => (320.0, 240.0, 640.0, 480.0),
+                    [a, b, c, d] => (*a, *b, *c, *d),
+                    _ => return Err(invalid()),
+                };
+                Action::Key { down: verb == "keydown", key, mx, my, sx, sy }
+            }
+            "topic" if !arg.is_empty() => Action::Topic(arg.to_owned()),
+            "mark" if !arg.is_empty() => Action::Mark(arg.to_owned()),
+            "wait-file" if !arg.is_empty() => Action::WaitFile(PathBuf::from(arg)),
+            "stop" if arg.is_empty() => Action::Stop,
             "wait-picture" if !arg.is_empty() => Action::WaitPicture(arg.to_owned()),
             "pull-first-packet" if !arg.is_empty() => Action::PullFirstPacket(arg.to_owned()),
             _ => return Err(invalid()),
@@ -421,6 +489,12 @@ struct Link {
     // id, without copying the world's entire appearance cache for each link.
     appearance_bodies: Option<BTreeMap<u32, Vec<u8>>>,
     picture: Option<PictureCapture>,
+    wide_verbs: bool,
+    track_verbs: bool,
+    verbs_by_name: HashMap<String, u32>,
+    known_verb_ids: HashSet<u32>,
+    requested_verb_ids: HashSet<u32>,
+    finished_script: bool,
 }
 
 impl Link {
@@ -464,6 +538,12 @@ impl Link {
             map_width: 500,
             appearance_bodies: (id == 1).then(BTreeMap::new),
             picture: None,
+            wide_verbs: false,
+            track_verbs: false,
+            verbs_by_name: HashMap::new(),
+            known_verb_ids: HashSet::new(),
+            requested_verb_ids: HashSet::new(),
+            finished_script: false,
         })
     }
 
@@ -536,6 +616,7 @@ impl Link {
                     | S2C_OUTPUT
                     | S2C_TIMING
             )
+            && !(self.track_verbs && matches!(typ, S2C_VERB | S2C_CLIENTBIND))
             && !(stats.timeline.enabled && matches!(typ, S2C_SKIN_TEXT | S2C_WINCLONE | S2C_WINSHOW | S2C_LINK))
         {
             return Ok(());
@@ -575,6 +656,9 @@ impl Link {
                 self.position = [None, None];
                 self.marker = None;
                 if let Some(bodies) = &mut self.appearance_bodies { bodies.clear(); }
+                self.verbs_by_name.clear();
+                self.known_verb_ids.clear();
+                self.requested_verb_ids.clear();
                 if let Some(picture) = &mut self.picture { picture.reboot(); }
                 let opening = Self::opening(self.id);
                 self.send(C2S_HANDSHAKE, &opening.encode())?;
@@ -582,10 +666,37 @@ impl Link {
                 self.logged_in = false;
             }
             S2C_HANDSHAKE if !self.logged_in => {
+                self.wide_verbs = body.get(10).is_some_and(|&f| f & 2 != 0);
                 self.key = login_key(self.key, body.get(11..).ok_or("short handshake response")?);
                 self.logged_in = true;
                 let (_, login) = guest_login(&format!("rdload{:03}", self.id));
                 self.send(C2S_LOGIN, &login)?;
+            }
+            S2C_VERB if self.track_verbs => {
+                let id = if self.wide_verbs { r.u32le() } else { r.u16le().map(u32::from) };
+                if let (Some(id), Some(name)) = (id, r.cstr()) {
+                    let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+                    self.verbs_by_name.insert(name, id);
+                    self.known_verb_ids.insert(id);
+                }
+            }
+            S2C_CLIENTBIND if self.track_verbs => {
+                if let Some(appid) = r.u32le()
+                    && let Some(bytes) = self.appearance_bodies.as_ref().and_then(|m| m.get(&appid))
+                    && let Some(rec) = AppearanceRecord::decode(bytes, self.wide_verbs)
+                {
+                    let mut req = Writer::new();
+                    let mut missing = 0usize;
+                    for vid in rec.verbs {
+                        if !self.known_verb_ids.contains(&vid) && self.requested_verb_ids.insert(vid) {
+                            req.u32le(vid);
+                            missing += 1;
+                        }
+                    }
+                    if missing > 0 {
+                        self.send(C2S_VERB_REQUEST, &req.finish())?;
+                    }
+                }
             }
             S2C_CLIENT_READY => {
                 self.send(C2S_RESDECLARE, &[])?;
@@ -604,11 +715,15 @@ impl Link {
             }
             S2C_WORLDSTATE => {
                 let flags = r.u8().ok_or("short worldstate")?;
+                let prev = self.position;
                 for (axis, mask) in self.position.iter_mut().zip([0x02, 0x04]) {
                     if flags & mask != 0 {
                         *axis = Some(r.u16le().ok_or("short worldstate axis")?);
                         r.u16le().ok_or("short worldstate offset")?;
                     }
+                }
+                if prev[0].is_some() && self.position != prev {
+                    stats.timeline.moved(now.duration_since(self.started));
                 }
             }
             C2S_SYNC_MARKER => self.send(C2S_IDLE_REPLY, &body)?,
@@ -728,8 +843,9 @@ impl Link {
                     let mut before = self.reader.buffered();
                     while let Some(frame) = self.reader.next()? {
                         let after = self.reader.buffered();
-                        stats.rx.frame(frame.typ, before - after);
-                        stats.timeline.frame(frame.typ, now.duration_since(self.started));
+                        let len = before - after;
+                        stats.rx.frame(frame.typ, len);
+                        stats.timeline.frame(frame.typ, len, now.duration_since(self.started));
                         before = after;
                         self.receive(frame, now, stats)?;
                     }
@@ -758,7 +874,10 @@ impl Link {
             }
             self.next_health = now + Duration::from_secs(5);
         }
-        if stats.ready && now >= self.next_action {
+        for _ in 0..16 {
+            if !stats.ready || self.finished_script || now < self.next_action {
+                break;
+            }
             let mut delay = Duration::from_millis(200);
             let mut advance = true;
             match &script[self.action] {
@@ -787,9 +906,40 @@ impl Link {
                         *stats.unavailable.entry("click-screen").or_default() += 1;
                     }
                 }
+                Action::Key { down, key, mx, my, sx, sy } => {
+                    let (action_name, verb_name) = if *down { ("keydown", "keydown") } else { ("keyup", "keyup") };
+                    if let Some(&vid) = self.verbs_by_name.get(verb_name) {
+                        *stats.attempted.entry(action_name).or_default() += 1;
+                        let body = key_verb_body(vid, self.wide_verbs, key, *mx, *my, *sx, *sy);
+                        self.queue(C2S_INPUT, &body, Some(action_name))?;
+                        delay = Duration::ZERO;
+                    } else {
+                        advance = false;
+                        delay = Duration::from_millis(50);
+                    }
+                }
+                Action::Topic(href) => {
+                    *stats.attempted.entry("topic").or_default() += 1;
+                    self.queue(C2S_TOPIC, &topic(href), Some("topic"))?;
+                    delay = Duration::ZERO;
+                }
+                Action::Mark(label) => {
+                    let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+                    stats.timeline.mark(ms, label);
+                    delay = Duration::ZERO;
+                }
+                Action::WaitFile(path) => {
+                    advance = path.is_file();
+                    delay = if advance { Duration::ZERO } else { Duration::from_millis(50) };
+                }
+                Action::Stop => {
+                    self.finished_script = true;
+                    advance = false;
+                    delay = Duration::from_secs(1);
+                }
                 Action::Idle(time) => {
                     *stats.attempted.entry("idle").or_default() += 1;
-                    delay = (*time).max(Duration::from_millis(10));
+                    delay = (*time).max(Duration::from_millis(5));
                 }
                 Action::WaitPicture(marker) => {
                     advance = self.picture.as_ref().is_some_and(|p| p.last_marker.as_deref() == Some(marker));
@@ -806,6 +956,9 @@ impl Link {
             }
             self.next_action = now + delay;
             if advance { self.action = (self.action + 1) % script.len(); }
+            if !delay.is_zero() {
+                break;
+            }
         }
         while let Some(pending) = self.output.front_mut() {
             match self.stream.write(&pending.bytes[pending.offset..]) {
@@ -919,6 +1072,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     if script.iter().any(|a| matches!(a, Action::ClickScreen(..) | Action::WaitPicture(_))) && (count != 1 || picture_path.is_none()) {
         return Err("screen clicks and picture waits require --clients 1 and --picture".into());
     }
+    let track_verbs = script.iter().any(|a| matches!(a, Action::Key { .. }));
+    let fast_poll = track_verbs || script.iter().any(|a| matches!(a, Action::Idle(d) if *d < Duration::from_millis(100)));
     let gap = ramp
         .map_or(Duration::from_millis(500), |r| {
             r / count.saturating_sub(1).max(1) as u32
@@ -952,6 +1107,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 Ok(mut link) => {
                     if id == 1 {
                         link.picture = picture.take();
+                    }
+                    if track_verbs {
+                        link.track_verbs = true;
+                        link.appearance_bodies.get_or_insert_with(BTreeMap::new);
                     }
                     (Some(link), None)
                 }
@@ -995,10 +1154,12 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             report("sample", &players, start, count)?;
             next_sample += Duration::from_secs(30);
         }
-        if players.len() == count && players.iter().all(|p| p.link.is_none()) {
+        if players.len() == count
+            && players.iter().all(|p| p.link.as_ref().is_none_or(|l| l.finished_script && l.output.is_empty()))
+        {
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(if fast_poll { 2 } else { 10 }));
     }
     for p in &players {
         let mut row = json!({"event":"player","player":p.label,"guest":p.guest,"ready":p.stats.ready,"disconnect_reason":p.reason});
@@ -1103,19 +1264,42 @@ mod tests {
     #[test]
     fn timeline_counts_messages_per_second_and_keeps_interface_text() {
         let mut t = Timeline { enabled: true, ..Timeline::default() };
-        t.frame(S2C_TIMING, Duration::from_millis(200));
-        t.frame(S2C_WINSET, Duration::from_millis(2100));
-        t.frame(S2C_WINSET, Duration::from_millis(2900));
+        t.frame(S2C_TIMING, 16, Duration::from_millis(200));
+        t.frame(S2C_WINSET, 40, Duration::from_millis(2100));
+        t.frame(S2C_WINSET, 52, Duration::from_millis(2900));
+        t.moved(Duration::from_millis(2500));
+        t.mark(2050.0, "case1");
         t.timing.push((200.0, 50, 10));
-        t.interface(2100.0, S2C_WINSET, b"mainwindow.split splitter=60 ");
+        t.interface(2100.0, S2C_WINSET, b"mainwindow.split\0splitter=60\0");
         let v = t.json();
         assert_eq!(v["per_second"]["0x0037"], json!([1, 0, 0]));
         assert_eq!(v["per_second"]["0x00a8"], json!([0, 0, 2]));
+        assert_eq!(v["per_second_bytes"]["0x0037"], json!([16, 0, 0]));
+        assert_eq!(v["per_second_bytes"]["0x00a8"], json!([0, 0, 92]));
+        assert_eq!(v["moves_per_second"], json!([0, 0, 1]));
+        assert_eq!(v["marks"], json!([[2050.0, "case1"]]));
         assert_eq!(v["timing"], json!([[200.0, 50, 10]]));
         assert_eq!(v["interface"][0][2], json!("mainwindow.split | splitter=60"));
         let mut off = Timeline::default();
-        off.frame(S2C_TIMING, Duration::ZERO);
+        off.frame(S2C_TIMING, 16, Duration::ZERO);
         assert!(off.seconds.is_empty());
+    }
+
+    #[test]
+    fn key_verb_body_parses_as_five_arg_client_verb() {
+        let body = key_verb_body(42, true, "Shift", 320.0, 240.0, 640.0, 480.0);
+        match parse_input(&body, true).unwrap() {
+            InputCommand::Verb { id, src_kind, src_ref, args } => {
+                assert_eq!((id, src_kind, src_ref), (42, 0x08, 0));
+                assert_eq!(args.len(), 5);
+                assert!(matches!(&args[0], VerbArg::Text(s) if s == "Shift"));
+                assert!(matches!(&args[1], VerbArg::Number(n) if *n == 320.0));
+                assert!(matches!(&args[4], VerbArg::Number(n) if *n == 480.0));
+            }
+            other => panic!("expected verb, got {other:?}"),
+        }
+        let script = parse_script("mark start\nkeydown Shift\nkeyup Shift 10 20 800 600\ntopic ?case=a\nstop").unwrap();
+        assert_eq!(script.len(), 5);
     }
 
     #[test]
