@@ -63,6 +63,7 @@ impl MapJournal {
             if c.sent_refresh && c.caches_cell(x, y, z) {
                 c.send_cell(looks, cell, appid, area, area_appid);
             }
+            if c.sent_refresh { c.update_remote_cell(looks, coords, appid, area, area_appid); }
         });
     }
 
@@ -169,8 +170,9 @@ impl MapLink {
     }
 
     pub(super) fn may_cache_cell(&self, x: u16, y: u16, z: u16) -> bool {
-        self.caches_cell(x, y, z) || self.plan.as_ref().is_some_and(|p|
-            p.possible_caches.iter().any(|&(ox, oy, cz, w, h)| {
+        self.caches_cell(x, y, z) || self.remote_anchors.contains_key(&(x, y, z))
+            || self.plan.as_ref().is_some_and(|p| p.original.remote_anchors.contains_key(&(x, y, z))
+            || p.possible_caches.iter().any(|&(ox, oy, cz, w, h)| {
                 cz == z && x.checked_sub(ox).is_some_and(|dx| dx < w)
                     && y.checked_sub(oy).is_some_and(|dy| dy < h)
             }))
@@ -265,6 +267,7 @@ impl MapLink {
         if self.plan.is_none() { return; }
         let view = self.viewport_in(world);
         let (ox, oy, w, h) = world.cache_rect(self.player_x, self.player_y, view);
+        let eye = self.draw_view(world, view);
         // Sparse deltas already name their candidates. For a full refresh or
         // a large transfer, only previously held or locally mapped objects
         // can enter or leave this link's ownership.
@@ -273,7 +276,7 @@ impl MapLink {
             Some(ids) if ids.len() <= self.held_by_object.len().max(16) => ids,
             _ => {
                 local.extend(self.held_by_object.keys().copied());
-                local.extend(world.objects.in_rect(ox, oy, w, h, self.player_z).iter().map(|o| o.object_id));
+                local.extend(world.objects.drawn_in_rect(ox, oy, w, h, self.player_z, eye).iter().map(|o| o.object_id));
                 local.sort_unstable();
                 local.dedup();
                 if let Some(ids) = only { local.retain(|id| ids.binary_search(id).is_ok()); }
@@ -283,11 +286,7 @@ impl MapLink {
         for &id in candidates {
             if let Some(o) = world.objects.get(id).filter(|o| {
                 Some(id) != self.self_mob
-                    && o.z == self.player_z
-                    && o.x >= ox
-                    && o.x - ox < w
-                    && o.y >= oy
-                    && o.y - oy < h
+                    && world.objects.drawn_in_rect_one(o, ox, oy, w, h, self.player_z, eye)
             }) {
                 let table = Table::for_kind(o.kind);
                 if only.is_some()

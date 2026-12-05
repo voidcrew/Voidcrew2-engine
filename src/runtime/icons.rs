@@ -583,6 +583,9 @@ pub(crate) struct AppearanceIcons {
     pending: Vec<u32>,
     /// Dynamic cache entry -> its ordinal in the clients' resource list.
     ordinals: HashMap<u32, u32>,
+    /// A reconstructed wire scene can read a dynamic DMI by the ordinal in
+    /// its appearance, including icons declared before the scene existed.
+    ordinal_resources: HashMap<u32, u32>,
     /// How many times a record was built naming a run-time icon that had no
     /// ordinal yet (`note_missed_ordinal`).
     missed: u64,
@@ -790,7 +793,13 @@ impl IconStore<'_> {
     }
 
     pub(crate) fn set_client_ordinal(&self, id: u32, ordinal: u32) {
-        self.appearance.borrow_mut().ordinals.insert(id, ordinal);
+        let mut appearance = self.appearance.borrow_mut();
+        appearance.ordinals.insert(id, ordinal);
+        appearance.ordinal_resources.insert(ordinal, id);
+    }
+
+    pub(crate) fn client_icon_bytes(&self, ordinal: u32) -> Option<Arc<[u8]>> {
+        self.dynamic_bytes(*self.appearance.borrow().ordinal_resources.get(&ordinal)?)
     }
 
     /// The clients' resource-list ordinal of dynamic cache entry `id`. One
@@ -893,6 +902,24 @@ fn dmi_states(metadata: &str) -> Result<(usize, usize, Vec<State>), String> {
 }
 
 impl Icon {
+    fn atlas_layout(info: &png::Info<'_>) -> Result<(usize, usize, Vec<State>), String> {
+        for chunk in &info.compressed_latin1_text {
+            if chunk.keyword == "Description" {
+                let text = chunk.get_text().map_err(|e| format!("DMI metadata: {e}"))?;
+                if text.starts_with("# BEGIN DMI") { return dmi_states(&text); }
+            }
+        }
+        Ok((info.width as usize, info.height as usize, vec![State::new(String::new())]))
+    }
+
+    /// Frame size for spatial visibility, independent of the number of
+    /// directions and animation frames packed into the PNG atlas.
+    pub(crate) fn frame_dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
+        let reader = png::Decoder::new(Cursor::new(bytes)).read_info().ok()?;
+        let (width, height, _) = Self::atlas_layout(reader.info()).ok()?;
+        Some([u32::try_from(width).ok()?, u32::try_from(height).ok()?])
+    }
+
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
         let mut decoder = png::Decoder::new(Cursor::new(bytes));
         decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -902,21 +929,7 @@ impl Icon {
             .next_frame(&mut output)
             .map_err(|e| format!("icon PNG: {e}"))?;
         let (sheet_width, sheet_height) = (info.width as usize, info.height as usize);
-        let mut metadata = None;
-        for chunk in &reader.info().compressed_latin1_text {
-            if chunk.keyword == "Description" {
-                let text = chunk.get_text().map_err(|e| format!("DMI metadata: {e}"))?;
-                if text.starts_with("# BEGIN DMI") {
-                    metadata = Some(text);
-                    break;
-                }
-            }
-        }
-        let (width, height, mut states) = if let Some(metadata) = metadata {
-            dmi_states(&metadata)?
-        } else {
-            (sheet_width, sheet_height, vec![State::new(String::new())])
-        };
+        let (width, height, mut states) = Self::atlas_layout(reader.info())?;
         if width == 0 || height == 0 || sheet_width % width != 0 || sheet_height % height != 0 {
             return Err("DMI dimensions do not divide the atlas".into());
         }

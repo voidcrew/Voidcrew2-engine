@@ -1902,7 +1902,7 @@ fn flush_map_mutations(
             break;
         }
     }
-    server.flush_object_deltas();
+    server.flush_vm_object_deltas(vm);
     server.flush_vis_contents(vm);
     server.flush_particles(vm);
     server.clear_key_moves();

@@ -43,6 +43,9 @@ pub const S2C_TEXT_OUTPUT: u16 = 0x0027;
 pub const S2C_TURFGRID: u16 = 0x0020;
 /// Targeted turf/area cell refresh: `[count][cells][looks RLE][regs RLE]`.
 pub const S2C_CELL_REFRESH: u16 = 0x00f1;
+pub const S2C_REMOTE_REMOVE: u16 = 0x00c9;
+pub const S2C_REMOTE_TURFS: u16 = 0x00ca;
+pub const S2C_REMOTE_AREAS: u16 = 0x00cb;
 /// vis_contents of turfs, objs and mobs (`super::vis`).
 pub const S2C_VIS_REFRESH: u16 = 0x00d8;
 pub const S2C_CLIENTBIND: u16 = 0x0038;

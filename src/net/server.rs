@@ -115,6 +115,7 @@ pub use ui_trace::topic_result;
 mod intake;
 mod map_link;
 mod map_tick;
+mod remote_turfs;
 use map_tick::{MapJournal, MapPlan};
 
 #[path = "server_lifecycle.rs"]
@@ -862,6 +863,8 @@ struct MapLink {
     // Off-cache cells currently referenced by visible vis_contents, and the
     // turf appearance / area binding last published for each one.
     vis_remote: std::collections::BTreeMap<(u16, u16, u16), (u32, u32)>,
+    /// Off-grid anchor turfs retained by this viewer's extended map objects.
+    remote_anchors: std::collections::BTreeMap<(u16, u16, u16), remote_turfs::RemoteCell>,
     /// Footprint the last `0x0061` armed: `(origin x, origin y, z, w, h)`.
     /// Turf refreshes outside it are left to the next full map refresh.
     cache: Option<(u16, u16, u16, u16, u16)>,
@@ -1114,6 +1117,7 @@ impl MapLink {
             image_children: HashMap::new(),
             vis_required: HashSet::new(),
             vis_remote: Default::default(),
+            remote_anchors: Default::default(),
             cache: None,
             cache_centre: None,
             vision_sent: VisionSent::fresh(),
@@ -1538,10 +1542,11 @@ impl MapLink {
             self.ensure_appid(world, id);
         }
         let mut bound = std::mem::take(&mut self.areas_bound);
-        self.send(S2C_TURFGRID, &world.turf_grid_body_bound(x, y, z, view, &mut bound));
+        let area_grid = world.turf_grid_body_bound(x, y, z, view, &mut bound);
         self.areas_bound = bound;
         self.cache = Some((ox, oy, z, w, h));
         self.cache_centre = Some((x, y, z));
+        self.sync_remote_anchors(world, Some(&area_grid));
     }
 
     /// Keep the map cache around a moving eye, as DD's per-tick turf pass does:
@@ -1575,10 +1580,10 @@ impl MapLink {
         for id in areas {
             self.ensure_appid(world, id);
         }
-        self.send(S2C_TURFGRID, &area_grid);
         let (ox, oy, w, h) = world.cache_rect(x, y, view);
         self.cache = Some((ox, oy, z, w, h));
         self.cache_centre = Some((x, y, z));
+        self.sync_remote_anchors(world, Some(&area_grid));
         if crate::net::trace("map") {
             self.log(format!("cache follows eye to ({x},{y},{z}): {} new cells", cells.len()));
         }
@@ -1656,11 +1661,9 @@ impl MapLink {
         let view = self.viewport_in(world);
         let (ox, oy, w, h) = world.cache_rect(self.player_x, self.player_y, view);
         let z = self.player_z;
-        let inside = |o: &WireObject| {
-            o.z == z
-                && o.x >= ox && u32::from(o.x - ox) < u32::from(w)
-                && o.y >= oy && u32::from(o.y - oy) < u32::from(h)
-        };
+        let eye = self.draw_view(world, view);
+        let inside = |o: &WireObject| world.objects.drawn_in_rect_one(o, ox, oy, w, h, z, eye);
+        self.sync_remote_anchors(world, None);
         let me = self.self_mob;
         let mut updates: Vec<WireObject> = Vec::new();
         let mut gone: Vec<(Table, u32, u16)> = Vec::new();
@@ -1672,7 +1675,7 @@ impl MapLink {
         };
         match only {
             None => {
-                let visible = world.objects.in_rect(ox, oy, w, h, z);
+                let visible = world.objects.drawn_in_rect(ox, oy, w, h, z, eye);
                 let mut keep: HashSet<(Table, u32)> = HashSet::with_capacity(visible.len());
                 for o in visible {
                     if Some(o.object_id) == me {
@@ -1843,7 +1846,7 @@ impl MapLink {
         {
             return true;
         }
-        world.objects.get(object).is_some_and(|o| self.caches_cell(o.x, o.y, o.z))
+        world.objects.get(object).is_some_and(|o| self.map_root_visible(world, o))
             && self.held_by_object.contains_key(&object)
     }
 
@@ -1870,7 +1873,7 @@ impl MapLink {
         for &object in self.hud_by_object.keys() { movable(object); }
         for &object in self.held_by_object.keys() {
             if let Some(holders) = state.by_movable.get(&object)
-                && root_world.is_none_or(|w| w.objects.get(object).is_some_and(|o| self.caches_cell(o.x, o.y, o.z)))
+                && root_world.is_none_or(|w| w.objects.get(object).is_some_and(|o| self.map_root_visible(w, o)))
             {
                 ids.extend_from_slice(holders);
             }
@@ -3427,9 +3430,21 @@ impl Server {
             changed.extend(vm.vis_holders());
         }
         self.vis.changed.clear();
-        for holder in changed {
+        for &holder in &changed {
             self.vis.set(holder, Some(vis_holder(vm, world, holder)));
         }
+        // Replacing a holder's vis_contents changes its draw index. Stock
+        // keeps that membership across a visual-only write to a child.
+        if !changed.is_empty() {
+            let world = self.world.as_mut().unwrap();
+            for holder in changed {
+                if world.refresh_draw_bounds(vm, &self.config.resources, holder) {
+                    self.changed_objects.push(holder);
+                }
+            }
+            self.flush_vm_object_deltas(vm);
+        }
+        let world = self.world.as_ref().unwrap();
         let state = &*self.vis;
         let requirements: Vec<_> = if state.holders.is_empty() {
             (0..self.clients.len()).map(|_| VisRequirements::default()).collect()
@@ -5123,11 +5138,22 @@ impl Server {
                 for i in 0..self.clients.len() {
                     let c = &self.clients[i];
                     let Some((cx, cy, cz, cw, ch)) = c.cache else { continue };
-                    if !c.sent_refresh || cz + 1 != z || cx >= x + w - 1 || x - 1 >= cx.saturating_add(cw)
-                        || cy >= y + h - 1 || y - 1 >= cy.saturating_add(ch) { continue; }
+                    if !c.sent_refresh || cz + 1 != z { continue; }
                     let Some(centre) = c.cache_centre else { continue };
                     let Some(world) = self.world.as_ref() else { continue };
                     let view = c.viewport_in(world);
+                    let remote = world.objects.remote_in_rect(c.draw_view(world, view), cz);
+                    let affected: Vec<_> = remote.iter().filter(|o|
+                        o.x.checked_sub(x - 1).is_some_and(|dx| dx < w)
+                        && o.y.checked_sub(y - 1).is_some_and(|dy| dy < h))
+                        .map(|o| (o.x, o.y, o.z)).collect();
+                    if affected.is_empty() && (cx >= (x - 1).saturating_add(w) || x - 1 >= cx.saturating_add(cw)
+                        || cy >= (y - 1).saturating_add(h) || y - 1 >= cy.saturating_add(ch)) { continue; }
+                    let mut anchors = Vec::new();
+                    for (ax, ay, az) in &affected {
+                        anchors.extend(self.pending_tiles.drain_view(*az, *ax, *ay, 1, 1));
+                    }
+                    if !anchors.is_empty() { self.resolve_pending_cells(vm, anchors); }
                     self.resolve_tiles(vm, centre, view);
                     if let Some(world) = self.world.as_ref() {
                         // Refresh only the overlap with the cache sent to this connection.
@@ -5157,6 +5183,7 @@ impl Server {
                             for body in WireWorld::cell_refresh_bodies(&cells, &bindings) {
                                 c.send(S2C_CELL_REFRESH, &body);
                             }
+                            if !affected.is_empty() { c.sync_remote_anchors(world, None); }
                         });
                     }
                 }
@@ -5169,7 +5196,11 @@ impl Server {
         let Some(world) = self.world.as_ref() else { return };
         let (ox, oy, w, h) = world.cache_rect(x, y, view);
         let (w, h) = (w.min(world.width.saturating_sub(ox)), h.min(world.height.saturating_sub(oy)));
-        let cells = self.pending_tiles.drain_view(z, ox, oy, w, h);
+        let mut cells = self.pending_tiles.drain_view(z, ox, oy, w, h);
+        let eye = world.draw_view(x, y, view);
+        for anchor in world.objects.remote_in_rect(eye, z) {
+            cells.extend(self.pending_tiles.drain_view(z, anchor.x, anchor.y, 1, 1));
+        }
         self.resolve_pending_cells(vm, cells);
     }
 
@@ -5212,6 +5243,22 @@ impl Server {
             self.declare_vm_resources(vm);
             for turf in retry { self.apply_visual_mutation(vm, turf); }
         }
+    }
+
+    /// A newly visible large object can introduce a turf for which there has
+    /// never been a grid refresh. Resolve its pending look before taking the
+    /// immutable scene used by the link workers.
+    pub(crate) fn flush_vm_object_deltas(&mut self, vm: &Vm<'_>) {
+        if self.pending_tiles.any() && let Some(world) = &self.world {
+            let mut pending = Vec::new();
+            for &id in &self.changed_objects {
+                if world.objects.has_draw_bounds(id) && let Some(o) = world.objects.get(id) {
+                    pending.extend(self.pending_tiles.drain_view(o.z, o.x, o.y, 1, 1));
+                }
+            }
+            if !pending.is_empty() { self.resolve_pending_cells(vm, pending); }
+        }
+        self.flush_object_deltas();
     }
 
     /// Send the movable changes collected since the last flush to every
@@ -5437,6 +5484,9 @@ impl Server {
         if appid == current.appid {
             world.release_appearance(appid);
             if dir == current.dir && pixel == current.pixel {
+                if world.refresh_draw_bounds(vm, &config.resources, object) {
+                    self.changed_objects.push(object);
+                }
                 return;
             }
         } else {
@@ -5447,6 +5497,7 @@ impl Server {
             o.dir = dir;
             o.pixel = pixel;
         });
+        world.refresh_draw_bounds(vm, &config.resources, object);
         if recycled {
             self.invalidate_appid(appid);
         }
@@ -5522,6 +5573,9 @@ impl Server {
                     o.dir = dir;
                     o.pixel = pixel;
                 });
+                world.refresh_draw_bounds(vm, &config.resources, object);
+                self.changed_objects.push(object);
+            } else if world.refresh_draw_bounds(vm, &config.resources, object) {
                 self.changed_objects.push(object);
             }
             return;
@@ -5535,6 +5589,7 @@ impl Server {
         let Some(world) = self.world.as_mut() else { return };
         let (reference, key) = world.refs.ensure(Table::for_kind(kind), object);
         world.objects.insert(WireObject { pixel, object_id: object, appid, x, y, z, dir, kind, reference, key });
+        world.refresh_draw_bounds(vm, &config.resources, object);
         if recycled {
             self.invalidate_appid(appid);
         }
@@ -7388,7 +7443,6 @@ impl Server {
         let c = &mut self.clients[idx];
         let player_appid = snapshot.player.appid;
         let client_appid = c.desktop_appid.unwrap_or(snapshot.client_appid);
-        let (turf_ids, area_ids, obj_ids) = snapshot.view_appid_groups(x, y, z, viewport);
         let special = |id: &u32| *id != player_appid && *id != client_appid;
         // Stock publishes the screen atoms with the rest of the boot burst:
         // their appearances and 0x0076 records come before the map grids, and
@@ -7408,10 +7462,13 @@ impl Server {
             }).collect())
             .unwrap_or_default();
         let me = c.self_mob;
-        let map_items: Vec<&WireObject> = snapshot.visible_objects_with(x, y, z, viewport)
+        let (ox, oy, w, h) = snapshot.cache_rect(x, y, viewport);
+        let eye_rect = c.draw_view(snapshot, viewport);
+        let map_items: Vec<&WireObject> = snapshot.objects.drawn_in_rect(ox, oy, w, h, z, eye_rect)
             .into_iter()
             .filter(|o| Some(o.object_id) != me)
             .collect();
+        let (turf_ids, area_ids, obj_ids) = snapshot.view_appid_groups(x, y, z, viewport, &map_items);
         let mut inview_items = map_items.clone();
         inview_items.extend(hud_objects.iter());
         let display_key = c.display_key.clone();
@@ -7485,11 +7542,12 @@ impl Server {
         }
         c.areas_bound.clear();
         let mut bound = std::mem::take(&mut c.areas_bound);
-        c.send(S2C_TURFGRID, &snapshot.turf_grid_body_bound(x, y, z, viewport, &mut bound));
+        let area_grid = snapshot.turf_grid_body_bound(x, y, z, viewport, &mut bound);
         c.areas_bound = bound;
-        let (ox, oy, w, h) = snapshot.cache_rect(x, y, viewport);
         c.cache = Some((ox, oy, z, w, h));
         c.cache_centre = Some((x, y, z));
+        c.remote_anchors.clear();
+        c.sync_remote_anchors(snapshot, Some(&area_grid));
         for id in obj_ids.iter().filter(|id| special(id)) {
             c.ensure_appid(snapshot, *id);
         }
@@ -9936,6 +9994,46 @@ mod tests {
             frames.push((frame.typ, decrypt_body(&frame.payload, link.key.unwrap()).unwrap()));
         }
         frames
+    }
+
+    #[test]
+    fn remote_anchor_is_shared_updated_and_withdrawn_after_last_object() {
+        let (mut c, _peer) = loopback_client();
+        c.key = Some(123);
+        c.sent_refresh = true;
+        c.player_x = 54;
+        c.player_y = 8;
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.resize_grid(96, 32, 1);
+        let rect = world.draw_view(c.player_x, c.player_y, world.viewport());
+        for object_id in [901, 902] {
+            world.objects.insert(WireObject { object_id, reference: object_id, key: 1, appid: 9,
+                x: 13, y: 8, z: 0, dir: 2, kind: 0x09, pixel: [0; 4] });
+            world.objects.set_draw_bounds(object_id, Some(rect));
+        }
+        let turf = world.turf_appid(13, 8, 0);
+        let prefix = [0, 13, 0, 8, 0, 0, 0];
+        c.sync_objects(&world, None);
+        let frames = plain_frames(&c);
+        let remote: Vec<_> = frames.iter().filter(|(op, _)| *op == S2C_REMOTE_TURFS).collect();
+        assert_eq!(remote.len(), 1);
+        assert_eq!(remote[0].1, [prefix.as_slice(), &turf.to_le_bytes()].concat());
+        assert!(frames.iter().any(|(op, _)| *op == S2C_REMOTE_AREAS));
+        assert!(c.held_by_object.contains_key(&901) && c.held_by_object.contains_key(&902));
+        c.out.clear();
+        c.sync_objects(&world, None);
+        assert!(c.out.is_empty());
+        world.objects.remove(901);
+        c.object_deltas(&world, &[], &[901]);
+        assert!(!plain_frames(&c).iter().any(|(op, _)| *op == S2C_REMOTE_REMOVE));
+        c.out.clear();
+        let new_look = 17;
+        let area = world.turf_area_index_at_cell(8 * 96 + 13).unwrap();
+        c.update_remote_cell(&world.appearances, (13,8,0), new_look, area, None);
+        assert!(plain_frames(&c).contains(&(S2C_REMOTE_TURFS, [prefix.as_slice(), &new_look.to_le_bytes()].concat())));
+        world.objects.remove(902);
+        c.object_deltas(&world, &[], &[902]);
+        assert!(plain_frames(&c).contains(&(S2C_REMOTE_REMOVE, [[0,1,0].as_slice(), &prefix].concat())));
     }
 
     /// `winclone` and `winshow` from `client/New()` or `mob/Login()` reach a

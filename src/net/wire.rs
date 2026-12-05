@@ -5,6 +5,7 @@
 //! captured minimal-world bodies in `world.rs` are kept only as appearance
 //! templates and as regression fixtures; no world content is replayed here.
 
+mod extent;
 mod field_plan;
 pub(crate) use field_plan::AppearanceFieldSchema;
 pub(super) use field_plan::{AppearanceFieldPlan, PreparedAppearanceFields, PreparedAppearanceSource};
@@ -214,6 +215,8 @@ pub struct WireWorld {
     /// a run-time icon ordinal. Both value indices are weak hints.
     pub layered_missed: HashMap<u32, u32>,
     overlays: OverlayOwners,
+    /// Geometry only needed by the VM-side object index writer.
+    draw_geometry: extent::DrawGeometry,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2816,7 +2819,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     for (&value, &id) in &layered_missed {
         overlays.aliases.entry(id).or_default().push(value);
     }
-    WireWorld {
+    let mut world = WireWorld {
         width,
         height,
         depth,
@@ -2831,7 +2834,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         turf_area_index: split_levels(turf_area_index, plane, depth as usize).into(),
         area_appids: builder.area_appids.into(),
         area_index: builder.by_area,
-        objects: ObjectIndex::from_objects(objects),
+        objects: ObjectIndex::default(),
         player: player.clone(),
         base_appid: player_appid,
         player_apps: player_apps.into(),
@@ -2856,7 +2859,14 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         layered_appids: builder.layered_values,
         layered_missed,
         overlays,
+        draw_geometry: Default::default(),
+    };
+    for object in objects {
+        let id = object.object_id;
+        world.objects.insert(object);
+        world.refresh_draw_bounds(vm, resources, id);
     }
+    world
 }
 
 /// Which wire record an atom's `0x0026` body is built for. The engine sends an
@@ -3700,6 +3710,7 @@ impl WireWorld {
             layered_appids: Default::default(),
             layered_missed: Default::default(),
             overlays: Default::default(),
+            draw_geometry: Default::default(),
         }
     }
 
@@ -3986,6 +3997,7 @@ impl WireWorld {
         y: u16,
         z: u16,
         view: Viewport,
+        visible: &[&WireObject],
     ) -> (std::collections::BTreeSet<u32>, std::collections::BTreeSet<u32>, std::collections::BTreeSet<u32>) {
         let (ox, oy) = self.origin(x, y, view);
         let mut turfs = std::collections::BTreeSet::new();
@@ -4000,7 +4012,7 @@ impl WireWorld {
                 }
             }
         }
-        for object in self.visible_objects_with(x, y, z, view) {
+        for object in visible {
             if !turfs.contains(&object.appid) {
                 objs.insert(object.appid);
             }
@@ -4172,6 +4184,7 @@ impl WireWorld {
 
     /// Replace or add an appearance body without changing its id.
     pub fn set_appearance_body(&mut self, appid: u32, body: Vec<u8>) {
+        self.draw_geometry.forget(appid);
         if let Some(previous) = self.appearances.get(&appid) && previous.as_slice() != body.as_slice() {
             self.forget_overlay_id(appid);
             self.appids.replace_remembered(appid, &body);
@@ -4306,6 +4319,7 @@ impl WireWorld {
 
     fn drop_body_owner(&mut self, appid: u32) -> Option<Vec<u32>> {
         if !self.appids.release(appid) { return None; }
+        self.draw_geometry.forget(appid);
         self.appearances.remove(&appid);
         self.forget_overlay_id(appid);
         self.overlays.members.remove(&appid)
@@ -5179,7 +5193,7 @@ impl WireWorld {
     pub fn visible_objects_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<&WireObject> {
         let (ox, oy) = self.origin(x, y, view);
         let (cache_w, cache_h) = view.cache();
-        self.objects.in_rect(ox, oy, cache_w, cache_h, z)
+        self.objects.drawn_in_rect(ox, oy, cache_w, cache_h, z, self.draw_view(x, y, view))
     }
 
     /// The map cache rectangle `(origin x, origin y, width, height)` a client
@@ -5727,6 +5741,7 @@ mod tests {
             layered_appids: HashMap::new(),
             layered_missed: HashMap::new(),
             overlays: Default::default(),
+            draw_geometry: Default::default(),
         }
     }
 
