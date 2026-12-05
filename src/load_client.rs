@@ -29,6 +29,7 @@ const HELP: &str = "byond-dmb load-client --connect 127.0.0.1:PORT --clients N -
 N is 1..80. Each player makes one guest connection. Output is JSON Lines on stdout.
 Scripts repeat. One command per line. # begins a comment on its own line:
   walk north|south|east|west     turn north|south|east|west
+  timed-walk DIR                normal walk with a per-input timestamp in the NDJSON output
   click DX DY [left|right]  (each offset -1..1, relative to the server-reported position)
   click-screen [ICON-X] ICON-Y NAME  (left click a named HUD object, default X 24; requires --clients 1 --picture)
   wait-picture MARKER       (wait for a server picture marker, --clients 1 --picture required)
@@ -116,7 +117,7 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
         let action = match verb {
             "idle" => Action::Idle(seconds(arg, 43200.0)?),
             "quit" if arg.is_empty() => Action::Send("quit", C2S_QUIT, Vec::new()),
-            "walk" | "turn" => {
+            "walk" | "timed-walk" | "turn" => {
                 let dir = match arg {
                     "north" => DIR_NORTH,
                     "south" => DIR_SOUTH,
@@ -124,13 +125,13 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
                     "west" => DIR_WEST,
                     _ => return Err(invalid()),
                 };
-                if verb == "walk" {
+                if verb != "turn" {
                     // dd.exe 516.1689 reads a 10-byte move body: shorter bodies log
                     // "Network message underflow (2,N)", and a 3-byte body never moves.
                     // The direction is byte 2; the trailing bytes are left zero.
                     let mut body = vec![0; WALK_BODY_LEN];
                     body[2] = dir;
-                    Action::Send("walk", C2S_INPUT, body)
+                    Action::Send(if verb == "walk" { "walk" } else { "timed-walk" }, C2S_INPUT, body)
                 } else {
                     Action::Send(
                         "turn",
@@ -327,6 +328,7 @@ struct Pending {
     bytes: Vec<u8>,
     offset: usize,
     action: Option<&'static str>,
+    walk_dir: Option<u8>,
 }
 
 /// The BYOND client advances the outgoing frame number modulo 65521.
@@ -385,6 +387,7 @@ impl Link {
                 bytes,
                 offset: 0,
                 action: None,
+                walk_dir: None,
             }]
             .into(),
             key: session_key(&hs),
@@ -419,6 +422,7 @@ impl Link {
             bytes,
             offset: 0,
             action,
+            walk_dir: (action == Some("timed-walk")).then(|| body[2]),
         });
         Ok(())
     }
@@ -728,6 +732,7 @@ impl Link {
             if advance { self.action = (self.action + 1) % script.len(); }
         }
         while let Some(pending) = self.output.front_mut() {
+            let write_start = pending.walk_dir.map(|_| std::time::SystemTime::now());
             match self.stream.write(&pending.bytes[pending.offset..]) {
                 Ok(0) => return Err("socket stopped accepting output".into()),
                 Ok(n) => {
@@ -738,6 +743,11 @@ impl Link {
                         if let Some(name) = pending.action {
                             *stats.sent.entry(name).or_default() += 1;
                             stats.actions += 1;
+                        }
+                        if let (Some(dir), Some(time)) = (pending.walk_dir, write_start) {
+                            let sent_ms = time.duration_since(std::time::UNIX_EPOCH)
+                                .map_err(|e| e.to_string())?.as_millis() as u64;
+                            emit(json!({"event": "walk_input", "slot": self.id, "dir": dir, "sent_ms": sent_ms}))?;
                         }
                         self.output.pop_front();
                     }
@@ -1035,6 +1045,8 @@ mod tests {
             parse_input(bytes, true),
             Some(InputCommand::Move { dir: DIR_EAST })
         ));
+        assert!(matches!(&parse_script("timed-walk east").unwrap()[0],
+            Action::Send("timed-walk", C2S_INPUT, traced) if traced == bytes));
         assert!(matches!(&script[1], Action::Click(1, -1, "left")));
         assert!(matches!(parse_script("click 0 1 right").unwrap()[0], Action::Click(0, 1, "right")));
         assert!(matches!(&parse_script("click-screen 24 change floor").unwrap()[0],
