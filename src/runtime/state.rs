@@ -5042,9 +5042,9 @@ pub(super) mod multi_vm_tests {
         f.world.verb_lists.borrow_mut().insert(list);
         let lv = Val { tag: 0x28, data: list };
         vm.dm_add_inplace(&f, lv, p1);
-        assert_eq!(vm.list_items(list), vec![p1, p0]);
+        assert_eq!(vm.lists().items(list), vec![p1, p0]);
         vm.dm_add_inplace(&f, lv, p0); // duplicate ignored
-        assert_eq!(vm.list_items(list), vec![p1, p0]);
+        assert_eq!(vm.lists().items(list), vec![p1, p0]);
     }
 
     #[test]
@@ -5054,7 +5054,7 @@ pub(super) mod multi_vm_tests {
             tag: "textconv fixture",
             ..Default::default()
         });
-        let add_class = |f: &mut TestFixture, path: &str, parent: usize| -> u32 {
+        let add_class = |f: &mut TestFixture, path: &str, parent: u32| -> u32 {
             let id = f.class_paths.len() as u32;
             f.class_paths.push(path.into());
             f.class_obj_names.push(path.rsplit('/').next().unwrap_or("").into());

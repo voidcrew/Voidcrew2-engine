@@ -1981,6 +1981,12 @@ fn publish_outbound(
                 Outbound::VerbPanel { client, enabled } => {
                     eprintln!("[out] verb panel enabled={enabled} target={client}");
                 }
+                Outbound::Perspective { client, eye } => {
+                    eprintln!("[out] perspective eye={eye} target={client}");
+                }
+                Outbound::ProfileRunning { running } => {
+                    eprintln!("[out] profile running={running}");
+                }
                 Outbound::WinGet { client, control, prop, req, flag } => {
                     eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} flag={flag} target={client}");
                 }
@@ -2529,21 +2535,23 @@ mod verb_frame_tests {
         let strings = vec![String::new(), "Eject Contents".into(), String::new(), "Object".into()];
         let lists = vec![Vec::new(), Vec::new(), Vec::new()];
         let target = 70_805usize;
-        let mut infos = vec![ProcInfo {
-            boot: Default::default(),
-            code: 0,
-            locals: 0,
-            args: 0,
-            waitfor: false,
-            name: 0,
-            desc: 0xFFFF,
-            verb_cat: 0xFFFF,
-            head: 0xff,
-            src: 0,
-            flags: 0,
-            flags_ext: 0,
-            ext_byte: 0,
-        }; target + 1];
+        let mut infos: Vec<ProcInfo> = (0..=target)
+            .map(|_| ProcInfo {
+                boot: Default::default(),
+                code: 0,
+                locals: 0,
+                args: 0,
+                waitfor: false,
+                name: 0,
+                desc: 0xFFFF,
+                verb_cat: 0xFFFF,
+                head: 0xff,
+                src: 0,
+                flags: 0,
+                flags_ext: 0,
+                ext_byte: 0,
+            })
+            .collect();
         infos[target].name = 1;
         infos[target].desc = 0xFFFF;
         infos[target].verb_cat = 3;
