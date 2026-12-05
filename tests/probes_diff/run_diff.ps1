@@ -190,6 +190,11 @@ $seqSpecs = @{
         't4' = @('largegc_setup', 'largegc_views', 'largegc_tick', 'largegc_tick', 'largegc_release_view', 'largegc_tick', 'largegc_tick', 't4')
         't5' = @('largegc_setup', 't5')
     }
+    'delrefs' = @{
+        't20' = @('dr_sleep_local_start', 'dr_tick', 'dr_tick', 'dr_sleep_local_read')
+        't21' = @('dr_sleep_src_start', 'dr_tick', 'dr_tick', 'dr_sleep_src_read')
+        't28' = @('dr_t28_start', 'dr_tick', 'dr_tick', 'dr_t28_read')
+    }
 }
 
 $results = [System.Collections.Generic.List[object]]::new()
