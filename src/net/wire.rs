@@ -1806,28 +1806,29 @@ fn visual_extra(vm: &Vm<'_>, id: u32) -> VisualExtra {
 /// The list is reversed relative to the VM's DM list: stock TG's client
 /// appearance is exactly the reverse of ours today, and DreamSeeker only
 /// resolves client verbs when the ids arrive in stock's order.
-fn verb_ids(vm: &Vm<'_>, value: Option<Val>) -> Vec<u16> {
+fn verb_ids(vm: &Vm<'_>, value: Option<Val>) -> Vec<u32> {
     let Some(value) = value else { return Vec::new() };
     if value.tag != 0x28 {
         return Vec::new();
     }
+    let wide = super::appearance::wide_verb_ids();
     vm.lists().with_positions(value.data, |items| items.iter().rev()
-        .filter(|item| item.tag == 0x26)
-        .filter_map(|item| u16::try_from(item.data).ok())
+        .filter(|item| item.tag == 0x26 && (wide || item.data <= u32::from(u16::MAX)))
+        .map(|item| item.data)
         .collect())
 }
 
 /// Extract the proc ids from an object's live `verbs` field, for dynamic updates.
 /// TG's `add_verb` can add the same proc more than once across a round; stock DD
 /// advertises each id once per appearance.
-pub fn live_verb_ids(vm: &Vm<'_>, object: Val) -> Vec<u16> {
+pub fn live_verb_ids(vm: &Vm<'_>, object: Val) -> Vec<u32> {
     let mut ids = verb_ids(vm, vm.field_by_name(object, "verbs"));
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));
     ids
 }
 
-fn verbs_for_class(vm: &Vm<'_>, path: &str) -> Vec<u16> {
+fn verbs_for_class(vm: &Vm<'_>, path: &str) -> Vec<u32> {
     let Some(class_id) = vm.class_paths.iter().position(|p| p == path) else {
         return Vec::new();
     };
@@ -2004,7 +2005,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         icon_state: String,
         dir: u8,
         layer: f32,
-        verbs: &[u16],
+        verbs: &[u32],
         visible: bool,
         extra: &VisualExtra,
         aflags: Option<u32>,
@@ -3020,7 +3021,7 @@ pub(super) fn atom_record_body<'a>(
         // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
         record.screen_loc = text_any_live(source, object_id, "screen_loc");
     }
-    record.verbs = verb_ids(vm, field_any(source, object_id, "verbs")).into_iter().map(u32::from).collect();
+    record.verbs = verb_ids(vm, field_any(source, object_id, "verbs"));
     fill_live_record(source, resources, object_id, &mut record, PixelOffsets::for_atom(role, kind));
     let layered = layered_ids(source, resources, Val::object(object_id), sink);
     record.overlays = sort_layered(&layered.over, false);
@@ -3125,11 +3126,11 @@ fn own_mob_word(base: u32, moved: bool) -> u32 {
 /// Stock's frame for `client.color = "#88aaff"` on a client with no verbs
 /// carries 56 bytes, this record with the four colour bytes.
 pub(super) fn client_appearance_body(
-    vm: &Vm<'_>, resources: &[ResourceFile], client: u32, verbs: &[u16], cursor: Val, sink: &mut dyn OverlaySink,
+    vm: &Vm<'_>, resources: &[ResourceFile], client: u32, verbs: &[u32], cursor: Val, sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(world::APP_CLIENT)?;
     record.id = 0;
-    record.verbs = verbs.iter().map(|&v| u32::from(v)).collect();
+    record.verbs = verbs.to_vec();
     record.pointers[0] = cursor_pointer(vm, resources, cursor, sink);
     let rgba = color_any(vm, client);
     match color_value_own(vm, client, rgba) {

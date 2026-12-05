@@ -2366,18 +2366,33 @@ fn build_verb_frames(
         if !verb_proc_ids.contains(&index) {
             continue;
         }
-        let Ok(id) = u16::try_from(index) else { continue };
+        let id = if wide_ids {
+            let Ok(id) = u32::try_from(index) else { continue };
+            id
+        } else {
+            let Ok(id) = u16::try_from(index) else { continue };
+            u32::from(id)
+        };
         let name = strings.get(info.name as usize).map_or("", String::as_str);
         if name.is_empty() {
             continue;
         }
-        let desc = strings.get(info.desc as usize).map_or("", String::as_str);
-        let category = strings.get(info.verb_cat as usize).map_or("", String::as_str);
+        let desc = if info.desc == 0xFFFF || info.desc == u32::MAX {
+            ""
+        } else {
+            strings.get(info.desc as usize).map_or("", String::as_str)
+        };
+        let category = if info.verb_cat == 0xFFFF || info.verb_cat == u32::MAX {
+            ""
+        } else {
+            strings.get(info.verb_cat as usize).map_or("", String::as_str)
+        };
         let mut body = Vec::with_capacity(name.len() + desc.len() + category.len() + 12);
         // The proc id, 4 bytes in a wide-id world (DD's Put2or4c).
-        body.extend_from_slice(&id.to_le_bytes());
         if wide_ids {
-            body.extend_from_slice(&[0, 0]);
+            body.extend_from_slice(&id.to_le_bytes());
+        } else {
+            body.extend_from_slice(&(id as u16).to_le_bytes());
         }
         cstr_append(&mut body, name);
         cstr_append(&mut body, desc);
@@ -2505,6 +2520,41 @@ mod verb_frame_tests {
             "wrong tail: {:02x?}",
             &frames[0][frames[0].len().saturating_sub(8)..]
         );
+    }
+
+    #[test]
+    fn wide_verb_frame_above_u16_max_encodes_four_byte_id() {
+        let strings = vec![String::new(), "Eject Contents".into(), String::new(), "Object".into()];
+        let lists = vec![Vec::new(), Vec::new(), Vec::new()];
+        let target = 70_805usize;
+        let mut infos = vec![ProcInfo {
+            boot: Default::default(),
+            code: 0,
+            locals: 0,
+            args: 0,
+            waitfor: false,
+            name: 0,
+            desc: 0xFFFF,
+            verb_cat: 0xFFFF,
+            head: 0xff,
+            src: 0,
+            flags: 0,
+            flags_ext: 0,
+            ext_byte: 0,
+        }; target + 1];
+        infos[target].name = 1;
+        infos[target].desc = 0xFFFF;
+        infos[target].verb_cat = 3;
+        let ids: HashSet<usize> = [target].into_iter().collect();
+
+        let wide = build_verb_frames(&infos, &strings, &lists, &ids, true);
+        assert_eq!(wide.len(), 1);
+        assert_eq!(&wide[0][..4], &(target as u32).to_le_bytes());
+        assert!(wide[0][4..].starts_with(b"Eject Contents\0\0Object\0"));
+
+        // Narrow worlds cannot represent proc ids >= 65536.
+        let narrow = build_verb_frames(&infos, &strings, &lists, &ids, false);
+        assert!(narrow.is_empty());
     }
 }
 
@@ -4766,7 +4816,11 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     &all_proc_ids,
                     wide_ids,
                 ).into_iter().filter_map(|frame| {
-                    let id = u16::from_le_bytes([frame[0], frame[1]]);
+                    let id = if wide_ids {
+                        u32::from_le_bytes(frame.get(..4)?.try_into().ok()?)
+                    } else {
+                        u32::from(u16::from_le_bytes(frame.get(..2)?.try_into().ok()?))
+                    };
                     Some((id, frame))
                 }).collect();
                 // The world-defaults tail holds the string id of the compiled

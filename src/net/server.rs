@@ -352,7 +352,7 @@ pub struct VerbInvocation {
     /// When the frame carrying this command was read from the socket.
     pub received_at: Option<Instant>,
     pub(crate) trace: Option<crate::input_trace::CommandTrace>,
-    pub id: u16,
+    pub id: u32,
     pub src_kind: u8,
     pub src_ref: u32,
     pub self_ref: u32,
@@ -481,7 +481,7 @@ pub struct ServerConfig {
     /// Every buildable `0x0011` frame, indexed by proc id. DreamSeeker asks for
     /// missing ids with c2s `0x0010`; TG adds proc paths to `verbs` that are not
     /// marked `/verb/` in the DMB, so the login burst cannot predict all of them.
-    pub verb_definitions: HashMap<u16, Vec<u8>>,
+    pub verb_definitions: HashMap<u32, Vec<u8>>,
     /// Lines sent as 0x00a7 output to the default control after login.
     pub motd: Vec<String>,
     /// Transformed `world.domain` bytes used as the second login-record cipher.
@@ -716,9 +716,9 @@ struct Client {
     hud_members: HashMap<u32, Vec<u32>>,
     desktop_appid: Option<u32>,
     constructor_perspective: Option<bool>,
-    constructor_verbs: Vec<u16>,
+    constructor_verbs: Vec<u32>,
     desktop_appid_cache: VecDeque<u32>,
-    sent_verb_defs: HashSet<u16>,
+    sent_verb_defs: HashSet<u32>,
     sent_client_dir: Option<u8>,
     identity_members: Vec<u32>,
     show_popup_menus: bool,
@@ -3666,7 +3666,7 @@ impl Server {
     /// recent bindings until eviction or disconnect so toggling cursor or
     /// colour across ticks rebinds with `0x0038` instead of freeing, recycling,
     /// and resending the full `/client` `0x0026`.
-    pub fn refresh_client_appearance(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u16], cursor: Val) -> Option<u32> {
+    pub fn refresh_client_appearance(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u32], cursor: Val) -> Option<u32> {
         let idx = self.clients.iter().position(|c| c.vm_client == Some(object)
             && matches!(c.phase, Phase::StartingClient | Phase::Active))?;
         let world = self.world.as_mut()?;
@@ -3720,7 +3720,7 @@ impl Server {
     /// so stock sends that appearance and its bind again, then an empty
     /// `0x0007`, which makes the client draw its map with the new colour.
     /// Nothing is sent when the appearance comes out the same.
-    pub fn refresh_client_color(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u16], cursor: Val) {
+    pub fn refresh_client_color(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u32], cursor: Val) {
         let world_client_appid = self.world.as_ref().map(|w| w.client_appid);
         let before = self.clients.iter()
             .find(|c| c.vm_client == Some(object))
@@ -6099,7 +6099,7 @@ impl Server {
     /// Stock DD's appearance sender calls ServerSendVerbMsg only for verb ids
     /// not yet sent to the connection; re-sending already-sent ids on every
     /// `client.verbs` write (or no-op toggle) floods `0x0011`.
-    pub fn send_client_verb_definitions(&mut self, object: u32, ids: &[u16]) -> usize {
+    pub fn send_client_verb_definitions(&mut self, object: u32, ids: &[u32]) -> usize {
         let Some(client) = self.clients.iter_mut()
             .find(|c| c.vm_client == Some(object) && matches!(c.phase, Phase::StartingClient | Phase::Active))
         else {
@@ -7165,10 +7165,18 @@ impl Server {
             // refreshes the client appearance before the world burst, so the
             // definitions have to be in the login burst already.
             c.sent_verb_defs.clear();
+            let wide_ids = super::appearance::wide_verb_ids();
             for frame in &verb_frames {
                 c.send(0x0011, frame);
-                if frame.len() >= 2 {
-                    c.sent_verb_defs.insert(u16::from_le_bytes([frame[0], frame[1]]));
+                let id = if wide_ids && frame.len() >= 4 {
+                    le32(frame)
+                } else if frame.len() >= 2 {
+                    Some(u32::from(u16::from_le_bytes([frame[0], frame[1]])))
+                } else {
+                    None
+                };
+                if let Some(id) = id {
+                    c.sent_verb_defs.insert(id);
                 }
             }
             for verb in std::mem::take(&mut c.constructor_verbs) {
@@ -7565,7 +7573,7 @@ impl Server {
             connection,
             dir,
             received_at: Some(self.clients[idx].last_input_at),
-            trace: crate::input_trace::received(connection, "move", u16::from(dir), self.clients[idx].last_input_at),
+            trace: crate::input_trace::received(connection, "move", u32::from(dir), self.clients[idx].last_input_at),
         }));
     }
 
@@ -7865,7 +7873,6 @@ impl Server {
                 for id in body
                     .chunks_exact(4)
                     .filter_map(le32)
-                    .filter_map(|id| u16::try_from(id).ok())
                 {
                     requested_count += 1;
                     if let Some(frame) = config.verb_definitions.get(&id) {
@@ -11308,9 +11315,9 @@ mod tests {
     #[test]
     fn verb_definition_refresh_only_sends_unseen_ids() {
         let mut verb_definitions = HashMap::new();
-        for id in [10u16, 20, 30] {
+        for id in [10u32, 20, 30] {
             let mut def = vec![0u8; 8];
-            def[..2].copy_from_slice(&id.to_le_bytes());
+            def[..4].copy_from_slice(&id.to_le_bytes());
             verb_definitions.insert(id, def);
         }
         let config = ServerConfig {
@@ -11343,6 +11350,43 @@ mod tests {
         let third = plain_frames(&server.clients[0]);
         assert_eq!(third.len(), 1);
         assert_eq!(&third[0].1[..2], &30u16.to_le_bytes());
+    }
+
+    #[test]
+    fn wide_verb_ids_survive_defs_request_and_input() {
+        let wide_id = 70_805u32;
+        let mut def = wide_id.to_le_bytes().to_vec();
+        def.extend_from_slice(b"Eject Contents\0\0Object\0");
+        let mut verb_definitions = HashMap::new();
+        verb_definitions.insert(wide_id, def.clone());
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            verb_definitions,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let (mut active, _peer) = loopback_client();
+        active.phase = Phase::Active;
+        active.key = Some(321);
+        active.vm_client = Some(12);
+        active.res_listed = true;
+        server.clients.push(active);
+
+        // Dynamic send_client_verb_definitions sends wide_id once.
+        assert_eq!(server.send_client_verb_definitions(12, &[wide_id]), 1);
+        let frames = plain_frames(&server.clients[0]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, 0x0011);
+        assert_eq!(frames[0].1, def);
+        assert_eq!(server.send_client_verb_definitions(12, &[wide_id]), 0);
+
+        // C2S_VERB_REQUEST resolves u32 proc ids above u16::MAX.
+        server.clients[0].out.clear();
+        server.on_command(0, C2S_VERB_REQUEST, &wide_id.to_le_bytes()).unwrap();
+        let req_frames = plain_frames(&server.clients[0]);
+        assert_eq!(req_frames.len(), 1);
+        assert_eq!(req_frames[0].0, 0x0011);
+        assert_eq!(req_frames[0].1, def);
     }
 
     #[test]
@@ -12805,9 +12849,9 @@ mod tests {
     fn finding2_transfer_pull_refuses_repeats_and_amplification_capped() {
         let big = ResourceFile::new("big.dmi", vec![0x41; 600 * 1024]);
         let mut verb_definitions = HashMap::new();
-        for id in 1u16..=4 {
+        for id in 1u32..=4 {
             let mut def = vec![0u8; 64];
-            def[..2].copy_from_slice(&id.to_le_bytes());
+            def[..4].copy_from_slice(&id.to_le_bytes());
             verb_definitions.insert(id, def);
         }
         let mut limits = ClientLimits::default();
