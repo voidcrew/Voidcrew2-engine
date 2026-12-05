@@ -344,13 +344,32 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
             name: "rd_proc_owner",
             system: "core",
             min_args: 2,
-            max_args: 2,
+            max_args: 3,
             call: |cx, args| {
                 let class = arg_class(cx, args, 0)? as usize;
                 let name = arg_text(cx, args, 1)?;
-                let owner = cx.vm.class_method_with_owner(class, &name)
-                    .map(|(owner, _)| Val { tag: cx.vm.world.class_tags[owner], data: owner as u32 });
-                Ok(BridgeOut::Value(owner.unwrap_or_else(Val::null)))
+                let limit = if args.len() == 3 {
+                    let n = arg_int(cx, args, 2)?;
+                    Some(u16::try_from(n).ok().filter(|&n| n > 0)
+                        .ok_or("expected 1..=65535 allowed same-type definitions")?)
+                } else {
+                    None
+                };
+                let Some((owner, mut method)) = cx.vm.class_method_with_owner(class, &name) else {
+                    return Ok(BridgeOut::Value(Val::null()));
+                };
+                if let Some(mut remaining) = limit {
+                    // A second body declared at exactly the same type path shadows
+                    // the first, and ..() can reach it before the parent type.
+                    while let Some(&Some(previous)) = cx.vm.previous_proc.get(method) {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            return Ok(BridgeOut::Value(Val::null()));
+                        }
+                        method = previous;
+                    }
+                }
+                Ok(BridgeOut::Value(Val { tag: cx.vm.world.class_tags[owner], data: owner as u32 }))
             },
         },
         BridgeEntry {
@@ -412,7 +431,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         .map(|(name, version)| (name, make_num(f64::from(version))))
         .collect();
     versions.push(("tag_index", Val::num(1.)));
-    versions.push(("proc_owner", Val::num(1.)));
+    versions.push(("proc_owner", Val::num(2.)));
     versions.push(("allocator_purge", Val::num(1.)));
     versions.push(("screen_objects", Val::num(1.)));
     if versions.iter().any(|(name, _)| *name == "lighting") {
