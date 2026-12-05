@@ -4266,9 +4266,9 @@ impl Server {
         pending.into_iter()
     }
 
-    fn flush_image_frames(&mut self) {
+    fn flush_image_frames(&mut self, send_time: f64) {
         for frame in self.ordered_image_frames() {
-            self.send_image_frame(frame, 0.0);
+            self.send_image_frame(frame, send_time);
         }
     }
 
@@ -4320,7 +4320,7 @@ impl Server {
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == pending.conn) else { return };
         let replay = if let super::images::Out::Create { image, .. } = &pending.frame {
             let steps = self.animations.before_create(image.object, pending.order);
-            (!steps.is_empty()).then(|| (image.object, image.image_id, AnimFrame {
+            (!steps.is_empty()).then(|| (image.object, image.image_id, image.appid, AnimFrame {
                 call_id: pending.order, continued: false, steps,
             }))
         } else { None };
@@ -4331,7 +4331,9 @@ impl Server {
                     "children": format!("{:?}", pending.children),
                 }));
             }
-            if let Some((object, id, frame)) = replay {
+            if let Some((object, id, appid, frame)) = replay {
+                // The create's current look precedes any other endpoints of its chain.
+                link.ensure_look(looks, appid);
                 link.animation(looks, object, &frame, send_time, Some(id));
             }
             link.image_frame(looks, pending);
@@ -4374,7 +4376,7 @@ impl Server {
         drop(animation_timer);
         drop(animation_phase);
         let frames_span = crate::slow_tick::span("image_frames");
-        self.flush_image_frames();
+        self.flush_image_frames(vm.world.time.get());
         drop(frames_span);
         let children_span = crate::slow_tick::span("image_publication_children");
         if let Some(world) = self.world.as_mut() {
@@ -11782,7 +11784,7 @@ mod tests {
                 x: 0xffff, y: 0xffff, z: 0xffff, dir: 2, kind: 0x09, reference, key }],
             retracted: None,
         });
-        server.flush_image_frames();
+        server.flush_image_frames(10.0);
         server.poll(Duration::ZERO).unwrap();
         let frames = a.read_until(S2C_INVIEW);
         let types: Vec<u16> = frames.iter().map(|(typ, _)| *typ).collect();
@@ -11881,7 +11883,7 @@ mod tests {
                 object: 954, table: Table::Obj, reference, key,
             }].into())),
         });
-        server.flush_image_frames();
+        server.flush_image_frames(10.0);
         server.poll(Duration::ZERO).unwrap();
         let frames = a.read_until(S2C_INVIEW);
         let delete = frames.iter().position(|(typ, _)| *typ == S2C_IMAGE_DELETE).unwrap();
@@ -11926,7 +11928,7 @@ mod tests {
             children: Vec::new(),
             retracted: None,
         });
-        server.flush_image_frames();
+        server.flush_image_frames(10.0);
         let desired = HashMap::from([(conn, HashMap::from([(954, (Table::Obj, reference))]))]);
         server.reconcile_image_children(&desired);
         server.poll(Duration::ZERO).unwrap();
@@ -12035,13 +12037,14 @@ mod tests {
                 server.pending_image_frames.push(PendingImageFrame { order, conn, frame, children: vec![], retracted: None });
             }
         };
-        let check = |frames: &[(u16, Vec<u8>)], fresh, steps| {
+        let check = |frames: &[(u16, Vec<u8>)], fresh, steps, delay| {
             let animation: Vec<_> = frames.iter().filter(|(t, _)| *t == S2C_ANIMATE).collect();
             assert_eq!(animation.len(), 1);
             let body = &animation[0].1;
             assert_eq!(&body[..7], &[0x0d, 23, 0, 0, 0, 0, 0]);
             assert_eq!(body[11], fresh);
             assert_eq!(u16::from_le_bytes([body[12], body[13]]), steps);
+            assert_eq!(f32::from_le_bytes(body[7..11].try_into().unwrap()), delay);
         };
         let mut a = MockClient::login(&mut server, addr);
         let conn_a = server.clients.last().unwrap().conn_id;
@@ -12053,8 +12056,8 @@ mod tests {
                      (3, 14, true, &b"C"[..], &b"D"[..])];
         server.send_animation_frames(vec![image_anim_input_calls(700, &calls)], 10.0);
         server.poll(Duration::ZERO).unwrap();
-        check(&a.read_until(S2C_IMAGE_CREATE), 1, 2);
-        check(&a.read_until(S2C_ANIMATE), 0, 1);
+        check(&a.read_until(S2C_IMAGE_CREATE), 1, 2, 0.0);
+        check(&a.read_until(S2C_ANIMATE), 0, 1, 0.0);
         assert!(a.nothing_pending());
 
         let mut b = MockClient::login(&mut server, addr);
@@ -12064,7 +12067,7 @@ mod tests {
         add(&mut server, conn_b, 20);
         server.send_animation_frames(Vec::new(), 12.0);
         server.poll(Duration::ZERO).unwrap();
-        check(&b.read_until(S2C_IMAGE_CREATE), 1, 3);
+        check(&b.read_until(S2C_IMAGE_CREATE), 1, 3, -2.0);
         assert!(b.nothing_pending());
     }
 

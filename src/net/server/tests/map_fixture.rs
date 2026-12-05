@@ -218,7 +218,7 @@ fn fixture(
                 10.0,
                 &HashMap::new(),
             );
-            server.flush_image_frames();
+            server.flush_image_frames(9.5);
         }
         if pass == 2 && clients >= 3 {
             server.clients[2].publish(|link| {

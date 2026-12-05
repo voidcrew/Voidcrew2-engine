@@ -20,7 +20,7 @@
 
 use super::state::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 pub(crate) const ANIMATION_END_NOW: u32 = 0x1;
@@ -217,6 +217,10 @@ struct Registry {
     next_uid: u64,
     /// Objects whose list changed, and whether an animate() call changed it.
     dirty: std::collections::BTreeMap<u32, bool>,
+    /// Earliest published finite sequence end per target. World time is nonnegative,
+    /// so its f64 bits preserve order and allow replacing an object's deadline exactly.
+    ends: BTreeSet<(u64, u32)>,
+    end_by_object: HashMap<u32, u64>,
     flushes: u32,
     calls: u32,
 }
@@ -224,6 +228,16 @@ struct Registry {
 impl Registry {
     fn mark(&mut self, object: u32, by_call: bool) {
         *self.dirty.entry(object).or_insert(false) |= by_call;
+    }
+
+    fn schedule_end(&mut self, object: u32, end: Option<u64>) {
+        if let Some(old) = self.end_by_object.remove(&object) {
+            self.ends.remove(&(old, object));
+        }
+        if let Some(end) = end {
+            self.ends.insert((end, object));
+            self.end_by_object.insert(object, end);
+        }
     }
 }
 
@@ -358,16 +372,35 @@ impl Vm<'_> {
         if r.flushes % 256 == 0 {
             self.prune_animations(&mut r, now);
         }
+        // A connected viewer gets an empty fresh frame when the last sequence
+        // ages out. Visit due targets each pass without scanning all animations.
+        while let Some(&(end, object)) = r.ends.first() {
+            if f64::from_bits(end) >= now - 3.5 { break; }
+            r.schedule_end(object, None);
+            if let Some(anim) = r.objects.get_mut(&object) {
+                let changed = prune_elapsed_sequences(&self.world.ref_counts, &mut anim.steps, now);
+                let finished = anim.steps.is_empty();
+                if finished { r.objects.remove(&object); }
+                if changed { r.mark(object, finished); }
+            }
+        }
         let dirty = std::mem::take(&mut r.dirty);
         let (selected, deferred): (std::collections::BTreeMap<_, _>, _) = dirty.into_iter()
             .partition(|(object, _)| !images_only || self.is_image_object(*object));
         r.dirty = deferred;
         selected.into_iter().map(|(object, by_call)| {
+            let mut next_end = None;
             let steps = match r.objects.get_mut(&object) {
                 Some(anim) => {
                     let mut end = anim.steps.first().map_or(0.0, |step| step.end);
-                    anim.steps.iter_mut().map(|step| {
-                        if step.is_head() { end = step.end; }
+                    anim.steps.iter_mut().enumerate().map(|(i, step)| {
+                        if i == 0 || step.is_head() {
+                            end = step.end;
+                            if end >= 0.0 && end.is_finite() {
+                                let bits = end.abs().to_bits();
+                                next_end = Some(next_end.map_or(bits, |old: u64| old.min(bits)));
+                            }
+                        }
                         // Appending or ending a loop can revise the head after an
                         // intermediate step was recorded. Its endpoints must
                         // survive through the last iteration of the whole chain.
@@ -383,6 +416,7 @@ impl Vm<'_> {
                 }
                 None => Vec::new(),
             };
+            r.schedule_end(object, next_end);
             AnimUpdate { object, steps, by_call }
         }).collect()
     }
@@ -403,7 +437,7 @@ impl Vm<'_> {
             };
             let keep = !anim.steps.is_empty();
             if expired || !keep {
-                dirty.entry(id).or_insert(false);
+                *dirty.entry(id).or_insert(false) |= alive && expired && !keep;
             }
             keep
         });
@@ -1134,6 +1168,36 @@ mod tests {
             let updates = vm.take_animations();
             let ends: Vec<_> = updates[0].steps.iter().map(|step| step.end).collect();
             assert_eq!(ends, [24.0, 24.0, 24.0, 30.0, 30.0]);
+        });
+    }
+
+    #[test]
+    fn last_sequence_expiry_publishes_one_empty_list_after_its_current_deadline() {
+        crate::runtime::with_test_vm(|vm| {
+            let id = vm.heap().alloc(0, &[]);
+            let mut r = vm.world.animations.inner.borrow_mut();
+            r.objects.insert(id, ObjAnim {
+                created: vm.creation_of(id), steps: vec![step(0, 0, 0.0, 8.0)],
+            });
+            r.mark(id, true);
+            drop(r);
+            assert_eq!(vm.take_animations()[0].steps.len(), 1);
+            // Appending extends the head. Its old expiry must not stop the client.
+            let mut r = vm.world.animations.inner.borrow_mut();
+            r.objects.get_mut(&id).unwrap().steps[0].end = 18.0;
+            r.mark(id, true);
+            drop(r);
+            assert_eq!(vm.take_animations()[0].steps.len(), 1);
+            vm.world.time.set(12.0);
+            assert!(vm.take_animations().is_empty());
+            vm.world.time.set(21.5);
+            assert!(vm.take_animations().is_empty());
+            vm.world.time.set(22.0);
+            let updates = vm.take_animations();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].object, id);
+            assert!(updates[0].by_call && updates[0].steps.is_empty());
+            assert!(vm.take_animations().is_empty());
         });
     }
 
