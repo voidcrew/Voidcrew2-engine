@@ -191,6 +191,8 @@ pub(crate) struct RefCounts {
     large: Option<Pending>,
     collected_tick: Option<u64>,
     unload: Option<UnloadCollection>,
+    last_unload_request: Option<u64>,
+    last_unload_completion: Option<u64>,
     /// Physical storage maintenance is independent of DM collection. The tick
     /// stamp prevents several scheduler pumps from spending its budget twice.
     packing: Option<(u64, crate::engine::bridge::allocator::UnloadPacking)>,
@@ -240,6 +242,8 @@ pub(crate) struct RefCounts {
 /// protected retries ends the campaign immediately.
 #[derive(Default)]
 struct UnloadCollection {
+    /// Requests from later ticks that arrived while this campaign was running.
+    waiting: usize,
     diagnostic: bool,
     initial: usize,
     slices: usize,
@@ -1721,18 +1725,34 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn request_unload_collection(&self) {
+        let now = self.now.get();
         let mut counts = self.world.ref_counts.borrow_mut();
-        let initial = counts.large.as_ref().map_or(0, |p| p.len);
-        counts.unload.get_or_insert_with(|| UnloadCollection {
-            initial, diagnostic: std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_some(), ..Default::default()
-        });
+        if counts.last_unload_request.replace(now) == Some(now) { return; }
+        if let Some(unload) = &mut counts.unload {
+            unload.waiting += 1;
+        } else {
+            counts.unload = Some(UnloadCollection {
+                initial: counts.large.as_ref().map_or(0, |p| p.len),
+                diagnostic: std::env::var_os("RUSTYOND_MEM_ALLOCATOR").is_some(), ..Default::default()
+            });
+        }
     }
 
     fn finish_unload_collection(&self) {
         let mut counts = self.world.ref_counts.borrow_mut();
+        let now = self.now.get();
+        // Idle collectors may be pumped more than once at a world time.
+        // Expose at most one unload to the value mark at that boundary.
+        if counts.last_unload_completion == Some(now) { return; }
         let Some(unload) = counts.unload.take() else { return };
+        counts.last_unload_completion = Some(now);
         counts.completed_unloads += 1;
         let pending = counts.large.as_ref().map_or(0, |p| p.len);
+        if unload.waiting > 0 {
+            counts.unload = Some(UnloadCollection {
+                waiting: unload.waiting - 1, diagnostic: unload.diagnostic, initial: pending, ..Default::default()
+            });
+        }
         // Object/list identities and the value mark become visible at this
         // boundary. Only optional storage relocation continues on later ticks.
         counts.packing.get_or_insert_with(|| (self.now.get(),
@@ -3200,6 +3220,67 @@ mod tests {
             assert!(counts.packing.is_none());
             assert_eq!(counts.completed_unloads, 1);
         });
+    }
+
+    #[test]
+    fn overlapping_unloads_finish_on_distinct_ticks_in_both_collectors() {
+        for large in [false, true] {
+            crate::runtime::with_test_vm(|vm| {
+                if large {
+                    let mut counts = vm.world.ref_counts.borrow_mut();
+                    counts.enter_large_world();
+                    while counts.large.as_mut().unwrap().pop(false).is_some() {}
+                }
+                vm.now.set(1);
+                vm.exec.current_frame.set(1); // Neither collector can finish yet.
+                vm.request_unload_collection();
+                vm.request_unload_collection();
+                vm.collect_tick();
+                assert_eq!(vm.world.ref_counts.borrow().completed_unloads, 0);
+
+                vm.now.set(2);
+                vm.request_unload_collection();
+                vm.exec.current_frame.set(0);
+                vm.collect_tick();
+                vm.request_unload_collection(); // Same notification after the first completion.
+                vm.collect_tick();
+                {
+                    let counts = vm.world.ref_counts.borrow();
+                    assert_eq!(counts.completed_unloads, 1);
+                    assert!(counts.unload_pending());
+                }
+                let check_marks = crate::runtime::reclaim::string_reclaim()
+                    && std::env::var_os("RUSTYOND_VALUE_GC_INTERVAL").is_none();
+                if check_marks {
+                    let scan = vm.value_scan.borrow();
+                    let mark = scan.last.as_ref().unwrap();
+                    assert_eq!((mark["unloads"].as_u64(), mark["tick"].as_u64()), (Some(1), Some(2)));
+                }
+
+                vm.now.set(3);
+                vm.collect_tick();
+                vm.collect_tick();
+                {
+                    let counts = vm.world.ref_counts.borrow();
+                    assert_eq!(counts.completed_unloads, 2);
+                    assert!(!counts.unload_pending());
+                }
+                if check_marks {
+                    let scan = vm.value_scan.borrow();
+                    let mark = scan.last.as_ref().unwrap();
+                    assert_eq!((mark["unloads"].as_u64(), mark["tick"].as_u64()), (Some(2), Some(3)));
+                }
+
+                vm.now.set(4);
+                vm.request_unload_collection();
+                vm.collect_tick();
+                vm.request_unload_collection(); // Now fully idle, still the same tick.
+                vm.collect_tick();
+                let counts = vm.world.ref_counts.borrow();
+                assert_eq!(counts.completed_unloads, 3);
+                assert!(!counts.unload_pending());
+            });
+        }
     }
 
     #[test]
