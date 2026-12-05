@@ -4148,12 +4148,9 @@ impl Server {
             return;
         }
         let conn_of: HashMap<u32, u64> = ready.iter().map(|&(_, conn, client)| (client, conn)).collect();
-        let fresh_conns: HashSet<u64> = fresh.iter().map(|&(conn, _)| conn).collect();
         let mut events: Vec<Event> = Vec::new();
-        for &(conn, client) in &fresh {
+        for &(conn, _) in &fresh {
             self.images.held.insert(conn, Held::default());
-            events.extend(client_image_objects(vm, client).into_iter()
-                .map(|object| Event::add(vm, conn, object, 0)));
         }
         let mut touched: HashSet<u64> = HashSet::new();
         for event in vm_events {
@@ -4168,8 +4165,6 @@ impl Server {
                 }
             };
             match mapped {
-                // A fresh connection's list already includes its own changes.
-                Some(Event::Add { conn, .. } | Event::Remove { conn, .. }) if fresh_conns.contains(&conn) => {}
                 Some(event) => {
                     if let Event::Add { conn, .. } | Event::Remove { conn, .. } = &event {
                         touched.insert(*conn);
@@ -4178,6 +4173,14 @@ impl Server {
                 }
                 None => {}
             }
+        }
+        // Membership changes already in this batch keep their actual order, including
+        // an add in Login followed by more animate() calls. Fill only missing images
+        // accumulated before the connection was ready. replay ignores duplicate adds.
+        for &(conn, client) in &fresh {
+            let order = vm.world.next_vm_order();
+            events.extend(client_image_objects(vm, client).into_iter()
+                .map(|object| Event::add(vm, conn, object, order)));
         }
         let order: Vec<u64> = ready.iter().map(|&(_, conn, _)| conn).collect();
         let prepared = self.prepare_recorded_looks(vm, events.iter().filter_map(|e| match e {
@@ -4265,7 +4268,7 @@ impl Server {
 
     fn flush_image_frames(&mut self) {
         for frame in self.ordered_image_frames() {
-            self.send_image_frame(frame);
+            self.send_image_frame(frame, 0.0);
         }
     }
 
@@ -4312,15 +4315,24 @@ impl Server {
         });
     }
 
-    fn send_image_frame(&mut self, pending: PendingImageFrame) {
+    fn send_image_frame(&mut self, pending: PendingImageFrame, send_time: f64) {
         let Some(world) = self.world.as_ref() else { return };
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == pending.conn) else { return };
+        let replay = if let super::images::Out::Create { image, .. } = &pending.frame {
+            let steps = self.animations.before_create(image.object, pending.order);
+            (!steps.is_empty()).then(|| (image.object, image.image_id, AnimFrame {
+                call_id: pending.order, continued: false, steps,
+            }))
+        } else { None };
         client.publish_looks(&world.appearances, move |link, looks| {
             if link.capture.is_some() {
                 link.record("image-input", &serde_json::json!({
                     "order": pending.order, "frame": format!("{:?}", pending.frame),
                     "children": format!("{:?}", pending.children),
                 }));
+            }
+            if let Some((object, id, frame)) = replay {
+                link.animation(looks, object, &frame, send_time, Some(id));
             }
             link.image_frame(looks, pending);
         });
@@ -4459,7 +4471,7 @@ impl Server {
             ImageEvent::Update { image, .. } => Some(*image),
             _ => None,
         }).collect();
-        let mut holders: HashMap<u32, Vec<(u64, usize)>> = HashMap::new();
+        let mut holders: HashMap<u32, Vec<(u64, Option<usize>)>> = HashMap::new();
         if !updated.is_empty() {
             for (&conn, held) in &self.images.held {
                 for (at, held_image) in held.images.iter().enumerate() {
@@ -4468,8 +4480,11 @@ impl Server {
                     let links = holders.entry(object).or_default();
                     // position() found the first entry for an object.
                     if links.last().is_none_or(|&(last, _)| last != conn) {
-                        links.push((conn, at));
+                        links.push((conn, Some(at)));
                     }
+                }
+                for object in held.removed_objects().filter(|id| updated.contains(id)) {
+                    holders.entry(object).or_default().push((conn, None));
                 }
             }
         }
@@ -4483,7 +4498,10 @@ impl Server {
             let Some(links) = holders.get(&image) else { continue };
             for &(conn, at) in links {
                 let Some(held) = self.images.held.get_mut(&conn) else { continue };
-                held.replace(at, record.clone());
+                if !held.was_visible_at(image, call_id) { continue; }
+                if let Some(at) = at && call_id >= held.last_plain_write(image) {
+                    held.replace(at, record.clone());
+                }
                 frames.entry(call_id).or_insert_with(Vec::new).push((conn, record.clone()));
             }
         }
@@ -5796,6 +5814,8 @@ impl Server {
         // Frames from different objects are built in object order, but DD sent
         // them in the order their animate() calls ran.
         let mut outgoing: Vec<(u64, u32, AnimFrame)> = Vec::new();
+        let targets: Arc<HashMap<_, _>> = Arc::new(self.images.held.iter_mut()
+            .map(|(&conn, held)| (conn, held.animation_targets())).collect());
         if let Some(world) = self.world.as_mut() {
             let _wire = crate::serve_samples::WireStage::RetiredAnimations.time();
             self.animations.prune(world, now);
@@ -5865,7 +5885,13 @@ impl Server {
                     }]
                 } else {
                     let mut frames: Vec<AnimFrame> = Vec::new();
+                    let image_links: Vec<_> = targets.values().filter(|t| t.tracks(object)).collect();
                     for cached in added {
+                        // A chain built before the first viewer gets one packed replay on
+                        // create. Avoid building a separate broadcast for every hidden step.
+                        if !image_links.is_empty() && image_links.iter().all(|t| t.at(object, cached.call_id).is_none()) {
+                            continue;
+                        }
                         match frames.last_mut() {
                             Some(frame) if frame.call_id == cached.call_id => frame.steps.push(cached.step.clone()),
                             _ => frames.push(AnimFrame {
@@ -5884,10 +5910,6 @@ impl Server {
             self.animations.put(object, steps);
         }
         outgoing.sort_by_key(|&(order, _, _)| order);
-        // Every action in this flush sees the same end-of-replay image membership.
-        // The link resolves its own object against this version as it emits frames.
-        let targets: Arc<HashMap<_, _>> = Arc::new(self.images.held.iter()
-            .map(|(&conn, held)| (conn, Arc::clone(held.targets()))).collect());
         let mut images = self.ordered_image_frames().peekable();
         for (order, object, frame) in outgoing {
             // DD interleaves each call's look change with that call's frame:
@@ -5896,7 +5918,7 @@ impl Server {
             // makes the client apply alpha 0 before the fade-in step it was
             // meant to start from.
             while let Some(image) = images.next_if(|image| image.order <= order) {
-                self.send_image_frame(image);
+                self.send_image_frame(image, send_time);
             }
             self.send_image_modifies_for_calls(
                 std::slice::from_ref(&frame), image_updates, &mut updated_calls,
@@ -5904,7 +5926,7 @@ impl Server {
             self.send_animation_to_clients(object, frame, send_time, Arc::clone(&targets));
         }
         for image in images {
-            self.send_image_frame(image);
+            self.send_image_frame(image, send_time);
         }
         let Some(world) = self.world.as_ref() else {
             self.map_journal.publish(&mut self.clients, |link| link.anim_pending.clear());
@@ -5926,7 +5948,7 @@ impl Server {
                         call_id:steps[0].call_id, continued:false,
                         steps:steps.iter().map(|s| s.step.clone()).collect(),
                     };
-                    let image = targets.get(&link.conn_id).and_then(|t| t.get(&object)).copied();
+                    let image = targets.get(&link.conn_id).and_then(|t| t.at(object, u64::MAX));
                     link.animation(looks,object,&frame,send_time,image);
                 }
             }
@@ -5968,13 +5990,13 @@ impl Server {
     /// client's `0x0033`, and a zero version (byond-re `ServerSendAnimateMsg`).
     fn send_animation_to_clients(
         &mut self, object: u32, frame: AnimFrame, send_time: f64,
-        targets: Arc<HashMap<u64, Arc<HashMap<u32, u32>>>>,
+        targets: Arc<HashMap<u64, super::images::ImageTargets>>,
     ) {
         let Some(world) = self.world.as_ref() else { return };
         if !self.clients.iter().any(|c| c.sent_refresh) { return; }
         self.map_journal.publish_version(&mut self.clients, &world.appearances, Clone::clone, move |link, looks| {
             if link.sent_refresh {
-                let image = targets.get(&link.conn_id).and_then(|held| held.get(&object)).copied();
+                let image = targets.get(&link.conn_id).and_then(|held| held.at(object, frame.call_id));
                 link.animation(looks, object, &frame, send_time, image);
             }
         });
@@ -11987,6 +12009,63 @@ mod tests {
         assert_eq!(u16::from_le_bytes([body[12], body[13]]), 2,
             "all cached steps are in one frame");
         assert!(a.nothing_pending());
+    }
+
+    #[test]
+    fn image_create_replays_only_steps_already_recorded_for_each_viewer() {
+        use super::super::animate::S2C_ANIMATE;
+        use super::super::images::{Event, WireImage, replay, S2C_IMAGE_CREATE};
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default()
+        }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let addr = server.local_addr().unwrap();
+        let bind = |server: &mut Server, conn, mob| {
+            let target = ViewTarget { mob, eye: mob, pos: Some((5, 5, 0)), dir: 2,
+                view: (0, 0), eye_perspective: false, mob_mapped: true };
+            assert!(server.bind_target(conn, target, None));
+            server.poll(Duration::ZERO).unwrap();
+        };
+        let add = |server: &mut Server, conn, order| {
+            let object = 700;
+            server.images.held.entry(conn).or_default();
+            let event = Event::Add { conn, object, fields: Default::default(), order };
+            let image = WireImage { object, image_id: 23, appid: 3, loc_kind: 0, loc_id: 0xffff, vis: vec![] };
+            for (order, conn, frame) in replay(&mut server.images.held, &[conn], &[event], |_, _| Some(image.clone())) {
+                server.pending_image_frames.push(PendingImageFrame { order, conn, frame, children: vec![], retracted: None });
+            }
+        };
+        let check = |frames: &[(u16, Vec<u8>)], fresh, steps| {
+            let animation: Vec<_> = frames.iter().filter(|(t, _)| *t == S2C_ANIMATE).collect();
+            assert_eq!(animation.len(), 1);
+            let body = &animation[0].1;
+            assert_eq!(&body[..7], &[0x0d, 23, 0, 0, 0, 0, 0]);
+            assert_eq!(body[11], fresh);
+            assert_eq!(u16::from_le_bytes([body[12], body[13]]), steps);
+        };
+        let mut a = MockClient::login(&mut server, addr);
+        let conn_a = server.clients.last().unwrap().conn_id;
+        bind(&mut server, conn_a, 900);
+        a.read_until(S2C_STAT_PANEL);
+        add(&mut server, conn_a, 13);
+        let calls = [(1, 10, false, &b"A"[..], &b"B"[..]),
+                     (2, 11, true, &b"B"[..], &b"C"[..]),
+                     (3, 14, true, &b"C"[..], &b"D"[..])];
+        server.send_animation_frames(vec![image_anim_input_calls(700, &calls)], 10.0);
+        server.poll(Duration::ZERO).unwrap();
+        check(&a.read_until(S2C_IMAGE_CREATE), 1, 2);
+        check(&a.read_until(S2C_ANIMATE), 0, 1);
+        assert!(a.nothing_pending());
+
+        let mut b = MockClient::login(&mut server, addr);
+        let conn_b = server.clients.last().unwrap().conn_id;
+        bind(&mut server, conn_b, 901);
+        b.read_until(S2C_STAT_PANEL);
+        add(&mut server, conn_b, 20);
+        server.send_animation_frames(Vec::new(), 12.0);
+        server.poll(Duration::ZERO).unwrap();
+        check(&b.read_until(S2C_IMAGE_CREATE), 1, 3);
+        assert!(b.nothing_pending());
     }
 
     #[test]

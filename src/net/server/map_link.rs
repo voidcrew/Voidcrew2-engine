@@ -642,9 +642,6 @@ impl MapLink {
                     self.send(S2C_IMAGE_DELETE, &delete_body(&ids));
                 }
                 self.send(S2C_IMAGE_CREATE, &image.body());
-                // DD sends an image's current animate() list right after the
-                // 0x0033 that introduces it (101ce100 / 101daaa0).
-                self.anim_pending.push(image.object);
             }
             Out::Modify(image) => {
                 self.ensure_look(looks, image.appid);

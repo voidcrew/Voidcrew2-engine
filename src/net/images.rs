@@ -135,6 +135,12 @@ pub struct Held {
     /// Ordered publication can outlive this version of the image list. Only
     /// membership changes detach the target map shared with the link workers.
     targets: Arc<HashMap<u32, u32>>,
+    /// Membership immediately before each add/remove since the last animation flush.
+    /// An animate() call can precede the first create or fall between removal and re-add.
+    membership_changes: HashMap<u32, Vec<(u64, Option<u32>)>>,
+    /// Ordinary writes have already been replayed when per-call image modifies are built.
+    /// An earlier animate() must not overwrite the look left by one of those writes.
+    last_plain_write: HashMap<u32, u64>,
     with_vis: usize,
     /// Images removed since the last flush, oldest first. Their ids go in the
     /// `0x0034`; their `vis` entries say which child records DD retracts.
@@ -142,6 +148,31 @@ pub struct Held {
     /// The references this link gained or lost during replay. The publisher
     /// applies these only after every pending ordered frame has its own snapshot.
     look_changes: Vec<HeldLookChange>,
+}
+
+pub(super) struct ImageTargets {
+    held: Arc<HashMap<u32, u32>>,
+    changes: HashMap<u32, Vec<(u64, Option<u32>)>>,
+}
+
+fn target_at(held: &HashMap<u32, u32>, changes: &HashMap<u32, Vec<(u64, Option<u32>)>>,
+             object: u32, order: u64) -> Option<u32> {
+    if let Some(events) = changes.get(&object)
+        && let Some(&(_, before)) = events.get(events.partition_point(|&(when, _)| when <= order))
+    {
+        return before;
+    }
+    held.get(&object).copied()
+}
+
+impl ImageTargets {
+    pub(super) fn tracks(&self, object: u32) -> bool {
+        self.held.contains_key(&object) || self.changes.contains_key(&object)
+    }
+
+    pub(super) fn at(&self, object: u32, order: u64) -> Option<u32> {
+        target_at(&self.held, &self.changes, object, order)
+    }
 }
 
 #[derive(Debug)]
@@ -153,6 +184,23 @@ struct HeldLookChange {
 
 impl Held {
     pub(super) fn targets(&self) -> &Arc<HashMap<u32, u32>> { &self.targets }
+
+    pub(super) fn animation_targets(&mut self) -> ImageTargets {
+        self.last_plain_write.clear();
+        ImageTargets { held: Arc::clone(&self.targets), changes: std::mem::take(&mut self.membership_changes) }
+    }
+
+    pub(super) fn was_visible_at(&self, object: u32, order: u64) -> bool {
+        target_at(&self.targets, &self.membership_changes, object, order).is_some()
+    }
+
+    pub(super) fn removed_objects(&self) -> impl Iterator<Item = u32> + '_ {
+        self.membership_changes.keys().copied().filter(|id| !self.targets.contains_key(id))
+    }
+
+    pub(super) fn last_plain_write(&self, object: u32) -> u64 {
+        self.last_plain_write.get(&object).copied().unwrap_or(0)
+    }
 
     pub(super) fn has_children(&self) -> bool { self.with_vis != 0 }
 
@@ -212,6 +260,8 @@ pub fn replay(
                 }
                 let Some(image) = record(*object, Record::Add(fields)) else { continue };
                 let flush = h.take_pending();
+                h.membership_changes.entry(*object).or_default().push((vm_order, None));
+                h.last_plain_write.insert(*object, vm_order);
                 h.add(image.clone());
                 out.push((vm_order, *conn, Out::Create { image, flush }));
             }
@@ -219,6 +269,7 @@ pub fn replay(
                 let Some(h) = held.get_mut(conn) else { continue };
                 if let Some(at) = h.images.iter().position(|i| i.object == *object) {
                     let gone = h.remove(at);
+                    h.membership_changes.entry(*object).or_default().push((vm_order, Some(gone.image_id)));
                     h.pending.push(gone);
                 }
             }
@@ -228,6 +279,7 @@ pub fn replay(
                     if !h.targets.contains_key(object) { continue; }
                     let Some(at) = h.images.iter().position(|i| i.object == *object) else { continue };
                     let Some(image) = record(*object, Record::Update(fields)) else { continue };
+                    h.last_plain_write.insert(*object, vm_order);
                     h.replace(at, image.clone());
                     out.push((vm_order, *conn, Out::Modify(image)));
                 }
@@ -665,6 +717,22 @@ mod tests {
             (2, 2, Out::Modify(img(7, 7, 100, 0))),
             (2, 2, Out::Modify(img(7, 7, 100, 0))),
         ]);
+    }
+
+    #[test]
+    fn animation_targets_follow_each_viewers_membership_at_the_call() {
+        let mut h = held(&[1, 2]);
+        let rec = |o: u32, _: Record<'_>| Some(img(o, 23, 100, 0));
+        let add_at = |conn, order| Event::Add { conn, object: 700, order, fields: Default::default() };
+        replay(&mut h, &[1, 2], &[add_at(1, 2), add_at(2, 4),
+            Event::Remove { conn: 1, object: 700, order: 6 }, add_at(1, 9)], rec);
+        let a = h.get_mut(&1).unwrap().animation_targets();
+        let b = h.get_mut(&2).unwrap().animation_targets();
+        for (order, first, second) in [(1, None, None), (3, Some(23), None),
+                (5, Some(23), Some(23)), (7, None, Some(23)), (10, Some(23), Some(23))] {
+            assert_eq!((a.at(700, order), b.at(700, order)), (first, second));
+        }
+        assert!(h[&1].membership_changes.is_empty());
     }
 
     #[test]
