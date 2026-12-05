@@ -4367,6 +4367,28 @@ impl Server {
             _ => None,
         }));
         let Some(world) = self.world.as_mut() else { return frames };
+        // Which links hold each updated image, and where, in the order the links are
+        // walked. One pass over the held lists instead of a scan per event and link:
+        // a landing picture writes ~30k image looks to ~1k images held by 8 links.
+        // Replacing a held image in place moves nothing, so the positions stay valid.
+        let updated: HashSet<u32> = events.iter().filter_map(|event| match event {
+            ImageEvent::Update { image, .. } => Some(*image),
+            _ => None,
+        }).collect();
+        let mut holders: HashMap<u32, Vec<(u64, usize)>> = HashMap::new();
+        if !updated.is_empty() {
+            for (&conn, held) in &self.images.held {
+                for (at, held_image) in held.images.iter().enumerate() {
+                    let object = held_image.object;
+                    if !updated.contains(&object) || !held.targets().contains_key(&object) { continue; }
+                    let links = holders.entry(object).or_default();
+                    // position() found the first entry for an object.
+                    if links.last().is_none_or(|&(last, _)| last != conn) {
+                        links.push((conn, at));
+                    }
+                }
+            }
+        }
         let mut recycled = Vec::new();
         for event in events {
             let ImageEvent::Update { image, fields, call_id, .. } = event else { continue };
@@ -4374,11 +4396,11 @@ impl Server {
                 vm, resources, world, image, &fields,
                 prepared.get(&(image, std::rc::Rc::as_ptr(&fields) as usize)), &mut recycled,
             ) else { continue };
-            for (conn, held) in self.images.held.iter_mut() {
-                if !held.targets().contains_key(&image) { continue; }
-                let Some(at) = held.images.iter().position(|i| i.object == image) else { continue };
+            let Some(links) = holders.get(&image) else { continue };
+            for &(conn, at) in links {
+                let Some(held) = self.images.held.get_mut(&conn) else { continue };
                 held.replace(at, record.clone());
-                frames.entry(call_id).or_insert_with(Vec::new).push((*conn, record.clone()));
+                frames.entry(call_id).or_insert_with(Vec::new).push((conn, record.clone()));
             }
         }
         for appid in recycled {
