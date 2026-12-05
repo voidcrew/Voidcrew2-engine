@@ -406,12 +406,28 @@ should require that line before it lets anyone reach the game port.
   presented again from the same address ends every link on it; from any other address it
   is refused and nothing else changes. A fresh pass for a key that is already connected
   replaces the older link (quit 3), as a second login does on DreamDaemon.
+- A stock client that reconnects returns to the address it was last sent to: the game
+  port, with the pass that admitted it. The engine remembers the last 4,096 passes it
+  admitted a player with and the address each was issued to. A spent pass from its own
+  address admits nobody; its presenter is sent to the door for a new one (with
+  `?retry=1`), even when its own query carries `&retry=1`, and the attempt is not
+  counted as a failed proof. So Reconnect costs one trip round the door every time, and
+  repeating it never bans the address. A spent pass from any other address, and a pass
+  nobody was issued, are refused as before and do count. A link already closing after
+  its own quit is not treated as a second presenter of its pass, and neither is a link
+  carried over a round restart that offers its own pass again on the same socket. When
+  the older link is past its one-second hold, the second presenter is sent to the door
+  as well; inside the hold a second presenter with `&retry=1` is still refused.
 - A link that has not sent its login within 15 s is closed. `world/Topic` is not handed
   the sender's `Keys` list in this mode (nor with `--require-hub-cert`): nothing can
   verify it.
-- `RUSTYOND_DOOR_EVENTS` prints `[door]` event lines (pass issued, pass redeemed,
-  redirect, VM identity match) without names or pass values. Raw socket logging and replay
-  capture stay off, as with `--require-hub-cert`.
+- `RUSTYOND_DOOR_EVENTS` prints `[door]` event lines without names or pass values:
+  `pass issued`, `pass redeemed`, `returning pass`, `redirect`,
+  `sign-in retry refused`, `link closed before handshake`, `link closed before login`
+  and the VM identity match. `duplicate pass; revoking associated links` is always
+  printed. Every login behind the door leaves one of them and so does every link that
+  ends without one, so a log shows how far a returning player got. Raw socket logging
+  and replay capture stay off, as with `--require-hub-cert`.
 
 Not compared with dd.exe: nothing here has a stock counterpart except the duplicate-login
 quit reason.
