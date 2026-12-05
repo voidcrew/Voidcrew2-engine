@@ -4779,6 +4779,16 @@ impl Server {
         if report_vm_client && let Some(object) = c.vm_client {
             self.closed_clients.push(object);
         }
+        // Behind the door every login leaves one event line. A link that never sent its
+        // login leaves this one, so a player who reached the game port and went no
+        // further can be told from one who never arrived.
+        if self.config.door.is_some() && super::door::events_enabled() {
+            match c.phase {
+                Phase::Handshake => eprintln!("[door] link closed before handshake"),
+                Phase::AwaitingLogin => eprintln!("[door] link closed before login"),
+                _ => {}
+            }
+        }
         let extra = self.diag_log.take_disconnect_summary(c.conn_id);
         for line in self.conn_log.log_disconnect(label, c.addr, c.connected.elapsed(), extra, Instant::now()) {
             eprintln!("{line}");
@@ -6803,6 +6813,12 @@ impl Server {
         let door = &self.config.door.as_ref().unwrap().url;
         let redirect = if login.topic.is_empty() { link(door) } else { link(&format!("{door}?retry=1")) };
         let peer = self.clients[idx].addr.ip();
+        // A pass that already admitted a player, offered again from the address it was
+        // issued to. It admits nobody a second time. It does show that the door and this
+        // address work together, so its presenter is sent to the door for a new pass even
+        // when the query carries the retry bit, which only has to stop a fresh pass from
+        // being refused in a loop.
+        let mut returning = false;
         if let Some(pass) = pass && !self.is_proof_banned(peer) {
             // The retained marker lives as long as the link, even past the issue TTL.
             // Only a second presentation from the address the pass was issued to is in
@@ -6812,8 +6828,15 @@ impl Server {
             // read a spent pass off the wire could end that session from anywhere.
             let presenter = self.clients[idx].addr.ip().to_canonical();
             let mut duplicate = false;
-            for other in &mut self.clients {
+            let mut racing = false;
+            for (at, other) in self.clients.iter_mut().enumerate() {
                 if other.door_pass == Some(pass) && other.addr.ip().to_canonical() == presenter {
+                    // A link carried over a round restart still holds its pass and offers it
+                    // again on the same socket: it is not a second presenter of its own pass.
+                    // A link closing after its own quit is that player leaving, as a stock
+                    // client does just before it reconnects. Nothing is left there to revoke.
+                    if at == idx || matches!(other.phase, Phase::Quitting { .. }) { continue; }
+                    racing |= matches!(other.phase, Phase::DoorHold { .. });
                     if !matches!(other.phase, Phase::Redirecting { .. }) {
                         other.redirect_to_door(&redirect);
                         other.phase = Phase::Redirecting { deadline: Instant::now() };
@@ -6823,11 +6846,16 @@ impl Server {
             }
             if duplicate {
                 eprintln!("[door] duplicate pass; revoking associated links");
+                // Past its hold the older link was this player's session, and the newcomer
+                // is most likely the same player coming back before the engine has noticed
+                // a dead socket. Inside the hold the two are racing for one fresh pass, and
+                // the retry bit still ends that.
+                returning = !racing;
             } else {
                 let now = self.now_instant();
                 let verdict = self.door_passes.as_ref().unwrap().lock().ok()
-                    .map(|mut store| store.redeem(&pass, peer, now));
-                if let Some(Some(key)) = verdict {
+                    .map(|mut store| store.redeem(&pass, peer, now).ok_or_else(|| store.returning(&pass, peer)));
+                if let Some(Ok(key)) = verdict {
                     if super::door::events_enabled() { eprintln!("[door] pass redeemed"); }
                     let client = &mut self.clients[idx];
                     client.door_pass = Some(pass);
@@ -6839,13 +6867,22 @@ impl Server {
                     self.lifecycle.held.insert(client.conn_id);
                     return;
                 }
-                if verdict.is_some() {
-                    self.record_proof_failure(peer);
+                match verdict {
+                    // A stock client that reconnects goes back to the address it was last
+                    // sent to, spent pass included. That is a player returning, not a guess:
+                    // it never counts towards the address's ban.
+                    Some(Err(true)) => {
+                        if super::door::events_enabled() { eprintln!("[door] returning pass"); }
+                        returning = true;
+                    }
+                    Some(_) => { self.record_proof_failure(peer); }
+                    None => {}
                 }
             }
         }
         let client = &mut self.clients[idx];
-        if query.is_some() {
+        if query.is_some() && !returning {
+            if super::door::events_enabled() { eprintln!("[door] sign-in retry refused"); }
             client.send(lifecycle::S2C_HOST_TEXT, b"Sign-in could not be completed. Please connect again.\n\0");
             client.send_quit(QuitReason::CertificateFailed, 0);
             client.phase = Phase::Redirecting { deadline: Instant::now() };
@@ -8603,6 +8640,168 @@ mod tests {
         assert!(!server.login_ready_for_vm(login.connection));
         server.poll(Duration::ZERO).unwrap();
         assert_eq!(server.take_closed_clients(), vec![17]);
+        assert!(server.take_logins().is_empty());
+    }
+
+    /// A stock client that reconnects returns to the address it was last sent to: the game
+    /// port, with the pass that admitted it (and the retry bit, once it has been sent round
+    /// the door). It must be sent to the door every time, never refused and never counted
+    /// as a failed proof. Nothing but a fresh pass admits it.
+    #[test]
+    fn a_spent_door_pass_from_its_own_address_goes_back_to_the_door_every_time() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            door: Some(super::super::door::fixture_settings()),
+            // One counted failure bans the address, so any strike below would show.
+            limits: super::super::limits::NetLimits { max_proof_failures_per_ip: 1, ..Default::default() },
+            ..ServerConfig::default()
+        }).unwrap();
+        server.open_door();
+        server.set_login_gate(true);
+        let addr = server.listener.local_addr().unwrap();
+        let home: SocketAddr = "192.0.2.17:12345".parse().unwrap();
+        let elsewhere: SocketAddr = "192.0.2.18:12345".parse().unwrap();
+        let issue = |s: &Server| s.door_passes.as_ref().unwrap().lock().unwrap()
+            .issue("Door Fixture", home.ip(), Instant::now()).unwrap();
+        // A link from `from` that has finished its handshake, and its place in the list.
+        let connect = |server: &mut Server, from: SocketAddr| {
+            let client = MockClient::handshake(server, addr);
+            let idx = server.clients.len() - 1;
+            server.clients[idx].map.addr = from;
+            (client, idx)
+        };
+        let login = |server: &mut Server, idx: usize, topic: String| {
+            server.on_door_login(idx, LoginCredential {
+                topic, computer_id: 5, guest_check: false, guest_record: false,
+                account_key: None, account_gender: "neuter".to_owned(),
+            });
+        };
+        // One login as the stock client sends it, from `from`, with `topic` as its query.
+        let arrive = |server: &mut Server, from: SocketAddr, topic: String| {
+            let (client, idx) = connect(server, from);
+            login(server, idx, topic);
+            (client, idx)
+        };
+        // A fresh pass carried through the door hold into the game as VM client `object`.
+        let admit = |server: &mut Server, topic: String, object: u32| {
+            let (client, idx) = arrive(server, home, topic);
+            assert!(matches!(server.clients[idx].phase, Phase::DoorHold { .. }));
+            server.clients[idx].phase = Phase::DoorHold { ready: Instant::now() };
+            server.poll(Duration::ZERO).unwrap();
+            let admitted = server.take_logins().pop().unwrap();
+            assert_eq!(admitted.key, "Door Fixture");
+            assert!(admitted.topic.is_empty());
+            assert!(server.admit_login(admitted.connection));
+            assert!(server.bind_vm_client(admitted.connection, object));
+            client
+        };
+        // The player's own quit, as Reconnect sends it, and the link gone afterwards.
+        let leave = |server: &mut Server, mut client: MockClient, object: u32| {
+            client.send(server, C2S_QUIT, &[]);
+            assert_eq!(client.read_until(S2C_QUIT).last().unwrap().1, [0, 0]);
+            drop(client);
+            for _ in 0..400 {
+                if server.clients.iter().all(|c| c.vm_client != Some(object)) { break; }
+                server.poll(Duration::from_millis(5)).unwrap();
+            }
+            assert!(server.clients.iter().all(|c| c.vm_client != Some(object)));
+        };
+        // What a login that was not admitted is sent, up to the link or the quit.
+        let answer = |server: &mut Server, client: &mut MockClient| {
+            server.poll(Duration::ZERO).unwrap();
+            loop {
+                let frame = recv_frame(&mut client.stream, &mut client.reader);
+                if frame.typ == S2C_LINK || frame.typ == S2C_QUIT {
+                    return (frame.typ, decrypt_body(&frame.payload, client.key).unwrap());
+                }
+            }
+        };
+        let to_the_door = (S2C_LINK, link("byond://fixture.invalid:1234?retry=1"));
+
+        let first = issue(&server);
+        let owner = admit(&mut server, format!("rd={first}"), 17);
+        leave(&mut server, owner, 17);
+
+        // First return: the spent pass, no retry bit yet.
+        let (mut back, idx) = arrive(&mut server, home, format!("rd={first}"));
+        assert!(matches!(server.clients[idx].phase, Phase::Redirecting { .. }));
+        assert_eq!(answer(&mut server, &mut back), to_the_door);
+        assert!(server.take_logins().is_empty());
+        assert!(!server.is_proof_banned(home.ip()));
+
+        // The door forwards it with a fresh pass and the retry bit. That admits it, and is
+        // the address the client keeps for its next reconnect.
+        let second = issue(&server);
+        let owner = admit(&mut server, format!("rd={second}&retry=1"), 18);
+        leave(&mut server, owner, 18);
+
+        // Second return: a spent pass with the retry bit. It used to end here with "Sign-in
+        // could not be completed" and a strike against the address.
+        let (mut back, idx) = arrive(&mut server, home, format!("rd={second}&retry=1"));
+        assert!(matches!(server.clients[idx].phase, Phase::Redirecting { .. }));
+        assert_eq!(answer(&mut server, &mut back), to_the_door);
+        assert!(back.nothing_pending());
+        assert!(server.take_logins().is_empty());
+        assert!(!server.is_proof_banned(home.ip()));
+
+        // A link still closing after its own quit is not a second presenter: the returning
+        // client is sent to the door and the closing link is left to finish.
+        let third = issue(&server);
+        let owner = admit(&mut server, format!("rd={third}&retry=1"), 19);
+        let (mut back, idx) = connect(&mut server, home);
+        let closing = server.clients.iter().position(|c| c.vm_client == Some(19)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        server.clients[closing].phase = Phase::Quitting { deadline };
+        login(&mut server, idx, format!("rd={third}&retry=1"));
+        assert!(matches!(server.clients[idx].phase, Phase::Redirecting { .. }));
+        assert_eq!(server.clients[closing].phase, Phase::Quitting { deadline });
+        assert_eq!(answer(&mut server, &mut back), to_the_door);
+        assert!(!server.is_proof_banned(home.ip()));
+        drop(owner);
+
+        // The same pass over a link that is still live cannot be told from the player:
+        // neither is kept, and both are sent to the door, retry bit or not.
+        let fourth = issue(&server);
+        let _live = admit(&mut server, format!("rd={fourth}&retry=1"), 20);
+        let (mut again, idx) = arrive(&mut server, home, format!("rd={fourth}&retry=1"));
+        let live = server.clients.iter().position(|c| c.vm_client == Some(20)).unwrap();
+        assert!(matches!(server.clients[live].phase, Phase::Redirecting { .. }));
+        assert!(matches!(server.clients[idx].phase, Phase::Redirecting { .. }));
+        assert_eq!(answer(&mut server, &mut again), to_the_door);
+        assert!(!server.is_proof_banned(home.ip()));
+
+        // A round restart asks every client to log in again on the socket it has. Each offers
+        // the pass that admitted it once more, and goes round the door like any other return:
+        // one link, no refusal, and not as a second presenter of its own pass.
+        let fifth = issue(&server);
+        let mut carried = admit(&mut server, format!("rd={fifth}&retry=1"), 21);
+        let config = (*server.config).clone();
+        let links = server.recycle_links();
+        carried.read_until(WORLD_REBOOT);
+        let mut server = Server::bind_round(config, Some(links), None).unwrap();
+        carried.reopen(&mut server);
+        assert_eq!(server.clients.len(), 1);
+        login(&mut server, 0, format!("rd={fifth}&retry=1"));
+        assert!(matches!(server.clients[0].phase, Phase::Redirecting { .. }));
+        assert_eq!(answer(&mut server, &mut carried), to_the_door);
+        assert!(carried.nothing_pending());
+        assert!(server.take_logins().is_empty());
+        assert!(!server.is_proof_banned(home.ip()));
+
+        // A spent pass admits nobody, wherever it comes from, and from another address it is
+        // still a failed proof.
+        assert!(server.take_logins().is_empty());
+        let (mut stranger, idx) = arrive(&mut server, elsewhere, format!("rd={first}"));
+        assert!(matches!(server.clients[idx].phase, Phase::Redirecting { .. }));
+        assert_eq!(answer(&mut server, &mut stranger), to_the_door);
+        assert!(server.is_proof_banned(elsewhere.ip()));
+        assert!(!server.is_proof_banned(home.ip()));
+
+        // A pass nobody was issued is refused outright behind the retry bit, and counts.
+        let made_up = "ab".repeat(32);
+        let (mut guess, _) = arrive(&mut server, home, format!("rd={made_up}&retry=1"));
+        assert_eq!(answer(&mut server, &mut guess).0, S2C_QUIT);
+        assert!(server.is_proof_banned(home.ip()));
         assert!(server.take_logins().is_empty());
     }
 
