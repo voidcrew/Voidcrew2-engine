@@ -3196,7 +3196,8 @@ impl Server {
                 + map_bytes(&c.image_children) + map_bytes(&c.hud_by_ref) + map_bytes(&c.hud_by_object)
                 + vec_bytes(&c.anim_pending) + map_bytes(&c.vis_sent)
                 + (c.sent_appids.capacity() + c.areas_bound.capacity() + c.declared_ordinals.capacity()
-                    + c.anim_delivered.capacity() + c.vis_required.capacity() + c.vis_touched.capacity()) * size_of::<u32>()
+                    + c.anim_delivered.capacity() + c.terrain_animations_seen.capacity()
+                    + c.vis_required.capacity() + c.vis_touched.capacity()) * size_of::<u32>()
         }).sum();
         Some(serde_json::json!({"cells": w.total_cells(), "objects": w.objects.len(),
             "appearances": w.appearances.len(), "bytes": bytes,
@@ -3595,6 +3596,7 @@ impl Server {
         self.image_child_looks = Default::default();
         // Cached animation ids belong to the old scene's allocator.
         self.animations = Default::default();
+        self.terrain_animations = Default::default();
         // Make every compatibility check against the fresh allocation table
         // before the first surviving HUD reserves any of its external IDs.
         let compatible: Vec<_> = self.clients.iter().map(|c|
@@ -3605,6 +3607,7 @@ impl Server {
             client.hud_members.clear();
             client.desktop_appid = None;
             client.identity_members.clear();
+            client.terrain_animations_seen.clear();
             if let Some(hud) = client.hud.clone() {
                 if !keep_hud {
                     // Retract obsolete placements before a new map frame can
@@ -5721,8 +5724,13 @@ impl Server {
                 Some(0x0b) => world.area_index.get(&object).copied().map(TerrainAnimation::Area),
                 _ => None,
             };
-            if let Some(terrain) = terrain && self.terrain_animations.get(&object) != Some(&terrain) {
-                self.terrain_animations.insert(object, terrain);
+            if self.terrain_animations.get(&object).copied() != terrain {
+                if let Some(terrain) = terrain {
+                    self.terrain_animations.insert(object, terrain);
+                } else {
+                    // The VM can reuse a deleted area's slot for a private image.
+                    self.terrain_animations.remove(&object);
+                }
             }
             let client_look = client.then(|| {
                 let target = Val::object(object);
