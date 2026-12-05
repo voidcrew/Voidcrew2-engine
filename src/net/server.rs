@@ -769,6 +769,11 @@ struct MapLink {
     /// burst: a sleeping `/client/New` may set `client.fps` before its mob is
     /// bound, and that write's frame must not overtake the world's timing.
     timing_sent: bool,
+    /// A `client.fps` / `client.tick_lag` timing frame written while the link
+    /// was still being admitted, before the world's timing went out. A door
+    /// login runs all of TG's `/client/New` (which applies the fps preference)
+    /// before admission; dropping that frame left the client at the world tick.
+    pending_timing: Option<Vec<u8>>,
     vm_bound: bool,
     /// The generated `client.screen` HUD for this connection, if any.
     hud: Option<Arc<WireHud>>,
@@ -1033,6 +1038,7 @@ impl MapLink {
             drops: ClientDropCounters::default(),
             sent_refresh: false,
             timing_sent: false,
+            pending_timing: None,
             vm_bound: false,
             hud: None,
             hud_by_ref: Arc::new(HashMap::new()),
@@ -4874,6 +4880,12 @@ impl Server {
     pub fn send_to_clients(&mut self, targets: &[u32], typ: u16, body: &[u8]) {
         for c in &mut self.clients {
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
+                if typ == S2C_TIMING && !targets.is_empty() && !self.lifecycle.admitted(c) {
+                    // The client's own frame rate belongs after the world's
+                    // timing frame. Keep the latest write until that goes out.
+                    if c.timing_sent { c.send(typ, body); } else { c.pending_timing = Some(body.to_vec()); }
+                    continue;
+                }
                 if !(self.lifecycle.admitted(c) ||
                     (c.phase == Phase::StartingClient && !targets.is_empty() && skin_dependent(typ))) {
                     c.browser_event("refused", typ, body);
@@ -7004,8 +7016,11 @@ impl Server {
             return false;
         };
         let c = &mut self.clients[idx];
-        c.send(0x0037, &init_timing(tick_ms));
+        c.send(S2C_TIMING, &init_timing(tick_ms));
         c.timing_sent = true;
+        if let Some(body) = c.pending_timing.take() {
+            c.send(S2C_TIMING, &body);
+        }
         true
     }
 
@@ -8713,6 +8728,58 @@ mod tests {
         assert!(!kinds.contains(&S2C_RESLIST));
         assert_eq!(server.clients[0].pending_ui_bytes, 0);
         assert!(server.lifecycle.admitted(&server.clients[0]));
+    }
+
+    /// A door login runs TG's whole `/client/New` before admission, and that
+    /// constructor sets `client.fps` from the player's preference. The
+    /// client's own frame rate must reach it after the world's timing, not be
+    /// dropped and replaced by the world tick (the owner's 20 fps playtest).
+    #[test]
+    fn door_client_fps_written_during_client_new_follows_the_world_timing() {
+        for asks_skin_first in [false, true] {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                door: Some(super::super::door::fixture_settings()),
+                ..ServerConfig::default()
+            }).unwrap();
+            let addr = server.local_addr().unwrap();
+            let mut peer = MockClient::handshake(&mut server, addr);
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let tick = server.world.as_ref().unwrap().tick_ms;
+            let conn = server.clients[0].conn_id;
+            server.clients[0].phase = Phase::AwaitingAdmission;
+            server.clients[0].player_ready = true;
+            server.lifecycle.held.insert(conn);
+            assert!(server.begin_client_new(conn));
+            assert!(server.bind_vm_client(conn, 17));
+            let fps_100 = [tick.to_le_bytes(), 10u32.to_le_bytes()].concat();
+            if asks_skin_first {
+                // A constructor that queries the skin starts the interface and
+                // the world timing early; the fps write then goes straight out.
+                server.send_winget_query(17, "mapwindow", "size", 31, 0);
+                server.send_to_clients(&[17], S2C_TIMING, &fps_100);
+                server.poll(Duration::ZERO).unwrap();
+                let first = peer.read_until(S2C_TIMING);
+                assert_eq!(first.last().unwrap().1, init_timing(tick));
+                let second = peer.read_until(S2C_TIMING);
+                assert_eq!(second.last().unwrap().1, fps_100);
+                peer.send(&mut server, S2C_WINGET, &winget_reply("320x240", 31));
+            } else {
+                server.send_to_clients(&[17], S2C_TIMING, &fps_100);
+                server.poll(Duration::ZERO).unwrap();
+                assert!(peer.nothing_pending(), "nothing may reach a link before admission");
+            }
+            server.finish_client_new(conn);
+            server.poll(Duration::ZERO).unwrap();
+            if !asks_skin_first {
+                let first = peer.read_until(S2C_TIMING);
+                assert_eq!(first.last().unwrap().1, init_timing(tick));
+                let second = peer.read_until(S2C_TIMING);
+                assert_eq!(second, vec![(S2C_TIMING, fps_100.clone())], "the fps frame follows at once");
+            }
+            assert!(server.lifecycle.admitted(&server.clients[0]));
+            assert!(server.clients[0].pending_timing.is_none());
+        }
     }
 
     #[test]
