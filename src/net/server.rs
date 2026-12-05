@@ -5632,8 +5632,8 @@ impl Server {
     /// VM fields recorded at that step: with the HUD builder for a client's screen
     /// atom, the image builder for an `/image`, and the animation-step builder
     /// otherwise. Unlike a normal map record, the latter keeps a movable's pixel
-    /// offsets in the appearance, as DD's effective appearance does. Turfs, areas,
-    /// `client.color` and filters are not covered.
+    /// offsets in the appearance, as DD's effective appearance does. A client
+    /// step carries its private desktop appearance, including verbs and cursor.
     pub fn send_animations(
         &mut self,
         vm: &Vm<'_>,
@@ -5669,9 +5669,14 @@ impl Server {
             let on_hud = self.clients.iter().any(|c| c.hud_by_object.contains_key(&object));
             let movable = matches!(live_object_kind(vm, object), Some(0x08 | 0x09));
             let image = vm.is_image_object(object);
-            let animatable = movable || image;
+            let client = vm.heap().class_of(object).is_some_and(|class| vm.class_is_client(class));
+            let client_look = client.then(|| {
+                let target = Val::object(object);
+                (super::wire::live_verb_ids(vm, target), vm.field_by_name(target, "mouse_pointer_icon").unwrap_or_else(Val::null))
+            });
+            let animatable = movable || image || client;
             if !animatable && !update.steps.is_empty() {
-                super::animate::note_unsent("turf, area, client and filter targets");
+                super::animate::note_unsent("turf, area and filter targets");
             }
             // A filter animation records both the owner's fields and its attached filters.
             let mut build = |fields: Option<&std::rc::Rc<crate::runtime::animate::StepFields>>,
@@ -5689,7 +5694,9 @@ impl Server {
                     return image_appearance_body(&snapshot, &config.resources, object, 0);
                 }
                 let mut sink = LiveOverlays::new(world);
-                let body = if on_hud {
+                let body = if let Some((verbs, cursor)) = &client_look {
+                    super::wire::client_appearance_body(&snapshot, &config.resources, object, verbs, *cursor, &mut sink)
+                } else if on_hud {
                     screen_appearance_body(&snapshot, &config.resources, object, &mut sink)
                 } else {
                     animation_appearance_body(&snapshot, &config.resources, object, 0, &mut sink)
@@ -11178,6 +11185,42 @@ mod tests {
             // The same colour again: nothing more.
             server.refresh_client_color(vm, client, &[], Val::null());
             assert_eq!(plain_frames(&server.clients[0]).len(), frames.len());
+        });
+    }
+
+    #[test]
+    fn client_animation_sends_historical_offsets_only_to_its_own_connection() {
+        use super::super::animate::S2C_ANIMATE;
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+            }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let client = Val::object(vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]));
+            server.test_add_active_link(Some(client.data));
+            server.test_add_active_link(Some(client.data + 1));
+            for c in &mut server.clients { c.sent_refresh = true; }
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            for (target, x) in [(vec![client], 7.), (vec![], -2.)] {
+                let args = vm.lists().create(target, false);
+                for (name, value) in [("pixel_x", x), ("pixel_y", -x), ("time", 3.)] {
+                    vm.lists().set(args, Val { tag: 6, data: vm.alloc_name(name) }, Val::num(value));
+                }
+                vm.animate_op(&mut frame, Val { tag: 0x28, data: args }, 0).unwrap();
+            }
+            server.send_animations(vm, vm.take_animations(), &HashMap::new());
+            let sent = plain_frames(&server.clients[0]);
+            let looks: Vec<_> = sent.iter().filter(|(typ, _)| *typ == S2C_APPEARANCE)
+                .map(|(_, body)| AppearanceRecord::decode(body, false).unwrap()).collect();
+            assert_eq!(looks.iter().map(|a| a.vars.pixel).collect::<Vec<_>>(),
+                [[0; 4], [7, -7, 0, 0], [-2, 2, 0, 0]]);
+            assert!(looks.iter().all(|a| a.name == b"client"));
+            let animations: Vec<_> = sent.iter().filter(|(typ, _)| *typ == S2C_ANIMATE).collect();
+            assert_eq!(animations.len(), 1);
+            let body = &animations[0].1;
+            assert_eq!(&body[..7], &[5, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(&body[11..14], &[1, 2, 0]);
+            assert!(plain_frames(&server.clients[1]).is_empty());
         });
     }
 

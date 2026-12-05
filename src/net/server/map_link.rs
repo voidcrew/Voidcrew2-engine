@@ -748,7 +748,7 @@ impl MapLink {
         }
         let hud = self.hud_by_object.get(&object)
             .map(|p| (p.kind, p.ref_id, p.ver));
-        let target = hud
+        let target = (self.vm_client == Some(object)).then_some((5, 0, 0)).or(hud)
             .or_else(|| {
                 (self.self_mob == Some(object)).then_some((
                     3u8,

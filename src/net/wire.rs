@@ -1630,9 +1630,9 @@ fn clamp_i16(v: f32) -> i16 {
 
 /// An object's `pixel_x`, `pixel_y`, `pixel_w`, `pixel_z`: a movable's
 /// inview record offsets (the fifth `0x0008` array) or a client's view offset.
-pub fn pixel_offsets(vm: &Vm<'_>, id: u32) -> [i16; 4] {
+pub(super) fn pixel_offsets<'a>(source: &impl AppearanceSource<'a>, id: u32) -> [i16; 4] {
     ["pixel_x", "pixel_y", "pixel_w", "pixel_z"]
-        .map(|name| number_any(vm, id, name).map_or(0, clamp_i16))
+        .map(|name| number_any(source, id, name).map_or(0, clamp_i16))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3124,15 +3124,17 @@ fn own_mob_word(base: u32, moved: bool) -> u32 {
 /// appearance: a plain colour in the colour var, a matrix in the matrix var.
 /// Stock's frame for `client.color = "#88aaff"` on a client with no verbs
 /// carries 56 bytes, this record with the four colour bytes.
-pub(super) fn client_appearance_body(
-    vm: &Vm<'_>, resources: &[ResourceFile], client: u32, verbs: &[u16], cursor: Val, sink: &mut dyn OverlaySink,
+pub(super) fn client_appearance_body<'a>(
+    source: &impl AppearanceSource<'a>, resources: &[ResourceFile], client: u32, verbs: &[u16], cursor: Val, sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(world::APP_CLIENT)?;
     record.id = 0;
     record.verbs = verbs.iter().map(|&v| u32::from(v)).collect();
-    record.pointers[0] = cursor_pointer(vm, resources, cursor, sink);
-    let rgba = color_any(vm, client);
-    match color_value_own(vm, client, rgba) {
+    record.pointers[0] = cursor_pointer(source, resources, cursor, sink);
+    record.vars.pixel = pixel_offsets(source, client);
+    record.vars.transform = transform_any(source, client);
+    let rgba = color_any(source, client);
+    match color_value_own(source, client, rgba) {
         Some(ColorValue::Matrix(matrix)) => {
             record.vars.color = [255, 255, 255, rgba[3]];
             record.vars.color_matrix = Some(matrix);
@@ -3140,7 +3142,7 @@ pub(super) fn client_appearance_body(
         Some(ColorValue::Plain(plain)) => record.vars.color = plain,
         None => record.vars.color = rgba,
     }
-    Some(live_record_body(vm, &record))
+    Some(live_record_body(source.vm(), &record))
 }
 
 /// The `0x0026` body (id 0) of an appearance value: what an overlay or underlay
