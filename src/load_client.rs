@@ -36,13 +36,22 @@ const HELP: &str = "byond-dmb load-client --connect 127.0.0.1:PORT --clients N -
                        output(\"RD_PICTURE <marker>\", \"rdpicture\") from the game
   --sequence PATH      save every frame the first player receives and sends as JSON Lines,
                        numbered per visit (tests/tools/compare_visits.py compares two visits)
+  --bodies             with --sequence: keep each received body in hex, and script and server
+                       marks, for decoding offline (tools/vc/client_diff.py)
+  --page-scripts       answer for two page scripts a real browser would run: the ready message
+                       of each tgui window when its document arrives, and the arrival
+                       confirmation of an asset batch
   --timeline           add per-second received message counts by type (first 1800 s of
                        each link) and every timing frame (0x0037) to each player row
 N is 1..80. Each player holds one guest identity. Output is JSON Lines on stdout.
 Scripts repeat. One command per line. # begins a comment on its own line:
   walk north|south|east|west     turn north|south|east|west
-  click DX DY [left|right]  (each offset -1..1, relative to the server-reported position)
+  click DX DY [left|right|middle] [shift] [ctrl] [alt]
+                            (each offset -1..1, relative to the server-reported position)
   click-screen [ICON-X] ICON-Y NAME  (left click a named HUD object, default X 24; requires --clients 1 --picture)
+  click-object BUTTON[+shift][+ctrl][+alt] NAME
+                            (click the nearest map object or mob of that name within 2 tiles;
+                             requires --clients 1 --picture)
   wait-picture MARKER       (wait for a server picture marker, --clients 1 --picture required)
   pull-first-packet NAME    (read the first packet of the last matching file offer into the picture receipt)
   quit                      (send the native voluntary quit and observe the server's close reason)
@@ -54,7 +63,9 @@ Scripts repeat. One command per line. # begins a comment on its own line:
   raw TYPE [BODY]           (one message, type and body in hex; a probe aid)
   keydown|keyup KEY [MX MY SX SY]  (invoke /client/verb/keyDown or keyUp; 0ms delay)
   topic HREF                (send a raw client/Topic href; 0ms delay)
-  mark LABEL                (record a timestamped mark in --timeline; 0ms delay)
+  mark LABEL                (record a timestamped mark in --timeline and --sequence; 0ms delay)
+  wait-mark LABEL [SECONDS] (wait for output(\"RD_MARK LABEL ...\", \"rdmark\") from the game; after
+                             SECONDS, default 120, record the timeout and go on)
   wait-file PATH            (pause script until local file PATH appears)
   stop                      (finish the script without repeating)
   speak TEXT   open   close    (Voidcrew connected-player benchmark actions)
@@ -170,8 +181,11 @@ const WALK_BODY_LEN: usize = 10;
 
 enum Action {
     Send(&'static str, u16, Vec<u8>),
-    Click(i16, i16, &'static str),
+    /// Offsets, button, and the modifier parameters (`shift=1;` and so on).
+    Click(i16, i16, &'static str, String),
     ClickScreen(u8, u8, String),
+    ClickObject(String, &'static str, String),
+    WaitMark(String, Duration),
     Key { down: bool, key: String, mx: f32, my: f32, sx: f32, sy: f32 },
     Topic(String),
     Mark(String),
@@ -228,9 +242,12 @@ fn topic(href: &str) -> Vec<u8> {
 enum ClickTarget {
     Turf(u16, u16),
     Screen(u32),
+    /// A movable on the map: its wire kind (1 object, 2 mob), reference and turf.
+    Movable(u8, u32, u16, u16),
 }
 
-fn click(target: ClickTarget, button: &str, icon_x: u8, icon_y: u8) -> Vec<u8> {
+/// `modifiers` is empty or parameters ending in `;`, as `shift=1;`.
+fn click(target: ClickTarget, button: &str, modifiers: &str, icon_x: u8, icon_y: u8) -> Vec<u8> {
     let mut w = Writer::new();
     w.raw(&[3, 0, 0xff, 0xff, 0, 0]);
     match target {
@@ -241,12 +258,33 @@ fn click(target: ClickTarget, button: &str, icon_x: u8, icon_y: u8) -> Vec<u8> {
             // An object-table click has kind 1. HUD atoms have a null map location.
             w.u8(1).u32le(reference).u8(3).u8(0).u8(0).u32le(0xffff);
         }
+        ClickTarget::Movable(kind, reference, x, y) => {
+            w.u8(kind).u32le(reference).u8(3).u8(0).u8(3).u16le(x).u16le(y);
+        }
     }
     w.u8(2)
         .cstr("mapwindow.map")
         .u8(2)
-        .cstr(&format!("{button}=1;button={button};icon-x={icon_x};icon-y={icon_y}"));
+        .cstr(&format!("{modifiers}{button}=1;button={button};icon-x={icon_x};icon-y={icon_y}"));
     w.into_vec()
+}
+
+fn click_button(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "left" => "left",
+        "right" => "right",
+        "middle" => "middle",
+        _ => return None,
+    })
+}
+
+fn click_modifier(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "shift" => "shift=1;",
+        "ctrl" => "ctrl=1;",
+        "alt" => "alt=1;",
+        _ => return None,
+    })
 }
 
 fn key_verb_body(id: u32, wide: bool, key: &str, mx: f32, my: f32, sx: f32, sy: f32) -> Vec<u8> {
@@ -324,15 +362,51 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
                         .ok_or_else(invalid)
                 };
                 let (x, y) = (coordinate()?, coordinate()?);
-                let button = match words.next() {
-                    None | Some("left") => "left",
-                    Some("right") => "right",
-                    _ => return Err(invalid()),
+                let mut words = words.peekable();
+                let button = match words.peek().and_then(|word| click_button(word)) {
+                    Some(button) => {
+                        words.next();
+                        button
+                    }
+                    None => "left",
+                };
+                let mut modifiers = String::new();
+                for word in words {
+                    let modifier = click_modifier(word).ok_or_else(invalid)?;
+                    if modifiers.contains(modifier) {
+                        return Err(invalid());
+                    }
+                    modifiers.push_str(modifier);
+                }
+                Action::Click(x, y, button, modifiers)
+            }
+            "click-object" => {
+                let (how, name) = arg.split_once(char::is_whitespace).ok_or_else(invalid)?;
+                let mut parts = how.split('+');
+                let button = parts.next().and_then(click_button).ok_or_else(invalid)?;
+                let mut modifiers = String::new();
+                for word in parts {
+                    let modifier = click_modifier(word).ok_or_else(invalid)?;
+                    if modifiers.contains(modifier) {
+                        return Err(invalid());
+                    }
+                    modifiers.push_str(modifier);
+                }
+                let name = name.trim();
+                if name.is_empty() { return Err(invalid()); }
+                Action::ClickObject(name.to_owned(), button, modifiers)
+            }
+            "wait-mark" => {
+                let mut words = arg.split_whitespace();
+                let label = words.next().ok_or_else(invalid)?;
+                let limit = match words.next() {
+                    Some(text) => seconds(text, 3600.0)?,
+                    None => Duration::from_secs(120),
                 };
                 if words.next().is_some() {
                     return Err(invalid());
                 }
-                Action::Click(x, y, button)
+                Action::WaitMark(label.to_owned(), limit)
             }
             "click-screen" => {
                 let coordinate = |s: &str| s.parse::<u8>().ok().filter(|&n| n > 0).ok_or_else(invalid);
@@ -390,6 +464,32 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
         return Err("empty script".into());
     }
     Ok(actions)
+}
+
+/// What two page scripts of the game would send when this document arrives: a tgui window's
+/// ready message (its document is named after the window), and the confirmation that an
+/// asset batch arrived. Nothing else a page does is modelled.
+fn page_script_topics(page: &[u8], options: &[u8]) -> Vec<String> {
+    let mut topics = Vec::new();
+    let options = String::from_utf8_lossy(options);
+    let option = |name: &str| {
+        options.split([';', '&']).find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+    };
+    if let (Some(window), Some(file)) = (option("window"), option("file"))
+        && !window.is_empty()
+        && file.strip_suffix(".html") == Some(window)
+    {
+        topics.push(format!("?tgui=1&window_id={}&type=ready", href_value(window)));
+    }
+    const CONFIRM: &[u8] = b"asset_cache_confirm_arrival=";
+    if let Some(at) = page.windows(CONFIRM.len()).position(|w| w == CONFIRM) {
+        let job: String = page[at + CONFIRM.len()..].iter().take_while(|b| b.is_ascii_digit())
+            .map(|&b| char::from(b)).collect();
+        if !job.is_empty() {
+            topics.push(format!("?asset_cache_confirm_arrival={job}"));
+        }
+    }
+    topics
 }
 
 /// The normal guest credential used in the engine's guest fixture. The game
@@ -557,6 +657,11 @@ struct Link {
     known_verb_ids: HashSet<u32>,
     requested_verb_ids: HashSet<u32>,
     finished_script: bool,
+    // Marks the game sent (`output("RD_MARK label ...", "rdmark")`) that no `wait-mark` has used yet.
+    server_marks: HashMap<String, u32>,
+    // When the `wait-mark` the script stands on began.
+    waiting_since: Option<Instant>,
+    page_scripts: bool,
 }
 
 impl Link {
@@ -611,6 +716,9 @@ impl Link {
             known_verb_ids: HashSet::new(),
             requested_verb_ids: HashSet::new(),
             finished_script: false,
+            server_marks: HashMap::new(),
+            waiting_since: None,
+            page_scripts: false,
         })
     }
 
@@ -621,6 +729,8 @@ impl Link {
         next.visit = self.visit + 1;
         next.action = self.action;
         next.track_verbs = self.track_verbs;
+        next.page_scripts = self.page_scripts;
+        next.server_marks = std::mem::take(&mut self.server_marks);
         if next.track_verbs {
             next.appearance_bodies.get_or_insert_with(BTreeMap::new);
         }
@@ -646,6 +756,15 @@ impl Link {
             self.frames += 1;
             let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
             log.borrow_mut().frame(self.visit, self.frames, ms, received, typ, wire_len, body)?;
+        }
+        Ok(())
+    }
+
+    /// A row that is not a frame, at its place among the frames of this visit.
+    fn note(&self, now: Instant, event: &str, detail: &str) -> Result<(), String> {
+        if let Some(log) = &self.frame_log {
+            let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+            log.borrow_mut().note(self.visit, ms, event, detail)?;
         }
         Ok(())
     }
@@ -880,9 +999,24 @@ impl Link {
                     &w.u16le(u16::MAX).u16le(u16::MAX).raw(id).finish(),
                 )?;
             }
+            S2C_BROWSE if self.page_scripts => {
+                let page = r.cstr().unwrap_or_default();
+                let options = r.cstr().unwrap_or_default();
+                for href in page_script_topics(page, options) {
+                    self.send(C2S_TOPIC, &topic(&href))?;
+                }
+            }
             S2C_OUTPUT => {
                 let value = r.cstr().unwrap_or_default();
                 let control = r.cstr().unwrap_or_default();
+                if control == b"rdmark" {
+                    let text = String::from_utf8_lossy(value);
+                    let text = text.trim_end();
+                    self.note(now, "server-mark", text)?;
+                    if let Some(label) = text.strip_prefix("RD_MARK ").and_then(|rest| rest.split_whitespace().next()) {
+                        *self.server_marks.entry(label.to_owned()).or_default() += 1;
+                    }
+                }
                 if control == b"rdpicture"
                     && let Some(picture) = &mut self.picture
                     && let Some(marker) = value.strip_prefix(b"RD_PICTURE ")
@@ -995,14 +1129,45 @@ impl Link {
                     *stats.attempted.entry(name).or_default() += 1;
                     self.queue(*typ, body, Some(name))?;
                 }
-                Action::Click(dx, dy, button) => {
+                Action::Click(dx, dy, button, modifiers) => {
                     *stats.attempted.entry("click").or_default() += 1;
                     let x = self.position[0].and_then(|x| x.checked_add_signed(*dx));
                     let y = self.position[1].and_then(|y| y.checked_add_signed(*dy));
                     if let (Some(x), Some(y)) = (x, y) {
-                        self.queue(C2S_INPUT, &click(ClickTarget::Turf(x, y), button, 16, 16), Some("click"))?;
+                        self.queue(C2S_INPUT, &click(ClickTarget::Turf(x, y), button, modifiers, 16, 16), Some("click"))?;
                     } else {
                         *stats.unavailable.entry("click").or_default() += 1;
+                    }
+                }
+                Action::ClickObject(name, button, modifiers) => {
+                    *stats.attempted.entry("click-object").or_default() += 1;
+                    let found = match (self.position, self.picture.as_ref(), self.appearance_bodies.as_ref()) {
+                        ([Some(x), Some(y)], Some(picture), Some(defs)) => picture.map_object(name, defs, [x, y]),
+                        _ => None,
+                    };
+                    if let Some((kind, reference, [x, y])) = found {
+                        let body = click(ClickTarget::Movable(kind, reference, x, y), button, modifiers, 16, 16);
+                        self.queue(C2S_INPUT, &body, Some("click-object"))?;
+                    } else {
+                        *stats.unavailable.entry("click-object").or_default() += 1;
+                        self.note(now, "no-target", name)?;
+                    }
+                }
+                Action::WaitMark(label, limit) => {
+                    let since = *self.waiting_since.get_or_insert(now);
+                    advance = false;
+                    delay = Duration::from_millis(5);
+                    if let Some(count) = self.server_marks.get_mut(label).filter(|count| **count > 0) {
+                        *count -= 1;
+                        advance = true;
+                    } else if now.duration_since(since) >= *limit {
+                        *stats.unavailable.entry("wait-mark").or_default() += 1;
+                        self.note(now, "mark-timeout", label)?;
+                        advance = true;
+                    }
+                    if advance {
+                        self.waiting_since = None;
+                        delay = Duration::ZERO;
                     }
                 }
                 Action::ClickScreen(icon_x, icon_y, name) => {
@@ -1010,10 +1175,11 @@ impl Link {
                     let reference = self.picture.as_ref().zip(self.appearance_bodies.as_ref())
                         .and_then(|(picture, defs)| picture.screen_object(name, defs));
                     if let Some(reference) = reference {
-                        let body = click(ClickTarget::Screen(reference), "left", *icon_x, *icon_y);
+                        let body = click(ClickTarget::Screen(reference), "left", "", *icon_x, *icon_y);
                         self.queue(C2S_INPUT, &body, Some("click-screen"))?;
                     } else {
                         *stats.unavailable.entry("click-screen").or_default() += 1;
+                        self.note(now, "no-target", name)?;
                     }
                 }
                 Action::Key { down, key, mx, my, sx, sy } => {
@@ -1036,6 +1202,7 @@ impl Link {
                 Action::Mark(label) => {
                     let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
                     stats.timeline.mark(ms, label);
+                    self.note(now, "mark", label)?;
                     delay = Duration::ZERO;
                 }
                 Action::WaitFile(path) => {
@@ -1235,6 +1402,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut picture_path = None;
     let mut sequence_path = None;
     let mut timeline = false;
+    let mut bodies = false;
+    let mut page_scripts = false;
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!("{HELP}");
@@ -1242,6 +1411,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         }
         if arg == "--timeline" {
             timeline = true;
+            continue;
+        }
+        if arg == "--bodies" {
+            bodies = true;
+            continue;
+        }
+        if arg == "--page-scripts" {
+            page_scripts = true;
             continue;
         }
         let value = args
@@ -1277,10 +1454,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let path = script.ok_or("missing --script")?;
     let script =
         parse_script(&fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?)?;
-    if script.iter().any(|a| matches!(a, Action::ClickScreen(..) | Action::WaitPicture(_) | Action::SavePicture(_)))
+    if script.iter().any(|a| matches!(a, Action::ClickScreen(..) | Action::ClickObject(..) | Action::WaitPicture(_) | Action::SavePicture(_)))
         && (count != 1 || picture_path.is_none())
     {
-        return Err("screen clicks, picture waits and picture saves require --clients 1 and --picture".into());
+        return Err("screen and object clicks, picture waits and picture saves require --clients 1 and --picture".into());
+    }
+    if bodies && sequence_path.is_none() {
+        return Err("--bodies requires --sequence".into());
     }
     let track_verbs = script.iter().any(|a| matches!(a, Action::Key { .. }));
     let fast_poll = track_verbs || script.iter().any(|a| matches!(a, Action::Idle(d) if *d < Duration::from_millis(100)));
@@ -1295,7 +1475,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let start = Instant::now();
     let mut picture = picture_path.map(PictureCapture::create).transpose()?;
     let sequence = sequence_path
-        .map(|path| SequenceLog::create(path).map(|log| Rc::new(RefCell::new(log))))
+        .map(|path| SequenceLog::create(path).map(|mut log| {
+            if bodies { log.keep_bodies(); }
+            Rc::new(RefCell::new(log))
+        }))
         .transpose()?;
     emit(
         json!({"event":"start","connect":addr.to_string(),"requested":count,"login_gap_s":gap.as_secs_f64(),
@@ -1328,6 +1511,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                         link.track_verbs = true;
                         link.appearance_bodies.get_or_insert_with(BTreeMap::new);
                     }
+                    link.page_scripts = page_scripts;
                     (Some(link), None)
                 }
                 Err(e) => (None, Some(format!("connect: {e}"))),
@@ -1410,6 +1594,68 @@ mod tests {
         }
         assert!(!stats.ready);
         assert!(!link.output.iter().any(|p| p.typ == C2S_TOPIC));
+    }
+
+    #[test]
+    fn page_scripts_answer_a_tgui_document_and_an_asset_batch_and_nothing_else() {
+        assert_eq!(
+            page_script_topics(b"<html>", b"window=tgui-window-3;file=tgui-window-3.html;can_minimize=0;"),
+            ["?tgui=1&window_id=tgui-window-3&type=ready"]
+        );
+        assert_eq!(
+            page_script_topics(
+                b"<script>window.location.href='byond://?asset_cache_confirm_arrival=7'</script>",
+                b"window=asset_cache_browser&file=asset_cache_send_verify.htm",
+            ),
+            ["?asset_cache_confirm_arrival=7"]
+        );
+        // A page in a window of another name, a plain page, and a closed window.
+        assert!(page_script_topics(b"<html>", b"window=lobby;file=other.html").is_empty());
+        assert!(page_script_topics(b"<html>", b"window=help;size=400x300").is_empty());
+        assert!(page_script_topics(b"", b"window=tgui-window-3").is_empty());
+    }
+
+    #[test]
+    fn a_server_mark_releases_the_wait_and_is_recorded_with_script_marks_and_bodies() {
+        use crate::net::cipher::encrypt_body;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let path = sequence_file("marks");
+        let start = Instant::now();
+        let mut link = Link::connect(listener.local_addr().unwrap(), 1, start).unwrap();
+        let mut log = SequenceLog::create(path.clone()).unwrap();
+        log.keep_bodies();
+        link.log_frames(Rc::new(RefCell::new(log))).unwrap();
+        link.page_scripts = true;
+        let (_peer, _) = listener.accept().unwrap();
+        let mut stats = Stats { ready: true, ..Stats::default() };
+        let script = parse_script("mark begin\nwait-mark landed 60\nwait-mark never 0\nmark end\nstop").unwrap();
+        let mut scratch = [0; 4096];
+        link.poll(start, &mut stats, &script, &mut scratch).unwrap();
+        assert_eq!(link.action, 1, "the script waits for the mark");
+        for (typ, body) in [
+            (S2C_OUTPUT, output("RD_MARK landed 1339.5", "rdmark")),
+            (S2C_BROWSE, browse("<html>", "window=tgui-window-1;file=tgui-window-1.html;", false)),
+        ] {
+            link.record(start, true, typ, body.len() + 5, Some(&body)).unwrap();
+            link.receive(Frame::new(typ, encrypt_body(&body, link.key)), start, &mut stats).unwrap();
+        }
+        assert!(link.output.iter().any(|p| p.typ == C2S_TOPIC), "the tgui document is answered");
+        link.next_action = start;
+        link.poll(start, &mut stats, &script, &mut scratch).unwrap();
+        assert!(link.finished_script, "both waits ended: one by its mark, one by its limit");
+        assert_eq!(stats.unavailable.get("wait-mark"), Some(&1));
+        drop(link);
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let rows: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let events: Vec<_> = rows.iter().filter_map(|row| Some((row["event"].as_str()?, row["detail"].as_str()?))).collect();
+        assert_eq!(events, [("connect", ""), ("mark", "begin"), ("server-mark", "RD_MARK landed 1339.5"),
+            ("mark-timeout", "never"), ("mark", "end")]);
+        let page = rows.iter().find(|row| row["type"] == "0x0084").unwrap();
+        let body = browse("<html>", "window=tgui-window-1;file=tgui-window-1.html;", false);
+        assert_eq!(page["hex"].as_str().unwrap(), body.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        assert_eq!(page["key"], "window=tgui-window-1;file=tgui-window-1.html; | page 6 bytes");
     }
 
     #[test]
@@ -1531,18 +1777,35 @@ mod tests {
             parse_input(bytes, true),
             Some(InputCommand::Move { dir: DIR_EAST })
         ));
-        assert!(matches!(&script[1], Action::Click(1, -1, "left")));
-        assert!(matches!(parse_script("click 0 1 right").unwrap()[0], Action::Click(0, 1, "right")));
+        assert!(matches!(&script[1], Action::Click(1, -1, "left", modifiers) if modifiers.is_empty()));
+        assert!(matches!(&parse_script("click 0 1 right").unwrap()[0], Action::Click(0, 1, "right", modifiers) if modifiers.is_empty()));
+        assert!(matches!(&parse_script("click 1 0 shift").unwrap()[0],
+            Action::Click(1, 0, "left", modifiers) if modifiers == "shift=1;"));
+        assert!(matches!(&parse_script("click 1 0 middle ctrl alt").unwrap()[0],
+            Action::Click(1, 0, "middle", modifiers) if modifiers == "ctrl=1;alt=1;"));
+        assert!(matches!(&parse_script("click-object left+shift the wrench").unwrap()[0],
+            Action::ClickObject(name, "left", modifiers) if name == "the wrench" && modifiers == "shift=1;"));
+        assert!(matches!(&parse_script("wait-mark seated").unwrap()[0],
+            Action::WaitMark(label, limit) if label == "seated" && *limit == Duration::from_secs(120)));
+        assert!(matches!(&parse_script("wait-mark landed 300").unwrap()[0],
+            Action::WaitMark(label, limit) if label == "landed" && *limit == Duration::from_secs(300)));
+        let examine = click(ClickTarget::Turf(3, 4), "left", "shift=1;", 16, 16);
+        let Some(InputCommand::Mouse(mouse)) = parse_input(&examine, true) else { panic!("expected turf click") };
+        assert_eq!(mouse.params, "shift=1;left=1;button=left;icon-x=16;icon-y=16");
+        let item = click(ClickTarget::Movable(1, 77, 3, 4), "left", "", 16, 16);
+        let Some(InputCommand::Mouse(mouse)) = parse_input(&item, true) else { panic!("expected object click") };
+        assert!(matches!(mouse.over, MouseValue::Atom { kind: 1, ref_id: 77, .. }));
+        assert!(matches!(mouse.location, MouseValue::Atom { kind: 3, x: 3, y: 4, .. }));
         assert!(matches!(&parse_script("click-screen 24 change floor").unwrap()[0],
             Action::ClickScreen(24, 24, name) if name == "change floor"));
         assert!(matches!(&parse_script("click-screen 21 8 change floor").unwrap()[0],
             Action::ClickScreen(21, 8, name) if name == "change floor"));
-        let screen = click(ClickTarget::Screen(10709), "left", 24, 24);
+        let screen = click(ClickTarget::Screen(10709), "left", "", 24, 24);
         let Some(InputCommand::Mouse(mouse)) = parse_input(&screen, true) else { panic!("expected HUD click") };
         assert!(matches!(mouse.over, MouseValue::Atom { kind: 1, ref_id: 10709, .. }));
         assert!(matches!(mouse.location, MouseValue::Atom { kind: 0, .. }));
         assert_eq!(mouse.params, "left=1;button=left;icon-x=24;icon-y=24");
-        let turf = click(ClickTarget::Turf(3, 4), "right", 16, 16);
+        let turf = click(ClickTarget::Turf(3, 4), "right", "", 16, 16);
         let Some(InputCommand::Mouse(mouse)) = parse_input(&turf, true) else { panic!("expected turf click") };
         assert!(matches!(mouse.over, MouseValue::Atom { kind: 3, x: 3, y: 4, .. }));
         assert_eq!(mouse.params, "right=1;button=right;icon-x=16;icon-y=16");
@@ -1559,6 +1822,14 @@ mod tests {
             "walk foo",
             "click 0 2",
             "click 0 0 sideways",
+            "click 0 0 shift shift",
+            "click 0 0 shift left",
+            "click-object left",
+            "click-object up the wrench",
+            "click-object left+meta the wrench",
+            "wait-mark",
+            "wait-mark a b c",
+            "wait-mark a 4000",
             "click 0 0 right extra",
             "click-screen 0 change floor",
             "click-screen 12",
