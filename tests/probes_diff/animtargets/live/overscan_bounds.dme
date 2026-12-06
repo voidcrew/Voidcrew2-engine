@@ -1,0 +1,99 @@
+/world
+	fps = 20
+	maxx = 80
+	maxy = 80
+	maxz = 2
+	view = 7
+	sleep_offline = 0
+	mob = /mob/tester
+
+/mob/tester
+	icon = 'icon.dmi'
+
+var/global/visits = 0
+
+/world/New()
+	. = ..()
+	text2file("T1=[maxx],[maxy],[view]", "oracle_overscan_bounds.txt")
+
+/mob/tester/Login()
+	. = ..()
+	loc = locate(40, 40, 1)
+	visits++
+	if(visits == 1)
+		spawn(3)
+			course1()
+	else if(visits == 2)
+		spawn(3)
+			course2()
+
+/mob/tester/proc/mark(label)
+	src << output("ITEM17 [label]", "rdmark")
+
+/mob/tester/proc/course1()
+	mark("start")
+	sleep(2)
+	mark("px_1")
+	client.pixel_x = 1
+	sleep(2)
+	mark("px_0_from_1")
+	client.pixel_x = 0
+	sleep(2)
+	mark("view_19x15_while_hyst")
+	client.view = "19x15"
+	sleep(2)
+	mark("px_64")
+	client.pixel_x = 64
+	sleep(2)
+	mark("px_32_from_64")
+	client.pixel_x = 32
+	sleep(2)
+	mark("px_0_from_32")
+	client.pixel_x = 0
+	sleep(2)
+	mark("sum_20_20")
+	client.pixel_x = 20
+	client.pixel_w = 20
+	sleep(2)
+	mark("cancel_20_neg20")
+	client.pixel_x = 20
+	client.pixel_w = -20
+	sleep(2)
+	mark("clear_all")
+	client.pixel_x = 0
+	client.pixel_w = 0
+	sleep(2)
+	mark("move_east_with_neg64")
+	client.pixel_x = -64
+	sleep(2)
+	loc = locate(41, 40, 1)
+	sleep(2)
+	mark("done1")
+
+/mob/tester/proc/course2()
+	mark("v2_start")
+	sleep(2)
+	mark("v2_mob_px_64")
+	pixel_x = 64
+	sleep(2)
+	pixel_x = 0
+	sleep(2)
+	mark("v2_shake_16")
+	animate(client, pixel_x = 16, pixel_y = -16, time = 2)
+	animate(pixel_x = 0, pixel_y = 0, time = 2)
+	sleep(4)
+	mark("v2_shake_32")
+	animate(client, pixel_x = 32, pixel_y = 32, time = 2)
+	animate(pixel_x = 0, pixel_y = 0, time = 2)
+	sleep(4)
+	mark("v2_shake_33")
+	animate(client, pixel_x = -33, pixel_y = 0, time = 2)
+	animate(pixel_x = 0, pixel_y = 0, time = 2)
+	sleep(4)
+	mark("v2_shake_64")
+	animate(client, pixel_x = 64, pixel_y = -64, time = 2)
+	animate(pixel_x = 0, pixel_y = 0, time = 2)
+	sleep(4)
+	mark("v2_wait_shrink")
+	sleep(40)
+	mark("v2_done")
