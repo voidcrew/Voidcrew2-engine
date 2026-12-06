@@ -2814,6 +2814,8 @@ pub(crate) enum Outbound {
     Flick { clients: Vec<u32>, object: u32, kind: u8, effect: crate::net::messages::FlickIcon },
     /// The `0x006a` frame at the end of a client's stat cycle.
     StatPanel { client: u32, frame: super::statpanel::StatFrame },
+    /// Sync `0x000a` `usr.contents` inventory deltas at the end of a stat cycle.
+    ClientContents { client: u32 },
     /// An already-encoded client frame (`link()` 0x0079, `winclone` 0x00b1,
     /// `winshow` 0x00b2): sent unchanged to every target.
     Frame { clients: Vec<u32>, typ: u16, body: Vec<u8> },

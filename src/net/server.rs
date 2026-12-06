@@ -729,6 +729,9 @@ struct Client {
     sent_verb_defs: HashSet<u16>,
     sent_client_dir: Option<u8>,
     identity_members: Vec<u32>,
+    /// Last `0x000a` inventory state sent to this connection:
+    /// `(Table, ref_id) -> (object_id, appid, retained overlay members)`.
+    sent_contents: std::collections::BTreeMap<(Table, u32), (u32, u32, Vec<u32>)>,
     show_popup_menus: bool,
     show_verb_panel: bool,
     control_freak: u16,
@@ -1046,7 +1049,7 @@ impl Client {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
         let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), sent_verb_defs: HashSet::new(), sent_client_dir: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, admitted_login: None, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), sent_verb_defs: HashSet::new(), sent_client_dir: None, identity_members: Vec::new(), sent_contents: Default::default(), show_popup_menus, show_verb_panel, control_freak, admitted_login: None, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig) {
@@ -3627,6 +3630,7 @@ impl Server {
             client.desktop_appid = None;
             client.desktop_appid_cache.clear();
             client.identity_members.clear();
+            client.sent_contents.clear();
             if let Some(hud) = client.hud.clone() {
                 if !keep_hud {
                     // Retract obsolete placements before a new map frame can
@@ -3864,6 +3868,98 @@ impl Server {
             c.send(S2C_STAT_PANEL, &body);
         }
         true
+    }
+
+    /// Publish a `0x000a` inventory delta for `client.mob.contents` on the
+    /// client's stat cycle whenever carried objs/mobs were added, removed, or
+    /// changed appearance.
+    pub fn sync_client_contents(&mut self, vm: &Vm<'_>, client: u32) {
+        let Some(idx) = self.clients.iter().position(|c| c.vm_client == Some(client) && c.sent_refresh) else {
+            return;
+        };
+        let config = Arc::clone(&self.config);
+        let items: Vec<u32> = vm.field_by_name(Val::object(client), "mob")
+            .filter(|v| v.tag == 0x29)
+            .map(|mob| vm.world.contents.borrow().get(mob.data).to_vec())
+            .unwrap_or_default();
+        let mut recycled = Vec::new();
+        let mut next_contents: std::collections::BTreeMap<(Table, u32), (u32, u32, Vec<u32>)> =
+            std::collections::BTreeMap::new();
+        for id in items {
+            let table = match live_object_kind(vm, id) {
+                Some(0x09) => Table::Obj,
+                Some(0x08) => Table::Mob,
+                _ => continue,
+            };
+            let Some(world) = self.world.as_mut() else { return };
+            let (reference, _) = world.refs.ensure(table, id);
+            if next_contents.contains_key(&(table, reference)) {
+                continue;
+            }
+            let Some(probe) = map_body(vm, &config.resources, world, id, 0, &mut recycled) else {
+                continue;
+            };
+            let (appid, body, fresh) = world.intern_appearance(probe);
+            if fresh {
+                recycled.push(appid);
+            }
+            let members = world.acquire_members(appid, &body);
+            next_contents.insert((table, reference), (id, appid, members));
+        }
+        for obsolete in recycled {
+            self.invalidate_appid(obsolete);
+        }
+        let mut obj_rem = Vec::new();
+        let mut obj_add = Vec::new();
+        let mut mob_rem = Vec::new();
+        let mut mob_add = Vec::new();
+        let old_contents = std::mem::replace(&mut self.clients[idx].sent_contents, next_contents);
+        let cur_contents = &self.clients[idx].sent_contents;
+        for (&(table, reference), _) in &old_contents {
+            if !cur_contents.contains_key(&(table, reference)) {
+                match table {
+                    Table::Obj => obj_rem.push(reference),
+                    Table::Mob => mob_rem.push(reference),
+                }
+            }
+        }
+        for (&(table, reference), &(_, appid, _)) in cur_contents {
+            if old_contents.get(&(table, reference)).map(|&(_, old_id, _)| old_id) != Some(appid) {
+                match table {
+                    Table::Obj => obj_add.push((reference, appid)),
+                    Table::Mob => mob_add.push((reference, appid)),
+                }
+            }
+        }
+        if let Some(world) = self.world.as_mut() {
+            for (_, (_, appid, members)) in old_contents {
+                world.release_appearance(appid);
+                for child in members {
+                    world.release_after_publication(child);
+                }
+            }
+        }
+        if obj_rem.is_empty() && obj_add.is_empty() && mob_rem.is_empty() && mob_add.is_empty() {
+            return;
+        }
+        let body = contents_delta(&obj_rem, &obj_add, &mob_rem, &mob_add);
+        let Some(world) = self.world.as_ref() else { return };
+        let c = &mut self.clients[idx];
+        if c.plan.is_some() {
+            let looks = world.appearances.clone();
+            let appids: Vec<u32> = obj_add.iter().chain(&mob_add).map(|&(_, id)| id).collect();
+            c.publish(move |link| {
+                for id in appids {
+                    link.ensure_look(&looks, id);
+                }
+                link.send(S2C_CONTENTS, &body);
+            });
+        } else {
+            for &(_, id) in obj_add.iter().chain(&mob_add) {
+                c.ensure_appid(world, id);
+            }
+            c.send(S2C_CONTENTS, &body);
+        }
     }
 
     /// The VM clients whose connections have had the world burst and so can
@@ -5046,6 +5142,12 @@ impl Server {
             for id in c.desktop_appid_cache.drain(..) { world.release_appearance(id); }
             for child in c.hud_members.drain().flat_map(|(_, children)| children).chain(c.identity_members.drain(..)) {
                 world.release_after_publication(child);
+            }
+            for (_, (_, appid, members)) in std::mem::take(&mut c.sent_contents) {
+                world.release_appearance(appid);
+                for child in members {
+                    world.release_after_publication(child);
+                }
             }
         }
         self.lifecycle.held.remove(&c.conn_id);
@@ -7973,6 +8075,8 @@ impl Server {
                 Some(held.appid)
             } else if let Some(p) = c.hud_by_ref.get(&(table, id)) {
                 Some(p.appid)
+            } else if let Some(&(_, appid, _)) = c.sent_contents.get(&(table, id)) {
+                Some(appid)
             } else if let Some(object) = world.refs.owner(table, id) {
                 world.objects.get(object).map(|o| o.appid)
             } else if table == Table::Mob && world.refs.is_reserved(Table::Mob, id) {
@@ -14337,5 +14441,78 @@ mod tests {
         }
         anim_refs.sort_unstable();
         assert_eq!(anim_refs, vec![41, 42], "both cached and pre-burst HUD animations must emit after world burst");
+    }
+
+    #[test]
+    fn contents_delta_tracks_obj_and_mob_add_update_and_remove_in_stock_format() {
+        crate::runtime::with_test_vm(|vm| {
+            let mob_class = vm.class_paths.iter().position(|p| p == "/mob").unwrap() as u32;
+            let obj_class = vm.class_paths.iter().position(|p| p == "/obj").unwrap() as u32;
+            let name_field = vm.strings.iter().position(|s| s == "name").unwrap() as u32;
+            let text = |vm: &Vm<'_>, s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
+
+            let player = vm.heap().alloc(mob_class, &[]);
+            let client = vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]);
+            vm.set_field_by_name(Val::object(client), "mob", Val::object(player));
+
+            let wrench_name = text(vm, "wrench");
+            let corgi_name = text(vm, "corgi");
+            let item = vm.heap().alloc(obj_class, &[(name_field, wrench_name)]);
+            let pet = vm.heap().alloc(mob_class, &[(name_field, corgi_name)]);
+
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..ServerConfig::default()
+            }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let (mut c, _peer) = loopback_client();
+            c.phase = Phase::Active;
+            c.key = Some(99);
+            c.sent_refresh = true;
+            c.vm_client = Some(client);
+            server.clients.push(c);
+
+            // Empty inventory emits nothing.
+            server.sync_client_contents(vm, client);
+            assert!(plain_frames(&server.clients[0]).is_empty());
+
+            // Put obj + mob inside player.contents -> sends 0x0026 appearances + 0x000a adds.
+            let frame = vm.standalone_frame(Val::object(player), 0);
+            crate::runtime::set_loc(&frame, item, Val::object(player));
+            crate::runtime::set_loc(&frame, pet, Val::object(player));
+            server.sync_client_contents(vm, client);
+            let frames = plain_frames(&server.clients[0]);
+            server.clients[0].out.clear();
+            let c_pos = frames.iter().position(|(t, _)| *t == S2C_CONTENTS).expect("0x000a sent");
+            assert!(frames[..c_pos].iter().any(|(t, _)| *t == S2C_APPEARANCE));
+            let obj_ref = server.world.as_ref().unwrap().refs.get(Table::Obj, item).unwrap().0;
+            let mob_ref = server.world.as_ref().unwrap().refs.get(Table::Mob, pet).unwrap().0;
+            let obj_appid = server.clients[0].sent_contents[&(Table::Obj, obj_ref)].1;
+            let mob_appid = server.clients[0].sent_contents[&(Table::Mob, mob_ref)].1;
+            assert_eq!(frames[c_pos].1, contents_delta(&[], &[(obj_ref, obj_appid)], &[], &[(mob_ref, mob_appid)]));
+
+            // Unchanged cycle emits nothing.
+            server.sync_client_contents(vm, client);
+            assert!(plain_frames(&server.clients[0]).is_empty());
+
+            // Renaming carried obj re-emits it in the add section with its new appid.
+            let renamed = text(vm, "gold wrench");
+            vm.set_field_by_name(Val::object(item), "name", renamed);
+            server.sync_client_contents(vm, client);
+            let frames2 = plain_frames(&server.clients[0]);
+            server.clients[0].out.clear();
+            let c2 = frames2.iter().find(|(t, _)| *t == S2C_CONTENTS).expect("rename 0x000a");
+            let new_obj_appid = server.clients[0].sent_contents[&(Table::Obj, obj_ref)].1;
+            assert_ne!(new_obj_appid, obj_appid);
+            assert_eq!(c2.1, contents_delta(&[], &[(obj_ref, new_obj_appid)], &[], &[]));
+
+            // Removing both emits obj_rem and mob_rem.
+            crate::runtime::set_loc(&frame, item, Val::null());
+            crate::runtime::set_loc(&frame, pet, Val::null());
+            server.sync_client_contents(vm, client);
+            let frames3 = plain_frames(&server.clients[0]);
+            let c3 = frames3.iter().find(|(t, _)| *t == S2C_CONTENTS).expect("remove 0x000a");
+            assert_eq!(c3.1, contents_delta(&[obj_ref], &[], &[mob_ref], &[]));
+        });
     }
 }

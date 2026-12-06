@@ -698,6 +698,7 @@ impl<'a> Vm<'a> {
                     }
                     self.outbound.borrow_mut().push(Outbound::StatPanel { client, frame });
                 }
+                self.outbound.borrow_mut().push(Outbound::ClientContents { client });
             }
         }
     }

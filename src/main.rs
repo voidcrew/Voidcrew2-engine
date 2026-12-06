@@ -2031,6 +2031,9 @@ fn publish_outbound(
                         frame.flags, frame.token, frame.tabs, frame.selected, frame.rows.len(), frame.clears
                     );
                 }
+                Outbound::ClientContents { client } => {
+                    eprintln!("[out] contents sync target={client}");
+                }
                 Outbound::ClientSelfRef { client, mob } => {
                     eprintln!("[out] client_selfref client={client} mob={mob}");
                 }
@@ -2214,6 +2217,9 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
             if !server.send_stat_frame(client, &frame) {
                 vm.stat_frame_undelivered(client);
             }
+        }
+        Outbound::ClientContents { client } => {
+            server.sync_client_contents(vm, client);
         }
         Outbound::ClientSelfRef { client, mob } => {
             server.emit_login_selfref(client, mob);
