@@ -4393,6 +4393,7 @@ impl Server {
             let _send = crate::serve_samples::SendTimer::start(false);
             self.declare_vm_resources(vm);
             self.flush_images_and_selected_animations(vm, true);
+            self.finish_overlay_publication();
         }
     }
 
@@ -5780,11 +5781,10 @@ impl Server {
                 let snapshot = super::wire::PreparedAppearanceSource {
                     source: &recorded, object, fields: prepared.get(&(object, std::ptr::from_ref(owner) as usize)),
                 };
-                if image && !on_hud {
-                    return image_appearance_body(&snapshot, &config.resources, object, 0);
-                }
                 let mut sink = LiveOverlays::new(world);
-                let body = if on_hud {
+                let body = if image && !on_hud {
+                    image_appearance_body(&snapshot, &config.resources, object, 0, &mut sink)
+                } else if on_hud {
                     screen_appearance_body(&snapshot, &config.resources, object, &mut sink)
                 } else {
                     animation_appearance_body(&snapshot, &config.resources, object, 0, &mut sink)
@@ -11788,9 +11788,13 @@ mod tests {
                 let prepared = crate::net::wire::PreparedAppearanceSource {
                     source: &recorded, object, fields: batch.get(&(object, std::ptr::from_ref(fields) as usize)),
                 };
-                let ordinary = image_appearance_body(&recorded, &[], object, 0).unwrap();
+                let mut world_a = crate::net::wire::capture_world_for_tests();
+                let mut sink_a = LiveOverlays::new(&mut world_a);
+                let ordinary = image_appearance_body(&recorded, &[], object, 0, &mut sink_a).unwrap();
+                let mut world_b = crate::net::wire::capture_world_for_tests();
+                let mut sink_b = LiveOverlays::new(&mut world_b);
                 assert_ne!(prev.as_ref(), Some(&ordinary));
-                assert_eq!(image_appearance_body(&prepared, &[], object, 0), Some(ordinary.clone()));
+                assert_eq!(image_appearance_body(&prepared, &[], object, 0, &mut sink_b), Some(ordinary.clone()));
                 prev = Some(ordinary);
             }
         });

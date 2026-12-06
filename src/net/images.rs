@@ -43,7 +43,8 @@ use super::bytes::Writer;
 use super::ids::Table;
 use super::server::ResourceFile;
 use super::wire::{
-    image_appearance_body, PreparedAppearanceFields, PreparedAppearanceSource, WireWorld,
+    image_appearance_body, LiveOverlays, OverlaySink, PreparedAppearanceFields,
+    PreparedAppearanceSource, WireWorld,
 };
 use crate::runtime::{Fields, Val, Vm};
 
@@ -346,11 +347,12 @@ impl ImageCache {
         object: u32,
         fields: &Rc<Fields>,
         prepared: Option<&PreparedAppearanceFields>,
+        sink: &mut dyn OverlaySink,
     ) -> Option<Vec<u8>> {
         if object >= vm.heap().arena_len() { return None; }
         let snapshot = super::wire::RecordedAppearance { vm, object, fields, filters: &[] };
         let source = PreparedAppearanceSource { source: &snapshot, object, fields: prepared };
-        image_appearance_body(&source, resources, object, 0)
+        image_appearance_body(&source, resources, object, 0, sink)
     }
 
     fn wire_record(
@@ -388,7 +390,10 @@ impl ImageCache {
         if !vm.is_image_object(object) {
             return None;
         }
-        let probe = Self::snapshot_appearance_body(vm, resources, object, fields, prepared)?;
+        let mut sink = LiveOverlays::new(world);
+        let probe = Self::snapshot_appearance_body(vm, resources, object, fields, prepared, &mut sink);
+        recycled.append(&mut sink.recycled);
+        let probe = probe?;
         let appid = self.intern(probe, world, recycled);
         self.wire_record(vm, world, object, appid)
     }

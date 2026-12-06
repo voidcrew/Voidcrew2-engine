@@ -3248,6 +3248,7 @@ pub(super) fn image_appearance_body<'a>(
     resources: &[ResourceFile],
     object_id: u32,
     appid: u32,
+    sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let vm = source.vm();
     let mut record = AppearanceRecord::template(world::APP_OBSTACLE)?;
@@ -3261,7 +3262,16 @@ pub(super) fn image_appearance_body<'a>(
     record.text = String::new();
     let overrides = field_any(source, object_id, "override").is_some_and(|v| v.truthy());
     record.word = 0x04 | if overrides { IMAGE_OVERRIDE_BIT } else { 0 };
+    record.pointers = [Pointer::Number(0); 3];
+    for (slot, name) in record.pointers.iter_mut().zip(POINTER_FIELDS) {
+        if let Some(value) = field_any_live(source, object_id, name) {
+            *slot = cursor_pointer(source, resources, value, sink);
+        }
+    }
     fill_live_record(source, resources, object_id, &mut record, PixelOffsets::Hud);
+    let layered = layered_ids(source, resources, Val::object(object_id), sink);
+    record.overlays = sort_layered(&layered.over, false);
+    record.underlays = sort_layered(&layered.under, true);
     Some(live_record_body(vm, &record))
 }
 
@@ -6676,5 +6686,85 @@ mod tests {
                 assert!(!bound.contains(&area_index));
             },
         );
+    }
+
+    #[test]
+    fn image_appearance_serializes_overlays_underlays_and_pointers() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut world = capture_world();
+            let frame = vm.standalone_frame(crate::runtime::WORLD, 0);
+            let image_class = vm.class_paths.iter().position(|p| p == "/image").unwrap() as u32;
+            let obj_class = vm.class_paths.iter().position(|p| p == "/obj").unwrap() as u32;
+            let icon_id = vm.alloc_name("icon");
+            let state_id = vm.alloc_name("icon_state");
+            let plane_id = vm.alloc_name("plane");
+            let layer_id = vm.alloc_name("layer");
+            let overlays_id = vm.alloc_name("overlays");
+            let underlays_id = vm.alloc_name("underlays");
+            let ptr_id = vm.alloc_name("mouse_over_pointer");
+
+            let resource = vm.icon_store.cache_resource("aerial.png".into(), vec![1, 2, 3]);
+            vm.icon_store.set_client_ordinal(resource.data, 777);
+
+            let leaf = vm.heap().alloc(obj_class, &[
+                (state_id, Val { tag: 6, data: vm.alloc_string("basalt".into()) }),
+                (plane_id, Val::num(-32767.0)),
+            ]);
+            let leaf_app = vm.read_appearance(&frame, Val::object(leaf));
+            let nested_list = vm.lists().create(vec![leaf_app], false);
+            let group = vm.heap().alloc(obj_class, &[
+                (icon_id, resource),
+                (plane_id, Val::num(-32767.0)),
+                (overlays_id, Val { tag: 0x28, data: nested_list }),
+            ]);
+            let group_app = vm.read_appearance(&frame, Val::object(group));
+            let under = vm.heap().alloc(obj_class, &[
+                (state_id, Val { tag: 6, data: vm.alloc_string("under".into()) }),
+                (plane_id, Val::num(-32767.0)),
+            ]);
+            let under_app = vm.read_appearance(&frame, Val::object(under));
+
+            let img_ov = vm.lists().create(vec![group_app], false);
+            let img_ul = vm.lists().create(vec![under_app], false);
+            let image = vm.heap().alloc(image_class, &[
+                (vm.type_field, Val { tag: 0x3f, data: image_class }),
+                (plane_id, Val::num(-19.0)),
+                (layer_id, Val::num(10.11)),
+                (overlays_id, Val { tag: 0x28, data: img_ov }),
+                (underlays_id, Val { tag: 0x28, data: img_ul }),
+                (ptr_id, Val::num(2.0)),
+            ]);
+
+            let fields = vm.fields_of(image);
+            let recorded = RecordedAppearance { vm, object: image, fields: &fields, filters: &[] };
+            let mut sink = LiveOverlays::new(&mut world);
+            let body = image_appearance_body(&recorded, &[], image, 0, &mut sink).expect("body");
+            drop(sink);
+            let (parent_id, parent_body, _) = world.intern_appearance(body);
+            world.finish_overlay_publication();
+
+            let parent = AppearanceRecord::decode(&parent_body, false).expect("decode parent");
+            assert_eq!(parent.pointers, [Pointer::Number(2), Pointer::Number(0), Pointer::Number(0)]);
+            assert_eq!(parent.overlays.len(), 1);
+            assert_eq!(parent.underlays.len(), 1);
+            let ov_id = parent.overlays[0];
+            let ul_id = parent.underlays[0];
+            let ov = AppearanceRecord::decode(world.appearance_body(ov_id).expect("overlay stored"), false).unwrap();
+            assert_eq!(ov.icon, 777);
+            assert_eq!(ov.overlays.len(), 1);
+            let leaf_id = ov.overlays[0];
+            let decoded_leaf = AppearanceRecord::decode(world.appearance_body(leaf_id).expect("nested stored"), false).unwrap();
+            assert_eq!(decoded_leaf.icon_state, "basalt");
+            let decoded_ul = AppearanceRecord::decode(world.appearance_body(ul_id).expect("underlay stored"), false).unwrap();
+            assert_eq!(decoded_ul.icon_state, "under");
+
+            // Releasing the image appearance drops its children cleanly after publication.
+            world.release_appearance(parent_id);
+            world.finish_overlay_publication();
+            assert!(world.appearance_body(parent_id).is_none());
+            assert!(world.appearance_body(ov_id).is_none());
+            assert!(world.appearance_body(leaf_id).is_none());
+            assert!(world.appearance_body(ul_id).is_none());
+        });
     }
 }
