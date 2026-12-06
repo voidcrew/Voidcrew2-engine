@@ -752,35 +752,63 @@ impl<'a> Vm<'a> {
         detail
     }
 
+    /// Whether any client-bound message or draw write is waiting to be sent.
+    pub(crate) fn has_outbound(&self) -> bool {
+        !self.outbound.borrow().is_empty() || !self.world.client_draws.borrow().is_empty()
+    }
+
     /// Remove and return every queued client message (net loop side).
     pub(crate) fn take_outbound(&self) -> Vec<Outbound> {
         self.queue_client_draws();
         std::mem::take(&mut *self.outbound.borrow_mut())
     }
 
-    /// Record that `client.mouse_pointer_icon` should be published on the next
-    /// outbound pass (coalesced per flush, like `client.dir` and `client.color`).
-    pub(crate) fn note_client_mouse_pointer(&self, client: u32) {
-        self.world.note_client_draw(client, ClientDraw::MousePointer);
+    /// Remove and return queued client messages that stock DD emits immediately
+    /// during DM execution (before HUD/map/view sync), leaving map-dependent
+    /// actions (`Flick`, `StatPanel`, `Disconnect`) queued for the post-map pass.
+    pub(crate) fn take_immediate_outbound(&self) -> Vec<Outbound> {
+        self.queue_client_draws();
+        let mut queue = self.outbound.borrow_mut();
+        if queue.is_empty() {
+            return Vec::new();
+        }
+        let mut immediate = Vec::with_capacity(queue.len());
+        let mut deferred = Vec::new();
+        for action in queue.drain(..) {
+            if matches!(action, Outbound::Flick { .. } | Outbound::StatPanel { .. } | Outbound::Disconnect { .. }) {
+                deferred.push(action);
+            } else {
+                immediate.push(action);
+            }
+        }
+        *queue = deferred;
+        immediate
     }
 
-    /// Turn the `client.dir`, `client.color` and `client.mouse_pointer_icon`
-    /// writes since the last pass into what the client is sent. Stock answers a
-    /// changed `dir` with `0x0070` and one byte, a changed `color` with the
-    /// client's own appearance (`0x0026`, `0x0038`) and an empty `0x0007`, and
-    /// a changed `mouse_pointer_icon` with the client's own appearance.
-    ///
-    /// Emit `Color` before `MousePointer` so a tick that writes both still
-    /// sends the color refresh's empty `0x0007` instead of letting
-    /// `MousePointer` update `desktop_appid` first and making `Color` see an
-    /// unchanged appearance.
-    fn queue_client_draws(&self) {
-        let mut draws = std::mem::take(&mut *self.world.client_draws.borrow_mut());
-        draws.sort_by_key(|&(_, draw)| match draw {
-            ClientDraw::Dir => 0u8,
-            ClientDraw::Color => 1,
-            ClientDraw::MousePointer => 2,
-        });
+    /// Queue an ordered `client.mouse_pointer_icon` appearance refresh at this
+    /// point in DM execution, snapshotting the live verb list so later verb
+    /// mutations in the same tick do not alter earlier `0x0038` bindings.
+    pub(crate) fn queue_client_mouse_pointer(&self, client: u32, value: Val) {
+        let verbs = crate::net::wire::live_verb_ids(self, Val::object(client));
+        self.outbound.borrow_mut().push(Outbound::MousePointer { client, verbs, value });
+    }
+
+    /// Record a non-null initial `client.mouse_pointer_icon` class default.
+    pub(crate) fn note_client_mouse_pointer(&self, client: u32) {
+        let value = self.field_by_name(Val::object(client), "mouse_pointer_icon")
+            .unwrap_or_else(Val::null);
+        self.queue_client_mouse_pointer(client, value);
+    }
+
+    /// Turn pending `client.dir` and `client.color` writes into outbound frames.
+    /// Stock answers a changed `dir` with `0x0070` and one byte, and a changed
+    /// `color` with the client's own appearance (`0x0026`, `0x0038`) plus an
+    /// end-of-tick empty `0x0007` when no move/map `0x0007` runs.
+    pub(super) fn queue_client_draws(&self) {
+        let draws = std::mem::take(&mut *self.world.client_draws.borrow_mut());
+        if draws.is_empty() {
+            return;
+        }
         for (client, draw) in draws {
             if !self.heap().exists(client) {
                 continue;
@@ -793,28 +821,31 @@ impl<'a> Vm<'a> {
                     let Some(body) = crate::net::messages::client_dir(dir) else { continue };
                     Outbound::Frame { clients: vec![client], typ: crate::net::messages::S2C_CLIENT_DIR, body }
                 }
-                ClientDraw::Color => Outbound::ClientColor { client },
-                ClientDraw::MousePointer => {
-                    let value = self.field_by_name(Val::object(client), "mouse_pointer_icon")
-                        .unwrap_or_else(Val::null);
-                    Outbound::MousePointer { client, value }
+                ClientDraw::Color => {
+                    let object = Val::object(client);
+                    let verbs = crate::net::wire::live_verb_ids(self, object);
+                    let cursor = self.field_by_name(object, "mouse_pointer_icon").unwrap_or_else(Val::null);
+                    Outbound::ClientColor { client, verbs, cursor }
                 }
             };
             self.outbound.borrow_mut().push(action);
         }
     }
 
-    /// Queue an appearance refresh after a DM `verbs` list mutation.
+    /// Queue an ordered client appearance refresh after a DM `verbs` list
+    /// mutation, snapshotting the live verb list and cursor at the write point
+    /// so multiple mutations in one tick emit per-mutation `0x0011`/`0x0026`/
+    /// `0x0038` interleaved with UI frames, matching stock DD.
     pub(crate) fn mark_verbs_dirty(&self, object: u32) {
-        let mut updates = self.verb_updates.borrow_mut();
-        if !updates.contains(&object) {
-            updates.push(object);
+        let is_client = self.heap().class_of(object).is_some_and(|class| self.class_is_client(class));
+        if !is_client {
+            return;
         }
-    }
-
-    /// Remove and return the objects whose verbs changed since the last call.
-    pub(crate) fn take_verb_updates(&self) -> Vec<u32> {
-        std::mem::take(&mut *self.verb_updates.borrow_mut())
+        self.queue_client_draws();
+        let client = Val::object(object);
+        let verbs = crate::net::wire::live_verb_ids(self, client);
+        let cursor = self.field_by_name(client, "mouse_pointer_icon").unwrap_or_else(Val::null);
+        self.outbound.borrow_mut().push(Outbound::ClientVerbs { client: object, verbs, cursor });
     }
 
     /// Remove and return map/appearance changes recorded since the last drain.

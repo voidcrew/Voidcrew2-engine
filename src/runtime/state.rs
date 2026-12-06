@@ -2105,8 +2105,9 @@ impl WorldState {
         class == BUILTIN_CLIENT_CLASS || self.dir_set.is_client_class(class)
     }
 
-    /// A var of a client changed value. Only `dir` and `color` go through
-    /// `set_object_field`; `mouse_pointer_icon` uses `note_client_draw`.
+    /// A var of a client changed value. `dir` and `color` go through
+    /// `set_object_field`; `mouse_pointer_icon` and `verbs` queue ordered
+    /// `Outbound` actions directly.
     fn note_client_write(&self, client: u32, id: u32, is_dir: bool) {
         let draw = if is_dir {
             ClientDraw::Dir
@@ -2126,15 +2127,13 @@ impl WorldState {
     }
 }
 
-/// A client var the client itself draws with.
+/// A client var the client itself draws with (via `set_object_field`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientDraw {
     /// `client.dir`: which way the map is turned.
     Dir,
     /// `client.color`: the colour or matrix over the whole map.
     Color,
-    /// `client.mouse_pointer_icon`: custom cursor bound on the client appearance.
-    MousePointer,
 }
 
 /// The bytecode field cache and dynamic writes share coercion, observers and barriers.
@@ -2765,9 +2764,14 @@ pub(crate) enum Outbound {
     BrowseRsc { clients: Vec<u32>, data: Vec<u8>, name: String },
     /// `winset(player, control, params)` (0x10c).
     WinSet { clients: Vec<u32>, control: String, params: String },
-    MousePointer { client: u32, value: Val },
+    /// `client.mouse_pointer_icon` changed: rebind the client appearance at
+    /// this point in DM execution order with the verbs snapshot from the write.
+    MousePointer { client: u32, verbs: Vec<u16>, value: Val },
+    /// `client.verbs` mutated: define any unseen verbs and rebind the client
+    /// appearance at this point in DM execution order.
+    ClientVerbs { client: u32, verbs: Vec<u16>, cursor: Val },
     /// `client.color` changed: the client's own appearance carries it.
-    ClientColor { client: u32 },
+    ClientColor { client: u32, verbs: Vec<u16>, cursor: Val },
     PopupMenus { client: u32, enabled: bool },
     VerbPanel { client: u32, enabled: bool },
     ControlFreak { client: u32, value: u16 },
@@ -2887,9 +2891,6 @@ pub(crate) struct Vm<'a> {
     pub(crate) outbound: RefCell<Vec<Outbound>>,
     /// Per-client legacy stat panels (`stat()`/`statpanel()`, `client/Stat`).
     pub(crate) stat: RefCell<super::statpanel::StatLinks>,
-    /// Object ids whose `verbs` list was mutated and whose appearance therefore
-    /// needs to be refreshed on the wire.
-    pub(crate) verb_updates: RefCell<Vec<u32>>,
     /// Map from a DM list id to the object whose `verbs` field holds it. Populated
     /// when clients are created so `list.Add`/`Remove` can flag appearance changes.
     pub(crate) verb_list_owners: RefCell<HashMap<u32, u32>>,
@@ -4096,7 +4097,6 @@ pub(super) mod multi_vm_tests {
                 wire_defaults: RefCell::default(),
                 outbound: RefCell::new(Vec::new()),
                 stat: Default::default(),
-                verb_updates: RefCell::new(Vec::new()),
                 verb_list_owners: RefCell::new(HashMap::new()),
                 client_images: RefCell::new(Default::default()),
                 winget_next: Cell::new(0),

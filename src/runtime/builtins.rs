@@ -800,16 +800,23 @@ impl<'a> Vm<'a> {
         if a.tag == 0x28 {
             let keep: Vec<Val> = if b.tag == 0x28 { f.list_keys(b.data) } else { vec![b] };
             let lists = f.lists();
+            let before = lists.len(a.data);
             if lists.is_alist(a.data) {
                 for key in lists.items(a.data) {
                     if !keep.iter().any(|k| val_eq(&key, k)) {
                         lists.remove_key(a.data, key);
                     }
                 }
+                if lists.len(a.data) != before {
+                    self.mark_verbs_list_dirty(a.data);
+                }
                 return a;
             }
             let items = super::arith::multiset_and(f.list_items(a.data), keep);
             lists.replace_items(a.data, items);
+            if lists.len(a.data) != before {
+                self.mark_verbs_list_dirty(a.data);
+            }
             return a;
         }
         Val::num(super::pure::bit_op("&", a.as_f32(), b.as_f32(), true))
@@ -824,8 +831,12 @@ impl<'a> Vm<'a> {
         if a.tag == 0x28 {
             let lists = f.lists();
             let target = a.data;
+            let before = lists.len(target);
             if lists.is_alist(target) {
                 lists.alist_merge(target, b, false);
+                if lists.len(target) != before {
+                    self.mark_verbs_list_dirty(target);
+                }
                 return a;
             }
             let (more, values) = if b.tag == 0x28 {
@@ -840,6 +851,9 @@ impl<'a> Vm<'a> {
                 }
             }
             lists.append(target, &added, &values);
+            if !added.is_empty() {
+                self.mark_verbs_list_dirty(target);
+            }
             return Val { tag: 0x28, data: target };
         }
         Val::num(super::pure::bit_op("|", a.as_f32(), b.as_f32(), true))
@@ -1244,11 +1258,6 @@ impl<'a> Vm<'a> {
         {
             return result;
         }
-        if matches!(name, "Add" | "Remove" | "RemoveAll" | "Cut" | "Insert" | "Swap" | "Splice") {
-            if let Some(&owner) = self.verb_list_owners.borrow().get(&id) {
-                self.mark_verbs_dirty(owner);
-            }
-        }
         if let Some(result) = self.overlay_list_method(name, id, argv, f) {
             return result;
         }
@@ -1375,6 +1384,10 @@ impl<'a> Vm<'a> {
         let spread = |args: &[Val]| -> Vec<Val> {
             args.iter().flat_map(|a| if a.tag == 0x28 { f.list_keys(a.data) } else { vec![*a] }).collect()
         };
+        let verb_owner = matches!(name, "Add" | "Remove" | "RemoveAll" | "Cut" | "Insert" | "Swap" | "Splice")
+            .then(|| self.verb_list_owners.borrow().get(&id).copied())
+            .flatten();
+        let result = (|| -> Result<Val, String> {
         match name {
             "Join" => {
                 let arg = |i: usize| argv.get(i).copied().unwrap_or_else(Val::null);
@@ -1546,6 +1559,11 @@ impl<'a> Vm<'a> {
             }
             _ => Ok(Val::null()),
         }
+        })();
+        if result.is_ok() && let Some(owner) = verb_owner {
+            self.mark_verbs_dirty(owner);
+        }
+        result
     }
 
     /// `json_encode(v)`, compact.

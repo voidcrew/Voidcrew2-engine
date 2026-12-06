@@ -265,11 +265,6 @@
     "reason": "Both servers send 49 browse_rsc assets; 9 runtime-generated spritesheet/icon assets (7 png, 1 css, 1 json) have different MD5 hashes due to rust_g64.dll / RustDream PNG and JSON encoding byte differences."
   },
   {
-    "match": "content/client_binding/missing/sent",
-    "class": "b",
-    "reason": "Stock sends 4 0x0038 client-binding frames during login and relogin against 3 on ours; final binding and Shift toggle counts (106, 98) match."
-  },
-  {
     "match": "content/verb_defined/extra_eager",
     "class": "b",
     "reason": "LEAD-NOTE-1 0x0011 verb count: RustDream eagerly sends all 520 DMB /verb/ definitions in send_init_burst (src/net/server.rs:7123) where stock sends ~103 lazily on demand; DreamSeeker only shows verbs listed in 0x0026."
@@ -308,16 +303,6 @@
     "match": "counts/0x0008",
     "class": "b",
     "reason": "LEAD-NOTE-1 0x0008 in-view batching: ours sends smaller per-mutation in-view deltas during walk/walk_keys/shift_walk/ctrl_walk (22-35 frames vs stock 5-19)."
-  },
-  {
-    "match": "counts/0x0007",
-    "class": "b",
-    "reason": "Stock sends 38 empty 17-byte 0x0007 worldstate frames alongside Shift 0x0038 client-bind toggles; ours does not send empty 0x0007 on pointer toggles."
-  },
-  {
-    "match": "rates/keys/0x0007",
-    "class": "b",
-    "reason": "Stock sends empty 17-byte 0x0007 frames at 4.1/s during Shift key holds alongside 0x0038; ours sends 0/s."
   },
   {
     "match": "counts/0x0009",

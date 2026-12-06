@@ -1644,7 +1644,7 @@ impl<'a> Vm<'a> {
                             let lists = f.lists();
                             let n = lists.len(list);
                             lists.index_set(list, Val::num((n + 1) as f32), verb);
-                            self.verb_updates.borrow_mut().push(loc.data);
+                            self.mark_verbs_dirty(loc.data);
                         }
                         stack.push(verb);
                         continue;

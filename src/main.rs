@@ -807,6 +807,8 @@ fn dispatch_moves(
                 // from the VM after the verb chain: TG's diagonal Move() splits
                 // into cardinal steps and leaves a cardinal `mob.dir`.
                 let dir = net::server::published_move_dir(vm, mob.data, step.dir);
+                let mut no_window = false;
+                flush_immediate_outbound(server, vm, &mut no_window);
                 server.prepare_moved_mob(vm, resources, step.connection, mob.data, dir);
                 server.apply_moved_mob(vm, step.connection, mob.data, turf, dir);
             }
@@ -1837,28 +1839,6 @@ fn dispatch_mouse_ext(
     }
 }
 
-/// Send refreshed `0x0026` appearances for clients whose DM `verbs` list changed
-/// at runtime. Stock DD emits one appearance + clientbind pair per mutation.
-fn flush_verb_updates(server: &mut net::server::Server, vm: &Vm<'_>) {
-    let _stage = profiler::stage("outbound verb updates");
-    let _wire = serve_samples::WireStage::Verbs.time();
-    let _send = serve_samples::SendTimer::start(false);
-    let updates = vm.take_verb_updates();
-    if updates.is_empty() {
-        return;
-    }
-    let trace = net::trace("net");
-    for object in updates {
-        let client = Val::object(object);
-        let verbs = net::wire::live_verb_ids(vm, client);
-        let cursor = vm.field_by_name(client, "mouse_pointer_icon").unwrap_or_else(Val::null);
-        server.send_client_verb_definitions(object, &verbs);
-        if let Some(appid) = server.refresh_client_appearance(vm, object, &verbs, cursor) && trace {
-            eprintln!("[verb] refreshed client={object} appid={appid} verbs={}", verbs.len());
-        }
-    }
-}
-
 /// Apply VM map/appearance mutations to the long-lived wire scene. This is the
 /// only path that patches geometry after boot; it never rescans the VM into a
 /// full `WireWorld`.
@@ -1917,6 +1897,137 @@ fn flush_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
     publish_outbound(server, vm, false);
 }
 
+fn trace_outbound(action: &Outbound) {
+    let preview = |s: &str| -> String {
+        let mut t: String = s.chars().take(160).collect();
+        if t.len() < s.len() {
+            t.push('…');
+        }
+        net::escape_log_text(&t)
+    };
+    match action {
+        Outbound::Output { clients, text, control } => {
+            eprintln!("[out] output ctl={control:?} targets={:?} text={}", clients, preview(text));
+        }
+        Outbound::WinOutput { clients, text, control } => {
+            eprintln!("[out] winoutput ctl={control:?} targets={clients:?} text={}", preview(text));
+        }
+        Outbound::Browse { clients, body, options, close } => {
+            eprintln!("[out] browse opts={options:?} close={close} targets={clients:?} body={}", preview(body));
+        }
+        Outbound::BrowseRsc { clients, data, name } => {
+            eprintln!("[out] browse_rsc name={name:?} bytes={} targets={clients:?}", data.len());
+        }
+        Outbound::WinSet { clients, control, params } => {
+            eprintln!("[out] winset ctl={control:?} targets={clients:?} params={}", preview(params));
+        }
+        Outbound::ControlFreak { client, value } => {
+            eprintln!("[out] control_freak={value} target={client}");
+        }
+        Outbound::MousePointer { client, verbs, value } => {
+            eprintln!("[out] mouse pointer={value:?} verbs={} target={client}", verbs.len());
+        }
+        Outbound::ClientVerbs { client, verbs, cursor } => {
+            eprintln!("[out] client verbs={} cursor={cursor:?} target={client}", verbs.len());
+        }
+        Outbound::ClientColor { client, .. } => {
+            eprintln!("[out] client color target={client}");
+        }
+        Outbound::PopupMenus { client, enabled } => {
+            eprintln!("[out] popup menus enabled={enabled} target={client}");
+        }
+        Outbound::VerbPanel { client, enabled } => {
+            eprintln!("[out] verb panel enabled={enabled} target={client}");
+        }
+        Outbound::WinGet { client, control, prop, req, flag } => {
+            eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} flag={flag} target={client}");
+        }
+        Outbound::MeasureText { client, text, style, width, req } => {
+            eprintln!("[out] measure req={req} width={width} style={} text={} target={client}",
+                preview(style), preview(text));
+        }
+        Outbound::SoundQuery { client, req } => {
+            eprintln!("[out] sound query req={req} target={client}");
+        }
+        Outbound::Disconnect { client } => {
+            eprintln!("[out] disconnect target={client}");
+        }
+        Outbound::InputPrompt { client, id, title, default, message, mask, filter, filter_kind, choices } => {
+            eprintln!(
+                "[out] input id={id} title={} default={} message={} mask={:#x} filter={filter} kind={filter_kind} choices={} target={client}",
+                preview(title), preview(default), preview(message), mask, choices.len()
+            );
+        }
+        Outbound::AlertRequest { client, id, message, title, buttons } => {
+            eprintln!(
+                "[out] alert id={id} title={} message={} buttons={:?} target={client}",
+                preview(title), preview(message), buttons
+            );
+        }
+        Outbound::Sound { clients, sound } => {
+            eprintln!(
+                "[out] sound res={:#x} channel={} volume={} targets={clients:?}",
+                sound.resource_id, sound.channel, sound.volume
+            );
+        }
+        Outbound::Frame { clients, typ, body } => {
+            eprintln!("[out] frame type={typ:#06x} len={} targets={clients:?}", body.len());
+        }
+        Outbound::FileSend { clients, name, params, data, .. } => {
+            eprintln!(
+                "[out] file name={} params={} len={} targets={clients:?}",
+                preview(name), preview(params), data.len()
+            );
+        }
+        Outbound::Flick { clients, object, kind, .. } => {
+            eprintln!("[out] flick kind={kind} object={object} targets={clients:?}");
+        }
+        Outbound::StatPanel { client, frame } => {
+            eprintln!(
+                "[out] stat flags={:#x} token={} tabs={:?} selected={:?} rows={} clears={:?} target={client}",
+                frame.flags, frame.token, frame.tabs, frame.selected, frame.rows.len(), frame.clears
+            );
+        }
+    }
+}
+
+/// Deliver VM outbound messages that stock DD emits immediately during DM
+/// execution (winset, output, sound, client cursor/verb/color binds, queries)
+/// before HUD/map/view sync. Map-dependent actions (`Flick`, `StatPanel`,
+/// `Disconnect`) remain queued for `publish_outbound` after map sync.
+fn flush_immediate_outbound(
+    server: &mut net::server::Server,
+    vm: &Vm<'_>,
+    map_window: &mut bool,
+) -> std::time::Duration {
+    if !vm.has_outbound() {
+        return std::time::Duration::ZERO;
+    }
+    let mut window_time = std::time::Duration::ZERO;
+    let _wire = serve_samples::WireStage::Outbound.time();
+    let _send = serve_samples::SendTimer::start(false);
+    let _stage = profiler::stage("outbound messages");
+    let _timer = Timer::start(Stage::Send);
+    server.declare_vm_resources(vm);
+    let trace = net::trace("ui");
+    for action in vm.take_immediate_outbound() {
+        if trace {
+            trace_outbound(&action);
+        }
+        if let Outbound::WinGet { client, .. } = &action
+            && server.needs_constructor_interface(*client)
+            && std::mem::take(map_window)
+        {
+            let started = std::time::Instant::now();
+            let _pressure = serve_samples::Phase::MapWorkers.enter();
+            server.finish_map_tick(vm);
+            window_time = started.elapsed();
+        }
+        deliver_outbound(server, vm, action);
+    }
+    window_time
+}
+
 /// A served tick can append the VM-free image/animation suffix to its map jobs.
 /// A disconnect writes the socket, and a reply can resume DM. Join before
 /// either can observe a link, then finish that pass synchronously.
@@ -1925,6 +2036,7 @@ fn publish_outbound(
     vm: &Vm<'_>,
     mut map_window: bool,
 ) -> std::time::Duration {
+    let flush_empty = map_window;
     let mut window_time = std::time::Duration::ZERO;
     let _wire = serve_samples::WireStage::Outbound.time();
     let _send = serve_samples::SendTimer::start(false);
@@ -1943,94 +2055,7 @@ fn publish_outbound(
     let trace = net::trace("ui");
     for action in vm.take_outbound() {
         if trace {
-            let preview = |s: &str| -> String {
-                let mut t: String = s.chars().take(160).collect();
-                if t.len() < s.len() {
-                    t.push('…');
-                }
-                net::escape_log_text(&t)
-            };
-            match &action {
-                Outbound::Output { clients, text, control } => {
-                    eprintln!("[out] output ctl={control:?} targets={:?} text={}", clients, preview(text));
-                }
-                Outbound::WinOutput { clients, text, control } => {
-                    eprintln!("[out] winoutput ctl={control:?} targets={clients:?} text={}", preview(text));
-                }
-                Outbound::Browse { clients, body, options, close } => {
-                    eprintln!("[out] browse opts={options:?} close={close} targets={clients:?} body={}", preview(body));
-                }
-                Outbound::BrowseRsc { clients, data, name } => {
-                    eprintln!("[out] browse_rsc name={name:?} bytes={} targets={clients:?}", data.len());
-                }
-                Outbound::WinSet { clients, control, params } => {
-                    eprintln!("[out] winset ctl={control:?} targets={clients:?} params={}", preview(params));
-                }
-                Outbound::ControlFreak { client, value } => {
-                    eprintln!("[out] control_freak={value} target={client}");
-                }
-                Outbound::MousePointer { client, value } => {
-                    eprintln!("[out] mouse pointer={value:?} target={client}");
-                }
-                Outbound::ClientColor { client } => {
-                    eprintln!("[out] client color target={client}");
-                }
-                Outbound::PopupMenus { client, enabled } => {
-                    eprintln!("[out] popup menus enabled={enabled} target={client}");
-                }
-                Outbound::VerbPanel { client, enabled } => {
-                    eprintln!("[out] verb panel enabled={enabled} target={client}");
-                }
-                Outbound::WinGet { client, control, prop, req, flag } => {
-                    eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} flag={flag} target={client}");
-                }
-                Outbound::MeasureText { client, text, style, width, req } => {
-                    eprintln!("[out] measure req={req} width={width} style={} text={} target={client}",
-                        preview(style), preview(text));
-                }
-                Outbound::SoundQuery { client, req } => {
-                    eprintln!("[out] sound query req={req} target={client}");
-                }
-                Outbound::Disconnect { client } => {
-                    eprintln!("[out] disconnect target={client}");
-                }
-                Outbound::InputPrompt { client, id, title, default, message, mask, filter, filter_kind, choices } => {
-                    eprintln!(
-                        "[out] input id={id} title={} default={} message={} mask={:#x} filter={filter} kind={filter_kind} choices={} target={client}",
-                        preview(title), preview(default), preview(message), mask, choices.len()
-                    );
-                }
-                Outbound::AlertRequest { client, id, message, title, buttons } => {
-                    eprintln!(
-                        "[out] alert id={id} title={} message={} buttons={:?} target={client}",
-                        preview(title), preview(message), buttons
-                    );
-                }
-                Outbound::Sound { clients, sound } => {
-                    eprintln!(
-                        "[out] sound res={:#x} channel={} volume={} targets={clients:?}",
-                        sound.resource_id, sound.channel, sound.volume
-                    );
-                }
-                Outbound::Frame { clients, typ, body } => {
-                    eprintln!("[out] frame type={typ:#06x} len={} targets={clients:?}", body.len());
-                }
-                Outbound::FileSend { clients, name, params, data, .. } => {
-                    eprintln!(
-                        "[out] file name={} params={} len={} targets={clients:?}",
-                        preview(name), preview(params), data.len()
-                    );
-                }
-                Outbound::Flick { clients, object, kind, .. } => {
-                    eprintln!("[out] flick kind={kind} object={object} targets={clients:?}");
-                }
-                Outbound::StatPanel { client, frame } => {
-                    eprintln!(
-                        "[out] stat flags={:#x} token={} tabs={:?} selected={:?} rows={} clears={:?} target={client}",
-                        frame.flags, frame.token, frame.tabs, frame.selected, frame.rows.len(), frame.clears
-                    );
-                }
-            }
+            trace_outbound(&action);
         }
         if matches!(action, Outbound::Disconnect { .. }) {
             server.map_checkpoint("before-disconnect", vm);
@@ -2063,6 +2088,9 @@ fn publish_outbound(
             // frames; calling once more keeps this function the single send path.
             deliver_outbound(server, vm, action);
         }
+    }
+    if flush_empty {
+        server.flush_empty_worldstates();
     }
     // Reconcile image and animation frames in VM order. A MeasureText answer
     // resumes TG's runechat callback here, so its old-message fades and new
@@ -2167,14 +2195,19 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
             }
         }
         Outbound::ControlFreak { client, value } => server.set_control_freak(client, value),
-        Outbound::MousePointer { client, value } => {
-            let verbs = net::wire::live_verb_ids(vm, Val::object(client));
+        Outbound::MousePointer { client, verbs, value } => {
             server.refresh_client_appearance(vm, client, &verbs, value);
         }
-        Outbound::ClientColor { client } => {
-            let object = Val::object(client);
-            let verbs = net::wire::live_verb_ids(vm, object);
-            let cursor = vm.field_by_name(object, "mouse_pointer_icon").unwrap_or_else(Val::null);
+        Outbound::ClientVerbs { client, verbs, cursor } => {
+            let _wire = serve_samples::WireStage::Verbs.time();
+            server.send_client_verb_definitions(client, &verbs);
+            if let Some(appid) = server.refresh_client_appearance(vm, client, &verbs, cursor)
+                && net::trace("net")
+            {
+                eprintln!("[verb] refreshed client={client} appid={appid} verbs={}", verbs.len());
+            }
+        }
+        Outbound::ClientColor { client, verbs, cursor } => {
             server.refresh_client_color(vm, client, &verbs, cursor);
         }
         Outbound::PopupMenus { client, enabled } => server.set_popup_menus(client, enabled),
@@ -4583,7 +4616,6 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
             wire_defaults: RefCell::default(),
             outbound: RefCell::new(Vec::new()),
             stat: Default::default(),
-            verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
             client_images: RefCell::new(Default::default()),
             winget_next: Cell::new(0),
@@ -4993,18 +5025,21 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         }
                         let map_started = std::time::Instant::now();
                         let map_span = slow_tick::span("map_send");
-                        // DD sends the early client.screen/HUD 0x76 refresh before
-                        // map sync. The late vis 0xd8 stays after object frames,
-                        // inside flush_map_mutations.
+                        // DD emits immediate DM-side client updates (winset,
+                        // output, 0x0011/0x0026/0x0038 client binds) before
+                        // HUD/map/view sync, and ends with an empty 0x0007 if
+                        // 0x0038 ran without a map/move 0x0007.
                         server.begin_map_tick(&vm);
+                        let mut map_window = true;
+                        let pre_window_time = flush_immediate_outbound(&mut server, &vm, &mut map_window);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
-                        let map_time = map_started.elapsed() + publish_outbound(&mut server, &vm, true);
+                        server.flush_empty_worldstates();
+                        let map_time = map_started.elapsed() + pre_window_time + publish_outbound(&mut server, &vm, map_window);
                         drop(map_span);
                         map_busy += map_time;
                         vm.world.dm_profile.record_sendmaps(map_time);
-                        flush_verb_updates(&mut server, &vm);
                         // TG assigns world.name during MC initialization, well
                         // after the boot snapshot above. DD broadcasts 0x72 on
                         // every assignment, so keep the scene and existing DS
@@ -5112,9 +5147,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                             continue;
                         }
                         measured_drain(&vm);
+                        let mut no_window = false;
+                        flush_immediate_outbound(&mut server, &vm, &mut no_window);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
-                        flush_verb_updates(&mut server, &vm);
                     }
                     // A winget answer resumes the parked proc, which may queue
                     // more outbound messages before the flush below.
@@ -5123,6 +5159,8 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         for (req, value) in replies {
                             vm.resolve_winget(req, &value);
                         }
+                        let mut no_window = false;
+                        flush_immediate_outbound(&mut server, &vm, &mut no_window);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
@@ -5141,10 +5179,11 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         dispatch_verb_list_requests(&vm, expands, resolves, &mut server);
                         dispatch_world_arg_requests(&vm, world_args, &mut server, &mut world_arg_cache);
                         measured_drain(&vm);
+                        let mut no_window = false;
+                        flush_immediate_outbound(&mut server, &vm, &mut no_window);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
-                        flush_verb_updates(&mut server, &vm);
                     }
                     // Movement keys and verbs are commands: one regular command
                     // per client per tick, `set instant` verbs any time, each
@@ -5170,29 +5209,32 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     if !mouse.is_empty() {
                         dispatch_mouse(&vm, mouse, &mut server, &mut hover_state);
                         measured_drain(&vm);
+                        let mut no_window = false;
+                        flush_immediate_outbound(&mut server, &vm, &mut no_window);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
-                        flush_verb_updates(&mut server, &vm);
                     }
                     let mouse_ext = server.take_mouse_ext();
                     if !mouse_ext.is_empty() {
                         dispatch_mouse_ext(&vm, mouse_ext, &mut server);
                         measured_drain(&vm);
+                        let mut no_window = false;
+                        flush_immediate_outbound(&mut server, &vm, &mut no_window);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         flush_outbound(&mut server, &vm);
-                        flush_verb_updates(&mut server, &vm);
                     }
                     let topics = server.take_topics();
                     if !topics.is_empty() {
                         dispatch_topics(&vm, topics, &mut server);
                         measured_drain(&vm);
+                        let mut no_window = false;
+                        flush_immediate_outbound(&mut server, &vm, &mut no_window);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
                         flush_outbound(&mut server, &vm);
-                        flush_verb_updates(&mut server, &vm);
                     }
                     // A tab select runs Stat for the new panel when it arrives.
                     if server.has_stat_tabs() {
@@ -5384,7 +5426,6 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
             wire_defaults: RefCell::default(),
             outbound: RefCell::new(Vec::new()),
             stat: Default::default(),
-            verb_updates: RefCell::new(Vec::new()),
             verb_list_owners: RefCell::new(HashMap::new()),
             client_images: RefCell::new(Default::default()),
             winget_next: Cell::new(0),
