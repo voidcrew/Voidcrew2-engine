@@ -234,6 +234,7 @@ impl<T: Default> ListRows<T> {
     }
 
     /// Physical row `i` is known to hold no marked value (see `PlainBits`).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn physical_plain(&self, i: usize) -> bool {
         match i.checked_sub(self.direct.len()) { None => self.direct_plain.get(i), Some(row) => self.block_plain.get(row) }
@@ -261,6 +262,7 @@ impl<T: Default> ListRows<T> {
     }
 
     /// Physical row `i` held text when scanned and is unchanged since.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn physical_clean(&self, i: usize) -> bool {
         match i.checked_sub(self.direct.len()) { None => self.direct_clean.get(i), Some(row) => self.block_clean.get(row) }

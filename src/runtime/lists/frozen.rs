@@ -73,21 +73,9 @@ impl FrozenLists<'_> {
         else { self.items.read(self.token).visit_unclassified(range, use_clean, visit) }
     }
 
-    /// Value scan: physical item (`assoc` false) or association row known to
-    /// hold no marked value since it was last written.
-    #[inline]
-    pub(crate) fn physical_plain(&self, assoc: bool, row: usize) -> bool {
-        if assoc { self.assoc.read(self.token).physical_plain(row) } else { self.items.read(self.token).physical_plain(row) }
-    }
-
     #[inline]
     pub(crate) fn set_physical_plain(&self, assoc: bool, row: usize) {
         if assoc { self.assoc.read(self.token).set_physical_plain(row) } else { self.items.read(self.token).set_physical_plain(row) }
-    }
-
-    #[inline]
-    pub(crate) fn physical_clean(&self, assoc: bool, row: usize) -> bool {
-        if assoc { self.assoc.read(self.token).physical_clean(row) } else { self.items.read(self.token).physical_clean(row) }
     }
 
     #[inline]

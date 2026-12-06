@@ -354,6 +354,7 @@ struct Warm {
     /// Next physical list row of the current pass, and where the pass started.
     list_cursor: usize,
     list_pass_started: Option<u64>,
+    list_tick: Option<u64>,
     list_slice_rows: usize,
     list_passes: u64,
     list_rows: u64,
@@ -684,18 +685,19 @@ impl Vm<'_> {
         w.page_passes += u64::from(next == 0);
         w.page_max_ms = w.page_max_ms.max(us as f64 / 1000.0);
         w.page_batch = if us > budget { (batch / 2).max(1) }
-            else if us < budget / 2 { (batch * 2).min(512) } else { batch };
+            else if us < budget / 2 { (batch * 2).min(8192) } else { batch };
     }
 
     fn warm_step_with(&self, walk: ListWalk, cached: bool) {
         let skip = matches!(walk, ListWalk::SkipPlain | ListWalk::SkipClean);
         if !cached && !skip { return; }
         let now = self.now.get();
+        let pending = self.world.ref_counts.borrow().unload_pending();
         let budget = {
             let s = self.value_scan.borrow();
             let budget = s.warm_us.unwrap_or_else(warm_slice_us);
             if budget == 0 || s.last_tick == Some(now) || !s.sweep.rows.is_empty() || s.sweep.compact { return; }
-            let lists_due = skip && s.cycles == 0
+            let lists_due = skip && (s.cycles == 0 || (pending && s.warm.list_tick != Some(now)))
                 && s.warm.list_pass_started.is_none_or(|t| s.warm.list_cursor > 0 || now >= t + WARM_PASS_GAP_TICKS);
             if s.class_default_values.is_some() && !lists_due
                 && (!cached || s.appearance_cache.upto >= self.appearances.borrow().entries.len()) { return; }
@@ -730,7 +732,7 @@ impl Vm<'_> {
         }
         let lists_due = {
             let s = self.value_scan.borrow();
-            skip && s.cycles == 0 && s.class_default_values.is_some()
+            skip && (s.cycles == 0 || (pending && s.warm.list_tick != Some(now))) && s.class_default_values.is_some()
                 && s.warm.list_pass_started.is_none_or(|t| s.warm.list_cursor > 0 || now >= t + WARM_PASS_GAP_TICKS)
         };
         if lists_due && (!worked || std::time::Instant::now() < deadline) {
@@ -779,38 +781,40 @@ impl Vm<'_> {
             cx.par_for(end - start, 4096, |_, range, _| {
                 let counts = clean_table.as_ref().map(|t| t.counts.read().unwrap_or_else(|e| e.into_inner()));
                 let l = read.lists();
-                for unit in range {
-                    let unit = unit + start;
-                    let (assoc, row) = if unit < item_rows { (false, unit) } else { (true, unit - item_rows) };
-                    if l.physical_plain(assoc, row) { continue; }
-                    if counts.is_some() && l.physical_clean(assoc, row) { continue; }
-                    // The scan's tests: any text, appearance or pixloc is a marked
-                    // value; only rows whose marked values are all text become clean.
-                    let (mut any, mut not_text) = (false, false);
-                    let mut see = |v: Val| match v.tag {
-                        0x06 | 0x0d | 0x27 => any = true,
-                        APPEARANCE | PIXLOC_TAG => { any = true; not_text = true; }
-                        _ => {}
-                    };
-                    if assoc {
-                        for (k, v) in l.physical_associations(row) { see(k); see(v); }
-                    } else {
-                        for &v in l.physical_positions(row) { see(v); }
-                    }
-                    if !any { l.set_physical_plain(assoc, row); }
-                    else if !not_text && let Some(c) = &counts { l.set_physical_clean(assoc, row, c); }
+                for (assoc, base, count) in [(false, 0usize, item_rows), (true, item_rows, assoc_rows)] {
+                    let first = (range.start + start).saturating_sub(base).min(count);
+                    let chunk_end = (range.end + start).saturating_sub(base).min(count);
+                    if first >= chunk_end { continue; }
+                    l.visit_unclassified(assoc, first..chunk_end, counts.is_some(), |row| {
+                        // The scan's tests: any text, appearance or pixloc is a marked
+                        // value; only rows whose marked values are all text become clean.
+                        let (mut any, mut not_text) = (false, false);
+                        let mut see = |v: Val| match v.tag {
+                            0x06 | 0x0d | 0x27 => any = true,
+                            APPEARANCE | PIXLOC_TAG => { any = true; not_text = true; }
+                            _ => {}
+                        };
+                        if assoc {
+                            for (k, v) in l.physical_associations(row) { see(k); see(v); }
+                        } else {
+                            for &v in l.physical_positions(row) { see(v); }
+                        }
+                        if !any { l.set_physical_plain(assoc, row); }
+                        else if !not_text && let Some(c) = &counts { l.set_physical_clean(assoc, row, c); }
+                    });
                 }
             });
         });
         let took_us = started.elapsed().as_micros() as u64;
         let mut state = self.value_scan.borrow_mut();
         let w = &mut state.warm;
+        w.list_tick = Some(now);
         w.max_stage_ms[3] = w.max_stage_ms[3].max(frozen_ms);
         w.list_rows += (end_out - cursor.min(end_out)) as u64;
         if end_out >= total_out { w.list_cursor = 0; w.list_passes += 1; } else { w.list_cursor = end_out; }
         // Aim each slice at about the budget.
         if took_us > budget_us { w.list_slice_rows = (w.list_slice_rows / 2).max(4096); }
-        else if took_us < budget_us / 2 { w.list_slice_rows = (w.list_slice_rows * 2).min(1 << 20); }
+        else if took_us < budget_us / 2 { w.list_slice_rows = (w.list_slice_rows * 2).min(1 << 22); }
     }
 
     fn scan_values(&self) -> Result<Value, &'static str> {
@@ -1649,11 +1653,37 @@ mod tests {
                 let (rows, ..) = vm.mark_values_full(0, ListWalk::Rows, true).unwrap(); rows.strings[0].0.clone() }, "same live strings");
             assert!(first.appearances[0].get(app_id as usize), "appearance in a list row stays marked");
             assert!(first.strings[0].get(i_late) && first.strings[0].get(ids[40].1) && !first.strings[0].get(ids[10].1));
-            // After the first scan the list passes stop.
+            // After the first scan the list passes stop outside unload campaigns.
             vm.value_scan.borrow_mut().cycles = 1;
             let rows = vm.value_scan.borrow().warm.list_rows;
             vm.warm_step_with(ListWalk::SkipClean, true);
             assert_eq!(vm.value_scan.borrow().warm.list_rows, rows);
+            // A pending unload classifies newly created list rows once per tick
+            // and leaves steady-state ticks untouched again after completion.
+            let mut post_texts = Vec::new();
+            for n in 0..256u32 {
+                let (t, i) = text(vm, &format!("wp221 unload warm list: {n}"));
+                vm.lists().create(vec![t], false);
+                post_texts.push(i);
+            }
+            vm.now.set(100);
+            vm.request_unload_collection();
+            let passes_before = vm.value_scan.borrow().warm.list_passes;
+            vm.warm_step_with(ListWalk::SkipClean, true);
+            let rows_once = vm.value_scan.borrow().warm.list_rows;
+            assert!(rows_once > rows, "pending unload warms new list rows");
+            vm.warm_step_with(ListWalk::SkipClean, true);
+            assert_eq!(vm.value_scan.borrow().warm.list_rows, rows_once, "at most one list warm slice per tick during unload");
+            for tick in 101..120 {
+                if vm.value_scan.borrow().warm.list_passes > passes_before { break; }
+                vm.now.set(tick);
+                vm.warm_step_with(ListWalk::SkipClean, true);
+            }
+            assert!(vm.value_scan.borrow().warm.list_passes > passes_before);
+            let (after_unload_warm, ..) = vm.mark_values_full(0, ListWalk::SkipClean, true).unwrap();
+            let (after_walk, ..) = vm.mark_values_full(0, ListWalk::Rows, true).unwrap();
+            assert_eq!(after_unload_warm.strings[0].0, after_walk.strings[0].0, "unload-warmed list marks equal a full walk");
+            for i in post_texts { assert!(after_unload_warm.strings[0].get(i)); }
         });
     }
 
