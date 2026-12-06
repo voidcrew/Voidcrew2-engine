@@ -6431,8 +6431,10 @@ impl Server {
         if let Some(typ) = self.clients[idx].intake.pending_type() {
             self.dispatch_frame(idx, typ, |server| server.service_pending(idx))?;
         }
+        const MAX_ADMITTED_FRAMES_PER_POLL: usize = 64;
         let resources = self.config.resources.len() + self.dynamic_resources.len();
         let mut preadmit_frames = 0;
+        let mut admitted_frames = 0;
         while !self.clients[idx].intake.blocked() && !self.clients[idx].out_overflow {
             let c = &mut self.clients[idx];
             if matches!(c.phase, Phase::Quitting { .. }) { break; }
@@ -6449,6 +6451,9 @@ impl Server {
             if preadmit {
                 preadmit_frames += 1;
                 if preadmit_frames >= 16 { break; }
+            } else {
+                admitted_frames += 1;
+                if admitted_frames >= MAX_ADMITTED_FRAMES_PER_POLL { break; }
             }
         }
         Ok(())
@@ -13843,5 +13848,46 @@ mod tests {
         assert!(frames.iter().any(|(t, _)| *t == S2C_KEEPALIVE));
 
         let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn admitted_frame_budget_caps_single_poll_and_drains_fifo() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        let conn = server.take_logins().pop().unwrap().connection;
+        assert!(server.bind_vm_client(conn, 1));
+        server.clients[0].out.clear();
+
+        // Queue 80 sync markers in a single write; one poll must dispatch at most 64.
+        let mut wire = Vec::new();
+        for n in 1u32..=80 {
+            wire.extend_from_slice(&encode_c2s(client.seq, C2S_SYNC_MARKER, &n.to_le_bytes(), client.key).unwrap());
+            client.seq += 1;
+        }
+        client.stream.write_all(&wire).unwrap();
+
+        server.poll(Duration::ZERO).unwrap();
+        let mut seen = Vec::new();
+        while seen.len() < 64 {
+            let f = recv_frame(&mut client.stream, &mut client.reader);
+            if f.typ == S2C_SYNC_MARKER {
+                let plain = decrypt_body(&f.payload, client.key).unwrap();
+                seen.push(le32(&plain).unwrap());
+            }
+        }
+        assert_eq!(seen, (1u32..=64).collect::<Vec<_>>());
+        assert!(client.nothing_pending(), "poll must stop after 64 admitted frames");
+
+        server.poll(Duration::ZERO).unwrap();
+        while seen.len() < 80 {
+            let f = recv_frame(&mut client.stream, &mut client.reader);
+            if f.typ == S2C_SYNC_MARKER {
+                let plain = decrypt_body(&f.payload, client.key).unwrap();
+                seen.push(le32(&plain).unwrap());
+            }
+        }
+        assert_eq!(seen, (1u32..=80).collect::<Vec<_>>());
     }
 }
