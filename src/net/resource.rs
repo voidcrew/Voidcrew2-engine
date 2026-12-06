@@ -368,6 +368,14 @@ pub fn bundle_plain_size(files: &[BundleFile]) -> usize {
     files.iter().map(|f| 23 + f.name.len() + f.data.len()).sum()
 }
 
+/// Stock `dd.exe` 20-byte empty gzip stream (OS=6, empty fixed-Huffman block
+/// `03 00`, CRC=0, ISIZE=0) served when the client pulls packet 1 of an empty
+/// `##action=load_rsc` bundle (`rid = 0xffff_ffff`).
+pub const EMPTY_LOAD_RSC_GZIP: [u8; 20] = [
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06,
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 /// Stock `load_rsc` offer. Unlike a single-file offer it has name
 /// `resources`, `##action=load_rsc` params, kind 10, and a trailing
 /// `[01 u8][compressed_size u32]` after the params.
@@ -388,6 +396,12 @@ pub fn make_bundle_offer(
     w.cstr("resources").cstr("##action=load_rsc");
     w.u8(1).u32le(compressed_size);
     w.finish()
+}
+
+/// Stock empty `load_rsc` offer sent when the client declares no resources
+/// (warm cache / reconnect) before `C2S_PRODUCED`.
+pub fn make_empty_bundle_offer() -> Vec<u8> {
+    make_bundle_offer(u32::MAX, 2, 0, EMPTY_LOAD_RSC_GZIP.len() as u32)
 }
 
 /// One resource extracted from a DreamMaker `.rsc` archive.

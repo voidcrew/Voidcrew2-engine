@@ -18,7 +18,10 @@ use super::frame::{encode_frame, C2sFrameReader, C2sMode, Frame};
 use super::handshake::{make_reply_plain, Handshake, nonce_for_key, session_key};
 use super::images::WireImage;
 use super::messages::*;
-use super::resource::{make_bundle_offer, make_data, BundleStream, SharedBundleFile};
+use super::resource::{
+    make_bundle_offer, make_data, make_empty_bundle_offer, BundleStream, SharedBundleFile,
+    EMPTY_LOAD_RSC_GZIP,
+};
 use super::snapshot::Looks;
 use super::ids::Table;
 use super::view::{ClientView, ViewTarget};
@@ -639,6 +642,10 @@ struct Transfer {
     /// Bit `(pkt - 1)` is set once data packet `pkt` (`1..total`) was sent.
     sent_packets: Vec<u64>,
     sent_count: u32,
+    /// True for `##action=load_rsc` bundle offers. Stock `FileSender` holds
+    /// pushed files (`output_file`/`browse_file`) behind an active `load_rsc`
+    /// bundle until it finishes pulling.
+    is_load_rsc: bool,
     /// Created time or last valid pull time, for the idle expiry sweep.
     last_activity: Instant,
 }
@@ -664,6 +671,7 @@ impl Transfer {
             ordinals: Vec::new(),
             sent_packets: vec![0u64; words],
             sent_count: 0,
+            is_load_rsc: false,
             last_activity: now,
         }
     }
@@ -812,6 +820,9 @@ struct MapLink {
     res_decl_credits: u32,
     /// Resource ordinals already declared by this link (never re-served).
     declared_ordinals: HashSet<u32>,
+    /// True once a `##action=load_rsc` bundle offer (non-empty or empty) has
+    /// been sent for the current login handshake.
+    load_rsc_sent: bool,
     /// Rate limiter for `C2S_APPEARANCE_REQUEST` / `C2S_APPEARANCE_REQUEST_ONE`.
     appearance_resend_bucket: TokenBucket,
     /// Rate limiter for per-link limit log lines (at most 1 per minute).
@@ -1085,6 +1096,7 @@ impl MapLink {
             res_listed: false,
             res_decl_credits: 0,
             declared_ordinals: HashSet::new(),
+            load_rsc_sent: false,
             appearance_resend_bucket: TokenBucket::new(
                 defaults.appearance_resends_per_sec,
                 defaults.appearance_resend_burst,
@@ -2156,7 +2168,10 @@ impl Client {
     /// ID) delays the offer. Its payload and queue node remain charged.
     fn offer_transfer(&mut self, rid: u32, t: Transfer, offer: Vec<u8>, slots: usize) {
         if self.out_overflow { return; }
-        let queued = !self.waiting_offers.is_empty() || self.transfers.len() >= slots
+        let load_rsc_active = !t.is_load_rsc && self.transfers.values().any(|tr| tr.is_load_rsc);
+        let queued = load_rsc_active
+            || (!t.is_load_rsc && !self.waiting_offers.is_empty())
+            || self.transfers.len() >= slots
             || self.transfers.contains_key(&rid);
         let overhead = if queued { Self::offer_charge(&offer) } else { 0 };
         let charge = t.held_file_bytes.saturating_add(overhead);
@@ -2186,9 +2201,10 @@ impl Client {
     }
 
     fn resume_offers(&mut self, slots: usize) {
+        let load_rsc_active = self.transfers.values().any(|t| t.is_load_rsc);
         while self.transfers.len() < slots && !self.out_overflow {
-            let Some((rid, _, _)) = self.waiting_offers.front() else { break };
-            if self.transfers.contains_key(rid) { break; }
+            let Some((rid, t, _)) = self.waiting_offers.front() else { break };
+            if (!t.is_load_rsc && load_rsc_active) || self.transfers.contains_key(rid) { break; }
             let (rid, transfer, offer) = self.waiting_offers.pop_front().unwrap();
             let next = self.pushed_transfer_bytes - Self::offer_charge(&offer);
             self.set_pushed_transfer_bytes(next);
@@ -7144,6 +7160,7 @@ impl Server {
         // when there is no static list.
         self.clients[idx].res_sent = res_entries.len();
         self.clients[idx].res_listed = true;
+        self.clients[idx].load_rsc_sent = false;
         if !res_entries.is_empty() {
             self.clients[idx].res_decl_credits = self.clients[idx]
                 .res_decl_credits
@@ -7805,6 +7822,9 @@ impl Server {
             }
             C2S_RESDECLARE => {
                 if body.len() < 4 {
+                    if self.clients[idx].res_sent > 0 && !self.clients[idx].load_rsc_sent {
+                        self.send_empty_load_rsc(idx);
+                    }
                     return Ok(());
                 }
                 if self.clients[idx].res_decl_credits == 0 {
@@ -7921,7 +7941,12 @@ impl Server {
             }
             C2S_AREA_QUERY => self.answer_area_query(idx, body),
             C2S_PRODUCED => {
-                // Stock DD waits for this before continuing world init.
+                // Stock DD waits for this before continuing world init, and
+                // always emits an empty `##action=load_rsc` bundle when the
+                // client declared zero resources (warm cache / reconnect).
+                if self.clients[idx].res_sent > 0 && !self.clients[idx].load_rsc_sent {
+                    self.send_empty_load_rsc(idx);
+                }
                 let c = &self.clients[idx];
                 if self.config.door.is_some() && super::door::events_enabled()
                     && !c.sent_refresh && !c.pending_world {
@@ -8281,6 +8306,19 @@ impl Server {
         Ok(())
     }
 
+    fn send_empty_load_rsc(&mut self, idx: usize) {
+        let max_active_transfers = self.config.client_limits.max_active_transfers;
+        let payload = TransferPayload::File {
+            packets: vec![Some(Arc::from(EMPTY_LOAD_RSC_GZIP.as_slice()))],
+            len: EMPTY_LOAD_RSC_GZIP.len(),
+        };
+        let mut transfer = Transfer::new(2, payload, RES_CHUNK, false, Instant::now());
+        transfer.is_load_rsc = true;
+        let c = &mut self.clients[idx];
+        c.load_rsc_sent = true;
+        c.offer_transfer(u32::MAX, transfer, make_empty_bundle_offer(), max_active_transfers);
+    }
+
     fn answer_declaration(&mut self, idx: usize, ords: &[u32]) {
         if ords.is_empty() {
             return;
@@ -8348,7 +8386,9 @@ impl Server {
             Instant::now(),
         );
         transfer.ordinals = accepted;
+        transfer.is_load_rsc = true;
         let c = &mut self.clients[idx];
+        c.load_rsc_sent = true;
         c.offer_transfer(rid, transfer, make_bundle_offer(rid, total, plain_size as u32, compressed_size as u32), max_active_transfers);
     }
 
@@ -8408,6 +8448,9 @@ impl Server {
         }
         let body = make_data(pull.rid, pull.request, pkt, total, off as u32, &body_payload);
         c.send(S2C_RESOURCE, &body);
+        if complete {
+            c.resume_offers(self.config.client_limits.max_active_transfers);
+        }
         let write_end = c.queued_write_end();
         if let Some(t) = c.transfers.get_mut(&pull.rid) { t.write_end = write_end; }
     }
@@ -12331,7 +12374,7 @@ mod tests {
             .unwrap();
         server.poll(Duration::ZERO).unwrap();
         let mut world_types = Vec::new();
-        for _ in 0..20 {
+        for _ in 0..25 {
             let f = recv_frame(&mut stream, &mut reader);
             let _ = decrypt_body(&f.payload, key).unwrap();
             world_types.push(f.typ);
@@ -12339,6 +12382,7 @@ mod tests {
                 break;
             }
         }
+        assert_eq!(world_types.first(), Some(&S2C_RESOURCE), "{world_types:?}");
         assert!(world_types.contains(&S2C_SELFREF), "{world_types:?}");
         assert!(world_types.contains(&S2C_MAPGRID), "{world_types:?}");
         assert!(world_types.contains(&S2C_TURFGRID), "{world_types:?}");
@@ -13843,5 +13887,56 @@ mod tests {
         assert!(frames.iter().any(|(t, _)| *t == S2C_KEEPALIVE));
 
         let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn empty_load_rsc_sent_once_on_zero_resdecl_and_resumes_queued_file_offer() {
+        let res = ResourceFile::new("icons/a.dmi", vec![1, 2, 3, 4]);
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            resources: vec![res],
+            ..ServerConfig::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        // Case 1: warm DreamSeeker reconnect sends C2S_PRODUCED with no C2S_RESDECLARE.
+        let mut peer = MockClient::login(&mut server, addr);
+        peer.read_until(S2C_CLIENT_READY);
+        let conn = server.clients[0].conn_id;
+        assert!(server.bind_vm_client(conn, 42));
+        peer.send(&mut server, C2S_PRODUCED, &[]);
+        let frames = peer.read_until(S2C_STAT_PANEL);
+        let offers: Vec<&Vec<u8>> = frames.iter()
+            .filter(|(t, _)| *t == S2C_RESOURCE)
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(offers.len(), 1, "zero-resdecl reconnect must send empty load_rsc offer");
+        assert_eq!(offers[0].as_slice(), make_empty_bundle_offer().as_slice());
+
+        // Pushed files queue behind the active load_rsc bundle until it finishes pulling.
+        server.send_file(&[42], 0x1234_5678, 0, "typing_indicator.html", "##action=output_file;window=commandbar_spy", b"<html></html>".to_vec(), None);
+        server.poll(Duration::ZERO).unwrap();
+        assert_eq!(server.clients[0].waiting_offers.len(), 1);
+
+        // Pulling packet 1 serves stock's 20-byte empty gzip and releases the queued offer.
+        peer.send(&mut server, C2S_RESOURCE, &super::super::resource::make_pull(u32::MAX, 1));
+        let after = peer.read_until(S2C_RESOURCE);
+        assert_eq!(after[0].1, make_data(u32::MAX, u32::MAX, 1, 2, 0, &EMPTY_LOAD_RSC_GZIP));
+        let next = peer.read_until(S2C_RESOURCE);
+        assert_eq!(next.len(), 1);
+        assert_eq!(le32(&next[0].1[..4]), Some(0x1234_5678));
+
+        // Case 2: empty C2S_RESDECLARE followed by C2S_PRODUCED sends empty load_rsc exactly once.
+        let mut peer2 = MockClient::login(&mut server, addr);
+        peer2.read_until(S2C_CLIENT_READY);
+        peer2.send(&mut server, C2S_RESDECLARE, &[]);
+        peer2.send(&mut server, C2S_PRODUCED, &[]);
+        let frames2 = peer2.read_until(S2C_STAT_PANEL);
+        let offers2: Vec<&Vec<u8>> = frames2.iter()
+            .filter(|(t, _)| *t == S2C_RESOURCE)
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(offers2.len(), 1, "empty C2S_RESDECLARE + C2S_PRODUCED must not duplicate load_rsc");
+        assert_eq!(offers2[0].as_slice(), make_empty_bundle_offer().as_slice());
     }
 }
