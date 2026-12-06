@@ -29,8 +29,11 @@ use super::id_pages::IdBits;
 use super::exec_ctx::ExecCtx;
 use super::state::*;
 
-fn visit_root_store<T>(store: &RefCell<T>, visit: impl FnOnce(&T)) -> bool {
-    let Ok(values) = store.try_borrow() else { return false };
+fn visit_root_store<T>(
+    store: Result<std::cell::Ref<'_, T>, std::cell::BorrowError>,
+    visit: impl FnOnce(&T),
+) -> bool {
+    let Ok(values) = store else { return false };
     visit(&values);
     true
 }
@@ -1996,19 +1999,19 @@ impl<'a> Vm<'a> {
         for &value in self.world.initial_fields.values() {
             visit(value);
         }
-        complete &= visit_root_store(&self.world.dynamic_fields, |fields| {
+        complete &= visit_root_store(self.world.dynamic_fields.try_borrow(), |fields| {
             for &value in fields.values() {
                 visit(value);
             }
         });
-        complete &= visit_root_store(&self.config_sets, |sets| {
+        complete &= visit_root_store(self.config_sets.try_borrow(), |sets| {
             for set in sets.values() {
                 for &value in set.values() {
                     visit(value);
                 }
             }
         });
-        complete &= visit_root_store(&self.outbound, |outbound| {
+        complete &= visit_root_store(self.outbound.try_borrow(), |outbound| {
             for item in outbound.iter() {
                 if let Outbound::InputPrompt { choices, .. } = item {
                     for (_, _, _, value) in choices {
@@ -2017,11 +2020,11 @@ impl<'a> Vm<'a> {
                 }
             }
         });
-        complete &= visit_root_store(&self.stat, |stat| stat.for_each_value(&mut visit));
+        complete &= visit_root_store(self.stat.try_borrow(), |stat| stat.for_each_value(&mut visit));
         // A mob with a key/ckey is rooted by BYOND's login table even when no DM
         // variable points at it. The set is maintained at the key/ckey write site,
         // so a query never has to scan every object in a large world.
-        complete &= visit_root_store(&self.world.ref_counts, |counts| {
+        complete &= visit_root_store(self.world.ref_counts.try_borrow(), |counts| {
             for id in counts.keyed_mobs() {
                 if self.heap().kind_of(id) == 0x08 && self.mob_has_key(id) {
                     visit(Val::object(id));
@@ -2035,7 +2038,7 @@ impl<'a> Vm<'a> {
                 }
             }
         });
-        complete &= visit_root_store(&self.pending, |pending| {
+        complete &= visit_root_store(self.pending.try_borrow(), |pending| {
             for task in pending.iter() {
                 for cont in &task.frames {
                     for_each_frame_value(&cont.f, &mut visit);
@@ -2815,7 +2818,7 @@ impl<'a> Vm<'a> {
                 for (tag, id, origin) in candidates {
                     counts.queue(tag, id, origin);
                 }
-                return Ok(());
+                return;
             }
             walk.run(|_| {});
             let elapsed = started.elapsed();
