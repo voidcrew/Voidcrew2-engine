@@ -31,7 +31,14 @@ pub(crate) enum ImageEvent {
     /// `image` entered `client`'s list (dd.exe sends `0x0033`). The field
     /// snapshot is its look at that moment: animate() can change the live
     /// object before the network pass sends the create frame.
-    Add { client: u32, image: u32, fields: Rc<Fields>, order: u64, send_time: f64 },
+    Add {
+        client: u32,
+        image: u32,
+        fields: Rc<Fields>,
+        filters: Option<Rc<super::animate::FilterSnapshot>>,
+        order: u64,
+        send_time: f64,
+    },
     /// `image` left `client`'s list (dd.exe queues it for `0x0034`).
     Remove { client: u32, image: u32, order: u64 },
     /// `image`'s appearance or loc changed (`0x0035` to every client holding it).
@@ -41,7 +48,13 @@ pub(crate) enum ImageEvent {
     /// net layer can send the modify immediately before that call's `0x00f0`.
     /// `order` comes from the same VM counter as the animate() call id, so adds
     /// and animation frames can be sent in the order the VM made them.
-    Update { image: u32, fields: Rc<Fields>, call_id: u64, order: u64 },
+    Update {
+        image: u32,
+        fields: Rc<Fields>,
+        filters: Option<Rc<super::animate::FilterSnapshot>>,
+        call_id: u64,
+        order: u64,
+    },
 }
 
 impl ImageEvent {
@@ -49,9 +62,16 @@ impl ImageEvent {
     /// target is an identity. Membership in client.images owns the image.
     pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
         match self {
-            ImageEvent::Add { fields, .. } | ImageEvent::Update { fields, .. } => {
+            ImageEvent::Add { fields, filters, .. } | ImageEvent::Update { fields, filters, .. } => {
                 for (_, value) in fields.entries() {
                     visit(value);
+                }
+                if let Some(snapshot) = filters {
+                    for (_, ffields) in snapshot.iter() {
+                        for (_, value) in ffields.entries() {
+                            visit(value);
+                        }
+                    }
                 }
             }
             ImageEvent::Remove { .. } => {}
@@ -217,12 +237,23 @@ impl<'a> Vm<'a> {
     /// Record the look an image write left behind. animate() uses this once per
     /// call instead of letting each var write push its own mid-call snapshot.
     pub(crate) fn record_image_update(&self, image: u32, fields: Fields, call_id: u64) {
+        self.record_image_update_with_filters(image, fields, self.filter_snapshot_opt(image), call_id);
+    }
+
+    pub(crate) fn record_image_update_with_filters(
+        &self,
+        image: u32,
+        fields: Fields,
+        filters: Option<Rc<super::animate::FilterSnapshot>>,
+        call_id: u64,
+    ) {
         // An animate() write belongs to the call's order; an ordinary write gets
         // the next order when the VM performs it.
         let order = if call_id == 0 { self.world.next_vm_order() } else { call_id };
         self.push_image_event(ImageEvent::Update {
             image,
             fields: Rc::new(fields),
+            filters,
             call_id,
             order,
         });
@@ -289,6 +320,7 @@ impl<'a> Vm<'a> {
                     client,
                     image: item.data,
                     fields: Rc::new(self.fields_of(item.data)),
+                    filters: self.filter_snapshot_opt(item.data),
                     order: self.world.next_vm_order(),
                     send_time,
                 });

@@ -4228,15 +4228,15 @@ impl Server {
         for event in vm_events {
             use crate::runtime::ImageEvent;
             let mapped = match event {
-                ImageEvent::Add { client, image, fields, order, send_time } => conn_of.get(&client)
+                ImageEvent::Add { client, image, fields, filters, order, send_time } => conn_of.get(&client)
                     .map(|&conn| {
                         add_clocks.insert(order, send_time);
-                        Event::Add { conn, object: image, fields, order }
+                        Event::Add { conn, object: image, fields, filters, order }
                     }),
                 ImageEvent::Remove { client, image, order } => conn_of.get(&client)
                     .map(|&conn| Event::Remove { conn, object: image, order }),
-                ImageEvent::Update { image, fields, order, .. } => {
-                    Some(Event::Update { object: image, fields, order })
+                ImageEvent::Update { image, fields, filters, order, .. } => {
+                    Some(Event::Update { object: image, fields, filters, order })
                 }
             };
             match mapped {
@@ -4271,15 +4271,19 @@ impl Server {
         let Some(world) = self.world.as_mut() else { return };
         let mut recycled = Vec::new();
         let mut held = std::mem::take(&mut self.images.held);
-        let mut records: HashMap<(u32, usize), Option<super::images::WireImage>> = HashMap::new();
+        let mut records: HashMap<(u32, usize, usize), Option<super::images::WireImage>> = HashMap::new();
         let cache = &mut self.images;
         let frames = replay(&mut held, &order, &events, |object, look| {
-            let fields = match look {
-                Record::Add(fields) | Record::Update(fields) => fields,
+            let (fields, filters) = match look {
+                Record::Add(fields, filters) | Record::Update(fields, filters) => (fields, filters),
             };
-            let key = (object, std::rc::Rc::as_ptr(fields) as usize);
+            let prep_key = (object, std::rc::Rc::as_ptr(fields) as usize);
+            let key = (object, prep_key.1, filters.map_or(0, |f| std::rc::Rc::as_ptr(f) as usize));
             records.entry(key)
-                .or_insert_with(|| cache.record_snapshot(vm, resources, world, object, fields, prepared.get(&key), &mut recycled))
+                .or_insert_with(|| cache.record_snapshot(
+                    vm, resources, world, object, fields, filters.map(|f| f.as_ref()),
+                    prepared.get(&prep_key), &mut recycled,
+                ))
                 .clone()
         });
         // Stock DD publishes an image's `vis_contents` children after the image
@@ -4573,9 +4577,9 @@ impl Server {
         }
         let mut recycled = Vec::new();
         for event in events {
-            let ImageEvent::Update { image, fields, call_id, .. } = event else { continue };
+            let ImageEvent::Update { image, fields, filters, call_id, .. } = event else { continue };
             let Some(record) = self.images.record_snapshot(
-                vm, resources, world, image, &fields,
+                vm, resources, world, image, &fields, filters.as_deref(),
                 prepared.get(&(image, std::rc::Rc::as_ptr(&fields) as usize)), &mut recycled,
             ) else { continue };
             let Some(links) = holders.get(&image) else { continue };
@@ -11943,7 +11947,7 @@ mod tests {
             let hidden = create();
             let visible = create();
             let fields = std::rc::Rc::new(vm.fields_of(hidden));
-            let update = || ImageEvent::Update { image: hidden, fields: fields.clone(), call_id: 1, order: 1 };
+            let update = || ImageEvent::Update { image: hidden, fields: fields.clone(), filters: None, call_id: 1, order: 1 };
             server.images.held.entry(5).or_default();
             assert!(server.record_animate_image_updates(vm, &[], vec![update(), update()]).is_empty());
             assert_eq!(server.images.census()["ids"], 1);
@@ -11955,9 +11959,9 @@ mod tests {
             assert_eq!(server.images.census()["looks"], 0);
             assert_eq!(server.images.census()["ids"], 1);
             let fields2 = std::rc::Rc::new(vm.fields_of(visible));
-            let second = server.images.record_snapshot(vm, &[], world, visible, &fields2, None, &mut vec![]).unwrap();
+            let second = server.images.record_snapshot(vm, &[], world, visible, &fields2, None, None, &mut vec![]).unwrap();
             assert_eq!(second.image_id, 1);
-            let first = server.images.record_snapshot(vm, &[], world, hidden, &fields, None, &mut vec![]).unwrap();
+            let first = server.images.record_snapshot(vm, &[], world, hidden, &fields, None, None, &mut vec![]).unwrap();
             assert_eq!(first.image_id, 0, "a surviving image keeps the number assigned before its first create");
             server.images.held.get_mut(&5).unwrap().add(first);
             let updates = server.record_animate_image_updates(vm, &[], vec![update()]);
@@ -12453,7 +12457,7 @@ mod tests {
         let add = |server: &mut Server, conn, order, added_at| {
             let object = 700;
             server.images.held.entry(conn).or_default();
-            let event = Event::Add { conn, object, fields: Default::default(), order };
+            let event = Event::Add { conn, object, fields: Default::default(), filters: None, order };
             let image = WireImage { object, image_id: 23, appid: 3, loc_kind: 0, loc_id: 0xffff, vis: vec![] };
             for (order, conn, frame) in replay(&mut server.images.held, &[conn], &[event], |_, _| Some(image.clone())) {
                 server.pending_image_frames.push(PendingImageFrame { order, added_at, conn, frame, children: vec![], retracted: None });

@@ -89,17 +89,34 @@ pub fn delete_body(ids: &[u32]) -> Vec<u8> {
 #[derive(Clone, Debug)]
 pub enum Event {
     /// The field snapshot is the look dd.exe published with `0x0033`.
-    Add { conn: u64, object: u32, fields: Rc<Fields>, order: u64 },
+    Add {
+        conn: u64,
+        object: u32,
+        fields: Rc<Fields>,
+        filters: Option<Rc<crate::runtime::animate::FilterSnapshot>>,
+        order: u64,
+    },
     Remove { conn: u64, object: u32, order: u64 },
     /// The snapshot is the look at the moment of the write.
-    Update { object: u32, fields: Rc<Fields>, order: u64 },
+    Update {
+        object: u32,
+        fields: Rc<Fields>,
+        filters: Option<Rc<crate::runtime::animate::FilterSnapshot>>,
+        order: u64,
+    },
 }
 
 impl Event {
     /// An image entering one of the live connections' lists. Initial images for
     /// a fresh connection have no VM event, so they precede every ordered one.
     pub fn add(vm: &Vm<'_>, conn: u64, object: u32, order: u64) -> Self {
-        Self::Add { conn, object, fields: Rc::new(vm.fields_of(object)), order }
+        Self::Add {
+            conn,
+            object,
+            fields: Rc::new(vm.fields_of(object)),
+            filters: vm.filter_snapshot_opt(object),
+            order,
+        }
     }
 
     fn order(&self) -> u64 {
@@ -112,8 +129,8 @@ impl Event {
 /// Which captured look a create or modify frame should name.
 #[derive(Clone, Copy, Debug)]
 pub enum Record<'a> {
-    Add(&'a Rc<Fields>),
-    Update(&'a Rc<Fields>),
+    Add(&'a Rc<Fields>, Option<&'a Rc<crate::runtime::animate::FilterSnapshot>>),
+    Update(&'a Rc<Fields>, Option<&'a Rc<crate::runtime::animate::FilterSnapshot>>),
 }
 
 /// A frame for one connection.
@@ -253,12 +270,12 @@ pub fn replay(
     for event in events {
         let vm_order = event.order();
         match event {
-            Event::Add { conn, object, fields, .. } => {
+            Event::Add { conn, object, fields, filters, .. } => {
                 let Some(h) = held.get_mut(conn) else { continue };
                 if h.targets.contains_key(object) {
                     continue;
                 }
-                let Some(image) = record(*object, Record::Add(fields)) else { continue };
+                let Some(image) = record(*object, Record::Add(fields, filters.as_ref())) else { continue };
                 let flush = h.take_pending();
                 h.membership_changes.entry(*object).or_default().push((vm_order, None));
                 h.last_plain_write.insert(*object, vm_order);
@@ -273,12 +290,12 @@ pub fn replay(
                     h.pending.push(gone);
                 }
             }
-            Event::Update { object, fields, .. } => {
+            Event::Update { object, fields, filters, .. } => {
                 for conn in order {
                     let Some(h) = held.get_mut(conn) else { continue };
                     if !h.targets.contains_key(object) { continue; }
                     let Some(at) = h.images.iter().position(|i| i.object == *object) else { continue };
-                    let Some(image) = record(*object, Record::Update(fields)) else { continue };
+                    let Some(image) = record(*object, Record::Update(fields, filters.as_ref())) else { continue };
                     h.last_plain_write.insert(*object, vm_order);
                     h.replace(at, image.clone());
                     out.push((vm_order, *conn, Out::Modify(image)));
@@ -397,10 +414,16 @@ impl ImageCache {
         resources: &[ResourceFile],
         object: u32,
         fields: &Rc<Fields>,
+        filters: Option<&crate::runtime::animate::FilterSnapshot>,
         prepared: Option<&PreparedAppearanceFields>,
     ) -> Option<Vec<u8>> {
         if object >= vm.heap().arena_len() { return None; }
-        let snapshot = super::wire::RecordedAppearance { vm, object, fields, filters: &[] };
+        let snapshot = super::wire::RecordedAppearance {
+            vm,
+            object,
+            fields,
+            filters: filters.map_or(&[][..], |f| f.as_slice()),
+        };
         let source = PreparedAppearanceSource { source: &snapshot, object, fields: prepared };
         image_appearance_body(&source, resources, object, 0)
     }
@@ -434,13 +457,14 @@ impl ImageCache {
         world: &mut WireWorld,
         object: u32,
         fields: &Rc<Fields>,
+        filters: Option<&crate::runtime::animate::FilterSnapshot>,
         prepared: Option<&PreparedAppearanceFields>,
         recycled: &mut Vec<u32>,
     ) -> Option<WireImage> {
         if !vm.is_image_object(object) {
             return None;
         }
-        let probe = Self::snapshot_appearance_body(vm, resources, object, fields, prepared)?;
+        let probe = Self::snapshot_appearance_body(vm, resources, object, fields, filters, prepared)?;
         let appid = self.intern(probe, world, recycled);
         self.wire_record(vm, world, object, appid)
     }
@@ -591,11 +615,11 @@ mod tests {
     }
 
     fn add(conn: u64, object: u32) -> Event {
-        Event::Add { conn, object, fields: Rc::new(Fields::default()), order: 1 }
+        Event::Add { conn, object, fields: Rc::new(Fields::default()), filters: None, order: 1 }
     }
 
     fn update(object: u32) -> Event {
-        Event::Update { object, fields: Rc::new(Fields::default()), order: 2 }
+        Event::Update { object, fields: Rc::new(Fields::default()), filters: None, order: 2 }
     }
 
     #[test]
@@ -723,7 +747,7 @@ mod tests {
     fn animation_targets_follow_each_viewers_membership_at_the_call() {
         let mut h = held(&[1, 2]);
         let rec = |o: u32, _: Record<'_>| Some(img(o, 23, 100, 0));
-        let add_at = |conn, order| Event::Add { conn, object: 700, order, fields: Default::default() };
+        let add_at = |conn, order| Event::Add { conn, object: 700, order, fields: Default::default(), filters: None };
         replay(&mut h, &[1, 2], &[add_at(1, 2), add_at(2, 4),
             Event::Remove { conn: 1, object: 700, order: 6 }, add_at(1, 9)], rec);
         let a = h.get_mut(&1).unwrap().animation_targets();
@@ -739,13 +763,13 @@ mod tests {
     fn frames_carry_vm_order_across_adds_and_updates() {
         let mut h = held(&[1]);
         let rec = |o: u32, look: Record<'_>| Some(img(o, o, match look {
-            Record::Add(_) => 100,
-            Record::Update(_) => 101,
+            Record::Add(..) => 100,
+            Record::Update(..) => 101,
         }, 0));
         replay(&mut h, &[1], &[add(1, 5)], rec);
         let out = replay(&mut h, &[1], &[
-            Event::Update { object: 5, fields: Rc::new(Fields::default()), order: 10 },
-            Event::Add { conn: 1, object: 6, fields: Rc::new(Fields::default()), order: 20 },
+            Event::Update { object: 5, fields: Rc::new(Fields::default()), filters: None, order: 10 },
+            Event::Add { conn: 1, object: 6, fields: Rc::new(Fields::default()), filters: None, order: 20 },
         ], rec);
         assert_eq!(out, vec![
             (10, 1, Out::Modify(img(5, 5, 101, 0))),
@@ -802,8 +826,8 @@ mod tests {
             add(1, 5),
             update(5),
         ], |o, look| Some(img(o, o, match look {
-            Record::Add(_) => 100,
-            Record::Update(_) => 101,
+            Record::Add(..) => 100,
+            Record::Update(..) => 101,
         }, 0)));
         assert_eq!(out, vec![
             (1, 1, Out::Create { image: img(5, 5, 100, 0), flush: vec![] }),

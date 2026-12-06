@@ -598,7 +598,15 @@ impl Vm<'_> {
         let (target, mut chain) = match args.object {
             Some(object) => {
                 let target = self.animate_target(f, object)?;
-                (target, continue_flag)
+                let same_owner = last_alive.is_some_and(|(prev, _)| prev.owner == target.owner);
+                // Switching between an owner and one of its filters (or between two
+                // distinct filters on the same owner) continues the same sequence in
+                // dd.exe (DM ref "animate proc / Filters"), whereas repeating the exact
+                // same filter or atom explicitly starts a new sequence.
+                let filter_switch = last_alive.is_some_and(|(prev, _)| {
+                    prev.owner == target.owner && prev.write != target.write
+                });
+                (target, (continue_flag && same_owner) || filter_switch)
             }
             None => {
                 let Some((target, _)) = last_alive else {
@@ -631,9 +639,6 @@ impl Vm<'_> {
                 }
             }
         }
-        if args.tag.is_some() {
-            chain = false;
-        }
         let tag = match args.tag {
             Some(v) if v.tag == 0x06 => v.data + 1,
             Some(v) if v.tag != 0x00 => self.alloc_string(self.render_val(&v)) + 1,
@@ -642,6 +647,9 @@ impl Vm<'_> {
         let mut flags = args.flags & !ANIMATION_CONTINUE;
         if tag != 0 {
             flags |= ANIMATION_PARALLEL;
+        }
+        if args.tag.is_some() || flags & (ANIMATION_PARALLEL | ANIMATION_END_NOW) != 0 {
+            chain = false;
         }
         if flags & ANIMATION_SLICE != 0 {
             // DD's slice branch writes no vars: it adds or updates a slice node at the
@@ -676,7 +684,10 @@ impl Vm<'_> {
         }
         let filter_step = target.write != target.owner;
         let from = self.fields_of(target.owner);
-        let from_filters = filter_step.then(|| Rc::new(self.filter_snapshot(target.owner)));
+        // Freeze attached filter fields on owner steps too: a chained filter
+        // animate() in the same tick mutates those filter objects before the
+        // net loop builds the earlier steps' endpoint appearances.
+        let from_filters = self.filter_snapshot_opt(target.owner);
         self.exec.animate_call.set(call_id);
         self.exec.animate_write.set(true);
         let written = self.animate_write(f, target, &args, flags, depth);
@@ -684,7 +695,11 @@ impl Vm<'_> {
         self.exec.animate_call.set(0);
         written?;
         let to = self.fields_of(target.owner);
-        let to_filters = filter_step.then(|| Rc::new(self.filter_snapshot(target.owner)));
+        let to_filters = if filter_step || args.source.is_some() {
+            self.filter_snapshot_opt(target.owner)
+        } else {
+            from_filters.clone()
+        };
         let client_matrices = if target.client {
             let mut registry = self.world.animations.inner.borrow_mut();
             let before = registry.client_matrices.get(&target.owner).copied();
@@ -701,13 +716,13 @@ impl Vm<'_> {
             (before.is_some() || after.is_some()).then(|| Rc::new([before, after]))
         } else { None };
         // dd.exe publishes one appearance change per animate() call, after all
-        // of its vars have taken their final values. Deferred per-var writes in
+        // of its vars have taken their final values (including filter animations
+        // targeting an image's attached filters). Deferred per-var writes in
         // image_write_done are skipped while ANIMATE_WRITE is set.
-        if target.write == target.owner
-            && self.is_image_object(target.owner)
-            && !from.entries().eq(to.entries())
-        {
-            self.record_image_update(target.owner, to.clone(), call_id);
+        let fields_changed = target.write == target.owner && !from.entries().eq(to.entries());
+        let filters_changed = !same_filter_snapshot(&from_filters, &to_filters);
+        if self.is_image_object(target.owner) && (fields_changed || filters_changed) {
+            self.record_image_update_with_filters(target.owner, to.clone(), to_filters.clone(), call_id);
         }
         let now = self.world.time.get() + self.world.animation_clock_gap.get();
         let command = args.command.filter(|v| v.tag != 0x00).map(|v| self.render_val(&v));
@@ -751,13 +766,16 @@ impl Vm<'_> {
             if step.command.is_some() {
                 step.flags |= STEP_HAS_COMMAND;
             }
-            if chain && flags & ANIMATION_PARALLEL == 0
+            if chain && flags & (ANIMATION_PARALLEL | ANIMATION_END_NOW) == 0
                 && let Some(head) = last_head(&mut anim.steps)
             {
                 // Another step of the same sequence: it lengthens the sequence.
                 head.duration += step_time;
                 if head.loops > 0 {
                     head.end = head.start + f64::from(head.loops) * f64::from(head.duration);
+                }
+                if flags & ANIMATION_END_LOOP != 0 {
+                    end_loop(head, now);
                 }
                 // The head owns the current expiry. The net layer reads it
                 // for all steps on publication. The sequence id is not copied: DD's
@@ -767,10 +785,11 @@ impl Vm<'_> {
                     head.flags |= SEQ_HAS_COMMAND;
                 }
                 step.tag = head.tag;
-                step.flags &= !(ANIMATION_PARALLEL | ANIMATION_END_LOOP);
+                step.flags &= !ANIMATION_PARALLEL;
                 for_each_step_value(&step, |v| super::refcount::counted::track_add(&f.world.ref_counts, v));
                 anim.steps.push(step);
             } else {
+                step.continued = false;
                 // Only a new sequence takes the next global sequence id.
                 *seq = seq.wrapping_add(1);
                 if *seq == 0 {
@@ -831,7 +850,7 @@ impl Vm<'_> {
     /// The fields of every filter attached to `owner`. Filter writes change the
     /// filter object, so these are the only record of a filter animation step's
     /// before/after look.
-    fn filter_snapshot(&self, owner: u32) -> FilterSnapshot {
+    pub(crate) fn filter_snapshot(&self, owner: u32) -> FilterSnapshot {
         let list = self.heap().allocated_own(owner, self.filters_id());
         let Some(list) = list.filter(|value| value.tag == 0x28) else { return Vec::new() };
         let ids: Vec<u32> = self.lists().items(list.data).into_iter()
@@ -840,6 +859,11 @@ impl Vm<'_> {
             .collect();
         ids.into_iter().filter(|&id| id < self.heap().arena_len())
             .map(|id| (id, self.fields_of(id))).collect()
+    }
+
+    pub(crate) fn filter_snapshot_opt(&self, owner: u32) -> Option<Rc<FilterSnapshot>> {
+        let snap = self.filter_snapshot(owner);
+        (!snap.is_empty()).then(|| Rc::new(snap))
     }
 
     /// Give the target its final values.
@@ -965,6 +989,19 @@ impl Vm<'_> {
             }
             _ => None,
         }
+    }
+}
+
+/// Whether two optional filter snapshots contain identical filter ids and fields.
+fn same_filter_snapshot(a: &Option<Rc<FilterSnapshot>>, b: &Option<Rc<FilterSnapshot>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            Rc::ptr_eq(a, b)
+                || (a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|((ia, fa), (ib, fb))| ia == ib && fa.entries().eq(fb.entries())))
+        }
+        _ => false,
     }
 }
 
@@ -1338,5 +1375,142 @@ mod tests {
         start_sequence(&Default::default(), &mut steps, &mut new, ANIMATION_END_LOOP, 0, 5.0, &mut delay);
         assert_eq!(steps[0].end, 8.0);
         assert_eq!(delay, 3.0);
+    }
+
+    fn test_make_filter(vm: &Vm<'_>, f: &Frame, kind: &str, size: f32) -> Val {
+        let args = vm.lists().create(vec![], false);
+        vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("type") }, Val { tag: 6, data: vm.alloc_name(kind) });
+        vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("size") }, Val::num(size));
+        vm.make_filter(f, Val { tag: 0x28, data: args }).unwrap()
+    }
+
+    fn test_attach_filters(vm: &Vm<'_>, f: &Frame, owner: u32, filters: Vec<Val>) -> Vec<Val> {
+        let raw = vm.lists().create(filters, false);
+        let list = vm.filters_list_for(f, owner, Val { tag: 0x28, data: raw });
+        let filters_id = vm.filters_id();
+        vm.heap().set(owner, filters_id, list);
+        vm.lists().items(list.data)
+    }
+
+    fn test_animate(vm: &Vm<'_>, f: &mut Frame, target: Option<Val>, vars: &[(&str, Val)], time: f32, loops: i32, flags: u32) {
+        let pos = target.into_iter().collect();
+        let args = vm.lists().create(pos, false);
+        for &(name, value) in vars {
+            vm.lists().set(args, Val { tag: 6, data: vm.alloc_name(name) }, value);
+        }
+        vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("time") }, Val::num(time));
+        if loops != 0 {
+            vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("loop") }, Val::num(loops as f32));
+        }
+        if flags != 0 {
+            vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("flags") }, Val::num(flags as f32));
+        }
+        vm.animate_op(f, Val { tag: 0x28, data: args }, 0).unwrap();
+    }
+
+    #[test]
+    fn filter_switch_continues_owner_sequence_and_freezes_earlier_filter_snapshots() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut f = vm.standalone_frame(Val::null(), 0);
+            let class = vm.class_paths.iter().position(|p| p == "/image").unwrap() as u32;
+            let image = vm.heap().alloc(class, &[(vm.type_field, Val { tag: 0x3f, data: class })]);
+            let f1_tpl = test_make_filter(vm, &f, "outline", 1.0);
+            let f2_tpl = test_make_filter(vm, &f, "drop_shadow", 2.0);
+            let attached = test_attach_filters(vm, &f, image, vec![f1_tpl, f2_tpl]);
+            let (f1, f2) = (attached[0], attached[1]);
+            let dim = Val { tag: 6, data: vm.alloc_name("#9a7622") };
+            let bright = Val { tag: 6, data: vm.alloc_name("#ffcc44") };
+
+            test_animate(vm, &mut f, Some(Val::object(image)), &[("alpha", Val::num(110.0))], 8.0, -1, 0);
+            test_animate(vm, &mut f, None, &[("alpha", Val::num(255.0))], 8.0, 0, 0);
+            test_animate(vm, &mut f, Some(f1), &[("color", dim)], 8.0, -1, 0);
+            test_animate(vm, &mut f, None, &[("color", bright)], 8.0, 0, 0);
+            test_animate(vm, &mut f, Some(f2), &[("size", Val::num(0.0))], 8.0, -1, 0);
+            test_animate(vm, &mut f, None, &[("size", Val::num(4.0))], 8.0, 0, 0);
+
+            let size_id = vm.alloc_name("size");
+            let snap_f2_size = |snap: &Option<Rc<FilterSnapshot>>| -> f32 {
+                snap.as_ref().unwrap()[1].1.entries().find(|&(k, _)| k == size_id).unwrap().1.as_f32()
+            };
+            let updates = vm.take_animations();
+            assert_eq!(updates.len(), 1);
+            let steps = &updates[0].steps;
+            assert_eq!(steps.len(), 6);
+            assert_eq!(steps[0].loops, -1);
+            assert!(!steps[0].continued);
+            for s in &steps[1..] {
+                assert!(s.continued);
+                assert_eq!(s.loops, 1);
+                assert_eq!(s.flags & (SEQ_HEAD | ANIMATION_PARALLEL), 0);
+            }
+            // Earlier owner steps keep drop_shadow size 2.0 even though step 5 wrote 4.0.
+            assert_eq!(snap_f2_size(&steps[0].from_filters), 2.0);
+            assert_eq!(snap_f2_size(&steps[0].to_filters), 2.0);
+            assert_eq!(snap_f2_size(&steps[1].to_filters), 2.0);
+            assert_eq!(snap_f2_size(&steps[4].from_filters), 2.0);
+            assert_eq!(snap_f2_size(&steps[4].to_filters), 0.0);
+            assert_eq!(snap_f2_size(&steps[5].from_filters), 0.0);
+            assert_eq!(snap_f2_size(&steps[5].to_filters), 4.0);
+
+            // Held-image modifies are emitted for all six calls, including filter writes.
+            let image_events = vm.take_animate_image_events();
+            assert_eq!(image_events.len(), 6);
+            let sizes: Vec<f32> = image_events.iter().map(|e| match e {
+                super::super::ImageEvent::Update { filters, .. } => snap_f2_size(filters),
+                _ => panic!("expected image update"),
+            }).collect();
+            assert_eq!(sizes, vec![2.0, 2.0, 2.0, 2.0, 0.0, 4.0]);
+        });
+    }
+
+    #[test]
+    fn filter_chaining_respects_same_target_end_now_parallel_and_end_loop() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut f = vm.standalone_frame(Val::null(), 0);
+            let mk = |vm: &Vm<'_>, f: &Frame| {
+                let obj = vm.heap().alloc(3, &[]);
+                let f1 = test_make_filter(vm, f, "blur", 1.0);
+                let attached = test_attach_filters(vm, f, obj, vec![f1]);
+                (obj, attached[0])
+            };
+            // Same filter explicitly passed twice starts a new superseding sequence.
+            let (_o_same, f_same) = mk(vm, &f);
+            test_animate(vm, &mut f, Some(f_same), &[("size", Val::num(3.0))], 5.0, 0, 0);
+            test_animate(vm, &mut f, Some(f_same), &[("size", Val::num(6.0))], 4.0, 0, 0);
+            let steps = &vm.take_animations()[0].steps;
+            assert_eq!(steps.len(), 2);
+            assert!(!steps[1].continued);
+            assert_ne!(steps[1].flags & SEQ_HEAD, 0);
+
+            // ANIMATION_END_NOW replaces the owner sequence instead of chaining.
+            let (o_end, f_end) = mk(vm, &f);
+            test_animate(vm, &mut f, Some(Val::object(o_end)), &[("alpha", Val::num(100.0))], 5.0, -1, 0);
+            test_animate(vm, &mut f, Some(f_end), &[("size", Val::num(5.0))], 4.0, 0, ANIMATION_END_NOW);
+            let steps = &vm.take_animations()[0].steps;
+            assert_eq!(steps.len(), 1);
+            assert!(!steps[0].continued);
+            assert_ne!(steps[0].flags & ANIMATION_END_NOW, 0);
+
+            // ANIMATION_PARALLEL starts a parallel sequence instead of chaining.
+            let (o_par, f_par) = mk(vm, &f);
+            test_animate(vm, &mut f, Some(Val::object(o_par)), &[("alpha", Val::num(100.0))], 5.0, -1, 0);
+            test_animate(vm, &mut f, Some(f_par), &[("size", Val::num(5.0))], 4.0, -1, ANIMATION_PARALLEL);
+            let steps = &vm.take_animations()[0].steps;
+            assert_eq!(steps.len(), 2);
+            assert!(!steps[1].continued);
+            assert_ne!(steps[1].flags & ANIMATION_PARALLEL, 0);
+            assert_eq!(steps[1].loops, -1);
+
+            // ANIMATION_END_LOOP chains onto the head and ends its loop.
+            let (o_loop, f_loop) = mk(vm, &f);
+            test_animate(vm, &mut f, Some(Val::object(o_loop)), &[("alpha", Val::num(100.0))], 5.0, -1, 0);
+            test_animate(vm, &mut f, Some(f_loop), &[("size", Val::num(5.0))], 4.0, 0, ANIMATION_END_LOOP);
+            let steps = &vm.take_animations()[0].steps;
+            assert_eq!(steps.len(), 2);
+            assert!(steps[1].continued);
+            assert_ne!(steps[0].flags & SEQ_END_LOOP, 0);
+            assert_ne!(steps[1].flags & ANIMATION_END_LOOP, 0);
+            assert_eq!(steps[1].flags & SEQ_HEAD, 0);
+        });
     }
 }
