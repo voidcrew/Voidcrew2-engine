@@ -48,7 +48,7 @@
 			var/icon/big = icon(icon)
 			big.Scale(shift + 32, 32)
 			icon = big
-		if("nested", "under", "locked", "child-locked")
+		if("nested", "under", "locked", "child-locked", "filtered")
 			var/mutable_appearance/leaf = new
 			leaf.icon = icon
 			leaf.pixel_w = shift
@@ -62,6 +62,8 @@
 				overlays = list(group)
 			if(mode == "locked")
 				appearance_flags |= TILE_BOUND
+			if(mode == "filtered")
+				filters = filter(type = "blur", size = 8)
 		if("vis")
 			var/obj/child = new
 			child.icon = icon
@@ -79,7 +81,7 @@
 	switch(args["extent"])
 		if("setup")
 			samples = list()
-			for(var/mode in list("plain", "pixel", "fixed", "collision", "matrix", "maptext", "big", "nested", "under", "locked", "child-locked", "vis", "resize", "limit", "over-limit", "chunk-only"))
+			for(var/mode in list("plain", "pixel", "fixed", "collision", "matrix", "maptext", "big", "nested", "under", "locked", "child-locked", "filtered", "vis", "resize", "limit", "over-limit", "chunk-only"))
 				// x=31 plus 33px crosses the boundary into the eye's chunk by one pixel.
 				var/x_position = 30
 				switch(mode)

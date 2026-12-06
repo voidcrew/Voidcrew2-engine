@@ -530,4 +530,38 @@ mod tests {
             (128., 16.)
         );
     }
+
+    #[test]
+    fn filtered_oversized_appearance_still_measures_its_overlays() {
+        let mut leaf = AppearanceRecord::template(crate::net::world::APP_OBSTACLE).unwrap();
+        leaf.icon = 0xffff;
+        leaf.vars.pixel = [0, 0, 704, 0];
+        let mut blur = crate::net::appearance::FilterRecord::new(1);
+        blur.flags = 1;
+        blur.num_1 = Some(8.0);
+        let mut root = AppearanceRecord::template(crate::net::world::APP_OBSTACLE).unwrap();
+        root.icon = 0xffff;
+        root.overlays = vec![10];
+        root.vars.color = [255, 255, 255, 0];
+        root.vars.plane = -4;
+        root.vars.transform = Some([1.35, 0., 0., 0., 1.35, 0.]);
+        root.vars.filters = Some(vec![blur]);
+        let mut bodies = Looks::default();
+        bodies.insert(10, leaf.encode([32, 32]).into());
+        bodies.insert(11, root.encode([32, 32]).into());
+        let mut m = Measure {
+            bodies: &bodies,
+            resources: &[],
+            icons: &mut HashMap::new(),
+            dynamic: &|_| None,
+            cache: &mut HashMap::new(),
+            format: 0,
+            tile: [32, 32],
+            active: HashSet::new(),
+        };
+        let shape = m.look(11, [32, 32]).expect("filtered look decodes");
+        let b = shape.transformed();
+        assert!(b.large(32., 32., false));
+        assert!(b.right > 900.0);
+    }
 }

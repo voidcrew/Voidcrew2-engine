@@ -136,6 +136,48 @@ impl FilterRecord {
             }
         }
     }
+
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
+        let kind = r.u8()?;
+        let mut f = Self::new(kind);
+        if kind == 0 {
+            return Some(f);
+        }
+        f.flags = r.u8()?;
+        f.id = r.u32le()?;
+        let mask = read_mask(r)?;
+        if mask & !0x7f7f != 0 {
+            return None;
+        }
+        let f32_at = |r: &mut Reader<'_>| r.u32le().map(f32::from_bits);
+        if mask & 0x1 != 0 { f.num_1 = Some(f32_at(r)?); }
+        if mask & 0x2 != 0 { f.color_2 = Some(r.u32le()?); }
+        if mask & 0x4 != 0 { f.num_4 = Some(f32_at(r)?); }
+        if mask & 0x8 != 0 { f.num_8 = Some(f32_at(r)?); }
+        if mask & 0x10 != 0 { f.num_10 = Some(f32_at(r)?); }
+        if mask & 0x20 != 0 { f.flags_20 = Some(r.u16le()?); }
+        if mask & 0x40 != 0 { f.num_40 = Some(f32_at(r)?); }
+        if mask & 0x100 != 0 { f.icon_100 = Some(r.u32le()?); }
+        if mask & 0x200 != 0 { f.name_200 = Some(r.cstr_lossy()?); }
+        if mask & 0x400 != 0 {
+            let mut m = [0.0; 20];
+            for slot in &mut m { *slot = f32_at(r)?; }
+            f.matrix_400 = Some(Some(m));
+        }
+        if mask & 0x800 != 0 { f.num_800 = Some(f32_at(r)?); }
+        if mask & 0x1000 != 0 { f.num_1000 = Some(f32_at(r)?); }
+        if mask & 0x2000 != 0 { f.byte_2000 = Some(r.u8()?); }
+        if mask & 0x4000 != 0 {
+            f.transform_4000 = Some(if r.u8()? != 0 {
+                let mut m = [0.0; 6];
+                for slot in &mut m { *slot = f32_at(r)?; }
+                Some(m)
+            } else {
+                None
+            });
+        }
+        Some(f)
+    }
 }
 
 /// The 4x5 identity colour matrix (RGBA rows, then the constant row).
@@ -281,8 +323,7 @@ impl AppearanceVars {
         }
     }
 
-    /// Decode a tail; used for the captured templates. Filters are not
-    /// decoded (no capture carries them).
+    /// Decode a variable tail, including attached filter records.
     fn read(r: &mut Reader<'_>) -> Option<Self> {
         let mask = read_mask(r)?;
         let mut v = AppearanceVars::default();
@@ -308,7 +349,12 @@ impl AppearanceVars {
             v.color_matrix = Some(m);
         }
         if mask & 0x800 != 0 {
-            return None;
+            let count = usize::from(r.u8()?);
+            let mut filters = Vec::with_capacity(count);
+            for _ in 0..count {
+                filters.push(FilterRecord::read(r)?);
+            }
+            v.filters = Some(filters);
         }
         if mask & 0x1000 != 0 {
             v.render_source = r.cstr_lossy()?;
@@ -1049,6 +1095,49 @@ mod tests {
         let mut w = Writer::new();
         FilterRecord::new(0).write(&mut w);
         assert_eq!(w.into_vec(), [0]);
+    }
+
+    #[test]
+    fn appearance_record_round_trips_filters_and_trailing_vars() {
+        let mut blur = FilterRecord::new(1);
+        blur.flags = 1;
+        blur.num_1 = Some(8.0);
+        let mut rich = FilterRecord::new(7);
+        rich.flags = 1;
+        rich.id = 42;
+        rich.num_1 = Some(1.5);
+        rich.color_2 = Some(0x11223344);
+        rich.num_4 = Some(-4.0);
+        rich.num_8 = Some(7.0);
+        rich.num_10 = Some(2.0);
+        rich.flags_20 = Some(3);
+        rich.num_40 = Some(0.5);
+        rich.icon_100 = Some(123);
+        rich.name_200 = Some("mask".into());
+        rich.matrix_400 = Some(Some(IDENTITY_COLOR_MATRIX));
+        rich.num_800 = Some(9.0);
+        rich.num_1000 = Some(10.0);
+        rich.byte_2000 = Some(2);
+        rich.transform_4000 = Some(Some([1.0, 0.0, 4.0, 0.0, 1.0, -4.0]));
+        let mut empty_tf = FilterRecord::new(4);
+        empty_tf.flags = 1;
+        empty_tf.transform_4000 = Some(None);
+
+        let mut record = AppearanceRecord::template(world::APP_OBSTACLE).unwrap();
+        record.vars.plane = -4;
+        record.vars.transform = Some([1.35, 0.0, 0.0, 0.0, 1.35, 0.0]);
+        record.vars.color = [255, 255, 255, 0];
+        record.vars.filters = Some(vec![blur, rich, empty_tf, FilterRecord::new(0)]);
+        record.vars.render_source = "*src".into();
+        record.vars.render_target = "*tgt".into();
+        record.vars.vis_flags = 0x80;
+        record.vars.flags2 = 1;
+        record.vars.icon_wz = [3, -5];
+
+        let body = record.encode([32, 32]);
+        let back = AppearanceRecord::decode(&body, false).expect("filtered appearance decodes");
+        assert_eq!(back.vars, record.vars);
+        assert_eq!(back.encode([32, 32]), body);
     }
 
     #[test]
