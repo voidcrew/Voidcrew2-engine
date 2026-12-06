@@ -615,6 +615,18 @@ impl RefCounts {
         self.pinned.insert(id);
     }
 
+    pub(crate) fn forget_dead_list(&mut self, id: u32) {
+        self.pinned.remove(&id);
+        if self.pinned.capacity() > 1024 && self.pinned.len() < self.pinned.capacity() / 4 {
+            self.pinned.shrink_to_fit();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_stats(&self) -> (usize, usize) {
+        (self.pinned.len(), self.pinned.capacity())
+    }
+
     pub(crate) fn is_pinned(&self, id: u32) -> bool {
         self.pinned.contains(&id)
     }

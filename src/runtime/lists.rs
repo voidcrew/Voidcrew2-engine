@@ -634,6 +634,7 @@ impl Lists<'_> {
             for (key, value) in assoc.iter() { table.remove(key); table.remove(value); }
         }
         table.forget_text_target(Val { tag: 0x28, data: id });
+        table.forget_dead_list(id);
         self.mark_dead(id);
     }
 
@@ -1304,5 +1305,31 @@ mod tests {
         let order: Vec<u32> = [-3.5f32, -1.0, -0.0, 0.0, 0.5, 2.0, 10.0].iter().map(|&x| number_ord(x)).collect();
         assert!(order.windows(2).all(|w| w[0] <= w[1]), "{order:?}");
         assert_eq!(number_ord(-0.0), number_ord(0.0));
+    }
+
+    #[test]
+    fn destroyed_pinned_lists_release_metadata_without_reusing_ids() {
+        crate::runtime::with_test_vm(|vm| {
+            let lists = vm.lists();
+            let base_pinned = vm.world.ref_counts.borrow().pinned_stats().0;
+            let survivor = lists.create_pinned(vec![Val::num(42.0)], false);
+            for _ in 0..3 {
+                let mut batch = Vec::with_capacity(10_000);
+                for _ in 0..10_000 {
+                    batch.push(lists.create_pinned(vec![Val::num(1.0); 16], false));
+                }
+                assert_eq!(vm.world.ref_counts.borrow().pinned_stats().0, base_pinned + 1 + 10_000);
+                for id in batch {
+                    lists.kill(id);
+                    assert!(lists.is_dead(id));
+                }
+                let counts = vm.world.ref_counts.borrow();
+                let (len, cap) = counts.pinned_stats();
+                assert_eq!(len, base_pinned + 1);
+                assert!(counts.is_pinned(survivor));
+                assert!(cap <= 1024);
+            }
+            assert_eq!(lists.items(survivor)[0].as_f32(), 42.0);
+        });
     }
 }
