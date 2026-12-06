@@ -102,6 +102,43 @@ pub struct WireObject {
 }
 
 /// Viewport geometry for one client. The DMB supplies the boot defaults, but
+/// Base post-refresh `0x003e` overscan margins: `[left, bottom, right, top]`.
+pub const BASE_MARGIN: [u16; 4] = [2, 2, 2, 2];
+
+/// Stock DD's per-side `0x003e` overscan margin for client pixel offsets
+/// (`pixel_x + pixel_w` on X, `pixel_y + pixel_z` on Y) and active client
+/// animation endpoints. Each side grows immediately to `2 + ceil(dist / tile)`
+/// and shrinks only when the needed margin falls at least two tiles below the
+/// current one (one-tile hysteresis per side).
+pub fn overscan_margin(
+    current: [u16; 4],
+    tile_w: u16,
+    tile_h: u16,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+) -> [u16; 4] {
+    let tw = i32::from(tile_w.max(1));
+    let th = i32::from(tile_h.max(1));
+    let tiles = |dist: i32, size: i32| -> u16 {
+        if dist <= 0 { 0 } else { ((dist + size - 1) / size).min(128) as u16 }
+    };
+    let need = [
+        BASE_MARGIN[0].saturating_add(tiles((-min_x).max(0), tw)),
+        BASE_MARGIN[1].saturating_add(tiles((-min_y).max(0), th)),
+        BASE_MARGIN[2].saturating_add(tiles(max_x.max(0), tw)),
+        BASE_MARGIN[3].saturating_add(tiles(max_y.max(0), th)),
+    ];
+    let mut out = current;
+    for i in 0..4 {
+        if need[i] > current[i] || current[i].saturating_sub(need[i]) >= 2 {
+            out[i] = need[i];
+        }
+    }
+    out
+}
+
 /// TG changes `client.view` at runtime (square/widescreen and zoom), so the wire
 /// bodies that depend on view size take this explicitly instead of reading the
 /// snapshot's baked-in dimensions.
@@ -111,6 +148,8 @@ pub struct Viewport {
     pub view_h: u16,
     pub win_w: u16,
     pub win_h: u16,
+    /// Per-side post-refresh overscan margins `[left, bottom, right, top]`.
+    pub margin: [u16; 4],
 }
 
 impl Viewport {
@@ -122,13 +161,35 @@ impl Viewport {
             view_h: view_h.saturating_add(2),
             win_w: view_w.saturating_add(10),
             win_h: view_h.saturating_add(10),
+            margin: BASE_MARGIN,
         }
+    }
+
+    pub fn with_margin(mut self, margin: [u16; 4]) -> Self {
+        self.margin = margin;
+        self
+    }
+
+    fn extra_x(&self) -> u16 {
+        self.margin[0].saturating_add(self.margin[2]).saturating_sub(2)
+    }
+
+    fn extra_y(&self) -> u16 {
+        self.margin[1].saturating_add(self.margin[3]).saturating_sub(2)
+    }
+
+    pub fn live_view_w(&self) -> u16 {
+        self.view_w.saturating_add(self.extra_x())
+    }
+
+    pub fn live_view_h(&self) -> u16 {
+        self.view_h.saturating_add(self.extra_y())
     }
 
     /// Expanded window sent in the second `0x003e`, which is also the footprint
     /// armed by the following `0x0061`.
     fn cache(&self) -> (u16, u16) {
-        (self.win_w.saturating_add(2), self.win_h.saturating_add(2))
+        (self.win_w.saturating_add(self.extra_x()), self.win_h.saturating_add(self.extra_y()))
     }
 }
 
@@ -3711,7 +3772,13 @@ impl WireWorld {
     }
 
     pub fn viewport(&self) -> Viewport {
-        Viewport { view_w: self.view_w, view_h: self.view_h, win_w: self.win_w, win_h: self.win_h }
+        Viewport {
+            view_w: self.view_w,
+            view_h: self.view_h,
+            win_w: self.win_w,
+            win_h: self.win_h,
+            margin: BASE_MARGIN,
+        }
     }
 
     /// 0x003e map/view bounds. `second` is the post-refresh expansion stock DD
@@ -3722,21 +3789,25 @@ impl WireWorld {
     }
 
     pub fn bounds_body_with(&self, second: bool, view: Viewport) -> Vec<u8> {
-        let marker = if second { 2 } else { 1 };
-        let extra = if second { 2u16 } else { 0u16 };
+        let (margin, ww, wh, vw, vh) = if second {
+            let (cw, ch) = view.cache();
+            (view.margin, cw, ch, view.live_view_w(), view.live_view_h())
+        } else {
+            ([1, 1, 1, 1], view.win_w, view.win_h, view.view_w, view.view_h)
+        };
         let mut w = Writer::with_capacity(24);
         w.u16le(self.width)
             .u16le(self.height)
-            .u16le(view.win_w.saturating_add(extra))
-            .u16le(view.win_h.saturating_add(extra))
-            .u16le(view.view_w.saturating_add(extra))
-            .u16le(view.view_h.saturating_add(extra))
+            .u16le(ww)
+            .u16le(wh)
+            .u16le(vw)
+            .u16le(vh)
             .u16le(view.view_w.saturating_sub(2))
             .u16le(view.view_h.saturating_sub(2))
-            .u16le(marker)
-            .u16le(marker)
-            .u16le(marker)
-            .u16le(marker);
+            .u16le(margin[0])
+            .u16le(margin[1])
+            .u16le(margin[2])
+            .u16le(margin[3]);
         w.into_vec()
     }
 
@@ -3749,7 +3820,8 @@ impl WireWorld {
 
     fn footprint(&self, origin_x: u16, origin_y: u16, view: Viewport) -> Vec<(u16, u16)> {
         let (cache_w, cache_h) = view.cache();
-        let mut cells = Vec::with_capacity(cache_w as usize * cache_h as usize);
+        let cap = usize::from(cache_w.min(self.width)).saturating_mul(usize::from(cache_h.min(self.height)));
+        let mut cells = Vec::with_capacity(cap);
         for y in 0..cache_h {
             for x in 0..cache_w {
                 let wx = origin_x as i32 + x as i32;
@@ -3763,12 +3835,18 @@ impl WireWorld {
     }
 
     /// Top-left of the map cache. Stock DD centres the expanded cache on the
-    /// player with half its width/height, then clamps it to the world edges.
+    /// player using the left/bottom overscan margins, then clamps to the world.
     fn origin(&self, x: u16, y: u16, view: Viewport) -> (u16, u16) {
         let (cache_w, cache_h) = view.cache();
+        let left_half = (view.win_w.saturating_add(2) / 2)
+            .saturating_add(view.margin[0])
+            .saturating_sub(2);
+        let bottom_half = (view.win_h.saturating_add(2) / 2)
+            .saturating_add(view.margin[1])
+            .saturating_sub(2);
         (
-            x.saturating_sub(cache_w / 2).min(self.width.saturating_sub(cache_w)),
-            y.saturating_sub(cache_h / 2).min(self.height.saturating_sub(cache_h)),
+            x.saturating_sub(left_half).min(self.width.saturating_sub(cache_w)),
+            y.saturating_sub(bottom_half).min(self.height.saturating_sub(cache_h)),
         )
     }
 
@@ -3821,8 +3899,8 @@ impl WireWorld {
             return None;
         }
         let (ox, oy) = self.view_origin(x, y, view);
-        let width = view.view_w.saturating_add(2);
-        let height = view.view_h.saturating_add(2);
+        let width = view.live_view_w();
+        let height = view.live_view_h();
         Some((
             (ox.max(0) as u16).min(self.width.saturating_sub(width)),
             (oy.max(0) as u16).min(self.height.saturating_sub(height)),
@@ -4617,11 +4695,11 @@ impl WireWorld {
     /// Stock omits an extra when this origin is at the world edge instead of
     /// sending a zero field, but still clamps the value it writes.
     fn view_origin(&self, x: u16, y: u16, view: Viewport) -> (i32, i32) {
-        let width = i32::from(view.view_w) + 2;
-        let height = i32::from(view.view_h) + 2;
+        let left_half = (i32::from(view.view_w) + 1) / 2 + i32::from(view.margin[0]) - 2;
+        let bottom_half = (i32::from(view.view_h) + 1) / 2 + i32::from(view.margin[1]) - 2;
         (
-            i32::from(x) - (width - 1) / 2,
-            i32::from(y) - (height - 1) / 2,
+            i32::from(x) - left_half,
+            i32::from(y) - bottom_half,
         )
     }
 
@@ -4995,12 +5073,12 @@ impl WireWorld {
             // Stock centres the displayed view on the eye and clamps the origin
             // at the world edge, just like the larger map cache in 0x0061.
             let (ox, _) = self.view_origin(x, y, view);
-            let width = view.view_w.saturating_add(2);
+            let width = view.live_view_w();
             w.u16le((ox.max(0) as u16).min(self.width.saturating_sub(width)));
         }
         if flags & 0x10 != 0 {
             let (_, oy) = self.view_origin(x, y, view);
-            let height = view.view_h.saturating_add(2);
+            let height = view.live_view_h();
             w.u16le((oy.max(0) as u16).min(self.height.saturating_sub(height)));
 
         }
@@ -5135,12 +5213,12 @@ impl WireWorld {
             let (ox, oy) = self.view_origin(x, y, view);
             if ox > 0 {
                 out[0] |= 0x02;
-                let width = view.view_w.saturating_add(2);
+                let width = view.live_view_w();
                 out.extend_from_slice(&((ox as u16).min(self.width.saturating_sub(width))).to_le_bytes());
             }
             if oy > 0 {
                 out[0] |= 0x04;
-                let height = view.view_h.saturating_add(2);
+                let height = view.live_view_h();
                 out.extend_from_slice(&((oy as u16).min(self.height.saturating_sub(height))).to_le_bytes());
             }
         }
@@ -6653,5 +6731,47 @@ mod tests {
         assert_eq!(world.turf_area_index[0].as_ptr(), area_ptr);
         assert_eq!(world.turf_appid(0, 0, 2), 0xffff);
         assert_eq!(world.turf_appid_at_cell(z2_cell), None);
+    }
+
+    #[test]
+    fn overscan_margin_and_asymmetric_bounds_match_stock_rules() {
+        // Growth, 1-tile hysteresis, and >=2-tile shrink per side.
+        let m = overscan_margin(BASE_MARGIN, 32, 32, 0, 1, 0, 0);
+        assert_eq!(m, [2, 2, 3, 2]);
+        assert_eq!(overscan_margin(m, 32, 32, 0, 0, 0, 0), [2, 2, 3, 2]);
+        let m = overscan_margin(m, 32, 32, 0, 64, 0, 0);
+        assert_eq!(m, [2, 2, 4, 2]);
+        assert_eq!(overscan_margin(m, 32, 32, 0, 32, 0, 0), [2, 2, 4, 2]);
+        assert_eq!(overscan_margin(m, 32, 32, 0, 0, 0, 0), [2, 2, 2, 2]);
+
+        // Shake sequence from probe_item17 Visit 2:
+        let m = overscan_margin(BASE_MARGIN, 32, 32, 0, 16, -16, 0);
+        assert_eq!(m, [2, 3, 3, 2]);
+        let m = overscan_margin(m, 32, 32, 0, 32, 0, 32);
+        assert_eq!(m, [2, 3, 3, 3]);
+        let m = overscan_margin(m, 32, 32, -33, 0, 0, 0);
+        assert_eq!(m, [4, 3, 3, 3]);
+        let m = overscan_margin(m, 32, 32, 0, 64, -64, 0);
+        assert_eq!(m, [2, 4, 4, 3]);
+        let m = overscan_margin(m, 32, 32, 0, 0, 0, 0);
+        assert_eq!(m, [2, 2, 2, 3]);
+
+        // Asymmetric 0x003e words, cache origin, and view origin (80x80, view 19x15, eye 39,39).
+        let mut world = capture_world();
+        world.resize_grid(80, 80, 1);
+        let right4 = Viewport::from_view(19, 15).with_margin([2, 2, 4, 2]);
+        let words = |body: Vec<u8>| -> Vec<u16> {
+            body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+        };
+        assert_eq!(words(world.bounds_body_with(true, right4)),
+            vec![80, 80, 33, 27, 25, 19, 19, 15, 2, 2, 4, 2]);
+        assert_eq!(world.cache_rect(39, 39, right4), (24, 26, 33, 27));
+        assert_eq!(world.view_origin_clamped(39, 39, right4), Some((28, 30)));
+
+        let left4 = Viewport::from_view(19, 15).with_margin([4, 2, 2, 2]);
+        assert_eq!(words(world.bounds_body_with(true, left4)),
+            vec![80, 80, 33, 27, 25, 19, 19, 15, 4, 2, 2, 2]);
+        assert_eq!(world.cache_rect(39, 39, left4), (22, 26, 33, 27));
+        assert_eq!(world.view_origin_clamped(39, 39, left4), Some((26, 30)));
     }
 }

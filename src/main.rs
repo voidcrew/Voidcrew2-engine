@@ -5172,6 +5172,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
+                        if server.needs_margin_sync(&vm) {
+                            sync_client_views(&vm, &mut server, &wire_resources);
+                        }
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }
@@ -5181,6 +5184,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         measured_drain(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
+                        if server.needs_margin_sync(&vm) {
+                            sync_client_views(&vm, &mut server, &wire_resources);
+                        }
                         flush_outbound(&mut server, &vm);
                         flush_verb_updates(&mut server, &vm);
                     }

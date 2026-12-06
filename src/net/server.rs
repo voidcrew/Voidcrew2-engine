@@ -2889,6 +2889,23 @@ fn only_dir_changed(sent: &ClientView, view: &ClientView) -> bool {
     sent.dir != view.dir && ClientView { dir: sent.dir, ..view.clone() } == *sent
 }
 
+/// Min/max effective client pixel offsets (`pixel_x + pixel_w`, `pixel_y + pixel_z`)
+/// across the client's current fields and every active animation step endpoint.
+fn client_pixel_extents(vm: &Vm<'_>, client_id: u32) -> (i32, i32, i32, i32) {
+    let sum = |p: [i16; 4]| (i32::from(p[0]) + i32::from(p[2]), i32::from(p[1]) + i32::from(p[3]));
+    let (mut min_x, mut min_y) = sum(super::wire::pixel_offsets(vm, client_id));
+    let (mut max_x, mut max_y) = (min_x, min_y);
+    vm.for_each_active_anim_fields(client_id, |fields| {
+        let recorded = super::wire::RecordedAppearance { vm, object: client_id, fields, filters: &[] };
+        let (x, y) = sum(super::wire::pixel_offsets(&recorded, client_id));
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    });
+    (min_x, max_x, min_y, max_y)
+}
+
 /// One stat-panel value in DD's `0x006a` value grammar: `[06][text\0]`,
 /// `[2a][f32]`, `[01][turf][appid]`, `[02|03][ref][key u16][appid]`,
 /// `[0f][u16 n][values]`, else `[00]`. An atom's appearance is sent first.
@@ -4674,15 +4691,48 @@ impl Server {
     }
 
     fn viewport_for(&self, idx: usize, snapshot: Option<&WireWorld>, radius: (u16, u16)) -> Viewport {
+        let current_margin = self.clients[idx].view.as_ref()
+            .map_or(super::wire::BASE_MARGIN, |view| view.margin);
         if radius.0 > 0 && radius.1 > 0 {
-            Viewport::from_view(radius.0, radius.1)
+            Viewport::from_view(radius.0, radius.1).with_margin(current_margin)
         } else {
             self.clients[idx].view.as_ref()
                 .filter(|view| view.view_w > 0 && view.view_h > 0)
                 .map(|view| view.viewport())
-                .or_else(|| snapshot.map(|world| world.viewport()))
-                .unwrap_or_else(|| Viewport::from_view(15, 15))
+                .or_else(|| snapshot.map(|world| world.viewport().with_margin(current_margin)))
+                .unwrap_or_else(|| Viewport::from_view(15, 15).with_margin(current_margin))
         }
+    }
+
+    fn viewport_for_vm(
+        &self,
+        idx: usize,
+        vm: &Vm<'_>,
+        snapshot: Option<&WireWorld>,
+        radius: (u16, u16),
+    ) -> Viewport {
+        let base = self.viewport_for(idx, snapshot, radius);
+        let (Some(client_id), Some(world)) = (self.clients[idx].vm_client, snapshot) else {
+            return base;
+        };
+        let (min_x, max_x, min_y, max_y) = client_pixel_extents(vm, client_id);
+        let margin = super::wire::overscan_margin(
+            base.margin, world.tile_w, world.tile_h, min_x, max_x, min_y, max_y,
+        );
+        base.with_margin(margin)
+    }
+
+    /// Whether any active client's overscan margin differs from its current
+    /// viewport (e.g. a click handler just started `shake_camera`).
+    pub fn needs_margin_sync(&self, vm: &Vm<'_>) -> bool {
+        let Some(world) = self.world.as_ref() else { return false };
+        self.clients.iter().any(|c| {
+            if c.phase != Phase::Active || !c.sent_refresh { return false; }
+            let Some(client_id) = c.vm_client else { return false };
+            let cur = c.view.as_ref().map_or(super::wire::BASE_MARGIN, |v| v.margin);
+            let (min_x, max_x, min_y, max_y) = client_pixel_extents(vm, client_id);
+            super::wire::overscan_margin(cur, world.tile_w, world.tile_h, min_x, max_x, min_y, max_y) != cur
+        })
     }
 
     /// Bring one client's view in line with its bound mob. Movement already
@@ -4697,7 +4747,7 @@ impl Server {
         self.clients[idx].publish(move |link| link.note_self_change(target.mob, target.eye, target.mob_mapped));
         // An eye in nullspace keeps the last view; there is no turf to centre on.
         let Some((x, y, z)) = target.pos else { return false };
-        let viewport = self.viewport_for(idx, self.world.as_ref(), target.view);
+        let viewport = self.viewport_for_vm(idx, vm, self.world.as_ref(), target.view);
         self.resolve_tiles(vm, (x, y, z), viewport);
         let Some(world) = self.world.as_ref() else { return false };
         let c = &mut self.clients[idx].map;
@@ -4735,8 +4785,10 @@ impl Server {
     /// its burst (skin, UI, HUD and the map at the fallback position) rather
     /// than waiting forever.
     pub fn bind_vm_mob(&mut self, vm: &Vm<'_>, connection: u64, target: ViewTarget) -> bool {
+        let mut margin = None;
         if let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) {
-            let view = self.viewport_for(idx, self.world.as_ref(), target.view);
+            let view = self.viewport_for_vm(idx, vm, self.world.as_ref(), target.view);
+            margin = Some(view.margin);
             if let Some(pos) = target.pos.or_else(|| self.world.as_ref().map(|w| (w.player.x, w.player.y, w.player.z))) {
                 self.resolve_tiles(vm, pos, view);
             }
@@ -4751,18 +4803,31 @@ impl Server {
                 }
                 eye
             });
-        self.bind_target(connection, target, eye)
+        self.bind_target_with_margin(connection, target, eye, margin)
     }
 
     /// `bind_vm_mob` with the eye/vision values already read from the VM.
     fn bind_target(&mut self, connection: u64, target: ViewTarget, eye: Option<EyeState>) -> bool {
+        self.bind_target_with_margin(connection, target, eye, None)
+    }
+
+    fn bind_target_with_margin(
+        &mut self,
+        connection: u64,
+        target: ViewTarget,
+        eye: Option<EyeState>,
+        margin: Option<[u16; 4]>,
+    ) -> bool {
         let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
             return false;
         };
         self.sync_perspective(idx, target.eye_perspective);
         self.bind_self_mob(idx, target.mob);
         self.clients[idx].note_self_change(target.mob, target.eye, target.mob_mapped);
-        let viewport = self.viewport_for(idx, self.world.as_ref(), target.view);
+        let mut viewport = self.viewport_for(idx, self.world.as_ref(), target.view);
+        if let Some(margin) = margin {
+            viewport = viewport.with_margin(margin);
+        }
         let fallback = self.world.as_ref()
             .map(|world| (world.player.x, world.player.y, world.player.z));
         let eye = eye.map(|mut eye| {
@@ -11645,6 +11710,95 @@ mod tests {
             server.clients[0].out.clear();
             server.send_animations(vm, Vec::new(), &HashMap::new());
             assert!(anim_frames(&server.clients[0]).is_empty());
+        });
+    }
+
+    #[test]
+    fn client_pixel_offset_and_shake_animation_widen_and_shrink_0x3e_bounds() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut world = crate::net::wire::capture_world_for_tests();
+            world.resize_grid(80, 80, 1);
+            world.tile_w = 32;
+            world.tile_h = 32;
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+            }).unwrap();
+            server.set_world(world);
+            let client_id = vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]);
+            let mob_class = vm.class_paths.iter().position(|p| p == "/mob").unwrap() as u32;
+            let mob_obj = vm.heap().alloc(mob_class, &[(vm.type_field, Val { tag: 0x3f, data: mob_class })]);
+            let conn = server.test_add_active_link(Some(client_id));
+            server.clients[0].sent_refresh = true;
+            let target_with = |view: (u16, u16)| ViewTarget {
+                mob: mob_obj, eye: mob_obj, pos: Some((39, 39, 0)), dir: 2,
+                view, eye_perspective: false, mob_mapped: true,
+            };
+            let bounds_of = |c: &Client| -> Vec<Vec<u16>> {
+                plain_frames(c).into_iter()
+                    .filter(|(typ, _)| *typ == 0x003e)
+                    .map(|(_, body)| body.chunks_exact(2)
+                        .map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+                    .collect()
+            };
+            let origins_of = |c: &Client| -> Vec<(u16, u16)> {
+                plain_frames(c).into_iter()
+                    .filter(|(typ, _)| *typ == S2C_MAPGRID)
+                    .map(|(_, body)| (
+                        u16::from_le_bytes([body[0], body[1]]),
+                        u16::from_le_bytes([body[2], body[3]]),
+                    ))
+                    .collect()
+            };
+
+            // Initial sync establishes 15x15 with base margin [2,2,2,2].
+            server.resync_view(vm, conn, target_with((15, 15)));
+            server.clients[0].out.clear();
+
+            // client.pixel_x = 1 widens right margin to 3.
+            vm.set_field_by_name(Val::object(client_id), "pixel_x", Val::num(1.0));
+            server.resync_view(vm, conn, target_with((15, 15)));
+            assert_eq!(bounds_of(&server.clients[0]), vec![vec![80, 80, 28, 27, 20, 19, 15, 15, 2, 2, 3, 2]]);
+            assert_eq!(origins_of(&server.clients[0]), vec![(26, 26)]);
+            server.clients[0].out.clear();
+
+            // Returning to pixel_x = 0 stays at margin 3 (1-tile hysteresis): no 0x003e.
+            vm.set_field_by_name(Val::object(client_id), "pixel_x", Val::num(0.0));
+            server.resync_view(vm, conn, target_with((15, 15)));
+            assert!(bounds_of(&server.clients[0]).is_empty());
+            server.clients[0].out.clear();
+
+            // Changing client.view to 19x15 preserves the hysteretic right margin 3.
+            server.resync_view(vm, conn, target_with((19, 15)));
+            assert_eq!(bounds_of(&server.clients[0]), vec![vec![80, 80, 32, 27, 24, 19, 19, 15, 2, 2, 3, 2]]);
+            assert_eq!(origins_of(&server.clients[0]), vec![(24, 26)]);
+            server.clients[0].out.clear();
+
+            // Client shake animation to (-64, +64) and back widens left & top to 4 and shifts cache origin west.
+            vm.world.time.set(10.0);
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            for (target, px, py) in [(Some(Val::object(client_id)), -64.0, 64.0), (None, 0.0, 0.0)] {
+                let args = vm.lists().create(target.into_iter().collect(), false);
+                vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("pixel_x") }, Val::num(px));
+                vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("pixel_y") }, Val::num(py));
+                vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("time") }, Val::num(2.0));
+                vm.animate_op(&mut frame, Val { tag: 0x28, data: args }, 0).unwrap();
+            }
+            assert!(server.needs_margin_sync(vm));
+            server.resync_view(vm, conn, target_with((19, 15)));
+            assert_eq!(bounds_of(&server.clients[0]), vec![vec![80, 80, 34, 29, 26, 21, 19, 15, 4, 2, 3, 4]]);
+            assert_eq!(origins_of(&server.clients[0]), vec![(22, 26)]);
+            server.clients[0].out.clear();
+
+            // Still inside the 3.5-tick grace window (end = 14.0): margin holds.
+            vm.world.time.set(15.0);
+            server.resync_view(vm, conn, target_with((19, 15)));
+            assert!(bounds_of(&server.clients[0]).is_empty());
+
+            // At end + 3.5 = 17.5: left & top shrink 4 -> 2 while right stays 3 via hysteresis.
+            vm.world.time.set(17.5);
+            server.resync_view(vm, conn, target_with((19, 15)));
+            assert_eq!(bounds_of(&server.clients[0]), vec![vec![80, 80, 32, 27, 24, 19, 19, 15, 2, 2, 3, 2]]);
+            assert_eq!(origins_of(&server.clients[0]), vec![(24, 26)]);
         });
     }
 

@@ -388,6 +388,32 @@ impl Vm<'_> {
         self.world.animations.inner.borrow().dirty.keys().any(|&object| self.is_image_object(object))
     }
 
+    /// Visit the `from`/`to` field snapshots of every active (non-superseded,
+    /// not yet past the 3.5-tick expiry cutoff) animation step on `object`.
+    pub(crate) fn for_each_active_anim_fields(&self, object: u32, mut visit: impl FnMut(&Fields)) {
+        let send_cutoff = self.world.time.get() - 3.5;
+        let r = self.world.animations.inner.borrow();
+        let Some(anim) = r.objects.get(&object) else { return };
+        let steps = &anim.steps;
+        let mut i = 0;
+        while i < steps.len() {
+            let mut end = i + 1;
+            while end < steps.len() && !steps[end].is_head() {
+                end += 1;
+            }
+            let head = &steps[i];
+            let retired = head.flags & STEP_SUPERSEDED != 0
+                || (head.end >= 0.0 && head.end <= send_cutoff);
+            if !retired {
+                for step in &steps[i..end] {
+                    if let Some(fields) = step.from.as_deref() { visit(fields); }
+                    if let Some(fields) = step.to.as_deref() { visit(fields); }
+                }
+            }
+            i = end;
+        }
+    }
+
     fn take_animations_where(&self, images_only: bool) -> Vec<AnimUpdate> {
         let now = self.world.time.get();
         let mut r = self.world.animations.inner.borrow_mut();

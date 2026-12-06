@@ -531,6 +531,7 @@ impl MapLink {
                     view_h: 0,
                     win_w: 0,
                     win_h: 0,
+                    margin: crate::net::wire::BASE_MARGIN,
                 },
                 |world| ClientView::new(world),
             )
