@@ -1107,6 +1107,53 @@ mod tag_default_tests {
     }
 
     #[test]
+    fn mouse_pointer_reset_then_restore_coalesces_to_final_value() {
+        crate::runtime::with_test_vm(|vm| {
+            let client = vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]);
+            let owner = Val::object(client);
+            let pointer_id = vm.alloc_name("mouse_pointer_icon");
+            let color_id = vm.string_ids("color")[0];
+            let cursor = vm.icon_store.cache_resource("examine_pointer.dmi".into(), Vec::new());
+            let mut frame = vm.standalone_frame(owner, 0);
+            frame.set_cache(owner);
+
+            // Initial assignment to cursor.
+            assert_eq!(vm.builtin_assign(&frame, &Var::Field(pointer_id), cursor), Ok(true));
+            assert_eq!(vm.field_by_name(owner, "mouse_pointer_icon"), Some(cursor));
+            assert!(matches!(
+                vm.take_outbound().as_slice(),
+                [Outbound::MousePointer { client: target, value }] if *target == client && *value == cursor
+            ));
+
+            // Same-tick reset-then-restore (mob.update_mouse_pointer() with Shift held):
+            // DM reads see null then cursor immediately, while outbound coalesces to one
+            // refresh carrying the final cursor value.
+            assert_eq!(vm.builtin_assign(&frame, &Var::Field(pointer_id), Val::null()), Ok(true));
+            assert_eq!(vm.field_by_name(owner, "mouse_pointer_icon"), Some(Val::null()));
+            assert_eq!(vm.builtin_assign(&frame, &Var::Field(pointer_id), cursor), Ok(true));
+            assert_eq!(vm.field_by_name(owner, "mouse_pointer_icon"), Some(cursor));
+            assert_eq!(*vm.world.client_draws.borrow(), vec![(client, ClientDraw::MousePointer)]);
+            assert!(matches!(
+                vm.take_outbound().as_slice(),
+                [Outbound::MousePointer { client: target, value }] if *target == client && *value == cursor
+            ));
+
+            // Writing mouse_pointer_icon before color in one pass still orders ClientColor
+            // ahead of MousePointer so the color refresh keeps its empty 0x0007.
+            assert_eq!(vm.builtin_assign(&frame, &Var::Field(pointer_id), Val::null()), Ok(true));
+            let tint = Val { tag: 6, data: vm.alloc_name("#88aaff") };
+            set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, color_id, tint, None);
+            assert!(matches!(
+                vm.take_outbound().as_slice(),
+                [
+                    Outbound::ClientColor { client: c1 },
+                    Outbound::MousePointer { client: c2, value },
+                ] if *c1 == client && *c2 == client && *value == Val::null()
+            ));
+        });
+    }
+
+    #[test]
     fn client_export_preloads_the_supplied_compiled_file() {
         crate::runtime::with_test_vm(|vm| {
             let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));

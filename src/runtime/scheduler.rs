@@ -758,12 +758,29 @@ impl<'a> Vm<'a> {
         std::mem::take(&mut *self.outbound.borrow_mut())
     }
 
-    /// Turn the `client.dir` and `client.color` writes since the last pass
-    /// into what the client is sent. Stock answers a changed `dir` with
-    /// `0x0070` and one byte, and a changed `color` with the client's own
-    /// appearance (`0x0026`, `0x0038`) and an empty `0x0007`.
+    /// Record that `client.mouse_pointer_icon` should be published on the next
+    /// outbound pass (coalesced per flush, like `client.dir` and `client.color`).
+    pub(crate) fn note_client_mouse_pointer(&self, client: u32) {
+        self.world.note_client_draw(client, ClientDraw::MousePointer);
+    }
+
+    /// Turn the `client.dir`, `client.color` and `client.mouse_pointer_icon`
+    /// writes since the last pass into what the client is sent. Stock answers a
+    /// changed `dir` with `0x0070` and one byte, a changed `color` with the
+    /// client's own appearance (`0x0026`, `0x0038`) and an empty `0x0007`, and
+    /// a changed `mouse_pointer_icon` with the client's own appearance.
+    ///
+    /// Emit `Color` before `MousePointer` so a tick that writes both still
+    /// sends the color refresh's empty `0x0007` instead of letting
+    /// `MousePointer` update `desktop_appid` first and making `Color` see an
+    /// unchanged appearance.
     fn queue_client_draws(&self) {
-        let draws = std::mem::take(&mut *self.world.client_draws.borrow_mut());
+        let mut draws = std::mem::take(&mut *self.world.client_draws.borrow_mut());
+        draws.sort_by_key(|&(_, draw)| match draw {
+            ClientDraw::Dir => 0u8,
+            ClientDraw::Color => 1,
+            ClientDraw::MousePointer => 2,
+        });
         for (client, draw) in draws {
             if !self.heap().exists(client) {
                 continue;
@@ -777,6 +794,11 @@ impl<'a> Vm<'a> {
                     Outbound::Frame { clients: vec![client], typ: crate::net::messages::S2C_CLIENT_DIR, body }
                 }
                 ClientDraw::Color => Outbound::ClientColor { client },
+                ClientDraw::MousePointer => {
+                    let value = self.field_by_name(Val::object(client), "mouse_pointer_icon")
+                        .unwrap_or_else(Val::null);
+                    Outbound::MousePointer { client, value }
+                }
             };
             self.outbound.borrow_mut().push(action);
         }

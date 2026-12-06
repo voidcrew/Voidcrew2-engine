@@ -34,6 +34,11 @@ use crate::runtime::{MapMutation, Val, Vm};
 /// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
 /// the wire but need tens of thousands of client pulls for TG's RSC.
 const RES_CHUNK: usize = 512 * 1024;
+/// Recent `/client` appearances kept pinned per connection so toggling
+/// `mouse_pointer_icon` (e.g. Shift-examine), `color`, or `verbs` across ticks
+/// rebinds the cached appid with `0x0038` instead of freeing, recycling, and
+/// resending the full `/client` `0x0026`.
+const CLIENT_DESKTOP_CACHE_LIMIT: usize = 8;
 /// DD's empty obj/mob table refresh after an image or animation changes a
 /// client's view: flags 1 and all ten record counts zero (byond-re 101e6040,
 /// 101e4d00, 101d5b40). The client re-evaluates the cached appearances without
@@ -735,6 +740,9 @@ struct Client {
     desktop_appid: Option<u32>,
     constructor_perspective: Option<bool>,
     constructor_verbs: Vec<u16>,
+    desktop_appid_cache: VecDeque<u32>,
+    sent_verb_defs: HashSet<u16>,
+    sent_client_dir: Option<u8>,
     identity_members: Vec<u32>,
     show_popup_menus: bool,
     show_verb_panel: bool,
@@ -1037,7 +1045,7 @@ impl Client {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
         let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), sent_verb_defs: HashSet::new(), sent_client_dir: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig) {
@@ -3609,6 +3617,7 @@ impl Server {
             // These acquisitions were made in the previous allocator.
             client.hud_members.clear();
             client.desktop_appid = None;
+            client.desktop_appid_cache.clear();
             client.identity_members.clear();
             client.terrain_animations_seen.clear();
             if let Some(hud) = client.hud.clone() {
@@ -3683,8 +3692,11 @@ impl Server {
         true
     }
 
-    /// Intern the private /client appearance after a verb or cursor change.
-    /// Each connection owns its current binding until replacement or disconnect.
+    /// Intern the private /client appearance after a verb, cursor or colour
+    /// change. Each connection pins its current binding plus a small LRU of
+    /// recent bindings until eviction or disconnect so toggling cursor or
+    /// colour across ticks rebinds with `0x0038` instead of freeing, recycling,
+    /// and resending the full `/client` `0x0026`.
     pub fn refresh_client_appearance(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u16], cursor: Val) -> Option<u32> {
         let idx = self.clients.iter().position(|c| c.vm_client == Some(object)
             && matches!(c.phase, Phase::StartingClient | Phase::Active))?;
@@ -3696,11 +3708,35 @@ impl Server {
         let (id, _, recycled) = world.intern_appearance(body);
         if recycled { stale.push(id); }
         let client = &mut self.clients[idx];
-        if let Some(old) = client.desktop_appid.replace(id) {
-            world.release_appearance(old);
-            if old == id { return Some(id); }
-        }
+        let unchanged = if client.desktop_appid == Some(id) {
+            // `desktop_appid` already owns a reference to `id`; drop the one
+            // `intern_appearance` just added.
+            world.release_appearance(id);
+            true
+        } else if client.desktop_appid.is_none() && client.sent_refresh && id == world.client_appid {
+            // The initial world burst already bound `world.client_appid`.
+            client.desktop_appid = Some(id);
+            true
+        } else {
+            if let Some(pos) = client.desktop_appid_cache.iter().position(|&cached| cached == id) {
+                client.desktop_appid_cache.remove(pos);
+                // The cache entry already owned a reference to `id`.
+                world.release_appearance(id);
+            }
+            if let Some(old) = client.desktop_appid.replace(id) {
+                client.desktop_appid_cache.push_back(old);
+                while client.desktop_appid_cache.len() > CLIENT_DESKTOP_CACHE_LIMIT {
+                    if let Some(evicted) = client.desktop_appid_cache.pop_front() {
+                        world.release_appearance(evicted);
+                    }
+                }
+            }
+            false
+        };
         for obsolete in stale { self.invalidate_appid(obsolete); }
+        if unchanged {
+            return Some(id);
+        }
         let client = &mut self.clients[idx];
         if client.phase == Phase::Active {
             let looks = self.world.as_ref()?.appearances.clone();
@@ -3717,7 +3753,10 @@ impl Server {
     /// `0x0007`, which makes the client draw its map with the new colour.
     /// Nothing is sent when the appearance comes out the same.
     pub fn refresh_client_color(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u16], cursor: Val) {
-        let before = self.clients.iter().find(|c| c.vm_client == Some(object)).and_then(|c| c.desktop_appid);
+        let world_client_appid = self.world.as_ref().map(|w| w.client_appid);
+        let before = self.clients.iter()
+            .find(|c| c.vm_client == Some(object))
+            .and_then(|c| c.desktop_appid.or_else(|| c.sent_refresh.then_some(world_client_appid).flatten()));
         let Some(id) = self.refresh_client_appearance(vm, object, verbs, cursor) else { return };
         if before == Some(id) {
             return;
@@ -4906,7 +4945,8 @@ impl Server {
             world.release_appearance(id);
         }
         if let Some(world) = &mut self.world {
-            if let Some(id) = c.desktop_appid { world.release_appearance(id); }
+            if let Some(id) = c.desktop_appid.take() { world.release_appearance(id); }
+            for id in c.desktop_appid_cache.drain(..) { world.release_appearance(id); }
             for child in c.hud_members.drain().flat_map(|(_, children)| children).chain(c.identity_members.drain(..)) {
                 world.release_after_publication(child);
             }
@@ -6193,29 +6233,33 @@ impl Server {
         }
     }
 
-    /// Re-send the `0x0011` definitions for a refreshed appearance. Stock DD's
-    /// appearance sender calls ServerSendVerbMsg for every verb id before it
-    /// writes the id into the `0x0026` record, so every runtime `verbs` change
-    /// must be preceded by the matching definitions. Without this the client
-    /// resolves the verb from the login burst once, then drops it after the
-    /// appearance is rebound.
+    /// Send unseen `0x0011` definitions before a refreshed client appearance.
+    /// Stock DD's appearance sender calls ServerSendVerbMsg only for verb ids
+    /// not yet sent to the connection; re-sending already-sent ids on every
+    /// `client.verbs` write (or no-op toggle) floods `0x0011`.
     pub fn send_client_verb_definitions(&mut self, object: u32, ids: &[u16]) -> usize {
-        let frames: Vec<Vec<u8>> = ids.iter()
-            .filter_map(|id| self.config.verb_definitions.get(id).cloned())
-            .collect();
-        let sent = frames.len();
-        if let Some(client) = self.clients.iter_mut().find(|c| c.vm_client == Some(object)
-            && matches!(c.phase, Phase::Active | Phase::StartingClient)) {
-            if client.phase == Phase::StartingClient && !client.res_listed {
-                client.constructor_verbs = ids.to_vec();
-                return sent;
+        let Some(client) = self.clients.iter_mut()
+            .find(|c| c.vm_client == Some(object) && matches!(c.phase, Phase::StartingClient | Phase::Active))
+        else {
+            return 0;
+        };
+        if client.phase == Phase::StartingClient && !client.res_listed {
+            client.constructor_verbs = ids.to_vec();
+            return 0;
+        }
+        let mut sent = 0usize;
+        for &id in ids {
+            if client.sent_verb_defs.contains(&id) {
+                continue;
             }
-            for frame in frames {
-                client.send(0x0011, &frame);
+            if let Some(frame) = self.config.verb_definitions.get(&id) {
+                client.send(0x0011, frame);
+                client.sent_verb_defs.insert(id);
+                sent += 1;
             }
-            if wire_log_enabled() {
-                client.log(format!("refreshed {} verb definitions", sent));
-            }
+        }
+        if sent > 0 && wire_log_enabled() {
+            client.log(format!("sent {} new verb definitions", sent));
         }
         sent
     }
@@ -7258,11 +7302,17 @@ impl Server {
             // unseen verb id before writing that id into a 0x0026 record. TG
             // refreshes the client appearance before the world burst, so the
             // definitions have to be in the login burst already.
+            c.sent_verb_defs.clear();
             for frame in &verb_frames {
                 c.send(0x0011, frame);
+                if frame.len() >= 2 {
+                    c.sent_verb_defs.insert(u16::from_le_bytes([frame[0], frame[1]]));
+                }
             }
             for verb in std::mem::take(&mut c.constructor_verbs) {
-                if let Some(frame) = self.config.verb_definitions.get(&verb) {
+                if let Some(frame) = self.config.verb_definitions.get(&verb)
+                    && c.sent_verb_defs.insert(verb)
+                {
                     c.send(0x0011, frame);
                 }
             }
@@ -7288,8 +7338,16 @@ impl Server {
 
     pub fn set_control_freak(&mut self, client: u32, value: u16) {
         let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
+        if c.control_freak == value { return; }
         c.control_freak = value;
         c.send(S2C_CONTROL_FREAK, &value.to_le_bytes());
+    }
+
+    pub fn set_client_dir(&mut self, client: u32, dir: u8) {
+        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
+        if c.sent_client_dir == Some(dir) { return; }
+        c.sent_client_dir = Some(dir);
+        c.send(S2C_CLIENT_DIR, &[dir]);
     }
 
     pub fn set_popup_menus(&mut self, client: u32, enabled: bool) {
@@ -7951,6 +8009,7 @@ impl Server {
                     requested_count += 1;
                     if let Some(frame) = config.verb_definitions.get(&id) {
                         c.send(0x0011, frame);
+                        c.sent_verb_defs.insert(id);
                         answered_count += 1;
                         if c.out_overflow {
                             break;
@@ -10047,7 +10106,8 @@ mod tests {
     fn initial_config_and_verb_definitions_include_constructor_changes() {
         let mut server = Server::bind(ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
-            verb_definitions: [(12, vec![12, 0])].into_iter().collect(),
+            verb_frames: vec![vec![11, 0]],
+            verb_definitions: [(11, vec![11, 0]), (12, vec![12, 0])].into_iter().collect(),
             resources: vec![ResourceFile::new("fixture.css", vec![1])],
             ..ServerConfig::default()
         }).unwrap();
@@ -10058,14 +10118,17 @@ mod tests {
         c.out.clear();
         server.sync_perspective(0, true);
         server.set_popup_menus(10, false);
-        server.send_client_verb_definitions(10, &[12]);
+        server.send_client_verb_definitions(10, &[11, 12]);
         assert!(server.clients[0].out.is_empty());
         server.send_init_burst(0);
         let frames = plain_frames(&server.clients[0]);
         assert_eq!(frames[0].0, S2C_CONFIG);
         let flags = le32(&frames[0].1[12..]).unwrap();
         assert_eq!(flags & (0x0800_0000 | NO_POPUP_MENUS), 0x0800_0000 | NO_POPUP_MENUS);
-        assert!(frames.contains(&(0x0011, vec![12, 0])));
+        let verbs: Vec<_> = frames.iter().filter(|(typ, _)| *typ == 0x0011)
+            .map(|(_, body)| body.clone()).collect();
+        assert_eq!(verbs, [vec![11, 0], vec![12, 0]]);
+        assert_eq!(server.send_client_verb_definitions(10, &[11, 12]), 0);
     }
 
     #[test]
@@ -11480,6 +11543,126 @@ mod tests {
             assert_eq!(**steps[0].client_matrices.as_ref().unwrap(), [None, Some(first)]);
             assert_eq!(**steps[1].client_matrices.as_ref().unwrap(), [Some(first), Some(first)]);
         });
+    }
+
+    #[test]
+    fn cursor_toggle_across_ticks_reuses_cached_appearance_without_resending_0x26() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let (mut active, _peer) = loopback_client();
+            active.phase = Phase::Active;
+            active.key = Some(321);
+            active.vm_client = Some(12);
+            server.clients.push(active);
+
+            let examine = vm.icon_store.cache_resource("examine.dmi".into(), Vec::new());
+            vm.icon_store.set_client_ordinal(examine.data, 41);
+
+            // First bind of default (null) and examine cursors send 0x0026 once each.
+            let id_null = server.refresh_client_appearance(vm, 12, &[8, 10], Val::null()).unwrap();
+            server.finish_overlay_publication();
+            let id_exam = server.refresh_client_appearance(vm, 12, &[8, 10], examine).unwrap();
+            server.finish_overlay_publication();
+            assert_ne!(id_null, id_exam);
+            server.clients[0].out.clear();
+
+            // Toggling examine -> null -> examine -> null across ticks reuses both cached
+            // appids and emits ONLY S2C_CLIENTBIND (0x0038), with 0 S2C_APPEARANCE (0x0026).
+            for (cursor, expected) in [(Val::null(), id_null), (examine, id_exam), (Val::null(), id_null), (examine, id_exam)] {
+                let got = server.refresh_client_appearance(vm, 12, &[8, 10], cursor).unwrap();
+                server.finish_overlay_publication();
+                assert_eq!(got, expected);
+            }
+            let frames = plain_frames(&server.clients[0]);
+            assert_eq!(
+                frames.iter().map(|(typ, _)| *typ).collect::<Vec<_>>(),
+                vec![S2C_CLIENTBIND, S2C_CLIENTBIND, S2C_CLIENTBIND, S2C_CLIENTBIND],
+            );
+
+            // Exceeding CLIENT_DESKTOP_CACHE_LIMIT evicts the oldest cached appid cleanly.
+            // Start with `desktop_appid = id_exam` and `cache = [id_null]` (len 1), so
+            // adding CLIENT_DESKTOP_CACHE_LIMIT distinct cursors pushes len to limit + 1
+            // and evicts `id_null` without another allocation recycling its id yet.
+            for ord in 100u32..(100 + CLIENT_DESKTOP_CACHE_LIMIT as u32) {
+                let icon = vm.icon_store.cache_resource(format!("c{ord}.dmi"), Vec::new());
+                vm.icon_store.set_client_ordinal(icon.data, ord);
+                server.refresh_client_appearance(vm, 12, &[8, 10], icon).unwrap();
+                server.finish_overlay_publication();
+            }
+            assert_eq!(server.clients[0].desktop_appid_cache.len(), CLIENT_DESKTOP_CACHE_LIMIT);
+            assert!(!server.clients[0].desktop_appid_cache.contains(&id_null));
+            assert!(server.world.as_ref().unwrap().appearance_body(id_null).is_none());
+
+            // Disconnecting releases both current and cached desktop appearances.
+            let pinned: Vec<u32> = server.clients[0].desktop_appid.into_iter()
+                .chain(server.clients[0].desktop_appid_cache.iter().copied())
+                .collect();
+            assert!(server.disconnect_vm_client(12));
+            server.finish_overlay_publication();
+            for id in pinned {
+                assert!(server.world.as_ref().unwrap().appearance_body(id).is_none(), "leaked desktop appid {id}");
+            }
+        });
+    }
+
+    #[test]
+    fn verb_definition_refresh_only_sends_unseen_ids() {
+        let mut verb_definitions = HashMap::new();
+        for id in [10u16, 20, 30] {
+            let mut def = vec![0u8; 8];
+            def[..2].copy_from_slice(&id.to_le_bytes());
+            verb_definitions.insert(id, def);
+        }
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            verb_definitions,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let (mut active, _peer) = loopback_client();
+        active.phase = Phase::Active;
+        active.key = Some(321);
+        active.vm_client = Some(12);
+        active.sent_verb_defs.insert(10);
+        server.clients.push(active);
+
+        // First call: 10 was already sent at login, so only 20 goes out.
+        assert_eq!(server.send_client_verb_definitions(12, &[10, 20]), 1);
+        let first = plain_frames(&server.clients[0]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, 0x0011);
+        assert_eq!(&first[0].1[..2], &20u16.to_le_bytes());
+
+        // No-op toggle back to [10, 20] sends nothing.
+        server.clients[0].out.clear();
+        assert_eq!(server.send_client_verb_definitions(12, &[10, 20]), 0);
+        assert!(plain_frames(&server.clients[0]).is_empty());
+
+        // Adding 30 sends only 30.
+        assert_eq!(server.send_client_verb_definitions(12, &[10, 20, 30]), 1);
+        let third = plain_frames(&server.clients[0]);
+        assert_eq!(third.len(), 1);
+        assert_eq!(&third[0].1[..2], &30u16.to_le_bytes());
+    }
+
+    #[test]
+    fn client_dir_suppresses_redundant_unchanged_frame() {
+        let mut server = Server::bind(ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+        let (mut active, _peer) = loopback_client();
+        active.phase = Phase::Active;
+        active.key = Some(321);
+        active.vm_client = Some(12);
+        server.clients.push(active);
+
+        server.set_client_dir(12, 4);
+        server.set_client_dir(12, 4);
+        server.set_client_dir(12, 8);
+        let frames = plain_frames(&server.clients[0]);
+        assert_eq!(
+            frames,
+            vec![(S2C_CLIENT_DIR, vec![4]), (S2C_CLIENT_DIR, vec![8])]
+        );
     }
 
     #[test]

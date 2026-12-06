@@ -143,6 +143,9 @@ impl SequenceLog {
             row["crc32"] = crc32fast::hash(body).into();
             if received {
                 row["category"] = category(typ, body).into();
+                if typ == S2C_APPEARANCE && let Some(id) = Reader::new(body).u32le() {
+                    row["appearance_id"] = id.into();
+                }
                 row["key"] = key(typ, body).map_or(Value::Null, Value::from);
             }
         }
