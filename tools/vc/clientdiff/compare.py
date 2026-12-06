@@ -348,7 +348,7 @@ class Run:
                         static_res = c["resource_count"]
                     self.event(phase, "client config",
                                f"switches {c['switches']} flags 0x{c['format_flags']:08x} local {c['local']}/{c['local2']} verb_cat {c['verb_category']!r}",
-                               f"ver {c['server_ver']} min {c['min_client']} build {c.get('build')} res {c['resource_count']}")
+                               f"ver {c['server_ver']} min {c['min_client']} has_build {c.get('build') is not None} res {c['resource_count']}")
                 elif typ == 0x003e:
                     b = wire.bounds(body)
                     self.event(phase, "map bounds and view",

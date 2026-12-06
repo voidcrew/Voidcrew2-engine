@@ -1,23 +1,8 @@
 [
   {
-    "match": "content/animated_alpha/differs/on_a_object_plane_-19_layer_22*_matrix_True",
-    "class": "a",
-    "reason": "WP-222 (fixed on vc/int7 6174183, absent on base 1a2da45): alpha written on colour-matrix appearances (planet, planet_near in landing_view_sky.dm) is not written into matrix[16] by Vm::set_object_field (src/runtime/state.rs), so sky textures stay opaque instead of fading out."
-  },
-  {
     "match": "content/animation/differs/on_a_object_42_step_s_loop_1",
     "class": "a",
     "reason": "WP-222 (fixed on vc/int7 6174183, absent on base 1a2da45): animated colour-matrix alpha step writes alpha to the ignored plain colour alpha byte instead of matrix[16] (Vm::set_object_field, src/runtime/state.rs)."
-  },
-  {
-    "match": "counts/appearance-resent",
-    "class": "a",
-    "reason": "WP-223 (fixed on vc/wp223 2841252, absent on base 1a2da45): holding Shift with 30 Hz key repeat triggers mob.update_mouse_pointer() (mob.dm:1267-1269); uncoalesced MousePointer writes (src/runtime/builtin_vars.rs:248) and immediate desktop_appid recycling in Server::refresh_client_appearance (src/net/server.rs:3573) re-send identical 0x0026 frames (~188 repeats)."
-  },
-  {
-    "match": "rates/keys/0x0026",
-    "class": "a",
-    "reason": "WP-223 (fixed on vc/wp223 2841252, absent on base 1a2da45): Shift key-repeat 0x0026 flood drives appearance traffic to ~12.8/s (3.6 KB/s) while holding keys against stock 0.2-1.5/s (38-258 B/s)."
   },
   {
     "match": "content/animation_target_kind/missing/on_a_client",
@@ -68,16 +53,6 @@
     "match": "content/look_with_filters/differs/plane_-4_*_filter_kinds_2_3",
     "class": "a",
     "reason": "Tutorial highlight drop_shadow filter initial appearance differs (n1=2.0 vs stock 4.0) because filter animate() sequences are split and superseded instead of packed parallel with the image's final filter state (src/runtime/animate.rs:989-1008)."
-  },
-  {
-    "match": "content/verb_defined/missing/*",
-    "class": "a",
-    "reason": "Wide verb IDs (proc_id >= 65536) dropped: build_verb_frames (src/main.rs:2365 u16::try_from), ServerConfig.verb_definitions (HashMap<u16, Vec<u8>>, src/net/server.rs:479), and live_verb_ids/verbs_for_class (Vec<u16>, src/net/wire.rs:1823,1830) truncate/skip every verb with proc_id >= 65536 (Remove IV Container 67730, Toggle Mode 67731, Empty gibber 70654, Eject Contents 70805)."
-  },
-  {
-    "match": "content/stat_panel_message/differs/init_verbs",
-    "class": "a",
-    "reason": "verb.category returns empty string instead of null (and verb.hidden returns null) in src/runtime/execute.rs:7864-7865 and src/runtime/proc_refs.rs:65; client/proc/init_verbs() (client_procs.dm:1094) treats istext(\"\") as true and leaks 32 hidden internal verbs (keyDown, .update_ping, etc.) into a blank \"\" stat-panel tab."
   },
   {
     "match": "types/missing/0x00c[9ab]",
@@ -135,29 +110,9 @@
     "reason": "Relogin HUD animation dropped: same Server::send_animations / send_world_burst defect omits the 2-step looping HUD animation on reconnect."
   },
   {
-    "match": "content/winset/differs/datum_verbs_menu_Preferences_name_parent",
-    "class": "a",
-    "reason": "Blank top menu bar label: /client/proc/initialize_menus() (client_procs.dm:1112-1116) expects \"[topmenu]\" on a nameless /datum/verbs/menu/Preferences to stringify to its type path; RustDream stringifies it to \"\", sending winset name= instead of name=Preferences."
-  },
-  {
-    "match": "content/skin_resource/*",
-    "class": "a",
-    "reason": "world.hub omitted from 0x00ef skin resource: build_server_config (src/main.rs:2305-2307) only sets config.hub from --hub CLI arg instead of reading compiled world.hub (\"Exadv1.spacestation13\")."
-  },
-  {
-    "match": "content/skin_text/*",
-    "class": "a",
-    "reason": "world.hub omitted from 0x00af skin text: build_server_config (src/main.rs:2305-2307) leaves config.hub empty instead of reading compiled world.hub (\"Exadv1.spacestation13\")."
-  },
-  {
     "match": "content/map_bounds_and_view/missing/*",
     "class": "a",
     "reason": "0x003e bounds never widens overscan margin for camera shake/pixel offsets and skips join_wait resync: WireWorld::bounds_body_with (src/net/wire.rs:3717-3734) hardcodes marker=2 (win 31x27 view 23x19) instead of expanding to marker=3 (win 33x29 view 25x21) during shake_camera()."
-  },
-  {
-    "match": "content/client_config/*",
-    "class": "a",
-    "reason": "0x003b client config differences: build_server_config (src/main.rs:2324) sends raw DMB flags 0x61e6050d without DD's runtime 0x00012000 bits, Server::client_config (src/net/server.rs:7144) sets local=1/1 for loopback peers, and Server::sync_perspective (src/net/server.rs:7185) coalesces same-tick EYE_PERSPECTIVE toggles in join_wait."
   },
   {
     "match": "content/winset/extra/no_control_command",
@@ -198,11 +153,6 @@
     "match": "counts/0x00fe",
     "class": "a",
     "reason": "Consequence of winexists() / reconnect browseroutput re-init: 7 browse_rsc font files are re-offered in returned (stock 0/0 vs 7)."
-  },
-  {
-    "match": "content/stat_panel/*",
-    "class": "a",
-    "reason": "Legacy 0x006a stat panel statobj flag (0x01) omitted on mob swap in joined (flags 0x08 instead of 0x09) and shifted into login/relogin in src/net/server.rs stat_frame_body."
   },
   {
     "match": "content/image_changed/extra/*",
