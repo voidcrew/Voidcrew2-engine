@@ -6099,18 +6099,28 @@ impl Server {
             self.send_image_frame(image);
         }
         let Some(world) = self.world.as_ref() else {
-            self.map_journal.publish(&mut self.clients, |link| link.anim_pending.clear());
+            self.map_journal.publish(&mut self.clients, |link| {
+                if link.sent_refresh {
+                    link.anim_pending.clear();
+                }
+            });
             return;
         };
         let chains = self.animations.snapshot();
         if chains.len() == 0 {
             self.map_journal.publish(&mut self.clients, |link| {
+                if !link.sent_refresh {
+                    return;
+                }
                 link.anim_pending.clear();
                 link.anim_delivered.clear();
             });
             return;
         }
         self.map_journal.publish_version(&mut self.clients, &world.appearances, Clone::clone, move |link, looks| {
+            if !link.sent_refresh {
+                return;
+            }
             for object in std::mem::take(&mut link.anim_pending) {
                 if link.anim_delivered.contains(&object) { continue; }
                 if let Some(steps) = chains.get(&object) {
@@ -7675,6 +7685,11 @@ impl Server {
             for body in hud.placement_bodies(2) {
                 c.send(S2C_HUD, &body);
                 c.hud_sent = true;
+            }
+            // Initial op-2 HUD placements must replay any active or pre-burst
+            // `animate()` chains on the animation flush following the burst.
+            for p in &hud.placements {
+                c.anim_pending.push(p.object_id);
             }
             // Stock emits HUD vis_contents (0x00d8) right after 0x0076 and
             // before 0x003e/0x0061/0x0020/0x0008/0x0007. Publish any HUD holder
@@ -14258,5 +14273,69 @@ mod tests {
         assert_eq!(types.iter().filter(|&&t| t == S2C_SELFREF).count(), 1);
         assert_eq!(types.iter().filter(|&&t| t == S2C_REFBIND).count(), 1);
         assert_eq!(types.iter().filter(|&&t| t == S2C_CLIENTBIND).count(), 1);
+    }
+
+    #[test]
+    fn hud_animations_cached_before_world_burst_replay_after_sent_refresh() {
+        use super::super::animate::S2C_ANIMATE;
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let addr = server.local_addr().unwrap();
+
+        // A looping HUD animation already exists in server.animations (e.g. from
+        // Visit 1 before reconnect) and a second HUD atom is animated during
+        // /client/New while the new connection still has sent_refresh == false.
+        server.send_animation_frames(vec![anim_input(701, &[(1, b"A", b"B")])], 10.0);
+
+        let mut peer = MockClient::login(&mut server, addr);
+        let login = server.take_logins().pop().unwrap();
+        assert!(server.bind_vm_client(login.connection, 19));
+        let hud = WireHud {
+            placements: vec![
+                super::super::wire::WireHudPlacement {
+                    object_id: 701, ref_id: 41, key: 1, ver: 1, appid: 11, kind: 2, icon: 0,
+                },
+                super::super::wire::WireHudPlacement {
+                    object_id: 702, ref_id: 42, key: 1, ver: 1, appid: 12, kind: 2, icon: 0,
+                },
+            ],
+            appearances: vec![
+                (11, vec![11, 0, 0, 0, 1]),
+                (12, vec![12, 0, 0, 0, 2]),
+            ],
+        };
+        server.update_client_hud(login.connection, hud);
+        // Animation queued while !sent_refresh must remain cached and pending.
+        server.send_animation_frames(vec![anim_input(702, &[(2, b"C", b"D")])], 12.0);
+        assert!(!server.clients[0].sent_refresh);
+
+        // Now release the world burst and run the post-burst animation pass.
+        let target = ViewTarget {
+            mob: 900, eye: 900, pos: Some((8, 5, 0)), dir: 2,
+            view: (3, 3), eye_perspective: false, mob_mapped: true,
+        };
+        assert!(server.bind_target(login.connection, target, None));
+        assert!(server.clients[0].sent_refresh);
+        server.send_animation_frames(Vec::new(), 12.0);
+        server.poll(Duration::ZERO).unwrap();
+
+        let frames = peer.read_until(S2C_ANIMATE);
+        // Drain any remaining S2C_ANIMATE in the same burst.
+        let mut anim_refs: Vec<u32> = frames.iter()
+            .filter(|(t, _)| *t == S2C_ANIMATE)
+            .map(|(_, b)| le32(&b[1..5]).unwrap())
+            .collect();
+        if anim_refs.len() < 2 {
+            for (t, b) in peer.read_until(S2C_ANIMATE) {
+                if t == S2C_ANIMATE {
+                    anim_refs.push(le32(&b[1..5]).unwrap());
+                }
+            }
+        }
+        anim_refs.sort_unstable();
+        assert_eq!(anim_refs, vec![41, 42], "both cached and pre-burst HUD animations must emit after world burst");
     }
 }
