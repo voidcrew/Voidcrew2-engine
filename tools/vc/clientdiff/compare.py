@@ -50,7 +50,7 @@ LINK_TYPES = {0x0016, 0x0090, 0x00bf}
 # Types whose decoded fields the content layer compares: a difference in their count is packaging unless the
 # content layer also reports one.
 CONTENT_TYPES = {0x0011, 0x0027, 0x0033, 0x0034, 0x0035, 0x0037, 0x0038, 0x003b, 0x003e, 0x006a, 0x006c, 0x006d, 0x0070, 0x0071,
-                 0x0076, 0x0084, 0x008d, 0x00a7, 0x00a8, 0x00a9, 0x00af, 0x00b1, 0x00b2, 0x00b4, 0x00e2, 0x00ef, 0x00f0, 0x00fe, 0x0092,
+                 0x0076, 0x0084, 0x008d, 0x009f, 0x00a7, 0x00a8, 0x00a9, 0x00af, 0x00b1, 0x00b2, 0x00b4, 0x00e2, 0x00ef, 0x00f0, 0x00fe, 0x0092,
                  0x0062, 0x003f, 0x0079, 0x00c8, 0x0072}
 # Map and appearance traffic: what a tile or an atom looks like. Its content is the map picture, which this
 # comparison does not rebuild; counts and rates are compared.
@@ -99,6 +99,7 @@ class Run:
         self.verbs = set()          # verb names defined via 0x0011 in the session
         self.player_name = None     # randomized character name for this run, normalized to <player>
         self.server_marks = []
+        self.visit_ends = {}        # visit -> end detail
         self.read()
         self.detect_player_name()
         self.decode()
@@ -128,32 +129,43 @@ class Run:
     # ---- reading ----
     def read(self):
         path = self.folder / "client-sequence.jsonl"
-        phase = "login"
-        begun = None        # (phase, ms) of the open span
-        last_ms = 0.0
+        visit_phase = {}
+        visit_begun = {}        # visit -> (phase, ms) of the open span
+        visit_last_ms = {}      # visit -> last ms
+        raw_frames = []         # (visit, seq_idx, phase, ms, typ, len, body)
+        seq_idx = 0
         with path.open(encoding="utf-8") as stream:
             for line in stream:
                 if not line.endswith("\n"):
                     break
                 row = json.loads(line)
+                visit = row.get("visit", 1)
                 event = row.get("event")
-                ms = row.get("ms", last_ms)
+                ms = row.get("ms", visit_last_ms.get(visit, 0.0))
                 if event == "connect":
-                    if begun:
-                        self.spans[begun[0]] += (last_ms - begun[1]) / 1000.0
-                    phase = "login" if row["visit"] == 1 else "relogin"
+                    phase = ("login" if visit == 1 else
+                             "relogin" if visit == 2 else
+                             "replace_login" if visit == 3 else f"relogin_{visit}")
+                    visit_phase[visit] = phase
                     self.enter(phase)
-                    begun = (phase, 0.0)
-                    last_ms = 0.0
+                    visit_begun[visit] = (phase, 0.0)
+                    visit_last_ms[visit] = 0.0
                     continue
                 if event == "end":
+                    self.visit_ends[visit] = row.get("detail", "")
+                    if visit in visit_begun:
+                        p0, ms0 = visit_begun.pop(visit)
+                        self.spans[p0] += max(0.0, (visit_last_ms.get(visit, ms0) - ms0) / 1000.0)
                     continue
+                phase = visit_phase.get(visit, "login")
                 if event == "mark":
-                    if begun:
-                        self.spans[begun[0]] += (ms - begun[1]) / 1000.0
+                    if visit in visit_begun:
+                        p0, ms0 = visit_begun[visit]
+                        self.spans[p0] += max(0.0, (ms - ms0) / 1000.0)
                     phase = row["detail"]
+                    visit_phase[visit] = phase
                     self.enter(phase)
-                    begun = (phase, ms)
+                    visit_begun[visit] = (phase, ms)
                 elif event == "server-mark":
                     self.server_marks.append((phase, row["detail"].split()[1] if len(row["detail"].split()) > 1 else row["detail"]))
                 elif event:
@@ -164,10 +176,13 @@ class Run:
                         self.sent[(phase, typ)] += 1
                     else:
                         body = bytes.fromhex(row["hex"]) if "hex" in row else None
-                        self.frames.append((phase, row["visit"], ms, typ, row["len"], body))
-                last_ms = max(last_ms, ms)
-        if begun:
-            self.spans[begun[0]] += (last_ms - begun[1]) / 1000.0
+                        raw_frames.append((visit, seq_idx, phase, ms, typ, row["len"], body))
+                        seq_idx += 1
+                visit_last_ms[visit] = max(visit_last_ms.get(visit, 0.0), ms)
+        for visit, (p0, ms0) in visit_begun.items():
+            self.spans[p0] += max(0.0, (visit_last_ms.get(visit, ms0) - ms0) / 1000.0)
+        raw_frames.sort(key=lambda item: (item[0], item[1]))
+        self.frames = [(phase, visit, ms, typ, length, body) for visit, _idx, phase, ms, typ, length, body in raw_frames]
 
     def enter(self, phase):
         if phase not in self.phases:
@@ -259,6 +274,12 @@ class Run:
                     if head["explicit_eye"] is not None and head["explicit_eye"] != explicit_eye:
                         explicit_eye = head["explicit_eye"]
                         self.event(phase, "eye mode", "explicit eye" if explicit_eye else "follows mob", "")
+                    if head["flags"] & 0x08:
+                        has_xy = head["eye_x"] is not None and head["eye_y"] is not None
+                        f40 = ("area" if head.get("area_ref", 0) != 0 else "zero") if (head["flags"] & 0x40) else "none"
+                        self.event(phase, "worldstate viewport",
+                                   f"eye_xy={has_xy} f40={f40}",
+                                   f"flags=0x{head['flags']:02x}")
                 elif typ == 0x0026:
                     look_id = int.from_bytes(body[:4], "little")
                     if looks.get(look_id) == body:
@@ -406,6 +427,13 @@ class Run:
                 elif typ == 0x00fe:
                     for _resource, name in wire.browse_rsc(body):
                         self.event(phase, "file sent for a page", mask(name), name)
+                elif typ == 0x009f:
+                    offer = wire.resource_offer(body)
+                    if offer["pkt"] == 0:
+                        name = offer["name"].strip()
+                        action = offer["action"]
+                        self.event(phase, "resource offer", f"{action} | {name}",
+                                   f"compressed={offer['compressed']} plain={offer['plain_size']}")
                 elif typ == 0x0011:
                     r = wire.R(body)
                     while not r.empty():
@@ -708,6 +736,13 @@ class Comparison:
                 low, high = band(stock)
                 if outside(ours, low, high, 0):
                     rows.append((phase, typ, stock, ours))
+        for visit in sorted({v for run in (*self.stocks, self.ours) for v in run.visit_ends}):
+            s_ends = [s.visit_ends.get(visit, "") for s in self.stocks]
+            o_end = self.ours.visit_ends.get(visit, "")
+            if len(set(s_ends)) == 1 and o_end != s_ends[0]:
+                self.add(f"content/visit_end/differs/visit_{visit}", "content", "a",
+                         f"visit {visit} close reason differs",
+                         stock=s_ends[0] or "(still open)", ours=o_end or "(still open)")
         self.tables["sent"] = rows
 
     # ---- types ----
@@ -785,7 +820,7 @@ class Comparison:
     # ---- order ----
     def order(self):
         rows = []
-        for phase in ("login", "joined", "relogin"):
+        for phase in ("login", "joined", "relogin", "replace_login"):
             if phase not in self.phases():
                 continue
             orders = [s.first_seen(phase) for s in self.stocks]

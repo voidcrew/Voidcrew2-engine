@@ -91,6 +91,10 @@ def script():
     s += ["mark quit", "reconnect 3"]
     s += ["wait-mark returned 180", "mark returned", "idle 10"]
     s += ["mark return_walk", "walk east", "idle 0.5", "walk west", "idle 0.5", "speak Back again", "idle 4"]
+    # replace a live link while still aboard the ship: a second connection with the same guest takes over
+    s += ["mark replace", "replace"]
+    s += ["wait-mark returned 180", "mark replaced", "idle 10"]
+    s += ["mark replace_walk", "walk east", "idle 0.5", "walk west", "idle 0.5", "speak Replaced link", "idle 4"]
     s += ["mark end", *step("end"), "idle 60", "stop"]
     return s
 
@@ -102,13 +106,13 @@ def script():
 RATE_PHASES = {
     "walking": ("walk", "walk_keys", "planet_walk", "planet_keys", "shift_walk", "ctrl_walk", "alt_walk"),
     "keys": ("shift_hold", "ctrl_hold", "alt_hold"),
-    "idle": ("idle", "lobby", "charted", "aloft", "returned"),
+    "idle": ("idle", "lobby", "charted", "aloft", "returned", "replaced"),
 }
 
 
 def variable(phase):
     """A phase that lasts as long as the server needs, or that starts before the script can mark it."""
-    return phase.endswith("_wait") or phase in ("login", "relogin", "quit", "end")
+    return phase.endswith("_wait") or phase in ("login", "relogin", "replace_login", "quit", "replace", "end")
 
 
 if __name__ == "__main__":
