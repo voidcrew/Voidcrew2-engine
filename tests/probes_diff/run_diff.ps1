@@ -745,10 +745,10 @@ foreach ($pd in $(if ($runInline) { $probeDirs } else { @() })) {
                 [pscustomobject]@{ Name = $_; Num = $n }
             } | Sort-Object Num)
         foreach ($tp in $ourTProcs) {
-            if (-not ($labels | ForEach-Object { $_.ToLowerInvariant() }) -contains $tp.Name) { $labels.Add($tp.Name) }
+            if (($labels | ForEach-Object { $_.ToLowerInvariant() }) -notcontains $tp.Name) { $labels.Add($tp.Name) }
         }
         foreach ($k in $specs.Keys) {
-            if (-not ($labels | ForEach-Object { $_.ToLowerInvariant() }) -contains $k) { $labels.Add($k) }
+            if (($labels | ForEach-Object { $_.ToLowerInvariant() }) -notcontains $k) { $labels.Add($k) }
         }
     }
 
