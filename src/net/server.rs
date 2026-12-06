@@ -2321,6 +2321,14 @@ const CACHE_SLACK: u16 = 4;
 const DOOR_LOGIN_LIMIT: Duration = Duration::from_secs(15);
 const DOOR_GAME_CHECK_LIMIT: Duration = Duration::from_secs(30);
 
+/// A dispatched input waiting for the socket write that delivers its response.
+struct PendingLatency {
+    received: Instant,
+    kind: &'static str,
+    trace: Option<crate::input_trace::CommandTrace>,
+    target_written: Option<u64>,
+}
+
 /// Transport and host policy survive a round. All per-world references are
 /// dropped before the next DMB is opened.
 pub(crate) struct RebootLinks {
@@ -2434,7 +2442,7 @@ pub struct Server {
     particles_live: bool,
     pending_tiles: super::wire::PendingTiles,
     /// Dispatched commands whose response flush has not happened yet.
-    pending_latency: HashMap<u64, Vec<(Instant, &'static str, Option<crate::input_trace::CommandTrace>)>>,
+    pending_latency: HashMap<u64, Vec<PendingLatency>>,
     last_log_flush: Option<Instant>,
     /// Per-link rate limiter for default per-message diagnostics.
     diag_log: super::log_limit::LinkDiagLimiter,
@@ -3751,7 +3759,55 @@ impl Server {
         kind: &'static str,
         trace: Option<crate::input_trace::CommandTrace>,
     ) {
-        self.pending_latency.entry(connection).or_default().push((received, kind, trace));
+        self.pending_latency.entry(connection).or_default().push(PendingLatency {
+            received,
+            kind,
+            trace,
+            target_written: None,
+        });
+    }
+
+    fn anchor_pending_latency(&mut self) {
+        if self.pending_latency.is_empty() {
+            return;
+        }
+        for client in &self.clients {
+            if let Some(entries) = self.pending_latency.get_mut(&client.conn_id) {
+                let end = client.out.written.saturating_add(client.out.len() as u64);
+                for entry in entries {
+                    entry.target_written.get_or_insert(end);
+                }
+            }
+        }
+    }
+
+    fn complete_pending_latency(&mut self) {
+        if self.pending_latency.is_empty() {
+            return;
+        }
+        let written_by_conn: HashMap<u64, u64> = self
+            .clients
+            .iter()
+            .map(|c| (c.conn_id, c.out.written))
+            .collect();
+        self.pending_latency.retain(|conn_id, entries| {
+            let Some(&written) = written_by_conn.get(conn_id) else {
+                return false;
+            };
+            let mut remaining = Vec::new();
+            for entry in entries.drain(..) {
+                if entry.target_written.is_some_and(|target| written >= target) {
+                    crate::latency::record(entry.kind, entry.received.elapsed());
+                    if let Some(trace) = entry.trace {
+                        trace.record("flush_boundary", None, 0, None, None);
+                    }
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            *entries = remaining;
+            !entries.is_empty()
+        });
     }
 
     /// Verbs and arrow-key steps decoded since the previous poll, in the
@@ -6686,6 +6742,7 @@ impl Server {
         }
 
         let flush_time = self.now_instant();
+        self.anchor_pending_latency();
         // 3. Keepalives and writes. A client that reached EOF may still have
         //    queued replies (for example the handshake answer); flush those too.
         let has_world = self.world.is_some();
@@ -6777,14 +6834,7 @@ impl Server {
         }
         self.flush_log_limiters();
 
-        if !self.pending_latency.is_empty() {
-            for (_, entries) in self.pending_latency.drain() {
-                for (received, kind, trace) in entries {
-                    crate::latency::record(kind, received.elapsed());
-                    if let Some(trace) = trace { trace.record("flush_boundary", None, 0, None, None); }
-                }
-            }
-        }
+        self.complete_pending_latency();
         crate::latency::maybe_report();
 
         if !had_work {
@@ -7901,8 +7951,9 @@ impl Server {
             }
             C2S_APPEARANCE_DROPPED => {
                 // The client freed these; resend each the next time it is named.
+                let limit = self.config.client_limits.max_ids_per_message;
                 let c = &mut self.clients[idx];
-                for appid in body.chunks_exact(4).filter_map(le32) {
+                for appid in body.chunks_exact(4).take(limit).filter_map(le32) {
                     c.sent_appids.remove(&appid);
                 }
             }
@@ -13889,5 +13940,62 @@ mod tests {
             }
         }
         assert_eq!(seen, (1u32..=80).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn appearance_dropped_respects_max_ids_per_message() {
+        let mut limits = ClientLimits::default();
+        limits.max_ids_per_message = 4;
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            client_limits: limits,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        let conn = server.take_logins().pop().unwrap().connection;
+        assert!(server.bind_vm_client(conn, 1));
+        for id in 1u32..=8 {
+            server.clients[0].sent_appids.insert(id);
+        }
+        let mut body = Vec::new();
+        for id in 1u32..=8 {
+            body.extend_from_slice(&id.to_le_bytes());
+        }
+        client.send(&mut server, C2S_APPEARANCE_DROPPED, &body);
+        assert_eq!(server.clients[0].sent_appids.len(), 4);
+        for id in 1u32..=4 {
+            assert!(!server.clients[0].sent_appids.contains(&id));
+        }
+        for id in 5u32..=8 {
+            assert!(server.clients[0].sent_appids.contains(&id));
+        }
+    }
+
+    #[test]
+    fn pending_latency_waits_for_partial_write_until_out_written_reaches_target() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let _client = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        server.clients[0].out.clear();
+        server.clients[0].out.extend_from_slice(&[0u8; 100]);
+        let start_written = server.clients[0].out.written;
+
+        server.note_command_dispatched(conn, Instant::now(), "test_partial", None);
+        server.anchor_pending_latency();
+        assert_eq!(server.pending_latency[&conn][0].target_written, Some(start_written + 100));
+
+        // Partial write (40 of 100 bytes): entry stays pending.
+        server.clients[0].out.consume(40);
+        server.complete_pending_latency();
+        assert_eq!(server.pending_latency.get(&conn).map(Vec::len), Some(1));
+
+        // Completing the remaining 60 bytes drains the entry.
+        server.clients[0].out.consume(60);
+        server.complete_pending_latency();
+        assert!(!server.pending_latency.contains_key(&conn));
     }
 }
