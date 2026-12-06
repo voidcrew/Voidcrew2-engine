@@ -932,6 +932,9 @@ struct MapLink {
     anim_pending: Vec<u32>,
     /// Delivery in this animation pass suppresses only its later cached replay.
     anim_delivered: HashSet<u32>,
+    /// `flick()` calls received before `sent_refresh` (e.g. lobby HUD buttons in
+    /// `mob/Login`), flushed once the world burst publishes HUD and map records.
+    pending_flicks: Vec<(u32, u8, FlickIcon)>,
     /// The VM has supplied this connection's login mob position. Production
     /// servers must not send the world burst before this happens; otherwise the
     /// desktop centres the map on the snapshot's pre-login fallback position.
@@ -1162,6 +1165,7 @@ impl MapLink {
             identity_body: None,
             anim_pending: Vec::new(),
             anim_delivered: HashSet::new(),
+            pending_flicks: Vec::new(),
             player_ready: false,
             pending_world: false,
             world_requested: None,
@@ -5913,10 +5917,15 @@ impl Server {
     pub fn send_flick(&mut self, targets: &[u32], object: u32, kind: u8, effect: &FlickIcon) {
         let world = self.world.as_ref();
         for c in &mut self.clients {
-            if !c.sent_refresh {
+            if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
                 continue;
             }
-            if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
+            if !c.sent_refresh {
+                if matches!(c.phase, Phase::Active | Phase::StartingClient)
+                    && c.pending_flicks.len() < 64
+                {
+                    c.pending_flicks.push((object, kind, effect.clone()));
+                }
                 continue;
             }
             if c.plan.is_some() {
@@ -7900,6 +7909,9 @@ impl Server {
         c.reset_records();
         for o in &map_items {
             c.hold(super::ids::Table::for_kind(o.kind), o);
+        }
+        for (object, kind, effect) in std::mem::take(&mut c.pending_flicks) {
+            c.flick(Some(snapshot), object, kind, &effect);
         }
         let c = &mut c.map;
         let sent = c.view.get_or_insert_with(|| ClientView::from_viewport(0, x, y, z, dir, viewport));
@@ -14514,5 +14526,42 @@ mod tests {
             let c3 = frames3.iter().find(|(t, _)| *t == S2C_CONTENTS).expect("remove 0x000a");
             assert_eq!(c3.1, contents_delta(&[obj_ref], &[], &[mob_ref], &[]));
         });
+    }
+
+    #[test]
+    fn pre_burst_flick_on_hud_button_flushes_after_world_burst() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let addr = server.local_addr().unwrap();
+
+        let mut peer = MockClient::login(&mut server, addr);
+        let login = server.take_logins().pop().unwrap();
+        assert!(server.bind_vm_client(login.connection, 31));
+        let hud = WireHud {
+            placements: vec![super::super::wire::WireHudPlacement {
+                object_id: 801, ref_id: 55, key: 1, ver: 1, appid: 14, kind: 2, icon: 9,
+            }],
+            appearances: vec![(14, vec![14, 0, 0, 0, 1])],
+        };
+        server.update_client_hud(login.connection, hud);
+
+        // flick() during /mob/dead/new_player/Login before sent_refresh queues instead of dropping.
+        server.send_flick(&[31], 801, 2, &FlickIcon::State("character_setup_enabled".into()));
+        assert_eq!(server.clients[0].pending_flicks.len(), 1);
+
+        let target = ViewTarget {
+            mob: 900, eye: 900, pos: Some((8, 5, 0)), dir: 2,
+            view: (3, 3), eye_perspective: false, mob_mapped: true,
+        };
+        assert!(server.bind_target(login.connection, target, None));
+        server.poll(Duration::ZERO).unwrap();
+
+        let frames = peer.read_until(S2C_FLICK_STATE);
+        assert!(frames.iter().any(|(t, b)| *t == S2C_FLICK_TARGET && b == &flick_target(2, 55, 1, 14)));
+        assert!(frames.iter().any(|(t, b)| *t == S2C_FLICK_STATE && b == &flick_state("character_setup_enabled", 2, 55, 9, 1)));
+        assert!(server.clients[0].pending_flicks.is_empty());
     }
 }
