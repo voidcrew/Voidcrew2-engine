@@ -1863,9 +1863,11 @@ impl<'a> Vm<'a> {
         let mut retired_objects = 0;
         let mut retired_lists = 0;
         let mut exhausted = false;
-        let slice_ms = if unloading { 5 } else { 7 };
-        // Finish an entire object/list scheduling group before yielding.
-        let clock_interval = if unloading { 16 } else { 128 };
+        let slice_budget = std::time::Duration::from_millis(if unloading { 5 } else { 7 });
+        // Finish an entire object/list scheduling group before yielding, and
+        // recheck immediately after any DM Del callback.
+        const CLOCK_INTERVAL: usize = 16;
+        let mut check_clock = false;
         static TEST_BATCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let batch = *TEST_BATCH.get_or_init(|| std::env::var("RUSTYOND_TEST_GC_BATCH")
             .ok().map_or(131072, |n| n.parse::<usize>().expect("invalid test GC batch").max(1)));
@@ -1875,11 +1877,12 @@ impl<'a> Vm<'a> {
                 self.gc_limit("tick candidate limit");
                 break;
             }
-            if i != 0 && i % clock_interval == 0 && start.elapsed() >= std::time::Duration::from_millis(slice_ms) {
+            if i != 0 && (i % CLOCK_INTERVAL == 0 || check_clock) && start.elapsed() >= slice_budget {
                 self.world.ref_counts.borrow_mut().budget_stops += 1;
                 self.gc_limit("tick time budget");
                 break;
             }
+            check_clock = false;
             // Lists carry the outgoing references. Give them most of a slice
             // while allowing standalone datums to make progress every tick.
             let Some(v) = self.world.ref_counts.borrow_mut().large.as_mut().and_then(|p| p.pop(i % 16 == 0)) else {
@@ -1936,6 +1939,7 @@ impl<'a> Vm<'a> {
                 self.begin_soft_del(id);
                 let f = frame.get_or_insert_with(|| self.standalone_frame(WORLD, 0));
                 self.collector_del(proc, v, f);
+                check_clock = true;
                 // The callback can acquire any other pending value, even in an
                 // uncounted native slot, or park another continuation.
                 let Ok(fresh) = self.tick_roots() else { retry.push(v); break };
