@@ -25,7 +25,10 @@ def summarize_look(looks, appid, static_res, depth=0):
         "pixel": a["pixel"],
         "color": a["color"],
         "af": a["appearance_flags"],
-        "pointers": [p if isinstance(p, int) else "look" for p in a["pointers"]],
+        "pointers": [
+            p if isinstance(p, int) else (2 if p[1] == 0xffff else summarize_look(looks, p[1], static_res, depth + 1))
+            for p in a["pointers"]
+        ],
         "filters": [
             {k: v for k, v in f.items() if k not in ("id", "mask", "flags")}
             for f in (a.get("filters") or [])

@@ -89,7 +89,7 @@
 /client/Topic(href, list/args)
 	if(!args["imgov"])
 		return ..()
-	var/turf/anchor = get_turf(mob)
+	var/turf/anchor = mob.loc
 	switch(args["imgov"])
 		if("setup")
 			held_imgs = list()

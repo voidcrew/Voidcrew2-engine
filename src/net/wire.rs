@@ -3262,7 +3262,6 @@ pub(super) fn image_appearance_body<'a>(
     record.text = String::new();
     let overrides = field_any(source, object_id, "override").is_some_and(|v| v.truthy());
     record.word = 0x04 | if overrides { IMAGE_OVERRIDE_BIT } else { 0 };
-    record.pointers = [Pointer::Number(0); 3];
     for (slot, name) in record.pointers.iter_mut().zip(POINTER_FIELDS) {
         if let Some(value) = field_any_live(source, object_id, name) {
             *slot = cursor_pointer(source, resources, value, sink);
@@ -6744,7 +6743,17 @@ mod tests {
             world.finish_overlay_publication();
 
             let parent = AppearanceRecord::decode(&parent_body, false).expect("decode parent");
-            assert_eq!(parent.pointers, [Pointer::Number(2), Pointer::Number(0), Pointer::Number(0)]);
+            assert_eq!(parent.pointers, [Pointer::Number(2), Pointer::Number(0), Pointer::Number(1)]);
+            let drop_ptr_id = vm.alloc_name("mouse_drop_pointer");
+            vm.heap().set(image, drop_ptr_id, Val::num(0.0));
+            let cleared_fields = vm.fields_of(image);
+            let cleared_rec = RecordedAppearance { vm, object: image, fields: &cleared_fields, filters: &[] };
+            let mut cleared_sink = LiveOverlays::new(&mut world);
+            let cleared_body = image_appearance_body(&cleared_rec, &[], image, 0, &mut cleared_sink).expect("cleared");
+            drop(cleared_sink);
+            let cleared = AppearanceRecord::decode(&cleared_body, false).expect("decode cleared");
+            assert_eq!(cleared.pointers, [Pointer::Number(2), Pointer::Number(0), Pointer::Number(0)]);
+            world.finish_overlay_publication();
             assert_eq!(parent.overlays.len(), 1);
             assert_eq!(parent.underlays.len(), 1);
             let ov_id = parent.overlays[0];
