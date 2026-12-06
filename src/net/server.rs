@@ -7672,10 +7672,52 @@ impl Server {
                 c.send_appearance(snapshot, body);
                 c.sent_appids.insert(*id);
             }
-            let body = hud.placement_body(2);
-            if !body.is_empty() {
+            for body in hud.placement_bodies(2) {
                 c.send(S2C_HUD, &body);
                 c.hud_sent = true;
+            }
+            // Stock emits HUD vis_contents (0x00d8) right after 0x0076 and
+            // before 0x003e/0x0061/0x0020/0x0008/0x0007. Publish any HUD holder
+            // whose vis_contents children are already known (e.g. HUD screen
+            // atoms); holders naming map/off-cache atoms wait for flush_vis_contents.
+            let mut hud_vis = Vec::new();
+            for p in &hud.placements {
+                let Some(holder) = self.vis.holders.get(&p.object_id) else { continue };
+                if holder.items.is_empty() { continue; }
+                let mut items = Vec::with_capacity(holder.items.len());
+                let mut complete = true;
+                for item in &holder.items {
+                    match *item {
+                        VisEntry::Movable(child) => {
+                            if let Some((table, reference)) = c.known_vis_ref(child) {
+                                let kind = if table == Table::Mob { super::vis::VIS_MOB } else { super::vis::VIS_OBJ };
+                                items.push(super::vis::VisItem { kind, value: reference });
+                            } else {
+                                complete = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                if complete {
+                    let kind = if Table::for_wire_kind(p.kind) == Table::Mob {
+                        super::vis::VIS_MOB
+                    } else {
+                        super::vis::VIS_OBJ
+                    };
+                    let rec = super::vis::VisRecord::Atom { kind, reference: p.ref_id, items };
+                    c.vis_sent.insert(p.object_id, rec.clone());
+                    hud_vis.push(rec);
+                }
+            }
+            if !hud_vis.is_empty() {
+                for body in super::vis::cell_refresh_bodies(&hud_vis) {
+                    c.send(S2C_VIS_REFRESH, &body);
+                }
             }
         }
         c.send(0x003e, &snapshot.bounds_body_with(true, viewport));
