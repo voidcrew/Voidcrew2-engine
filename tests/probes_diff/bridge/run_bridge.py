@@ -66,6 +66,7 @@ def main():
         "fraction": "rustdream: rd_test_values: argument 1 must be an integer in i64 range",
         "spec_key": "rustdream: rd_test_values: unknown spec key 'typo'",
         "typed_values": 1, "list_copy": 1, "spec_copy": 1, "alist_order": 1,
+        "proc_owner": 1, "image_inherits_code": 1, "proc_body_limit": 1,
         "panic": "rustdream: rd_test_panic: internal error", "after_panic": 1,
     })
     check_world(exe, "capability filter", dict(env, RUSTYOND_BRIDGE_TEST="0",

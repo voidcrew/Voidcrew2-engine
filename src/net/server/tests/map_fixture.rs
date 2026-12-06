@@ -221,7 +221,11 @@ fn fixture(
             server.flush_image_frames();
         }
         if pass == 2 && clients >= 3 {
-            server.clients[2].publish(|link| link.skin_installed());
+            server.clients[2].publish(|link| {
+                link.mark_skin_installed();
+                let mut pending = std::mem::take(&mut link.pending_ui).into_iter();
+                assert!(link.release_frames_until_file(&mut pending).is_none());
+            });
         }
         for c in &mut server.clients {
             c.send(S2C_OUTPUT, &[pass as u8]);

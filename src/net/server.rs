@@ -34,6 +34,11 @@ use crate::runtime::{MapMutation, Val, Vm};
 /// Stock DD streams resource bundles in ~512 KiB packets. Small chunks work on
 /// the wire but need tens of thousands of client pulls for TG's RSC.
 const RES_CHUNK: usize = 512 * 1024;
+/// Recent `/client` appearances kept pinned per connection so toggling
+/// `mouse_pointer_icon` (e.g. Shift-examine), `color`, or `verbs` across ticks
+/// rebinds the cached appid with `0x0038` instead of freeing, recycling, and
+/// resending the full `/client` `0x0026`.
+const CLIENT_DESKTOP_CACHE_LIMIT: usize = 8;
 /// DD's empty obj/mob table refresh after an image or animation changes a
 /// client's view: flags 1 and all ten record counts zero (byond-re 101e6040,
 /// 101e4d00, 101d5b40). The client re-evaluates the cached appearances without
@@ -452,6 +457,9 @@ pub struct ServerConfig {
     pub listen: SocketAddr,
     /// Hold member identities outside the VM until a trusted verdict exists.
     pub require_hub_cert: bool,
+    /// Exercise the post-verification constructor on a private loopback world.
+    /// This option only delays an otherwise ordinary login.
+    pub hold_loopback_constructor: bool,
     pub(crate) door: Option<super::door::Settings>,
     /// Server protocol major version reported in the handshake reply.
     pub version: u32,
@@ -490,6 +498,7 @@ impl Default for ServerConfig {
             listen: "127.0.0.1:4000".parse().unwrap(),
             door: None,
             require_hub_cert: false,
+            hold_loopback_constructor: false,
             version: 516,
             world_flags: 0x2100,
             control_freak: 0,
@@ -515,6 +524,9 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    pub(crate) fn waits_for_client_new(&self) -> bool {
+        self.door.is_some() || (self.listen.ip().is_loopback() && self.hold_loopback_constructor)
+    }
     fn strict_login(&self) -> bool { self.require_hub_cert || self.door.is_some() }
 }
 
@@ -703,6 +715,11 @@ struct Client {
     // surviving placements. The game thread owns these across map windows.
     hud_members: HashMap<u32, Vec<u32>>,
     desktop_appid: Option<u32>,
+    constructor_perspective: Option<bool>,
+    constructor_verbs: Vec<u16>,
+    desktop_appid_cache: VecDeque<u32>,
+    sent_verb_defs: HashSet<u16>,
+    sent_client_dir: Option<u8>,
     identity_members: Vec<u32>,
     show_popup_menus: bool,
     show_verb_panel: bool,
@@ -717,6 +734,43 @@ impl std::ops::Deref for Client {
 
 impl std::ops::DerefMut for Client {
     fn deref_mut(&mut self) -> &mut MapLink { &mut self.map }
+}
+
+enum PendingUi {
+    Frame(Vec<u8>),
+    BrowserFile(Box<FileOffer>),
+}
+
+impl std::fmt::Debug for PendingUi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Frame(bytes) => bytes.fmt(f),
+            Self::BrowserFile(file) => f.debug_struct("BrowserFile")
+                .field("rid", &file.rid).field("offer", &file.body)
+                .field("bytes", &file.pending_bytes()).finish(),
+        }
+    }
+}
+
+struct FileOffer {
+    rid: u32,
+    body: Vec<u8>,
+    transfer: Option<Transfer>,
+    slots: usize,
+}
+
+impl FileOffer {
+    fn pending_bytes(&self) -> usize {
+        size_of::<Self>() + self.body.len() + self.transfer.as_ref().map_or(0, |t| t.held_file_bytes)
+    }
+
+    fn send(self, client: &mut Client) {
+        if let Some(transfer) = self.transfer {
+            client.offer_transfer(self.rid, transfer, self.body, self.slots);
+        } else {
+            client.send(S2C_RESOURCE, &self.body);
+        }
+    }
 }
 
 struct MapLink {
@@ -738,7 +792,7 @@ struct MapLink {
     /// UI frames the VM emits during client login. DreamSeeker has no skin yet
     /// at that point, so winsets would produce "Element ... not found" and the
     /// browse bodies would be dropped. They are replayed once 0x00af is sent.
-    pending_ui: Vec<Vec<u8>>,
+    pending_ui: Vec<PendingUi>,
     pending_ui_bytes: usize,
     pending_ui_dropped: usize,
     skin_sent: bool,
@@ -928,6 +982,12 @@ fn skin_control(typ: u16) -> bool {
     matches!(typ, S2C_WINSET | S2C_WINGET | S2C_WINCLONE | S2C_WINSHOW)
 }
 
+/// Targeted constructor output that can wait for the game to accept the player.
+/// The sound manifest, world timing and game skin are negotiated independently.
+fn constructor_output(typ: u16) -> bool {
+    matches!(typ, S2C_TEXT_OUTPUT | S2C_SOUND | S2C_CLIENT_DIR | S2C_LINK | S2C_CONTROL_FREAK)
+}
+
 /// Typed wire ref DD writes in an explicit eye descriptor. The eye is an
 /// ordinary map atom, so its ref comes from the table its visual kind uses and
 /// its tag is that atom's DM value tag (2 obj, 3 mob); without a published
@@ -960,7 +1020,7 @@ impl Client {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
         let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), sent_verb_defs: HashSet::new(), sent_client_dir: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig) {
@@ -1199,7 +1259,8 @@ impl MapLink {
     // order until the game accepts the client; its constructor can still set
     // controls and ask the installed skin for a synchronous property.
     fn hold_ui(&self, typ: u16) -> bool {
-        skin_dependent(typ) && (!self.skin_sent ||
+        (self.phase == Phase::StartingClient && (constructor_output(typ) || (typ == S2C_TIMING && !self.timing_sent))) ||
+            skin_dependent(typ) && (!self.skin_sent ||
             (self.phase == Phase::StartingClient && !skin_control(typ)))
     }
 
@@ -1246,7 +1307,7 @@ impl MapLink {
             }
             if self.hold_ui(typ) {
                 self.pending_ui_bytes += frame.len();
-                self.pending_ui.push(frame);
+                self.pending_ui.push(PendingUi::Frame(frame));
                 self.ui_event("held_ui", typ, plain.len());
                 self.browser_event("held", typ, plain);
                 if let Some(trace) = &mut self.trace { trace.frame(typ, plain, resource_size, None); }
@@ -1261,20 +1322,35 @@ impl MapLink {
         }
     }
 
-    fn skin_installed(&mut self) {
+    fn mark_skin_installed(&mut self) {
         self.skin_sent = true;
         self.ui_event("release_skin", S2C_SKIN_TEXT, self.pending_ui_bytes);
-        for frame in std::mem::take(&mut self.pending_ui) {
-            if self.phase == Phase::StartingClient && !matches!(
-                super::frame::peek_frame_header(&frame), Ok(Some((typ, _, _))) if skin_control(typ)
-            ) {
-                self.pending_ui.push(frame);
+    }
+
+    fn release_frames_until_file(&mut self, pending: &mut std::vec::IntoIter<PendingUi>) -> Option<FileOffer> {
+        for item in pending {
+            let frame = match item {
+                PendingUi::Frame(frame) => frame,
+                PendingUi::BrowserFile(file) => {
+                    if self.phase != Phase::Active || !self.skin_sent {
+                        self.pending_ui.push(PendingUi::BrowserFile(file));
+                    } else {
+                        self.pending_ui_bytes -= file.pending_bytes();
+                        return Some(*file);
+                    }
+                    continue;
+                }
+            };
+            let (typ, _, _) = super::frame::peek_frame_header(&frame).expect("encoded frame").expect("complete header");
+            if self.hold_ui(typ) || (typ == S2C_TIMING && !self.timing_sent) {
+                self.pending_ui.push(PendingUi::Frame(frame));
             } else {
                 self.pending_ui_bytes -= frame.len();
                 self.queue_frame(&frame);
+                let end = self.queued_write_end();
                 if !self.out_overflow && let Some(trace) = &mut self.trace
                     && let Ok(Some((typ, _, _))) = super::frame::peek_frame_header(&frame) {
-                    trace.release(typ, self.out.written + self.out.len() as u64);
+                    trace.release(typ, end);
                 }
                 if ui_events() && let Ok(Some((kind, _, _))) = super::frame::peek_frame_header(&frame)
                     && matches!(kind, S2C_BROWSE | S2C_BROWSE_RSC | S2C_OUTPUT) {
@@ -1282,6 +1358,7 @@ impl MapLink {
                 }
             }
         }
+        None
     }
 
     fn send_frames(&mut self, frames: Vec<(u16, Vec<u8>)>) {
@@ -1996,6 +2073,18 @@ impl MapLink {
 }
 
 impl Client {
+    fn skin_installed(&mut self) {
+        self.map.mark_skin_installed();
+        self.release_pending_frames();
+    }
+
+    fn release_pending_frames(&mut self) {
+        let mut pending = std::mem::take(&mut self.pending_ui).into_iter();
+        while let Some(file) = self.map.release_frames_until_file(&mut pending) {
+            file.send(self);
+        }
+    }
+
     fn login_event(&self) -> ClientLogin {
         ClientLogin {
             connection: self.conn_id, key: self.display_key.clone(), gender: self.gender.clone(), addr: self.addr,
@@ -3082,7 +3171,10 @@ impl Server {
         // Per-link retained capacity, including the caches that can grow as a
         // client moves. Shared scene versions and in-flight worker plans are excluded.
         let link_bytes: usize = self.clients.iter().map(|c| {
-            c.out.buf.capacity() + vec_bytes(&c.pending_ui) + c.pending_ui.iter().map(vec_bytes).sum::<usize>()
+            c.out.buf.capacity() + vec_bytes(&c.pending_ui) + c.pending_ui.iter().map(|entry| match entry {
+                PendingUi::Frame(frame) => vec_bytes(frame),
+                PendingUi::BrowserFile(file) => file.pending_bytes(),
+            }).sum::<usize>()
                 + map_bytes(&c.hud_members) + c.hud_members.values().map(vec_bytes).sum::<usize>()
                 + vec_bytes(&c.identity_members) + map_bytes(&c.held) + map_bytes(&c.held_by_object)
                 + map_bytes(&c.image_children) + map_bytes(&c.hud_by_ref) + map_bytes(&c.hud_by_object)
@@ -3495,6 +3587,7 @@ impl Server {
             // These acquisitions were made in the previous allocator.
             client.hud_members.clear();
             client.desktop_appid = None;
+            client.desktop_appid_cache.clear();
             client.identity_members.clear();
             if let Some(hud) = client.hud.clone() {
                 if !keep_hud {
@@ -3568,8 +3661,11 @@ impl Server {
         true
     }
 
-    /// Intern the private /client appearance after a verb or cursor change.
-    /// Each connection owns its current binding until replacement or disconnect.
+    /// Intern the private /client appearance after a verb, cursor or colour
+    /// change. Each connection pins its current binding plus a small LRU of
+    /// recent bindings until eviction or disconnect so toggling cursor or
+    /// colour across ticks rebinds with `0x0038` instead of freeing, recycling,
+    /// and resending the full `/client` `0x0026`.
     pub fn refresh_client_appearance(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u16], cursor: Val) -> Option<u32> {
         let idx = self.clients.iter().position(|c| c.vm_client == Some(object)
             && matches!(c.phase, Phase::StartingClient | Phase::Active))?;
@@ -3580,11 +3676,35 @@ impl Server {
         let (id, _, recycled) = world.intern_appearance(body);
         if recycled { stale.push(id); }
         let client = &mut self.clients[idx];
-        if let Some(old) = client.desktop_appid.replace(id) {
-            world.release_appearance(old);
-            if old == id { return Some(id); }
-        }
+        let unchanged = if client.desktop_appid == Some(id) {
+            // `desktop_appid` already owns a reference to `id`; drop the one
+            // `intern_appearance` just added.
+            world.release_appearance(id);
+            true
+        } else if client.desktop_appid.is_none() && client.sent_refresh && id == world.client_appid {
+            // The initial world burst already bound `world.client_appid`.
+            client.desktop_appid = Some(id);
+            true
+        } else {
+            if let Some(pos) = client.desktop_appid_cache.iter().position(|&cached| cached == id) {
+                client.desktop_appid_cache.remove(pos);
+                // The cache entry already owned a reference to `id`.
+                world.release_appearance(id);
+            }
+            if let Some(old) = client.desktop_appid.replace(id) {
+                client.desktop_appid_cache.push_back(old);
+                while client.desktop_appid_cache.len() > CLIENT_DESKTOP_CACHE_LIMIT {
+                    if let Some(evicted) = client.desktop_appid_cache.pop_front() {
+                        world.release_appearance(evicted);
+                    }
+                }
+            }
+            false
+        };
         for obsolete in stale { self.invalidate_appid(obsolete); }
+        if unchanged {
+            return Some(id);
+        }
         let client = &mut self.clients[idx];
         if client.phase == Phase::Active {
             let looks = self.world.as_ref()?.appearances.clone();
@@ -3601,7 +3721,10 @@ impl Server {
     /// `0x0007`, which makes the client draw its map with the new colour.
     /// Nothing is sent when the appearance comes out the same.
     pub fn refresh_client_color(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u16], cursor: Val) {
-        let before = self.clients.iter().find(|c| c.vm_client == Some(object)).and_then(|c| c.desktop_appid);
+        let world_client_appid = self.world.as_ref().map(|w| w.client_appid);
+        let before = self.clients.iter()
+            .find(|c| c.vm_client == Some(object))
+            .and_then(|c| c.desktop_appid.or_else(|| c.sent_refresh.then_some(world_client_appid).flatten()));
         let Some(id) = self.refresh_client_appearance(vm, object, verbs, cursor) else { return };
         if before == Some(id) {
             return;
@@ -4760,7 +4883,8 @@ impl Server {
             world.release_appearance(id);
         }
         if let Some(world) = &mut self.world {
-            if let Some(id) = c.desktop_appid { world.release_appearance(id); }
+            if let Some(id) = c.desktop_appid.take() { world.release_appearance(id); }
+            for id in c.desktop_appid_cache.drain(..) { world.release_appearance(id); }
             for child in c.hud_members.drain().flat_map(|(_, children)| children).chain(c.identity_members.drain(..)) {
                 world.release_after_publication(child);
             }
@@ -4778,6 +4902,16 @@ impl Server {
         }
         if report_vm_client && let Some(object) = c.vm_client {
             self.closed_clients.push(object);
+        }
+        // Behind the door every login leaves one event line. A link that never sent its
+        // login leaves this one, so a player who reached the game port and went no
+        // further can be told from one who never arrived.
+        if self.config.door.is_some() && super::door::events_enabled() {
+            match c.phase {
+                Phase::Handshake => eprintln!("[door] link closed before handshake"),
+                Phase::AwaitingLogin => eprintln!("[door] link closed before login"),
+                _ => {}
+            }
         }
         let extra = self.diag_log.take_disconnect_summary(c.conn_id);
         for line in self.conn_log.log_disconnect(label, c.addr, c.connected.elapsed(), extra, Instant::now()) {
@@ -4905,7 +5039,8 @@ impl Server {
         for c in &mut self.clients {
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
                 if !(self.lifecycle.admitted(c) ||
-                    (c.phase == Phase::StartingClient && !targets.is_empty() && skin_dependent(typ))) {
+                    (c.phase == Phase::StartingClient && !targets.is_empty() &&
+                     (skin_dependent(typ) || constructor_output(typ) || typ == S2C_TIMING))) {
                     c.browser_event("refused", typ, body);
                     if c.phase == Phase::StartingClient && ui_frame(typ) { c.ui_event("drop_admission", typ, body.len()); }
                     continue;
@@ -5885,7 +6020,7 @@ impl Server {
     pub fn send_sound(&mut self, targets: &[u32], sound: &SoundFields) {
         self.catch_up_resource_lists(targets);
         for c in &mut self.clients {
-            if !self.lifecycle.admitted(c) {
+            if !(self.lifecycle.admitted(c) || (c.phase == Phase::StartingClient && !targets.is_empty())) {
                 continue;
             }
             if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
@@ -5908,8 +6043,11 @@ impl Server {
         drop(data);
         let now = Instant::now();
         let limits = self.config.client_limits.clone();
+        let browser_document = completion.is_none() && !targets.is_empty()
+            && matches!(params.split(';').next(), Some("##action=browse_file" | "##action=output_file"));
         for c in &mut self.clients {
-            if !self.lifecycle.admitted(c) {
+            let pending_document = browser_document && c.phase == Phase::StartingClient;
+            if !self.lifecycle.admitted(c) && !pending_document {
                 continue;
             }
             if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
@@ -5925,7 +6063,7 @@ impl Server {
                 request
             } else { u32::MAX };
             let offer = file_offer(res_id, request, len, file_type, name, params);
-            if total > 1 {
+            let transfer = (total > 1).then(|| {
                 let mut transfer = Transfer::new(
                     total,
                     TransferPayload::File { packets: packets.clone(), len },
@@ -5934,9 +6072,22 @@ impl Server {
                     now,
                 );
                 transfer.request = request;
-                c.offer_transfer(res_id, transfer, offer.clone(), limits.max_active_transfers);
+                transfer
+            });
+            let offer = FileOffer { rid: res_id, body: offer, transfer, slots: limits.max_active_transfers };
+            if pending_document {
+                // Keep the bytes and the offer together in UI write order. No file
+                // is registered for pulls until the accepted link gets its offer.
+                let charge = offer.pending_bytes();
+                let needed = c.total_queued_bytes().saturating_add(charge);
+                if needed > c.out_queue_cap {
+                    c.note_out_overflow("browser file", needed);
+                    continue;
+                }
+                c.pending_ui_bytes += charge;
+                c.pending_ui.push(PendingUi::BrowserFile(Box::new(offer)));
             } else {
-                c.send(S2C_RESOURCE, &offer);
+                offer.send(c);
             }
         }
         if let Some(id) = completion.filter(|_| !delivered) {
@@ -5944,24 +6095,33 @@ impl Server {
         }
     }
 
-    /// Re-send the `0x0011` definitions for a refreshed appearance. Stock DD's
-    /// appearance sender calls ServerSendVerbMsg for every verb id before it
-    /// writes the id into the `0x0026` record, so every runtime `verbs` change
-    /// must be preceded by the matching definitions. Without this the client
-    /// resolves the verb from the login burst once, then drops it after the
-    /// appearance is rebound.
+    /// Send unseen `0x0011` definitions before a refreshed client appearance.
+    /// Stock DD's appearance sender calls ServerSendVerbMsg only for verb ids
+    /// not yet sent to the connection; re-sending already-sent ids on every
+    /// `client.verbs` write (or no-op toggle) floods `0x0011`.
     pub fn send_client_verb_definitions(&mut self, object: u32, ids: &[u16]) -> usize {
-        let frames: Vec<Vec<u8>> = ids.iter()
-            .filter_map(|id| self.config.verb_definitions.get(id).cloned())
-            .collect();
-        let sent = frames.len();
-        if let Some(client) = self.clients.iter_mut().find(|c| c.vm_client == Some(object) && c.phase == Phase::Active) {
-            for frame in frames {
-                client.send(0x0011, &frame);
+        let Some(client) = self.clients.iter_mut()
+            .find(|c| c.vm_client == Some(object) && matches!(c.phase, Phase::StartingClient | Phase::Active))
+        else {
+            return 0;
+        };
+        if client.phase == Phase::StartingClient && !client.res_listed {
+            client.constructor_verbs = ids.to_vec();
+            return 0;
+        }
+        let mut sent = 0usize;
+        for &id in ids {
+            if client.sent_verb_defs.contains(&id) {
+                continue;
             }
-            if wire_log_enabled() {
-                client.log(format!("refreshed {} verb definitions", sent));
+            if let Some(frame) = self.config.verb_definitions.get(&id) {
+                client.send(0x0011, frame);
+                client.sent_verb_defs.insert(id);
+                sent += 1;
             }
+        }
+        if sent > 0 && wire_log_enabled() {
+            client.log(format!("sent {} new verb definitions", sent));
         }
         sent
     }
@@ -6127,7 +6287,7 @@ impl Server {
     /// The first query from a door constructor starts resource negotiation.
     /// That state belongs to the socket across ticks, outside a map worker plan.
     pub(crate) fn needs_constructor_interface(&self, client: u32) -> bool {
-        self.config.door.is_some() && self.clients.iter().any(|c|
+        self.clients.iter().any(|c|
             c.vm_client == Some(client) && c.phase == Phase::StartingClient && !c.res_listed)
     }
 
@@ -6166,7 +6326,7 @@ impl Server {
         let body = measure_text_query(text, style, width, req);
         let mut delivered = false;
         for c in &mut self.clients {
-            if c.phase == Phase::Active && c.vm_client == Some(client) {
+            if matches!(c.phase, Phase::Active | Phase::StartingClient) && c.vm_client == Some(client) {
                 c.send(S2C_MEASURE_TEXT, &body);
                 delivered = true;
             }
@@ -6706,7 +6866,10 @@ impl Server {
         if self.clients[idx].phase == Phase::StartingClient {
             // IsBanned accepted this player. Only the resource loader and replies
             // to this link's skin queries may run while client/New is parked.
-            if self.clients[idx].res_listed && matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET | C2S_KEEPALIVE | C2S_SYNC_MARKER) {
+            // Both queries register their owning VM client before sending. A
+            // constructor can ask them even before it needs the resource list.
+            let query_reply = matches!(typ, C2S_MEASURE_TEXT | C2S_SOUND_QUERY);
+            if query_reply || (self.clients[idx].res_listed && matches!(typ, C2S_RESDECLARE | C2S_RESOURCE | C2S_PRODUCED | S2C_WINGET | C2S_KEEPALIVE | C2S_SYNC_MARKER)) {
                 let resources = self.config.resources.len() + self.dynamic_resources.len();
                 self.clients[idx].check_admitted_size(typ, f.payload.len(), &self.config.client_limits, resources)?;
                 return self.receive_command(idx, typ, plain);
@@ -6803,6 +6966,12 @@ impl Server {
         let door = &self.config.door.as_ref().unwrap().url;
         let redirect = if login.topic.is_empty() { link(door) } else { link(&format!("{door}?retry=1")) };
         let peer = self.clients[idx].addr.ip();
+        // A pass that already admitted a player, offered again from the address it was
+        // issued to. It admits nobody a second time. It does show that the door and this
+        // address work together, so its presenter is sent to the door for a new pass even
+        // when the query carries the retry bit, which only has to stop a fresh pass from
+        // being refused in a loop.
+        let mut returning = false;
         if let Some(pass) = pass && !self.is_proof_banned(peer) {
             // The retained marker lives as long as the link, even past the issue TTL.
             // Only a second presentation from the address the pass was issued to is in
@@ -6812,8 +6981,15 @@ impl Server {
             // read a spent pass off the wire could end that session from anywhere.
             let presenter = self.clients[idx].addr.ip().to_canonical();
             let mut duplicate = false;
-            for other in &mut self.clients {
+            let mut racing = false;
+            for (at, other) in self.clients.iter_mut().enumerate() {
                 if other.door_pass == Some(pass) && other.addr.ip().to_canonical() == presenter {
+                    // A link carried over a round restart still holds its pass and offers it
+                    // again on the same socket: it is not a second presenter of its own pass.
+                    // A link closing after its own quit is that player leaving, as a stock
+                    // client does just before it reconnects. Nothing is left there to revoke.
+                    if at == idx || matches!(other.phase, Phase::Quitting { .. }) { continue; }
+                    racing |= matches!(other.phase, Phase::DoorHold { .. });
                     if !matches!(other.phase, Phase::Redirecting { .. }) {
                         other.redirect_to_door(&redirect);
                         other.phase = Phase::Redirecting { deadline: Instant::now() };
@@ -6823,11 +6999,16 @@ impl Server {
             }
             if duplicate {
                 eprintln!("[door] duplicate pass; revoking associated links");
+                // Past its hold the older link was this player's session, and the newcomer
+                // is most likely the same player coming back before the engine has noticed
+                // a dead socket. Inside the hold the two are racing for one fresh pass, and
+                // the retry bit still ends that.
+                returning = !racing;
             } else {
                 let now = self.now_instant();
                 let verdict = self.door_passes.as_ref().unwrap().lock().ok()
-                    .map(|mut store| store.redeem(&pass, peer, now));
-                if let Some(Some(key)) = verdict {
+                    .map(|mut store| store.redeem(&pass, peer, now).ok_or_else(|| store.returning(&pass, peer)));
+                if let Some(Ok(key)) = verdict {
                     if super::door::events_enabled() { eprintln!("[door] pass redeemed"); }
                     let client = &mut self.clients[idx];
                     client.door_pass = Some(pass);
@@ -6839,13 +7020,22 @@ impl Server {
                     self.lifecycle.held.insert(client.conn_id);
                     return;
                 }
-                if verdict.is_some() {
-                    self.record_proof_failure(peer);
+                match verdict {
+                    // A stock client that reconnects goes back to the address it was last
+                    // sent to, spent pass included. That is a player returning, not a guess:
+                    // it never counts towards the address's ban.
+                    Some(Err(true)) => {
+                        if super::door::events_enabled() { eprintln!("[door] returning pass"); }
+                        returning = true;
+                    }
+                    Some(_) => { self.record_proof_failure(peer); }
+                    None => {}
                 }
             }
         }
         let client = &mut self.clients[idx];
-        if query.is_some() {
+        if query.is_some() && !returning {
+            if super::door::events_enabled() { eprintln!("[door] sign-in retry refused"); }
             client.send(lifecycle::S2C_HOST_TEXT, b"Sign-in could not be completed. Please connect again.\n\0");
             client.send_quit(QuitReason::CertificateFailed, 0);
             client.phase = Phase::Redirecting { deadline: Instant::now() };
@@ -6883,7 +7073,7 @@ impl Server {
         let mut guest_check_warn = None;
         {
             let c = &mut self.clients[idx];
-            c.phase = if self.config.require_hub_cert && self.lifecycle.gate {
+            c.phase = if (self.config.require_hub_cert || self.config.waits_for_client_new()) && self.lifecycle.gate {
                 Phase::AwaitingAdmission
             } else {
                 Phase::Active
@@ -6936,7 +7126,10 @@ impl Server {
             // needs it before it will declare resources and send 0x00b7.
             // DD's local/listed byte: a loopback peer is the host's own
             // machine. (Config-listed addresses are not modelled.)
-            let config_body = Self::client_config(&self.config, c);
+            let mut config_body = Self::client_config(&self.config, c);
+            if let Some(perspective) = c.constructor_perspective.take() {
+                set_eye_perspective(&mut config_body, perspective);
+            }
             c.perspective_sent = config_body.get(12..16)
                 .and_then(le32)
                 .is_some_and(|flags| flags & 0x0800_0000 != 0);
@@ -6971,8 +7164,19 @@ impl Server {
             // unseen verb id before writing that id into a 0x0026 record. TG
             // refreshes the client appearance before the world burst, so the
             // definitions have to be in the login burst already.
+            c.sent_verb_defs.clear();
             for frame in &verb_frames {
                 c.send(0x0011, frame);
+                if frame.len() >= 2 {
+                    c.sent_verb_defs.insert(u16::from_le_bytes([frame[0], frame[1]]));
+                }
+            }
+            for verb in std::mem::take(&mut c.constructor_verbs) {
+                if let Some(frame) = self.config.verb_definitions.get(&verb)
+                    && c.sent_verb_defs.insert(verb)
+                {
+                    c.send(0x0011, frame);
+                }
             }
             c.last_keepalive = Instant::now();
         }
@@ -6996,8 +7200,16 @@ impl Server {
 
     pub fn set_control_freak(&mut self, client: u32, value: u16) {
         let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
+        if c.control_freak == value { return; }
         c.control_freak = value;
         c.send(S2C_CONTROL_FREAK, &value.to_le_bytes());
+    }
+
+    pub fn set_client_dir(&mut self, client: u32, dir: u8) {
+        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
+        if c.sent_client_dir == Some(dir) { return; }
+        c.sent_client_dir = Some(dir);
+        c.send(S2C_CLIENT_DIR, &[dir]);
     }
 
     pub fn set_popup_menus(&mut self, client: u32, enabled: bool) {
@@ -7029,6 +7241,10 @@ impl Server {
     /// client flags as soon as it changes (101cb540/101e1840), so a live VM
     /// write must reach DreamSeeker without waiting for the next map refresh.
     fn sync_perspective(&mut self, idx: usize, eye_perspective: bool) {
+        if self.clients[idx].phase == Phase::StartingClient && !self.clients[idx].res_listed {
+            self.clients[idx].constructor_perspective = Some(eye_perspective);
+            return;
+        }
         if self.clients[idx].perspective_sent == eye_perspective {
             return;
         }
@@ -7058,14 +7274,16 @@ impl Server {
             return false;
         };
         if self.clients[idx].timing_sent {
+            self.clients[idx].release_pending_frames();
             return true;
         }
         let Some(tick_ms) = self.world.as_ref().map(|world| world.tick_ms) else {
             return false;
         };
         let c = &mut self.clients[idx];
-        c.send(0x0037, &init_timing(tick_ms));
         c.timing_sent = true;
+        c.send(S2C_TIMING, &init_timing(tick_ms));
+        c.release_pending_frames();
         true
     }
 
@@ -7652,6 +7870,7 @@ impl Server {
                     requested_count += 1;
                     if let Some(frame) = config.verb_definitions.get(&id) {
                         c.send(0x0011, frame);
+                        c.sent_verb_defs.insert(id);
                         answered_count += 1;
                         if c.out_overflow {
                             break;
@@ -8606,6 +8825,168 @@ mod tests {
         assert!(server.take_logins().is_empty());
     }
 
+    /// A stock client that reconnects returns to the address it was last sent to: the game
+    /// port, with the pass that admitted it (and the retry bit, once it has been sent round
+    /// the door). It must be sent to the door every time, never refused and never counted
+    /// as a failed proof. Nothing but a fresh pass admits it.
+    #[test]
+    fn a_spent_door_pass_from_its_own_address_goes_back_to_the_door_every_time() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            door: Some(super::super::door::fixture_settings()),
+            // One counted failure bans the address, so any strike below would show.
+            limits: super::super::limits::NetLimits { max_proof_failures_per_ip: 1, ..Default::default() },
+            ..ServerConfig::default()
+        }).unwrap();
+        server.open_door();
+        server.set_login_gate(true);
+        let addr = server.listener.local_addr().unwrap();
+        let home: SocketAddr = "192.0.2.17:12345".parse().unwrap();
+        let elsewhere: SocketAddr = "192.0.2.18:12345".parse().unwrap();
+        let issue = |s: &Server| s.door_passes.as_ref().unwrap().lock().unwrap()
+            .issue("Door Fixture", home.ip(), Instant::now()).unwrap();
+        // A link from `from` that has finished its handshake, and its place in the list.
+        let connect = |server: &mut Server, from: SocketAddr| {
+            let client = MockClient::handshake(server, addr);
+            let idx = server.clients.len() - 1;
+            server.clients[idx].map.addr = from;
+            (client, idx)
+        };
+        let login = |server: &mut Server, idx: usize, topic: String| {
+            server.on_door_login(idx, LoginCredential {
+                topic, computer_id: 5, guest_check: false, guest_record: false,
+                account_key: None, account_gender: "neuter".to_owned(),
+            });
+        };
+        // One login as the stock client sends it, from `from`, with `topic` as its query.
+        let arrive = |server: &mut Server, from: SocketAddr, topic: String| {
+            let (client, idx) = connect(server, from);
+            login(server, idx, topic);
+            (client, idx)
+        };
+        // A fresh pass carried through the door hold into the game as VM client `object`.
+        let admit = |server: &mut Server, topic: String, object: u32| {
+            let (client, idx) = arrive(server, home, topic);
+            assert!(matches!(server.clients[idx].phase, Phase::DoorHold { .. }));
+            server.clients[idx].phase = Phase::DoorHold { ready: Instant::now() };
+            server.poll(Duration::ZERO).unwrap();
+            let admitted = server.take_logins().pop().unwrap();
+            assert_eq!(admitted.key, "Door Fixture");
+            assert!(admitted.topic.is_empty());
+            assert!(server.admit_login(admitted.connection));
+            assert!(server.bind_vm_client(admitted.connection, object));
+            client
+        };
+        // The player's own quit, as Reconnect sends it, and the link gone afterwards.
+        let leave = |server: &mut Server, mut client: MockClient, object: u32| {
+            client.send(server, C2S_QUIT, &[]);
+            assert_eq!(client.read_until(S2C_QUIT).last().unwrap().1, [0, 0]);
+            drop(client);
+            for _ in 0..400 {
+                if server.clients.iter().all(|c| c.vm_client != Some(object)) { break; }
+                server.poll(Duration::from_millis(5)).unwrap();
+            }
+            assert!(server.clients.iter().all(|c| c.vm_client != Some(object)));
+        };
+        // What a login that was not admitted is sent, up to the link or the quit.
+        let answer = |server: &mut Server, client: &mut MockClient| {
+            server.poll(Duration::ZERO).unwrap();
+            loop {
+                let frame = recv_frame(&mut client.stream, &mut client.reader);
+                if frame.typ == S2C_LINK || frame.typ == S2C_QUIT {
+                    return (frame.typ, decrypt_body(&frame.payload, client.key).unwrap());
+                }
+            }
+        };
+        let to_the_door = (S2C_LINK, link("byond://fixture.invalid:1234?retry=1"));
+
+        let first = issue(&server);
+        let owner = admit(&mut server, format!("rd={first}"), 17);
+        leave(&mut server, owner, 17);
+
+        // First return: the spent pass, no retry bit yet.
+        let (mut back, idx) = arrive(&mut server, home, format!("rd={first}"));
+        assert!(matches!(server.clients[idx].phase, Phase::Redirecting { .. }));
+        assert_eq!(answer(&mut server, &mut back), to_the_door);
+        assert!(server.take_logins().is_empty());
+        assert!(!server.is_proof_banned(home.ip()));
+
+        // The door forwards it with a fresh pass and the retry bit. That admits it, and is
+        // the address the client keeps for its next reconnect.
+        let second = issue(&server);
+        let owner = admit(&mut server, format!("rd={second}&retry=1"), 18);
+        leave(&mut server, owner, 18);
+
+        // Second return: a spent pass with the retry bit. It used to end here with "Sign-in
+        // could not be completed" and a strike against the address.
+        let (mut back, idx) = arrive(&mut server, home, format!("rd={second}&retry=1"));
+        assert!(matches!(server.clients[idx].phase, Phase::Redirecting { .. }));
+        assert_eq!(answer(&mut server, &mut back), to_the_door);
+        assert!(back.nothing_pending());
+        assert!(server.take_logins().is_empty());
+        assert!(!server.is_proof_banned(home.ip()));
+
+        // A link still closing after its own quit is not a second presenter: the returning
+        // client is sent to the door and the closing link is left to finish.
+        let third = issue(&server);
+        let owner = admit(&mut server, format!("rd={third}&retry=1"), 19);
+        let (mut back, idx) = connect(&mut server, home);
+        let closing = server.clients.iter().position(|c| c.vm_client == Some(19)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        server.clients[closing].phase = Phase::Quitting { deadline };
+        login(&mut server, idx, format!("rd={third}&retry=1"));
+        assert!(matches!(server.clients[idx].phase, Phase::Redirecting { .. }));
+        assert_eq!(server.clients[closing].phase, Phase::Quitting { deadline });
+        assert_eq!(answer(&mut server, &mut back), to_the_door);
+        assert!(!server.is_proof_banned(home.ip()));
+        drop(owner);
+
+        // The same pass over a link that is still live cannot be told from the player:
+        // neither is kept, and both are sent to the door, retry bit or not.
+        let fourth = issue(&server);
+        let _live = admit(&mut server, format!("rd={fourth}&retry=1"), 20);
+        let (mut again, idx) = arrive(&mut server, home, format!("rd={fourth}&retry=1"));
+        let live = server.clients.iter().position(|c| c.vm_client == Some(20)).unwrap();
+        assert!(matches!(server.clients[live].phase, Phase::Redirecting { .. }));
+        assert!(matches!(server.clients[idx].phase, Phase::Redirecting { .. }));
+        assert_eq!(answer(&mut server, &mut again), to_the_door);
+        assert!(!server.is_proof_banned(home.ip()));
+
+        // A round restart asks every client to log in again on the socket it has. Each offers
+        // the pass that admitted it once more, and goes round the door like any other return:
+        // one link, no refusal, and not as a second presenter of its own pass.
+        let fifth = issue(&server);
+        let mut carried = admit(&mut server, format!("rd={fifth}&retry=1"), 21);
+        let config = (*server.config).clone();
+        let links = server.recycle_links();
+        carried.read_until(WORLD_REBOOT);
+        let mut server = Server::bind_round(config, Some(links), None).unwrap();
+        carried.reopen(&mut server);
+        assert_eq!(server.clients.len(), 1);
+        login(&mut server, 0, format!("rd={fifth}&retry=1"));
+        assert!(matches!(server.clients[0].phase, Phase::Redirecting { .. }));
+        assert_eq!(answer(&mut server, &mut carried), to_the_door);
+        assert!(carried.nothing_pending());
+        assert!(server.take_logins().is_empty());
+        assert!(!server.is_proof_banned(home.ip()));
+
+        // A spent pass admits nobody, wherever it comes from, and from another address it is
+        // still a failed proof.
+        assert!(server.take_logins().is_empty());
+        let (mut stranger, idx) = arrive(&mut server, elsewhere, format!("rd={first}"));
+        assert!(matches!(server.clients[idx].phase, Phase::Redirecting { .. }));
+        assert_eq!(answer(&mut server, &mut stranger), to_the_door);
+        assert!(server.is_proof_banned(elsewhere.ip()));
+        assert!(!server.is_proof_banned(home.ip()));
+
+        // A pass nobody was issued is refused outright behind the retry bit, and counts.
+        let made_up = "ab".repeat(32);
+        let (mut guess, _) = arrive(&mut server, home, format!("rd={made_up}&retry=1"));
+        assert_eq!(answer(&mut server, &mut guess).0, S2C_QUIT);
+        assert!(server.is_proof_banned(home.ip()));
+        assert!(server.take_logins().is_empty());
+    }
+
     #[test]
     fn a_fresh_door_pass_for_a_connected_key_replaces_the_older_link() {
         let mut server = Server::bind(ServerConfig {
@@ -8773,6 +9154,58 @@ mod tests {
         assert!(!kinds.contains(&S2C_RESLIST));
         assert_eq!(server.clients[0].pending_ui_bytes, 0);
         assert!(server.lifecycle.admitted(&server.clients[0]));
+    }
+
+    /// A door login runs TG's whole `/client/New` before admission, and that
+    /// constructor sets `client.fps` from the player's preference. The
+    /// client's own frame rate must reach it after the world's timing, not be
+    /// dropped and replaced by the world tick (the owner's 20 fps playtest).
+    #[test]
+    fn door_client_fps_written_during_client_new_follows_the_world_timing() {
+        for asks_skin_first in [false, true] {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                door: Some(super::super::door::fixture_settings()),
+                ..ServerConfig::default()
+            }).unwrap();
+            let addr = server.local_addr().unwrap();
+            let mut peer = MockClient::handshake(&mut server, addr);
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let tick = server.world.as_ref().unwrap().tick_ms;
+            let conn = server.clients[0].conn_id;
+            server.clients[0].phase = Phase::AwaitingAdmission;
+            server.clients[0].player_ready = true;
+            server.lifecycle.held.insert(conn);
+            assert!(server.begin_client_new(conn));
+            assert!(server.bind_vm_client(conn, 17));
+            let fps_100 = [tick.to_le_bytes(), 10u32.to_le_bytes()].concat();
+            if asks_skin_first {
+                // A constructor that queries the skin starts the interface and
+                // the world timing early; the fps write then goes straight out.
+                server.send_winget_query(17, "mapwindow", "size", 31, 0);
+                server.send_to_clients(&[17], S2C_TIMING, &fps_100);
+                server.poll(Duration::ZERO).unwrap();
+                let first = peer.read_until(S2C_TIMING);
+                assert_eq!(first.last().unwrap().1, init_timing(tick));
+                let second = peer.read_until(S2C_TIMING);
+                assert_eq!(second.last().unwrap().1, fps_100);
+                peer.send(&mut server, S2C_WINGET, &winget_reply("320x240", 31));
+            } else {
+                server.send_to_clients(&[17], S2C_TIMING, &fps_100);
+                server.poll(Duration::ZERO).unwrap();
+                assert!(peer.nothing_pending(), "nothing may reach a link before admission");
+            }
+            server.finish_client_new(conn);
+            server.poll(Duration::ZERO).unwrap();
+            if !asks_skin_first {
+                let first = peer.read_until(S2C_TIMING);
+                assert_eq!(first.last().unwrap().1, init_timing(tick));
+                let second = peer.read_until(S2C_TIMING);
+                assert_eq!(second, vec![(S2C_TIMING, fps_100.clone())], "the fps frame follows at once");
+            }
+            assert!(server.lifecycle.admitted(&server.clients[0]));
+            assert!(server.clients[0].pending_ui.is_empty());
+        }
     }
 
     #[test]
@@ -9508,6 +9941,127 @@ mod tests {
     /// `winclone` and `winshow` from `client/New()` or `mob/Login()` reach a
     /// client the game is still constructing: after the interface, in the order
     /// the game sent them. The clear frame waits with the outputs.
+    #[test]
+    fn constructor_can_finish_measure_text_and_sound_queries() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut peer = MockClient::handshake(&mut server, addr);
+        server.clients[0].phase = Phase::StartingClient;
+        server.clients[0].vm_client = Some(17);
+        server.send_measure_text_query(17, "hello", "", 0, 30);
+        server.send_sound_query(17, 31);
+        server.poll(Duration::ZERO).unwrap();
+        let frames = peer.read_until(S2C_SOUND_QUERY);
+        assert!(frames.iter().any(|(typ, _)| *typ == S2C_MEASURE_TEXT));
+        peer.send(&mut server, C2S_MEASURE_TEXT, &Writer::new().u16le(24).u16le(16).u32le(30).finish());
+        peer.send(&mut server, C2S_SOUND_QUERY, &Writer::new().u32le(31).u16le(0).finish());
+        let replies = server.take_prompt_replies();
+        assert_eq!(replies.iter().map(|r| r.id).collect::<Vec<_>>(), [30, 31]);
+        assert_eq!(server.clients[0].phase, Phase::StartingClient);
+    }
+
+    #[test]
+    fn initial_config_and_verb_definitions_include_constructor_changes() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            verb_frames: vec![vec![11, 0]],
+            verb_definitions: [(11, vec![11, 0]), (12, vec![12, 0])].into_iter().collect(),
+            resources: vec![ResourceFile::new("fixture.css", vec![1])],
+            ..ServerConfig::default()
+        }).unwrap();
+        server.test_add_active_link(Some(10));
+        let c = &mut server.clients[0];
+        c.phase = Phase::StartingClient;
+        c.res_listed = false;
+        c.out.clear();
+        server.sync_perspective(0, true);
+        server.set_popup_menus(10, false);
+        server.send_client_verb_definitions(10, &[11, 12]);
+        assert!(server.clients[0].out.is_empty());
+        server.send_init_burst(0);
+        let frames = plain_frames(&server.clients[0]);
+        assert_eq!(frames[0].0, S2C_CONFIG);
+        let flags = le32(&frames[0].1[12..]).unwrap();
+        assert_eq!(flags & (0x0800_0000 | NO_POPUP_MENUS), 0x0800_0000 | NO_POPUP_MENUS);
+        let verbs: Vec<_> = frames.iter().filter(|(typ, _)| *typ == 0x0011)
+            .map(|(_, body)| body.clone()).collect();
+        assert_eq!(verbs, [vec![11, 0], vec![12, 0]]);
+        assert_eq!(server.send_client_verb_definitions(10, &[11, 12]), 0);
+    }
+
+    #[test]
+    fn constructor_output_keeps_all_writes_and_skips_broadcasts() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.test_add_active_link(Some(10));
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let c = &mut server.clients[0];
+        let conn = c.conn_id;
+        c.phase = Phase::StartingClient;
+        c.out.clear();
+        c.timing_sent = false;
+        let first = [50u32.to_le_bytes(), 16u32.to_le_bytes()].concat();
+        let last = [50u32.to_le_bytes(), 10u32.to_le_bytes()].concat();
+        server.send_to_clients(&[10], S2C_TIMING, &first);
+        server.send_to_clients(&[10], S2C_TIMING, &last);
+        server.send_to_clients(&[10], S2C_TEXT_OUTPUT, b"first");
+        server.send_sound(&[10], &SoundFields::plain(SOUND_NO_FILE));
+        server.send_to_clients(&[], S2C_TEXT_OUTPUT, b"broadcast");
+        server.send_to_clients(&[10], S2C_CLIENT_DIR, &[4]);
+        assert!(server.clients[0].out.is_empty());
+        server.clients[0].phase = Phase::Active;
+        assert!(server.send_initial_timing(conn));
+        let frames = plain_frames(&server.clients[0]);
+        assert_eq!(frames.iter().map(|frame| frame.0).collect::<Vec<_>>(),
+            [S2C_TIMING, S2C_TIMING, S2C_TIMING, S2C_TEXT_OUTPUT, S2C_SOUND, S2C_CLIENT_DIR]);
+        assert_eq!(frames[1].1, first);
+        assert_eq!(frames[2].1, last);
+        assert_eq!(frames[3].1, b"first");
+        assert_eq!(server.clients[0].pending_ui_bytes, 0);
+    }
+
+    #[test]
+    fn constructor_browser_files_wait_in_order_with_their_bytes() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default()
+        }).unwrap();
+        server.test_add_active_link(Some(10));
+        server.clients[0].phase = Phase::StartingClient;
+        server.clients[0].skin_sent = false;
+        let output = "##action=output_file;window=commandbar_spy";
+        let browse = "##action=browse_file;options=window%3dexample";
+        server.send_to_clients(&[10], S2C_TEXT_OUTPUT, b"before");
+        server.send_file(&[10], 7, 0, "typing.html", output, vec![1; 128], None);
+        server.send_file(&[10], 8, 0, "empty.html", browse, Vec::new(), None);
+        server.send_file(&[], 9, 0, "broadcast.html", output, vec![2], None);
+        server.send_file(&[10], 10, 0, "offer.txt", "##action=ftp", vec![2], None);
+        server.send_to_clients(&[10], S2C_TEXT_OUTPUT, b"after");
+        let c = &mut server.clients[0];
+        assert_eq!(c.pending_ui.len(), 4);
+        assert!(c.pending_ui_bytes > 128);
+        c.skin_installed();
+        assert!(c.out.is_empty() && c.transfers.is_empty());
+        c.phase = Phase::Active;
+        c.release_pending_frames();
+        let frames = plain_frames(c);
+        assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(),
+            [S2C_TEXT_OUTPUT, S2C_RESOURCE, S2C_RESOURCE, S2C_TEXT_OUTPUT]);
+        assert_eq!(frames[1].1, file_offer(7, u32::MAX, 128, 0, "typing.html", output));
+        assert_eq!(frames[2].1, file_offer(8, u32::MAX, 0, 0, "empty.html", browse));
+        assert_eq!(c.transfers[&7].payload.len(), 128);
+        assert_eq!(c.pending_ui_bytes, 0);
+        c.phase = Phase::StartingClient;
+        c.out_queue_cap = c.total_queued_bytes() + 32;
+        server.send_file(&[10], 11, 0, "large.html", output, vec![0; 256], None);
+        assert!(server.clients[0].out_overflow);
+        assert!(server.clients[0].pending_ui.is_empty());
+    }
+
     #[test]
     fn early_login_winclone_and_winshow_wait_for_the_skin_in_order() {
         let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
@@ -10688,6 +11242,126 @@ mod tests {
             server.refresh_client_color(vm, client, &[], Val::null());
             assert_eq!(plain_frames(&server.clients[0]).len(), frames.len());
         });
+    }
+
+    #[test]
+    fn cursor_toggle_across_ticks_reuses_cached_appearance_without_resending_0x26() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let (mut active, _peer) = loopback_client();
+            active.phase = Phase::Active;
+            active.key = Some(321);
+            active.vm_client = Some(12);
+            server.clients.push(active);
+
+            let examine = vm.icon_store.cache_resource("examine.dmi".into(), Vec::new());
+            vm.icon_store.set_client_ordinal(examine.data, 41);
+
+            // First bind of default (null) and examine cursors send 0x0026 once each.
+            let id_null = server.refresh_client_appearance(vm, 12, &[8, 10], Val::null()).unwrap();
+            server.finish_overlay_publication();
+            let id_exam = server.refresh_client_appearance(vm, 12, &[8, 10], examine).unwrap();
+            server.finish_overlay_publication();
+            assert_ne!(id_null, id_exam);
+            server.clients[0].out.clear();
+
+            // Toggling examine -> null -> examine -> null across ticks reuses both cached
+            // appids and emits ONLY S2C_CLIENTBIND (0x0038), with 0 S2C_APPEARANCE (0x0026).
+            for (cursor, expected) in [(Val::null(), id_null), (examine, id_exam), (Val::null(), id_null), (examine, id_exam)] {
+                let got = server.refresh_client_appearance(vm, 12, &[8, 10], cursor).unwrap();
+                server.finish_overlay_publication();
+                assert_eq!(got, expected);
+            }
+            let frames = plain_frames(&server.clients[0]);
+            assert_eq!(
+                frames.iter().map(|(typ, _)| *typ).collect::<Vec<_>>(),
+                vec![S2C_CLIENTBIND, S2C_CLIENTBIND, S2C_CLIENTBIND, S2C_CLIENTBIND],
+            );
+
+            // Exceeding CLIENT_DESKTOP_CACHE_LIMIT evicts the oldest cached appid cleanly.
+            // Start with `desktop_appid = id_exam` and `cache = [id_null]` (len 1), so
+            // adding CLIENT_DESKTOP_CACHE_LIMIT distinct cursors pushes len to limit + 1
+            // and evicts `id_null` without another allocation recycling its id yet.
+            for ord in 100u32..(100 + CLIENT_DESKTOP_CACHE_LIMIT as u32) {
+                let icon = vm.icon_store.cache_resource(format!("c{ord}.dmi"), Vec::new());
+                vm.icon_store.set_client_ordinal(icon.data, ord);
+                server.refresh_client_appearance(vm, 12, &[8, 10], icon).unwrap();
+                server.finish_overlay_publication();
+            }
+            assert_eq!(server.clients[0].desktop_appid_cache.len(), CLIENT_DESKTOP_CACHE_LIMIT);
+            assert!(!server.clients[0].desktop_appid_cache.contains(&id_null));
+            assert!(server.world.as_ref().unwrap().appearance_body(id_null).is_none());
+
+            // Disconnecting releases both current and cached desktop appearances.
+            let pinned: Vec<u32> = server.clients[0].desktop_appid.into_iter()
+                .chain(server.clients[0].desktop_appid_cache.iter().copied())
+                .collect();
+            assert!(server.disconnect_vm_client(12));
+            server.finish_overlay_publication();
+            for id in pinned {
+                assert!(server.world.as_ref().unwrap().appearance_body(id).is_none(), "leaked desktop appid {id}");
+            }
+        });
+    }
+
+    #[test]
+    fn verb_definition_refresh_only_sends_unseen_ids() {
+        let mut verb_definitions = HashMap::new();
+        for id in [10u16, 20, 30] {
+            let mut def = vec![0u8; 8];
+            def[..2].copy_from_slice(&id.to_le_bytes());
+            verb_definitions.insert(id, def);
+        }
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            verb_definitions,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let (mut active, _peer) = loopback_client();
+        active.phase = Phase::Active;
+        active.key = Some(321);
+        active.vm_client = Some(12);
+        active.sent_verb_defs.insert(10);
+        server.clients.push(active);
+
+        // First call: 10 was already sent at login, so only 20 goes out.
+        assert_eq!(server.send_client_verb_definitions(12, &[10, 20]), 1);
+        let first = plain_frames(&server.clients[0]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, 0x0011);
+        assert_eq!(&first[0].1[..2], &20u16.to_le_bytes());
+
+        // No-op toggle back to [10, 20] sends nothing.
+        server.clients[0].out.clear();
+        assert_eq!(server.send_client_verb_definitions(12, &[10, 20]), 0);
+        assert!(plain_frames(&server.clients[0]).is_empty());
+
+        // Adding 30 sends only 30.
+        assert_eq!(server.send_client_verb_definitions(12, &[10, 20, 30]), 1);
+        let third = plain_frames(&server.clients[0]);
+        assert_eq!(third.len(), 1);
+        assert_eq!(&third[0].1[..2], &30u16.to_le_bytes());
+    }
+
+    #[test]
+    fn client_dir_suppresses_redundant_unchanged_frame() {
+        let mut server = Server::bind(ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+        let (mut active, _peer) = loopback_client();
+        active.phase = Phase::Active;
+        active.key = Some(321);
+        active.vm_client = Some(12);
+        server.clients.push(active);
+
+        server.set_client_dir(12, 4);
+        server.set_client_dir(12, 4);
+        server.set_client_dir(12, 8);
+        let frames = plain_frames(&server.clients[0]);
+        assert_eq!(
+            frames,
+            vec![(S2C_CLIENT_DIR, vec![4]), (S2C_CLIENT_DIR, vec![8])]
+        );
     }
 
     #[test]

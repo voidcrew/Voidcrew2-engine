@@ -1,0 +1,117 @@
+// One player, several visits. Every visit runs the same join: a client frame rate write,
+// skin settings and a skin query, browser assets, two pages and a call into one of them,
+// a view change, a verb added at run time, an image, a stat panel, and the HUD its mob has
+// kept since the first visit. Nothing in the world moves, so a returning client must be sent
+// what the first join was sent. tests/live/check_visits.py compares the visits message by
+// message from the load client's --sequence file.
+#include "visits.dmf"
+
+/world
+	name = "Visits fixture"
+	maxx = 9
+	maxy = 9
+	maxz = 1
+	view = 2
+	fps = 20
+	turf = /turf/visit_floor
+	mob = /mob/visitor
+
+/turf/visit_floor
+	name = "visit floor"
+	icon = 'runtimeicon_mask.dmi'
+	icon_state = "right_leg"
+	plane = 0
+
+/obj/visit_lamp
+	name = "visit lamp"
+	icon = 'runtimeicon_mask.dmi'
+	icon_state = "right_leg"
+	luminosity = 2
+
+/obj/visit_master
+	name = "visit plane"
+	appearance_flags = PLANE_MASTER
+	plane = 0
+	screen_loc = "CENTER"
+	render_target = "*visit"
+
+/obj/visit_relay
+	name = "visit relay"
+	plane = 1
+	screen_loc = "CENTER"
+	render_source = "*visit"
+
+/obj/visit_badge
+	name = "visit badge"
+	plane = 2
+	icon = 'runtimeicon_mask.dmi'
+	icon_state = "right_leg"
+	screen_loc = "1,1"
+
+/obj/visit_badge/New()
+	..()
+	overlays += image('runtimeicon_mask.dmi', "right_leg", pixel_x = 4)
+
+/world/New()
+	..()
+	new /obj/visit_lamp(locate(6, 5, 1))
+
+/mob/visitor
+	name = "visitor"
+	icon = 'runtimeicon_mask.dmi'
+	icon_state = "right_leg"
+	var/visits = 0
+	var/list/hud
+
+/mob/visitor/Login()
+	. = ..()
+	visits++
+	if(visits == 1)
+		loc = locate(5, 5, 1)
+	// Made once and kept: a return shows its new client the objects of the first visit.
+	if(!hud)
+		hud = list(new /obj/visit_master, new /obj/visit_relay, new /obj/visit_badge)
+	client.screen += hud
+	client.eye = src
+
+/mob/visitor/verb/where()
+	set category = "Fixture"
+	usr << "[x],[y],[z]"
+
+var/global/connection_count = 0
+
+/client
+	var/visit = 0
+	var/image/pointer
+
+/client/proc/late_verb()
+	set name = "Late Verb"
+	set category = "Fixture"
+	src << "late"
+
+/client/New()
+	visit = ++connection_count
+	fps = 40
+	. = ..()
+	var/mob/visitor/player = mob
+	winset(src, "main", "title=\"Visits fixture: joined\"")
+	winset(src, "browseroutput", "is-visible=true")
+	src << browse_rsc('runtimeicon_mask.dmi', "visit-badge.png")
+	src << browse_rsc('runtimeicon_mask.dmi', "visit-style.png")
+	src << browse({"<!doctype html><meta id="tgui:windowId" content="browseroutput">
+<body><img src="visit-badge.png"><div id="log"></div>
+<script>function update(text) { document.getElementById('log').textContent = text; }</script>
+</body>"}, "window=browseroutput")
+	src << browse({"<!doctype html><body><img src="visit-style.png">status</body>"}, "window=statbrowser")
+	// The join waits for the client here, as a game's skin setup does.
+	var/dimensions = winget(src, "mapwindow", "size")
+	src << output("%7B%22type%22%3A%22hello%22%7D", "browseroutput:update")
+	view = "7x5"
+	verbs += /client/proc/late_verb
+	pointer = image('runtimeicon_mask.dmi', locate(4, 5, 1), "right_leg")
+	images += pointer
+	src << "Welcome to the visits fixture."
+	text2file("joined [visit] [player.visits] [player.x],[player.y] [findtext(dimensions, "x") > 1]", "visit-events.txt")
+
+/client/Stat()
+	statpanel("Fixture", "Map", "Ready")

@@ -381,8 +381,8 @@ fn start_client(
     vm.init_client_builtin_fields(client);
     vm.world.client_input_ticks.borrow_mut().insert(client_id, vm.now.get());
     vm.set_field_by_name(client, "inactivity", Val::num(0.0));
-    if let Some(value) = vm.field_by_name(client, "mouse_pointer_icon").filter(|v| v.tag != 0) {
-        vm.outbound.borrow_mut().push(Outbound::MousePointer { client: client_id, value });
+    if vm.field_by_name(client, "mouse_pointer_icon").is_some_and(|v| v.tag != 0) {
+        vm.note_client_mouse_pointer(client_id);
     }
     if client_class == runtime::BUILTIN_CLIENT_CLASS {
         vm.set_field_by_name(client, "preload_rsc", Val::num(f32::from(vm.world.preload_rsc)));
@@ -830,24 +830,31 @@ fn sync_player_identities(
     resources: &[net::server::ResourceFile],
 ) {
     for (connection, client_id) in server.active_vm_clients() {
-        let client = Val::object(client_id);
-        let Some(mob) = vm.field_by_name(client, "mob").filter(|value| value.tag == 0x29) else {
-            continue;
-        };
-        let dir = vm.field_by_name(mob, "dir")
-            .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
-        // A step already published this connection's own stepped appearance.
-        // Rebuilding on every tick would send a second `0x0026` and rebind
-        // `0x0009` to the unstepped look, cancelling the turn. When the same mob
-        // is still bound, refresh its current identity with the same body check
-        // the appearance tree uses.
-        let moved = server.client_identity_for(connection, mob.data)
-            .is_some_and(|(_, old_dir, flagged)| old_dir != dir || flagged);
-        let Some(body) = server.own_mob_body(vm, resources, mob.data, 0, dir, moved) else {
-            continue;
-        };
-        server.set_live_player_identity(connection, mob.data, body);
+        sync_player_identity(vm, server, resources, connection, client_id);
     }
+}
+
+fn sync_player_identity(
+    vm: &Vm<'_>, server: &mut net::server::Server, resources: &[net::server::ResourceFile],
+    connection: u64, client_id: u32,
+) {
+    let client = Val::object(client_id);
+    let Some(mob) = vm.field_by_name(client, "mob").filter(|value| value.tag == 0x29) else {
+        return;
+    };
+    let dir = vm.field_by_name(mob, "dir")
+        .map_or(net::wire::DIR_SOUTH, |value| value.as_f32() as u8);
+    // A step already published this connection's own stepped appearance.
+    // Rebuilding on every tick would send a second `0x0026` and rebind
+    // `0x0009` to the unstepped look, cancelling the turn. When the same mob
+    // is still bound, refresh its current identity with the same body check
+    // the appearance tree uses.
+    let moved = server.client_identity_for(connection, mob.data)
+        .is_some_and(|(_, old_dir, flagged)| old_dir != dir || flagged);
+    let Some(body) = server.own_mob_body(vm, resources, mob.data, 0, dir, moved) else {
+        return;
+    };
+    server.set_live_player_identity(connection, mob.data, body);
 }
 
 /// The outermost turf holding `atom`, in wire coordinates. BYOND's eye sees
@@ -2153,7 +2160,11 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
             server.send_sound(&clients, &sound);
         }
         Outbound::Frame { clients, typ, body } => {
-            server.send_to_clients(&clients, typ, &body);
+            if typ == net::messages::S2C_CLIENT_DIR && clients.len() == 1 && body.len() == 1 {
+                server.set_client_dir(clients[0], body[0]);
+            } else {
+                server.send_to_clients(&clients, typ, &body);
+            }
         }
         Outbound::ControlFreak { client, value } => server.set_control_freak(client, value),
         Outbound::MousePointer { client, value } => {
@@ -2286,6 +2297,8 @@ fn build_server_config(
     let dmb_path = std::path::Path::new(path);
     let mut config = net::server::ServerConfig::default();
     config.listen = addr;
+    config.hold_loopback_constructor = addr.ip().is_loopback()
+        && std::env::var("RUSTYOND_HOLD_LOOPBACK_CONSTRUCTOR").as_deref() == Ok("1");
     config.require_hub_cert = args.iter().any(|arg| arg == "--require-hub-cert");
     if let Some(v) = option_value(args, "--version").and_then(parse_u32_arg) {
         config.version = v;
@@ -4308,6 +4321,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         lighting: Default::default(),
         has_planned_light_holders: Cell::new(false),
         atom_fields: Default::default(),
+        color_fields: Default::default(),
         particle_holders: Default::default(),
         particles_epoch: Cell::new(0),
         particle_classes: Default::default(),
@@ -4728,6 +4742,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     path, &dmb_map, &args, listen, default_verb_category, login_domain_key, net_limits,
                 ) else { return (1, "invalid server configuration") };
                 let door_verified = door.is_some();
+                let wait_for_constructor = door_verified || config.hold_loopback_constructor;
+                if config.hold_loopback_constructor {
+                    eprintln!("[net] holding loopback logins until client/New returns");
+                }
                 config.door = door;
                 // DD fixes the proc id width once, when the DMB loads; the
                 // handshake, 0x0011, 0x0026 and c2s verbs all follow it.
@@ -5048,7 +5066,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                             // The world's timing frame belongs to the head of the
                             // login data, not to the delayed mob-bound burst: TG's
                             // /client/New can set client.fps before its mob exists.
-                            if !door_verified {
+                            if !wait_for_constructor {
                                 server.send_initial_timing(login.connection);
                             }
                             let started_client = start_client(server, &vm, &login, door_verified);

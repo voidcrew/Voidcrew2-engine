@@ -368,7 +368,7 @@ impl Server {
 
     /// Keep a door connection in the pending budget while client/New runs.
     pub fn begin_client_new(&mut self, conn: u64) -> bool {
-        if self.config.door.is_none() {
+        if !self.config.waits_for_client_new() {
             return self.admit_login(conn);
         }
         let Some(idx) = self.index_of(conn) else { return false };
@@ -377,8 +377,25 @@ impl Server {
         true
     }
 
+    /// A sleeping constructor may attach or change its mob after the blank
+    /// viewport was delivered. Stage its current state before releasing the
+    /// pending world request, just as the next active map tick would.
+    pub fn finish_vm_client_new(&mut self, vm: &Vm<'_>, conn: u64, client: u32) {
+        if self.index_of(conn).is_some_and(|i| self.clients[i].phase == Phase::StartingClient
+            && self.clients[i].vm_client == Some(client)) {
+            let config = Arc::clone(&self.config);
+            self.declare_vm_resources(vm);
+            self.refresh_client_hud(vm, &config.resources, conn, client);
+            if let Some(target) = crate::client_view_target(vm, client) {
+                self.bind_vm_mob(vm, conn, target);
+            }
+            crate::sync_player_identity(vm, self, &config.resources, conn, client);
+        }
+        self.finish_client_new(conn);
+    }
+
     pub fn finish_client_new(&mut self, conn: u64) {
-        if self.config.door.is_some()
+        if self.config.waits_for_client_new()
             && self.index_of(conn).is_some_and(|idx| self.clients[idx].phase == Phase::StartingClient)
             && self.admit_login(conn)
         {
@@ -390,7 +407,7 @@ impl Server {
     /// skin and resource frames. False when the link is gone.
     pub fn admit_login(&mut self, conn: u64) -> bool {
         let Some(idx) = self.index_of(conn) else { return false };
-        if self.config.strict_login() {
+        if self.config.strict_login() || self.config.waits_for_client_new() {
             if !matches!(self.clients[idx].phase, Phase::AwaitingAdmission | Phase::StartingClient) { return false }
             self.clients[idx].phase = Phase::Active;
             self.clients[idx].door_check_deadline = None;

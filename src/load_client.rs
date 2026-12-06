@@ -1,6 +1,8 @@
 //! Headless, warm-cache players for a loopback RustDream benchmark.
 mod picture;
+mod sequence;
 use crate::net::{
+    appearance::AppearanceRecord,
     bytes::{Reader, Writer, le32},
     cipher::decrypt_body,
     frame::{Frame, FrameReader, encode_c2s, encode_frame},
@@ -10,15 +12,21 @@ use crate::net::{
     world::{DIR_EAST, DIR_NORTH, DIR_SOUTH, DIR_WEST},
 };
 use picture::{Picture, PictureCapture};
+use sequence::SequenceLog;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::PathBuf,
+    rc::Rc,
     time::{Duration, Instant},
 };
+
+/// Server-to-client verb definition frame (`[id u16/u32][name\0]...`).
+const S2C_VERB: u16 = 0x0011;
 
 const HELP: &str = "byond-dmb load-client --connect 127.0.0.1:PORT --clients N --script FILE
   --ramp SECONDS       first-to-last login interval (default 2/s, maximum 3/s)
@@ -26,7 +34,11 @@ const HELP: &str = "byond-dmb load-client --connect 127.0.0.1:PORT --clients N -
   --stop-file PATH     finish early when this local file appears
   --picture PATH       save the first player's wire picture as JSON Lines at each
                        output(\"RD_PICTURE <marker>\", \"rdpicture\") from the game
-N is 1..80. Each player makes one guest connection. Output is JSON Lines on stdout.
+  --sequence PATH      save every frame the first player receives and sends as JSON Lines,
+                       numbered per visit (tests/tools/compare_visits.py compares two visits)
+  --timeline           add per-second received counts and bytes by type (first 1800 s of
+                       each link) and every timing frame (0x0037) to each player row
+N is 1..80. Each player holds one guest identity. Output is JSON Lines on stdout.
 Scripts repeat. One command per line. # begins a comment on its own line:
   walk north|south|east|west     turn north|south|east|west
   click DX DY [left|right]  (each offset -1..1, relative to the server-reported position)
@@ -34,11 +46,124 @@ Scripts repeat. One command per line. # begins a comment on its own line:
   wait-picture MARKER       (wait for a server picture marker, --clients 1 --picture required)
   pull-first-packet NAME    (read the first packet of the last matching file offer into the picture receipt)
   quit                      (send the native voluntary quit and observe the server's close reason)
+  reconnect [SECONDS]       (the native voluntary quit, then a new connection with the same identity
+                             SECONDS later, default 0.1; the script goes on once it is ready)
+  replace                   (a new connection with the same identity while this one stays open;
+                             the script goes on with the new one once it is ready)
+  picture MARKER            (save the wire picture now; --clients 1 --picture required)
   raw TYPE [BODY]           (one message, type and body in hex; a probe aid)
+  keydown|keyup KEY [MX MY SX SY]  (invoke /client/verb/keyDown or keyUp; 0ms delay)
+  topic HREF                (send a raw client/Topic href; 0ms delay)
+  mark LABEL                (record a timestamped mark in --timeline; 0ms delay)
+  wait-file PATH            (pause script until local file PATH appears)
+  stop                      (finish the script without repeating)
   speak TEXT   open   close    (Voidcrew connected-player benchmark actions)
   idle SECONDS (fractional seconds allowed)
 The client assumes a warm resource cache and models a fixed-size skin. Ready means the
 server sent the player's self reference. Checking page scripts or rendered chat requires a real browser.";
+
+/// Per-second message counts stop after this many seconds of a link.
+const TIMELINE_SECONDS: usize = 1800;
+
+/// What one link received over time, for comparing frame cadence between engines.
+#[derive(Default)]
+struct Timeline {
+    enabled: bool,
+    /// From the first game config, excluding the opening exchange and any link destination.
+    game_started: bool,
+    sequence: Vec<(u64, u16, usize, String)>,
+    sequence_omitted: usize,
+    seconds: Vec<BTreeMap<u16, (u32, u64)>>,
+    moves_per_second: Vec<u32>,
+    marks: Vec<(f64, String)>,
+    timing: Vec<(f64, u32, u32)>,
+    ready_ms: Option<f64>,
+    /// Skin and window messages in arrival order: ms, type, short text.
+    interface: Vec<(f64, u16, String)>,
+}
+
+impl Timeline {
+    fn record_game_frame(&mut self, frame: &Frame, key: u32, elapsed: Duration) -> Result<(), String> {
+        if !self.enabled { return Ok(()); }
+        self.game_started |= frame.typ == S2C_CONFIG;
+        if !self.game_started { return Ok(()); }
+        if frame.typ == WORLD_REBOOT {
+            self.game_started = false;
+        }
+        if self.sequence.len() >= 8192 {
+            self.sequence_omitted += 1;
+            return Ok(());
+        }
+        use sha1::{Digest, Sha1};
+        let body = decrypt_body(&frame.payload, key)
+            .map_err(|_| format!("timeline checksum for 0x{:04x}", frame.typ))?;
+        let digest = if frame.typ == S2C_LINK { String::new() } else { format!("{:x}", Sha1::digest(&body)) };
+        self.sequence.push((elapsed.as_millis() as u64, frame.typ, body.len(), digest));
+        Ok(())
+    }
+
+    fn frame(&mut self, typ: u16, bytes: usize, since: Duration) {
+        if !self.enabled { return; }
+        let second = since.as_secs() as usize;
+        if second >= TIMELINE_SECONDS { return; }
+        if self.seconds.len() <= second { self.seconds.resize_with(second + 1, BTreeMap::new); }
+        let entry = self.seconds[second].entry(typ).or_default();
+        entry.0 += 1;
+        entry.1 += bytes as u64;
+    }
+    fn moved(&mut self, since: Duration) {
+        if !self.enabled { return; }
+        let second = since.as_secs() as usize;
+        if second >= TIMELINE_SECONDS { return; }
+        if self.moves_per_second.len() <= second { self.moves_per_second.resize(second + 1, 0); }
+        self.moves_per_second[second] += 1;
+    }
+    fn mark(&mut self, ms: f64, label: &str) {
+        if !self.enabled { return; }
+        self.marks.push((ms, label.to_owned()));
+    }
+    fn interface(&mut self, ms: f64, typ: u16, body: &[u8]) {
+        if !self.enabled || self.interface.len() >= 4096 { return; }
+        let text = match typ {
+            S2C_LINK => String::from("redirect"),
+            S2C_SKIN_TEXT => format!("{} bytes", body.len()),
+            _ => {
+                // Control and property cstrings; the rest of the body is not shown.
+                let mut r = Reader::new(body);
+                let a = r.cstr().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+                let b = r.cstr().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+                let mut t = format!("{a} | {b}");
+                if t.len() > 160 {
+                    let mut end = 160;
+                    while !t.is_char_boundary(end) { end -= 1; }
+                    t.truncate(end);
+                }
+                t
+            }
+        };
+        self.interface.push((ms, typ, text));
+    }
+    fn json(&self) -> Value {
+        let mut counts_by_kind: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
+        let mut bytes_by_kind: BTreeMap<u16, Vec<u64>> = BTreeMap::new();
+        for (second, entries) in self.seconds.iter().enumerate() {
+            for (&typ, &(n, b)) in entries {
+                let crow = counts_by_kind.entry(typ).or_insert_with(|| vec![0; self.seconds.len()]);
+                crow[second] = n;
+                let brow = bytes_by_kind.entry(typ).or_insert_with(|| vec![0; self.seconds.len()]);
+                brow[second] = b;
+            }
+        }
+        let per_second: serde_json::Map<String, Value> =
+            counts_by_kind.into_iter().map(|(typ, row)| (format!("0x{typ:04x}"), json!(row))).collect();
+        let per_second_bytes: serde_json::Map<String, Value> =
+            bytes_by_kind.into_iter().map(|(typ, row)| (format!("0x{typ:04x}"), json!(row))).collect();
+        json!({"ready_ms": self.ready_ms, "timing": self.timing, "per_second": per_second,
+            "per_second_bytes": per_second_bytes, "moves_per_second": self.moves_per_second,
+            "marks": self.marks, "interface": self.interface,
+            "sequence": self.sequence, "sequence_omitted": self.sequence_omitted})
+    }
+}
 
 /// Length of the native move command body that stock dd.exe accepts without an underflow.
 const WALK_BODY_LEN: usize = 10;
@@ -47,9 +172,30 @@ enum Action {
     Send(&'static str, u16, Vec<u8>),
     Click(i16, i16, &'static str),
     ClickScreen(u8, u8, String),
+    Key { down: bool, key: String, mx: f32, my: f32, sx: f32, sy: f32 },
+    Topic(String),
+    Mark(String),
+    WaitFile(PathBuf),
+    Stop,
     WaitPicture(String),
     PullFirstPacket(String),
     Idle(Duration),
+    Reconnect(Duration),
+    Replace,
+    SavePicture(String),
+}
+
+/// What DreamSeeker's own Reconnect leaves between its quit and its new connection
+/// (70 to 200 ms in the owner's sessions).
+const RECONNECT_DELAY: Duration = Duration::from_millis(100);
+
+/// How a link asked to be followed by the next visit.
+#[derive(Clone, Copy)]
+enum Successor {
+    /// After a voluntary quit: this link is dropped when the new one opens.
+    AfterQuit(Instant),
+    /// Beside this link, which stays open until the server ends it.
+    Beside,
 }
 
 fn seconds(text: &str, max: f64) -> Result<Duration, String> {
@@ -103,6 +249,22 @@ fn click(target: ClickTarget, button: &str, icon_x: u8, icon_y: u8) -> Vec<u8> {
     w.into_vec()
 }
 
+fn key_verb_body(id: u32, wide: bool, key: &str, mx: f32, my: f32, sx: f32, sy: f32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(0x02).u8(0x00);
+    if wide {
+        w.u32le(id);
+    } else {
+        w.u16le(id as u16);
+    }
+    w.u8(0x08).u32le(0).u8(5);
+    w.u8(2).cstr(key);
+    for n in [mx, my, sx, sy] {
+        w.u8(1).u32le(n.to_bits());
+    }
+    w.into_vec()
+}
+
 fn parse_script(script: &str) -> Result<Vec<Action>, String> {
     let mut actions = Vec::new();
     for (i, line) in script.trim_start_matches('\u{feff}').lines().enumerate() {
@@ -116,6 +278,9 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
         let action = match verb {
             "idle" => Action::Idle(seconds(arg, 43200.0)?),
             "quit" if arg.is_empty() => Action::Send("quit", C2S_QUIT, Vec::new()),
+            "reconnect" => Action::Reconnect(if arg.is_empty() { RECONNECT_DELAY } else { seconds(arg, 600.0)? }),
+            "replace" if arg.is_empty() => Action::Replace,
+            "picture" if !arg.is_empty() => Action::SavePicture(arg.to_owned()),
             "walk" | "turn" => {
                 let dir = match arg {
                     "north" => DIR_NORTH,
@@ -198,6 +363,23 @@ fn parse_script(script: &str) -> Result<Vec<Action>, String> {
                     .map_err(|_| invalid())?;
                 Action::Send("raw", typ, body)
             }
+            "keydown" | "keyup" => {
+                let mut words = arg.split_whitespace();
+                let key = words.next().ok_or_else(invalid)?.to_owned();
+                let nums: Vec<f32> = words
+                    .map(|w| w.parse::<f32>().ok().filter(|n| n.is_finite()).ok_or_else(invalid))
+                    .collect::<Result<_, _>>()?;
+                let (mx, my, sx, sy) = match nums.as_slice() {
+                    [] => (320.0, 240.0, 640.0, 480.0),
+                    [a, b, c, d] => (*a, *b, *c, *d),
+                    _ => return Err(invalid()),
+                };
+                Action::Key { down: verb == "keydown", key, mx, my, sx, sy }
+            }
+            "topic" if !arg.is_empty() => Action::Topic(arg.to_owned()),
+            "mark" if !arg.is_empty() => Action::Mark(arg.to_owned()),
+            "wait-file" if !arg.is_empty() => Action::WaitFile(PathBuf::from(arg)),
+            "stop" if arg.is_empty() => Action::Stop,
             "wait-picture" if !arg.is_empty() => Action::WaitPicture(arg.to_owned()),
             "pull-first-packet" if !arg.is_empty() => Action::PullFirstPacket(arg.to_owned()),
             _ => return Err(invalid()),
@@ -279,6 +461,7 @@ struct Stats {
     attempted: BTreeMap<&'static str, u64>,
     sent: BTreeMap<&'static str, u64>,
     unavailable: BTreeMap<&'static str, u64>,
+    timeline: Timeline,
 }
 
 impl Stats {
@@ -318,6 +501,9 @@ impl Stats {
             value["action_attempts"] = json!(self.attempted);
             value["action_frames_sent"] = json!(self.sent);
             value["actions_without_target"] = json!(self.unavailable);
+            if self.timeline.enabled {
+                value["timeline"] = self.timeline.json();
+            }
         }
     }
 }
@@ -358,6 +544,19 @@ struct Link {
     // id, without copying the world's entire appearance cache for each link.
     appearance_bodies: Option<BTreeMap<u32, Vec<u8>>>,
     picture: Option<PictureCapture>,
+    // One connection is one visit. `reconnect` and `replace` ask for the next one.
+    visit: u32,
+    frames: u64,
+    frame_log: Option<Rc<RefCell<SequenceLog>>>,
+    successor: Option<Successor>,
+    // Why this link stopped, while it waits for the moment its successor opens.
+    ended: Option<String>,
+    wide_verbs: bool,
+    track_verbs: bool,
+    verbs_by_name: HashMap<String, u32>,
+    known_verb_ids: HashSet<u32>,
+    requested_verb_ids: HashSet<u32>,
+    finished_script: bool,
 }
 
 impl Link {
@@ -401,7 +600,54 @@ impl Link {
             map_width: 500,
             appearance_bodies: (id == 1).then(BTreeMap::new),
             picture: None,
+            visit: 1,
+            frames: 0,
+            frame_log: None,
+            successor: None,
+            ended: None,
+            wide_verbs: false,
+            track_verbs: false,
+            verbs_by_name: HashMap::new(),
+            known_verb_ids: HashSet::new(),
+            requested_verb_ids: HashSet::new(),
+            finished_script: false,
         })
+    }
+
+    /// The next visit of the same player: a new connection with the same identity that
+    /// takes over the script, the picture file and the sequence file.
+    fn follow(&mut self, addr: SocketAddr, now: Instant) -> Result<Self, String> {
+        let mut next = Self::connect(addr, self.id, now)?;
+        next.visit = self.visit + 1;
+        next.action = self.action;
+        if self.track_verbs {
+            next.track_verbs = true;
+            next.appearance_bodies.get_or_insert_with(BTreeMap::new);
+        }
+        next.picture = self.picture.take();
+        if let Some(picture) = &mut next.picture {
+            picture.reboot();
+        }
+        if let Some(log) = self.frame_log.clone() {
+            next.log_frames(log)?;
+        }
+        Ok(next)
+    }
+
+    /// Record this link's frames in `log`, beginning with the mark of its connect.
+    fn log_frames(&mut self, log: Rc<RefCell<SequenceLog>>) -> Result<(), String> {
+        log.borrow_mut().mark(self.visit, "connect", "")?;
+        self.frame_log = Some(log);
+        Ok(())
+    }
+
+    fn record(&mut self, now: Instant, received: bool, typ: u16, wire_len: usize, body: Option<&[u8]>) -> Result<(), String> {
+        if let Some(log) = &self.frame_log {
+            self.frames += 1;
+            let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+            log.borrow_mut().frame(self.visit, self.frames, ms, received, typ, wire_len, body)?;
+        }
+        Ok(())
     }
 
     fn send(&mut self, typ: u16, body: &[u8]) -> Result<(), String> {
@@ -424,6 +670,7 @@ impl Link {
     }
 
     fn receive(&mut self, frame: Frame, now: Instant, stats: &mut Stats) -> Result<(), String> {
+        stats.timeline.record_game_frame(&frame, self.key, now.duration_since(self.started))?;
         let typ = frame.typ;
         if typ == S2C_APPEARANCE {
             if let Some(seen) = &mut self.appearance_bodies {
@@ -471,7 +718,10 @@ impl Link {
                     | S2C_SOUND_QUERY
                     | S2C_BROWSE
                     | S2C_OUTPUT
+                    | S2C_TIMING
             )
+            && !(self.track_verbs && matches!(typ, S2C_VERB | S2C_CLIENTBIND))
+            && !(stats.timeline.enabled && matches!(typ, S2C_SKIN_TEXT | S2C_WINCLONE | S2C_WINSHOW | S2C_LINK))
         {
             return Ok(());
         }
@@ -498,6 +748,10 @@ impl Link {
                 }
             }
         }
+        if matches!(typ, S2C_SKIN_TEXT | S2C_WINCLONE | S2C_WINSHOW | S2C_LINK | S2C_WINSET | S2C_WINGET) {
+            let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+            stats.timeline.interface(ms, typ, &body);
+        }
         let mut r = Reader::new(&body);
         match typ {
             WORLD_REBOOT => {
@@ -506,6 +760,9 @@ impl Link {
                 self.position = [None, None];
                 self.marker = None;
                 if let Some(bodies) = &mut self.appearance_bodies { bodies.clear(); }
+                self.verbs_by_name.clear();
+                self.known_verb_ids.clear();
+                self.requested_verb_ids.clear();
                 if let Some(picture) = &mut self.picture { picture.reboot(); }
                 let opening = Self::opening(self.id);
                 self.send(C2S_HANDSHAKE, &opening.encode())?;
@@ -513,23 +770,64 @@ impl Link {
                 self.logged_in = false;
             }
             S2C_HANDSHAKE if !self.logged_in => {
+                self.wide_verbs = body.get(10).is_some_and(|&f| f & 2 != 0);
                 self.key = login_key(self.key, body.get(11..).ok_or("short handshake response")?);
                 self.logged_in = true;
                 let (_, login) = guest_login(&format!("rdload{:03}", self.id));
                 self.send(C2S_LOGIN, &login)?;
             }
+            S2C_VERB if self.track_verbs => {
+                let id = if self.wide_verbs { r.u32le() } else { r.u16le().map(u32::from) };
+                if let (Some(id), Some(name)) = (id, r.cstr()) {
+                    let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+                    self.verbs_by_name.insert(name, id);
+                    self.known_verb_ids.insert(id);
+                }
+            }
+            S2C_CLIENTBIND if self.track_verbs => {
+                if let Some(appid) = r.u32le()
+                    && let Some(bytes) = self.appearance_bodies.as_ref().and_then(|m| m.get(&appid))
+                    && let Some(rec) = AppearanceRecord::decode(bytes, self.wide_verbs)
+                {
+                    let mut req = Writer::new();
+                    let mut missing = 0usize;
+                    for vid in rec.verbs {
+                        if !self.known_verb_ids.contains(&vid) && self.requested_verb_ids.insert(vid) {
+                            req.u32le(vid);
+                            missing += 1;
+                        }
+                    }
+                    if missing > 0 {
+                        self.send(C2S_VERB_REQUEST, &req.finish())?;
+                    }
+                }
+            }
             S2C_CLIENT_READY => {
                 self.send(C2S_RESDECLARE, &[])?;
                 self.send(C2S_PRODUCED, &[])?;
             }
-            S2C_SELFREF => stats.ready = true,
+            S2C_SELFREF => {
+                stats.ready = true;
+                let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+                stats.timeline.ready_ms.get_or_insert(ms);
+            }
+            S2C_TIMING if stats.timeline.enabled => {
+                if let (Some(tick), Some(client)) = (r.u32le(), r.u32le()) {
+                    let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+                    stats.timeline.timing.push((ms, tick, client));
+                }
+            }
             S2C_WORLDSTATE => {
                 let flags = r.u8().ok_or("short worldstate")?;
+                let prev = self.position;
                 for (axis, mask) in self.position.iter_mut().zip([0x02, 0x04]) {
                     if flags & mask != 0 {
                         *axis = Some(r.u16le().ok_or("short worldstate axis")?);
                         r.u16le().ok_or("short worldstate offset")?;
                     }
+                }
+                if prev[0].is_some() && self.position != prev {
+                    stats.timeline.moved(now.duration_since(self.started));
                 }
             }
             C2S_SYNC_MARKER => self.send(C2S_IDLE_REPLY, &body)?,
@@ -649,7 +947,15 @@ impl Link {
                     let mut before = self.reader.buffered();
                     while let Some(frame) = self.reader.next()? {
                         let after = self.reader.buffered();
-                        stats.rx.frame(frame.typ, before - after);
+                        let len = before - after;
+                        stats.rx.frame(frame.typ, len);
+                        if self.frame_log.is_some() {
+                            // A refusal before the login is the one frame sent in the clear.
+                            let body = decrypt_body(&frame.payload, self.key).ok();
+                            let body = body.as_deref().unwrap_or(&frame.payload[..]);
+                            self.record(now, true, frame.typ, len, Some(body))?;
+                        }
+                        stats.timeline.frame(frame.typ, len, now.duration_since(self.started));
                         before = after;
                         self.receive(frame, now, stats)?;
                     }
@@ -678,7 +984,10 @@ impl Link {
             }
             self.next_health = now + Duration::from_secs(5);
         }
-        if stats.ready && now >= self.next_action {
+        for _ in 0..16 {
+            if !stats.ready || self.successor.is_some() || self.finished_script || now < self.next_action {
+                break;
+            }
             let mut delay = Duration::from_millis(200);
             let mut advance = true;
             match &script[self.action] {
@@ -707,9 +1016,40 @@ impl Link {
                         *stats.unavailable.entry("click-screen").or_default() += 1;
                     }
                 }
+                Action::Key { down, key, mx, my, sx, sy } => {
+                    let (action_name, verb_name) = if *down { ("keydown", "keydown") } else { ("keyup", "keyup") };
+                    if let Some(&vid) = self.verbs_by_name.get(verb_name) {
+                        *stats.attempted.entry(action_name).or_default() += 1;
+                        let body = key_verb_body(vid, self.wide_verbs, key, *mx, *my, *sx, *sy);
+                        self.queue(C2S_INPUT, &body, Some(action_name))?;
+                        delay = Duration::ZERO;
+                    } else {
+                        advance = false;
+                        delay = Duration::from_millis(50);
+                    }
+                }
+                Action::Topic(href) => {
+                    *stats.attempted.entry("topic").or_default() += 1;
+                    self.queue(C2S_TOPIC, &topic(href), Some("topic"))?;
+                    delay = Duration::ZERO;
+                }
+                Action::Mark(label) => {
+                    let ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+                    stats.timeline.mark(ms, label);
+                    delay = Duration::ZERO;
+                }
+                Action::WaitFile(path) => {
+                    advance = path.is_file();
+                    delay = if advance { Duration::ZERO } else { Duration::from_millis(50) };
+                }
+                Action::Stop => {
+                    self.finished_script = true;
+                    advance = false;
+                    delay = Duration::from_secs(1);
+                }
                 Action::Idle(time) => {
                     *stats.attempted.entry("idle").or_default() += 1;
-                    delay = (*time).max(Duration::from_millis(10));
+                    delay = (*time).max(Duration::from_millis(5));
                 }
                 Action::WaitPicture(marker) => {
                     advance = self.picture.as_ref().is_some_and(|p| p.last_marker.as_deref() == Some(marker));
@@ -723,9 +1063,31 @@ impl Link {
                         *stats.unavailable.entry("pull-first-packet").or_default() += 1;
                     }
                 }
+                Action::Reconnect(wait) => {
+                    *stats.attempted.entry("reconnect").or_default() += 1;
+                    self.queue(C2S_QUIT, &[], Some("reconnect"))?;
+                    self.successor = Some(Successor::AfterQuit(now + *wait));
+                }
+                Action::Replace => {
+                    *stats.attempted.entry("replace").or_default() += 1;
+                    *stats.sent.entry("replace").or_default() += 1;
+                    stats.actions += 1;
+                    self.successor = Some(Successor::Beside);
+                }
+                Action::SavePicture(marker) => {
+                    *stats.attempted.entry("picture").or_default() += 1;
+                    if let (Some(picture), Some(defs)) = (&mut self.picture, &self.appearance_bodies) {
+                        picture.save(marker, defs)?;
+                    } else {
+                        *stats.unavailable.entry("picture").or_default() += 1;
+                    }
+                }
             }
             self.next_action = now + delay;
             if advance { self.action = (self.action + 1) % script.len(); }
+            if !delay.is_zero() {
+                break;
+            }
         }
         while let Some(pending) = self.output.front_mut() {
             match self.stream.write(&pending.bytes[pending.offset..]) {
@@ -739,7 +1101,9 @@ impl Link {
                             *stats.sent.entry(name).or_default() += 1;
                             stats.actions += 1;
                         }
+                        let (typ, len) = (pending.typ, pending.offset);
                         self.output.pop_front();
+                        self.record(now, false, typ, len, None)?;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -755,8 +1119,84 @@ struct Player {
     label: String,
     guest: String,
     link: Option<Link>,
+    // Links a `replace` left open, each with its own counters until the server ends it.
+    replaced: Vec<(Link, Stats)>,
     stats: Stats,
     reason: Option<String>,
+}
+
+fn visit_end(label: &str, link: &Link, reason: &str, start: Instant) -> Result<(), String> {
+    if let Some(log) = &link.frame_log {
+        log.borrow_mut().mark(link.visit, "end", reason)?;
+    }
+    emit(json!({"event":"visit_end","player":label,"visit":link.visit,
+        "elapsed_s":start.elapsed().as_secs_f64(),"reason":reason}))
+}
+
+impl Player {
+    fn disconnect(&mut self, reason: String, start: Instant) -> Result<(), String> {
+        emit(json!({"event":"disconnect","player":self.label,"elapsed_s":start.elapsed().as_secs_f64(),"reason":reason}))?;
+        self.reason = Some(reason);
+        self.link = None;
+        Ok(())
+    }
+
+    /// One pass over this player's links: traffic, script, and the next visit when the
+    /// script asked for one.
+    fn step(&mut self, addr: SocketAddr, script: &[Action], scratch: &mut [u8], start: Instant) -> Result<(), String> {
+        let mut i = 0;
+        while i < self.replaced.len() {
+            let (link, stats) = &mut self.replaced[i];
+            match link.poll(Instant::now(), stats, script, scratch) {
+                Ok(()) => i += 1,
+                Err(e) => {
+                    let (link, stats) = self.replaced.swap_remove(i);
+                    self.stats.add(&stats);
+                    visit_end(&self.label, &link, &e, start)?;
+                }
+            }
+        }
+        let Some(link) = &mut self.link else { return Ok(()) };
+        let now = Instant::now();
+        let was_ready = self.stats.ready;
+        if link.ended.is_none() {
+            match link.poll(now, &mut self.stats, script, scratch) {
+                Err(e) if link.successor.is_none() => return self.disconnect(e, start),
+                Err(e) => {
+                    // The server's answer to the quit, or its close, ends this visit.
+                    visit_end(&self.label, link, &e, start)?;
+                    link.ended = Some(e);
+                }
+                Ok(()) if !was_ready && self.stats.ready => emit(json!({"event":"ready","player":self.label,
+                    "guest":self.guest,"visit":link.visit,"elapsed_s":start.elapsed().as_secs_f64()}))?,
+                Ok(()) => {}
+            }
+        }
+        let due = match link.successor {
+            Some(Successor::Beside) => true,
+            Some(Successor::AfterQuit(at)) => now >= at,
+            None => false,
+        };
+        if !due {
+            return Ok(());
+        }
+        let mut old = self.link.take().unwrap();
+        self.stats.ready = false;
+        self.stats.timeline.game_started = false;
+        match old.follow(addr, now) {
+            Ok(next) => self.link = Some(next),
+            Err(e) => self.disconnect(format!("visit {} connect: {e}", old.visit + 1), start)?,
+        }
+        if old.ended.is_none() {
+            if matches!(old.successor, Some(Successor::Beside)) {
+                self.replaced.push((old, Stats { ready: true, ..Stats::default() }));
+            } else {
+                // DreamSeeker closes its socket for the new connection without waiting.
+                visit_end(&self.label, &old, "closed by the client for its next connection", start)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn emit(mut value: Value) -> Result<(), String> {
@@ -794,10 +1234,16 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut script = None;
     let mut stop_file = None;
     let mut picture_path = None;
+    let mut sequence_path = None;
+    let mut timeline = false;
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!("{HELP}");
             return Ok(());
+        }
+        if arg == "--timeline" {
+            timeline = true;
+            continue;
         }
         let value = args
             .next()
@@ -812,6 +1258,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--script" => script = Some(PathBuf::from(value)),
             "--stop-file" => stop_file = Some(PathBuf::from(value)),
             "--picture" => picture_path = Some(PathBuf::from(value)),
+            "--sequence" => sequence_path = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option {arg}")),
         }
     }
@@ -831,9 +1278,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let path = script.ok_or("missing --script")?;
     let script =
         parse_script(&fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?)?;
-    if script.iter().any(|a| matches!(a, Action::ClickScreen(..) | Action::WaitPicture(_))) && (count != 1 || picture_path.is_none()) {
-        return Err("screen clicks and picture waits require --clients 1 and --picture".into());
+    if script.iter().any(|a| matches!(a, Action::ClickScreen(..) | Action::WaitPicture(_) | Action::SavePicture(_)))
+        && (count != 1 || picture_path.is_none())
+    {
+        return Err("screen clicks, picture waits and picture saves require --clients 1 and --picture".into());
     }
+    let track_verbs = script.iter().any(|a| matches!(a, Action::Key { .. }));
+    let fast_poll = track_verbs || script.iter().any(|a| matches!(a, Action::Idle(d) if *d < Duration::from_millis(100)));
     let gap = ramp
         .map_or(Duration::from_millis(500), |r| {
             r / count.saturating_sub(1).max(1) as u32
@@ -844,6 +1295,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let start = Instant::now();
     let mut picture = picture_path.map(PictureCapture::create).transpose()?;
+    let sequence = sequence_path
+        .map(|path| SequenceLog::create(path).map(|log| Rc::new(RefCell::new(log))))
+        .transpose()?;
     emit(
         json!({"event":"start","connect":addr.to_string(),"requested":count,"login_gap_s":gap.as_secs_f64(),
         "duration_s":duration.as_secs_f64(),"cache":"warm","script":path.display().to_string()}),
@@ -867,6 +1321,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 Ok(mut link) => {
                     if id == 1 {
                         link.picture = picture.take();
+                        if let Some(log) = &sequence {
+                            link.log_frames(log.clone())?;
+                        }
+                    }
+                    if track_verbs {
+                        link.track_verbs = true;
+                        link.appearance_bodies.get_or_insert_with(BTreeMap::new);
                     }
                     (Some(link), None)
                 }
@@ -881,7 +1342,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 label,
                 guest,
                 link,
-                stats: Stats::default(),
+                replaced: Vec::new(),
+                stats: Stats { timeline: Timeline { enabled: timeline, ..Timeline::default() }, ..Stats::default() },
                 reason,
             });
             next_login = Instant::now() + gap;
@@ -890,33 +1352,27 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             }
         }
         for player in &mut players {
-            if let Some(link) = &mut player.link {
-                let was_ready = player.stats.ready;
-                if let Err(e) = link.poll(Instant::now(), &mut player.stats, &script, &mut scratch)
-                {
-                    emit(
-                        json!({"event":"disconnect","player":player.label,"elapsed_s":start.elapsed().as_secs_f64(),"reason":e}),
-                    )?;
-                    player.reason = Some(e);
-                    player.link = None;
-                } else if !was_ready && player.stats.ready {
-                    emit(
-                        json!({"event":"ready","player":player.label,"guest":player.guest,"elapsed_s":start.elapsed().as_secs_f64()}),
-                    )?;
-                }
-            }
+            player.step(addr, &script, &mut scratch, start)?;
         }
         if now >= next_sample {
             report("sample", &players, start, count)?;
             next_sample += Duration::from_secs(30);
         }
-        if players.len() == count && players.iter().all(|p| p.link.is_none()) {
+        if players.len() == count
+            && players.iter().all(|p| p.link.as_ref().is_none_or(|l| l.finished_script && l.output.is_empty()))
+        {
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(if fast_poll { 2 } else { 10 }));
     }
-    for p in &players {
-        let mut row = json!({"event":"player","player":p.label,"guest":p.guest,"ready":p.stats.ready,"disconnect_reason":p.reason});
+    for p in &mut players {
+        // A replaced link the server never ended still counts its traffic.
+        for (_, stats) in std::mem::take(&mut p.replaced) {
+            p.stats.add(&stats);
+        }
+        let visits = p.link.as_ref().map(|link| link.visit);
+        let mut row = json!({"event":"player","player":p.label,"guest":p.guest,"ready":p.stats.ready,
+            "visits":visits,"disconnect_reason":p.reason});
         p.stats.insert(&mut row, true);
         emit(row)?;
     }
@@ -1016,6 +1472,47 @@ mod tests {
     }
 
     #[test]
+    fn timeline_counts_messages_per_second_and_keeps_interface_text() {
+        let mut t = Timeline { enabled: true, ..Timeline::default() };
+        t.frame(S2C_TIMING, 16, Duration::from_millis(200));
+        t.frame(S2C_WINSET, 40, Duration::from_millis(2100));
+        t.frame(S2C_WINSET, 52, Duration::from_millis(2900));
+        t.moved(Duration::from_millis(2500));
+        t.mark(2050.0, "case1");
+        t.timing.push((200.0, 50, 10));
+        t.interface(2100.0, S2C_WINSET, b"mainwindow.split\0splitter=60\0");
+        let v = t.json();
+        assert_eq!(v["per_second"]["0x0037"], json!([1, 0, 0]));
+        assert_eq!(v["per_second"]["0x00a8"], json!([0, 0, 2]));
+        assert_eq!(v["per_second_bytes"]["0x0037"], json!([16, 0, 0]));
+        assert_eq!(v["per_second_bytes"]["0x00a8"], json!([0, 0, 92]));
+        assert_eq!(v["moves_per_second"], json!([0, 0, 1]));
+        assert_eq!(v["marks"], json!([[2050.0, "case1"]]));
+        assert_eq!(v["timing"], json!([[200.0, 50, 10]]));
+        assert_eq!(v["interface"][0][2], json!("mainwindow.split | splitter=60"));
+        let mut off = Timeline::default();
+        off.frame(S2C_TIMING, 16, Duration::ZERO);
+        assert!(off.seconds.is_empty());
+    }
+
+    #[test]
+    fn key_verb_body_parses_as_five_arg_client_verb() {
+        let body = key_verb_body(42, true, "Shift", 320.0, 240.0, 640.0, 480.0);
+        match parse_input(&body, true).unwrap() {
+            InputCommand::Verb { id, src_kind, src_ref, args } => {
+                assert_eq!((id, src_kind, src_ref), (42, 0x08, 0));
+                assert_eq!(args.len(), 5);
+                assert!(matches!(&args[0], VerbArg::Text(s) if s == "Shift"));
+                assert!(matches!(&args[1], VerbArg::Number(n) if *n == 320.0));
+                assert!(matches!(&args[4], VerbArg::Number(n) if *n == 480.0));
+            }
+            other => panic!("expected verb, got {other:?}"),
+        }
+        let script = parse_script("mark start\nkeydown Shift\nkeyup Shift 10 20 800 600\ntopic ?case=a\nstop").unwrap();
+        assert_eq!(script.len(), 5);
+    }
+
+    #[test]
     fn raw_script_line_sends_hex_type_and_body() {
         let script = parse_script("raw 0081 3f6100\nraw 0016").unwrap();
         assert!(matches!(&script[0], Action::Send("raw", 0x0081, body) if body == b"?a\0"));
@@ -1054,6 +1551,11 @@ mod tests {
             panic!("expected speech")
         };
         assert_eq!(bytes, b"?rdload_action=speak&text=hello%20%26%20goodbye\0");
+        let visits = parse_script("reconnect\nreconnect 2.5\nreplace\npicture after return").unwrap();
+        assert!(matches!(visits[0], Action::Reconnect(wait) if wait == RECONNECT_DELAY));
+        assert!(matches!(visits[1], Action::Reconnect(wait) if wait == Duration::from_millis(2500)));
+        assert!(matches!(visits[2], Action::Replace));
+        assert!(matches!(&visits[3], Action::SavePicture(marker) if marker == "after return"));
         for bad in [
             "walk foo",
             "click 0 2",
@@ -1062,6 +1564,10 @@ mod tests {
             "click-screen 0 change floor",
             "click-screen 12",
             "wait-picture",
+            "picture",
+            "replace now",
+            "reconnect soon",
+            "reconnect 601",
             "idle -4",
             "idle NaN",
             "close foo",
@@ -1164,5 +1670,115 @@ mod tests {
                 .into_iter()
                 .collect()
         );
+    }
+
+    fn sequence_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("rustyond-sequence-{}-{name}.jsonl", std::process::id()))
+    }
+
+    fn one_player(server: &Server, sequence: &std::path::Path) -> Player {
+        let (guest, _) = guest_login("rdload001");
+        let mut link = Link::connect(server.local_addr().unwrap(), 1, Instant::now()).unwrap();
+        let log = SequenceLog::create(sequence.to_owned()).unwrap();
+        link.log_frames(Rc::new(RefCell::new(log))).unwrap();
+        Player { label: "rdload001".into(), guest, link: Some(link), replaced: Vec::new(), stats: Stats::default(), reason: None }
+    }
+
+    /// Rows of the sequence file: (visit, direction or event, type or detail).
+    fn sequence_rows(path: &std::path::Path) -> Vec<(u64, String, String)> {
+        let text = fs::read_to_string(path).unwrap();
+        fs::remove_file(path).unwrap();
+        text.lines()
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                let visit = row["visit"].as_u64().unwrap();
+                match row["event"].as_str() {
+                    Some(event) => (visit, event.to_owned(), row["detail"].as_str().unwrap().to_owned()),
+                    None => (visit, row["dir"].as_str().unwrap().to_owned(), row["type"].as_str().unwrap().to_owned()),
+                }
+            })
+            .collect()
+    }
+
+    /// The frames a visit received up to its player binding, in order.
+    fn join_frames(rows: &[(u64, String, String)], visit: u64) -> Vec<String> {
+        let received: Vec<_> = rows.iter().filter(|r| r.0 == visit && r.1 == "s2c").map(|r| r.2.clone()).collect();
+        let bound = received.iter().position(|typ| typ == "0x0071").expect("visit was bound to a player");
+        received[..=bound].to_vec()
+    }
+
+    #[test]
+    fn reconnect_quits_and_returns_as_the_same_player_on_a_new_visit() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let path = sequence_file("reconnect");
+        let mut player = one_player(&server, &path);
+        let script = parse_script("reconnect 0.02\nidle 60").unwrap();
+        let start = Instant::now();
+        let mut scratch = [0; 4096];
+        let mut logins = Vec::new();
+        while !(player.stats.ready && player.link.as_ref().is_some_and(|link| link.visit == 2)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "no second visit: {:?}", player.reason);
+            player.step(addr, &script, &mut scratch, start).unwrap();
+            server.poll(Duration::from_millis(1)).unwrap();
+            logins.extend(server.take_logins());
+        }
+        assert_eq!(logins.len(), 2);
+        assert_eq!(logins[0].key, logins[1].key);
+        assert_eq!(logins[0].computer_id, logins[1].computer_id);
+        assert_eq!(logins[1].topic, "rdload=rdload001");
+        assert_ne!(logins[0].connection, logins[1].connection);
+        assert!(player.reason.is_none() && player.replaced.is_empty());
+        assert_eq!(player.stats.sent.get("reconnect"), Some(&1));
+        // The script went on with the line after the reconnect instead of starting over.
+        assert_eq!(player.stats.attempted.get("reconnect"), Some(&1));
+        assert_eq!(player.stats.attempted.get("idle"), Some(&1));
+        drop(player);
+        let rows = sequence_rows(&path);
+        assert!(rows.iter().any(|r| r.0 == 1 && r.1 == "c2s" && r.2 == "0x0000"), "the quit is recorded");
+        assert!(rows.iter().any(|r| r.0 == 1 && r.1 == "end"), "the first visit's end is recorded");
+        assert_eq!(rows.iter().filter(|r| r.1 == "connect").map(|r| r.0).collect::<Vec<_>>(), [1, 2]);
+        let first = join_frames(&rows, 1);
+        assert!(first.len() > 8, "{first:?}");
+        assert_eq!(first, join_frames(&rows, 2), "a return is sent what a first join is sent, in order");
+    }
+
+    #[test]
+    fn replace_opens_the_next_visit_beside_the_link_the_server_then_ends() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let path = sequence_file("replace");
+        let mut player = one_player(&server, &path);
+        // The idle keeps the first link's opening keepalive in an earlier tick than the return.
+        let script = parse_script("idle 0.05\nreplace\nidle 60").unwrap();
+        let start = Instant::now();
+        let mut scratch = [0; 4096];
+        let mut logins = Vec::new();
+        let mut resolved = false;
+        let mut tick = 0;
+        while !(resolved && player.stats.ready && player.replaced.is_empty()) {
+            assert!(start.elapsed() < Duration::from_secs(5), "replacement did not finish: {:?}", player.reason);
+            tick += 1;
+            server.set_tick(tick);
+            player.step(addr, &script, &mut scratch, start).unwrap();
+            server.poll(Duration::from_millis(1)).unwrap();
+            logins.extend(server.take_logins());
+            if logins.len() == 2 && !resolved {
+                assert_eq!(player.replaced.len(), 1, "the first link is still open beside the new one");
+                assert!(server.resolve_duplicate_key(logins[1].connection).keep_new);
+                resolved = true;
+            }
+        }
+        assert_eq!(logins[0].key, logins[1].key);
+        assert!(player.reason.is_none());
+        assert_eq!(player.link.as_ref().unwrap().visit, 2);
+        assert_eq!(player.stats.sent.get("replace"), Some(&1));
+        drop(player);
+        let rows = sequence_rows(&path);
+        let end = rows.iter().find(|r| r.0 == 1 && r.1 == "end").expect("the replaced link's end is recorded");
+        assert!(end.2.contains("reason Some(3)"), "{end:?}");
+        assert_eq!(join_frames(&rows, 1), join_frames(&rows, 2));
     }
 }

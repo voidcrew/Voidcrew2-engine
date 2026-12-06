@@ -20,6 +20,8 @@ use sha1::{Digest, Sha1};
 
 const LIFETIME: Duration = Duration::from_secs(20);
 const MAX_PENDING: usize = 4096;
+/// Redeemed passes remembered with the address they were issued to, oldest forgotten first.
+const MAX_SPENT: usize = 4096;
 /// How long the door has to answer one challenge, and how many may be outstanding.
 const CHALLENGE_LIFETIME: Duration = Duration::from_secs(10);
 const MAX_CHALLENGES: usize = 64;
@@ -199,6 +201,11 @@ struct Grant {
 #[derive(Default)]
 pub(super) struct Passes {
     pending: HashMap<Pass, Grant>,
+    /// Passes this process admitted a player with, and the address each was issued to.
+    /// A spent pass never admits anybody again: this only tells a player who comes back
+    /// with the address they were last sent to from a stranger offering made-up passes.
+    spent: HashMap<Pass, IpAddr>,
+    spent_order: VecDeque<Pass>,
     /// Outstanding challenges, oldest first, each with its expiry.
     challenges: VecDeque<(Pass, Instant)>,
     bad_proofs: u64,
@@ -245,7 +252,24 @@ impl Passes {
 
     pub(super) fn redeem(&mut self, pass: &Pass, peer: IpAddr, now: Instant) -> Option<String> {
         let grant = self.pending.remove(pass)?;
-        (grant.peer == peer.to_canonical() && grant.expires > now).then_some(grant.key)
+        if grant.peer != peer.to_canonical() || grant.expires <= now {
+            return None;
+        }
+        if self.spent_order.len() >= MAX_SPENT
+            && let Some(oldest) = self.spent_order.pop_front()
+        {
+            self.spent.remove(&oldest);
+        }
+        self.spent.insert(*pass, grant.peer);
+        self.spent_order.push_back(*pass);
+        Some(grant.key)
+    }
+
+    /// True for a pass this process already admitted a player with, offered again from the
+    /// address it was issued to. A stock client that reconnects returns to the address it was
+    /// last sent to, pass included, so this is a player coming back and not a guess.
+    pub(super) fn returning(&self, pass: &Pass, peer: IpAddr) -> bool {
+        self.spent.get(pass) == Some(&peer.to_canonical())
     }
 
     /// A fresh value the door must fold into its next proof. None until the world can take players.
@@ -674,6 +698,22 @@ mod tests {
             Some("first-fixture")
         );
         assert!(store.redeem(&replaced, peer, now).is_none());
+        // Only a pass that admitted somebody counts as a return, and only from its address.
+        assert!(store.returning(&replaced, peer));
+        assert!(store.returning(&replaced, "::ffff:192.0.2.1".parse().unwrap()));
+        assert!(!store.returning(&replaced, "192.0.2.2".parse().unwrap()));
+        for refused in [first, second, expired] {
+            assert!(!store.returning(&refused, peer));
+        }
+        // The memory is bounded: the oldest return is forgotten first.
+        for n in 0..MAX_SPENT {
+            let key = format!("spent fixture {n}");
+            let pass = decode_hex(&store.issue(&key, peer, now).unwrap()).unwrap();
+            assert!(store.redeem(&pass, peer, now).is_some());
+        }
+        assert!(!store.returning(&replaced, peer));
+        assert_eq!(store.spent.len(), MAX_SPENT);
+        assert_eq!(store.spent_order.len(), MAX_SPENT);
     }
 
     #[test]
