@@ -273,6 +273,12 @@ struct BootStorage {
 }
 
 impl BootStorage {
+    fn new() -> Self {
+        // Reserve list slot 0 for the `/list` typepath sentinel (`LIST_TYPE`) so no
+        // boot or runtime list (`world.params`, class defaults, `list()`) aliases it.
+        Self { lists: vec![Vec::new()], ..Default::default() }
+    }
+
     fn atom(&mut self, ty: Val, loc: Option<u32>) -> u32 {
         let id = self.atoms.len() as u32;
         self.atoms.push((ty, loc));
@@ -292,7 +298,11 @@ impl BootStorage {
     }
 
     fn install(self, world: &mut WorldState, type_field: u32) {
+        let reserve_slot_zero = !self.lists.is_empty();
         world.lists().install_boot_positions(self.lists);
+        if reserve_slot_zero {
+            world.ref_counts.borrow_mut().pin_list(0);
+        }
         let heap = world.heap();
         if world.class_tags.len() >= 4096 { heap.set_boot_prefix(); }
         let alloc = |class, fields: &[(u32, Val)]| {
@@ -3027,7 +3037,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
     let mut var_names: Vec<u32> = Vec::new();
     let mut global_var_entries = Vec::new();
     // The loader resolves ids in file order before the VM and its count table exist.
-    let mut boot_storage = BootStorage::default();
+    let mut boot_storage = BootStorage::new();
     let class_paths: Vec<String> = layout
         .as_ref()
         .map(|l| {

@@ -1653,6 +1653,7 @@ impl<'a> Vm<'a> {
                 }
             }
             0x06 => text(self.string_of(v.data)),
+            0x28 if *v == LIST_TYPE => text("/list".into()),
             0x28 if open.contains(&v.data) || open.len() >= 256 => JsonNode::Raw("null".into()),
             0x28 => {
                 let lists = f.lists();

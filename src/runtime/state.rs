@@ -5109,6 +5109,14 @@ pub(super) mod multi_vm_tests {
         vm.set_field_by_name(c, "key", s("Guest"));
         vm.set_field_by_name(c, "name", s("custom"));
         assert_eq!(vm.render_interpolation(c, 1, 0), "Guest");
+
+        // `/list` typepath encodes as `"/list"` in json_encode, not `[]`.
+        let _binding = vm.exec.bind_world(&vm.world);
+        let f = vm.standalone_frame(Val::null(), 0);
+        let _slot0 = f.push_list(Vec::new());
+        let wrapped = Val { tag: 0x28, data: f.push_list(vec![LIST_TYPE]) };
+        assert_eq!(vm.json_encode_val(&f, &LIST_TYPE), "\"/list\"");
+        assert_eq!(vm.json_encode_val(&f, &wrapped), "[\"/list\"]");
     }
 }
 
