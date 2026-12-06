@@ -1,6 +1,8 @@
 //! Every frame one benchmark player receives and sends, one JSON line each, numbered per
 //! visit. A visit is one connection: `reconnect` and `replace` in the script start the next
 //! one. `tests/tools/compare_visits.py` compares two visits category by category.
+//! With bodies kept (`--bodies`), `tools/vc/client_diff.py` decodes the record offline and
+//! compares what two servers sent for the same script.
 use crate::net::{bytes::Reader, messages::*};
 use serde_json::{Value, json};
 use std::{
@@ -22,6 +24,8 @@ const IMAGE_MODIFY: u16 = 0x0035;
 const ANIMATE: u16 = 0x00f0;
 /// Longest text kept in a row's `key`.
 const KEY_LIMIT: usize = 240;
+/// Longest body kept in hex. A longer one keeps its length and checksum only.
+const BODY_LIMIT: usize = 256 * 1024;
 
 /// What a message from the server restores on the client. The names are the comparison's
 /// rows, so a message that restores nothing a player sees is "link" or "other".
@@ -117,12 +121,19 @@ pub(super) fn key(typ: u16, body: &[u8]) -> Option<String> {
 
 pub(super) struct SequenceLog {
     output: BufWriter<File>,
+    /// Keep each received body in hex, for decoding offline.
+    bodies: bool,
+    rows: u64,
 }
 
 impl SequenceLog {
     pub(super) fn create(path: PathBuf) -> Result<Self, String> {
         let file = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { output: BufWriter::new(file) })
+        Ok(Self { output: BufWriter::with_capacity(1 << 16, file), bodies: false, rows: 0 })
+    }
+
+    pub(super) fn keep_bodies(&mut self) {
+        self.bodies = true;
     }
 
     /// One row. `body` is the decrypted body when the frame had one the link could read.
@@ -147,9 +158,36 @@ impl SequenceLog {
                     row["appearance_id"] = id.into();
                 }
                 row["key"] = key(typ, body).map_or(Value::Null, Value::from);
+                if self.bodies {
+                    if body.len() <= BODY_LIMIT {
+                        use std::fmt::Write as _;
+                        let mut hex = String::with_capacity(body.len() * 2);
+                        for b in body {
+                            let _ = write!(hex, "{b:02x}");
+                        }
+                        row["hex"] = hex.into();
+                    } else {
+                        row["body_bytes"] = body.len().into();
+                    }
+                }
             }
         }
-        writeln!(self.output, "{row}").map_err(|e| e.to_string())
+        writeln!(self.output, "{row}").map_err(|e| e.to_string())?;
+        self.rows += 1;
+        // A killed client must not lose the last seconds of a session.
+        if self.rows % 256 == 0 {
+            self.output.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Something that is not a frame, at its place among them: a mark from the script
+    /// (`mark`), a mark from the game (`server-mark`) or a wait that ran out (`mark-timeout`).
+    pub(super) fn note(&mut self, visit: u32, ms: f64, event: &str, detail: &str) -> Result<(), String> {
+        writeln!(self.output, "{}", json!({"visit":visit, "event":event, "detail":detail,
+            "ms":(ms * 10.0).round() / 10.0}))
+            .and_then(|_| self.output.flush())
+            .map_err(|e| e.to_string())
     }
 
     /// A visit's start or end, in the same file and order as its frames.
