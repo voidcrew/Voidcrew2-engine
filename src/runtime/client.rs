@@ -170,6 +170,7 @@ impl<'a> Vm<'a> {
                         Err(error) => return Some(Err(error)),
                     };
                     if name == "New" {
+                        self.world.clients_in_new_pre_parent.borrow_mut().remove(&src.data);
                         self.outbound.borrow_mut().push(Outbound::ClientSelfRef {
                             client: src.data,
                             mob: mob.data,
@@ -728,6 +729,7 @@ impl<'a> Vm<'a> {
         self.outbound.borrow_mut().push(Outbound::Disconnect { client: client.data });
         self.forget_client_images(client.data);
         self.world.client_input_ticks.borrow_mut().remove(&client.data);
+        self.world.clients_in_new_pre_parent.borrow_mut().remove(&client.data);
         self.heap().tombstone(client.data);
         self.vm_clients.borrow_mut().retain(|&id| id != client.data);
         self.world.screen_owners.borrow_mut().take();
@@ -774,6 +776,7 @@ impl<'a> Vm<'a> {
         self.detach_client(object, 0);
         self.forget_client_images(client);
         self.world.client_input_ticks.borrow_mut().remove(&client);
+        self.world.clients_in_new_pre_parent.borrow_mut().remove(&client);
         self.heap().tombstone(client);
         self.vm_clients.borrow_mut().retain(|&id| id != client);
         self.world.screen_owners.borrow_mut().take();
@@ -1265,6 +1268,66 @@ mod tag_default_tests {
             assert_eq!(vm.field_by_name(client_b, "mob"), Some(mob_a));
             assert_eq!(vm.field_by_name(mob_a, "key").map(|v| vm.string_of(v.data)), Some("Bob Jones".into()));
             assert_eq!(vm.field_by_name(mob_b, "client"), Some(Val::null()));
+        });
+    }
+
+    #[test]
+    fn winget_and_winexists_return_empty_synchronously_before_client_new_parent() {
+        crate::runtime::with_test_vm(|vm| {
+            let mob_class = vm.class_paths.iter().position(|p| p == "/mob").unwrap() as u32;
+            let mob = Val::object(vm.heap().alloc(mob_class, &[]));
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            vm.set_field_by_name(client, "mob", mob);
+            vm.vm_clients.borrow_mut().push(client.data);
+            vm.world.clients_in_new_pre_parent.borrow_mut().insert(client.data);
+
+            let text = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
+            let ctl = text("browseroutput");
+            let prop = text("size");
+            let mut frame = vm.standalone_frame(client, 0);
+
+            // Before built-in /client/New ..(): winexists and winget return ""
+            // without pushing Outbound::WinGet or parking.
+            let mut stack = vec![client, ctl];
+            let res = vm.exec(&[0x118, 0x12], &mut frame, 0, &mut stack, 0).unwrap();
+            assert!(matches!(res, Outcome::Done(v) if v.tag == 0x06 && vm.string_of(v.data).is_empty()));
+            assert!(vm.take_outbound().is_empty());
+
+            let mut stack = vec![client, ctl, prop];
+            let res = vm.exec(&[0x10d, 0x12], &mut frame, 0, &mut stack, 0).unwrap();
+            assert!(matches!(res, Outcome::Done(v) if v.tag == 0x06 && vm.string_of(v.data).is_empty()));
+            assert!(vm.take_outbound().is_empty());
+
+            // Built-in /client/New ..() clears the pre-parent gate and queues
+            // ClientSelfRef + ClientBind.
+            assert!(matches!(
+                vm.client_builtin("New", client, &[], &frame, 0),
+                Some(Ok(v)) if v == mob
+            ));
+            assert!(!vm.world.clients_in_new_pre_parent.borrow().contains(&client.data));
+            let login_out = vm.take_outbound();
+            assert!(matches!(
+                login_out.as_slice(),
+                [Outbound::ClientSelfRef { client: c1, mob: m1 }, Outbound::ClientBind { client: c2, mob: m2 }]
+                if *c1 == client.data && *m1 == mob.data && *c2 == client.data && *m2 == mob.data
+            ));
+
+            // After ..(): winexists and winget send Outbound::WinGet and yield.
+            let mut stack = vec![client, ctl];
+            assert!(matches!(vm.exec(&[0x118, 0x12], &mut frame, 0, &mut stack, 0), Ok(Outcome::Yielded)));
+            assert!(matches!(
+                vm.take_outbound().as_slice(),
+                [Outbound::WinGet { client: c, control, prop, flag: 1, .. }]
+                if *c == client.data && control == "browseroutput" && prop.is_empty()
+            ));
+
+            let mut stack = vec![client, ctl, prop];
+            assert!(matches!(vm.exec(&[0x10d, 0x12], &mut frame, 0, &mut stack, 0), Ok(Outcome::Yielded)));
+            assert!(matches!(
+                vm.take_outbound().as_slice(),
+                [Outbound::WinGet { client: c, control, prop, flag: 0, .. }]
+                if *c == client.data && control == "browseroutput" && prop == "size"
+            ));
         });
     }
 }

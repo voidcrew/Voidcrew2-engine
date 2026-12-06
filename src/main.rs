@@ -412,6 +412,7 @@ fn start_client(
         eprintln!("[door] VM identity match={matched}");
     }
     vm.vm_clients.borrow_mut().push(client_id);
+    vm.world.clients_in_new_pre_parent.borrow_mut().insert(client_id);
     vm.world.screen_owners.borrow_mut().take();
     // BYOND hands `/client/New` the existing world mob with this key as `usr`,
     // so a reconnect can tell it is reusing an old mob.
@@ -4315,6 +4316,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         dyn_strings: Default::default(),
         tick_number: Default::default(),
         client_input_ticks: Default::default(),
+        clients_in_new_pre_parent: Default::default(),
         screen_owners: Default::default(),
         inactivity_id: id_of("inactivity"),
         key_ids,
@@ -5107,6 +5109,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                             let started_client = start_client(server, &vm, &login, door_verified);
                             let new_slept = vm.exec.suspended.replace(false);
                             if let Some(client_id) = started_client {
+                                if !new_slept {
+                                    vm.world.clients_in_new_pre_parent.borrow_mut().remove(&client_id);
+                                }
                                 // DD checks the mob once New returns, however long it sleeps.
                                 if new_slept {
                                     pending_logins.watch_new(&vm, &login, client_id);

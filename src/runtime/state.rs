@@ -224,6 +224,12 @@ pub(crate) struct WorldState {
     pub(crate) dyn_strings: PhaseCell<super::strings::StringPool>,
     pub(crate) tick_number: Rc<Cell<u64>>,
     pub(crate) client_input_ticks: RefCell<HashMap<u32, u64>>,
+    /// Connected `/client` objects currently running `/client/New` before
+    /// built-in `..()` has bound their mob. Stock DreamDaemon answers `winget`
+    /// and `winexists` with `""` synchronously (no `0x00a9`, no proc park)
+    /// until `..()` binds the mob (and allows them inside `mob/Login()` and
+    /// after `..()`).
+    pub(crate) clients_in_new_pre_parent: RefCell<std::collections::HashSet<u32>>,
     /// Current screen list ID to its first connected owner. Rebuilt after a
     /// client joins, leaves, or writes a screen field (including through vars).
     pub(crate) screen_owners: RefCell<Option<HashMap<u32, u32>>>,
@@ -3958,6 +3964,7 @@ pub(super) mod multi_vm_tests {
                 dyn_strings: Default::default(),
                 tick_number: Default::default(),
                 client_input_ticks: Default::default(),
+                clients_in_new_pre_parent: Default::default(),
                 screen_owners: Default::default(),
                 inactivity_id: id_of("inactivity"),
                 key_ids: vec![id_of("key")],

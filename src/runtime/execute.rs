@@ -5787,7 +5787,8 @@ impl<'a> Vm<'a> {
                     let control = stack.pop().unwrap_or(Val::null());
                     let player = stack.pop().unwrap_or(Val::null());
                     let client = match self.wire_targets(&player) {
-                        Some(clients) if clients.len() == 1 => Some(clients[0]),
+                        Some(clients) if clients.len() == 1
+                            && !self.world.clients_in_new_pre_parent.borrow().contains(&clients[0]) => Some(clients[0]),
                         _ => None,
                     };
                     match client {
@@ -5826,7 +5827,8 @@ impl<'a> Vm<'a> {
                     let control = stack.pop().unwrap_or(Val::null());
                     let player = stack.pop().unwrap_or(Val::null());
                     let client = match self.wire_targets(&player) {
-                        Some(clients) if clients.len() == 1 => Some(clients[0]),
+                        Some(clients) if clients.len() == 1
+                            && !self.world.clients_in_new_pre_parent.borrow().contains(&clients[0]) => Some(clients[0]),
                         _ => None,
                     };
                     match client {
