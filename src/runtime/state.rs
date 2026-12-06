@@ -2815,6 +2815,12 @@ pub(crate) enum Outbound {
     /// offer carrying `params` (`##action=...`), then the bytes as the
     /// client pulls them.
     FileSend { clients: Vec<u32>, completion: Option<u32>, res_id: u32, file_type: u8, name: String, params: String, data: Vec<u8> },
+    /// Built-in `/client/New` bound `mob` and is about to call `mob/Login()`.
+    /// Emits `0x0071` (`S2C_SELFREF`) at this point in the login stream.
+    ClientSelfRef { client: u32, mob: u32 },
+    /// Built-in `/client/New` returned from `mob/Login()`. Emits `0x0009`
+    /// (`S2C_REFBIND`) and `0x0038` (`S2C_CLIENTBIND`) before post-`..()` code.
+    ClientBind { client: u32, mob: u32 },
 }
 
 /// The fields `0x006d` carries. Mirrors Fugue's decoder:

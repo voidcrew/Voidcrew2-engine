@@ -169,10 +169,20 @@ impl<'a> Vm<'a> {
                         Ok(mob) => mob,
                         Err(error) => return Some(Err(error)),
                     };
+                    if name == "New" {
+                        self.outbound.borrow_mut().push(Outbound::ClientSelfRef {
+                            client: src.data,
+                            mob: mob.data,
+                        });
+                    }
                     let login = self.call_mob_login(src, mob, depth, f);
                     if name == "Login" {
                         return Some(login);
                     }
+                    self.outbound.borrow_mut().push(Outbound::ClientBind {
+                        client: src.data,
+                        mob: mob.data,
+                    });
                     // A connection topic goes to `client.Topic(TopicData)`
                     // once the mob is bound.
                     if let Some(topic) = argv.first().filter(|v| v.tag == 0x06 && self.truthy(v)) {

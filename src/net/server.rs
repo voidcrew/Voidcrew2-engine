@@ -732,6 +732,10 @@ struct Client {
     show_popup_menus: bool,
     show_verb_panel: bool,
     control_freak: u16,
+    /// Non-door admitted login parked until the client finishes resource
+    /// preload (`C2S_PRODUCED`), so `/client/New` runs after the world header
+    /// and skin are already installed (matching stock DreamDaemon).
+    admitted_login: Option<ClientLogin>,
     map: MapLink,
 }
 
@@ -823,6 +827,17 @@ struct MapLink {
     /// True once a `##action=load_rsc` bundle offer (non-empty or empty) has
     /// been sent for the current login handshake.
     load_rsc_sent: bool,
+    /// True once initial resource preload (`C2S_PRODUCED`) has completed (or
+    /// immediately when the resource manifest is empty).
+    preload_done: bool,
+    /// True once the pre-`/client/New` world header (`0x0037`, `0x00c8`,
+    /// `0x003e`, `0x008d`, `0x00af`, `0x0072`) has been sent on this link.
+    header_sent: bool,
+    /// True once `0x0071` (`S2C_SELFREF`) has been sent for this login.
+    selfref_sent: bool,
+    /// True once initial `0x0009` (`S2C_REFBIND`) and `0x0038` (`S2C_CLIENTBIND`)
+    /// have been sent for this login.
+    identity_bound_sent: bool,
     /// Rate limiter for `C2S_APPEARANCE_REQUEST` / `C2S_APPEARANCE_REQUEST_ONE`.
     appearance_resend_bucket: TokenBucket,
     /// Rate limiter for per-link limit log lines (at most 1 per minute).
@@ -1031,7 +1046,7 @@ impl Client {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
         let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), sent_verb_defs: HashSet::new(), sent_client_dir: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), sent_verb_defs: HashSet::new(), sent_client_dir: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, admitted_login: None, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig) {
@@ -1097,6 +1112,10 @@ impl MapLink {
             res_decl_credits: 0,
             declared_ordinals: HashSet::new(),
             load_rsc_sent: false,
+            preload_done: false,
+            header_sent: false,
+            selfref_sent: false,
+            identity_bound_sent: false,
             appearance_resend_bucket: TokenBucket::new(
                 defaults.appearance_resends_per_sec,
                 defaults.appearance_resend_burst,
@@ -2378,6 +2397,9 @@ pub struct Server {
     topics: Vec<TopicInvocation>,
     /// Completed logins waiting for the VM to start their `/client/New`.
     logins: Vec<ClientLogin>,
+    /// Admitted non-door logins whose resource preload (`C2S_PRODUCED`) has
+    /// finished and whose world header + skin are already on the wire.
+    ready_logins: Vec<ClientLogin>,
     next_conn_id: u64,
     /// c2s 0x00a9 winget answers: (req id, decoded value), oldest first.
     winget_replies: Vec<(u32, String)>,
@@ -3303,7 +3325,7 @@ impl Server {
             listener, config: Arc::new(config), clients, world: None,
             commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
-            mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id,
+            mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), ready_logins: Vec::new(), next_conn_id,
             winget_replies: Vec::new(), winget_sent: HashMap::new(), stat_tabs: Vec::new(),
             file_requests: HashMap::new(),
             prompt_replies: Vec::new(), prompts: HashMap::new(), dynamic_resources: Vec::new(),
@@ -3722,7 +3744,9 @@ impl Server {
             return Some(id);
         }
         let client = &mut self.clients[idx];
-        if client.phase == Phase::Active {
+        if client.phase == Phase::Active
+            && (!client.header_sent || client.identity_bound_sent || client.sent_refresh)
+        {
             let looks = self.world.as_ref()?.appearances.clone();
             client.publish(move |link| {
                 link.ensure_look(&looks, id);
@@ -3861,6 +3885,125 @@ impl Server {
     /// Completed logins since the previous poll, for the VM to start.
     pub fn take_logins(&mut self) -> Vec<ClientLogin> {
         std::mem::take(&mut self.logins)
+    }
+
+    /// Admitted non-door logins whose client finished resource preload
+    /// (`C2S_PRODUCED`) and received the pre-`/client/New` world header + skin.
+    pub fn take_ready_logins(&mut self) -> Vec<ClientLogin> {
+        std::mem::take(&mut self.ready_logins)
+    }
+
+    /// Park an admitted non-door login until `C2S_PRODUCED` arrives when the
+    /// server has resources to negotiate. Returns `true` if parked, `false` if
+    /// `/client/New` should run immediately (empty manifest or already preloaded).
+    pub fn defer_login_until_preload(&mut self, login: ClientLogin) -> bool {
+        let Some(idx) = self.clients.iter().position(|c| c.conn_id == login.connection) else {
+            return false;
+        };
+        if self.clients[idx].res_sent > 0 && !self.clients[idx].preload_done {
+            self.clients[idx].admitted_login = Some(login);
+            return true;
+        }
+        false
+    }
+
+    /// Send stock DreamDaemon's pre-`/client/New` world header (timing, tile
+    /// size, default bounds, client script, skin text, world info) if it has
+    /// not gone out yet on this link.
+    pub fn ensure_world_header(&mut self, connection: u64) {
+        if let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) {
+            self.send_world_header(idx);
+        }
+    }
+
+    /// Emit `0x0071` (`S2C_SELFREF`) when built-in `/client/New` `..()` binds
+    /// the client's mob, right before `mob/Login()` runs.
+    pub fn emit_login_selfref(&mut self, client: u32, mob: u32) {
+        let Some(idx) = self.clients.iter().position(|c| {
+            c.vm_client == Some(client)
+                && c.phase == Phase::Active
+                && c.header_sent
+                && !c.sent_refresh
+        }) else {
+            return;
+        };
+        self.bind_self_mob(idx, mob);
+        let c = &mut self.clients[idx];
+        if !c.selfref_sent {
+            let me = c.self_rec;
+            c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
+            c.selfref_sent = true;
+        }
+    }
+
+    /// Emit initial `0x0009` (`S2C_REFBIND`) and `0x0038` (`S2C_CLIENTBIND`)
+    /// when built-in `/client/New` `..()` finishes `mob/Login()`, right before
+    /// post-`..()` code runs.
+    pub fn emit_login_bind(&mut self, vm: &Vm<'_>, client: u32, fallback_mob: u32) {
+        let Some(idx) = self.clients.iter().position(|c| {
+            c.vm_client == Some(client)
+                && c.phase == Phase::Active
+                && c.header_sent
+                && !c.sent_refresh
+                && !c.identity_bound_sent
+        }) else {
+            return;
+        };
+        let mob = vm.field_by_name(Val::object(client), "mob")
+            .filter(|v| v.tag == 0x29)
+            .map_or(fallback_mob, |v| v.data);
+        self.bind_self_mob(idx, mob);
+        if !self.clients[idx].selfref_sent {
+            let me = self.clients[idx].self_rec;
+            self.clients[idx].send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
+            self.clients[idx].selfref_sent = true;
+        }
+        let config = Arc::clone(&self.config);
+        let dir = vm.field_by_name(Val::object(mob), "dir")
+            .map_or(super::wire::DIR_SOUTH, |v| v.as_f32() as u8);
+        let interned = self.own_mob_body(vm, &config.resources, mob, 0, dir, false)
+            .and_then(|probe| self.intern_identity_body(idx, probe));
+        if let Some((appid, body)) = interned {
+            if let Some(world) = self.world.as_mut() {
+                self.clients[idx].retain_identity_members(world, appid, &body);
+            }
+            if let Some(world) = self.world.as_ref() {
+                let c = &mut self.clients[idx];
+                let me = c.self_rec;
+                c.send_appearance(world, &body);
+                c.sent_appids.insert(appid);
+                c.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, appid));
+                c.identity_mob = Some(mob);
+                c.identity_appid = Some(appid);
+                c.identity_body = Some(body.into());
+            }
+        } else if let Some(world) = self.world.as_ref() {
+            let c = &mut self.clients[idx];
+            let me = c.self_rec;
+            let appid = world.player.appid;
+            let display_key = c.display_key.clone();
+            if let Some(body) = world.appearance_body(appid)
+                .map(|b| WireWorld::appearance_with_name(b, &display_key))
+            {
+                c.send_appearance(world, &body);
+                c.sent_appids.insert(appid);
+            }
+            c.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, appid));
+        }
+        let verbs = super::wire::live_verb_ids(vm, Val::object(client));
+        let cursor = vm.field_by_name(Val::object(client), "mouse_pointer_icon")
+            .unwrap_or_else(Val::null);
+        self.send_client_verb_definitions(client, &verbs);
+        // `identity_bound_sent` is still false here, so `refresh_client_appearance`
+        // interns and updates `desktop_appid` without double-sending `0x0038`.
+        let _ = self.refresh_client_appearance(vm, client, &verbs, cursor);
+        if let Some(world) = self.world.as_ref() {
+            let c = &mut self.clients[idx];
+            let client_appid = c.desktop_appid.unwrap_or(world.client_appid);
+            c.ensure_appid(world, client_appid);
+            c.send(S2C_CLIENTBIND, &WireWorld::clientbind_body(client_appid));
+            c.identity_bound_sent = true;
+        }
     }
 
     /// Bind a freshly created VM `/client` to one live connection.
@@ -6225,11 +6368,12 @@ impl Server {
                     .skip(c.res_sent)
                     .map(|r| (r.id, r.kind))
                     .collect();
-                for chunk in missing.chunks(1000) {
+                const RESLIST_CHUNK: usize = 6400;
+                for chunk in missing.chunks(RESLIST_CHUNK) {
                     c.send(S2C_RESLIST, &res_list(chunk));
                 }
                 c.res_sent = total;
-                c.res_decl_credits = c.res_decl_credits.saturating_add(missing.len().div_ceil(1000) as u32);
+                c.res_decl_credits = c.res_decl_credits.saturating_add(missing.len().div_ceil(RESLIST_CHUNK) as u32);
                 let next_credits = c.res_decl_credits;
                 if c.plan.is_some() {
                     c.publish(move |link| {
@@ -7158,16 +7302,22 @@ impl Server {
         let verb_frames = self.config.verb_frames.clone();
         // A reboot re-handshake starts the client's list over, so reset even
         // when there is no static list.
+        const RESLIST_CHUNK: usize = 6400;
         self.clients[idx].res_sent = res_entries.len();
         self.clients[idx].res_listed = true;
         self.clients[idx].load_rsc_sent = false;
+        self.clients[idx].preload_done = res_entries.is_empty();
+        self.clients[idx].header_sent = false;
+        self.clients[idx].selfref_sent = false;
+        self.clients[idx].identity_bound_sent = false;
+        self.clients[idx].admitted_login = None;
         if !res_entries.is_empty() {
             self.clients[idx].res_decl_credits = self.clients[idx]
                 .res_decl_credits
-                .saturating_add(res_entries.len().div_ceil(1000) as u32);
+                .saturating_add(res_entries.len().div_ceil(RESLIST_CHUNK) as u32);
             let c = &mut self.clients[idx];
-            // Split large lists so each frame stays well below the extended-escape threshold.
-            for chunk in res_entries.chunks(1000) {
+            // Stock DreamDaemon batches up to 6400 entries (32000 B) per 0x000e frame.
+            for chunk in res_entries.chunks(RESLIST_CHUNK) {
                 c.send(S2C_RESLIST, &res_list(chunk));
             }
         }
@@ -7302,6 +7452,33 @@ impl Server {
         c.send(S2C_TIMING, &init_timing(tick_ms));
         c.release_pending_frames();
         true
+    }
+
+    /// Stock's pre-`/client/New` world header: timing, tile size, default
+    /// bounds, client script, skin text (installing the interface so `/client/New`
+    /// frames emit immediately in DM order), and world info.
+    fn send_world_header(&mut self, idx: usize) {
+        if self.clients[idx].header_sent {
+            return;
+        }
+        let config = Arc::clone(&self.config);
+        let Some(snapshot) = self.world.as_ref() else { return };
+        let c = &mut self.clients[idx];
+        if !c.timing_sent {
+            c.timing_sent = true;
+            c.send(S2C_TIMING, &init_timing(snapshot.tick_ms));
+        }
+        c.send(0x00c8, &tile_size(snapshot.tile_w, snapshot.tile_h, snapshot.map_format));
+        c.send(0x003e, &snapshot.bounds_body_with(false, snapshot.viewport()));
+        if config.client_script.is_empty() {
+            c.send(0x008d, world::INIT_EMPTY_8D);
+        } else {
+            c.send(0x008d, &config.client_script);
+        }
+        c.send_skin(&config);
+        c.send(0x0072, &world_info(&snapshot.world_name));
+        c.header_sent = true;
+        c.skin_installed();
     }
 
     /// Second half of world init, sent after the client has declared/preloaded
@@ -7447,38 +7624,49 @@ impl Server {
         c.player_z = z;
         c.player_dir = dir;
         let me = c.self_rec;
-        // Timing went out at login admission; tile size must still precede the
-        // viewport grids or DreamSeeker never starts its repaint timer.
-        c.send(0x00c8, &tile_size(snapshot.tile_w, snapshot.tile_h, snapshot.map_format));
-        c.send(0x003e, &snapshot.bounds_body_with(false, viewport));
-        if config.client_script.is_empty() {
-            c.send(0x008d, world::INIT_EMPTY_8D);
-        } else {
-            c.send(0x008d, &config.client_script);
+        if !c.header_sent {
+            // Timing went out at login admission; tile size must still precede the
+            // viewport grids or DreamSeeker never starts its repaint timer.
+            c.send(0x00c8, &tile_size(snapshot.tile_w, snapshot.tile_h, snapshot.map_format));
+            c.send(0x003e, &snapshot.bounds_body_with(false, viewport));
+            if config.client_script.is_empty() {
+                c.send(0x008d, world::INIT_EMPTY_8D);
+            } else {
+                c.send(0x008d, &config.client_script);
+            }
+            // Stock always declares the skin before world info. An empty body tells
+            // DreamSeeker to load its default interface; without it the client
+            // creates its windows hidden and never shows the map.
+            c.send_skin(&config);
+            c.send(0x0072, &world_info(&snapshot.world_name));
+            c.header_sent = true;
         }
-        // Stock always declares the skin before world info. An empty body tells
-        // DreamSeeker to load its default interface; without it the client
-        // creates its windows hidden and never shows the map.
-        c.send_skin(&config);
-        c.send(0x0072, &world_info(&snapshot.world_name));
-        c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
-        let named_boot_body = if identity_body.is_none() {
-            snapshot.appearance_body(player_appid)
-                .map(|body| WireWorld::appearance_with_name(body, &display_key))
-        } else {
-            None
-        };
-        let player_body = identity_body.as_deref().or(named_boot_body.as_deref());
-        if let Some(body) = player_body {
-            c.send_appearance(snapshot, body);
-            c.sent_appids.insert(identity_appid);
+        if !c.selfref_sent {
+            c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
+            c.selfref_sent = true;
         }
-        c.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, identity_appid));
-        c.ensure_appid(snapshot, client_appid);
-        c.send(S2C_CLIENTBIND, &WireWorld::clientbind_body(client_appid));
+        if !c.identity_bound_sent {
+            let named_boot_body = if identity_body.is_none() {
+                snapshot.appearance_body(player_appid)
+                    .map(|body| WireWorld::appearance_with_name(body, &display_key))
+            } else {
+                None
+            };
+            let player_body = identity_body.as_deref().or(named_boot_body.as_deref());
+            if let Some(body) = player_body {
+                c.send_appearance(snapshot, body);
+                c.sent_appids.insert(identity_appid);
+            }
+            c.send(S2C_REFBIND, &WireWorld::refbind_body(me.reference, identity_appid));
+            c.ensure_appid(snapshot, client_appid);
+            c.send(S2C_CLIENTBIND, &WireWorld::clientbind_body(client_appid));
+            c.identity_bound_sent = true;
+        }
         // On a warm reconnect DreamSeeker can finish preload immediately.
         // Release queued control queries once its player and client are bound.
-        c.skin_installed();
+        if !c.skin_sent {
+            c.skin_installed();
+        }
         if let Some(hud) = c.hud.clone() {
             for (id, body) in &hud.appearances {
                 c.send_appearance(snapshot, body);
@@ -7946,6 +8134,15 @@ impl Server {
                 // client declared zero resources (warm cache / reconnect).
                 if self.clients[idx].res_sent > 0 && !self.clients[idx].load_rsc_sent {
                     self.send_empty_load_rsc(idx);
+                }
+                self.clients[idx].preload_done = true;
+                if let Some(login) = self.clients[idx].admitted_login.take() {
+                    self.send_world_header(idx);
+                    let c = &mut self.clients[idx];
+                    c.pending_world = true;
+                    c.world_requested.get_or_insert_with(Instant::now);
+                    self.ready_logins.push(login);
+                    return Ok(());
                 }
                 let c = &self.clients[idx];
                 if self.config.door.is_some() && super::door::events_enabled()
@@ -13938,5 +14135,86 @@ mod tests {
             .collect();
         assert_eq!(offers2.len(), 1, "empty C2S_RESDECLARE + C2S_PRODUCED must not duplicate load_rsc");
         assert_eq!(offers2[0].as_slice(), make_empty_bundle_offer().as_slice());
+    }
+
+    #[test]
+    fn non_door_login_waits_for_produced_then_emits_header_before_client_new_and_binds_in_order() {
+        let res = ResourceFile::new("icons/a.dmi", vec![1, 2, 3, 4]);
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            resources: vec![res],
+            skin: "mainwindow".into(),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let addr = server.local_addr().unwrap();
+
+        let mut peer = MockClient::login(&mut server, addr);
+        let init = peer.read_until(S2C_CLIENT_READY);
+        assert!(init.iter().any(|(t, _)| *t == S2C_CONFIG));
+        assert!(init.iter().any(|(t, _)| *t == S2C_SKIN_RES));
+        assert!(init.iter().any(|(t, _)| *t == S2C_RESLIST));
+        assert!(!init.iter().any(|(t, _)| matches!(*t, S2C_TIMING | S2C_SKIN_TEXT | 0x00c8 | 0x0072)));
+
+        let login = server.take_logins().pop().unwrap();
+        assert!(server.defer_login_until_preload(login.clone()));
+        assert!(server.take_ready_logins().is_empty());
+
+        // Client finishes warm preload with C2S_PRODUCED -> server sends empty
+        // load_rsc + world header + skin, and releases login for /client/New.
+        peer.send(&mut server, C2S_PRODUCED, &[]);
+        let ready = server.take_ready_logins();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].connection, login.connection);
+
+        crate::runtime::with_test_vm(|vm| {
+            let mob_class = vm.class_paths.iter().position(|p| p == "/mob").unwrap() as u32;
+            let mob = vm.heap().alloc(mob_class, &[]);
+            let client_id = vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]);
+            vm.set_field_by_name(Val::object(client_id), "mob", Val::object(mob));
+            assert!(server.bind_vm_client(login.connection, client_id));
+
+            // Pre-..() UI goes directly on wire (skin already installed), followed
+            // by 0x0071, mob/Login() UI, 0x0009 + 0x0038, post-..() UI, then map burst.
+            server.send_to_clients(&[client_id], S2C_WINSET, &winset("pre", "is-visible=false"));
+            server.emit_login_selfref(client_id, mob);
+            server.send_to_clients(&[client_id], S2C_WINSET, &winset("in_login", "is-disabled=false"));
+            server.emit_login_bind(vm, client_id, mob);
+            server.send_to_clients(&[client_id], S2C_WINSET, &winset("post", "is-visible=true"));
+
+            let target = ViewTarget {
+                mob, eye: mob, pos: Some((8, 5, 0)), dir: 2,
+                view: (3, 3), eye_perspective: false, mob_mapped: true,
+            };
+            assert!(server.bind_target(login.connection, target, None));
+        });
+        server.poll(Duration::ZERO).unwrap();
+        let after = peer.read_until(S2C_STAT_PANEL);
+        let types: Vec<u16> = after.iter().map(|(t, _)| *t).collect();
+        let pos = |t: u16| types.iter().position(|x| *x == t).expect("expected frame type");
+        assert!(pos(S2C_RESOURCE) < pos(S2C_TIMING), "{types:04x?}");
+        assert!(pos(S2C_TIMING) < pos(0x00c8), "{types:04x?}");
+        assert!(pos(0x00c8) < pos(0x003e), "{types:04x?}");
+        assert!(pos(0x003e) < pos(0x008d), "{types:04x?}");
+        assert!(pos(0x008d) < pos(S2C_SKIN_TEXT), "{types:04x?}");
+        assert!(pos(S2C_SKIN_TEXT) < pos(0x0072), "{types:04x?}");
+        let winsets: Vec<(usize, String)> = after.iter().enumerate()
+            .filter(|(_, (t, _))| *t == S2C_WINSET)
+            .map(|(i, (_, b))| (i, String::from_utf8_lossy(b).into_owned()))
+            .collect();
+        assert_eq!(winsets.len(), 3, "{winsets:?}");
+        assert!(pos(0x0072) < winsets[0].0 && winsets[0].1.starts_with("pre\0"));
+        assert!(winsets[0].0 < pos(S2C_SELFREF));
+        assert!(pos(S2C_SELFREF) < winsets[1].0 && winsets[1].1.starts_with("in_login\0"));
+        assert!(winsets[1].0 < pos(S2C_REFBIND));
+        assert!(pos(S2C_REFBIND) < pos(S2C_CLIENTBIND));
+        assert!(pos(S2C_CLIENTBIND) < winsets[2].0 && winsets[2].1.starts_with("post\0"));
+        assert!(winsets[2].0 < pos(S2C_MAPGRID));
+        assert!(pos(S2C_MAPGRID) < pos(S2C_WORLDSTATE));
+        // Header, selfref, and bindings must not be duplicated by send_world_burst.
+        assert_eq!(types.iter().filter(|&&t| t == S2C_SKIN_TEXT).count(), 1);
+        assert_eq!(types.iter().filter(|&&t| t == S2C_SELFREF).count(), 1);
+        assert_eq!(types.iter().filter(|&&t| t == S2C_REFBIND).count(), 1);
+        assert_eq!(types.iter().filter(|&&t| t == S2C_CLIENTBIND).count(), 1);
     }
 }

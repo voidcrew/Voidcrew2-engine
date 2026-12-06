@@ -9,7 +9,7 @@ impl MapLink {
         appid: u32,
         body: &[u8],
     ) -> bool {
-        if self.sent_refresh {
+        if self.sent_refresh || self.identity_bound_sent {
             if let Some(world) = world {
                 self.send_appearance(world, body);
             } else {
@@ -35,7 +35,7 @@ impl MapLink {
         self.anim_pending.push(mob);
         // The new self may have been held as another client's mob.
         self.unhold(mob);
-        if self.sent_refresh {
+        if self.sent_refresh || self.selfref_sent {
             if had_old && old != me {
                 self.send_frames(WireWorld::offview_frames(
                     Table::Mob,
