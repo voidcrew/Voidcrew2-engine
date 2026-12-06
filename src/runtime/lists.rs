@@ -219,6 +219,127 @@ impl Assoc {
         self.storage.is_none()
     }
 
+    pub(crate) fn contains_any(&self, targets: &[Val]) -> bool {
+        match self.storage() {
+            AssocStorage::Empty => false,
+            AssocStorage::Single { pair: (k, v), .. } => {
+                targets.contains(k) || targets.contains(v)
+            }
+            AssocStorage::Pair(pair) => {
+                let (k1, v1) = pair.first.1;
+                let (k2, v2) = pair.second.1;
+                targets.contains(&k1)
+                    || targets.contains(&v1)
+                    || targets.contains(&k2)
+                    || targets.contains(&v2)
+            }
+            AssocStorage::Large(map) => {
+                map.values().any(|(k, v)| targets.contains(k) || targets.contains(v))
+            }
+        }
+    }
+
+    /// Remove entries whose key is in `targets` (dropping both key and value),
+    /// and null values in `targets` whose key survives. Calls `on_removed` for
+    /// every removed or replaced value so reference counts stay exact.
+    pub(crate) fn scrub(&mut self, targets: &[Val], mut on_removed: impl FnMut(Val)) {
+        let Some(storage) = self.storage.as_deref_mut() else { return };
+        let mut shrink = None;
+        match storage {
+            AssocStorage::Empty => return,
+            AssocStorage::Single { pair: (k, v), .. } => {
+                if targets.contains(k) {
+                    let (rk, rv) = (*k, *v);
+                    self.storage = None;
+                    on_removed(rk);
+                    on_removed(rv);
+                    return;
+                }
+                if targets.contains(v) {
+                    let old = std::mem::replace(v, Val::null());
+                    on_removed(old);
+                }
+                return;
+            }
+            AssocStorage::Pair(pair) => {
+                let rm1 = targets.contains(&pair.first.1.0);
+                let rm2 = targets.contains(&pair.second.1.0);
+                if !rm1 && targets.contains(&pair.first.1.1) {
+                    let old = std::mem::replace(&mut pair.first.1.1, Val::null());
+                    on_removed(old);
+                }
+                if !rm2 && targets.contains(&pair.second.1.1) {
+                    let old = std::mem::replace(&mut pair.second.1.1, Val::null());
+                    on_removed(old);
+                }
+                match (rm1, rm2) {
+                    (true, true) => {
+                        let ((k1, v1), (k2, v2)) = (pair.first.1, pair.second.1);
+                        self.storage = None;
+                        on_removed(k1);
+                        on_removed(v1);
+                        on_removed(k2);
+                        on_removed(v2);
+                    }
+                    (true, false) => {
+                        let (k1, v1) = pair.first.1;
+                        let keep = pair.second;
+                        *storage = AssocStorage::Single { key: keep.0, pair: keep.1 };
+                        on_removed(k1);
+                        on_removed(v1);
+                    }
+                    (false, true) => {
+                        let (k2, v2) = pair.second.1;
+                        let keep = pair.first;
+                        *storage = AssocStorage::Single { key: keep.0, pair: keep.1 };
+                        on_removed(k2);
+                        on_removed(v2);
+                    }
+                    (false, false) => {}
+                }
+                return;
+            }
+            AssocStorage::Large(map) => {
+                let mut removed_keys = Vec::new();
+                for (&ak, (k, v)) in map.iter_mut() {
+                    if targets.contains(k) {
+                        removed_keys.push(ak);
+                    } else if targets.contains(v) {
+                        let old = std::mem::replace(v, Val::null());
+                        on_removed(old);
+                    }
+                }
+                for ak in removed_keys {
+                    if let Some((k, v)) = map.remove(&ak) {
+                        on_removed(k);
+                        on_removed(v);
+                    }
+                }
+                if map.is_empty() {
+                    shrink = Some(AssocStorage::Empty);
+                } else if map.len() == 1
+                    && let Some((&k, &v)) = map.iter().next()
+                {
+                    shrink = Some(AssocStorage::Single { key: k, pair: v });
+                } else if map.len() == 2
+                    && let Some(((&k1, &v1), (&k2, &v2))) = map.iter().next().zip(map.iter().nth(1))
+                {
+                    shrink = Some(AssocStorage::Pair(Box::new(PairData {
+                        first: (k1, v1),
+                        second: (k2, v2),
+                    })));
+                }
+            }
+        }
+        if let Some(smaller) = shrink {
+            if matches!(smaller, AssocStorage::Empty) {
+                self.storage = None;
+            } else {
+                *storage = smaller;
+            }
+        }
+    }
+
     /// `(key, value)` pairs in tree order.
     pub(crate) fn iter(&self) -> AssocIter<'_> {
         match self.storage() {
@@ -1143,6 +1264,75 @@ impl Lists<'_> {
                 counted::track_add(self.counts, key);
                 counted::track_add(self.counts, value);
             }
+        }
+    }
+
+    /// Scrub hard-deleted values out of all live lists and alists, updating
+    /// refcounts and pruning `active` as each target's stored refcount reaches 0.
+    pub(crate) fn scrub_deleted(
+        &self,
+        active: &mut smallvec::SmallVec<[Val; 4]>,
+        is_vis_locs: impl Fn(u32) -> bool,
+    ) {
+        if active.is_empty() {
+            return;
+        }
+        // Pass 1: associative tables (keys removed, values nulled).
+        let assoc_hits: Vec<u32> = {
+            let dead = self.dead.borrow();
+            let rows = self.assoc.borrow();
+            rows.entries()
+                .filter(|&(id, row)| !dead.contains(id) && row.contains_any(active))
+                .map(|(id, _)| id)
+                .collect()
+        };
+        for id in assoc_hits {
+            self.dirty(id);
+            let mut removed = smallvec::SmallVec::<[Val; 4]>::new();
+            if let Some(row) = self.assoc.borrow_mut().get_mut(id as usize) {
+                row.scrub(active, |v| removed.push(v));
+            }
+            for v in removed {
+                counted::track_remove(self.counts, v);
+            }
+        }
+        {
+            let counts = self.counts.borrow();
+            active.retain(|v| counts.stored_count(*v) > 0);
+        }
+        if active.is_empty() {
+            return;
+        }
+        // Pass 2: positional vectors (matching slots nulled, keeping length).
+        let item_hits: Vec<u32> = {
+            let dead = self.dead.borrow();
+            let rows = self.items.borrow();
+            rows.entries()
+                .filter(|&(id, items)| {
+                    !dead.contains(id)
+                        && !is_vis_locs(id)
+                        && items.iter().any(|v| active.contains(v))
+                })
+                .map(|(id, _)| id)
+                .collect()
+        };
+        for id in item_hits {
+            self.dirty(id);
+            let mut removed = smallvec::SmallVec::<[Val; 4]>::new();
+            if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
+                for slot in items.iter_mut() {
+                    if active.contains(slot) {
+                        removed.push(std::mem::replace(slot, Val::null()));
+                    }
+                }
+            }
+            for v in removed {
+                counted::track_remove(self.counts, v);
+            }
+        }
+        {
+            let counts = self.counts.borrow();
+            active.retain(|v| counts.stored_count(*v) > 0);
         }
     }
 }

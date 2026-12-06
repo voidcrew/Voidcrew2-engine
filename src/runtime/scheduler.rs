@@ -408,7 +408,7 @@ impl<'a> Vm<'a> {
     }
 
     pub(crate) fn suspend_frame(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, action: ResumeAction) {
-        let cont = Cont {
+        let mut cont = Cont {
             code: CodeRef::capture(self, f.proc_index, words),
             pc,
             stack: stack.to_vec(),
@@ -418,6 +418,10 @@ impl<'a> Vm<'a> {
             hook: None,
             stat_cycle: None,
         };
+        if self.exec.hard_delete_epoch.get() != self.exec.hard_delete_base.get() {
+            let recent = self.exec.recent_hard_deletes.borrow();
+            super::spatial::scrub_cont(&mut cont, &recent);
+        }
         let mut p = self.pending.borrow_mut();
         if let Some(frames) = p.last_frames_mut() {
             frames.push(cont);
@@ -442,6 +446,8 @@ impl<'a> Vm<'a> {
     }
 
     pub(super) fn resume_chain_return(&self, mut frames: Vec<Cont>, mut value: Option<Val>) {
+        let _del_scope = self.exec.enter_hard_delete_scope();
+        let mut del_epoch = self.exec.hard_delete_epoch.get();
         let hook = frames.last().and_then(|c| c.hook);
         let mut hook_error: Option<String> = None;
         let mut k = 0;
@@ -517,6 +523,15 @@ impl<'a> Vm<'a> {
             self.exec.call_stack.borrow_mut().pop();
             self.exec.trace.borrow_mut().pop();
             self.exec.cur_proc.set(prev_proc);
+            if self.exec.hard_delete_epoch.get() != del_epoch {
+                let recent = self.exec.recent_hard_deletes.borrow();
+                let start = del_epoch.saturating_sub(self.exec.hard_delete_base.get()) as usize;
+                let slice = &recent[start.min(recent.len())..];
+                for outer in &mut frames[k + 1..] {
+                    super::spatial::scrub_cont(outer, slice);
+                }
+                del_epoch = self.exec.hard_delete_epoch.get();
+            }
             if self.debug.mi {
                 if let Some(pp) = self.proc_paths.get(c.proc) {
                     if pp.ends_with("/datum/controller/master/Initialize") {

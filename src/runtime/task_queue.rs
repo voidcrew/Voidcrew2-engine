@@ -34,6 +34,22 @@ impl TaskQueue {
         }
     }
 
+    /// Visit every queued task mutably without altering its `wake` timestamp.
+    pub(crate) fn for_each_mut(&mut self, mut visit: impl FnMut(&mut TaskState)) {
+        match self {
+            Self::Small(tasks) => {
+                for task in tasks.iter_mut() {
+                    visit(task);
+                }
+            }
+            Self::Indexed(index) => {
+                for task in index.tasks.values_mut() {
+                    visit(task);
+                }
+            }
+        }
+    }
+
     // Only continuation frames may be changed after insertion; wake keys stay valid.
     pub(crate) fn last_frames_mut(&mut self) -> Option<&mut Vec<Cont>> {
         match self {
