@@ -5769,10 +5769,23 @@ impl Server {
         let mut inputs = Vec::with_capacity(updates.len());
         // Overlay ids interning recycled while step bodies were built.
         let mut fresh = Vec::new();
+        // Screen atoms added during `/client/New` (before the first HUD
+        // snapshot or `sent_refresh`) still belong to `AtomRole::Screen`, so
+        // their cached step looks keep `screen_loc` when replayed on burst.
+        let pending_screens: HashSet<u32> = if updates.is_empty() {
+            HashSet::new()
+        } else {
+            self.clients.iter()
+                .filter(|c| !c.sent_refresh)
+                .filter_map(|c| c.vm_client)
+                .flat_map(|client| super::wire::screen_objects(vm, client).unwrap_or_default())
+                .collect()
+        };
         for update in updates {
             let Some(world) = self.world.as_mut() else { return };
             let object = update.object;
-            let on_hud = self.clients.iter().any(|c| c.hud_by_object.contains_key(&object));
+            let on_hud = self.clients.iter().any(|c| c.hud_by_object.contains_key(&object))
+                || pending_screens.contains(&object);
             let kind = live_object_kind(vm, object);
             let atom = matches!(kind, Some(0x08..=0x0b));
             let image = vm.is_image_object(object);
@@ -6060,7 +6073,9 @@ impl Server {
             self.send_image_frame(image, send_time);
         }
         let Some(world) = self.world.as_ref() else {
-            self.map_journal.publish(&mut self.clients, |link| link.anim_pending.clear());
+            self.map_journal.publish(&mut self.clients, |link| {
+                if link.sent_refresh { link.anim_pending.clear(); }
+            });
             return;
         };
         let chains = self.animations.snapshot();
@@ -6069,6 +6084,7 @@ impl Server {
         for id in finished { self.terrain_animations.remove(&id); }
         if chains.len() == 0 {
             self.map_journal.publish(&mut self.clients, |link| {
+                if !link.sent_refresh { return; }
                 link.anim_pending.clear();
                 link.anim_delivered.clear();
                 link.terrain_animations_seen.clear();
@@ -6078,10 +6094,14 @@ impl Server {
         let terrain = self.terrain_animations.clone();
         let dims = (world.width, world.height);
         self.map_journal.publish_version(&mut self.clients, &world.appearances, Clone::clone, move |link, looks| {
+            // Do not drain `anim_pending` before `send_world_burst`: `link.animation`
+            // drops frames while `!sent_refresh`, which would discard animations
+            // queued during `/client/New` before the client has received its HUD.
+            if !link.sent_refresh { return; }
             link.terrain_animations_seen.retain(|id| terrain.contains_key(id));
             let mut gained = Vec::new();
             for (&object, &address) in terrain.iter() {
-                if link.sent_refresh && let Some((kind, reference, _)) = address.target(link, dims.0, dims.1) {
+                if let Some((kind, reference, _)) = address.target(link, dims.0, dims.1) {
                     if link.terrain_animations_seen.insert(object) && !link.anim_delivered.contains(&object) {
                         let cell = if kind == 1 { reference } else { 0 };
                         gained.push((kind == 1, std::cmp::Reverse(cell), object));
@@ -7564,7 +7584,6 @@ impl Server {
 
         c.sent_refresh = true;
         c.pending_world = false;
-        if let Some(client) = c.vm_client { c.anim_pending.push(client); }
         c.world_requested = None;
         c.trace_world("world_burst_begin");
         c.vm_bound = true;
@@ -7677,10 +7696,18 @@ impl Server {
         }
         c.last_keepalive = Instant::now();
         c.reset_records();
+        let c = &mut c.map;
+        c.anim_pending.clear();
+        c.anim_delivered.clear();
+        c.terrain_animations_seen.clear();
+        if let Some(client) = c.vm_client { c.anim_pending.push(client); }
+        if let Some(mob) = c.self_mob { c.anim_pending.push(mob); }
+        if let Some(hud) = &c.hud {
+            c.anim_pending.extend(hud.placements.iter().map(|p| p.object_id));
+        }
         for o in &map_items {
             c.hold(super::ids::Table::for_kind(o.kind), o);
         }
-        let c = &mut c.map;
         let sent = c.view.get_or_insert_with(|| ClientView::from_viewport(0, x, y, z, dir, viewport));
         if sent.mob == 0 {
             sent.focus_mob(c.self_mob.unwrap_or(snapshot.player.object_id));
@@ -11546,6 +11573,78 @@ mod tests {
             let steps = &updates[0].steps;
             assert_eq!(**steps[0].client_matrices.as_ref().unwrap(), [None, Some(first)]);
             assert_eq!(**steps[1].client_matrices.as_ref().unwrap(), [Some(first), Some(first)]);
+        });
+    }
+
+    #[test]
+    fn login_hud_and_mob_animations_survive_pre_refresh_ticks_and_replay_after_burst() {
+        use super::super::animate::S2C_ANIMATE;
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+            }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let client_id = vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]);
+            let obj_class = vm.class_paths.iter().position(|p| p == "/obj").unwrap() as u32;
+            let mob_class = vm.class_paths.iter().position(|p| p == "/mob").unwrap() as u32;
+            let hud_obj = vm.heap().alloc(obj_class, &[(vm.type_field, Val { tag: 0x3f, data: obj_class })]);
+            let mob_obj = vm.heap().alloc(mob_class, &[(vm.type_field, Val { tag: 0x3f, data: mob_class })]);
+            vm.set_field_by_name(Val::object(hud_obj), "screen_loc", Val { tag: 6, data: vm.alloc_name("1,1") });
+            let screen = vm.lists().create(vec![Val::object(hud_obj)], false);
+            vm.set_field_by_name(Val::object(client_id), "screen", Val { tag: 0x28, data: screen });
+            let conn = server.test_add_active_link(Some(client_id));
+            server.bind_self_mob(0, mob_obj);
+
+            // Start HUD and mob animations while `!sent_refresh` and before the HUD snapshot exists.
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            for (target, alpha, loops) in [
+                (Some(Val::object(hud_obj)), 110.0, Some(-1.0)),
+                (None, 255.0, None),
+                (Some(Val::object(mob_obj)), 140.0, Some(-1.0)),
+            ] {
+                let args = vm.lists().create(target.into_iter().collect(), false);
+                vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("alpha") }, Val::num(alpha));
+                vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("time") }, Val::num(10.0));
+                if let Some(l) = loops {
+                    vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("loop") }, Val::num(l));
+                }
+                vm.animate_op(&mut frame, Val { tag: 0x28, data: args }, 0).unwrap();
+            }
+
+            let anim_frames = |c: &Client| plain_frames(c).into_iter()
+                .filter(|(typ, _)| *typ == S2C_ANIMATE)
+                .map(|(_, body)| (body[0], le32(&body[1..]).unwrap(), body[12]))
+                .collect::<Vec<_>>();
+
+            // Pre-refresh animation passes must not send frames or clear pending replays.
+            server.send_animations(vm, vm.take_animations(), &HashMap::new());
+            assert!(anim_frames(&server.clients[0]).is_empty());
+            assert!(server.refresh_client_hud(vm, &[], conn, client_id));
+            server.send_animations(vm, Vec::new(), &HashMap::new());
+            assert!(anim_frames(&server.clients[0]).is_empty());
+
+            let hud_ref = server.clients[0].hud_by_object[&hud_obj].ref_id;
+            let mob_ref = server.clients[0].self_rec.reference;
+            server.clients[0].out.clear();
+            server.send_world_burst(0);
+            server.clients[0].out.clear();
+            server.send_animations(vm, Vec::new(), &HashMap::new());
+
+            let got = anim_frames(&server.clients[0]);
+            assert_eq!(got, vec![(3, mob_ref, 1), (2, hud_ref, 2)]);
+            // Cached HUD animation endpoints retained `screen_loc` even though they were built before refresh_client_hud.
+            let screen_locs: Vec<String> = plain_frames(&server.clients[0]).into_iter()
+                .filter(|(typ, _)| *typ == S2C_APPEARANCE)
+                .filter_map(|(_, body)| AppearanceRecord::decode(&body, false).ok())
+                .filter(|a| !a.screen_loc.is_empty())
+                .map(|a| a.screen_loc)
+                .collect();
+            assert!(!screen_locs.is_empty() && screen_locs.iter().all(|s| s == "1,1"), "screen_locs={screen_locs:?}");
+
+            // A subsequent pass must not duplicate the replayed frames.
+            server.clients[0].out.clear();
+            server.send_animations(vm, Vec::new(), &HashMap::new());
+            assert!(anim_frames(&server.clients[0]).is_empty());
         });
     }
 

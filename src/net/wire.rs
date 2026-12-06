@@ -3336,7 +3336,7 @@ fn hud_from_vm_with(
 }
 
 /// The atoms in a client's `screen` list, in list order; `None` when it has no list.
-fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
+pub(super) fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
     let screen = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28)?;
     Some(vm.lists().with_positions(screen.data, |items| items.iter()
         .filter(|item| item.tag == 0x29).map(|item| item.data).collect()))
