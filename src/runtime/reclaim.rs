@@ -831,7 +831,8 @@ impl Vm<'_> {
         }
         phase(&mut m, "holders_wall");
         // 5. Animation steps.
-        self.world.animations.for_each_value(|v| m.value(v, 0, 5));
+        assert!(self.world.animations.for_each_value(|v| m.value(v, 0, 5)),
+            "animations busy during quiescent value scan");
         phase(&mut m, "animations");
         let holders = start.elapsed();
         // 6. Close over appearances named by a live holder.
