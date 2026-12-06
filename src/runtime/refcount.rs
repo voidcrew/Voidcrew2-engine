@@ -2399,7 +2399,7 @@ impl<'a> Vm<'a> {
             }
         });
         {
-            for task in self.pending.borrow().iter() {
+            for task in self.pending.try_borrow().ok()?.iter() {
                 for cont in &task.frames {
                     for_each_frame_native_value(&cont.f, &mut visit);
                     if let ResumeAction::PushConst(value) = cont.action {
@@ -2431,6 +2431,7 @@ impl<'a> Vm<'a> {
     fn for_each_borrowed_native_root(&self, mut visit: impl FnMut(Val)) -> Option<()> {
         self.engine.bands.roots(&mut visit)?;
         self.regex_store.try_for_each_value(&mut visit)?;
+        self.savefiles.try_borrow().ok()?.for_each_operation_value(&mut visit);
         // Interned appearance values and animation snapshots are already in the
         // maintained table: appearance interning calls `track_add`, and an
         // animation step calls it when pushed and `track_remove` when released.
