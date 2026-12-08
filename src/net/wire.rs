@@ -444,6 +444,7 @@ impl VisionSent {
             bounds: false,
             view_origin_sent: None,
             position_sent: None,
+            force_eye: false,
         }
     }
 
