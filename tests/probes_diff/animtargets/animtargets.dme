@@ -1,0 +1,4 @@
+#define PROBE "animtargets"
+#include "animtargets.dm"
+#include "filter_cases.dm"
+#include "../_shared/oracle.dm"

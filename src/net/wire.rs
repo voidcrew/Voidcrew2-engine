@@ -103,6 +103,43 @@ pub struct WireObject {
 }
 
 /// Viewport geometry for one client. The DMB supplies the boot defaults, but
+/// Base post-refresh `0x003e` overscan margins: `[left, bottom, right, top]`.
+pub const BASE_MARGIN: [u16; 4] = [2, 2, 2, 2];
+
+/// Stock DD's per-side `0x003e` overscan margin for client pixel offsets
+/// (`pixel_x + pixel_w` on X, `pixel_y + pixel_z` on Y) and active client
+/// animation endpoints. Each side grows immediately to `2 + ceil(dist / tile)`
+/// and shrinks only when the needed margin falls at least two tiles below the
+/// current one (one-tile hysteresis per side).
+pub fn overscan_margin(
+    current: [u16; 4],
+    tile_w: u16,
+    tile_h: u16,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+) -> [u16; 4] {
+    let tw = i32::from(tile_w.max(1));
+    let th = i32::from(tile_h.max(1));
+    let tiles = |dist: i32, size: i32| -> u16 {
+        if dist <= 0 { 0 } else { ((dist + size - 1) / size).min(128) as u16 }
+    };
+    let need = [
+        BASE_MARGIN[0].saturating_add(tiles((-min_x).max(0), tw)),
+        BASE_MARGIN[1].saturating_add(tiles((-min_y).max(0), th)),
+        BASE_MARGIN[2].saturating_add(tiles(max_x.max(0), tw)),
+        BASE_MARGIN[3].saturating_add(tiles(max_y.max(0), th)),
+    ];
+    let mut out = current;
+    for i in 0..4 {
+        if need[i] > current[i] || current[i].saturating_sub(need[i]) >= 2 {
+            out[i] = need[i];
+        }
+    }
+    out
+}
+
 /// TG changes `client.view` at runtime (square/widescreen and zoom), so the wire
 /// bodies that depend on view size take this explicitly instead of reading the
 /// snapshot's baked-in dimensions.
@@ -112,6 +149,8 @@ pub struct Viewport {
     pub view_h: u16,
     pub win_w: u16,
     pub win_h: u16,
+    /// Per-side post-refresh overscan margins `[left, bottom, right, top]`.
+    pub margin: [u16; 4],
 }
 
 impl Viewport {
@@ -123,13 +162,35 @@ impl Viewport {
             view_h: view_h.saturating_add(2),
             win_w: view_w.saturating_add(10),
             win_h: view_h.saturating_add(10),
+            margin: BASE_MARGIN,
         }
+    }
+
+    pub fn with_margin(mut self, margin: [u16; 4]) -> Self {
+        self.margin = margin;
+        self
+    }
+
+    fn extra_x(&self) -> u16 {
+        self.margin[0].saturating_add(self.margin[2]).saturating_sub(2)
+    }
+
+    fn extra_y(&self) -> u16 {
+        self.margin[1].saturating_add(self.margin[3]).saturating_sub(2)
+    }
+
+    pub fn live_view_w(&self) -> u16 {
+        self.view_w.saturating_add(self.extra_x())
+    }
+
+    pub fn live_view_h(&self) -> u16 {
+        self.view_h.saturating_add(self.extra_y())
     }
 
     /// Expanded window sent in the second `0x003e`, which is also the footprint
     /// armed by the following `0x0061`.
     fn cache(&self) -> (u16, u16) {
-        (self.win_w.saturating_add(2), self.win_h.saturating_add(2))
+        (self.win_w.saturating_add(self.extra_x()), self.win_h.saturating_add(self.extra_y()))
     }
 }
 
@@ -933,6 +994,8 @@ pub(super) trait AppearanceSource<'a> {
 
     fn recorded(&self, _id: u32) -> Option<&crate::runtime::Fields> { None }
 
+    fn recorded_filters(&self, _owner: u32) -> Option<&[(u32, crate::runtime::Fields)]> { None }
+
     fn named_own(&self, id: u32, ids: &[u32], skip_null: bool) -> Option<Val> {
         let accept = |value: Val| !skip_null || value.tag != 0;
         if let Some(snapshot) = self.recorded(id) {
@@ -957,15 +1020,6 @@ pub(super) trait AppearanceSource<'a> {
             vm.layered_appearances(value)
         }
     }
-
-    fn filter_tag(&self, value: Val) -> u8 {
-        let vm = self.vm();
-        match self.recorded(value.data) {
-            Some(snapshot) => snapshot.get(&vm.alloc_name("__filter_tag"))
-                .map_or(0, |tag| tag.as_f32() as u8),
-            None => vm.filter_tag(value),
-        }
-    }
 }
 
 impl<'a> AppearanceSource<'a> for Vm<'a> {
@@ -983,9 +1037,11 @@ impl<'a> AppearanceSource<'a> for RecordedAppearance<'_, 'a> {
     fn vm(&self) -> &Vm<'a> { self.vm }
 
     fn recorded(&self, id: u32) -> Option<&crate::runtime::Fields> {
-        self.filters.iter().rev().find(|(filter, _)| *filter == id)
-            .map(|(_, fields)| fields)
-            .or_else(|| (id == self.object).then_some(self.fields))
+        (id == self.object).then_some(self.fields)
+    }
+
+    fn recorded_filters(&self, owner: u32) -> Option<&[(u32, crate::runtime::Fields)]> {
+        (owner == self.object && !self.filters.is_empty()).then_some(self.filters)
     }
 }
 
@@ -1430,10 +1486,8 @@ fn filter_kind(name: &str) -> Option<u8> {
 
 /// A direct filter colour slot, as little-endian RGBA. `alpha` is a separate
 /// parameter on `bloom`, so it overrides the alpha parsed from the colour.
-fn filter_color_word<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, alpha: Option<f32>) -> Option<u32> {
-    let vm = source.vm();
-    let value = field_any(source, id, name)?;
-    let (rgb, parsed_alpha) = crate::runtime::colors::parse(&text_of(vm, Some(value)))?;
+fn filter_color_word(vm: &Vm<'_>, value: Option<Val>, alpha: Option<f32>) -> Option<u32> {
+    let (rgb, parsed_alpha) = crate::runtime::colors::parse(&text_of(vm, value))?;
     let bytes = rgb.to_be_bytes();
     let alpha = alpha
         .map(|a| a.clamp(0.0, 255.0) as u8)
@@ -1471,9 +1525,8 @@ fn plain_color_matrix(c: [u8; 4]) -> [f32; 20] {
 /// The 20-float matrix carried by a filter's `color` slot. A plain colour is
 /// expanded to its diagonal matrix; unlike an atom's `color`, a filter matrix
 /// is always sent even when it is the identity.
-fn filter_color_matrix<'a>(source: &impl AppearanceSource<'a>, id: u32, fallback: [f32; 20]) -> [f32; 20] {
-    let vm = source.vm();
-    let Some(value) = field_any(source, id, "color") else { return fallback };
+fn filter_color_matrix(vm: &Vm<'_>, value: Option<Val>, fallback: [f32; 20]) -> [f32; 20] {
+    let Some(value) = value else { return fallback };
     let text = text_of(vm, Some(value));
     if !text.is_empty() {
         if let Some((rgb, alpha)) = crate::runtime::colors::parse(&text) {
@@ -1489,16 +1542,8 @@ fn filter_color_matrix<'a>(source: &impl AppearanceSource<'a>, id: u32, fallback
     }
 }
 
-fn filter_icon<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], id: u32, default: u32) -> u32 {
-    let vm = source.vm();
-    match field_any(source, id, "icon") {
-        Some(value) => icon_ordinal(vm, resources, Some(value)),
-        None => default,
-    }
-}
-
-fn filter_transform<'a>(source: &impl AppearanceSource<'a>, id: u32) -> Option<[f32; 6]> {
-    let matrix = field_any(source, id, "transform").filter(|v| v.tag == 0x29)?;
+fn filter_transform<'a>(source: &impl AppearanceSource<'a>, value: Option<Val>) -> Option<[f32; 6]> {
+    let matrix = value.filter(|v| v.tag == 0x29)?;
     let mut out = IDENTITY_TRANSFORM;
     for (slot, name) in out.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
         if let Some(value) = number_any(source, matrix.data, name) {
@@ -1509,6 +1554,14 @@ fn filter_transform<'a>(source: &impl AppearanceSource<'a>, id: u32) -> Option<[
 }
 
 fn filters_any<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], id: u32) -> Option<Vec<FilterRecord>> {
+    // An animation endpoint owns the filter slots, in order, as well as their
+    // parameters. The live list may have lost an entry or been rebuilt since.
+    if let Some(slots) = source.recorded_filters(id) {
+        let records: Vec<_> = slots.iter().filter_map(|(filter, fields)| {
+            VmFilter { source, resources, id: *filter, fields: Some(fields) }.record()
+        }).collect();
+        return (!records.is_empty()).then_some(records);
+    }
     let vm = source.vm();
     let items = {
         let list = field_any(source, id, "filters").filter(|v| v.tag == 0x28)?;
@@ -1519,30 +1572,10 @@ fn filters_any<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile
 
 fn filter_records<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], items: Vec<Val>) -> Option<Vec<FilterRecord>> {
     let records: Vec<FilterRecord> = items.into_iter()
-        .filter_map(|value| filter_record(source, resources, value))
+        .filter(|&value| source.vm().is_filter(value))
+        .filter_map(|value| VmFilter { source, resources, id: value.data, fields: None }.record())
         .collect();
     (!records.is_empty()).then_some(records)
-}
-
-/// One attached filter. The filter object holds every slot its type has (the
-/// engine defaults for those `filter()` did not name, `runtime::filters`), and
-/// the engine sends every slot of the type's mask whatever was given
-/// (maybe_Appearance__WriteToMsg). The defaults here only cover a slot the
-/// object somehow lacks. The tag byte is the one the filter got on joining the
-/// list (it keeps it while others are removed or when it is copied); the u32
-/// after it is the filter's `name` string id, 0 without one.
-fn filter_record<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], value: Val) -> Option<FilterRecord> {
-    let vm = source.vm();
-    if !vm.is_filter(value) {
-        return None;
-    }
-    let kind = filter_kind(&text_any(source, value.data, "type"))?;
-    let id = value.data;
-    let tag = match source.filter_tag(value) { 0 => 1, tag => tag };
-    let name = field_any(source, id, "name")
-        .filter(|v| matches!(v.tag, 0x06 | 0x0d) && !vm.string_of(v.data).is_empty())
-        .map_or(0, |v| v.data);
-    filter_slots(kind, tag, name, &VmFilter { source, resources, id })
 }
 
 /// What a filter record reads from one filter object, so the per-type slot
@@ -1562,17 +1595,47 @@ struct VmFilter<'v, S> {
     source: &'v S,
     resources: &'v [ResourceFile],
     id: u32,
+    fields: Option<&'v crate::runtime::Fields>,
+}
+
+impl<S> VmFilter<'_, S> {
+    fn field<'a>(&self, name: &str) -> Option<Val> where S: AppearanceSource<'a> {
+        if let Some(fields) = self.fields {
+            return field_ids(self.source.vm(), name).iter().find_map(|id| {
+                fields.get(id).copied().filter(|value| value.tag != 0)
+            });
+        }
+        field_any(self.source, self.id, name)
+    }
+
+    /// A filter keeps its type, tag and name as the client interpolates its parameters.
+    fn record<'a>(&self) -> Option<FilterRecord> where S: AppearanceSource<'a> {
+        let vm = self.source.vm();
+        let kind = filter_kind(&text_of(vm, self.field("type")))?;
+        let tag = match self.fields {
+            Some(fields) => fields.get(&vm.alloc_name("__filter_tag")).map_or(0, |v| v.as_f32() as u8),
+            None => vm.filter_tag(Val::object(self.id)),
+        };
+        let name = self.field("name")
+            .filter(|v| matches!(v.tag, 0x06 | 0x0d) && !vm.string_of(v.data).is_empty())
+            .map_or(0, |v| v.data);
+        filter_slots(kind, tag.max(1), name, self)
+    }
 }
 
 impl<'a, S: AppearanceSource<'a>> FilterParams for VmFilter<'_, S> {
-    fn num(&self, name: &str) -> Option<f32> { number_any(self.source, self.id, name) }
-    fn colour(&self, name: &str, alpha: Option<f32>) -> Option<u32> {
-        filter_color_word(self.source, self.id, name, alpha)
+    fn num(&self, name: &str) -> Option<f32> {
+        self.field(name).filter(|v| v.tag == 0x2a).map(|v| v.as_f32()).filter(|v| v.is_finite())
     }
-    fn matrix(&self) -> [f32; 20] { filter_color_matrix(self.source, self.id, IDENTITY_COLOR_MATRIX) }
-    fn icon(&self, default: u32) -> u32 { filter_icon(self.source, self.resources, self.id, default) }
-    fn render_source(&self) -> String { text_any(self.source, self.id, "render_source") }
-    fn transform(&self) -> Option<[f32; 6]> { filter_transform(self.source, self.id) }
+    fn colour(&self, name: &str, alpha: Option<f32>) -> Option<u32> {
+        filter_color_word(self.source.vm(), self.field(name), alpha)
+    }
+    fn matrix(&self) -> [f32; 20] { filter_color_matrix(self.source.vm(), self.field("color"), IDENTITY_COLOR_MATRIX) }
+    fn icon(&self, default: u32) -> u32 {
+        self.field("icon").map_or(default, |v| icon_ordinal(self.source.vm(), self.resources, Some(v)))
+    }
+    fn render_source(&self) -> String { text_of(self.source.vm(), self.field("render_source")) }
+    fn transform(&self) -> Option<[f32; 6]> { filter_transform(self.source, self.field("transform")) }
     fn half_icon_width(&self) -> f32 { f32::from(self.source.vm().world.tile_w) * 0.5 }
 }
 
@@ -1697,9 +1760,9 @@ fn clamp_i16(v: f32) -> i16 {
 
 /// An object's `pixel_x`, `pixel_y`, `pixel_w`, `pixel_z`: a movable's
 /// inview record offsets (the fifth `0x0008` array) or a client's view offset.
-pub fn pixel_offsets(vm: &Vm<'_>, id: u32) -> [i16; 4] {
+pub(super) fn pixel_offsets<'a>(source: &impl AppearanceSource<'a>, id: u32) -> [i16; 4] {
     ["pixel_x", "pixel_y", "pixel_w", "pixel_z"]
-        .map(|name| number_any(vm, id, name).map_or(0, clamp_i16))
+        .map(|name| number_any(source, id, name).map_or(0, clamp_i16))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3198,15 +3261,20 @@ fn own_mob_word(base: u32, moved: bool) -> u32 {
 /// appearance: a plain colour in the colour var, a matrix in the matrix var.
 /// Stock's frame for `client.color = "#88aaff"` on a client with no verbs
 /// carries 56 bytes, this record with the four colour bytes.
-pub(super) fn client_appearance_body(
-    vm: &Vm<'_>, resources: &[ResourceFile], client: u32, verbs: &[u32], cursor: Val, sink: &mut dyn OverlaySink,
+pub(super) fn client_appearance_body<'a>(
+    source: &impl AppearanceSource<'a>, resources: &[ResourceFile], client: u32, verbs: &[u32],
+    cursor: Val, pixel: [i16; 4], transform: Option<[f32; 6]>, sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(world::APP_CLIENT)?;
     record.id = 0;
     record.verbs = verbs.to_vec();
-    record.pointers[0] = cursor_pointer(vm, resources, cursor, sink);
-    let rgba = color_any(vm, client);
-    match color_value_own(vm, client, rgba) {
+    record.pointers[0] = cursor_pointer(source, resources, cursor, sink);
+    // A desktop bind carries its offsets in the eye state. Only animation
+    // endpoints put all four offsets directly on the client appearance.
+    record.vars.pixel = pixel;
+    record.vars.transform = transform;
+    let rgba = color_any(source, client);
+    match color_value_own(source, client, rgba) {
         Some(ColorValue::Matrix(matrix)) => {
             record.vars.color = [255, 255, 255, rgba[3]];
             record.vars.color_matrix = Some(matrix);
@@ -3214,7 +3282,7 @@ pub(super) fn client_appearance_body(
         Some(ColorValue::Plain(plain)) => record.vars.color = plain,
         None => record.vars.color = rgba,
     }
-    Some(live_record_body(vm, &record))
+    Some(live_record_body(source.vm(), &record))
 }
 
 /// The `0x0026` body (id 0) of an appearance value: what an overlay or underlay
@@ -3413,7 +3481,7 @@ fn hud_from_vm_with(
 }
 
 /// The atoms in a client's `screen` list, in list order; `None` when it has no list.
-fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
+pub(super) fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
     let screen = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28)?;
     Some(vm.lists().with_positions(screen.data, |items| items.iter()
         .filter(|item| item.tag == 0x29).map(|item| item.data).collect()))
@@ -3789,7 +3857,13 @@ impl WireWorld {
     }
 
     pub fn viewport(&self) -> Viewport {
-        Viewport { view_w: self.view_w, view_h: self.view_h, win_w: self.win_w, win_h: self.win_h }
+        Viewport {
+            view_w: self.view_w,
+            view_h: self.view_h,
+            win_w: self.win_w,
+            win_h: self.win_h,
+            margin: BASE_MARGIN,
+        }
     }
 
     /// 0x003e map/view bounds. `second` is the post-refresh expansion stock DD
@@ -3800,21 +3874,25 @@ impl WireWorld {
     }
 
     pub fn bounds_body_with(&self, second: bool, view: Viewport) -> Vec<u8> {
-        let marker = if second { 2 } else { 1 };
-        let extra = if second { 2u16 } else { 0u16 };
+        let (margin, ww, wh, vw, vh) = if second {
+            let (cw, ch) = view.cache();
+            (view.margin, cw, ch, view.live_view_w(), view.live_view_h())
+        } else {
+            ([1, 1, 1, 1], view.win_w, view.win_h, view.view_w, view.view_h)
+        };
         let mut w = Writer::with_capacity(24);
         w.u16le(self.width)
             .u16le(self.height)
-            .u16le(view.win_w.saturating_add(extra))
-            .u16le(view.win_h.saturating_add(extra))
-            .u16le(view.view_w.saturating_add(extra))
-            .u16le(view.view_h.saturating_add(extra))
+            .u16le(ww)
+            .u16le(wh)
+            .u16le(vw)
+            .u16le(vh)
             .u16le(view.view_w.saturating_sub(2))
             .u16le(view.view_h.saturating_sub(2))
-            .u16le(marker)
-            .u16le(marker)
-            .u16le(marker)
-            .u16le(marker);
+            .u16le(margin[0])
+            .u16le(margin[1])
+            .u16le(margin[2])
+            .u16le(margin[3]);
         w.into_vec()
     }
 
@@ -3827,7 +3905,8 @@ impl WireWorld {
 
     fn footprint(&self, origin_x: u16, origin_y: u16, view: Viewport) -> Vec<(u16, u16)> {
         let (cache_w, cache_h) = view.cache();
-        let mut cells = Vec::with_capacity(cache_w as usize * cache_h as usize);
+        let cap = usize::from(cache_w.min(self.width)).saturating_mul(usize::from(cache_h.min(self.height)));
+        let mut cells = Vec::with_capacity(cap);
         for y in 0..cache_h {
             for x in 0..cache_w {
                 let wx = origin_x as i32 + x as i32;
@@ -3841,12 +3920,18 @@ impl WireWorld {
     }
 
     /// Top-left of the map cache. Stock DD centres the expanded cache on the
-    /// player with half its width/height, then clamps it to the world edges.
+    /// player using the left/bottom overscan margins, then clamps to the world.
     fn origin(&self, x: u16, y: u16, view: Viewport) -> (u16, u16) {
         let (cache_w, cache_h) = view.cache();
+        let left_half = (view.win_w.saturating_add(2) / 2)
+            .saturating_add(view.margin[0])
+            .saturating_sub(2);
+        let bottom_half = (view.win_h.saturating_add(2) / 2)
+            .saturating_add(view.margin[1])
+            .saturating_sub(2);
         (
-            x.saturating_sub(cache_w / 2).min(self.width.saturating_sub(cache_w)),
-            y.saturating_sub(cache_h / 2).min(self.height.saturating_sub(cache_h)),
+            x.saturating_sub(left_half).min(self.width.saturating_sub(cache_w)),
+            y.saturating_sub(bottom_half).min(self.height.saturating_sub(cache_h)),
         )
     }
 
@@ -3899,8 +3984,8 @@ impl WireWorld {
             return None;
         }
         let (ox, oy) = self.view_origin(x, y, view);
-        let width = view.view_w.saturating_add(2);
-        let height = view.view_h.saturating_add(2);
+        let width = view.live_view_w();
+        let height = view.live_view_h();
         Some((
             (ox.max(0) as u16).min(self.width.saturating_sub(width)),
             (oy.max(0) as u16).min(self.height.saturating_sub(height)),
@@ -4701,11 +4786,11 @@ impl WireWorld {
     /// Stock omits an extra when this origin is at the world edge instead of
     /// sending a zero field, but still clamps the value it writes.
     fn view_origin(&self, x: u16, y: u16, view: Viewport) -> (i32, i32) {
-        let width = i32::from(view.view_w) + 2;
-        let height = i32::from(view.view_h) + 2;
+        let left_half = (i32::from(view.view_w) + 1) / 2 + i32::from(view.margin[0]) - 2;
+        let bottom_half = (i32::from(view.view_h) + 1) / 2 + i32::from(view.margin[1]) - 2;
         (
-            i32::from(x) - (width - 1) / 2,
-            i32::from(y) - (height - 1) / 2,
+            i32::from(x) - left_half,
+            i32::from(y) - bottom_half,
         )
     }
 
@@ -5097,12 +5182,12 @@ impl WireWorld {
             // Stock centres the displayed view on the eye and clamps the origin
             // at the world edge, just like the larger map cache in 0x0061.
             let (ox, _) = self.view_origin(x, y, view);
-            let width = view.view_w.saturating_add(2);
+            let width = view.live_view_w();
             w.u16le((ox.max(0) as u16).min(self.width.saturating_sub(width)));
         }
         if flags & 0x10 != 0 {
             let (_, oy) = self.view_origin(x, y, view);
-            let height = view.view_h.saturating_add(2);
+            let height = view.live_view_h();
             w.u16le((oy.max(0) as u16).min(self.height.saturating_sub(height)));
 
         }
@@ -5236,12 +5321,12 @@ impl WireWorld {
             let (ox, oy) = self.view_origin(x, y, view);
             if ox > 0 {
                 out[0] |= 0x02;
-                let width = view.view_w.saturating_add(2);
+                let width = view.live_view_w();
                 out.extend_from_slice(&((ox as u16).min(self.width.saturating_sub(width))).to_le_bytes());
             }
             if oy > 0 {
                 out[0] |= 0x04;
-                let height = view.view_h.saturating_add(2);
+                let height = view.live_view_h();
                 out.extend_from_slice(&((oy as u16).min(self.height.saturating_sub(height))).to_le_bytes());
             }
         }
@@ -6651,6 +6736,37 @@ mod tests {
     }
 
     #[test]
+    fn animated_filter_endpoints_keep_slots_removed_before_publication() {
+        crate::runtime::with_test_vm(|vm| {
+            let owner = vm.heap().alloc(4, &[]);
+            // At send time the owner has no filters and neither filter id
+            // names a live heap object. The two captured slots remain ordered.
+            let blur = Val { tag: 6, data: vm.alloc_name("blur") };
+            let size = vm.alloc_name("size");
+            let tag = vm.alloc_name("__filter_tag");
+            let slot = |tag_value, value| vec![
+                (vm.type_field, blur), (size, Val::num(value)), (tag, Val::num(tag_value)),
+            ].into();
+            let from = [(500, slot(1.0, 1.0)), (501, slot(2.0, 2.0))];
+            let to = [(500, slot(1.0, 4.0)), (501, slot(2.0, 2.0))];
+            let owner_fields = vm.fields_of(owner);
+            let plan = AppearanceFieldPlan::new(vm);
+            let prepared = vm.engine.jobs.with_frozen_world(vm.world.shared(), |world, _| {
+                plan.prepare(world, owner, Some(&owner_fields))
+            });
+            for (snapshot, first_size) in [(&from, 1.0), (&to, 4.0)] {
+                let source = RecordedAppearance { vm, object: owner, fields: &owner_fields, filters: snapshot };
+                let source = PreparedAppearanceSource { source: &source, object: owner, fields: prepared.as_ref() };
+                let records = filters_any(&source, &[], owner).unwrap();
+                let mut expected = vec![slots(1, &[("size", first_size)]), slots(1, &[("size", 2.0)])];
+                expected[1].flags = 2;
+                assert_eq!(records, expected);
+            }
+            assert_eq!(filters_any(vm, &[], owner), None);
+        });
+    }
+
+    #[test]
     fn filter_records_send_every_slot_of_the_type() {
         // drop_shadow with nothing given: the engine defaults, colour #00000080.
         let r = slots(3, &[]);
@@ -6939,5 +7055,47 @@ mod tests {
             assert!(world.appearance_body(leaf_id).is_none());
             assert!(world.appearance_body(ul_id).is_none());
         });
+    }
+
+    #[test]
+    fn overscan_margin_and_asymmetric_bounds_match_stock_rules() {
+        // Growth, 1-tile hysteresis, and >=2-tile shrink per side.
+        let m = overscan_margin(BASE_MARGIN, 32, 32, 0, 1, 0, 0);
+        assert_eq!(m, [2, 2, 3, 2]);
+        assert_eq!(overscan_margin(m, 32, 32, 0, 0, 0, 0), [2, 2, 3, 2]);
+        let m = overscan_margin(m, 32, 32, 0, 64, 0, 0);
+        assert_eq!(m, [2, 2, 4, 2]);
+        assert_eq!(overscan_margin(m, 32, 32, 0, 32, 0, 0), [2, 2, 4, 2]);
+        assert_eq!(overscan_margin(m, 32, 32, 0, 0, 0, 0), [2, 2, 2, 2]);
+
+        // Shake sequence from probe_item17 Visit 2:
+        let m = overscan_margin(BASE_MARGIN, 32, 32, 0, 16, -16, 0);
+        assert_eq!(m, [2, 3, 3, 2]);
+        let m = overscan_margin(m, 32, 32, 0, 32, 0, 32);
+        assert_eq!(m, [2, 3, 3, 3]);
+        let m = overscan_margin(m, 32, 32, -33, 0, 0, 0);
+        assert_eq!(m, [4, 3, 3, 3]);
+        let m = overscan_margin(m, 32, 32, 0, 64, -64, 0);
+        assert_eq!(m, [2, 4, 4, 3]);
+        let m = overscan_margin(m, 32, 32, 0, 0, 0, 0);
+        assert_eq!(m, [2, 2, 2, 3]);
+
+        // Asymmetric 0x003e words, cache origin, and view origin (80x80, view 19x15, eye 39,39).
+        let mut world = capture_world();
+        world.resize_grid(80, 80, 1);
+        let right4 = Viewport::from_view(19, 15).with_margin([2, 2, 4, 2]);
+        let words = |body: Vec<u8>| -> Vec<u16> {
+            body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+        };
+        assert_eq!(words(world.bounds_body_with(true, right4)),
+            vec![80, 80, 33, 27, 25, 19, 19, 15, 2, 2, 4, 2]);
+        assert_eq!(world.cache_rect(39, 39, right4), (24, 26, 33, 27));
+        assert_eq!(world.view_origin_clamped(39, 39, right4), Some((28, 30)));
+
+        let left4 = Viewport::from_view(19, 15).with_margin([4, 2, 2, 2]);
+        assert_eq!(words(world.bounds_body_with(true, left4)),
+            vec![80, 80, 33, 27, 25, 19, 19, 15, 4, 2, 2, 2]);
+        assert_eq!(world.cache_rect(39, 39, left4), (22, 26, 33, 27));
+        assert_eq!(world.view_origin_clamped(39, 39, left4), Some((26, 30)));
     }
 }

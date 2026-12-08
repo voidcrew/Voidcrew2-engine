@@ -558,6 +558,7 @@ impl MapLink {
                     view_h: 0,
                     win_w: 0,
                     win_h: 0,
+                    margin: crate::net::wire::BASE_MARGIN,
                 },
                 |world| ClientView::new(world),
             )
@@ -670,9 +671,6 @@ impl MapLink {
                     self.send(S2C_IMAGE_DELETE, &delete_body(&ids));
                 }
                 self.send(S2C_IMAGE_CREATE, &image.body());
-                // DD sends an image's current animate() list right after the
-                // 0x0033 that introduces it (101ce100 / 101daaa0).
-                self.anim_pending.push(image.object);
             }
             Out::Modify(image) => {
                 self.ensure_look(looks, image.appid);
@@ -768,7 +766,7 @@ impl MapLink {
         object: u32,
         frame: &AnimFrame,
         send_time: f64,
-        image: Option<u32>,
+        published_target: Option<(u8, u32, u16)>,
     ) {
         use crate::net::animate::{S2C_ANIMATE, animate_body};
         if !self.sent_refresh {
@@ -776,7 +774,7 @@ impl MapLink {
         }
         let hud = self.hud_by_object.get(&object)
             .map(|p| (p.kind, p.ref_id, p.ver));
-        let target = hud
+        let target = (self.vm_client == Some(object)).then_some((5, 0, 0)).or(hud)
             .or_else(|| {
                 (self.self_mob == Some(object)).then_some((
                     3u8,
@@ -789,7 +787,7 @@ impl MapLink {
                 let key = self.held.get(&(table, reference))?.key;
                 Some((if table == Table::Mob { 3 } else { 2 }, reference, key))
             })
-            .or_else(|| image.map(|id| (0x0d, id, 0)));
+            .or(published_target);
         let Some((kind, reference, ver)) = target else {
             return;
         };

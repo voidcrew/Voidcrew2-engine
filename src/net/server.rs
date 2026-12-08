@@ -58,12 +58,35 @@ struct AnimFrame {
     continued: bool,
     steps: Vec<WireAnimStep>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerrainAnimation {
+    Turf(u16, u16, u16),
+    Area(u32),
+}
+
+impl TerrainAnimation {
+    fn target(self, link: &MapLink, width: u16, height: u16) -> Option<(u8, u32, u16)> {
+        match self {
+            Self::Turf(x, y, z) if x < width && y < height
+                && (link.caches_cell(x, y, z) || link.vis_remote.contains_key(&(x, y, z))) => {
+                let cell = (u64::from(z) * u64::from(height) + u64::from(y)) * u64::from(width) + u64::from(x);
+                Some((1, cell.try_into().ok()?, 0))
+            }
+            Self::Area(index) if link.areas_bound.contains(&index) => Some((4, index, 0)),
+            _ => None,
+        }
+    }
+}
 /// A `client.images` frame held until the net pass reaches its VM order. Adds,
 /// modifies and deletes travel through a different queue than `0x00f0`, so
 /// buffering them is what keeps an old message's fade ahead of a new message's
 /// image create.
 struct PendingImageFrame {
     order: u64,
+    /// Effective send clock of an explicit image add, which can precede the
+    /// viewer's first drawable map pass.
+    added_at: Option<f64>,
     conn: u64,
     frame: super::images::Out,
     /// Atom records named by this frame's `vis_contents`, sent after it. Stock
@@ -950,6 +973,8 @@ struct MapLink {
     /// `flick()` calls received before `sent_refresh` (e.g. lobby HUD buttons in
     /// `mob/Login`), flushed once the world burst publishes HUD and map records.
     pending_flicks: Vec<(u32, u8, FlickIcon)>,
+    /// Visible active turf/area chains, so a map-cache gain replays each chain once.
+    terrain_animations_seen: HashSet<u32>,
     /// The VM has supplied this connection's login mob position. Production
     /// servers must not send the world burst before this happens; otherwise the
     /// desktop centres the map on the snapshot's pre-login fallback position.
@@ -1189,6 +1214,7 @@ impl MapLink {
             anim_pending: Vec::new(),
             anim_delivered: HashSet::new(),
             pending_flicks: Vec::new(),
+            terrain_animations_seen: HashSet::new(),
             player_ready: false,
             pending_world: false,
             world_requested: None,
@@ -2543,6 +2569,7 @@ pub struct Server {
     injected_accept_errors: std::collections::VecDeque<io::Error>,
     /// The animate() step lists clients were last sent, with their appearance ids.
     animations: super::animate::AnimCache,
+    terrain_animations: super::snapshot::Shared<std::collections::BTreeMap<u32, TerrainAnimation>>,
     /// `client.images` ids, appearances and what each connection holds.
     images: super::images::ImageCache,
     /// Image frames recorded before the animation pass and sent at their VM order.
@@ -2989,6 +3016,21 @@ fn only_dir_changed(sent: &ClientView, view: &ClientView) -> bool {
     sent.dir != view.dir && ClientView { dir: sent.dir, ..view.clone() } == *sent
 }
 
+/// Min/max effective client pixel offsets (`pixel_x + pixel_w`, `pixel_y + pixel_z`)
+/// across the client's current fields and every active animation step endpoint.
+fn client_pixel_extents(vm: &Vm<'_>, client_id: u32) -> (i32, i32, i32, i32) {
+    let sum = |p: [i16; 4]| (i32::from(p[0]) + i32::from(p[2]), i32::from(p[1]) + i32::from(p[3]));
+    let (mut min_x, mut min_y) = sum(super::wire::pixel_offsets(vm, client_id));
+    let (mut max_x, mut max_y) = (min_x, min_y);
+    vm.for_each_active_client_pixel_bounds(client_id, |[lx, hx, ly, hy]| {
+        min_x = min_x.min(lx);
+        max_x = max_x.max(hx);
+        min_y = min_y.min(ly);
+        max_y = max_y.max(hy);
+    });
+    (min_x, max_x, min_y, max_y)
+}
+
 /// One stat-panel value in DD's `0x006a` value grammar: `[06][text\0]`,
 /// `[2a][f32]`, `[01][turf][appid]`, `[02|03][ref][key u16][appid]`,
 /// `[0f][u16 n][values]`, else `[00]`. An atom's appearance is sent first.
@@ -3307,7 +3349,8 @@ impl Server {
                 + map_bytes(&c.image_children) + map_bytes(&c.hud_by_ref) + map_bytes(&c.hud_by_object)
                 + vec_bytes(&c.anim_pending) + map_bytes(&c.vis_sent)
                 + (c.sent_appids.capacity() + c.areas_bound.capacity() + c.declared_ordinals.capacity()
-                    + c.anim_delivered.capacity() + c.vis_required.capacity() + c.vis_touched.capacity()) * size_of::<u32>()
+                    + c.anim_delivered.capacity() + c.terrain_animations_seen.capacity()
+                    + c.vis_required.capacity() + c.vis_touched.capacity()) * size_of::<u32>()
         }).sum();
         Some(serde_json::json!({"cells": w.total_cells(), "objects": w.objects.len(),
             "appearances": w.appearances.len(), "bytes": bytes,
@@ -3451,6 +3494,7 @@ impl Server {
             particles_live: false,
             pending_tiles: Default::default(),
             animations: Default::default(),
+            terrain_animations: Default::default(),
             pending_latency: HashMap::new(),
             last_log_flush: None,
             diag_log: Default::default(),
@@ -3737,6 +3781,7 @@ impl Server {
         self.image_child_looks = Default::default();
         // Cached animation ids belong to the old scene's allocator.
         self.animations = Default::default();
+        self.terrain_animations = Default::default();
         // Make every compatibility check against the fresh allocation table
         // before the first surviving HUD reserves any of its external IDs.
         let compatible: Vec<_> = self.clients.iter().map(|c|
@@ -3750,6 +3795,7 @@ impl Server {
             client.pending_empty_worldstate = false;
             client.identity_members.clear();
             client.sent_contents.clear();
+            client.terrain_animations_seen.clear();
             if let Some(hud) = client.hud.clone() {
                 if !keep_hud {
                     // Retract obsolete placements before a new map frame can
@@ -3844,7 +3890,8 @@ impl Server {
             && matches!(c.phase, Phase::StartingClient | Phase::Active))?;
         let world = self.world.as_mut()?;
         let mut sink = LiveOverlays::new(world);
-        let body = super::wire::client_appearance_body(vm, &self.config.resources, object, verbs, cursor, &mut sink)?;
+        let body = super::wire::client_appearance_body(vm, &self.config.resources, object, verbs, cursor,
+            [0; 4], vm.world.animations.client_matrix(object), &mut sink)?;
         let mut stale = sink.recycled;
         let (id, _, recycled) = world.intern_appearance(body);
         if recycled { stale.push(id); }
@@ -4580,28 +4627,27 @@ impl Server {
             return;
         }
         let conn_of: HashMap<u32, u64> = ready.iter().map(|&(_, conn, client)| (client, conn)).collect();
-        let fresh_conns: HashSet<u64> = fresh.iter().map(|&(conn, _)| conn).collect();
         let mut events: Vec<Event> = Vec::new();
-        for &(conn, client) in &fresh {
+        let mut add_clocks = HashMap::new();
+        for &(conn, _) in &fresh {
             self.images.held.insert(conn, Held::default());
-            events.extend(client_image_objects(vm, client).into_iter()
-                .map(|object| Event::add(vm, conn, object, 0)));
         }
         let mut touched: HashSet<u64> = HashSet::new();
         for event in vm_events {
             use crate::runtime::ImageEvent;
             let mapped = match event {
-                ImageEvent::Add { client, image, fields, order } => conn_of.get(&client)
-                    .map(|&conn| Event::Add { conn, object: image, fields, order }),
+                ImageEvent::Add { client, image, fields, filters, order, send_time } => conn_of.get(&client)
+                    .map(|&conn| {
+                        add_clocks.insert(order, send_time);
+                        Event::Add { conn, object: image, fields, filters, order }
+                    }),
                 ImageEvent::Remove { client, image, order } => conn_of.get(&client)
                     .map(|&conn| Event::Remove { conn, object: image, order }),
-                ImageEvent::Update { image, fields, order, .. } => {
-                    Some(Event::Update { object: image, fields, order })
+                ImageEvent::Update { image, fields, filters, order, .. } => {
+                    Some(Event::Update { object: image, fields, filters, order })
                 }
             };
             match mapped {
-                // A fresh connection's list already includes its own changes.
-                Some(Event::Add { conn, .. } | Event::Remove { conn, .. }) if fresh_conns.contains(&conn) => {}
                 Some(event) => {
                     if let Event::Add { conn, .. } | Event::Remove { conn, .. } = &event {
                         touched.insert(*conn);
@@ -4609,6 +4655,19 @@ impl Server {
                     events.push(event);
                 }
                 None => {}
+            }
+        }
+        // Membership changes already in this batch keep their actual order, including
+        // an add in Login followed by more animate() calls. Fill only missing images
+        // accumulated before the connection was ready. replay ignores duplicate adds.
+        for &(conn, client) in &fresh {
+            let times = vm.take_initial_image_times(client);
+            for object in client_image_objects(vm, client) {
+                let order = vm.world.next_vm_order();
+                if let Some(&time) = times.get(&object) {
+                    add_clocks.insert(order, time);
+                }
+                events.push(Event::add(vm, conn, object, order));
             }
         }
         let order: Vec<u64> = ready.iter().map(|&(_, conn, _)| conn).collect();
@@ -4620,15 +4679,19 @@ impl Server {
         let Some(world) = self.world.as_mut() else { return };
         let mut recycled = Vec::new();
         let mut held = std::mem::take(&mut self.images.held);
-        let mut records: HashMap<(u32, usize), Option<super::images::WireImage>> = HashMap::new();
+        let mut records: HashMap<(u32, usize, usize), Option<super::images::WireImage>> = HashMap::new();
         let cache = &mut self.images;
         let frames = replay(&mut held, &order, &events, |object, look| {
-            let fields = match look {
-                Record::Add(fields) | Record::Update(fields) => fields,
+            let (fields, filters) = match look {
+                Record::Add(fields, filters) | Record::Update(fields, filters) => (fields, filters),
             };
-            let key = (object, std::rc::Rc::as_ptr(fields) as usize);
+            let prep_key = (object, std::rc::Rc::as_ptr(fields) as usize);
+            let key = (object, prep_key.1, filters.map_or(0, |f| std::rc::Rc::as_ptr(f) as usize));
             records.entry(key)
-                .or_insert_with(|| cache.record_snapshot(vm, resources, world, object, fields, prepared.get(&key), &mut recycled))
+                .or_insert_with(|| cache.record_snapshot(
+                    vm, resources, world, object, fields, filters.map(|f| f.as_ref()),
+                    prepared.get(&prep_key), &mut recycled,
+                ))
                 .clone()
         });
         // Stock DD publishes an image's `vis_contents` children after the image
@@ -4671,7 +4734,7 @@ impl Server {
             } else {
                 None
             };
-            PendingImageFrame { order, conn, frame, children, retracted }
+            PendingImageFrame { order, added_at: add_clocks.get(&order).copied(), conn, frame, children, retracted }
         }).collect();
         self.images.held = held;
         for &(_, conn, client) in &ready {
@@ -4695,9 +4758,9 @@ impl Server {
         pending.into_iter()
     }
 
-    fn flush_image_frames(&mut self) {
+    fn flush_image_frames(&mut self, send_time: f64) {
         for frame in self.ordered_image_frames() {
-            self.send_image_frame(frame);
+            self.send_image_frame(frame, send_time);
         }
     }
 
@@ -4744,15 +4807,27 @@ impl Server {
         });
     }
 
-    fn send_image_frame(&mut self, pending: PendingImageFrame) {
+    fn send_image_frame(&mut self, pending: PendingImageFrame, send_time: f64) {
         let Some(world) = self.world.as_ref() else { return };
         let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == pending.conn) else { return };
+        let send_time = pending.added_at.unwrap_or(send_time);
+        let replay = if let super::images::Out::Create { image, .. } = &pending.frame {
+            let steps = self.animations.before_create(image.object, pending.order);
+            (!steps.is_empty()).then(|| (image.object, image.image_id, image.appid, AnimFrame {
+                call_id: pending.order, continued: false, steps,
+            }))
+        } else { None };
         client.publish_looks(&world.appearances, move |link, looks| {
             if link.capture.is_some() {
                 link.record("image-input", &serde_json::json!({
                     "order": pending.order, "frame": format!("{:?}", pending.frame),
                     "children": format!("{:?}", pending.children),
                 }));
+            }
+            if let Some((object, id, appid, frame)) = replay {
+                // The create's current look precedes any other endpoints of its chain.
+                link.ensure_look(looks, appid);
+                link.animation(looks, object, &frame, send_time, Some((0x0d, id, 0)));
             }
             link.image_frame(looks, pending);
         });
@@ -4775,7 +4850,7 @@ impl Server {
         let plain = vm.take_plain_image_events();
         let dirty = self.image_dirty_connections(&plain, &[]);
         self.refresh_client_images_events(vm, &config.resources, plain);
-        self.flush_image_frames();
+        self.flush_image_frames(vm.world.time.get());
         if let Some(world) = self.world.as_mut() {
             self.images.finish_publication(
                 world,
@@ -4823,7 +4898,7 @@ impl Server {
         drop(animation_timer);
         drop(animation_phase);
         let frames_span = crate::slow_tick::span("image_frames");
-        self.flush_image_frames();
+        self.flush_image_frames(vm.world.time.get());
         drop(frames_span);
         let children_span = crate::slow_tick::span("image_publication_children");
         if let Some(world) = self.world.as_mut() {
@@ -4920,7 +4995,7 @@ impl Server {
             ImageEvent::Update { image, .. } => Some(*image),
             _ => None,
         }).collect();
-        let mut holders: HashMap<u32, Vec<(u64, usize)>> = HashMap::new();
+        let mut holders: HashMap<u32, Vec<(u64, Option<usize>)>> = HashMap::new();
         if !updated.is_empty() {
             for (&conn, held) in &self.images.held {
                 for (at, held_image) in held.images.iter().enumerate() {
@@ -4929,22 +5004,28 @@ impl Server {
                     let links = holders.entry(object).or_default();
                     // position() found the first entry for an object.
                     if links.last().is_none_or(|&(last, _)| last != conn) {
-                        links.push((conn, at));
+                        links.push((conn, Some(at)));
                     }
+                }
+                for object in held.removed_objects().filter(|id| updated.contains(id)) {
+                    holders.entry(object).or_default().push((conn, None));
                 }
             }
         }
         let mut recycled = Vec::new();
         for event in events {
-            let ImageEvent::Update { image, fields, call_id, .. } = event else { continue };
+            let ImageEvent::Update { image, fields, filters, call_id, .. } = event else { continue };
             let Some(record) = self.images.record_snapshot(
-                vm, resources, world, image, &fields,
+                vm, resources, world, image, &fields, filters.as_deref(),
                 prepared.get(&(image, std::rc::Rc::as_ptr(&fields) as usize)), &mut recycled,
             ) else { continue };
             let Some(links) = holders.get(&image) else { continue };
             for &(conn, at) in links {
                 let Some(held) = self.images.held.get_mut(&conn) else { continue };
-                held.replace(at, record.clone());
+                if !held.was_visible_at(image, call_id) { continue; }
+                if let Some(at) = at && call_id >= held.last_plain_write(image) {
+                    held.replace(at, record.clone());
+                }
                 frames.entry(call_id).or_insert_with(Vec::new).push((conn, record.clone()));
             }
         }
@@ -5030,15 +5111,48 @@ impl Server {
     }
 
     fn viewport_for(&self, idx: usize, snapshot: Option<&WireWorld>, radius: (u16, u16)) -> Viewport {
+        let current_margin = self.clients[idx].view.as_ref()
+            .map_or(super::wire::BASE_MARGIN, |view| view.margin);
         if radius.0 > 0 && radius.1 > 0 {
-            Viewport::from_view(radius.0, radius.1)
+            Viewport::from_view(radius.0, radius.1).with_margin(current_margin)
         } else {
             self.clients[idx].view.as_ref()
                 .filter(|view| view.view_w > 0 && view.view_h > 0)
                 .map(|view| view.viewport())
-                .or_else(|| snapshot.map(|world| world.viewport()))
-                .unwrap_or_else(|| Viewport::from_view(15, 15))
+                .or_else(|| snapshot.map(|world| world.viewport().with_margin(current_margin)))
+                .unwrap_or_else(|| Viewport::from_view(15, 15).with_margin(current_margin))
         }
+    }
+
+    fn viewport_for_vm(
+        &self,
+        idx: usize,
+        vm: &Vm<'_>,
+        snapshot: Option<&WireWorld>,
+        radius: (u16, u16),
+    ) -> Viewport {
+        let base = self.viewport_for(idx, snapshot, radius);
+        let (Some(client_id), Some(world)) = (self.clients[idx].vm_client, snapshot) else {
+            return base;
+        };
+        let (min_x, max_x, min_y, max_y) = client_pixel_extents(vm, client_id);
+        let margin = super::wire::overscan_margin(
+            base.margin, world.tile_w, world.tile_h, min_x, max_x, min_y, max_y,
+        );
+        base.with_margin(margin)
+    }
+
+    /// Whether any active client's overscan margin differs from its current
+    /// viewport (e.g. a click handler just started `shake_camera`).
+    pub fn needs_margin_sync(&self, vm: &Vm<'_>) -> bool {
+        let Some(world) = self.world.as_ref() else { return false };
+        self.clients.iter().any(|c| {
+            if c.phase != Phase::Active || !c.sent_refresh { return false; }
+            let Some(client_id) = c.vm_client else { return false };
+            let cur = c.view.as_ref().map_or(super::wire::BASE_MARGIN, |v| v.margin);
+            let (min_x, max_x, min_y, max_y) = client_pixel_extents(vm, client_id);
+            super::wire::overscan_margin(cur, world.tile_w, world.tile_h, min_x, max_x, min_y, max_y) != cur
+        })
     }
 
     /// Bring one client's view in line with its bound mob. Movement already
@@ -5053,7 +5167,7 @@ impl Server {
         self.clients[idx].publish(move |link| link.note_self_change(target.mob, target.eye, target.mob_mapped));
         // An eye in nullspace keeps the last view; there is no turf to centre on.
         let Some((x, y, z)) = target.pos else { return false };
-        let viewport = self.viewport_for(idx, self.world.as_ref(), target.view);
+        let viewport = self.viewport_for_vm(idx, vm, self.world.as_ref(), target.view);
         self.resolve_tiles(vm, (x, y, z), viewport);
         let Some(world) = self.world.as_ref() else { return false };
         let c = &mut self.clients[idx].map;
@@ -5091,8 +5205,10 @@ impl Server {
     /// its burst (skin, UI, HUD and the map at the fallback position) rather
     /// than waiting forever.
     pub fn bind_vm_mob(&mut self, vm: &Vm<'_>, connection: u64, target: ViewTarget) -> bool {
+        let mut margin = None;
         if let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) {
-            let view = self.viewport_for(idx, self.world.as_ref(), target.view);
+            let view = self.viewport_for_vm(idx, vm, self.world.as_ref(), target.view);
+            margin = Some(view.margin);
             if let Some(pos) = target.pos.or_else(|| self.world.as_ref().map(|w| (w.player.x, w.player.y, w.player.z))) {
                 self.resolve_tiles(vm, pos, view);
             }
@@ -5107,18 +5223,31 @@ impl Server {
                 }
                 eye
             });
-        self.bind_target(connection, target, eye)
+        self.bind_target_with_margin(connection, target, eye, margin)
     }
 
     /// `bind_vm_mob` with the eye/vision values already read from the VM.
     fn bind_target(&mut self, connection: u64, target: ViewTarget, eye: Option<EyeState>) -> bool {
+        self.bind_target_with_margin(connection, target, eye, None)
+    }
+
+    fn bind_target_with_margin(
+        &mut self,
+        connection: u64,
+        target: ViewTarget,
+        eye: Option<EyeState>,
+        margin: Option<[u16; 4]>,
+    ) -> bool {
         let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
             return false;
         };
         self.sync_perspective(idx, target.eye_perspective);
         self.bind_self_mob(idx, target.mob);
         self.clients[idx].note_self_change(target.mob, target.eye, target.mob_mapped);
-        let viewport = self.viewport_for(idx, self.world.as_ref(), target.view);
+        let mut viewport = self.viewport_for(idx, self.world.as_ref(), target.view);
+        if let Some(margin) = margin {
+            viewport = viewport.with_margin(margin);
+        }
         let fallback = self.world.as_ref()
             .map(|world| (world.player.x, world.player.y, world.player.z));
         let eye = eye.map(|mut eye| {
@@ -6146,8 +6275,8 @@ impl Server {
     /// VM fields recorded at that step: with the HUD builder for a client's screen
     /// atom, the image builder for an `/image`, and the animation-step builder
     /// otherwise. Unlike a normal map record, the latter keeps a movable's pixel
-    /// offsets in the appearance, as DD's effective appearance does. Turfs, areas,
-    /// `client.color` and filters are not covered.
+    /// offsets in the appearance, as DD's effective appearance does. A client
+    /// step carries its private desktop appearance, including verbs and cursor.
     pub fn send_animations(
         &mut self,
         vm: &Vm<'_>,
@@ -6177,30 +6306,64 @@ impl Server {
         let mut inputs = Vec::with_capacity(updates.len());
         // Overlay ids interning recycled while step bodies were built.
         let mut fresh = Vec::new();
+        // Screen atoms added during `/client/New` (before the first HUD
+        // snapshot or `sent_refresh`) still belong to `AtomRole::Screen`, so
+        // their cached step looks keep `screen_loc` when replayed on burst.
+        let pending_screens: HashSet<u32> = if updates.is_empty() {
+            HashSet::new()
+        } else {
+            self.clients.iter()
+                .filter(|c| !c.sent_refresh)
+                .filter_map(|c| c.vm_client)
+                .flat_map(|client| super::wire::screen_objects(vm, client).unwrap_or_default())
+                .collect()
+        };
         for update in updates {
             let Some(world) = self.world.as_mut() else { return };
             let object = update.object;
-            let on_hud = self.clients.iter().any(|c| c.hud_by_object.contains_key(&object));
-            let movable = matches!(live_object_kind(vm, object), Some(0x08 | 0x09));
+            let on_hud = self.clients.iter().any(|c| c.hud_by_object.contains_key(&object))
+                || pending_screens.contains(&object);
+            let kind = live_object_kind(vm, object);
+            let atom = matches!(kind, Some(0x08..=0x0b));
             let image = vm.is_image_object(object);
-            let animatable = movable || image;
-            if !animatable && !update.steps.is_empty() {
-                super::animate::note_unsent("turf, area, client and filter targets");
+            let client = !atom && !image && vm.heap().class_of(object).is_some_and(|class| vm.class_is_client(class));
+            let terrain = match kind {
+                Some(0x0a) => vm_turf_wire_coords(vm, object).map(|(x, y, z)| TerrainAnimation::Turf(x, y, z)),
+                Some(0x0b) => world.area_index.get(&object).copied().map(TerrainAnimation::Area),
+                _ => None,
+            };
+            if self.terrain_animations.get(&object).copied() != terrain {
+                if let Some(terrain) = terrain {
+                    self.terrain_animations.insert(object, terrain);
+                } else {
+                    // The VM can reuse a deleted area's slot for a private image.
+                    self.terrain_animations.remove(&object);
+                }
             }
+            let client_look = client.then(|| {
+                let target = Val::object(object);
+                (super::wire::live_verb_ids(vm, target), vm.field_by_name(target, "mouse_pointer_icon").unwrap_or_else(Val::null))
+            });
+            // Attached filters contribute steps to their owner's chain. An
+            // unattached filter has no visible target.
+            let animatable = atom || image || client;
             // A filter animation records both the owner's fields and its attached filters.
             let mut build = |fields: Option<&std::rc::Rc<crate::runtime::animate::StepFields>>,
-                             filters: Option<&std::rc::Rc<crate::runtime::animate::FilterSnapshot>>|
+                             filters: Option<&std::rc::Rc<crate::runtime::animate::FilterSnapshot>>,
+                             client_matrix: Option<[f32; 6]>|
              -> Option<Vec<u8>> {
                 let recorded = super::wire::RecordedAppearance {
                     vm, object, fields: fields?, filters: filters.map_or(&[][..], |f| f.as_slice()),
                 };
-                if object >= vm.heap().arena_len() { return None; }
                 let owner = super::wire::AppearanceSource::recorded(&recorded, object)?;
                 let snapshot = super::wire::PreparedAppearanceSource {
                     source: &recorded, object, fields: prepared.get(&(object, std::ptr::from_ref(owner) as usize)),
                 };
                 let mut sink = LiveOverlays::new(world);
-                let body = if image && !on_hud {
+                let body = if let Some((verbs, cursor)) = &client_look {
+                    super::wire::client_appearance_body(&snapshot, &config.resources, object, verbs, *cursor,
+                        super::wire::pixel_offsets(&snapshot, object), client_matrix, &mut sink)
+                } else if image && !on_hud {
                     image_appearance_body(&snapshot, &config.resources, object, 0, &mut sink)
                 } else if on_hud {
                     screen_appearance_body(&snapshot, &config.resources, object, &mut sink)
@@ -6228,9 +6391,11 @@ impl Server {
                     {
                         body.clone()
                     } else {
-                        build(step.from.as_ref(), step.from_filters.as_ref())
+                        build(step.from.as_ref(), step.from_filters.as_ref(), step.client_matrices.as_ref().and_then(|m| m[0]))
                     };
-                    let to = if kept { None } else { build(step.to.as_ref(), step.to_filters.as_ref()) };
+                    let to = if kept { None } else {
+                        build(step.to.as_ref(), step.to_filters.as_ref(), step.client_matrices.as_ref().and_then(|m| m[1]))
+                    };
                     last_to = match (&step.to, &step.to_filters) {
                         (Some(fields), None) if pure && !kept => Some((std::rc::Rc::clone(fields), to.clone())),
                         _ => None,
@@ -6260,7 +6425,19 @@ impl Server {
             } else {
                 Vec::new()
             };
-            inputs.push(AnimInput { object, steps, send: update.by_call && animatable, immediate: image });
+            use crate::runtime::animate::UpdateCause;
+            let send = match (update.cause, terrain) {
+                (UpdateCause::Pruned, _) => false,
+                // A bare cell needs no terminal refresh. An image anchored on the
+                // turf keeps that refresh for *all* viewers of the cell, including
+                // viewers to whom that image itself was never published.
+                (UpdateCause::Expired, Some(TerrainAnimation::Turf(x, y, z))) =>
+                    !world.objects.in_rect(x, y, 1, 1, z).is_empty() ||
+                    vm_turf_cell(vm, world, object).is_some_and(|cell| self.images.held.values().any(|held|
+                        held.images.iter().any(|image| image.loc_kind == 7 && image.loc_id as usize == cell))),
+                _ => animatable,
+            };
+            inputs.push(AnimInput { object, steps, send, immediate: image });
         }
         for id in fresh {
             self.invalidate_appid(id);
@@ -6301,7 +6478,9 @@ impl Server {
         let mut updated_calls = HashSet::new();
         // Frames from different objects are built in object order, but DD sent
         // them in the order their animate() calls ran.
-        let mut outgoing: Vec<(u64, u32, AnimFrame)> = Vec::new();
+        let mut outgoing: Vec<(u64, u32, AnimFrame, bool)> = Vec::new();
+        let targets: Arc<HashMap<_, _>> = Arc::new(self.images.held.iter_mut()
+            .map(|(&conn, held)| (conn, held.animation_targets())).collect());
         if let Some(world) = self.world.as_mut() {
             let _wire = crate::serve_samples::WireStage::RetiredAnimations.time();
             self.animations.prune(world, now);
@@ -6371,7 +6550,13 @@ impl Server {
                     }]
                 } else {
                     let mut frames: Vec<AnimFrame> = Vec::new();
+                    let image_links: Vec<_> = targets.values().filter(|t| t.tracks(object)).collect();
                     for cached in added {
+                        // A chain built before the first viewer gets one packed replay on
+                        // create. Avoid building a separate broadcast for every hidden step.
+                        if !image_links.is_empty() && image_links.iter().all(|t| t.at(object, cached.call_id).is_none()) {
+                            continue;
+                        }
                         match frames.last_mut() {
                             Some(frame) if frame.call_id == cached.call_id => frame.steps.push(cached.step.clone()),
                             _ => frames.push(AnimFrame {
@@ -6384,57 +6569,83 @@ impl Server {
                     frames
                 };
                 for frame in frames {
-                    outgoing.push((frame.call_id, object, frame));
+                    outgoing.push((frame.call_id, object, frame, input.immediate));
                 }
             }
             self.animations.put(object, steps);
         }
-        outgoing.sort_by_key(|&(order, _, _)| order);
-        // Every action in this flush sees the same end-of-replay image membership.
-        // The link resolves its own object against this version as it emits frames.
-        let targets: Arc<HashMap<_, _>> = Arc::new(self.images.held.iter()
-            .map(|(&conn, held)| (conn, Arc::clone(held.targets()))).collect());
+        outgoing.sort_by_key(|&(order, _, _, _)| order);
         let mut images = self.ordered_image_frames().peekable();
-        for (order, object, frame) in outgoing {
+        let mut batched = Vec::new();
+        let flush_batched = |server: &mut Self, batch: &mut Vec<(u32, AnimFrame)>| {
+            // The map pass drains dirty atoms most recently queued first.
+            for (object, frame) in batch.drain(..).rev() {
+                server.send_animation_to_clients(object, frame, send_time, Arc::clone(&targets));
+            }
+        };
+        for (order, object, frame, immediate) in outgoing {
             // DD interleaves each call's look change with that call's frame:
             // the alpha 0 reset for a fade-out follows the stay step, not
             // every modify ahead of every frame. Sending whole batches by type
             // makes the client apply alpha 0 before the fade-in step it was
             // meant to start from.
+            if immediate || images.peek().is_some_and(|image| image.order <= order) {
+                flush_batched(self, &mut batched);
+            }
             while let Some(image) = images.next_if(|image| image.order <= order) {
-                self.send_image_frame(image);
+                self.send_image_frame(image, send_time);
+            }
+            if !immediate {
+                batched.push((object, frame));
+                continue;
             }
             self.send_image_modifies_for_calls(
                 std::slice::from_ref(&frame), image_updates, &mut updated_calls,
             );
             self.send_animation_to_clients(object, frame, send_time, Arc::clone(&targets));
         }
+        flush_batched(self, &mut batched);
         for image in images {
-            self.send_image_frame(image);
+            self.send_image_frame(image, send_time);
         }
         let Some(world) = self.world.as_ref() else {
             self.map_journal.publish(&mut self.clients, |link| {
-                if link.sent_refresh {
-                    link.anim_pending.clear();
-                }
+                if link.sent_refresh { link.anim_pending.clear(); }
             });
             return;
         };
         let chains = self.animations.snapshot();
+        // Keep a stopped target's address until its empty frame has gone out.
+        let finished: Vec<u32> = self.terrain_animations.keys().copied().filter(|id| chains.get(id).is_none()).collect();
+        for id in finished { self.terrain_animations.remove(&id); }
         if chains.len() == 0 {
             self.map_journal.publish(&mut self.clients, |link| {
-                if !link.sent_refresh {
-                    return;
-                }
+                if !link.sent_refresh { return; }
                 link.anim_pending.clear();
                 link.anim_delivered.clear();
+                link.terrain_animations_seen.clear();
             });
             return;
         }
+        let terrain = self.terrain_animations.clone();
+        let dims = (world.width, world.height);
         self.map_journal.publish_version(&mut self.clients, &world.appearances, Clone::clone, move |link, looks| {
-            if !link.sent_refresh {
-                return;
+            // Do not drain `anim_pending` before `send_world_burst`: `link.animation`
+            // drops frames while `!sent_refresh`, which would discard animations
+            // queued during `/client/New` before the client has received its HUD.
+            if !link.sent_refresh { return; }
+            link.terrain_animations_seen.retain(|id| terrain.contains_key(id));
+            let mut gained = Vec::new();
+            for (&object, &address) in terrain.iter() {
+                if let Some((kind, reference, _)) = address.target(link, dims.0, dims.1) {
+                    if link.terrain_animations_seen.insert(object) && !link.anim_delivered.contains(&object) {
+                        let cell = if kind == 1 { reference } else { 0 };
+                        gained.push((kind == 1, std::cmp::Reverse(cell), object));
+                    }
+                } else { link.terrain_animations_seen.remove(&object); }
             }
+            gained.sort_unstable(); // Area bindings first, then the cached turfs in reverse cell order.
+            link.anim_pending.extend(gained.into_iter().map(|(_, _, object)| object));
             for object in std::mem::take(&mut link.anim_pending) {
                 if link.anim_delivered.contains(&object) { continue; }
                 if let Some(steps) = chains.get(&object) {
@@ -6442,8 +6653,9 @@ impl Server {
                         call_id:steps[0].call_id, continued:false,
                         steps:steps.iter().map(|s| s.step.clone()).collect(),
                     };
-                    let image = targets.get(&link.conn_id).and_then(|t| t.get(&object)).copied();
-                    link.animation(looks,object,&frame,send_time,image);
+                    let target = terrain.get(&object).and_then(|t| t.target(link, dims.0, dims.1))
+                        .or_else(|| targets.get(&link.conn_id)?.at(object, u64::MAX).map(|id| (0x0d, id, 0)));
+                    link.animation(looks,object,&frame,send_time,target);
                 }
             }
             link.anim_delivered.clear();
@@ -6484,14 +6696,17 @@ impl Server {
     /// client's `0x0033`, and a zero version (byond-re `ServerSendAnimateMsg`).
     fn send_animation_to_clients(
         &mut self, object: u32, frame: AnimFrame, send_time: f64,
-        targets: Arc<HashMap<u64, Arc<HashMap<u32, u32>>>>,
+        targets: Arc<HashMap<u64, super::images::ImageTargets>>,
     ) {
         let Some(world) = self.world.as_ref() else { return };
         if !self.clients.iter().any(|c| c.sent_refresh) { return; }
+        let terrain = self.terrain_animations.get(&object).copied();
+        let dims = (world.width, world.height);
         self.map_journal.publish_version(&mut self.clients, &world.appearances, Clone::clone, move |link, looks| {
             if link.sent_refresh {
-                let image = targets.get(&link.conn_id).and_then(|held| held.get(&object)).copied();
-                link.animation(looks, object, &frame, send_time, image);
+                let target = terrain.and_then(|t| t.target(link, dims.0, dims.1))
+                    .or_else(|| targets.get(&link.conn_id)?.at(object, frame.call_id).map(|id| (0x0d, id, 0)));
+                link.animation(looks, object, &frame, send_time, target);
             }
         });
     }
@@ -8029,11 +8244,6 @@ impl Server {
                 c.send(S2C_HUD, &body);
                 c.hud_sent = true;
             }
-            // Initial op-2 HUD placements must replay any active or pre-burst
-            // `animate()` chains on the animation flush following the burst.
-            for p in &hud.placements {
-                c.anim_pending.push(p.object_id);
-            }
             // Stock emits HUD vis_contents (0x00d8) right after 0x0076 and
             // before 0x003e/0x0061/0x0020/0x0008/0x0007. Publish any HUD holder
             // whose vis_contents children are already known (e.g. HUD screen
@@ -8146,18 +8356,26 @@ impl Server {
             .filter_map(|key| c.held.get(key).map(|&h| (*key, h)))
             .collect();
         c.reset_records();
+        let c = &mut c.map;
+        c.anim_pending.clear();
+        c.anim_delivered.clear();
+        c.terrain_animations_seen.clear();
         for (key, held) in saved_image_held {
             c.held.insert(key, held);
             c.held_by_object.insert(held.object, key);
         }
         c.image_children = saved_image_children;
+        if let Some(client) = c.vm_client { c.anim_pending.push(client); }
+        if let Some(mob) = c.self_mob { c.anim_pending.push(mob); }
+        if let Some(hud) = &c.hud {
+            c.anim_pending.extend(hud.placements.iter().map(|p| p.object_id));
+        }
         for o in &map_items {
             c.hold(super::ids::Table::for_kind(o.kind), o);
         }
         for (object, kind, effect) in std::mem::take(&mut c.pending_flicks) {
             c.flick(Some(snapshot), object, kind, &effect);
         }
-        let c = &mut c.map;
         let sent = c.view.get_or_insert_with(|| ClientView::from_viewport(0, x, y, z, dir, viewport));
         if sent.mob == 0 {
             sent.focus_mob(c.self_mob.unwrap_or(snapshot.player.object_id));
@@ -11726,6 +11944,7 @@ mod tests {
                 let image = WireImage {object, image_id:n+1, appid:0xffff, loc_kind:0, loc_id:0, vis:vec![]};
                 server.images.held.entry(id.into()).or_default().add(image.clone());
                 server.pending_image_frames.push(PendingImageFrame {
+                    added_at: None,
                     conn:id.into(), order:call, frame:Out::Modify(image.clone()), children:vec![], retracted:None
                 });
                 updates.insert(call, vec![(id.into(),image)]);
@@ -12009,6 +12228,335 @@ mod tests {
             server.refresh_client_color(vm, client, &[], Val::null());
             server.flush_empty_worldstates();
             assert_eq!(plain_frames(&server.clients[0]).len(), frames.len());
+        });
+    }
+
+    #[test]
+    fn client_animation_sends_historical_offsets_only_to_its_own_connection() {
+        use super::super::animate::S2C_ANIMATE;
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+            }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let client = Val::object(vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]));
+            server.test_add_active_link(Some(client.data));
+            server.test_add_active_link(Some(client.data + 1));
+            for c in &mut server.clients { c.sent_refresh = true; }
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            for (target, x) in [(vec![client], 7.), (vec![], -2.)] {
+                let args = vm.lists().create(target, false);
+                for (name, value) in [("pixel_x", x), ("pixel_y", -x), ("time", 3.)] {
+                    vm.lists().set(args, Val { tag: 6, data: vm.alloc_name(name) }, Val::num(value));
+                }
+                vm.animate_op(&mut frame, Val { tag: 0x28, data: args }, 0).unwrap();
+            }
+            server.send_animations(vm, vm.take_animations(), &HashMap::new());
+            let sent = plain_frames(&server.clients[0]);
+            let looks: Vec<_> = sent.iter().filter(|(typ, _)| *typ == S2C_APPEARANCE)
+                .map(|(_, body)| AppearanceRecord::decode(body, false).unwrap()).collect();
+            assert_eq!(looks.iter().map(|a| a.vars.pixel).collect::<Vec<_>>(),
+                [[0; 4], [7, -7, 0, 0], [-2, 2, 0, 0]]);
+            assert!(looks.iter().all(|a| a.name == b"client"));
+            let animations: Vec<_> = sent.iter().filter(|(typ, _)| *typ == S2C_ANIMATE).collect();
+            assert_eq!(animations.len(), 1);
+            let body = &animations[0].1;
+            assert_eq!(&body[..7], &[5, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(&body[11..14], &[1, 2, 0]);
+            assert!(plain_frames(&server.clients[1]).is_empty());
+        });
+    }
+
+    #[test]
+    fn turf_and_area_animations_follow_each_connections_cell_cache_and_area_bindings() {
+        use super::super::animate::S2C_ANIMATE;
+        crate::runtime::with_test_vm(|vm| {
+            let turf = vm.heap().alloc(5, &[]);
+            let area = vm.heap().alloc(6, &[]);
+            vm.world.grid.borrow_mut().positions.insert(turf, (6, 5, 1));
+            let mut w = crate::net::wire::capture_world_for_tests();
+            w.resize_grid(9, 9, 2);
+            w.area_index.insert(area, 11);
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+            }).unwrap();
+            server.set_world(w);
+            for z in 0..2 {
+                server.test_add_active_link(None);
+                let link = server.clients.last_mut().unwrap();
+                link.sent_refresh = true;
+                link.cache = Some((0, 0, z, 9, 9));
+                if z == 0 { link.areas_bound.insert(11); }
+            }
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            for object in [turf, area] {
+                let args = vm.lists().create(vec![Val::object(object)], false);
+                for (name, value) in [("alpha", 127.), ("time", 60.)] {
+                    vm.lists().set(args, Val { tag: 6, data: vm.alloc_name(name) }, Val::num(value));
+                }
+                vm.animate_op(&mut frame, Val { tag: 0x28, data: args }, 0).unwrap();
+            }
+            let frames = |c: &Client| plain_frames(c).into_iter().filter(|(typ, _)| *typ == S2C_ANIMATE)
+                .map(|(_, body)| (body[0], le32(&body[1..]).unwrap(), u16::from_le_bytes([body[5], body[6]]), body[11], body[12]))
+                .collect::<Vec<_>>();
+            let expected = [(4, 11, 0, 1, 1), (1, 41, 0, 1, 1)];
+            server.send_animations(vm, vm.take_animations(), &HashMap::new());
+            assert_eq!(frames(&server.clients[0]), expected);
+            assert!(frames(&server.clients[1]).is_empty());
+            server.clients[1].cache = Some((0, 0, 0, 9, 9));
+            server.clients[1].areas_bound.insert(11);
+            server.send_animations(vm, Vec::new(), &HashMap::new());
+            server.send_animations(vm, Vec::new(), &HashMap::new());
+            assert_eq!(frames(&server.clients[0]), expected);
+            assert_eq!(frames(&server.clients[1]), expected);
+        });
+    }
+
+    #[test]
+    fn turf_replay_uses_reverse_cell_order_and_private_image_anchors_refresh_shared_cells() {
+        use super::super::images::WireImage;
+        use super::super::animate::S2C_ANIMATE;
+        crate::runtime::with_test_vm(|vm| {
+            let mut world = crate::net::wire::capture_world_for_tests();
+            world.resize_grid(9, 9, 1);
+            world.objects = Default::default();
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+            }).unwrap();
+            server.set_world(world);
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            let mut explicit = None;
+            for x in [3, 5, 2, 4] {
+                let object = Val::object(vm.heap().alloc(5, &[]));
+                vm.world.grid.borrow_mut().positions.insert(object.data, (x, 4, 1));
+                if x == 5 { explicit = Some(object); }
+                let args = vm.lists().create(vec![object], false);
+                for (name, value) in [("alpha", 231.), ("time", 6.)] {
+                    vm.lists().set(args, Val { tag: 6, data: vm.alloc_name(name) }, Val::num(value));
+                }
+                vm.animate_op(&mut frame, Val { tag: 0x28, data: args }, 0).unwrap();
+            }
+            server.send_animations(vm, vm.take_animations(), &HashMap::new());
+            for _ in 0..2 {
+                server.test_add_active_link(None);
+                let link = server.clients.last_mut().unwrap();
+                link.sent_refresh = true;
+                link.cache = Some((0, 0, 0, 9, 9));
+            }
+            let history = |c: &Client| plain_frames(c).into_iter().filter(|(typ, _)| *typ == S2C_ANIMATE)
+                .map(|(_, body)| (le32(&body[1..]).unwrap(), body[12])).collect::<Vec<_>>();
+            server.send_animations(vm, Vec::new(), &HashMap::new());
+            let initial = [(31, 1), (30, 1), (29, 1), (28, 1)];
+            for c in &server.clients { assert_eq!(history(c), initial); }
+            let placed = WireObject { x: 2, y: 3, z: 0, ..vis_obj(100, 1, 2) };
+            server.world.as_mut().unwrap().objects.insert(placed); // Cell 29.
+            let image = WireImage { object: 101, image_id: 0, loc_kind: 7, loc_id: 30, appid: 0, vis: Vec::new() };
+            server.images.held.entry(server.clients[0].conn_id).or_default().add(image);
+            vm.null_animate_op(&mut frame, explicit.unwrap()).unwrap();
+            server.send_animations(vm, vm.take_animations(), &HashMap::new());
+            vm.world.time.set(10.);
+            server.send_animations(vm, vm.take_animations(), &HashMap::new());
+            for link in &server.clients {
+                let mut stops = history(link)[initial.len()..].to_vec();
+                assert_eq!(stops.remove(0), (31, 0), "explicit stop on an empty turf");
+                stops.sort_unstable();
+                assert_eq!(stops, [(29, 0), (30, 0)]);
+            }
+        });
+    }
+
+    #[test]
+    fn client_transform_only_writes_the_dm_value_but_keeps_the_displayed_matrix() {
+        crate::runtime::with_test_vm(|vm| {
+            let client = Val::object(vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]));
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            let first = [1., 0., 3., 0., 1., 4.];
+            let second = [2., 0., 1., 0., 2., -1.];
+            for (matrix, with_color) in [(first, true), (second, false)] {
+                let args = vm.lists().create(vec![client], false);
+                let transform = vm.new_matrix(&frame, matrix).unwrap();
+                vm.lists().set(args, Val { tag: 6, data: vm.transform_id }, transform);
+                if with_color {
+                    vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("color") }, Val { tag: 6, data: vm.alloc_name("#55bbff") });
+                }
+                vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("time") }, Val::num(3.));
+                vm.animate_op(&mut frame, Val { tag: 0x28, data: args }, 0).unwrap();
+            }
+            let dm_transform = vm.field_by_name(client, "transform").unwrap();
+            assert_eq!(vm.matrix_components(&frame, dm_transform), Some(second));
+            assert_eq!(vm.world.animations.client_matrix(client.data), Some(first));
+            let updates = vm.take_animations();
+            let steps = &updates[0].steps;
+            assert_eq!(**steps[0].client_matrices.as_ref().unwrap(), [None, Some(first)]);
+            assert_eq!(**steps[1].client_matrices.as_ref().unwrap(), [Some(first), Some(first)]);
+        });
+    }
+
+    #[test]
+    fn login_hud_and_mob_animations_survive_pre_refresh_ticks_and_replay_after_burst() {
+        use super::super::animate::S2C_ANIMATE;
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+            }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let client_id = vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]);
+            let obj_class = vm.class_paths.iter().position(|p| p == "/obj").unwrap() as u32;
+            let mob_class = vm.class_paths.iter().position(|p| p == "/mob").unwrap() as u32;
+            let hud_obj = vm.heap().alloc(obj_class, &[(vm.type_field, Val { tag: 0x3f, data: obj_class })]);
+            let mob_obj = vm.heap().alloc(mob_class, &[(vm.type_field, Val { tag: 0x3f, data: mob_class })]);
+            vm.set_field_by_name(Val::object(hud_obj), "screen_loc", Val { tag: 6, data: vm.alloc_name("1,1") });
+            let screen = vm.lists().create(vec![Val::object(hud_obj)], false);
+            vm.set_field_by_name(Val::object(client_id), "screen", Val { tag: 0x28, data: screen });
+            let conn = server.test_add_active_link(Some(client_id));
+            server.bind_self_mob(0, mob_obj);
+
+            // Start HUD and mob animations while `!sent_refresh` and before the HUD snapshot exists.
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            for (target, alpha, loops) in [
+                (Some(Val::object(hud_obj)), 110.0, Some(-1.0)),
+                (None, 255.0, None),
+                (Some(Val::object(mob_obj)), 140.0, Some(-1.0)),
+            ] {
+                let args = vm.lists().create(target.into_iter().collect(), false);
+                vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("alpha") }, Val::num(alpha));
+                vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("time") }, Val::num(10.0));
+                if let Some(l) = loops {
+                    vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("loop") }, Val::num(l));
+                }
+                vm.animate_op(&mut frame, Val { tag: 0x28, data: args }, 0).unwrap();
+            }
+
+            let anim_frames = |c: &Client| plain_frames(c).into_iter()
+                .filter(|(typ, _)| *typ == S2C_ANIMATE)
+                .map(|(_, body)| (body[0], le32(&body[1..]).unwrap(), body[12]))
+                .collect::<Vec<_>>();
+
+            // Pre-refresh animation passes must not send frames or clear pending replays.
+            server.send_animations(vm, vm.take_animations(), &HashMap::new());
+            assert!(anim_frames(&server.clients[0]).is_empty());
+            assert!(server.refresh_client_hud(vm, &[], conn, client_id));
+            server.send_animations(vm, Vec::new(), &HashMap::new());
+            assert!(anim_frames(&server.clients[0]).is_empty());
+
+            let hud_ref = server.clients[0].hud_by_object[&hud_obj].ref_id;
+            let mob_ref = server.clients[0].self_rec.reference;
+            server.clients[0].player_ready = true;
+            server.clients[0].out.clear();
+            server.send_world_burst(0);
+            server.clients[0].out.clear();
+            server.send_animations(vm, Vec::new(), &HashMap::new());
+
+            let got = anim_frames(&server.clients[0]);
+            assert_eq!(got, vec![(3, mob_ref, 1), (2, hud_ref, 2)]);
+            // Cached HUD animation endpoints retained `screen_loc` even though they were built before refresh_client_hud.
+            let screen_locs: Vec<String> = plain_frames(&server.clients[0]).into_iter()
+                .filter(|(typ, _)| *typ == S2C_APPEARANCE)
+                .filter_map(|(_, body)| AppearanceRecord::decode(&body, false))
+                .filter(|a| !a.screen_loc.is_empty())
+                .map(|a| a.screen_loc)
+                .collect();
+            assert!(!screen_locs.is_empty() && screen_locs.iter().all(|s| s == "1,1"), "screen_locs={screen_locs:?}");
+
+            // A subsequent pass must not duplicate the replayed frames.
+            server.clients[0].out.clear();
+            server.send_animations(vm, Vec::new(), &HashMap::new());
+            assert!(anim_frames(&server.clients[0]).is_empty());
+        });
+    }
+
+    #[test]
+    fn client_pixel_offset_and_shake_animation_widen_and_shrink_0x3e_bounds() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut world = crate::net::wire::capture_world_for_tests();
+            world.resize_grid(80, 80, 1);
+            world.tile_w = 32;
+            world.tile_h = 32;
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+            }).unwrap();
+            server.set_world(world);
+            let client_id = vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]);
+            let mob_class = vm.class_paths.iter().position(|p| p == "/mob").unwrap() as u32;
+            let mob_obj = vm.heap().alloc(mob_class, &[(vm.type_field, Val { tag: 0x3f, data: mob_class })]);
+            let conn = server.test_add_active_link(Some(client_id));
+            server.clients[0].sent_refresh = true;
+            let target_with = |view: (u16, u16)| ViewTarget {
+                mob: mob_obj, eye: mob_obj, pos: Some((39, 39, 0)), dir: 2,
+                view, eye_perspective: false, mob_mapped: true,
+            };
+            let bounds_of = |c: &Client| -> Vec<Vec<u16>> {
+                plain_frames(c).into_iter()
+                    .filter(|(typ, _)| *typ == 0x003e)
+                    .map(|(_, body)| body.chunks_exact(2)
+                        .map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+                    .collect()
+            };
+            let origins_of = |c: &Client| -> Vec<(u16, u16)> {
+                plain_frames(c).into_iter()
+                    .filter(|(typ, _)| *typ == S2C_MAPGRID)
+                    .map(|(_, body)| (
+                        u16::from_le_bytes([body[0], body[1]]),
+                        u16::from_le_bytes([body[2], body[3]]),
+                    ))
+                    .collect()
+            };
+
+            // Initial sync establishes 15x15 with base margin [2,2,2,2].
+            server.resync_view(vm, conn, target_with((15, 15)));
+            server.clients[0].out.clear();
+
+            // client.pixel_x = 1 widens right margin to 3.
+            vm.set_field_by_name(Val::object(client_id), "pixel_x", Val::num(1.0));
+            server.resync_view(vm, conn, target_with((15, 15)));
+            assert_eq!(bounds_of(&server.clients[0]), vec![vec![80, 80, 28, 27, 20, 19, 15, 15, 2, 2, 3, 2]]);
+            assert_eq!(origins_of(&server.clients[0]), vec![(26, 26)]);
+            server.clients[0].out.clear();
+
+            // Returning to pixel_x = 0 stays at margin 3 (1-tile hysteresis): no 0x003e.
+            vm.set_field_by_name(Val::object(client_id), "pixel_x", Val::num(0.0));
+            server.resync_view(vm, conn, target_with((15, 15)));
+            assert!(bounds_of(&server.clients[0]).is_empty());
+            server.clients[0].out.clear();
+
+            // Changing client.view to 19x15 preserves the hysteretic right margin 3.
+            server.resync_view(vm, conn, target_with((19, 15)));
+            assert_eq!(bounds_of(&server.clients[0]), vec![vec![80, 80, 32, 27, 24, 19, 19, 15, 2, 2, 3, 2]]);
+            assert_eq!(origins_of(&server.clients[0]), vec![(24, 26)]);
+            server.clients[0].out.clear();
+
+            // Client shake animation to (-64, +64) and back widens left & top to 4 and shifts cache origin west.
+            vm.world.time.set(10.0);
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            for (target, px, py) in [(Some(Val::object(client_id)), -64.0, 64.0), (None, 0.0, 0.0)] {
+                let args = vm.lists().create(target.into_iter().collect(), false);
+                vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("pixel_x") }, Val::num(px));
+                vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("pixel_y") }, Val::num(py));
+                vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("time") }, Val::num(2.0));
+                vm.animate_op(&mut frame, Val { tag: 0x28, data: args }, 0).unwrap();
+            }
+            assert!(server.needs_margin_sync(vm));
+            server.resync_view(vm, conn, target_with((19, 15)));
+            assert_eq!(bounds_of(&server.clients[0]), vec![vec![80, 80, 34, 29, 26, 21, 19, 15, 4, 2, 3, 4]]);
+            assert_eq!(origins_of(&server.clients[0]), vec![(22, 26)]);
+            server.clients[0].out.clear();
+
+            // Publishing the animation clears step field snapshots; retained pixel bounds must still hold margins.
+            assert_eq!(vm.take_animations().len(), 1);
+            vm.world.time.set(11.0);
+            server.resync_view(vm, conn, target_with((19, 15)));
+            assert!(bounds_of(&server.clients[0]).is_empty());
+
+            // Still inside the 3.5-tick grace window (end = 14.0): margin holds.
+            vm.world.time.set(15.0);
+            server.resync_view(vm, conn, target_with((19, 15)));
+            assert!(bounds_of(&server.clients[0]).is_empty());
+
+            // At end + 3.5 = 17.5: left & top shrink 4 -> 2 while right stays 3 via hysteresis.
+            vm.world.time.set(17.5);
+            server.resync_view(vm, conn, target_with((19, 15)));
+            assert_eq!(bounds_of(&server.clients[0]), vec![vec![80, 80, 32, 27, 24, 19, 19, 15, 2, 2, 3, 2]]);
+            assert_eq!(origins_of(&server.clients[0]), vec![(24, 26)]);
         });
     }
 
@@ -12603,7 +13151,7 @@ mod tests {
             let hidden = create();
             let visible = create();
             let fields = std::rc::Rc::new(vm.fields_of(hidden));
-            let update = || ImageEvent::Update { image: hidden, fields: fields.clone(), call_id: 1, order: 1 };
+            let update = || ImageEvent::Update { image: hidden, fields: fields.clone(), filters: None, call_id: 1, order: 1 };
             server.images.held.entry(5).or_default();
             assert!(server.record_animate_image_updates(vm, &[], vec![update(), update()]).is_empty());
             assert_eq!(server.images.census()["ids"], 1);
@@ -12615,9 +13163,9 @@ mod tests {
             assert_eq!(server.images.census()["looks"], 0);
             assert_eq!(server.images.census()["ids"], 1);
             let fields2 = std::rc::Rc::new(vm.fields_of(visible));
-            let second = server.images.record_snapshot(vm, &[], world, visible, &fields2, None, &mut vec![]).unwrap();
+            let second = server.images.record_snapshot(vm, &[], world, visible, &fields2, None, None, &mut vec![]).unwrap();
             assert_eq!(second.image_id, 1);
-            let first = server.images.record_snapshot(vm, &[], world, hidden, &fields, None, &mut vec![]).unwrap();
+            let first = server.images.record_snapshot(vm, &[], world, hidden, &fields, None, None, &mut vec![]).unwrap();
             assert_eq!(first.image_id, 0, "a surviving image keeps the number assigned before its first create");
             server.images.held.get_mut(&5).unwrap().add(first);
             let updates = server.record_animate_image_updates(vm, &[], vec![update()]);
@@ -12778,6 +13326,7 @@ mod tests {
         a.read_until(S2C_INVIEW);
         let (appid, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x77]);
         server.pending_image_frames.push(super::PendingImageFrame {
+            added_at: None,
             order: 20,
             conn,
             frame: Out::Create { image: WireImage {
@@ -12852,6 +13401,7 @@ mod tests {
         let (child_appid, _, _) = server.world.as_mut().unwrap().intern_appearance(vec![0, 0, 0, 0, 0x88]);
         let (reference, key) = server.world.as_mut().unwrap().refs.ensure(Table::Obj, 954);
         server.pending_image_frames.push(super::PendingImageFrame {
+            added_at: None,
             order: 20,
             conn,
             frame: Out::Create { image: WireImage {
@@ -12861,7 +13411,7 @@ mod tests {
                 x: 0xffff, y: 0xffff, z: 0xffff, dir: 2, kind: 0x09, reference, key }],
             retracted: None,
         });
-        server.flush_image_frames();
+        server.flush_image_frames(10.0);
         server.poll(Duration::ZERO).unwrap();
         let frames = a.read_until(S2C_INVIEW);
         let types: Vec<u16> = frames.iter().map(|(typ, _)| *typ).collect();
@@ -12900,6 +13450,7 @@ mod tests {
         // holder image and its vis_contents children. The child cannot be named
         // by the first frame, so it needs the cached list when its record lands.
         server.pending_image_frames.push(super::PendingImageFrame {
+            added_at: None,
             order: 20,
             conn,
             frame: Out::Create { image: WireImage {
@@ -12949,6 +13500,7 @@ mod tests {
         server.clients[0].hold(Table::Obj, &child);
         server.clients[0].image_children.insert(954, (Table::Obj, reference));
         server.pending_image_frames.push(super::PendingImageFrame {
+            added_at: None,
             order: 20,
             conn,
             frame: Out::Delete(vec![WireImage {
@@ -12960,7 +13512,7 @@ mod tests {
                 object: 954, table: Table::Obj, reference, key,
             }].into())),
         });
-        server.flush_image_frames();
+        server.flush_image_frames(10.0);
         server.poll(Duration::ZERO).unwrap();
         let frames = a.read_until(S2C_INVIEW);
         let delete = frames.iter().position(|(typ, _)| *typ == S2C_IMAGE_DELETE).unwrap();
@@ -12996,6 +13548,7 @@ mod tests {
         server.clients[0].hold(Table::Obj, &child);
         server.clients[0].image_children.insert(954, (Table::Obj, reference));
         server.pending_image_frames.push(super::PendingImageFrame {
+            added_at: None,
             order: 20,
             conn,
             frame: Out::Delete(vec![WireImage {
@@ -13005,7 +13558,7 @@ mod tests {
             children: Vec::new(),
             retracted: None,
         });
-        server.flush_image_frames();
+        server.flush_image_frames(10.0);
         let desired = HashMap::from([(conn, HashMap::from([(954, (Table::Obj, reference))]))]);
         server.reconcile_image_children(&desired);
         server.poll(Duration::ZERO).unwrap();
@@ -13088,6 +13641,64 @@ mod tests {
         assert_eq!(u16::from_le_bytes([body[12], body[13]]), 2,
             "all cached steps are in one frame");
         assert!(a.nothing_pending());
+    }
+
+    #[test]
+    fn image_create_replays_only_steps_already_recorded_for_each_viewer() {
+        use super::super::animate::S2C_ANIMATE;
+        use super::super::images::{Event, WireImage, replay, S2C_IMAGE_CREATE};
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default()
+        }).unwrap();
+        server.set_world(crate::net::wire::capture_world_for_tests());
+        let addr = server.local_addr().unwrap();
+        let bind = |server: &mut Server, conn, mob| {
+            let target = ViewTarget { mob, eye: mob, pos: Some((5, 5, 0)), dir: 2,
+                view: (0, 0), eye_perspective: false, mob_mapped: true };
+            assert!(server.bind_target(conn, target, None));
+            server.poll(Duration::ZERO).unwrap();
+        };
+        let add = |server: &mut Server, conn, order, added_at| {
+            let object = 700;
+            server.images.held.entry(conn).or_default();
+            let event = Event::Add { conn, object, fields: Default::default(), filters: None, order };
+            let image = WireImage { object, image_id: 23, appid: 3, loc_kind: 0, loc_id: 0xffff, vis: vec![] };
+            for (order, conn, frame) in replay(&mut server.images.held, &[conn], &[event], |_, _| Some(image.clone())) {
+                server.pending_image_frames.push(PendingImageFrame { order, added_at, conn, frame, children: vec![], retracted: None });
+            }
+        };
+        let check = |frames: &[(u16, Vec<u8>)], fresh, steps, delay| {
+            let animation: Vec<_> = frames.iter().filter(|(t, _)| *t == S2C_ANIMATE).collect();
+            assert_eq!(animation.len(), 1);
+            let body = &animation[0].1;
+            assert_eq!(&body[..7], &[0x0d, 23, 0, 0, 0, 0, 0]);
+            assert_eq!(body[11], fresh);
+            assert_eq!(u16::from_le_bytes([body[12], body[13]]), steps);
+            assert_eq!(f32::from_le_bytes(body[7..11].try_into().unwrap()), delay);
+        };
+        let mut a = MockClient::login(&mut server, addr);
+        let conn_a = server.clients.last().unwrap().conn_id;
+        bind(&mut server, conn_a, 900);
+        a.read_until(S2C_STAT_PANEL);
+        add(&mut server, conn_a, 13, None);
+        let calls = [(1, 10, false, &b"A"[..], &b"B"[..]),
+                     (2, 11, true, &b"B"[..], &b"C"[..]),
+                     (3, 14, true, &b"C"[..], &b"D"[..])];
+        server.send_animation_frames(vec![image_anim_input_calls(700, &calls)], 10.0);
+        server.poll(Duration::ZERO).unwrap();
+        check(&a.read_until(S2C_IMAGE_CREATE), 1, 2, 0.0);
+        check(&a.read_until(S2C_ANIMATE), 0, 1, 0.0);
+        assert!(a.nothing_pending());
+
+        let mut b = MockClient::login(&mut server, addr);
+        let conn_b = server.clients.last().unwrap().conn_id;
+        bind(&mut server, conn_b, 901);
+        b.read_until(S2C_STAT_PANEL);
+        add(&mut server, conn_b, 20, Some(11.5));
+        server.send_animation_frames(Vec::new(), 12.0);
+        server.poll(Duration::ZERO).unwrap();
+        check(&b.read_until(S2C_IMAGE_CREATE), 1, 3, -1.5);
+        assert!(b.nothing_pending());
     }
 
     #[test]

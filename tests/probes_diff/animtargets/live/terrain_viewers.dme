@@ -1,0 +1,49 @@
+/world
+	fps = 20
+	maxx = 9
+	maxy = 9
+	maxz = 1
+	view = 3
+	sleep_offline = 0
+	mob = /mob/tester
+	turf = /turf/check_tile
+
+/turf/check_tile
+	icon = 'icon.dmi'
+
+/obj/anchor
+	icon = 'icon.dmi'
+
+var/global/list/viewers = list()
+
+/mob/tester/Login()
+	. = ..()
+	loc = locate(5, 5, 1)
+	viewers += client
+	var/number = viewers.len
+	var/image/anchor = image('icon.dmi', locate(number + 1, 5, 1))
+	anchor.name = "private of viewer [number]"
+	client.images += anchor
+	src << output("WP226 viewer [number]", "rdmark")
+	if(number == 2)
+		spawn(5)
+			two_viewers()
+
+/proc/two_viewers()
+	var/client/one = viewers[1]
+	var/client/two = viewers[2]
+	animate(one, pixel_x = 4, time = 6)
+	animate(two, pixel_x = -17, time = 6)
+	world << output("WP226 viewers-ready [viewers.len] [one.pixel_x] [two.pixel_x]", "rdmark")
+	// Private image of viewer 1 at 37, of viewer 2 at 38, shared object at 39, empty tile at 41.
+	for(var/x in list(2,3,4,6))
+		var/turf/t = locate(x, 5, 1)
+		animate(t, pixel_x = 3, alpha = 231, time = 4)
+		animate(pixel_x = -3, time = 2)
+	sleep(25)
+	world << output("WP226 both-after-expiry [viewers.len]", "rdmark")
+
+/world/New()
+	..()
+	new /obj/anchor(locate(4, 5, 1))
+	text2file("T1=ready", "oracle_terrain_viewers.txt")

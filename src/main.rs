@@ -5364,6 +5364,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         flush_immediate_outbound(&mut server, &vm, &mut no_window);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
+                        if server.needs_margin_sync(&vm) {
+                            sync_client_views(&vm, &mut server, &wire_resources);
+                        }
                         flush_outbound(&mut server, &vm);
                     }
                     let mouse_ext = server.take_mouse_ext();
@@ -5374,6 +5377,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         flush_immediate_outbound(&mut server, &vm, &mut no_window);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
                         flush_map_mutations(&mut server, &vm, &wire_resources);
+                        if server.needs_margin_sync(&vm) {
+                            sync_client_views(&vm, &mut server, &wire_resources);
+                        }
                         flush_outbound(&mut server, &vm);
                     }
                     let topics = server.take_topics();

@@ -1,0 +1,170 @@
+/world
+	fps = 20
+	maxx = 9
+	maxy = 9
+	maxz = 1
+	view = 3
+	sleep_offline = 0
+	mob = /mob/tester
+
+/obj/item5
+	icon = 'icon.dmi'
+
+/mob/tester/Login()
+	. = ..()
+	loc = locate(5,5,1)
+	spawn(2)
+		run_cases()
+
+/mob/tester/proc/mk(label)
+	var/obj/item5/O = new(locate(6,5,1))
+	O.name = label
+	O.filters = list(
+		filter(type = "outline", size = 1, color = "#ffcc44"),
+		filter(type = "drop_shadow", x = 0, y = 0, size = 2, offset = 1, color = "#ffcc4490"),
+	)
+	return O
+
+/mob/tester/proc/mark(label)
+	src << output("ITEM5 [label]", "rdmark")
+
+/mob/tester/proc/run_cases()
+	var/turf/T = locate(6,5,1)
+	var/obj/item5/o_f1f2 = mk("o_f1f2")
+	var/obj/item5/o_samef = mk("o_samef")
+	var/obj/item5/o_samea = mk("o_samea")
+	var/obj/item5/o_par = mk("o_par")
+	var/obj/item5/o_endnow = mk("o_endnow")
+	var/obj/item5/o_endloop = mk("o_endloop")
+	var/obj/item5/o_tag = mk("o_tag")
+	var/obj/item5/o_delay = mk("o_delay")
+	var/obj/item5/o_sleep = mk("o_sleep")
+	var/obj/item5/o_inter = mk("o_inter")
+	var/obj/item5/o_other = mk("o_other")
+	var/obj/item5/o_stopf = mk("o_stopf")
+	var/obj/item5/o_chain5 = mk("o_chain5")
+	var/obj/item5/o_loop_f1 = mk("o_loop_f1")
+	var/obj/item5/o_cont_diff = mk("o_cont_diff")
+	var/image/img_held = image('icon.dmi', T)
+	img_held.name = "img_held"
+	img_held.filters = list(
+		filter(type = "outline", size = 1, color = "#ffcc44"),
+		filter(type = "drop_shadow", x = 0, y = 0, size = 2, offset = 1, color = "#ffcc4490"),
+	)
+	client.images += img_held
+	sleep(2)
+
+	mark("unheld_img")
+	var/image/img_unheld = image('icon.dmi', T)
+	img_unheld.name = "img_unheld"
+	img_unheld.filters = list(
+		filter(type = "outline", size = 1, color = "#ffcc44"),
+		filter(type = "drop_shadow", x = 0, y = 0, size = 2, offset = 1, color = "#ffcc4490"),
+	)
+	animate(img_unheld, alpha = 110, time = 8, loop = -1, easing = SINE_EASING)
+	animate(alpha = 255, time = 8, easing = SINE_EASING)
+	animate(img_unheld.filters[1], color = "#9a7622", time = 8, loop = -1, easing = SINE_EASING)
+	animate(color = "#ffcc44", time = 8, easing = SINE_EASING)
+	animate(img_unheld.filters[2], size = 0, time = 8, loop = -1, easing = SINE_EASING)
+	animate(size = 4, time = 8, easing = SINE_EASING)
+	client.images += img_unheld
+	sleep(1)
+
+	mark("held_img")
+	animate(img_held, alpha = 110, time = 8, loop = -1, easing = SINE_EASING)
+	animate(alpha = 255, time = 8, easing = SINE_EASING)
+	animate(img_held.filters[1], color = "#9a7622", time = 8, loop = -1, easing = SINE_EASING)
+	animate(color = "#ffcc44", time = 8, easing = SINE_EASING)
+	animate(img_held.filters[2], size = 0, time = 8, loop = -1, easing = SINE_EASING)
+	animate(size = 4, time = 8, easing = SINE_EASING)
+	sleep(1)
+
+	mark("o_f1f2")
+	animate(o_f1f2, alpha = 100, time = 5, loop = -1)
+	animate(o_f1f2.filters[1], size = 5, time = 4)
+	animate(o_f1f2.filters[2], size = 6, time = 3)
+	animate(o_f1f2, alpha = 255, time = 2)
+	sleep(1)
+
+	mark("o_samef")
+	animate(o_samef.filters[1], size = 3, time = 5)
+	animate(o_samef.filters[1], size = 6, time = 4)
+	sleep(1)
+
+	mark("o_samea")
+	animate(o_samea, alpha = 100, time = 5)
+	animate(o_samea, alpha = 200, time = 4)
+	sleep(1)
+
+	mark("o_par")
+	animate(o_par, alpha = 100, time = 5, loop = -1)
+	animate(o_par.filters[1], size = 5, time = 4, loop = -1, flags = ANIMATION_PARALLEL)
+	sleep(1)
+
+	mark("o_endnow")
+	animate(o_endnow, alpha = 100, time = 5, loop = -1)
+	animate(o_endnow.filters[1], size = 5, time = 4, flags = ANIMATION_END_NOW)
+	sleep(1)
+
+	mark("o_endloop")
+	animate(o_endloop, alpha = 100, time = 5, loop = -1)
+	animate(o_endloop.filters[1], size = 5, time = 4, flags = ANIMATION_END_LOOP)
+	sleep(1)
+
+	mark("o_tag")
+	animate(o_tag, alpha = 100, time = 5, loop = -1)
+	animate(o_tag.filters[1], size = 5, time = 4, tag = "blur")
+	sleep(1)
+
+	mark("o_delay")
+	animate(o_delay, alpha = 100, time = 5, loop = -1)
+	animate(o_delay.filters[1], size = 5, time = 4, delay = 3)
+	sleep(1)
+
+	mark("o_sleep")
+	animate(o_sleep, alpha = 100, time = 10, loop = -1)
+	sleep(1)
+	animate(o_sleep.filters[1], size = 5, time = 4)
+	sleep(1)
+
+	mark("o_inter")
+	animate(o_inter, alpha = 100, time = 10, loop = -1)
+	animate(o_other, alpha = 100, time = 10)
+	animate(o_inter.filters[1], size = 5, time = 4)
+	sleep(1)
+
+	mark("o_stopf")
+	animate(o_stopf, alpha = 100, time = 10)
+	sleep(1)
+	animate(o_stopf.filters[1])
+	sleep(1)
+
+	mark("o_chain5")
+	animate(o_chain5, alpha = 100, time = 5)
+	animate(o_chain5.filters[1], size = 5, time = 4)
+	animate(size = 2, time = 3)
+	animate(o_chain5, alpha = 200, time = 2)
+	animate(alpha = 255, time = 1)
+	sleep(1)
+
+	mark("o_loop_f1")
+	animate(o_loop_f1.filters[1], size = 5, time = 4, loop = 2)
+	animate(o_loop_f1, alpha = 100, time = 3, loop = 3)
+	sleep(1)
+
+	mark("o_cont_diff")
+	animate(o_other, alpha = 150, time = 5)
+	animate(o_cont_diff, alpha = 120, time = 4, flags = ANIMATION_CONTINUE)
+	sleep(1)
+
+	mark("done")
+
+/world/New()
+	. = ..()
+	var/obj/item5/O = new(locate(2,2,1))
+	O.filters = list(filter(type = "outline", size = 1), filter(type = "drop_shadow", size = 2))
+	animate(O, alpha = 100, time = 5, loop = -1)
+	animate(O.filters[1], size = 5, time = 4)
+	animate(O.filters[2], size = 6, time = 3)
+	animate(O, alpha = 255, time = 2)
+	text2file("T1=[O.alpha],[O.filters[1]:size],[O.filters[2]:size]", "oracle_filter_chaining.txt")

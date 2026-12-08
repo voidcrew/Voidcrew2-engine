@@ -38,6 +38,8 @@ pub struct ClientView {
     /// The window dimensions stock DD reports in `0x003e`.
     pub win_w: u16,
     pub win_h: u16,
+    /// Per-side post-refresh overscan margins `[left, bottom, right, top]`.
+    pub margin: [u16; 4],
 }
 
 impl ClientView {
@@ -68,6 +70,7 @@ impl ClientView {
             view_h: viewport.view_h,
             win_w: viewport.win_w,
             win_h: viewport.win_h,
+            margin: viewport.margin,
         }
     }
 
@@ -77,6 +80,7 @@ impl ClientView {
             view_h: self.view_h,
             win_w: self.win_w,
             win_h: self.win_h,
+            margin: self.margin,
         }
     }
 
@@ -95,7 +99,7 @@ impl ClientView {
     /// Adopt a replacement snapshot's view/window dimensions without losing the
     /// mob and coordinates this client is already focused on.
     pub fn set_world_dimensions(&mut self, world: &WireWorld) {
-        self.set_viewport(world.viewport());
+        self.set_viewport(world.viewport().with_margin(self.margin));
     }
 
     pub fn set_viewport(&mut self, viewport: Viewport) {
@@ -103,6 +107,7 @@ impl ClientView {
         self.view_h = viewport.view_h;
         self.win_w = viewport.win_w;
         self.win_h = viewport.win_h;
+        self.margin = viewport.margin;
     }
 }
 

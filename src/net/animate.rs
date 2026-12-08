@@ -221,6 +221,13 @@ impl AnimCache {
 
     pub(super) fn snapshot(&self) -> PagedMap<u32, Arc<Vec<CachedAnimStep>>> { self.objects.clone() }
 
+    /// Stock sends the chain already recorded at the instant an image is shown.
+    /// Later calls in the same network pass are sent individually to that viewer.
+    pub(super) fn before_create(&self, object: u32, order: u64) -> Vec<WireAnimStep> {
+        self.objects.get(&object).into_iter().flat_map(|steps| steps.iter())
+            .filter(|s| s.call_id < order).map(|s| s.step.clone()).collect()
+    }
+
     /// The uids of the steps already interned for `object`. The send pass reuses their
     /// appearance ids, so it need not build their bodies again.
     pub(super) fn cached_uids(&self, object: u32) -> std::collections::HashSet<u64> {
@@ -258,17 +265,6 @@ impl AnimCache {
             world.release_appearance(step.from);
             world.release_appearance(step.to);
         }
-    }
-}
-
-thread_local! {
-    static NOTED: std::cell::RefCell<std::collections::HashSet<&'static str>> = Default::default();
-}
-
-/// Say once per kind that rustyond does not send a frame DD would send.
-pub fn note_unsent(what: &'static str) {
-    if NOTED.with(|n| n.borrow_mut().insert(what)) {
-        eprintln!("[rustyond] animate(): no 0x00f0 frame is sent for {what} yet");
     }
 }
 
