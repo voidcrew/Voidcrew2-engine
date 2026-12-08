@@ -1438,7 +1438,7 @@ mod tests {
 
     fn test_attach_filters(vm: &Vm<'_>, f: &Frame, owner: u32, filters: Vec<Val>) -> Vec<Val> {
         let raw = vm.lists().create(filters, false);
-        let list = vm.filters_list_for(f, owner, Val { tag: 0x28, data: raw });
+        let list = vm.filters_list_for(f, owner, Val { tag: 0x28, data: raw }).unwrap();
         let filters_id = vm.filters_id();
         vm.heap().set(owner, filters_id, list);
         vm.lists().items(list.data)
