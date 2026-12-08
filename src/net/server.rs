@@ -11690,6 +11690,7 @@ mod tests {
 
             let hud_ref = server.clients[0].hud_by_object[&hud_obj].ref_id;
             let mob_ref = server.clients[0].self_rec.reference;
+            server.clients[0].player_ready = true;
             server.clients[0].out.clear();
             server.send_world_burst(0);
             server.clients[0].out.clear();
