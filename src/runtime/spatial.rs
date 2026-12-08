@@ -831,6 +831,13 @@ impl Vm<'_> {
                 }
             }
         }
+        if let Ok(mut roots) = self.exec.counted_roots.try_borrow_mut() {
+            for slot in roots.iter_mut() {
+                if dead.contains(slot) {
+                    *slot = Val::null();
+                }
+            }
+        }
         self.lifecycle.scrub_hook_results(dead);
         if let Ok(mut world_fields) = self.world.dynamic_fields.try_borrow_mut() {
             for val in world_fields.values_mut() {

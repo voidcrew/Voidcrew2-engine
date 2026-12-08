@@ -19,6 +19,9 @@ pub(crate) struct ExecCtx {
     pub(super) open_tries: Cell<usize>,
     pub(super) pending_throw: Cell<Option<Val>>,
     pub(super) host_roots: RefCell<Vec<Val>>,
+    /// Counted operand roots held across reentrant callbacks (e.g. `operator[]=`
+    /// and uncaught `world/Error` during indexed writes). Visible to `refcount()`.
+    pub(super) counted_roots: RefCell<Vec<Val>>,
     pub(super) in_error_handler: Cell<bool>,
     /// The obstacle from Cross that the built-in Move will bump.
     pub(super) move_obstacle: Cell<Option<Val>>,
@@ -96,6 +99,7 @@ impl ExecCtx {
             open_tries: Default::default(),
             pending_throw: Default::default(),
             host_roots: Default::default(),
+            counted_roots: Default::default(),
             in_error_handler: Default::default(),
             move_obstacle: Default::default(),
             trace: Default::default(),

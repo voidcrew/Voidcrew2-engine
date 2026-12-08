@@ -8,9 +8,10 @@
 //! Zero-count containers are reclaimed at the next safe point, which makes an
 //! unreachable list stop contributing its items (probe T17).
 //!
-//! Rules measured against dd.exe (tests/probes_diff/refcount):
-//! - a list item counts once per occurrence; an associated key counts twice (vector
-//!   and tree) and its value once; an `/alist` entry counts its key and value once;
+//! Rules measured against dd.exe (tests/probes_diff/refcount, keyownership):
+//! - a list item counts once per occurrence; an ordinary association's key is
+//!   borrowed from that vector and its value counts once; an `/alist` entry
+//!   counts its key and value once;
 //! - an object var counts, `loc` included (an item inside `box` is a reference to
 //!   `box`); being in a `loc`'s contents counts one more for the item itself;
 //! - an area has one built-in reference; turfs, the world, numbers, text and type
@@ -979,6 +980,40 @@ impl Vm<'_> {
     }
 }
 
+/// Counted operand roots held across a reentrant call (`operator[]=`, uncaught
+/// `world/Error` during indexed writes). Visible to `refcount()` and queued as
+/// release candidates when dropped.
+pub(crate) struct CountedRoots<'a> {
+    slots: &'a RefCell<Vec<Val>>,
+    counts: &'a RefCell<RefCounts>,
+    start: usize,
+    active: bool,
+}
+
+impl<'a> CountedRoots<'a> {
+    pub(crate) fn enter_one(exec: &'a ExecCtx, counts: &'a RefCell<RefCounts>, value: Val) -> Self {
+        if !counted::tracked(value) {
+            return Self { slots: &exec.counted_roots, counts, start: 0, active: false };
+        }
+        let mut slots = exec.counted_roots.borrow_mut();
+        let start = slots.len();
+        slots.push(value);
+        Self { slots: &exec.counted_roots, counts, start, active: true }
+    }
+}
+
+impl Drop for CountedRoots<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut slots = self.slots.borrow_mut();
+        for value in slots.drain(self.start..) {
+            counted::candidate(self.counts, value);
+        }
+    }
+}
+
 /// Roots held by native code across a reentrant call. Nesting and early returns
 /// restore the previous set. These keep values alive without affecting refcount().
 pub(crate) struct HostRoots<'a> {
@@ -1116,6 +1151,7 @@ impl Walk<'_, '_> {
         }
         let lists = vm.world.dmlists.borrow();
         let assoc = vm.world.assoc.borrow();
+        let alists = vm.world.alist_ids.borrow();
         for (id, seen) in self.seen_lists.iter().enumerate() {
             if !seen {
                 continue;
@@ -1131,8 +1167,9 @@ impl Walk<'_, '_> {
                 }
             }
             if let Some(tree) = assoc.get(id) {
+                let alist = alists.contains(&(id as u32));
                 for (key, value) in tree.iter() {
-                    if key.tag == target.tag && key.data == target.data {
+                    if alist && key.tag == target.tag && key.data == target.data {
                         return Some(format!("list id={id} assoc key"));
                     }
                     if value.tag == target.tag && value.data == target.data {
@@ -1143,6 +1180,7 @@ impl Walk<'_, '_> {
         }
         drop(lists);
         drop(assoc);
+        drop(alists);
         if target.tag == 0x29 {
             let contents = vm.world.contents.borrow();
             for (&holder, members) in contents.members_iter() {
@@ -1190,6 +1228,7 @@ impl Walk<'_, '_> {
         let mut fields = Vec::new();
         let lists = vm.world.dmlists.borrow();
         let assoc = vm.world.assoc.borrow();
+        let alists = vm.world.alist_ids.borrow();
         let contents = vm.world.contents.borrow();
         while let Some(v) = self.work.pop() {
             if v.tag == 0x29 {
@@ -1238,10 +1277,13 @@ impl Walk<'_, '_> {
                     }
                 }
                 if let Some(tree) = assoc.get(id) {
+                    let alist = alists.contains(&v.data);
                     for (k, value) in tree.iter() {
-                        count(k);
+                        if alist {
+                            count(k);
+                            self.reach(k);
+                        }
                         count(value);
-                        self.reach(k);
                         self.reach(value);
                     }
                 }
@@ -1415,7 +1457,8 @@ impl<'a> Vm<'a> {
         if collector_mode() == CollectorMode::Guard &&
             (self.world.globals.try_borrow().is_err() || self.heap().allocation_bound().is_none()
                 || self.world.contents.try_borrow().is_err() || self.world.dmlists.try_borrow().is_err()
-                || self.world.assoc.try_borrow().is_err() || self.appearances.try_borrow().is_err()
+                || self.world.assoc.try_borrow().is_err() || self.world.alist_ids.try_borrow().is_err()
+                || self.appearances.try_borrow().is_err()
                 || self.world.vars_proxies.try_borrow().is_err() || self.vm_clients.try_borrow().is_err()) {
             return Err("physical reference inventory");
         }
@@ -1432,6 +1475,7 @@ impl<'a> Vm<'a> {
         if self.savefiles.try_borrow().map_err(|_| "savefiles")?.operation_active() { return Err("active savefile operation"); }
         let mut visit = |v: Val| visit(v);
         for &v in self.exec.host_roots.try_borrow().map_err(|_| "host_roots")?.iter() { visit(v); }
+        for &v in self.exec.counted_roots.try_borrow().map_err(|_| "counted_roots")?.iter() { visit(v); }
         visit(self.world.log.get());
         for &v in self.world.initial_fields.values() { visit(v); }
         for &v in self.world.dynamic_fields.try_borrow().map_err(|_| "dynamic_fields")?.values() { visit(v); }
@@ -2038,6 +2082,11 @@ impl<'a> Vm<'a> {
         for &value in self.world.initial_fields.values() {
             visit(value);
         }
+        complete &= visit_root_store(self.exec.counted_roots.try_borrow(), |roots| {
+            for &value in roots.iter() {
+                visit(value);
+            }
+        });
         complete &= visit_root_store(self.world.dynamic_fields.try_borrow(), |fields| {
             for &value in fields.values() {
                 visit(value);
@@ -2190,6 +2239,7 @@ impl<'a> Vm<'a> {
         }
         if self.world.log.get() == target { return Some("world.log".into()); }
         if self.exec.host_roots.borrow().contains(&target) { return Some("resuming chain or saved throw".into()); }
+        if self.exec.counted_roots.borrow().contains(&target) { return Some("counted native operand".into()); }
         if self.exec.pending_throw.get() == Some(target) { return Some("pending throw".into()); }
         if self.exec.move_obstacle.get() == Some(target) { return Some("movement obstacle".into()); }
 
@@ -2341,6 +2391,7 @@ impl<'a> Vm<'a> {
         let add = |a: &mut Totals, b: Totals| { for (x, y) in a.iter_mut().zip(b) { *x += y; } };
         let lists = self.world.dmlists.borrow();
         let assoc = self.world.assoc.borrow();
+        let alists = self.world.alist_ids.borrow();
         let mut list_members = HashMap::new();
         let mut physical = BTreeMap::<String, Totals>::new();
         let mut named_lists = BTreeMap::<String, Totals>::new();
@@ -2349,8 +2400,9 @@ impl<'a> Vm<'a> {
             let mut members = [0; 3];
             for &v in items { if let Some(i) = kind(v) { members[i] += 1; } }
             if let Some(tree) = assoc.get(id) {
+                let alist = alists.contains(&(id as u32));
                 for (k, v) in tree.iter() {
-                    if let Some(i) = kind(k) { members[i] += 1; }
+                    if alist && let Some(i) = kind(k) { members[i] += 1; }
                     if let Some(i) = kind(v) { members[i] += 1; }
                 }
             }

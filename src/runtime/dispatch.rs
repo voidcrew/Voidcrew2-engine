@@ -874,6 +874,7 @@ impl<'a> Vm<'a> {
             iters: Vec::new(),
             saved_iters: Vec::new(),
             tries: Vec::new(),
+            error_reported: false,
             dbg_file: super::errors::NO_FILE,
             dbg_line: 0,
             loop_slice: LoopSlice::new(
@@ -896,6 +897,7 @@ impl<'a> Vm<'a> {
         let out = self.exec(code, &mut f, depth, &mut stack, 0);
         let returned = match &out {
             Ok(Outcome::Done(value)) => Some(*value),
+            Err(_) if f.error_reported && ((self.serve && !return_error) || depth != 0) => Some(f.dot),
             _ => None,
         };
         self.exec.call_stack.borrow_mut().pop();
@@ -933,7 +935,9 @@ impl<'a> Vm<'a> {
             // A caller up the chain has an open `try`: unwind to it unreported.
             Err(e) if self.exec.open_tries.get() > 0 => Err(e),
             Err(e) => {
-                self.report_frame_error(idx, &f, &e);
+                if !f.error_reported {
+                    self.report_frame_error(idx, &f, &e);
+                }
                 if (self.serve && !return_error) || depth != 0 {
                     Ok(f.dot)
                 } else {

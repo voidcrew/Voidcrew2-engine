@@ -241,8 +241,9 @@ impl Assoc {
 
     /// Remove entries whose key is in `targets` (dropping both key and value),
     /// and null values in `targets` whose key survives. Calls `on_removed` for
-    /// every removed or replaced value so reference counts stay exact.
-    pub(crate) fn scrub(&mut self, targets: &[Val], mut on_removed: impl FnMut(Val)) {
+    /// every counted removed or replaced value (`track_keys` is true only for
+    /// `/alist`, since ordinary `/list` keys are owned by the positional vector).
+    pub(crate) fn scrub(&mut self, targets: &[Val], track_keys: bool, mut on_removed: impl FnMut(Val)) {
         let Some(storage) = self.storage.as_deref_mut() else { return };
         let mut shrink = None;
         match storage {
@@ -251,7 +252,7 @@ impl Assoc {
                 if targets.contains(k) {
                     let (rk, rv) = (*k, *v);
                     self.storage = None;
-                    on_removed(rk);
+                    if track_keys { on_removed(rk); }
                     on_removed(rv);
                     return;
                 }
@@ -276,23 +277,23 @@ impl Assoc {
                     (true, true) => {
                         let ((k1, v1), (k2, v2)) = (pair.first.1, pair.second.1);
                         self.storage = None;
-                        on_removed(k1);
+                        if track_keys { on_removed(k1); }
                         on_removed(v1);
-                        on_removed(k2);
+                        if track_keys { on_removed(k2); }
                         on_removed(v2);
                     }
                     (true, false) => {
                         let (k1, v1) = pair.first.1;
                         let keep = pair.second;
                         *storage = AssocStorage::Single { key: keep.0, pair: keep.1 };
-                        on_removed(k1);
+                        if track_keys { on_removed(k1); }
                         on_removed(v1);
                     }
                     (false, true) => {
                         let (k2, v2) = pair.second.1;
                         let keep = pair.first;
                         *storage = AssocStorage::Single { key: keep.0, pair: keep.1 };
-                        on_removed(k2);
+                        if track_keys { on_removed(k2); }
                         on_removed(v2);
                     }
                     (false, false) => {}
@@ -311,7 +312,7 @@ impl Assoc {
                 }
                 for ak in removed_keys {
                     if let Some((k, v)) = map.remove(&ak) {
-                        on_removed(k);
+                        if track_keys { on_removed(k); }
                         on_removed(v);
                     }
                 }
@@ -745,6 +746,7 @@ impl Lists<'_> {
         self.filters.forget_list(id);
         self.clear_assoc_only(id);
         self.args_lists.borrow_mut().remove(id);
+        let alist = self.is_alist(id);
         let items = self.items.borrow_mut().take(id as usize);
         let assoc = self.assoc.borrow_mut().take(id as usize);
         let mut table = self.counts.borrow_mut();
@@ -752,7 +754,10 @@ impl Lists<'_> {
             for v in items { table.remove(v); }
         }
         if let Some(assoc) = assoc {
-            for (key, value) in assoc.iter() { table.remove(key); table.remove(value); }
+            for (key, value) in assoc.iter() {
+                if alist { table.remove(key); }
+                table.remove(value);
+            }
         }
         table.forget_text_target(Val { tag: 0x28, data: id });
         table.forget_dead_list(id);
@@ -893,7 +898,8 @@ impl Lists<'_> {
             let len = row.len();
             (row.set(akey, key, value), len)
         };
-        if old_value.is_none() && !self.is_alist(id) {
+        let alist = self.is_alist(id);
+        if old_value.is_none() && !alist {
             let pure = self.assoc_only.borrow().contains(id);
             let mut lists = self.items.borrow_mut();
             if let Some(items) = lists.get_mut(id as usize) {
@@ -903,7 +909,7 @@ impl Lists<'_> {
                 }
             }
         }
-        if old_value.is_none() {
+        if old_value.is_none() && alist {
             counted::track_add(self.counts, key);
         }
         counted::track_replace(self.counts, old_value, Some(value));
@@ -964,11 +970,12 @@ impl Lists<'_> {
         if removed.is_empty() {
             return;
         }
+        let alist = self.is_alist(id);
         let mut rows = self.assoc.borrow_mut();
         let Some(assoc) = rows.get_mut(id as usize).filter(|a| !a.is_empty()) else { return };
         for &key in removed {
             if let Some(value) = assoc.remove(self.key(key)) {
-                counted::track_remove(self.counts, key);
+                if alist { counted::track_remove(self.counts, key); }
                 counted::track_remove(self.counts, value);
             }
         }
@@ -978,12 +985,13 @@ impl Lists<'_> {
     pub(crate) fn remove_key(&self, id: u32, key: Val) -> bool {
         vm_count!(list_remove);
         self.dirty(id);
+        let alist = self.is_alist(id);
         let akey = self.key(key);
         let mut assoc = self.assoc.borrow_mut();
         let Some(assoc) = assoc.get_mut(id as usize) else { return false };
         let removed = assoc.remove(akey);
         if let Some(value) = removed {
-            counted::track_remove(self.counts, key);
+            if alist { counted::track_remove(self.counts, key); }
             counted::track_remove(self.counts, value);
             true
         } else {
@@ -999,7 +1007,7 @@ impl Lists<'_> {
         self.dirty(id);
         let akey = self.key(key);
         let old_value = self.assoc.borrow_mut()[id as usize].set(akey, key, value);
-        if old_value.is_none() {
+        if old_value.is_none() && self.is_alist(id) {
             counted::track_add(self.counts, key);
         }
         counted::track_replace(self.counts, old_value, Some(value));
@@ -1135,9 +1143,10 @@ impl Lists<'_> {
             }
             items.clear();
         }
+        let alist = self.is_alist(id);
         if let Some(assoc) = self.assoc.borrow_mut().get_mut(id as usize) {
             for (key, value) in assoc.iter() {
-                counted::track_remove(self.counts, key);
+                if alist { counted::track_remove(self.counts, key); }
                 counted::track_remove(self.counts, value);
             }
             *assoc = Assoc::default();
@@ -1177,6 +1186,7 @@ impl Lists<'_> {
         }
         let present = (items.len() >= 64 && values.len() >= 64)
             .then(|| items.iter().copied().filter_map(equality_key).collect::<HashSet<_>>());
+        let alist = self.is_alist(id);
         self.ensure(id);
         let mut assoc = self.assoc.borrow_mut();
         for &(key, value) in values {
@@ -1187,7 +1197,7 @@ impl Lists<'_> {
             if included {
                 let akey = self.key(key);
                 let old = assoc[id as usize].get(akey);
-                if old.is_none() {
+                if old.is_none() && alist {
                     counted::track_add(self.counts, key);
                 }
                 counted::track_replace(self.counts, old, Some(value));
@@ -1260,9 +1270,11 @@ impl Lists<'_> {
                 counted::track_add(self.counts, item);
             }
         }
-        for assoc in self.assoc.borrow().iter() {
+        let alists = self.alists.borrow();
+        for (id, assoc) in self.assoc.borrow().entries() {
+            let alist = alists.contains(&id);
             for (key, value) in assoc.iter() {
-                counted::track_add(self.counts, key);
+                if alist { counted::track_add(self.counts, key); }
                 counted::track_add(self.counts, value);
             }
         }
@@ -1289,9 +1301,10 @@ impl Lists<'_> {
         };
         for id in assoc_hits {
             self.dirty(id);
+            let track_keys = self.is_alist(id);
             let mut removed = smallvec::SmallVec::<[Val; 4]>::new();
             if let Some(row) = self.assoc.borrow_mut().get_mut(id as usize) {
-                row.scrub(active, |v| removed.push(v));
+                row.scrub(active, track_keys, |v| removed.push(v));
             }
             for v in removed {
                 counted::track_remove(self.counts, v);
@@ -1520,6 +1533,46 @@ mod tests {
                 assert!(cap <= 1024);
             }
             assert_eq!(lists.items(survivor)[0].as_f32(), 42.0);
+        });
+    }
+
+    #[test]
+    fn ordinary_list_assoc_keys_count_once_and_scrub_without_underflow() {
+        crate::runtime::with_test_vm(|vm| {
+            let before_underflows = super::super::refcount::underflows();
+            let lists = vm.lists();
+            let key = Val::object(vm.heap().alloc(0, &[]));
+            let val = Val::object(vm.heap().alloc(0, &[]));
+
+            // Ordinary /list: key in vector + assoc counts once; value counts once.
+            let ordinary = lists.create(Vec::new(), false);
+            lists.set(ordinary, key, val);
+            assert_eq!(vm.world.ref_counts.borrow().object(key.data), 1);
+            assert_eq!(vm.world.ref_counts.borrow().object(val.data), 1);
+
+            // Copying preserves single-counted key.
+            let copy = lists.copy(ordinary, None);
+            assert_eq!(vm.world.ref_counts.borrow().object(key.data), 2);
+            assert_eq!(vm.world.ref_counts.borrow().object(val.data), 2);
+            lists.kill(copy);
+            assert_eq!(vm.world.ref_counts.borrow().object(key.data), 1);
+            assert_eq!(vm.world.ref_counts.borrow().object(val.data), 1);
+
+            // /alist: key and value each count once, released on kill.
+            let strict = lists.create(Vec::new(), true);
+            lists.set(strict, key, val);
+            assert_eq!(vm.world.ref_counts.borrow().object(key.data), 2);
+            assert_eq!(vm.world.ref_counts.borrow().object(val.data), 2);
+
+            // Hard-deleting key scrubs both ordinary list and alist cleanly.
+            let f = vm.standalone_frame(Val::null(), 0);
+            vm.delete_object(&f, key, 0).unwrap();
+            assert_eq!(vm.world.ref_counts.borrow().object(key.data), 0);
+            assert_eq!(vm.world.ref_counts.borrow().object(val.data), 0);
+            assert_eq!(lists.len(ordinary), 1);
+            assert_eq!(lists.positional_items(ordinary), vec![Val::null()]);
+            assert_eq!(lists.len(strict), 0);
+            assert_eq!(super::super::refcount::underflows(), before_underflows);
         });
     }
 }
