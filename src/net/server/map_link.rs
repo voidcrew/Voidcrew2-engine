@@ -281,6 +281,9 @@ impl MapLink {
             // Of the eye block's values only the glide size is compared with
             // what was sent; eye_flags and view_mode ride on the next frame
             // that carries the eye block (byond-re 101e4d00).
+            if self.view_sent.as_ref().is_some_and(|old| old.eye_state.pixel != eye.pixel) {
+                self.sync_objects(world, None);
+            }
             let glided = self
                 .view_sent
                 .as_ref()
@@ -327,14 +330,12 @@ impl MapLink {
         }
         self.send(S2C_MAPGRID, &world.map_grid_body_with(x, y, z, viewport));
         let mut bound = std::mem::take(&mut self.areas_bound);
-        self.send(
-            S2C_TURFGRID,
-            &world.turf_grid_body_bound(x, y, z, viewport, &mut bound),
-        );
+        let area_grid = world.turf_grid_body_bound(x, y, z, viewport, &mut bound);
         self.areas_bound = bound;
         let (ox, oy, w, h) = world.cache_rect(x, y, viewport);
         self.cache = Some((ox, oy, z, w, h));
         self.cache_centre = Some((x, y, z));
+        self.sync_remote_anchors(world, Some(&area_grid));
         self.sync_objects(world, None);
         self.send_view_origin(world, x, y, viewport);
         let mut delta = self.take_vision(&eye, Some(prev_position));
@@ -457,6 +458,8 @@ impl MapLink {
         }
         if !changed.is_empty() {
             self.sync_objects(world, Some(changed));
+        } else if !deleted.is_empty() && !self.remote_anchors.is_empty() {
+            self.sync_remote_anchors(world, None);
         }
     }
 

@@ -352,18 +352,102 @@ fn chunk_of(o: &WireObject) -> (u16, u16, u16) {
     (o.z, o.x / CHUNK, o.y / CHUNK)
 }
 
+/// Inclusive coordinates in the native draw-bucket grid. Isometric projection
+/// and large transforms can place extents on either side of its origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DrawRect {
+    pub left: i32,
+    pub bottom: i32,
+    pub right: i32,
+    pub top: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DrawBucket { z: u16, level: u32, x: i32, y: i32 }
+
+impl super::snapshot::PageKey for DrawBucket {
+    fn page(self) -> u64 {
+        let axis = |v: i32| u64::from(((v >> 3) as u32) & 0x1f_ffff);
+        u64::from(self.z) << 48 | u64::from(self.level) << 42 | axis(self.x) << 21 | axis(self.y)
+    }
+}
+
+impl DrawRect {
+    fn overlaps(self, other: Self) -> bool {
+        self.left <= other.right && other.left <= self.right
+            && self.bottom <= other.top && other.bottom <= self.top
+    }
+
+    /// Index each shape in at most four cells, including shapes spanning the
+    /// whole map. The finest level is one native draw bucket.
+    fn level(self) -> u32 {
+        let span = self.right.abs_diff(self.left).max(self.top.abs_diff(self.bottom));
+        u32::BITS - span.leading_zeros()
+    }
+
+    fn buckets(self, z: u16, level: u32) -> impl Iterator<Item = DrawBucket> {
+        let index = |v| (i64::from(v) >> level) as i32;
+        let (x0, x1) = (index(self.left), index(self.right));
+        (index(self.bottom)..=index(self.top)).flat_map(move |y|
+            (x0..=x1).map(move |x| DrawBucket { z, level, x, y }))
+    }
+}
+/// Only appearances extending beyond their own cell need this second index.
+/// The anchor index is also read directly by turf contents enumeration.
+#[derive(Clone, Debug, Default)]
+struct DrawIndex {
+    bounds: PagedMap<u32, DrawRect>,
+    buckets: PagedMap<DrawBucket, Vec<u32>>,
+    counts: PagedMap<u32, [usize; 33]>,
+}
+
+impl DrawIndex {
+    fn remove(&mut self, id: u32, z: u16) {
+        let Some(rect) = self.bounds.remove(&id) else { return };
+        let level = rect.level();
+        for key in rect.buckets(z, level) {
+            if let Some(entries) = self.buckets.get_mut(&key) {
+                entries.retain(|&entry| entry != id);
+                if entries.is_empty() { self.buckets.remove(&key); }
+            }
+        }
+        if let Some(counts) = self.counts.get_mut(&u32::from(z)) {
+            counts[level as usize] -= 1;
+            if counts.iter().all(|&count| count == 0) { self.counts.remove(&u32::from(z)); }
+        }
+    }
+
+    fn insert(&mut self, id: u32, z: u16, rect: DrawRect) {
+        self.bounds.insert(id, rect);
+        let level = rect.level();
+        for key in rect.buckets(z, level) {
+            if let Some(entries) = self.buckets.get_mut(&key) { entries.push(id); }
+            else { self.buckets.insert(key, vec![id]); }
+        }
+        if let Some(counts) = self.counts.get_mut(&u32::from(z)) { counts[level as usize] += 1; }
+        else {
+            let mut counts = [0; 33];
+            counts[level as usize] = 1;
+            self.counts.insert(u32::from(z), counts);
+        }
+    }
+}
+
 /// Map movables keyed by VM object id, with a coarse spatial index so a view
 /// query touches only the chunks under the client's map cache.
 #[derive(Clone, Debug, Default)]
 pub struct ObjectIndex {
     objects: PagedMap<u32, WireObject>,
     chunks: PagedMap<(u16, u16, u16), Vec<u32>>,
+    drawn: DrawIndex,
 }
 
 impl ObjectIndex {
     pub(crate) fn memory_bytes(&self) -> usize {
         use crate::engine::memory::vec_bytes;
         self.objects.memory_bytes() + self.chunks.memory_bytes() + self.chunks.values().map(vec_bytes).sum::<usize>()
+            + self.drawn.bounds.memory_bytes() + self.drawn.counts.memory_bytes()
+            + self.drawn.buckets.memory_bytes() + self.drawn.buckets.values().map(vec_bytes).sum::<usize>()
     }
 
     pub fn from_objects(objects: impl IntoIterator<Item = WireObject>) -> Self {
@@ -383,6 +467,7 @@ impl ObjectIndex {
     }
 
     fn unlink(&mut self, object: &WireObject) {
+        self.drawn.remove(object.object_id, object.z);
         let chunk = chunk_of(object);
         if let Some(ids) = self.chunks.get_mut(&chunk) {
             ids.retain(|&id| id != object.object_id);
@@ -415,6 +500,56 @@ impl ObjectIndex {
         f(&mut current);
         self.insert(current);
         self.objects.get(&object)
+    }
+
+    pub(super) fn set_draw_bounds(&mut self, id: u32, rect: Option<DrawRect>) -> bool {
+        let Some(o) = self.objects.get(&id) else { return false };
+        if self.drawn.bounds.get(&id).copied() == rect { return false; }
+        self.drawn.remove(id, o.z);
+        if let Some(rect) = rect { self.drawn.insert(id, o.z, rect); }
+        true
+    }
+
+    pub(super) fn has_draw_bounds(&self, id: u32) -> bool {
+        self.drawn.bounds.get(&id).is_some()
+    }
+
+    pub(super) fn drawn_in_rect_one(&self, o: &WireObject, x: u16, y: u16, w: u16, h: u16, z: u16, eye: DrawRect) -> bool {
+        o.z == z && ((o.x >= x && o.x - x < w && o.y >= y && o.y - y < h)
+            || self.drawn.bounds.get(&o.object_id).is_some_and(|r| r.overlaps(eye)))
+    }
+
+    /// Large movables attached to any draw bucket the eye covers. Stock sends
+    /// the entire bucket, including movables anchored inside the map grid.
+    pub(super) fn remote_in_rect(&self, rect: DrawRect, z: u16) -> Vec<&WireObject> {
+        let mut remote = Vec::new();
+        let Some(counts) = self.drawn.counts.get(&u32::from(z)) else { return remote };
+        for (level, &count) in counts.iter().enumerate() {
+            if count == 0 { continue; }
+            for key in rect.buckets(z, level as u32) {
+                let Some(ids) = self.drawn.buckets.get(&key) else { continue };
+                for id in ids {
+                    let Some(o) = self.objects.get(id) else { continue };
+                    if self.drawn.bounds.get(id).is_some_and(|r| rect.overlaps(*r)) {
+                        remote.push(o);
+                    }
+                }
+            }
+        }
+        remote.sort_unstable_by_key(|o| (Table::for_kind(o.kind), o.reference, o.object_id));
+        remote.dedup_by_key(|o| o.object_id);
+        remote
+    }
+
+    pub(super) fn drawn_in_rect(&self, x: u16, y: u16, w: u16, h: u16, z: u16, eye: DrawRect) -> Vec<&WireObject> {
+        let mut visible = self.in_rect(x, y, w, h, z);
+        let remote = self.remote_in_rect(eye, z);
+        if !remote.is_empty() {
+            visible.extend(remote);
+            visible.sort_unstable_by_key(|o| (Table::for_kind(o.kind), o.reference, o.object_id));
+            visible.dedup_by_key(|o| o.object_id);
+        }
+        visible
     }
 
     /// Objects inside `[ox, ox+w) x [oy, oy+h)` on `z`, ordered by table and
@@ -453,6 +588,26 @@ mod tests {
 
     fn obj(id: u32, x: u16, y: u16, kind: u8) -> WireObject {
         WireObject { pixel: [0; 4], object_id: id, appid: 3, x, y, z: 0, dir: 2, kind, reference: id, key: 1 }
+    }
+
+    #[test]
+    fn draw_chunks_share_snapshots_and_keep_anchor_contents_exact() {
+        let mut index = ObjectIndex::from_objects([obj(1, 29, 11, 9), obj(2, 52, 11, 9), obj(3, 29, 11, 9)]);
+        let eye = DrawRect { left: 1, right: 1, bottom: 0, top: 0 };
+        let broad = DrawRect { left: -2000, right: 2000, bottom: -3000, top: 3000 };
+        index.set_draw_bounds(1, Some(eye));
+        index.set_draw_bounds(3, Some(broad));
+        let ids = |objects: Vec<&WireObject>| objects.iter().map(|o| o.object_id).collect::<Vec<_>>();
+        assert_eq!(ids(index.in_rect(50, 10, 4, 4, 0)), [2]);
+        assert_eq!(ids(index.drawn_in_rect(50, 10, 4, 4, 0, eye)), [1, 2, 3]);
+        assert_eq!(ids(index.remote_in_rect(eye, 0)), [1, 3]);
+        let before = index.clone();
+        index.remove(1);
+        index.update(3, |o| o.z = 1);
+        index.set_draw_bounds(3, Some(broad));
+        assert!(index.remote_in_rect(eye, 0).is_empty());
+        assert_eq!(ids(index.remote_in_rect(eye, 1)), [3]);
+        assert_eq!(ids(before.remote_in_rect(eye, 0)), [1, 3]);
     }
 
     #[test]

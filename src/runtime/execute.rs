@@ -7482,7 +7482,7 @@ impl<'a> Vm<'a> {
             && let Some(owner) = field_target(f)
             && (value.tag == 0x00 || value.tag == 0x28 || self.is_filter(value))
         {
-            let list = self.filters_list_for(f, owner as u32, value);
+            let list = self.filters_list_for(f, owner as u32, value)?;
             set_var(f, var, list);
             return Ok(());
         }
@@ -8212,7 +8212,7 @@ impl<'a> Vm<'a> {
                 if name == self.filters_id()
                     && (value.tag == 0x00 || value.tag == 0x28 || self.is_filter(value))
                 {
-                    let list = self.filters_list_for(f, owner, value);
+                    let list = self.filters_list_for(f, owner, value)?;
                     vars_set(f, proxy, name, list);
                     return Ok(());
                 }

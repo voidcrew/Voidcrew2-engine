@@ -5,6 +5,7 @@
 //! captured minimal-world bodies in `world.rs` are kept only as appearance
 //! templates and as regression fixtures; no world content is replayed here.
 
+mod extent;
 mod field_plan;
 pub(crate) use field_plan::AppearanceFieldSchema;
 pub(super) use field_plan::{AppearanceFieldPlan, PreparedAppearanceFields, PreparedAppearanceSource};
@@ -214,6 +215,8 @@ pub struct WireWorld {
     /// a run-time icon ordinal. Both value indices are weak hints.
     pub layered_missed: HashMap<u32, u32>,
     overlays: OverlayOwners,
+    /// Geometry only needed by the VM-side object index writer.
+    draw_geometry: extent::DrawGeometry,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -788,6 +791,7 @@ struct Builder<'a, 'b> {
     /// Compact `0x0020` indices. Index 0 is always the implicit default area;
     /// custom areas are numbered in creation order from 1.
     area_appids: Vec<(u32, u32)>,
+    bound_areas: HashSet<u32>,
     by_area: HashMap<u32, u32>,
     next_area_index: u32,
     /// A map cell holding the world's default turf (`world.turf`), whose look
@@ -2268,8 +2272,10 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     /// Return the compact `0x0020` index for an area object id. The appid is
-    /// allocated in creation order; the bind trailer is emitted only once the
-    /// area is actually visible in the map footprint.
+    /// allocated in creation order; every mapped area keeps its `(index, appid)`
+    /// binding in the snapshot so later viewport scrolls, remote anchors and
+    /// live visual updates can bind it on demand (per-link `0x0020` trailers
+    /// filter to the cells sent).
     fn area_appid(&mut self, id: u32) -> u32 {
         // Object id 0 is a valid mapped area. Only the explicit sentinel means
         // "no area".
@@ -2295,7 +2301,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             self.by_area.insert(id, index);
             (index, appid)
         };
-        if visible && !self.area_appids.iter().any(|&(bound, _)| bound == index) {
+        if appid != 0xffff && self.bound_areas.insert(index) {
             self.area_appids.push((index, appid));
         }
         index
@@ -2670,6 +2676,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         appearances: Vec::new(),
         visible_objects,
         area_appids: Vec::new(),
+        bound_areas: HashSet::new(),
         by_area: HashMap::from([(0, 0)]),
         next_area_index: 1,
         default_turf_instance: None,
@@ -2845,8 +2852,8 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     builder.area_appids.dedup_by_key(|(index, _)| *index);
     let mut visual_appids = builder.by_object.clone();
     for (area_id, index) in &builder.by_area {
-        if let Some((_, appid)) = builder.area_appids.iter().find(|(idx, _)| idx == index) {
-            visual_appids.insert(*area_id, *appid);
+        if let Ok(pos) = builder.area_appids.binary_search_by_key(index, |(idx, _)| *idx) {
+            visual_appids.insert(*area_id, builder.area_appids[pos].1);
         }
     }
     // Boot ids are permanent. Stock's first post-login visual id is 6 in a
@@ -2876,7 +2883,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     for (&value, &id) in &layered_missed {
         overlays.aliases.entry(id).or_default().push(value);
     }
-    WireWorld {
+    let mut world = WireWorld {
         width,
         height,
         depth,
@@ -2891,7 +2898,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         turf_area_index: split_levels(turf_area_index, plane, depth as usize).into(),
         area_appids: builder.area_appids.into(),
         area_index: builder.by_area,
-        objects: ObjectIndex::from_objects(objects),
+        objects: ObjectIndex::default(),
         player: player.clone(),
         base_appid: player_appid,
         player_apps: player_apps.into(),
@@ -2916,7 +2923,14 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         layered_appids: builder.layered_values,
         layered_missed,
         overlays,
+        draw_geometry: Default::default(),
+    };
+    for object in objects {
+        let id = object.object_id;
+        world.objects.insert(object);
+        world.refresh_draw_bounds(vm, resources, id);
     }
+    world
 }
 
 /// Which wire record an atom's `0x0026` body is built for. The engine sends an
@@ -3294,6 +3308,7 @@ pub(super) fn image_appearance_body<'a>(
     resources: &[ResourceFile],
     object_id: u32,
     appid: u32,
+    sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let vm = source.vm();
     let mut record = AppearanceRecord::template(world::APP_OBSTACLE)?;
@@ -3307,7 +3322,15 @@ pub(super) fn image_appearance_body<'a>(
     record.text = String::new();
     let overrides = field_any(source, object_id, "override").is_some_and(|v| v.truthy());
     record.word = 0x04 | if overrides { IMAGE_OVERRIDE_BIT } else { 0 };
+    for (slot, name) in record.pointers.iter_mut().zip(POINTER_FIELDS) {
+        if let Some(value) = field_any_live(source, object_id, name) {
+            *slot = cursor_pointer(source, resources, value, sink);
+        }
+    }
     fill_live_record(source, resources, object_id, &mut record, PixelOffsets::Hud);
+    let layered = layered_ids(source, resources, Val::object(object_id), sink);
+    record.overlays = sort_layered(&layered.over, false);
+    record.underlays = sort_layered(&layered.under, true);
     Some(live_record_body(vm, &record))
 }
 
@@ -3366,6 +3389,7 @@ fn hud_from_vm_with(
         appearances: Vec::new(),
         visible_objects: HashSet::new(),
         area_appids: Vec::new(),
+        bound_areas: HashSet::new(),
         by_area: HashMap::new(),
         next_area_index: 1,
         default_turf_instance: None,
@@ -3760,6 +3784,7 @@ impl WireWorld {
             layered_appids: Default::default(),
             layered_missed: Default::default(),
             overlays: Default::default(),
+            draw_geometry: Default::default(),
         }
     }
 
@@ -4046,6 +4071,7 @@ impl WireWorld {
         y: u16,
         z: u16,
         view: Viewport,
+        visible: &[&WireObject],
     ) -> (std::collections::BTreeSet<u32>, std::collections::BTreeSet<u32>, std::collections::BTreeSet<u32>) {
         let (ox, oy) = self.origin(x, y, view);
         let mut turfs = std::collections::BTreeSet::new();
@@ -4060,7 +4086,7 @@ impl WireWorld {
                 }
             }
         }
-        for object in self.visible_objects_with(x, y, z, view) {
+        for object in visible {
             if !turfs.contains(&object.appid) {
                 objs.insert(object.appid);
             }
@@ -4232,6 +4258,7 @@ impl WireWorld {
 
     /// Replace or add an appearance body without changing its id.
     pub fn set_appearance_body(&mut self, appid: u32, body: Vec<u8>) {
+        self.draw_geometry.forget(appid);
         if let Some(previous) = self.appearances.get(&appid) && previous.as_slice() != body.as_slice() {
             self.forget_overlay_id(appid);
             self.appids.replace_remembered(appid, &body);
@@ -4366,6 +4393,7 @@ impl WireWorld {
 
     fn drop_body_owner(&mut self, appid: u32) -> Option<Vec<u32>> {
         if !self.appids.release(appid) { return None; }
+        self.draw_geometry.forget(appid);
         self.appearances.remove(&appid);
         self.forget_overlay_id(appid);
         self.overlays.members.remove(&appid)
@@ -5259,7 +5287,7 @@ impl WireWorld {
     pub fn visible_objects_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<&WireObject> {
         let (ox, oy) = self.origin(x, y, view);
         let (cache_w, cache_h) = view.cache();
-        self.objects.in_rect(ox, oy, cache_w, cache_h, z)
+        self.objects.drawn_in_rect(ox, oy, cache_w, cache_h, z, self.draw_view(x, y, view))
     }
 
     /// The map cache rectangle `(origin x, origin y, width, height)` a client
@@ -5807,6 +5835,7 @@ mod tests {
             layered_appids: HashMap::new(),
             layered_missed: HashMap::new(),
             overlays: Default::default(),
+            draw_geometry: Default::default(),
         }
     }
 
@@ -6778,6 +6807,137 @@ mod tests {
             assert_eq!(live_world_hub(vm), "Runtime.Hub");
             vm.world.dynamic_fields.borrow_mut().insert(hub_id, Val::null());
             assert_eq!(live_world_hub(vm), "");
+        });
+    }
+
+    #[test]
+    fn offscreen_boot_areas_keep_bindings_without_leaking_into_unrelated_grids() {
+        use crate::runtime::{TestClassDefault, with_custom_classes_vm};
+        with_custom_classes_vm(
+            &[("/turf/floor", "/turf"), ("/area/remote", "/area")],
+            &[
+                ("/turf/floor", "name", TestClassDefault::Text("remote turf")),
+                ("/area/remote", "name", TestClassDefault::Text("remote area")),
+            ],
+            |vm| {
+                vm.view_size = (7, 7);
+                let _default_area = vm.heap().alloc(vm.world.default_area, &[]);
+                let turf_class = vm.class_paths.iter().position(|p| p == "/turf/floor").unwrap() as u32;
+                let area_class = vm.class_paths.iter().position(|p| p == "/area/remote").unwrap() as u32;
+                let remote_area = vm.heap().alloc(area_class, &[]);
+                let remote_turf = vm.heap().alloc(
+                    turf_class,
+                    &[(vm.world.loc_id_spatial, Val::object(remote_area))],
+                );
+                {
+                    let mut grid = vm.world.grid.borrow_mut();
+                    grid.dimensions = (96, 24, 1);
+                    grid.turfs = vec![0; 96 * 24];
+                    grid.turfs[11 * 96 + 29] = remote_turf;
+                }
+                let world = from_vm(vm, &[], None);
+                let area_index = *world.area_index.get(&remote_area).expect("indexed at boot");
+                assert_ne!(area_index, 0);
+                assert_eq!(world.turf_area_index_at_cell(11 * 96 + 29), Some(area_index));
+                let area_appid = world.area_appids.get(area_index).expect("bound in snapshot");
+                let body = world.appearance_body(area_appid).expect("area body stored");
+                assert!(body.windows(12).any(|w| w == b"remote area\0"));
+                // A viewport away from (29, 11) must not bind the offscreen area.
+                let mut bound = HashSet::new();
+                let _ = world.turf_grid_body_bound(51, 11, 0, world.viewport(), &mut bound);
+                assert!(bound.contains(&0));
+                assert!(!bound.contains(&area_index));
+            },
+        );
+    }
+
+    #[test]
+    fn image_appearance_serializes_overlays_underlays_and_pointers() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut world = capture_world();
+            let frame = vm.standalone_frame(crate::runtime::WORLD, 0);
+            let image_class = vm.class_paths.iter().position(|p| p == "/image").unwrap() as u32;
+            let obj_class = vm.class_paths.iter().position(|p| p == "/obj").unwrap() as u32;
+            let icon_id = vm.alloc_name("icon");
+            let state_id = vm.alloc_name("icon_state");
+            let plane_id = vm.alloc_name("plane");
+            let layer_id = vm.alloc_name("layer");
+            let overlays_id = vm.alloc_name("overlays");
+            let underlays_id = vm.alloc_name("underlays");
+            let ptr_id = vm.alloc_name("mouse_over_pointer");
+
+            let resource = vm.icon_store.cache_resource("aerial.png".into(), vec![1, 2, 3]);
+            vm.icon_store.set_client_ordinal(resource.data, 777);
+
+            let leaf = vm.heap().alloc(obj_class, &[
+                (state_id, Val { tag: 6, data: vm.alloc_string("basalt".into()) }),
+                (plane_id, Val::num(-32767.0)),
+            ]);
+            let leaf_app = vm.read_appearance(&frame, Val::object(leaf));
+            let nested_list = vm.lists().create(vec![leaf_app], false);
+            let group = vm.heap().alloc(obj_class, &[
+                (icon_id, resource),
+                (plane_id, Val::num(-32767.0)),
+                (overlays_id, Val { tag: 0x28, data: nested_list }),
+            ]);
+            let group_app = vm.read_appearance(&frame, Val::object(group));
+            let under = vm.heap().alloc(obj_class, &[
+                (state_id, Val { tag: 6, data: vm.alloc_string("under".into()) }),
+                (plane_id, Val::num(-32767.0)),
+            ]);
+            let under_app = vm.read_appearance(&frame, Val::object(under));
+
+            let img_ov = vm.lists().create(vec![group_app], false);
+            let img_ul = vm.lists().create(vec![under_app], false);
+            let image = vm.heap().alloc(image_class, &[
+                (vm.type_field, Val { tag: 0x3f, data: image_class }),
+                (plane_id, Val::num(-19.0)),
+                (layer_id, Val::num(10.11)),
+                (overlays_id, Val { tag: 0x28, data: img_ov }),
+                (underlays_id, Val { tag: 0x28, data: img_ul }),
+                (ptr_id, Val::num(2.0)),
+            ]);
+
+            let fields = vm.fields_of(image);
+            let recorded = RecordedAppearance { vm, object: image, fields: &fields, filters: &[] };
+            let mut sink = LiveOverlays::new(&mut world);
+            let body = image_appearance_body(&recorded, &[], image, 0, &mut sink).expect("body");
+            drop(sink);
+            let (parent_id, parent_body, _) = world.intern_appearance(body);
+            world.finish_overlay_publication();
+
+            let parent = AppearanceRecord::decode(&parent_body, false).expect("decode parent");
+            assert_eq!(parent.pointers, [Pointer::Number(2), Pointer::Number(0), Pointer::Number(1)]);
+            let drop_ptr_id = vm.alloc_name("mouse_drop_pointer");
+            vm.heap().set(image, drop_ptr_id, Val::num(0.0));
+            let cleared_fields = vm.fields_of(image);
+            let cleared_rec = RecordedAppearance { vm, object: image, fields: &cleared_fields, filters: &[] };
+            let mut cleared_sink = LiveOverlays::new(&mut world);
+            let cleared_body = image_appearance_body(&cleared_rec, &[], image, 0, &mut cleared_sink).expect("cleared");
+            drop(cleared_sink);
+            let cleared = AppearanceRecord::decode(&cleared_body, false).expect("decode cleared");
+            assert_eq!(cleared.pointers, [Pointer::Number(2), Pointer::Number(0), Pointer::Number(0)]);
+            world.finish_overlay_publication();
+            assert_eq!(parent.overlays.len(), 1);
+            assert_eq!(parent.underlays.len(), 1);
+            let ov_id = parent.overlays[0];
+            let ul_id = parent.underlays[0];
+            let ov = AppearanceRecord::decode(world.appearance_body(ov_id).expect("overlay stored"), false).unwrap();
+            assert_eq!(ov.icon, 777);
+            assert_eq!(ov.overlays.len(), 1);
+            let leaf_id = ov.overlays[0];
+            let decoded_leaf = AppearanceRecord::decode(world.appearance_body(leaf_id).expect("nested stored"), false).unwrap();
+            assert_eq!(decoded_leaf.icon_state, "basalt");
+            let decoded_ul = AppearanceRecord::decode(world.appearance_body(ul_id).expect("underlay stored"), false).unwrap();
+            assert_eq!(decoded_ul.icon_state, "under");
+
+            // Releasing the image appearance drops its children cleanly after publication.
+            world.release_appearance(parent_id);
+            world.finish_overlay_publication();
+            assert!(world.appearance_body(parent_id).is_none());
+            assert!(world.appearance_body(ov_id).is_none());
+            assert!(world.appearance_body(leaf_id).is_none());
+            assert!(world.appearance_body(ul_id).is_none());
         });
     }
 }

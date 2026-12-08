@@ -131,6 +131,7 @@ pub(super) struct Picture {
     explicit_eye: Option<bool>,
     z: Option<u16>,
     footprint: HashSet<Coord>,
+    remote: HashSet<Coord>,
     // Includes remote turfs supplied for a vis_contents link.
     cells: HashMap<Coord, u32>,
     turf_vis: HashMap<Coord, Vec<Atom>>,
@@ -185,6 +186,7 @@ impl Picture {
                 | S2C_MAPGRID
                 | S2C_MAPGRID_DELTA
                 | S2C_CELL_REFRESH
+                | S2C_REMOTE_TURFS | S2C_REMOTE_AREAS | S2C_REMOTE_REMOVE
                 | S2C_INVIEW
                 | S2C_WORLDSTATE
                 | S2C_VIS_REFRESH
@@ -295,6 +297,30 @@ impl Picture {
                 }
             }
             S2C_MAPGRID | S2C_MAPGRID_DELTA => self.grid(&mut r, typ == S2C_MAPGRID_DELTA)?,
+            S2C_REMOTE_TURFS | S2C_REMOTE_AREAS => {
+                while !r.is_empty() {
+                    if r.u8()? != 0 { return None; }
+                    let pos = coord(&mut r)?;
+                    let value = r.u32le()?;
+                    if typ == S2C_REMOTE_TURFS {
+                        self.cells.insert(pos, value);
+                        self.remote.insert(pos);
+                    }
+                }
+            }
+            S2C_REMOTE_REMOVE => {
+                if r.u8()? != 0 { return None; }
+                for _ in 0..r.u16le()? {
+                    if r.u8()? != 0 { return None; }
+                    let pos = coord(&mut r)?;
+                    self.remote.remove(&pos);
+                    if !self.footprint.contains(&pos) {
+                        self.cells.remove(&pos);
+                        self.turf_vis.remove(&pos);
+                    }
+                }
+                if !r.is_empty() { return None; }
+            }
             S2C_CELL_REFRESH => {
                 let count = usize::from(r.u16le()?);
                 let coords: Vec<_> = (0..count)
@@ -383,6 +409,7 @@ impl Picture {
         }
         // Drop the old cache rectangle. A later trip back needs fresh assignments.
         for pos in self.footprint.difference(&footprint) {
+            if self.remote.contains(pos) { continue; }
             self.cells.remove(pos);
             self.turf_vis.remove(pos);
         }

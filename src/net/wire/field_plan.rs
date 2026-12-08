@@ -201,8 +201,12 @@ mod tests {
             assert_eq!(field_any_live(&source, object, "alpha"), Some(Val::null()));
             assert_eq!(field_any(&source, object, "alpha"), Some(Val::num(255.0)));
             assert_eq!(field_any(&source, object, "pixel_x"), Some(Val::num(2.0)));
-            assert_eq!(image_appearance_body(&source, &[], object, 41),
-                image_appearance_body(&recorded, &[], object, 41));
+            let mut world_a = capture_world_for_tests();
+            let mut sink_a = LiveOverlays::new(&mut world_a);
+            let mut world_b = capture_world_for_tests();
+            let mut sink_b = LiveOverlays::new(&mut world_b);
+            assert_eq!(image_appearance_body(&source, &[], object, 41, &mut sink_a),
+                image_appearance_body(&recorded, &[], object, 41, &mut sink_b));
         });
     }
 }

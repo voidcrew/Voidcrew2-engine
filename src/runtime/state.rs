@@ -2031,11 +2031,12 @@ impl AtomField {
             "name" | "desc" | "suffix" | "text" | "icon_state" | "maptext" => Text,
             _ => None,
         };
-        // Every appearance field the wire encodes (MakeProtoObjAppearance/SetAnimVar).
+        // Appearance fields plus placement offsets used by the draw index.
         let visual = matches!(
             name,
             "name" | "icon" | "icon_state" | "dir" | "layer" | "color" | "alpha"
                 | "invisibility" | "pixel_x" | "pixel_y" | "pixel_w" | "pixel_z"
+                | "bound_x" | "bound_y" | "step_x" | "step_y"
                 | "glide_size" | "plane" | "blend_mode" | "render_source" | "render_target"
                 | "appearance_flags" | "verbs" | "transform" | "opacity" | "density"
                 | "mouse_opacity" | "mouse_drop_zone" | "animate_movement"
