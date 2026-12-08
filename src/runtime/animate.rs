@@ -87,6 +87,11 @@ pub(crate) struct AnimStep {
     /// Private desktop transform at each endpoint. A plain transform-only
     /// call goes through /client's var setter and keeps its displayed matrix.
     pub(crate) client_matrices: Option<Rc<ClientMatrices>>,
+    /// Min/max effective client pixel offsets `[min_x, max_x, min_y, max_y]`
+    /// (`pixel_x + pixel_w`, `pixel_y + pixel_z`) across `from`/`to`, retained
+    /// after `take_animations_where` drops the field snapshots so `0x003e`
+    /// overscan margins stay widened for the full sequence + 3.5-tick grace.
+    pub(crate) client_pixel_bounds: Option<[i32; 4]>,
     /// This step's time, in deciseconds.
     pub(crate) time: f32,
     /// On a sequence's first step: the sequence's total time.
@@ -388,9 +393,14 @@ impl Vm<'_> {
         self.world.animations.inner.borrow().dirty.keys().any(|&object| self.is_image_object(object))
     }
 
-    /// Visit the `from`/`to` field snapshots of every active (non-superseded,
-    /// not yet past the 3.5-tick expiry cutoff) animation step on `object`.
-    pub(crate) fn for_each_active_anim_fields(&self, object: u32, mut visit: impl FnMut(&Fields)) {
+    /// Visit the retained `[min_x, max_x, min_y, max_y]` client pixel bounds of
+    /// every active (non-superseded, not yet past the 3.5-tick expiry cutoff)
+    /// animation step on `object`.
+    pub(crate) fn for_each_active_client_pixel_bounds(
+        &self,
+        object: u32,
+        mut visit: impl FnMut([i32; 4]),
+    ) {
         let send_cutoff = self.world.time.get() - 3.5;
         let r = self.world.animations.inner.borrow();
         let Some(anim) = r.objects.get(&object) else { return };
@@ -406,8 +416,9 @@ impl Vm<'_> {
                 || (head.end >= 0.0 && head.end <= send_cutoff);
             if !retired {
                 for step in &steps[i..end] {
-                    if let Some(fields) = step.from.as_deref() { visit(fields); }
-                    if let Some(fields) = step.to.as_deref() { visit(fields); }
+                    if let Some(bounds) = step.client_pixel_bounds {
+                        visit(bounds);
+                    }
                 }
             }
             i = end;
@@ -708,6 +719,15 @@ impl Vm<'_> {
             }
             r.calls = r.calls.wrapping_add(1);
         }
+        let read_client_pixels = |owner: u32| -> (i32, i32) {
+            let num = |name: &str| -> i32 {
+                self.field_by_name(Val::object(owner), name)
+                    .filter(|v| v.tag == 0x2a)
+                    .map_or(0, |v| i32::from(v.as_f32().clamp(-32768.0, 32767.0) as i16))
+            };
+            (num("pixel_x") + num("pixel_w"), num("pixel_y") + num("pixel_z"))
+        };
+        let from_px = target.client.then(|| read_client_pixels(target.owner));
         let filter_step = target.write != target.owner;
         let from = self.fields_of(target.owner);
         // Freeze attached filter fields on owner steps too: a chained filter
@@ -720,6 +740,10 @@ impl Vm<'_> {
         self.exec.animate_write.set(false);
         self.exec.animate_call.set(0);
         written?;
+        let client_pixel_bounds = from_px.map(|(fx, fy)| {
+            let (tx, ty) = read_client_pixels(target.owner);
+            [fx.min(tx), fx.max(tx), fy.min(ty), fy.max(ty)]
+        });
         let to = self.fields_of(target.owner);
         let to_filters = if filter_step || args.source.is_some() {
             self.filter_snapshot_opt(target.owner)
@@ -773,6 +797,7 @@ impl Vm<'_> {
                 from_filters,
                 to_filters,
                 client_matrices,
+                client_pixel_bounds,
                 time: step_time,
                 duration: step_time,
                 loops: 1,
@@ -1224,6 +1249,7 @@ mod tests {
             from_filters: None,
             to_filters: None,
             client_matrices: None,
+            client_pixel_bounds: None,
             time: 1.0,
             duration: 1.0,
             loops: 1,

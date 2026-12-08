@@ -2895,13 +2895,11 @@ fn client_pixel_extents(vm: &Vm<'_>, client_id: u32) -> (i32, i32, i32, i32) {
     let sum = |p: [i16; 4]| (i32::from(p[0]) + i32::from(p[2]), i32::from(p[1]) + i32::from(p[3]));
     let (mut min_x, mut min_y) = sum(super::wire::pixel_offsets(vm, client_id));
     let (mut max_x, mut max_y) = (min_x, min_y);
-    vm.for_each_active_anim_fields(client_id, |fields| {
-        let recorded = super::wire::RecordedAppearance { vm, object: client_id, fields, filters: &[] };
-        let (x, y) = sum(super::wire::pixel_offsets(&recorded, client_id));
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
+    vm.for_each_active_client_pixel_bounds(client_id, |[lx, hx, ly, hy]| {
+        min_x = min_x.min(lx);
+        max_x = max_x.max(hx);
+        min_y = min_y.min(ly);
+        max_y = max_y.max(hy);
     });
     (min_x, max_x, min_y, max_y)
 }
@@ -11789,6 +11787,12 @@ mod tests {
             assert_eq!(bounds_of(&server.clients[0]), vec![vec![80, 80, 34, 29, 26, 21, 19, 15, 4, 2, 3, 4]]);
             assert_eq!(origins_of(&server.clients[0]), vec![(22, 26)]);
             server.clients[0].out.clear();
+
+            // Publishing the animation clears step field snapshots; retained pixel bounds must still hold margins.
+            assert_eq!(vm.take_animations().len(), 1);
+            vm.world.time.set(11.0);
+            server.resync_view(vm, conn, target_with((19, 15)));
+            assert!(bounds_of(&server.clients[0]).is_empty());
 
             // Still inside the 3.5-tick grace window (end = 14.0): margin holds.
             vm.world.time.set(15.0);
