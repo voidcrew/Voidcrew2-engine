@@ -731,7 +731,7 @@ impl<'a> Vm<'a> {
         if resumed && let Some(check) = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()) {
             check.resume_or_error("resumed_continuation");
         }
-        self.world.dm_profile.enter(f, self.world.dm_profile.overdue(self.world.tick_started.get(), self.world.tick_lag.get()));
+        self.world.dm_profile.enter(f, self.world.tick_started.get(), self.world.tick_lag.get());
         self.exec.open_tries.set(self.exec.open_tries.get() + f.tries.len());
         let profile_proc = self.exec.cur_proc.get();
         let native_start = (self.native_sample_proc == Some(profile_proc)).then(|| {
@@ -790,7 +790,8 @@ impl<'a> Vm<'a> {
                     self.world.dm_profile.leave(
                         f,
                         matches!(&other, Ok(Outcome::Yielded)),
-                        self.world.dm_profile.overdue(self.world.tick_started.get(), self.world.tick_lag.get()),
+                        self.world.tick_started.get(),
+                        self.world.tick_lag.get(),
                     );
                     if let Some(started) = started {
                         let us = started.elapsed().as_secs_f64() * 1_000_000.0;

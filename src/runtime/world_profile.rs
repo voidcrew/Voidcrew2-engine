@@ -13,6 +13,8 @@ pub(crate) struct WorldProfile {
     maps: Cell<[(u64, f64); 4]>,
     rows: RefCell<BTreeMap<usize, Counts>>,
     active: RefCell<Vec<Timer>>,
+    exec_depth: Cell<usize>,
+    active_depth: Cell<usize>,
 }
 
 #[derive(Default)]
@@ -41,11 +43,16 @@ fn cpu_now() -> f64 {
 }
 
 impl WorldProfile {
+    #[inline]
     pub(crate) fn overdue(&self, started: Instant, tick_lag: f32) -> bool {
         self.running.get() && started.elapsed().as_secs_f64() * 10.0 >= f64::from(tick_lag)
     }
 
+    #[inline]
     pub(crate) fn copy_active_wall(&self, dst: &Frame) {
+        if self.active_depth.get() == 0 {
+            return;
+        }
         if let Some(timer) = self.active.borrow().last() {
             dst.profile_wall.set(timer.wall);
         }
@@ -74,8 +81,20 @@ impl WorldProfile {
         }
     }
 
-    pub(crate) fn enter(&self, f: &Frame, overdue: bool) {
+    #[inline]
+    pub(crate) fn enter(&self, f: &Frame, tick_started: Instant, tick_lag: f32) {
+        self.exec_depth.set(self.exec_depth.get() + 1);
         let running = self.running.get();
+        if !running && self.active_depth.get() == 0 {
+            f.profile_fresh.set(false);
+            return;
+        }
+        self.enter_active(f, running, tick_started, tick_lag);
+    }
+
+    #[cold]
+    fn enter_active(&self, f: &Frame, running: bool, tick_started: Instant, tick_lag: f32) {
+        let overdue = running && self.overdue(tick_started, tick_lag);
         let cpu = running.then(cpu_now);
         let mut active = self.active.borrow_mut();
         if let (Some(parent), Some(now)) = (active.last_mut(), cpu) {
@@ -101,13 +120,26 @@ impl WorldProfile {
             own: cpu,
             wall,
         });
+        self.active_depth.set(active.len());
     }
 
-    pub(crate) fn leave(&self, f: &Frame, yielded: bool, overdue: bool) {
+    #[inline]
+    pub(crate) fn leave(&self, f: &Frame, yielded: bool, tick_started: Instant, tick_lag: f32) {
+        self.exec_depth.set(self.exec_depth.get() - 1);
+        if self.active_depth.get() == 0 {
+            return;
+        }
+        self.leave_active(f, yielded, tick_started, tick_lag);
+    }
+
+    #[cold]
+    fn leave_active(&self, f: &Frame, yielded: bool, tick_started: Instant, tick_lag: f32) {
         let mut active = self.active.borrow_mut();
         let timer = active.pop().expect("profile frame stack");
+        self.active_depth.set(active.len());
         f.profile_wall.set(timer.wall);
         if self.running.get() {
+            let overdue = self.overdue(tick_started, tick_lag);
             let cpu = cpu_now();
             self.own(&timer, cpu, overdue);
             let mut rows = self.rows.borrow_mut();
@@ -126,12 +158,27 @@ impl WorldProfile {
         }
     }
 
-    fn control(&self, flags: u32) {
+    fn control(&self, flags: u32, call_stack: &[usize], cur_proc: usize) {
         let was_running = self.running.replace(flags & 1 == 0);
         if !was_running && self.running.get() {
             let cpu = cpu_now();
             let wall = Instant::now();
             let mut active = self.active.borrow_mut();
+            let depth = self.exec_depth.get();
+            if active.is_empty() && depth > 0 {
+                let tail = if call_stack.len() > depth {
+                    &call_stack[call_stack.len() - depth..]
+                } else {
+                    call_stack
+                };
+                for &proc in tail {
+                    active.push(Timer { proc, segment: None, own: None, wall: None });
+                }
+                while active.len() < depth {
+                    active.push(Timer { proc: cur_proc, segment: None, own: None, wall: None });
+                }
+                self.active_depth.set(active.len());
+            }
             for timer in active.iter_mut() {
                 timer.segment = Some(cpu);
                 timer.wall = Some(wall);
@@ -174,7 +221,8 @@ impl Vm<'_> {
                 profile.maps.set([(0, 0.0); 4]);
             }
         } else {
-            profile.control(flags);
+            let cs = self.exec.call_stack.borrow();
+            profile.control(flags, &cs, f.proc_index);
         }
         if !maps && flags & 2 != 0 {
             return Val::null();
@@ -239,5 +287,43 @@ impl Vm<'_> {
             tag: 0x28,
             data: f.push_list(flat),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::with_test_vm;
+
+    #[test]
+    fn inactive_fast_path_skips_active_stack_and_mid_stack_start_seeds_and_unwinds() {
+        with_test_vm(|vm| {
+            let p = &vm.world.dm_profile;
+            let now = Instant::now();
+            let outer = vm.standalone_frame(WORLD, 0);
+            let inner = vm.standalone_frame(WORLD, 1);
+
+            // While stopped, enter/leave must never allocate or push into `active`.
+            p.enter(&outer, now, 1.0);
+            assert_eq!(p.exec_depth.get(), 1);
+            assert_eq!(p.active_depth.get(), 0);
+            assert!(p.active.borrow().is_empty());
+            p.leave(&outer, false, now, 1.0);
+            assert_eq!(p.exec_depth.get(), 0);
+
+            // Starting mid-call seeds `active` from call_stack and unwinds back to fast path.
+            p.enter(&outer, now, 1.0);
+            p.control(0, &[10], 10);
+            assert_eq!(p.active_depth.get(), 1);
+            p.enter(&inner, now, 1.0);
+            assert_eq!(p.active_depth.get(), 2);
+            p.control(1, &[10, 11], 11); // PROFILE_STOP
+            assert!(!p.running.get());
+            p.leave(&inner, false, now, 1.0);
+            p.leave(&outer, false, now, 1.0);
+            assert_eq!(p.exec_depth.get(), 0);
+            assert_eq!(p.active_depth.get(), 0);
+            assert!(p.active.borrow().is_empty());
+        });
     }
 }
