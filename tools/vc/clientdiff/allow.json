@@ -110,31 +110,6 @@
     "reason": "Runtime filter mask icon dropped to 0xffff: hunger_bar (screen_objects.dm:1144,1162) attaches runtime icon(icon, \"hungerbar_mask\") to an alpha_mask_filter; filter_icon (src/net/wire.rs:1425) misses on first build and Server::declare_vm_resources (src/net/server.rs:6200-6239) only republishes overlay misses, leaving the HUD mask icon at 0xffff."
   },
   {
-    "match": "types/missing/0x000a",
-    "class": "a",
-    "reason": "0x000a inventory delta (usr.contents) is unimplemented in src/net/server.rs (docs/NETWORK-TODO.md:126); starting gear, wrench pickup, and wrench drop emit no 0x000a."
-  },
-  {
-    "match": "content/flick/missing/state_character_setup_enabled_obj",
-    "class": "a",
-    "reason": "flick() dropped during login / before atom sync: new_player.dm:209,240,394 calls flick(\"[base_icon_state]_enabled\", src) before sent_refresh; Server::send_flick (src/net/server.rs:5615) skips !c.sent_refresh and MapLink::flick (src/net/server/map_link.rs:892) drops unheld/unmapped atoms."
-  },
-  {
-    "match": "content/animated_alpha/missing/on_a_object_plane_*_layer_3_matrix_False",
-    "class": "a",
-    "reason": "Login/relogin HUD and plane-master animations dropped: plane_master animate() calls during /client/New() and /mob/dead/new_player/Login() are drained by Server::send_animations (src/net/server.rs:5637) before sent_refresh/hud_by_object exists and never replayed in send_world_burst."
-  },
-  {
-    "match": "content/animated_alpha/missing/on_a_object_plane_*_layer_2.002e_04_matrix_False",
-    "class": "a",
-    "reason": "Login/relogin plane-master animations dropped: same Server::send_animations / send_world_burst ordering defect during login and relogin."
-  },
-  {
-    "match": "content/animation/missing/on_a_object_2_step_s_loop_-1_1",
-    "class": "a",
-    "reason": "Relogin HUD animation dropped: same Server::send_animations / send_world_burst defect omits the 2-step looping HUD animation on reconnect."
-  },
-  {
     "match": "content/winset/differs/datum_verbs_menu_Preferences_name_parent",
     "class": "a",
     "reason": "Blank top menu bar label: /client/proc/initialize_menus() (client_procs.dm:1112-1116) expects \"[topmenu]\" on a nameless /datum/verbs/menu/Preferences to stringify to its type path; RustDream stringifies it to \"\", sending winset name= instead of name=Preferences."
@@ -175,29 +150,9 @@
     "reason": "LEAD-NOTE-1 0x00a8 winset rate: SSserver_maint .update_ping burst in lobby raises idle winset rate to 3.7/s vs stock 0.3-0.4/s."
   },
   {
-    "match": "content/winget/extra/*",
-    "class": "a",
-    "reason": "winexists() parked during /client/New(): Server::send_winget_query (src/net/server.rs:6253-6266) sends 0x00a9 during StartingClient instead of returning \"\" immediately before world burst as stock does, doubling 0x00a9 queries for statbrowser, browseroutput, and tgui_say."
-  },
-  {
-    "match": "content/winset/missing/*_on-close",
-    "class": "a",
-    "reason": "Consequence of winexists() running during /client/New() (src/net/server.rs:6253): winexists(\"statbrowser\"/\"browseroutput\") returns \"BROWSER\" during initial initialize() (tgui_window.dm:120-123), skipping on-close winsets that stock sends before handshake completes."
-  },
-  {
-    "match": "content/page_message/extra/browseroutput_asset_*",
-    "class": "a",
-    "reason": "Consequence of winexists() parking /client/New() (src/net/server.rs:6253): browseroutput asset mappings and stylesheet are pushed an extra time during login/reconnect (9 vs 6 mappings, 3 vs 2 stylesheets)."
-  },
-  {
-    "match": "counts/0x00a9",
-    "class": "a",
-    "reason": "Consequence of winexists() running during /client/New() (src/net/server.rs:6253): total 0x00a9 is 39 vs stock 33 on both engine runs, with 3 queries shifting between login and lobby across runs."
-  },
-  {
     "match": "counts/0x00fe",
-    "class": "a",
-    "reason": "Consequence of winexists() / reconnect browseroutput re-init: 7 browse_rsc font files are re-offered in returned (stock 0/0 vs 7)."
+    "class": "b",
+    "reason": "One-tick phase boundary shift across RD_MARK returned/replaced for tgui_panel.initialize() sleep(1 TICKS): relogin+returned and replace_login+replaced both send the exact stock total of 10 browse_rsc frames (1+9 vs stock 10+0)."
   },
   {
     "match": "content/stat_panel/*",
@@ -270,11 +225,6 @@
     "reason": "Stock sends 4 0x0038 client-binding frames during login and relogin against 3 on ours; final binding and Shift toggle counts (106, 98) match."
   },
   {
-    "match": "content/verb_defined/extra_eager",
-    "class": "b",
-    "reason": "LEAD-NOTE-1 0x0011 verb count: RustDream eagerly sends all 520 DMB /verb/ definitions in send_init_burst (src/net/server.rs:7123) where stock sends ~103 lazily on demand; DreamSeeker only shows verbs listed in 0x0026."
-  },
-  {
     "match": "counts/0x000e",
     "class": "b",
     "reason": "Dynamic resource list batching and phase timing: fast native planet generation shifts chart 0x000e declarations from chart_wait into chart, and window_crafting declares runtime icon resources via 0x000e."
@@ -325,11 +275,6 @@
     "reason": "Ours sends 3-4 extra 0x0009 mob look updates on turn/alt_walk/click_map when mob appearance/dir refreshes separately from 0x0007."
   },
   {
-    "match": "counts/0x0011",
-    "class": "b",
-    "reason": "LEAD-NOTE-1 0x0011 lazy vs eager timing: stock sends 20 lazy 0x0011 verb definitions in joined; ours sent them eagerly at login."
-  },
-  {
     "match": "counts/0x0035",
     "class": "b",
     "reason": "WP-222 diff #3: ours interleaves 418 0x0035 image-modify frames in aloft with image animation steps where stock packs them into 0x00f0."
@@ -338,11 +283,6 @@
     "match": "rates/idle/0x0035",
     "class": "b",
     "reason": "WP-222 diff #3: 10.7/s 0x0035 image-modify frames in aloft (pooled in idle) from per-step image animation interleaving."
-  },
-  {
-    "match": "counts/0x0076",
-    "class": "b",
-    "reason": "HUD delta batching in joined: ours batches into 3 0x0076 frames (with the initial human HUD flushed at the end of join_wait) against 10 on stock; end-of-phase screen state is 100% identical."
   },
   {
     "match": "counts/0x00d8",
