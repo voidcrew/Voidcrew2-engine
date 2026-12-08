@@ -7863,7 +7863,7 @@ impl Server {
         }
         // On a warm reconnect DreamSeeker can finish preload immediately.
         // Release queued control queries once its player and client are bound.
-        if !c.skin_sent {
+        if !c.skin_sent || !c.pending_ui.is_empty() {
             c.skin_installed();
         }
         if let Some(hud) = c.hud.clone() {
