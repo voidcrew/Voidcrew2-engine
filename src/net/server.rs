@@ -14764,8 +14764,8 @@ mod tests {
         server.clients.push(c);
 
         // Offer empty load_rsc (rid = u32::MAX, held_file_bytes = 0) and a queued pushed file.
-        server.offer_empty_load_rsc(0);
-        server.send_file(&[10], None, 0, "typing_indicator.html", "##action=output_file", b"hi".to_vec(), None);
+        server.send_empty_load_rsc(0);
+        server.send_file(&[10], 1, 0, "typing_indicator.html", "##action=output_file", b"hi".to_vec(), None);
         assert_eq!(server.clients[0].transfers.len(), 1);
         assert_eq!(server.clients[0].waiting_offers.len(), 1);
 
@@ -14774,7 +14774,7 @@ mod tests {
         let expired = server.clients[0].expire_transfers(future, Duration::from_secs(60));
         assert_eq!(expired, 0);
         assert!(server.clients[0].transfers.contains_key(&u32::MAX));
-        server.clients[0].resume_offers(server.config.limits.max_active_transfers);
+        server.clients[0].resume_offers(server.config.client_limits.max_active_transfers);
         assert_eq!(server.clients[0].waiting_offers.len(), 1, "pushed file stays queued until empty load_rsc is pulled");
     }
 
