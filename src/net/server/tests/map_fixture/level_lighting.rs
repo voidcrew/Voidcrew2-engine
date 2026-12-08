@@ -1009,7 +1009,7 @@ fn certified_plane_offset_class_matches_dm_twin_on_wire_at_all_three_depths() {
             // 5. Verify VM vars and decoded S2C_APPEARANCE wire records match on all 3 depths.
             let view = Viewport::from_view(7, 7);
             for (z, offset, _, expected_overlay) in depths {
-                let expected_plane = -6 - 100 * i16::from(offset);
+                let expected_plane = -6 - 100 * (offset as i16);
                 let native_id = tile_id(2, 2, z);
                 let twin_id = tile_id(6, 2, z);
                 assert_eq!(

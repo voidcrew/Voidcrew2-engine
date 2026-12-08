@@ -1635,6 +1635,7 @@ fn stored_parse_v2_path_hashes_lava_big_and_snow_deep() {
                 *field,
                 match val {
                     TestClassDefault::Text(s) => TestClassDefault::Text(s),
+                    TestClassDefault::Num(n) => TestClassDefault::Num(*n),
                     TestClassDefault::ClassPath(tag, t) => TestClassDefault::ClassPath(*tag, t),
                 },
             ));
