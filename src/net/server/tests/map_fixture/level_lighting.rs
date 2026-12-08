@@ -792,7 +792,7 @@ fn certified_plane_offset_class_matches_dm_twin_on_wire_at_all_three_depths() {
                 tiles.grow_z(
                     d,
                     Proto {
-                        class: vm.world.default_turf,
+                        class: world.default_turf,
                         area: base_area,
                     },
                 );
