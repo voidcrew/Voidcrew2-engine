@@ -2558,7 +2558,7 @@ fn measured_drain(vm: &Vm<'_>) {
 
 fn headless_tick(vm: &Vm<'_>, report: &mut Option<metrics::Reporter>) {
     // A pending headless shutdown exits inside drain, bypassing Rust destructors.
-    if vm.shutdown_pending() {
+    if vm.shutdown_ready() && !vm.reboot_pending() {
         drop(report.take());
     }
     let _tick = Timer::start(Stage::Tick);
@@ -2639,6 +2639,7 @@ fn main() {
 struct RoundRestart {
     requested: bool,
     links: Option<net::server::RebootLinks>,
+    generation: u32,
 }
 
 fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &'static str) {
@@ -4661,7 +4662,12 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 engine::report::fail(&failures);
             }
         }
-        initialize_world_fields(&vm, &world_text_fields, id_of("params"), option_value(&args, "-params"));
+        initialize_world_fields(
+            &vm,
+            &world_text_fields,
+            id_of("params"),
+            option_value(&args, "--params").or_else(|| option_value(&args, "-params")),
+        );
         vm.lenient = lenient;
         vm.trace_queue_at(&queue_trace);
         vm.boot_progress("global_init", true, None);
@@ -4708,14 +4714,16 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
             } else {
                 println!("BOOT no /world/New proc");
             }
+            vm.open_port_after_load();
             println!(
                 "DIAG config_entry objects created = {}, typepath keys stored = {}",
                 vm.created_cfg.take().unwrap_or(0),
                 vm.typekey_sets.get()
             );
-            if vm.reboot_pending() {
-                vm.run_world_del();
+            if vm.reboot_pending() && vm.shutdown_ready() {
+                vm.database_store.close_all();
                 restart.requested = true;
+                restart.generation += 1;
                 return (0, "DM world reboot requested");
             }
             if let Some(listen) = listen.as_deref() {
@@ -4856,12 +4864,42 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 let has_station_master = door_verified
                     && vm.proc_index.contains_key("/datum/controller/master/Initialize")
                     && engine::level::bridge::global(&vm, "Master").is_some();
+                let test_reboots: u32 = env::var("RUSTYOND_TEST_REBOOTS").ok()
+                    .and_then(|v| v.parse().ok()).unwrap_or(0);
+                let test_reboot_delay = std::time::Duration::from_secs(
+                    env::var("RUSTYOND_TEST_REBOOT_DELAY_SECS").ok()
+                        .and_then(|v| v.parse().ok()).unwrap_or(25),
+                );
+                let mut master_ready_at: Option<std::time::Instant> = None;
+                let mut test_reboot_triggered = false;
                 let outcome = loop {
                     // A listening socket precedes station initialization by many
                     // seconds. Keep reconnecting clients on DD during that gap.
                     if door_waiting && (!has_station_master || vm.master_completed.get().is_some()) {
                         server.open_door();
                         door_waiting = false;
+                    }
+                    if test_reboots > restart.generation && !test_reboot_triggered && !vm.shutdown_pending()
+                        && vm.master_completed.get().is_some()
+                    {
+                        let ready = *master_ready_at.get_or_insert_with(std::time::Instant::now);
+                        if ready.elapsed() >= test_reboot_delay {
+                            test_reboot_triggered = true;
+                            let active = server.active_vm_clients().len();
+                            eprintln!(
+                                "[test-reboot] boot #{} calling /world/Reboot(0) after {:.1}s with {active} active clients",
+                                restart.generation + 1, ready.elapsed().as_secs_f64()
+                            );
+                            if let Some(proc) = vm.world_proc("Reboot") {
+                                let saved = vm.exec.suspended.replace(false);
+                                if let Err(err) = vm.call_as(proc, vec![Val::num(0.0)], 0, WORLD, Val::null()) {
+                                    eprintln!("[test-reboot] /world/Reboot error: {err}");
+                                }
+                                vm.exec.suspended.set(saved);
+                            } else {
+                                vm.request_reboot();
+                            }
+                        }
                     }
                     if let Some(capture) = &mut capture {
                         let was_active = profiler::active();
@@ -4911,13 +4949,22 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         commands.remove_connection(conn);
                         pending_logins.forget(conn);
                     }
-                    if vm.shutdown_pending() {
+                    if vm.shutdown_ready() {
                         engine::report::end_of_run(&vm); // vc: engine::report
                         if vm.reboot_pending() {
-                            vm.run_world_del();
+                            let active = server.active_vm_clients();
+                            eprintln!(
+                                "[net] world reboot (boot #{} -> #{}, active_clients={})",
+                                restart.generation + 1, restart.generation + 2, active.len()
+                            );
+                            for (_, client) in active {
+                                vm.client_gone(client);
+                            }
                             flush_outbound(&mut server, &vm);
                             restart.links = Some(server.recycle_links());
                             restart.requested = true;
+                            restart.generation += 1;
+                            vm.database_store.close_all();
                             break (0, "DM world reboot requested");
                         }
                         lifecycle::shutdown_serve(&vm, &mut server);
@@ -5221,9 +5268,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 if let Some(limit) = mc_deadline {
                     while vm.master_completed.get().is_none() && vm.now.get() < limit {
                         headless_tick(&vm, &mut tick_report);
-                        if vm.reboot_pending() {
-                            vm.run_world_del();
+                        if vm.reboot_pending() && vm.shutdown_ready() {
+                            vm.database_store.close_all();
                             restart.requested = true;
+                            restart.generation += 1;
                             return (0, "DM world reboot requested");
                         }
                         if let Some(census) = &mut census { census.poll(&vm, None); }
@@ -5241,9 +5289,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 if mc_deadline.is_none() || vm.master_completed.get().is_some() {
                     for _ in 0..serve_ticks {
                         headless_tick(&vm, &mut tick_report);
-                        if vm.reboot_pending() {
-                            vm.run_world_del();
+                        if vm.reboot_pending() && vm.shutdown_ready() {
+                            vm.database_store.close_all();
                             restart.requested = true;
+                            restart.generation += 1;
                             return (0, "DM world reboot requested");
                         }
                         if let Some(census) = &mut census { census.poll(&vm, None); }
@@ -5336,6 +5385,23 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
             }
         }
         vm.drain();
+        if vm.shutdown_pending() && !vm.serving_clients() {
+            while !vm.shutdown_ready() {
+                let tick = std::time::Duration::from_secs_f64(
+                    (f64::from(vm.world.tick_lag.get()) / 10.0).clamp(0.001, 1.0),
+                );
+                std::thread::sleep(tick);
+                vm.advance_tick();
+                vm.drain();
+            }
+            if vm.reboot_pending() {
+                vm.database_store.close_all();
+                restart.requested = true;
+                restart.generation += 1;
+                return (0, "DM world reboot requested");
+            }
+            vm.finish_headless_shutdown();
+        }
     }
 
     if !exec_seq.is_empty() {
@@ -5459,7 +5525,12 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         let _execution = vm.exec.bind_world(&vm.world);
         vm.world.byondapi.set_vm(&vm);
         vm.rebuild_ref_counts();
-        initialize_world_fields(&vm, &world_text_fields, id_of("params"), option_value(&args, "-params"));
+        initialize_world_fields(
+            &vm,
+            &world_text_fields,
+            id_of("params"),
+            option_value(&args, "--params").or_else(|| option_value(&args, "-params")),
+        );
         if exec_idx == usize::MAX && !boot {
             initialize_globals(&vm);
             construct_mapped_atoms(&vm, &mapped_instances, &mapped_areas);
