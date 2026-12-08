@@ -4076,12 +4076,29 @@ impl Server {
                 Some(0x08) => Table::Mob,
                 _ => continue,
             };
+            let on_screen = self.clients[idx].hud_by_object.contains_key(&id)
+                || matches!(
+                    vm.field_by_name(Val::object(id), "screen_loc"),
+                    Some(Val { tag: 0x06 | 0x0d, data }) if !vm.string_of(data).is_empty()
+                );
             let Some(world) = self.world.as_mut() else { return };
             let (reference, _) = world.refs.ensure(table, id);
             if next_contents.contains_key(&(table, reference)) {
                 continue;
             }
-            let Some(probe) = map_body(vm, &config.resources, world, id, 0, &mut recycled) else {
+            let probe = if on_screen {
+                let missed = vm.icon_store.missed_ordinals();
+                let mut sink = LiveOverlays::new(world);
+                let body = screen_appearance_body(vm, &config.resources, id, &mut sink);
+                recycled.append(&mut sink.recycled);
+                if vm.icon_store.missed_ordinals() != missed {
+                    vm.world.note_mutation(MapMutation::Visual(id));
+                }
+                body
+            } else {
+                map_body(vm, &config.resources, world, id, 0, &mut recycled)
+            };
+            let Some(probe) = probe else {
                 continue;
             };
             let (appid, body, fresh) = world.intern_appearance(probe);
@@ -15629,6 +15646,8 @@ mod tests {
             let wrench_name = text(vm, "wrench");
             let corgi_name = text(vm, "corgi");
             let item = vm.heap().alloc(obj_class, &[(name_field, wrench_name)]);
+            let sloc = text(vm, "CENTER-2:14,SOUTH:5");
+            vm.set_field_by_name(Val::object(item), "screen_loc", sloc);
             let pet = vm.heap().alloc(mob_class, &[(name_field, corgi_name)]);
 
             let mut server = Server::bind(ServerConfig {
@@ -15660,6 +15679,14 @@ mod tests {
             let mob_ref = server.world.as_ref().unwrap().refs.get(Table::Mob, pet).unwrap().0;
             let obj_appid = server.clients[0].sent_contents[&(Table::Obj, obj_ref)].1;
             let mob_appid = server.clients[0].sent_contents[&(Table::Mob, mob_ref)].1;
+            let obj_body = server.world.as_ref().unwrap().appearance_body(obj_appid).unwrap();
+            let obj_rec = AppearanceRecord::decode(obj_body, false).unwrap();
+            assert_eq!(obj_rec.screen_loc, "CENTER-2:14,SOUTH:5", "0x000a must preserve screen_loc for HUD items");
+            assert_ne!(obj_rec.word & 0x200, 0, "0x000a screen item must set 0x200 like stock");
+            let mob_body = server.world.as_ref().unwrap().appearance_body(mob_appid).unwrap();
+            let mob_rec = AppearanceRecord::decode(mob_body, false).unwrap();
+            assert!(mob_rec.screen_loc.is_empty(), "non-screen contents item must have empty screen_loc");
+            assert_eq!(mob_rec.word & 0x200, 0, "non-screen contents item must leave 0x200 clear like stock");
             assert_eq!(frames[c_pos].1, contents_delta(&[], &[(obj_ref, obj_appid)], &[], &[(mob_ref, mob_appid)]));
 
             // Unchanged cycle emits nothing.
