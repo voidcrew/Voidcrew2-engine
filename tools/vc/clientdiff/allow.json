@@ -1,23 +1,8 @@
 [
   {
-    "match": "content/animated_alpha/differs/on_a_object_plane_-19_layer_22*_matrix_True",
-    "class": "a",
-    "reason": "WP-222 (fixed on vc/int7 6174183, absent on base 1a2da45): alpha written on colour-matrix appearances (planet, planet_near in landing_view_sky.dm) is not written into matrix[16] by Vm::set_object_field (src/runtime/state.rs), so sky textures stay opaque instead of fading out."
-  },
-  {
     "match": "content/animation/differs/on_a_object_42_step_s_loop_1",
     "class": "a",
     "reason": "WP-222 (fixed on vc/int7 6174183, absent on base 1a2da45): animated colour-matrix alpha step writes alpha to the ignored plain colour alpha byte instead of matrix[16] (Vm::set_object_field, src/runtime/state.rs)."
-  },
-  {
-    "match": "counts/appearance-resent",
-    "class": "a",
-    "reason": "WP-223 (fixed on vc/wp223 2841252, absent on base 1a2da45): holding Shift with 30 Hz key repeat triggers mob.update_mouse_pointer() (mob.dm:1267-1269); uncoalesced MousePointer writes (src/runtime/builtin_vars.rs:248) and immediate desktop_appid recycling in Server::refresh_client_appearance (src/net/server.rs:3573) re-send identical 0x0026 frames (~188 repeats)."
-  },
-  {
-    "match": "rates/keys/0x0026",
-    "class": "a",
-    "reason": "WP-223 (fixed on vc/wp223 2841252, absent on base 1a2da45): Shift key-repeat 0x0026 flood drives appearance traffic to ~12.8/s (3.6 KB/s) while holding keys against stock 0.2-1.5/s (38-258 B/s)."
   },
   {
     "match": "content/animation_target_kind/missing/on_a_client",
@@ -80,34 +65,9 @@
     "reason": "verb.category returns empty string instead of null (and verb.hidden returns null) in src/runtime/execute.rs:7864-7865 and src/runtime/proc_refs.rs:65; client/proc/init_verbs() (client_procs.dm:1094) treats istext(\"\") as true and leaks 32 hidden internal verbs (keyDown, .update_ping, etc.) into a blank \"\" stat-panel tab."
   },
   {
-    "match": "types/missing/0x00c[9ab]",
-    "class": "a",
-    "reason": "Remote turf messages (0x00ca look, 0x00cb area, 0x00c9 remove) are never sent; Server::project_objects (src/net/server.rs) only sends movables inside cache_rect and MapLink::sync_vis (src/net/server/map_link.rs:382) uses 0x00f1 instead."
-  },
-  {
     "match": "content/animated_alpha/missing/on_a_object_plane_23_layer_2.05_matrix_False",
     "class": "a",
-    "reason": "Large multi-tile overlay object culled: /obj/effect/abstract/landing_proxy (landing_animation.dm:504-609) anchored at hull centre (34,26,3) is outside cache_rect from helm (60,27,3), so Server::project_objects culls it (no overlay bounding-box visibility check or 0x00ca remote turf)."
-  },
-  {
-    "match": "content/animated_alpha/missing/on_a_object_plane_-4_layer_2.07_matrix_False",
-    "class": "a",
-    "reason": "Large multi-tile overlay object culled: /obj/effect/abstract/landing_shadow (landing_animation.dm:617-658) anchored at hull centre (34,26,3) is outside cache_rect from helm (60,27,3) and dropped by Server::project_objects."
-  },
-  {
-    "match": "content/look_with_filters/missing/plane_-4_unnamed_filter_kinds_1",
-    "class": "a",
-    "reason": "Large multi-tile overlay object culled: /obj/effect/abstract/landing_shadow's gauss_blur_filter(size=8) (landing_animation.dm:657) is absent because landing_shadow is culled by Server::project_objects."
-  },
-  {
-    "match": "content/look_with_filters/missing/plane_-19_unnamed_filter_kinds_1",
-    "class": "a",
-    "reason": "Associative param list assigned to mutable_appearance.filters dropped: landing_view_shadow_look() (landing_view_sky.dm:190) writes look.filters = gauss_blur_filter(size=12) (an associative list, not filter()); Vm::appearance_filters (src/runtime/appearance.rs:1010) and filter_record (src/net/wire.rs:1469) require is_filter() and drop the blur filter."
-  },
-  {
-    "match": "content/look_with_filters/extra/plane_35_unnamed_filter_kinds_7_no_icon",
-    "class": "a",
-    "reason": "Runtime filter mask icon dropped to 0xffff: hunger_bar (screen_objects.dm:1144,1162) attaches runtime icon(icon, \"hungerbar_mask\") to an alpha_mask_filter; filter_icon (src/net/wire.rs:1425) misses on first build and Server::declare_vm_resources (src/net/server.rs:6200-6239) only republishes overlay misses, leaving the HUD mask icon at 0xffff."
+    "reason": "WP-228 fixed landing_wait (1/1 vs 1) and landed (1/1 vs 1) for /obj/effect/abstract/landing_proxy; only takeoff_wait (1/1 vs 0) remains because link.teleport() unholds z=3 proxy before Server::send_animations runs while the scripted player is aboard z=2 (WP-226 animation-send ordering boundary)."
   },
   {
     "match": "types/missing/0x000a",
