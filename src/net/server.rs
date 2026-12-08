@@ -1166,7 +1166,7 @@ impl MapLink {
             cache_centre: None,
             vision_sent: VisionSent::fresh(),
             view_origin_sent: (0, 0),
-            area_sent: None,
+            area_sent: Some(0),
             perspective_sent: false,
             self_record_sent: false,
             self_bare_pending: false,
