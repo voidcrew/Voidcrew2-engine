@@ -75,6 +75,13 @@ pub(crate) fn string_reclaim() -> bool {
 
 /// Bytes of live rows copied out of sparse string pages per sweep.
 const COMPACT_BUDGET: usize = 4 << 20;
+/// Default periodic scan interval in ticks when no planet unloads occur
+/// (`RUSTYOND_VALUE_GC_TICKS`; `0` disables the periodic/allocation fallback).
+const PERIODIC_TICKS_DEFAULT: u64 = 200;
+/// Dynamic string insertions since the last scan that trigger an earlier
+/// periodic scan once at least `ALLOC_TRIGGER_MIN_TICKS` have elapsed.
+const ALLOC_TRIGGER_STRINGS: u64 = 8192;
+const ALLOC_TRIGGER_MIN_TICKS: u64 = 20;
 
 fn serial() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -193,6 +200,15 @@ fn interval() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_INTERVAL").ok()
         .map_or(1, |v| v.parse::<u64>().expect("invalid RUSTYOND_VALUE_GC_INTERVAL").max(1)))
+}
+
+/// Periodic tick interval for dynamic-string reclamation when no planet unloads
+/// occur (`RUSTYOND_VALUE_GC_TICKS`, default 200; 0 disables periodic/alloc fallback).
+pub(crate) fn periodic_ticks() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("RUSTYOND_VALUE_GC_TICKS").ok()
+        .map_or(PERIODIC_TICKS_DEFAULT, |v| v.parse::<u64>()
+            .unwrap_or_else(|_| panic!("invalid RUSTYOND_VALUE_GC_TICKS={v} (ticks, or 0 for off)"))))
 }
 
 // ---- creating sites -------------------------------------------------------
@@ -315,6 +331,7 @@ impl Condemned {
 pub(crate) struct ScanState {
     cycles: u64,
     last_unloads: u64,
+    last_allocs: u64,
     /// Strings and appearances unheld in the previous cycle, for the two-phase count.
     previous_strings: Bits,
     previous_appearances: Bits,
@@ -506,18 +523,34 @@ impl Vm<'_> {
         if mode() == Mode::Off && !string_reclaim() { return; }
         let unloads = self.world.ref_counts.borrow().completed_unloads;
         let now = self.now.get();
-        let due = {
+        let allocs = self.world.dyn_strings.borrow().allocations;
+        let (due, by_unload) = {
             let state = self.value_scan.borrow();
-            if every_tick() { state.last_tick != Some(now) }
-            else { unloads.saturating_sub(state.last_unloads) >= interval() }
+            if every_tick() {
+                (state.last_tick != Some(now), false)
+            } else if unloads.saturating_sub(state.last_unloads) >= interval() {
+                (true, true)
+            } else {
+                let ticks = periodic_ticks();
+                let elapsed = now.saturating_sub(state.last_tick.unwrap_or(0));
+                let periodic = ticks > 0 && now > 0 && (
+                    elapsed >= ticks
+                    || (elapsed >= ALLOC_TRIGGER_MIN_TICKS
+                        && allocs.saturating_sub(state.last_allocs) >= ALLOC_TRIGGER_STRINGS)
+                );
+                (periodic, false)
+            }
         };
         if !due || !self.value_scan_quiet() { return; }
         match self.scan_values() {
             Ok(report) => {
-                eprintln!("[value-gc] {report}");
+                if mode() != Mode::Off || by_unload {
+                    eprintln!("[value-gc] {report}");
+                }
                 let mut state = self.value_scan.borrow_mut();
                 state.last_unloads = unloads;
                 state.last_tick = Some(now);
+                state.last_allocs = self.world.dyn_strings.borrow().allocations;
                 state.last = Some(report);
             }
             Err(reason) => {
@@ -1429,6 +1462,7 @@ mod tests {
         if unset("RUSTYOND_VALUE_GC_SWEEP_SLICE_US") { assert_eq!(sweep_slice_us(), 1000); }
         if unset("RUSTYOND_VALUE_GC_APPEARANCES") { assert!(cached_appearances()); }
         if unset("RUSTYOND_VALUE_GC_WARM_US") { assert_eq!(warm_slice_us(), 1000); }
+        if unset("RUSTYOND_VALUE_GC_TICKS") { assert_eq!(periodic_ticks(), PERIODIC_TICKS_DEFAULT); }
     }
 
     #[test]
@@ -1628,6 +1662,75 @@ mod tests {
         assert_eq!(report["rescued"], 1);
         assert_eq!(report["revived"], 1);
         assert_eq!(report["rescue_sites"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn periodic_and_allocation_triggers_reclaim_strings_without_unloads() {
+        with_test_vm(|vm| {
+            let pool = std::mem::take(&mut *vm.world.dyn_strings.borrow_mut());
+            *vm.world.dyn_strings.borrow_mut() = pool.with_reclaim(true);
+            vm.value_scan.borrow_mut().slice_us = Some(10_000_000);
+            let statics = vm.strings.len() as u32;
+            let made = |vm: &Vm<'_>, s: &str| {
+                vm.exec.cur_proc.set(0);
+                let id = vm.alloc_string(s.into());
+                vm.exec.cur_proc.set(usize::MAX);
+                id
+            };
+            let held = made(vm, "wp231 periodic: held");
+            let dropped = made(vm, "wp231 periodic: dropped");
+            vm.world.globals.borrow_mut()[0] = Val { tag: 0x06, data: held };
+            assert_eq!(vm.world.ref_counts.borrow().completed_unloads, 0);
+
+            // Before 200 ticks (with <8192 allocations and 0 unloads), no scan runs.
+            vm.now.set(199);
+            vm.value_scan_if_due();
+            assert_eq!(vm.value_scan.borrow().cycles, 0);
+
+            // At tick 200: Cycle 1 condemns unheld strings without any planet unload.
+            vm.now.set(200);
+            vm.value_scan_if_due();
+            assert_eq!(vm.value_scan.borrow().cycles, 1);
+
+            // At tick 400: Cycle 2 queues unheld strings; tick 401 sweeps and frees them.
+            vm.now.set(400);
+            vm.value_scan_if_due();
+            assert_eq!(vm.value_scan.borrow().cycles, 2);
+            vm.now.set(401);
+            vm.value_sweep_step();
+            assert!(vm.world.dyn_strings.borrow().is_free((dropped - statics) as usize),
+                "periodic trigger must release unheld string with zero unloads");
+            assert!(!vm.world.dyn_strings.borrow().is_free((held - statics) as usize));
+
+            // Allocation-pressure trigger: >=8192 new strings after >=20 ticks.
+            let mut batch1 = Vec::with_capacity(ALLOC_TRIGGER_STRINGS as usize);
+            for i in 0..ALLOC_TRIGGER_STRINGS {
+                batch1.push(made(vm, &format!("wp231 burst1:{i}")));
+            }
+            vm.now.set(419); // elapsed 19 < ALLOC_TRIGGER_MIN_TICKS (20)
+            vm.value_scan_if_due();
+            assert_eq!(vm.value_scan.borrow().cycles, 2);
+
+            vm.now.set(420); // elapsed 20 >= 20 and alloc delta >= 8192 -> Cycle 3 condemns batch1
+            vm.value_scan_if_due();
+            assert_eq!(vm.value_scan.borrow().cycles, 3);
+
+            for i in 0..ALLOC_TRIGGER_STRINGS {
+                let _ = made(vm, &format!("wp231 burst2:{i}"));
+            }
+            vm.now.set(440); // another 20 ticks + 8192 allocs -> Cycle 4 queues batch1
+            vm.value_scan_if_due();
+            assert_eq!(vm.value_scan.borrow().cycles, 4);
+            vm.now.set(441);
+            vm.value_sweep_step();
+            let freed_from_batch1 = {
+                let pool = vm.world.dyn_strings.borrow();
+                batch1.iter().filter(|&&id| pool.is_free((id - statics) as usize)).count()
+            };
+            assert_eq!(freed_from_batch1, ALLOC_TRIGGER_STRINGS as usize,
+                "allocation-pressure trigger must reclaim burst without unloads");
+            assert_eq!(vm.world.ref_counts.borrow().completed_unloads, 0);
+        });
     }
 
     #[test]
