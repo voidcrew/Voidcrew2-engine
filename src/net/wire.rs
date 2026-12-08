@@ -6776,4 +6776,65 @@ mod tests {
             assert!(world.appearance_body(ul_id).is_none());
         });
     }
+
+    #[test]
+    fn image_appearance_dynamic_overlay_from_mutable_appearance() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut world = capture_world();
+            let mut frame = vm.standalone_frame(crate::runtime::WORLD, 0);
+            let icon_class = vm.class_paths.iter().position(|p| p == "/icon").unwrap() as u32;
+            let ma_class = vm.class_paths.iter().position(|p| p == "/mutable_appearance").unwrap() as u32;
+            let tile_bytes = include_bytes!("../../tests/probes_diff/imageoverlays/tile.dmi").to_vec();
+            let tile_res = vm.icon_store.cache_resource("tile.dmi".into(), tile_bytes);
+            let pix = vm.icon_new(&[tile_res]).unwrap();
+            let dyn_id = vm.heap().alloc(icon_class, &[(vm.type_field, Val { tag: 0x20, data: icon_class }), (vm.icon_field, pix)]);
+            let dyn_val = Val::object(dyn_id);
+            let scaled = vm.scale_icon(pix, 16, 16).unwrap();
+            let pix = vm.icon_in_place(pix, scaled);
+            let blended = vm.icon_blend(pix, Val { tag: 0x06, data: vm.alloc_string("#88aa44".into()) }, Val::num(2.0), Val::num(1.0), Val::num(1.0)).unwrap();
+            let pix = vm.icon_in_place(pix, blended);
+            vm.heap().set(dyn_id, vm.icon_field, pix);
+
+            let country_id = vm.heap().alloc(ma_class, &[(vm.type_field, Val { tag: 0x3f, data: ma_class })]);
+            vm.world.dir_set.init_image_family(country_id, ma_class);
+            frame.set_cache(Val::object(country_id));
+            vm.assign(&mut frame, crate::Var::Field(vm.icon_field), dyn_val, 0).unwrap();
+
+            let far_id = vm.heap().alloc(ma_class, &[(vm.type_field, Val { tag: 0x3f, data: ma_class })]);
+            vm.world.dir_set.init_image_family(far_id, ma_class);
+            let ov_list = vm.lists().create(vec![Val::object(country_id)], false);
+            let overlays_id = vm.alloc_name("overlays");
+            vm.heap().set(far_id, overlays_id, Val { tag: 0x28, data: ov_list });
+
+            let plain_val = vm.new_image(&frame, &[], Val::null()).unwrap();
+            let plain_fields = vm.fields_of(plain_val.data);
+            let plain_rec = RecordedAppearance { vm, object: plain_val.data, fields: &plain_fields, filters: &[] };
+            let mut plain_sink = LiveOverlays::new(&mut world);
+            let plain_body = image_appearance_body(&plain_rec, &[], plain_val.data, 0, &mut plain_sink).expect("plain");
+            drop(plain_sink);
+            let plain = AppearanceRecord::decode(&plain_body, false).unwrap();
+            assert_eq!(plain.pointers, [Pointer::Number(0), Pointer::Number(0), Pointer::Number(1)]);
+
+            let aerial_val = vm.new_image(&frame, &[], Val::null()).unwrap();
+            vm.write_appearance(&frame, aerial_val.data, Val::object(far_id));
+
+            let pending = vm.icon_store.take_client_pending();
+            assert_eq!(pending.len(), 1);
+            for (i, (id, _)) in pending.into_iter().enumerate() {
+                vm.icon_store.set_client_ordinal(id, 2 + i as u32);
+            }
+
+            let fields = vm.fields_of(aerial_val.data);
+            let recorded = RecordedAppearance { vm, object: aerial_val.data, fields: &fields, filters: &[] };
+            let mut sink = LiveOverlays::new(&mut world);
+            let body = image_appearance_body(&recorded, &[], aerial_val.data, 0, &mut sink).expect("body");
+            drop(sink);
+            let parent = AppearanceRecord::decode(&body, false).unwrap();
+            assert_eq!(parent.pointers, [Pointer::Number(0), Pointer::Number(0), Pointer::Number(0)]);
+            assert_eq!(parent.overlays.len(), 1);
+            let ov_id = parent.overlays[0];
+            let ov = AppearanceRecord::decode(world.appearance_body(ov_id).unwrap(), false).unwrap();
+            assert_eq!(ov.icon, 2);
+        });
+    }
 }
