@@ -2052,14 +2052,21 @@ impl<'a> Vm<'a> {
                             continue;
                         }
                         if argc >= 2 {
-                            flags = stack.get(stack.len().saturating_sub(argc as usize) + 1)
-                                .map_or(0, |value| value.as_f32() as i64 as u16);
+                            flags = stack
+                                .get(stack.len().saturating_sub(argc as usize) + 1)
+                                .copied()
+                                .map_or(0, super::json::json_flags);
                             stack.truncate(stack.len().saturating_sub(argc as usize - 1));
                         }
                     }
                     let v = stack.pop().unwrap_or(Val::null());
-                    let text = if v.tag == 0x06 { self.string_of(v.data) } else { String::new() };
-                    stack.push(self.decode_json(f, &text, flags)?);
+                    let text = if v.tag == 0x06 {
+                        Some(self.string_rc(v.data))
+                    } else {
+                        None
+                    };
+                    let out = self.decode_json(f, text.as_deref().map_or("", String::as_str), flags)?;
+                    stack.push(out);
                 }
                 // `_dm_database(src, op, ...)`: the /database built-in procs (database.rs).
                 0x12b => {
