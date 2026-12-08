@@ -11700,7 +11700,7 @@ mod tests {
             // Cached HUD animation endpoints retained `screen_loc` even though they were built before refresh_client_hud.
             let screen_locs: Vec<String> = plain_frames(&server.clients[0]).into_iter()
                 .filter(|(typ, _)| *typ == S2C_APPEARANCE)
-                .filter_map(|(_, body)| AppearanceRecord::decode(&body, false).ok())
+                .filter_map(|(_, body)| AppearanceRecord::decode(&body, false))
                 .filter(|a| !a.screen_loc.is_empty())
                 .map(|a| a.screen_loc)
                 .collect();
