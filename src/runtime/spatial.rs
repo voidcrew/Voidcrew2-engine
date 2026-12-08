@@ -557,6 +557,9 @@ impl Vm<'_> {
         if let Some(proc) = self.destructor(class as usize) {
             // `del` does not wait for a Del() that sleeps, and omits destruction
             // when a Del() override does not call `..()` (dd.exe, delrefs T5/T17/T28).
+            if kind == 0x20 {
+                self.prepare_datum_del(f, v);
+            }
             let suspended = self.exec.suspended.replace(false);
             let result = self.call_frame(proc, Vec::new(), depth + 1, v, f);
             self.exec.suspended.set(suspended);
@@ -615,6 +618,26 @@ impl Vm<'_> {
             crate::engine::level::vertical::replaced(self, tiles, id);
         }
         Ok(())
+    }
+
+    pub(crate) fn datum_builtin_del(&self, name: &str, src: Val, f: &Frame, depth: usize) -> Option<Result<Val, String>> {
+        if name != "Del" || src.tag != 0x29 {
+            return None;
+        }
+        let class = f.heap().class_of(src.data)?;
+        if self.class_is_client(class) {
+            return None;
+        }
+        let kind = f.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
+        if kind != 0x20 {
+            return None;
+        }
+        self.world.ref_counts.borrow_mut().native_del(src);
+        if let Err(err) = self.finish_delete(f, src, depth) {
+            return Some(Err(err));
+        }
+        self.settle_zero_queue_in_frame(f, &[]);
+        Some(Ok(Val::null()))
     }
 
     pub(crate) fn finish_delete(&self, f: &Frame, v: Val, depth: usize) -> Result<(), String> {
@@ -1549,6 +1572,48 @@ mod tests {
             assert_eq!(vm.world.globals.borrow()[0], turf);
             assert!(vm.heap().exists(mover.data));
             assert_eq!(vm.heap().loc_of(mover.data), Some(turf.data));
+        });
+    }
+
+    #[test]
+    fn direct_datum_del_and_sole_reference_del_boundary_match_stock() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(Val::null(), 0);
+            // Direct d.Del() on a plain /datum with no override destroys it and scrubs globals.
+            let d = Val::object(vm.heap().alloc(0, &[]));
+            {
+                let mut globals = vm.world.globals.borrow_mut();
+                if globals.is_empty() { globals.push(Val::null()); }
+                globals[0] = d;
+                super::super::refcount::counted::track_add(&vm.world.ref_counts, d);
+            }
+            let del_id = vm.alloc_name("Del");
+            assert_eq!(
+                vm.invoke(Var::DynamicProc(del_id), CallArgs::from_slice(&[]), &f, 0, None, Some(d)),
+                Ok(Val::null())
+            );
+            assert!(!vm.heap().exists(d.data));
+            assert_eq!(vm.world.globals.borrow()[0], Val::null());
+
+            // Sole-reference del(x) biases refcount via soft_dels so an override omitting ..()
+            // is not re-dispatched automatically, while an aliased del(x) leaves it unbiased.
+            let sole = Val::object(vm.heap().alloc(0, &[]));
+            vm.prepare_datum_del(&f, sole);
+            assert!(vm.refcount(&f, &[], sole) >= 0x7000_0000);
+            vm.finish_delete(&f, sole, 0).unwrap();
+            assert!(!vm.heap().exists(sole.data));
+
+            let aliased = Val::object(vm.heap().alloc(0, &[]));
+            {
+                let mut globals = vm.world.globals.borrow_mut();
+                globals[0] = aliased;
+                super::super::refcount::counted::track_add(&vm.world.ref_counts, aliased);
+            }
+            vm.prepare_datum_del(&f, aliased);
+            assert_eq!(vm.refcount(&f, &[], aliased), 1);
+            vm.finish_delete(&f, aliased, 0).unwrap();
+            assert_eq!(vm.world.globals.borrow()[0], Val::null());
         });
     }
 }

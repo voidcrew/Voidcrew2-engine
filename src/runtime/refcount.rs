@@ -2748,6 +2748,7 @@ impl<'a> Vm<'a> {
                 let Some(class) = self.heap().class_of(id) else { continue };
                 let kind = self.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
                 if self.world.ref_counts.borrow().is_collapsing(id)
+                    || self.world.ref_counts.borrow().soft_dels.contains(&id)
                     || kind == 0x0A
                     || kind == 0x0B
                     || self.class_is_client(class)
@@ -2962,6 +2963,7 @@ impl<'a> Vm<'a> {
                 let image_owner = self.world.dir_set.is_image_class(class);
                 let view_owner = image_owner || matches!(kind, 0x08 | 0x09);
                 if self.world.ref_counts.borrow().is_collapsing(id)
+                    || self.world.ref_counts.borrow().soft_dels.contains(&id)
                     || kind == 0x0A
                     || kind == 0x0B
                     || self.class_is_client(class)
@@ -3022,6 +3024,24 @@ impl<'a> Vm<'a> {
         report("done");
     }
 
+    /// `del(x)` releases its sole operand before dispatching `Del()`. When no
+    /// other reference remains, mark the datum soft-deleted so an override that
+    /// omits `..()` keeps its bias and is not auto-dispatched a second time.
+    pub(crate) fn prepare_datum_del(&self, f: &Frame, target: Val) {
+        if self.has_gc_tag(target.data) {
+            return;
+        }
+        let (direct, outer, _) = self.scan_query_roots(f, &[], target, None, true, &[], true);
+        if direct != 0 || outer != 0 {
+            return;
+        }
+        let mut counts = self.world.ref_counts.borrow_mut();
+        if counts.object(target.data) == 0 {
+            counts.finalizing.insert(target.data);
+            counts.soft_dels.insert(target.data);
+        }
+    }
+
     /// `refcount(target)` evaluated in frame `f` with operand stack `stack` (the
     /// argument already popped).
     pub(crate) fn refcount(&self, f: &Frame, stack: &[Val], target: Val) -> u32 {
@@ -3033,9 +3053,6 @@ impl<'a> Vm<'a> {
         };
         if !counted {
             return 0;
-        }
-        if target.tag == 0x29 && self.world.ref_counts.borrow().soft_dels.contains(&target.data) {
-            return 0x7000_0000;
         }
         let mut local = 0u32;
         let mut outer = 0u32;
@@ -3058,7 +3075,12 @@ impl<'a> Vm<'a> {
         let implicit = if target.tag == 0x29 {
             u32::from(self.has_gc_tag(target.data)) + self.vars_owner_refcount(f, stack, target.data)
         } else { 0 };
-        let total = local + outer + heap + implicit;
+        let bias = if target.tag == 0x29
+            && self.world.ref_counts.borrow().soft_dels.contains(&target.data)
+        {
+            0x7000_0000
+        } else { 0 };
+        let total = (local + outer + heap + implicit).saturating_add(bias);
         // A legitimate additional owner agrees with the count table and the
         // walker. Dump holders on a selected query even when they agree.
         static HOLDER: std::sync::OnceLock<Option<(String, u64)>> = std::sync::OnceLock::new();
@@ -3095,7 +3117,7 @@ impl<'a> Vm<'a> {
                 .unwrap_or(1);
             let call = AUDIT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if call % every == 0 {
-                let walked = self.refcount_walk(f, stack, target);
+                let walked = self.refcount_walk(f, stack, target).saturating_add(bias);
                 if walked != total {
                     let (kind, detail) = if target.tag == 0x29 {
                         let class = self.heap().class_of(target.data)
