@@ -990,9 +990,23 @@ impl TileMap {
     }
 
     pub(crate) fn specialize_image(&self, image: u16, fields: &[(u32, Val)]) -> Result<u16, String> {
-        if fields.is_empty() { return Ok(image) }
+        self.specialize_image_with_aliases(image, fields, &[])
+    }
+
+    pub(crate) fn specialize_image_with_aliases(
+        &self,
+        image: u16,
+        fields: &[(u32, Val)],
+        aliases: &[(u32, u32)],
+    ) -> Result<u16, String> {
+        if fields.is_empty() && aliases.is_empty() { return Ok(image) }
         let mut row = self.images.borrow()[usize::from(image - 1)].clone();
         row.derived = true;
+        for &(alias, canonical) in aliases {
+            if alias != canonical {
+                row.aliases.insert(alias, canonical);
+            }
+        }
         for &(field, value) in fields {
             let field = row.canonical(field);
             match row.values.binary_search_by_key(&field, |pair| pair.0) {

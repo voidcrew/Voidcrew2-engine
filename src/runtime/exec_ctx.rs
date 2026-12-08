@@ -78,6 +78,11 @@ impl ExecCtx {
         self.cur_proc.get()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_proc(&self, proc: usize) {
+        self.cur_proc.set(proc);
+    }
+
     /// Mirror only the numeric DM frame identity for the fatal handler. No VM borrow is
     /// allowed from a native exception, including one on another thread.
     pub(super) fn track_proc(&self, proc: usize) -> ProcScope {

@@ -50,7 +50,8 @@ mod spatial;
 mod state;
 #[cfg(test)]
 pub(crate) use state::multi_vm_tests::{
-    TestClassDefault, with_custom_classes_vm, with_test_vm, with_world_arg_test_vm,
+    TestClassDefault, with_custom_classes_and_procs_vm, with_custom_classes_vm, with_test_vm,
+    with_world_arg_test_vm,
 };
 pub(crate) mod statpanel;
 mod string_archive;
