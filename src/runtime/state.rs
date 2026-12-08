@@ -785,6 +785,8 @@ pub(crate) fn frame_args(args: Vec<Val>) -> Rc<Vec<Val>> {
 
 #[derive(Clone)]
 pub(crate) struct Frame {
+    pub(crate) profile_wall: Cell<Option<Instant>>,
+    pub(crate) profile_fresh: Cell<bool>,
     pub(crate) detached_spawn: bool,
     pub(crate) proc_index: usize,
     pub(crate) proc_ref: RefCell<Option<Rc<super::proc_refs::ProcRef>>>,
@@ -1459,6 +1461,7 @@ impl Frame {
         let mut saved = self.clone();
         vm_count!(parked_frames);
         saved.aug_rhs = Val::null();
+        self.world.dm_profile.copy_active_wall(&saved);
         saved
     }
 

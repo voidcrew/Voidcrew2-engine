@@ -4998,12 +4998,20 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         // inside flush_map_mutations.
                         server.begin_map_tick(&vm);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
+                        let housekeeping_elapsed = map_started.elapsed();
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
-                        let map_time = map_started.elapsed() + publish_outbound(&mut server, &vm, true);
+                        let map_elapsed = map_started.elapsed();
+                        let cleanup_started = std::time::Instant::now();
+                        let map_time = map_elapsed + publish_outbound(&mut server, &vm, true);
                         drop(map_span);
                         map_busy += map_time;
-                        vm.world.dm_profile.record_sendmaps(map_time);
+                        vm.world.dm_profile.record_sendmaps([
+                            map_started.elapsed().as_secs_f64(),
+                            housekeeping_elapsed.as_secs_f64(),
+                            map_elapsed.saturating_sub(housekeeping_elapsed).as_secs_f64(),
+                            cleanup_started.elapsed().as_secs_f64(),
+                        ]);
                         flush_verb_updates(&mut server, &vm);
                         // TG assigns world.name during MC initialization, well
                         // after the boot snapshot above. DD broadcasts 0x72 on

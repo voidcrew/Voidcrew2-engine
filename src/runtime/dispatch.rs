@@ -845,6 +845,8 @@ impl<'a> Vm<'a> {
         let CallBuffers { args, locals, mut stack } = buffers;
         vm_count!(proc_frames);
         let mut f = Frame {
+            profile_wall: Cell::new(None),
+            profile_fresh: Cell::new(true),
             detached_spawn: false,
             proc_index: idx,
             proc_ref: std::cell::RefCell::new(None),

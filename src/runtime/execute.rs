@@ -731,6 +731,7 @@ impl<'a> Vm<'a> {
         if resumed && let Some(check) = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()) {
             check.resume_or_error("resumed_continuation");
         }
+        self.world.dm_profile.enter(f, self.world.dm_profile.overdue(self.world.tick_started.get(), self.world.tick_lag.get()));
         self.exec.open_tries.set(self.exec.open_tries.get() + f.tries.len());
         let profile_proc = self.exec.cur_proc.get();
         let native_start = (self.native_sample_proc == Some(profile_proc)).then(|| {
@@ -750,9 +751,7 @@ impl<'a> Vm<'a> {
         let trace = trace_path.map(|path| crate::profiler::trace_start(
             path, resumed, self.world.time.get(), self.capture_src(f, None),
         ));
-        let dm = &self.world.dm_profile;
-        let generation = dm.running.get().then(|| dm.generation.get());
-        let started = (self.debug.profile || generation.is_some()).then(std::time::Instant::now);
+        let started = self.debug.profile.then(std::time::Instant::now);
         if started.is_some() {
             PROF_CHILD_TIME.with(|s| s.borrow_mut().push(0.0));
         }
@@ -788,6 +787,11 @@ impl<'a> Vm<'a> {
                 }
                 other => {
                     self.exec.open_tries.set(self.exec.open_tries.get() - f.tries.len());
+                    self.world.dm_profile.leave(
+                        f,
+                        matches!(&other, Ok(Outcome::Yielded)),
+                        self.world.dm_profile.overdue(self.world.tick_started.get(), self.world.tick_lag.get()),
+                    );
                     if let Some(started) = started {
                         let us = started.elapsed().as_secs_f64() * 1_000_000.0;
                         let child_us = PROF_CHILD_TIME.with(|s| {
@@ -798,9 +802,6 @@ impl<'a> Vm<'a> {
                             }
                             child
                         });
-                        if let Some(generation) = generation {
-                            dm.record(generation, profile_proc, resumed, us, child_us);
-                        }
                         if self.debug.profile {
                             PROC_PROFILE.with(|profile| {
                                 let mut profile = profile.borrow_mut();
@@ -2356,6 +2357,7 @@ impl<'a> Vm<'a> {
                     let mut spawned = f.clone();
                     vm_count!(spawned_frames);
                     spawned.detached_spawn = true;
+                    spawned.profile_wall.set(None);
                     spawned.aug_rhs = Val::null();
                     // A spawned body starts its own loop budget, as a new frame does.
                     spawned.loop_slice = LoopSlice::new(
