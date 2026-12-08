@@ -5646,14 +5646,14 @@ impl<'a> Vm<'a> {
                         stack.push(Val::null());
                         continue;
                     }
-                    let flags = if argc >= 2 { stack.pop().unwrap_or_else(Val::null) } else { Val::null() };
-                    let value = stack.pop().unwrap_or_else(Val::null);
-                    // JSON_PRETTY_PRINT is bit 1.
-                    let text = if (flags.as_f32() as i64) & 1 != 0 {
-                        self.json_encode_pretty(f, &value)
-                    } else {
-                        self.json_encode_val(f, &value)
-                    };
+                    let mut args = Vec::with_capacity(argc);
+                    for _ in 0..argc {
+                        args.push(stack.pop().unwrap_or_else(Val::null));
+                    }
+                    args.reverse();
+                    let value = args[0];
+                    let flags = args.get(1).map_or(0, |v| v.as_f32() as i64);
+                    let text = self.json_encode_with_flags(f, &value, flags)?;
                     let id = self.alloc_string(text);
                     stack.push(Val { tag: 0x06, data: id });
                 }
