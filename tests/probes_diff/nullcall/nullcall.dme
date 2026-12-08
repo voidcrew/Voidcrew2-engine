@@ -1,6 +1,8 @@
 // Calls on non-object receivers and unknown proc names: dd.exe raises
 // "Cannot execute X.f()." and "undefined proc or verb /type/f().\n".
 
+/datum/nullcall_probe/long_type_for_selector_error_display
+
 /datum/nullcall_probe/proc/hello()
 	return 7
 /datum/nullcall_probe/proc/via_src()
@@ -106,6 +108,35 @@
 		results += nullcall_invalid_selector(target, /datum/nullcall_probe/proc/hello, arglist_form)
 	return results.Join("|")
 
+/proc/selector_result(receiver, selector, use_arglist)
+	try
+		var/result
+		if(use_arglist)
+			var/list/arguments = list()
+			result = call(receiver, selector)(arglist(arguments))
+		else
+			result = call(receiver, selector)()
+		return "ok:[isnull(result) ? "null" : result]"
+	catch(var/exception/e)
+		return "err:[replacetext(e.name, "\n", "\\n")]"
+
+/proc/nullcall_selector_table()
+	var/list/targets = list(
+		new /datum/nullcall_probe, new /obj, list(), world, null, 12, "plain",
+		/obj, /list, matrix(), image(null), new /savefile(),
+		alist("test" = 1), vector(1, 2), filter(type = "blur"),
+		/datum/nullcall_probe/long_type_for_selector_error_display, /savefile,
+		/alist, /vector, /client, /datum/nullcall_probe/proc/hello)
+	var/list/selectors = list(null, "", 12, list(), "hello", /datum/nullcall_probe/proc/hello)
+	var/lines = ""
+	for(var/i in 1 to targets.len)
+		for(var/j in 1 to selectors.len)
+			if(j > 4 && i != 1)
+				continue
+			for(var/mode in 0 to 1)
+				lines += "[i]/[j]/[mode]:[selector_result(targets[i], selectors[j], mode)]|"
+	return lines
+
 /world/New()
 	var/out = ""
 	out += "nullcall_null_dot=[nullcall_null_dot()]\n"
@@ -122,4 +153,5 @@
 	out += "nullcall_unknown_world=[nullcall_unknown_world()]\n"
 	out += "nullcall_null_by_name=[nullcall_null_by_name()]\n"
 	out += "nullcall_invalid_selectors=[nullcall_invalid_selectors()]\n"
+	out += "nullcall_selector_table=[nullcall_selector_table()]\n"
 	text2file(out, "oracle_nullcall.txt")

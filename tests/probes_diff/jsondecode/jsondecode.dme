@@ -1,0 +1,3 @@
+#define PROBE "jsondecode"
+#include "jsondecode.dm"
+#include "../_shared/oracle.dm"

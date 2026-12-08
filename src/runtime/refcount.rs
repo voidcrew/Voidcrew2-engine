@@ -29,6 +29,15 @@ use super::id_pages::IdBits;
 use super::exec_ctx::ExecCtx;
 use super::state::*;
 
+fn visit_root_store<T>(
+    store: Result<std::cell::Ref<'_, T>, std::cell::BorrowError>,
+    visit: impl FnOnce(&T),
+) -> bool {
+    let Ok(values) = store else { return false };
+    visit(&values);
+    true
+}
+
 static GUARD_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GUARD_SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GUARD_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -654,6 +663,18 @@ impl RefCounts {
         self.pinned.insert(id);
     }
 
+    pub(crate) fn forget_dead_list(&mut self, id: u32) {
+        self.pinned.remove(&id);
+        if self.pinned.capacity() > 1024 && self.pinned.len() < self.pinned.capacity() / 4 {
+            self.pinned.shrink_to_fit();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_stats(&self) -> (usize, usize) {
+        (self.pinned.len(), self.pinned.capacity())
+    }
+
     pub(crate) fn is_pinned(&self, id: u32) -> bool {
         self.pinned.contains(&id)
     }
@@ -1258,7 +1279,8 @@ impl<'a> Vm<'a> {
                 let mut add = |v| { if counted::tracked(v) { direct.insert(key(v)); } };
                 for &client in self.vm_clients.borrow().iter() { add(Val::object(client)); }
                 for &id in self.world.range_members.borrow().iter() { add(Val::object(id)); }
-                self.world.animations.for_each_value(&mut add);
+                assert!(self.world.animations.for_each_value(&mut add),
+                    "animations busy during quiescent release guard");
                 self.world.ref_counts.borrow_mut().refresh_edges(self);
                 ReleaseGuard { direct, walk: None }
             });
@@ -1338,7 +1360,8 @@ impl<'a> Vm<'a> {
         for &bits in roots {
             walk.reach(Val { tag: (bits >> 32) as u8, data: bits as u32 });
         }
-        self.world.animations.for_each_value(|v| walk.reach(v));
+        assert!(self.world.animations.for_each_value(|v| walk.reach(v)),
+            "animations busy during quiescent guard walk");
         walk.run(|_| {});
         walk
     }
@@ -2000,8 +2023,8 @@ impl<'a> Vm<'a> {
     }
 
     /// World vars, client config sets, active frames and sleeping tasks.
-    fn for_each_root_value(&self, visit: impl FnMut(Val)) {
-        self.for_each_root_value_except(None, visit);
+    fn for_each_root_value(&self, visit: impl FnMut(Val)) -> bool {
+        self.for_each_root_value_except(None, visit)
     }
 
     /// A settle query only cares about its target and the current candidate
@@ -2011,34 +2034,43 @@ impl<'a> Vm<'a> {
         &self,
         direct_frame: Option<&Frame>,
         mut visit: impl FnMut(Val),
-    ) {
+    ) -> bool {
+        let mut complete = true;
         for &value in self.world.initial_fields.values() {
             visit(value);
         }
-        for &value in self.world.dynamic_fields.borrow().values() {
-            visit(value);
-        }
-        for set in self.config_sets.borrow().values() {
-            for &value in set.values() {
+        complete &= visit_root_store(self.world.dynamic_fields.try_borrow(), |fields| {
+            for &value in fields.values() {
                 visit(value);
             }
-        }
-        for outbound in self.outbound.borrow().iter() {
-            if let Outbound::InputPrompt { choices, .. } = outbound {
-                for (_, _, _, value) in choices {
-                    visit(*value);
+        });
+        complete &= visit_root_store(self.config_sets.try_borrow(), |sets| {
+            for set in sets.values() {
+                for &value in set.values() {
+                    visit(value);
                 }
             }
-        }
-        self.stat.borrow().for_each_value(&mut visit);
+        });
+        complete &= visit_root_store(self.outbound.try_borrow(), |outbound| {
+            for item in outbound.iter() {
+                if let Outbound::InputPrompt { choices, .. } = item {
+                    for (_, _, _, value) in choices {
+                        visit(*value);
+                    }
+                }
+            }
+        });
+        complete &= visit_root_store(self.stat.try_borrow(), |stat| stat.for_each_value(&mut visit));
         // A mob with a key/ckey is rooted by BYOND's login table even when no DM
         // variable points at it. The set is maintained at the key/ckey write site,
         // so a query never has to scan every object in a large world.
-        for id in self.world.ref_counts.borrow().keyed_mobs() {
-            if self.heap().kind_of(id) == 0x08 && self.mob_has_key(id) {
-                visit(Val::object(id));
+        complete &= visit_root_store(self.world.ref_counts.try_borrow(), |counts| {
+            for id in counts.keyed_mobs() {
+                if self.heap().kind_of(id) == 0x08 && self.mob_has_key(id) {
+                    visit(Val::object(id));
+                }
             }
-        }
+        });
         with_frames(&self.exec, |frames| {
             for frame in frames {
                 if !direct_frame.is_some_and(|f| std::ptr::eq(f, *frame)) {
@@ -2046,14 +2078,17 @@ impl<'a> Vm<'a> {
                 }
             }
         });
-        for task in self.pending.borrow().iter() {
-            for cont in &task.frames {
-                for_each_frame_value(&cont.f, &mut visit);
-                for &value in &cont.stack {
-                    visit(value);
+        complete &= visit_root_store(self.pending.try_borrow(), |pending| {
+            for task in pending.iter() {
+                for cont in &task.frames {
+                    for_each_frame_value(&cont.f, &mut visit);
+                    for &value in &cont.stack {
+                        visit(value);
+                    }
                 }
             }
-        }
+        });
+        complete
     }
 
     /// Root values for the reachability oracle. Globals are counted by the
@@ -2064,7 +2099,7 @@ impl<'a> Vm<'a> {
         for &value in self.world.globals.borrow().iter() {
             visit(value);
         }
-        self.for_each_root_value_except(Some(direct_frame), &mut visit);
+        let _ = self.for_each_root_value_except(Some(direct_frame), &mut visit);
     }
 
     fn tile_root_owners(&self, memos: &HashMap<u32, Val>, owners: &mut HashSet<u32>) {
@@ -2170,7 +2205,7 @@ impl<'a> Vm<'a> {
         let _ = self.world.byondapi.try_native_roots(&self.exec, &mut see);
         if hit.get() { return Some("native Byondapi reference".into()); }
         let _ = self.world.animations.try_owner_roots(&mut see);
-        self.world.animations.for_each_value(&mut see);
+        let _ = self.world.animations.for_each_value(&mut see);
         if hit.get() { return Some("animation target or step".into()); }
         for task in self.pending.borrow().iter() {
             if task.prompt.as_ref().is_some_and(|p| p.choices.contains(&target)) {
@@ -2427,7 +2462,7 @@ impl<'a> Vm<'a> {
             }
         });
         {
-            for task in self.pending.borrow().iter() {
+            for task in self.pending.try_borrow().ok()?.iter() {
                 for cont in &task.frames {
                     for_each_frame_native_value(&cont.f, &mut visit);
                     if let ResumeAction::PushConst(value) = cont.action {
@@ -2459,6 +2494,7 @@ impl<'a> Vm<'a> {
     fn for_each_borrowed_native_root(&self, mut visit: impl FnMut(Val)) -> Option<()> {
         self.engine.bands.roots(&mut visit)?;
         self.regex_store.try_for_each_value(&mut visit)?;
+        self.savefiles.try_borrow().ok()?.for_each_operation_value(&mut visit);
         // Interned appearance values and animation snapshots are already in the
         // maintained table: appearance interning calls `track_add`, and an
         // animation step calls it when pushed and `track_remove` when released.
@@ -2528,7 +2564,7 @@ impl<'a> Vm<'a> {
             QUERY_DIRECT_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         let roots_start = stats.then(std::time::Instant::now);
-        self.for_each_root_value_except(Some(f), |value| {
+        let mut complete = self.for_each_root_value_except(Some(f), |value| {
             if count_target && key(value) == wanted {
                 outer += 1;
             }
@@ -2545,12 +2581,12 @@ impl<'a> Vm<'a> {
         // held values or suspended frames.
         if let Some(set) = candidates {
             let native_start = stats.then(std::time::Instant::now);
-            let complete = self.for_each_native_root_value(f, frame_roots, |value| {
+            complete &= self.for_each_native_root_value(f, frame_roots, |value| {
                 if is_candidate(value) {
                     root_hits.insert(key(value));
                 }
-            });
-            if complete.is_none() {
+            }).is_some();
+            if !complete {
                 let mut counts = self.world.ref_counts.borrow_mut();
                 for &v in set {
                     root_hits.insert(v);
@@ -2813,10 +2849,17 @@ impl<'a> Vm<'a> {
                     }
                 });
             }
-            self.for_each_root_value(|value| walk.reach(value));
-            let _ = self.for_each_native_root_value(f, frame_roots, |value| walk.reach(value));
+            let mut guard_complete = self.for_each_root_value(|value| walk.reach(value));
+            guard_complete &= self.for_each_native_root_value(f, frame_roots, |value| walk.reach(value)).is_some();
             // walk() already seeded every interned appearance.
-            self.world.animations.for_each_value(&mut |value| walk.reach(value));
+            guard_complete &= self.world.animations.for_each_value(&mut |value| walk.reach(value));
+            if !guard_complete {
+                let mut counts = self.world.ref_counts.borrow_mut();
+                for (tag, id, origin) in candidates {
+                    counts.queue(tag, id, origin);
+                }
+                return;
+            }
             walk.run(|_| {});
             let elapsed = started.elapsed();
             GUARD_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3305,6 +3348,21 @@ mod tests {
         let values: HashSet<_> = std::iter::from_fn(|| pending.pop(false)).map(key).collect();
         assert_eq!(values.len(), 10_002);
         assert_eq!(pending.len, 0);
+    }
+
+    #[test]
+    fn incomplete_root_store_does_not_hide_other_roots_or_report_success() {
+        crate::runtime::with_test_vm(|vm| {
+            let busy = Val { tag: 0x28, data: vm.lists().create(vec![], false) };
+            let visible = Val { tag: 0x28, data: vm.lists().create(vec![], false) };
+            vm.world.dynamic_fields.borrow_mut().insert(1, busy);
+            vm.config_sets.borrow_mut().entry("test".into()).or_default().insert("visible".into(), visible);
+            let _hold = vm.world.dynamic_fields.borrow_mut();
+            let mut seen = Vec::new();
+            assert!(!vm.for_each_root_value(|value| seen.push(value)));
+            assert!(!seen.contains(&busy));
+            assert!(seen.contains(&visible));
+        });
     }
 
     #[test]

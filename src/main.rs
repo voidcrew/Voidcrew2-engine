@@ -5129,13 +5129,21 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         let mut map_window = true;
                         let pre_window_time = flush_immediate_outbound(&mut server, &vm, &mut map_window);
                         refresh_client_huds(&vm, &mut server, &wire_resources);
+                        let housekeeping_elapsed = map_started.elapsed();
                         flush_map_mutations(&mut server, &vm, &wire_resources);
                         sync_client_views(&vm, &mut server, &wire_resources);
                         server.flush_empty_worldstates();
-                        let map_time = map_started.elapsed() + pre_window_time + publish_outbound(&mut server, &vm, map_window);
+                        let map_elapsed = map_started.elapsed();
+                        let cleanup_started = std::time::Instant::now();
+                        let map_time = map_elapsed + pre_window_time + publish_outbound(&mut server, &vm, map_window);
                         drop(map_span);
                         map_busy += map_time;
-                        vm.world.dm_profile.record_sendmaps(map_time);
+                        vm.world.dm_profile.record_sendmaps([
+                            map_started.elapsed().as_secs_f64(),
+                            housekeeping_elapsed.as_secs_f64(),
+                            map_elapsed.saturating_sub(housekeeping_elapsed).as_secs_f64(),
+                            cleanup_started.elapsed().as_secs_f64(),
+                        ]);
                         // TG assigns world.name during MC initialization, well
                         // after the boot snapshot above. DD broadcasts 0x72 on
                         // every assignment, so keep the scene and existing DS

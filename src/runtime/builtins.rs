@@ -1636,79 +1636,158 @@ impl<'a> Vm<'a> {
 
     /// `json_encode(v)`, compact.
     pub(crate) fn json_encode_val(&self, f: &Frame, v: &Val) -> String {
-        self.json_node(f, v, &mut Vec::new()).compact()
+        self.json_encode_with_flags(f, v, 0).unwrap_or_default()
     }
 
-    /// `json_encode(v, JSON_PRETTY_PRINT)`.
-    pub(crate) fn json_encode_pretty(&self, f: &Frame, v: &Val) -> String {
-        self.json_node(f, v, &mut Vec::new()).pretty(0)
+    /// `json_encode(v, flags)`: bit 0 (`1`) is `JSON_PRETTY_PRINT`, bit 1 (`2`)
+    /// is `JSON_STRICT` (non-string keys in associative lists raise
+    /// `"JSON encoding error"`).
+    pub(crate) fn json_encode_with_flags(&self, f: &Frame, v: &Val, flags: i64) -> Result<String, String> {
+        let pretty = (flags & 1) != 0;
+        let strict = (flags & 2) != 0;
+        let node = self.json_node(f, v, 0, strict, &mut Vec::new())?;
+        Ok(if pretty { node.pretty(0) } else { node.compact() })
     }
 
     /// A value as BYOND's JSON. A list with associated values (and every alist) is an
     /// object with one entry per item, so duplicate keys repeat; other lists are arrays.
-    /// Keys are text except numbers, which dd.exe writes bare (`{5:null}`). Numbers are
-    /// written as `"[x]"` writes them (6 significant digits), NaN and infinities as
-    /// `{"__number__":"NaN"}` objects, a matrix as the array of its six components, and
-    /// a list inside itself as null. Other values are written as their text
-    /// (`"/obj/item"`, `"the chair"`). `open` holds the lists being written.
-    fn json_node(&self, f: &Frame, v: &Val, open: &mut Vec<u32>) -> JsonNode {
-        // BYOND's JSON string writer consumes text-macro pairs. tgui titles
-        // contain an \improper area name, and DD sends no marker in the JSON.
-        let text = |s: String| {
-            let s = strip_text_markers(&s);
-            JsonNode::Raw(serde_json::to_string(s.as_ref()).unwrap_or_else(|_| "\"\"".into()))
-        };
+    /// `.vars` proxy lists always encode as JSON objects (skipping `"vars"`).
+    /// Keys are text except numbers, which dd.exe writes bare (`{5:null}`) unless
+    /// `JSON_STRICT` is set (which raises `"JSON encoding error"` for any non-string key).
+    /// Numbers are written as `"[x]"` writes them (6 significant digits), NaN and infinities
+    /// as `{"__number__":"NaN"}` objects (values only; bare float format as keys), a matrix
+    /// as an inline 6-element array, filters as parameter objects, and recursion past depth
+    /// 20 or back into an already-open container as `null`.
+    fn json_node(
+        &self,
+        f: &Frame,
+        v: &Val,
+        depth: usize,
+        strict: bool,
+        open: &mut Vec<u32>,
+    ) -> Result<JsonNode, String> {
+        if depth >= 20 {
+            return Ok(JsonNode::Raw("null".into()));
+        }
+        let text = |s: &str| JsonNode::Raw(json_encode_string(s));
         match v.tag {
-            0x00 => JsonNode::Raw("null".into()),
+            0x00 => Ok(JsonNode::Raw("null".into())),
             0x2A => {
                 let x = v.as_f32();
                 if x.is_nan() {
-                    JsonNode::Special(if x.is_sign_negative() { "-NaN" } else { "NaN" })
+                    Ok(JsonNode::Special(if x.is_sign_negative() { "-NaN" } else { "NaN" }))
                 } else if x.is_infinite() {
-                    JsonNode::Special(if x < 0.0 { "-Infinity" } else { "Infinity" })
+                    Ok(JsonNode::Special(if x < 0.0 { "-Infinity" } else { "Infinity" }))
                 } else {
-                    JsonNode::Raw(format_val(v, self.strings))
+                    Ok(JsonNode::Raw(format_val(v, self.strings)))
                 }
             }
-            0x06 => text(self.string_of(v.data)),
-            0x28 if *v == LIST_TYPE => text("/list".into()),
-            0x28 if open.contains(&v.data) || open.len() >= 256 => JsonNode::Raw("null".into()),
+            0x06 => Ok(text(&self.string_of(v.data))),
+            0x28 if *v == LIST_TYPE => Ok(text("/list")),
+            0x28 if open.contains(&v.data) => Ok(JsonNode::Raw("null".into())),
             0x28 => {
+                let proxy_opt = f.world.vars_proxies.borrow().get(&v.data).copied();
+                if let Some(proxy) = proxy_opt {
+                    let items = f.list_keys(v.data);
+                    open.push(v.data);
+                    let mut entries = Vec::with_capacity(items.len());
+                    for key in &items {
+                        if key.tag == 0x06 && key.data == f.world.vars_id {
+                            continue;
+                        }
+                        let name = match self.json_node(f, key, depth + 1, strict, open) {
+                            Ok(n) => n.compact(),
+                            Err(e) => {
+                                open.pop();
+                                return Err(e);
+                            }
+                        };
+                        if let VarProxy::Obj(owner) = proxy {
+                            let old = f.cache.get();
+                            f.set_cache(Val::object(owner));
+                            self.ensure_overlay_list(f, &Var::Field(key.data));
+                            f.set_cache(old);
+                        }
+                        let value = vars_value(f, proxy, key.data);
+                        let val_node = match self.json_node(f, &value, depth + 1, strict, open) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                open.pop();
+                                return Err(e);
+                            }
+                        };
+                        entries.push((name, val_node));
+                    }
+                    open.pop();
+                    return Ok(JsonNode::Object(entries));
+                }
                 let lists = f.lists();
                 let items = f.list_keys(v.data);
-                let has_values = lists.is_alist(v.data) || lists.has_associations(v.data);
+                let is_alist = lists.is_alist(v.data);
+                let has_assoc = is_alist || lists.has_associations(v.data);
+                let has_values = has_assoc && (is_alist || self.known_filter_list_owner(*v).is_none());
                 open.push(v.data);
-                let node = if !has_values {
-                    JsonNode::Array(items.iter().map(|x| self.json_node(f, x, open)).collect())
+                let res = if !has_values {
+                    let mut elems = Vec::with_capacity(items.len());
+                    for x in &items {
+                        elems.push(self.json_node(f, x, depth + 1, strict, open)?);
+                    }
+                    Ok(JsonNode::Array(elems))
                 } else {
-                    JsonNode::Object(items.iter().map(|key| {
+                    let mut entries = Vec::with_capacity(items.len());
+                    for key in &items {
                         let name = match key.tag {
-                            0x2A => self.json_node(f, key, open).compact(),
-                            0x06 => {
-                                let key_text = self.string_of(key.data);
-                                let key = strip_text_markers(&key_text);
-                                serde_json::to_string(key.as_ref()).unwrap_or_default()
+                            0x06 => self.json_node(f, key, depth + 1, strict, open)?.compact(),
+                            0x2A => {
+                                if strict {
+                                    return Err("JSON encoding error".into());
+                                }
+                                format_val(key, self.strings)
                             }
                             _ => {
+                                if strict {
+                                    return Err("JSON encoding error".into());
+                                }
                                 // Non-string keys are converted to text before BYOND's
                                 // JSON string writer, so consume markers here too.
                                 // DD stringifies an object key as its bare name,
                                 // unlike its value path (which adds an article).
                                 let rendered = self.render_interpolation(*key, 0, 0);
-                                let key_text = strip_text_markers(&rendered);
-                                serde_json::to_string(key_text.as_ref()).unwrap_or_default()
+                                json_encode_string(&rendered)
                             }
                         };
                         let value = lists.get(v.data, *key).unwrap_or_else(Val::null);
-                        (name, self.json_node(f, &value, open))
-                    }).collect())
+                        let val_node = self.json_node(f, &value, depth + 1, strict, open)?;
+                        entries.push((name, val_node));
+                    }
+                    Ok(JsonNode::Object(entries))
                 };
                 open.pop();
-                node
+                res
+            }
+            0x29 if self.is_filter(*v) => {
+                let params = self.filter_json_entries(f, *v);
+                let mut entries = Vec::with_capacity(params.len());
+                for (k, val) in params {
+                    let k_node = if depth + 1 >= 20 {
+                        "null".to_owned()
+                    } else {
+                        json_encode_string(&k)
+                    };
+                    let val_node = self.json_node(f, &val, depth + 1, strict, open)?;
+                    entries.push((k_node, val_node));
+                }
+                Ok(JsonNode::Object(entries))
             }
             _ => match self.matrix_components(f, *v) {
-                Some(m) => JsonNode::Inline(m.iter().map(|&x| self.json_node(f, &Val::num(x), open)).collect()),
-                None => text(self.render_interpolation(*v, 1, 0)),
+                Some(m) => {
+                    let mut elems = Vec::with_capacity(6);
+                    for &x in &m {
+                        elems.push(self.json_node(f, &Val::num(x), depth, strict, open)?);
+                    }
+                    Ok(JsonNode::Inline(elems))
+                }
+                None => Ok(text(&self.render_interpolation(*v, 1, 0))),
             },
         }
     }
@@ -2107,6 +2186,46 @@ fn matrix_interpolate(m: [f32; 6], n: [f32; 6], t: f32) -> [f32; 6] {
     [turned[0], turned[1], lerp(m[2], n[2]), turned[3], turned[4], lerp(m[5], n[5])]
 }
 
+/// Encode a string into BYOND's ASCII-only JSON string literal: consumes text-macro
+/// markers, stops at NUL, escapes control characters `< 0x20` (`\b`, `\t`, `\n`, `\f`,
+/// `\r`, or `\udcXX` for other controls), leaves printable ASCII `0x20..=0x7f` (except
+/// `"` and `\`) literal, and escapes non-ASCII code points `>= 0x80` as lowercase
+/// `\uXXXX` (with UTF-16 surrogate pairs for code points `>= 0x10000`).
+pub(crate) fn json_encode_string(s: &str) -> String {
+    use std::fmt::Write;
+    let stripped = strip_text_markers(s);
+    let mut out = String::with_capacity(stripped.len() + 2);
+    out.push('"');
+    for ch in stripped.chars() {
+        let cp = ch as u32;
+        match ch {
+            '\0' => break,
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0c' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            _ if cp < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", 0xdc00 | cp);
+            }
+            _ if cp < 0x80 => out.push(ch),
+            _ if cp < 0x10000 => {
+                let _ = write!(out, "\\u{cp:04x}");
+            }
+            _ => {
+                let u = cp - 0x10000;
+                let hi = 0xd800 | ((u >> 10) & 0x3ff);
+                let lo = 0xdc00 | (u & 0x3ff);
+                let _ = write!(out, "\\u{hi:04x}\\u{lo:04x}");
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// BYOND's JSON output, which isn't always valid JSON (repeated keys, bare number keys),
 /// so it is built as its own tree rather than a `serde_json::Value`.
 pub(crate) enum JsonNode {
@@ -2172,5 +2291,20 @@ impl JsonNode {
             }
             JsonNode::Special(name) => format!("{{\"__number__\":\" {name}\"}}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod json_encode_tests {
+    use super::json_encode_string;
+
+    #[test]
+    fn encodes_ascii_json_with_controls_surrogates_and_macro_stripping() {
+        assert_eq!(json_encode_string("a/b'c\"d\\e"), "\"a/b'c\\\"d\\\\e\"");
+        assert_eq!(json_encode_string("\x01\x08\t\n\x0b\x0c\r\x1f\x7f"), "\"\\udc01\\b\\t\\n\\udc0b\\f\\r\\udc1f\x7f\"");
+        assert_eq!(json_encode_string("é€中"), "\"\\u00e9\\u20ac\\u4e2d\"");
+        assert_eq!(json_encode_string("😀"), "\"\\ud83d\\ude00\"");
+        assert_eq!(json_encode_string("hi\0tail"), "\"hi\"");
+        assert_eq!(json_encode_string("\u{fffd}\u{16}AI Upload"), "\"AI Upload\"");
     }
 }

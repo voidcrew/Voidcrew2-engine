@@ -958,7 +958,7 @@ impl Vm<'_> {
         self.regex_store.remove(id);
         self.database_store.forget(id);
         self.builtin_types.borrow_mut().remove(&id);
-        self.savefiles.borrow_mut().remove(&id);
+        self.savefiles.borrow_mut().remove(&id, &self.world.ref_counts);
         expired
     }
 

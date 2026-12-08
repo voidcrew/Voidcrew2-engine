@@ -355,6 +355,10 @@ impl<'a> Vm<'a> {
             _ => false,
         };
 
+        // A hook can delete the mover; do not reinsert a dead slot or run post-move hooks.
+        if !matches!(object_tag(f, src.data), 0x08 | 0x09) {
+            return Ok(Val::num(0.0));
+        }
         set_loc(f, src.data, new_loc);
         if explicit_step || cur_sx != 0 || cur_sy != 0 {
             write_steps(next_sx, next_sy);

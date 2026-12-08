@@ -83,7 +83,7 @@ fn defaults(kind: &str) -> &'static [(&'static str, Default)] {
             ("radius", Num(0.0)), ("falloff", Num(1.0)), ("flags", Num(0.0)),
         ],
         "alpha" => &[("x", Num(0.0)), ("y", Num(0.0)), ("flags", Num(0.0))],
-        "displace" => &[("x", Num(0.0)), ("y", Num(0.0)), ("size", Num(0.0))],
+        "displace" => &[("x", Num(0.0)), ("y", Num(0.0)), ("flags", Num(0.0)), ("size", Num(0.0))],
         "color" => &[("space", Num(0.0))],
         "radial_blur" => &[("x", Num(0.0)), ("y", Num(0.0)), ("size", Num(1.0)), ("offset", Num(0.0))],
         "angular_blur" => &[("x", Num(0.0)), ("y", Num(0.0)), ("size", Num(0.01)), ("offset", Num(0.0))],
@@ -624,6 +624,52 @@ impl Vm<'_> {
         f.heap().own_fields(v.data, &mut params);
         params.retain(|(id, _)| !hidden.contains(id));
         params
+    }
+
+    /// Filter fields for `json_encode(filter)`: `"type"`, optional non-empty
+    /// `"name"`, then each parameter of that filter type in BYOND's built-in
+    /// parameter order (including unset slots with their engine defaults).
+    pub(crate) fn filter_json_entries(&self, f: &Frame, v: Val) -> Vec<(String, Val)> {
+        let mut out = Vec::new();
+        let kind = self.filter_type_name(v);
+        if !kind.is_empty() {
+            let ty = self.field_by_name(v, "type").unwrap_or_else(|| Val {
+                tag: 0x06,
+                data: self.alloc_string(kind.clone()),
+            });
+            out.push(("type".to_owned(), ty));
+        }
+        if let Some(name) = self.field_by_name(v, "name") {
+            if matches!(name.tag, 0x06 | 0x0d) && !self.string_of(name.data).is_empty() {
+                out.push(("name".to_owned(), name));
+            }
+        }
+        let param_names: &[&str] = match kind.as_str() {
+            "blur" => &["size"],
+            "outline" => &["color", "flags", "size"],
+            "drop_shadow" => &["x", "y", "color", "size", "offset"],
+            "motion_blur" => &["x", "y"],
+            "wave" => &["x", "y", "flags", "size", "offset"],
+            "ripple" => &["x", "y", "repeat", "falloff", "flags", "size", "radius"],
+            "alpha" => &["icon", "x", "y", "flags", "render_source"],
+            "displace" => &["icon", "x", "y", "flags", "size", "render_source"],
+            "color" => &["color", "space"],
+            "radial_blur" => &["x", "y", "size", "offset"],
+            "angular_blur" => &["x", "y", "size", "offset"],
+            "rays" => &["density", "x", "y", "color", "flags", "size", "offset", "threshold", "factor"],
+            "layer" => &["icon", "x", "y", "transform", "color", "blend_mode", "flags", "render_source"],
+            "bloom" => &["size", "offset", "threshold"],
+            _ => &[],
+        };
+        for &param in param_names {
+            let id = self.alloc_string(param.to_owned());
+            let mut val = self.filter_read(f, v, id).unwrap_or_else(|_| Val::null());
+            if (param == "render_source" || (kind == "displace" && param == "icon")) && val.tag == 0x00 {
+                val = Val { tag: 0x06, data: self.alloc_string(String::new()) };
+            }
+            out.push((param.to_owned(), val));
+        }
+        out
     }
 
     fn filter_name(&self, v: Val) -> String {

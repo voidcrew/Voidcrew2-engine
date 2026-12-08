@@ -14,7 +14,7 @@ successful run's time to MC init is shown as the ETA.
 It stops the boot itself, and says why, when:
   - MC init finishes (exit 0; --keep-running lets it continue),
   - proc calls stay under --stall-rate per second for --stall-sec seconds
-    while MC init is unfinished (exit 3, with the chain it was stuck in),
+    without tick or object progress while MC init is unfinished (exit 3),
   - --max-sec of wall time pass (exit 4),
   - the process exits by itself (its exit code).
 
@@ -40,6 +40,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from winproc import popen  # noqa: E402  (no console windows)
 from checkout import sibling  # noqa: E402
 STATE = Path(tempfile.gettempdir()) / "rustyond-boot-last.json"
+
+
+class StallMonitor:
+    def __init__(self, min_rate, timeout):
+        self.min_rate = min_rate
+        self.timeout = timeout
+        self.activity = None
+        self.slow_since = None
+
+    def stalled(self, vm, rate, now):
+        activity = (vm.get("tick"), vm.get("object_slots"), vm.get("live_objects"))
+        if activity != self.activity:
+            self.activity = activity
+            self.slow_since = None
+        if rate is None or rate >= self.min_rate:
+            self.slow_since = None
+            return False
+        if self.slow_since is None:
+            self.slow_since = now
+        return now - self.slow_since >= self.timeout
 
 
 def main():
@@ -126,7 +146,7 @@ def main():
     start = time.monotonic()
     last_print = 0.0
     last_calls, last_calls_t = None, start
-    slow_since = None
+    stall = StallMonitor(args.stall_rate, args.stall_sec)
     verdict, code = None, None
     while True:
         time.sleep(0.5)
@@ -160,16 +180,12 @@ def main():
             verdict, code = f"process exited with {proc.returncode}", proc.returncode
             break
         if not mc and rate is not None and wall > args.stall_sec:
-            if rate < args.stall_rate:
-                slow_since = slow_since or now
-                if now - slow_since >= args.stall_sec:
-                    chain = " > ".join((vm.get("chain") or [])[-4:]) or "(no active chain: waiting on sleeping tasks)"
-                    verdict, code = (f"STALL: under {args.stall_rate:.0f} proc calls/s for {args.stall_sec:.0f} s at tick "
-                                     f"{vm.get('tick')} phase={(p or {}).get('phase')} in {chain}; "
-                                     f"rerun with --profile to see where the time goes"), 3
-                    break
-            else:
-                slow_since = None
+            if stall.stalled(vm, rate, now):
+                chain = " > ".join((vm.get("chain") or [])[-4:]) or "(no active chain: waiting on sleeping tasks)"
+                verdict, code = (f"STALL: under {args.stall_rate:.0f} proc calls/s with no tick/object progress for "
+                                 f"{args.stall_sec:.0f} s at tick {vm.get('tick')} phase={(p or {}).get('phase')} "
+                                 f"in {chain}; rerun with --profile to see where the time goes"), 3
+                break
         if wall > args.max_sec:
             verdict, code = f"gave up after {args.max_sec:.0f} s at tick {vm.get('tick')}", 4
             break
