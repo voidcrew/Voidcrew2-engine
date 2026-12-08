@@ -2105,6 +2105,9 @@ fn prompt_value(vm: &Vm<'_>, server: &mut net::server::Server, answer: net::mess
 fn flush_login_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
     server.declare_vm_resources(vm);
     for action in vm.take_outbound() {
+        if matches!(action, Outbound::ClientBind { .. }) {
+            server.flush_login_images(vm);
+        }
         deliver_outbound(server, vm, action);
     }
 }

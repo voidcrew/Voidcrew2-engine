@@ -910,6 +910,8 @@ struct MapLink {
     /// The view origin last sent in `0x0007` flags 0x08/0x10 and the
     /// `0x0008` header.
     view_origin_sent: (u16, u16),
+    /// Compact area ref last sent for the eye's turf in `0x0007` (`flags & 0x40`).
+    area_sent: Option<u32>,
     /// Whether this link's live `0x003b` currently carries the
     /// `EYE_PERSPECTIVE` FormatFlags bit.
     perspective_sent: bool,
@@ -1164,6 +1166,7 @@ impl MapLink {
             cache_centre: None,
             vision_sent: VisionSent::fresh(),
             view_origin_sent: (0, 0),
+            area_sent: None,
             perspective_sent: false,
             self_record_sent: false,
             self_bare_pending: false,
@@ -1604,6 +1607,20 @@ impl MapLink {
         if let Some(now) = world.view_origin_clamped(x, y, view) {
             self.view_origin_sent = now;
         }
+    }
+
+    /// Return whether the eye's turf entered a different area than last sent,
+    /// ensuring that area's appearance has been published and recording it.
+    fn take_area_change(&mut self, world: &WireWorld, x: u16, y: u16, z: u16) -> bool {
+        let area_ref = world.eye_area_ref(x, y, z);
+        let changed = self.area_sent != Some(area_ref);
+        if changed {
+            if let Some(appid) = world.area_appids.get(area_ref) {
+                self.ensure_appid(world, appid);
+            }
+            self.area_sent = Some(area_ref);
+        }
+        changed
     }
 
     /// Send the map cache centred on `(x, y, z)` in full (`0x0061`/`0x0020`)
@@ -2303,7 +2320,13 @@ impl Client {
         let mut expired = 0usize;
         let mut freed_pushed = 0usize;
         let map = &mut self.map;
-        self.transfers.retain(|_, t| {
+        self.transfers.retain(|&rid, t| {
+            // An empty `##action=load_rsc` offer holds a 20-byte static payload
+            // (0 heap bytes) and gates queued pushed offers while the client has
+            // not pulled it. Stock keeps it open until pulled or link close.
+            if t.is_load_rsc && rid == u32::MAX && t.held_file_bytes == 0 {
+                return true;
+            }
             // TCP may accept the last packet into its kernel buffer well
             // before the peer receives it. Budget transit at 4 KiB/s in
             // addition to the idle timeout. Initial idle offers still use 60s.
@@ -3741,6 +3764,7 @@ impl Server {
                 client.reset_records();
                 client.cache = None;
                 client.cache_centre = None;
+                client.area_sent = None;
                 client.areas_bound.clear();
             }
             // The replacement snapshot owns a different player appid and name.
@@ -4490,7 +4514,7 @@ impl Server {
     ) {
         use super::images::{client_image_objects, replay, Event, Held, Out, Record};
         let ready: Vec<(usize, u64, u32)> = self.clients.iter().enumerate()
-            .filter(|(_, c)| c.phase == Phase::Active && c.sent_refresh)
+            .filter(|(_, c)| c.phase == Phase::Active && (c.sent_refresh || c.selfref_sent))
             .filter_map(|(i, c)| c.vm_client.map(|id| (i, c.conn_id, id)))
             .collect();
         let live: HashSet<u64> = ready.iter().map(|&(_, conn, _)| conn).collect();
@@ -4693,6 +4717,34 @@ impl Server {
     /// create, even though those frames come from different queues.
     pub fn flush_images_then_animations(&mut self, vm: &Vm<'_>) {
         self.flush_images_and_selected_animations(vm, false);
+    }
+
+    /// Flush plain `client.images` additions recorded during `mob/Login()`
+    /// right before `0x0009`/`0x0038` (`Outbound::ClientBind`), matching
+    /// stock's login order and avoiding a trailing empty `0x0008`/`0x0007`
+    /// map-table refresh after `send_world_burst`.
+    pub fn flush_login_images(&mut self, vm: &Vm<'_>) {
+        let config = Arc::clone(&self.config);
+        let plain = vm.take_plain_image_events();
+        let dirty = self.image_dirty_connections(&plain, &[]);
+        self.refresh_client_images_events(vm, &config.resources, plain);
+        self.flush_image_frames();
+        if let Some(world) = self.world.as_mut() {
+            self.images.finish_publication(
+                world,
+                vm.take_deleted_wire_images(),
+                |object| vm.released_wire_image(object),
+            );
+        }
+        let desired = self.world.as_ref()
+            .map(|world| desired_image_children(vm, world, &self.images.held))
+            .unwrap_or_default();
+        self.reconcile_image_children(&desired);
+        self.flush_image_child_deltas();
+        if let Some(world) = &mut self.world {
+            self.image_child_looks.finish(world, &desired);
+        }
+        self.send_map_table_refresh(dirty);
     }
 
     pub fn flush_between_tick_image_animations(&mut self, vm: &Vm<'_>) {
@@ -7972,6 +8024,7 @@ impl Server {
         // The boot `0x0008` header and this frame both carry the origin.
         c.view_origin_sent = (0, 0);
         c.note_view_origin(snapshot, x, y, viewport);
+        c.area_sent = Some(snapshot.eye_area_ref(x, y, z));
         // Other mobs live in the mob table, which only `0x0007` addresses; send
         // them once the client's own eye frame has gone out.
         c.send_frames(mob_frames);
@@ -7984,7 +8037,17 @@ impl Server {
             eprintln!("{line}");
         }
         c.last_keepalive = Instant::now();
+        let saved_image_children = std::mem::take(&mut c.image_children);
+        let saved_image_held: Vec<((Table, u32), Held)> = saved_image_children
+            .values()
+            .filter_map(|key| c.held.get(key).map(|&h| (*key, h)))
+            .collect();
         c.reset_records();
+        for (key, held) in saved_image_held {
+            c.held.insert(key, held);
+            c.held_by_object.insert(held.object, key);
+        }
+        c.image_children = saved_image_children;
         for o in &map_items {
             c.hold(super::ids::Table::for_kind(o.kind), o);
         }
@@ -14685,5 +14748,151 @@ mod tests {
         let first_verb = got.iter().position(|(t, _)| *t == 0x0011).unwrap();
         let first_app = got.iter().position(|(t, _)| *t == S2C_APPEARANCE).unwrap();
         assert!(first_verb < first_app, "0x0011 must precede the 0x0026 appearance that references it");
+    }
+
+    #[test]
+    fn empty_load_rsc_does_not_expire_and_keeps_pushed_offers_queued() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            resources: vec![ResourceFile::new("icons/a.dmi", vec![1, 2, 3])],
+            ..ServerConfig::default()
+        }).unwrap();
+        let (mut c, _peer) = loopback_client();
+        c.phase = Phase::Active;
+        c.key = Some(42);
+        c.vm_client = Some(10);
+        server.clients.push(c);
+
+        // Offer empty load_rsc (rid = u32::MAX, held_file_bytes = 0) and a queued pushed file.
+        server.offer_empty_load_rsc(0);
+        server.send_file(&[10], None, 0, "typing_indicator.html", "##action=output_file", b"hi".to_vec(), None);
+        assert_eq!(server.clients[0].transfers.len(), 1);
+        assert_eq!(server.clients[0].waiting_offers.len(), 1);
+
+        // Advancing well past the 60s transfer idle timeout must not expire empty load_rsc.
+        let future = Instant::now() + Duration::from_secs(120);
+        let expired = server.clients[0].expire_transfers(future, Duration::from_secs(60));
+        assert_eq!(expired, 0);
+        assert!(server.clients[0].transfers.contains_key(&u32::MAX));
+        server.clients[0].resume_offers(server.config.limits.max_active_transfers);
+        assert_eq!(server.clients[0].waiting_offers.len(), 1, "pushed file stays queued until empty load_rsc is pulled");
+    }
+
+    #[test]
+    fn worldstate_sets_f40_when_eye_changes_area_and_omits_within_same_area() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        }).unwrap();
+        let mut world = crate::net::wire::capture_world_for_tests();
+        let w = usize::from(world.width);
+        let h = usize::from(world.height);
+        let mut areas = vec![1u32; w * h];
+        // Put tile (6, 5) in area 2 while (5, 5) and (5, 6) are in area 1.
+        areas[5 * w + 6] = 2;
+        world.turf_area_index = vec![areas].into();
+        world.area_appids = vec![(0, 1), (1, 101), (2, 102)].into();
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+
+        let mut peer = MockClient::login(&mut server, addr);
+        let conn = server.clients[0].conn_id;
+        let target = ViewTarget {
+            mob: 900, eye: 900, pos: Some((5, 5, 0)), dir: 2,
+            view: (0, 0), eye_perspective: false, mob_mapped: true,
+        };
+        assert!(server.bind_target(conn, target, None));
+        server.poll(Duration::ZERO).unwrap();
+        let init = peer.read_until(S2C_WORLDSTATE);
+        let init_ws = init.iter().rev().find(|(t, _)| *t == S2C_WORLDSTATE).unwrap();
+        assert_ne!(init_ws.1[0] & 0x40, 0, "initial 0x0007 carries 0x40 area block");
+        assert_eq!(server.clients[0].area_sent, Some(1));
+
+        // Moving within area 1 ((5,5) -> (5,6)) omits 0x40.
+        let snapshot = server.world.clone().unwrap();
+        assert!(server.clients[0].moved(Some(&snapshot), 900, (5, 6, 0), 1));
+        server.poll(Duration::ZERO).unwrap();
+        let same_area = peer.read_until(S2C_WORLDSTATE);
+        let ws1 = same_area.iter().rev().find(|(t, _)| *t == S2C_WORLDSTATE).unwrap();
+        assert_eq!(ws1.1[0] & 0x40, 0, "moving within same area must omit 0x40");
+
+        // Stepping into area 2 ((5,6) -> (6,5)) sets 0x40 with (4, area_ref=2, area_appid=102).
+        assert!(server.clients[0].moved(Some(&snapshot), 900, (6, 5, 0), 4));
+        server.poll(Duration::ZERO).unwrap();
+        let diff_area = peer.read_until(S2C_WORLDSTATE);
+        let ws2 = diff_area.iter().rev().find(|(t, _)| *t == S2C_WORLDSTATE).unwrap();
+        assert_ne!(ws2.1[0] & 0x40, 0, "crossing into area 2 must set 0x40");
+        let needle = [4u8, 2, 0, 0, 0, 102, 0, 0, 0];
+        assert!(ws2.1.windows(needle.len()).any(|w| w == needle));
+        assert_eq!(server.clients[0].area_sent, Some(2));
+
+        // Teleporting back to area 1 ((6,5) -> (5,5)) sets 0x40 with (4, area_ref=1, area_appid=101).
+        server.clients[0].teleport(&snapshot, 900, (5, 5, 0), true);
+        server.poll(Duration::ZERO).unwrap();
+        let tele = peer.read_until(S2C_WORLDSTATE);
+        let ws3 = tele.iter().rev().find(|(t, _)| *t == S2C_WORLDSTATE).unwrap();
+        assert_ne!(ws3.1[0] & 0x40, 0, "teleporting into area 1 must set 0x40");
+        let needle1 = [4u8, 1, 0, 0, 0, 101, 0, 0, 0];
+        assert!(ws3.1.windows(needle1.len()).any(|w| w == needle1));
+    }
+
+    #[test]
+    fn login_images_flush_before_client_bind_without_post_burst_empty_refresh() {
+        use super::super::images::S2C_IMAGE_CREATE;
+        crate::runtime::with_test_vm(|vm| {
+            let mob_class = vm.class_paths.iter().position(|p| p == "/mob").unwrap() as u32;
+            let img_class = vm.class_paths.iter().position(|p| p == "/image").unwrap() as u32;
+            let mob = vm.heap().alloc(mob_class, &[]);
+            let client_id = vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]);
+            vm.set_field_by_name(Val::object(client_id), "mob", Val::object(mob));
+            let img = vm.heap().alloc(img_class, &[(vm.type_field, Val { tag: 0x3f, data: img_class })]);
+            let list_id = vm.lists().create(Vec::new(), false);
+            vm.register_client_images(client_id, list_id);
+            let frame = vm.standalone_frame(Val::object(mob), 0);
+            vm.client_images_add(&frame, list_id, Val::object(img)).unwrap();
+
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..ServerConfig::default()
+            }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let (mut c, _peer) = loopback_client();
+            c.phase = Phase::Active;
+            c.key = Some(77);
+            c.header_sent = true;
+            c.skin_sent = true;
+            c.vm_client = Some(client_id);
+            server.clients.push(c);
+
+            // Simulate /client/New ..(): ClientSelfRef -> mob/Login image -> flush_login_images -> ClientBind.
+            server.emit_login_selfref(client_id, mob);
+            server.flush_login_images(vm);
+            server.emit_login_bind(vm, client_id, mob);
+            let pre_burst = plain_frames(&server.clients[0]);
+            server.clients[0].out.clear();
+            let pos = |t: u16| pre_burst.iter().position(|(k, _)| *k == t).unwrap();
+            assert!(pos(S2C_SELFREF) < pos(S2C_IMAGE_CREATE), "0x0033 must follow 0x0071");
+            assert!(pos(S2C_IMAGE_CREATE) < pos(S2C_REFBIND), "0x0033 must precede 0x0009");
+            assert!(pos(S2C_REFBIND) < pos(S2C_CLIENTBIND), "0x0009 must precede 0x0038");
+            assert!(
+                !pre_burst.iter().any(|(t, b)| (*t == S2C_INVIEW || *t == S2C_WORLDSTATE) && b == &EMPTY_TABLE_BODY),
+                "pre-burst flush_login_images must not send empty map-table refresh"
+            );
+
+            // World burst followed by regular flush_images_then_animations emits no trailing empty 0x0008/0x0007.
+            let target = ViewTarget {
+                mob, eye: mob, pos: Some((5, 5, 0)), dir: 2,
+                view: (0, 0), eye_perspective: false, mob_mapped: true,
+            };
+            let conn = server.clients[0].conn_id;
+            assert!(server.bind_target(conn, target, None));
+            server.clients[0].out.clear();
+            server.flush_images_then_animations(vm);
+            let post_burst = plain_frames(&server.clients[0]);
+            assert!(
+                !post_burst.iter().any(|(t, b)| (*t == S2C_INVIEW || *t == S2C_WORLDSTATE) && b == &EMPTY_TABLE_BODY),
+                "post-burst flush must not emit spurious empty 0x0008/0x0007 after login images: {post_burst:?}"
+            );
+        });
     }
 }

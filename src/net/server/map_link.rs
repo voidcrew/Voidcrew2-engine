@@ -341,6 +341,7 @@ impl MapLink {
         if bounds_changed {
             delta.force_eye = true;
         }
+        delta.area_changed = self.take_area_change(world, x, y, z);
         let self_appid = self.self_appearance_appid(Some(world), target.mob, dir);
         let (record, mode) = if only_bounds {
             (self.self_rec, SelfRecordMode::Empty)
@@ -488,7 +489,8 @@ impl MapLink {
         self.follow_eye(world, x, y, z, view);
         self.send_view_origin(world, x, y, view);
         self.sync_objects(world, None);
-        let delta = self.take_vision(&eye, Some(prev));
+        let mut delta = self.take_vision(&eye, Some(prev));
+        delta.area_changed = self.take_area_change(world, x, y, z);
         let (record, mode) = self.take_self_record(Some(world), id, eye_atom);
         let worldstate = world.teleport_worldstate_body_with_eye(
             (x, y, z),
@@ -610,7 +612,8 @@ impl MapLink {
         // Send any refreshed eye map record before the `0x0007` that may have
         // to replace the mob's self record because of it.
         self.sync_objects(snapshot, None);
-        let delta = self.take_vision(&eye, Some(prev_position));
+        let mut delta = self.take_vision(&eye, Some(prev_position));
+        delta.area_changed = self.take_area_change(snapshot, x, y, z);
         let (record, mode) = self.take_self_record(Some(snapshot), mob, eye_atom);
         self.send(
             S2C_WORLDSTATE,

@@ -142,6 +142,7 @@ impl MapLink {
         p.view = self.view.clone();
         p.cache = self.cache;
         p.cache_centre = self.cache_centre;
+        p.area_sent = self.area_sent;
         p.perspective_sent = self.perspective_sent;
         p.self_mob = self.self_mob;
         p.self_rec = self.self_rec;
