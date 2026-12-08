@@ -312,22 +312,25 @@ fn recorded_map_streams() {
     // Digest of each complete queue stream captured before splitting the sender.
     // The two teleports of mob 800 now retain its eye word (zero) instead of
     // setting gender bit 0x80. Only connection 20's stream contains them.
+    // Checkpoint digests include `ClientView`'s Debug representation, which now
+    // records per-side overscan `margin: [u16; 4]`; all three wire streams stay
+    // byte-identical.
     use sha1::{Digest, Sha1};
     for (id, expected_stream, expected_checkpoints) in [
         (
             20,
             "3bcab50f346f0f7d098a50413bfcbd3ba98c37cf",
-            "9e7d6d0e0a3ee38d6e3992e4fafce3da3fb2b90e",
+            "e3ef73d913e5ee888881ebff46b02324ee8e1ea2",
         ),
         (
             21,
             "c38d0aec22d806774e18fb2134ea18698613ec13",
-            "a87b8ecce00b8e62e4f581af686df954a268af3b",
+            "6468032dec7f0063293d49e1cad8cdcdb6aa9d82",
         ),
         (
             22,
             "8d4dcbdffe34df7eef57a68b2d9904955ef24f6c",
-            "40d9fb7356708f7df46a88d58249b963ecd3aadf",
+            "9d584e38f9e168126ebec8dcbf2445bb712a38b0",
         ),
     ] {
         let mut stream = Sha1::new();
