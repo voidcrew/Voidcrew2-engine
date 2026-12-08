@@ -268,6 +268,9 @@ impl Vm<'_> {
                 return format!("[0x{:x}]", (1 << 24) | cell);
             }
         }
+        if v.tag == super::appearance::APPEARANCE {
+            self.exec.appearance_ref_used.set(true);
+        }
         let id = if v.tag == super::icons::PIXELS { self.lent_icon_id(v.data) } else { v.data };
         let kind = self.ref_type_id(v);
         let lent = &self.world.lent_ids;
@@ -360,7 +363,10 @@ impl Vm<'_> {
                 }
                 return Val::null();
             }
-            super::appearance::APPEARANCE => self.appearances.borrow().entries.get(id as usize).is_some(),
+            super::appearance::APPEARANCE => {
+                self.exec.appearance_ref_used.set(true);
+                self.appearances.borrow().entries.get(id as usize).is_some()
+            }
             0x01 if self.world.tiles.is_some() => {
                 if let Some(layout) = self.world.lent_ids.turf_layout.get() {
                     let (w, h, d) = self.world.grid.borrow().dimensions;

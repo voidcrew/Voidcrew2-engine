@@ -174,6 +174,8 @@ pub(crate) struct RefCounts {
     alists: std::rc::Weak<crate::engine::phase::PhaseCell<HashSet<u32>>>,
     objects: Counters,
     lists: Counters,
+    /// Typed appearance edges do not participate in datum/list collapse.
+    appearance_values: HashMap<u32, u32>,
     /// Lists owned by native stores (interned appearances, vis indexes, wire
     /// snapshots) rather than a DM slot. They have no zero-transition to observe,
     /// so they are never collapsed.
@@ -478,11 +480,22 @@ impl RefCounts {
             0x28 if value.data != u32::MAX => {
                 self.lists.increment(value.data);
             }
+            super::appearance::APPEARANCE => {
+                *self.appearance_values.entry(value.data).or_default() += 1;
+            }
             _ => {}
         }
     }
 
     pub(crate) fn remove(&mut self, value: Val) {
+        if value.tag == super::appearance::APPEARANCE {
+            if let std::collections::hash_map::Entry::Occupied(mut count) =
+                self.appearance_values.entry(value.data)
+            {
+                if *count.get() == 1 { count.remove(); } else { *count.get_mut() -= 1; }
+            }
+            return;
+        }
         if !counted::tracked(value) { return; }
         let object = value.tag == 0x29;
         let counts = if object { &mut self.objects } else { &mut self.lists };
@@ -752,8 +765,13 @@ pub(crate) mod counted {
     }
 
     #[inline]
+    pub(super) fn tracked_stored(v: Val) -> bool {
+        tracked(v) || v.tag == super::super::appearance::APPEARANCE
+    }
+
+    #[inline]
     pub(crate) fn track_replace(table: &RefCell<RefCounts>, old: Option<Val>, new: Option<Val>) {
-        if !old.is_some_and(tracked) && !new.is_some_and(tracked) { return; }
+        if !old.is_some_and(tracked_stored) && !new.is_some_and(tracked_stored) { return; }
         let mut counts = table.borrow_mut();
         if let Some(old) = old { counts.remove(old); }
         if let Some(new) = new { counts.add(new); }
@@ -761,12 +779,12 @@ pub(crate) mod counted {
 
     #[inline]
     pub(crate) fn track_add(table: &RefCell<RefCounts>, value: Val) {
-        if tracked(value) { table.borrow_mut().add(value); }
+        if tracked_stored(value) { table.borrow_mut().add(value); }
     }
 
     #[inline]
     pub(crate) fn track_remove(table: &RefCell<RefCounts>, value: Val) {
-        if tracked(value) { table.borrow_mut().remove(value); }
+        if tracked_stored(value) { table.borrow_mut().remove(value); }
     }
 
     /// Dropping a frame root queues an already-zero container, never decrements it.
@@ -1035,7 +1053,7 @@ impl Drop for DispatchOperands<'_> {
         if self.vm.text_settles.get() != self.epoch {
             let mut counts = self.counts.borrow_mut();
             for &v in &self.roots.slots.borrow()[self.roots.start..] {
-                if counts.stored_zero(v) { counts.queue_owner_release(v); }
+                if counted::tracked(v) && counts.stored_zero(v) { counts.queue_owner_release(v); }
             }
         }
     }
@@ -1047,7 +1065,7 @@ impl<'a> HostRoots<'a> {
     }
 
     pub(crate) fn add(&self, v: Val) {
-        if counted::tracked(v) { self.slots.borrow_mut().push(v); }
+        if counted::tracked_stored(v) { self.slots.borrow_mut().push(v); }
     }
 
     pub(crate) fn continuation(&self, c: &Cont) {
@@ -1698,6 +1716,62 @@ impl<'a> Vm<'a> {
             }
         });
         Some(roots)
+    }
+
+    /// Includes temporary values outside the maintained heap counts. A busy
+    /// store cannot prove absence and preserves the previous lookup behavior.
+    pub(super) fn has_appearance_value(&self, f: &Frame, stack: &[Val], target: Val) -> bool {
+        let Ok(counts) = self.world.ref_counts.try_borrow() else { return true };
+        if counts.appearance_values.contains_key(&target.data) { return true; }
+        drop(counts);
+        let mut found = false;
+        let mut test = |value| { found |= value == target; };
+        fn visit_frame(frame: &Frame, test: &mut impl FnMut(Val)) {
+            for &value in &frame.locals { test(value); }
+            if frame.args_list.get().is_none() {
+                for &value in frame.args.iter() { test(value); }
+            }
+            for value in [frame.src, frame.usr, frame.dot] { test(value); }
+        }
+        visit_frame(f, &mut test);
+        for &value in stack { test(value); }
+        for &value in self.world.initial_fields.values() { test(value); }
+        let mut complete = true;
+        complete &= visit_root_store(self.exec.counted_roots.try_borrow(), |roots| {
+            for &value in roots.iter() { test(value); }
+        });
+        complete &= visit_root_store(self.world.dynamic_fields.try_borrow(), |fields| {
+            for &value in fields.values() { test(value); }
+        });
+        complete &= visit_root_store(self.config_sets.try_borrow(), |sets| {
+            for set in sets.values() {
+                for &value in set.values() { test(value); }
+            }
+        });
+        complete &= visit_root_store(self.outbound.try_borrow(), |outbound| {
+            for item in outbound.iter() {
+                if let Outbound::InputPrompt { choices, .. } = item {
+                    for (_, _, _, value) in choices { test(*value); }
+                }
+            }
+        });
+        complete &= visit_root_store(self.stat.try_borrow(), |stat| stat.for_each_value(&mut test));
+        with_frames(&self.exec, |frames| {
+            for frame in frames {
+                if !std::ptr::eq(f, *frame) { visit_frame(frame, &mut test); }
+            }
+        });
+        complete &= visit_root_store(self.pending.try_borrow(), |pending| {
+            for task in pending.iter() {
+                for cont in &task.frames {
+                    visit_frame(&cont.f, &mut test);
+                    for &value in &cont.stack { test(value); }
+                }
+            }
+        });
+        // Caller operand prefixes and parked operand stacks are not in locals.
+        let native_complete = self.for_each_native_root_value(f, true, &mut test).is_some();
+        found || !complete || !native_complete
     }
 
     /// A text address is weak. At a lookup in tick mode, a newly allocated
@@ -3211,10 +3285,17 @@ impl<'a> Vm<'a> {
     }
 
     pub(super) fn save_dispatch_operands(&self, stack: &[Val]) -> Option<DispatchOperands<'_>> {
-        let first = stack.iter().position(|&v| counted::tracked(v))?;
+        let first = stack.iter().position(|&v| counted::tracked_stored(v))?;
         let roots = HostRoots::enter(&self.exec);
-        roots.slots.borrow_mut().extend(stack[first..].iter().copied().filter(|&v| counted::tracked(v)));
+        roots.slots.borrow_mut().extend(stack[first..].iter().copied().filter(|&v| counted::tracked_stored(v)));
         Some(DispatchOperands { roots, vm: &self.exec, counts: &self.world.ref_counts, epoch: self.exec.text_settles.get() })
+    }
+
+    pub(super) fn save_appearance_operands(&self, stack: &[Val]) -> Option<HostRoots<'_>> {
+        let first = stack.iter().position(|&v| v.tag == super::appearance::APPEARANCE)?;
+        let roots = HostRoots::enter(&self.exec);
+        roots.slots.borrow_mut().extend(stack[first..].iter().copied().filter(|&v| v.tag == super::appearance::APPEARANCE));
+        Some(roots)
     }
 
     /// Check before the next instruction can allocate or resolve a spelling.

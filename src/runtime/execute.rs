@@ -1490,10 +1490,24 @@ impl<'a> Vm<'a> {
             if !TICK && text_dispatch == super::refcount::TextDispatch::Pending {
                 self.settle_text_dispatch(f, stack);
             }
-            let _operands = if !TICK && text_dispatch != super::refcount::TextDispatch::TickCollector && !stack.is_empty() {
+            let _operands = if !TICK && text_dispatch != super::refcount::TextDispatch::TickCollector {
+                if stack.is_empty() {
+                    None
+                } else {
+                    let operands = callback_operands(op, words.get(pc + 1), stack);
+                    if operands.is_empty() { None } else { self.save_dispatch_operands(operands) }
+                }
+            } else {
+                None
+            };
+            let _appearance_operands = if (TICK || text_dispatch == super::refcount::TextDispatch::TickCollector)
+                && self.exec.appearance_ref_used.get() && !stack.is_empty()
+            {
                 let operands = callback_operands(op, words.get(pc + 1), stack);
-                if operands.is_empty() { None } else { self.save_dispatch_operands(operands) }
-            } else { None };
+                if operands.is_empty() { None } else { self.save_appearance_operands(operands) }
+            } else {
+                None
+            };
             #[cfg(feature = "vm-counters")]
             crate::vm_counters::instruction(op);
             #[cfg(feature = "opcode-sampling")]
@@ -7065,6 +7079,9 @@ impl<'a> Vm<'a> {
     /// `get_armor_by_type()` passes one unwrapped). `runtime/textref.rs`.
     fn locate_text(&self, f: &Frame, stack: &[Val], text: &str, container: Val) -> Val {
         let target = self.locate_text_ref(text, true).0;
+        if target.tag == super::appearance::APPEARANCE {
+            return if self.appearance_ref_is_live(f, stack, target) { target } else { Val::null() };
+        }
         self.observe_appearance_lifetime(f, stack, target, container)
     }
 

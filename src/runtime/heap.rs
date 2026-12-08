@@ -152,6 +152,10 @@ impl Heap<'_> {
         self.objects.borrow().len() as u32
     }
 
+    pub(crate) fn try_arena_len(&self) -> Option<u32> {
+        self.objects.try_borrow().ok().map(|arena| arena.len() as u32)
+    }
+
     pub(crate) fn memory_sample(&self, class_count: usize) -> ObjectMemory {
         let mut stats = ObjectMemory::default();
         for (_, slot) in self.objects.borrow().entries() {

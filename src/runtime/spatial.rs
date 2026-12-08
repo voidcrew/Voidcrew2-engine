@@ -603,6 +603,7 @@ impl Vm<'_> {
         if let Some(tiles) = self.world.tiles.as_deref() {
             crate::engine::level::vertical::retire_air(self, tiles, id);
         }
+        self.appearances.borrow_mut().forget_snapshot(id);
         heap.replace(id, default_turf, &fields);
         f.world.dir_set.init_image_family(id, default_turf);
         f.world.light_turf_replaced(id);
@@ -961,6 +962,7 @@ impl Vm<'_> {
     /// Drops the side tables keyed by an object id that is being deleted,
     /// returning any expired `vis_contents`, `vis_locs`, or `contents` views.
     pub(crate) fn forget_object(&self, id: u32) -> smallvec::SmallVec<[Val; 4]> {
+        self.appearances.borrow_mut().forget_snapshot(id);
         if matches!(self.heap().kind_of(id), 0x08 | 0x09) && self.world.ref_counts.borrow().object(id) != 0 {
             let mut members = self.world.range_members.borrow_mut();
             if let Some(at) = members.iter().position(|&member| member == id) {

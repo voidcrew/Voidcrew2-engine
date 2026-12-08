@@ -50,6 +50,7 @@ pub(crate) struct ExecCtx {
     /// First return following a Byondapi await also ends the caller.
     pub(super) extra_return: Cell<bool>,
     pub(super) appearance_write: Cell<bool>,
+    pub(super) appearance_ref_used: Cell<bool>,
     pub(super) animate_write: Cell<bool>,
     pub(super) animate_call: Cell<u64>,
     /// Suspended ancestors for the sampling profiler.
@@ -117,6 +118,7 @@ impl ExecCtx {
             nowait: Default::default(),
             extra_return: Default::default(),
             appearance_write: Default::default(),
+            appearance_ref_used: Default::default(),
             animate_write: Default::default(),
             animate_call: Default::default(),
             parents: Default::default(),

@@ -350,6 +350,10 @@ pub(crate) struct AppearanceStore {
     transforms: Vec<[f32; 6]>,
     transform_ids: HashMap<[u32; 6], u32>,
     index: HashMap<Vec<(u32, u8, u32)>, u32>,
+    /// Native atoms/images retain the last committed appearance until replaced.
+    owner_snapshots: HashMap<u32, u32>,
+    snapshot_holds: HashMap<u32, usize>,
+    prototype_snapshots: HashSet<u32>,
     /// Replacing an overlay list can leave an older view in DM code. Keep
     /// every registration for the owner until its last view is unaliased.
     special: HashMap<u32, OverlayView>,
@@ -364,6 +368,21 @@ pub(crate) struct AppearanceStore {
 }
 
 impl AppearanceStore {
+    fn set_snapshot(&mut self, owner: u32, appearance: u32) {
+        if self.owner_snapshots.get(&owner) == Some(&appearance) { return; }
+        self.forget_snapshot(owner);
+        self.owner_snapshots.insert(owner, appearance);
+        *self.snapshot_holds.entry(appearance).or_default() += 1;
+    }
+
+    pub(super) fn forget_snapshot(&mut self, owner: u32) {
+        if let Some(id) = self.owner_snapshots.remove(&owner)
+            && let std::collections::hash_map::Entry::Occupied(mut count) = self.snapshot_holds.entry(id)
+        {
+            if *count.get() == 1 { count.remove(); } else { *count.get_mut() -= 1; }
+        }
+    }
+
     fn freeze_transform(&mut self, components: [f32; 6]) -> Val {
         let bits = components.map(f32::to_bits);
         let slot = self.transform_ids.entry(bits).or_insert_with(|| {
@@ -413,6 +432,8 @@ impl AppearanceStore {
         use crate::engine::memory::{field_bytes, map_bytes, vec_bytes};
         let bytes = vec_bytes(&self.entries) + self.entries.iter().map(field_bytes).sum::<usize>()
             + map_bytes(&self.index) + self.index.keys().map(vec_bytes).sum::<usize>()
+            + map_bytes(&self.owner_snapshots) + map_bytes(&self.snapshot_holds)
+            + self.prototype_snapshots.capacity() * size_of::<u32>()
             + vec_bytes(&self.transforms) + map_bytes(&self.transform_ids)
             + map_bytes(&self.special) + map_bytes(&self.latest_view)
             + vec_bytes(&self.field_scratch) + vec_bytes(&self.converting);
@@ -820,8 +841,10 @@ impl<'a> Vm<'a> {
         }
         let bits = self.appearance_bits(owner);
         let value = self.intern_appearance(f, fields, bits);
-        if object.is_some() {
-            self.appearances.borrow_mut().converting.pop();
+        if let Some(owner) = object {
+            let mut store = self.appearances.borrow_mut();
+            store.converting.pop();
+            store.set_snapshot(owner, value.data);
         }
         value
     }
@@ -838,7 +861,80 @@ impl<'a> Vm<'a> {
         let bits = AppearanceBits::from_word(
             self.class_flags_rc.get(class as usize).copied().unwrap_or(0),
         );
-        self.intern_appearance(f, fields, bits)
+        let value = self.intern_appearance(f, fields, bits);
+        self.appearances.borrow_mut().prototype_snapshots.insert(value.data);
+        value
+    }
+
+    /// Native ref liveness is separate from cached snapshot bytes. Never free
+    /// the cache here: the renderer uses stable snapshot IDs across publishes.
+    pub(super) fn appearance_ref_is_live(&self, f: &Frame, stack: &[Val], target: Val) -> bool {
+        let Ok(store) = self.appearances.try_borrow() else { return true };
+        let Some(fields) = store.entries.get(target.data as usize) else { return false };
+        if store.snapshot_holds.contains_key(&target.data)
+            || store.prototype_snapshots.contains(&target.data)
+            || self.has_appearance_value(f, stack, target)
+        {
+            return true;
+        }
+
+        // An atom whose snapshot has not yet been read by DM can still hold an
+        // equal native appearance. Rule it out using the unevaluated scalar
+        // fields, without calling setters, freezing lists or loading resources.
+        let Some(ids) = &store.ids else { return true };
+        let heap = self.heap();
+        let Some(arena_len) = heap.try_arena_len() else { return true };
+        let tile_dims = self.world.tiles.as_deref().map(|t| t.dims());
+        let tile_count = tile_dims.map_or(0usize, |(w, h, d)| {
+            usize::from(w) * usize::from(h) * usize::from(d)
+        });
+        // Most references resolve above without inspecting the object table.
+        // Defer this fallback if the table exceeds the scan budget.
+        const UNOBSERVED_SCAN_LIMIT: usize = 262_144;
+        if arena_len as usize + tile_count > UNOBSERVED_SCAN_LIMIT {
+            return true;
+        }
+        let tags = self.world.class_tags.as_slice();
+        let matches_field = |owner: u32, id: u32| {
+            let expected = fields.get(&id).copied();
+            let actual = heap.get(owner, id)
+                .filter(|&value| !self.is_default_value(ids, id, value));
+            // Lists, matrices and dynamic icons can be canonicalized by
+            // snapshot creation. Uncertainty is not evidence of death.
+            let complex = |v: Option<Val>| v.is_some_and(|v| matches!(v.tag, 0x28 | 0x29));
+            let dynamic_icon = id == ids.icon
+                && actual.is_some_and(|v| v.tag == super::icons::PIXELS);
+            dynamic_icon || complex(actual) || complex(expected) || actual == expected
+        };
+        let matches_owner = |owner: u32, class: u32| {
+            (matches!(tags.get(class as usize), Some(0x08..=0x0b)) || self.is_image_family(class))
+                && matches_field(owner, self.name_id)
+                && matches_field(owner, ids.icon_state)
+                && ids.base.iter().chain(&ids.extra).all(|&id| matches_field(owner, id))
+        };
+        for id in 0..arena_len {
+            if store.owner_snapshots.contains_key(&id) {
+                continue;
+            }
+            let Some(class) = heap.class_of(id) else { continue };
+            if matches_owner(id, class) {
+                return true;
+            }
+        }
+        if let Some((w, h, d)) = tile_dims {
+            for z in 1..=d {
+                for id in (crate::engine::level::Rect { z, x: 1, y: 1, w, h }).ids() {
+                    if store.owner_snapshots.contains_key(&id) {
+                        continue;
+                    }
+                    let Some(class) = heap.class_of(id) else { continue };
+                    if matches_owner(id, class) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// `x.appearance = value`.
@@ -1571,6 +1667,48 @@ mod view_tests {
             assert_eq!(vm.heap().get(dst.data, alpha), Some(Val::num(111.0)));
             let mutations = vm.world.mutations.borrow();
             assert!(mutations.iter().any(|m| *m == MapMutation::Visual(dst.data)));
+        });
+    }
+
+    #[test]
+    fn owner_snapshot_holds_track_replace_and_forget_without_leak() {
+        let mut store = AppearanceStore::default();
+        store.set_snapshot(10, 1);
+        store.set_snapshot(11, 1);
+        assert_eq!(store.snapshot_holds.get(&1), Some(&2));
+        store.set_snapshot(10, 2);
+        assert_eq!(store.snapshot_holds.get(&1), Some(&1));
+        assert_eq!(store.snapshot_holds.get(&2), Some(&1));
+        store.forget_snapshot(10);
+        assert!(!store.snapshot_holds.contains_key(&2));
+        assert!(!store.owner_snapshots.contains_key(&10));
+        store.forget_snapshot(11);
+        assert!(store.snapshot_holds.is_empty());
+        assert!(store.owner_snapshots.is_empty());
+    }
+
+    #[test]
+    fn appearance_ref_liveness_tracks_owner_list_and_deletion() {
+        use super::super::{state::Val, with_test_vm};
+        with_test_vm(|vm| {
+            let a = Val::object(vm.heap().alloc(4, &[]));
+            let name = vm.alloc_name("name");
+            let label = Val { tag: 0x06, data: vm.alloc_name("unique-appearance-test") };
+            vm.heap().set(a.data, name, label);
+            let frame = vm.standalone_frame(Val::null(), 0);
+            let app = vm.read_appearance(&frame, a);
+            let list_id = vm.lists().create(vec![app], false);
+            assert!(vm.appearance_ref_is_live(&frame, &[], app));
+
+            // Deleting owner leaves list holding the typed appearance value.
+            vm.forget_object(a.data);
+            vm.heap().tombstone(a.data);
+            assert!(vm.appearance_ref_is_live(&frame, &[], app));
+
+            // Killing the list releases the last typed appearance reference without underflow.
+            vm.lists().kill(list_id);
+            assert!(!vm.appearance_ref_is_live(&frame, &[], app));
+            assert_eq!(super::super::refcount::underflows(), 0);
         });
     }
 }
