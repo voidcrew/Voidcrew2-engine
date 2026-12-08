@@ -5137,6 +5137,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                                     // and pre-burst UI) BEFORE releasing the map burst.
                                     flush_login_outbound(server, &vm);
                                     server.refresh_client_hud(&vm, &wire_resources, login.connection, client_id);
+                                    server.sync_vis_holders(&vm);
                                     sync_player_identities(&vm, server, &wire_resources);
                                     if let Some(target) = client_view_target(&vm, client_id) {
                                         server.bind_vm_mob(&vm, login.connection, target);

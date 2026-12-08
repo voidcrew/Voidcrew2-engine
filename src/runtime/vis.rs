@@ -571,6 +571,11 @@ impl Vm<'_> {
         self.world.contents.borrow_mut().vis.take_dirty()
     }
 
+    /// Snapshot pending `vis_contents` dirty holders without draining them.
+    pub(crate) fn peek_vis_dirty(&self) -> Vec<u32> {
+        self.world.contents.borrow().vis.dirty.iter().copied().collect()
+    }
+
     /// Every atom that has a non-empty vis_contents.
     pub(crate) fn vis_holders(&self) -> Vec<u32> {
         let index = self.world.contents.borrow();

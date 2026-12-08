@@ -10,7 +10,10 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::appearance::{referenced_appids, wide_verb_ids, AppearanceRecord};
+use super::appearance::{
+    referenced_appids, referenced_appids_and_verbs, referenced_verb_ids, wide_verb_ids,
+    AppearanceRecord,
+};
 use super::bytes::{le32, Writer};
 use super::cipher::{decrypt_body, encrypt_body};
 use super::client_limits::{ClientDropCounters, ClientLimits, LimitLog, TokenBucket};
@@ -726,7 +729,6 @@ struct Client {
     constructor_perspective: Option<bool>,
     constructor_verbs: Vec<u16>,
     desktop_appid_cache: VecDeque<u32>,
-    sent_verb_defs: HashSet<u16>,
     sent_client_dir: Option<u8>,
     identity_members: Vec<u32>,
     /// Last `0x000a` inventory state sent to this connection:
@@ -841,6 +843,11 @@ struct MapLink {
     /// True once initial `0x0009` (`S2C_REFBIND`) and `0x0038` (`S2C_CLIENTBIND`)
     /// have been sent for this login.
     identity_bound_sent: bool,
+    /// Shared map of DMB proc id -> `0x0011` verb definition body, for lazy
+    /// emission ahead of each `0x0026` appearance that references the verb.
+    verb_definitions: Arc<HashMap<u16, Vec<u8>>>,
+    /// Verb proc ids already sent to this connection via `0x0011`.
+    sent_verb_defs: HashSet<u16>,
     /// Rate limiter for `C2S_APPEARANCE_REQUEST` / `C2S_APPEARANCE_REQUEST_ONE`.
     appearance_resend_bucket: TokenBucket,
     /// Rate limiter for per-link limit log lines (at most 1 per minute).
@@ -1052,7 +1059,7 @@ impl Client {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
         let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), sent_verb_defs: HashSet::new(), sent_client_dir: None, identity_members: Vec::new(), sent_contents: Default::default(), show_popup_menus, show_verb_panel, control_freak, admitted_login: None, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), sent_client_dir: None, identity_members: Vec::new(), sent_contents: Default::default(), show_popup_menus, show_verb_panel, control_freak, admitted_login: None, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig) {
@@ -1122,6 +1129,8 @@ impl MapLink {
             header_sent: false,
             selfref_sent: false,
             identity_bound_sent: false,
+            verb_definitions: Arc::new(HashMap::new()),
+            sent_verb_defs: HashSet::new(),
             appearance_resend_bucket: TokenBucket::new(
                 defaults.appearance_resends_per_sec,
                 defaults.appearance_resend_burst,
@@ -1405,16 +1414,49 @@ impl MapLink {
         }
     }
 
+    pub(super) fn ensure_verb_def(&mut self, id: u16) -> bool {
+        if self.sent_verb_defs.contains(&id) {
+            return false;
+        }
+        if let Some(frame) = self.verb_definitions.get(&id).cloned() {
+            self.send(0x0011, &frame);
+            self.sent_verb_defs.insert(id);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn ensure_verbs(&mut self, ids: &[u32]) {
+        if self.verb_definitions.is_empty() || ids.is_empty() {
+            return;
+        }
+        for &id in ids {
+            if let Ok(id) = u16::try_from(id) {
+                self.ensure_verb_def(id);
+            }
+        }
+    }
+
+    pub(super) fn ensure_verbs_for_body(&mut self, body: &[u8]) {
+        if self.verb_definitions.is_empty() {
+            return;
+        }
+        let verbs = referenced_verb_ids(body);
+        self.ensure_verbs(&verbs);
+    }
+
     /// Send an appearance body this connection must take (again), after each
-    /// overlay and underlay member it does not have yet, as DD sends members
-    /// before the appearance that names them (ServerSendAppearanceMsg).
+    /// overlay, underlay and verb definition it does not have yet, as DD sends
+    /// them before the appearance that names them (`ServerSendAppearanceMsg`).
     fn send_appearance(&mut self, world: &WireWorld, body: &[u8]) {
         let own = body.get(..4).map_or(0xffff, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        for child in referenced_appids(body) {
+        let (children, verbs) = referenced_appids_and_verbs(body);
+        for child in children {
             if child != own {
                 self.ensure_appid(world, child);
             }
         }
+        self.ensure_verbs(&verbs);
         self.send(S2C_APPEARANCE, body);
     }
 
@@ -1428,12 +1470,14 @@ impl MapLink {
             return;
         }
         if let Some(body) = looks.get(&appid) {
-            // DD sends an appearance's overlays and underlays before it.
-            for child in referenced_appids(body) {
+            let (children, verbs) = referenced_appids_and_verbs(body);
+            // DD sends an appearance's overlays, underlays and verbs before it.
+            for child in children {
                 if child != appid {
                     self.ensure_look(looks, child);
                 }
             }
+            self.ensure_verbs(&verbs);
             self.send(S2C_APPEARANCE, body);
             self.sent_appids.insert(appid);
         }
@@ -2384,6 +2428,7 @@ pub struct Server {
     map_journal: MapJournal,
     listener: super::hosted_port::HostedPort,
     config: Arc<ServerConfig>,
+    verb_definitions: Arc<HashMap<u16, Vec<u8>>>,
     clients: Vec<Client>,
     /// One long-lived mutable wire scene. VM journal entries patch it in place
     /// instead of replacing it with a fresh full snapshot after every tick.
@@ -3288,7 +3333,7 @@ impl Server {
     }
 
     pub(crate) fn bind_round(config: ServerConfig, links: Option<RebootLinks>, hosted: Option<super::hosted_port::HostedPort>) -> io::Result<Self> {
-        let (listener, clients, next_conn_id, door_passes, limits, flood, started) = match links {
+        let (listener, mut clients, next_conn_id, door_passes, limits, flood, started) = match links {
             Some(old) => (old.listener, old.clients, old.next_conn_id, old.door_passes, old.limits, old.flood, old.started),
             None => {
                 let listener = match hosted {
@@ -3325,11 +3370,15 @@ impl Server {
             config.listen.ip(),
             config.limits.topic_trust.as_deref(),
         );
+        let verb_definitions = Arc::new(config.verb_definitions.clone());
+        for c in &mut clients {
+            c.map.verb_definitions = Arc::clone(&verb_definitions);
+        }
         Ok(Self {
             resource_ordinals,
             map_journal: MapJournal::default(),
             door_passes, capture_dir, link_trace_dir, capture_serial, link_workers: Default::default(),
-            listener, config: Arc::new(config), clients, world: None,
+            listener, config: Arc::new(config), verb_definitions, clients, world: None,
             commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
             mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), ready_logins: Vec::new(), next_conn_id,
@@ -3457,6 +3506,20 @@ impl Server {
     #[cfg(test)]
     pub(crate) fn inject_accept_error(&mut self, err: io::Error) {
         self.injected_accept_errors.push_back(err);
+    }
+
+    /// Populate `self.vis` for any dirty `vis_contents` holders (without
+    /// clearing the VM dirty set) so `send_world_burst` can publish HUD
+    /// `0x00d8` frames right after `0x0076` and before the initial map grids.
+    pub fn sync_vis_holders(&mut self, vm: &Vm<'_>) {
+        let Some(world) = self.world.as_ref() else { return };
+        let mut holders = vm.peek_vis_dirty();
+        if !self.vis_scanned {
+            holders.extend(vm.vis_holders());
+        }
+        for holder in holders {
+            self.vis.set(holder, Some(vis_holder(vm, world, holder)));
+        }
     }
 
     /// Bring every connection's view of vis_contents in line with the VM: the holders
@@ -5087,6 +5150,7 @@ impl Server {
         c.key = Some(0x1357_2468);
         c.skin_sent = true;
         c.vm_client = vm_client;
+        c.verb_definitions = Arc::clone(&self.verb_definitions);
         c.apply_limits(&self.config.client_limits);
         self.clients.push(c);
         conn_id
@@ -6390,14 +6454,34 @@ impl Server {
             return 0;
         }
         let mut sent = 0usize;
-        for &id in ids {
-            if client.sent_verb_defs.contains(&id) {
-                continue;
+        if client.plan.is_some() {
+            let mut to_send = Vec::new();
+            for &id in ids {
+                if !client.sent_verb_defs.contains(&id)
+                    && self.config.verb_definitions.contains_key(&id)
+                {
+                    client.sent_verb_defs.insert(id);
+                    to_send.push(id);
+                    sent += 1;
+                }
             }
-            if let Some(frame) = self.config.verb_definitions.get(&id) {
-                client.send(0x0011, frame);
-                client.sent_verb_defs.insert(id);
-                sent += 1;
+            if !to_send.is_empty() {
+                client.publish(move |link| {
+                    for id in to_send {
+                        link.ensure_verb_def(id);
+                    }
+                });
+            }
+        } else {
+            for &id in ids {
+                if client.sent_verb_defs.contains(&id) {
+                    continue;
+                }
+                if let Some(frame) = self.config.verb_definitions.get(&id) {
+                    client.send(0x0011, frame);
+                    client.sent_verb_defs.insert(id);
+                    sent += 1;
+                }
             }
         }
         if sent > 0 && wire_log_enabled() {
@@ -6798,6 +6882,7 @@ impl Server {
                     let conn_id = self.next_conn_id;
                     self.next_conn_id = self.next_conn_id.wrapping_add(1);
                     let mut c = Client::new(s, addr, conn_id, &self.config);
+                    c.map.verb_definitions = Arc::clone(&self.verb_definitions);
                     if let Some(dir) = &self.link_trace_dir {
                         match link_trace::LinkTrace::open(dir, conn_id) {
                             Ok(trace) => c.trace = Some(Box::new(trace)),
@@ -7420,7 +7505,6 @@ impl Server {
         }
         let res_entries: Vec<(u32, u8)> = self.config.resources.iter().chain(&self.dynamic_resources)
             .map(|r| (r.id, r.kind)).collect();
-        let verb_frames = self.config.verb_frames.clone();
         // A reboot re-handshake starts the client's list over, so reset even
         // when there is no static list.
         const RESLIST_CHUNK: usize = 6400;
@@ -7448,17 +7532,11 @@ impl Server {
             for line in &self.config.motd {
                 c.send(S2C_OUTPUT, &output(line, ""));
             }
-            // Stock DD's appearance sender calls ServerSendVerbMsg for every
-            // unseen verb id before writing that id into a 0x0026 record. TG
-            // refreshes the client appearance before the world burst, so the
-            // definitions have to be in the login burst already.
+            // Stock DD emits `0x0011` lazily via `ServerSendAppearanceMsg` /
+            // `ServerSendVerbMsg` only when an appearance references a verb id
+            // this connection has not seen yet (never eagerly before `C2S_PRODUCED`).
+            // Flush only verbs explicitly queued by a door-mode constructor.
             c.sent_verb_defs.clear();
-            for frame in &verb_frames {
-                c.send(0x0011, frame);
-                if frame.len() >= 2 {
-                    c.sent_verb_defs.insert(u16::from_le_bytes([frame[0], frame[1]]));
-                }
-            }
             for verb in std::mem::take(&mut c.constructor_verbs) {
                 if let Some(frame) = self.config.verb_definitions.get(&verb)
                     && c.sent_verb_defs.insert(verb)
@@ -14563,5 +14641,49 @@ mod tests {
         assert!(frames.iter().any(|(t, b)| *t == S2C_FLICK_TARGET && b == &flick_target(2, 55, 1, 14)));
         assert!(frames.iter().any(|(t, b)| *t == S2C_FLICK_STATE && b == &flick_state("character_setup_enabled", 2, 55, 9, 1)));
         assert!(server.clients[0].pending_flicks.is_empty());
+    }
+
+    #[test]
+    fn lazy_verb_definitions_emit_on_first_appearance_not_in_init_burst() {
+        let def_11 = vec![11u8, 0, 0xaa];
+        let def_22 = vec![22u8, 0, 0xbb];
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            resources: vec![ResourceFile::new("icons/a.dmi", vec![1, 2, 3])],
+            verb_frames: vec![def_11.clone(), def_22.clone()],
+            verb_definitions: [(11, def_11.clone()), (22, def_22.clone())].into_iter().collect(),
+            ..ServerConfig::default()
+        }).unwrap();
+        let world = crate::net::wire::capture_world_for_tests();
+        let mut rec = AppearanceRecord::decode(super::world::APP_MOB, false).unwrap();
+        rec.id = 999;
+        rec.verbs = vec![11];
+        let body = rec.encode([32, 32]);
+        server.set_world(world);
+        let addr = server.local_addr().unwrap();
+
+        let mut peer = MockClient::login(&mut server, addr);
+        let init = peer.read_until(S2C_CLIENT_READY);
+        assert!(
+            !init.iter().any(|(t, _)| *t == 0x0011),
+            "init burst must not eagerly dump 0x0011 verb definitions before C2S_PRODUCED"
+        );
+
+        let w = server.world.as_ref().unwrap();
+        server.clients[0].send_appearance(w, &body);
+        server.clients[0].send_appearance(w, &body);
+        server.poll(Duration::ZERO).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.extend(peer.read_until(S2C_APPEARANCE));
+            if got.iter().filter(|(t, _)| *t == S2C_APPEARANCE).count() >= 2 {
+                break;
+            }
+        }
+        let verbs: Vec<&Vec<u8>> = got.iter().filter(|(t, _)| *t == 0x0011).map(|(_, b)| b).collect();
+        assert_eq!(verbs, vec![&def_11], "referenced verb 11 must emit once; unused verb 22 must not emit");
+        let first_verb = got.iter().position(|(t, _)| *t == 0x0011).unwrap();
+        let first_app = got.iter().position(|(t, _)| *t == S2C_APPEARANCE).unwrap();
+        assert!(first_verb < first_app, "0x0011 must precede the 0x0026 appearance that references it");
     }
 }

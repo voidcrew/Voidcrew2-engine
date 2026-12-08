@@ -13,6 +13,7 @@ impl MapLink {
             if let Some(world) = world {
                 self.send_appearance(world, body);
             } else {
+                self.ensure_verbs_for_body(body);
                 self.send(S2C_APPEARANCE, body);
             }
             self.send(
@@ -122,7 +123,10 @@ impl MapLink {
             if let Some(body) = new_body.filter(|body| Some(*body) != old_body) {
                 match world {
                     Some(world) => self.send_appearance(world, body),
-                    None => self.send(S2C_APPEARANCE, body),
+                    None => {
+                        self.ensure_verbs_for_body(body);
+                        self.send(S2C_APPEARANCE, body);
+                    }
                 }
                 self.sent_appids.insert(*appid);
                 appearances += 1;
