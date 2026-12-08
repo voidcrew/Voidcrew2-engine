@@ -718,6 +718,9 @@ struct Client {
     constructor_perspective: Option<bool>,
     constructor_verbs: Vec<u32>,
     desktop_appid_cache: VecDeque<u32>,
+    /// Set whenever `refresh_client_appearance` queues a `0x0038` on this
+    /// connection so `flush_empty_worldstates` can skip untouched links in O(1).
+    pending_empty_worldstate: bool,
     sent_verb_defs: HashSet<u32>,
     sent_client_dir: Option<u8>,
     identity_members: Vec<u32>,
@@ -934,6 +937,10 @@ struct MapLink {
     vis_full: bool,
     /// The map cache the last `sync_vis` saw; a different one rechecks every holder.
     vis_cache_seen: Option<(u16, u16, u16, u16, u16)>,
+    /// Set when `0x0038` (`S2C_CLIENTBIND`) is sent and cleared whenever any
+    /// `0x0007` (`S2C_WORLDSTATE`) is sent. At tick end, if still set, stock
+    /// sends one empty 17-byte `0x0007` so DreamSeeker commits the bind.
+    needs_empty_worldstate: bool,
     /// The particles this connection was last sent, per movable (`publish_particles`).
     /// Ordered, so serial and staged publication write the same bytes.
     particles_sent: std::collections::BTreeMap<u32, SentParticles>,
@@ -1020,7 +1027,7 @@ impl Client {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
         let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), sent_verb_defs: HashSet::new(), sent_client_dir: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), pending_empty_worldstate: false, sent_verb_defs: HashSet::new(), sent_client_dir: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig, hub: &str) {
@@ -1145,6 +1152,7 @@ impl MapLink {
             vis_touched: HashSet::new(),
             vis_full: true,
             vis_cache_seen: None,
+            needs_empty_worldstate: false,
             particles_sent: Default::default(),
         }
     }
@@ -1313,6 +1321,9 @@ impl MapLink {
                 if let Some(trace) = &mut self.trace { trace.frame(typ, plain, resource_size, None); }
             } else {
                 self.queue_frame(&frame);
+                if typ == S2C_WORLDSTATE {
+                    self.needs_empty_worldstate = false;
+                }
                 if !self.out_overflow && let Some(trace) = &mut self.trace {
                     trace.frame(typ, plain, resource_size, Some(self.out.written + self.out.len() as u64));
                 }
@@ -3592,6 +3603,7 @@ impl Server {
             client.hud_members.clear();
             client.desktop_appid = None;
             client.desktop_appid_cache.clear();
+            client.pending_empty_worldstate = false;
             client.identity_members.clear();
             if let Some(hud) = client.hud.clone() {
                 if !keep_hud {
@@ -3721,33 +3733,42 @@ impl Server {
             return Some(id);
         }
         let client = &mut self.clients[idx];
-        if client.phase == Phase::Active {
+        if client.phase == Phase::Active && client.sent_refresh {
             let looks = self.world.as_ref()?.appearances.clone();
+            client.pending_empty_worldstate = true;
             client.publish(move |link| {
                 link.ensure_look(&looks, id);
                 link.send(S2C_CLIENTBIND, &WireWorld::clientbind_body(id));
+                link.needs_empty_worldstate = true;
             });
         }
         Some(id)
     }
 
-    /// `client.color` changed. The colour rides on the client's own appearance,
-    /// so stock sends that appearance and its bind again, then an empty
-    /// `0x0007`, which makes the client draw its map with the new colour.
-    /// Nothing is sent when the appearance comes out the same.
+    /// `client.color` changed. The colour rides on the client's own appearance;
+    /// `refresh_client_appearance` rebinds it and flags `needs_empty_worldstate`
+    /// so the tick ends with an empty `0x0007` when no real `0x0007` runs.
     pub fn refresh_client_color(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u32], cursor: Val) {
-        let world_client_appid = self.world.as_ref().map(|w| w.client_appid);
-        let before = self.clients.iter()
-            .find(|c| c.vm_client == Some(object))
-            .and_then(|c| c.desktop_appid.or_else(|| c.sent_refresh.then_some(world_client_appid).flatten()));
-        let Some(id) = self.refresh_client_appearance(vm, object, verbs, cursor) else { return };
-        if before == Some(id) {
-            return;
-        }
-        if let Some(c) = self.clients.iter_mut()
-            .find(|c| c.vm_client == Some(object) && c.phase == Phase::Active && c.sent_refresh)
-        {
-            c.send(S2C_WORLDSTATE, &EMPTY_TABLE_BODY);
+        self.refresh_client_appearance(vm, object, verbs, cursor);
+    }
+
+    /// Emit stock DD's empty 17-byte `0x0007` once per tick for any active
+    /// client that received `0x0038` (`S2C_CLIENTBIND`) and did not already
+    /// receive a `0x0007` map/movement/vision update in the same tick.
+    pub fn flush_empty_worldstates(&mut self) {
+        for client in &mut self.clients {
+            if !client.pending_empty_worldstate {
+                continue;
+            }
+            client.pending_empty_worldstate = false;
+            if client.phase != Phase::Active || !client.sent_refresh {
+                continue;
+            }
+            client.publish(|link| {
+                if link.needs_empty_worldstate {
+                    link.send(S2C_WORLDSTATE, &EMPTY_TABLE_BODY);
+                }
+            });
         }
     }
 
@@ -11199,6 +11220,7 @@ mod tests {
             let (mut observer, _observer_peer) = loopback_client();
             for (client, object) in [(&mut active, 12), (&mut observer, 13)] {
                 client.phase = Phase::Active;
+                client.sent_refresh = true;
                 client.key = Some(321);
                 client.vm_client = Some(object);
             }
@@ -11260,6 +11282,7 @@ mod tests {
             let color = Val { tag: 0x06, data: vm.alloc_name("#88aaff") };
             vm.set_field_by_name(Val::object(client), "color", color);
             server.refresh_client_color(vm, client, &[], Val::null());
+            server.flush_empty_worldstates();
             let frames = plain_frames(&server.clients[0]);
             let sent = &frames[before..];
             assert_eq!(
@@ -11274,6 +11297,7 @@ mod tests {
             assert_eq!(sent[2].1, EMPTY_TABLE_BODY.to_vec());
             // The same colour again: nothing more.
             server.refresh_client_color(vm, client, &[], Val::null());
+            server.flush_empty_worldstates();
             assert_eq!(plain_frames(&server.clients[0]).len(), frames.len());
         });
     }
@@ -11285,6 +11309,7 @@ mod tests {
             server.set_world(crate::net::wire::capture_world_for_tests());
             let (mut active, _peer) = loopback_client();
             active.phase = Phase::Active;
+            active.sent_refresh = true;
             active.key = Some(321);
             active.vm_client = Some(12);
             server.clients.push(active);
@@ -11336,6 +11361,85 @@ mod tests {
             for id in pinned {
                 assert!(server.world.as_ref().unwrap().appearance_body(id).is_none(), "leaked desktop appid {id}");
             }
+        });
+    }
+
+    #[test]
+    fn client_bind_sends_one_empty_worldstate_when_standing_and_none_when_moved() {
+        for serial in [true, false] {
+            crate::runtime::with_test_vm(|vm| {
+                let mut server = Server::bind(ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+                server.capture_serial = serial;
+                server.set_world(crate::net::wire::capture_world_for_tests());
+                let (mut active, _peer) = loopback_client();
+                active.phase = Phase::Active;
+                active.sent_refresh = true;
+                active.key = Some(321);
+                active.vm_client = Some(12);
+                server.clients.push(active);
+
+                let examine = vm.icon_store.cache_resource("examine.dmi".into(), Vec::new());
+                vm.icon_store.set_client_ordinal(examine.data, 41);
+
+                // Warm both cached appearances first.
+                server.refresh_client_appearance(vm, 12, &[8, 10], Val::null()).unwrap();
+                server.refresh_client_appearance(vm, 12, &[8, 10], examine).unwrap();
+                server.flush_empty_worldstates();
+                server.finish_overlay_publication();
+                server.clients[0].out.clear();
+
+                // Standing tick with two 0x0038 toggles -> [0x0038, 0x0038, 0x0007(EMPTY)].
+                server.begin_map_tick(vm);
+                server.refresh_client_appearance(vm, 12, &[8, 10], Val::null()).unwrap();
+                server.refresh_client_appearance(vm, 12, &[8, 10], examine).unwrap();
+                server.flush_empty_worldstates();
+                server.finish_map_tick(vm);
+                let standing = plain_frames(&server.clients[0]);
+                assert_eq!(
+                    standing.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+                    vec![S2C_CLIENTBIND, S2C_CLIENTBIND, S2C_WORLDSTATE],
+                    "serial={serial}"
+                );
+                assert_eq!(standing[2].1, EMPTY_TABLE_BODY.to_vec());
+
+                // Walking tick: 0x0038 followed by a real move 0x0007 -> no extra empty 0x0007.
+                server.clients[0].out.clear();
+                let move_body = world::worldstate_for_move(4, 10, 10);
+                server.begin_map_tick(vm);
+                server.refresh_client_appearance(vm, 12, &[8, 10], Val::null()).unwrap();
+                server.clients[0].send(S2C_WORLDSTATE, &move_body);
+                server.flush_empty_worldstates();
+                server.finish_map_tick(vm);
+                let walking = plain_frames(&server.clients[0]);
+                assert_eq!(
+                    walking.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+                    vec![S2C_CLIENTBIND, S2C_WORLDSTATE],
+                    "serial={serial}"
+                );
+                assert_eq!(walking[1].1, move_body);
+            });
+        }
+    }
+
+    #[test]
+    fn client_appearance_before_world_burst_stages_without_premature_0x38() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let (mut active, _peer) = loopback_client();
+            active.phase = Phase::Active;
+            active.sent_refresh = false;
+            active.key = Some(321);
+            active.vm_client = Some(12);
+            server.clients.push(active);
+
+            let examine = vm.icon_store.cache_resource("examine.dmi".into(), Vec::new());
+            vm.icon_store.set_client_ordinal(examine.data, 41);
+
+            let id = server.refresh_client_appearance(vm, 12, &[8, 10], examine).unwrap();
+            server.flush_empty_worldstates();
+            assert_eq!(server.clients[0].desktop_appid, Some(id));
+            assert!(plain_frames(&server.clients[0]).is_empty());
         });
     }
 

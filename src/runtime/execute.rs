@@ -1691,7 +1691,7 @@ impl<'a> Vm<'a> {
                                 lists.dirty(list);
                                 lists.insert_items(list, 0, &[verb]);
                             }
-                            self.verb_updates.borrow_mut().push(loc.data);
+                            self.mark_verbs_dirty(loc.data);
                         }
                         stack.push(verb);
                         continue;

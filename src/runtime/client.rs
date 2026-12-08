@@ -1117,54 +1117,64 @@ mod tag_default_tests {
             let mut frame = vm.standalone_frame(Val::object(client), 0);
             let value = Val { tag: 6, data: vm.alloc_name("#88aaff") };
             set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, vm.string_ids("color")[0], value, None);
-            assert!(matches!(vm.take_outbound().as_slice(), [Outbound::ClientColor { client: target }] if *target == client));
+            assert!(matches!(vm.take_outbound().as_slice(), [Outbound::ClientColor { client: target, .. }] if *target == client));
         });
     }
 
     #[test]
-    fn mouse_pointer_reset_then_restore_coalesces_to_final_value() {
+    fn mouse_pointer_and_verbs_emit_ordered_outbound_per_change() {
         crate::runtime::with_test_vm(|vm| {
             let client = vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]);
             let owner = Val::object(client);
+            vm.init_client_builtin_fields(owner);
             let pointer_id = vm.alloc_name("mouse_pointer_icon");
-            let color_id = vm.string_ids("color")[0];
             let cursor = vm.icon_store.cache_resource("examine_pointer.dmi".into(), Vec::new());
             let mut frame = vm.standalone_frame(owner, 0);
             frame.set_cache(owner);
 
-            // Initial assignment to cursor.
+            // Initial assignment to cursor queues one MousePointer; repeating the
+            // same value is a no-op.
+            assert_eq!(vm.builtin_assign(&frame, &Var::Field(pointer_id), cursor), Ok(true));
             assert_eq!(vm.builtin_assign(&frame, &Var::Field(pointer_id), cursor), Ok(true));
             assert_eq!(vm.field_by_name(owner, "mouse_pointer_icon"), Some(cursor));
             assert!(matches!(
                 vm.take_outbound().as_slice(),
-                [Outbound::MousePointer { client: target, value }] if *target == client && *value == cursor
+                [Outbound::MousePointer { client: target, value, .. }] if *target == client && *value == cursor
             ));
 
             // Same-tick reset-then-restore (mob.update_mouse_pointer() with Shift held):
-            // DM reads see null then cursor immediately, while outbound coalesces to one
-            // refresh carrying the final cursor value.
+            // stock emits both bindings in DM order; cached appid reuse avoids 0x0026.
             assert_eq!(vm.builtin_assign(&frame, &Var::Field(pointer_id), Val::null()), Ok(true));
             assert_eq!(vm.field_by_name(owner, "mouse_pointer_icon"), Some(Val::null()));
             assert_eq!(vm.builtin_assign(&frame, &Var::Field(pointer_id), cursor), Ok(true));
             assert_eq!(vm.field_by_name(owner, "mouse_pointer_icon"), Some(cursor));
-            assert_eq!(*vm.world.client_draws.borrow(), vec![(client, ClientDraw::MousePointer)]);
-            assert!(matches!(
-                vm.take_outbound().as_slice(),
-                [Outbound::MousePointer { client: target, value }] if *target == client && *value == cursor
-            ));
-
-            // Writing mouse_pointer_icon before color in one pass still orders ClientColor
-            // ahead of MousePointer so the color refresh keeps its empty 0x0007.
-            assert_eq!(vm.builtin_assign(&frame, &Var::Field(pointer_id), Val::null()), Ok(true));
-            let tint = Val { tag: 6, data: vm.alloc_name("#88aaff") };
-            set_object_field(&mut frame, client, BUILTIN_CLIENT_CLASS, color_id, tint, None);
             assert!(matches!(
                 vm.take_outbound().as_slice(),
                 [
-                    Outbound::ClientColor { client: c1 },
-                    Outbound::MousePointer { client: c2, value },
-                ] if *c1 == client && *c2 == client && *value == Val::null()
+                    Outbound::MousePointer { client: c1, value: v1, .. },
+                    Outbound::MousePointer { client: c2, value: v2, .. },
+                ] if *c1 == client && *v1 == Val::null() && *c2 == client && *v2 == cursor
             ));
+
+            // Interleaved winset and verbs mutations preserve exact DM order and
+            // snapshot each intermediate verb list (initialize_menus()).
+            let verbs = vm.field_by_name(owner, "verbs").unwrap();
+            vm.outbound.borrow_mut().push(Outbound::WinSet {
+                clients: vec![client], control: "a".into(), params: "parent=menu".into(),
+            });
+            vm.dm_add_inplace(&frame, verbs, Val { tag: 0x26, data: 10 });
+            vm.outbound.borrow_mut().push(Outbound::WinSet {
+                clients: vec![client], control: "b".into(), params: "parent=menu".into(),
+            });
+            vm.dm_add_inplace(&frame, verbs, Val { tag: 0x26, data: 11 });
+            let sent = vm.take_outbound();
+            assert_eq!(sent.len(), 4);
+            assert!(matches!(&sent[0], Outbound::WinSet { control, .. } if control == "a"));
+            assert!(matches!(&sent[1], Outbound::ClientVerbs { client: c, verbs: v, cursor: cur }
+                if *c == client && v == &[10] && *cur == cursor));
+            assert!(matches!(&sent[2], Outbound::WinSet { control, .. } if control == "b"));
+            assert!(matches!(&sent[3], Outbound::ClientVerbs { client: c, verbs: v, cursor: cur }
+                if *c == client && v == &[11, 10] && *cur == cursor));
         });
     }
 

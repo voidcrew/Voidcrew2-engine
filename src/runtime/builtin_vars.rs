@@ -263,8 +263,9 @@ impl Vm<'_> {
         if is_client && name == "mouse_pointer_icon" {
             let normalized = self.normalize_pointer(f, value);
             if self.field_by_name(owner, name).unwrap_or_else(Val::null) != normalized {
+                self.queue_client_draws();
                 self.set_field_by_name(owner, name, normalized);
-                self.world.note_client_draw(owner.data, ClientDraw::MousePointer);
+                self.queue_client_mouse_pointer(owner.data, normalized);
             }
             return Ok(true);
         }
