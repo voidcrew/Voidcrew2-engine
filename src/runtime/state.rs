@@ -224,6 +224,12 @@ pub(crate) struct WorldState {
     pub(crate) dyn_strings: PhaseCell<super::strings::StringPool>,
     pub(crate) tick_number: Rc<Cell<u64>>,
     pub(crate) client_input_ticks: RefCell<HashMap<u32, u64>>,
+    /// Connected `/client` objects currently running `/client/New` before
+    /// built-in `..()` has bound their mob. Stock DreamDaemon answers `winget`
+    /// and `winexists` with `""` synchronously (no `0x00a9`, no proc park)
+    /// until `..()` binds the mob (and allows them inside `mob/Login()` and
+    /// after `..()`).
+    pub(crate) clients_in_new_pre_parent: RefCell<std::collections::HashSet<u32>>,
     /// Current screen list ID to its first connected owner. Rebuilt after a
     /// client joins, leaves, or writes a screen field (including through vars).
     pub(crate) screen_owners: RefCell<Option<HashMap<u32, u32>>>,
@@ -2810,6 +2816,8 @@ pub(crate) enum Outbound {
     Flick { clients: Vec<u32>, object: u32, kind: u8, effect: crate::net::messages::FlickIcon },
     /// The `0x006a` frame at the end of a client's stat cycle.
     StatPanel { client: u32, frame: super::statpanel::StatFrame },
+    /// Sync `0x000a` `usr.contents` inventory deltas at the end of a stat cycle.
+    ClientContents { client: u32 },
     /// An already-encoded client frame (`link()` 0x0079, `winclone` 0x00b1,
     /// `winshow` 0x00b2): sent unchanged to every target.
     Frame { clients: Vec<u32>, typ: u16, body: Vec<u8> },
@@ -2817,6 +2825,12 @@ pub(crate) enum Outbound {
     /// offer carrying `params` (`##action=...`), then the bytes as the
     /// client pulls them.
     FileSend { clients: Vec<u32>, completion: Option<u32>, res_id: u32, file_type: u8, name: String, params: String, data: Vec<u8> },
+    /// Built-in `/client/New` bound `mob` and is about to call `mob/Login()`.
+    /// Emits `0x0071` (`S2C_SELFREF`) at this point in the login stream.
+    ClientSelfRef { client: u32, mob: u32 },
+    /// Built-in `/client/New` returned from `mob/Login()`. Emits `0x0009`
+    /// (`S2C_REFBIND`) and `0x0038` (`S2C_CLIENTBIND`) before post-`..()` code.
+    ClientBind { client: u32, mob: u32 },
 }
 
 /// The fields `0x006d` carries. Mirrors Fugue's decoder:
@@ -3951,6 +3965,7 @@ pub(super) mod multi_vm_tests {
                 dyn_strings: Default::default(),
                 tick_number: Default::default(),
                 client_input_ticks: Default::default(),
+                clients_in_new_pre_parent: Default::default(),
                 screen_owners: Default::default(),
                 inactivity_id: id_of("inactivity"),
                 key_ids: vec![id_of("key")],

@@ -118,6 +118,11 @@ impl MapLink {
         p.phase = self.phase;
         p.key = self.key;
         p.sent_refresh = self.sent_refresh;
+        p.header_sent = self.header_sent;
+        p.selfref_sent = self.selfref_sent;
+        p.identity_bound_sent = self.identity_bound_sent;
+        p.verb_definitions = Arc::clone(&self.verb_definitions);
+        p.sent_verb_defs = self.sent_verb_defs.clone();
         p.vm_client = self.vm_client;
         p.res_listed = self.res_listed;
         p.res_sent = self.res_sent;
@@ -137,6 +142,7 @@ impl MapLink {
         p.view = self.view.clone();
         p.cache = self.cache;
         p.cache_centre = self.cache_centre;
+        p.area_sent = self.area_sent;
         p.perspective_sent = self.perspective_sent;
         p.self_mob = self.self_mob;
         p.self_rec = self.self_rec;

@@ -422,6 +422,7 @@ fn start_client(
         eprintln!("[door] VM identity match={matched}");
     }
     vm.vm_clients.borrow_mut().push(client_id);
+    vm.world.clients_in_new_pre_parent.borrow_mut().insert(client_id);
     vm.world.screen_owners.borrow_mut().take();
     // BYOND hands `/client/New` the existing world mob with this key as `usr`,
     // so a reconnect can tell it is reusing an old mob.
@@ -2004,6 +2005,15 @@ fn trace_outbound(action: &Outbound) {
         Outbound::ProfileRunning { running } => {
             eprintln!("[out] profile running={running}");
         }
+        Outbound::ClientContents { client } => {
+            eprintln!("[out] contents sync target={client}");
+        }
+        Outbound::ClientSelfRef { client, mob } => {
+            eprintln!("[out] client_selfref client={client} mob={mob}");
+        }
+        Outbound::ClientBind { client, mob } => {
+            eprintln!("[out] client_bind client={client} mob={mob}");
+        }
     }
 }
 
@@ -2132,6 +2142,20 @@ fn prompt_value(vm: &Vm<'_>, server: &mut net::server::Server, answer: net::mess
     }
 }
 
+/// Flush outbound frames queued during `/client/New` before the world map
+/// burst runs, keeping pre-`..()` UI, `0x0071`, `mob/Login()` UI,
+/// `0x0009`/`0x0038`, and post-`..()` UI in exact DM order without draining
+/// images/animations before `sent_refresh`.
+fn flush_login_outbound(server: &mut net::server::Server, vm: &Vm<'_>) {
+    server.declare_vm_resources(vm);
+    for action in vm.take_outbound() {
+        if matches!(action, Outbound::ClientBind { .. }) {
+            server.flush_login_images(vm);
+        }
+        deliver_outbound(server, vm, action);
+    }
+}
+
 /// Put one queued VM action on the wire. Kept separate so resumed prompt procs
 /// can reuse the same path without duplicating the resource bookkeeping.
 fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbound) {
@@ -2247,6 +2271,15 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
             if !server.send_stat_frame(client, &frame) {
                 vm.stat_frame_undelivered(client);
             }
+        }
+        Outbound::ClientContents { client } => {
+            server.sync_client_contents(vm, client);
+        }
+        Outbound::ClientSelfRef { client, mob } => {
+            server.emit_login_selfref(client, mob);
+        }
+        Outbound::ClientBind { client, mob } => {
+            server.emit_login_bind(vm, client, mob);
         }
     }
 }
@@ -4392,6 +4425,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         dyn_strings: Default::default(),
         tick_number: Default::default(),
         client_input_ticks: Default::default(),
+        clients_in_new_pre_parent: Default::default(),
         screen_owners: Default::default(),
         inactivity_id: id_of("inactivity"),
         key_ids,
@@ -5194,18 +5228,33 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                             }
                         }
                     }
+                    // Stock DreamDaemon waits for `C2S_PRODUCED` (after resource
+                    // preload) before sending the world header/skin and running
+                    // `/client/New`. Park non-door logins with resources until
+                    // `C2S_PRODUCED` releases them via `take_ready_logins()`.
+                    let mut ready_logins = Vec::new();
                     for login in admitted {
+                        if !wait_for_constructor && server.defer_login_until_preload(login.clone()) {
+                            continue;
+                        }
+                        ready_logins.push(login);
+                    }
+                    ready_logins.extend(server.take_ready_logins());
+                    for login in ready_logins {
                         let conn = login.connection;
                         let refused = server.dispatch_shared(conn, "login bind", |server| {
-                            // The world's timing frame belongs to the head of the
-                            // login data, not to the delayed mob-bound burst: TG's
-                            // /client/New can set client.fps before its mob exists.
                             if !wait_for_constructor {
-                                server.send_initial_timing(login.connection);
+                                // Zero-resource worlds run `/client/New` without
+                                // waiting for `C2S_PRODUCED`; send the header +
+                                // skin here if `C2S_PRODUCED` has not already.
+                                server.ensure_world_header(login.connection);
                             }
                             let started_client = start_client(server, &vm, &login, door_verified);
                             let new_slept = vm.exec.suspended.replace(false);
                             if let Some(client_id) = started_client {
+                                if !new_slept {
+                                    vm.world.clients_in_new_pre_parent.borrow_mut().remove(&client_id);
+                                }
                                 // DD checks the mob once New returns, however long it sleeps.
                                 if new_slept {
                                     pending_logins.watch_new(&vm, &login, client_id);
@@ -5217,26 +5266,29 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                             }
                             if let Some(client_id) = started_client {
                                 server.declare_vm_resources(&vm);
-                                // Generate the HUD before releasing the world burst:
-                                // `set_vm_player` can send it immediately. Its ids
-                                // must continue the current world snapshot.
-                                server.refresh_client_hud(&vm, &wire_resources, login.connection, client_id);
-                                // Stock DD centres the viewport on the client's own
-                                // mob, not on the snapshot's pre-login placeholder.
-                                // `bind_vm_mob` (below) records that position and
-                                // releases a world burst held back until now.
                                 if !server.bind_vm_client(login.connection, client_id) {
                                     eprintln!("[net] connection={} gone before client bind", login.connection);
-                                } else if let Some(target) = client_view_target(&vm, client_id) {
-                                    // A mob in a container binds to the outermost
-                                    // turf and one in nullspace to the fallback view,
-                                    // so the burst is never held back forever.
-                                    server.bind_vm_mob(&vm, login.connection, target);
+                                } else if !wait_for_constructor {
+                                    // Deliver `/client/New` outbound (including
+                                    // `0x0071`, `mob/Login`, `0x0009`/`0x0038`,
+                                    // and pre-burst UI) BEFORE releasing the map burst.
+                                    flush_login_outbound(server, &vm);
+                                    server.refresh_client_hud(&vm, &wire_resources, login.connection, client_id);
+                                    server.sync_vis_holders(&vm);
+                                    sync_player_identities(&vm, server, &wire_resources);
+                                    if let Some(target) = client_view_target(&vm, client_id) {
+                                        server.bind_vm_mob(&vm, login.connection, target);
+                                    }
+                                } else {
+                                    // Generate the HUD before releasing the world burst:
+                                    // `set_vm_player` can send it immediately. Its ids
+                                    // must continue the current world snapshot.
+                                    server.refresh_client_hud(&vm, &wire_resources, login.connection, client_id);
+                                    if let Some(target) = client_view_target(&vm, client_id) {
+                                        server.bind_vm_mob(&vm, login.connection, target);
+                                    }
+                                    sync_player_identities(&vm, server, &wire_resources);
                                 }
-                                // The world burst just bound the boot snapshot's
-                                // placeholder player. Override it immediately with
-                                // the VM mob that actually owns this client.
-                                sync_player_identities(&vm, server, &wire_resources);
                             } else {
                                 eprintln!("[net] no /client class for connection={}", login.connection);
                             }

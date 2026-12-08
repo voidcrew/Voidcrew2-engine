@@ -584,6 +584,42 @@ pub fn referenced_appids(body: &[u8]) -> Vec<u32> {
     }).chain(head.members()).collect()
 }
 
+/// Stock declares cursor appearances, overlays, underlays, and verb definitions
+/// before the appearance that names them (`ServerSendAppearanceMsg`).
+pub fn referenced_appids_and_verbs(body: &[u8]) -> (Vec<u32>, Vec<u32>) {
+    let wide = wide_verb_ids();
+    let Some(head) = AppearanceHead::read(&mut Reader::new(body), wide) else {
+        return (Vec::new(), Vec::new());
+    };
+    let appids = head.pointers.iter().filter_map(|pointer| match pointer {
+        Pointer::Appearance(id) => Some(*id),
+        Pointer::Number(_) => None,
+    }).chain(head.members()).collect();
+    let verbs = if wide {
+        wire_ids(head.verbs).collect()
+    } else {
+        head.verbs.chunks_exact(2)
+            .map(|id| u32::from(u16::from_le_bytes([id[0], id[1]])))
+            .collect()
+    };
+    (appids, verbs)
+}
+
+/// Verb proc IDs listed in a `0x0026` appearance record.
+pub fn referenced_verb_ids(body: &[u8]) -> Vec<u32> {
+    let wide = wide_verb_ids();
+    let Some(head) = AppearanceHead::read(&mut Reader::new(body), wide) else {
+        return Vec::new();
+    };
+    if wide {
+        wire_ids(head.verbs).collect()
+    } else {
+        head.verbs.chunks_exact(2)
+            .map(|id| u32::from(u16::from_le_bytes([id[0], id[1]])))
+            .collect()
+    }
+}
+
 /// Build one 0x0026 body from a captured stock template plus head fields.
 pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(p.template)?;

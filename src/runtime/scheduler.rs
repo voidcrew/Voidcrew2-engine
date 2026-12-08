@@ -790,7 +790,13 @@ impl<'a> Vm<'a> {
         let mut immediate = Vec::with_capacity(queue.len());
         let mut deferred = Vec::new();
         for action in queue.drain(..) {
-            if matches!(action, Outbound::Flick { .. } | Outbound::StatPanel { .. } | Outbound::Disconnect { .. }) {
+            if matches!(
+                action,
+                Outbound::Flick { .. }
+                    | Outbound::StatPanel { .. }
+                    | Outbound::ClientContents { .. }
+                    | Outbound::Disconnect { .. }
+            ) {
                 deferred.push(action);
             } else {
                 immediate.push(action);

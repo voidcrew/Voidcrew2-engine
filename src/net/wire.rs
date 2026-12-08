@@ -444,6 +444,8 @@ impl VisionSent {
             bounds: false,
             view_origin_sent: None,
             position_sent: None,
+            force_eye: false,
+            area_changed: false,
         }
     }
 
@@ -487,6 +489,12 @@ pub struct VisionDelta {
     /// The tile pair the previous `0x0007` named. DD compares x and y against
     /// it for the 0x02/0x04 axis bits, independently of `dir` (101e4d00).
     pub position_sent: Option<(u16, u16)>,
+    /// Force the `0x02 | 0x04` eye coordinates and eye descriptor even when
+    /// `(x, y)` matches `position_sent` (used on viewport resize `0x003e`).
+    pub force_eye: bool,
+    /// Flag `0x40`: the eye moved onto a turf in a different area than the
+    /// last area sent to this client.
+    pub area_changed: bool,
 }
 
 impl VisionDelta {
@@ -495,10 +503,12 @@ impl VisionDelta {
             && self.pixel.is_none() && !self.bounds
     }
 
-    /// The `0x0007` flag bits this delta adds (0x20, 0x80).
+    /// The `0x0007` flag bits this delta adds (0x20, 0x40, 0x80).
     fn flags(&self) -> u8 {
         let narrow = self.sight.is_some_and(|s| s < 0x100);
-        (if narrow { 0x20 } else { 0 }) | (if self.sub() != 0 { 0x80 } else { 0 })
+        (if narrow { 0x20 } else { 0 })
+            | (if self.area_changed { 0x40 } else { 0 })
+            | (if self.sub() != 0 { 0x80 } else { 0 })
     }
 
     fn sub(&self) -> u8 {
@@ -594,6 +604,9 @@ fn append_removal(w: &mut Writer, position: usize) {
     w.buf[start + 1..start + 3].copy_from_slice(&end.to_le_bytes());
 }
 
+/// Stock DreamDaemon flushes `0x0076` at 72 placements (1008 bytes) per frame.
+pub const HUD_MAX_OPS_PER_FRAME: usize = 72;
+
 impl WireHud {
     /// `op` is 2 for an initial add and 3 for a later update.
     pub fn placement_body(&self, op: u8) -> Vec<u8> {
@@ -602,6 +615,20 @@ impl WireHud {
             p.append_body(&mut w, op);
         }
         w.into_vec()
+    }
+
+    /// Split placements into stock-sized `0x0076` frames (at most 72 ops each).
+    pub fn placement_bodies(&self, op: u8) -> Vec<Vec<u8>> {
+        self.placements
+            .chunks(HUD_MAX_OPS_PER_FRAME)
+            .map(|chunk| {
+                let mut w = Writer::with_capacity(chunk.len() * 14);
+                for p in chunk {
+                    p.append_body(&mut w, op);
+                }
+                w.into_vec()
+            })
+            .collect()
     }
 
     /// Build `0x0076` op 1 records. The index is a list position, not a ref, so
@@ -620,6 +647,8 @@ impl WireHud {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WireHudDiff {
     pub body: Vec<u8>,
+    /// Stock-sized `0x0076` frames (at most `HUD_MAX_OPS_PER_FRAME` ops each).
+    pub bodies: Vec<Vec<u8>>,
     /// Appids in the order their records appear, for sending `0x0026` bodies
     /// before the `0x0076` frame that points at them.
     pub appids: Vec<u32>,
@@ -677,33 +706,57 @@ impl WireHudDiff {
         }
 
         let mut diff = Self::default();
-        let mut w = Writer::with_capacity(nodes.len() * 14);
+        let mut w = Writer::with_capacity(nodes.len().min(HUD_MAX_OPS_PER_FRAME) * 14);
+        let mut ops_in_chunk = 0usize;
+        let flush_chunk = |w: &mut Writer, ops: &mut usize, bodies: &mut Vec<Vec<u8>>| {
+            if *ops >= HUD_MAX_OPS_PER_FRAME {
+                bodies.push(std::mem::replace(
+                    w,
+                    Writer::with_capacity(HUD_MAX_OPS_PER_FRAME * 14),
+                ).into_vec());
+                *ops = 0;
+            }
+        };
         // Stock's removal index is the number of surviving nodes before the
         // removed one, so runs of deletes repeat the same index.
         let mut survivors = 0usize;
 
         for (node_index, p) in nodes.iter().enumerate() {
             let Some(new_index) = node_new_index[node_index] else {
+                flush_chunk(&mut w, &mut ops_in_chunk, &mut diff.bodies);
                 append_removal(&mut w, survivors);
+                ops_in_chunk += 1;
                 diff.removals += 1;
                 continue;
             };
             let q = &new.placements[new_index];
             if node_index < old_placements.len() {
                 if q != p {
+                    flush_chunk(&mut w, &mut ops_in_chunk, &mut diff.bodies);
                     q.append_body(&mut w, 3);
+                    ops_in_chunk += 1;
                     diff.push_appid(q.appid);
                     diff.updates += 1;
                 }
             } else {
+                flush_chunk(&mut w, &mut ops_in_chunk, &mut diff.bodies);
                 q.append_body(&mut w, 2);
+                ops_in_chunk += 1;
                 diff.push_appid(q.appid);
                 diff.adds += 1;
                 diff.added_ids.push(q.object_id);
             }
             survivors += 1;
         }
-        diff.body = w.into_vec();
+        let tail = w.into_vec();
+        if !tail.is_empty() {
+            diff.bodies.push(tail);
+        }
+        diff.body = if diff.bodies.len() == 1 {
+            diff.bodies[0].clone()
+        } else {
+            diff.bodies.concat()
+        };
         diff
     }
 
@@ -4542,6 +4595,9 @@ impl WireWorld {
             }
         }
         delta.write_sight(&mut w);
+        if flags & 0x40 != 0 {
+            self.write_eye_area(&mut w, x, y, z);
+        }
         let bounds = (self.width.saturating_sub(1), self.height.saturating_sub(1));
         delta.write_sub(&mut w, bounds);
         match mode {
@@ -4774,7 +4830,7 @@ impl WireWorld {
     /// `see_in_dark`, `see_invisible` or `client.pixel_*` changes while the
     /// eye stays put (byond-re 101e4d00). The object arrays are empty.
     pub fn vision_body(delta: &VisionDelta) -> Vec<u8> {
-        let delta = VisionDelta { bounds: false, ..*delta };
+        let delta = VisionDelta { bounds: false, area_changed: false, ..*delta };
         let mut w = Writer::with_capacity(32);
         w.u8(0x01 | delta.flags());
         delta.write_sight(&mut w);
@@ -4804,7 +4860,7 @@ impl WireWorld {
         mob: u32,
         eye_atom: u32,
     ) -> Vec<u8> {
-        let delta = VisionDelta { bounds: false, ..*delta };
+        let delta = VisionDelta { bounds: false, area_changed: false, ..*delta };
         let mut axes = 0;
         if let Some((px, py)) = delta.position_sent {
             if x != px { axes |= 0x02; }
@@ -4888,6 +4944,22 @@ impl WireWorld {
         }
     }
 
+    /// Compact area ref for the eye's turf (`0` for the implicit default area).
+    pub fn eye_area_ref(&self, x: u16, y: u16, z: u16) -> u32 {
+        let cell = (usize::from(z) * usize::from(self.height) + usize::from(y))
+            * usize::from(self.width)
+            + usize::from(x);
+        self.turf_area_index_at_cell(cell).filter(|&a| a != 0xffff).unwrap_or(0)
+    }
+
+    /// Area DM value for the eye's turf: tag 4 (area), compact area ref, and
+    /// its appearance id (matches stock `0x0007` flags `0x40`).
+    fn write_eye_area(&self, w: &mut Writer, x: u16, y: u16, z: u16) {
+        let area_ref = self.eye_area_ref(x, y, z);
+        let area_appid = self.area_appids.get(area_ref).unwrap_or(1);
+        w.u8(4).u32le(area_ref).u32le(area_appid);
+    }
+
     /// Snapshot of the eye/vision values `0x0007` carries. The two stock
     /// captures disagree on several of these, so they are world data.
     pub fn eye_state(&self) -> EyeState {
@@ -4964,6 +5036,8 @@ impl WireWorld {
         // the x fallback (101e4d00 lines 372-381).
         let axes = if initial {
             0
+        } else if delta.force_eye {
+            0x06
         } else {
             let mut bits = 0;
             if let Some((px, py)) = delta.position_sent {
@@ -5006,8 +5080,7 @@ impl WireWorld {
         }
         delta.write_sight(&mut w);
         if flags & 0x40 != 0 {
-            // A DM list value: kind 4, then two refs, captured order (0, 1).
-            w.u8(4).u32le(0).u32le(1);
+            self.write_eye_area(&mut w, x, y, z);
         }
         // Vision bounds: the last tile the camera may reach, or 0xffff when
         // the whole map already fits the view.
@@ -6183,6 +6256,74 @@ mod tests {
         assert_eq!(&body[13..15], &0u16.to_le_bytes());
         assert_eq!(body[26], 1, "dir array");
         assert_eq!(body[33], DIR_EAST);
+    }
+
+    #[test]
+    fn viewport_resize_worldstate_sets_eye_axes_and_f40_names_eye_area() {
+        let mut world = capture_world();
+        let plane = usize::from(world.width) * usize::from(world.height);
+        world.turf_area_index = vec![vec![5; plane]].into();
+        world.area_appids = vec![(0, 1), (5, 777)].into();
+        let view = world.viewport();
+        let me = world.preview_self();
+        let state = world.eye_state();
+
+        // Initial frame flags & 0x40 carries (tag=4, area_ref=5, area_appid=777).
+        let init_delta = VisionDelta { bounds: true, ..WireWorld::test_delta(&state, true, 4, 5) };
+        let init = world.worldstate_for_live_eye_mode(
+            4, 5, 0, DIR_SOUTH, true, view, &state, me, &init_delta, 77,
+            SelfRecordMode::Full, 0, 0,
+        );
+        assert_ne!(init[0] & 0x40, 0);
+        let needle = [4u8, 5, 0, 0, 0, 0x09, 0x03, 0, 0];
+        assert!(init.windows(needle.len()).any(|w| w == needle), "f40 must carry eye turf area ref and appid");
+
+        // Bounds resize with unchanged (x, y) forces 0x02|0x04 eye axes + descriptor
+        // and uses empty 11-byte self arrays when the mob did not move.
+        let resize_delta = VisionDelta {
+            position_sent: Some((4, 5)),
+            force_eye: true,
+            ..VisionDelta::default()
+        };
+        let resized = world.worldstate_for_live_eye_mode(
+            4, 5, 0, DIR_SOUTH, false, view, &state, me, &resize_delta, 77,
+            SelfRecordMode::Empty, 0, 0,
+        );
+        assert_eq!(resized[0] & 0x07, 0x07);
+        assert_eq!(u16::from_le_bytes([resized[1], resized[2]]), 4);
+        assert_eq!(u16::from_le_bytes([resized[5], resized[6]]), 5);
+        assert_eq!(resized[0] & 0x40, 0);
+        assert!(resized[resized.len() - 11..].iter().all(|&b| b == 0));
+
+        // Area change on a live step or teleport writes 0x40 + (4, area_ref, area_appid).
+        let area_delta = VisionDelta {
+            position_sent: Some((3, 5)),
+            area_changed: true,
+            ..VisionDelta::default()
+        };
+        let moved_area = world.worldstate_for_live_eye_mode(
+            4, 5, 0, DIR_EAST, false, view, &state, me, &area_delta, 77,
+            SelfRecordMode::Full, 0, 0,
+        );
+        assert_ne!(moved_area[0] & 0x40, 0);
+        assert!(moved_area.windows(needle.len()).any(|w| w == needle));
+        let teleported_area = world.teleport_worldstate_body_with_eye(
+            (4, 5, 0), (1, 1), view, me, &state, &area_delta, SelfRecordMode::Full, 0, 0,
+        );
+        assert_ne!(teleported_area[0] & 0x40, 0);
+        assert!(teleported_area.windows(needle.len()).any(|w| w == needle));
+
+        // WireHud splits placement_bodies and WireHudDiff::bodies at 72 ops per frame.
+        let hud = WireHud {
+            appearances: Vec::new(),
+            placements: (0..150u32).map(|i| WireHudPlacement {
+                object_id: i + 1, ref_id: i + 1, key: 1, ver: 1, appid: 10, kind: 2, icon: 0,
+            }).collect(),
+        };
+        let chunks = hud.placement_bodies(2);
+        assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [72 * 14, 72 * 14, 6 * 14]);
+        let diff = WireHudDiff::between(None, &hud);
+        assert_eq!(diff.bodies.iter().map(Vec::len).collect::<Vec<_>>(), [72 * 14, 72 * 14, 6 * 14]);
     }
 
     #[test]

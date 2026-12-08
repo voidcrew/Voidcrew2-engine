@@ -9,10 +9,11 @@ impl MapLink {
         appid: u32,
         body: &[u8],
     ) -> bool {
-        if self.sent_refresh {
+        if self.sent_refresh || self.identity_bound_sent {
             if let Some(world) = world {
                 self.send_appearance(world, body);
             } else {
+                self.ensure_verbs_for_body(body);
                 self.send(S2C_APPEARANCE, body);
             }
             self.send(
@@ -35,7 +36,7 @@ impl MapLink {
         self.anim_pending.push(mob);
         // The new self may have been held as another client's mob.
         self.unhold(mob);
-        if self.sent_refresh {
+        if self.sent_refresh || self.selfref_sent {
             if had_old && old != me {
                 self.send_frames(WireWorld::offview_frames(
                     Table::Mob,
@@ -122,14 +123,17 @@ impl MapLink {
             if let Some(body) = new_body.filter(|body| Some(*body) != old_body) {
                 match world {
                     Some(world) => self.send_appearance(world, body),
-                    None => self.send(S2C_APPEARANCE, body),
+                    None => {
+                        self.ensure_verbs_for_body(body);
+                        self.send(S2C_APPEARANCE, body);
+                    }
                 }
                 self.sent_appids.insert(*appid);
                 appearances += 1;
             }
         }
-        if !diff.body.is_empty() {
-            self.send(S2C_HUD, &diff.body);
+        for body in &diff.bodies {
+            self.send(S2C_HUD, body);
         }
         // A generated snapshot only carries bodies that changed on this tick.
         // Keep the old bodies for placements that still reference them, or the
@@ -213,6 +217,17 @@ impl MapLink {
             .view_sent
             .as_ref()
             .map_or(false, |sent| sent.viewport() != viewport);
+        let only_bounds = bounds_changed
+            && !self.self_bare_pending
+            && self.view_sent.as_ref().is_some_and(|sent| {
+                sent.mob == view.mob
+                    && sent.eye == view.eye
+                    && sent.mob_mapped == view.mob_mapped
+                    && sent.dir == view.dir
+                    && sent.x == view.x
+                    && sent.y == view.y
+                    && sent.z == view.z
+            });
         if !self.sent_refresh {
             // New may have yielded before assigning client.mob. A later VM
             // view sync has now resolved its turf and staged the actual eye.
@@ -322,9 +337,17 @@ impl MapLink {
         self.cache_centre = Some((x, y, z));
         self.sync_objects(world, None);
         self.send_view_origin(world, x, y, viewport);
-        let delta = self.take_vision(&eye, Some(prev_position));
+        let mut delta = self.take_vision(&eye, Some(prev_position));
+        if bounds_changed {
+            delta.force_eye = true;
+        }
+        delta.area_changed = self.take_area_change(world, x, y, z);
         let self_appid = self.self_appearance_appid(Some(world), target.mob, dir);
-        let (record, mode) = self.take_self_record(Some(world), target.mob, target.eye);
+        let (record, mode) = if only_bounds {
+            (self.self_rec, SelfRecordMode::Empty)
+        } else {
+            self.take_self_record(Some(world), target.mob, target.eye)
+        };
         self.send(
             S2C_WORLDSTATE,
             &world.worldstate_for_live_eye_mode(
@@ -466,7 +489,8 @@ impl MapLink {
         self.follow_eye(world, x, y, z, view);
         self.send_view_origin(world, x, y, view);
         self.sync_objects(world, None);
-        let delta = self.take_vision(&eye, Some(prev));
+        let mut delta = self.take_vision(&eye, Some(prev));
+        delta.area_changed = self.take_area_change(world, x, y, z);
         let (record, mode) = self.take_self_record(Some(world), id, eye_atom);
         let worldstate = world.teleport_worldstate_body_with_eye(
             (x, y, z),
@@ -588,7 +612,8 @@ impl MapLink {
         // Send any refreshed eye map record before the `0x0007` that may have
         // to replace the mob's self record because of it.
         self.sync_objects(snapshot, None);
-        let delta = self.take_vision(&eye, Some(prev_position));
+        let mut delta = self.take_vision(&eye, Some(prev_position));
+        delta.area_changed = self.take_area_change(snapshot, x, y, z);
         let (record, mode) = self.take_self_record(Some(snapshot), mob, eye_atom);
         self.send(
             S2C_WORLDSTATE,
