@@ -67,7 +67,11 @@ impl Vm<'_> {
         } else {
             &profile.running
         };
-        let changed = running.replace(flags & 1 == 0) != running.get();
+        let now_running = flags & 1 == 0;
+        let changed = running.replace(now_running) != now_running;
+        if !maps && changed {
+            self.outbound.borrow_mut().push(Outbound::ProfileRunning { running: now_running });
+        }
         if !maps && (changed || flags & 2 != 0) {
             profile
                 .generation

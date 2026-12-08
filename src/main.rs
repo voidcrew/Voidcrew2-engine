@@ -273,6 +273,12 @@ struct BootStorage {
 }
 
 impl BootStorage {
+    fn new() -> Self {
+        // Reserve list slot 0 for the `/list` typepath sentinel (`LIST_TYPE`) so no
+        // boot or runtime list (`world.params`, class defaults, `list()`) aliases it.
+        Self { lists: vec![Vec::new()], ..Default::default() }
+    }
+
     fn atom(&mut self, ty: Val, loc: Option<u32>) -> u32 {
         let id = self.atoms.len() as u32;
         self.atoms.push((ty, loc));
@@ -292,7 +298,11 @@ impl BootStorage {
     }
 
     fn install(self, world: &mut WorldState, type_field: u32) {
+        let reserve_slot_zero = !self.lists.is_empty();
         world.lists().install_boot_positions(self.lists);
+        if reserve_slot_zero {
+            world.ref_counts.borrow_mut().pin_list(0);
+        }
         let heap = world.heap();
         if world.class_tags.len() >= 4096 { heap.set_boot_prefix(); }
         let alloc = |class, fields: &[(u32, Val)]| {
@@ -1981,6 +1991,12 @@ fn publish_outbound(
                 Outbound::VerbPanel { client, enabled } => {
                     eprintln!("[out] verb panel enabled={enabled} target={client}");
                 }
+                Outbound::Perspective { client, eye } => {
+                    eprintln!("[out] perspective eye={eye} target={client}");
+                }
+                Outbound::ProfileRunning { running } => {
+                    eprintln!("[out] profile running={running}");
+                }
                 Outbound::WinGet { client, control, prop, req, flag } => {
                     eprintln!("[out] winget ctl={control:?} prop={prop:?} req={req} flag={flag} target={client}");
                 }
@@ -2179,6 +2195,8 @@ fn deliver_outbound(server: &mut net::server::Server, vm: &Vm<'_>, action: Outbo
         }
         Outbound::PopupMenus { client, enabled } => server.set_popup_menus(client, enabled),
         Outbound::VerbPanel { client, enabled } => server.set_verb_panel(client, enabled),
+        Outbound::Perspective { client, eye } => server.set_perspective(client, eye),
+        Outbound::ProfileRunning { running } => server.set_profile_running(running),
         Outbound::FileSend { clients, completion, res_id, file_type, name, params, data } => {
             server.send_file(&clients, res_id, file_type, &name, &params, data, completion);
         }
@@ -2322,10 +2340,10 @@ fn build_server_config(
         .iter()
         .find(|r| r.kind == 0 && r.name.ends_with(".dmf"))
         .map_or(0xffff_ffff, |r| r.id);
-    // Default the protocol flags to the DMB header, which is what stock DD
-    // reports. `--world-flags` overrides it for probes.
+    // Default the protocol flags to the DMB header plus DD's -invisible bit
+    // (rustyond never publishes to the hub). `--world-flags` overrides it for probes.
     if option_value(args, "--world-flags").is_none() {
-        config.world_flags = binary::parse_header(dmb.as_slice()).flags;
+        config.world_flags = binary::parse_header(dmb.as_slice()).flags | net::messages::WORLD_INVISIBLE;
     }
     config.config_body = net::messages::world_config(
         config.world_flags,
@@ -2366,18 +2384,33 @@ fn build_verb_frames(
         if !verb_proc_ids.contains(&index) {
             continue;
         }
-        let Ok(id) = u16::try_from(index) else { continue };
+        let id = if wide_ids {
+            let Ok(id) = u32::try_from(index) else { continue };
+            id
+        } else {
+            let Ok(id) = u16::try_from(index) else { continue };
+            u32::from(id)
+        };
         let name = strings.get(info.name as usize).map_or("", String::as_str);
         if name.is_empty() {
             continue;
         }
-        let desc = strings.get(info.desc as usize).map_or("", String::as_str);
-        let category = strings.get(info.verb_cat as usize).map_or("", String::as_str);
+        let desc = if info.desc == 0xFFFF || info.desc == u32::MAX {
+            ""
+        } else {
+            strings.get(info.desc as usize).map_or("", String::as_str)
+        };
+        let category = if info.verb_cat == 0xFFFF || info.verb_cat == u32::MAX {
+            ""
+        } else {
+            strings.get(info.verb_cat as usize).map_or("", String::as_str)
+        };
         let mut body = Vec::with_capacity(name.len() + desc.len() + category.len() + 12);
         // The proc id, 4 bytes in a wide-id world (DD's Put2or4c).
-        body.extend_from_slice(&id.to_le_bytes());
         if wide_ids {
-            body.extend_from_slice(&[0, 0]);
+            body.extend_from_slice(&id.to_le_bytes());
+        } else {
+            body.extend_from_slice(&(id as u16).to_le_bytes());
         }
         cstr_append(&mut body, name);
         cstr_append(&mut body, desc);
@@ -2505,6 +2538,43 @@ mod verb_frame_tests {
             "wrong tail: {:02x?}",
             &frames[0][frames[0].len().saturating_sub(8)..]
         );
+    }
+
+    #[test]
+    fn wide_verb_frame_above_u16_max_encodes_four_byte_id() {
+        let strings = vec![String::new(), "Eject Contents".into(), String::new(), "Object".into()];
+        let lists = vec![Vec::new(), Vec::new(), Vec::new()];
+        let target = 70_805usize;
+        let mut infos: Vec<ProcInfo> = (0..=target)
+            .map(|_| ProcInfo {
+                boot: Default::default(),
+                code: 0,
+                locals: 0,
+                args: 0,
+                waitfor: false,
+                name: 0,
+                desc: 0xFFFF,
+                verb_cat: 0xFFFF,
+                head: 0xff,
+                src: 0,
+                flags: 0,
+                flags_ext: 0,
+                ext_byte: 0,
+            })
+            .collect();
+        infos[target].name = 1;
+        infos[target].desc = 0xFFFF;
+        infos[target].verb_cat = 3;
+        let ids: HashSet<usize> = [target].into_iter().collect();
+
+        let wide = build_verb_frames(&infos, &strings, &lists, &ids, true);
+        assert_eq!(wide.len(), 1);
+        assert_eq!(&wide[0][..4], &(target as u32).to_le_bytes());
+        assert!(wide[0][4..].starts_with(b"Eject Contents\0\0Object\0"));
+
+        // Narrow worlds cannot represent proc ids >= 65536.
+        let narrow = build_verb_frames(&infos, &strings, &lists, &ids, false);
+        assert!(narrow.is_empty());
     }
 }
 
@@ -2967,7 +3037,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
     let mut var_names: Vec<u32> = Vec::new();
     let mut global_var_entries = Vec::new();
     // The loader resolves ids in file order before the VM and its count table exist.
-    let mut boot_storage = BootStorage::default();
+    let mut boot_storage = BootStorage::new();
     let class_paths: Vec<String> = layout
         .as_ref()
         .map(|l| {
@@ -3296,19 +3366,6 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         ("bound_height", 32.0),
         ("animate_movement", 1.0),
     ];
-    // BYOND seeds each object's `verbs` list from the verb procs declared on its
-    // type and ancestors. The DMB stores those on the class's verb table, which
-    // the class layout does not expose, so rebuild the inherited lists from the
-    // proc paths. A proc path `/mob/verb/foo` belongs to the `/mob` class.
-    let mut verb_groups: HashMap<&str, Vec<u32>> = HashMap::new();
-    for (i, path) in proc_paths.iter().enumerate() {
-        // Only `/verb/` procs seed a class's compiled verbs. A `/client/proc`
-        // becomes a verb only through `verbs += ...` (TG's admin verbs).
-        let owner = path.rsplit_once("/verb/").map(|(owner, _)| owner);
-        if let Some(owner) = owner.filter(|owner| !owner.is_empty()) {
-            verb_groups.entry(owner).or_default().push(i as u32);
-        }
-    }
     if let Some(l) = &layout {
         for i in 0..l.class_list.len() {
             let mut chain: Vec<usize> = Vec::new();
@@ -3550,12 +3607,22 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     map.insert(show_verb_panel_id, Val::num(f32::from(show_verb_panel)));
                 }
             }
+            // BYOND stores each class's compiled verbs (including subtype verb
+            // overrides whose path omits `/verb/`) on `ClassInfo.verbs` in
+            // newest-first order, and inherits leaf-to-root.
             if verbs_id != 0xFFFF && !map.contains_key(&verbs_id) {
                 let mut procs: Vec<Val> = Vec::new();
-                for &ci in &chain {
-                    let owner = class_paths.get(ci).map_or("", String::as_str);
-                    if let Some(group) = verb_groups.get(owner) {
-                        procs.extend(group.iter().map(|&id| Val { tag: 0x26, data: id }));
+                for &ci in chain.iter().rev() {
+                    let vlist = l.class_list[ci].verbs;
+                    if vlist != 0xFFFF && vlist != u32::MAX
+                        && let Some(items) = lists.get(vlist as usize)
+                    {
+                        for &id in items {
+                            let verb = Val { tag: 0x26, data: id };
+                            if !procs.contains(&verb) {
+                                procs.push(verb);
+                            }
+                        }
                     }
                 }
                 if !procs.is_empty() {
@@ -4374,6 +4441,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         dead_lists: engine::phase::PhaseCell::new(runtime::IdBits::for_heap()),
         assoc_only: Default::default(),
         args_lists: Default::default(),
+        verb_lists: Default::default(),
         lent_ids: Default::default(),
         tag_ids: Default::default(),
         tag_index: Default::default(),
@@ -4478,6 +4546,18 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
     // whatever its path (the engine builds an object's initial verbs from the
     // class verb arrays, MakeProtoObjAppearance). Those lists are DMB list ids
     // recorded in `list_defaults`; their procs need definitions too.
+    if let Some(l) = &layout {
+        for c in &l.class_list {
+            if c.verbs != 0xFFFF && c.verbs != u32::MAX {
+                for &item in lists.get(c.verbs as usize).into_iter().flatten() {
+                    let id = item as usize;
+                    if id < proc_infos.len() {
+                        verb_proc_ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
     if verbs_id != 0xFFFF {
         for fields in &world.class_list_defaults {
             if let Some(&(_, list_id)) = fields.iter().find(|(field, _)| *field == verbs_id) {
@@ -4766,7 +4846,11 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     &all_proc_ids,
                     wide_ids,
                 ).into_iter().filter_map(|frame| {
-                    let id = u16::from_le_bytes([frame[0], frame[1]]);
+                    let id = if wide_ids {
+                        u32::from_le_bytes(frame.get(..4)?.try_into().ok()?)
+                    } else {
+                        u32::from(u16::from_le_bytes(frame.get(..2)?.try_into().ok()?))
+                    };
                     Some((id, frame))
                 }).collect();
                 // The world-defaults tail holds the string id of the compiled
@@ -4779,6 +4863,18 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     .unwrap_or_default();
                 if !script.is_empty() {
                     script.extend_from_slice(b"\0\n\0");
+                }
+                let cli_hub_override = option_value(&args, "--hub").is_some();
+                if !cli_hub_override {
+                    config.hub = net::wire::live_world_hub(&vm);
+                }
+                if option_value(&args, "--world-flags").is_none() && vm.world.dm_profile.running.get() {
+                    config.world_flags |= net::messages::PROFILE_RUNNING;
+                    net::messages::set_config_flag(
+                        &mut config.config_body,
+                        net::messages::PROFILE_RUNNING,
+                        true,
+                    );
                 }
                 config.control_freak = vm.world.control_freak;
                 config.client_script = script;
@@ -5012,6 +5108,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         let live_name = net::wire::live_world_name(&vm);
                         if server.update_world_name(&live_name) {
                             eprintln!("[net] world.name changed: {}", net::sanitize_single_line(&live_name));
+                        }
+                        if !cli_hub_override {
+                            server.update_world_hub(&net::wire::live_world_hub(&vm));
                         }
                         // Preserve the accumulated/saved gap from tick entry even
                         // when DM changed tick_lag during this pass.

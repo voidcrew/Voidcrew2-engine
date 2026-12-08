@@ -338,6 +338,12 @@ pub fn set_eye_perspective(body: &mut [u8], eye: bool) {
 /// The desktop reads both byte 5 and this inverse format flag for the verb panel.
 pub const NO_VERB_PANEL: u32 = 0x400;
 
+/// Bit 13: world is invisible on the hub (`world.visibility == 0` / `-invisible`).
+pub const WORLD_INVISIBLE: u32 = 0x0000_2000;
+
+/// Bit 16: DM proc profiler is running (`world.Profile(PROFILE_START)`).
+pub const PROFILE_RUNNING: u32 = 0x0001_0000;
+
 /// The DMB default and the per-link 0x003b use the same inverted popup bit.
 pub const NO_POPUP_MENUS: u32 = 0x1000_0000;
 
@@ -1476,7 +1482,7 @@ impl MouseExtCommand {
 #[derive(Clone, Debug)]
 pub enum InputCommand {
     Move { dir: u8 },
-    Verb { id: u16, src_kind: u8, src_ref: u32, args: Vec<VerbArg> },
+    Verb { id: u32, src_kind: u8, src_ref: u32, args: Vec<VerbArg> },
     Mouse(MouseCommand),
     MouseExt(MouseExtCommand),
     Other,
@@ -1589,12 +1595,11 @@ pub fn parse_input_bounded(body: &[u8], wide: bool, limits: ParseStringLimits) -
             if r.u8()? != 0x02 || r.u8()? != 0x00 {
                 return None;
             }
-            let id = r.u16le()?;
-            if wide {
-                // The high half of a 4-byte id; verb ids above 0xffff are not
-                // advertised (`build_verb_frames`).
-                r.u16le()?;
-            }
+            let id = if wide {
+                r.u32le()?
+            } else {
+                u32::from(r.u16le()?)
+            };
             let src_kind = r.u8()?;
             let src_ref = r.u32le()?;
             let argc = r.u8()? as usize;
@@ -1917,6 +1922,16 @@ mod tests {
                     VerbArg::Text(s) => assert_eq!(s, "hello"),
                     other => panic!("expected text, got {other:?}"),
                 }
+            }
+            other => panic!("expected verb, got {other:?}"),
+        }
+
+        // Wide verb id above u16::MAX (e.g. 70805 = 0x0001_1495, Eject Contents).
+        let frame = [0x02, 0x00, 0x95, 0x14, 0x01, 0x00, 0x01, 0x09, 0x00, 0x00, 0x00, 0x00];
+        match parse_input(&frame, true).unwrap() {
+            InputCommand::Verb { id, src_kind, src_ref, args } => {
+                assert_eq!((id, src_kind, src_ref), (70_805, 1, 9));
+                assert!(args.is_empty());
             }
             other => panic!("expected verb, got {other:?}"),
         }

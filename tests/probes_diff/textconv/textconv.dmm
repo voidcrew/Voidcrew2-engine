@@ -1,0 +1,9 @@
+"a" = (/turf/def_name,/area/def_name)
+"b" = (/turf/null_name,/area/null_name)
+"c" = (/turf/empty_name,/area/empty_name)
+"d" = (/turf/set_lower,/area/set_lower)
+"e" = (/turf/set_upper,/area/set_upper)
+
+(1,1,1) = {"
+abcde
+"}

@@ -352,7 +352,7 @@ pub struct VerbInvocation {
     /// When the frame carrying this command was read from the socket.
     pub received_at: Option<Instant>,
     pub(crate) trace: Option<crate::input_trace::CommandTrace>,
-    pub id: u16,
+    pub id: u32,
     pub src_kind: u8,
     pub src_ref: u32,
     pub self_ref: u32,
@@ -481,7 +481,7 @@ pub struct ServerConfig {
     /// Every buildable `0x0011` frame, indexed by proc id. DreamSeeker asks for
     /// missing ids with c2s `0x0010`; TG adds proc paths to `verbs` that are not
     /// marked `/verb/` in the DMB, so the login burst cannot predict all of them.
-    pub verb_definitions: HashMap<u16, Vec<u8>>,
+    pub verb_definitions: HashMap<u32, Vec<u8>>,
     /// Lines sent as 0x00a7 output to the default control after login.
     pub motd: Vec<String>,
     /// Transformed `world.domain` bytes used as the second login-record cipher.
@@ -716,9 +716,9 @@ struct Client {
     hud_members: HashMap<u32, Vec<u32>>,
     desktop_appid: Option<u32>,
     constructor_perspective: Option<bool>,
-    constructor_verbs: Vec<u16>,
+    constructor_verbs: Vec<u32>,
     desktop_appid_cache: VecDeque<u32>,
-    sent_verb_defs: HashSet<u16>,
+    sent_verb_defs: HashSet<u32>,
     sent_client_dir: Option<u8>,
     identity_members: Vec<u32>,
     show_popup_menus: bool,
@@ -1023,9 +1023,9 @@ impl Client {
         Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), sent_verb_defs: HashSet::new(), sent_client_dir: None, identity_members: Vec::new(), show_popup_menus, show_verb_panel, control_freak, map: MapLink::new(addr, conn_id) }
     }
 
-    fn send_skin(&mut self, config: &ServerConfig) {
+    fn send_skin(&mut self, config: &ServerConfig, hub: &str) {
         if self.skin_sent { return; }
-        let body = skin_text(&config.skin, &config.hub, self.control_freak);
+        let body = skin_text(&config.skin, hub, self.control_freak);
         self.map.send(S2C_SKIN_TEXT, &body);
     }
 
@@ -2342,6 +2342,8 @@ pub struct Server {
     map_journal: MapJournal,
     listener: super::hosted_port::HostedPort,
     config: Arc<ServerConfig>,
+    hub: String,
+    profile_running: bool,
     clients: Vec<Client>,
     /// One long-lived mutable wire scene. VM journal entries patch it in place
     /// instead of replacing it with a fresh full snapshot after every tick.
@@ -3280,11 +3282,13 @@ impl Server {
             config.listen.ip(),
             config.limits.topic_trust.as_deref(),
         );
+        let hub = config.hub.clone();
+        let profile_running = config.world_flags & PROFILE_RUNNING != 0;
         Ok(Self {
             resource_ordinals,
             map_journal: MapJournal::default(),
             door_passes, capture_dir, link_trace_dir, capture_serial, link_workers: Default::default(),
-            listener, config: Arc::new(config), clients, world: None,
+            listener, config: Arc::new(config), hub, profile_running, clients, world: None,
             commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
             mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), next_conn_id,
@@ -3661,12 +3665,23 @@ impl Server {
         true
     }
 
+    /// Keep the hub string carried by `0x00ef` (`skin_resource`) and `0x00af`
+    /// (`skin_text`) in step with runtime `world.hub` assignments.
+    pub fn update_world_hub(&mut self, hub: &str) -> bool {
+        if self.hub == hub {
+            return false;
+        }
+        self.hub.clear();
+        self.hub.push_str(hub);
+        true
+    }
+
     /// Intern the private /client appearance after a verb, cursor or colour
     /// change. Each connection pins its current binding plus a small LRU of
     /// recent bindings until eviction or disconnect so toggling cursor or
     /// colour across ticks rebinds with `0x0038` instead of freeing, recycling,
     /// and resending the full `/client` `0x0026`.
-    pub fn refresh_client_appearance(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u16], cursor: Val) -> Option<u32> {
+    pub fn refresh_client_appearance(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u32], cursor: Val) -> Option<u32> {
         let idx = self.clients.iter().position(|c| c.vm_client == Some(object)
             && matches!(c.phase, Phase::StartingClient | Phase::Active))?;
         let world = self.world.as_mut()?;
@@ -3720,7 +3735,7 @@ impl Server {
     /// so stock sends that appearance and its bind again, then an empty
     /// `0x0007`, which makes the client draw its map with the new colour.
     /// Nothing is sent when the appearance comes out the same.
-    pub fn refresh_client_color(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u16], cursor: Val) {
+    pub fn refresh_client_color(&mut self, vm: &Vm<'_>, object: u32, verbs: &[u32], cursor: Val) {
         let world_client_appid = self.world.as_ref().map(|w| w.client_appid);
         let before = self.clients.iter()
             .find(|c| c.vm_client == Some(object))
@@ -6099,7 +6114,7 @@ impl Server {
     /// Stock DD's appearance sender calls ServerSendVerbMsg only for verb ids
     /// not yet sent to the connection; re-sending already-sent ids on every
     /// `client.verbs` write (or no-op toggle) floods `0x0011`.
-    pub fn send_client_verb_definitions(&mut self, object: u32, ids: &[u16]) -> usize {
+    pub fn send_client_verb_definitions(&mut self, object: u32, ids: &[u32]) -> usize {
         let Some(client) = self.clients.iter_mut()
             .find(|c| c.vm_client == Some(object) && matches!(c.phase, Phase::StartingClient | Phase::Active))
         else {
@@ -7124,9 +7139,7 @@ impl Server {
             let c = &mut self.clients[idx];
             // The skin resource id is handshake metadata: the desktop client
             // needs it before it will declare resources and send 0x00b7.
-            // DD's local/listed byte: a loopback peer is the host's own
-            // machine. (Config-listed addresses are not modelled.)
-            let mut config_body = Self::client_config(&self.config, c);
+            let mut config_body = Self::client_config(&self.config, self.profile_running, c);
             if let Some(perspective) = c.constructor_perspective.take() {
                 set_eye_perspective(&mut config_body, perspective);
             }
@@ -7134,7 +7147,7 @@ impl Server {
                 .and_then(le32)
                 .is_some_and(|flags| flags & 0x0800_0000 != 0);
             c.send(S2C_CONFIG, &config_body);
-            let skin = skin_resource(self.config.skin_id, &self.config.hub, c.control_freak);
+            let skin = skin_resource(self.config.skin_id, &self.hub, c.control_freak);
             c.send(S2C_SKIN_RES, &skin);
         }
         let res_entries: Vec<(u32, u8)> = self.config.resources.iter().chain(&self.dynamic_resources)
@@ -7165,10 +7178,18 @@ impl Server {
             // refreshes the client appearance before the world burst, so the
             // definitions have to be in the login burst already.
             c.sent_verb_defs.clear();
+            let wide_ids = super::appearance::wide_verb_ids();
             for frame in &verb_frames {
                 c.send(0x0011, frame);
-                if frame.len() >= 2 {
-                    c.sent_verb_defs.insert(u16::from_le_bytes([frame[0], frame[1]]));
+                let id = if wide_ids && frame.len() >= 4 {
+                    le32(frame)
+                } else if frame.len() >= 2 {
+                    Some(u32::from(u16::from_le_bytes([frame[0], frame[1]])))
+                } else {
+                    None
+                };
+                if let Some(id) = id {
+                    c.sent_verb_defs.insert(id);
                 }
             }
             for verb in std::mem::take(&mut c.constructor_verbs) {
@@ -7189,13 +7210,26 @@ impl Server {
         self.config.world_flags & NO_POPUP_MENUS == 0
     }
 
-    fn client_config(config: &ServerConfig, c: &Client) -> Vec<u8> {
+    fn client_config(config: &ServerConfig, profile_running: bool, c: &Client) -> Vec<u8> {
         let mut body = config.config_body.clone();
-        set_link_local(&mut body, c.addr.ip().is_loopback());
+        set_config_flag(&mut body, PROFILE_RUNNING, profile_running);
+        // Stock DD sends local=0/0 for ordinary guest links even on loopback.
+        set_link_local(&mut body, false);
         set_config_flag(&mut body, NO_POPUP_MENUS, !c.show_popup_menus);
         set_config_flag(&mut body, NO_VERB_PANEL, !c.show_verb_panel);
         if let Some(byte) = body.get_mut(5) { *byte = u8::from(c.show_verb_panel); }
         body
+    }
+
+    pub fn set_profile_running(&mut self, running: bool) {
+        self.profile_running = running;
+    }
+
+    pub fn set_perspective(&mut self, client: u32, eye: bool) {
+        let Some(idx) = self.clients.iter().position(|c| c.vm_client == Some(client)) else {
+            return;
+        };
+        self.sync_perspective(idx, eye);
     }
 
     pub fn set_control_freak(&mut self, client: u32, value: u16) {
@@ -7216,20 +7250,20 @@ impl Server {
         let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
         if c.show_popup_menus == enabled { return; }
         c.show_popup_menus = enabled;
-        Self::resend_client_config(&self.config, c);
+        Self::resend_client_config(&self.config, self.profile_running, c);
     }
 
     pub fn set_verb_panel(&mut self, client: u32, enabled: bool) {
         let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return };
         if c.show_verb_panel == enabled { return; }
         c.show_verb_panel = enabled;
-        Self::resend_client_config(&self.config, c);
+        Self::resend_client_config(&self.config, self.profile_running, c);
     }
 
-    fn resend_client_config(config: &ServerConfig, c: &mut Client) {
+    fn resend_client_config(config: &ServerConfig, profile_running: bool, c: &mut Client) {
         // Before the resource manifest the initial config will carry the value.
         if c.res_listed {
-            let mut body = Self::client_config(config, c);
+            let mut body = Self::client_config(config, profile_running, c);
             set_eye_perspective(&mut body, c.perspective_sent);
             c.send(S2C_CONFIG, &body);
         }
@@ -7248,7 +7282,7 @@ impl Server {
         if self.clients[idx].perspective_sent == eye_perspective {
             return;
         }
-        let mut body = Self::client_config(&self.config, &self.clients[idx]);
+        let mut body = Self::client_config(&self.config, self.profile_running, &self.clients[idx]);
         set_eye_perspective(&mut body, eye_perspective);
         self.clients[idx].send(S2C_CONFIG, &body);
         self.clients[idx].perspective_sent = eye_perspective;
@@ -7308,7 +7342,7 @@ impl Server {
                     c.send(0x00c8, &tile_size(world.tile_w, world.tile_h, world.map_format));
                     c.send(0x003e, &world.bounds_body_with(false, view));
                     c.send(0x008d, &self.config.client_script);
-                    c.send_skin(&self.config);
+                    c.send_skin(&self.config, &self.hub);
                     c.send(0x0072, &world_info(&world.world_name));
                     c.send(S2C_SELFREF, &WireWorld::self_ref_body(0));
                     let id = c.desktop_appid.unwrap_or(world.client_appid);
@@ -7326,7 +7360,7 @@ impl Server {
                         &delta, 0xffff, SelfRecordMode::Empty, 0, 0,
                     ));
                 } else {
-                    c.send_skin(&self.config);
+                    c.send_skin(&self.config, &self.hub);
                 }
                 c.skin_installed();
             }
@@ -7356,7 +7390,7 @@ impl Server {
             c.send(0x00c8, world::INIT_TILE_SIZE);
             c.send(0x003e, world::INIT_BOUNDS_1);
             c.send(0x008d, world::INIT_EMPTY_8D);
-            c.send_skin(&self.config);
+            c.send_skin(&self.config, &self.hub);
             c.send(0x0072, &world_info("Rustyond Test"));
             c.send(S2C_SELFREF, world::INIT_SELF_REF);
             c.send(S2C_APPEARANCE, world::APP_MOB);
@@ -7384,6 +7418,7 @@ impl Server {
         };
         let viewport = self.viewport_for(idx, self.world.as_ref(), (0, 0));
         let config = Arc::clone(&self.config);
+        let hub = self.hub.clone();
         let Some(snapshot) = self.world.as_ref() else { return };
         let c = &mut self.clients[idx];
         let player_appid = snapshot.player.appid;
@@ -7442,7 +7477,7 @@ impl Server {
         // Stock always declares the skin before world info. An empty body tells
         // DreamSeeker to load its default interface; without it the client
         // creates its windows hidden and never shows the map.
-        c.send_skin(&config);
+        c.send_skin(&config, &hub);
         c.send(0x0072, &world_info(&snapshot.world_name));
         c.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
         let named_boot_body = if identity_body.is_none() {
@@ -7565,7 +7600,7 @@ impl Server {
             connection,
             dir,
             received_at: Some(self.clients[idx].last_input_at),
-            trace: crate::input_trace::received(connection, "move", u16::from(dir), self.clients[idx].last_input_at),
+            trace: crate::input_trace::received(connection, "move", u32::from(dir), self.clients[idx].last_input_at),
         }));
     }
 
@@ -7865,7 +7900,6 @@ impl Server {
                 for id in body
                     .chunks_exact(4)
                     .filter_map(le32)
-                    .filter_map(|id| u16::try_from(id).ok())
                 {
                     requested_count += 1;
                     if let Some(frame) = config.verb_definitions.get(&id) {
@@ -11308,9 +11342,9 @@ mod tests {
     #[test]
     fn verb_definition_refresh_only_sends_unseen_ids() {
         let mut verb_definitions = HashMap::new();
-        for id in [10u16, 20, 30] {
+        for id in [10u32, 20, 30] {
             let mut def = vec![0u8; 8];
-            def[..2].copy_from_slice(&id.to_le_bytes());
+            def[..4].copy_from_slice(&id.to_le_bytes());
             verb_definitions.insert(id, def);
         }
         let config = ServerConfig {
@@ -11343,6 +11377,115 @@ mod tests {
         let third = plain_frames(&server.clients[0]);
         assert_eq!(third.len(), 1);
         assert_eq!(&third[0].1[..2], &30u16.to_le_bytes());
+    }
+
+    #[test]
+    fn wide_verb_ids_survive_defs_request_and_input() {
+        let wide_id = 70_805u32;
+        let mut def = wide_id.to_le_bytes().to_vec();
+        def.extend_from_slice(b"Eject Contents\0\0Object\0");
+        let mut verb_definitions = HashMap::new();
+        verb_definitions.insert(wide_id, def.clone());
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            verb_definitions,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let (mut active, _peer) = loopback_client();
+        active.phase = Phase::Active;
+        active.key = Some(321);
+        active.vm_client = Some(12);
+        active.res_listed = true;
+        server.clients.push(active);
+
+        // Dynamic send_client_verb_definitions sends wide_id once.
+        assert_eq!(server.send_client_verb_definitions(12, &[wide_id]), 1);
+        let frames = plain_frames(&server.clients[0]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, 0x0011);
+        assert_eq!(frames[0].1, def);
+        assert_eq!(server.send_client_verb_definitions(12, &[wide_id]), 0);
+
+        // C2S_VERB_REQUEST resolves u32 proc ids above u16::MAX.
+        server.clients[0].out.clear();
+        server.on_command(0, C2S_VERB_REQUEST, &wide_id.to_le_bytes()).unwrap();
+        let req_frames = plain_frames(&server.clients[0]);
+        assert_eq!(req_frames.len(), 1);
+        assert_eq!(req_frames[0].0, 0x0011);
+        assert_eq!(req_frames[0].1, def);
+    }
+
+    #[test]
+    fn skin_resource_and_skin_text_carry_live_world_hub() {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            skin_id: 0x1a88_ad21,
+            skin: "window \"main\"".into(),
+            hub: "Exadv1.spacestation13".into(),
+            control_freak: 1,
+            ..ServerConfig::default()
+        }).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut first = MockClient::login(&mut server, addr);
+        let burst = first.read_until(S2C_CLIENT_READY);
+        let skin_res = burst.iter().find(|(t, _)| *t == S2C_SKIN_RES).map(|(_, b)| b.clone()).unwrap();
+        assert_eq!(skin_res, skin_resource(0x1a88_ad21, "Exadv1.spacestation13", 1));
+        first.send(&mut server, C2S_PRODUCED, &[]);
+        let skin_txt = first.read_until(S2C_SKIN_TEXT).pop().unwrap().1;
+        assert_eq!(skin_txt, skin_text("window \"main\"", "Exadv1.spacestation13", 1));
+
+        // Runtime world.hub update takes effect for subsequent logins.
+        assert!(server.update_world_hub("Runtime.Hub"));
+        assert!(!server.update_world_hub("Runtime.Hub"));
+        let mut second = MockClient::login(&mut server, addr);
+        let burst2 = second.read_until(S2C_CLIENT_READY);
+        let skin_res2 = burst2.iter().find(|(t, _)| *t == S2C_SKIN_RES).map(|(_, b)| b.clone()).unwrap();
+        assert_eq!(skin_res2, skin_resource(0x1a88_ad21, "Runtime.Hub", 1));
+        second.send(&mut server, C2S_PRODUCED, &[]);
+        let skin_txt2 = second.read_until(S2C_SKIN_TEXT).pop().unwrap().1;
+        assert_eq!(skin_txt2, skin_text("window \"main\"", "Runtime.Hub", 1));
+    }
+
+    #[test]
+    fn client_config_carries_runtime_flags_guest_local_and_same_tick_perspective() {
+        let base_flags = 0x61e6_050du32 | WORLD_INVISIBLE;
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            world_flags: base_flags,
+            config_body: world_config(base_flags, 0, BYOND_BUILD, Some("Commands")),
+            ..ServerConfig::default()
+        }).unwrap();
+        server.set_profile_running(true);
+        let addr = server.local_addr().unwrap();
+        let mut client = MockClient::login(&mut server, addr);
+        let conn = server.take_logins().pop().unwrap().connection;
+        assert!(server.bind_vm_client(conn, 10));
+        let burst = client.read_until(S2C_CLIENT_READY);
+        let cfg = burst.iter().find(|(t, _)| *t == S2C_CONFIG).map(|(_, b)| b.clone()).unwrap();
+        assert_eq!(le32(&cfg[12..]).unwrap(), 0x61e7_250d);
+        assert_eq!(&cfg[20..22], &[0, 0], "loopback guest link reports local 0/0");
+
+        // Same-tick EYE_PERSPECTIVE -> MOB_PERSPECTIVE emits both 0x003b frames.
+        server.clients[0].out.clear();
+        server.set_perspective(10, true);
+        server.set_perspective(10, false);
+        let toggles: Vec<u32> = plain_frames(&server.clients[0]).into_iter()
+            .filter(|(t, _)| *t == S2C_CONFIG)
+            .map(|(_, b)| le32(&b[12..]).unwrap())
+            .collect();
+        assert_eq!(toggles, [0x69e7_250d, 0x61e7_250d]);
+
+        // Stopping profiler clears PROFILE_RUNNING for future config frames without pushing one.
+        server.clients[0].out.clear();
+        server.set_profile_running(false);
+        assert!(plain_frames(&server.clients[0]).is_empty());
+        server.set_perspective(10, true);
+        let after_stop: Vec<u32> = plain_frames(&server.clients[0]).into_iter()
+            .filter(|(t, _)| *t == S2C_CONFIG)
+            .map(|(_, b)| le32(&b[12..]).unwrap())
+            .collect();
+        assert_eq!(after_stop, [0x69e6_250d]);
     }
 
     #[test]
@@ -12805,9 +12948,9 @@ mod tests {
     fn finding2_transfer_pull_refuses_repeats_and_amplification_capped() {
         let big = ResourceFile::new("big.dmi", vec![0x41; 600 * 1024]);
         let mut verb_definitions = HashMap::new();
-        for id in 1u16..=4 {
+        for id in 1u32..=4 {
             let mut def = vec![0u8; 64];
-            def[..2].copy_from_slice(&id.to_le_bytes());
+            def[..4].copy_from_slice(&id.to_le_bytes());
             verb_definitions.insert(id, def);
         }
         let mut limits = ClientLimits::default();

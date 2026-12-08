@@ -15,7 +15,7 @@ pub(crate) struct CommandTrace {
     id: u64,
     connection: u64,
     kind: &'static str,
-    code: u16,
+    code: u32,
     received: Instant,
 }
 
@@ -66,7 +66,7 @@ fn logger() -> Option<&'static Log> {
     }).as_ref()
 }
 
-pub(crate) fn received(connection: u64, kind: &'static str, code: u16, at: Instant) -> Option<CommandTrace> {
+pub(crate) fn received(connection: u64, kind: &'static str, code: u32, at: Instant) -> Option<CommandTrace> {
     let log = logger()?;
     let command = CommandTrace { id: log.sequence.fetch_add(1, Ordering::Relaxed), connection, kind, code, received: at };
     command.record("received", None, 0, None, None);

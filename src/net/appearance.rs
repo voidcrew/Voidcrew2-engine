@@ -532,7 +532,7 @@ pub struct AppearanceParams<'a> {
     pub dir: u8,
     pub layer: Option<f32>,
     /// Verb proc ids advertised in the appearance's verb list.
-    pub verbs: &'a [u16],
+    pub verbs: &'a [u32],
     /// Override the template's appearance word.
     pub aflags: Option<u32>,
     /// `opacity`: bit 0 of the appearance word (DS computes line of sight from it).
@@ -599,7 +599,7 @@ pub fn appearance(p: &AppearanceParams<'_>) -> Option<Vec<u8>> {
     if let Some(layer) = p.layer {
         record.layer = layer;
     }
-    record.verbs = p.verbs.iter().map(|&v| u32::from(v)).collect();
+    record.verbs = p.verbs.to_vec();
     if let Some(word) = p.aflags {
         record.word = word;
     }
@@ -907,6 +907,16 @@ mod tests {
         assert_eq!(got.len(), plain.len() + 7 * 4);
         // The layer, screen_loc and var mask follow the lists unchanged.
         assert!(got.ends_with(&plain[plain.len() - 6..]));
+    }
+
+    #[test]
+    fn wide_verb_ids_round_trip_in_appearance_record() {
+        let mut record = AppearanceRecord::template(world::APP_OBSTACLE).unwrap();
+        record.wide_verbs = Some(true);
+        record.verbs = vec![7, 67_730, 70_805, 75_640];
+        let body = record.encode([32, 32]);
+        let decoded = AppearanceRecord::decode(&body, true).unwrap();
+        assert_eq!(decoded.verbs, vec![7, 67_730, 70_805, 75_640]);
     }
 
     #[test]

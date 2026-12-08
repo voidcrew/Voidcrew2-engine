@@ -258,25 +258,52 @@ impl<'a> Vm<'a> {
         if self.class_is_generator(class) {
             return self.generator_value(value).and_then(|g| self.generator_text(g)).unwrap_or_default();
         }
-        // BYOND stringifies a `/client` as its display `key`, not its type path
-        // or `name`. TG's adminwho interpolates the client object directly, so
-        // without this it renders `/client` instead of e.g. `Guest`.
-        let client_key = self.class_is_client(class)
-            .then(|| self.field_by_name(value, "key"))
-            .flatten()
-            .filter(|key| key.tag != 0x00);
-        let name = converted.or(client_key).or_else(|| self.heap().get(value.data, self.name_id));
-        let Some(name) = name else { return path.to_owned() };
         let atom = matches!(self.world.class_tags.get(class as usize), Some(0x08..=0x0B));
-        if !atom && !articled {
+        let is_client = self.class_is_client(class);
+        if let Some(name) = converted {
+            if !atom && !articled {
+                return self.render_val(&name);
+            }
+            let plural = (atom || is_client)
+                && self.field_by_name(value, "gender").is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == "plural");
+            return self.article_text(name, code, article, plural);
+        }
+        // BYOND stringifies a `/client` as its display `key`, never its `name`
+        // var or type path. TG's adminwho interpolates the client directly.
+        if is_client {
+            let Some(key) = self.field_by_name(value, "key").filter(|v| v.tag == 0x06) else {
+                return String::new();
+            };
+            if !articled {
+                return self.render_val(&key);
+            }
+            let plural = self.field_by_name(value, "gender").is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == "plural");
+            return self.article_text(key, code, article, plural);
+        }
+        let name = self.heap().get(value.data, self.name_id).filter(|v| v.tag == 0x06);
+        if atom {
+            let Some(name) = name else { return String::new() };
+            let plural = self.field_by_name(value, "gender").is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == "plural");
+            return self.article_text(name, code, article, plural);
+        }
+        if self.is_image_family(class) {
+            let Some(name) = name else { return String::new() };
+            return if articled {
+                self.article_text(name, code, article, false)
+            } else {
+                self.render_val(&name)
+            };
+        }
+        // Plain `/datum`: uses `name` only when it is a text string (including "");
+        // missing, null, or non-text `name` falls back to its type path (dd.exe).
+        let Some(name) = name else { return path.to_owned() };
+        if !articled {
             return self.render_val(&name);
         }
         // dd.exe's GetLocGendId reads gender for atoms (value types 1..=4) and
         // clients (type 5); every other datum gets gender 0. A /datum with
         // gender = PLURAL therefore still takes "a"/"A", not "some"/"Some".
-        let has_gender = atom || self.class_is_client(class);
-        let plural = has_gender && self.field_by_name(value, "gender").is_some_and(|v| v.tag == 0x06 && self.string_of(v.data) == "plural");
-        self.article_text(name, code, article, plural)
+        self.article_text(name, code, article, false)
     }
 
     /// A name with the article `article` asks for: none for a proper noun (a `\proper`
@@ -678,10 +705,34 @@ impl<'a> Vm<'a> {
         Val { tag: 0x28, data: f.lists().create(kept, false) }
     }
 
+    /// BYOND's `.verbs` list is a newest-first unique set of procpaths: each
+    /// added procpath not already present is prepended at index 0.
+    fn verbs_add_value(&self, f: &Frame, list: Val, value: Val) -> bool {
+        if list.tag != 0x28 || !f.world.verb_lists.borrow().contains(list.data) {
+            return false;
+        }
+        let items = if value.tag == 0x28 { f.list_keys(value.data) } else { vec![value] };
+        let lists = f.lists();
+        let before = lists.len(list.data);
+        for item in items {
+            if item.tag == 0x26 && !lists.contains(list.data, item) {
+                lists.dirty(list.data);
+                lists.insert_items(list.data, 0, &[item]);
+            }
+        }
+        if lists.len(list.data) != before {
+            self.mark_verbs_list_dirty(list.data);
+        }
+        true
+    }
+
     /// `list += value` mutates the list in place; client.screen adds are unique.
     pub(crate) fn dm_add_inplace(&self, f: &Frame, a: Val, b: Val) -> Val {
         if self.client_screen_add(f, a, b) { return a; }
         if self.vis_add_value(a, b) {
+            return a;
+        }
+        if self.verbs_add_value(f, a, b) {
             return a;
         }
         if a.tag == 0x28 {
@@ -819,6 +870,9 @@ impl<'a> Vm<'a> {
     /// their values.
     pub(crate) fn dm_bor(&self, f: &Frame, a: Val, b: Val) -> Val {
         if self.vis_add_value(a, b) {
+            return a;
+        }
+        if self.verbs_add_value(f, a, b) {
             return a;
         }
         if a.tag == 0x28 {
@@ -1388,6 +1442,12 @@ impl<'a> Vm<'a> {
                 Ok(Val { tag: 6, data: id })
             }
             "Add" => {
+                if f.world.verb_lists.borrow().contains(id) {
+                    for &v in argv {
+                        self.verbs_add_value(f, Val { tag: 0x28, data: id }, v);
+                    }
+                    return Ok(Val::null());
+                }
                 // dd.exe: a list argument adds its items and carries their values.
                 for v in argv {
                     if alist {
@@ -1509,6 +1569,14 @@ impl<'a> Vm<'a> {
                 if idx > len as i64 + 1 {
                     return Err("list index out of bounds".into());
                 }
+                if f.world.verb_lists.borrow().contains(id) {
+                    let before = lists.len(id);
+                    for &v in argv.get(1..).unwrap_or(&[]) {
+                        self.verbs_add_value(f, Val { tag: 0x28, data: id }, v);
+                    }
+                    let added = lists.len(id).saturating_sub(before);
+                    return Ok(Val::num((added + 1) as f32));
+                }
                 let at = if idx < 1 { len } else { idx as usize - 1 };
                 let inserted = spread(argv.get(1..).unwrap_or(&[]));
                 lists.dirty(id);
@@ -1516,7 +1584,7 @@ impl<'a> Vm<'a> {
                 Ok(Val::num((n + 1) as f32))
             }
             "Swap" => {
-                if alist {
+                if alist || f.world.verb_lists.borrow().contains(id) {
                     return Err("swap not allowed for this list".into());
                 }
                 let a = argv.first().map(|v| v.as_f32()).unwrap_or(0.0) as usize;
@@ -1585,6 +1653,7 @@ impl<'a> Vm<'a> {
                 }
             }
             0x06 => text(self.string_of(v.data)),
+            0x28 if *v == LIST_TYPE => text("/list".into()),
             0x28 if open.contains(&v.data) || open.len() >= 256 => JsonNode::Raw("null".into()),
             0x28 => {
                 let lists = f.lists();

@@ -221,6 +221,8 @@ pub(crate) struct ClassInfo {
     pub(crate) flags_hi: u32,
     /// Low byte of `flags`: 0x01 opacity, 0x02 density.
     pub(crate) atom_flags: u8,
+    /// DMB list id of the verb procs compiled on this class (0xFFFF / u32::MAX if none).
+    pub(crate) verbs: u32,
     pub(crate) layer: f32,
     /// A compiled `transform` (a..f), class compat >= 500.
     pub(crate) transform: Option<[f32; 6]>,
@@ -288,7 +290,7 @@ fn parse_class(data: &[u8], h: &Header, r: &mut Reader) -> Option<ClassInfo> {
     if h.vgen < 318 && flags & 0x400 != 0 {
         flags |= 0xC000;
     }
-    r.id(large); // verbs
+    let verbs = r.id(large);
     r.id(large); // procs
     let initializer = r.id(large);
     let overrides = r.id(large);
@@ -319,6 +321,7 @@ fn parse_class(data: &[u8], h: &Header, r: &mut Reader) -> Option<ClassInfo> {
         flags,
         flags_hi,
         atom_flags: flags as u8,
+        verbs,
         layer,
         transform,
         color_matrix,

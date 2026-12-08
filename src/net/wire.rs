@@ -964,6 +964,16 @@ pub(crate) fn live_world_name(vm: &Vm<'_>) -> String {
         .unwrap_or_else(|| "Rustyond Test".to_string())
 }
 
+/// Read the live `world.hub` text for `0x00ef` (`skin_resource`) and `0x00af`
+/// (`skin_text`). Returns `""` when unset or non-text.
+pub(crate) fn live_world_hub(vm: &Vm<'_>) -> String {
+    field_ids(vm, "hub").iter().copied()
+        .map(|id| vm.world.get(id))
+        .find(|v| v.tag == 0x06)
+        .map(|v| vm.string_of(v.data))
+        .unwrap_or_default()
+}
+
 fn non_null(value: Val) -> Option<Val> {
     (value.tag != 0).then_some(value)
 }
@@ -1801,33 +1811,30 @@ fn visual_extra(vm: &Vm<'_>, id: u32) -> VisualExtra {
 }
 
 /// Collect the procpath values in a DM `verbs` list. Stock DD puts these ids in
-/// the 0x0026 appearance record so DreamSeeker can resolve verb commands.
-///
-/// The list is reversed relative to the VM's DM list: stock TG's client
-/// appearance is exactly the reverse of ours today, and DreamSeeker only
-/// resolves client verbs when the ids arrive in stock's order.
-fn verb_ids(vm: &Vm<'_>, value: Option<Val>) -> Vec<u16> {
+/// the 0x0026 appearance record in the same newest-first order as DM `.verbs`.
+fn verb_ids(vm: &Vm<'_>, value: Option<Val>) -> Vec<u32> {
     let Some(value) = value else { return Vec::new() };
     if value.tag != 0x28 {
         return Vec::new();
     }
-    vm.lists().with_positions(value.data, |items| items.iter().rev()
-        .filter(|item| item.tag == 0x26)
-        .filter_map(|item| u16::try_from(item.data).ok())
+    let wide = super::appearance::wide_verb_ids();
+    vm.lists().with_positions(value.data, |items| items.iter()
+        .filter(|item| item.tag == 0x26 && (wide || item.data <= u32::from(u16::MAX)))
+        .map(|item| item.data)
         .collect())
 }
 
 /// Extract the proc ids from an object's live `verbs` field, for dynamic updates.
 /// TG's `add_verb` can add the same proc more than once across a round; stock DD
 /// advertises each id once per appearance.
-pub fn live_verb_ids(vm: &Vm<'_>, object: Val) -> Vec<u16> {
+pub fn live_verb_ids(vm: &Vm<'_>, object: Val) -> Vec<u32> {
     let mut ids = verb_ids(vm, vm.field_by_name(object, "verbs"));
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));
     ids
 }
 
-fn verbs_for_class(vm: &Vm<'_>, path: &str) -> Vec<u16> {
+fn verbs_for_class(vm: &Vm<'_>, path: &str) -> Vec<u32> {
     let Some(class_id) = vm.class_paths.iter().position(|p| p == path) else {
         return Vec::new();
     };
@@ -2004,7 +2011,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         icon_state: String,
         dir: u8,
         layer: f32,
-        verbs: &[u16],
+        verbs: &[u32],
         visible: bool,
         extra: &VisualExtra,
         aflags: Option<u32>,
@@ -3020,7 +3027,7 @@ pub(super) fn atom_record_body<'a>(
         // `screen_loc = null` is meaningful: TG uses it to hide HUD buttons.
         record.screen_loc = text_any_live(source, object_id, "screen_loc");
     }
-    record.verbs = verb_ids(vm, field_any(source, object_id, "verbs")).into_iter().map(u32::from).collect();
+    record.verbs = verb_ids(vm, field_any(source, object_id, "verbs"));
     fill_live_record(source, resources, object_id, &mut record, PixelOffsets::for_atom(role, kind));
     let layered = layered_ids(source, resources, Val::object(object_id), sink);
     record.overlays = sort_layered(&layered.over, false);
@@ -3125,11 +3132,11 @@ fn own_mob_word(base: u32, moved: bool) -> u32 {
 /// Stock's frame for `client.color = "#88aaff"` on a client with no verbs
 /// carries 56 bytes, this record with the four colour bytes.
 pub(super) fn client_appearance_body(
-    vm: &Vm<'_>, resources: &[ResourceFile], client: u32, verbs: &[u16], cursor: Val, sink: &mut dyn OverlaySink,
+    vm: &Vm<'_>, resources: &[ResourceFile], client: u32, verbs: &[u32], cursor: Val, sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(world::APP_CLIENT)?;
     record.id = 0;
-    record.verbs = verbs.iter().map(|&v| u32::from(v)).collect();
+    record.verbs = verbs.to_vec();
     record.pointers[0] = cursor_pointer(vm, resources, cursor, sink);
     let rgba = color_any(vm, client);
     match color_value_own(vm, client, rgba) {
@@ -6615,5 +6622,21 @@ mod tests {
         assert_eq!(world.turf_area_index[0].as_ptr(), area_ptr);
         assert_eq!(world.turf_appid(0, 0, 2), 0xffff);
         assert_eq!(world.turf_appid_at_cell(z2_cell), None);
+    }
+
+    #[test]
+    fn live_world_hub_reads_string_and_clears_on_null() {
+        crate::runtime::with_test_vm(|vm| {
+            let hub_id = vm.alloc_name("hub");
+            assert_eq!(live_world_hub(vm), "");
+            let s = vm.alloc_string("Exadv1.spacestation13".into());
+            vm.world.dynamic_fields.borrow_mut().insert(hub_id, Val { tag: 0x06, data: s });
+            assert_eq!(live_world_hub(vm), "Exadv1.spacestation13");
+            let s2 = vm.alloc_string("Runtime.Hub".into());
+            vm.world.dynamic_fields.borrow_mut().insert(hub_id, Val { tag: 0x06, data: s2 });
+            assert_eq!(live_world_hub(vm), "Runtime.Hub");
+            vm.world.dynamic_fields.borrow_mut().insert(hub_id, Val::null());
+            assert_eq!(live_world_hub(vm), "");
+        });
     }
 }

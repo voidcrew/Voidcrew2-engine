@@ -333,6 +333,8 @@ pub(crate) struct WorldState {
     pub(crate) assoc_only: PhaseCell<super::id_pages::IdBits>,
     /// Lists created by realizing a frame's `args` special list.
     pub(crate) args_lists: PhaseCell<super::id_pages::IdBits>,
+    /// Live `.verbs` special lists (newest-first unique procpath sets).
+    pub(crate) verb_lists: PhaseCell<super::id_pages::IdBits>,
     /// Datum ids lent to icons for their refs (`runtime/textref.rs`).
     pub(crate) lent_ids: super::textref::LentIds,
     pub(crate) tag_ids: std::cell::OnceCell<Vec<u32>>,
@@ -1688,12 +1690,6 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             {
                 return Val::num(f.world.tick_number.get().saturating_sub(since) as f32 * f.world.tick_lag.get());
             }
-            // A verb/type path value is its own `type`, just like an object's.
-            if receiver.tag == 0x26
-                && f.world.strings.get(*id as usize).is_some_and(|s| s == "type")
-            {
-                return receiver;
-            }
             if receiver.tag == PIXLOC_TAG {
                 let pix = f.world.pixlocs.borrow();
                 if let Some(&p) = pix.get(receiver.data as usize) {
@@ -2770,6 +2766,8 @@ pub(crate) enum Outbound {
     ClientColor { client: u32 },
     PopupMenus { client: u32, enabled: bool },
     VerbPanel { client: u32, enabled: bool },
+    Perspective { client: u32, eye: bool },
+    ProfileRunning { running: bool },
     ControlFreak { client: u32, value: u16 },
     /// `winget(player, control, params)` (0x10d) / `winexists` (0x118): query
     /// only. The client's reply resumes the parked proc through `Vm::resolve_winget`.
@@ -4034,6 +4032,7 @@ pub(super) mod multi_vm_tests {
                 dead_lists: Default::default(),
                 assoc_only: Default::default(),
                 args_lists: Default::default(),
+                verb_lists: Default::default(),
                 lent_ids: Default::default(),
                 tag_ids: Default::default(),
                 tag_index: Default::default(),
@@ -4972,6 +4971,152 @@ pub(super) mod multi_vm_tests {
             std::thread::yield_now();
         }
         assert_eq!(foreign.join().unwrap(), Some(42.0));
+    }
+
+    #[test]
+    fn procpath_and_callee_null_sentinels_and_verb_list_prepend() {
+        let mut fixture = TestFixture::new(&ProbeConfig {
+            dmb_version: 516,
+            tag: "verb settings fixture",
+            ..Default::default()
+        });
+        let name_id = fixture.strings.len() as u32;
+        fixture.strings.push("keyDown".into());
+        fixture.string_raw.push(b"keyDown".to_vec());
+        let verb_id = fixture.procs.len();
+        fixture.procs.push(ProcInfo {
+            boot: Default::default(),
+            code: 4,
+            locals: 4,
+            args: 4,
+            waitfor: true,
+            name: name_id,
+            desc: 0xFFFF,
+            verb_cat: 0xFFFF,
+            head: 0xff,
+            src: 0,
+            flags: 0x80,
+            flags_ext: 0x285,
+            ext_byte: 0xFF, // set invisibility = 0 -> -1 in dd.exe
+        });
+        fixture.proc_paths.push("/client/verb/keyDown".into());
+        fixture.proc_class.push(0);
+        fixture.proc_suffix.push("keyDown".into());
+        fixture.proc_index.insert("/client/verb/keyDown".into(), verb_id);
+        fixture.previous_proc.push(None);
+
+        let vm = fixture.vm();
+        let _binding = vm.exec.bind_world(&vm.world);
+        let procpath = Val { tag: 0x26, data: verb_id as u32 };
+        let mut f = vm.standalone_frame(Val::null(), 0);
+        f.proc_index = verb_id;
+        f.set_cache(procpath);
+
+        let read = |field: &str| {
+            let fid = vm.alloc_name(field);
+            vm.read_var(&f, &Var::Field(fid)).unwrap()
+        };
+        assert_eq!(read("name"), Val { tag: 0x06, data: name_id });
+        assert_eq!(read("desc"), Val::null());
+        assert_eq!(read("category"), Val::null());
+        assert_eq!(read("invisibility"), Val::num(-1.0));
+        assert_eq!(read("hidden"), Val::null());
+        let ty = read("type");
+        assert_eq!(ty.tag, 0x06);
+        assert_eq!(vm.string_of(ty.data), "/client/verb/keyDown");
+
+        // Same metadata on `/callee`, with error on unknown fields.
+        let cref = vm.active_proc_ref(&f, false);
+        assert_eq!(vm.proc_ref_var(cref, vm.alloc_name("name")), Ok(Val { tag: 0x06, data: name_id }));
+        assert_eq!(vm.proc_ref_var(cref, vm.alloc_name("desc")), Ok(Val::null()));
+        assert_eq!(vm.proc_ref_var(cref, vm.alloc_name("category")), Ok(Val::null()));
+        assert_eq!(vm.proc_ref_var(cref, vm.alloc_name("invisibility")), Ok(Val::num(-1.0)));
+        assert_eq!(
+            vm.proc_ref_var(cref, vm.alloc_name("hidden")).unwrap_err(),
+            "undefined variable proc/var/hidden"
+        );
+
+        // `.verbs` special lists prepend uniquely in newest-first order.
+        let p0 = Val { tag: 0x26, data: 0 };
+        let p1 = Val { tag: 0x26, data: verb_id as u32 };
+        let list = f.push_list(vec![p0]);
+        f.world.verb_lists.borrow_mut().insert(list);
+        let lv = Val { tag: 0x28, data: list };
+        vm.dm_add_inplace(&f, lv, p1);
+        assert_eq!(vm.lists().items(list), vec![p1, p0]);
+        vm.dm_add_inplace(&f, lv, p0); // duplicate ignored
+        assert_eq!(vm.lists().items(list), vec![p1, p0]);
+    }
+
+    #[test]
+    fn text_conversion_matches_stock_for_datums_atoms_images_and_clients() {
+        let mut fixture = TestFixture::new(&ProbeConfig {
+            dmb_version: 516,
+            tag: "textconv fixture",
+            ..Default::default()
+        });
+        let add_class = |f: &mut TestFixture, path: &str, parent: u32| -> u32 {
+            let id = f.class_paths.len() as u32;
+            f.class_paths.push(path.into());
+            f.class_obj_names.push(path.rsplit('/').next().unwrap_or("").into());
+            f.class_parents.push(parent);
+            f.type_order.push(id as usize);
+            id
+        };
+        let datum_cls = add_class(&mut fixture, "/datum/verbs/menu/Preferences", 0);
+        let client_cls = add_class(&mut fixture, "/client", 0);
+        let image_cls = fixture.class_paths.iter().position(|p| p == "/image").unwrap() as u32;
+        let obj_cls = fixture.class_paths.iter().position(|p| p == "/obj/probe").unwrap() as u32;
+
+        let vm = fixture.vm();
+        let alloc = |cls: u32| -> Val { Val::object(vm.heap().alloc(cls, &[])) };
+        let s = |txt: &str| Val { tag: 0x06, data: vm.alloc_string(txt.into()) };
+
+        // Plain datum: missing/null/numeric name -> type path; "" -> ""; text -> bare/articled.
+        let d = alloc(datum_cls);
+        assert_eq!(vm.render_interpolation(d, 1, 0), "/datum/verbs/menu/Preferences");
+        assert_eq!(vm.render_interpolation(d, 1, 8), "/datum/verbs/menu/Preferences");
+        vm.set_field_by_name(d, "name", Val::null());
+        assert_eq!(vm.render_interpolation(d, 1, 0), "/datum/verbs/menu/Preferences");
+        vm.set_field_by_name(d, "name", Val::num(42.0));
+        assert_eq!(vm.render_interpolation(d, 1, 0), "/datum/verbs/menu/Preferences");
+        vm.set_field_by_name(d, "name", s(""));
+        assert_eq!(vm.render_interpolation(d, 1, 0), "");
+        vm.set_field_by_name(d, "name", s("widget"));
+        assert_eq!(vm.render_interpolation(d, 1, 0), "widget");
+        assert_eq!(vm.render_interpolation(d, 1, 8), "the widget");
+
+        // Atom: non-text/null name -> "".
+        let o = alloc(obj_cls);
+        vm.set_field_by_name(o, "name", Val::null());
+        assert_eq!(vm.render_interpolation(o, 1, 0), "");
+        vm.set_field_by_name(o, "name", Val::num(7.0));
+        assert_eq!(vm.render_interpolation(o, 1, 0), "");
+        vm.set_field_by_name(o, "name", s("crate"));
+        assert_eq!(vm.render_interpolation(o, 1, 0), "the crate");
+
+        // Image: unset/null/num name -> ""; text name -> bare/articled.
+        let im = alloc(image_cls);
+        assert_eq!(vm.render_interpolation(im, 1, 0), "");
+        vm.set_field_by_name(im, "name", Val::num(7.0));
+        assert_eq!(vm.render_interpolation(im, 1, 0), "");
+        vm.set_field_by_name(im, "name", s("spark"));
+        assert_eq!(vm.render_interpolation(im, 1, 0), "spark");
+        assert_eq!(vm.render_interpolation(im, 1, 8), "the spark");
+
+        // Client: always uses key even when `var/name` is set.
+        let c = alloc(client_cls);
+        vm.set_field_by_name(c, "key", s("Guest"));
+        vm.set_field_by_name(c, "name", s("custom"));
+        assert_eq!(vm.render_interpolation(c, 1, 0), "Guest");
+
+        // `/list` typepath encodes as `"/list"` in json_encode, not `[]`.
+        let _binding = vm.exec.bind_world(&vm.world);
+        let f = vm.standalone_frame(Val::null(), 0);
+        let _slot0 = f.push_list(Vec::new());
+        let wrapped = Val { tag: 0x28, data: f.push_list(vec![LIST_TYPE]) };
+        assert_eq!(vm.json_encode_val(&f, &LIST_TYPE), "\"/list\"");
+        assert_eq!(vm.json_encode_val(&f, &wrapped), "[\"/list\"]");
     }
 }
 

@@ -1670,9 +1670,27 @@ impl<'a> Vm<'a> {
                         {
                             let heap = f.heap();
                             let list = verb_list(heap, loc.data, vid, || f.push_list(Vec::new()));
+                            let list = match heap.allocated_class(loc.data).and_then(|class| {
+                                class_default_value(
+                                    f.world.class_defaults.as_slice(),
+                                    f.world.class_tags.as_slice(),
+                                    class,
+                                    vid,
+                                )
+                            }) {
+                                Some(def) if def.tag == 0x28 && def.data == list => {
+                                    let copied = f.push_list(f.lists().positional_items(list));
+                                    heap.allocated_set(loc.data, vid, Val { tag: 0x28, data: copied });
+                                    copied
+                                }
+                                _ => list,
+                            };
+                            f.world.verb_lists.borrow_mut().insert(list);
                             let lists = f.lists();
-                            let n = lists.len(list);
-                            lists.index_set(list, Val::num((n + 1) as f32), verb);
+                            if !lists.contains(list, verb) {
+                                lists.dirty(list);
+                                lists.insert_items(list, 0, &[verb]);
+                            }
                             self.verb_updates.borrow_mut().push(loc.data);
                         }
                         stack.push(verb);
@@ -7911,16 +7929,26 @@ impl<'a> Vm<'a> {
                     return Ok(make_vars_list_with(f, &prefix, class_vars));
                 }
             }
-            // A procpath value (tag 0x26) resolves `name`, `desc` and `category`
-            // from the proc metadata in the DMB, not from an object instance.
+            // A procpath value (tag 0x26) resolves its readable metadata from
+            // the DMB proc table; unset string ids use 0xFFFF even in large-id
+            // worlds, `invisibility` is signed `ext_byte`, `type` is the proc
+            // path text string, and any other field reads null (dd.exe).
             if cache.tag == 0x26 && let Some(info) = self.procs.get(cache.data as usize) {
-                match self.string_of(id).as_str() {
-                    "name" => return Ok(Val { tag: 0x06, data: info.name }),
-                    "desc" => return Ok(Val { tag: 0x06, data: info.desc }),
-                    "category" => return Ok(Val { tag: 0x06, data: info.verb_cat }),
-                    "hidden" => return Ok(Val::null()),
-                    _ => {}
-                }
+                let text = |sid: u32| if sid == 0xFFFF || sid == u32::MAX {
+                    Val::null()
+                } else {
+                    Val { tag: 0x06, data: sid }
+                };
+                return Ok(match self.string_of(id).as_str() {
+                    "name" => text(info.name),
+                    "desc" => text(info.desc),
+                    "category" => text(info.verb_cat),
+                    "invisibility" => Val::num(f32::from(info.ext_byte as i8)),
+                    "type" => self.proc_paths.get(cache.data as usize).map_or_else(Val::null, |p| {
+                        Val { tag: 0x06, data: self.alloc_string(p.clone()) }
+                    }),
+                    _ => Val::null(),
+                });
             }
             if cache == WORLD && self.string_of(id) == "cache_lifespan" {
                 return Err("Cannot read from world.cache_lifespan.".into());

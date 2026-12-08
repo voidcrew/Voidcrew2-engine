@@ -1,0 +1,3 @@
+#define PROBE "verbsettings"
+#include "verbsettings.dm"
+#include "../_shared/oracle.dm"

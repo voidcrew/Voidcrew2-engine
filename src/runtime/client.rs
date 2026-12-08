@@ -130,11 +130,13 @@ impl<'a> Vm<'a> {
             }
         }
         // Track this client's private verbs list so list mutations can refresh
-        // the 0x0026 appearance after TG's runtime add_verb/remove_verb calls.
+        // the 0x0026 appearance after TG's runtime add_verb/remove_verb calls,
+        // and apply stock newest-first unique prepend semantics.
         if let Some(verbs) = self.field_by_name(client, "verbs")
             && verbs.tag == 0x28
         {
             self.verb_list_owners.borrow_mut().insert(verbs.data, client.data);
+            self.world.verb_lists.borrow_mut().insert(verbs.data);
         }
         // `client.images` is a special list in dd.exe (image values only, no
         // duplicates); client_images.rs enforces that for this list.
@@ -169,7 +171,7 @@ impl<'a> Vm<'a> {
                         Ok(mob) => mob,
                         Err(error) => return Some(Err(error)),
                     };
-                    let login = self.call_mob_login(src, mob, depth, f);
+                    let login = self.call_mob_login(src, mob, depth, f, false);
                     if name == "Login" {
                         return Some(login);
                     }
@@ -450,14 +452,19 @@ impl<'a> Vm<'a> {
         None
     }
 
-    fn call_mob_login(&self, client: Val, mob: Val, depth: usize, f: &Frame) -> Result<Val, String> {
+    fn call_mob_login(&self, client: Val, mob: Val, depth: usize, f: &Frame, announce_statobj: bool) -> Result<Val, String> {
         self.set_field_by_name(mob, "client", client);
         self.seed_mob_identity(mob, client);
         // dd.exe points the stat panel and the map at the new mob before
         // Login() runs, and does not wait for a sleeping Login(): the code that
         // triggered the login (client/New, a transfer) keeps running.
+        if announce_statobj {
+            self.stat_statobj_announce(client, mob);
+        }
         self.set_field_by_name(client, "statobj", mob);
-        self.stat_statobj_reset(client, mob);
+        if !announce_statobj {
+            self.stat_statobj_reset(client, mob);
+        }
         self.set_field_by_name(client, "eye", mob);
         let suspended = self.exec.suspended.replace(false);
         let result = self.finish_mob_login(client, mob, depth, f);
@@ -691,7 +698,7 @@ impl<'a> Vm<'a> {
         }
         self.store_mob_identity(new_mob, key, ckey);
         self.set_field_by_name(client, "mob", new_mob);
-        self.call_mob_login(client, new_mob, depth, f).map(|_| ())
+        self.call_mob_login(client, new_mob, depth, f, true).map(|_| ())
     }
 
     /// Setting a connected mob's `key`/`ckey` empty detaches the client and

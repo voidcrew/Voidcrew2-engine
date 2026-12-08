@@ -309,23 +309,23 @@ fn run(clients: usize, workers: Option<usize>, checkpoints: bool) -> (Capture, [
 fn recorded_map_streams() {
     let (serial, _) = run(3, None, true);
     // Digest of each complete queue stream captured before splitting the sender.
-    // The two teleports of mob 800 now retain its eye word (zero) instead of
-    // setting gender bit 0x80. Only connection 20's stream contains them.
+    // The two teleports of mob 800 retain their eye word (zero), and 0x003b
+    // client_config reports local=0/0 for guest loopback links as stock DD does.
     use sha1::{Digest, Sha1};
     for (id, expected_stream, expected_checkpoints) in [
         (
             20,
-            "3bcab50f346f0f7d098a50413bfcbd3ba98c37cf",
+            "0b119afc52b6d49da68503da3d483fee8ea56afa",
             "9e7d6d0e0a3ee38d6e3992e4fafce3da3fb2b90e",
         ),
         (
             21,
-            "c38d0aec22d806774e18fb2134ea18698613ec13",
+            "f06f10622dab7bd9811310fcb5e271eb0feab6fc",
             "a87b8ecce00b8e62e4f581af686df954a268af3b",
         ),
         (
             22,
-            "8d4dcbdffe34df7eef57a68b2d9904955ef24f6c",
+            "09ae67b4e6acacf2714c3b88b87c5fe34aa3227f",
             "40d9fb7356708f7df46a88d58249b963ecd3aadf",
         ),
     ] {
