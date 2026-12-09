@@ -1382,4 +1382,82 @@ mod tests {
             let _ = std::fs::remove_file(tmp.with_extension("capture.json"));
         });
     }
+
+    #[test]
+    fn static_global_coa_tracks_refcounts_and_ref_text_preserves_paths() {
+        with_test_vm(|vm| {
+            let ground_area = setup_tile_world(vm, 8, 8, 1);
+            let static_list = vm.lists().create(vec![Val::num(11.0), Val::num(22.0)], false);
+            add_global(vm, "wp256_pure_static", Val { tag: LIST, data: static_list });
+            let global_slot = vm.world.global_vars.entries.iter().find(|&&(n, _, _)| vm.string_of(n) == "wp256_pure_static").unwrap().1;
+
+            let f = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx { vm, frame: &f, depth: 0, func: "test" };
+            mark(&cx, &[]).unwrap();
+
+            let t0 = tile_id(2, 2, 1);
+            let obj = vm.heap().alloc(4, &[]);
+            set_loc(&f, obj, Val::object(t0));
+            // Store the static global list on the object and a path REF inside a string field.
+            let ref_field = vm.alloc_string("ref_holder".to_owned());
+            let list_field = vm.alloc_string("static_ref".to_owned());
+            let path_val = Val { tag: 0x09, data: 4 };
+            let spelled_path = format!("key&{}&end", vm.ref_text(path_val));
+            vm.heap().set(obj, ref_field, Val { tag: 0x06, data: vm.alloc_string(spelled_path.clone()) });
+            vm.heap().set(obj, list_field, Val { tag: LIST, data: static_list });
+
+            let tmp = std::env::temp_dir().join(format!("wp256_ho_rc_{}.capture", std::process::id()));
+            let tmp_str = tmp.to_string_lossy().into_owned();
+            let cap_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(2.0), api::make_num(2.0), api::make_num(1.0), api::make_num(1.0), api::make_num(1.0)])])),
+                    ("file", api::make_text(&cx, &tmp_str)),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let cap_rep: Value = serde_json::from_str(&call_text(transfer::capture(&cx, &[cap_spec]), &cx)).unwrap();
+            assert_eq!(cap_rep["stale_refs"], 0, "type path ref must not become stale token: {cap_rep}");
+
+            // Simulate a cold live world where `wp256_pure_static` is still null.
+            {
+                let old = {
+                    let mut g = vm.world.globals.borrow_mut();
+                    let prev = g[global_slot];
+                    g[global_slot] = Val::null();
+                    prev
+                };
+                crate::runtime::refcount::counted::track_replace(&vm.world.ref_counts, Some(old), Some(Val::null()));
+            }
+            let target_rects = api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(5.0), api::make_num(5.0), api::make_num(1.0), api::make_num(1.0), api::make_num(1.0)])]);
+            let inst_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", target_rects),
+                    ("file", api::make_text(&cx, &tmp_str)),
+                    ("rules", api::make_list(&cx, &[])),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let rep: Value = serde_json::from_str(&call_text(transfer::install(&cx, &[inst_spec]), &cx)).unwrap();
+            assert_eq!(rep["ok"], true, "install rep: {rep}");
+            let materialized = vm.world.globals.borrow()[global_slot];
+            assert_eq!(materialized.tag, LIST);
+            assert_eq!(vm.lists().items(materialized.data), vec![Val::num(11.0), Val::num(22.0)]);
+            // Dropping the global must NOT underflow refcounts (proves set_global_tracked tracked it).
+            let underflows_before = crate::runtime::refcount::underflows();
+            crate::runtime::refcount::counted::track_replace(&vm.world.ref_counts, Some(materialized), Some(Val::null()));
+            assert_eq!(crate::runtime::refcount::underflows(), underflows_before);
+            // Restore refcount for clean teardown.
+            crate::runtime::refcount::counted::track_replace(&vm.world.ref_counts, Some(Val::null()), Some(materialized));
+
+            // Installed object kept exact path REF string.
+            let t5 = tile_id(5, 5, 1);
+            let inst_obj = vm.world.contents.borrow().get(t5)[0];
+            assert_eq!(vm.string_of(vm.heap().own(inst_obj, ref_field).unwrap().data), spelled_path);
+
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp.with_extension("capture.json"));
+        });
+    }
 }

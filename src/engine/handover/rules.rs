@@ -20,6 +20,7 @@ pub(crate) struct CachedCapture {
     pub(crate) len: u64,
     pub(crate) modified: Option<SystemTime>,
     pub(crate) doc: Arc<Value>,
+    pub(crate) stale_tokens: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

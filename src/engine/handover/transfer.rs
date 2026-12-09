@@ -273,6 +273,7 @@ impl Cap<'_, '_, '_> {
                     self.list_ix.contains_key(&target.data)
                         || self.from_known.contains(&Node::List(target.data))
                 }
+                0x0c | 0x08..=0x0b | 0x20 | 0x26 | 0x0e | 0x2a | APPEARANCE => true,
                 _ => false,
             };
             if carried {
@@ -2108,8 +2109,9 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     Ok(BridgeOut::Value(api::make_text(cx, &text)))
 }
 
-/// Load and cache a parsed capture document so `rd_ho_prepare` + `rd_ho_install` parse only once.
-fn load_capture_doc(cx: &BridgeCx, file: &str) -> Result<(Arc<Value>, usize, f64, f64), String> {
+/// Load and cache a parsed capture document so `rd_ho_prepare` + `rd_ho_install` parse only once
+/// and spell identical capture-scoped stale-ref tokens.
+fn load_capture_doc(cx: &BridgeCx, file: &str) -> Result<(Arc<Value>, Vec<String>, usize, f64, f64), String> {
     let started = Instant::now();
     let path = cx.vm.resolve_path(file);
     let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2121,20 +2123,28 @@ fn load_capture_doc(cx: &BridgeCx, file: &str) -> Result<(Arc<Value>, usize, f64
         && cached.len == len
         && cached.modified == modified
     {
-        return Ok((Arc::clone(&cached.doc), len as usize, 0.0, 0.0));
+        return Ok((Arc::clone(&cached.doc), cached.stale_tokens.clone(), len as usize, 0.0, 0.0));
     }
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let read_ms = ms(started);
     let doc: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     let parse_ms = ms(started) - read_ms;
+    let stale_n = doc["stale_refs"].as_u64().unwrap_or(0) as usize;
+    let mut stale_tokens = Vec::with_capacity(stale_n);
+    for _ in 0..stale_n {
+        let seq = cx.vm.engine.handover.stale_ref_seq.get().wrapping_add(1);
+        cx.vm.engine.handover.stale_ref_seq.set(seq);
+        stale_tokens.push(format!("[ho_dead_{seq}]"));
+    }
     let doc = Arc::new(doc);
     *cx.vm.engine.handover.cached_capture.borrow_mut() = Some(CachedCapture {
         path: key,
         len,
         modified,
         doc: Arc::clone(&doc),
+        stale_tokens: stale_tokens.clone(),
     });
-    Ok((doc, bytes.len(), read_ms, parse_ms))
+    Ok((doc, stale_tokens, bytes.len(), read_ms, parse_ms))
 }
 
 struct Inst<'c, 'v, 'a> {
@@ -3171,16 +3181,14 @@ fn validate_and_resolve(
     )
 }
 
-fn new_inst<'c, 'v, 'a>(cx: &'c BridgeCx<'v, 'a>, doc: &'c Value, planes: Vec<(i32, i32, i32)>) -> Inst<'c, 'v, 'a> {
+fn new_inst<'c, 'v, 'a>(
+    cx: &'c BridgeCx<'v, 'a>,
+    doc: &'c Value,
+    planes: Vec<(i32, i32, i32)>,
+    stale_tokens: Vec<String>,
+) -> Inst<'c, 'v, 'a> {
     let empty = Vec::new();
     let len_of = |key: &str| doc[key].as_array().unwrap_or(&empty).len();
-    let stale_n = doc["stale_refs"].as_u64().unwrap_or(0) as usize;
-    let mut stale_tokens = Vec::with_capacity(stale_n);
-    for _ in 0..stale_n {
-        let seq = cx.vm.engine.handover.stale_ref_seq.get().wrapping_add(1);
-        cx.vm.engine.handover.stale_ref_seq.set(seq);
-        stale_tokens.push(format!("[ho_dead_{seq}]"));
-    }
     Inst {
         cx,
         doc,
@@ -3198,6 +3206,21 @@ fn new_inst<'c, 'v, 'a>(cx: &'c BridgeCx<'v, 'a>, doc: &'c Value, planes: Vec<(i
     }
 }
 
+/// Write a global variable slot with full refcount and dirty-guard barriers.
+fn set_global_tracked(cx: &BridgeCx, slot: usize, value: Val) -> bool {
+    let world = &cx.frame.world;
+    let old = {
+        let mut globs = world.globals.borrow_mut();
+        let Some(cell) = globs.get_mut(slot) else { return false };
+        let prev = *cell;
+        *cell = value;
+        prev
+    };
+    crate::runtime::refcount::counted::track_replace(&world.ref_counts, Some(old), Some(value));
+    crate::runtime::refcount::RefCounts::guard_dirty_global(&world.ref_counts, slot);
+    true
+}
+
 fn apply_coa_new_elements(inst: &mut Inst, coa_new_elements: &HashSet<u32>) {
     if coa_new_elements.is_empty() {
         return;
@@ -3205,6 +3228,7 @@ fn apply_coa_new_elements(inst: &mut Inst, coa_new_elements: &HashSet<u32>) {
     let empty = Vec::new();
     let ext_rows = inst.doc["ext"].as_array().unwrap_or(&empty);
     let heap = inst.cx.frame.heap();
+    let lists = inst.cx.frame.lists();
     for (i, row) in ext_rows.iter().enumerate() {
         let v = inst.exts.get(i).copied().unwrap_or_else(Val::null);
         if v.tag != OBJ || !coa_new_elements.contains(&v.data) {
@@ -3216,6 +3240,10 @@ fn apply_coa_new_elements(inst: &mut Inst, coa_new_elements: &HashSet<u32>) {
         {
             for pair in cfgs {
                 if let Some(fid) = inst.field(&pair[0]) {
+                    // Never replace an already-live list field (keeps inst.exts in sync if called after prep2).
+                    if heap.own(v.data, fid).is_some_and(|cur| cur.tag == LIST && cur.data != NONE && lists.is_live(cur.data)) {
+                        continue;
+                    }
                     let fv = inst.decode_coa_val(&pair[1]);
                     heap.set(v.data, fid, fv);
                 }
@@ -3248,7 +3276,7 @@ pub(super) fn prepare(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .filter(|v| v.tag == OBJ)
         .map(|v| v.data)
         .collect();
-    let (doc, bytes_len, read_ms, parse_ms) = load_capture_doc(cx, &file)?;
+    let (doc, stale_tokens, bytes_len, read_ms, parse_ms) = load_capture_doc(cx, &file)?;
     let planes = check_header(cx, &doc, &area)?;
     let globals: HashMap<String, usize> = cx
         .frame
@@ -3259,7 +3287,7 @@ pub(super) fn prepare(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .map(|&(name, slot, _)| (cx.vm.string_of(name), slot))
         .collect();
 
-    let mut inst = new_inst(cx, &doc, planes);
+    let mut inst = new_inst(cx, &doc, planes, stale_tokens);
     let (mut summary, ..) = validate_and_resolve(&mut inst, &rules, &anchors, &globals, true);
 
     if !coa_new_elements.is_empty() {
@@ -3269,10 +3297,11 @@ pub(super) fn prepare(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     }
 
     // If there are zero refusals AND some missing elements depend on an uninitialized pure-constant
-    // `static_global`, materialize those safe pure constants now and re-compute element keys so
-    // DM can construct the missing elements before calling `rd_ho_install`.
+    // `static_global` or `cache_list` (e.g. `string_list(...)`), materialize those safe pure
+    // constants now and re-compute element keys so DM can construct the missing elements before
+    // calling `rd_ho_install`.
     if !summary.has_refusals()
-        && summary.auto_static_globals > 0
+        && (summary.auto_static_globals > 0 || summary.auto_cache_entries > 0)
         && summary.missing_elements.iter().any(|e| e["key_pending_static"] == true)
     {
         materialize_auto_coa(&mut inst, &anchors, &globals);
@@ -3311,8 +3340,7 @@ fn materialize_auto_coa(
             let cur = inst.cx.frame.world.globals.borrow().get(slot as usize).copied().unwrap_or_else(Val::null);
             if cur.tag == 0 {
                 let val = inst.decode_pure_list(&coa["val"]);
-                if let Some(cell) = inst.cx.frame.world.globals.borrow_mut().get_mut(slot as usize) {
-                    *cell = val;
+                if set_global_tracked(inst.cx, slot as usize, val) {
                     inst.exts[i] = val;
                 }
             }
@@ -3475,7 +3503,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let rules = RuleSet::parse(cx, &spec)?;
     let anchors = parse_anchors(cx, &spec)?;
 
-    let (doc, bytes_len, read_ms, parse_ms) = load_capture_doc(cx, &file)?;
+    let (doc, stale_tokens, bytes_len, read_ms, parse_ms) = load_capture_doc(cx, &file)?;
     let planes = check_header(cx, &doc, &area)?;
     let empty = Vec::new();
     let rows = |key: &str| doc[key].as_array().unwrap_or(&empty);
@@ -3492,7 +3520,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .collect();
     let time_shift = (now - doc["time"].as_f64().unwrap_or(0.0)) as f32;
 
-    let mut inst = new_inst(cx, &doc, planes);
+    let mut inst = new_inst(cx, &doc, planes, stale_tokens);
 
     // 1. Pre-flight fail-closed resolution & rule validation (ZERO mutations if refused!).
     let (mut validation, mut field_actions, mut list_actions, mut listen_actions, mut sig_proc_actions, mut global_actions, mut z_indexed_exts, mut auto_vivify_exts) =
@@ -3961,9 +3989,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             cur
                         } else {
                             let fresh = Val { tag: LIST, data: lists.create(Vec::new(), false) };
-                            if let Some(cell) = cx.frame.world.globals.borrow_mut().get_mut(slot) {
-                                *cell = fresh;
-                            }
+                            set_global_tracked(cx, slot, fresh);
                             fresh
                         };
                         holder = lv;
@@ -4125,10 +4151,10 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         }
         if let Some(slot) = row[1].as_u64() {
             let v = inst.val(&row[2]);
-            let mut globs = f.world.globals.borrow_mut();
-            if let Some(cell) = globs.get_mut(slot as usize) {
-                if cell.tag == 0 || *cell == v {
-                    *cell = v;
+            let cur = f.world.globals.borrow().get(slot as usize).copied();
+            if let Some(cell) = cur {
+                if cell.tag == 0 || cell == v {
+                    set_global_tracked(cx, slot as usize, v);
                     reg_done += 1;
                 } else {
                     reg_conflict += 1;
