@@ -224,10 +224,13 @@ fn view_change_with_a_self_reference_change_is_announced_before_its_grid() {
             assert!(server.resync_view(vm, conn, target(observer, THERE, NEW_VIEW)));
         });
         let frames = plain_frames(&server.clients[0]);
+        let types: Vec<u16> = frames.iter().map(|(typ, _)| *typ).collect();
         let self_ref = frames.iter().position(|(typ, _)| *typ == S2C_SELFREF);
+        assert!(self_ref.is_some(), "{pass:?}: the sync changed the self reference: {types:04x?}");
+        // A missing `0x003e` is reported below, as the grid nobody announced.
         let announced = frames.iter().position(|(typ, _)| *typ == S2C_BOUNDS);
-        assert!(self_ref.zip(announced).is_some_and(|(self_ref, bounds)| self_ref < bounds),
-            "{pass:?}: the sync changed the self reference");
+        assert!(announced.is_none_or(|bounds| self_ref.unwrap() < bounds),
+            "{pass:?}: 0x0071 precedes the 0x003e: {types:04x?}");
         assert_new_view_announced(&mut server, vm, pass, conn, target(observer, THERE, NEW_VIEW));
     });
 }
