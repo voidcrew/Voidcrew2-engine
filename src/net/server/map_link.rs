@@ -44,6 +44,9 @@ impl MapLink {
                 ));
             }
             self.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
+            self.trace_here("self_change", |link| format!(
+                "mob={mob} sent={}", link_trace::view_words(link.view_sent.as_ref())
+            ));
             self.view_sent = None;
         }
     }
@@ -217,6 +220,18 @@ impl MapLink {
             .view_sent
             .as_ref()
             .map_or(false, |sent| sent.viewport() != viewport);
+        // Only a view sync that differs from what was sent; an idle link has one a tick.
+        if let Some(trace) = &mut self.trace
+            && self.view_sent.as_ref() != Some(view)
+        {
+            trace.line("resync", &format!(
+                "want={} sent={} bounds_changed={} refreshed={}",
+                link_trace::view_words(Some(view)),
+                link_trace::view_words(self.view_sent.as_ref()),
+                u8::from(bounds_changed),
+                u8::from(self.sent_refresh),
+            ));
+        }
         let only_bounds = bounds_changed
             && !self.self_bare_pending
             && self.view_sent.as_ref().is_some_and(|sent| {

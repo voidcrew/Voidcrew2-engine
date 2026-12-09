@@ -3867,6 +3867,7 @@ impl Server {
                 // different visuals, so the "already published" set must reset
                 // as well; otherwise the client keeps a stale body for an id
                 // the new grids reference.
+                client.trace_note("snapshot_replaced", String::new);
                 client.view_sent = None;
                 client.sent_appids.clear();
                 client.reset_records();
@@ -5386,6 +5387,10 @@ impl Server {
             // Binding usually follows the lobby snapshot, which was sent for a
             // different position. Invalidate the "what the client received" record
             // so the next sync actually refreshes the map.
+            let refreshed = client.sent_refresh;
+            client.trace_note("mob_bind", || format!(
+                "mob={} view={}x{} refreshed={}", target.mob, viewport.view_w, viewport.view_h, u8::from(refreshed)
+            ));
             client.view_sent = None;
             if target.pos.is_none() {
                 client.log("bound mob is in nullspace; using the fallback view");

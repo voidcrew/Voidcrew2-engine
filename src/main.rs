@@ -949,6 +949,7 @@ fn sync_client_views(
     let _pressure = serve_samples::Phase::Views.enter();
     let _wire = serve_samples::WireStage::Views.time();
     let _send = serve_samples::SendTimer::start(false);
+    server.trace_sync("views", vm);
     sync_player_identities(vm, server, resources);
     for (connection, client_id) in server.active_vm_clients() {
         if let Some(target) = client_view_target(vm, client_id) {
