@@ -880,7 +880,7 @@ impl TileMap {
     fn replace_reference(&self, id: u32, old: Option<Val>, new: Option<Val>) {
         if old.is_some_and(counted::tracked) || new.is_some_and(counted::tracked) {
             RefCounts::guard_dirty(&self.counts, true, id);
-            counted::track_replace(&self.counts, old, new);
+            counted::track_replace_in(&self.counts, crate::runtime::refcount::Holder::Tile(id), old, new);
         }
     }
 
@@ -1065,9 +1065,12 @@ impl TileMap {
         if let Some(i) = images.iter().position(|r| r == &row) {
             return Ok((i + 1) as u16);
         }
+        let image_idx = images.len() as u32;
         let id = u16::try_from(images.len() + 1).map_err(|_| "image palette full")?;
         // An interned row remains usable by its image id across level releases.
-        for &(_, value) in &row.values { counted::track_add(&self.counts, value); }
+        for &(_, value) in &row.values {
+            counted::track_add_in(&self.counts, crate::runtime::refcount::Holder::TileImage(image_idx), value);
+        }
         images.push(row);
         Ok(id)
     }
@@ -1468,6 +1471,37 @@ impl TileMap {
         }
     }
 
+    pub(crate) fn find_fields_on_tile(&self, id: u32, targets: &[Val], out: &mut Vec<(u32, u32)>) {
+        if targets.is_empty() {
+            return;
+        }
+        let Some(zi) = self.level(id) else {
+            return;
+        };
+        let levels = self.levels.borrow();
+        let Some(level) = levels.get(zi) else {
+            return;
+        };
+        let class = level.class(id);
+        if class == crate::DELETED_CLASS {
+            return;
+        }
+        if let Some(fields) = level.fields.get(&id) {
+            for (field, value) in fields.entries() {
+                if targets.contains(&value) {
+                    out.push((id, field));
+                }
+            }
+        }
+        if self.bindings.class_has(class) {
+            self.bindings.entries(id, class, |m, v| {
+                if targets.contains(&v) {
+                    out.push((id, m.field));
+                }
+            });
+        }
+    }
+
     pub(crate) fn find_field_holders(&self, targets: &[Val], out: &mut Vec<(u32, u32)>) {
         if targets.is_empty() {
             return;
@@ -1478,6 +1512,23 @@ impl TileMap {
                 for (field, value) in fields.entries() {
                     if targets.contains(&value) {
                         out.push((tile, field));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn scrub_image_rows_at(&self, indices: &[u32], targets: &[Val]) {
+        if indices.is_empty() || targets.is_empty() {
+            return;
+        }
+        let mut images = self.images.borrow_mut();
+        for &idx in indices {
+            if let Some(row) = images.get_mut(idx as usize) {
+                for (_, value) in &mut row.values {
+                    if targets.contains(value) {
+                        let old = std::mem::replace(value, Val::null());
+                        counted::track_remove(&self.counts, old);
                     }
                 }
             }

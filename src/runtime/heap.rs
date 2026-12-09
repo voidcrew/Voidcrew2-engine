@@ -202,9 +202,14 @@ impl Heap<'_> {
         }
     }
 
-    /// Find every `(owner_id, field_id)` across live arena objects, bound
-    /// columns, and sparse tile fields whose stored value is in `targets`.
-    pub(crate) fn find_field_holders(&self, targets: &[Val], out: &mut Vec<(u32, u32)>) {
+    /// Find every `(owner_id, field_id)` whose stored value is in `targets`.
+    /// When `include_tiles` is false, skips tile fields and tile bound-column pages.
+    pub(crate) fn find_field_holders_filtered(
+        &self,
+        targets: &[Val],
+        include_tiles: bool,
+        out: &mut Vec<(u32, u32)>,
+    ) {
         if targets.is_empty() {
             return;
         }
@@ -222,10 +227,44 @@ impl Heap<'_> {
             }
         }
         if self.bindings.active() {
-            self.bindings.find_holders(targets, |id| self.class_of(id), out);
+            self.bindings
+                .find_holders_filtered(targets, include_tiles, |id| self.class_of(id), out);
         }
-        if let Some(tiles) = self.tiles {
+        if include_tiles && let Some(tiles) = self.tiles {
             tiles.find_field_holders(targets, out);
+        }
+    }
+
+    /// Find every `(owner, field_id)` on a single arena object or tile whose
+    /// stored value is in `targets`.
+    pub(crate) fn find_fields_on(&self, owner: u32, targets: &[Val], out: &mut Vec<(u32, u32)>) {
+        if targets.is_empty() {
+            return;
+        }
+        if is_tile(owner) {
+            if let Some(tiles) = self.tiles {
+                tiles.find_fields_on_tile(owner, targets, out);
+            }
+            return;
+        }
+        let arena = self.objects.borrow();
+        let Some(slot) = arena
+            .get(owner as usize)
+            .filter(|s| s.class_id != DELETED_CLASS)
+        else {
+            return;
+        };
+        for (field, value) in slot.fields.entries() {
+            if targets.contains(&value) {
+                out.push((owner, field));
+            }
+        }
+        if self.bindings.class_has(slot.class_id) {
+            self.bindings.entries(owner, slot.class_id, |m, v| {
+                if targets.contains(&v) {
+                    out.push((owner, m.field));
+                }
+            });
         }
     }
 
@@ -489,7 +528,12 @@ impl Heap<'_> {
                 if to.is_some() { new = None; }
             }
         }
-        counted::track_replace(self.counts, old, new);
+        counted::track_replace_in(
+            self.counts,
+            crate::runtime::refcount::Holder::from_object(owner),
+            old,
+            new,
+        );
     }
 
     #[inline]
@@ -624,6 +668,9 @@ impl Heap<'_> {
         );
         probe::field(id, slot.class_id, field);
         RefCounts::guard_dirty(self.counts, true, id);
+        if v.tag == 0x29 {
+            counted::record_holder(self.counts, crate::runtime::refcount::Holder::Object(id), v);
+        }
         slot.fields.0.insert(field, v)
     }
 

@@ -5,6 +5,19 @@ use std::collections::{BinaryHeap, HashMap};
 
 type Coords = (i32, i32, i32);
 
+static HARD_DELETE_LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn hard_delete_log_enabled() -> bool {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("RUSTYOND_HARD_DELETE_LOG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    });
+    limit > 0 && HARD_DELETE_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < limit
+}
+
 /// Null every value in `f` and `stack` that appears in `dead`, leaving `f.src`
 /// untouched so the caller can detect and abort a frame whose `src` was deleted.
 /// Returns `true` if `f.src` was among `dead`.
@@ -813,7 +826,8 @@ impl Vm<'_> {
 
     /// Eagerly null every surviving DM reference to `dead` (objects, killed
     /// lists, expired views). Live-object reads pay zero per-read overhead;
-    /// stored containers are scanned only while a target has stored refcount > 0.
+    /// stored containers are scrubbed via the reverse holder index in O(actual
+    /// holders), falling back to a filtered scan only for overflowed values.
     pub(crate) fn scrub_deleted_refs(&self, dead: &[Val]) {
         if dead.is_empty() {
             return;
@@ -870,10 +884,20 @@ impl Vm<'_> {
                 .collect()
         };
         if active.is_empty() {
+            self.world.ref_counts.borrow_mut().forget_holders(dead);
             return;
         }
 
-        // 1. World globals (cheapest: small flat Vec).
+        let log_this = hard_delete_log_enabled();
+        let initial_counts: smallvec::SmallVec<[(Val, u32); 4]> = if log_this {
+            let counts = self.world.ref_counts.borrow();
+            active.iter().map(|&v| (v, counts.stored_count(v))).collect()
+        } else {
+            smallvec::SmallVec::new()
+        };
+        let mut diag_hits: Vec<String> = Vec::new();
+
+        // 1. World globals (cheapest: small flat Vec, independent of world size).
         {
             let mut globals = self.world.globals.borrow_mut();
             for (slot, val) in globals.iter_mut().enumerate() {
@@ -881,6 +905,10 @@ impl Vm<'_> {
                     let old = std::mem::replace(val, Val::null());
                     super::refcount::RefCounts::guard_dirty_global(&self.world.ref_counts, slot);
                     super::refcount::counted::track_remove(&self.world.ref_counts, old);
+                    if log_this {
+                        let name = self.global_name(slot);
+                        diag_hits.push(format!("global[{slot}:{name}]"));
+                    }
                 }
             }
         }
@@ -889,36 +917,188 @@ impl Vm<'_> {
             active.retain(|v| counts.stored_count(*v) > 0);
         }
         if active.is_empty() {
+            if log_this {
+                self.emit_hard_delete_log(&initial_counts, &diag_hits, false, false);
+            }
+            self.world.ref_counts.borrow_mut().forget_holders(dead);
             return;
         }
 
-        // 2. Lists & alists (assoc first, then positional items).
-        self.lists().scrub_deleted(&mut active, |list_id| {
-            self.world.contents.borrow().vis.is_locs_view(list_id)
-        });
-        if active.is_empty() {
-            return;
-        }
+        // 2. Reverse-indexed exact holders (O(actual holders), zero turf scaling).
+        let mut holder_set = self.world.ref_counts.borrow().holders_for(&active);
+        let had_overflow = !holder_set.overflow.is_empty();
+        let overflow_tiles = holder_set.overflow_tiles;
 
-        // 3. Heap objects, bound columns, and sparse tile fields.
-        let mut holders = Vec::new();
-        let heap = self.heap();
-        heap.find_field_holders(&active, &mut holders);
-        for (owner, field) in holders {
-            heap.set(owner, field, Val::null());
+        if !holder_set.lists.is_empty() {
+            let list_hits = self
+                .lists()
+                .scrub_deleted_ids(&holder_set.lists, &active, |list_id| {
+                    self.world.contents.borrow().vis.is_locs_view(list_id)
+                });
+            if log_this {
+                for (id, assoc) in list_hits {
+                    let kind = if assoc { "assoc" } else { "items" };
+                    let len = self.lists().len(id);
+                    let owners = self.describe_list_owners(id);
+                    diag_hits.push(format!("list#{id}({kind},len={len}{owners})"));
+                }
+            }
         }
+        if !holder_set.objects.is_empty() {
+            let mut field_hits = Vec::new();
+            let heap = self.heap();
+            for &owner in &holder_set.objects {
+                heap.find_fields_on(owner, &active, &mut field_hits);
+            }
+            for (owner, field) in field_hits {
+                if log_this {
+                    diag_hits.push(self.describe_field_holder(owner, field));
+                }
+                heap.set(owner, field, Val::null());
+            }
+        }
+        if !holder_set.images.is_empty()
+            && let Some(tiles) = self.world.tiles.as_deref()
         {
-            let counts = self.world.ref_counts.borrow();
-            active.retain(|v| counts.stored_count(*v) > 0);
-        }
-        if active.is_empty() {
-            return;
+            tiles.scrub_image_rows_at(&holder_set.images, &active);
+            if log_this {
+                for &idx in &holder_set.images {
+                    diag_hits.push(format!("tile_image#{idx}"));
+                }
+            }
         }
 
-        // 4. Rare fallback: interned map-tile image rows.
-        if let Some(tiles) = self.world.tiles.as_deref() {
-            tiles.scrub_image_rows(&active);
+        // 3. Overflow fallback (only for values held in >64 distinct containers).
+        // Even here, tiles and tile bound columns are skipped unless a tile ever
+        // held one of the overflowed targets.
+        if !holder_set.overflow.is_empty() {
+            {
+                let counts = self.world.ref_counts.borrow();
+                holder_set.overflow.retain(|v| counts.stored_count(*v) > 0);
+            }
+            if !holder_set.overflow.is_empty() {
+                self.lists().scrub_deleted(&mut holder_set.overflow, |list_id| {
+                    self.world.contents.borrow().vis.is_locs_view(list_id)
+                });
+            }
+            if !holder_set.overflow.is_empty() {
+                let mut holders = Vec::new();
+                let heap = self.heap();
+                heap.find_field_holders_filtered(
+                    &holder_set.overflow,
+                    holder_set.overflow_tiles,
+                    &mut holders,
+                );
+                for (owner, field) in holders {
+                    if log_this {
+                        diag_hits.push(self.describe_field_holder(owner, field));
+                    }
+                    heap.set(owner, field, Val::null());
+                }
+                let counts = self.world.ref_counts.borrow();
+                holder_set.overflow.retain(|v| counts.stored_count(*v) > 0);
+            }
+            if !holder_set.overflow.is_empty()
+                && holder_set.overflow_tiles
+                && let Some(tiles) = self.world.tiles.as_deref()
+            {
+                tiles.scrub_image_rows(&holder_set.overflow);
+            }
         }
+
+        if log_this {
+            self.emit_hard_delete_log(&initial_counts, &diag_hits, had_overflow, overflow_tiles);
+        }
+        self.world.ref_counts.borrow_mut().forget_holders(dead);
+    }
+
+    fn describe_field_holder(&self, owner: u32, field: u32) -> String {
+        let field_name = self
+            .world
+            .strings
+            .get(field as usize)
+            .map_or("?", String::as_str);
+        let class_name = self
+            .heap()
+            .class_of(owner)
+            .and_then(|c| self.class_paths.get(c as usize))
+            .map_or("<unknown>", String::as_str);
+        let prefix = if crate::engine::tiles::is_tile(owner) {
+            "tile"
+        } else {
+            "obj"
+        };
+        format!("{prefix}#{owner}({class_name}.{field_name})")
+    }
+
+    fn describe_list_owners(&self, list_id: u32) -> String {
+        let list_val = Val { tag: 0x28, data: list_id };
+        let set = self.world.ref_counts.borrow().holders_for(&[list_val]);
+        let mut parts = Vec::new();
+        for &owner in set.objects.iter().take(3) {
+            let class_name = self
+                .heap()
+                .class_of(owner)
+                .and_then(|c| self.class_paths.get(c as usize))
+                .map_or("<unknown>", String::as_str);
+            parts.push(format!("{class_name}#{owner}"));
+        }
+        for &parent in set.lists.iter().take(3) {
+            parts.push(format!("list#{parent}"));
+        }
+        if !set.overflow.is_empty() {
+            parts.push("overflow".to_owned());
+        }
+        if parts.is_empty() {
+            let globals = self.world.globals.borrow();
+            for (slot, val) in globals.iter().enumerate() {
+                if *val == list_val {
+                    let name = self.global_name(slot);
+                    parts.push(format!("global:{name}"));
+                    if parts.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(",in=[{}]", parts.join(","))
+        }
+    }
+
+    fn global_name(&self, slot: usize) -> &str {
+        self.world
+            .global_vars
+            .entries
+            .iter()
+            .find(|&&(_, s, _)| s == slot)
+            .and_then(|&(name_id, _, _)| self.world.strings.get(name_id as usize))
+            .map_or("<unnamed>", String::as_str)
+    }
+
+    fn emit_hard_delete_log(
+        &self,
+        initial: &[(Val, u32)],
+        hits: &[String],
+        overflow: bool,
+        overflow_tiles: bool,
+    ) {
+        let counts = self.world.ref_counts.borrow();
+        let targets: Vec<String> = initial
+            .iter()
+            .map(|&(v, before)| {
+                let after = counts.stored_count(v);
+                let kind = counts.describe_value(v);
+                format!("{kind}#{}({before}->{after})", v.data)
+            })
+            .collect();
+        eprintln!(
+            "[hard-delete] targets=[{}] overflow={overflow}(tiles={overflow_tiles}) hits=[{}]",
+            targets.join(", "),
+            hits.join(", ")
+        );
     }
 
     /// Batch deletion for map shrink (`world.maxx`/`maxy`/`maxz`), avoiding
@@ -1621,6 +1801,61 @@ mod tests {
             assert_eq!(vm.refcount(&f, &[], aliased), 1);
             vm.finish_delete(&f, aliased, 0).unwrap();
             assert_eq!(vm.world.globals.borrow()[0], Val::null());
+        });
+    }
+
+    #[test]
+    fn hard_delete_scrubs_indexed_and_overflowed_holders_across_all_containers() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(Val::null(), 0);
+            let field = vm.alloc_name("held");
+
+            // 1. Exact reverse-indexed path: object var, positional list, assoc list, alist.
+            let target = Val::object(vm.heap().alloc(0, &[]));
+            let holder_obj = vm.heap().alloc(0, &[]);
+            vm.heap().set(holder_obj, field, target);
+            let pos_list = vm.lists().create(vec![target, Val::num(1.0)], false);
+            let assoc_list = vm.lists().create(vec![], false);
+            vm.lists().set(assoc_list, target, Val::num(42.0));
+            let val_list = vm.lists().create(vec![], false);
+            vm.lists().set(val_list, Val::num(7.0), target);
+            let alist_k = vm.lists().create(vec![], true);
+            vm.lists().set(alist_k, target, Val::num(9.0));
+            let alist_v = vm.lists().create(vec![], true);
+            vm.lists().set(alist_v, Val::num(8.0), target);
+
+            let set = vm.world.ref_counts.borrow().holders_for(&[target]);
+            assert!(set.overflow.is_empty());
+            assert_eq!(set.objects, vec![holder_obj]);
+            assert_eq!(set.lists.len(), 5);
+
+            vm.delete_object(&f, target, 0).unwrap();
+            assert_eq!(vm.heap().get(holder_obj, field), Some(Val::null()));
+            assert_eq!(vm.lists().items(pos_list), vec![Val::null(), Val::num(1.0)]);
+            assert!(vm.lists().get(assoc_list, target).is_none());
+            assert_eq!(vm.lists().get(val_list, Val::num(7.0)), Some(Val::null()));
+            assert!(vm.lists().get(alist_k, target).is_none());
+            assert_eq!(vm.lists().get(alist_v, Val::num(8.0)), Some(Val::null()));
+            assert_eq!(vm.world.ref_counts.borrow().stored_count(target), 0);
+
+            // 2. Overflow path (>128 distinct live holders) without any tile holders.
+            let popular = Val::object(vm.heap().alloc(0, &[]));
+            let mut owners = Vec::new();
+            for _ in 0..130 {
+                let o = vm.heap().alloc(0, &[]);
+                vm.heap().set(o, field, popular);
+                owners.push(o);
+            }
+            let set = vm.world.ref_counts.borrow().holders_for(&[popular]);
+            assert_eq!(set.overflow.as_slice(), &[popular]);
+            assert!(!set.overflow_tiles);
+
+            vm.delete_object(&f, popular, 0).unwrap();
+            for o in owners {
+                assert_eq!(vm.heap().get(o, field), Some(Val::null()));
+            }
+            assert_eq!(vm.world.ref_counts.borrow().stored_count(popular), 0);
         });
     }
 }
