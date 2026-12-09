@@ -246,6 +246,63 @@ impl Bindings {
         }
     }
 
+    /// Find `(owner_id, canonical_field_id)` for every bound cell whose current
+    /// value satisfies `pred`. Used for untracked targets (shrunk tiles, icons).
+    pub(crate) fn find_holders_matching(
+        &self,
+        pred: impl Fn(Val) -> bool,
+        include_tiles: bool,
+        class_of: impl Fn(u32) -> Option<u32>,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        if !self.active() {
+            return;
+        }
+        let columns = self.data.borrow();
+        let schema = self.schema.borrow();
+        for (col_idx, column) in columns.iter().enumerate() {
+            if !matches!(column.kind, ColKind::Val | ColKind::Palette8 | ColKind::Palette16)
+                || column.pages.is_empty()
+            {
+                continue;
+            }
+            if matches!(column.kind, ColKind::Palette8 | ColKind::Palette16)
+                && !column.palette.values.iter().any(|&v| pred(v))
+            {
+                continue;
+            }
+            let col_id = ColumnId(col_idx as u16);
+            for (&base, page) in &column.pages {
+                let tile = is_tile(base);
+                if tile && !include_tiles {
+                    continue;
+                }
+                let Some(payload) = &page.payload else { continue };
+                for (word, &changed) in page.changed.iter().enumerate() {
+                    let mut bits = changed & page.present[word];
+                    while bits != 0 {
+                        let i = word * 64 + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let val = payload.get(i, column.kind, &column.palette);
+                        if pred(val) {
+                            let id = if tile {
+                                base | (i as u32 & 15) | ((i as u32 & 0xf0) << 6)
+                            } else {
+                                base | i as u32
+                            };
+                            if let Some(class) = class_of(id)
+                                && let Some(row) = schema.row(class)
+                                && let Some(m) = row.members.iter().find(|m| m.column == col_id)
+                            {
+                                out.push((id, m.field));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn clear(&self, id: u32, class: u32, mut release: impl FnMut(u32, Val)) {
         let schema = self.schema.borrow();
         let Some(row) = schema.row(class) else { return };

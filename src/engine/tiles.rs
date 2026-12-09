@@ -1506,11 +1506,19 @@ impl TileMap {
         if targets.is_empty() {
             return;
         }
+        self.find_field_holders_matching(|v| targets.contains(&v), out);
+    }
+
+    pub(crate) fn find_field_holders_matching(
+        &self,
+        pred: impl Fn(Val) -> bool,
+        out: &mut Vec<(u32, u32)>,
+    ) {
         let levels = self.levels.borrow();
         for level in levels.iter() {
             for (&tile, fields) in &level.fields {
                 for (field, value) in fields.entries() {
-                    if targets.contains(&value) {
+                    if pred(value) {
                         out.push((tile, field));
                     }
                 }
@@ -1539,10 +1547,14 @@ impl TileMap {
         if targets.is_empty() {
             return;
         }
+        self.scrub_image_rows_matching(|v| targets.contains(&v));
+    }
+
+    pub(crate) fn scrub_image_rows_matching(&self, pred: impl Fn(Val) -> bool) {
         let mut images = self.images.borrow_mut();
         for row in images.iter_mut() {
             for (_, value) in &mut row.values {
-                if targets.contains(value) {
+                if pred(*value) {
                     let old = std::mem::replace(value, Val::null());
                     counted::track_remove(&self.counts, old);
                 }

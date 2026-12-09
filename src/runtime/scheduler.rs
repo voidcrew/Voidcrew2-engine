@@ -407,7 +407,7 @@ impl<'a> Vm<'a> {
         self.exec.suspended.set(suspended);
     }
 
-    pub(crate) fn suspend_frame(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, action: ResumeAction) {
+    pub(crate) fn suspend_frame(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, action: ResumeAction, del_epoch: u64) {
         let mut cont = Cont {
             code: CodeRef::capture(self, f.proc_index, words),
             pc,
@@ -418,9 +418,12 @@ impl<'a> Vm<'a> {
             hook: None,
             stat_cycle: None,
         };
-        if self.exec.hard_delete_epoch.get() != self.exec.hard_delete_base.get() {
-            let recent = self.exec.recent_hard_deletes.borrow();
-            super::spatial::scrub_cont(&mut cont, &recent);
+        if self.exec.hard_delete_epoch.get() != del_epoch {
+            self.exec.with_hard_deletes_since(del_epoch, |vals, tiles| {
+                super::spatial::scrub_cont_matching(&mut cont, |v| {
+                    super::spatial::matches_delete_log(vals, tiles, v)
+                });
+            });
         }
         let mut p = self.pending.borrow_mut();
         if let Some(frames) = p.last_frames_mut() {
@@ -539,13 +542,15 @@ impl<'a> Vm<'a> {
             self.exec.trace.borrow_mut().pop();
             self.exec.cur_proc.set(prev_proc);
             if self.exec.hard_delete_epoch.get() != del_epoch {
-                let recent = self.exec.recent_hard_deletes.borrow();
-                let start = del_epoch.saturating_sub(self.exec.hard_delete_base.get()) as usize;
-                let slice = &recent[start.min(recent.len())..];
-                for outer in &mut frames[k + 1..] {
-                    super::spatial::scrub_cont(outer, slice);
-                }
-                del_epoch = self.exec.hard_delete_epoch.get();
+                let now = self.exec.hard_delete_epoch.get();
+                self.exec.with_hard_deletes_since(del_epoch, |vals, tiles| {
+                    for outer in &mut frames[k + 1..] {
+                        super::spatial::scrub_cont_matching(outer, |v| {
+                            super::spatial::matches_delete_log(vals, tiles, v)
+                        });
+                    }
+                });
+                del_epoch = now;
             }
             if self.debug.mi {
                 if let Some(pp) = self.proc_paths.get(c.proc) {
