@@ -1014,6 +1014,12 @@ struct MapLink {
     vis_full: bool,
     /// The map cache the last `sync_vis` saw; a different one rechecks every holder.
     vis_cache_seen: Option<(u16, u16, u16, u16, u16)>,
+    /// Clear (`appid = 0xffff`) `0x00d8` records for turf holders whose flat cell
+    /// ID shifted on an XY resize, emitted ahead of their refreshed records.
+    vis_resize_clears: Vec<super::vis::VisRecord>,
+    /// Set on single-axis world XY growth so `0x00cd` goes out after `0x00d8`
+    /// at tick end (matching stock DreamDaemon).
+    pending_resize_ready: bool,
     /// Set when `0x0038` (`S2C_CLIENTBIND`) is sent and cleared whenever any
     /// `0x0007` (`S2C_WORLDSTATE`) is sent. At tick end, if still set, stock
     /// sends one empty 17-byte `0x0007` so DreamSeeker commits the bind.
@@ -1247,6 +1253,8 @@ impl MapLink {
             vis_touched: HashSet::new(),
             vis_full: true,
             vis_cache_seen: None,
+            vis_resize_clears: Vec::new(),
+            pending_resize_ready: false,
             needs_empty_worldstate: false,
             particles_sent: Default::default(),
         }
@@ -1787,6 +1795,8 @@ impl MapLink {
         self.vis_remote.clear();
         self.vis_sent.clear();
         self.vis_touched.clear();
+        self.vis_resize_clears.clear();
+        self.pending_resize_ready = false;
         self.vis_full = true;
         self.particles_sent.clear();
     }
@@ -1977,14 +1987,23 @@ impl MapLink {
     /// Send the vis_contents records this connection should now have and doesn't.
     /// Returns how many entries could not be named for it.
     fn sync_vis(&mut self, world: &WireWorld, state: &VisState) -> usize {
-        let (records, unsent) = self.vis_records(state, &|x, y, z| world.turf_appid(x, y, z));
+        let (mut records, unsent) = self.vis_records(state, &|x, y, z| world.turf_appid(x, y, z));
+        let clears = std::mem::take(&mut self.vis_resize_clears);
+        if !clears.is_empty() {
+            let mut combined = clears;
+            combined.append(&mut records);
+            records = combined;
+        }
         for record in &records {
-            if let super::vis::VisRecord::Turf { appid, .. } = *record {
+            if let super::vis::VisRecord::Turf { appid, .. } = *record && appid != 0xffff {
                 self.ensure_appid(world, appid);
             }
         }
         for body in super::vis::cell_refresh_bodies(&records) {
             self.send(S2C_VIS_REFRESH, &body);
+        }
+        if std::mem::take(&mut self.pending_resize_ready) {
+            self.send(S2C_CLIENT_READY, &[]);
         }
         unsent
     }
@@ -2685,6 +2704,20 @@ struct VisState {
 }
 
 impl VisState {
+    /// Update flat turf cell IDs in place after pure XY growth without
+    /// rescanning the VM heap.
+    fn rebase_turf_cells(&mut self, width: u16, height: u16) {
+        let w = u32::from(width);
+        let h = u32::from(height);
+        for holder in self.holders.values_mut() {
+            for entry in &mut holder.items {
+                if let VisEntry::Turf { cell, x, y, z } = entry {
+                    *cell = (u32::from(*z) * h + u32::from(*y)) * w + u32::from(*x);
+                }
+            }
+        }
+    }
+
     /// Record `holder`'s new contents; `None` (or an empty list) drops it.
     fn set(&mut self, id: u32, holder: Option<VisHolder>) {
         let holder = holder.filter(|h| !h.items.is_empty());
@@ -3687,7 +3720,7 @@ impl Server {
             }
             self.flush_vm_object_deltas(vm);
         }
-        self.resolve_pending_vis_zs(vm);
+        self.resolve_pending_vis_zs(vm, None);
         let world = self.world.as_ref().unwrap();
         let state = &*self.vis;
         let requirements: Vec<_> = if state.holders.is_empty() {
@@ -5942,45 +5975,156 @@ impl Server {
         }
     }
 
-    fn resolve_pending_vis_zs(&mut self, vm: &Vm<'_>) {
+    fn resolve_pending_vis_zs(&mut self, vm: &Vm<'_>, extra_view: Option<(u16, u16, u16, Viewport)>) {
         if self.pending_objects.is_empty() || self.vis.holders.is_empty() {
             return;
         }
-        let mut needed_zs = Vec::new();
-        for holder in self.vis.holders.values() {
-            if let VisPlace::Turf(_, _, z) = holder.place
-                && self.pending_objects.contains_key(&z)
-                && !needed_zs.contains(&z)
-            {
-                needed_zs.push(z);
-            }
-            for item in &holder.items {
-                match *item {
-                    VisEntry::Turf { z, .. } if self.pending_objects.contains_key(&z) => {
-                        if !needed_zs.contains(&z) {
-                            needed_zs.push(z);
+        if self.capture_dir.is_some() {
+            let mut needed_zs = Vec::new();
+            for holder in self.vis.holders.values() {
+                if let VisPlace::Turf(_, _, z) = holder.place
+                    && self.pending_objects.contains_key(&z)
+                    && !needed_zs.contains(&z)
+                {
+                    needed_zs.push(z);
+                }
+                for item in &holder.items {
+                    match *item {
+                        VisEntry::Turf { z, .. } if self.pending_objects.contains_key(&z) => {
+                            if !needed_zs.contains(&z) {
+                                needed_zs.push(z);
+                            }
                         }
-                    }
-                    VisEntry::Movable(id) => {
-                        if let Some(&z) = self.pending_object_z.get(&id)
-                            && !needed_zs.contains(&z)
-                        {
-                            needed_zs.push(z);
+                        VisEntry::Movable(id) => {
+                            if let Some(&z) = self.pending_object_z.get(&id)
+                                && !needed_zs.contains(&z)
+                            {
+                                needed_zs.push(z);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
+            needed_zs.sort_unstable();
+            for z in needed_zs {
+                self.resolve_pending_objects_for_z(vm, z);
+            }
+            return;
         }
-        needed_zs.sort_unstable();
-        for z in needed_zs {
-            self.resolve_pending_objects_for_z(vm, z);
+        // Only resolve pending z-levels reachable from a viewer's visible cache,
+        // HUD/self/held movables, or a newly entered cache rect. Unviewed levels
+        // (e.g. a newly built stacked planet whose stairs add vis_contents) stay
+        // deferred until viewed, without scanning vis.by_movable worldwide.
+        loop {
+            let mut needed_zs = Vec::new();
+            {
+                let world = self.world.as_ref();
+                let mut queue: Vec<u32> = Vec::new();
+                for c in &self.clients {
+                    if c.sent_refresh {
+                        queue.extend(c.visible_holders(&self.vis, world));
+                    } else {
+                        if let Some(id) = c.self_mob
+                            && let Some(holders) = self.vis.by_movable.get(&id)
+                        {
+                            queue.extend_from_slice(holders);
+                        }
+                        for &id in c.hud_by_object.keys() {
+                            if let Some(holders) = self.vis.by_movable.get(&id) {
+                                queue.extend_from_slice(holders);
+                            }
+                        }
+                    }
+                }
+                if let Some((x, y, z, view)) = extra_view
+                    && let Some(w) = world
+                {
+                    let (ox, oy, rw, rh) = w.cache_rect(x, y, view);
+                    let rw = rw.min(w.width.saturating_sub(ox));
+                    let rh = rh.min(w.height.saturating_sub(oy));
+                    if rw > 0 && rh > 0 {
+                        let last_x = ox + rw - 1;
+                        for row in oy..oy + rh {
+                            queue.extend(
+                                self.vis
+                                    .turfs
+                                    .range((z, row, ox, 0)..=(z, row, last_x, u32::MAX))
+                                    .map(|&(_, _, _, id)| id),
+                            );
+                        }
+                        for obj in w.objects.in_rect(ox, oy, rw, rh, z) {
+                            if let Some(holders) = self.vis.by_movable.get(&obj.object_id) {
+                                queue.extend_from_slice(holders);
+                            }
+                        }
+                    }
+                }
+                let mut visited: HashSet<u32> = HashSet::new();
+                while let Some(id) = queue.pop() {
+                    if !visited.insert(id) {
+                        continue;
+                    }
+                    let Some(holder) = self.vis.holders.get(&id) else {
+                        continue;
+                    };
+                    if let VisPlace::Turf(_, _, z) = holder.place
+                        && self.pending_objects.contains_key(&z)
+                        && !needed_zs.contains(&z)
+                    {
+                        needed_zs.push(z);
+                    }
+                    for item in &holder.items {
+                        match *item {
+                            VisEntry::Turf { x, y, z, .. } => {
+                                if self.pending_objects.contains_key(&z) && !needed_zs.contains(&z) {
+                                    needed_zs.push(z);
+                                }
+                                queue.extend(
+                                    self.vis
+                                        .turfs
+                                        .range((z, y, x, 0)..=(z, y, x, u32::MAX))
+                                        .map(|&(_, _, _, hid)| hid),
+                                );
+                                if let Some(w) = world {
+                                    for obj in w.objects.in_rect(x, y, 1, 1, z) {
+                                        if let Some(holders) = self.vis.by_movable.get(&obj.object_id) {
+                                            queue.extend_from_slice(holders);
+                                        }
+                                    }
+                                }
+                            }
+                            VisEntry::Movable(child) => {
+                                if let Some(&z) = self.pending_object_z.get(&child)
+                                    && !needed_zs.contains(&z)
+                                {
+                                    needed_zs.push(z);
+                                }
+                                if let Some(holders) = self.vis.by_movable.get(&child) {
+                                    queue.extend_from_slice(holders);
+                                }
+                            }
+                            VisEntry::Other => {}
+                        }
+                    }
+                }
+            }
+            if needed_zs.is_empty() {
+                break;
+            }
+            needed_zs.sort_unstable();
+            for z in needed_zs {
+                self.resolve_pending_objects_for_z(vm, z);
+            }
+            if self.pending_objects.is_empty() {
+                break;
+            }
         }
     }
 
     fn resolve_tiles(&mut self, vm: &Vm<'_>, (x, y, z): (u16, u16, u16), view: Viewport) {
         self.resolve_pending_objects_for_z(vm, z);
-        self.resolve_pending_vis_zs(vm);
+        self.resolve_pending_vis_zs(vm, Some((x, y, z, view)));
         if !self.pending_tiles.any() { return; }
         let Some(world) = self.world.as_ref() else { return };
         let (ox, oy, w, h) = world.cache_rect(x, y, view);
@@ -6117,34 +6261,67 @@ impl Server {
 
     fn notify_world_resize(&mut self, old_xy: (u16, u16), old_depth: u16) {
         let Some(world) = self.world.as_ref() else { return };
-        let xy_changed = (world.width, world.height) != old_xy;
+        let new_xy = (world.width, world.height);
+        let xy_changed = new_xy != old_xy;
         let z_shrunk = world.depth < old_depth;
         if xy_changed || z_shrunk {
-            // Turf entries contain flat cell IDs. Recompute them against the
-            // new dimensions and drop holders on levels that disappeared.
-            self.vis = Default::default();
-            self.vis_scanned = false;
-            for client in &mut self.clients {
-                if !client.sent_refresh {
-                    continue;
-                }
-                if xy_changed {
-                    // Keep the runtime-negotiated viewport: a full snapshot resize must
-                    // not put the DMB's compile-time view dimensions back on the wire.
+            let pure_growth = new_xy.0 >= old_xy.0 && new_xy.1 >= old_xy.1 && !z_shrunk;
+            let single_axis_growth = pure_growth && ((new_xy.0 > old_xy.0) ^ (new_xy.1 > old_xy.1));
+            if pure_growth {
+                // Keep vis holders without a full-heap VM rescan; only flat turf
+                // cell IDs inside VisEntry::Turf change when XY grows.
+                self.vis.rebase_turf_cells(new_xy.0, new_xy.1);
+            } else {
+                // Drop holders and items on cropped tiles or levels.
+                self.vis = Default::default();
+                self.vis_scanned = false;
+            }
+            if xy_changed {
+                let mut any_active = false;
+                for client in &mut self.clients {
+                    if !client.sent_refresh {
+                        continue;
+                    }
+                    any_active = true;
                     let viewport = client.viewport_in(world);
-                    client.send(0x003e, &world.bounds_body_with(true, viewport));
-                    // The map cache origin depends on world dimensions, so an already
-                    // connected client cannot reuse its last viewport refresh.
-                    client.publish(|link| {
-                        link.view_sent = None;
-                        link.vis_full = true;
-                        link.vis_remote.clear();
-                    });
-                } else if client.player_z >= world.depth
-                    || client.cache.is_some_and(|(_, _, z, _, _)| z >= world.depth)
-                {
-                    client.cache = None;
-                    client.publish(|link| { link.cache = None; link.view_sent = None; });
+                    let pos = (client.player_x, client.player_y, client.player_z);
+                    if pos.0 < world.width && pos.1 < world.height && pos.2 < world.depth {
+                        let (ox, oy, w, h) = world.cache_rect(pos.0, pos.1, viewport);
+                        let new_cache = (ox, oy, pos.2, w, h);
+                        if !single_axis_growth || client.cache != Some(new_cache) {
+                            client.note_pending_cache(world, pos, viewport);
+                            client.note_area_bindings();
+                            if client.plan.is_some() {
+                                client.cache = Some(new_cache);
+                                client.cache_centre = Some(pos);
+                                client.project_objects(world, None);
+                            }
+                        }
+                    } else if client.plan.is_some() {
+                        client.cache = None;
+                    }
+                }
+                if any_active {
+                    self.map_journal.publish_version(
+                        &mut self.clients,
+                        world,
+                        WireWorld::send_snapshot,
+                        move |link, scene| {
+                            link.handle_world_resize(scene, old_xy, single_axis_growth);
+                        },
+                    );
+                }
+            } else {
+                for client in &mut self.clients {
+                    if !client.sent_refresh {
+                        continue;
+                    }
+                    if client.player_z >= world.depth
+                        || client.cache.is_some_and(|(_, _, z, _, _)| z >= world.depth)
+                    {
+                        client.cache = None;
+                        client.publish(|link| { link.cache = None; link.view_sent = None; });
+                    }
                 }
             }
         }
@@ -14430,13 +14607,32 @@ mod tests {
         assert!(server.clients[0].view_sent.is_none());
         assert!(server.clients[0].cache.is_none());
 
-        // Changing width sends 0x003e and clears view_sent.
+        // Single-axis width growth away from the edge sends 0x003e without
+        // forcing a 0x0061 resync; dual-axis growth sends 0x003e + 0x0012 + 0x0020 + 0x0008 + 0x0007.
         server.clients[0].player_z = 0;
+        server.clients[0].cache = Some((7, 7, 0, 27, 27));
         server.clients[0].view_sent = saved_view;
         assert!(server.world.as_mut().unwrap().resize_grid(70, 60, 1));
         server.notify_world_resize((60, 60), 1);
-        assert!(server.clients[0].view_sent.is_none());
-        assert!(!server.clients[0].out.is_empty());
+        assert!(server.clients[0].view_sent.is_some());
+        let key = server.clients[0].key.unwrap();
+        let single_frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+        assert_eq!(single_frames.iter().map(|(t, _)| *t).collect::<Vec<_>>(), vec![0x003e]);
+        assert!(server.clients[0].pending_resize_ready);
+        server.clients[0].out.clear();
+
+        // Dual-axis growth in one tick sends 0x003e + 0x0012 + 0x0020 + 0x0008 + 0x0007 (not 0x0061).
+        assert!(server.world.as_mut().unwrap().resize_grid(80, 70, 1));
+        server.notify_world_resize((70, 60), 1);
+        assert!(server.clients[0].view_sent.is_some());
+        let dual_frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+        let dual_types: Vec<u16> = dual_frames.iter().map(|(t, _)| *t).collect();
+        assert_eq!(
+            dual_types,
+            vec![0x003e, S2C_MAPGRID_RESIZE, S2C_TURFGRID, S2C_INVIEW, S2C_WORLDSTATE]
+        );
+        assert_eq!(dual_frames[3].1, EMPTY_TABLE_BODY);
+        assert_eq!(dual_frames[4].1, EMPTY_TABLE_BODY);
     }
 
     fn decode_queued_frames(bytes: &[u8], key: u32) -> Vec<(u16, Vec<u8>)> {

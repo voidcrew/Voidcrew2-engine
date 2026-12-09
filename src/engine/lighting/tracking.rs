@@ -48,6 +48,21 @@ impl Lighting {
         if previous.0 == w && previous.1 == h && previous.2 < d {
             return;
         }
+        // Pure growth keeps every existing holder, receiver, dirty tile and link
+        // inside bounds. Only sources that may have sampled out-of-bounds cells
+        // across the old east or north border need recasting.
+        if w >= previous.0 && h >= previous.1 && d >= previous.2 {
+            let x_grew = w > previous.0;
+            let y_grew = h > previous.1;
+            let edge_px = previous.0 / SIDE;
+            let edge_py = previous.1 / SIDE;
+            for (&(px, py, _), ids) in &self.watchers {
+                if (x_grew && px >= edge_px) || (y_grew && py >= edge_py) {
+                    self.pending.extend(ids.iter().copied());
+                }
+            }
+            return;
+        }
         self.holders.resize((w, h, d));
         let inside = |(x, y, z): Coords| {
             (1..=w).contains(&x) && (1..=h).contains(&y) && (1..=d).contains(&z)
@@ -336,12 +351,12 @@ impl WorldState {
         match kind {
             0x0b if f.luminosity.contains(&field) => {
                 if let Some(tiles) = &self.tiles {
-                    let lights = &mut *lights;
-                    for (&(_, _, z), ids) in &lights.watchers {
-                        if tiles.area_tile_count(id, z as u16) != 0 {
-                            lights.pending.extend(ids);
+                    let Lighting { watchers, pending, .. } = &mut *lights;
+                    tiles.visit_area_pages(id, SIDE, watchers.keys().copied(), |key| {
+                        if let Some(ids) = watchers.get(&key) {
+                            pending.extend(ids);
                         }
-                    }
+                    });
                 } else {
                     lights.invalidate_all();
                 }
@@ -384,6 +399,57 @@ mod tests {
             assert!(registry.borrow().watchers[&page((3, 2, 1))].contains(&light.data));
             vm.world.light_field_changed(proto.area, 0x0b, lum);
             assert!(registry.borrow().pending.contains(&light.data));
+        });
+    }
+
+    #[test]
+    fn area_luminosity_only_invalidates_pages_containing_that_area() {
+        with_lighting_fixture(1, |vm, proto| {
+            // Grow to 40x40 so two lights live on distinct 16x16 pages.
+            let tiles = vm.world.tiles.as_ref().unwrap();
+            tiles.resize_xy_with_default(40, 40, Some(proto));
+            vm.world.grid.borrow_mut().dimensions = (40, 40, 2);
+            let p = |x, y, z| Val::object(vm.turf_at(x, y, z).unwrap());
+            let near_origin = p(2, 2, 1);
+            let far_corner = p(36, 36, 1);
+            test_light_call(vm, "rd_light_set", &[near_origin, Val::num(2.), Val::num(1.), Val::null()]).unwrap();
+            test_light_call(vm, "rd_light_set", &[far_corner, Val::num(2.), Val::num(1.), Val::null()]).unwrap();
+            vm.run_tick_window(&[], |_, _| {});
+            let registry = vm.world.lighting.get().unwrap();
+            assert!(registry.borrow().pending.is_empty());
+
+            let ruin_area = vm.heap().alloc(vm.world.default_area, &[]);
+            tiles.set_area(far_corner.data, ruin_area);
+            let lum = vm.string_ids("luminosity")[0];
+            vm.world.light_field_changed(ruin_area, 0x0b, lum);
+            let pending = &registry.borrow().pending;
+            assert!(pending.contains(&far_corner.data));
+            assert!(!pending.contains(&near_origin.data));
+        });
+    }
+
+    #[test]
+    fn xy_growth_only_invalidates_sources_near_the_old_border() {
+        with_lighting_fixture(1, |vm, proto| {
+            let tiles = vm.world.tiles.as_ref().unwrap();
+            tiles.resize_xy_with_default(40, 40, Some(proto));
+            vm.world.grid.borrow_mut().dimensions = (40, 40, 2);
+            let p = |x, y, z| Val::object(vm.turf_at(x, y, z).unwrap());
+            let interior = p(2, 2, 1);
+            let east_edge = p(39, 10, 1);
+            test_light_call(vm, "rd_light_set", &[interior, Val::num(2.), Val::num(1.), Val::null()]).unwrap();
+            test_light_call(vm, "rd_light_set", &[east_edge, Val::num(3.), Val::num(1.), Val::null()]).unwrap();
+            vm.run_tick_window(&[], |_, _| {});
+            let registry = vm.world.lighting.get().unwrap();
+            assert!(registry.borrow().pending.is_empty());
+
+            // Grow X from 40 to 60: interior light at x=2 stays clean, east-edge light recasts.
+            tiles.resize_xy_with_default(60, 40, Some(proto));
+            vm.world.grid.borrow_mut().dimensions = (60, 40, 2);
+            registry.borrow_mut().resize(&vm.world);
+            let pending = &registry.borrow().pending;
+            assert!(pending.contains(&east_edge.data));
+            assert!(!pending.contains(&interior.data));
         });
     }
 

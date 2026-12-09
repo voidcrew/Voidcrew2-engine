@@ -2426,8 +2426,14 @@ fn resize_level_plane(
         let copy_w = old_w.min(new_w);
         let copy_h = old_h.min(new_h);
         let new_plane = new_w * new_h;
+        let pure_growth = new_w >= old_w && new_h >= old_h;
+        let y_only_growth = old_w == new_w && new_h > old_h;
         for level in levels.iter_mut() {
             if level.is_empty() {
+                continue;
+            }
+            if y_only_growth && level.len() == old_w * old_h {
+                level.resize(new_plane, 0);
                 continue;
             }
             let mut next = vec![0u32; new_plane];
@@ -2440,7 +2446,7 @@ fn resize_level_plane(
                 let new_row = y * new_w;
                 next[new_row..new_row + avail].copy_from_slice(&level[old_row..old_row + avail]);
             }
-            if next.iter().all(|&v| v == 0) {
+            if !pure_growth && next.iter().all(|&v| v == 0) {
                 *level = Default::default();
             } else {
                 *level = next.into();

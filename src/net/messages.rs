@@ -57,6 +57,9 @@ pub const S2C_TIMING: u16 = 0x0037;
 /// cache size, view, inner view, four margins). The grids that follow are that footprint.
 pub const S2C_BOUNDS: u16 = 0x003e;
 pub const S2C_MAPGRID: u16 = 0x0061;
+/// In-place map refresh on world XY resize (shrink or both axes changed in one
+/// tick): same header and RLE body as `0x0061`.
+pub const S2C_MAPGRID_RESIZE: u16 = 0x0012;
 /// Incremental map refresh: the `0x0061` header and RLE, over only the cells of
 /// the new cache footprint outside the previous one (Fugue `g2_mapview.cpp`).
 pub const S2C_MAPGRID_DELTA: u16 = 0x0014;

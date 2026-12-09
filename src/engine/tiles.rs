@@ -1398,6 +1398,130 @@ impl TileMap {
             .unwrap_or(0)
     }
 
+    /// Invoke `hit` for every lighting page `(px, py, z)` (covering 1-based tiles
+    /// `px*side .. px*side + side - 1`) that contains at least one tile of `area`.
+    pub(crate) fn visit_area_pages(
+        &self,
+        area: u32,
+        side: i32,
+        pages: impl IntoIterator<Item = (i32, i32, i32)>,
+        mut hit: impl FnMut((i32, i32, i32)),
+    ) {
+        let levels = self.levels.borrow();
+        let (w, h) = (i32::from(self.width.get()), i32::from(self.height.get()));
+        if w == 0 || h == 0 || side <= 0 {
+            return;
+        }
+        // Quick exit when `area` owns no tiles on any level.
+        if !levels.iter().any(|l| l.area_counts.get(&area).copied().unwrap_or(0) != 0) {
+            return;
+        }
+        for key @ (px, py, z) in pages {
+            if z < 1 {
+                continue;
+            }
+            let Some(level) = levels.get((z - 1) as usize) else {
+                continue;
+            };
+            let count = level.area_counts.get(&area).copied().unwrap_or(0);
+            if count == 0 {
+                continue;
+            }
+            let x0 = (px * side).max(1);
+            let y0 = (py * side).max(1);
+            let x1 = (px * side + side - 1).min(w);
+            let y1 = (py * side + side - 1).min(h);
+            if x0 > x1 || y0 > y1 {
+                continue;
+            }
+            if count == (w as u32) * (h as u32) {
+                hit(key);
+                continue;
+            }
+            let encoded = level.areas.indices.get(&area).copied();
+            let has_overflow = !level.areas.overflow.is_empty();
+            if encoded.is_none() && !has_overflow {
+                continue;
+            }
+            let (x0, y0, x1, y1) = (x0 as u16, y0 as u16, x1 as u16, y1 as u16);
+            let z_u16 = z as u16;
+            let mut found = false;
+            'chunks: for cy in (y0 - 1) / 16..=(y1 - 1) / 16 {
+                let row_y0 = y0.max(cy * 16 + 1);
+                let row_y1 = y1.min(cy * 16 + 16);
+                for cx in (x0 - 1) / 16..=(x1 - 1) / 16 {
+                    let ckey = cy * 64 + cx;
+                    match level.chunks.get(ckey) {
+                        None => {
+                            let a = level.uniform.area;
+                            if a != u16::MAX {
+                                if encoded == Some(a) {
+                                    found = true;
+                                    break 'chunks;
+                                }
+                            } else if has_overflow {
+                                let col_x0 = x0.max(cx * 16 + 1);
+                                let col_x1 = x1.min(cx * 16 + 16);
+                                for y in row_y0..=row_y1 {
+                                    for x in col_x0..=col_x1 {
+                                        if level.areas.overflow.get(&tile_id(x, y, z_u16)) == Some(&area) {
+                                            found = true;
+                                            break 'chunks;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(Chunk::Uniform(cell)) => {
+                            let a = cell.area;
+                            if a != u16::MAX {
+                                if encoded == Some(a) {
+                                    found = true;
+                                    break 'chunks;
+                                }
+                            } else if has_overflow {
+                                let col_x0 = x0.max(cx * 16 + 1);
+                                let col_x1 = x1.min(cx * 16 + 16);
+                                for y in row_y0..=row_y1 {
+                                    for x in col_x0..=col_x1 {
+                                        if level.areas.overflow.get(&tile_id(x, y, z_u16)) == Some(&area) {
+                                            found = true;
+                                            break 'chunks;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(Chunk::Dense(cells)) => {
+                            let col_x0 = x0.max(cx * 16 + 1);
+                            let col_x1 = x1.min(cx * 16 + 16);
+                            for y in row_y0..=row_y1 {
+                                let row_off = usize::from((y - 1) & 15) * 16;
+                                for x in col_x0..=col_x1 {
+                                    let a = cells[row_off + usize::from((x - 1) & 15)].area;
+                                    if a != u16::MAX {
+                                        if encoded == Some(a) {
+                                            found = true;
+                                            break 'chunks;
+                                        }
+                                    } else if has_overflow
+                                        && level.areas.overflow.get(&tile_id(x, y, z_u16)) == Some(&area)
+                                    {
+                                        found = true;
+                                        break 'chunks;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if found {
+                hit(key);
+            }
+        }
+    }
+
     pub(crate) fn clear_area(&self, area: u32) {
         let depth = self.dims().2;
         let mut row = Vec::new();
