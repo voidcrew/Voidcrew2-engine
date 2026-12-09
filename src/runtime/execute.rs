@@ -1848,6 +1848,7 @@ impl<'a> Vm<'a> {
                     if matches!(tag, 0x08 | 0x09 | 0x0a | 0x0b) {
                         if replaced_turf {
                             f.world.light_turf_replaced(id);
+                            f.world.liquid_turf_replaced(id);
                             f.world.note_mutation(MapMutation::Visual(id));
                         } else {
                             f.world.note_mutation(MapMutation::Created(id));

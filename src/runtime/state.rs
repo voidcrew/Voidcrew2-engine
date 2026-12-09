@@ -271,6 +271,7 @@ pub(crate) struct WorldState {
     /// Journal position of each recorded (kind, atom), for O(1) dedupe.
     pub(crate) mutation_index: RefCell<HashMap<MutationKey, usize>>,
     pub(crate) lighting: crate::engine::lighting::Registry,
+    pub(crate) liquids: crate::engine::liquids::Registry,
     /// A game that has never installed a holder needs no DM observation checks.
     pub(crate) has_planned_light_holders: Cell<bool>,
     /// Set by the serve loop; nothing is recorded until something drains it.
@@ -473,8 +474,14 @@ impl std::ops::DerefMut for MapPositions {
 
 impl WorldState {
     pub(crate) fn note_mutation(&self, mutation: MapMutation) {
-        if mutation == MapMutation::WorldResized && let Some(lights) = self.lighting.get() {
-            lights.borrow_mut().resize(self);
+        if mutation == MapMutation::WorldResized {
+            if let Some(lights) = self.lighting.get() {
+                lights.borrow_mut().resize(self);
+            }
+            if let Some(liquids) = self.liquids.get() {
+                let (w, h, d) = self.grid.borrow().dimensions;
+                liquids.borrow_mut().resize(w as u16, h as u16, d as u16);
+            }
         }
         if let MapMutation::Visual(id) = mutation && is_tile(id) && let Some(tiles) = &self.tiles {
             tiles.band_watch.write(id);
@@ -4048,6 +4055,7 @@ pub(super) mod multi_vm_tests {
                 mutations: RefCell::new(Vec::new()),
                 mutation_index: RefCell::new(HashMap::new()),
                 lighting: Default::default(),
+                liquids: Default::default(),
                 has_planned_light_holders: Cell::new(false),
                 atom_fields: Default::default(),
                 color_fields: Default::default(),

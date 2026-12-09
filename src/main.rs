@@ -1896,6 +1896,7 @@ fn flush_map_mutations(
             break;
         }
     }
+    server.flush_liquid_visuals(vm);
     server.flush_vm_object_deltas(vm);
     server.flush_vis_contents(vm);
     server.flush_particles(vm);
@@ -4460,6 +4461,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         mutations: RefCell::new(Vec::new()),
         mutation_index: RefCell::new(HashMap::new()),
         lighting: Default::default(),
+        liquids: Default::default(),
         has_planned_light_holders: Cell::new(false),
         atom_fields: Default::default(),
         color_fields: Default::default(),

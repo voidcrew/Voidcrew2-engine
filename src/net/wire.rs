@@ -301,7 +301,7 @@ struct OverlayOwners {
 pub(super) struct PendingTiles {
     // (pending cells, cells needing a live look even if a prototype is cached)
     rows: HashMap<(u16, u16, u16), (u64, u64)>,
-    pub looks: HashMap<crate::engine::level::LookKey, u32>,
+    pub looks: HashMap<(crate::engine::level::LookKey, u64), u32>,
 }
 impl PendingTiles {
     pub fn mark(&mut self, z: u16, x: u16, y: u16, w: u16, h: u16) {
@@ -315,6 +315,31 @@ impl PendingTiles {
         }
     }
     pub fn any(&self) -> bool { !self.rows.is_empty() }
+    pub fn mark_liquid(&mut self, z: u16, x: u16, y: u16) {
+        let row = self.rows.entry((z, y, (x - 1) / 64)).or_default();
+        row.0 |= 1u64 << ((x - 1) % 64);
+    }
+    pub fn mark_chunk_mask(&mut self, z: u16, cx: u16, cy: u16, w: u16, h: u16, bits: [u64; 4]) {
+        let base_x = cx.saturating_mul(16);
+        let base_y = cy.saturating_mul(16);
+        if base_x >= w || base_y >= h {
+            return;
+        }
+        let valid_w = w.saturating_sub(base_x).min(16);
+        let clip = if valid_w == 16 { 0xFFFFu64 } else { (1u64 << valid_w) - 1 };
+        let word_chunk = cx / 4;
+        let shift = u32::from(cx % 4) * 16;
+        for ly in 0..16usize {
+            let y = base_y + ly as u16 + 1;
+            if y > h {
+                break;
+            }
+            let row_bits = ((bits[ly / 4] >> ((ly % 4) * 16)) & 0xFFFF) & clip;
+            if row_bits != 0 {
+                self.rows.entry((z, y, word_chunk)).or_default().0 |= row_bits << shift;
+            }
+        }
+    }
     pub fn mark_visual(&mut self, z: u16, x: u16, y: u16) {
         let row = self.rows.entry((z, y, (x - 1) / 64)).or_default();
         let bit = 1u64 << ((x - 1) % 64);
@@ -3165,7 +3190,12 @@ pub(super) fn atom_record_body<'a>(
     }
     record.verbs = verb_ids(vm, field_any(source, object_id, "verbs"));
     fill_live_record(source, resources, object_id, &mut record, PixelOffsets::for_atom(role, kind));
-    let layered = layered_ids(source, resources, Val::object(object_id), sink);
+    let mut layered = layered_ids(source, resources, Val::object(object_id), sink);
+    if kind == 0x0A
+        && let Some(app) = vm.world.liquid_overlay(vm, object_id)
+    {
+        layered.over.push(appearance_member(source, resources, app, sink));
+    }
     record.overlays = sort_layered(&layered.over, false);
     record.underlays = sort_layered(&layered.under, true);
     Some(live_record_body(vm, &record))
