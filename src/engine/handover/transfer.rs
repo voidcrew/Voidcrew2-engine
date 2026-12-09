@@ -25,6 +25,8 @@ fn ms(since: Instant) -> f64 {
 enum Node {
     Obj(u32),
     List(u32),
+    /// An icon file made at run time (a resource id the compiled game does not have).
+    Res(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -92,19 +94,41 @@ impl Cap<'_, '_, '_> {
     }
 
     /// Text holding `[0x...]` references: each reference to something the file knows becomes
-    /// a value, so install can print the reference its own world gives that thing.
+    /// a value, so install can print the reference its own world gives that thing. Game code
+    /// also stores them URL-encoded (`%5b0x...%5d`, in the id of an element made with a list
+    /// argument); those are carried the same way and printed encoded again.
     fn ref_text(&mut self, tag: u8, id: u32) -> Value {
         let text = self.cx.vm.string_of(id);
         let mut parts = Vec::new();
         let mut rest = text.as_str();
         let mut plain = String::new();
         let mut known = false;
-        while let Some(at) = rest.find("[0x") {
+        loop {
+            let (at, encoded) = match (rest.find("[0x"), rest.find("%5b0x")) {
+                (Some(a), Some(b)) if b < a => (b, true),
+                (Some(a), _) => (a, false),
+                (None, Some(b)) => (b, true),
+                (None, None) => break,
+            };
             let (before, from) = rest.split_at(at);
             plain.push_str(before);
-            let Some((kind, slot, after)) = crate::runtime::parse_text_ref(from) else {
-                plain.push_str("[0x");
-                rest = &from[3..];
+            // The reference as `[0x...]` text and how many bytes it took in the source.
+            let (spelled, taken) = if encoded {
+                match from[3..].find("%5d") {
+                    Some(end) => (format!("[{}]", &from[3..3 + end]), 3 + end + 3),
+                    None => (String::new(), 0),
+                }
+            } else {
+                match from.find(']') {
+                    Some(end) => (from[..=end].to_string(), end + 1),
+                    None => (String::new(), 0),
+                }
+            };
+            let parsed = crate::runtime::parse_text_ref(&spelled).filter(|(_, _, after)| after.is_empty());
+            let Some((kind, slot, _)) = parsed else {
+                let skip = if encoded { 5 } else { 3 };
+                plain.push_str(&from[..skip]);
+                rest = &from[skip..];
                 continue;
             };
             let target = self.cx.vm.ref_target(kind, slot);
@@ -117,13 +141,14 @@ impl Cap<'_, '_, '_> {
                 if !plain.is_empty() {
                     parts.push(json!(std::mem::take(&mut plain)));
                 }
-                parts.push(self.value(target));
+                let value = self.value(target);
+                parts.push(if encoded { json!(["E", value]) } else { value });
                 known = true;
             } else {
-                plain.push_str(&from[..from.len() - after.len()]);
+                plain.push_str(&from[..taken]);
                 self.miss("ref text naming nothing live");
             }
-            rest = after;
+            rest = &from[taken..];
         }
         plain.push_str(rest);
         if !known {
@@ -172,7 +197,10 @@ impl Cap<'_, '_, '_> {
             0x06 | 0x0d | 0x27 => {
                 if v.data < self.statics {
                     json!(["k", v.tag, v.data])
-                } else if self.cx.vm.string_text(v.data).contains("[0x") {
+                } else if {
+                    let text = self.cx.vm.string_text(v.data);
+                    text.contains("[0x") || text.contains("%5b0x")
+                } {
                     self.ref_text(v.tag, v.data)
                 } else {
                     json!(["s", v.tag, self.text(v.data)])
@@ -184,11 +212,15 @@ impl Cap<'_, '_, '_> {
             0x08..=0x0b | 0x20 | 0x26 | 0x24 | 0x3b | 0x3f | 0x59 => json!(["k", v.tag, v.data]),
             0x0c => {
                 if self.cx.vm.icon_store.dynamic_bytes(v.data).is_some() {
-                    self.miss("icon file made at run time");
-                    Value::Null
+                    // Named like any other outside thing: by the cache that holds it.
+                    json!(["x", self.ext(Node::Res(v.data))])
                 } else {
                     json!(["k", v.tag, v.data])
                 }
+            }
+            crate::runtime::ICON_PIXELS => {
+                self.miss("pixels of an /icon object");
+                Value::Null
             }
             tag => {
                 self.miss(&format!("value tag 0x{tag:02x}"));
@@ -256,6 +288,7 @@ fn reach(
     let node_of = |v: Val| match v.tag {
         OBJ if !is_tile(v.data) && !owned.contains(&v.data) && heap.class_of(v.data).is_some() => Some(Node::Obj(v.data)),
         LIST if v.data != NONE && !owned_lists.contains(&v.data) && lists.is_live(v.data) => Some(Node::List(v.data)),
+        0x0c if cx.vm.icon_store.dynamic_bytes(v.data).is_some() => Some(Node::Res(v.data)),
         _ => None,
     };
     let mut from: HashMap<Node, (Option<Node>, Step)> = HashMap::new();
@@ -308,7 +341,7 @@ fn reach(
                     }
                     refs.clear();
                     lists.with_positions(l, |items| {
-                        refs.extend(items.iter().copied().enumerate().filter(|(_, item)| matches!(item.tag, OBJ | LIST)));
+                        refs.extend(items.iter().copied().enumerate().filter(|(_, item)| matches!(item.tag, OBJ | LIST | 0x0c)));
                     });
                     for &(i, item) in &refs {
                         if let Some(c) = node_of(item)
@@ -318,6 +351,7 @@ fn reach(
                         }
                     }
                 }
+                Node::Res(_) => {}
             }
         }
         let mut more = false;
@@ -349,16 +383,21 @@ fn name_rows(
     for &n in wanted {
         let class = match n {
             Node::Obj(id) => json!(heap.class_of(id)),
-            Node::List(_) => Value::Null,
+            Node::List(_) | Node::Res(_) => Value::Null,
         };
+        let icon = matches!(n, Node::Res(_));
         if !from.contains_key(&n) {
             lost += 1;
-            // The caller decides what a lost list means; a lost object cannot be carried.
-            if let Node::Obj(id) = n {
-                let what = class_name(cx, heap.class_of(id).unwrap_or(NONE));
-                cap.miss(&format!("no path from a global to {what}"));
+            // The caller decides what a lost list means; a lost object or icon cannot be carried.
+            match n {
+                Node::Obj(id) => {
+                    let what = class_name(cx, heap.class_of(id).unwrap_or(NONE));
+                    cap.miss(&format!("no path from a global to {what}"));
+                }
+                Node::Res(_) => cap.miss("icon file made at run time, in no cache a global leads to"),
+                Node::List(_) => {}
             }
-            out.push(json!({"c": class, "p": Value::Null}));
+            out.push(json!({"c": class, "p": Value::Null, "icon": icon}));
             continue;
         }
         let mut steps = Vec::new();
@@ -381,7 +420,7 @@ fn name_rows(
         steps.reverse();
         found += 1;
         by_index += u64::from(positional);
-        out.push(json!({"c": class, "p": steps, "i": positional}));
+        out.push(json!({"c": class, "p": steps, "i": positional, "icon": icon}));
     }
     (out, found, by_index, lost)
 }
@@ -432,6 +471,7 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         values.push(v);
                     }
                 }
+                Node::Res(_) => {}
             }
             for &v in &values {
                 match v.tag {
@@ -483,8 +523,9 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
     // The objects the build made: class, place, fields, contents in order.
     let type_field = cx.vm.type_field;
-    // `locs` is derived from the place; the engine refuses a write to it.
-    let derived: HashSet<u32> = cx.vm.string_ids("locs").into_iter().collect();
+    // `locs` is derived from the place and `verbs` is the engine's own list of the object's
+    // verbs: the engine refuses a write to either. Verbs added at run time are not carried.
+    let derived: HashSet<u32> = cx.vm.string_ids("locs").into_iter().chain(cx.vm.string_ids("verbs")).collect();
     let mut objects = Vec::with_capacity(w.order.len());
     let mut scratch = Vec::new();
     let mut field_count = 0u64;
@@ -784,6 +825,13 @@ impl Inst<'_, '_, '_> {
                         for part in a.get(2).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
                             match part {
                                 Value::String(s) => text.push_str(s),
+                                Value::Array(e) if e.first().and_then(Value::as_str) == Some("E") => {
+                                    let target = self.val(&e[1]);
+                                    let spelled = self.cx.vm.ref_text(target);
+                                    text.push_str("%5b");
+                                    text.push_str(spelled.trim_start_matches('[').trim_end_matches(']'));
+                                    text.push_str("%5d");
+                                }
                                 other => {
                                     let target = self.val(other);
                                     text.push_str(&self.cx.vm.ref_text(target));
@@ -883,9 +931,11 @@ impl Inst<'_, '_, '_> {
             }
         }
         // The same path must lead to the same kind of thing.
+        let icon = row["icon"].as_bool() == Some(true);
         match (&row["c"], at.tag) {
             (Value::Number(class), OBJ) if heap.class_of(at.data).map(u64::from) == class.as_u64() => at,
-            (Value::Null, LIST) => at,
+            (Value::Null, LIST) if !icon => at,
+            (Value::Null, 0x0c) if icon => at,
             _ => Val::null(),
         }
     }
@@ -988,6 +1038,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         if v.tag == 0 {
             let what = match row["c"].as_u64() {
                 Some(class) => class_name(cx, class as u32),
+                None if row["icon"].as_bool() == Some(true) => "<icon file made at run time>".to_string(),
                 None => "<list>".to_string(),
             };
             *unresolved.entry(what).or_default() += 1;
