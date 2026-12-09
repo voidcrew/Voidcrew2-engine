@@ -303,6 +303,42 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
         }
         _ => {}
     };
+    let gc_destroyed_ids: HashSet<u32> = cx.vm.string_ids("gc_destroyed").into_iter().collect();
+    let sig_field_ids: HashSet<u32> = cx
+        .vm
+        .string_ids("_listen_lookup")
+        .into_iter()
+        .chain(cx.vm.string_ids("_signal_procs"))
+        .collect();
+    let protected_lists: HashSet<u32> = {
+        let mut prot = HashSet::new();
+        for &v in cx.frame.world.globals.borrow().iter() {
+            if v.tag == LIST && v.data >= marks.lists {
+                prot.insert(v.data);
+            }
+        }
+        for oid in 0..marks.objects.min(heap.arena_len()) {
+            if heap.class_of(oid).is_none() {
+                continue;
+            }
+            heap.own_fields(oid, &mut fields);
+            for &(fid, v) in &fields {
+                if v.tag == LIST && v.data != NONE && lists.is_live(v.data) {
+                    if v.data >= marks.lists {
+                        prot.insert(v.data);
+                    }
+                    if sig_field_ids.contains(&fid) {
+                        for (_, sub) in lists.values_of(v.data) {
+                            if sub.tag == LIST && sub.data >= marks.lists {
+                                prot.insert(sub.data);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        prot
+    };
     loop {
         while let Some(node) = work.pop() {
             match node {
@@ -343,6 +379,9 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
             }
             let Some(class) = heap.class_of(id) else { continue };
             heap.own_fields(id, &mut fields);
+            if fields.iter().any(|&(f, v)| gc_destroyed_ids.contains(&f) && v.tag != 0) {
+                continue;
+            }
             let points_in = fields.iter().any(|&(field, v)| {
                 if skip.contains(&field) {
                     return false;
@@ -368,6 +407,54 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                 work.push(Node::Obj(id));
             }
         }
+        // Newly-allocated live nested sub-lists (e.g. occupied_turfs[ruin_turf], machines_by_type[type])
+        // that hold owned values, contain no older non-singleton outside objects (such as 1->2 promoted
+        // listener lists), and are neither globals nor direct fields of older outside objects.
+        let has_foreign_obj = |w: &Walk, v: Val| {
+            v.tag == OBJ
+                && !w.owned.contains(&v.data)
+                && !opts.singleton_objs.contains(&v.data)
+                && !is_tile(v.data)
+                && v.data < marks.objects
+        };
+        let ref_counts = cx.frame.world.ref_counts.borrow();
+        for l in marks.lists..lists.slot_count() as u32 {
+            if w.owned_lists.contains(&l)
+                || opts.singleton_lists.contains(&l)
+                || protected_lists.contains(&l)
+                || !lists.is_live(l)
+                || ref_counts.stored_count(Val { tag: LIST, data: l }) == 0
+            {
+                continue;
+            }
+            let (mut points_in, mut foreign) = (false, false);
+            lists.with_positions(l, |items| {
+                for &item in items {
+                    if owned_value(&w, item) {
+                        points_in = true;
+                    } else if has_foreign_obj(&w, item) {
+                        foreign = true;
+                    }
+                }
+            });
+            if !foreign {
+                for (k, x) in lists.values_of(l) {
+                    if owned_value(&w, k) || owned_value(&w, x) {
+                        points_in = true;
+                    }
+                    if has_foreign_obj(&w, k) || has_foreign_obj(&w, x) {
+                        foreign = true;
+                        break;
+                    }
+                }
+            }
+            if points_in && !foreign {
+                w.owned_lists.insert(l);
+                w.list_order.push(l);
+                work.push(Node::List(l, NONE, NONE));
+            }
+        }
+        drop(ref_counts);
         if work.is_empty() {
             break;
         }

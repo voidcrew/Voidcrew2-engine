@@ -528,7 +528,9 @@ fn collect_singletons(cx: &BridgeCx) -> (HashSet<u32>, HashSet<u32>) {
         }
     };
 
-    // 1. SSdcs.elements_by_type -> /datum/element singletons
+    // 1. SSdcs.elements_by_type -> /datum/element singletons (+ their direct list & image fields)
+    let mut elem_fields = Vec::new();
+    let mut img_fields = Vec::new();
     if let Some(ssdcs) = global_val("SSdcs")
         && let Some(ebt) = field_val(ssdcs, "elements_by_type")
         && ebt.tag == LIST
@@ -539,6 +541,20 @@ fn collect_singletons(cx: &BridgeCx) -> (HashSet<u32>, HashSet<u32>) {
             if v.tag == OBJ {
                 objs.insert(v.data);
                 mark_sig_lists(v.data, &mut lists);
+                heap.own_fields(v.data, &mut elem_fields);
+                for &(_, fv) in &elem_fields {
+                    if fv.tag == LIST && fv.data != NONE && list_store.is_live(fv.data) {
+                        lists.insert(fv.data);
+                    } else if fv.tag == OBJ && heap.kind_of(fv.data) == 0x0d {
+                        objs.insert(fv.data);
+                        heap.own_fields(fv.data, &mut img_fields);
+                        for &(_, ifv) in &img_fields {
+                            if ifv.tag == LIST && ifv.data != NONE && list_store.is_live(ifv.data) {
+                                lists.insert(ifv.data);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -640,6 +656,34 @@ fn collect_singletons(cx: &BridgeCx) -> (HashSet<u32>, HashSet<u32>) {
     {
         lists.insert(lic.data);
     }
+    // 8. Pure-value interning caches (created on first use, keyed by string/typepath)
+    for cname in [
+        "string_lists",
+        "bitflag_lists",
+        "string_assoc_lists",
+        "cached_storage_typecaches",
+        "typelists",
+        "wire_color_directory",
+    ] {
+        if let Some(tbl) = global_val(cname)
+            && tbl.tag == LIST
+            && list_store.is_live(tbl.data)
+        {
+            lists.insert(tbl.data);
+            for (_, v) in list_store.values_of(tbl.data) {
+                if v.tag == LIST && v.data != NONE && list_store.is_live(v.data) {
+                    lists.insert(v.data);
+                    if cname == "typelists" {
+                        for (_, sub) in list_store.values_of(v.data) {
+                            if sub.tag == LIST && sub.data != NONE && list_store.is_live(sub.data) {
+                                lists.insert(sub.data);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     (objs, lists)
 }
 
@@ -657,9 +701,15 @@ fn live_outside_roots(
     let mut live_objs = HashSet::new();
     let mut live_lists = HashSet::new();
     let mut work: Vec<Node> = Vec::new();
+    let gc_destroyed_ids: HashSet<u32> = cx.vm.string_ids("gc_destroyed").into_iter().collect();
+    let is_qdeleted = |id: u32| -> bool {
+        gc_destroyed_ids
+            .iter()
+            .any(|&fid| heap.own(id, fid).is_some_and(|v| v.tag != 0))
+    };
     let push_val = |v: Val, live_objs: &mut HashSet<u32>, live_lists: &mut HashSet<u32>, work: &mut Vec<Node>| {
         match v.tag {
-            OBJ if !owned.contains(&v.data) && heap.class_of(v.data).is_some() => {
+            OBJ if !owned.contains(&v.data) && heap.class_of(v.data).is_some() && !is_qdeleted(v.data) => {
                 if live_objs.insert(v.data) {
                     work.push(Node::Obj(v.data));
                 }
@@ -838,6 +888,13 @@ fn reach(
         }
     }
 
+    let listen_deprio: HashSet<u32> = cx
+        .vm
+        .string_ids("_listen_lookup")
+        .into_iter()
+        .chain(cx.vm.string_ids("_signal_procs"))
+        .collect();
+    let mut sig_q: VecDeque<(Node, u32, Node)> = VecDeque::new();
     let mut fields = Vec::new();
     let mut refs: Vec<(usize, Val)> = Vec::new();
     loop {
@@ -849,8 +906,12 @@ fn reach(
                         if let Some(c) = node_of(v)
                             && !from.contains_key(&c)
                         {
-                            from.insert(c, (Some(n), Step::Field(field)));
-                            sure.push_back(c);
+                            if listen_deprio.contains(&field) {
+                                sig_q.push_back((n, field, c));
+                            } else {
+                                from.insert(c, (Some(n), Step::Field(field)));
+                                sure.push_back(c);
+                            }
                         }
                     }
                 }
@@ -901,6 +962,17 @@ fn reach(
         while let Some((parent, index, child)) = by_position.pop_front() {
             if !from.contains_key(&child) {
                 from.insert(child, (Some(parent), Step::Index(index)));
+                sure.push_back(child);
+                more = true;
+                break;
+            }
+        }
+        if more {
+            continue;
+        }
+        while let Some((parent, field, child)) = sig_q.pop_front() {
+            if !from.contains_key(&child) {
+                from.insert(child, (Some(parent), Step::Field(field)));
                 sure.push_back(child);
                 more = true;
                 break;
@@ -1063,6 +1135,30 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
                 }
                 continue;
             }
+            if v.tag == OBJ && heap.kind_of(v.data) == 0x0d {
+                // Mutable appearance / image config field on an element (e.g. /datum/element/decal.pic).
+                if let Some(mclass) = heap.class_of(v.data) {
+                    let mut mscratch = Vec::new();
+                    heap.own_fields(v.data, &mut mscratch);
+                    let mut mcfg = Vec::new();
+                    for (mfid, mv) in mscratch {
+                        if skip_elem.contains(&mfid) {
+                            continue;
+                        }
+                        if mv.tag == LIST && mv.data != NONE && lists.is_live(mv.data) {
+                            let mut budget = 128;
+                            if let Some(pl) = encode_pure_list(cap, mv.data, 4, &mut budget) {
+                                mcfg.push(json!([cap.field(mfid), ["PL", pl]]));
+                            }
+                        } else if mv.tag != OBJ {
+                            mcfg.push(json!([cap.field(mfid), cap.value(mv)]));
+                        }
+                    }
+                    cap.used_classes.insert(mclass);
+                    cfg.push(json!([cap.field(fid), ["MA", mclass, mcfg]]));
+                }
+                continue;
+            }
             if v.tag != OBJ {
                 cfg.push(json!([cap.field(fid), cap.value(v)]));
             }
@@ -1169,6 +1265,31 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
             "table": "spatial_grid_categories",
             "key": steps[2].as_array()?.get(1)?,
         }));
+    }
+
+    // 7. Pure-value interning global caches (string_lists, bitflag_lists, string_assoc_lists,
+    // cached_storage_typecaches, typelists, wire_color_directory).
+    if matches!(
+        gname,
+        "string_lists"
+            | "bitflag_lists"
+            | "string_assoc_lists"
+            | "cached_storage_typecaches"
+            | "typelists"
+            | "wire_color_directory"
+    ) && steps.len() >= 2
+        && step_tag(steps.len() - 1) == Some("k")
+        && let Node::List(lid) = n
+    {
+        let mut budget = 512;
+        if let Some(encoded) = encode_pure_list(cap, lid, 5, &mut budget) {
+            return Some(json!({
+                "kind": "cache_list",
+                "table": gname,
+                "key": steps[steps.len() - 1].as_array()?.get(1)?,
+                "val": encoded,
+            }));
+        }
     }
 
     None
@@ -1612,9 +1733,12 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     // signal tables (`in_listen`, `in_sig_procs`), and scan remaining live outside fields & lists.
     let listen_ids: HashSet<u32> = cx.vm.string_ids("_listen_lookup").into_iter().collect();
     let sig_proc_ids: HashSet<u32> = cx.vm.string_ids("_signal_procs").into_iter().collect();
+    let gc_destroyed_ids: HashSet<u32> = cx.vm.string_ids("gc_destroyed").into_iter().collect();
+    let vis_locs_ids: HashSet<u32> = cx.vm.string_ids("vis_locs").into_iter().collect();
     let mut signal_handled_lists: HashSet<u32> = HashSet::new();
     let mut in_listen = Vec::new();
     let mut in_sig_procs = Vec::new();
+    let mut qdeleted_outside_skipped = 0u64;
 
     let owned_value = |v: Val| match v.tag {
         OBJ => w.owned.contains(&v.data),
@@ -1635,12 +1759,28 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             // Check if this dead datum even references anything owned (count only if so).
             heap.own_fields(id, &mut scratch);
             if scratch.iter().any(|&(_, v)| owned_value(v)) {
-                dead_garbage_objs_skipped += 1;
+                if scratch.iter().any(|&(f, v)| gc_destroyed_ids.contains(&f) && v.tag != 0) {
+                    qdeleted_outside_skipped += 1;
+                } else {
+                    dead_garbage_objs_skipped += 1;
+                }
             }
             continue;
         }
         heap.own_fields(id, &mut scratch);
+        if scratch.iter().any(|&(f, v)| gc_destroyed_ids.contains(&f) && v.tag != 0) {
+            if scratch.iter().any(|&(_, v)| owned_value(v)) {
+                qdeleted_outside_skipped += 1;
+            }
+            continue;
+        }
         for &(field, v) in &scratch {
+            if vis_locs_ids.contains(&field) {
+                if v.tag == LIST && v.data != NONE && lists.is_live(v.data) {
+                    signal_handled_lists.insert(v.data);
+                }
+                continue;
+            }
             // Handle `_listen_lookup` on outside target -> owned listener(s)
             if listen_ids.contains(&field) && v.tag == LIST && v.data != NONE && lists.is_live(v.data) {
                 let mut touched = false;
@@ -1906,6 +2046,7 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             "sleeping_procs": doc["sleeping_procs"],
             "dead_garbage_objs_skipped": dead_garbage_objs_skipped,
             "dead_garbage_lists_skipped": dead_garbage_lists_skipped,
+            "qdeleted_outside_skipped": qdeleted_outside_skipped,
         },
         "light": {"sources": light_counts.0, "receivers": light_counts.1},
         "not_carried": doc["not_carried"],
@@ -2069,21 +2210,47 @@ impl Inst<'_, '_, '_> {
         let is_alist = pl[0].as_u64() == Some(1);
         let id = lists.create(Vec::new(), is_alist);
         let empty = Vec::new();
-        let items: Vec<Val> = pl[1].as_array().unwrap_or(&empty).iter().map(|v| self.val(v)).collect();
+        let items: Vec<Val> = pl[1].as_array().unwrap_or(&empty).iter().map(|v| self.decode_coa_val(v)).collect();
         let pairs: Vec<(Val, Val)> = pl[2]
             .as_array()
             .unwrap_or(&empty)
             .iter()
-            .map(|p| (self.val(&p[0]), self.val(&p[1])))
+            .map(|p| (self.decode_coa_val(&p[0]), self.decode_coa_val(&p[1])))
             .collect();
         if is_alist {
             for (k, v) in pairs {
                 lists.set(id, k, v);
             }
-        } else if !items.is_empty() {
+        } else if !items.is_empty() || !pairs.is_empty() {
             lists.append(id, &items, &pairs);
         }
         Val { tag: LIST, data: id }
+    }
+
+    fn decode_coa_val(&mut self, j: &Value) -> Val {
+        if let Some(a) = j.as_array() {
+            match a.first().and_then(Value::as_str) {
+                Some("PL") => return self.decode_pure_list(&a[1]),
+                Some("MA") => {
+                    if let Some(class) = a.get(1).and_then(Value::as_u64).map(|c| c as u32) {
+                        let type_field = self.cx.vm.type_field;
+                        let heap = self.cx.frame.heap();
+                        let id = heap.alloc(class, &[(type_field, Val { tag: 0x08, data: class })]);
+                        if let Some(cfgs) = a.get(2).and_then(Value::as_array) {
+                            for pair in cfgs {
+                                if let Some(fid) = self.field(&pair[0]) {
+                                    let fv = self.decode_coa_val(&pair[1]);
+                                    heap.set(id, fid, fv);
+                                }
+                            }
+                        }
+                        return Val::object(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.val(j)
     }
 
     fn val(&mut self, j: &Value) -> Val {
@@ -2409,7 +2576,16 @@ fn validate_and_resolve(
     anchors: &HashMap<String, Val>,
     globals: &HashMap<String, usize>,
     allow_dm_coa_pending: bool,
-) -> (ValidationSummary, Vec<Option<RuleAction>>, Vec<Option<(RuleAction, bool)>>, Vec<Option<RuleAction>>, Vec<Option<RuleAction>>, Vec<Option<RuleAction>>, HashSet<usize>) {
+) -> (
+    ValidationSummary,
+    Vec<Option<RuleAction>>,
+    Vec<Option<(RuleAction, bool)>>,
+    Vec<Option<RuleAction>>,
+    Vec<Option<RuleAction>>,
+    Vec<Option<RuleAction>>,
+    HashSet<usize>,
+    HashSet<usize>,
+) {
     let cx = inst.cx;
     let doc = inst.doc;
     let empty = Vec::new();
@@ -2454,11 +2630,14 @@ fn validate_and_resolve(
     let mut sig_proc_actions = Vec::with_capacity(in_sig_procs.len());
     let mut global_actions = Vec::with_capacity(in_globals.len());
 
-    let mut active_exts: HashSet<usize> = doc["value_exts"]
+    let value_exts: HashSet<usize> = doc["value_exts"]
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect())
         .unwrap_or_default();
+    let mut active_exts: HashSet<usize> = value_exts.clone();
     let mut z_indexed_exts: HashSet<usize> = HashSet::new();
+    let mut in_list_rule_exts: HashSet<usize> = HashSet::new();
+    let mut auto_vivify_exts: HashSet<usize> = HashSet::new();
 
     // in_fields
     for row in in_fields {
@@ -2510,6 +2689,9 @@ fn validate_and_resolve(
                     active_exts.insert(at);
                 } else if !r.action.is_skip() {
                     active_exts.insert(at);
+                    if !value_exts.contains(&at) {
+                        in_list_rule_exts.insert(at);
+                    }
                 }
                 list_actions.push(Some((r.action, r.shift_time_value)));
             }
@@ -2659,68 +2841,55 @@ fn validate_and_resolve(
         }
     }
 
-    // 4. Validate every active ext row: check positional paths, unresolved exts, and COA singletons.
+    // 4a. First scan unresolved active_exts with COA descriptors so we know which DM singletons
+    // (areas, materials, shared_particles, elements) are pending creation during `prepare`.
+    let mut pending_coa_prefixes: Vec<Vec<Value>> = Vec::new();
+    let mut coa_handled: HashSet<usize> = HashSet::new();
     for &i in &active_exts {
         let Some(row) = ext_rows.get(i) else { continue };
-        // Lists copied by value do not need global paths.
-        if row.get("copy").is_some() {
+        if row.get("copy").is_some() || inst.exts[i].tag != 0 {
             continue;
         }
         let path = path_text(cx, row);
         let is_z = z_indexed_exts.contains(&i) && is_trailing_z_index(row, origin_z);
-
-        // Positional index check (unless explicitly allowed or trailing z-index).
-        if rules.strict && row["i"].as_bool() == Some(true) && !is_z && !rules.positional_allowed(&path) {
-            let what = row["c"]
-                .as_u64()
-                .map(|c| class_name(cx, c as u32))
-                .unwrap_or_else(|| "<list>".to_string());
-            summary.refuse(format!("positional_ext: {path} ({what})"));
-            continue;
-        }
-
-        // For z-indexed lists, verify the parent list resolves (even if builder_z != target_z).
         if is_z {
-            if let Some(steps) = row["p"].as_array() {
-                let parent = inst.resolve_steps(&steps[..steps.len() - 1], anchors, globals);
-                if parent.tag != LIST {
-                    summary.refuse(format!("unresolved_z_parent: {path}"));
-                }
-            }
             continue;
         }
-
-        if inst.exts[i].tag != 0 {
+        if rules.strict && row["i"].as_bool() == Some(true) && !rules.positional_allowed(&path) {
             continue;
         }
-
-        // Unresolved! Check if covered by a create-or-alias (COA) descriptor.
         if let Some(coa) = row.get("coa") {
             match coa["kind"].as_str() {
                 Some("static_global") => {
                     summary.auto_static_globals += 1;
-                    continue;
+                    coa_handled.insert(i);
                 }
                 Some("cache_list") => {
                     summary.auto_cache_entries += 1;
-                    continue;
+                    coa_handled.insert(i);
                 }
                 Some("area_singleton") => {
                     if let Some(cname) = coa["class_name"].as_str() {
                         summary.missing_areas.insert(cname.to_owned());
+                        if let Some(steps) = row["p"].as_array() {
+                            pending_coa_prefixes.push(steps.clone());
+                        }
                         if !allow_dm_coa_pending && rules.strict {
                             summary.refuse(format!("missing_area_singleton: {cname}"));
                         }
-                        continue;
+                        coa_handled.insert(i);
                     }
                 }
                 Some("material_type") => {
                     if let Some(cname) = coa["class_name"].as_str() {
                         summary.missing_materials.insert(cname.to_owned());
+                        if let Some(steps) = row["p"].as_array() {
+                            pending_coa_prefixes.push(steps.clone());
+                        }
                         if !allow_dm_coa_pending && rules.strict {
                             summary.refuse(format!("missing_material_singleton: {cname}"));
                         }
-                        continue;
+                        coa_handled.insert(i);
                     }
                 }
                 Some("shared_particle") => {
@@ -2742,10 +2911,13 @@ fn validate_and_resolve(
                         {
                             entry["pool_size"] = json!(need_pool);
                         }
+                        if let Some(steps) = row["p"].as_array() {
+                            pending_coa_prefixes.push(steps.clone());
+                        }
                         if !allow_dm_coa_pending && rules.strict {
                             summary.refuse(format!("missing_shared_particle: {key}"));
                         }
-                        continue;
+                        coa_handled.insert(i);
                     }
                 }
                 Some("element") => {
@@ -2769,13 +2941,88 @@ fn validate_and_resolve(
                             "key": live_key,
                             "key_pending_static": !key_ready,
                         }));
+                        if let Some(steps) = row["p"].as_array() {
+                            pending_coa_prefixes.push(steps.clone());
+                        }
                         if !allow_dm_coa_pending && rules.strict {
                             summary.refuse(format!("missing_element_singleton: {cname} ({path})"));
                         }
-                        continue;
+                        coa_handled.insert(i);
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    let is_under_pending_coa = |steps: &[Value]| -> bool {
+        allow_dm_coa_pending
+            && pending_coa_prefixes
+                .iter()
+                .any(|pref| steps.len() > pref.len() && steps[..pref.len()] == pref[..])
+    };
+
+    // 4b. Validate every active ext row: positional paths, z-indexed parents, pending COA children,
+    // auto-vivifiable lazy in_list containers, and unresolved exts.
+    for &i in &active_exts {
+        let Some(row) = ext_rows.get(i) else { continue };
+        if row.get("copy").is_some() || coa_handled.contains(&i) {
+            continue;
+        }
+        let path = path_text(cx, row);
+        let is_z = z_indexed_exts.contains(&i) && is_trailing_z_index(row, origin_z);
+
+        if rules.strict && row["i"].as_bool() == Some(true) && !is_z && !rules.positional_allowed(&path) {
+            let what = row["c"]
+                .as_u64()
+                .map(|c| class_name(cx, c as u32))
+                .unwrap_or_else(|| "<list>".to_string());
+            summary.refuse(format!("positional_ext: {path} ({what})"));
+            continue;
+        }
+
+        if is_z {
+            if let Some(steps) = row["p"].as_array() {
+                let parent = inst.resolve_steps(&steps[..steps.len() - 1], anchors, globals);
+                if parent.tag != LIST && !is_under_pending_coa(steps) {
+                    summary.refuse(format!("unresolved_z_parent: {path}"));
+                }
+            }
+            continue;
+        }
+
+        if inst.exts[i].tag != 0 {
+            continue;
+        }
+
+        if let Some(steps) = row["p"].as_array() {
+            // Child of a DM singleton about to be constructed in prepare (e.g. element.beauty_counter, decal.pic.color).
+            if is_under_pending_coa(steps) {
+                continue;
+            }
+            // Auto-vivifiable lazy container for a ruled in_list (global null list, parent_list[key], or parent_obj.field).
+            if in_list_rule_exts.contains(&i) && row["c"].is_null() && row["icon"].as_bool() != Some(true) {
+                let can_vivify = match steps.last().and_then(Value::as_array).and_then(|s| s.first()).and_then(Value::as_str) {
+                    Some("g") if steps.len() == 1 => {
+                        let slot = steps[0].get(2).and_then(Value::as_u64).map(|n| n as usize)
+                            .or_else(|| steps[0].get(1).and_then(Value::as_str).and_then(|name| globals.get(name).copied()));
+                        slot.is_some_and(|s| cx.frame.world.globals.borrow().get(s).is_some_and(|v| v.tag == 0))
+                    }
+                    Some("k") if steps.len() >= 2 => {
+                        let key_ok = steps.last().and_then(|s| s.get(1)).is_some_and(|k| inst.key_deps_ready(k));
+                        let parent = inst.resolve_steps(&steps[..steps.len() - 1], anchors, globals);
+                        key_ok && parent.tag == LIST
+                    }
+                    Some("f") if steps.len() >= 2 => {
+                        let parent = inst.resolve_steps(&steps[..steps.len() - 1], anchors, globals);
+                        parent.tag == OBJ
+                    }
+                    _ => false,
+                };
+                if can_vivify {
+                    auto_vivify_exts.insert(i);
+                    continue;
+                }
             }
         }
 
@@ -2860,7 +3107,16 @@ fn validate_and_resolve(
         }
     }
 
-    (summary, field_actions, list_actions, listen_actions, sig_proc_actions, global_actions, z_indexed_exts)
+    (
+        summary,
+        field_actions,
+        list_actions,
+        listen_actions,
+        sig_proc_actions,
+        global_actions,
+        z_indexed_exts,
+        auto_vivify_exts,
+    )
 }
 
 fn new_inst<'c, 'v, 'a>(cx: &'c BridgeCx<'v, 'a>, doc: &'c Value, planes: Vec<(i32, i32, i32)>) -> Inst<'c, 'v, 'a> {
@@ -2890,6 +3146,32 @@ fn new_inst<'c, 'v, 'a>(cx: &'c BridgeCx<'v, 'a>, doc: &'c Value, planes: Vec<(i
     }
 }
 
+fn apply_coa_new_elements(inst: &mut Inst, coa_new_elements: &HashSet<u32>) {
+    if coa_new_elements.is_empty() {
+        return;
+    }
+    let empty = Vec::new();
+    let ext_rows = inst.doc["ext"].as_array().unwrap_or(&empty);
+    let heap = inst.cx.frame.heap();
+    for (i, row) in ext_rows.iter().enumerate() {
+        let v = inst.exts.get(i).copied().unwrap_or_else(Val::null);
+        if v.tag != OBJ || !coa_new_elements.contains(&v.data) {
+            continue;
+        }
+        if let Some(coa) = row.get("coa")
+            && coa["kind"].as_str() == Some("element")
+            && let Some(cfgs) = coa["fields"].as_array()
+        {
+            for pair in cfgs {
+                if let Some(fid) = inst.field(&pair[0]) {
+                    let fv = inst.decode_coa_val(&pair[1]);
+                    heap.set(v.data, fid, fv);
+                }
+            }
+        }
+    }
+}
+
 /// `rd_ho_prepare(spec)`: parse & cache capture, run full fail-closed validation, materialize
 /// any pure-constant `static_global` needed to spell missing element keys (ONLY when zero
 /// non-singleton refusals exist), and report refusals + missing DM singletons.
@@ -2905,6 +3187,15 @@ pub(super) fn prepare(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let file = text("file").ok_or("spec needs file")?;
     let rules = RuleSet::parse(cx, &spec)?;
     let anchors = parse_anchors(cx, &spec)?;
+    let coa_new_elements: HashSet<u32> = spec
+        .iter()
+        .find(|(k, _)| k == "coa_new_elements")
+        .and_then(|(_, v)| api::list_items(cx, *v).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| v.tag == OBJ)
+        .map(|v| v.data)
+        .collect();
     let (doc, bytes_len, read_ms, parse_ms) = load_capture_doc(cx, &file)?;
     let planes = check_header(cx, &doc, &area)?;
     let globals: HashMap<String, usize> = cx
@@ -2918,6 +3209,12 @@ pub(super) fn prepare(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
     let mut inst = new_inst(cx, &doc, planes);
     let (mut summary, ..) = validate_and_resolve(&mut inst, &rules, &anchors, &globals, true);
+
+    if !coa_new_elements.is_empty() {
+        apply_coa_new_elements(&mut inst, &coa_new_elements);
+        let (s2, ..) = validate_and_resolve(&mut inst, &rules, &anchors, &globals, true);
+        summary = s2;
+    }
 
     // If there are zero refusals AND some missing elements depend on an uninitialized pure-constant
     // `static_global`, materialize those safe pure constants now and re-compute element keys so
@@ -2970,14 +3267,13 @@ fn materialize_auto_coa(
         }
     }
 
-    // Pass 2: cache_list entries (e.g. SSspatial_grid.spatial_grid_categories[key]).
+    // Pass 2: cache_list entries (SSspatial_grid.spatial_grid_categories + interned pure-value global caches).
     for (i, row) in ext_rows.iter().enumerate() {
         if inst.exts[i].tag != 0 {
             continue;
         }
         let Some(coa) = row.get("coa") else { continue };
         if coa["kind"].as_str() == Some("cache_list")
-            && coa["table"].as_str() == Some("spatial_grid_categories")
             && let Some(steps) = row["p"].as_array()
             && steps.len() >= 2
         {
@@ -2986,8 +3282,11 @@ fn materialize_auto_coa(
                 let k = inst.val(&coa["key"]);
                 let existing = lists.get(parent.data, k).filter(|v| v.tag == LIST);
                 let v = existing.unwrap_or_else(|| {
-                    let lid = lists.create(Vec::new(), false);
-                    let lv = Val { tag: LIST, data: lid };
+                    let lv = if let Some(val_spec) = coa.get("val") {
+                        inst.decode_pure_list(val_spec)
+                    } else {
+                        Val { tag: LIST, data: lists.create(Vec::new(), false) }
+                    };
                     lists.set(parent.data, k, lv);
                     lv
                 });
@@ -3144,7 +3443,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let mut inst = new_inst(cx, &doc, planes);
 
     // 1. Pre-flight fail-closed resolution & rule validation (ZERO mutations if refused!).
-    let (mut validation, mut field_actions, mut list_actions, mut listen_actions, mut sig_proc_actions, mut global_actions, mut z_indexed_exts) =
+    let (mut validation, mut field_actions, mut list_actions, mut listen_actions, mut sig_proc_actions, mut global_actions, mut z_indexed_exts, mut auto_vivify_exts) =
         validate_and_resolve(&mut inst, &rules, &anchors, &globals, false);
 
     // If strict mode passed all checks except auto-materializable static globals / cache lists,
@@ -3161,6 +3460,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         sig_proc_actions = re.4;
         global_actions = re.5;
         z_indexed_exts = re.6;
+        auto_vivify_exts = re.7;
     }
 
     if rules.strict && validation.has_refusals() {
@@ -3192,25 +3492,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
     // Apply config fields to any newly DM-constructed elements (cold world COA).
     let ext_rows = rows("ext");
-    if !coa_new_elements.is_empty() {
-        for (i, row) in ext_rows.iter().enumerate() {
-            let v = inst.exts[i];
-            if v.tag != OBJ || !coa_new_elements.contains(&v.data) {
-                continue;
-            }
-            if let Some(coa) = row.get("coa")
-                && coa["kind"].as_str() == Some("element")
-                && let Some(cfgs) = coa["fields"].as_array()
-            {
-                for pair in cfgs {
-                    if let Some(fid) = inst.field(&pair[0]) {
-                        let fv = inst.val(&pair[1]);
-                        heap.set(v.data, fid, fv);
-                    }
-                }
-            }
-        }
-    }
+    apply_coa_new_elements(&mut inst, &coa_new_elements);
 
     // Allocate value-copied lists for non-global lists (e.g. old turf underlays) and tally unresolved (legacy mode).
     let mut unresolved: BTreeMap<String, u64> = BTreeMap::new();
@@ -3225,7 +3507,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             inst.exts[i] = Val { tag: LIST, data: id };
             continue;
         }
-        if z_indexed_exts.contains(&i) {
+        if z_indexed_exts.contains(&i) || auto_vivify_exts.contains(&i) {
             continue;
         }
         let what = match row["c"].as_u64() {
@@ -3608,6 +3890,68 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 && let Some(sub) = ensure_z_sublist(cx, parent.data, target_z)
             {
                 holder = Val { tag: LIST, data: sub };
+            }
+        }
+        if holder.tag != LIST
+            && auto_vivify_exts.contains(&at)
+            && let Some(erow) = ext_rows.get(at)
+            && let Some(steps) = erow["p"].as_array()
+            && !steps.is_empty()
+        {
+            let last = &steps[steps.len() - 1];
+            match last[0].as_str() {
+                Some("g") if steps.len() == 1 => {
+                    let slot = last[2].as_u64().map(|n| n as usize)
+                        .or_else(|| last[1].as_str().and_then(|name| globals.get(name).copied()));
+                    if let Some(slot) = slot {
+                        let cur = cx.frame.world.globals.borrow().get(slot).copied().unwrap_or_else(Val::null);
+                        let lv = if cur.tag == LIST {
+                            cur
+                        } else {
+                            let fresh = Val { tag: LIST, data: lists.create(Vec::new(), false) };
+                            if let Some(cell) = cx.frame.world.globals.borrow_mut().get_mut(slot) {
+                                *cell = fresh;
+                            }
+                            fresh
+                        };
+                        holder = lv;
+                        if at < inst.exts.len() {
+                            inst.exts[at] = lv;
+                        }
+                    }
+                }
+                Some("k") if steps.len() >= 2 => {
+                    let parent = inst.resolve_steps(&steps[..steps.len() - 1], &anchors, &globals);
+                    if parent.tag == LIST && inst.key_deps_ready(&last[1]) {
+                        let k = inst.val(&last[1]);
+                        let lv = lists.get(parent.data, k).filter(|v| v.tag == LIST).unwrap_or_else(|| {
+                            let fresh = Val { tag: LIST, data: lists.create(Vec::new(), false) };
+                            lists.set(parent.data, k, fresh);
+                            fresh
+                        });
+                        holder = lv;
+                        if at < inst.exts.len() {
+                            inst.exts[at] = lv;
+                        }
+                    }
+                }
+                Some("f") if steps.len() >= 2 => {
+                    let parent = inst.resolve_steps(&steps[..steps.len() - 1], &anchors, &globals);
+                    if parent.tag == OBJ
+                        && let Some(fid) = inst.field(&last[1])
+                    {
+                        let lv = heap.own(parent.data, fid).filter(|v| v.tag == LIST).unwrap_or_else(|| {
+                            let fresh = Val { tag: LIST, data: lists.create(Vec::new(), false) };
+                            heap.set(parent.data, fid, fresh);
+                            fresh
+                        });
+                        holder = lv;
+                        if at < inst.exts.len() {
+                            inst.exts[at] = lv;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         let tally = by_holder.entry(path).or_default();
