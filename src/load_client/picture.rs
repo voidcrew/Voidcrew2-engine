@@ -184,6 +184,7 @@ impl Picture {
                 | S2C_SELFREF
                 | BOUNDS
                 | S2C_MAPGRID
+                | S2C_MAPGRID_RESIZE
                 | S2C_MAPGRID_DELTA
                 | S2C_CELL_REFRESH
                 | S2C_REMOTE_TURFS | S2C_REMOTE_AREAS | S2C_REMOTE_REMOVE
@@ -296,7 +297,7 @@ impl Picture {
                     }
                 }
             }
-            S2C_MAPGRID | S2C_MAPGRID_DELTA => self.grid(&mut r, typ == S2C_MAPGRID_DELTA)?,
+            S2C_MAPGRID | S2C_MAPGRID_RESIZE | S2C_MAPGRID_DELTA => self.grid(&mut r, typ == S2C_MAPGRID_DELTA)?,
             S2C_REMOTE_TURFS | S2C_REMOTE_AREAS => {
                 while !r.is_empty() {
                     if r.u8()? != 0 { return None; }

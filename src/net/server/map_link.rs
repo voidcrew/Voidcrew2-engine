@@ -367,6 +367,135 @@ impl MapLink {
         true
     }
 
+    pub(super) fn handle_world_resize(
+        &mut self,
+        world: &WireWorld,
+        old_xy: (u16, u16),
+        single_axis_growth: bool,
+    ) {
+        if !self.sent_refresh {
+            return;
+        }
+        let viewport = self.viewport_in(world);
+        self.send(0x003e, &world.bounds_body_with(true, viewport));
+
+        // Turf vis_contents records and VIS_TURF items carry flat cell IDs
+        // (x + y*width + z*width*height). Stock clears shifted turf holders with
+        // appid=0xffff before re-sending them with the new world dimensions.
+        let (old_w, old_h) = (u32::from(old_xy.0), u32::from(old_xy.1));
+        let (new_w, new_h) = (u32::from(world.width), u32::from(world.height));
+        let mut shifted_turfs = Vec::new();
+        for (&id, rec) in &self.vis_sent {
+            if let crate::net::vis::VisRecord::Turf { x, y, z, .. } = *rec {
+                let old_cell = (u32::from(z) * old_h + u32::from(y)) * old_w + u32::from(x);
+                let new_cell = (u32::from(z) * new_h + u32::from(y)) * new_w + u32::from(x);
+                if old_cell != new_cell || x >= world.width || y >= world.height || z >= world.depth {
+                    shifted_turfs.push((id, x, y, z));
+                }
+            }
+        }
+        shifted_turfs.sort_unstable();
+        for (id, x, y, z) in shifted_turfs {
+            self.vis_sent.remove(&id);
+            self.vis_resize_clears.push(crate::net::vis::turf_record(x, y, z, 0xffff, Vec::new()));
+            self.vis_full = true;
+        }
+        if !self.vis_remote.is_empty() {
+            self.vis_remote.clear();
+            self.vis_full = true;
+        }
+        if self.vis_sent.values().any(|rec| {
+            matches!(
+                rec,
+                crate::net::vis::VisRecord::Atom { items, .. }
+                    if items.iter().any(|it| it.kind == crate::net::vis::VIS_TURF)
+            )
+        }) {
+            self.vis_full = true;
+        }
+
+        let (x, y, z) = (self.player_x, self.player_y, self.player_z);
+        if x >= world.width || y >= world.height || z >= world.depth {
+            self.cache = None;
+            self.view_sent = None;
+            self.terrain_animations_seen.clear();
+            self.pending_resize_ready = false;
+            return;
+        }
+
+        let (ox, oy, w, h) = world.cache_rect(x, y, viewport);
+        if single_axis_growth {
+            if let Some((oox, ooy, oz, ow, oh)) = self.cache {
+                if oz == z && (ox, oy, z, w, h) != (oox, ooy, oz, ow, oh) {
+                    let mut cells = Vec::new();
+                    let mut bindings = Vec::new();
+                    for cy in oy..oy.saturating_add(h).min(world.height) {
+                        for cx in ox..ox.saturating_add(w).min(world.width) {
+                            let was_in = cx >= oox
+                                && cx < oox.saturating_add(ow)
+                                && cy >= ooy
+                                && cy < ooy.saturating_add(oh)
+                                && cx < old_xy.0
+                                && cy < old_xy.1;
+                            if was_in {
+                                continue;
+                            }
+                            let cell = (u32::from(z) * u32::from(world.height) + u32::from(cy))
+                                * u32::from(world.width)
+                                + u32::from(cx);
+                            let appid = world.turf_appid(cx, cy, z);
+                            let area = world.turf_area_index_at_cell(cell as usize).unwrap_or(0xffff);
+                            self.ensure_appid(world, appid);
+                            if area != 0xffff
+                                && self.areas_bound.insert(area)
+                                && let Some(area_appid) = world.area_appids.get(area)
+                            {
+                                self.ensure_appid(world, area_appid);
+                                bindings.push((area, area_appid));
+                            }
+                            cells.push((cell, appid, area));
+                        }
+                    }
+                    for body in WireWorld::cell_refresh_bodies(&cells, &bindings) {
+                        self.send(S2C_CELL_REFRESH, &body);
+                    }
+                    self.cache = Some((ox, oy, z, w, h));
+                    self.cache_centre = Some((x, y, z));
+                    self.sync_objects(world, None);
+                }
+            }
+            self.pending_resize_ready = true;
+            return;
+        }
+
+        // Dual-axis change or shrink: stock sends 0x0012 (not 0x0061), 0x0020,
+        // 0x0008 (empty if no object deltas), and empty 0x0007, then replays
+        // active terrain animations at their new flat cell IDs.
+        let cells = world.cache_gain(x, y, viewport, (u16::MAX, u16::MAX));
+        let (turfs, areas) = world.cell_appids(&cells, z);
+        for id in turfs {
+            self.ensure_appid(world, id);
+        }
+        self.send(S2C_MAPGRID_RESIZE, &world.map_grid_body_with(x, y, z, viewport));
+        for id in areas {
+            self.ensure_appid(world, id);
+        }
+        let mut bound = std::mem::take(&mut self.areas_bound);
+        let area_grid = world.turf_grid_body_bound(x, y, z, viewport, &mut bound);
+        self.areas_bound = bound;
+        self.cache = Some((ox, oy, z, w, h));
+        self.cache_centre = Some((x, y, z));
+        self.sync_remote_anchors(world, Some(&area_grid));
+        let before_objs = self.out.len();
+        self.sync_objects(world, None);
+        if self.out.len() == before_objs {
+            self.send(S2C_INVIEW, &EMPTY_TABLE_BODY);
+        }
+        self.send(S2C_WORLDSTATE, &EMPTY_TABLE_BODY);
+        self.terrain_animations_seen.clear();
+        self.pending_resize_ready = false;
+    }
+
     pub(super) fn publish_vis(
         &mut self,
         world: &WireWorld,

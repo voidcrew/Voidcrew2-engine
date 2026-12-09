@@ -54,6 +54,9 @@ pub const S2C_CLIENTBIND: u16 = 0x0038;
 /// Timing: `[world tick ms][client frame ms]`; a `client.fps` write resends it.
 pub const S2C_TIMING: u16 = 0x0037;
 pub const S2C_MAPGRID: u16 = 0x0061;
+/// In-place map refresh on world XY resize (shrink or both axes changed in one
+/// tick): same header and RLE body as `0x0061`.
+pub const S2C_MAPGRID_RESIZE: u16 = 0x0012;
 /// Incremental map refresh: the `0x0061` header and RLE, over only the cells of
 /// the new cache footprint outside the previous one (Fugue `g2_mapview.cpp`).
 pub const S2C_MAPGRID_DELTA: u16 = 0x0014;
