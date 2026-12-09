@@ -103,6 +103,7 @@ struct EvalCx<'a> {
     alists: std::cell::Ref<'a, HashSet<u32>>,
     counts: std::cell::Ref<'a, crate::runtime::refcount::RefCounts>,
     scratch: Vec<(u32, Val)>,
+    suppressed_holders: Vec<u32>,
 }
 
 impl<'a> EvalCx<'a> {
@@ -113,6 +114,7 @@ impl<'a> EvalCx<'a> {
             alists: vm.world.alist_ids.borrow(),
             counts: vm.world.ref_counts.borrow(),
             scratch: Vec::new(),
+            suppressed_holders: Vec::new(),
         }
     }
 
@@ -458,6 +460,7 @@ impl Schema {
                 && let Some(tid) = tile_id
                 && self.is_clean_native_holder(vm, cx, tid, v.data)
             {
+                cx.suppressed_holders.push(tid);
                 return 0;
             }
             if flag == SHAFT && v.tag == 0x28 {
@@ -662,7 +665,7 @@ pub(crate) fn obligations(
             }
         },
     );
-    drop(eval);
+    let suppressed_holders = eval.into_inner().suppressed_holders;
     for id in tiles.occupied_tiles_in(rect) {
         *flags.entry(id).or_default() |= OCCUPIED;
     }
@@ -677,6 +680,18 @@ pub(crate) fn obligations(
     index.visit(vm, rect, |id, _, _, flag| {
         *flags.entry(id).or_default() |= flag
     });
+    // Only suppress HOLDER on tiles released natively; tiles that DM must retire
+    // or scrub lighting on (UNKNOWN/SHAFT/CORNER/SOURCE) need their DM lighting
+    // holder deleted first so rd_retire_candidate does not skip them.
+    if native_holders {
+        for id in suppressed_holders {
+            if let Some(reason) = flags.get_mut(&id)
+                && *reason & (UNKNOWN | SHAFT | CORNER | SOURCE) != 0
+            {
+                *reason |= HOLDER;
+            }
+        }
+    }
     Ok(flags)
 }
 

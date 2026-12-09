@@ -135,26 +135,29 @@ impl TileCensus {
         if let Some(id) = self.sparse.pop() {
             return Some(id);
         }
-        if self.pending.is_empty() {
-            return None;
-        }
-        let bindings_or_images = tiles.bindings.any_tile_column_has_field(|f| roots.contains_key(&f))
-            || tiles.any_image_has_field(|f| roots.contains_key(&f));
         while let Some(&rect) = self.pending.front() {
-            if self.offset == 0 && !bindings_or_images {
-                let has_default = tiles.level_may_have(rect.z, |c| {
-                    vm.world
-                        .class_defaults
-                        .get(c as usize)
-                        .is_some_and(|d| d.iter().any(|&(f, _)| roots.contains_key(&f)))
-                });
-                if !has_default {
-                    self.pending.pop_front();
-                    tiles.unbound_fields_in(rect, &mut self.sparse);
-                    if let Some(id) = self.sparse.pop() {
-                        return Some(id);
+            if self.offset == 0 {
+                let bindings_or_images = tiles
+                    .bindings
+                    .any_tile_column_has_field(|f| roots.contains_key(&f))
+                    || tiles.any_image_has_field(|f| roots.contains_key(&f));
+                if !bindings_or_images {
+                    let has_default = tiles.level_may_have(rect.z, |c| {
+                        vm.world
+                            .class_defaults
+                            .get(c as usize)
+                            .is_some_and(|d| {
+                                d.iter().any(|&(f, v)| roots.contains_key(&f) && v.truthy())
+                            })
+                    });
+                    if !has_default {
+                        self.pending.pop_front();
+                        tiles.unbound_fields_in(rect, &mut self.sparse);
+                        if let Some(id) = self.sparse.pop() {
+                            return Some(id);
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
             return self.next();

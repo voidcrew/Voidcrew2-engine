@@ -927,11 +927,18 @@ fn overlay_watchers_are_per_z_and_signal_scrub_updates_index_in_place() {
         };
         let t_z1 = tile_id(2, 2, 1);
         let t_z2 = tile_id(2, 2, 2);
+        let t_z2_unknown = tile_id(4, 2, 2);
         let _h1 = make_holder(t_z1);
         let _h2 = make_holder(t_z2);
+        let _h3 = make_holder(t_z2_unknown);
+        // An unknown datum field on t_z2_unknown forces DM retirement, so HOLDER
+        // must NOT be suppressed on that tile even under native_mode=2.
+        let unknown_field = vm.alloc_name("custom_turf_datum");
+        let extra = vm.heap().alloc(vm.world.default_area, &[]);
+        vm.heap().set(t_z2_unknown, unknown_field, Val::object(extra));
 
-        // Sync cleanup index, then verify native_mode=2 blocks z=1 (HOLDER=1)
-        // while allowing z=2 (0 rows).
+        // Sync cleanup index, then verify native_mode=2 blocks z=1 (HOLDER=1),
+        // suppresses HOLDER on clean t_z2, and keeps HOLDER|UNKNOWN (513) on t_z2_unknown.
         while call(vm, "rd_cleanup_sync", &[]).unwrap() == Val::num(0.) {}
         let z1_ob = call(
             vm,
@@ -946,7 +953,13 @@ fn overlay_watchers_are_per_z_and_signal_scrub_updates_index_in_place() {
         )
         .unwrap();
         assert_eq!(vm.lists().items(field(vm, z1_ob, "rows").data).len(), 1);
-        assert!(vm.lists().items(field(vm, z2_ob, "rows").data).is_empty());
+        let z2_rows = vm.lists().items(field(vm, z2_ob, "rows").data);
+        assert_eq!(z2_rows.len(), 1);
+        let row = vm.lists().items(z2_rows[0].data);
+        assert_eq!(row[0], Val::object(t_z2_unknown));
+        assert_eq!(row[1], Val::num(513.));
+        vm.heap().set(t_z2_unknown, unknown_field, Val::null());
+        vm.heap().set(t_z2_unknown, holder_field, Val::null());
 
         // Self-signal on a clean turf on z=2: scrub removes it from level.fields
         // and updates cleanup::Index in place.
