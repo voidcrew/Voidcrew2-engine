@@ -184,6 +184,17 @@ impl MapLink {
             }))
     }
 
+    pub(super) fn may_view_z(&self, z: u16) -> bool {
+        !self.sent_refresh
+            || self.player_z == z
+            || self.cache.is_some_and(|(_, _, cz, _, _)| cz == z)
+            || self.remote_anchors.keys().any(|&(_, _, cz)| cz == z)
+            || self.plan.as_ref().is_some_and(|p| {
+                p.original.remote_anchors.keys().any(|&(_, _, cz)| cz == z)
+                    || p.possible_caches.iter().any(|&(_, _, cz, _, _)| cz == z)
+            })
+    }
+
     pub(super) fn note_pending_cache(&mut self, world: &WireWorld, (x,y,z): (u16,u16,u16), view: Viewport) {
         if let Some(p) = &mut self.plan {
             let (ox,oy,w,h) = world.cache_rect(x,y,view);

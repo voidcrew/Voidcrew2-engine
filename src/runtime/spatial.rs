@@ -975,9 +975,7 @@ impl Vm<'_> {
         if !self.lifecycle.walks.borrow().is_empty() {
             self.lifecycle.walks.borrow_mut().retain(|&mover, walk| mover != id && walk.target != Val::object(id));
         }
-        if self.heap().class_of(id).is_some_and(|class| self.world.dir_set.image_class() == Some(class)) {
-            self.world.dir_set.set_bits(id, Default::default());
-        }
+        self.world.dir_set.forget_object(id);
         self.forget_wire_image(id);
         self.world.light_deleted(id);
         self.world.ref_counts.borrow_mut().forget_finalizer(id);

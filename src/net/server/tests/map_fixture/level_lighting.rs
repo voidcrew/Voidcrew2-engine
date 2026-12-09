@@ -1066,3 +1066,69 @@ fn certified_plane_offset_class_matches_dm_twin_on_wire_at_all_three_depths() {
         },
     );
 }
+
+#[test]
+fn unviewed_z_movables_defer_until_viewed_or_shaft_visible() {
+    with_lighting_fixture(1, |vm, _| {
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        }).unwrap();
+        let (w, h, d) = vm.world.tiles.as_ref().unwrap().dims();
+        let mut scene = crate::net::wire::capture_world_for_tests();
+        scene.resize_grid(w, h, d);
+        scene.objects = Default::default();
+        scene.player.object_id = u32::MAX;
+        scene.appids.reserve_boot(0..16);
+        server.set_world(scene);
+
+        let state = vm.alloc_name("icon_state");
+        let mut frame = vm.standalone_frame(WORLD, 0);
+        let t0 = tile_id(3, 3, 1);
+        let t1 = tile_id(4, 3, 1);
+        let keep = vm.heap().alloc(3, &[(state, text(vm, "before"))]);
+        let gone = vm.heap().alloc(3, &[(state, text(vm, "gone"))]);
+        crate::runtime::set_loc(&frame, keep, Val::object(t0));
+        crate::runtime::set_loc(&frame, gone, Val::object(t0));
+        server.apply_map_mutation(vm, &[], MapMutation::Created(keep));
+        server.apply_map_mutation(vm, &[], MapMutation::Created(gone));
+        assert!(server.world.as_ref().unwrap().objects.get(keep).is_none());
+        assert!(server.world.as_ref().unwrap().objects.get(gone).is_none());
+        assert!(server.pending_object_z.contains_key(&keep));
+        assert!(server.pending_object_z.contains_key(&gone));
+
+        // Mutate look and move while unviewed; delete the other before any client connects.
+        frame.set_cache(Val::object(keep));
+        vm.assign_var(&mut frame, Var::Field(state), text(vm, "after"), 0).unwrap();
+        server.apply_map_mutation(vm, &[], MapMutation::Visual(keep));
+        crate::runtime::set_loc(&frame, keep, Val::object(t1));
+        server.apply_map_mutation(vm, &[], MapMutation::Moved { id: keep, from: Some(t0), to: Some(t1) });
+        server.apply_map_mutation(vm, &[], MapMutation::Deleted(gone));
+        assert!(server.world.as_ref().unwrap().objects.get(keep).is_none());
+        assert!(!server.pending_object_z.contains_key(&gone));
+
+        // A client on z=1 looking down a shaft onto z=0 resolves z=0 movables.
+        let lower_cell = 2 * u32::from(w) + 3;
+        let upper = tile_id(4, 3, 2);
+        let (mut client, _peer) = loopback_client();
+        client.conn_id = 77;
+        client.key = Some(9111);
+        client.phase = Phase::Active;
+        client.sent_refresh = true;
+        client.player_z = 1;
+        client.send_full_cache(server.world.as_ref().unwrap(), 3, 2, 1, Viewport::from_view(5, 5));
+        client.out.clear();
+        server.clients.push(client);
+        server.vis_scanned = true;
+        server.vis.set(upper, Some(VisHolder {
+            place: VisPlace::Turf(3, 2, 1),
+            items: vec![VisEntry::Turf { cell: lower_cell, x: 3, y: 2, z: 0 }],
+        }));
+        server.flush_vis_contents(vm);
+        let world = server.world.as_ref().unwrap();
+        let placed = world.objects.get(keep).expect("deferred movable resolved via shaft");
+        assert_eq!((placed.x, placed.y, placed.z), (3, 2, 0));
+        assert!(world.objects.get(gone).is_none());
+        assert!(!server.pending_object_z.contains_key(&keep));
+    });
+}

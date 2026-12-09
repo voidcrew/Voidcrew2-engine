@@ -143,6 +143,9 @@ pub(crate) struct DirSet {
     preserve_dir: RefCell<HashSet<u32>>,
     /// `0x4`: the object's appearance is visible.
     visible: RefCell<HashSet<u32>>,
+    /// Atoms whose `0x4` visible bit was overridden away from their class default
+    /// (e.g. `atom.appearance = ma`). Kept sparse so ordinary map atoms pay zero cost.
+    atom_visible_override: RefCell<HashMap<u32, bool>>,
 }
 
 /// Clipped, row-major map cells touched by a movable bounding box.
@@ -183,6 +186,7 @@ impl DirSet {
         drop(self.dir_valid.borrow_mut());
         drop(self.preserve_dir.borrow_mut());
         drop(self.visible.borrow_mut());
+        drop(self.atom_visible_override.borrow_mut());
     }
 
     pub(crate) fn new(dir_id: u32, class_paths: &[String], class_parents: &[u32]) -> Self {
@@ -196,6 +200,7 @@ impl DirSet {
             dir_valid: RefCell::new(HashSet::new()),
             preserve_dir: RefCell::new(HashSet::new()),
             visible: RefCell::new(HashSet::new()),
+            atom_visible_override: RefCell::new(HashMap::new()),
         }
     }
 
@@ -292,6 +297,15 @@ impl DirSet {
         }
     }
 
+    /// Set or clear the `0x20000` preserve-explicit-dir bit for one object.
+    pub(crate) fn set_preserve_dir(&self, object: u32, preserve: bool) {
+        if preserve {
+            self.preserve_dir.borrow_mut().insert(object);
+        } else {
+            self.preserve_dir.borrow_mut().remove(&object);
+        }
+    }
+
     pub(crate) fn set_bits(&self, object: u32, bits: AppearanceBits) {
         let set = |field: &RefCell<HashSet<u32>>, value: bool| {
             if value { field.borrow_mut().insert(object); }
@@ -307,6 +321,46 @@ impl DirSet {
     /// sets `Appearance+0x48 = 4` for resource-backed appearances).
     pub(crate) fn set_visible(&self, object: u32) {
         self.visible.borrow_mut().insert(object);
+    }
+
+    pub(crate) fn set_visible_flag(&self, object: u32, visible: bool) {
+        if visible {
+            self.visible.borrow_mut().insert(object);
+        } else {
+            self.visible.borrow_mut().remove(&object);
+        }
+    }
+
+    pub(crate) fn atom_visible(&self, object: u32, class_default: bool) -> bool {
+        let overrides = self.atom_visible_override.borrow();
+        if overrides.is_empty() {
+            return class_default;
+        }
+        overrides.get(&object).copied().unwrap_or(class_default)
+    }
+
+    pub(crate) fn set_atom_visible(&self, object: u32, visible: bool, class_default: bool) {
+        let mut overrides = self.atom_visible_override.borrow_mut();
+        if visible == class_default {
+            overrides.remove(&object);
+        } else {
+            overrides.insert(object, visible);
+        }
+    }
+
+    pub(crate) fn forget_object(&self, object: u32) {
+        if !self.visible.borrow().is_empty() {
+            self.visible.borrow_mut().remove(&object);
+        }
+        if !self.dir_valid.borrow().is_empty() {
+            self.dir_valid.borrow_mut().remove(&object);
+        }
+        if !self.preserve_dir.borrow().is_empty() {
+            self.preserve_dir.borrow_mut().remove(&object);
+        }
+        if !self.atom_visible_override.borrow().is_empty() {
+            self.atom_visible_override.borrow_mut().remove(&object);
+        }
     }
 
     pub(crate) fn bits(&self, object: u32) -> AppearanceBits {
@@ -334,6 +388,8 @@ pub(crate) struct VarIds {
     icon_state: u32,
     empty: u32,
     pointers: [u32; 3],
+    screen_loc: u32,
+    all_vars: HashSet<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -511,9 +567,12 @@ impl<'a> Vm<'a> {
         let defaults = NUM_DEFAULTS.iter().map(|(n, v)| (id(n), Val::num(*v)))
             .chain([(id("gender"), Val { tag: 0x06, data: id("neuter") })])
             .collect();
+        let base: Vec<u32> = APPEARANCE_VARS.iter().map(|n| id(n)).collect();
+        let extra: Vec<u32> = MUTABLE_EXTRA_VARS.iter().map(|n| id(n)).collect();
+        let all_vars: HashSet<u32> = base.iter().chain(&extra).copied().collect();
         let ids = Rc::new(VarIds {
-            base: APPEARANCE_VARS.iter().map(|n| id(n)).collect(),
-            extra: MUTABLE_EXTRA_VARS.iter().map(|n| id(n)).collect(),
+            base,
+            extra,
             defaults,
             lists: [id("overlays"), id("underlays"), id("verbs"), id("filters")],
             overlays: id("overlays"),
@@ -525,6 +584,8 @@ impl<'a> Vm<'a> {
             icon: id("icon"),
             icon_state: id("icon_state"),
             pointers: ["mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer"].map(id),
+            screen_loc: id("screen_loc"),
+            all_vars,
             empty: id(""),
         });
         self.appearances.borrow_mut().ids = Some(ids.clone());
@@ -536,17 +597,15 @@ impl<'a> Vm<'a> {
         self.world.dir_set.is_image_class(class_id)
     }
 
+    /// Whether `field` is one of the built-in appearance vars valid on `/image`
+    /// and `/mutable_appearance` (including `density`, `screen_loc`, `verbs`).
+    pub(crate) fn is_image_appearance_var(&self, field: u32) -> bool {
+        self.appearance_var_ids().all_vars.contains(&field)
+    }
+
     fn is_mutable_appearance(&self, f: &Frame, v: Val) -> bool {
-        let class = (v.tag == 0x29).then(|| f.heap().class_of(v.data)).flatten();
-        let mut c = class.map(|c| c as usize);
-        for _ in 0..64 {
-            let Some(id) = c else { return false };
-            if self.class_paths.get(id).is_some_and(|p| p == "/mutable_appearance") {
-                return true;
-            }
-            c = self.world.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
-        }
-        false
+        v.tag == 0x29
+            && f.heap().class_of(v.data).is_some_and(|c| self.world.dir_set.is_mutable_class(c))
     }
 
     /// The value of var `id` on an object (own field, else class default) or on an
@@ -584,9 +643,9 @@ impl<'a> Vm<'a> {
                     }
                     Some(class) => {
                         let mut bits = self.world.dir_set.bits(value.data);
-                        bits.visible = self.class_flags_rc.get(class as usize)
+                        let class_visible = self.class_flags_rc.get(class as usize)
                             .is_some_and(|&word| word & 0x4 != 0);
-                        bits.preserve_dir = false;
+                        bits.visible = self.world.dir_set.atom_visible(value.data, class_visible);
                         bits
                     }
                     None => AppearanceBits::default(),
@@ -599,67 +658,118 @@ impl<'a> Vm<'a> {
     fn copy_appearance_vars(&self, f: &Frame, target: u32, source: Val, with_mutable_extras: bool) {
         self.observe_lighting_turf(source);
         let ids = self.appearance_var_ids();
-        let names = ids.base.iter().chain(if with_mutable_extras { &ids.extra[..] } else { &[] });
         let filters = self.filters_id();
-        let source_is_mutable = source.tag == 0x29 && self.is_mutable_appearance(f, source);
-        let values: Vec<(u32, Val)> = names
-            .filter_map(|&id| {
-                let value = if source.tag == APPEARANCE {
-                    // Interned snapshots omit defaults. Restoring one must also
-                    // clear a destination's old alpha, offsets, overlays, etc.
-                    Some(self.appearance_field_owned(f, source, id))
-                } else {
-                    self.appearance_source_var(f, source, id).or_else(|| {
-                        if source_is_mutable {
-                            // A `/mutable_appearance` omits unset defaults too; clear any
-                            // destination var whose current value differs (notably
-                            // `mouse_drop_pointer`, `color`, `overlays`, `transform`, `verbs`).
-                            let current = f.heap().get(target, id);
-                            if id == filters {
-                                current.is_some_and(|v| v.tag != 0).then(Val::null)
-                            } else if ids.pointers.contains(&id) {
-                                current.is_some_and(|v| v.tag != 0).then(Val::null)
-                            } else if id == self.transform_id {
-                                let identity = Val::object(self.shared_transform.get());
-                                current.is_some_and(|v| v.tag != 0 && v != identity).then_some(identity)
-                            } else if id == ids.overlays || id == ids.underlays {
-                                current.is_some_and(|v| v.tag == 0x28 && self.lists().len(v.data) > 0)
-                                    .then(Val::null)
-                            } else if ids.lists.contains(&id) {
-                                current.is_some_and(|v| v.tag == 0x28 && self.lists().len(v.data) > 0)
-                                    .then(|| Val { tag: 0x28, data: self.lists().create(Vec::new(), false) })
-                            } else {
-                                let default = ids.defaults.get(&id).copied().unwrap_or_else(Val::null);
-                                (current != Some(default) && !(current.is_none() && default.tag == 0))
-                                    .then_some(default)
-                            }
-                        } else {
-                            (id == filters && f.heap().own(target, id).is_some()).then(Val::null)
-                        }
-                    })
-                };
-                value.map(|v| (id, v))
-            })
-            .collect();
-        let mutable = self.is_mutable_appearance(f, Val::object(target));
-        let mut owned = Vec::with_capacity(values.len());
-        for (id, v) in values {
-            // The target gets its own overlays lists; a snapshot never aliases them.
-            // A mutable appearance's are plain lists.
-            let v = if (id == ids.overlays || id == ids.underlays) && (v.tag == 0x28 || source_is_mutable && v.tag == 0) {
-                let items = if v.tag == 0x28 { self.lists().items(v.data) } else { Vec::new() };
-                let list = if mutable {
-                    self.lists().create(items, false)
-                } else {
-                    self.new_overlay_list(f, target, id == ids.underlays, items)
-                };
-                Val { tag: 0x28, data: list }
-            } else if id == filters {
-                self.copy_appearance_filters(f, target, v)
-            } else {
-                v
+        let target_class = f.heap().allocated_class(target);
+        let target_is_image_family = target_class.is_some_and(|c| self.world.dir_set.is_image_class(c));
+        let target_is_mutable = target_class.is_some_and(|c| self.world.dir_set.is_mutable_class(c));
+        let target_is_image = target_is_image_family && !target_is_mutable;
+        let compiled_app = if source.tag == APPEARANCE {
+            Some(source)
+        } else if source.tag == 0x29 && self.has_appearance_var(f, source) {
+            // Compiling the source first matches dd.exe: a /mutable_appearance source
+            // snapshots its overlays/underlays in place into static appearances, and both
+            // source and target see the converted appearances (probe overlayplanes T12, T23).
+            Some(self.read_appearance(f, source))
+        } else {
+            None
+        };
+        let extra_screen_loc = target_is_image && !with_mutable_extras;
+        let names = ids.base.iter()
+            .chain(if with_mutable_extras { &ids.extra[..] } else { &[] })
+            .chain(if extra_screen_loc { std::slice::from_ref(&ids.screen_loc) } else { &[] });
+
+        let mut owned: Vec<(u32, Val)> = Vec::with_capacity(ids.base.len());
+        if let Some(app) = compiled_app {
+            // Pull raw stored entries once without allocating throwaway copies.
+            let stored: Vec<(u32, Option<Val>)> = {
+                let store = self.appearances.borrow();
+                let entry = store.entries.get(app.data as usize);
+                names.map(|&id| (id, entry.and_then(|e| e.get(&id).copied()))).collect()
             };
-            owned.push((id, v));
+            for (id, raw) in stored {
+                if id == ids.overlays || id == ids.underlays {
+                    let items = raw.filter(|v| v.tag == 0x28)
+                        .map(|v| self.lists().items(v.data))
+                        .unwrap_or_default();
+                    if target_is_mutable {
+                        if !items.is_empty() {
+                            owned.push((id, Val { tag: 0x28, data: self.lists().create(items, false) }));
+                        } else if f.heap().own(target, id).is_some_and(|v| v.tag == 0x28) {
+                            owned.push((id, Val::null()));
+                        }
+                    } else if !items.is_empty() || f.heap().own(target, id).is_some_and(|v| v.tag == 0x28) {
+                        let list = self.new_overlay_list(f, target, id == ids.underlays, items);
+                        owned.push((id, Val { tag: 0x28, data: list }));
+                    }
+                    continue;
+                }
+                if id == filters {
+                    let v = raw.unwrap_or_else(Val::null);
+                    if v.tag != 0 || f.heap().own(target, id).is_some() {
+                        owned.push((id, self.copy_appearance_filters(f, target, v)));
+                    }
+                    continue;
+                }
+                if id == ids.lists[2] {
+                    // verbs
+                    let items = raw.filter(|v| v.tag == 0x28)
+                        .map(|v| self.lists().items(v.data))
+                        .unwrap_or_default();
+                    if !items.is_empty()
+                        || f.heap().own(target, id).is_some_and(|v| v.tag == 0x28 && self.lists().len(v.data) > 0)
+                    {
+                        owned.push((id, Val { tag: 0x28, data: self.lists().create(items, false) }));
+                    }
+                    continue;
+                }
+                if id == self.transform_id {
+                    if let Some(m) = self.appearance_transform(app) {
+                        let mat = self.new_matrix(f, m).unwrap_or_else(Val::null);
+                        owned.push((id, mat));
+                    } else {
+                        let identity = Val::object(self.shared_transform.get());
+                        if f.heap().get(target, id).is_some_and(|v| v.tag != 0 && v != identity) {
+                            owned.push((id, identity));
+                        }
+                    }
+                    continue;
+                }
+                let v = match raw {
+                    Some(v) => v,
+                    None if ids.pointers.contains(&id) => Val::null(),
+                    None => ids.defaults.get(&id).copied().unwrap_or_else(Val::null),
+                };
+                let current = f.heap().get(target, id);
+                if v.tag == 0 {
+                    if current.is_some_and(|c| c.tag != 0) {
+                        owned.push((id, Val::null()));
+                    }
+                } else if current != Some(v) {
+                    owned.push((id, v));
+                }
+            }
+        } else {
+            // Non-appearance object source (e.g. `new /mutable_appearance(icon)`).
+            for &id in names {
+                if let Some(v) = self.appearance_source_var(f, source, id) {
+                    let v = if (id == ids.overlays || id == ids.underlays) && v.tag == 0x28 {
+                        let items = self.lists().items(v.data);
+                        let list = if target_is_mutable {
+                            self.lists().create(items, false)
+                        } else {
+                            self.new_overlay_list(f, target, id == ids.underlays, items)
+                        };
+                        Val { tag: 0x28, data: list }
+                    } else if id == filters {
+                        self.copy_appearance_filters(f, target, v)
+                    } else {
+                        v
+                    };
+                    owned.push((id, v));
+                } else if id == filters && f.heap().own(target, id).is_some() {
+                    owned.push((id, self.copy_appearance_filters(f, target, Val::null())));
+                }
+            }
         }
         let target_kind = f.heap().kind_of(target);
         let lighting_kind = f.world.lighting.get().map(|_| target_kind)
@@ -674,7 +784,26 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        if with_mutable_extras {
+        if let Some(app) = compiled_app {
+            let bits = self.appearance_bits(app);
+            if target_is_image_family {
+                if with_mutable_extras {
+                    self.world.dir_set.set_bits(target, bits);
+                } else {
+                    self.world.dir_set.set_visible_flag(target, bits.visible);
+                }
+            } else {
+                let class_visible = target_class
+                    .and_then(|c| self.class_flags_rc.get(c as usize))
+                    .is_some_and(|&word| word & 0x4 != 0);
+                self.world.dir_set.set_atom_visible(target, bits.visible, class_visible);
+                if with_mutable_extras {
+                    self.world.dir_set.set_dir_valid(target, bits.dir_valid);
+                    self.world.dir_set.set_preserve_dir(target, bits.preserve_dir);
+                }
+            }
+            visual_changed = true;
+        } else if with_mutable_extras {
             let bits = self.appearance_bits(source);
             self.world.dir_set.set_bits(target, bits);
             visual_changed = true;
@@ -878,10 +1007,33 @@ impl<'a> Vm<'a> {
         }
         let bits = self.appearance_bits(owner);
         let value = self.intern_appearance(f, fields, bits);
-        if let Some(owner) = object {
-            let mut store = self.appearances.borrow_mut();
-            store.converting.pop();
-            store.set_snapshot(owner, value.data);
+        if let Some(owner_id) = object {
+            {
+                let mut store = self.appearances.borrow_mut();
+                store.converting.pop();
+                store.set_snapshot(owner_id, value.data);
+            }
+            // Compiling a /mutable_appearance freezes its overlays/underlays into
+            // static appearances and detaches any previously aliased temporary list
+            // (dd.exe, probe overlayplanes T12, T14, T23, T31).
+            if self.is_mutable_appearance(f, owner) {
+                for list_field in [ids.overlays, ids.underlays] {
+                    if f.heap().own(owner_id, list_field).is_some_and(|v| v.tag == 0x28) {
+                        let converted = self.appearances.borrow().entries
+                            .get(value.data as usize)
+                            .and_then(|e| e.get(&list_field).copied())
+                            .filter(|v| v.tag == 0x28)
+                            .map(|v| self.lists().items(v.data))
+                            .unwrap_or_default();
+                        let next = if converted.is_empty() {
+                            Val::null()
+                        } else {
+                            Val { tag: 0x28, data: self.lists().create(converted, false) }
+                        };
+                        f.heap().set(owner_id, list_field, next);
+                    }
+                }
+            }
         }
         value
     }
@@ -976,7 +1128,8 @@ impl<'a> Vm<'a> {
 
     /// `x.appearance = value`.
     pub(crate) fn write_appearance(&self, f: &Frame, owner: u32, value: Val) {
-        let extras = self.is_mutable_appearance(f, value);
+        let extras = self.is_mutable_appearance(f, value)
+            || self.is_mutable_appearance(f, Val::object(owner));
         if matches!(value.tag, 0x29 | APPEARANCE) {
             self.copy_appearance_vars(f, owner, value, extras);
         }
@@ -991,6 +1144,9 @@ impl<'a> Vm<'a> {
     /// A var read on an appearance value. A list var gives a fresh copy, so the
     /// interned appearance cannot be edited through it.
     pub(crate) fn appearance_field(&self, value: Val, id: u32) -> Val {
+        if id == self.appearance_id() {
+            return value;
+        }
         let ids = self.appearance_var_ids();
         let own = self.appearances.borrow().entries.get(value.data as usize)
             .and_then(|m| m.get(&id).copied());
@@ -1258,9 +1414,10 @@ impl<'a> Vm<'a> {
                 Some(Ok(Val::num(self.lists().len(list) as f32)))
             }
             "Remove" => {
-                let before = self.lists().len(list);
                 self.edit_overlay_items(f, list, owner, OverlayOp::Remove, args(0));
-                Some(Ok(Val::num(f32::from(u8::from(self.lists().len(list) < before)))))
+                // dd.exe returns 0 from overlays/underlays.Remove even when an item is removed
+                // (probe overlayplanes T13, T17, T26).
+                Some(Ok(Val::num(0.0)))
             }
             "RemoveAll" => {
                 let converted: Vec<Val> = args(0).into_iter().map(|v| self.overlay_appearance(f, v).0).collect();
@@ -1476,8 +1633,8 @@ impl<'a> Vm<'a> {
         // dd.exe: a /mutable_appearance has an `override` var too (imagevars t9).
         let defaults = [
             ("dir", 2.0), ("plane", plane), ("alpha", 255.0), ("override", 0.0),
-            ("opacity", 0.0), ("pixel_x", 0.0), ("pixel_y", 0.0), ("pixel_w", 0.0),
-            ("pixel_z", 0.0),
+            ("opacity", 0.0), ("density", 0.0), ("pixel_x", 0.0), ("pixel_y", 0.0),
+            ("pixel_w", 0.0), ("pixel_z", 0.0),
         ];
         for (name, value) in defaults {
             fields.entry(self.alloc_name(name)).or_insert(Val::num(value));
@@ -1754,6 +1911,44 @@ mod view_tests {
             vm.lists().kill(list_id);
             assert!(!vm.appearance_ref_is_live(&frame, &[], app));
             assert_eq!(super::super::refcount::underflows(), 0);
+        });
+    }
+
+    #[test]
+    fn static_appearance_field_returns_self_and_blocks_field_target_fallback() {
+        use super::super::{state::{Val, field_target}, with_test_vm};
+        with_test_vm(|vm| {
+            let src = Val::object(vm.heap().alloc(4, &[]));
+            let frame = vm.standalone_frame(src, 0);
+            let app = vm.read_appearance(&frame, src);
+            assert_eq!(vm.appearance_field(app, vm.appearance_id()), app);
+            assert_eq!(vm.appearance_field_owned(&frame, app, vm.appearance_id()), app);
+            frame.set_cache(app);
+            assert_eq!(field_target(&frame), None);
+        });
+    }
+
+    #[test]
+    fn mutable_appearance_read_freezes_overlays_in_new_list_preserving_old_alias() {
+        use super::super::{state::Val, with_test_vm};
+        with_test_vm(|vm| {
+            let ma_class = vm.class_paths.iter().position(|p| p == "/mutable_appearance")
+                .expect("/mutable_appearance class") as u32;
+            let parent = Val::object(vm.heap().alloc(ma_class, &[]));
+            let child = Val::object(vm.heap().alloc(ma_class, &[]));
+            let state_id = vm.alloc_name("icon_state");
+            let overlays_id = vm.alloc_name("overlays");
+            vm.heap().set(child.data, state_id, Val { tag: 0x06, data: vm.alloc_name("em") });
+            let old_list = vm.lists().create(vec![child], false);
+            vm.heap().set(parent.data, overlays_id, Val { tag: 0x28, data: old_list });
+            let frame = vm.standalone_frame(Val::null(), 0);
+            let child_app = vm.read_appearance(&frame, child);
+            let _parent_app = vm.read_appearance(&frame, parent);
+            let new_list = vm.heap().own(parent.data, overlays_id).expect("overlays list");
+            assert_eq!(new_list.tag, 0x28);
+            assert_ne!(new_list.data, old_list);
+            assert_eq!(vm.lists().items(old_list), vec![child]);
+            assert_eq!(vm.lists().items(new_list.data), vec![child_app]);
         });
     }
 }
