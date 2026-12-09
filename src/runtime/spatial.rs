@@ -1973,4 +1973,120 @@ mod tests {
             assert_eq!(vm.world.ref_counts.borrow().stored_count(popular), 0);
         });
     }
+
+    #[test]
+    fn client_screen_images_eye_mob_statobj_and_disconnect_scrub_cleanly() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(Val::null(), 0);
+            let field = vm.alloc_name("held");
+            let loc_id = vm.alloc_name("loc");
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            vm.vm_clients.borrow_mut().push(client.data);
+            vm.init_client_builtin_fields(client);
+
+            let screen_id = vm.field_by_name(client, "screen").expect("client.screen").data;
+            let images_id = vm.field_by_name(client, "images").expect("client.images").data;
+            let movable = Val::object(vm.heap().alloc(4, &[]));
+            let datum = Val::object(vm.heap().alloc(0, &[]));
+            let mob = Val::object(vm.heap().alloc(4, &[]));
+            let img = Val::object(vm.heap().alloc(0, &[(loc_id, movable)]));
+            let holder_obj = vm.heap().alloc(0, &[]);
+            let holder_list = vm.lists().create(vec![client], false);
+
+            vm.lists().append(screen_id, &[movable, datum], &[]);
+            vm.lists().append(images_id, &[img], &[]);
+            vm.set_field_by_name(client, "mob", mob);
+            vm.set_field_by_name(client, "eye", mob);
+            vm.set_field_by_name(client, "statobj", mob);
+            vm.set_field_by_name(mob, "client", client);
+            vm.heap().set(holder_obj, field, client);
+            {
+                let mut globals = vm.world.globals.borrow_mut();
+                if globals.is_empty() { globals.push(Val::null()); }
+                globals[0] = client;
+                super::super::refcount::counted::track_add(&vm.world.ref_counts, client);
+            }
+
+            // Deleting a movable removes it from client.screen and scrubs image.loc.
+            vm.delete_object(&f, movable, 0).unwrap();
+            assert_eq!(vm.lists().items(screen_id), vec![datum]);
+            assert_eq!(vm.heap().own(img.data, loc_id), Some(Val::null()));
+
+            // Deleting a non-movable datum in client.screen scrubs its slot to null.
+            vm.delete_object(&f, datum, 0).unwrap();
+            assert_eq!(vm.lists().items(screen_id), vec![Val::null()]);
+
+            // Deleting client's mob nulls client.mob, client.eye, and client.statobj.
+            vm.delete_object(&f, mob, 0).unwrap();
+            assert_eq!(vm.field_by_name(client, "mob"), Some(Val::null()));
+            assert_eq!(vm.field_by_name(client, "eye"), Some(Val::null()));
+            assert_eq!(vm.field_by_name(client, "statobj"), Some(Val::null()));
+
+            // Disconnecting the client scrubs all surviving references to it.
+            vm.client_gone(client.data);
+            assert!(!vm.heap().exists(client.data));
+            assert_eq!(vm.world.globals.borrow()[0], Val::null());
+            assert_eq!(vm.heap().get(holder_obj, field), Some(Val::null()));
+            assert_eq!(vm.lists().items(holder_list), vec![Val::null()]);
+        });
+    }
+
+    #[test]
+    fn untracked_shrunk_tile_scrub_clears_image_loc_lists_globals_and_pending() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let loc_id = vm.alloc_name("loc");
+            let field = vm.alloc_name("held");
+            let shrunk = Val::object(tile_id(15, 15, 2));
+            let kept = Val::object(tile_id(3, 3, 1));
+
+            let img = vm.heap().alloc(0, &[(loc_id, shrunk)]);
+            let holder = vm.heap().alloc(0, &[(field, shrunk)]);
+            let keep_holder = vm.heap().alloc(0, &[(field, kept)]);
+            let lst = vm.lists().create(vec![shrunk, kept], false);
+            let al = vm.lists().create(vec![], true);
+            vm.lists().set(al, shrunk, Val::num(1.0));
+            vm.lists().set(al, Val::num(2.0), shrunk);
+            vm.lists().set(al, kept, kept);
+            {
+                let mut globals = vm.world.globals.borrow_mut();
+                if globals.is_empty() { globals.push(Val::null()); }
+                globals[0] = shrunk;
+            }
+            let mut parked = vm.standalone_frame(Val::null(), 0);
+            parked.locals = vec![shrunk, kept];
+            vm.pending.borrow_mut().push(TaskState {
+                frames: vec![Cont {
+                    code: CodeRef::Owned(std::rc::Rc::from([0x00u32])),
+                    pc: 0,
+                    stack: vec![shrunk],
+                    f: parked,
+                    proc: 0,
+                    action: ResumeAction::PushConst(shrunk),
+                    hook: None,
+                    stat_cycle: None,
+                }],
+                wake: 0,
+                winget: None,
+                prompt: None,
+            });
+
+            let keep = (10, 10, 1);
+            vm.scrub_untracked_refs(|v| is_tile_outside(v, keep));
+
+            assert_eq!(vm.heap().own(img, loc_id), Some(Val::null()));
+            assert_eq!(vm.heap().own(holder, field), Some(Val::null()));
+            assert_eq!(vm.heap().own(keep_holder, field), Some(kept));
+            assert_eq!(vm.world.globals.borrow()[0], Val::null());
+            assert_eq!(vm.lists().items(lst), vec![Val::null(), kept]);
+            assert!(vm.lists().get(al, shrunk).is_none());
+            assert_eq!(vm.lists().get(al, Val::num(2.0)), Some(Val::null()));
+            assert_eq!(vm.lists().get(al, kept), Some(kept));
+            let task = vm.pending.borrow_mut().pop_due(0).expect("parked task");
+            assert_eq!(task.frames[0].f.locals, vec![Val::null(), kept]);
+            assert_eq!(task.frames[0].stack, vec![Val::null()]);
+            assert!(matches!(task.frames[0].action, ResumeAction::PushConst(v) if v == Val::null()));
+        });
+    }
 }

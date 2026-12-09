@@ -302,7 +302,7 @@ impl Bindings {
                     .any(|m| m.column == col_id && m.default.is_some_and(&pred))
             });
             let palette_matches = !matches!(column.kind, ColKind::Palette8 | ColKind::Palette16)
-                || column.palette.values.iter().any(|&v| pred(v));
+                || column.palette.values.iter().any(|&(v, count)| count > 0 && pred(v));
             if !palette_matches && !default_matches {
                 continue;
             }
@@ -1135,5 +1135,58 @@ mod tests {
             assert_eq!(heap.own(owner, 5), Some(Val::null()));
             assert_eq!(counts.borrow().object(default_ref.data), 0);
         });
+    }
+
+    #[test]
+    fn bound_columns_on_tiles_and_objects_respect_include_tiles_and_matching() {
+        let map = TileMap::new(99, 100, 101, vec![0], Default::default(), Default::default());
+        map.resize_xy(4, 4);
+        map.grow_z(1, Proto { class: 0, area: 1 });
+        let bindings = &map.bindings;
+        let mut s = Schema::default();
+        s.classes.push(Some(Box::default()));
+        let row = s.classes[0].as_mut().unwrap();
+        for (i, &(name, kind)) in [("v_val", ColKind::Val), ("v_p8", ColKind::Palette8), ("v_p16", ColKind::Palette16)].iter().enumerate() {
+            let column = ColumnId(i as u16);
+            s.kinds.push((kind, true));
+            s.names.insert(name.into(), column);
+            s.declarations.insert((0, column));
+            row.members.push(Member { column, field: i as u32, default: None });
+            row.aliases.push((i as u32, i));
+        }
+        bindings.install(s, 1);
+
+        let tile = crate::engine::tiles::tile_id(2, 2, 1);
+        let arena_owner = 7u32;
+        let target = Val::object(42);
+        let shrunk_tile_val = Val::object(crate::engine::tiles::tile_id(2, 2, 2));
+
+        for field in 0..3u32 {
+            let m = bindings.member(0, field).unwrap();
+            bindings.store(arena_owner, m, target).unwrap();
+            map.set_own(tile, field, target);
+        }
+
+        let class_of = |id: u32| if crate::engine::tiles::is_tile(id) { map.class_of(id) } else { Some(0) };
+
+        let mut no_tiles = Vec::new();
+        bindings.find_holders_filtered(&[target], false, class_of, &mut no_tiles);
+        assert_eq!(no_tiles.len(), 3);
+        assert!(no_tiles.iter().all(|&(id, _)| id == arena_owner));
+
+        let mut with_tiles = Vec::new();
+        bindings.find_holders_filtered(&[target], true, class_of, &mut with_tiles);
+        assert_eq!(with_tiles.len(), 6);
+        assert_eq!(with_tiles.iter().filter(|&&(id, _)| id == tile).count(), 3);
+
+        // Also test untracked predicate matching on bound columns (e.g. shrunk tile refs).
+        let m0 = bindings.member(0, 0).unwrap();
+        bindings.store(arena_owner, m0, shrunk_tile_val).unwrap();
+        map.set_own(tile, 0, shrunk_tile_val);
+        let mut matched = Vec::new();
+        bindings.find_holders_matching(|v| v == shrunk_tile_val, true, class_of, &mut matched);
+        assert_eq!(matched.len(), 2);
+        assert!(matched.contains(&(arena_owner, 0)));
+        assert!(matched.contains(&(tile, 0)));
     }
 }

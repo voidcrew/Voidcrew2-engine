@@ -2135,4 +2135,59 @@ mod tests {
         map.truncate_z(2);
         check(&map);
     }
+
+    #[test]
+    fn tile_image_rows_index_and_overflow_scrub_correctly() {
+        let map = map();
+        let target = Val::object(50);
+        let other = Val::object(51);
+
+        // Exact Holder::TileImage path (define_image + specialize_image).
+        let img1 = map.define_image(1, vec![(20, target)], HashMap::new()).unwrap();
+        let img2 = map.specialize_image(img1, &[(21, other)]).unwrap();
+        assert_eq!(map.counts.borrow().object(target.data), 2);
+        let set = map.counts.borrow().holders_for(&[target]);
+        assert!(set.overflow.is_empty());
+        assert_eq!(set.images.len(), 2);
+        map.scrub_image_rows_at(&set.images, &[target]);
+        assert_eq!(map.counts.borrow().object(target.data), 0);
+        assert_eq!(map.counts.borrow().object(other.data), 1);
+
+        // Overflow path (>128 holders + TileImage sets overflow_tiles = true).
+        let popular = Val::object(52);
+        for h in 0..130u32 {
+            map.counts.borrow_mut().add_in(crate::runtime::refcount::Holder::Object(h + 100), popular);
+        }
+        let _img3 = map.define_image(1, vec![(20, popular)], HashMap::new()).unwrap();
+        let set = map.counts.borrow().holders_for(&[popular]);
+        assert_eq!(set.overflow.as_slice(), &[popular]);
+        assert!(set.overflow_tiles, "TileImage holder must set OVERFLOW_TILE on overflow");
+        map.scrub_image_rows(&[popular]);
+        assert_eq!(map.counts.borrow().object(popular.data), 130);
+        let _ = img2;
+    }
+
+    #[test]
+    fn replace_rect_and_compact_released_plane_release_and_reindex_reused_coords() {
+        let map = map();
+        let coord = tile_id(2, 2, 1);
+        let old_d = Val::object(70);
+        let new_d = Val::object(71);
+
+        map.set_own(coord, 15, old_d);
+        assert_eq!(map.counts.borrow().object(old_d.data), 1);
+        let rect = Rect { z: 1, x: 1, y: 1, w: 4, h: 4 };
+        map.replace_rect(rect, Proto { class: 1, area: 7 }, None);
+        assert_eq!(map.counts.borrow().object(old_d.data), 0);
+        assert_eq!(map.own(coord, 15), None);
+
+        // Compact released plane and reuse the exact coordinate with a new datum.
+        map.compact_released_plane(rect, Proto { class: 1, area: 7 }, 1);
+        map.set_own(coord, 15, new_d);
+        let set = map.counts.borrow().holders_for(&[new_d]);
+        assert!(set.overflow.is_empty());
+        assert_eq!(set.objects, vec![coord]);
+        map.set_own(coord, 15, Val::null());
+        assert_eq!(map.counts.borrow().object(new_d.data), 0);
+    }
 }
