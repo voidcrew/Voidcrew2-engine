@@ -99,6 +99,7 @@ impl Edges {
     pub(super) fn refresh(&mut self, vm: &Vm<'_>, memos: &HashMap<u32, Val>) {
         let lists = vm.world.dmlists.borrow();
         let assoc = vm.world.assoc.borrow();
+        let alists = vm.world.alist_ids.borrow();
         let contents = vm.world.contents.borrow();
         let proxies = vm.world.vars_proxies.borrow();
         let globals = vm.world.globals.borrow();
@@ -113,8 +114,9 @@ impl Edges {
                 values.extend(lists[id].iter().copied().filter(|v| counted::tracked(*v)));
             }
             if let Some(tree) = assoc.get(id) {
+                let alist = alists.contains(&(id as u32));
                 for (k, v) in tree.iter() {
-                    if counted::tracked(k) { values.push(k); }
+                    if alist && counted::tracked(k) { values.push(k); }
                     if counted::tracked(v) { values.push(v); }
                 }
             }

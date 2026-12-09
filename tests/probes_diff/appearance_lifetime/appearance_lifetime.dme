@@ -1,0 +1,128 @@
+/obj/appearance_lifetime_probe
+
+/proc/appearance_owner(label)
+	var/obj/appearance_lifetime_probe/a = new
+	a.name = label
+	a.icon_state = label
+	return a
+
+/proc/dropped_snapshot()
+	var/obj/a = appearance_owner("dropped snapshot")
+	var/owned = a.appearance
+	var/weak = ref(owned)
+	del(a)
+	owned = null
+	return isnull(locate(weak))
+
+/proc/held_snapshot()
+	var/obj/a = appearance_owner("still held")
+	var/owned = a.appearance
+	var/weak = ref(owned)
+	del(a)
+	return locate(weak) == owned
+
+/proc/replaced_snapshot()
+	var/obj/a = appearance_owner("before refresh")
+	var/weak = ref(a.appearance)
+	a.name = "after refresh"
+	a.icon_state = "after refresh"
+	var/before = !isnull(locate(weak))
+	var/updated = a.appearance
+	var/after = isnull(locate(weak))
+	del(a)
+	return "[before],[after],[!isnull(updated)]"
+
+/proc/equal_owner_keeps_snapshot()
+	var/obj/a = appearance_owner("shared appearance")
+	var/obj/b = appearance_owner("shared appearance")
+	var/weak = ref(a.appearance)
+	del(a)
+	var/before = !isnull(locate(weak))
+	del(b)
+	return "[before],[isnull(locate(weak))]"
+
+/proc/list_keeps_snapshot()
+	var/obj/a = appearance_owner("list owns this")
+	var/owned = a.appearance
+	var/weak = ref(owned)
+	var/list/holder = list("look"=owned)
+	owned = null
+	del(a)
+	var/before = !isnull(locate(weak))
+	holder.Cut()
+	return "[before],[isnull(locate(weak))]"
+
+/proc/list_destruction_releases_snapshot()
+	var/obj/a = appearance_owner("list will be deleted")
+	var/list/holder = list(a.appearance)
+	var/weak = ref(holder[1])
+	del(a)
+	var/before = !isnull(locate(weak) in holder)
+	del(holder)
+	return "[before],[isnull(locate(weak))]"
+
+/proc/overlay_keeps_snapshot()
+	var/obj/a = appearance_owner("live overlay")
+	var/obj/b = appearance_owner("overlay owner")
+	var/owned = a.appearance
+	var/weak = ref(owned)
+	b.overlays += owned
+	owned = null
+	del(a)
+	var/before = !isnull(locate(weak))
+	b.overlays.Cut()
+	del(b)
+	return "[before],[isnull(locate(weak))]"
+
+/proc/held_while_destroying(obj/a, weak)
+	del(a)
+	return !isnull(locate(weak))
+
+/proc/compare_while_held(owned, result)
+	return !isnull(owned) && result
+
+/proc/caller_operand_keeps_snapshot()
+	var/obj/a = appearance_owner("caller operand")
+	var/weak = ref(a.appearance)
+	return compare_while_held(a.appearance, held_while_destroying(a, weak))
+
+/proc/suspended_frame_keeps_snapshot()
+	var/obj/a = appearance_owner("parked frame")
+	var/owned = a.appearance
+	var/weak = ref(owned)
+	spawn(20)
+		world.log << "parked snapshot live: [!isnull(owned)]"
+	owned = null
+	del(a)
+	return !isnull(locate(weak))
+
+/proc/prototype_keeps_snapshot()
+	var/obj/a = appearance_owner("holds prototype")
+	a.overlays += /obj/appearance_lifetime_probe
+	var/weak = ref(a.overlays[1])
+	a.overlays.Cut()
+	del(a)
+	return !isnull(locate(weak))
+
+/proc/mutable_snapshot_expires()
+	var/mutable_appearance/a = new
+	a.name = "mutable source"
+	var/weak = ref(a.appearance)
+	del(a)
+	return isnull(locate(weak))
+
+/world/New()
+	var/list/lines = list(
+		"dropped_snapshot=[dropped_snapshot()]",
+		"held_snapshot=[held_snapshot()]",
+		"replaced_snapshot=[replaced_snapshot()]",
+		"equal_owner_keeps_snapshot=[equal_owner_keeps_snapshot()]",
+		"list_keeps_snapshot=[list_keeps_snapshot()]",
+		"list_destruction_releases_snapshot=[list_destruction_releases_snapshot()]",
+		"overlay_keeps_snapshot=[overlay_keeps_snapshot()]",
+		"caller_operand_keeps_snapshot=[caller_operand_keeps_snapshot()]",
+		"suspended_frame_keeps_snapshot=[suspended_frame_keeps_snapshot()]",
+		"prototype_keeps_snapshot=[prototype_keeps_snapshot()]",
+		"mutable_snapshot_expires=[mutable_snapshot_expires()]"
+	)
+	text2file(jointext(lines, "\n") + "\n", "oracle_appearance_lifetime.txt")

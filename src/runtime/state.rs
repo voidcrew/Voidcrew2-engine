@@ -814,6 +814,8 @@ pub(crate) struct Frame {
     pub(crate) saved_iters: Vec<IterState>,
     /// Open `try` blocks in this frame, innermost last.
     pub(crate) tries: Vec<TryFrame>,
+    /// Uncaught error in this frame has already dispatched `world/Error`.
+    pub(crate) error_reported: bool,
     /// Last `DbgFile` string id executed (`errors::NO_FILE` before any) and `DbgLine`.
     pub(crate) dbg_file: u32,
     pub(crate) dbg_line: u32,
