@@ -418,7 +418,7 @@ impl Install {
         let multiz_classes = data
             .classes
             .iter()
-            .map(|&class| image_multiz && tiles.certified.is_smoothed(&vm.class_paths[class as usize]))
+            .map(|&class| image_multiz && tiles.certified.reviewed(&vm.class_paths[class as usize]))
             .collect();
         Ok(Self {
             data,

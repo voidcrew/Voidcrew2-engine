@@ -391,6 +391,7 @@ impl Plan<'_> {
 
 pub(crate) struct Output {
     pub(crate) recipe: Option<crate::engine::recipe_bridge::Details>,
+    pub(crate) table: Option<super::super::table::TableDetails>,
     levels: Vec<LevelOutput>,
     pub(crate) hash: u64,
     pub(crate) gen_micros: u64,
@@ -605,6 +606,7 @@ impl Output {
         }
         Ok(Self {
             recipe,
+            table: None,
             levels: levels
                 .into_iter()
                 .map(LevelOutput::new)
@@ -630,8 +632,51 @@ impl Output {
             }
         }
         Ok(Self { levels: levels.into_iter().map(LevelOutput::new).collect::<Result<_,_>>()?,
-            recipe:Some(recipe), hash, gen_micros, ruin_plan_micros:0, turfs, ore:BTreeMap::new(),
+            recipe:Some(recipe), table:None, hash, gen_micros, ruin_plan_micros:0, turfs, ore:BTreeMap::new(),
             special_ore:BTreeSet::new(), river:0,caves:0, stamped:RefCell::default() })
+    }
+
+    pub(crate) fn from_table(
+        levels: Vec<emit::GeneratedLevel>,
+        hash: u64,
+        gen_micros: u64,
+        table: super::super::table::TableDetails,
+        special_ore: BTreeSet<TypeId>,
+    ) -> Result<Self, String> {
+        let mut turfs = BTreeMap::new();
+        let mut ore = BTreeMap::new();
+        for level in &levels {
+            for cell in &level.data.cells {
+                *turfs
+                    .entry(level.data.classes[usize::from(cell.class)])
+                    .or_default() += 1;
+            }
+            if let Some(col) = level.data.columns.iter().find(|c| c.name == "mineralType") {
+                for pair in col.bytes.chunks_exact(2) {
+                    let index = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
+                    if index != 0 {
+                        *ore.entry(level.mineral_types[index - 1]).or_default() += 1;
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            levels: levels
+                .into_iter()
+                .map(LevelOutput::new)
+                .collect::<Result<_, _>>()?,
+            recipe: None,
+            table: Some(table),
+            hash,
+            gen_micros,
+            ruin_plan_micros: 0,
+            turfs,
+            ore,
+            special_ore,
+            river: 0,
+            caves: 0,
+            stamped: RefCell::default(),
+        })
     }
 
     fn count(&self, kind: usize) -> usize {
@@ -733,8 +778,13 @@ impl Output {
             ("gen_ms", api::make_num(self.gen_micros as f64 / 1000.)),
             ("ruin_plan_ms", api::make_num(self.ruin_plan_micros as f64 / 1000.)),
         ];
-        if self.is_authored_recipe() && let Some(recipe) = &self.recipe {
-            fields.push(("areas", recipe.areas(cx)));
+        if self.is_authored_recipe() {
+            if let Some(recipe) = &self.recipe {
+                fields.push(("areas", recipe.areas(cx)));
+            } else if let Some(table) = &self.table {
+                fields.push(("areas", table.areas(cx)));
+                fields.push(("worker_ore", Val::num(if table.worker_ore { 1. } else { 0. })));
+            }
         }
         for (i, name) in PLAN_KINDS.iter().enumerate() {
             if *name == "connectors" && !self.is_authored_recipe() {continue;}
@@ -774,10 +824,13 @@ pub(crate) fn prepare_level(cx: &BridgeCx, job: JobHandle, index: usize, z: u16,
         let selected = out.levels.get(index).ok_or("missing planet job level")?;
         let start = std::time::Instant::now();
         let (perimeter, ordinary_air) = options.map(|opts| {
-            let details = out.recipe.as_ref()
-                .filter(|_| out.is_authored_recipe())
-                .ok_or("authored commit options require a recipe job")?;
-            details.commit_options(cx, index, &selected.level.data, opts)
+            if out.is_authored_recipe() && let Some(details) = out.recipe.as_ref() {
+                details.commit_options(cx, index, &selected.level.data, opts)
+            } else if let Some(table) = out.table.as_ref() {
+                table.commit_options(cx, index, &selected.level.data, opts)
+            } else {
+                Err("authored commit options require a recipe job".into())
+            }
         }).transpose()?.unwrap_or((None, false));
         let (data, columns) = selected.prepared.resolve(cx, &selected.level, perimeter.as_ref())?;
         let convert_ms = start.elapsed().as_secs_f64()*1000.;

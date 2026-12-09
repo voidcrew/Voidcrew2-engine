@@ -248,7 +248,7 @@ fn validate_stage_paths(node: &Node, stage: &str, paths: &emit::Paths) -> Result
 
 /// Non-mineral images store the final icon_state directly. Resolve registered
 /// junction states through the same gas and certification checks as base variants.
-fn smooth_images(
+pub(crate) fn smooth_images(
     cx: &BridgeCx,
     id: u32,
     row: &super::planet::spec::TileClass,
