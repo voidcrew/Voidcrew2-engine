@@ -51,6 +51,7 @@ impl Tile {
 
 pub(super) struct Level {
     pub smoothed_classes: BTreeSet<TypeId>,
+    pub see_through_classes: BTreeSet<TypeId>,
     pub junction_images: BTreeMap<TypeId, BTreeMap<String, u16>>,
     pub tiles: Vec<Tile>,
     pub classes: BTreeMap<TypeId, TileClass>,
@@ -162,7 +163,7 @@ pub(super) fn level(
         if image == 0
             || v.deferred
             || smooth::corner(class, v.junction)
-            || meta.vertical[i] != Vertical::Solid
+            || (meta.vertical[i] != Vertical::Solid && !spec.see_through_classes.contains(&id))
             || landing[i] != 0
         {
             plans.eager.push((i as u32, id));
