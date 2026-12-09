@@ -156,7 +156,8 @@ impl Local<'_> {
     fn flags(&mut self, vm: &Vm, tiles: &TileMap, id: u32, class: u32) -> u32 {
         let (shaft, defaults) = self.defaults.entry(class).or_insert_with(|| {
             let path = &vm.class_paths[class as usize];
-            let shaft = path.split('/').any(|part| part == "openspace");
+            let shaft =
+                path.split('/').any(|part| part == "openspace") && !tiles.see_through.is_class(class);
             let fields = vm
                 .world
                 .class_defaults
