@@ -43,6 +43,8 @@ const HELP: &str = "byond-dmb load-client --connect 127.0.0.1:PORT --clients N -
                        confirmation of an asset batch
   --timeline           add per-second received counts and bytes by type (first 1800 s of
                        each link) and every timing frame (0x0037) to each player row
+  --walk-log PATH      record each timed-walk request and client-observed delay to the next
+                       map update / position update as JSON Lines (enables 2 ms polling)
 N is 1..80. Each player holds one guest identity. Output is JSON Lines on stdout.
 Scripts repeat. One command per line. # begins a comment on its own line:
   walk north|south|east|west     turn north|south|east|west
@@ -567,6 +569,65 @@ impl Traffic {
     }
 }
 
+struct WalkLog {
+    writer: io::BufWriter<fs::File>,
+}
+
+impl WalkLog {
+    fn create(path: PathBuf) -> Result<Self, String> {
+        let file = fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self {
+            writer: io::BufWriter::with_capacity(64 * 1024, file),
+        })
+    }
+
+    fn write_row(&mut self, row: &Value) -> Result<(), String> {
+        writeln!(self.writer, "{row}").map_err(|e| e.to_string())
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        self.writer.flush().map_err(|e| e.to_string())
+    }
+}
+
+struct PendingWalk {
+    seq: u64,
+    dir: u8,
+    sent_at: Instant,
+    sent_ms: u64,
+    any_map_ms: Option<f64>,
+    any_map_kind: Option<u16>,
+}
+
+fn is_map_update_frame(typ: u16) -> bool {
+    matches!(
+        typ,
+        S2C_WORLDSTATE
+            | S2C_INVIEW
+            | S2C_CELL_REFRESH
+            | S2C_MAPGRID
+            | S2C_MAPGRID_DELTA
+            | S2C_MAPGRID_RESIZE
+    )
+}
+
+fn step_delta(prev: [Option<u16>; 2], curr: [Option<u16>; 2]) -> Option<(i32, i32)> {
+    let (Some(px), Some(py), Some(cx), Some(cy)) = (prev[0], prev[1], curr[0], curr[1]) else {
+        return None;
+    };
+    Some((i32::from(cx) - i32::from(px), i32::from(cy) - i32::from(py)))
+}
+
+fn single_step_dir(dx: i32, dy: i32) -> Option<u8> {
+    match (dx, dy) {
+        (1, 0) => Some(DIR_EAST),
+        (-1, 0) => Some(DIR_WEST),
+        (0, 1) => Some(DIR_NORTH),
+        (0, -1) => Some(DIR_SOUTH),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Stats {
     rx: Traffic,
@@ -581,6 +642,11 @@ struct Stats {
     attempted: BTreeMap<&'static str, u64>,
     sent: BTreeMap<&'static str, u64>,
     unavailable: BTreeMap<&'static str, u64>,
+    walks_sent: u64,
+    walks_map_updated: u64,
+    walks_pos_updated: u64,
+    walks_missed_map: u64,
+    walks_missed_pos: u64,
     timeline: Timeline,
 }
 
@@ -594,6 +660,11 @@ impl Stats {
         self.rtt_sum_ms += s.rtt_sum_ms;
         self.rtt_max_ms = self.rtt_max_ms.max(s.rtt_max_ms);
         self.actions += s.actions;
+        self.walks_sent += s.walks_sent;
+        self.walks_map_updated += s.walks_map_updated;
+        self.walks_pos_updated += s.walks_pos_updated;
+        self.walks_missed_map += s.walks_missed_map;
+        self.walks_missed_pos += s.walks_missed_pos;
         for (dst, src) in [
             (&mut self.attempted, &s.attempted),
             (&mut self.sent, &s.sent),
@@ -615,6 +686,13 @@ impl Stats {
             .then(|| self.rtt_sum_ms / self.rtts as f64)
             .into();
         value["rtt_max_ms"] = (self.rtts > 0).then_some(self.rtt_max_ms).into();
+        if self.walks_sent > 0 {
+            value["walks_sent"] = self.walks_sent.into();
+            value["walks_map_updated"] = self.walks_map_updated.into();
+            value["walks_pos_updated"] = self.walks_pos_updated.into();
+            value["walks_missed_map"] = self.walks_missed_map.into();
+            value["walks_missed_pos"] = self.walks_missed_pos.into();
+        }
         value["rx_by_kind"] = self.rx.by_kind();
         value["tx_by_kind"] = self.tx.by_kind();
         if details {
@@ -689,6 +767,9 @@ struct Link {
     /// Stock DreamDaemon also sends `0x00cd` mid-session (e.g. when `world.maxz` grows);
     /// answering a second one with `0x00b7` makes stock re-run `/client/New()`.
     produced: bool,
+    walk_log: Option<Rc<RefCell<WalkLog>>>,
+    pending_walks: VecDeque<PendingWalk>,
+    walk_seq: u64,
 }
 
 impl Link {
@@ -749,6 +830,9 @@ impl Link {
             page_scripts: false,
             last_window: None,
             produced: false,
+            walk_log: None,
+            pending_walks: VecDeque::new(),
+            walk_seq: 0,
         })
     }
 
@@ -771,7 +855,69 @@ impl Link {
         if let Some(log) = self.frame_log.clone() {
             next.log_frames(log)?;
         }
+        next.walk_log = self.walk_log.clone();
+        next.walk_seq = self.walk_seq;
         Ok(next)
+    }
+
+    fn finish_pending_walk(
+        &self,
+        pw: PendingWalk,
+        pos_ms: Option<f64>,
+        expired: bool,
+        teleport: bool,
+        shutdown: bool,
+        stats: &mut Stats,
+    ) -> Result<(), String> {
+        let has_map = pw.any_map_ms.is_some() || pos_ms.is_some();
+        if has_map {
+            stats.walks_map_updated += 1;
+        } else if !shutdown {
+            stats.walks_missed_map += 1;
+        }
+        if pos_ms.is_some() {
+            stats.walks_pos_updated += 1;
+        } else if !shutdown && !teleport {
+            stats.walks_missed_pos += 1;
+        }
+        if let Some(log) = &self.walk_log {
+            let row = json!({
+                "slot": self.id,
+                "seq": pw.seq,
+                "dir": pw.dir,
+                "sent_ms": pw.sent_ms,
+                "any_map_ms": pw.any_map_ms.map(|v| (v * 1000.0).round() / 1000.0),
+                "any_map_kind": pw.any_map_kind.map(|k| format!("0x{k:04x}")),
+                "pos_ms": pos_ms.map(|v| (v * 1000.0).round() / 1000.0),
+                "missed_map": !has_map && !shutdown,
+                "expired": expired,
+                "teleport": teleport,
+                "shutdown": shutdown,
+            });
+            log.borrow_mut().write_row(&row)?;
+        }
+        Ok(())
+    }
+
+    fn expire_pending_walks(&mut self, now: Instant, stats: &mut Stats) -> Result<(), String> {
+        while self
+            .pending_walks
+            .front()
+            .is_some_and(|pw| now.duration_since(pw.sent_at) >= Duration::from_secs(10))
+        {
+            if let Some(pw) = self.pending_walks.pop_front() {
+                self.finish_pending_walk(pw, None, true, false, false, stats)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_pending_walks(&mut self, now: Instant, stats: &mut Stats, clean_shutdown: bool) -> Result<(), String> {
+        while let Some(pw) = self.pending_walks.pop_front() {
+            let in_flight = clean_shutdown && now.duration_since(pw.sent_at) < Duration::from_secs(2);
+            self.finish_pending_walk(pw, None, !in_flight, false, in_flight, stats)?;
+        }
+        Ok(())
     }
 
     /// Record this link's frames in `log`, beginning with the mark of its connect.
@@ -847,6 +993,14 @@ impl Link {
             };
             let reason = body.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]]));
             return Err(format!("server quit (reason {reason:?})"));
+        }
+        if !self.pending_walks.is_empty() && is_map_update_frame(typ) {
+            for pw in &mut self.pending_walks {
+                if pw.any_map_ms.is_none() {
+                    pw.any_map_ms = Some(now.duration_since(pw.sent_at).as_secs_f64() * 1000.0);
+                    pw.any_map_kind = Some(typ);
+                }
+            }
         }
         // Payload is opaque for counted map, sound and interface messages.
         // Decrypt only the handful that drive link and window state.
@@ -980,6 +1134,32 @@ impl Link {
                 }
                 if prev[0].is_some() && self.position != prev {
                     stats.timeline.moved(now.duration_since(self.started));
+                    if !self.pending_walks.is_empty()
+                        && let Some((dx, dy)) = step_delta(prev, self.position)
+                    {
+                        if let Some(moved_dir) = single_step_dir(dx, dy) {
+                            if let Some(idx) = self.pending_walks.iter().position(|pw| pw.dir == moved_dir) {
+                                for _ in 0..idx {
+                                    if let Some(skipped) = self.pending_walks.pop_front() {
+                                        self.finish_pending_walk(skipped, None, false, false, false, stats)?;
+                                    }
+                                }
+                                if let Some(matched) = self.pending_walks.pop_front() {
+                                    let pos_ms = now.duration_since(matched.sent_at).as_secs_f64() * 1000.0;
+                                    self.finish_pending_walk(matched, Some(pos_ms), false, false, false, stats)?;
+                                }
+                            }
+                        } else if dx.abs() + dy.abs() <= 4 {
+                            while let Some(pw) = self.pending_walks.pop_front() {
+                                let pos_ms = now.duration_since(pw.sent_at).as_secs_f64() * 1000.0;
+                                self.finish_pending_walk(pw, Some(pos_ms), false, false, false, stats)?;
+                            }
+                        } else {
+                            while let Some(pw) = self.pending_walks.pop_front() {
+                                self.finish_pending_walk(pw, None, false, true, false, stats)?;
+                            }
+                        }
+                    }
                 }
             }
             C2S_SYNC_MARKER => self.send(C2S_IDLE_REPLY, &body)?,
@@ -1134,7 +1314,8 @@ impl Link {
                         }
                         stats.timeline.frame(frame.typ, len, now.duration_since(self.started));
                         before = after;
-                        self.receive(frame, now, stats)?;
+                        let rx_now = Instant::now();
+                        self.receive(frame, rx_now, stats)?;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -1142,6 +1323,7 @@ impl Link {
                 Err(e) => return Err(e.to_string()),
             }
         }
+        self.expire_pending_walks(now, stats)?;
         if !stats.ready && now.duration_since(self.started) >= Duration::from_secs(180) {
             return Err("did not receive player binding within 180s".into());
         }
@@ -1326,7 +1508,27 @@ impl Link {
                         if let (Some(dir), Some(time)) = (pending.walk_dir, write_start) {
                             let sent_ms = time.duration_since(std::time::UNIX_EPOCH)
                                 .map_err(|e| e.to_string())?.as_millis() as u64;
-                            emit(json!({"event": "walk_input", "slot": self.id, "dir": dir, "sent_ms": sent_ms}))?;
+                            if self.walk_log.is_some() {
+                                if self.position[0].is_some() {
+                                    self.walk_seq += 1;
+                                    stats.walks_sent += 1;
+                                    self.pending_walks.push_back(PendingWalk {
+                                        seq: self.walk_seq,
+                                        dir,
+                                        sent_at: Instant::now(),
+                                        sent_ms,
+                                        any_map_ms: None,
+                                        any_map_kind: None,
+                                    });
+                                    while self.pending_walks.len() > 64 {
+                                        if let Some(old) = self.pending_walks.pop_front() {
+                                            self.finish_pending_walk(old, None, true, false, false, stats)?;
+                                        }
+                                    }
+                                }
+                            } else {
+                                emit(json!({"event": "walk_input", "slot": self.id, "dir": dir, "sent_ms": sent_ms}))?;
+                            }
                         }
                         self.output.pop_front();
                         self.record(now, false, typ, len, None)?;
@@ -1361,6 +1563,9 @@ fn visit_end(label: &str, link: &Link, reason: &str, start: Instant) -> Result<(
 
 impl Player {
     fn disconnect(&mut self, reason: String, start: Instant) -> Result<(), String> {
+        if let Some(link) = &mut self.link {
+            let _ = link.flush_pending_walks(Instant::now(), &mut self.stats, false);
+        }
         emit(json!({"event":"disconnect","player":self.label,"elapsed_s":start.elapsed().as_secs_f64(),"reason":reason}))?;
         self.reason = Some(reason);
         self.link = None;
@@ -1461,6 +1666,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut stop_file = None;
     let mut picture_path = None;
     let mut sequence_path = None;
+    let mut walk_log_path = None;
     let mut timeline = false;
     let mut bodies = false;
     let mut page_scripts = false;
@@ -1495,6 +1701,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--stop-file" => stop_file = Some(PathBuf::from(value)),
             "--picture" => picture_path = Some(PathBuf::from(value)),
             "--sequence" => sequence_path = Some(PathBuf::from(value)),
+            "--walk-log" => walk_log_path = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option {arg}")),
         }
     }
@@ -1523,7 +1730,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         return Err("--bodies requires --sequence".into());
     }
     let track_verbs = script.iter().any(|a| matches!(a, Action::Key { .. }));
-    let fast_poll = track_verbs || script.iter().any(|a| matches!(a, Action::Idle(d) if *d < Duration::from_millis(100)));
+    let fast_poll = track_verbs
+        || walk_log_path.is_some()
+        || script.iter().any(|a| matches!(a, Action::Idle(d) if *d < Duration::from_millis(100)));
     let gap = ramp
         .map_or(Duration::from_millis(500), |r| {
             r / count.saturating_sub(1).max(1) as u32
@@ -1539,6 +1748,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             if bodies { log.keep_bodies(); }
             Rc::new(RefCell::new(log))
         }))
+        .transpose()?;
+    let walk_log = walk_log_path
+        .map(|path| WalkLog::create(path).map(|log| Rc::new(RefCell::new(log))))
         .transpose()?;
     emit(
         json!({"event":"start","connect":addr.to_string(),"requested":count,"login_gap_s":gap.as_secs_f64(),
@@ -1572,6 +1784,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                         link.appearance_bodies.get_or_insert_with(BTreeMap::new);
                     }
                     link.page_scripts = page_scripts;
+                    link.walk_log = walk_log.clone();
                     (Some(link), None)
                 }
                 Err(e) => (None, Some(format!("connect: {e}"))),
@@ -1608,9 +1821,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(if fast_poll { 2 } else { 10 }));
     }
+    let shutdown_now = Instant::now();
     for p in &mut players {
+        if let Some(link) = &mut p.link {
+            link.flush_pending_walks(shutdown_now, &mut p.stats, true)?;
+        }
         // A replaced link the server never ended still counts its traffic.
-        for (_, stats) in std::mem::take(&mut p.replaced) {
+        for (mut old_link, mut stats) in std::mem::take(&mut p.replaced) {
+            let _ = old_link.flush_pending_walks(shutdown_now, &mut stats, true);
             p.stats.add(&stats);
         }
         let visits = p.link.as_ref().map(|link| link.visit);
@@ -1618,6 +1836,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "visits":visits,"disconnect_reason":p.reason});
         p.stats.insert(&mut row, true);
         emit(row)?;
+    }
+    if let Some(log) = &walk_log {
+        log.borrow_mut().flush()?;
     }
     report("summary", &players, start, count)?;
     if players.len() != count || players.iter().any(|p| p.reason.is_some() || !p.stats.ready) {
@@ -2126,5 +2347,86 @@ mod tests {
         let end = rows.iter().find(|r| r.0 == 1 && r.1 == "end").expect("the replaced link's end is recorded");
         assert!(end.2.contains("reason Some(3)"), "{end:?}");
         assert_eq!(join_frames(&rows, 1), join_frames(&rows, 2));
+    }
+
+    #[test]
+    fn walk_log_tracks_single_coalesced_teleport_and_missed_updates() {
+        use crate::net::cipher::encrypt_body;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let t0 = Instant::now();
+        let mut link = Link::connect(listener.local_addr().unwrap(), 7, t0).unwrap();
+        let path = std::env::temp_dir().join(format!("rustyond-walklog-{}.ndjson", std::process::id()));
+        let log = Rc::new(RefCell::new(WalkLog::create(path.clone()).unwrap()));
+        link.walk_log = Some(log.clone());
+        link.position = [Some(10), Some(10)];
+        let mut stats = Stats::default();
+
+        let make_ws = |x: Option<u16>, y: Option<u16>, key: u32| {
+            let mut flags = 0u8;
+            let mut w = Writer::new();
+            if x.is_some() { flags |= 0x02; }
+            if y.is_some() { flags |= 0x04; }
+            w.u8(flags);
+            if let Some(xv) = x { w.u16le(xv).u16le(0); }
+            if let Some(yv) = y { w.u16le(yv).u16le(0); }
+            Frame::new(S2C_WORLDSTATE, encrypt_body(&w.finish(), key))
+        };
+
+        // 1. Single step east: S2C_INVIEW at +25ms, S2C_WORLDSTATE (+1 X) at +60ms.
+        link.pending_walks.push_back(PendingWalk {
+            seq: 1, dir: DIR_EAST, sent_at: t0, sent_ms: 1000, any_map_ms: None, any_map_kind: None,
+        });
+        stats.walks_sent += 1;
+        link.receive(Frame::new(S2C_INVIEW, vec![0; 4]), t0 + Duration::from_millis(25), &mut stats).unwrap();
+        link.receive(make_ws(Some(11), None, link.key), t0 + Duration::from_millis(60), &mut stats).unwrap();
+        assert!(link.pending_walks.is_empty());
+
+        // 2. Coalesced two-step move (north + west) answered together at +180ms.
+        link.pending_walks.push_back(PendingWalk {
+            seq: 2, dir: DIR_NORTH, sent_at: t0 + Duration::from_millis(100), sent_ms: 1100, any_map_ms: None, any_map_kind: None,
+        });
+        link.pending_walks.push_back(PendingWalk {
+            seq: 3, dir: DIR_WEST, sent_at: t0 + Duration::from_millis(200), sent_ms: 1200, any_map_ms: None, any_map_kind: None,
+        });
+        stats.walks_sent += 2;
+        link.receive(make_ws(Some(10), Some(11), link.key), t0 + Duration::from_millis(280), &mut stats).unwrap();
+        assert!(link.pending_walks.is_empty());
+
+        // 3. Large teleport (+50 X) does not forge a walk latency.
+        link.pending_walks.push_back(PendingWalk {
+            seq: 4, dir: DIR_SOUTH, sent_at: t0 + Duration::from_millis(300), sent_ms: 1300, any_map_ms: None, any_map_kind: None,
+        });
+        stats.walks_sent += 1;
+        link.receive(make_ws(Some(60), None, link.key), t0 + Duration::from_millis(310), &mut stats).unwrap();
+        assert!(link.pending_walks.is_empty());
+
+        // 4. Unanswered walk expires after 10s as missed_map.
+        link.pending_walks.push_back(PendingWalk {
+            seq: 5, dir: DIR_EAST, sent_at: t0 + Duration::from_millis(400), sent_ms: 1400, any_map_ms: None, any_map_kind: None,
+        });
+        stats.walks_sent += 1;
+        link.expire_pending_walks(t0 + Duration::from_secs(11), &mut stats).unwrap();
+        assert!(link.pending_walks.is_empty());
+
+        log.borrow_mut().flush().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let rows: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0]["any_map_ms"].as_f64(), Some(25.0));
+        assert_eq!(rows[0]["pos_ms"].as_f64(), Some(60.0));
+        assert_eq!(rows[0]["missed_map"].as_bool(), Some(false));
+        assert_eq!(rows[1]["pos_ms"].as_f64(), Some(180.0));
+        assert_eq!(rows[2]["pos_ms"].as_f64(), Some(80.0));
+        assert_eq!(rows[3]["teleport"].as_bool(), Some(true));
+        assert!(rows[3]["pos_ms"].is_null());
+        assert_eq!(rows[4]["missed_map"].as_bool(), Some(true));
+        assert_eq!(rows[4]["expired"].as_bool(), Some(true));
+        assert_eq!(stats.walks_sent, 5);
+        assert_eq!(stats.walks_map_updated, 4);
+        assert_eq!(stats.walks_pos_updated, 3);
+        assert_eq!(stats.walks_missed_map, 1);
+        assert_eq!(stats.walks_missed_pos, 1);
     }
 }
