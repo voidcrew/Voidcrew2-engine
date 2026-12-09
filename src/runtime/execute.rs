@@ -5582,6 +5582,11 @@ impl<'a> Vm<'a> {
                         self.lists().kill(v.data);
                         self.scrub_deleted_refs(&[v]);
                         self.settle_zero_queue_in_frame(f, stack);
+                    } else if v.tag == PIXELS {
+                        if self.delete_icon(v.data) {
+                            self.exec.record_hard_deletes(&[v]);
+                            self.scrub_untracked_refs(|val| val == v);
+                        }
                     } else if matches!(v.tag, 0x06 | 0x2A | 0x20 | 0x08..=0x0B) {
                         // del of a number, text or typepath (OPCODES 0x00c; dd.exe,
                         // probe `worldfix`).
