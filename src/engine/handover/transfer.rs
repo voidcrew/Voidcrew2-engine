@@ -1025,7 +1025,55 @@ fn reach(
     }
 }
 
-/// Check if a list value is composed solely of pure constants (no objects, no tiles, no icons)
+/// Encode a pure-constant `/image` or `/mutable_appearance` (no references to atoms/datums)
+/// as `["MA", class, [[field, val], ...]]` so static image caches (`atvcover`, `lighttile_designs`)
+/// materialize identically in a cold live world.
+fn encode_pure_image(cap: &mut Cap, oid: u32, depth: u8, budget: &mut usize) -> Option<Value> {
+    if depth == 0 || *budget == 0 || is_tile(oid) || cap.obj_ix.contains_key(&oid) {
+        return None;
+    }
+    let cx = cap.cx;
+    let heap = cx.frame.heap();
+    let lists = cx.frame.lists();
+    let class = heap.class_of(oid)?;
+    if heap.kind_of(oid) != 0x0d && !cx.vm.is_image_family(class) {
+        return None;
+    }
+    let skip: HashSet<u32> = [
+        "type", "vars", "_listen_lookup", "_signal_procs", "datum_flags", "gc_destroyed",
+        "tag", "parent_type", "locs", "verbs",
+    ]
+    .iter()
+    .flat_map(|name| cx.vm.string_ids(name))
+    .collect();
+    let mut scratch = Vec::new();
+    heap.own_fields(oid, &mut scratch);
+    if scratch.len() > *budget {
+        return None;
+    }
+    *budget -= scratch.len();
+    let mut cfg = Vec::with_capacity(scratch.len());
+    for (fid, v) in scratch {
+        if skip.contains(&fid) {
+            continue;
+        }
+        let enc = match v.tag {
+            0 | NUM | 0x06 | 0x0d | 0x27 | 0x08..=0x0b | 0x0c | 0x20 | 0x24 | 0x26 | 0x3b | 0x3e
+            | 0x3f | 0x59 | APPEARANCE | VEC_TAG | PIXLOC_TAG => cap.value(v),
+            LIST if v.data != NONE && lists.is_live(v.data) => {
+                let pl = encode_pure_list(cap, v.data, depth - 1, budget)?;
+                json!(["PL", pl])
+            }
+            OBJ => encode_pure_image(cap, v.data, depth - 1, budget)?,
+            _ => return None,
+        };
+        cfg.push(json!([cap.field(fid), enc]));
+    }
+    cap.used_classes.insert(class);
+    Some(json!(["MA", class, cfg]))
+}
+
+/// Check if a list value is composed solely of pure constants (or pure images/lists)
 /// so a cold `var/static/list` global slot can be safely materialized if null in the live world.
 fn encode_pure_list(cap: &mut Cap, l: u32, depth: u8, budget: &mut usize) -> Option<Value> {
     if depth == 0 || *budget == 0 {
@@ -1043,9 +1091,10 @@ fn encode_pure_list(cap: &mut Cap, l: u32, depth: u8, budget: &mut usize) -> Opt
     *budget -= items_raw.len() + pairs_raw.len();
     let enc_val = |v: Val, cap: &mut Cap, budget: &mut usize| -> Option<Value> {
         match v.tag {
-            0 | NUM | 0x06 | 0x0d | 0x27 | 0x08..=0x0b | 0x20 | 0x24 | 0x26 | 0x3b | 0x3e
+            0 | NUM | 0x06 | 0x0d | 0x27 | 0x08..=0x0b | 0x0c | 0x20 | 0x24 | 0x26 | 0x3b | 0x3e
             | 0x3f | 0x59 => Some(cap.value(v)),
             LIST if v.data != NONE => encode_pure_list(cap, v.data, depth - 1, budget).map(|sub| json!(["PL", sub])),
+            OBJ if !is_tile(v.data) => encode_pure_image(cap, v.data, depth - 1, budget),
             _ => None,
         }
     };
@@ -1115,13 +1164,22 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
     let gname = s0.get(1)?.as_str()?;
     let gslot = s0.get(2)?.as_u64()? as usize;
 
-    // 1. Direct static global pure-constant list (e.g. proc-local var/static/list/...)
+    // 1. Direct static global pure-constant list or image (e.g. proc-local var/static/list/..., atvcover)
     if steps.len() == 1 {
-        if let Node::List(l) = n {
-            let mut budget = 512;
-            if let Some(encoded) = encode_pure_list(cap, l, 6, &mut budget) {
-                return Some(json!({"kind": "static_global", "slot": gslot, "name": gname, "val": encoded}));
+        match n {
+            Node::List(l) => {
+                let mut budget = 512;
+                if let Some(encoded) = encode_pure_list(cap, l, 6, &mut budget) {
+                    return Some(json!({"kind": "static_global", "slot": gslot, "name": gname, "val": ["PL", encoded]}));
+                }
             }
+            Node::Obj(oid) => {
+                let mut budget = 128;
+                if let Some(encoded) = encode_pure_image(cap, oid, 4, &mut budget) {
+                    return Some(json!({"kind": "static_global", "slot": gslot, "name": gname, "val": encoded}));
+                }
+            }
+            Node::Res(_) => {}
         }
         return None;
     }
@@ -1170,9 +1228,13 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
                 if has_obj {
                     continue;
                 }
-                let mut budget = 256;
-                if let Some(pl) = encode_pure_list(cap, v.data, 4, &mut budget) {
-                    cfg.push(json!([cap.field(fid), ["PL", pl]]));
+                if cap.from_known.contains(&Node::List(v.data)) {
+                    cfg.push(json!([cap.field(fid), ["x", cap.ext(Node::List(v.data))]]));
+                } else {
+                    let mut budget = 256;
+                    if let Some(pl) = encode_pure_list(cap, v.data, 4, &mut budget) {
+                        cfg.push(json!([cap.field(fid), ["PL", pl]]));
+                    }
                 }
                 continue;
             }
@@ -1541,6 +1603,14 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let first = &area.0[0];
     let origin = (i64::from(first.x0), i64::from(first.y0), i64::from(first.z));
 
+    let strip_fields: Vec<(String, String)> = text_list(cx, &spec, "strip_fields")
+        .into_iter()
+        .filter_map(|s| {
+            let (c, f) = s.split_once('.')?;
+            Some((c.to_owned(), f.to_owned()))
+        })
+        .collect();
+    let no_follow_ids: HashSet<u32> = no_follow.iter().flat_map(|n| cx.vm.string_ids(n)).collect();
     let from = reach(cx, &area, origin, border_radius, &w.owned, &w.owned_lists, &anchors);
     let (mut taken_objects, mut taken_lists) = (0u64, 0u64);
     {
@@ -1557,7 +1627,25 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             match n {
                 Node::Obj(id) => {
                     heap.own_fields(id, &mut fields);
-                    values.extend(fields.iter().map(|&(_, v)| v));
+                    let atom = w.rect_level.contains(&id);
+                    let cname_opt = (!strip_fields.is_empty())
+                        .then(|| heap.class_of(id).map(|c| class_name(cx, c)))
+                        .flatten();
+                    for &(fid, v) in &fields {
+                        if !atom && no_follow_ids.contains(&fid) {
+                            continue;
+                        }
+                        if let Some(cname) = cname_opt.as_deref() {
+                            let fname = cx.vm.string_of(fid);
+                            if strip_fields
+                                .iter()
+                                .any(|(sc, sf)| sf == &fname && super::rules::class_matches(cname, sc))
+                            {
+                                continue;
+                            }
+                        }
+                        values.push(v);
+                    }
                 }
                 Node::List(l) => {
                     lists.with_positions(l, |items| {
@@ -1606,13 +1694,6 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .0
         .iter()
         .map(|r| (i64::from(r.z), i64::from(r.x0), i64::from(r.y0), i64::from(r.x1), i64::from(r.y1)))
-        .collect();
-    let strip_fields: Vec<(String, String)> = text_list(cx, &spec, "strip_fields")
-        .into_iter()
-        .filter_map(|s| {
-            let (c, f) = s.split_once('.')?;
-            Some((c.to_owned(), f.to_owned()))
-        })
         .collect();
     let strip_out_classes = text_list(cx, &spec, "strip_out_classes");
     let mut cap = Cap {
@@ -1947,13 +2028,20 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         }
     }
 
-    // Capture post-mark overlay/signal deltas applied onto /turf/template_noop tiles (e.g. decals on noop sand).
+    // Capture post-mark overlay/trait/lighting/signal deltas applied onto /turf/template_noop tiles.
     let mut noop_deltas: Vec<Value> = Vec::new();
     if !noop_turfs.is_empty() {
         let pre_turfs = cx.vm.engine.handover.pre_turf_state.borrow();
         let overlays_id = cx.vm.special_list_ids()[0];
         let managed_id = cx.vm.string_ids("managed_overlays").first().copied();
         let baseturfs_id = cx.vm.string_ids("baseturfs").first().copied();
+        let dyn_lum_id = cx.vm.string_ids("dynamic_lumcount").first().copied();
+        let traits_id = cx.vm.string_ids("_status_traits").first().copied();
+        let light_on_id = cx.vm.string_ids("light_on").first().copied();
+        let light_range_id = cx.vm.string_ids("light_range").first().copied();
+        let light_power_id = cx.vm.string_ids("light_power").first().copied();
+        let light_color_id = cx.vm.string_ids("light_color").first().copied();
+        let light_changed_id = cx.vm.string_ids("rd_light_changed_at").first().copied();
         let mut noop_new_listeners: HashSet<(u32, u32)> = HashSet::new();
         let mut sorted_noops: Vec<u32> = noop_turfs.iter().copied().collect();
         sorted_noops.sort_unstable();
@@ -1962,6 +2050,7 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             let pre_ov_len = pre.map_or(0, |p| p.overlays_len);
             let pre_managed = pre.map_or_else(Val::null, |p| p.managed_overlays);
             let pre_baseturfs = pre.map_or_else(Val::null, |p| p.baseturfs);
+            let pre_dyn_lum = pre.map_or(0.0, |p| p.dynamic_lumcount);
             // Outside listeners attached to this noop turf since mark (e.g. /datum/element/decal).
             for &fid in &listen_ids {
                 if let Some(v) = heap.own(tid, fid)
@@ -2038,10 +2127,81 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             } else {
                 Value::Null
             };
-            if (!new_ov.is_empty() || !new_managed.is_null() || !new_baseturfs.is_null())
+            let cur_dyn_lum = dyn_lum_id
+                .and_then(|fid| heap.own(tid, fid))
+                .filter(|v| v.tag == NUM)
+                .map_or(0.0, |v| v.as_f32());
+            let delta_dyn = cur_dyn_lum - pre_dyn_lum;
+            let new_dyn = if delta_dyn.abs() > 1e-6 { json!(f64::from(delta_dyn)) } else { Value::Null };
+            let mut new_traits: Vec<Value> = Vec::new();
+            if let Some(tfid) = traits_id
+                && let Some(tv) = heap.own(tid, tfid)
+                && tv.tag == LIST
+                && tv.data != NONE
+                && lists.is_live(tv.data)
+            {
+                for (tk, sv) in lists.values_of(tv.data) {
+                    if tk.tag != 0x06 {
+                        continue;
+                    }
+                    let ks = cx.vm.string_of(tk.data);
+                    if pre.is_some_and(|p| p.status_traits.contains(&ks)) {
+                        continue;
+                    }
+                    if sv.tag == LIST && sv.data != NONE && lists.is_live(sv.data) {
+                        let items: Vec<Value> = lists
+                            .with_positions(sv.data, <[Val]>::to_vec)
+                            .into_iter()
+                            .map(|v| cap.value(v))
+                            .collect();
+                        new_traits.push(json!([cap.value(tk), items]));
+                    } else {
+                        new_traits.push(json!([cap.value(tk), [cap.value(sv)]]));
+                    }
+                }
+            }
+            let new_traits_val = if new_traits.is_empty() { Value::Null } else { Value::Array(new_traits) };
+            let cur_lon = light_on_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
+            let cur_lrange = light_range_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
+            let cur_lpower = light_power_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
+            let cur_lcolor = light_color_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
+            let cur_lchg = light_changed_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
+            let light_changed = pre.is_some_and(|p| {
+                cur_lon != p.light_on
+                    || cur_lrange != p.light_range
+                    || cur_lpower != p.light_power
+                    || cur_lcolor != p.light_color
+            });
+            let new_light_val = if light_changed {
+                json!([
+                    cap.value(cur_lon),
+                    cap.value(cur_lrange),
+                    cap.value(cur_lpower),
+                    cap.value(cur_lcolor),
+                    cap.value(cur_lchg),
+                ])
+            } else {
+                Value::Null
+            };
+            if (!new_ov.is_empty()
+                || !new_managed.is_null()
+                || !new_baseturfs.is_null()
+                || !new_dyn.is_null()
+                || !new_traits_val.is_null()
+                || !new_light_val.is_null())
                 && let Some((plane, dx, dy)) = area.relative(tid)
             {
-                noop_deltas.push(json!([plane, dx, dy, new_ov, new_managed, new_baseturfs]));
+                noop_deltas.push(json!([
+                    plane,
+                    dx,
+                    dy,
+                    new_ov,
+                    new_managed,
+                    new_baseturfs,
+                    new_dyn,
+                    new_traits_val,
+                    new_light_val,
+                ]));
             }
         }
         // Emit `_signal_procs` for outside listeners attached to noop turfs since mark.
@@ -2068,8 +2228,8 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         }
     }
 
-    // Capture lazy class/proc `var/static/list/` globals initialized from null -> pure list during build
-    // (e.g. /obj/item/melee/flyswatter.splattable, /turf/open/floor/mineral/plastitanium.icons).
+    // Capture lazy class/proc `var/static/` globals initialized from null -> pure list or pure image during build
+    // (e.g. /obj/item/melee/flyswatter.splattable, lighttile_designs, /obj/vehicle/ridden/atv.atvcover).
     let mut init_static_globals: Vec<Value> = Vec::new();
     {
         let null_at_mark: Vec<usize> = {
@@ -2078,21 +2238,29 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             v
         };
         let globals_ref = cx.frame.world.globals.borrow();
-        let candidates: Vec<(usize, u32)> = null_at_mark
+        let candidates: Vec<(usize, Val)> = null_at_mark
             .into_iter()
             .filter_map(|slot| {
                 let v = *globals_ref.get(slot)?;
                 if v.tag == LIST && v.data != NONE && lists.is_live(v.data) && !w.owned_lists.contains(&v.data) {
-                    Some((slot, v.data))
+                    Some((slot, v))
+                } else if v.tag == OBJ && !is_tile(v.data) && !w.owned.contains(&v.data) {
+                    Some((slot, v))
                 } else {
                     None
                 }
             })
             .collect();
         drop(globals_ref);
-        for (slot, lid) in candidates {
+        for (slot, v) in candidates {
             let mut budget = 2048;
-            if let Some(encoded) = encode_pure_list(&mut cap, lid, 4, &mut budget) {
+            if v.tag == LIST {
+                if let Some(encoded) = encode_pure_list(&mut cap, v.data, 4, &mut budget) {
+                    init_static_globals.push(json!([slot, ["PL", encoded]]));
+                }
+            } else if v.tag == OBJ
+                && let Some(encoded) = encode_pure_image(&mut cap, v.data, 4, &mut budget)
+            {
                 init_static_globals.push(json!([slot, encoded]));
             }
         }
@@ -2512,16 +2680,23 @@ impl Inst<'_, '_, '_> {
                     if let Some(class) = a.get(1).and_then(Value::as_u64).map(|c| c as u32) {
                         let type_field = self.cx.vm.type_field;
                         let heap = self.cx.frame.heap();
-                        let id = heap.alloc(class, &[(type_field, Val { tag: 0x08, data: class })]);
+                        let class_tag = self.cx.frame.world.class_tags.get(class as usize).copied().unwrap_or(0x0d);
+                        let id = heap.alloc(class, &[(type_field, Val { tag: class_tag, data: class })]);
+                        self.cx.frame.world.dir_set.init_image_family(id, class);
+                        let target = Val::object(id);
+                        let mut frame = self.cx.vm.standalone_frame(target, self.cx.depth);
                         if let Some(cfgs) = a.get(2).and_then(Value::as_array) {
                             for pair in cfgs {
                                 if let Some(fid) = self.field(&pair[0]) {
                                     let fv = self.decode_coa_val(&pair[1]);
-                                    heap.set(id, fid, fv);
+                                    frame.set_cache(target);
+                                    if self.cx.vm.assign(&mut frame, Var::Field(fid), fv, self.cx.depth).is_err() {
+                                        heap.set(id, fid, fv);
+                                    }
                                 }
                             }
                         }
-                        return Val::object(id);
+                        return target;
                     }
                 }
                 _ => {}
@@ -3612,8 +3787,13 @@ fn materialize_auto_coa(
         {
             let cur = inst.cx.frame.world.globals.borrow().get(slot as usize).copied().unwrap_or_else(Val::null);
             if cur.tag == 0 {
-                let val = inst.decode_pure_list(&coa["val"]);
-                if set_global_tracked(inst.cx, slot as usize, val) {
+                let raw = &coa["val"];
+                let val = if raw.as_array().and_then(|a| a.first()).and_then(Value::as_str).is_some() {
+                    inst.decode_coa_val(raw)
+                } else {
+                    inst.decode_pure_list(raw)
+                };
+                if val.tag != 0 && set_global_tracked(inst.cx, slot as usize, val) {
                     inst.exts[i] = val;
                 }
             }
@@ -4009,23 +4189,38 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         }
     }
 
-    // Apply lazy class/proc `var/static/list/` globals initialized during build (only if still null in live).
+    // Apply lazy class/proc `var/static/` globals initialized during build (only if still null in live).
     for row in rows("init_static_globals") {
         if let Some(slot) = row[0].as_u64() {
             let slot = slot as usize;
             let is_null = f.world.globals.borrow().get(slot).is_some_and(|v| v.tag == 0);
             if is_null {
-                let lv = inst.decode_pure_list(&row[1]);
-                set_global_tracked(cx, slot, lv);
+                let raw = &row[1];
+                let lv = if raw.as_array().and_then(|a| a.first()).and_then(Value::as_str).is_some() {
+                    inst.decode_coa_val(raw)
+                } else {
+                    inst.decode_pure_list(raw)
+                };
+                if lv.tag != 0 {
+                    set_global_tracked(cx, slot, lv);
+                }
             }
         }
     }
 
-    // Apply overlay, managed_overlays, and baseturfs deltas added to /turf/template_noop tiles during build.
+    // Apply overlay, managed_overlays, baseturfs, dynamic_lumcount, _status_traits, and light deltas
+    // added to /turf/template_noop tiles during build.
     if !rows("noop_deltas").is_empty() {
         let overlays_id = cx.vm.special_list_ids()[0];
         let managed_id = cx.vm.string_ids("managed_overlays").first().copied();
         let baseturfs_id = cx.vm.string_ids("baseturfs").first().copied();
+        let dyn_lum_id = cx.vm.string_ids("dynamic_lumcount").first().copied();
+        let traits_id = cx.vm.string_ids("_status_traits").first().copied();
+        let light_on_id = cx.vm.string_ids("light_on").first().copied();
+        let light_range_id = cx.vm.string_ids("light_range").first().copied();
+        let light_power_id = cx.vm.string_ids("light_power").first().copied();
+        let light_color_id = cx.vm.string_ids("light_color").first().copied();
+        let light_changed_id = cx.vm.string_ids("rd_light_changed_at").first().copied();
         for row in rows("noop_deltas") {
             let plane = row[0].as_u64().unwrap_or(0) as usize;
             let dx = row[1].as_i64().unwrap_or(0) as i32;
@@ -4097,6 +4292,69 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 let nb = inst.decode_coa_val(bt_val);
                 if nb.tag != 0 {
                     heap.set(tid, btid, nb);
+                }
+            }
+            if let Some(dyn_val) = row.get(6).and_then(Value::as_f64)
+                && let Some(dlid) = dyn_lum_id
+            {
+                let cur = heap.own(tid, dlid).filter(|v| v.tag == NUM).map_or(0.0, |v| v.as_f32());
+                heap.set(tid, dlid, Val::num(cur + dyn_val as f32));
+            }
+            if let Some(tr_arr) = row.get(7).and_then(Value::as_array)
+                && let Some(tfid) = traits_id
+            {
+                let tmap = match heap.own(tid, tfid) {
+                    Some(v) if v.tag == LIST && v.data != NONE && lists.is_live(v.data) => v.data,
+                    _ => {
+                        let l = lists.create(Vec::new(), false);
+                        heap.set(tid, tfid, Val { tag: LIST, data: l });
+                        l
+                    }
+                };
+                for pair in tr_arr {
+                    let Some(pa) = pair.as_array() else { continue };
+                    let k = inst.val(&pa[0]);
+                    let srcs: Vec<Val> = pa
+                        .get(1)
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().map(|v| inst.val(v)).collect())
+                        .unwrap_or_default();
+                    match lists.get(tmap, k) {
+                        Some(cur) if cur.tag == LIST && cur.data != NONE && lists.is_live(cur.data) => {
+                            let existing = lists.with_positions(cur.data, <[Val]>::to_vec);
+                            let add: Vec<Val> = srcs.into_iter().filter(|s| !existing.contains(s)).collect();
+                            if !add.is_empty() {
+                                lists.append(cur.data, &add, &[]);
+                            }
+                        }
+                        _ => {
+                            let sl = lists.create(srcs, false);
+                            lists.set(tmap, k, Val { tag: LIST, data: sl });
+                        }
+                    }
+                }
+            }
+            if let Some(la) = row.get(8).and_then(Value::as_array)
+                && la.len() >= 5
+            {
+                if let Some(fid) = light_on_id {
+                    heap.set(tid, fid, inst.val(&la[0]));
+                }
+                if let Some(fid) = light_range_id {
+                    heap.set(tid, fid, inst.val(&la[1]));
+                }
+                if let Some(fid) = light_power_id {
+                    heap.set(tid, fid, inst.val(&la[2]));
+                }
+                if let Some(fid) = light_color_id {
+                    heap.set(tid, fid, inst.val(&la[3]));
+                }
+                if let Some(fid) = light_changed_id {
+                    let mut lv = inst.val(&la[4]);
+                    if lv.tag == NUM && lv.as_f32() > 0.0 {
+                        lv = Val::num(lv.as_f32() + time_shift);
+                    }
+                    heap.set(tid, fid, lv);
                 }
             }
         }
@@ -4550,6 +4808,8 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 if cell.tag == 0 || cell == v {
                     set_global_tracked(cx, slot as usize, v);
                     reg_done += 1;
+                } else if action == Some(RuleAction::KeepIfPresent) {
+                    reg_same += 1;
                 } else {
                     reg_conflict += 1;
                 }
@@ -4575,6 +4835,8 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         }
 
         let mut timers = Vec::new();
+        let mut move_loops = Vec::new();
+        let mut alarm_listeners = Vec::new();
         let mut ai_controllers = Vec::new();
         let mut spatial_movables = Vec::new();
         let mut cameras = Vec::new();
@@ -4593,6 +4855,10 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             let cpath = class_name(cx, class);
             if super::rules::class_matches(&cpath, "/datum/timedevent") {
                 timers.push(Val::object(id));
+            } else if super::rules::class_matches(&cpath, "/datum/move_loop") {
+                move_loops.push(Val::object(id));
+            } else if super::rules::class_matches(&cpath, "/datum/alarm_listener") {
+                alarm_listeners.push(Val::object(id));
             } else if super::rules::class_matches(&cpath, "/datum/ai_controller") {
                 ai_controllers.push(Val::object(id));
             } else if super::rules::class_matches(&cpath, "/obj/machinery/camera") {
@@ -4643,6 +4909,8 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
         Some((
             timers,
+            move_loops,
+            alarm_listeners,
             ai_controllers,
             spatial_movables,
             cameras,
@@ -4712,7 +4980,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         },
     });
     let text_rep = serde_json::to_string(&report).map_err(|e| e.to_string())?;
-    if let Some((timers, ai_controllers, spatial_movables, cameras, telecomms, areas, area_ov_dm, replaced_dm, sp_uses, bespoke_materials, material_containers, air_sensors)) = semantic_refs {
+    if let Some((timers, move_loops, alarm_listeners, ai_controllers, spatial_movables, cameras, telecomms, areas, area_ov_dm, replaced_dm, sp_uses, bespoke_materials, material_containers, air_sensors)) = semantic_refs {
         return Ok(BridgeOut::Value(api::make_assoc(
             cx,
             &[
@@ -4720,6 +4988,8 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 ("refused", api::make_num(0.0)),
                 ("report", api::make_text(cx, &text_rep)),
                 ("timers", api::make_list(cx, &timers)),
+                ("move_loops", api::make_list(cx, &move_loops)),
+                ("alarm_listeners", api::make_list(cx, &alarm_listeners)),
                 ("ai_controllers", api::make_list(cx, &ai_controllers)),
                 ("spatial_movables", api::make_list(cx, &spatial_movables)),
                 ("cameras", api::make_list(cx, &cameras)),

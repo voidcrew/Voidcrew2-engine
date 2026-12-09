@@ -41,6 +41,12 @@ pub(super) struct PreTurfState {
     pub(super) overlays_len: usize,
     pub(super) managed_overlays: Val,
     pub(super) baseturfs: Val,
+    pub(super) dynamic_lumcount: f32,
+    pub(super) status_traits: HashSet<String>,
+    pub(super) light_on: Val,
+    pub(super) light_range: Val,
+    pub(super) light_power: Val,
+    pub(super) light_color: Val,
     pub(super) listen_pairs: HashSet<(String, u32)>,
 }
 
@@ -851,6 +857,12 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             let overlays_id = cx.vm.special_list_ids()[0];
             let managed_id = cx.vm.string_ids("managed_overlays").first().copied();
             let baseturfs_id = cx.vm.string_ids("baseturfs").first().copied();
+            let dyn_lum_id = cx.vm.string_ids("dynamic_lumcount").first().copied();
+            let traits_id = cx.vm.string_ids("_status_traits").first().copied();
+            let light_on_id = cx.vm.string_ids("light_on").first().copied();
+            let light_range_id = cx.vm.string_ids("light_range").first().copied();
+            let light_power_id = cx.vm.string_ids("light_power").first().copied();
+            let light_color_id = cx.vm.string_ids("light_color").first().copied();
             let listen_ids = cx.vm.string_ids("_listen_lookup");
             for rect in &area.0 {
                 for y in rect.y0..=rect.y1 {
@@ -868,6 +880,27 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         let baseturfs = baseturfs_id
                             .and_then(|fid| heap.own(tid, fid))
                             .unwrap_or_else(Val::null);
+                        let dynamic_lumcount = dyn_lum_id
+                            .and_then(|fid| heap.own(tid, fid))
+                            .filter(|v| v.tag == 0x2a)
+                            .map_or(0.0, |v| v.as_f32());
+                        let mut status_traits = HashSet::new();
+                        if let Some(fid) = traits_id
+                            && let Some(v) = heap.own(tid, fid)
+                            && v.tag == LIST
+                            && v.data != NONE
+                            && lists.is_live(v.data)
+                        {
+                            for (k, _) in lists.values_of(v.data) {
+                                if k.tag == 0x06 {
+                                    status_traits.insert(cx.vm.string_of(k.data));
+                                }
+                            }
+                        }
+                        let light_on = light_on_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
+                        let light_range = light_range_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
+                        let light_power = light_power_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
+                        let light_color = light_color_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
                         let mut listen_pairs = HashSet::new();
                         for &fid in &listen_ids {
                             if let Some(v) = heap.own(tid, fid)
@@ -898,6 +931,12 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                                 overlays_len,
                                 managed_overlays,
                                 baseturfs,
+                                dynamic_lumcount,
+                                status_traits,
+                                light_on,
+                                light_range,
+                                light_power,
+                                light_color,
                                 listen_pairs,
                             },
                         );
@@ -1544,6 +1583,88 @@ mod tests {
             let t5 = tile_id(5, 5, 1);
             let inst_obj = vm.world.contents.borrow().get(t5)[0];
             assert_eq!(vm.string_of(vm.heap().own(inst_obj, ref_field).unwrap().data), spelled_path);
+
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp.with_extension("capture.json"));
+        });
+    }
+
+    #[test]
+    fn noop_deltas_and_no_follow_in_taken_objects() {
+        with_test_vm(|vm| {
+            let ground_area = setup_tile_world(vm, 8, 8, 1);
+            let dyn_lum_id = vm.alloc_name("dynamic_lumcount");
+            let traits_id = vm.alloc_name("_status_traits");
+            let next_id = vm.alloc_name("next");
+            let link_id = vm.alloc_name("link");
+            let default_turf = vm.world.default_turf as usize;
+            Rc::get_mut(&mut vm.world).unwrap().class_var_order[default_turf].extend([dyn_lum_id, traits_id]);
+
+            let f = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx { vm, frame: &f, depth: 0, func: "test" };
+            let rect_b = api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(2.0), api::make_num(2.0), api::make_num(1.0), api::make_num(1.0), api::make_num(1.0)])]);
+            mark(&cx, &[api::make_assoc(&cx, &[("rects", rect_b)])]).unwrap();
+
+            // Simulate a ruin datum on noop tile (2,2,1) whose `next` links to an unrelated
+            // background datum that must NOT be pulled in by `taken_objects`.
+            let t2 = tile_id(2, 2, 1);
+            let ruin_obj = vm.heap().alloc(4, &[]);
+            set_loc(&f, ruin_obj, Val::object(t2));
+            let ruin_timer = vm.heap().alloc(4, &[]);
+            let bg_timer = vm.heap().alloc(4, &[]);
+            vm.heap().set(ruin_obj, link_id, Val::object(ruin_timer));
+            vm.heap().set(ruin_timer, next_id, Val::object(bg_timer));
+
+            // Mutate noop turf's dynamic_lumcount and _status_traits after mark.
+            vm.heap().set(t2, dyn_lum_id, Val::num(0.5));
+            let tmap = vm.lists().create(Vec::new(), false);
+            let rref = Val { tag: 0x06, data: vm.alloc_string(vm.ref_text(Val::object(ruin_obj))) };
+            let srcs = vm.lists().create(vec![rref], false);
+            let tkey = Val { tag: 0x06, data: vm.alloc_string("chasm_stopped".to_owned()) };
+            vm.lists().set(tmap, tkey, Val { tag: LIST, data: srcs });
+            vm.heap().set(t2, traits_id, Val { tag: LIST, data: tmap });
+
+            let tmp = std::env::temp_dir().join(format!("wp256_ho_v7_{}.capture", std::process::id()));
+            let tmp_str = tmp.to_string_lossy().into_owned();
+            let c4_next = format!("{}.next", vm.class_paths[4]);
+            let cap_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_b),
+                    ("file", api::make_text(&cx, &tmp_str)),
+                    ("no_follow", api::make_list(&cx, &[api::make_text(&cx, "next")])),
+                    ("strip_fields", api::make_list(&cx, &[api::make_text(&cx, &c4_next)])),
+                    ("noop_turfs", api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(0.0), api::make_num(0.0)])])),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let cap_rep: Value = serde_json::from_str(&call_text(transfer::capture(&cx, &[cap_spec]), &cx)).unwrap();
+            assert_eq!(cap_rep["objects"], 2, "bg_timer via no_follow `next` must NOT be captured: {cap_rep}");
+
+            // Install onto clean noop tile (5,5,1) and verify dynamic_lumcount + rewritten _status_traits.
+            let rect_i = api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(5.0), api::make_num(5.0), api::make_num(1.0), api::make_num(1.0), api::make_num(1.0)])]);
+            let inst_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_i),
+                    ("file", api::make_text(&cx, &tmp_str)),
+                    ("rules", api::make_list(&cx, &[])),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let rep: Value = serde_json::from_str(&call_text(transfer::install(&cx, &[inst_spec]), &cx)).unwrap();
+            assert_eq!(rep["ok"], true, "install rep: {rep}");
+            let t5 = tile_id(5, 5, 1);
+            assert_eq!(vm.heap().own(t5, dyn_lum_id).unwrap().as_f32(), 0.5);
+            let inst_obj = vm.world.contents.borrow().get(t5)[0];
+            let expected_ref = vm.ref_text(Val::object(inst_obj));
+            let t5_traits = vm.heap().own(t5, traits_id).unwrap();
+            assert_eq!(t5_traits.tag, LIST);
+            let t5_srcs = vm.lists().get(t5_traits.data, tkey).unwrap();
+            assert_eq!(t5_srcs.tag, LIST);
+            let items = vm.lists().items(t5_srcs.data);
+            assert_eq!(items.len(), 1);
+            assert_eq!(vm.string_of(items[0].data), expected_ref);
 
             let _ = std::fs::remove_file(&tmp);
             let _ = std::fs::remove_file(tmp.with_extension("capture.json"));
