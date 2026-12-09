@@ -595,6 +595,7 @@ struct PendingWalk {
     dir: u8,
     sent_at: Instant,
     sent_ms: u64,
+    first_rx_at: Option<Instant>,
     any_map_ms: Option<f64>,
     any_map_kind: Option<u16>,
 }
@@ -968,6 +969,11 @@ impl Link {
     fn receive(&mut self, frame: Frame, now: Instant, stats: &mut Stats) -> Result<(), String> {
         stats.timeline.record_game_frame(&frame, self.key, now.duration_since(self.started))?;
         let typ = frame.typ;
+        if typ != S2C_QUIT && !self.pending_walks.is_empty() {
+            for pw in &mut self.pending_walks {
+                pw.first_rx_at.get_or_insert(now);
+            }
+        }
         if typ == S2C_APPEARANCE {
             if let Some(seen) = &mut self.appearance_bodies {
                 let body = decrypt_body(&frame.payload, self.key)
@@ -1138,7 +1144,27 @@ impl Link {
                         && let Some((dx, dy)) = step_delta(prev, self.position)
                     {
                         if let Some(moved_dir) = single_step_dir(dx, dy) {
-                            if let Some(idx) = self.pending_walks.iter().position(|pw| pw.dir == moved_dir) {
+                            // Prefer the earliest same-dir pending walk unless an earlier walk already
+                            // saw server traffic before a newer same-dir walk was sent (which means
+                            // the older walk was blocked while the server was live, not a >4s freeze).
+                            let mut matched_idx = None;
+                            for (i, pw) in self.pending_walks.iter().enumerate() {
+                                if pw.dir != moved_dir {
+                                    continue;
+                                }
+                                match matched_idx {
+                                    None => matched_idx = Some(i),
+                                    Some(prev_i) => {
+                                        if self.pending_walks[prev_i]
+                                            .first_rx_at
+                                            .is_some_and(|t| t < pw.sent_at)
+                                        {
+                                            matched_idx = Some(i);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(idx) = matched_idx {
                                 for _ in 0..idx {
                                     if let Some(skipped) = self.pending_walks.pop_front() {
                                         self.finish_pending_walk(skipped, None, false, false, false, stats)?;
@@ -1517,6 +1543,7 @@ impl Link {
                                         dir,
                                         sent_at: Instant::now(),
                                         sent_ms,
+                                        first_rx_at: None,
                                         any_map_ms: None,
                                         any_map_kind: None,
                                     });
@@ -2375,7 +2402,7 @@ mod tests {
 
         // 1. Single step east: S2C_INVIEW at +25ms, S2C_WORLDSTATE (+1 X) at +60ms.
         link.pending_walks.push_back(PendingWalk {
-            seq: 1, dir: DIR_EAST, sent_at: t0, sent_ms: 1000, any_map_ms: None, any_map_kind: None,
+            seq: 1, dir: DIR_EAST, sent_at: t0, sent_ms: 1000, first_rx_at: None, any_map_ms: None, any_map_kind: None,
         });
         stats.walks_sent += 1;
         link.receive(Frame::new(S2C_INVIEW, vec![0; 4]), t0 + Duration::from_millis(25), &mut stats).unwrap();
@@ -2384,10 +2411,10 @@ mod tests {
 
         // 2. Coalesced two-step move (north + west) answered together at +180ms.
         link.pending_walks.push_back(PendingWalk {
-            seq: 2, dir: DIR_NORTH, sent_at: t0 + Duration::from_millis(100), sent_ms: 1100, any_map_ms: None, any_map_kind: None,
+            seq: 2, dir: DIR_NORTH, sent_at: t0 + Duration::from_millis(100), sent_ms: 1100, first_rx_at: None, any_map_ms: None, any_map_kind: None,
         });
         link.pending_walks.push_back(PendingWalk {
-            seq: 3, dir: DIR_WEST, sent_at: t0 + Duration::from_millis(200), sent_ms: 1200, any_map_ms: None, any_map_kind: None,
+            seq: 3, dir: DIR_WEST, sent_at: t0 + Duration::from_millis(200), sent_ms: 1200, first_rx_at: None, any_map_ms: None, any_map_kind: None,
         });
         stats.walks_sent += 2;
         link.receive(make_ws(Some(10), Some(11), link.key), t0 + Duration::from_millis(280), &mut stats).unwrap();
@@ -2395,7 +2422,7 @@ mod tests {
 
         // 3. Large teleport (+50 X) does not forge a walk latency.
         link.pending_walks.push_back(PendingWalk {
-            seq: 4, dir: DIR_SOUTH, sent_at: t0 + Duration::from_millis(300), sent_ms: 1300, any_map_ms: None, any_map_kind: None,
+            seq: 4, dir: DIR_SOUTH, sent_at: t0 + Duration::from_millis(300), sent_ms: 1300, first_rx_at: None, any_map_ms: None, any_map_kind: None,
         });
         stats.walks_sent += 1;
         link.receive(make_ws(Some(60), None, link.key), t0 + Duration::from_millis(310), &mut stats).unwrap();
@@ -2403,17 +2430,50 @@ mod tests {
 
         // 4. Unanswered walk expires after 10s as missed_map.
         link.pending_walks.push_back(PendingWalk {
-            seq: 5, dir: DIR_EAST, sent_at: t0 + Duration::from_millis(400), sent_ms: 1400, any_map_ms: None, any_map_kind: None,
+            seq: 5, dir: DIR_EAST, sent_at: t0 + Duration::from_millis(400), sent_ms: 1400, first_rx_at: None, any_map_ms: None, any_map_kind: None,
         });
         stats.walks_sent += 1;
         link.expire_pending_walks(t0 + Duration::from_secs(11), &mut stats).unwrap();
         assert!(link.pending_walks.is_empty());
 
+        // 5. Blocked 4-step cycle on a live server followed by a live east step in 25ms
+        // must report 25ms (not 4025ms) and flush the stale walks without permanent drift.
+        let t_blk = t0 + Duration::from_secs(20);
+        for (i, d) in [DIR_EAST, DIR_NORTH, DIR_WEST, DIR_SOUTH].into_iter().enumerate() {
+            link.pending_walks.push_back(PendingWalk {
+                seq: 6 + i as u64, dir: d, sent_at: t_blk + Duration::from_secs(i as u64), sent_ms: 20_000 + i as u64 * 1000,
+                first_rx_at: None, any_map_ms: None, any_map_kind: None,
+            });
+            stats.walks_sent += 1;
+            // Server is alive and sends a frame between blocked steps.
+            link.receive(Frame::new(S2C_INVIEW, vec![0; 4]), t_blk + Duration::from_secs(i as u64) + Duration::from_millis(50), &mut stats).unwrap();
+        }
+        link.pending_walks.push_back(PendingWalk {
+            seq: 10, dir: DIR_EAST, sent_at: t_blk + Duration::from_secs(4), sent_ms: 24_000,
+            first_rx_at: None, any_map_ms: None, any_map_kind: None,
+        });
+        stats.walks_sent += 1;
+        link.receive(make_ws(Some(61), None, link.key), t_blk + Duration::from_millis(4025), &mut stats).unwrap();
+        assert!(link.pending_walks.is_empty());
+
+        // 6. Genuine 5-second total server freeze (no server frames at all during the freeze):
+        // must match the oldest east walk and report 5000ms, not 1000ms.
+        let t_frz = t0 + Duration::from_secs(40);
+        for (i, d) in [DIR_EAST, DIR_NORTH, DIR_WEST, DIR_SOUTH, DIR_EAST].into_iter().enumerate() {
+            link.pending_walks.push_back(PendingWalk {
+                seq: 11 + i as u64, dir: d, sent_at: t_frz + Duration::from_secs(i as u64), sent_ms: 40_000 + i as u64 * 1000,
+                first_rx_at: None, any_map_ms: None, any_map_kind: None,
+            });
+            stats.walks_sent += 1;
+        }
+        link.receive(make_ws(Some(62), None, link.key), t_frz + Duration::from_secs(5), &mut stats).unwrap();
+        link.flush_pending_walks(t_frz + Duration::from_secs(5), &mut stats, true).unwrap();
+
         log.borrow_mut().flush().unwrap();
         let text = fs::read_to_string(&path).unwrap();
         let _ = fs::remove_file(&path);
         let rows: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.len(), 15);
         assert_eq!(rows[0]["any_map_ms"].as_f64(), Some(25.0));
         assert_eq!(rows[0]["pos_ms"].as_f64(), Some(60.0));
         assert_eq!(rows[0]["missed_map"].as_bool(), Some(false));
@@ -2423,10 +2483,19 @@ mod tests {
         assert!(rows[3]["pos_ms"].is_null());
         assert_eq!(rows[4]["missed_map"].as_bool(), Some(true));
         assert_eq!(rows[4]["expired"].as_bool(), Some(true));
-        assert_eq!(stats.walks_sent, 5);
-        assert_eq!(stats.walks_map_updated, 4);
-        assert_eq!(stats.walks_pos_updated, 3);
+        // Blocked 4-step cycle rows[5..9] flushed without pos_ms; live east rows[9] reports 25ms.
+        for r in &rows[5..9] {
+            assert!(r["pos_ms"].is_null(), "stale blocked walk should not fabricate latency: {r}");
+        }
+        assert_eq!(rows[9]["seq"].as_u64(), Some(10));
+        assert_eq!(rows[9]["pos_ms"].as_f64(), Some(25.0));
+        // Genuine 5s freeze matches oldest east walk (seq 11) with pos_ms=5000ms.
+        assert_eq!(rows[10]["seq"].as_u64(), Some(11));
+        assert_eq!(rows[10]["pos_ms"].as_f64(), Some(5000.0));
+        assert_eq!(stats.walks_sent, 15);
+        assert_eq!(stats.walks_map_updated, 14);
+        assert_eq!(stats.walks_pos_updated, 5);
         assert_eq!(stats.walks_missed_map, 1);
-        assert_eq!(stats.walks_missed_pos, 1);
+        assert_eq!(stats.walks_missed_pos, 8);
     }
 }
