@@ -2962,4 +2962,39 @@ mod tests {
         map.set_own(coord, 15, Val::null());
         assert_eq!(map.counts.borrow().object(new_d.data), 0);
     }
+
+    #[test]
+    fn reset_rect_tracks_live_tiles_across_aligned_and_partial_chunks() {
+        let map = map();
+        let jobs = crate::engine::jobs::JobSystem::new(1);
+        let check = |map: &TileMap| {
+            let scanned = map.ids().filter(|&id| map.class_of(id).is_some()).count();
+            assert_eq!(map.live_tile_count(), scanned);
+        };
+        let aligned = Rect { z: 1, x: 1, y: 1, w: 16, h: 16 };
+        let look = LookKey { class: 1, image: 0, junction: 0, variant: 0 };
+        let mixed: Vec<_> = (0..256)
+            .map(|i| Cell { class: (i % 3 == 0) as u16, area: 0, ..Cell::default() })
+            .collect();
+        map.replace_band_defer(
+            aligned,
+            Proto { class: 1, area: 7 },
+            Some((&mixed, &[1, DELETED_CLASS], &[7], &[look])),
+            &jobs,
+        );
+        check(&map);
+        // Resetting aligned 16x16 dense chunk back to live proto restores live_tiles.
+        map.replace_band_defer(aligned, Proto { class: 1, area: 7 }, None, &jobs);
+        check(&map);
+        // Resetting aligned 16x16 chunk to DELETED_CLASS subtracts 256 live tiles.
+        map.replace_band_defer(aligned, Proto { class: DELETED_CLASS, area: 7 }, None, &jobs);
+        check(&map);
+        // Partial chunk transition back to live adds exact partial area.
+        let partial = Rect { z: 1, x: 3, y: 4, w: 10, h: 9 };
+        map.replace_band_defer(partial, Proto { class: 1, area: 7 }, None, &jobs);
+        check(&map);
+        // Aligned reset over mixed uniform+partial chunk back to live.
+        map.replace_band_defer(aligned, Proto { class: 1, area: 7 }, None, &jobs);
+        check(&map);
+    }
 }

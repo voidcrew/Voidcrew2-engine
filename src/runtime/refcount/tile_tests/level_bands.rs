@@ -1036,3 +1036,77 @@ fn movable_probe_allows_obj_stop_processing_in_dtor_and_overlay_stats_in_ctor() 
         assert!(validate_probe_report(vm, dtor_bad, false).is_err());
     });
 }
+
+#[test]
+fn wp255_native_deletion_paths_keep_holder_index_and_live_counts_consistent() {
+    with_tiles(|vm, _, _| {
+        let frame = vm.standalone_frame(WORLD, 0);
+        let obj_class = vm.class_paths.iter().position(|p| p == "/obj").unwrap() as u32;
+        let datum_class = vm.class_paths.iter().position(|p| p == "/datum").unwrap() as u32;
+        let shared = Val::object(vm.heap().alloc(datum_class, &[]));
+        let tag_field = vm.alloc_name("wp262_ref");
+        let base_atoms = vm.heap().live_atom_count();
+
+        // 1. Bulk-deleted movables (delete_movable -> tombstone) decrement live_atom_count
+        //    and mark dead_holders[1] so HolderTable compacts them out without overflowing.
+        for i in 0..160u32 {
+            let m = vm.heap().alloc(obj_class, &[(tag_field, shared)]);
+            let tile = tile_id((i % 16) as u16 + 1, (i / 16) as u16 + 1, 1);
+            crate::runtime::state::set_loc(&frame, m, Val::object(tile));
+            assert_eq!(vm.heap().live_atom_count(), base_atoms + 1);
+            vm.delete_movable(&frame, m);
+            assert_eq!(vm.heap().live_atom_count(), base_atoms);
+            assert_eq!(vm.world.ref_counts.borrow().object(m), 0);
+        }
+        let live_holder = vm.heap().alloc(obj_class, &[(tag_field, shared)]);
+        let holders = vm.world.ref_counts.borrow().holders_for(&[shared]);
+        assert!(holders.overflow.is_empty(), "bulk-deleted movables should compact out of HolderTable");
+        assert!(holders.objects.contains(&live_holder));
+
+        // 2. collect_ordinary_batch marks dead_holders[0] so temporary lists also compact
+        //    out of HolderTable without overflowing across repeated <=64-list batches.
+        let mut di = Vec::new();
+        let mut da = Vec::new();
+        for _ in 0..4 {
+            let mut batch = Vec::with_capacity(50);
+            for _ in 0..50 {
+                batch.push(vm.lists().create(vec![shared], false));
+            }
+            assert_eq!(vm.lists().collect_ordinary_batch(&batch, &mut di, &mut da), 50);
+        }
+        let live_list = vm.lists().create(vec![shared], false);
+        let holders = vm.world.ref_counts.borrow().holders_for(&[shared]);
+        assert!(holders.overflow.is_empty(), "batch-collected lists should compact out of HolderTable");
+        assert!(holders.lists.contains(&live_list));
+        assert!(holders.objects.contains(&live_holder));
+
+        // 3. rd_region_scrub_safe_signals collapsing a 2-element listener list into 1 sole
+        //    surviving datum records Holder::List(tl_id) so HolderTable tracks the promoted datum.
+        let tile = tile_id(4, 4, 1);
+        let target_obj = vm.heap().alloc(datum_class, &[]);
+        let survivor = Val::object(vm.heap().alloc(datum_class, &[]));
+        let sig = Val { tag: 0x06, data: vm.alloc_name("wp262_sig") };
+        let listen_f = vm.alloc_name("_listen_lookup");
+        let sigproc_f = vm.alloc_name("_signal_procs");
+
+        let pair_list = vm.lists().create(vec![Val::object(tile), survivor], false);
+        let target_lookup = vm.lists().create(vec![], false);
+        vm.lists().set(target_lookup, sig, Val { tag: 0x28, data: pair_list });
+        vm.heap().set(target_obj, listen_f, Val { tag: 0x28, data: target_lookup });
+
+        let tile_procs = vm.lists().create(vec![sig], false);
+        let tile_sigprocs = vm.lists().create(vec![], false);
+        vm.lists().set(tile_sigprocs, Val::object(target_obj), Val { tag: 0x28, data: tile_procs });
+        vm.heap().set(tile, sigproc_f, Val { tag: 0x28, data: tile_sigprocs });
+
+        while call(vm, "rd_cleanup_sync", &[]).unwrap() == Val::num(0.) {}
+        let scrub = call(vm, "rd_region_scrub_safe_signals", &[1., 1., 1., 16., 16., 5000.].map(Val::num)).unwrap();
+        assert_eq!(field(vm, scrub, "scrubbed"), Val::num(1.));
+        assert_eq!(vm.lists().get(target_lookup, sig), Some(survivor));
+        let surv_holders = vm.world.ref_counts.borrow().holders_for(&[survivor]);
+        assert!(surv_holders.lists.contains(&target_lookup));
+        // Deleting the promoted survivor via del() must scrub target_lookup cleanly.
+        vm.delete_object(&frame, survivor, 0).unwrap();
+        assert_eq!(vm.lists().get(target_lookup, sig), Some(Val::null()));
+    });
+}

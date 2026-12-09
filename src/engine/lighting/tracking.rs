@@ -632,4 +632,61 @@ mod tests {
             assert!(registry.borrow().pending.contains(&live_turf));
         });
     }
+
+    #[test]
+    fn world_edge_anonymous_receivers_suppress_and_requeue_cleanly_on_whole_level_release() {
+        with_lighting_fixture(0, |vm, _| {
+            let (w, h, _) = vm.world.grid.borrow().dimensions;
+            let plane = Rect { z: 1, x: 1, y: 1, w: w as u16, h: h as u16 };
+
+            // Install receivers across the entire whole-level plane including physical world edges.
+            test_light_call(vm, "rd_light_region", &[1., 1., 1., w as f32, h as f32, 1.].map(Val::num)).unwrap();
+            let registry = vm.world.lighting.get().unwrap();
+            let edge_sw = vm.turf_at(1, 1, 1).unwrap();
+            let edge_ne = vm.turf_at(w, h, 1).unwrap();
+            let edge_nw = vm.turf_at(1, h, 1).unwrap();
+            test_light_call(vm, "rd_light_set", &[Val::object(edge_sw), Val::num(4.), Val::num(1.), Val::null()]).unwrap();
+            test_light_call(vm, "rd_light_set", &[Val::object(edge_ne), Val::num(4.), Val::num(1.), Val::null()]).unwrap();
+            vm.run_tick_window(&[], |_, _| {});
+            assert!(registry.borrow().receivers.has((1, 1, 1)));
+            assert!(registry.borrow().receivers.has((w, h, 1)));
+            assert!(registry.borrow().receivers.has((1, h, 1)));
+
+            // Begin whole-level release: suppress whole plane, then release bottom band including (1,1).
+            vm.world.light_suppress_region(plane);
+            let bottom = Rect { z: 1, x: 1, y: 1, w: w as u16, h: 2 };
+            vm.world.light_replace_region(bottom, true, Some(plane));
+            {
+                let lights = registry.borrow();
+                assert!(!lights.receivers.has((1, 1, 1)));
+                assert!(!lights.sources.contains_key(&edge_sw));
+                // Surviving edge receivers and emitters inside `plane` stay quiet while suppressed.
+                assert!(lights.receivers.has((w, h, 1)));
+                assert!(!lights.dirty.has((w, h, 1)));
+                assert!(!lights.dirty.has((1, h, 1)));
+                assert!(!lights.pending.contains(&edge_ne));
+            }
+
+            // Simulate cancel/abort: requeue_region must restore surviving world-edge receivers & emitters.
+            vm.world.light_requeue_region(plane);
+            {
+                let lights = registry.borrow();
+                assert!(lights.pending.contains(&edge_ne));
+                assert!(lights.dirty.has((w, h, 1)));
+                assert!(lights.dirty.has((1, h, 1)));
+                assert!(!lights.dirty.has((1, 1, 1)));
+            }
+
+            // Finish releasing remaining rows; zero receivers/dirty/sources remain on the plane.
+            vm.world.light_suppress_region(plane);
+            let rest = Rect { z: 1, x: 1, y: 3, w: w as u16, h: (h - 2) as u16 };
+            vm.world.light_replace_region(rest, true, Some(plane));
+            let lights = registry.borrow();
+            assert!(!lights.receivers.has((w, h, 1)));
+            assert!(!lights.receivers.has((1, h, 1)));
+            assert!(!lights.dirty.has((w, h, 1)));
+            assert!(!lights.sources.contains_key(&edge_ne));
+            assert!(lights.pending.is_empty());
+        });
+    }
 }
