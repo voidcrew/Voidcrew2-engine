@@ -1227,8 +1227,10 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 *write_errors.entry(format!("{}: {e}", cx.vm.string_of(field))).or_default() += 1;
             }
         }
+        // Writing `dir` marks the direction as set by hand, which is part of the object's look.
+        // The captured bits say whether the builder's object had that mark.
         let word = o[5].as_u64().unwrap_or(0);
-        if word != 0 {
+        if !is_tile(id) {
             f.world.dir_set.set_bits(
                 id,
                 AppearanceBits { visible: word & 0x4 != 0, dir_valid: word & 0x200 != 0, preserve_dir: word & 0x20000 != 0 },
