@@ -45,9 +45,13 @@ impl WorldLifecycle {
     }
 
     pub(super) fn scrub_hook_results(&self, dead: &[Val]) {
+        self.scrub_hook_results_matching(|v| dead.contains(&v));
+    }
+
+    pub(super) fn scrub_hook_results_matching(&self, pred: impl Fn(Val) -> bool) {
         if let Ok(mut hooks) = self.hook_results.try_borrow_mut() {
             for (_, val, _) in hooks.iter_mut() {
-                if dead.contains(val) {
+                if pred(*val) {
                     *val = Val::null();
                 }
             }

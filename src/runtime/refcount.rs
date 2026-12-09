@@ -388,8 +388,12 @@ impl RefCounts {
     }
 
     pub(crate) fn remember_class(&mut self, id: u32, class: u32) {
-        if class == DELETED_CLASS { self.forget_class(id); }
-        else { self.object_classes.set(id as usize, class); }
+        if class == DELETED_CLASS {
+            self.forget_class(id);
+        } else {
+            self.dead_holders[1].remove(id);
+            self.object_classes.set(id as usize, class);
+        }
     }
 
     pub(crate) fn forget_class(&mut self, id: u32) {
@@ -740,6 +744,7 @@ impl RefCounts {
             "object_slots": self.objects.len(), "list_slots": self.lists.len(),
             "counter_bytes": self.objects.storage_bytes() + self.lists.storage_bytes(),
             "holder_index_bytes": self.object_holders.storage_bytes() + self.list_holders.storage_bytes(),
+            "dead_holders_bytes": self.dead_holders.iter().map(IdBits::bytes).sum::<usize>(),
             "list_counter_bytes": self.lists.storage_bytes(), "object_counter_bytes": self.objects.storage_bytes(),
             "release_bitmap_bytes": self.released.iter().map(IdBits::bytes).sum::<usize>(),
             "guard_edge_bytes": self.edges.storage_bytes(),
@@ -789,6 +794,22 @@ impl RefCounts {
                 }
             } else {
                 index += 1;
+            }
+        }
+    }
+
+    /// Park zero-count operands already on a resumed frame's stack under `frame`
+    /// so child calls during the resumed slice cannot prematurely reclaim them,
+    /// and `promote_deferred(frame)` will reclaim them when `frame` exits even if
+    /// a mid-sleep settle dropped their earlier queue entry.
+    pub(crate) fn defer_resumed_stack(&mut self, frame: usize, stack: &[Val]) {
+        if self.large.is_some() || stack.is_empty() {
+            return;
+        }
+        for &value in stack {
+            if counted::tracked(value) && self.stored_zero(value) {
+                self.zero.retain(|&(tag, id, _)| tag != value.tag || id != value.data);
+                self.defer_one((value.tag, value.data, frame));
             }
         }
     }
@@ -1247,9 +1268,12 @@ impl Drop for HostRoots<'_> {
     fn drop(&mut self) { self.slots.borrow_mut().truncate(self.start); }
 }
 
-/// A suspended continuation also owns the value its call site will deliver.
+/// A suspended continuation also owns its operand stack and the value its call site will deliver.
 pub(crate) fn release_cont_roots(cont: &Cont) {
     release_frame_roots(&cont.f);
+    for &value in &cont.stack {
+        counted::candidate(&cont.f.world.ref_counts, value);
+    }
     if let ResumeAction::PushConst(value) = cont.action {
         counted::candidate(&cont.f.world.ref_counts, value);
     }
@@ -2071,9 +2095,11 @@ impl<'a> Vm<'a> {
             }
             let pending = counts.large.as_ref().unwrap();
             let lists = self.world.dmlists.borrow();
+            let assoc = self.world.assoc.borrow();
             for id in (first..end).rev() {
                 if pending.contains_list(id) && counts.lists.is_zero(id)
-                    && lists.get(id as usize).is_some_and(|items| items.contains(&target))
+                    && (lists.get(id as usize).is_some_and(|items| items.contains(&target))
+                        || assoc.get(id as usize).is_some_and(|row| row.contains_any(&[target])))
                 { ids.push(id); }
                 if ids.len() >= counts.query_checks_left { break; }
             }
@@ -3985,6 +4011,113 @@ mod tests {
             vm.release_call_frame(&outer, Some(Val::null()), seq.saturating_sub(1));
             assert!(vm.lists().is_dead(list_id), "returned temporary list leaked after caller exit");
             assert_eq!(vm.world.ref_counts.borrow().object(item.data), 0);
+        });
+    }
+
+    #[test]
+    fn returned_temporary_lists_reclaim_across_sleep_resumed_frames_and_large_world() {
+        crate::runtime::with_test_vm(|vm| {
+            let _bound = vm.exec.bind_world(&vm.world);
+            let item_sleep = Val::object(vm.heap().alloc(4, &[]));
+            let item_spawn = Val::object(vm.heap().alloc(4, &[]));
+            let item_large = Val::object(vm.heap().alloc(4, &[]));
+
+            // 1. Returned list parked on a suspended caller's operand stack:
+            // must survive a mid-sleep settle, stay usable, and reclaim once the
+            // resumed continuation completes (verified via dead_lists + object rc).
+            let list_sleep = vm.lists().create(vec![item_sleep], false);
+            let cont = Cont {
+                code: CodeRef::Owned(std::rc::Rc::from([0x00u32])), // End (`return .`)
+                pc: 0,
+                stack: vec![Val { tag: 0x28, data: list_sleep }],
+                f: vm.standalone_frame(Val::null(), 0),
+                proc: 0,
+                action: ResumeAction::None,
+                hook: None,
+                stat_cycle: None,
+            };
+            vm.pending.borrow_mut().push(TaskState {
+                frames: vec![cont],
+                wake: 0,
+                winget: None,
+                prompt: None,
+            });
+            {
+                let churn = vm.standalone_frame(Val::null(), 0);
+                let _cur = CurrentFrame::enter(&vm.exec, &churn);
+                let seq = vm.world.ref_counts.borrow().candidate_seq();
+                let _tmp = churn.push_list(vec![]);
+                vm.release_call_frame(&churn, Some(Val::null()), seq);
+            }
+            assert!(!vm.lists().is_dead(list_sleep), "list on suspended stack reclaimed prematurely");
+            assert_eq!(vm.lists().items(list_sleep), vec![item_sleep]);
+            let task = vm.pending.borrow_mut().pop_due(0).expect("parked task");
+            vm.resume_chain(task.frames);
+            assert!(vm.lists().is_dead(list_sleep), "returned list leaked after resumed frame exit");
+            assert!(vm.world.dead_lists.borrow().contains(list_sleep));
+            assert_eq!(vm.world.ref_counts.borrow().object(item_sleep.data), 0);
+
+            // 2. Detached resumed/spawn frame returning a fresh temporary list with no caller:
+            // opcode 0x00 returns `f.dot`, which holds the fresh list; must reclaim on exit.
+            let list_spawn = vm.lists().create(vec![item_spawn], false);
+            let mut spawn_frame = vm.standalone_frame(Val::null(), 0);
+            spawn_frame.dot = Val { tag: 0x28, data: list_spawn };
+            let spawn_cont = Cont {
+                code: CodeRef::Owned(std::rc::Rc::from([0x00u32])),
+                pc: 0,
+                stack: Vec::new(),
+                f: spawn_frame,
+                proc: 0,
+                action: ResumeAction::None,
+                hook: None,
+                stat_cycle: None,
+            };
+            vm.resume_chain(vec![spawn_cont]);
+            assert!(vm.lists().is_dead(list_spawn), "detached spawn returned list leaked");
+            assert_eq!(vm.world.ref_counts.borrow().object(item_spawn.data), 0);
+            let small_stats = crate::engine::memory::stores(vm, None, false);
+            assert_eq!(small_stats["zero_stored_counts"]["live_unpinned_lists"], 0);
+
+            // 3. Large-world tick collector + assoc-value query collection:
+            vm.world.ref_counts.borrow_mut().enter_large_world();
+            let caller = vm.standalone_frame(Val::null(), 0);
+            let _cur = CurrentFrame::enter(&vm.exec, &caller);
+            let list_assoc = vm.lists().create(Vec::new(), false);
+            vm.lists().set(list_assoc, Val { tag: 0x06, data: vm.alloc_string("k".into()) }, item_large);
+            assert!(!vm.lists().is_dead(list_assoc));
+            vm.collect_query_lists(&caller, &[], item_large);
+            assert!(vm.lists().is_dead(list_assoc), "large-world assoc-value list not collected on query");
+            assert_eq!(vm.world.ref_counts.borrow().object(item_large.data), 0);
+        });
+    }
+
+    #[test]
+    fn revived_slot_clears_dead_holders_bit_before_compaction() {
+        crate::runtime::with_test_vm(|vm| {
+            let _bound = vm.exec.bind_world(&vm.world);
+            let field = vm.alloc_name("ref");
+            let target = Val::object(vm.heap().alloc(4, &[]));
+            let revived = vm.heap().alloc(4, &[]);
+            vm.heap().tombstone(revived);
+            assert!(vm.world.ref_counts.borrow().dead_holders[1].contains(revived));
+
+            vm.heap().replace(revived, 4, &[]);
+            assert!(!vm.world.ref_counts.borrow().dead_holders[1].contains(revived));
+            vm.heap().set(revived, field, target);
+
+            // Push 130 other holders and tombstone them to trigger compaction at MAX_MULTI (128).
+            for _ in 0..130 {
+                let tmp = vm.heap().alloc(4, &[]);
+                vm.heap().set(tmp, field, target);
+                vm.heap().tombstone(tmp);
+            }
+            let extra = vm.heap().alloc(4, &[]);
+            vm.heap().set(extra, field, target);
+
+            vm.heap().tombstone(target.data);
+            vm.scrub_deleted_refs(&[target]);
+            assert_eq!(vm.heap().own(revived, field), Some(Val::null()), "revived slot lost from HolderTable during compaction");
+            assert_eq!(vm.heap().own(extra, field), Some(Val::null()));
         });
     }
 

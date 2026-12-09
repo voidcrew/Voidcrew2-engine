@@ -235,6 +235,35 @@ impl Heap<'_> {
         }
     }
 
+    /// Find every `(owner_id, field_id)` whose stored value satisfies `pred`.
+    pub(crate) fn find_field_holders_matching(
+        &self,
+        pred: impl Fn(Val) -> bool + Copy,
+        include_tiles: bool,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        {
+            let arena = self.objects.borrow();
+            for (id, slot) in arena.entries() {
+                if slot.class_id == DELETED_CLASS {
+                    continue;
+                }
+                for (field, value) in slot.fields.entries() {
+                    if pred(value) {
+                        out.push((id as u32, field));
+                    }
+                }
+            }
+        }
+        if self.bindings.active() {
+            self.bindings
+                .find_holders_matching(pred, include_tiles, |id| self.class_of(id), out);
+        }
+        if include_tiles && let Some(tiles) = self.tiles {
+            tiles.find_field_holders_matching(pred, out);
+        }
+    }
+
     /// Find every `(owner, field_id)` on a single arena object or tile whose
     /// stored value is in `targets`.
     pub(crate) fn find_fields_on(&self, owner: u32, targets: &[Val], out: &mut Vec<(u32, u32)>) {

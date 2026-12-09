@@ -220,21 +220,20 @@ impl Assoc {
     }
 
     pub(crate) fn contains_any(&self, targets: &[Val]) -> bool {
+        self.contains_matching(|v| targets.contains(&v))
+    }
+
+    pub(crate) fn contains_matching(&self, pred: impl Fn(Val) -> bool) -> bool {
         match self.storage() {
             AssocStorage::Empty => false,
-            AssocStorage::Single { pair: (k, v), .. } => {
-                targets.contains(k) || targets.contains(v)
-            }
+            AssocStorage::Single { pair: (k, v), .. } => pred(*k) || pred(*v),
             AssocStorage::Pair(pair) => {
                 let (k1, v1) = pair.first.1;
                 let (k2, v2) = pair.second.1;
-                targets.contains(&k1)
-                    || targets.contains(&v1)
-                    || targets.contains(&k2)
-                    || targets.contains(&v2)
+                pred(k1) || pred(v1) || pred(k2) || pred(v2)
             }
             AssocStorage::Large(map) => {
-                map.values().any(|(k, v)| targets.contains(k) || targets.contains(v))
+                map.values().any(|&(k, v)| pred(k) || pred(v))
             }
         }
     }
@@ -243,33 +242,42 @@ impl Assoc {
     /// and null values in `targets` whose key survives. Calls `on_removed` for
     /// every counted removed or replaced value (`track_keys` is true only for
     /// `/alist`, since ordinary `/list` keys are owned by the positional vector).
-    pub(crate) fn scrub(&mut self, targets: &[Val], track_keys: bool, mut on_removed: impl FnMut(Val)) {
+    pub(crate) fn scrub(&mut self, targets: &[Val], track_keys: bool, on_removed: impl FnMut(Val)) {
+        self.scrub_matching(|v| targets.contains(&v), track_keys, on_removed);
+    }
+
+    pub(crate) fn scrub_matching(
+        &mut self,
+        pred: impl Fn(Val) -> bool,
+        track_keys: bool,
+        mut on_removed: impl FnMut(Val),
+    ) {
         let Some(storage) = self.storage.as_deref_mut() else { return };
         let mut shrink = None;
         match storage {
             AssocStorage::Empty => return,
             AssocStorage::Single { pair: (k, v), .. } => {
-                if targets.contains(k) {
+                if pred(*k) {
                     let (rk, rv) = (*k, *v);
                     self.storage = None;
                     if track_keys { on_removed(rk); }
                     on_removed(rv);
                     return;
                 }
-                if targets.contains(v) {
+                if pred(*v) {
                     let old = std::mem::replace(v, Val::null());
                     on_removed(old);
                 }
                 return;
             }
             AssocStorage::Pair(pair) => {
-                let rm1 = targets.contains(&pair.first.1.0);
-                let rm2 = targets.contains(&pair.second.1.0);
-                if !rm1 && targets.contains(&pair.first.1.1) {
+                let rm1 = pred(pair.first.1.0);
+                let rm2 = pred(pair.second.1.0);
+                if !rm1 && pred(pair.first.1.1) {
                     let old = std::mem::replace(&mut pair.first.1.1, Val::null());
                     on_removed(old);
                 }
-                if !rm2 && targets.contains(&pair.second.1.1) {
+                if !rm2 && pred(pair.second.1.1) {
                     let old = std::mem::replace(&mut pair.second.1.1, Val::null());
                     on_removed(old);
                 }
@@ -303,9 +311,9 @@ impl Assoc {
             AssocStorage::Large(map) => {
                 let mut removed_keys = Vec::new();
                 for (&ak, (k, v)) in map.iter_mut() {
-                    if targets.contains(k) {
+                    if pred(*k) {
                         removed_keys.push(ak);
-                    } else if targets.contains(v) {
+                    } else if pred(*v) {
                         let old = std::mem::replace(v, Val::null());
                         on_removed(old);
                     }
@@ -1566,6 +1574,60 @@ impl Lists<'_> {
         {
             let counts = self.counts.borrow();
             active.retain(|v| counts.stored_count(*v) > 0);
+        }
+    }
+
+    /// Scrub untracked values matching `pred` (such as shrunk `TileMap` tiles or
+    /// deleted `/icon` handles) out of all live lists and alists.
+    pub(crate) fn scrub_matching(
+        &self,
+        pred: impl Fn(Val) -> bool + Copy,
+        is_vis_locs: impl Fn(u32) -> bool,
+    ) {
+        let assoc_hits: Vec<u32> = {
+            let dead = self.dead.borrow();
+            let rows = self.assoc.borrow();
+            rows.entries()
+                .filter(|&(id, row)| !dead.contains(id) && row.contains_matching(pred))
+                .map(|(id, _)| id)
+                .collect()
+        };
+        for id in assoc_hits {
+            self.dirty(id);
+            let track_keys = self.is_alist(id);
+            let mut removed = smallvec::SmallVec::<[Val; 4]>::new();
+            if let Some(row) = self.assoc.borrow_mut().get_mut(id as usize) {
+                row.scrub_matching(pred, track_keys, |v| removed.push(v));
+            }
+            for v in removed {
+                counted::track_remove(self.counts, v);
+            }
+        }
+        let item_hits: Vec<u32> = {
+            let dead = self.dead.borrow();
+            let rows = self.items.borrow();
+            rows.entries()
+                .filter(|&(id, items)| {
+                    !dead.contains(id)
+                        && items.iter().any(|&v| pred(v))
+                        && !is_vis_locs(id)
+                })
+                .map(|(id, _)| id)
+                .collect()
+        };
+        for id in item_hits {
+            self.dirty(id);
+            let mut removed = smallvec::SmallVec::<[Val; 4]>::new();
+            if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
+                for slot in items.iter_mut() {
+                    if pred(*slot) {
+                        removed.push(std::mem::replace(slot, Val::null()));
+                    }
+                }
+            }
+            for v in removed {
+                counted::track_remove(self.counts, v);
+            }
         }
     }
 }
