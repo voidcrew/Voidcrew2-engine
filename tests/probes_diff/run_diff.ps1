@@ -194,6 +194,7 @@ $seqSpecs = @{
         't20' = @('dr_sleep_local_start', 'dr_tick', 'dr_tick', 'dr_sleep_local_read')
         't21' = @('dr_sleep_src_start', 'dr_tick', 'dr_tick', 'dr_sleep_src_read')
         't28' = @('dr_t28_start', 'dr_tick', 'dr_tick', 'dr_t28_read')
+        't29' = @('dr_t29_start', 'dr_tick', 'dr_tick', 'dr_t29_read')
     }
 }
 

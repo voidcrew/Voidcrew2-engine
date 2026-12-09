@@ -271,7 +271,7 @@ impl Prepared {
             let worker_state = wall || smoothed;
             let image = if look.image == 0
                 || (pending && !(candidate && tiles.image_version(look.image) >= 3))
-                || (smoothed && perimeter.is_none())
+                || (smoothed && src.plans.recipe.is_some() && perimeter.is_none())
                 || (edge && worker_state && edge_look.is_none())
             {
                 0

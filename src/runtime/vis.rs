@@ -224,7 +224,11 @@ impl Vm<'_> {
         }
         let list = self.vis_list(holder, VisSide::Contents);
         if self.lists().insert_vis_item(list, item, at) {
-            counted::track_add(&self.world.ref_counts, item);
+            counted::track_add_in(
+                &self.world.ref_counts,
+                super::refcount::Holder::List(list),
+                item,
+            );
         }
         self.vis_link_back(item.data, holder);
         self.vis_mark(holder);

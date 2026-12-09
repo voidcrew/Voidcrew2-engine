@@ -175,12 +175,24 @@ impl Bindings {
         }
     }
 
-    /// Find `(owner_id, canonical_field_id)` for every bound cell whose current
-    /// value is in `targets`. Skips numeric columns and palette columns whose
-    /// palette contains none of `targets`.
+    #[cfg(test)]
     pub(crate) fn find_holders(
         &self,
         targets: &[Val],
+        class_of: impl Fn(u32) -> Option<u32>,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        self.find_holders_filtered(targets, true, class_of, out);
+    }
+
+    /// Find `(owner_id, canonical_field_id)` for every bound cell whose current
+    /// value is in `targets`. Skips numeric columns and palette columns whose
+    /// palette contains none of `targets`. When `include_tiles` is false, also
+    /// skips all tile pages.
+    pub(crate) fn find_holders_filtered(
+        &self,
+        targets: &[Val],
+        include_tiles: bool,
         class_of: impl Fn(u32) -> Option<u32>,
         out: &mut Vec<(u32, u32)>,
     ) {
@@ -204,8 +216,11 @@ impl Bindings {
             }
             let col_id = ColumnId(col_idx as u16);
             for (&base, page) in &column.pages {
-                let Some(payload) = &page.payload else { continue };
                 let tile = is_tile(base);
+                if tile && !include_tiles {
+                    continue;
+                }
+                let Some(payload) = &page.payload else { continue };
                 for (word, &changed) in page.changed.iter().enumerate() {
                     let mut bits = changed & page.present[word];
                     while bits != 0 {

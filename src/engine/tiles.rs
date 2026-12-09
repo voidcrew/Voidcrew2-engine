@@ -212,6 +212,7 @@ struct Level {
     arrivals: HashMap<u32, u64>,
     movable_counts: HashMap<u32, u32>,
     chunk_movables: HashMap<u16, u32>,
+    live_tiles: u32,
 }
 
 impl Level {
@@ -270,6 +271,7 @@ impl Level {
             arrivals: HashMap::new(),
             movable_counts: HashMap::new(),
             chunk_movables: HashMap::new(),
+            live_tiles: if proto.class != DELETED_CLASS { cells } else { 0 },
         }
     }
 
@@ -332,6 +334,9 @@ impl Level {
     /// the coordinates. Fill aligned chunks at once and preserve neighbors at its edges.
     fn expose_strip(&mut self, rect: Rect, proto: Proto, flags: u8) {
         let count = u32::from(rect.w) * u32::from(rect.h);
+        if proto.class != DELETED_CLASS {
+            self.live_tiles += count;
+        }
         if proto.area != NONE {
             *self.area_counts.entry(proto.area).or_default() += count;
         }
@@ -584,6 +589,17 @@ impl TileMap {
         let mut levels = self.levels.borrow_mut();
         let (old_w, old_h) = (self.width.replace(w), self.height.replace(h));
         for (zi, level) in levels.iter_mut().enumerate() {
+            let z = zi as u16 + 1;
+            if w < old_w || h < old_h {
+                for y in 1..=old_h {
+                    let start = if y > h { 1 } else { w + 1 };
+                    for x in start..=old_w {
+                        if level.class(tile_id(x, y, z)) != DELETED_CLASS {
+                            level.live_tiles -= 1;
+                        }
+                    }
+                }
+            }
             level.first.clear();
             level.value_pages.invalidate_all();
             level.births.retain_mut(|range| {
@@ -594,7 +610,6 @@ impl TileMap {
             level.reserve_births(old_w + 1, 1, w, h.min(old_h), self);
             level.reserve_births(1, old_h + 1, w, h, self);
             if let Some(proto) = proto {
-                let z = zi as u16 + 1;
                 let flags = self.flags(proto.class);
                 if w > old_w && h.min(old_h) > 0 {
                     level.expose_strip(Rect { z, x: old_w + 1, y: 1, w: w - old_w, h: h.min(old_h) }, proto, flags);
@@ -609,7 +624,10 @@ impl TileMap {
             for y in 1..=h {
                 let start = if y > old_h { 1 } else { old_w + 1 };
                 for x in start..=w {
-                    let id = tile_id(x, y, zi as u16 + 1);
+                    let id = tile_id(x, y, z);
+                    if level.class(id) != DELETED_CLASS {
+                        level.live_tiles += 1;
+                    }
                     let area = level.area(id);
                     if area != NONE {
                         *level.area_counts.entry(area).or_default() += 1;
@@ -662,13 +680,21 @@ impl TileMap {
         }
         self.counts.borrow_mut().clear_vars_memo(id);
         let old = level.cell(id);
+        let old_class = level.class(id);
         if old.flags & F_OWN != 0 {
-            self.bindings.clear(id, level.class(id), |_, v| self.replace_reference(id, Some(v), None));
+            self.bindings.clear(id, old_class, |_, v| self.replace_reference(id, Some(v), None));
         }
         if let Some(fields) = level.fields.remove(&id) {
             for (_, v) in fields.entries() {
                 self.replace_reference(id, Some(v), None);
             }
+        }
+        let was_live = old_class != DELETED_CLASS;
+        let is_live = class != DELETED_CLASS;
+        if was_live && !is_live {
+            level.live_tiles -= 1;
+        } else if !was_live && is_live {
+            level.live_tiles += 1;
         }
         let cell = Cell {
             area: old.area,
@@ -854,7 +880,7 @@ impl TileMap {
     fn replace_reference(&self, id: u32, old: Option<Val>, new: Option<Val>) {
         if old.is_some_and(counted::tracked) || new.is_some_and(counted::tracked) {
             RefCounts::guard_dirty(&self.counts, true, id);
-            counted::track_replace(&self.counts, old, new);
+            counted::track_replace_in(&self.counts, crate::runtime::refcount::Holder::Tile(id), old, new);
         }
     }
 
@@ -1039,9 +1065,12 @@ impl TileMap {
         if let Some(i) = images.iter().position(|r| r == &row) {
             return Ok((i + 1) as u16);
         }
+        let image_idx = images.len() as u32;
         let id = u16::try_from(images.len() + 1).map_err(|_| "image palette full")?;
         // An interned row remains usable by its image id across level releases.
-        for &(_, value) in &row.values { counted::track_add(&self.counts, value); }
+        for &(_, value) in &row.values {
+            counted::track_add_in(&self.counts, crate::runtime::refcount::Holder::TileImage(image_idx), value);
+        }
         images.push(row);
         Ok(id)
     }
@@ -1241,6 +1270,8 @@ impl TileMap {
                 level.area_counts.clear();
             }
             if whole && !class_index.contains(&u16::MAX) && !area_index.contains(&u16::MAX) {
+                let has_deleted = classes.contains(&DELETED_CLASS);
+                let mut live = 0u32;
                 // Dense input is row-major. Translate palette indices while copying
                 // sixteen adjacent cells at a time, with one hash insertion per chunk.
                 for cy in 0..h.div_ceil(16) {
@@ -1255,9 +1286,13 @@ impl TileMap {
                                 .zip(&cells[i..i + len])
                             {
                                 let ai = usize::from(src.area);
+                                let ci = usize::from(src.class);
                                 counts[ai] += 1;
+                                if has_deleted && classes[ci] != DELETED_CLASS {
+                                    live += 1;
+                                }
                                 *dst = Cell {
-                                    class: class_index[usize::from(src.class)],
+                                    class: class_index[ci],
                                     area: area_index[ai],
                                     look: look_index[usize::from(src.look)],
                                     ..*src
@@ -1276,13 +1311,27 @@ impl TileMap {
                         *level.chunks.slot_mut(cy * 64 + cx) = Some(data);
                     }
                 }
+                level.live_tiles = if has_deleted { live } else { u32::from(w) * u32::from(h) };
             } else {
+                if whole {
+                    level.live_tiles = 0;
+                }
                 for (id, mut cell) in rect.ids().zip(cells.iter().copied()) {
                     let ai = usize::from(cell.area);
                     let ci = usize::from(cell.class);
+                    let is_live = classes[ci] != DELETED_CLASS;
                     if whole {
                         counts[ai] += 1;
+                        if is_live {
+                            level.live_tiles += 1;
+                        }
                     } else {
+                        let was_live = level.class(id) != DELETED_CLASS;
+                        if was_live && !is_live {
+                            level.live_tiles -= 1;
+                        } else if !was_live && is_live {
+                            level.live_tiles += 1;
+                        }
                         level.change_area(id, areas[ai], None);
                     }
                     cell.class = class_index[ci];
@@ -1309,7 +1358,14 @@ impl TileMap {
                 }
             }
         } else if !whole {
+            let is_live = proto.class != DELETED_CLASS;
             for id in rect.ids() {
+                let was_live = level.class(id) != DELETED_CLASS;
+                if was_live && !is_live {
+                    level.live_tiles -= 1;
+                } else if !was_live && is_live {
+                    level.live_tiles += 1;
+                }
                 level.change_area(id, proto.area, None);
                 let cell = Cell {
                     class: level.classes.encode(id, proto.class),
@@ -1358,6 +1414,9 @@ impl TileMap {
     pub(crate) fn ids(&self) -> impl Iterator<Item = u32> {
         let (w, h, d) = self.dims();
         (1..=d).flat_map(move |z| (1..=h).flat_map(move |y| (1..=w).map(move |x| tile_id(x, y, z))))
+    }
+    pub(crate) fn live_tile_count(&self) -> usize {
+        self.levels.borrow().iter().map(|l| l.live_tiles as usize).sum()
     }
     pub(crate) fn area_tiles(&self, area: u32, z: u16, out: &mut Vec<u32>) {
         out.clear();
@@ -1536,6 +1595,37 @@ impl TileMap {
         }
     }
 
+    pub(crate) fn find_fields_on_tile(&self, id: u32, targets: &[Val], out: &mut Vec<(u32, u32)>) {
+        if targets.is_empty() {
+            return;
+        }
+        let Some(zi) = self.level(id) else {
+            return;
+        };
+        let levels = self.levels.borrow();
+        let Some(level) = levels.get(zi) else {
+            return;
+        };
+        let class = level.class(id);
+        if class == crate::DELETED_CLASS {
+            return;
+        }
+        if let Some(fields) = level.fields.get(&id) {
+            for (field, value) in fields.entries() {
+                if targets.contains(&value) {
+                    out.push((id, field));
+                }
+            }
+        }
+        if self.bindings.class_has(class) {
+            self.bindings.entries(id, class, |m, v| {
+                if targets.contains(&v) {
+                    out.push((id, m.field));
+                }
+            });
+        }
+    }
+
     pub(crate) fn find_field_holders(&self, targets: &[Val], out: &mut Vec<(u32, u32)>) {
         if targets.is_empty() {
             return;
@@ -1546,6 +1636,23 @@ impl TileMap {
                 for (field, value) in fields.entries() {
                     if targets.contains(&value) {
                         out.push((tile, field));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn scrub_image_rows_at(&self, indices: &[u32], targets: &[Val]) {
+        if indices.is_empty() || targets.is_empty() {
+            return;
+        }
+        let mut images = self.images.borrow_mut();
+        for &idx in indices {
+            if let Some(row) = images.get_mut(idx as usize) {
+                for (_, value) in &mut row.values {
+                    if targets.contains(value) {
+                        let old = std::mem::replace(value, Val::null());
+                        counted::track_remove(&self.counts, old);
                     }
                 }
             }
@@ -2094,5 +2201,50 @@ mod tests {
         map.clear_area(7);
         assert_eq!(map.area_of(t1), None);
         assert_eq!(map.area_tile_count(7, 1), 0);
+    }
+
+    #[test]
+    fn live_tile_count_tracks_all_mutations() {
+        let map = map();
+        let check = |map: &TileMap| {
+            let scanned = map.ids().filter(|&id| map.class_of(id).is_some()).count();
+            assert_eq!(map.live_tile_count(), scanned);
+        };
+        check(&map);
+        map.erase(tile_id(2, 2, 1));
+        map.erase(tile_id(33, 20, 2));
+        check(&map);
+        map.set_class(tile_id(2, 2, 1), 2);
+        check(&map);
+        map.erase(tile_id(3, 3, 1));
+        map.install(tile_id(3, 3, 1), Proto { class: 1, area: 7 });
+        check(&map);
+        map.grow_z(3, EMPTY);
+        check(&map);
+        map.grow_z(4, Proto { class: 1, area: 7 });
+        check(&map);
+        map.resize_xy_with_default(35, 22, Some(Proto { class: 1, area: 7 }));
+        check(&map);
+        map.resize_xy(30, 18);
+        check(&map);
+        map.resize_xy(35, 22);
+        check(&map);
+        let look = LookKey { class: 1, image: 0, junction: 0, variant: 0 };
+        let sub = Rect { z: 1, x: 2, y: 2, w: 4, h: 3 };
+        let cells = vec![Cell { class: 0, area: 0, ..Cell::default() }; 12];
+        map.replace_rect(sub, Proto { class: 1, area: 7 }, Some((&cells, &[DELETED_CLASS], &[7], &[look])));
+        check(&map);
+        map.replace_rect(sub, Proto { class: 1, area: 7 }, None);
+        check(&map);
+        let full = Rect { z: 3, x: 1, y: 1, w: 35, h: 22 };
+        let full_cells: Vec<_> = (0..35 * 22)
+            .map(|i| Cell { class: (i % 2) as u16, area: 0, ..Cell::default() })
+            .collect();
+        map.replace_rect(full, Proto { class: 1, area: 7 }, Some((&full_cells, &[1, DELETED_CLASS], &[7], &[look])));
+        check(&map);
+        map.compact_released_plane(full, Proto { class: 1, area: 7 }, 1);
+        check(&map);
+        map.truncate_z(2);
+        check(&map);
     }
 }
