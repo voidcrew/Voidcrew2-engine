@@ -104,53 +104,160 @@ pub(crate) struct StepReport {
     pub visual_dirty: Vec<(u16, u16, u16)>,
 }
 
-#[inline]
-fn resolve_static(
-    liquids: &Liquids,
-    lookup: &dyn StaticLookup,
-    x: u16,
-    y: u16,
+struct ChunkView<'a> {
+    liquids: &'a Liquids,
+    lookup: &'a dyn StaticLookup,
     z: u16,
-) -> (u8, i16, u8) {
-    let (cf, ce) = lookup.class_props(x, y, z);
-    let (cc, idx) = chunk_of(x, y);
-    match liquids.levels.get(&z).and_then(|l| l.statics.get(&cc)) {
-        Some(sc) => sc.resolve(idx, cf, ce),
-        None => (cf, ce, 0),
+    cc: ChunkCoord,
+    level: &'a LevelLiquids,
+    below_z: u16,
+    below_level: Option<&'a LevelLiquids>,
+    own_liq: Option<&'a LiquidChunk>,
+    n_liq: Option<&'a LiquidChunk>,
+    s_liq: Option<&'a LiquidChunk>,
+    e_liq: Option<&'a LiquidChunk>,
+    w_liq: Option<&'a LiquidChunk>,
+    below_liq: Option<&'a LiquidChunk>,
+    own_stat: Option<&'a StaticChunk>,
+    n_stat: Option<&'a StaticChunk>,
+    s_stat: Option<&'a StaticChunk>,
+    e_stat: Option<&'a StaticChunk>,
+    w_stat: Option<&'a StaticChunk>,
+    below_stat: Option<&'a StaticChunk>,
+    has_sources: bool,
+    has_sinks: bool,
+    below_has_sinks: bool,
+}
+
+impl<'a> ChunkView<'a> {
+    fn new(
+        liquids: &'a Liquids,
+        lookup: &'a dyn StaticLookup,
+        z: u16,
+        cc: ChunkCoord,
+    ) -> Option<Self> {
+        let (w, h, d) = liquids.dimensions;
+        let max_cx = w.saturating_sub(1) / CHUNK_SIDE;
+        let max_cy = h.saturating_sub(1) / CHUNK_SIDE;
+        let level = liquids.levels.get(&z)?;
+        let (cx, cy) = cc;
+        let below_z = level.stack.below;
+        let below_level = (below_z >= 1 && below_z <= d && below_z != z)
+            .then(|| liquids.levels.get(&below_z))
+            .flatten();
+        Some(Self {
+            liquids,
+            lookup,
+            z,
+            cc,
+            level,
+            below_z,
+            below_level,
+            own_liq: level.chunks.get(&cc),
+            n_liq: (cy < max_cy).then(|| level.chunks.get(&(cx, cy + 1))).flatten(),
+            s_liq: (cy > 0).then(|| level.chunks.get(&(cx, cy - 1))).flatten(),
+            e_liq: (cx < max_cx).then(|| level.chunks.get(&(cx + 1, cy))).flatten(),
+            w_liq: (cx > 0).then(|| level.chunks.get(&(cx - 1, cy))).flatten(),
+            below_liq: below_level.and_then(|bl| bl.chunks.get(&cc)),
+            own_stat: level.statics.get(&cc),
+            n_stat: (cy < max_cy).then(|| level.statics.get(&(cx, cy + 1))).flatten(),
+            s_stat: (cy > 0).then(|| level.statics.get(&(cx, cy - 1))).flatten(),
+            e_stat: (cx < max_cx).then(|| level.statics.get(&(cx + 1, cy))).flatten(),
+            w_stat: (cx > 0).then(|| level.statics.get(&(cx - 1, cy))).flatten(),
+            below_stat: below_level.and_then(|bl| bl.statics.get(&cc)),
+            has_sources: !level.sources.is_empty(),
+            has_sinks: !level.sinks.is_empty(),
+            below_has_sinks: below_level.is_some_and(|bl| !bl.sinks.is_empty()),
+        })
+    }
+
+    #[inline(always)]
+    fn static_in(&self, sc: Option<&StaticChunk>, idx: usize, x: u16, y: u16, z: u16) -> (u8, i16, u8) {
+        let (cf, ce) = self.lookup.class_props(x, y, z);
+        match sc {
+            Some(s) => s.resolve(idx, cf, ce),
+            None => (cf, ce, 0),
+        }
+    }
+
+    #[inline(always)]
+    fn liq_in(lc: Option<&LiquidChunk>, idx: usize) -> (u8, u32) {
+        match lc {
+            Some(c) => (c.kind[idx], c.amount[idx]),
+            None => (0, 0),
+        }
+    }
+
+    #[inline(always)]
+    fn neighbor_slot(&self, lx: usize, ly: usize, dir: usize) -> (Option<&LiquidChunk>, Option<&StaticChunk>, usize) {
+        const SIDE: usize = CHUNK_SIDE as usize;
+        match dir {
+            0 => {
+                if ly + 1 < SIDE {
+                    (self.own_liq, self.own_stat, (ly + 1) * SIDE + lx)
+                } else {
+                    (self.n_liq, self.n_stat, lx)
+                }
+            }
+            1 => {
+                if ly > 0 {
+                    (self.own_liq, self.own_stat, (ly - 1) * SIDE + lx)
+                } else {
+                    (self.s_liq, self.s_stat, (SIDE - 1) * SIDE + lx)
+                }
+            }
+            2 => {
+                if lx + 1 < SIDE {
+                    (self.own_liq, self.own_stat, ly * SIDE + lx + 1)
+                } else {
+                    (self.e_liq, self.e_stat, ly * SIDE)
+                }
+            }
+            _ => {
+                if lx > 0 {
+                    (self.own_liq, self.own_stat, ly * SIDE + lx - 1)
+                } else {
+                    (self.w_liq, self.w_stat, ly * SIDE + SIDE - 1)
+                }
+            }
+        }
     }
 }
 
-#[inline]
-fn read_liquid(liquids: &Liquids, x: u16, y: u16, z: u16) -> (u8, u32) {
-    let (cc, idx) = chunk_of(x, y);
-    match liquids.levels.get(&z).and_then(|l| l.chunks.get(&cc)) {
-        Some(c) => (c.kind[idx], c.amount[idx]),
-        None => (0, 0),
+fn compute_cell_flows(view: &ChunkView<'_>, idx: usize) -> CellFlows {
+    let (x, y) = cell_xy(view.cc, idx);
+    let (w, h, d) = view.liquids.dimensions;
+    if x > w || y > h {
+        return CellFlows::default();
     }
-}
-
-fn compute_cell_flows(
-    liquids: &Liquids,
-    lookup: &dyn StaticLookup,
-    z: u16,
-    x: u16,
-    y: u16,
-) -> CellFlows {
-    let (w, h, d) = liquids.dimensions;
-    let level = match liquids.levels.get(&z) {
-        Some(l) => l,
-        None => return CellFlows::default(),
-    };
-    let (flags_a, elev_a, block_a) = resolve_static(liquids, lookup, x, y, z);
+    let lx = idx % usize::from(CHUNK_SIDE);
+    let ly = idx / usize::from(CHUNK_SIDE);
+    let (flags_a, elev_a, block_a) = view.static_in(view.own_stat, idx, x, y, view.z);
     if (flags_a & TILE_SEA) != 0 {
         // Sea tiles are Dirichlet boundaries, never simulated as flow sources.
         return CellFlows::default();
     }
-    let (kind_a, amt_a) = read_liquid(liquids, x, y, z);
+    let (kind_a, amt_a) = ChunkView::liq_in(view.own_liq, idx);
     let mut cf = CellFlows {
         kind: kind_a,
         ..Default::default()
     };
+
+    // Resolve the 4 cardinal neighbors once (hoisted chunk slices -> zero BTreeMap lookups).
+    let mut n_static: [Option<(u8, i16, u8)>; 4] = [None; 4];
+    let mut n_liq_amt: [u32; 4] = [0; 4];
+    for dir in 0..4 {
+        let (dx, dy) = CARDINAL_DELTAS[dir];
+        let nx = i32::from(x) + dx;
+        let ny = i32::from(y) + dy;
+        if nx < 1 || ny < 1 || nx > i32::from(w) || ny > i32::from(h) {
+            continue;
+        }
+        let (nlc, nsc, nidx) = view.neighbor_slot(lx, ly, dir);
+        let st = view.static_in(nsc, nidx, nx as u16, ny as u16, view.z);
+        n_static[dir] = Some(st);
+        n_liq_amt[dir] = ChunkView::liq_in(nlc, nidx).1;
+    }
 
     // Case 1: Tile became SOLID while still holding liquid — displace out to open neighbors.
     if (flags_a & TILE_SOLID) != 0 {
@@ -160,13 +267,9 @@ fn compute_cell_flows(
         let mut open_dirs = [false; 4];
         let mut open_count = 0u32;
         for dir in 0..4 {
-            let (dx, dy) = CARDINAL_DELTAS[dir];
-            let nx = i32::from(x) + dx;
-            let ny = i32::from(y) + dy;
-            if nx < 1 || ny < 1 || nx > i32::from(w) || ny > i32::from(h) {
+            let Some((nf, _, nb)) = n_static[dir] else {
                 continue;
-            }
-            let (nf, _, nb) = resolve_static(liquids, lookup, nx as u16, ny as u16, z);
+            };
             if (nf & TILE_SOLID) != 0 {
                 continue;
             }
@@ -192,18 +295,21 @@ fn compute_cell_flows(
     }
 
     // Active sinks drain directly from amt_a.
-    let sink_rate = level.sinks.get(&(x, y)).copied().unwrap_or(0);
     let mut rem_a = amt_a;
-    if sink_rate > 0 && rem_a > 0 {
-        let drain = rem_a.min(sink_rate);
-        cf.sink_out = drain;
-        rem_a -= drain;
+    if view.has_sinks && rem_a > 0 {
+        let sink_rate = view.level.sinks.get(&(x, y)).copied().unwrap_or(0);
+        if sink_rate > 0 {
+            let drain = rem_a.min(sink_rate);
+            cf.sink_out = drain;
+            rem_a -= drain;
+        }
     }
 
     // Active persistent sources feed into this cell up to max_height.
-    if let Some(&src) = level.sources.get(&(x, y))
+    if view.has_sources
+        && let Some(&src) = view.level.sources.get(&(x, y))
         && src.rate > 0
-        && let Some(src_kind) = liquids.kind(src.kind)
+        && let Some(src_kind) = view.liquids.kind(src.kind)
     {
         let cap_h = src
             .max_height
@@ -221,18 +327,14 @@ fn compute_cell_flows(
     }
 
     // Sea inflow (if any unblocked cardinal neighbor is a SEA tile and sea is enabled on z).
-    if let Some(sea) = level.sea
-        && let Some(sea_kind) = liquids.kind(sea.kind)
+    if let Some(sea) = view.level.sea
+        && let Some(sea_kind) = view.liquids.kind(sea.kind)
     {
         let mut sea_edges = 0u32;
         for dir in 0..4 {
-            let (dx, dy) = CARDINAL_DELTAS[dir];
-            let nx = i32::from(x) + dx;
-            let ny = i32::from(y) + dy;
-            if nx < 1 || ny < 1 || nx > i32::from(w) || ny > i32::from(h) {
+            let Some((nf, _, nb)) = n_static[dir] else {
                 continue;
-            }
-            let (nf, _, nb) = resolve_static(liquids, lookup, nx as u16, ny as u16, z);
+            };
             if (nf & TILE_SEA) == 0 || (nf & TILE_SOLID) != 0 {
                 continue;
             }
@@ -261,29 +363,27 @@ fn compute_cell_flows(
     if rem_a == 0 || kind_a == 0 {
         return cf;
     }
-    let Some(kind_cfg) = liquids.kind(kind_a) else {
+    let Some(kind_cfg) = view.liquids.kind(kind_a) else {
         return cf;
     };
 
     // Priority 1: Fall through open floor to below_z.
-    let below_z = level.stack.below;
+    let below_z = view.below_z;
     if (flags_a & TILE_OPEN_BELOW) != 0
         && below_z >= 1
         && below_z <= d
-        && below_z != z
+        && below_z != view.z
         && (block_a & DIR_DOWN) == 0
     {
-        let (bf, _, bb) = resolve_static(liquids, lookup, x, y, below_z);
+        let (bf, _, bb) = view.static_in(view.below_stat, idx, x, y, below_z);
         if (bf & TILE_SOLID) == 0 && (bb & DIR_UP) == 0 {
             let room = if (bf & TILE_SEA) != 0
-                || liquids
-                    .levels
-                    .get(&below_z)
-                    .is_some_and(|bl| bl.sinks.contains_key(&(x, y)))
+                || (view.below_has_sinks
+                    && view.below_level.is_some_and(|bl| bl.sinks.contains_key(&(x, y))))
             {
                 kind_cfg.fall_rate
             } else {
-                let (_, amt_b) = read_liquid(liquids, x, y, below_z);
+                let (_, amt_b) = ChunkView::liq_in(view.below_liq, idx);
                 let cap = if (bf & TILE_OPEN_BELOW) != 0 {
                     kind_cfg.full_amount.saturating_mul(2)
                 } else {
@@ -311,13 +411,9 @@ fn compute_cell_flows(
     let mut count = 0u64;
     let mut sum_diff = 0u64;
     for dir in 0..4 {
-        let (dx, dy) = CARDINAL_DELTAS[dir];
-        let nx = i32::from(x) + dx;
-        let ny = i32::from(y) + dy;
-        if nx < 1 || ny < 1 || nx > i32::from(w) || ny > i32::from(h) {
+        let Some((nf, ne, nb)) = n_static[dir] else {
             continue;
-        }
-        let (nf, ne, nb) = resolve_static(liquids, lookup, nx as u16, ny as u16, z);
+        };
         if (nf & TILE_SOLID) != 0 {
             continue;
         }
@@ -325,7 +421,7 @@ fn compute_cell_flows(
             continue;
         }
         if (nf & TILE_SEA) != 0 {
-            if let Some(sea) = level.sea {
+            if let Some(sea) = view.level.sea {
                 let h_sea = i64::from(sea.height);
                 if h_a > h_sea {
                     let d_val = (h_a - h_sea) as u64;
@@ -336,8 +432,7 @@ fn compute_cell_flows(
                 }
             }
         } else if can_spread_normal {
-            let (_, amt_b) = read_liquid(liquids, nx as u16, ny as u16, z);
-            let h_b = i64::from(ne) + i64::from(amt_b);
+            let h_b = i64::from(ne) + i64::from(n_liq_amt[dir]);
             if h_a > h_b {
                 let d_val = (h_a - h_b) as u64;
                 diff[dir] = d_val;
@@ -547,27 +642,28 @@ where
                 let mut spills_e = false;
                 let mut spills_w = false;
                 let mut spills_down = false;
-                for idx in mask.indices() {
-                    let (x, y) = cell_xy(cc, idx);
-                    let cf = compute_cell_flows(frozen, lookup, z, x, y);
-                    let lx = idx % usize::from(CHUNK_SIDE);
-                    let ly = idx / usize::from(CHUNK_SIDE);
-                    if ly == usize::from(CHUNK_SIDE) - 1 && cf.out[0] > 0 {
-                        spills_n = true;
+                if let Some(view) = ChunkView::new(frozen, lookup, z, cc) {
+                    for idx in mask.indices() {
+                        let cf = compute_cell_flows(&view, idx);
+                        let lx = idx % usize::from(CHUNK_SIDE);
+                        let ly = idx / usize::from(CHUNK_SIDE);
+                        if ly == usize::from(CHUNK_SIDE) - 1 && cf.out[0] > 0 {
+                            spills_n = true;
+                        }
+                        if ly == 0 && cf.out[1] > 0 {
+                            spills_s = true;
+                        }
+                        if lx == usize::from(CHUNK_SIDE) - 1 && cf.out[2] > 0 {
+                            spills_e = true;
+                        }
+                        if lx == 0 && cf.out[3] > 0 {
+                            spills_w = true;
+                        }
+                        if cf.fall_down > 0 {
+                            spills_down = true;
+                        }
+                        flows[idx] = cf;
                     }
-                    if ly == 0 && cf.out[1] > 0 {
-                        spills_s = true;
-                    }
-                    if lx == usize::from(CHUNK_SIDE) - 1 && cf.out[2] > 0 {
-                        spills_e = true;
-                    }
-                    if lx == 0 && cf.out[3] > 0 {
-                        spills_w = true;
-                    }
-                    if cf.fall_down > 0 {
-                        spills_down = true;
-                    }
-                    flows[idx] = cf;
                 }
                 let _ = phase1_slots[i].set(ActiveChunkFlows {
                     key: (z, cc),
@@ -659,6 +755,7 @@ where
                     .and_then(|l| l.chunks.get(&cc))
                     .cloned()
                     .unwrap_or_default();
+                let own_stat = level.and_then(|l| l.statics.get(&cc));
                 let watched_mask = level
                     .and_then(|l| l.watched.get(&cc))
                     .copied()
@@ -755,7 +852,11 @@ where
                     }
 
                     // Sea tiles absorb any incoming flow as an infinite sink without storing liquid.
-                    let (flags_here, _, _) = resolve_static(frozen, lookup, x, y, z);
+                    let (cf, ce) = lookup.class_props(x, y, z);
+                    let (flags_here, _, _) = match own_stat {
+                        Some(sc) => sc.resolve(idx, cf, ce),
+                        None => (cf, ce, 0),
+                    };
                     if (flags_here & TILE_SEA) != 0 {
                         continue;
                     }

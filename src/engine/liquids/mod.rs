@@ -1609,7 +1609,8 @@ impl Liquids {
             watch: Arc::clone(&self.watch_classes),
         };
         let report = step::step_with(self, &lookup, |len, body| {
-            cx.par_for(len, 1, |_, r, _| body(r));
+            let chunk = (len / 16).clamp(1, 8);
+            cx.par_for(len, chunk, |_, r, _| body(r));
         });
         let max_ev = self.config.max_events;
         let max_per_tick = self.config.max_events_per_tick;
