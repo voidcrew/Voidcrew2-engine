@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 mod frozen;
 pub(crate) use frozen::FrozenLists;
 mod rows;
-pub(crate) use rows::{CleanTable, ListRows};
+pub(crate) use rows::{CleanTable, IndexPacking, ListRows};
 /// A two-argument DM list fits in the space of a Vec header on 64-bit targets.
 pub(crate) type Positions = smallvec::SmallVec<[Val; 2]>;
 
@@ -455,8 +455,10 @@ pub(super) struct ListMemory {
 }
 
 impl Lists<'_> {
-    pub(crate) fn compact_indices(&self) -> [(usize, usize); 2] {
-        [self.items.borrow_mut().compact_index(), self.assoc.borrow_mut().compact_index()]
+    pub(crate) fn compact_index_until(&self, associations: bool, pass: &mut IndexPacking,
+        deadline: std::time::Instant) -> bool {
+        if associations { self.assoc.borrow_mut().compact_index_until(pass, deadline) }
+        else { self.items.borrow_mut().compact_index_until(pass, deadline) }
     }
 
     /// Size the value scan's plain-row bits before a frozen window and, with

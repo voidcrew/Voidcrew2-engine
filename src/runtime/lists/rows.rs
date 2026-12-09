@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use crate::runtime::state::Val;
 mod index;
 use index::{EMPTY, RowIndex};
+pub(crate) use index::IndexPacking;
 
 // A planet can take the live row count just past a power of two. Grow backing
 // storage in fixed blocks so this does not double or copy the entire table.
@@ -216,7 +217,38 @@ impl<T: Default> ListRows<T> {
     /// issued ID through the index.
     pub(crate) fn physical_len(&self) -> usize { self.direct.len() + self.row_count }
 
+    /// Visit only rows whose values still need marking. Read two bitmap words
+    /// at a time, including partial words at the direct/dense boundary.
+    pub(crate) fn visit_unclassified(&self, range: std::ops::Range<usize>, use_clean: bool,
+        mut visit: impl FnMut(usize)) -> (u64, u64) {
+        let mut skipped = (0, 0);
+        let mut next = range.start;
+        while next < range.end {
+            let (i, end, plain, clean) = if next < self.direct.len() {
+                (next, range.end.min(self.direct.len()), &self.direct_plain, &self.direct_clean)
+            } else {
+                (next - self.direct.len(), range.end, &self.block_plain, &self.block_clean)
+            };
+            let shift = i % 64;
+            let n = (64 - shift).min(end - next);
+            let mask = u64::MAX >> (64 - n);
+            let word = |bits: &PlainBits| bits.0.get(i / 64).map_or(0, |w| (w.load(Relaxed) >> shift) & mask);
+            let p = word(plain);
+            let c = if use_clean { word(clean) & !p } else { 0 };
+            skipped.0 += u64::from(p.count_ones());
+            skipped.1 += u64::from(c.count_ones());
+            let mut unknown = mask & !(p | c);
+            while unknown != 0 {
+                visit(next + unknown.trailing_zeros() as usize);
+                unknown &= unknown - 1;
+            }
+            next += n;
+        }
+        skipped
+    }
+
     /// Physical row `i` is known to hold no marked value (see `PlainBits`).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn physical_plain(&self, i: usize) -> bool {
         match i.checked_sub(self.direct.len()) { None => self.direct_plain.get(i), Some(row) => self.block_plain.get(row) }
@@ -244,6 +276,7 @@ impl<T: Default> ListRows<T> {
     }
 
     /// Physical row `i` held text when scanned and is unchanged since.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn physical_clean(&self, i: usize) -> bool {
         match i.checked_sub(self.direct.len()) { None => self.direct_clean.get(i), Some(row) => self.block_clean.get(row) }
@@ -271,8 +304,16 @@ impl<T: Default> ListRows<T> {
             + self.blocks.len() * ROWS_PER_BLOCK * (size_of::<T>() + size_of::<u32>())
     }
 
-    pub(crate) fn compact_index(&mut self) -> (usize, usize) {
-        self.index.compact(self.len)
+    pub(crate) fn compact_index_until(&mut self, pass: &mut IndexPacking, deadline: std::time::Instant) -> bool {
+        self.index.compact(self.len, pass, deadline)
+    }
+
+    #[cfg(test)]
+    fn compact_index(&mut self) -> (usize, usize) {
+        let mut pass = IndexPacking::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert!(self.compact_index_until(&mut pass, deadline));
+        pass.totals()
     }
 }
 
@@ -335,6 +376,32 @@ mod tests {
         assert_eq!(table.physical(3), Some(&((last_id - 1) as u32)));
         assert!(!table.physical_plain(3), "a cleared bit moves too");
         assert_eq!(table.physical_len(), 2 + 3 * ROWS_PER_BLOCK - 2);
+    }
+
+    #[test]
+    fn bitmap_walk_covers_partial_words_and_both_sides_of_the_direct_prefix() {
+        let mut table = ListRows::<u32> { direct_limit: 83, ..Default::default() };
+        table.grow_empty(277);
+        for i in 0..277 { table[i] = i as u32; }
+        table.prepare_plain();
+        for i in 0..277 {
+            if i % 7 == 0 { table.set_physical_plain(i); }
+            else if i % 3 == 1 {
+                if i < 83 { table.direct_clean.set(i); } else { table.block_clean.set(i - 83); }
+            }
+        }
+        for range in [0..0, 1..257, 81..85, 83..277, 0..277] {
+            for use_clean in [false, true] {
+                let mut got = Vec::new();
+                let skipped = table.visit_unclassified(range.clone(), use_clean, |i| got.push(i));
+                let plain = range.clone().filter(|&i| table.physical_plain(i)).count();
+                let clean = range.clone().filter(|&i| use_clean && table.physical_clean(i)).count();
+                assert_eq!(skipped, (plain as u64, clean as u64));
+                let expected: Vec<_> = range.clone().filter(|&i|
+                    !table.physical_plain(i) && !(use_clean && table.physical_clean(i))).collect();
+                assert_eq!(got, expected);
+            }
+        }
     }
 
     #[test]

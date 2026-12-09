@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 const PAGE: usize = 128;
 const BLOCK: usize = 256;
+const _: () = assert!(BLOCK == crate::runtime::reclaim::FIELD_PAGE_SIZE);
 const EMPTY: u32 = u32::MAX;
 
 struct Page {
@@ -101,6 +102,7 @@ impl CreationOrder {
 
 #[derive(Default)]
 pub(crate) struct ObjectArena {
+    pub(crate) value_pages: crate::runtime::reclaim::FieldPages,
     issued: usize,
     direct_limit: usize,
     direct: Vec<Option<ObjSlot>>,
@@ -111,7 +113,6 @@ pub(crate) struct ObjectArena {
     blocks: Vec<Vec<ObjSlot>>,
     spare_block: Vec<ObjSlot>,
     stored: usize,
-    field_compaction_block: usize,
     creation: CreationOrder,
 }
 
@@ -131,6 +132,23 @@ impl ObjectArena {
     }
     pub(crate) fn history_bytes(&self) -> usize { self.creation.bytes() }
 
+    /// A mark page spans two sparse index pages. Neither owns any rows when
+    /// both entries are absent. The direct prefix and recent tail bypass that
+    /// index, and their boundaries need not be aligned to a mark page.
+    pub(crate) fn value_page_empty(&self, page: usize) -> bool {
+        let first = page * BLOCK;
+        let end = (first + BLOCK).min(self.issued);
+        if first >= end { return true; }
+        for index in (first / PAGE)..end.div_ceil(PAGE) {
+            if self.rows.pages.get(index).is_some_and(Option::is_some) { return false; }
+        }
+        let direct_end = end.min(self.direct.len());
+        if first < direct_end && self.direct[first..direct_end].iter().any(Option::is_some) { return false; }
+        let base = self.issued - self.recent.len();
+        let recent_first = first.max(base);
+        recent_first >= end || self.recent[recent_first - base..end - base].iter().all(Option::is_none)
+    }
+
     #[inline]
     pub(crate) fn get(&self, id: usize) -> Option<&ObjSlot> {
         if let Some(entry) = self.direct.get(id) { return entry.as_ref(); }
@@ -142,6 +160,8 @@ impl ObjectArena {
 
     #[inline]
     pub(super) fn get_mut(&mut self, id: usize) -> Option<&mut ObjSlot> {
+        // Includes writes to bound columns through the mutable slot.
+        self.value_pages.invalidate(id / BLOCK);
         if let Some(entry) = self.direct.get_mut(id) { return entry.as_mut(); }
         let offset = id.wrapping_sub(self.issued - self.recent.len());
         if let Some(slot) = self.recent.get_mut(offset) { return slot.as_mut(); }
@@ -173,6 +193,7 @@ impl ObjectArena {
     }
 
     pub(super) fn push(&mut self, slot: ObjSlot) {
+        self.value_pages.invalidate(self.issued / BLOCK);
         if self.issued < self.direct_limit {
             self.creation.last_assignment(self.issued as u32, slot.created);
             self.issued += 1;
@@ -192,47 +213,39 @@ impl ObjectArena {
         self.recent.push((slot.class_id != DELETED_CLASS).then_some(slot));
     }
 
-    /// Visit physical storage directly. These field buffers contain no
-    /// pointers into other rows, so their relocation preserves every VM ID.
-    pub(super) fn compact_field_buffers(&mut self) -> (usize, usize, usize) {
-        let mut moved = 0;
-        let mut copied = 0;
-        let mut saved = 0;
-        for slot in self.recent.iter_mut().flatten() {
-            if let Some((bytes, released)) = slot.fields.compact_capacity() {
-                moved += 1;
-                copied += bytes;
-                saved += released;
-            }
-        }
-        let direct_blocks = self.direct.len().div_ceil(BLOCK);
-        let n = direct_blocks + self.blocks.len();
-        if n == 0 { return (moved, copied, saved); }
-        let mut index = self.field_compaction_block.min(n - 1);
-        for _ in 0..n.min(4096) {
-            let mut compact = |slot: &mut ObjSlot| {
-                if let Some((bytes, released)) = slot.fields.compact_capacity() {
-                    moved += 1;
-                    copied += bytes;
-                    saved += released;
+    pub(super) fn physical_slots(&self) -> usize {
+        self.direct.len() + self.stored + self.recent.len()
+    }
+
+    /// Keep only an integer position across ticks. Swap-removal may move a
+    /// row behind it; that row can keep its spare capacity until the next pass.
+    pub(super) fn compact_field_buffers(&mut self, next: &mut usize, end: usize,
+        deadline: std::time::Instant) -> [usize; 3] {
+        let mut totals = [0; 3];
+        let end = end.min(self.physical_slots());
+        while *next < end && std::time::Instant::now() < deadline {
+            let batch_end = (*next + 16).min(end);
+            for i in *next..batch_end {
+                let slot = if i < self.direct.len() {
+                    self.direct[i].as_mut()
+                } else {
+                    let row = i - self.direct.len();
+                    if row < self.stored { Some(&mut self.blocks[row / BLOCK][row % BLOCK]) }
+                    else { self.recent[row - self.stored].as_mut() }
+                };
+                if let Some((bytes, saved)) = slot.and_then(|s| s.fields.compact_capacity()) {
+                    totals[0] += 1;
+                    totals[1] += bytes;
+                    totals[2] += saved;
                 }
-            };
-            if index < direct_blocks {
-                let start = index * BLOCK;
-                let end = self.direct.len().min(start + BLOCK);
-                self.direct[start..end].iter_mut().flatten().for_each(compact);
-            } else {
-                self.blocks[index - direct_blocks].iter_mut().for_each(&mut compact);
             }
-            index += 1;
-            if index == n { index = 0; }
-            if copied >= 32 << 20 { break; }
+            *next = batch_end;
         }
-        self.field_compaction_block = index;
-        (moved, copied, saved)
+        totals
     }
 
     pub(super) fn assign(&mut self, id: usize, slot: ObjSlot) {
+        self.value_pages.invalidate(id / BLOCK);
         debug_assert!(id < self.issued);
         if id + 1 == self.issued {
             self.creation.last_assignment(id as u32, slot.created);
@@ -281,6 +294,7 @@ impl ObjectArena {
     }
 
     pub(super) fn remove_row(&mut self, id: usize) {
+        self.value_pages.invalidate(id / BLOCK);
         if let Some(entry) = self.direct.get_mut(id) { *entry = None; return; }
         let offset = id.wrapping_sub(self.issued - self.recent.len());
         if let Some(entry) = self.recent.get_mut(offset) {
@@ -299,6 +313,38 @@ impl ObjectArena {
         if row != self.stored {
             self.rows.set(moved.fields.0.owner() as usize, row as u32);
             self.blocks[row / BLOCK][row % BLOCK] = moved;
+        }
+    }
+}
+
+#[cfg(test)]
+mod value_page_tests {
+    use super::*;
+
+    #[test]
+    fn empty_pages_match_logical_lookup_across_sparse_direct_and_recent_rows() {
+        let mut arena = ObjectArena::default();
+        arena.set_direct_limit(13);
+        let end = 4 * BLOCK + 50;
+        for _ in 0..end { arena.push(ObjSlot { class_id: DELETED_CLASS, ..Default::default() }); }
+        let check = |arena: &ObjectArena| {
+            for page in 0..=arena.len().div_ceil(BLOCK) {
+                let ids = page * BLOCK..((page + 1) * BLOCK).min(arena.len());
+                assert_eq!(arena.value_page_empty(page), ids.into_iter().all(|id| arena.get(id).is_none()),
+                    "logical page {page}");
+            }
+        };
+        check(&arena);
+        // Page zero overlaps the direct prefix and sparse map. Page four
+        // overlaps the sparse map and the unaligned recent tail.
+        let ids = [3, 140, BLOCK + 1, BLOCK + PAGE + 1, 4 * BLOCK + 1, end - 1];
+        for id in ids {
+            assert!(arena.detached_mut(id).is_some());
+            check(&arena);
+        }
+        for id in ids {
+            arena.remove_row(id);
+            check(&arena);
         }
     }
 }

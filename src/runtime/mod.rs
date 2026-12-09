@@ -68,7 +68,7 @@ mod world_config;
 
 pub(crate) use task_queue::TaskQueue;
 pub(crate) use state::*;
-pub(crate) use lists::{Assoc, FrozenLists, ListCursor};
+pub(crate) use lists::{Assoc, FrozenLists, IndexPacking, ListCursor};
 pub(crate) use vis::{VisIndex, VisSide};
 pub(crate) use lifecycle::BanVerdict;
 pub(crate) use execute::{local_utc_offset_hours, params_decode};

@@ -67,21 +67,15 @@ impl FrozenLists<'_> {
         self.assoc.read(self.token).physical(row).map_or(AssocIter::Empty, Assoc::iter)
     }
 
-    /// Value scan: physical item (`assoc` false) or association row known to
-    /// hold no marked value since it was last written.
-    #[inline]
-    pub(crate) fn physical_plain(&self, assoc: bool, row: usize) -> bool {
-        if assoc { self.assoc.read(self.token).physical_plain(row) } else { self.items.read(self.token).physical_plain(row) }
+    pub(crate) fn visit_unclassified(&self, assoc: bool, range: std::ops::Range<usize>,
+        use_clean: bool, visit: impl FnMut(usize)) -> (u64, u64) {
+        if assoc { self.assoc.read(self.token).visit_unclassified(range, use_clean, visit) }
+        else { self.items.read(self.token).visit_unclassified(range, use_clean, visit) }
     }
 
     #[inline]
     pub(crate) fn set_physical_plain(&self, assoc: bool, row: usize) {
         if assoc { self.assoc.read(self.token).set_physical_plain(row) } else { self.items.read(self.token).set_physical_plain(row) }
-    }
-
-    #[inline]
-    pub(crate) fn physical_clean(&self, assoc: bool, row: usize) -> bool {
-        if assoc { self.assoc.read(self.token).physical_clean(row) } else { self.items.read(self.token).physical_clean(row) }
     }
 
     #[inline]

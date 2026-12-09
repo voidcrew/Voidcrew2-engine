@@ -25,6 +25,11 @@ use serde_json::{Value, json};
 use super::appearance::APPEARANCE;
 use super::state::{PIXLOC_TAG, Val, Vm};
 
+mod pages;
+pub(crate) use pages::{FieldPage, FieldPages};
+pub(crate) use pages::PAGE as FIELD_PAGE_SIZE;
+use pages::PAGE;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode { Off, Observe, Guard }
 
@@ -366,10 +371,16 @@ struct Warm {
     /// Next physical list row of the current pass, and where the pass started.
     list_cursor: usize,
     list_pass_started: Option<u64>,
+    list_tick: Option<u64>,
     list_slice_rows: usize,
     list_passes: u64,
     list_rows: u64,
     slices: u64,
+    page_cursor: usize,
+    page_passes: u64,
+    page_batch: usize,
+    page_tick: Option<u64>,
+    page_max_ms: f64,
     total_ms: f64,
     max_slice_ms: f64,
     max_slice_tick: u64,
@@ -381,6 +392,7 @@ struct Warm {
 impl Warm {
     fn report(&self, upto: usize) -> Value {
         json!({"slices": self.slices, "total_ms": self.total_ms, "max_slice_ms": self.max_slice_ms,
+            "field_page_passes": self.page_passes, "max_field_page_slice_ms": self.page_max_ms,
             "class_default_rows": self.defaults_cursor, "appearance_cache_upto": upto,
             "list_passes": self.list_passes, "list_rows_visited": self.list_rows, "list_slice_rows": self.list_slice_rows,
             "max_slice_tick": self.max_slice_tick, "max_defaults_ms": self.max_stage_ms[0],
@@ -660,17 +672,65 @@ impl Vm<'_> {
     pub(crate) fn value_warm_step(&self) {
         if mode() == Mode::Off && !string_reclaim() { return; }
         self.warm_step_with(list_walk(), cached_appearances());
+        if list_walk() == ListWalk::SkipClean && !serial() && !object_stats() { self.warm_field_pages(); }
+    }
+
+    /// Prepare one pass at startup, then only while an unload is draining.
+    /// A write after a page was prepared invalidates it. Any remaining dirty
+    /// pages are read directly at the original collection boundary.
+    pub(super) fn warm_field_pages(&self) {
+        let now = self.now.get();
+        let pending = self.world.ref_counts.borrow().unload_pending();
+        let (cursor, batch, budget) = {
+            let s = self.value_scan.borrow();
+            let w = &s.warm;
+            let budget = s.warm_us.unwrap_or_else(warm_slice_us);
+            if budget == 0 || w.page_tick == Some(now) || s.last_tick == Some(now)
+                || !pending && (w.page_passes != 0 || s.class_default_values.is_none()) { return; }
+            (w.page_cursor, if w.page_batch == 0 { 32 } else { w.page_batch }, budget)
+        };
+        if !self.value_scan_quiet() { return; }
+        let started = std::time::Instant::now();
+        self.heap().prepare_value_pages();
+        let statics = self.strings.len() as u32;
+        let mut next = 0;
+        self.engine.jobs.with_frozen_world(self.world.shared(), |read, cx| {
+            let (objects, tiles) = read.value_page_counts();
+            let total = objects + tiles;
+            let start = cursor.min(total);
+            let end = (start + batch).min(total);
+            cx.par_for(end - start, 2, |_, range, _| {
+                for i in range {
+                    let i = i + start;
+                    let (tile, page) = if i >= objects { (true, i - objects) } else { (false, i) };
+                    if let Some((entry, schema)) = read.value_page(tile, page) {
+                        entry.lock().unwrap().prepare(statics, schema, |field| read.value_page_fields(tile, page, field));
+                    }
+                }
+            });
+            if end < total { next = end; }
+        });
+        let us = started.elapsed().as_micros() as u64;
+        let mut state = self.value_scan.borrow_mut();
+        let w = &mut state.warm;
+        w.page_tick = Some(now);
+        w.page_cursor = next;
+        w.page_passes += u64::from(next == 0);
+        w.page_max_ms = w.page_max_ms.max(us as f64 / 1000.0);
+        w.page_batch = if us > budget { (batch / 2).max(1) }
+            else if us < budget / 2 { (batch * 2).min(8192) } else { batch };
     }
 
     fn warm_step_with(&self, walk: ListWalk, cached: bool) {
         let skip = matches!(walk, ListWalk::SkipPlain | ListWalk::SkipClean);
         if !cached && !skip { return; }
         let now = self.now.get();
+        let pending = self.world.ref_counts.borrow().unload_pending();
         let budget = {
             let s = self.value_scan.borrow();
             let budget = s.warm_us.unwrap_or_else(warm_slice_us);
             if budget == 0 || s.last_tick == Some(now) || !s.sweep.rows.is_empty() || s.sweep.compact { return; }
-            let lists_due = skip && s.cycles == 0
+            let lists_due = skip && (s.cycles == 0 || (pending && s.warm.list_tick != Some(now)))
                 && s.warm.list_pass_started.is_none_or(|t| s.warm.list_cursor > 0 || now >= t + WARM_PASS_GAP_TICKS);
             if s.class_default_values.is_some() && !lists_due
                 && (!cached || s.appearance_cache.upto >= self.appearances.borrow().entries.len()) { return; }
@@ -705,7 +765,7 @@ impl Vm<'_> {
         }
         let lists_due = {
             let s = self.value_scan.borrow();
-            skip && s.cycles == 0 && s.class_default_values.is_some()
+            skip && (s.cycles == 0 || (pending && s.warm.list_tick != Some(now))) && s.class_default_values.is_some()
                 && s.warm.list_pass_started.is_none_or(|t| s.warm.list_cursor > 0 || now >= t + WARM_PASS_GAP_TICKS)
         };
         if lists_due && (!worked || std::time::Instant::now() < deadline) {
@@ -754,38 +814,40 @@ impl Vm<'_> {
             cx.par_for(end - start, 4096, |_, range, _| {
                 let counts = clean_table.as_ref().map(|t| t.counts.read().unwrap_or_else(|e| e.into_inner()));
                 let l = read.lists();
-                for unit in range {
-                    let unit = unit + start;
-                    let (assoc, row) = if unit < item_rows { (false, unit) } else { (true, unit - item_rows) };
-                    if l.physical_plain(assoc, row) { continue; }
-                    if counts.is_some() && l.physical_clean(assoc, row) { continue; }
-                    // The scan's tests: any text, appearance or pixloc is a marked
-                    // value; only rows whose marked values are all text become clean.
-                    let (mut any, mut not_text) = (false, false);
-                    let mut see = |v: Val| match v.tag {
-                        0x06 | 0x0d | 0x27 => any = true,
-                        APPEARANCE | PIXLOC_TAG => { any = true; not_text = true; }
-                        _ => {}
-                    };
-                    if assoc {
-                        for (k, v) in l.physical_associations(row) { see(k); see(v); }
-                    } else {
-                        for &v in l.physical_positions(row) { see(v); }
-                    }
-                    if !any { l.set_physical_plain(assoc, row); }
-                    else if !not_text && let Some(c) = &counts { l.set_physical_clean(assoc, row, c); }
+                for (assoc, base, count) in [(false, 0usize, item_rows), (true, item_rows, assoc_rows)] {
+                    let first = (range.start + start).saturating_sub(base).min(count);
+                    let chunk_end = (range.end + start).saturating_sub(base).min(count);
+                    if first >= chunk_end { continue; }
+                    l.visit_unclassified(assoc, first..chunk_end, counts.is_some(), |row| {
+                        // The scan's tests: any text, appearance or pixloc is a marked
+                        // value; only rows whose marked values are all text become clean.
+                        let (mut any, mut not_text) = (false, false);
+                        let mut see = |v: Val| match v.tag {
+                            0x06 | 0x0d | 0x27 => any = true,
+                            APPEARANCE | PIXLOC_TAG => { any = true; not_text = true; }
+                            _ => {}
+                        };
+                        if assoc {
+                            for (k, v) in l.physical_associations(row) { see(k); see(v); }
+                        } else {
+                            for &v in l.physical_positions(row) { see(v); }
+                        }
+                        if !any { l.set_physical_plain(assoc, row); }
+                        else if !not_text && let Some(c) = &counts { l.set_physical_clean(assoc, row, c); }
+                    });
                 }
             });
         });
         let took_us = started.elapsed().as_micros() as u64;
         let mut state = self.value_scan.borrow_mut();
         let w = &mut state.warm;
+        w.list_tick = Some(now);
         w.max_stage_ms[3] = w.max_stage_ms[3].max(frozen_ms);
         w.list_rows += (end_out - cursor.min(end_out)) as u64;
         if end_out >= total_out { w.list_cursor = 0; w.list_passes += 1; } else { w.list_cursor = end_out; }
         // Aim each slice at about the budget.
         if took_us > budget_us { w.list_slice_rows = (w.list_slice_rows / 2).max(4096); }
-        else if took_us < budget_us / 2 { w.list_slice_rows = (w.list_slice_rows * 2).min(1 << 20); }
+        else if took_us < budget_us / 2 { w.list_slice_rows = (w.list_slice_rows * 2).min(1 << 22); }
     }
 
     fn scan_values(&self) -> Result<Value, &'static str> {
@@ -949,9 +1011,13 @@ impl Vm<'_> {
         // Objects then tiles: slots, slots holding a marked value, unchanged
         // plain slots, unchanged marked slots, values in plain slots.
         let slot_stats: [[AtomicU64; 5]; 2] = Default::default();
+        let cached_pages = walk == ListWalk::SkipClean && !stats;
+        let pages_used = AtomicU64::new(0);
+        let pages_walked = AtomicU64::new(0);
         self.engine.jobs.with_frozen_world(self.world.shared(), |read, cx| {
             frozen_at = window.elapsed().as_secs_f64() * 1e3;
-            let objects = read.arena_len();
+            let (object_pages, tile_pages) = read.value_page_counts();
+            let objects = if cached_pages { object_pages * PAGE } else { read.arena_len() };
             if stats {
                 prints[0].resize_with(objects as usize, Default::default);
                 prints[1].resize_with(read.tile_slots(), Default::default);
@@ -959,8 +1025,9 @@ impl Vm<'_> {
             let prints = &prints;
             // ID layout: every issued list ID. Row layout: item rows, then association rows.
             let (item_rows, assoc_rows) = if rows { read.lists().physical_rows() } else { (read.lists().len(), 0) };
-            let tiles_start = objects + item_rows + assoc_rows;
-            let len = tiles_start + read.tile_slots();
+            let lists_end = objects + item_rows + assoc_rows;
+            let tiles_start = if cached_pages { lists_end.next_multiple_of(PAGE) } else { lists_end };
+            let len = tiles_start + if cached_pages { tile_pages * PAGE } else { read.tile_slots() };
             layout = (item_rows, assoc_rows, len);
             let body = |range: std::ops::Range<usize>| {
                 let chunk_start = std::time::Instant::now();
@@ -984,44 +1051,71 @@ impl Vm<'_> {
                     }
                 };
                 let mut slot_counts = [[0u64; 5]; 2];
-                for index in range {
-                    let (mut slot_any, mut print, mut slot_values) = (false, 0xcbf2_9ce4_8422_2325u64, 0u64);
-                    let mut field_value = |field: u32, v: Val| {
-                        if let Some(i) = field.checked_sub(statics) { names += 1; set(&strings, i as usize); slot_any = true; }
-                        slot_any |= value(v, &mut values);
-                        if stats {
-                            slot_values += 1;
-                            for word in [field as u64, v.tag as u64, v.data as u64] {
-                                print = (print ^ word).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
+                let objects_range = range.start.min(objects)..range.end.min(objects);
+                let tiles_range = range.start.max(tiles_start)..range.end;
+                if cached_pages {
+                    let mut used_here = 0u64;
+                    let mut walked_here = 0u64;
+                    let object_pages = objects_range.clone().step_by(PAGE).map(|i| (false, i / PAGE));
+                    let tile_pages = tiles_range.clone().step_by(PAGE).map(|i| (true, (i - tiles_start) / PAGE));
+                    for (tile, page) in object_pages.chain(tile_pages) {
+                        if let Some((entry, schema)) = read.value_page(tile, page) {
+                            let guard = entry.lock().unwrap();
+                            if let Some((held, field_names, fields)) = guard.marked(statics, schema) {
+                                let mut marked = 0;
+                                for &(tag, data) in held { value(Val { tag, data }, &mut marked); }
+                                names += field_names;
+                                values += fields;
+                                used_here += 1;
+                                continue;
                             }
                         }
-                    };
-                    let mut note = |kind: usize, slot: usize, any: bool, print: u64, n: u64| {
-                        let Some(cell) = prints[kind].get(slot) else { return };
-                        let unchanged = cell.swap(print, Relaxed) == print;
-                        let c = &mut slot_counts[kind];
-                        c[0] += 1;
-                        if any { c[1] += 1; if unchanged { c[3] += 1; } } else { c[4] += n; if unchanged { c[2] += 1; } }
-                    };
-                    if index < objects {
-                        let live = read.allocated_arena_fields(index as u32, &mut field_value).is_some();
-                        if stats && live { note(0, index, slot_any, print, slot_values); }
-                    } else if index < tiles_start {
-                        let l = read.lists();
+                        read.value_page_fields(tile, page, |field, v| {
+                            if let Some(i) = field.checked_sub(statics) { names += 1; set(&strings, i as usize); }
+                            value(v, &mut values);
+                        });
+                        walked_here += 1;
+                    }
+                    if used_here != 0 { pages_used.fetch_add(used_here, Relaxed); }
+                    if walked_here != 0 { pages_walked.fetch_add(walked_here, Relaxed); }
+                } else {
+                    for index in objects_range.chain(tiles_range) {
+                        let (mut slot_any, mut print, mut slot_values) = (false, 0xcbf2_9ce4_8422_2325u64, 0u64);
+                        let mut field_value = |field: u32, v: Val| {
+                            if let Some(i) = field.checked_sub(statics) { names += 1; set(&strings, i as usize); slot_any = true; }
+                            slot_any |= value(v, &mut values);
+                            if stats {
+                                slot_values += 1;
+                                for word in [field as u64, v.tag as u64, v.data as u64] {
+                                    print = (print ^ word).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
+                                }
+                            }
+                        };
+                        let mut note = |kind: usize, slot: usize, any: bool, print: u64, n: u64| {
+                            let Some(cell) = prints[kind].get(slot) else { return };
+                            let unchanged = cell.swap(print, Relaxed) == print;
+                            let c = &mut slot_counts[kind];
+                            c[0] += 1;
+                            if any { c[1] += 1; if unchanged { c[3] += 1; } } else { c[4] += n; if unchanged { c[2] += 1; } }
+                        };
+                        if index < objects {
+                            let live = read.allocated_arena_fields(index as u32, &mut field_value).is_some();
+                            if stats && live { note(0, index, slot_any, print, slot_values); }
+                        } else if let Some(id) = read.tile_slot(index - tiles_start) {
+                            read.own_fields(id, &mut field_value);
+                            if stats { note(1, index - tiles_start, slot_any, print, slot_values); }
+                        }
+                    }
+                }
+                let l = read.lists();
+                for (assoc, base, count) in [(false, objects, item_rows), (true, objects + item_rows, assoc_rows)] {
+                    let first = range.start.saturating_sub(base).min(count);
+                    let end = range.end.saturating_sub(base).min(count);
+                    let mut visit = |row: usize| {
                         let before = list_values;
                         let mut any = false;
-                        let unit = index - objects;
-                        if !rows {
-                            let id = unit as u32;
-                            for &v in l.positions(id).unwrap_or_default() { any |= value(v, &mut list_values); }
-                            if let Some(assoc) = l.associations(id) {
-                                for (k, v) in assoc { any |= value(k, &mut list_values); any |= value(v, &mut list_values); }
-                            }
-                        } else {
-                            let (assoc, row) = if unit < item_rows { (false, unit) } else { (true, unit - item_rows) };
-                            if skip && l.physical_plain(assoc, row) { skipped_here += 1; continue; }
+                        if rows {
                             not_text.set(false);
-                            if counts_guard.is_some() && l.physical_clean(assoc, row) { clean_here += 1; continue; }
                             if assoc {
                                 for (k, v) in l.physical_associations(row) {
                                     any |= value(k, &mut list_values); any |= value(v, &mut list_values);
@@ -1030,15 +1124,23 @@ impl Vm<'_> {
                                 for &v in l.physical_positions(row) { any |= value(v, &mut list_values); }
                             }
                             if skip && !any { l.set_physical_plain(assoc, row); }
-                            // Only rows whose marked values are all text become clean, so
-                            // appearance and pixloc marks stay exact.
                             if any && !not_text.get() && let Some(c) = &counts_guard { l.set_physical_clean(assoc, row, c); }
+                        } else {
+                            let id = row as u32;
+                            for &v in l.positions(id).unwrap_or_default() { any |= value(v, &mut list_values); }
+                            if let Some(tree) = l.associations(id) {
+                                for (k, v) in tree { any |= value(k, &mut list_values); any |= value(v, &mut list_values); }
+                            }
                         }
                         list_units += 1;
                         if any { marked_rows += 1; } else { plain_values += list_values - before; }
-                    } else if let Some(id) = read.tile_slot(index - tiles_start) {
-                        read.own_fields(id, &mut field_value);
-                        if stats { note(1, index - tiles_start, slot_any, print, slot_values); }
+                    };
+                    if skip {
+                        let (plain, clean) = l.visit_unclassified(assoc, first..end, counts_guard.is_some(), visit);
+                        skipped_here += plain;
+                        clean_here += clean;
+                    } else {
+                        (first..end).for_each(&mut visit);
                     }
                 }
                 if stats {
@@ -1061,6 +1163,7 @@ impl Vm<'_> {
                 helpers.lock().unwrap().insert(std::thread::current().id());
             };
             const CHUNK: usize = 4096;
+            const _: () = assert!(CHUNK % PAGE == 0);
             match threads {
                 0 => cx.par_for(len, CHUNK, |_, range, _| body(range)),
                 n => {
@@ -1102,6 +1205,8 @@ impl Vm<'_> {
         m.phases.push(("list_assoc_rows", layout.1 as f64));
         m.phases.push(("list_values_in_plain_units", list_stats[1].load(Relaxed) as f64));
         m.phases.push(("list_units_with_marked_kind", list_stats[2].load(Relaxed) as f64));
+        m.phases.push(("field_pages_cached", pages_used.load(Relaxed) as f64));
+        m.phases.push(("field_pages_walked", pages_walked.load(Relaxed) as f64));
         m.phases.push(("parallel_units", layout.2 as f64));
         let back = |words: Vec<AtomicU64>| Bits(words.into_iter().map(AtomicU64::into_inner).collect());
         m.strings[0] = back(strings);
@@ -1311,6 +1416,40 @@ mod tests {
             let (m, ..) = vm.mark_values().unwrap();
             let again = vm.scan_report(&m, Default::default(), Default::default(), Default::default());
             assert!(again["strings"]["would_release"][0].as_u64().unwrap() >= 1, "unheld twice counts as releasable");
+        });
+    }
+
+    #[test]
+    fn prepared_arena_pages_follow_field_names_replacement_and_detached_tombstones() {
+        with_test_vm(|vm| {
+            let field = vm.alloc_name("gc_page_dynamic_field");
+            let (before, before_id) = text(vm, "gc page initial");
+            let (after, after_id) = text(vm, "gc page changed");
+            let id = vm.heap().alloc(vm.world.default_area, &[(field, before)]);
+            for _ in 0..PAGE { vm.heap().alloc(vm.world.default_area, &[]); }
+            vm.request_unload_collection();
+            vm.warm_field_pages();
+
+            let marks = || {
+                let snapshot = vm.mark_values_with(0, ListWalk::SkipClean).unwrap().0;
+                let raw = vm.mark_values_with(0, ListWalk::Rows).unwrap().0;
+                assert_eq!(snapshot.strings[0].0, raw.strings[0].0);
+                assert_eq!(snapshot.appearances[0].0, raw.appearances[0].0);
+                assert_eq!(snapshot.pixlocs.0, raw.pixlocs.0);
+                assert_eq!((snapshot.names, snapshot.values[3]), (raw.names, raw.values[3]));
+                assert!(snapshot.phases.iter().any(|&(k, v)| k == "field_pages_cached" && v > 0.0));
+                snapshot
+            };
+            assert!(marks().strings[0].get(before_id));
+            vm.heap().replace(id, vm.world.default_area, &[(field, after)]);
+            let changed = marks();
+            assert!(!changed.strings[0].get(before_id) && changed.strings[0].get(after_id));
+            vm.now.set(vm.now.get() + 1);
+            vm.warm_field_pages();
+            vm.heap().tombstone(id);
+            assert!(!marks().strings[0].get(after_id));
+            vm.heap().allocated_set(id, field, before);
+            assert!(marks().strings[0].get(before_id));
         });
     }
 
@@ -1549,11 +1688,37 @@ mod tests {
                 let (rows, ..) = vm.mark_values_full(0, ListWalk::Rows, true).unwrap(); rows.strings[0].0.clone() }, "same live strings");
             assert!(first.appearances[0].get(app_id as usize), "appearance in a list row stays marked");
             assert!(first.strings[0].get(i_late) && first.strings[0].get(ids[40].1) && !first.strings[0].get(ids[10].1));
-            // After the first scan the list passes stop.
+            // After the first scan the list passes stop outside unload campaigns.
             vm.value_scan.borrow_mut().cycles = 1;
             let rows = vm.value_scan.borrow().warm.list_rows;
             vm.warm_step_with(ListWalk::SkipClean, true);
             assert_eq!(vm.value_scan.borrow().warm.list_rows, rows);
+            // A pending unload classifies newly created list rows once per tick
+            // and leaves steady-state ticks untouched again after completion.
+            let mut post_texts = Vec::new();
+            for n in 0..256u32 {
+                let (t, i) = text(vm, &format!("wp221 unload warm list: {n}"));
+                vm.lists().create(vec![t], false);
+                post_texts.push(i);
+            }
+            vm.now.set(100);
+            vm.request_unload_collection();
+            let passes_before = vm.value_scan.borrow().warm.list_passes;
+            vm.warm_step_with(ListWalk::SkipClean, true);
+            let rows_once = vm.value_scan.borrow().warm.list_rows;
+            assert!(rows_once > rows, "pending unload warms new list rows");
+            vm.warm_step_with(ListWalk::SkipClean, true);
+            assert_eq!(vm.value_scan.borrow().warm.list_rows, rows_once, "at most one list warm slice per tick during unload");
+            for tick in 101..120 {
+                if vm.value_scan.borrow().warm.list_passes > passes_before { break; }
+                vm.now.set(tick);
+                vm.warm_step_with(ListWalk::SkipClean, true);
+            }
+            assert!(vm.value_scan.borrow().warm.list_passes > passes_before);
+            let (after_unload_warm, ..) = vm.mark_values_full(0, ListWalk::SkipClean, true).unwrap();
+            let (after_walk, ..) = vm.mark_values_full(0, ListWalk::Rows, true).unwrap();
+            assert_eq!(after_unload_warm.strings[0].0, after_walk.strings[0].0, "unload-warmed list marks equal a full walk");
+            for i in post_texts { assert!(after_unload_warm.strings[0].get(i)); }
         });
     }
 

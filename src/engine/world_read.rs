@@ -217,6 +217,35 @@ impl WorldRead<'_> {
         self.objects.read(self.token).len()
     }
 
+    pub(crate) fn value_page_counts(&self) -> (usize, usize) {
+        let page = crate::runtime::reclaim::FIELD_PAGE_SIZE;
+        (self.arena_len().div_ceil(page), self.tiles.as_ref().map_or_else(
+            || self.tile_slots().div_ceil(page), FrozenTiles::value_page_count))
+    }
+
+    pub(crate) fn value_page(&self, tile: bool, page: usize) -> Option<(&std::sync::Mutex<crate::runtime::reclaim::FieldPage>, u32)> {
+        if tile { self.tiles.as_ref()?.value_page(page) }
+        else { Some((self.objects.read(self.token).value_pages.get(page)?, self.bindings.generation)) }
+    }
+
+    pub(crate) fn value_page_fields(&self, tile: bool, page: usize, mut visit: impl FnMut(u32, Val)) {
+        if tile && let Some(tiles) = &self.tiles {
+            tiles.value_page_fields(page, self.loc, visit);
+            return;
+        }
+        let size = crate::runtime::reclaim::FIELD_PAGE_SIZE;
+        let first = page * size;
+        if tile {
+            for i in first..(first + size).min(self.tile_slots()) {
+                if let Some(id) = self.tile_slot(i) { self.own_fields(id, &mut visit); }
+            }
+        } else if !self.objects.read(self.token).value_page_empty(page) {
+            for i in first..(first + size).min(self.arena_len()) {
+                self.allocated_arena_fields(i as u32, &mut visit);
+            }
+        }
+    }
+
     /// Physical coordinate range, including unoccupied map positions.
     pub(crate) fn tile_slots(&self) -> usize {
         self.token.check();

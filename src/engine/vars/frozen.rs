@@ -3,6 +3,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(crate) struct FrozenBindings<'a> {
+    pub(crate) generation: u32,
     schema: &'a Schema,
     columns: &'a [Column],
 }
@@ -16,6 +17,7 @@ impl Bindings {
         let schema = self.schema.reserve(token);
         let columns = self.data.reserve(token);
         f(FrozenBindings {
+            generation: self.generation(),
             schema: schema.read(token),
             columns: columns.read(token),
         })
